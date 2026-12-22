@@ -21,6 +21,8 @@ mod grounded_followup;
 mod status_brief;
 mod web_research_tests;
 mod web_research_intent_tests;
+mod web_research_answer_tests;
+mod web_research_chat_tests;
 mod topic_change_tests;
 mod envelope_salvage_tests;
 use crate::agent_digest::extract::{Confidence, Record, Source};

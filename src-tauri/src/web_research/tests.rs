@@ -11,8 +11,8 @@ fn exa_only_sends_the_public_topic_and_accepts_structured_search_results() {
     assert_eq!(exa::request("solar cells").unwrap(), json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "web_search_advanced_exa", "arguments": {
-            "query": "solar cells", "numResults": 5, "textMaxCharacters": 1200,
-            "enableHighlights": true, "highlightsMaxCharacters": 1200
+            "query": "solar cells", "numResults": 8, "textMaxCharacters": 5000,
+            "enableHighlights": true, "highlightsMaxCharacters": 3000
         }}
     }));
     assert!(exa::request("https://private.example").is_err());
@@ -54,6 +54,37 @@ fn exa_prefers_query_matches_over_site_chrome_and_keeps_text_as_a_fallback() {
     assert_eq!(passages, ["Perseverance landed … in Jezero Crater.", "Launch date", "Rover panorama"]);
 }
 
+#[test]
+fn a_page_that_says_more_than_the_matched_passages_follows_them() {
+    let article = "Webb observed the galaxy for ten hours. ".repeat(20);
+    let payload = json!({"results": [{"title":"Webb", "url":"https://science.nasa.gov/webb/", "text": article, "highlights":["Ten hours of data."]}]});
+    let frame = json!({"jsonrpc":"2.0", "id":1, "result":{"content":[{"type":"text","text":payload.to_string()}]}});
+    let rows: Value = serde_json::from_str(&exa::decode(&frame.to_string(), TODAY).unwrap()).unwrap();
+    let passage = rows["evidence"][0]["source_passage"].as_str().unwrap();
+    assert!(passage.starts_with("Ten hours of data. … Webb observed the galaxy") && passage.len() > 700, "{passage}");
+}
+
+#[test]
+fn a_spent_free_allowance_is_told_apart_from_a_failure() {
+    // As the endpoint answered on 2026-12-21.
+    let spent = json!({"jsonrpc":"2.0", "id":1, "result":{"_meta":{"ai.exa/rateLimited":true}, "isError":true,
+        "content":[{"type":"text","text":"You've hit Exa's free MCP rate limit."}]}});
+    assert_eq!(exa::decode(&format!("event: message\ndata: {spent}\n\n"), TODAY), Err(SearchError::RateLimited));
+    assert_eq!(SearchError::RateLimited.to_string(), RATE_LIMITED);
+}
+
+#[test]
+fn native_answers_keep_their_words_and_lose_every_address_of_their_own() {
+    let sources = vec![("Webb".to_owned(), "https://science.nasa.gov/webb/".to_owned())];
+    let answer = format!("## Hallazgo\nEl telescopio midió **440 millones** de años ([nasa](https://invented.example/a)). {}", "Dato con cifra 12,5. ".repeat(300));
+    let rows: Value = serde_json::from_str(&native_evidence(&answer, sources.clone(), None).unwrap()).unwrap();
+    let summary = rows["summary"].as_str().unwrap();
+    assert!(summary.starts_with("### Hallazgo\nEl telescopio midió 440 millones de años") && summary.len() > 4_000, "{summary}");
+    assert!(!rows.to_string().contains("invented"));
+    let leaked: Value = serde_json::from_str(&native_evidence("La clave es synthetic-key-1.", sources, Some("synthetic-key-1")).unwrap()).unwrap();
+    assert_eq!(leaked["summary"], "");
+}
+
 fn fixture(body: Value) -> SearchResult<String> {
     search_with(
         "recent progress in solar cells",
@@ -72,8 +103,8 @@ fn sends_only_the_approved_topic_and_returns_untrusted_citations() {
             assert_eq!(request.url, "https://api.tavily.com/search");
             assert_eq!(request.authorization, format!("Bearer {KEY}"));
             assert_eq!(serde_json::from_str::<Value>(&request.body).unwrap(), json!({
-                "query": "solar cell research", "search_depth": "basic", "max_results": 5,
-                "include_answer": false, "include_raw_content": false
+                "query": "solar cell research", "search_depth": "basic", "max_results": 8,
+                "include_answer": false, "include_raw_content": "text"
             }));
             Ok(Box::new(Cursor::new(json!({
                 "query": "solar cell research", "answer": "Not evidence",
@@ -225,17 +256,18 @@ fn discards_unsafe_citations_and_bounds_untrusted_fields() {
     assert_eq!(unsafe_only, "{\"evidence\":[]}");
     for n in 0..8 {
         results.push(json!({"url": format!("https://example.org/article/{n}"),
-            "title": "é".repeat(500), "content": "界".repeat(3000),
+            "title": "é".repeat(500), "content": "界".repeat(4000), "raw_content": "面".repeat(9000),
             "published_date": "2026-10-99<script>"}));
     }
     let result = fixture(json!({"results": results})).unwrap();
     assert!(!result.contains(KEY));
     let value: Value = serde_json::from_str(&result).unwrap();
     let evidence = value["evidence"].as_array().unwrap();
-    assert_eq!(evidence.len(), 5);
+    assert_eq!(evidence.len(), 8);
     assert_eq!(evidence[0]["url"], "https://example.org/article/0");
     assert_eq!(evidence[0]["title"].as_str().unwrap().chars().count(), 160);
-    assert_eq!(evidence[0]["source_passage"].as_str().unwrap().chars().count(), 1200);
+    let passage = evidence[0]["source_passage"].as_str().unwrap();
+    assert_eq!((passage.chars().count(), passage.matches('界').count()), (5000, 3000));
     assert!(evidence[0].get("publication_date").is_none());
 }
 

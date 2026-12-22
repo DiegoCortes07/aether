@@ -95,7 +95,7 @@ fn web_research_intent_from_ordinary_chat_uses_only_current_text_and_renders_tec
     assert!(prompts[0].contains(research::INTENT_CATALOGUE));
     assert!(calls.lock().unwrap().is_empty());
     let reply = r.aether.say("sí").unwrap().reply;
-    assert!(reply.starts_with("Node.js 24.2.1 es la versión citada."), "{reply}");
+    assert!(reply.starts_with("Busqué «qué cambió en Node.js» con Exa y leí extractos de 1 fuente.\n\nNode.js 24.2.1 es la versión citada."), "{reply}");
     assert!(reply.contains("publicación: 2026-12-01; consulta: 2027-01-02"), "{reply}");
     assert!(reply.contains("https://nodejs.org/en/blog/release/"), "{reply}");
     assert_eq!(calls.lock().unwrap().as_slice(), [QUERY]);
@@ -159,7 +159,7 @@ fn web_research_intent_cannot_carry_data_or_turn_voice_into_a_proposal() {
 }
 
 #[test]
-fn web_research_intent_will_not_resolve_a_deictic_topic_or_promote_local_results() {
+fn web_research_intent_has_nothing_to_resolve_without_a_conversation_and_never_promotes_local_results() {
     for (request, script) in [
         ("¿Puedes averiguar más sobre esto?", vec![INTENT]),
         (ASK, vec![r#"{"calls":[{"tool":"read_file","args":{"path":"notes.md"}}]}"#, INTENT, r#"{"say":"No se consultó."}"#]),

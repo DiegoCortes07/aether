@@ -8,17 +8,35 @@ use std::path::Path;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// How every search answers, whoever writes it: the information, not a tour of the links.
+macro_rules! answer_style {
+    () => { "Answer the topic itself; never describe or list the links. Open with the direct answer in one or two sentences. \
+Then go deep: explain what was found with the concrete details the sources give (figures with their units, prices with their currency, \
+dates, names, versions, places), what those details mean, how the options or versions compare, and where the sources disagree or are out \
+of date. Say which site or publication supports each key fact, by its name and in prose. Close with what the sources leave unanswered. \
+Use short '### ' headings when there is more than one theme and '- ' bullets for lists of facts. Usually 300 to 700 words; shorter only \
+when the evidence is thin, never padded. " };
+}
+pub(crate) use answer_style;
+
 pub(crate) mod direct;
 pub(crate) mod exa;
+pub(crate) mod prose;
 
 pub(crate) const ENDPOINT: &str = "https://api.tavily.com/search";
 const MAX_QUERY_BYTES: usize = 400;
 const MAX_KEY_BYTES: usize = 256;
-const MAX_RESPONSE_BYTES: usize = 256 * 1024;
-const MAX_RESULTS: usize = 5;
+/// Room for the text of every page of one search.
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_RESULTS: usize = 8;
 const MAX_URL_BYTES: usize = 2048;
 const MAX_TITLE_CHARS: usize = 160;
-const MAX_PASSAGE_CHARS: usize = 1200;
+/// Enough of a page to explain it, not only to say that it exists.
+pub(crate) const MAX_PASSAGE_CHARS: usize = 5_000;
+/// What one search service matched to the query goes first and leaves room for the page around it.
+const MAX_MATCH_CHARS: usize = 3_000;
+/// The adapters answer with fixed messages. The chat tells this one apart: waiting solves it.
+pub(crate) const RATE_LIMITED: &str = "Web research provider rate limit reached.";
 
 type SearchCall = dyn Fn(&str, &AtomicBool) -> Result<String, String> + Send + Sync;
 
@@ -51,6 +69,7 @@ pub(crate) fn active(stop: &AtomicBool) -> bool {
 pub(crate) fn native_evidence(summary: &str, sources: Vec<(String, String)>, key: Option<&str>) -> Result<String, String> {
     let today = retrieval_date().map_err(|e| e.to_string())?;
     let secret = key.unwrap_or("\0");
+    let hosts: Vec<String> = sources.iter().filter(|(_, url)| citation_url(url, secret)).filter_map(|(_, url)| prose::host(url)).collect();
     let mut evidence: Vec<Citation<'_>> = Vec::new();
     for (title, url) in sources {
         if !citation_url(&url, secret) || title.contains(secret) { continue; }
@@ -63,7 +82,7 @@ pub(crate) fn native_evidence(summary: &str, sources: Vec<(String, String)>, key
             evidence.push(Citation { title, url, source_passage: String::new(), publication_date: None, retrieval_date: &today });
         }
     }
-    let summary = (!summary.contains(secret) && summary.len() <= 4_000).then_some(summary);
+    let summary = if summary.contains(secret) { String::new() } else { prose::clean(summary, &hosts).unwrap_or_default() };
     Ok(serde_json::json!({ "summary": summary, "evidence": evidence }).to_string())
 }
 
@@ -74,6 +93,7 @@ enum SearchError {
     UnsafeQuery,
     Credentials,
     Provider,
+    RateLimited,
     Response,
     Clock,
 }
@@ -84,6 +104,7 @@ impl fmt::Display for SearchError {
             Self::UnsafeQuery => "Use a short, single-line public topic without secrets or local context.",
             Self::Credentials => "Web research needs a valid credential file configured by TAVILY_API_KEY_FILE.",
             Self::Provider => "Web research provider request failed.",
+            Self::RateLimited => RATE_LIMITED,
             Self::Response => "Web research provider returned an invalid response.",
             Self::Clock => "Web research could not determine the retrieval date.",
         })
@@ -207,7 +228,7 @@ struct SearchBody<'a> {
     search_depth: &'static str,
     max_results: usize,
     include_answer: bool,
-    include_raw_content: bool,
+    include_raw_content: &'static str,
 }
 
 // Deliberately not Debug: this contains the Authorization header.
@@ -222,8 +243,12 @@ fn search_agent() -> ureq::Agent {
         .try_proxy_from_env(false)
         .redirects(0)
         .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
         .build()
+}
+
+fn refused(error: &ureq::Error) -> SearchError {
+    if matches!(error, ureq::Error::Status(429, _)) { SearchError::RateLimited } else { SearchError::Provider }
 }
 
 fn post(request: Request) -> SearchResult<Box<dyn Read>> {
@@ -232,7 +257,7 @@ fn post(request: Request) -> SearchResult<Box<dyn Read>> {
         .set("Content-Type", "application/json")
         .set("Accept", "application/json")
         .send_string(&request.body)
-        .map_err(|_| SearchError::Provider)?;
+        .map_err(|e| refused(&e))?;
     if response.status() != 200 {
         return Err(SearchError::Provider);
     }
@@ -249,6 +274,8 @@ struct Source {
     title: String,
     url: String,
     content: String,
+    #[serde(default)]
+    raw_content: Option<String>,
     #[serde(default)]
     published_date: Option<String>,
 }
@@ -290,7 +317,8 @@ fn search_with(
         search_depth: "basic",
         max_results: MAX_RESULTS,
         include_answer: false,
-        include_raw_content: false,
+        // The same single credit as without it: the page's own text, not only the matched snippets.
+        include_raw_content: "text",
     }).map_err(|_| SearchError::Response)?;
     let reader = transport(Request { url: ENDPOINT, authorization: format!("Bearer {key}"), body })?;
     let bytes = read_bounded(reader)?;
@@ -309,14 +337,23 @@ fn read_bounded(reader: impl Read) -> SearchResult<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The passages a service matched to the query, then the page they come from when it says more than they do.
+fn deepened(matched: &str, page: Option<&str>) -> String {
+    let matched = source_text(matched, MAX_MATCH_CHARS);
+    let page = page.map(|text| source_text(text, MAX_PASSAGE_CHARS)).unwrap_or_default();
+    if matched.is_empty() { page }
+    else if page.chars().count() <= matched.chars().count() { matched }
+    else { source_text(&format!("{matched} … {page}"), MAX_PASSAGE_CHARS) }
+}
+
 fn evidence_from(sources: impl Iterator<Item = Source>, key: &str, today: &str) -> SearchResult<String> {
     let evidence = sources.filter_map(|source| {
-        if !citation_url(&source.url, key) || [&source.title, &source.content].iter()
-            .any(|field| field.contains(key)) {
+        if !citation_url(&source.url, key) || [Some(&source.title), Some(&source.content), source.raw_content.as_ref()]
+            .into_iter().flatten().any(|field| field.contains(key)) {
             return None;
         }
         let title = source_text(&source.title, MAX_TITLE_CHARS);
-        let source_passage = source_text(&source.content, MAX_PASSAGE_CHARS);
+        let source_passage = deepened(&source.content, source.raw_content.as_deref());
         if title.is_empty() || source_passage.is_empty() || title.contains(key) || source_passage.contains(key) {
             return None;
         }

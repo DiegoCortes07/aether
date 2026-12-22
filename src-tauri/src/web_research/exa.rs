@@ -12,7 +12,7 @@ pub(super) fn request(query: &str) -> SearchResult<Value> {
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "web_search_advanced_exa", "arguments": {
             "query": query, "numResults": MAX_RESULTS, "textMaxCharacters": MAX_PASSAGE_CHARS,
-            "enableHighlights": true, "highlightsMaxCharacters": MAX_PASSAGE_CHARS
+            "enableHighlights": true, "highlightsMaxCharacters": MAX_MATCH_CHARS
         }}
     }))
 }
@@ -24,7 +24,7 @@ pub(crate) fn search(query: &str, stop: &AtomicBool) -> Result<String, String> {
     let response = client.post(ENDPOINT)
         .set("Content-Type", "application/json")
         .set("Accept", "application/json, text/event-stream")
-        .send_string(&body).map_err(|_| SearchError::Provider.to_string())?;
+        .send_string(&body).map_err(|e| refused(&e).to_string())?;
     if response.status() != 200 { return Err(SearchError::Provider.to_string()); }
     let bytes = read_bounded(response.into_reader()).map_err(|e| e.to_string())?;
     if !active(stop) { return Err("cancelled".into()); }
@@ -39,6 +39,8 @@ pub(super) fn decode(body: &str, today: &str) -> SearchResult<String> {
     let frame = data.next().unwrap_or(body);
     let rpc: Value = serde_json::from_str(frame).map_err(|_| SearchError::Response)?;
     let result = &rpc["result"];
+    // The free allowance ran out. It arrives as an ordinary tool error with this mark.
+    if rpc["id"] == 1 && result["isError"] == true && result["_meta"]["ai.exa/rateLimited"] == true { return Err(SearchError::RateLimited); }
     if data.next().is_some() || rpc["jsonrpc"] != "2.0" || rpc["id"] != 1 || rpc.get("error").is_some()
         || !matches!(&result["isError"], Value::Null | Value::Bool(false)) {
         return Err(SearchError::Response);
@@ -50,24 +52,20 @@ pub(super) fn decode(body: &str, today: &str) -> SearchResult<String> {
     let sources = search.results.into_iter().filter_map(|row| Some(Source {
         title: row["title"].as_str()?.to_owned(),
         url: row["url"].as_str()?.to_owned(),
-        content: passage(&row)?,
+        content: matches(&row),
+        raw_content: row["text"].as_str().map(str::to_owned),
         published_date: row["publishedDate"].as_str().map(str::to_owned),
     }));
     // No API key to redact; use the same non-matching sentinel as native_evidence.
     evidence_from(sources, "\0", today)
 }
 
-// The start of the page can be nothing but navigation. Prefer matched passages
-// from this same result, keeping their boundaries visible and the old text fallback.
-fn passage(row: &Value) -> Option<String> {
-    let matches: Vec<_> = row["highlights"].as_array().into_iter().flatten()
+// The start of the page can be nothing but navigation: `deepened` puts these matched
+// passages of the same result first, with their boundaries visible.
+fn matches(row: &Value) -> String {
+    row["highlights"].as_array().into_iter().flatten()
         .filter_map(Value::as_str)
-        .map(|text| source_text(text, MAX_PASSAGE_CHARS))
+        .map(|text| source_text(text, MAX_MATCH_CHARS))
         .filter(|text| !text.is_empty())
-        .collect();
-    if matches.is_empty() {
-        row["text"].as_str().map(str::to_owned)
-    } else {
-        Some(matches.join(" … "))
-    }
+        .collect::<Vec<_>>().join(" … ")
 }
