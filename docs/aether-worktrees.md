@@ -757,7 +757,7 @@ otra sesión de AETHER:
 | Lo que ve | Qué hace |
 |---|---|
 | La terminal o la sesión siguen activas, o quedan subagentes o procesos en segundo plano | Espera. |
-| Te hizo una pregunta, o se cortó por un error después de programar el lote (por ejemplo, por límite de uso) | Espera y te avisa una vez. |
+| Te hizo una pregunta, te pidió un permiso o se cortó por un error después de programar el lote (por ejemplo, por límite de uso) | Espera y te avisa una vez. |
 | 2 minutos en silencio, con cambios sin commitear o un merge a medias | Espera el commit. A los 10 minutos te avisa una vez. |
 | 2 minutos en silencio y todo en su rama, o ya no hay agente | Terminó. |
 | No puede leer las terminales, o solo queda una consola activa en el worktree | Espera. A los 10 minutos te avisa una vez. |
@@ -776,7 +776,8 @@ otra sesión de AETHER:
 - **Con varias ventanas abiertas**, cada lote lo atiende la que lo programó. Si la cierras, lo
   recoge otra. Desde cualquiera puedes verlo y cancelarlo.
 - **`preauthorized` vuelve a preguntar** solo si, después de programarlo, un agente se cerró a
-  medio trabajo o terminó con `RAMA LISTA PARA INTEGRAR: no`, o si se alcanzó un tope de gasto.
+  medio trabajo, lleva más de dos horas con una pregunta sin responder o terminó con
+  `RAMA LISTA PARA INTEGRAR: no`, o si se alcanzó un tope de gasto.
 
 Si llegado el momento algo falla, hay conflictos o queda trabajo sin commitear y nadie que lo
 termine, AETHER se detiene sin tocar Git y dice el motivo. `list_scheduled_integrations` muestra las

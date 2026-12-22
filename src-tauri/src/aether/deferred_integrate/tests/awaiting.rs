@@ -5,7 +5,7 @@ use crate::aether::worktree_tools::tests::{add_worktree, commit_file, git_head, 
 use crate::aether::Call;
 use crate::assistant::actions::Terminals;
 use crate::model::{Agent, AgentEvent, Kind};
-use crate::terminal::console::PROGRAM_SHELL;
+use crate::terminal::console::{AgentRun, PROGRAM_SHELL};
 use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -142,8 +142,9 @@ fn a_branch_it_only_waits_for_needs_no_mission_either() {
 fn a_silent_agent_with_uncommitted_work_holds_the_batch_and_is_said_once_after_a_while() {
     let c = case();
     std::fs::write(c.tree("uno").join("a medias.txt"), "x").unwrap();
+    c.event("uno", Kind::TurnEnd, QUIET, |e| e.asks = true);
     let said = c.ask("confirm_when_ready");
-    assert!(said.contains("espero a [uno (1 cambio sin commitear)]"), "{said}");
+    assert!(said.contains("espero a [uno (1 cambio sin commitear)]") && !said.contains("entra como está"), "{said}");
     assert_eq!(c.look(), "waiting");
     assert_eq!(c.said(), Vec::<String>::new(), "a short silence is no news");
 
@@ -223,6 +224,93 @@ fn an_agent_in_a_terminal_that_is_not_of_aether_is_waited_for_like_the_others() 
 }
 
 #[test]
+fn an_agent_is_of_the_worktree_it_was_opened_in_or_is_in_now() {
+    let c = case();
+    let at = |slug: &str, ago: u64, folder: String| c.event(slug, Kind::ToolStart, ago, |e| { e.tool = Some("Bash".into()); e.project = Some(folder); });
+    let written = |folder: PathBuf| folder.to_string_lossy().into_owned();
+    // As Git Bash writes it.
+    let bash = |folder: PathBuf| match written(folder).replace('\\', "/").split_once(":/") {
+        Some((drive, rest)) => format!("/{}/{rest}", drive.to_lowercase()),
+        None => written(c.tree("dos")),
+    };
+    for slug in ["uno", "dos"] { c.outside(slug); }
+    at("uno", 2, written(c.tree("uno")));
+    at("uno", 1, written(c.tree("uno").join("src")));
+    at("dos", 3, written(c.repo.repo.clone()));
+    at("dos", 1, bash(c.tree("dos")));
+    // Read late from its transcript.
+    at("dos", 2, written(c.repo.repo.clone()));
+    c.ask("confirm_when_ready");
+    assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["uno".into(), "dos".into()]));
+    // Both go to the checkout: one still has its work here, the other only came by.
+    for slug in ["uno", "dos"] { at(slug, 0, written(c.repo.repo.clone())); }
+    assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["uno".into()]));
+}
+
+#[test]
+fn a_session_that_goes_on_after_its_terminal_closed_is_waited_for() {
+    let closed: [fn(&mut SessionInfo); 2] = [
+        |t| { t.alive = false; t.exit_code = Some(0); },
+        // Started from a console, which stays open.
+        |t| {
+            t.program = PROGRAM_SHELL.into();
+            let ended = crate::collector::now_ms() - QUIET;
+            t.agents = vec![AgentRun { run_id: None, agent: "claude".into(), cwd: t.cwd.clone(), started_ms: 1, ended_ms: Some(ended), session_id: t.linked_session_id.take() }];
+        },
+    ];
+    for close in closed {
+        let c = case();
+        c.terminal("uno", close);
+        c.event("uno", Kind::Prompt, QUIET, |_| {});
+        c.terminal("dos", |t| t.idle_ms = Some(500));
+        c.ask("confirm_when_ready");
+        assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["dos".into()]), "it closed with its terminal");
+        // It is resumed in a terminal that is not of AETHER.
+        c.event("uno", Kind::Prompt, 0, |_| {});
+        assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["uno".into(), "dos".into()]));
+    }
+}
+
+#[test]
+fn a_permission_asked_for_outside_aether_is_said_once_when_it_goes_unanswered() {
+    let c = case();
+    c.outside("uno");
+    let asks = |ago: u64| {
+        c.event("uno", Kind::ToolStart, ago + 1, |e| e.tool = Some("Bash".into()));
+        c.event("uno", Kind::PermissionRequest, ago, |e| e.tool = Some("Bash".into()));
+    };
+    asks(QUIET);
+    // The screen of this one shows that it was given: what it allowed is still running.
+    c.event("dos", Kind::TurnEnd, QUIET + 1, |_| {});
+    c.event("dos", Kind::PermissionRequest, QUIET, |e| {
+        e.session_id = "s-dos-sub".into();
+        e.parent_session_id = Some("s-dos".into());
+        e.tool = Some("Bash".into());
+    });
+    c.ask("confirm_when_ready");
+    assert_eq!((c.look(), c.look()), ("waiting".into(), "waiting".into()));
+    assert_eq!(c.waiting_on(), ["uno (pidió permiso en su terminal)", "dos"]);
+    assert!(c.said().len() == 1 && c.said()[0].contains("su agente pidió un permiso en su terminal"), "{:?}", c.said());
+    c.event("uno", Kind::ToolEnd, 0, |e| e.tool = Some("Bash".into()));
+    asks(0);
+    assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["uno".into(), "dos".into()]), "one it has just asked for may be answered already");
+}
+
+#[test]
+fn a_question_that_was_never_answered_is_not_settled_without_the_user() {
+    const HOUR: u64 = 60 * 60 * 1000;
+    let c = case();
+    c.outside("uno");
+    c.terminal("dos", |t| t.idle_ms = Some(500));
+    c.preauthorize();
+    c.h.aether.scheduled.items.lock().unwrap()[0].created_ms -= 4 * HOUR;
+    c.event("uno", Kind::TurnEnd, 3 * HOUR, |e| e.asks = true);
+    c.terminal("dos", |t| t.idle_ms = Some(QUIET));
+    assert_eq!(c.look(), "ready");
+    assert!(c.said()[0].contains("El agente de «uno» te hizo una pregunta que sigue sin respuesta."), "{:?}", c.said());
+}
+
+#[test]
 fn an_agent_whose_terminal_was_opened_in_another_folder_is_waited_for_too() {
     let c = case();
     c.terminal("uno", |t| t.cwd = c.repo.repo.to_string_lossy().into_owned());
@@ -248,15 +336,19 @@ fn an_agent_outside_aether_that_gave_no_sign_for_hours_is_gone() {
 #[test]
 fn a_console_that_keeps_writing_holds_the_batch_and_is_said_once_after_a_while() {
     let c = case();
-    // A server the user left on, say.
-    c.terminal("uno", |t| { t.program = PROGRAM_SHELL.into(); t.linked_session_id = None; t.idle_ms = Some(500); });
+    // A server the user left on, say, and one whose agent left it a moment ago.
+    for slug in ["uno", "dos"] {
+        c.terminal(slug, |t| { t.program = PROGRAM_SHELL.into(); t.linked_session_id = None; t.idle_ms = Some(500); });
+    }
+    c.event("dos", Kind::TurnEnd, QUIET, |_| {});
     c.ask("confirm_when_ready");
-    assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["uno (una consola sigue activa ahí)".into()]));
+    assert_eq!(c.look(), "waiting");
+    assert_eq!(c.waiting_on(), ["uno (una consola sigue activa ahí)", "dos (una consola sigue activa ahí)"]);
     assert_eq!(c.said(), Vec::<String>::new());
     c.h.aether.scheduled.items.lock().unwrap()[0].created_ms -= LONG;
     assert_eq!((c.look(), c.look()), ("waiting".into(), "waiting".into()));
-    assert!(c.said().len() == 1 && c.said()[0].contains("una consola abierta en su worktree sigue activa"), "{:?}", c.said());
-    c.terminal("uno", |t| t.idle_ms = Some(QUIET));
+    assert!(c.said().len() == 1 && c.said()[0].contains("espero a «uno»: una consola abierta en su worktree sigue activa"), "{:?}", c.said());
+    for slug in ["uno", "dos"] { c.terminal(slug, |t| t.idle_ms = Some(QUIET)); }
     assert_eq!(c.look(), "ready");
 }
 
@@ -293,8 +385,25 @@ fn a_session_at_work_counts_while_its_terminal_lives_or_none_is_known() {
     // The host forgot its terminal, or never had it: it works somewhere else.
     c.outside("uno");
     assert_eq!(c.look(), "waiting");
-    c.event("uno", Kind::SessionEnd, 0, |_| {});
+    c.event("uno", Kind::ToolEnd, 0, |e| e.tool = Some("Bash".into()));
+    for kind in [Kind::Prompt, Kind::TurnEnd] { c.event("dos", kind, 0, |_| {}); }
+    for slug in ["uno", "dos"] { c.event(slug, Kind::SessionEnd, 0, |_| {}); }
     assert_eq!(c.look(), "ready");
+    let card = &c.said()[0];
+    assert!(card.contains("El agente de «uno» se detuvo a medio trabajo.") && !card.contains("El agente de «dos»"), "{card}");
+}
+
+#[test]
+fn the_others_in_the_folder_of_a_mission_without_git_are_not_its_agent() {
+    let c = case();
+    let mut notes = mission("m9", "notas", "", &c.repo.repo, &c.repo.repo);
+    notes.settled = Some("se quedó en silencio".into());
+    c.h.aether.missions.lock().unwrap().push(notes);
+    c.terminal("dos", |t| { t.id = "h-m9".into(); t.cwd = c.repo.repo.to_string_lossy().into_owned(); });
+    let said = c.schedule(json!({ "branches": ["uno"], "wait_for": ["notas"] }));
+    assert!(said.contains("[uno]"), "{said}");
+    c.event("uno", Kind::Error, 0, |e| { e.session_id = "s-otra".into(); e.project = Some(c.repo.repo.to_string_lossy().into_owned()); });
+    assert_eq!((c.look(), c.waiting_on()), ("ready".into(), vec![]));
 }
 
 #[test]

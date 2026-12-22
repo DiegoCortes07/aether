@@ -948,7 +948,8 @@ impl Aether {
             item.rebuild_steps = worktree_tools::rebuild_commands(&plan)?;
         }
         item.mode = mode;
-        item.waiting_on = awaiting::holding(&item, &missions, sight.as_ref().ok_or(0)).iter().map(awaiting::Holding::label).collect();
+        let holding = awaiting::holding(&item, &missions, sight.as_ref().ok_or(0));
+        item.waiting_on = holding.iter().map(awaiting::Holding::label).collect();
 
         let mut notes = Vec::new();
         if !selection.out.is_empty() {
@@ -961,7 +962,7 @@ impl Aether {
             }
         }
         if let Some(sight) = &sight {
-            notes.extend(awaiting::left_before(&item, &missions, sight));
+            notes.extend(awaiting::left_before(&item, &missions, sight, &holding));
         }
         notes.extend(warnings(&*self.runner, &plan, &item));
         Ok((item, notes))

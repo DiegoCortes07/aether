@@ -15,6 +15,7 @@ use crate::model::{AgentEvent, Kind};
 use crate::terminal::console::PROGRAM_SHELL;
 use crate::terminal::protocol::SessionInfo;
 use aether_worktrees::status;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +24,8 @@ const RETRIES: usize = 3;
 const RETRY_GAP: Duration = Duration::from_millis(500);
 /// Silences, each as long as the one that ends a mission's watch, before the user hears what a batch waits for.
 const LONG_SILENCES: u64 = 5;
+/// What a session does this long after its terminal closed, it does in another one.
+const AFTERWARDS_MS: u64 = 10_000;
 
 /// Somebody a batch still waits for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +44,8 @@ enum Why {
     Unseen,
     /// At a question only the user can answer.
     Asking,
+    /// It asked for a permission in a terminal that cannot be read, and gave no sign since.
+    Permission,
     /// Its turn was cut short since the batch was asked for: `error` (a usage limit, say) or `interrupted` by the user.
     Cut(&'static str),
     /// Its turn ended with sub-agents or background processes still running.
@@ -61,6 +66,7 @@ impl Holding {
             Why::Console => "una consola sigue activa ahí".to_owned(),
             Why::Unseen => "no veo su terminal".to_owned(),
             Why::Asking => "te espera en su terminal".to_owned(),
+            Why::Permission => "pidió permiso en su terminal".to_owned(),
             Why::Cut(_) => "se detuvo sin terminar".to_owned(),
             Why::Left(waits) => waits.words(),
             Why::Uncommitted(n) => uncommitted(*n),
@@ -70,13 +76,14 @@ impl Holding {
     }
 
     /// What the user hears without asking, with the key that keeps it from being said twice: a question and an error at
-    /// once, the rest after a silence of `long_ms` (a wait, for a console).
+    /// once, the rest after `long_ms` of it.
     fn notice(&self, long_ms: u64) -> Option<(String, String)> {
         let minutes = self.quiet_ms / 60_000;
         let quiet = format!("su agente lleva {minutes} min en silencio");
         let (kind, said) = match &self.why {
             Why::Working => return None,
             Why::Asking => ("asking", "su agente te hizo una pregunta en su terminal".to_owned()),
+            Why::Permission => ("permission", "su agente pidió un permiso en su terminal y no ha dado señales desde entonces".to_owned()),
             Why::Cut("error") => ("cut", "su agente se detuvo por un error, sin terminar. Dile que siga o cancela la integración".to_owned()),
             _ if self.quiet_ms < long_ms => return None,
             Why::Console => ("console", "una consola abierta en su worktree sigue activa. Ciérrala o cancela la integración".to_owned()),
@@ -91,11 +98,34 @@ impl Holding {
     }
 }
 
+/// A folder as its agent reported it. Git Bash writes `/c/x` for what Windows calls `c:/x`.
+fn reported(folder: &str) -> String {
+    match folder.as_bytes() {
+        [b'/', drive, b'/', ..] if cfg!(windows) && drive.is_ascii_alphabetic() => format!("{}:{}", char::from(*drive), &folder[2..]),
+        _ => folder.to_owned(),
+    }
+}
+
+/// The folder each session was opened in and the one it was last seen in. Events that were read late come out of order.
+fn places(events: &[AgentEvent]) -> HashMap<String, [String; 2]> {
+    let mut seen: HashMap<&str, [(u64, &str); 2]> = HashMap::new();
+    for e in events {
+        let Some(at) = e.project.as_deref().filter(|at| !at.trim().is_empty()) else { continue };
+        let [first, last] = seen.entry(&e.session_id).or_insert([(e.ts, at); 2]);
+        if e.ts < first.0 { *first = (e.ts, at); }
+        if e.ts >= last.0 { *last = (e.ts, at); }
+    }
+    seen.into_iter().map(|(session, at)| (session.to_owned(), at.map(|(_, folder)| reported(folder)))).collect()
+}
+
 /// Whether the agent of `row` waits for an answer. A question that had closed its turn by `since` does not count: whoever
 /// asked for the branch then knew it.
 fn at_question(row: &SessionRow, since: u64) -> bool {
     row.state == "waiting-answer" && (!row.open_tools.is_empty() || row.last_ts > since)
 }
+
+/// Whether the turn of `row` was cut short.
+fn was_cut(row: &SessionRow) -> bool { matches!(row.state, "error" | "interrupted") }
 
 /// Whether terminal `t` runs `session` now, or ran it.
 fn runs(t: &SessionInfo, session: &str) -> bool {
@@ -121,10 +151,8 @@ fn terminals(host: &dyn Terminals) -> Option<Vec<SessionInfo>> {
 enum Presence {
     /// Nobody works in it and no agent is open in it.
     Nobody,
-    Working,
-    /// No agent works in it, but a console that is open in it keeps writing.
-    Console,
-    Asking,
+    /// Somebody is at it, for this long.
+    Held(Why, u64),
     /// Its agents are open and silent for this long.
     Quiet { ms: u64, left: Option<Waits> },
 }
@@ -135,6 +163,9 @@ pub(super) struct Sight {
     terminals: Vec<SessionInfo>,
     events: Vec<AgentEvent>,
     rows: Vec<SessionRow>,
+    /// Where each session works (`places`): agents move around meanwhile.
+    places: HashMap<String, [String; 2]>,
+    /// The sessions at a permission nobody was seen to answer.
     asking: Vec<String>,
     /// A terminal silent for this long is quiet.
     quiet_ms: u64,
@@ -145,31 +176,38 @@ impl Sight {
     /// How the worktree of `who` looks to somebody who asked for its branch at `since`.
     fn presence(&self, who: &Expected, mission: Option<&Mission>, since: u64) -> Presence {
         let hosted = hosted_of(mission);
-        // Work without Git shares its folder with anyone, so only its own terminal tells about it.
-        let folder = if who.branch.is_empty() && !hosted.is_empty() { String::new() } else { who.worktree.to_string_lossy().into_owned() };
+        let folder = folder_of(who, hosted);
         let ids = live_in(&self.terminals, hosted, &folder);
         let (consoles, open): (Vec<&SessionInfo>, Vec<&SessionInfo>) = self.terminals.iter().filter(|t| ids.contains(&t.id))
             .partition(|t| t.program == PROGRAM_SHELL && !t.agents.iter().any(|run| run.running()));
         let active = |t: &&SessionInfo| t.idle_ms.is_none_or(|ms| ms < self.quiet_ms);
-        if open.iter().any(active) { return Presence::Working; }
-        if open.iter().any(|t| self.asks(t, since)) { return Presence::Asking; }
+        if open.iter().any(active) { return Presence::Held(Why::Working, 0); }
+        if open.iter().any(|t| self.asks(t, since)) { return Presence::Held(Why::Asking, 0); }
         // What a mission's session said before its terminal ended is over, even when the host has forgotten it.
         let over = mission.filter(|m| !open.iter().any(|t| t.id == m.hosted)).and_then(|m| m.settled_ms).unwrap_or(0);
         // Sessions in a terminal that is not AETHER's count too, while they were heard of lately.
         let sessions: Vec<(&SessionRow, &SessionRow)> = self.rows.iter()
             .filter(|row| row.last_ts > over && self.now.saturating_sub(row.last_ts) <= LIVE_WINDOW_MS)
             .map(|row| (row, self.root(row)))
-            .filter(|(row, root)| !row.ended && !root.ended && !self.ended(&root.id))
+            .filter(|(row, root)| !row.ended && !root.ended && !self.ended(root))
             .filter(|(row, root)| [*row, *root].into_iter().any(|row| self.belongs(row, &folder, hosted)))
             .collect();
-        if sessions.iter().any(|(row, _)| at_question(row, since)) { return Presence::Asking; }
-        if sessions.iter().any(|(row, _)| working(row, self.now)) { return Presence::Working; }
-        if consoles.iter().any(active) { return Presence::Console; }
+        if sessions.iter().any(|(row, _)| at_question(row, since)) { return Presence::Held(Why::Asking, 0); }
+        let silent = |row: &SessionRow| self.now.saturating_sub(row.last_ts);
+        let here = |root: &SessionRow| open.iter().any(|t| ran(t, &root.id));
+        // The screen of a terminal of AETHER was read above. In any other one, a permission that was given leaves no trace
+        // until what it allowed ends, so it is not taken for unanswered at once.
+        let unanswered = |(row, root): &(&SessionRow, &SessionRow)| !here(root) && self.asking.contains(&row.id) && silent(row) >= self.quiet_ms;
+        if sessions.iter().any(|session| working(session.0, self.now) && !unanswered(session)) { return Presence::Held(Why::Working, 0); }
+        if let Some((row, _)) = sessions.iter().find(|session| unanswered(session)) { return Presence::Held(Why::Permission, silent(row)); }
+        if consoles.iter().any(active) {
+            let left = self.last(who, hosted).map_or(0, |row| row.last_ts);
+            return Presence::Held(Why::Console, self.now.saturating_sub(left.max(since)));
+        }
         // Of one without a terminal here, what it last did is all that tells how long it has been silent.
-        let outside: Vec<&(&SessionRow, &SessionRow)> = sessions.iter().filter(|(_, root)| !open.iter().any(|t| ran(t, &root.id))).collect();
-        let silences = open.iter().filter_map(|t| t.idle_ms).chain(outside.iter().map(|(row, _)| self.now.saturating_sub(row.last_ts)));
-        let Some(ms) = silences.min() else { return Presence::Nobody };
-        if ms < self.quiet_ms { return Presence::Working; }
+        let outside: Vec<&(&SessionRow, &SessionRow)> = sessions.iter().filter(|(_, root)| !here(root)).collect();
+        let Some(ms) = open.iter().filter_map(|t| t.idle_ms).chain(outside.iter().map(|(row, _)| silent(row))).min() else { return Presence::Nobody };
+        if ms < self.quiet_ms { return Presence::Held(Why::Working, 0); }
         let mut quiet = open.iter().filter_map(|t| t.linked_session_id.as_deref()).chain(outside.iter().map(|(_, root)| root.id.as_str()));
         Presence::Quiet { ms, left: quiet.find_map(|session| self.left(session)) }
     }
@@ -191,14 +229,20 @@ impl Sight {
         root
     }
 
-    /// Whether the host knows a terminal of `session` and none runs it any more.
-    fn ended(&self, session: &str) -> bool {
-        self.terminals.iter().any(|t| ran(t, session)) && !self.terminals.iter().any(|t| t.alive && runs(t, session))
+    /// Whether `row` closed with its terminal: the host knows one of its terminals, none runs it any more and it has done
+    /// nothing since.
+    fn ended(&self, row: &SessionRow) -> bool {
+        let known: Vec<&SessionInfo> = self.terminals.iter().filter(|t| ran(t, &row.id)).collect();
+        if known.iter().any(|t| t.alive && runs(t, &row.id)) { return false; }
+        // A terminal that closed wrote for the last time then; a console says when each agent left it.
+        let closed = |t: &&SessionInfo| t.agents.iter().filter(|run| run.session_id.as_deref() == Some(row.id.as_str())).filter_map(|run| run.ended_ms).max()
+            .or(t.idle_ms.map(|ms| self.now.saturating_sub(ms))).unwrap_or(self.now);
+        known.iter().map(closed).max().is_some_and(|closed| row.last_ts <= closed.saturating_add(AFTERWARDS_MS))
     }
 
-    /// Whether `row` is of `folder`: it says so, or its terminal is there.
+    /// Whether `row` is of `folder`: it was opened there or is there now, or its terminal is there.
     fn belongs(&self, row: &SessionRow, folder: &str, hosted: &str) -> bool {
-        row.project.as_deref().is_some_and(|project| inside(folder, project))
+        self.places.get(&row.id).is_some_and(|places| places.iter().any(|at| inside(folder, at)))
             || self.terminals.iter().any(|t| (t.id == hosted || inside(folder, &t.cwd)) && ran(t, &row.id))
     }
 
@@ -218,13 +262,19 @@ impl Sight {
 
     /// The agent that worked last in the worktree of `who`.
     fn last(&self, who: &Expected, hosted: &str) -> Option<&SessionRow> {
-        let folder = who.worktree.to_string_lossy();
+        let folder = folder_of(who, hosted);
         self.rows.iter().filter(|row| row.parent.is_none() && self.belongs(row, &folder, hosted)).max_by_key(|row| row.last_ts)
+    }
+
+    /// `row` as its agent left it, before its session closed: closing it says nothing of the work it was at.
+    fn left_as(&self, row: &SessionRow) -> Option<SessionRow> {
+        let events: Vec<AgentEvent> = self.events.iter().filter(|e| e.session_id == row.id && e.kind != Kind::SessionEnd).cloned().collect();
+        assistant::session_rows(&events).pop()
     }
 
     /// The agent whose turn was cut short in the worktree of `who` after `since`, and how.
     fn cut(&self, who: &Expected, hosted: &str, since: u64) -> Option<(&SessionRow, &'static str)> {
-        self.last(who, hosted).filter(|row| row.last_ts > since && matches!(row.state, "error" | "interrupted")).map(|row| (row, row.state))
+        self.last(who, hosted).filter(|row| row.last_ts > since && was_cut(row)).map(|row| (row, row.state))
     }
 
     /// When the agent of `who` closed saying its branch is not ready, and how that is told.
@@ -241,6 +291,12 @@ fn mission_of<'a>(who: &Expected, missions: &'a [Mission]) -> Option<&'a Mission
 }
 
 fn hosted_of(mission: Option<&Mission>) -> &str { mission.map_or("", |m| m.hosted.as_str()) }
+
+/// The folder whose sessions are those of `who`. Work without Git shares its folder with anyone, so only its own
+/// terminal, `hosted`, tells about it.
+fn folder_of(who: &Expected, hosted: &str) -> String {
+    if who.branch.is_empty() && !hosted.is_empty() { String::new() } else { who.worktree.to_string_lossy().into_owned() }
+}
 
 /// What the worktree of `who` holds that no commit has yet. The files of a folder without a branch of its own are not
 /// its agent's to commit.
@@ -269,12 +325,10 @@ pub(super) fn holding(item: &DeferredIntegration, missions: &[Mission], sight: R
         let sight = match sight { Ok(sight) => sight, Err(unseen_ms) => return held(Why::Unseen, unseen_ms) };
         match sight.presence(who, mission, item.created_ms) {
             Presence::Nobody => None,
-            Presence::Working => held(Why::Working, 0),
-            Presence::Console => held(Why::Console, sight.now.saturating_sub(item.created_ms)),
-            Presence::Asking => held(Why::Asking, sight.quiet_ms),
+            Presence::Held(why, ms) => held(why, ms),
             Presence::Quiet { ms, left: Some(left) } => held(Why::Left(left), ms),
             Presence::Quiet { ms, left: None } => match sight.cut(who, hosted_of(mission), item.created_ms) {
-                Some((row, how)) if !sight.ended(&row.id) => held(Why::Cut(how), ms),
+                Some((row, how)) if !sight.ended(row) => held(Why::Cut(how), ms),
                 // What git cannot tell is said when the batch is prepared.
                 _ => unfinished(who).ok().flatten().and_then(|why| held(why, ms)),
             },
@@ -282,17 +336,22 @@ pub(super) fn holding(item: &DeferredIntegration, missions: &[Mission], sight: R
     }).collect()
 }
 
-/// What a batch should not settle without the user: work that was cut short since it was asked for, or that its own
-/// agent closed saying is not ready.
+/// What a batch should not settle without the user: work that was cut short since it was asked for, that waits for an
+/// answer nobody gave, or that its own agent closed saying is not ready.
 pub(super) fn doubts(item: &DeferredIntegration, missions: &[Mission], sight: &Sight) -> Vec<String> {
     let since = |ts: u64| ts > item.created_ms;
     item.missions.iter().filter_map(|who| {
         let mission = mission_of(who, missions);
         let hosted = hosted_of(mission);
         let stopped = mission.is_some_and(|m| m.settled_ms.is_some_and(since) && m.settled.as_deref().is_some_and(|why| why.starts_with(watch::STOPPED_BY_USER)));
+        let last = sight.last(who, hosted);
+        // Whoever closed an agent that had finished with a question saw it.
+        if last.is_some_and(|row| at_question(row, item.created_ms) && !sight.ended(row)) {
+            return Some(format!("El agente de «{}» te hizo una pregunta que sigue sin respuesta.", who.slug));
+        }
         // Nobody works there now, so a turn that was not seen to end is one that was cut off.
-        let cut = match sight.last(who, hosted) {
-            Some(last) => in_turn(last) && (stopped || since(last.last_ts)) || sight.cut(who, hosted, item.created_ms).is_some(),
+        let cut = match last.and_then(|row| sight.left_as(row)) {
+            Some(last) => (in_turn(&last) || !last.open_tools.is_empty()) && (stopped || since(last.last_ts)) || was_cut(&last) && since(last.last_ts),
             None => stopped,
         };
         if cut { return Some(format!("El agente de «{}» se detuvo a medio trabajo.", who.slug)); }
@@ -300,14 +359,14 @@ pub(super) fn doubts(item: &DeferredIntegration, missions: &[Mission], sight: &S
     }).collect()
 }
 
-/// How the agents of a batch had left it when it was asked for, for its card: with a branch they say is not ready, at a
-/// question or at an error. None of it is waited for, so whoever asks has to know.
-pub(super) fn left_before(item: &DeferredIntegration, missions: &[Mission], sight: &Sight) -> Vec<String> {
+/// How the agents of a batch had left it when it was asked for, for its card: with a branch they say is not ready, or,
+/// unless it is waited for (`holding`), at a question or at an error. Nobody waits for that, so whoever asks has to know.
+pub(super) fn left_before(item: &DeferredIntegration, missions: &[Mission], sight: &Sight, holding: &[Holding]) -> Vec<String> {
     item.missions.iter().filter_map(|who| {
         let mission = mission_of(who, missions);
         let hosted = hosted_of(mission);
         if let Some((_, said)) = sight.not_ready(who, hosted) { return Some(said); }
-        let last = sight.last(who, hosted)?;
+        let last = sight.last(who, hosted).filter(|_| !holding.iter().any(|held| held.name == who.slug))?;
         let how = match last.state {
             "waiting-answer" if last.open_tools.is_empty() => "cerró su turno con una pregunta",
             // A mission that failed is told with its reason.
@@ -326,7 +385,7 @@ impl Aether {
         let terminals = match &host { Some(host) => terminals(host.as_ref())?, None => Vec::new() };
         let events = self.assistant.events();
         Some(Sight {
-            rows: assistant::session_rows(&events), asking: assistant::waiting_sessions(&events),
+            rows: assistant::session_rows(&events), asking: assistant::waiting_sessions(&events), places: places(&events),
             quiet_ms: self.settle.lock().unwrap().idle_ms, now: crate::collector::now_ms(), host, terminals, events,
         })
     }
