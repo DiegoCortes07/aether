@@ -180,6 +180,7 @@ fn permission_event(session_id: &str, project: &str) -> AgentEvent {
         tokens: None,
         confidence: None,
         asks: false,
+        measured: None,
     }
 }
 

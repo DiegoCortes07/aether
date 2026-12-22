@@ -463,7 +463,11 @@ impl AgyWatcher {
                 for line in f.cursor.poll(&path).lines {
                     let capture = self.capture.load(Ordering::Relaxed);
                     let now = now_ms();
-                    let evs = f.parser.parse_line(&line, now, capture);
+                    let mut evs = f.parser.parse_line(&line, now, capture);
+                    // agy stamps a step with the moment it began: a line read as it is written says when it was done.
+                    for e in evs.iter_mut().filter(|e| e.kind != crate::model::Kind::Prompt) {
+                        e.measured.get_or_insert_default().at = Some(now);
+                    }
                     for (k, v) in f.parser.spawned() {
                         spawned.insert(k.clone(), v.clone());
                     }

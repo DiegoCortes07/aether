@@ -126,6 +126,7 @@ mod selector;
 mod table;
 mod welcome;
 pub(super) mod usage_card;
+pub(super) mod benchmark_card;
 #[cfg(test)]
 mod tests;
 
@@ -326,6 +327,8 @@ pub(super) enum Entry {
     Integrator { id: String, title: String, body: String },
     /// Structured cosmic usage & spend breakdown printed by `/usage` and `/cost`.
     Usage(UsageCard),
+    /// The measured answers compared by `/benchmarks`.
+    Benchmarks(benchmark_card::BenchmarkCard),
     /// What the user chose in the launch picker (agent, model and effort, profile, task), drawn as the «Elección de inicio»
     /// card with the start still to confirm. Never sent to the model nor stored with the conversation.
     Choice(crate::aether::ChosenLaunch),
@@ -507,7 +510,7 @@ impl Laid {
             Entry::Confirm { title, what, .. } => (title, what).hash(&mut hasher),
             Entry::Done { who, project, .. } | Entry::Paused { who, project, .. } => (who, project).hash(&mut hasher),
             Entry::Plan(plan) => plan.hash(&mut hasher),
-            Entry::Context(_) | Entry::Usage(_) | Entry::Choice(_) => {}
+            Entry::Context(_) | Entry::Usage(_) | Entry::Benchmarks(_) | Entry::Choice(_) => {}
         }
         hasher.finish()
     }
@@ -816,7 +819,7 @@ impl Log {
     pub(super) fn drop_exchange(&mut self, user: &str) -> bool {
         let user = last::sanitize_bounded(user, last::MAX_CHARS);
         let Some(at) = self.entries.iter().rposition(|e| matches!(e, Entry::User(sent) if sent.text == user)) else { return false };
-        let tail: Vec<Entry> = self.entries.drain(at..).skip(1).filter(|e| matches!(e, Entry::Output { .. } | Entry::Usage(_))).collect();
+        let tail: Vec<Entry> = self.entries.drain(at..).skip(1).filter(|e| matches!(e, Entry::Output { .. } | Entry::Usage(_) | Entry::Benchmarks(_))).collect();
         self.entries.extend(tail);
         self.entries.retain(|e| !matches!(e, Entry::Context(_)));
         self.details.replies.truncate(self.replies().len());
@@ -887,6 +890,7 @@ impl Log {
             Entry::Output { title, body } => Entry::Output { title: clean(title).replace('\n', " "), body: last::sanitize_bounded(&body, max_chars.max(OUTPUT_CHARS)) },
             Entry::Integrator { id, title, body } => Entry::Integrator { id, title: clean(title), body: clean(body) },
             Entry::Usage(card) => Entry::Usage(card.sanitize(max_chars)),
+            Entry::Benchmarks(card) => Entry::Benchmarks(card.sanitize()),
             Entry::Choice(c) => {
                 let line = |s: String| clean(s).replace('\n', " ");
                 Entry::Choice(crate::aether::ChosenLaunch {
@@ -2798,6 +2802,7 @@ fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Li
             lines
         }
         Entry::Usage(card) => usage_card::render(card, inner),
+        Entry::Benchmarks(card) => benchmark_card::render(card, inner),
         Entry::Choice(c) => choice_lines(c, inner),
     }
 }

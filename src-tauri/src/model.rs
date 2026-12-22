@@ -118,6 +118,10 @@ pub struct AgentEvent {
     /// (false) on every other event, so old wire shapes are unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asks: bool,
+    /// What the adapter measured in the record it read (`measure`): token counts and the size of the answer, for the
+    /// response benchmarks. Never serialized: only the process that read the record keeps it.
+    #[serde(skip)]
+    pub measured: Option<Box<crate::measure::Measured>>,
 }
 
 /// The `detail` of a `TurnEnd` that the user interrupted (Codex `turn_aborted`, Gentle Shell `aborted`): the turn
@@ -271,6 +275,7 @@ impl AgentEvent {
             tokens: None,
             confidence: None,
             asks: false,
+            measured: None,
         }
     }
 }

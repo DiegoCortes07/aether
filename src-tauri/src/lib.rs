@@ -47,6 +47,7 @@ pub mod collector;
 pub mod console_link;
 pub mod jarvis;
 pub mod linefeed;
+pub mod measure;
 pub mod model;
 pub mod monitor;
 pub mod notify;

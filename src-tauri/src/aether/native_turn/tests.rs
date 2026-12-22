@@ -2660,6 +2660,50 @@ fn a_native_cli_turn_lands_in_the_usage_log_like_an_envelope_call_once_and_write
     }
 }
 
+/// The benchmark row of one chat turn, by either path.
+fn benchmark_of(id: &str, native: bool, result: Result<(), &'static str>) -> crate::persistence::response_benchmarks::ResponseRow {
+    let usage = crate::assistant::usage::Usage { input: Some(120), output: Some(30), ..Default::default() };
+    let fake = Arc::new(Fake::new(move |_, _, _| match result {
+        Ok(()) => Ok(NativeAnswer { text: "# Dos palabras".into(), model: "claude-sonnet-5-5".into(), usage: Some(usage) }),
+        Err(code) => Err(AssistantError::new(code, "falló")),
+    }));
+    let (r, _) = engine_rig(id, every_id(&fake));
+    r.aether.set_force_envelope(!native);
+    let _ = r.aether.say(QUESTION);
+    let mut rows = r.memory.benchmark_rows(0).unwrap();
+    assert_eq!(rows.len(), 1, "{id} native={native}: one turn, one row");
+    rows.pop().unwrap()
+}
+
+#[test]
+fn a_chat_turn_is_one_benchmark_row_by_either_path() {
+    use crate::persistence::response_benchmarks::{CostBasis, Origin, Outcome};
+    let native = benchmark_of("claude", true, Ok(()));
+    assert_eq!((native.origin, native.program.as_str(), native.engine.as_deref(), native.provider.as_str(), native.model.as_str()),
+        (Origin::Chat, "aether", Some("claude"), "anthropic", "claude-sonnet-5-5"));
+    assert_eq!((native.outcome, native.input, native.output, native.model_calls), (Outcome::Ok, Some(120), Some(30), None), "a CLI's own run hides its calls");
+    assert_eq!(native.cost, Some((120 * 2 + 30 * 10, CostBasis::List)));
+    assert_eq!(native.answer.map(|a| a.headings), Some(1));
+    assert!(native.first_ms.unwrap() <= native.total_ms.unwrap());
+    let envelope = benchmark_of("claude", false, Ok(()));
+    assert_eq!((envelope.engine.as_deref(), envelope.model.as_str(), envelope.input, envelope.cost), (Some("claude"), "envelope-fixture", None, None));
+    assert!(envelope.model_calls.is_some_and(|n| n >= 1));
+}
+
+#[test]
+fn a_chat_turn_whose_engine_failed_is_an_error_without_an_answer() {
+    let row = benchmark_of("claude", true, Err("provider"));
+    assert_eq!((row.outcome, row.answer, row.input, row.cost), (crate::persistence::response_benchmarks::Outcome::Error, None, None, None));
+}
+
+#[test]
+fn a_turn_no_model_answered_leaves_no_benchmark_row() {
+    let fake = Arc::new(Fake::new(|_, _, _| answer("x")));
+    let (r, _) = engine_rig("claude", every_id(&fake));
+    assert_eq!(r.aether.say("   ").unwrap_err().code, "no_context");
+    assert_eq!(r.memory.benchmark_rows(0).unwrap(), []);
+}
+
 // ---- Native by default for all supported engines (no /native toggle or audit row) ----
 
 #[test]

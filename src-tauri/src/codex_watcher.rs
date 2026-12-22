@@ -1,5 +1,5 @@
 //! Passive, bounded follower for native Codex rollout JSONL files.
-use crate::{collector::{now_ms, Sink}, linefeed::Cursor, model::{Agent, AgentEvent, Kind}, timeutil::parse_iso_ms};
+use crate::{collector::{now_ms, Sink}, linefeed::Cursor, measure::{codex_call, AnswerShape, CallUsage, Measured}, model::{Agent, AgentEvent, Kind}, timeutil::parse_iso_ms};
 use serde_json::Value;
 use std::{collections::{HashMap, HashSet}, ffi::OsString, fs::FileType, io::Read, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime}};
 
@@ -9,6 +9,8 @@ const MAX_DEPTH: usize = 4;
 const MAX_LINE: usize = 1024 * 1024;
 const HEAD_BYTES: u64 = 64 * 1024;
 const HEAD_LINES: usize = 50;
+/// Model calls that may wait for an event; a turn writes one per tool call.
+const MAX_CALLS: usize = 64;
 
 pub fn default_roots() -> Vec<PathBuf> {
     if let Some(dir) = std::env::var_os("AGENT_RADAR_CODEX_DIR").filter(|v| !v.is_empty()) {
@@ -49,6 +51,13 @@ struct Session {
     /// (`task_started`); read from history too, so a parent seen only at startup can be announced as it is.
     rested: Option<bool>,
     tools: HashMap<String, String>,
+    /// When the turn began (`task_started`) and when its model wrote its first block, from history too: a sub-agent gets its
+    /// task without a prompt, and AETHER may open in the middle of a turn.
+    turn: Option<(u64, Option<u64>)>,
+    /// The running token total of the last count read, from history too.
+    total: Option<u64>,
+    /// Model calls read since the last event, which the next one carries.
+    calls: Vec<CallUsage>,
 }
 impl Session {
     fn event(&self, kind: Kind, ts: u64, text: Option<String>) -> Option<AgentEvent> {
@@ -62,6 +71,13 @@ impl Session {
         Some(event)
     }
     fn parse(&mut self, line: &str, live: bool) -> Vec<AgentEvent> {
+        let mut events = self.read(line, live);
+        if let (Some(last), false) = (events.last_mut(), self.calls.is_empty()) {
+            last.measured.get_or_insert_default().calls.append(&mut self.calls);
+        }
+        events
+    }
+    fn read(&mut self, line: &str, live: bool) -> Vec<AgentEvent> {
         if self.own_inference || line.len() > MAX_LINE { return Vec::new(); }
         let Ok(record) = serde_json::from_str::<Value>(line) else { return Vec::new(); };
         let Some(payload) = record.get("payload") else { return Vec::new(); };
@@ -70,10 +86,18 @@ impl Session {
         let mut events = Vec::new();
         if record.get("type").and_then(Value::as_str) == Some("event_msg") {
             match payload.get("type").and_then(Value::as_str) {
-                Some("task_started") => self.rested = Some(false),
+                Some("task_started") => { self.rested = Some(false); self.turn = Some((ts, None)); }
                 Some("task_complete" | "turn_aborted") => self.rested = Some(true),
+                Some("token_count") => {
+                    let call = codex_call(payload, ts, self.model.as_deref(), &mut self.total);
+                    if live && self.calls.len() < MAX_CALLS { self.calls.extend(call); }
+                }
                 _ => {}
             }
+        } else if let Some((_, first @ None)) = &mut self.turn {
+            let wrote = matches!(payload.get("type").and_then(Value::as_str), Some("function_call" | "custom_tool_call"))
+                || payload.get("role").and_then(Value::as_str) == Some("assistant");
+            if wrote { *first = Some(ts); }
         }
         match record.get("type").and_then(Value::as_str) {
             Some("session_meta") => {
@@ -118,7 +142,11 @@ impl Session {
                 if text.is_empty() || self.id.is_none() || (kind == Kind::Prompt && context.iter().any(|tag| text.contains(tag))) { return events; }
                 self.announce(ts, &mut events);
                 let asks = kind == Kind::Message && crate::model::asks_user(&text);
-                if let Some(mut event) = self.event(kind, ts, Some(text)) { event.asks = asks; events.push(event); }
+                // A message sent while Codex works is read by the same turn: it does not begin another answer.
+                let working = matches!(self.turn, Some((_, Some(_))));
+                let measured = if kind == Kind::Message { Measured::answer(&text) }
+                    else { working.then(|| Box::new(Measured { continues: true, ..Measured::default() })) };
+                if let Some(mut event) = self.event(kind, ts, Some(text)) { event.asks = asks; event.measured = measured; events.push(event); }
                 if kind == Kind::Prompt {
                     if let Some(event) = self.event(Kind::ModelCall, ts, None) { events.push(event); }
                 }
@@ -154,6 +182,7 @@ impl Session {
                     self.announce(ts, &mut events);
                     if let Some(mut event) = self.event(Kind::TurnEnd, ts, None) {
                         event.detail = Some(crate::model::TURN_ABORTED.into());
+                        event.measured = Some(Box::new(self.timed(ts, None)));
                         events.push(event);
                     }
                 }
@@ -163,7 +192,11 @@ impl Session {
                     self.announce(ts, &mut events);
                     if let Some(mut event) = self.event(Kind::TurnEnd, ts, None) {
                         // The final answer rides on the completion too: it decides whether the turn ended asking.
-                        event.asks = field("last_agent_message").is_some_and(|m| crate::model::asks_user(&m));
+                        let last = field("last_agent_message");
+                        event.asks = last.as_deref().is_some_and(crate::model::asks_user);
+                        // Its own time to the first token stays out: no other program tells it, and the figures are compared.
+                        event.measured = Some(Box::new(Measured { answer: last.as_deref().map(AnswerShape::of),
+                            ..self.timed(ts, payload.get("duration_ms").and_then(Value::as_u64)) }));
                         events.push(event);
                     }
                 }
@@ -171,6 +204,12 @@ impl Session {
             _ => {}
         }
         events
+    }
+    /// The times of the turn that ends at `ts`; `told` is how long Codex says it took.
+    fn timed(&mut self, ts: u64, told: Option<u64>) -> Measured {
+        let turn = self.turn.take();
+        Measured { first_ms: turn.and_then(|(began, first)| Some(first?.saturating_sub(began))),
+            total_ms: told.or(turn.map(|(began, _)| ts.saturating_sub(began))), ..Measured::default() }
     }
     fn announce(&mut self, ts: u64, events: &mut Vec<AgentEvent>) {
         if !self.announced && !self.own_inference {
@@ -406,6 +445,34 @@ impl CodexWatcher {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_message_sent_while_codex_works_belongs_to_the_turn_it_landed_in() {
+        let mut s = Session::default();
+        let said = |second: u64, role: &str, part: &str| serde_json::json!({"timestamp": format!("2026-12-05T10:00:0{second}Z"), "type": "response_item",
+            "payload": {"type":"message","role":role,"content":[{"type":part,"text":"Texto"}]}}).to_string();
+        let continues = |events: Vec<AgentEvent>| events.iter().find(|e| e.kind == Kind::Prompt).unwrap().measured.as_deref().is_some_and(|m| m.continues);
+        s.parse(META, true);
+        s.parse(r#"{"timestamp":"2026-12-05T10:00:00Z","type":"event_msg","payload":{"type":"task_started"}}"#, true);
+        assert!(!continues(s.parse(&said(1, "user", "input_text"), true)));
+        s.parse(&said(2, "assistant", "output_text"), true);
+        assert!(continues(s.parse(&said(3, "user", "input_text"), true)));
+        s.parse(r#"{"timestamp":"2026-12-05T10:00:05Z","type":"event_msg","payload":{"type":"task_complete"}}"#, true);
+        assert!(!continues(s.parse(&said(6, "user", "input_text"), true)));
+    }
+    #[test]
+    fn a_turn_is_timed_from_its_start_even_without_a_prompt_or_half_read() {
+        let mut s = Session::default();
+        let line = |second: u64, kind: &str, payload: serde_json::Value| serde_json::json!({"timestamp": format!("2026-12-05T10:00:0{second}Z"), "type": kind, "payload": payload}).to_string();
+        s.parse(META, false);
+        s.parse(&line(0, "event_msg", serde_json::json!({"type":"task_started"})), false);
+        s.parse(&line(2, "response_item", serde_json::json!({"type":"function_call","call_id":"c","name":"shell","arguments":"{}"})), false);
+        s.parse(&line(3, "response_item", serde_json::json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hecho"}]})), true);
+        let end = s.parse(&line(5, "event_msg", serde_json::json!({"type":"turn_aborted"})), true);
+        let measured = end.last().unwrap().measured.as_deref().unwrap();
+        assert_eq!((measured.first_ms, measured.total_ms), (Some(2_000), Some(5_000)));
+        assert_eq!(s.timed(9, None), Measured::default(), "the next turn starts from nothing");
+    }
+
     use super::*;
 
     const META: &str = "{\"timestamp\":\"2026-12-04T11:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"ID\",\"cwd\":\"work\"}}\n";
@@ -559,6 +626,14 @@ mod attention_tests {
     fn a_codex_turn_that_completes_asking_or_is_aborted_says_so() {
         let mut s = Session::default();
         s.parse(META, true);
+        // The same count again is a rate-limit update; it rides on the next event with the turn's own time.
+        for _ in 0..2 {
+            assert!(s.parse(r#"{"timestamp":"2026-12-05T10:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":12},"last_token_usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":2}}}}"#, true).is_empty());
+        }
+        let timed = s.parse(r#"{"timestamp":"2026-12-05T10:00:01Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Dos palabras","duration_ms":900}}"#, true);
+        let measured = timed[0].measured.as_deref().unwrap();
+        assert_eq!((measured.total_ms, measured.answer.unwrap().words), (Some(900), 2));
+        assert_eq!(measured.calls.iter().map(|c| (c.usage.input, c.usage.output, c.usage.cache_read)).collect::<Vec<_>>(), [(Some(10), Some(2), Some(4))]);
         let done = s.parse(r#"{"timestamp":"2026-12-05T10:00:01Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"¿Aplico el parche?"}}"#, true);
         assert!(done.iter().any(|e| e.kind == Kind::TurnEnd && e.asks));
         let plain = s.parse(r#"{"timestamp":"2026-12-05T10:00:02Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Aplicado."}}"#, true);

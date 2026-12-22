@@ -89,7 +89,9 @@ impl ClaudeAdapter {
             }
             // The answer the turn stopped on, when the hook carries it: whether it ends asking the user.
             Kind::TurnEnd => {
-                ev.asks = payload.get("last_assistant_message").and_then(Value::as_str).is_some_and(crate::model::asks_user);
+                let last = payload.get("last_assistant_message").and_then(Value::as_str);
+                ev.asks = last.is_some_and(crate::model::asks_user);
+                ev.measured = last.and_then(crate::measure::Measured::answer);
             }
             _ => {}
         }

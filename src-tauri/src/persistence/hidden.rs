@@ -192,7 +192,7 @@ impl Memory {
         Ok(removed > 0)
     }
 
-    /// Forgets what Radar stored about `session_id` (records, digests, receipts and its usage-ledger rows, written or still buffered; the deletes share one transaction) and keeps it hidden. Files of other tools and processes are never touched.
+    /// Forgets what Radar stored about `session_id` (records, digests, receipts and its usage-ledger and benchmark rows, written or still buffered; the deletes share one transaction) and keeps it hidden. Files of other tools and processes are never touched.
     pub fn delete_agent(&self, session_id: &str, now: u64) -> Result<DeleteReport, String> {
         let id = valid(session_id)?;
         // Flag first: from here a late event no longer re-creates the record.
@@ -200,6 +200,7 @@ impl Memory {
         self.acc.lock().unwrap().remove(id);
         self.pending.lock().unwrap().remove(id);
         self.usage_forget_buffered(id);
+        self.benchmark_forget(id);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let gone = |sql: &str| tx.execute(sql, [id]).map_err(|e| e.to_string());
@@ -209,6 +210,7 @@ impl Memory {
             receipts: gone("DELETE FROM verify_receipts WHERE session_id = ?1")?,
         };
         gone("DELETE FROM usage_ledger WHERE session_id = ?1")?;
+        gone("DELETE FROM response_benchmarks WHERE session_id = ?1")?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(report)
     }

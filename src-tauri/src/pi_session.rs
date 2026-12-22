@@ -9,6 +9,7 @@
 //! Consequence for live view: a user message or a tool result means "the model is generating now";
 //! the assistant message arrives when that generation has finished.
 
+use crate::measure::{gentle_call, Measured};
 use crate::model::{reasoning_pulse, Agent, AgentEvent, Kind, Status, Tokens};
 use crate::timeutil::parse_iso_ms;
 use serde_json::Value;
@@ -282,6 +283,7 @@ impl PiParser {
                 output: u.get("output").and_then(Value::as_u64),
                 cached: u.get("cacheRead").and_then(Value::as_u64),
             });
+            done.measured = Measured::call(gentle_call(v, ts));
             out.push(done);
         }
 
@@ -313,6 +315,7 @@ impl PiParser {
                         ev.model = self.reported_model();
                         ev.effort = self.effort.clone();
                         ev.asks = crate::model::asks_user(text);
+                        ev.measured = Measured::answer(text);
                         if capture_text {
                             ev.text = Some(truncate(text, MAX_TEXT_CHARS));
                         } else {

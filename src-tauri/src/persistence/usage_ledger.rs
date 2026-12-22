@@ -166,7 +166,7 @@ fn row_ok(row: &UsageRow) -> bool {
 }
 
 /// The newest mission whose worktree is `folder` or contains it; `trees` is `(mission_id, worktree)`, newest first.
-fn mission_in(trees: &[(String, String)], folder: &str) -> Option<String> {
+pub(super) fn mission_in(trees: &[(String, String)], folder: &str) -> Option<String> {
     if folder.is_empty() { return None; }
     trees.iter().find(|(_, worktree)| {
         let tree = crate::assistant::norm(worktree.trim());

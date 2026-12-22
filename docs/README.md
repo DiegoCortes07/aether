@@ -62,6 +62,7 @@ Los ejemplos que empiezan por `aether` o `aether-tui` se ejecutan en la terminal
 - [Arquitectura y datos locales](ARCHITECTURE.md): procesos, flujos, privacidad y mapa de módulos.
 - [Trabajar en el repositorio](development.md): entorno, scripts, pruebas, datos de ejemplo y distribución. [Reducir tiempos de compilación](build-speed.md).
 - [Verificación focalizada](focused-verification.md) y [coordinación de recursos](global-test-coordinator.md): [panel](coordinator-panel.md) y [perfiles](coordinator-profiles.md).
+- [Benchmarks de tus respuestas](aether-benchmarks.md): rapidez, coste, tokens y detalle por modelo, agente y proveedor.
 - [Comparar respuestas ya capturadas](aether-compare.md), [evaluar herramientas y rendimiento](perf/aether-native-eval.md) y [comparar preguntas de seguimiento](perf/grounded-followups.md).
 
 **Si solo quieres inspeccionar:** listar un plan no equivale a ejecutarlo. Incluso la verificación llamada `quick` puede compilar según el proyecto. Revisa los pasos configurados antes de iniciar una comprobación.

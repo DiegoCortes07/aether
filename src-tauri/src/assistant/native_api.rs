@@ -99,7 +99,14 @@ impl ApiNativeRunner {
 
     pub fn with_spend(mut self, spend: Arc<SpendLog>) -> Self { self.spend = Some(spend); self }
 
-    pub fn with_call_hook(mut self, hook: CallHook) -> Self { self.on_call = Some(hook); self }
+    /// Tells `hook` too of every answered request, after the ones already told.
+    pub fn with_call_hook(mut self, hook: CallHook) -> Self {
+        self.on_call = Some(match self.on_call.take() {
+            None => hook,
+            Some(first) => Arc::new(move |model: &str, usage: &Usage| { first(model, usage); hook(model, usage); }),
+        });
+        self
+    }
 
     /// One answered request, counted where the envelope counts the calls of this engine.
     pub(crate) fn report_call(&self, model: &str, usage: &Usage) {

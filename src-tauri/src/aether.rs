@@ -68,6 +68,7 @@ mod native_schemas;
 /// A turn answered with native tool calls over the MCP bridge (odd/tasks/aether-mcp-native.md T2/T4/T5); `think_with_seed` branches into it in T6.
 pub(crate) mod native_turn;
 pub(crate) mod turn_progress;
+mod benchmark;
 mod chat_session;
 mod chat_history;
 /// The images a chat message carries (aether-documents-and-images S4): loaded, checked and shaped for each wire.
@@ -2706,9 +2707,16 @@ impl Aether {
     /// words and says why one was refused. With no image it is exactly `say_scoped_with_origin`.
     pub(crate) fn say_with_images(&self, text: &str, paths: &[String], voice: bool, session_id: Option<&str>, prompt_save: Option<&std::sync::OnceLock<bool>>) -> Result<TurnOutcome, AssistantError> {
         let Ok(_turn) = self.turn.try_lock() else { return Err(AssistantError::new("busy", "Sigo con lo anterior")) };
-        let user = text.trim();
-        if user.is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
+        if text.trim().is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
         let _latency = self.latency.start();
+        let result = self.say_locked(text, paths, voice, session_id, prompt_save);
+        self.benchmark_turn(&result);
+        result
+    }
+
+    /// `say_with_images` once it holds the turn.
+    fn say_locked(&self, text: &str, paths: &[String], voice: bool, session_id: Option<&str>, prompt_save: Option<&std::sync::OnceLock<bool>>) -> Result<TurnOutcome, AssistantError> {
+        let user = text.trim();
         let mut attached = images::attach(paths);
         // Held for `message_agent`, `start_agent` and `dispatch_mission` while this turn runs, and gone when it ends.
         let turn_attached: Vec<(usize, images::ImageInput)> = attached.ordinals.iter().copied().zip(attached.images.iter().cloned()).collect();
@@ -2765,6 +2773,7 @@ impl Aether {
         };
         let effort = self.assistant.engine_effort(engine.effective_engine())
             .or_else(|| engine.provider_for(engine.effective_engine()).and_then(|p| p.effort()));
+        self.latency.asked(engine.effective_engine(), effort.clone(), evidence_scope.project.clone());
         let portable = self.thread.portable.begin(key.as_ref(), evidence_scope, &engine,
             !paths.is_empty(), current_images > 0, memory.as_deref(), effort);
         let save_transcript = self.thread.portable.saves_transcript(&engine);
