@@ -6,6 +6,7 @@ use crate::observer::ownership::Guard;
 use crate::persistence::Memory;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 /// That a window attends a waiting integration, so no other one looks at it: a file it keeps locked. The system frees it
@@ -19,19 +20,19 @@ fn lock_of(disk: &Memory, id: &str) -> Option<PathBuf> {
     Some(disk.folder()?.join("deferred").join(format!("{id}.lock")))
 }
 
-/// Takes charge of the integration `id` of `disk`; `None` while another open window does. Where nothing can be locked
-/// every window attends it, and the first one to delete its row acts.
+/// Takes charge of the integration `id` of `disk`; `None` while another open window does, or while that cannot be told.
+/// Where there is nothing to lock every window attends it, and the first one to delete its row acts.
 pub(super) fn attend(disk: &Memory, id: &str) -> Option<Attended> {
     let Some(lock) = lock_of(disk, id) else { return Some(Attended { _lock: None }) };
     let taken = lock.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| Guard::take(&lock));
     match taken {
-        Ok(None) => None,
-        Ok(guard) => Some(Attended { _lock: guard }),
-        Err(_) => Some(Attended { _lock: None }),
+        Ok(guard) => guard.map(|guard| Attended { _lock: Some(guard) }),
+        Err(error) => (error.kind() == ErrorKind::Unsupported).then_some(Attended { _lock: None }),
     }
 }
 
-/// Forgets the integration `id` of `disk`. Whether it was still kept: when it was not, another window ended it.
+/// Forgets the integration `id` of `disk`, which this window attends. Whether it was still kept: when it was not, another
+/// window ended it.
 pub(super) fn forget(disk: &Memory, id: &str) -> Result<bool, String> {
     let kept = disk.deferred_take(id)?;
     if let Some(lock) = lock_of(disk, id) { let _ = std::fs::remove_file(lock); }

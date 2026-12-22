@@ -239,16 +239,16 @@ fn registry_transitions_only_waiting_cancels_by_id_or_repo_and_caps_at_16() {
     assert!(!reg.transition("int-000001", Status::Blocked("tarde".into())));
 
     // cancel_by_id ignores already-Ready items.
-    assert!(reg.cancel_by_id("int-000001", "cancelada").is_empty());
+    assert!(reg.cancel_by_id("int-000001", "cancelada").unwrap().is_empty());
 
     // cancel_by_repo matches same folder however spelled (e.g. with trailing dot) and only Waiting ones.
     let alt_spelling = t.repo.join(".");
-    let cancelled = reg.cancel_by_repo(&alt_spelling, "cancelada por repo");
+    let cancelled = reg.cancel_by_repo(&alt_spelling, "cancelada por repo").unwrap();
     assert_eq!(cancelled.len(), 1);
     assert_eq!(cancelled[0].id, "int-000002");
 
     // cancel_by_id on remaining waiting item.
-    let cancelled_3 = reg.cancel_by_id("int-000003", "por id");
+    let cancelled_3 = reg.cancel_by_id("int-000003", "por id").unwrap();
     assert_eq!(cancelled_3.len(), 1);
     assert_eq!(cancelled_3[0].id, "int-000003");
 
@@ -1705,7 +1705,7 @@ struct CancelWhilePreparing {
 impl Runner for CancelWhilePreparing {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
         if args.iter().any(|a| a == "merge-tree") {
-            self.schedules.cancel_all("cancelada por el usuario");
+            self.schedules.cancel_all("cancelada por el usuario").unwrap();
         }
         SystemRunner.run(program, args, cwd)
     }

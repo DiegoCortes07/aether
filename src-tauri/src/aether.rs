@@ -2611,7 +2611,7 @@ impl Aether {
         self.pause_workbenches_for_stop();
         drop(workbenches);
         drop(pipelines);
-        self.scheduled.cancel_all("detenido por «parar todo»");
+        let _ = self.scheduled.cancel_all("detenido por «parar todo»");
         self.stop_integrators();
         self.drop_pending();
         self.drop_backlog();

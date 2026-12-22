@@ -122,7 +122,7 @@ pub(in crate::aether) struct DeferredIntegration {
     /// The commands `rebuild` runs, to say them.
     pub rebuild_steps: Vec<String>,
     pub mode: Mode,
-    /// It waits since before AETHER was opened, and the yes it had to go in without asking is still to be asked again.
+    /// It was taken over from a window that closed, and the yes it had to go in without asking is still to be asked again.
     pub renew: bool,
     /// That it is on disk too, and that this window is the one that attends it.
     pub kept: Option<Arc<kept::Attended>>,
@@ -310,17 +310,21 @@ impl Schedules {
         if self.disk.set(disk).is_ok() { self.catch_up(); }
     }
 
-    /// Takes charge of what waits on disk and no open window attends, and lets go of what another one ended, which is
-    /// returned.
-    fn catch_up(&self) -> Vec<DeferredIntegration> {
+    /// Takes charge of what waits on disk and no open window attends, and lets go of what ended. Returns the ids of what
+    /// another window did.
+    fn catch_up(&self) -> Vec<String> {
         let Some(disk) = self.disk.get() else { return Vec::new() };
         let mut items = self.items.lock().unwrap();
         let Ok(rows) = disk.deferred_all() else { return Vec::new() };
         let mut gone = Vec::new();
-        for item in items.iter_mut().filter(|x| x.status.is_waiting() && x.kept.is_some() && !rows.iter().any(|(id, _)| *id == x.id)) {
-            item.kept = None;
-            item.status = Status::Cancelled(TAKEN.into());
-            gone.push(item.clone());
+        for item in items.iter_mut().filter(|x| x.kept.is_some()) {
+            if item.status.is_waiting() {
+                if rows.iter().any(|(id, _)| *id == item.id) { continue; }
+                item.status = Status::Cancelled(TAKEN.into());
+                gone.push(item.id.clone());
+            }
+            // What ended here while the database failed is still on it.
+            if kept::forget(disk, &item.id).is_ok() { item.kept = None; }
         }
         for (id, _) in rows {
             if items.iter().any(|x| x.id == id) { continue; }
@@ -334,14 +338,14 @@ impl Schedules {
     }
 
     /// What waits on disk and another open window attends.
-    fn elsewhere(&self) -> Vec<DeferredIntegration> {
-        let rows = self.disk.get().and_then(|disk| disk.deferred_all().ok()).unwrap_or_default();
+    fn elsewhere(&self) -> Result<Vec<DeferredIntegration>, String> {
+        let rows = self.disk.get().map_or(Ok(Vec::new()), |disk| disk.deferred_all())?;
         let items = self.items.lock().unwrap();
-        rows.iter().filter(|(id, _)| !items.iter().any(|x| x.id == *id)).filter_map(|(_, batch)| kept::read(batch)).map(|mut item| {
+        Ok(rows.iter().filter(|(id, _)| !items.iter().any(|x| x.id == *id)).filter_map(|(_, batch)| kept::read(batch)).map(|mut item| {
             // Its yes is good there.
             if item.renew { item.mode = Mode::Preauthorized; }
             item
-        }).collect()
+        }).collect())
     }
 
     /// Adds a schedule, in place of the one with its id. Whether closing AETHER would not lose it.
@@ -418,7 +422,7 @@ impl Schedules {
         if moved { self.keep(item); }
     }
 
-    /// Whether the yes of a schedule from before AETHER was opened is still to be asked again; from now on it is not.
+    /// Whether the yes of a schedule taken over is still to be asked again; from now on it is not.
     fn take_renewal(&self, id: &str) -> bool {
         let mut items = self.items.lock().unwrap();
         let Some(item) = items.iter_mut().find(|x| x.id == id && x.status.is_waiting() && x.renew) else { return false };
@@ -453,29 +457,36 @@ impl Schedules {
         true
     }
 
-    pub(in crate::aether) fn cancel_by_id(&self, id: &str, why: &str) -> Vec<DeferredIntegration> {
+    pub(in crate::aether) fn cancel_by_id(&self, id: &str, why: &str) -> Result<Vec<DeferredIntegration>, String> {
         self.cancel(why, |x| x.id == id)
     }
 
-    pub(in crate::aether) fn cancel_by_repo(&self, repo: &Path, why: &str) -> Vec<DeferredIntegration> {
+    pub(in crate::aether) fn cancel_by_repo(&self, repo: &Path, why: &str) -> Result<Vec<DeferredIntegration>, String> {
         let wanted = folder_key(repo);
         self.cancel(why, |x| folder_key(&x.repo) == wanted)
     }
 
-    pub(in crate::aether) fn cancel_all(&self, why: &str) -> Vec<DeferredIntegration> {
+    pub(in crate::aether) fn cancel_all(&self, why: &str) -> Result<Vec<DeferredIntegration>, String> {
         self.cancel(why, |_| true)
     }
 
-    /// Cancels what waits here, and what waits in another window too: that one lets go of it at its next look.
-    fn cancel(&self, why: &str, which: impl Fn(&DeferredIntegration) -> bool) -> Vec<DeferredIntegration> {
+    /// Cancels what waits here, and what waits in another window too: that one lets go of it at its next look. An error
+    /// when nothing was cancelled and there might be something there.
+    fn cancel(&self, why: &str, which: impl Fn(&DeferredIntegration) -> bool) -> Result<Vec<DeferredIntegration>, String> {
         let mut cancelled = Vec::new();
         for item in self.items.lock().unwrap().iter_mut().filter(|x| x.status.is_waiting() && which(x)) {
             if self.end(item, Status::Cancelled(why.to_owned())) { cancelled.push(item.clone()); }
         }
-        if let Some(disk) = self.disk.get() {
-            cancelled.extend(self.elsewhere().into_iter().filter(|x| which(x) && kept::forget(disk, &x.id) == Ok(true)));
+        let mut failed = None;
+        for item in self.elsewhere().unwrap_or_else(|why| { failed = Some(why); Vec::new() }).into_iter().filter(|x| which(x)) {
+            // Its lock stays: it belongs to the window that attends it, which may still be asked to keep the batch.
+            match self.disk.get().map_or(Ok(false), |disk| disk.deferred_take(&item.id)) {
+                Ok(true) => cancelled.push(item),
+                Ok(false) => {}
+                Err(why) => failed = Some(why),
+            }
         }
-        cancelled
+        match failed { Some(why) if cancelled.is_empty() => Err(why), _ => Ok(cancelled) }
     }
 }
 
@@ -1040,6 +1051,8 @@ impl Aether {
     pub(super) fn list_scheduled_integrations_tool(&self, budget: usize) -> ToolOutcome {
         const TOOL: &str = "list_scheduled_integrations";
         let (list, elsewhere) = (self.scheduled.list(), self.scheduled.elsewhere());
+        let unread = elsewhere.as_ref().err().map(|why| format!("no pude leer las que atienden otras ventanas de AETHER: {}", clean(&redact(why), 160)));
+        let elsewhere = elsewhere.unwrap_or_default();
         let waiting = list.iter().filter(|s| s.status.is_waiting()).count() + elsewhere.len();
         let mut rows: Vec<Value> = list.iter().map(DeferredIntegration::json).collect();
         rows.extend(elsewhere.iter().map(|item| {
@@ -1049,13 +1062,14 @@ impl Aether {
             row["attendedBy"] = "otra ventana de AETHER".into();
             row
         }));
-        let value = json!({
+        let mut value = json!({
             "origin": "local:aether-deferred-integrate",
             "count": rows.len(),
             "waiting": waiting,
             "schedules": rows,
             "note": SCHEDULE_LIST_NOTE,
         });
+        if let Some(why) = unread { value["unread"] = why.into(); }
         let summary = format!("{} integración(es) diferida(s) ({waiting} en espera)", list.len() + elsewhere.len());
         self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary });
         ToolOutcome::Result(worktree_tools::fit_json(value, budget))
@@ -1068,7 +1082,8 @@ impl Aether {
         let repo = call.text("repo");
         let repo = repo.trim();
 
-        let cancelled = match (!id.is_empty(), !repo.is_empty()) {
+        let why = "cancelada por el usuario";
+        let (cancelled, which) = match (!id.is_empty(), !repo.is_empty()) {
             (false, false) => {
                 return self.refuse(
                     TOOL,
@@ -1078,32 +1093,13 @@ impl Aether {
             (true, true) => {
                 return self.refuse(TOOL, "indica solo «id» o solo «repo», no ambos a la vez");
             }
-            (true, false) => {
-                let items = self.scheduled.cancel_by_id(id, "cancelada por el usuario");
-                if items.is_empty() {
-                    return self.refuse(
-                        TOOL,
-                        &format!(
-                            "no hay ninguna integración diferida en espera con id «{}»",
-                            clean(id, 60)
-                        ),
-                    );
-                }
-                items
-            }
-            (false, true) => {
-                let items = self.scheduled.cancel_by_repo(Path::new(repo), "cancelada por el usuario");
-                if items.is_empty() {
-                    return self.refuse(
-                        TOOL,
-                        &format!(
-                            "no hay ninguna integración diferida en espera para el repositorio «{}»",
-                            clean(&redact(repo), 160)
-                        ),
-                    );
-                }
-                items
-            }
+            (true, false) => (self.scheduled.cancel_by_id(id, why), format!("con id «{}»", clean(id, 60))),
+            (false, true) => (self.scheduled.cancel_by_repo(Path::new(repo), why), format!("para el repositorio «{}»", clean(&redact(repo), 160))),
+        };
+        let cancelled = match cancelled {
+            Ok(items) if !items.is_empty() => items,
+            Ok(_) => return self.refuse(TOOL, &format!("no hay ninguna integración diferida en espera {which}")),
+            Err(why) => return self.refuse(TOOL, &format!("no pude leer las integraciones guardadas, así que otra ventana de AETHER puede tener alguna {which}: {}. Repítelo", clean(&redact(&why), 160))),
         };
 
         let ids = cancelled
@@ -1145,8 +1141,8 @@ impl Aether {
     /// Looks at every waiting deferred integration. Must never be called while holding `self.turn`.
     fn integrations_tick(&self) {
         let _guard = self.scheduled.tick_lock.lock().unwrap();
-        for item in self.scheduled.catch_up() {
-            self.say_deferred(format!("Integración diferida {}: {TAKEN}.", item.id));
+        for id in self.scheduled.catch_up() {
+            self.say_deferred(format!("Integración diferida {id}: {TAKEN}."));
         }
         let waiting = self.scheduled.waiting();
         if waiting.is_empty() {

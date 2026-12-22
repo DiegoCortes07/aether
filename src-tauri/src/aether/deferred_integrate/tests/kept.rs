@@ -31,6 +31,17 @@ fn reopen(c: &mut Case) {
     c.h = over(c, memory);
 }
 
+/// Runs `act` while the database of `c` fails for what waits.
+fn without_disk<T>(c: &Case, act: impl FnOnce() -> T) -> T {
+    let rename = |from: &str, to: &str| {
+        rusqlite::Connection::open(c.repo.root.join("radar.db")).unwrap().execute_batch(&format!("ALTER TABLE {from} RENAME TO {to};")).unwrap()
+    };
+    rename("aether_deferred_integrations", "away");
+    let done = act();
+    rename("away", "aether_deferred_integrations");
+    done
+}
+
 /// The cards shown, by what they ask.
 fn cards(h: &Harness) -> Vec<String> {
     h.events.lock().unwrap().iter().filter_map(|e| match e { AetherEvent::Confirm { what, .. } => Some(what.clone()), _ => None }).collect()
@@ -83,7 +94,7 @@ fn without_a_new_yes_the_batch_is_asked_for_when_it_is_ready() {
 #[test]
 fn only_what_still_waits_is_kept() {
     let ends: [fn(&Case); 3] = [
-        |c| { c.h.aether.scheduled.cancel_by_id(&c.h.aether.scheduled.list()[0].id, "cancelada por el usuario"); },
+        |c| { c.h.aether.scheduled.cancel_by_id(&c.h.aether.scheduled.list()[0].id, "cancelada por el usuario").unwrap(); },
         |c| c.h.aether.stop_all(),
         |c| { c.terminal("uno", |t| t.idle_ms = Some(QUIET)); assert_eq!(c.look(), "ready"); },
     ];
@@ -101,16 +112,30 @@ fn only_what_still_waits_is_kept() {
 
 #[test]
 fn a_batch_that_could_not_be_kept_says_so_and_still_goes_in() {
-    let c = on_disk();
-    let rename = |from: &str, to: &str| {
-        rusqlite::Connection::open(c.repo.root.join("radar.db")).unwrap().execute_batch(&format!("ALTER TABLE {from} RENAME TO {to};")).unwrap()
-    };
-    // The database fails for that write only.
-    rename("aether_deferred_integrations", "away");
-    let said = c.ask("confirm_when_ready");
-    rename("away", "aether_deferred_integrations");
-    assert!(said.ends_with("No pude guardarla en disco: se perderá si cierras AETHER."), "{said}");
-    assert_eq!(c.look(), "ready");
+    let fails: [fn(&Case) -> String; 2] = [
+        |c| without_disk(c, || c.ask("confirm_when_ready")),
+        // It cannot be locked, so another window could take it for its own.
+        |c| { std::fs::write(c.repo.root.join("deferred"), "").unwrap(); c.ask("confirm_when_ready") },
+    ];
+    for ask in fails {
+        let c = on_disk();
+        let said = ask(&c);
+        assert!(said.ends_with("No pude guardarla en disco: se perderá si cierras AETHER."), "{said}");
+        assert!(window(&c).aether.scheduled.list().is_empty());
+        assert_eq!(c.look(), "ready");
+    }
+}
+
+#[test]
+fn a_batch_that_ended_while_the_database_failed_does_not_come_back() {
+    let mut c = on_disk();
+    c.terminal("uno", |t| t.idle_ms = Some(500));
+    c.ask("confirm_when_ready");
+    let said = without_disk(&c, || cancel(&c.h, &c.repo.repo));
+    assert!(said.starts_with("Cancelada(s) 1"), "{said}");
+    assert_eq!(c.look(), "cancelled");
+    reopen(&mut c);
+    assert!(c.h.aether.scheduled.list().is_empty());
 }
 
 #[test]
@@ -163,6 +188,38 @@ fn a_batch_can_be_cancelled_from_another_window_and_its_own_says_so() {
         assert!(c.said().len() == 1 && c.said()[0].contains("otra ventana de AETHER la canceló"), "{:?}", c.said());
         assert_eq!(git_head(&c.repo.repo), before);
     }
+}
+
+#[test]
+fn a_cancel_that_does_not_reach_the_other_window_is_not_said_to_be_nothing() {
+    let c = on_disk();
+    c.terminal("uno", |t| t.idle_ms = Some(500));
+    c.ask("confirm_when_ready");
+    let other = window(&c);
+    let (said, listed) = without_disk(&c, || (cancel(&other, &c.repo.repo), list_schedules_public(&other)));
+    assert!(said.starts_with("refused:") && said.contains("no pude leer las integraciones guardadas"), "{said}");
+    assert!(listed["unread"].as_str().is_some_and(|why| why.contains("otras ventanas de AETHER")), "{listed}");
+    assert!(list_schedules_public(&other).get("unread").is_none());
+    assert!(cancel(&other, &c.repo.repo).starts_with("Cancelada(s) 1"));
+    assert_eq!(c.look(), "cancelled");
+}
+
+#[test]
+fn a_yes_given_here_after_a_cancel_elsewhere_is_good_in_this_window_only() {
+    let mut c = on_disk();
+    c.terminal("uno", |t| t.idle_ms = Some(500));
+    c.preauthorize();
+    reopen(&mut c);
+    assert_eq!(c.look(), "waiting");
+    let other = window(&c);
+    assert!(cancel(&other, &c.repo.repo).starts_with("Cancelada(s) 1"));
+    assert!(c.h.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    other.aether.scheduled_tick();
+    assert_eq!(cards(&other), Vec::<String>::new());
+    assert_eq!(list_schedules_public(&other)["schedules"][0]["attendedBy"], "otra ventana de AETHER");
+    c.terminal("uno", |t| t.idle_ms = Some(QUIET));
+    assert_eq!(c.look(), "started");
+    wait_background_outcome(&c.h, std::time::Duration::from_secs(120));
 }
 
 #[test]
