@@ -579,6 +579,8 @@ impl NativeRunner for ApiNativeRunner {
             messages.push(reply.assistant);
             let mut results = Vec::new();
             let allow_images = mcp_rpc::supports_screenshot(wire.engine(), model);
+            // The whole message is here: a call that asks the user waits for the ones behind it, which queue after its question.
+            req.idle.message.complete(reply.calls.iter().filter(|call| call.args.is_some()).count());
             for ToolCall { id, name, args } in reply.calls {
                 // A call that asked the user (S3) or the user's stop sets `cancel`: the calls queued behind it are not made.
                 check()?;

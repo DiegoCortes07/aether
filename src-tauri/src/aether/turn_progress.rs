@@ -1,6 +1,6 @@
 //! The provider, bridge and watchdog share the same inactivity window. Do not
 //! renew it on a poll, a retry timer, stderr noise or an untrusted keep-alive.
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use super::TurnStopReason;
 
@@ -55,10 +55,78 @@ impl DispatchWait {
     }
 }
 
+/// How long an acting call waits for the rest of its message: until nothing is heard of it for this long, and never
+/// longer than the cap. Shorter in the tests, which wait for it.
+const MESSAGE_QUIET: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+const MESSAGE_CAP: Duration = Duration::from_secs(60);
+/// The same for the calls that still arrive once a question is on screen: its minute is already running.
+const SIBLING_QUIET: Duration = Duration::from_secs(2);
+const SIBLING_CAP: Duration = Duration::from_secs(20);
+const MESSAGE_POLL: Duration = Duration::from_millis(50);
+
+/// The message the model is writing, as its provider reports it. Claude Code runs a call as soon as it is written, while
+/// the model still writes the next ones: the question of the first call ended the turn and the rest of the message was
+/// lost. A provider that reports nothing leaves this closed, and none of its calls ever waits.
+#[derive(Debug, Default)]
+pub(crate) struct MessageCalls {
+    state: Mutex<MessageState>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct MessageState {
+    open: bool,
+    /// AETHER's calls in this message, and how many of them the bridge already got.
+    written: usize,
+    received: usize,
+    heard: Option<Instant>,
+}
+
+impl MessageState {
+    fn quiet_for(&self, limit: Duration) -> bool { self.heard.is_none_or(|at| at.elapsed() >= limit) }
+}
+
+impl MessageCalls {
+    fn update(&self, change: impl FnOnce(&mut MessageState)) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        change(&mut state);
+        state.heard = Some(Instant::now());
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn began(&self) { self.update(|s| *s = MessageState { open: true, ..Default::default() }); }
+    pub(crate) fn called(&self) { self.update(|s| s.written += 1); }
+    pub(crate) fn heard(&self) { self.update(|_| {}); }
+    pub(crate) fn ended(&self) { self.update(|s| s.open = false); }
+    /// A provider that reads the whole message before it runs any of its calls.
+    pub(crate) fn complete(&self, calls: usize) { self.update(|s| *s = MessageState { written: calls, ..Default::default() }); }
+    pub(crate) fn received(&self) { self.update(|s| s.received += 1); }
+
+    /// Holds an acting call until the model ended its message, so the question it raises finds the other calls written
+    /// and the user keeps the whole minute to answer it. `stopped` ends the wait at once.
+    pub(crate) fn wait_end(&self, stopped: impl Fn() -> bool) {
+        let started = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.open && !state.quiet_for(MESSAGE_QUIET) && started.elapsed() < MESSAGE_CAP && !stopped() {
+            state = self.changed.wait_timeout(state, MESSAGE_POLL).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// Whether calls of the message that asked can still arrive, `asked` being when its question was made.
+    pub(crate) fn more_to_come(&self, asked: Instant) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Making the question can take seconds of its own (a mission checks its repository), which are nobody's silence.
+        let last = state.heard.map_or(asked, |heard| heard.max(asked));
+        (state.open || state.received < state.written) && last.elapsed() < SIBLING_QUIET && asked.elapsed() < SIBLING_CAP
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct IdleClock {
     limit: Duration,
     last: Arc<Mutex<Instant>>,
+    /// Travels with the clock: the provider that renews it is the one that knows where a message starts and ends.
+    pub(crate) message: Arc<MessageCalls>,
 }
 
 // The legacy Provider trait is shared with non-chat calls. Bind the clock
@@ -70,7 +138,7 @@ thread_local! {
 
 impl From<Duration> for IdleClock {
     fn from(limit: Duration) -> Self {
-        Self { limit, last: Arc::new(Mutex::new(Instant::now())) }
+        Self { limit, last: Arc::new(Mutex::new(Instant::now())), message: Arc::default() }
     }
 }
 

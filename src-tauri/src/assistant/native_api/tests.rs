@@ -185,6 +185,14 @@ pub(crate) fn transcript_probe(id: &str) -> (Arc<dyn NativeRunner>, impl FnOnce(
     (Arc::new(runner(wire, &mock.url, None)), move || mock.requests())
 }
 
+/// One reply that makes every call of `calls`, through the production runner and the real local bridge.
+pub(crate) fn calls_probe(calls: &[(&str, Value)]) -> (Arc<dyn NativeRunner>, impl FnOnce() -> Vec<Value>) {
+    let calls: Vec<Value> = calls.iter().enumerate().map(|(n, (name, args))| json!({"index":n,"id":format!("call_{n}"),"type":"function","function":{"name":name,"arguments":args.to_string()}})).collect();
+    let body = chunk(json!({"tool_calls":calls}), Value::Null) + &chunk(json!({}), json!("tool_calls")) + "data: [DONE]\r\n\r\n";
+    let mock = Mock::new(Wire::OpenAi, vec![ok(body)]);
+    (Arc::new(runner(Wire::OpenAi, &mock.url, None)), move || mock.requests())
+}
+
 fn run(wire: Wire, steps: Vec<Step>, s: Setup) -> Run {
     run_with_tool(wire, steps, s, "echo")
 }

@@ -9,6 +9,7 @@
 //! The stream is read by `Stream`, a pure state machine fed line by line; the process code only moves bytes.
 use crate::aether::mcp_rpc::SERVER_NAME;
 use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner, NativeSession, BRIDGE_STATUS};
+use crate::aether::turn_progress::MessageCalls;
 use crate::assistant::{valid_model, AssistantError};
 use crate::assistant_claude::{parse_usage, provider_error, TOOL_USE};
 use crate::opencode_process::{Failure, PersistentChild, MAX_INPUT};
@@ -19,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::Arc;
 use std::time::Duration;
 #[cfg(test)]
 use std::sync::Mutex;
@@ -90,6 +92,8 @@ pub(crate) struct Stream {
     /// Substantive text emitted alongside presentation-only tools (`offer_options`, `propose_tasks`),
     /// preserved if the post-tool follow-up only points at the options.
     preserved_text: String,
+    /// Where the turn learns that a message starts, calls a tool and ends: the CLI runs a call while it still writes the rest.
+    message: Arc<MessageCalls>,
     /// What came by, by type (tests report it; no text is kept).
     #[cfg(test)]
     pub(crate) seen: Vec<String>,
@@ -100,7 +104,7 @@ impl Stream {
         Self {
             max_turns, requested: requested.to_owned(), checked: false, turns: HashSet::new(), anonymous: 0,
             current_msg_id: None, current_text: String::new(), current_tools: Vec::new(),
-            last_text_only: String::new(), preserved_text: String::new(),
+            last_text_only: String::new(), preserved_text: String::new(), message: Arc::default(),
             #[cfg(test)]
             seen: Vec::new(),
         }
@@ -134,17 +138,28 @@ impl Stream {
                 let kind = value["error"]["type"].as_str().unwrap_or("");
                 Event::Fail(transport_error(&format!("{kind} {message}")))
             }
-            Some("stream_event") => match (value["event"]["type"].as_str(), value["event"]["delta"]["type"].as_str(), value["event"]["delta"]["text"].as_str()) {
+            Some("stream_event") => { self.note_message(&value["event"]); match (value["event"]["type"].as_str(), value["event"]["delta"]["type"].as_str(), value["event"]["delta"]["text"].as_str()) {
                 (Some("content_block_delta"), Some("text_delta"), Some(text)) if !text.is_empty() => Event::Text(text.to_owned()),
                 (Some("content_block_delta"), Some("input_json_delta"), _)
                     if value["event"]["delta"]["partial_json"].as_str().is_some_and(|s| !s.is_empty()) => Event::Progress,
                 (Some("content_block_delta"), Some("thinking_delta"), _)
                     if value["event"]["delta"]["thinking"].as_str().is_some_and(|s| !s.is_empty()) => Event::Progress,
                 _ => Event::Ignore,
-            },
+            } },
             Some("assistant") => self.assistant(&value["message"]),
             Some("result") => self.result(&value),
             _ => Event::Ignore,
+        }
+    }
+
+    /// Reports the message being written, never its content.
+    fn note_message(&self, event: &Value) {
+        let block = &event["content_block"];
+        match event["type"].as_str() {
+            Some("message_start") => self.message.began(),
+            Some("message_stop") => self.message.ended(),
+            Some("content_block_start") if block["type"] == "tool_use" && block["name"].as_str().is_some_and(|n| n.starts_with(&Self::prefix())) => self.message.called(),
+            _ => self.message.heard(),
         }
     }
 
@@ -413,6 +428,7 @@ impl ClaudeNativeRunner {
         // One user message; stdin stays open until the result (the CLI waits for more input), then dropping the child ends it.
         child.write_line(message.to_string().as_bytes()).map_err(|_| provider("Claude Code terminó con un error"))?;
         let mut stream = Stream::new(req.max_turns, model);
+        stream.message = req.idle.message.clone();
         let result = Self::drive(&child, &mut stream, req, cancel, on_text, session);
         #[cfg(test)]
         { *self.trace.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut stream.seen); }

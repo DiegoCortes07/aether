@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::time::Instant;
 
 mod codex_continuity;
+mod message_calls;
 mod opencode;
 
 struct Quiet;
@@ -1200,15 +1201,16 @@ fn calls_after_the_ask_are_not_dispatched_and_the_acting_ones_wait_in_the_backlo
         mcp.call("create_project", first.clone());
         let rows = memory.audit_list(100);
         let starts = events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::ToolStart { .. })).count();
-        for (name, args) in [
-            ("read_file", json!({"folder": folder, "path": "notes.md"})),
-            ("create_project", second.clone()),
-            ("add_root", third.clone()),
-            ("offer_options", json!({"options": ["A"]})),
-            ("propose_tasks", json!({"tasks": ["x"]})),
+        for (name, args, queued) in [
+            ("read_file", json!({"folder": folder, "path": "notes.md"}), false),
+            ("create_project", second.clone(), true),
+            ("add_root", third.clone(), true),
+            ("offer_options", json!({"options": ["A"]}), false),
+            ("propose_tasks", json!({"tasks": ["x"]}), false),
         ] {
             let (text, is_error) = mcp.call(name, args);
-            assert!(is_error && text.contains("espera la respuesta del usuario") && text.contains("no se ejecutó"), "{name}: {text}");
+            assert_eq!((is_error, text.contains("En cola")), (!queued, queued), "{name}: {text}");
+            assert!(text.contains("espera la respuesta del usuario") && text.contains("no se ejecutó"), "{name}: {text}");
             assert!(!text.starts_with("refused: "), "a wait is not a refusal: {text}");
         }
         assert_eq!(memory.audit_list(100), rows, "no dispatch, no row");

@@ -86,6 +86,38 @@ fn text_deltas_come_out_in_order_and_other_events_are_ignored() {
 }
 
 #[test]
+fn the_stream_reports_where_a_message_starts_calls_aether_and_ends() {
+    let event = |event: Value| line(json!({"type": "stream_event", "event": event}));
+    let block = |block: Value| event(json!({"type": "content_block_start", "index": 0, "content_block": block}));
+    let (mut s, now) = (started(), Instant::now());
+    s.feed(&event(json!({"type": "message_start", "message": {"id": "m1"}})));
+    assert!(s.message.more_to_come(now), "the model is writing");
+    s.feed(&block(json!({"type": "text", "text": ""})));
+    s.feed(&block(json!({"type": "tool_use", "id": "t1", "name": "mcp__aether__echo", "input": {}})));
+    s.feed(&event(json!({"type": "message_stop"})));
+    assert!(s.message.more_to_come(now), "one call is written and has not arrived");
+    s.message.received();
+    assert!(!s.message.more_to_come(now));
+    // The next message starts from nothing.
+    s.feed(&event(json!({"type": "message_start"})));
+    s.feed(&event(json!({"type": "message_stop"})));
+    assert!(!s.message.more_to_come(now));
+}
+
+#[test]
+fn the_runner_reports_the_message_on_the_clock_of_its_request() {
+    let (runner, dir) = fake("init(); const ev=(event)=>emit({type:'stream_event',event}); ev({type:'message_start'}); ev({type:'content_block_start',index:0,content_block:{type:'tool_use',name:'mcp__aether__echo'}}); ev({type:'message_stop'}); done('listo');");
+    let req = request(&config(), 2, Duration::from_secs(20));
+    let (result, _) = run(&runner, &req, &AtomicBool::new(false));
+    assert_eq!(result.unwrap().text, "listo");
+    req.idle.message.heard();
+    assert!(req.idle.message.more_to_come(Instant::now()));
+    req.idle.message.received();
+    assert!(!req.idle.message.more_to_come(Instant::now()));
+    assert_gone(&dir);
+}
+
+#[test]
 fn every_assistant_message_with_a_tool_use_is_one_turn_and_the_one_past_the_limit_stops() {
     let mut s = started();
     assert!(matches!(s.feed(&tool_turn("m1", "mcp__aether__echo")), Event::Progress));

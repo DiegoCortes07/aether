@@ -82,6 +82,9 @@ const ANSWER_NOW_AFTER: usize = 3;
 const ANSWER_NOW: &str = " [AETHER: no new evidence came back: answer now with what you have.]";
 /// What the model reads for any call it makes after that: nothing runs once the turn waits for the user.
 const WAITING_RESULT: &str = "el turno espera la respuesta del usuario a la pregunta ya hecha: esta llamada no se ejecutó. Termina tu turno sin llamar a nada más.";
+/// The same for an acting call, which is not lost: it waits behind the question and asks its own when that one is answered.
+/// Not an error, so no client gives up on the calls that come after it in the message.
+const QUEUED_RESULT: &str = "En cola: el turno espera la respuesta del usuario a la pregunta ya hecha, así que esta llamada no se ejecutó todavía. AETHER la propondrá después, con su propia confirmación. No la repitas ni escribas nada más.";
 
 /// What the provider needs to run one native turn.
 pub(crate) struct NativeRequest<'a> {
@@ -225,6 +228,8 @@ struct Asked {
     call: Call,
     /// What the model called after it, in order: `Backlog::after_ask` keeps the acting ones behind the question.
     later: Vec<Call>,
+    /// When the question was made.
+    at: Instant,
     /// The research card: like the envelope loop, the turn ends on it and nothing waits behind it.
     intent: bool,
 }
@@ -413,7 +418,7 @@ impl TurnTools {
         let topic = research::intent_topic(request);
         let question = self.aether.propose_web_search(&topic, &self.aether.assistant.engine_snapshot());
         let call = Call { tool: research::INTENT.to_owned(), args: json!({}) };
-        self.asked.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Asked { question, call, later: Vec::new(), intent: true });
+        self.asked.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Asked { question, call, later: Vec::new(), at: Instant::now(), intent: true });
         self.cancel.store(true, Ordering::SeqCst);
         (ASKED_RESULT.to_owned(), false)
     }
@@ -511,10 +516,13 @@ impl mcp_rpc::ToolHost for TurnTools {
         // The user stopped the turn: nothing the model still calls runs, asks or is remembered (the envelope loop checks before every call).
         if self.aether.stop.load(Ordering::SeqCst) { return (STOPPED_RESULT.to_owned(), true); }
         let before = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.idle.message.received();
         // The turn ends on the question: what the model still calls is not run, only remembered for the backlog.
         if let Some(asked) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            if !matches!(name, OFFER_OPTIONS | PROPOSE_TASKS | SUGGEST_REPLIES | research::INTENT) { asked.later.push(Call { tool: name.to_owned(), args }); }
-            return (WAITING_RESULT.to_owned(), true);
+            let queued = !asked.intent && self.delegation_only.is_none() && !super::READ_ONLY_TOOLS.contains(&name) && !is_presentation_tool(name) && name != research::INTENT;
+            if queued { asked.later.push(Call { tool: name.to_owned(), args }); }
+            self.end_after(asked);
+            return if queued { (QUEUED_RESULT.to_owned(), false) } else { (WAITING_RESULT.to_owned(), true) };
         }
         if self.cancel.load(Ordering::SeqCst) || self.idle.expired() { return (STOPPED_RESULT.to_owned(), true); }
         let _activity = self.idle.begin_tool();
@@ -556,6 +564,12 @@ impl mcp_rpc::ToolHost for TurnTools {
 }
 
 impl TurnTools {
+    /// Tells the provider to stop once the question has everything its message had to say: the calls written after the
+    /// one that asked. The model never gets to read what the question returned.
+    fn end_after(&self, asked: &Asked) {
+        if asked.intent || !self.idle.message.more_to_come(asked.at) { self.cancel.store(true, Ordering::SeqCst); }
+    }
+
     fn dispatch(&self, name: &str, args: Value, before: usize) -> (String, bool) {
         match name {
             research::INTENT => return self.research_intent(before == 0),
@@ -601,6 +615,12 @@ impl TurnTools {
         // What the envelope loop would skip is not dispatched (no audit row, no card). A skipped read is no effect, and a skip
         // can only follow a dispatched call, which already counted in `calls`: the fallback rule (never replay) is unchanged.
         if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner()).skip(&call, &self.aether) { return (skipped, false); }
+        if !read_only {
+            // The user can only answer once the turn ends, and the question lives a minute: ask when the message is whole.
+            let stopped = || self.aether.stop.load(Ordering::SeqCst) || self.cancel.load(Ordering::SeqCst);
+            self.idle.message.wait_end(stopped);
+            if stopped() { return (STOPPED_RESULT.to_owned(), true); }
+        }
         // Rows the tool writes read `mcp`; the scope ends with this call, on this (bridge) thread only.
         let _transport = crate::persistence::transport_scope("mcp");
         let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
@@ -641,8 +661,8 @@ impl TurnTools {
             ToolOutcome::Ask(question) => {
                 // `dispatch_call` already stored the `Pending` and showed the card. The turn is told to stop before the
                 // model can read the result; the answer (a yes, or the phrase typed on the keyboard) is the user's.
-                self.asked.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Asked { question, call, later: Vec::new(), intent: false });
-                self.cancel.store(true, Ordering::SeqCst);
+                let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+                self.end_after(asked.get_or_insert(Asked { question, call, later: Vec::new(), at: Instant::now(), intent: false }));
                 (ASKED_RESULT.to_owned(), false)
             }
         }
@@ -818,6 +838,9 @@ impl Aether {
                     } else if host.idle.expired() {
                         timed_out.store(true, Ordering::SeqCst);
                         cancel.store(true, Ordering::SeqCst);
+                    } else if let Some(asked) = host.asked.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        // A call of that message that never arrives does not keep the question waiting.
+                        host.end_after(asked);
                     }
                     let (g, _) = done.cv.wait_timeout(guard, WATCH_EVERY).unwrap_or_else(|e| e.into_inner());
                     guard = g;
