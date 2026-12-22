@@ -288,14 +288,15 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("branch", text("Local branch with real merge conflicts against the base")),
             ("base", text("Base branch; omit it for the default one")),
         ], launch(PROGRAMS)].concat()),
-        "schedule_worktree_integration" => ("Integrates missions once they finish.", &["missions"], vec![
-            ("missions", list(text("Id or slug of a mission"), "Missions to wait for, at least one")),
-            ("repo", text("Absolute path of the repository; omit it to take the missions' own")),
+        "schedule_worktree_integration" => ("Integrates a batch of branches once nobody works on them.", &[], vec![
+            ("branches", list(text("Name of a branch, or id or slug of its mission"), "Every branch to integrate, the finished ones too; omit it for all the pending ones")),
+            ("wait_for", list(text("Branch, or id or slug of a mission"), "Other work to wait for that is not integrated")),
+            ("repo", text("Absolute path of the repository; omit it when the missions named tell it")),
             ("base", text("Branch to integrate into; omit it for the default branch")),
             ("strategy", one_of(&["merge", "rebase"], "How each branch is joined; omit it for the project's own")),
             ("verify", one_of(&["full", "quick", "none"], "Which of the project's checks run before the base moves; full by default")),
             ("rebuild", flag("Run the project's build steps after integrating; false by default")),
-            ("mode", one_of(&["confirm_when_ready", "preauthorized"], "confirm_when_ready (default): ask when they finish; preauthorized: the user confirms now")),
+            ("mode", one_of(&["confirm_when_ready", "preauthorized"], "preauthorized: the user confirms now and it goes in by itself; confirm_when_ready (default): it asks when they finish, and that question expires in a minute")),
         ]),
         "list_scheduled_integrations" => ("Lists the scheduled integrations.", &[], vec![]),
         "cancel_scheduled_integration" => ("Cancels a scheduled integration; give id or repo, not both.", &[], vec![

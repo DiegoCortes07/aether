@@ -426,6 +426,24 @@ fn rules_list_deferred_integration_tools_and_preserve_worktree_phrases() {
 }
 
 #[test]
+fn every_engine_learns_that_the_whole_order_is_one_call() {
+    use crate::aether::{native_tools, RULES};
+    let native = native_tools::turn_rules();
+    for rules in [RULES, native.as_str()] {
+        let line = rules.lines().find(|l| l.contains("ramas cuando terminen y recompila")).expect("the order in the user's words");
+        for piece in ["ONE schedule_worktree_integration call", "already finished", "stopped", "rebuild true", "mode preauthorized"] {
+            assert!(line.contains(piece), "missing «{piece}»: {line}");
+        }
+    }
+    let tools = native_tools::tools_for(false, "");
+    let schema = &tools.iter().find(|t| t["name"] == "schedule_worktree_integration").unwrap()["inputSchema"];
+    for names in ["branches", "wait_for"] {
+        assert_eq!(schema["properties"][names]["items"]["type"], "string", "{names}: {schema}");
+    }
+    assert!(schema.get("required").is_none(), "naming nothing means every pending branch: {schema}");
+}
+
+#[test]
 fn schedule_refuses_invalid_inputs_and_registers_nothing() {
     use crate::aether::worktree_tools::tests::{add_worktree, commit_file, harness, write_project_config};
     use crate::aether::Call;
