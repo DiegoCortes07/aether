@@ -12,6 +12,12 @@ pub(super) fn catalog_metadata(tool: &'static str, refusal: Option<&str>) -> Too
     }
 }
 
+/// A turn's read that the question's destination stopped before it ran. Its refusal names the projects involved, so the
+/// row keeps only the fixed cause; before, no row was written and the call vanished from `/tools`.
+pub(super) fn local_target_refusal(tool: &'static str) -> ToolMetadata<'static> {
+    ToolMetadata::LocalFailure { tool, cause: "Fuera del destino de la pregunta", argument: None }
+}
+
 fn mission_refusal(why: &str) -> &'static str {
     match why {
         super::PLAN_REFUSAL => "Modo plan activo",
@@ -43,6 +49,13 @@ fn start_refusal(why: &str) -> &'static str {
         s if s.starts_with("No hay conexión con las terminales") => "Host de terminales no disponible",
         s if s.starts_with("No se pudo consultar los programas") => "No se pudieron consultar los programas",
         s if s.starts_with("No se pudo consultar las terminales") => "No se pudieron consultar las terminales",
+        s if s.starts_with("Falta la carpeta donde iniciar") => "Falta la carpeta de inicio",
+        s if s.starts_with("Indica la carpeta sin el prefijo") || s.starts_with("Indica la carpeta por su ruta completa") => "Ruta de la carpeta no válida",
+        s if s.starts_with("La carpeta del proyecto no está disponible") => "Carpeta del proyecto no disponible",
+        s if s.starts_with("No hay ningún agente disponible") || s.starts_with("Ahora no hay ningún agente disponible") => "Ningún agente disponible",
+        // Its first words quote the program the call named; only this fixed wording is matched.
+        s if s.contains("no está disponible: AETHER solo puede iniciar agentes") || s.starts_with("El programa ya no está disponible") => "Programa no disponible",
+        s if s.starts_with("Las acciones no están disponibles") => "Acciones no disponibles",
         _ => "Inicio rechazado",
     }
 }
@@ -114,7 +127,9 @@ impl Aether {
         self.assistant.memory().is_some_and(|m| m.record_turn_tool(id, crate::collector::now_ms(), ok, tool).is_ok())
     }
 
-    pub(super) fn record_local_tool(&self, lookup: &super::RawLookup, ok: bool, outside_reads: u64) -> Option<String> {
+    /// `failure`: the fixed cause of a failed read and the relative path it named (`lookups::local::diagnose`); a
+    /// failure without one keeps the bare tool name.
+    pub(super) fn record_local_tool(&self, lookup: &super::RawLookup, ok: bool, outside_reads: u64, failure: Option<(&'static str, Option<&str>)>) -> Option<String> {
         if !self.turn_edits_frozen() { return None; }
         let tool = match lookup.kind.as_str() {
             "read_file" => "read_file",
@@ -139,7 +154,10 @@ impl Aether {
                 }
             }
         }
-        self.record_autonomy_tool(ok, ToolMetadata::Other(tool));
+        match failure.filter(|_| !ok) {
+            Some((cause, argument)) => self.record_autonomy_tool(false, ToolMetadata::LocalFailure { tool, cause, argument }),
+            None => self.record_autonomy_tool(ok, ToolMetadata::Other(tool)),
+        };
         None
     }
 
@@ -334,6 +352,28 @@ mod tests {
         assert_eq!(start("No hay conexión con las terminales de Radar"), "Host de terminales no disponible");
         assert_eq!(start("No se pudo consultar los programas disponibles"), "No se pudieron consultar los programas");
         assert_eq!(start("No se pudo consultar las terminales de Radar"), "No se pudieron consultar las terminales");
+    }
+
+    /// QA 2026-12-21, finding 2: the launch guard's own refusals (folder, program, connection) all fell into «Inicio
+    /// rechazado». Each now keeps its fixed category, never the folder or program it quotes.
+    #[test]
+    fn a_start_refused_by_the_launch_guard_keeps_a_fixed_category() {
+        assert_eq!(start("Falta la carpeta donde iniciar el agente"), "Falta la carpeta de inicio");
+        assert_eq!(start("Indica la carpeta sin el prefijo «\\\\?\\», así: «C:\\dev\\x», para iniciar el agente ahí"), "Ruta de la carpeta no válida");
+        assert_eq!(start("Indica la carpeta por su ruta completa, sin «..», para iniciar el agente ahí"), "Ruta de la carpeta no válida");
+        assert_eq!(start("La carpeta del proyecto no está disponible en este equipo: no existe «C:\\dev\\secreto»"), "Carpeta del proyecto no disponible");
+        assert_eq!(start("No hay ningún agente disponible para iniciarse. Disponibles ahora: Codex."), "Ningún agente disponible");
+        assert_eq!(start("Ahora no hay ningún agente disponible en este equipo: instala Claude Code"), "Ningún agente disponible");
+        assert_eq!(start("«pwsh» no está disponible: AETHER solo puede iniciar agentes, no consolas ni programas desconocidos. "), "Programa no disponible");
+        assert_eq!(start("El programa ya no está disponible"), "Programa no disponible");
+        assert_eq!(start("Las acciones no están disponibles: no hay registro de auditoría"), "Acciones no disponibles");
+    }
+
+    /// A read the question's destination stopped is recorded under its own tool, with the fixed cause and no path.
+    #[test]
+    fn a_read_stopped_by_the_destination_keeps_only_a_fixed_cause() {
+        assert!(matches!(local_target_refusal("list_dir"),
+            ToolMetadata::LocalFailure { tool: "list_dir", cause: "Fuera del destino de la pregunta", argument: None }));
     }
 
     /// The row is read later by the user and by the model: a refusal's own words may quote a task, a folder or a

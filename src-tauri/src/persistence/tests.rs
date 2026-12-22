@@ -41,6 +41,34 @@ fn a_refused_launch_keeps_its_category_under_its_own_tool() {
     assert_eq!(rows, [row("start_agent", "Modo plan activo"), row("dispatch_mission", "Lanzamiento rechazado"), row("start_agent", "")]);
 }
 
+/// QA 2026-12-21, finding 2: a failed local read keeps its fixed cause, and the path it named only when that path is
+/// plain relative words that the secret redaction leaves alone.
+#[test]
+fn a_failed_local_read_keeps_its_cause_and_only_a_plain_relative_path() {
+    use super::autonomy_tools::ToolMetadata::LocalFailure;
+    let m = Memory::open_in_memory().unwrap();
+    m.conversation_add_turn("one", "user", "first", 1).unwrap();
+    let id = m.conversation_last_user_turn_id("one").unwrap().unwrap();
+    let failed = |tool: &'static str, cause: &'static str, argument: Option<&str>| m.record_turn_tool(id, 1, false, LocalFailure { tool, cause, argument });
+    failed("list_dir", "La ruta no existe", Some("docs/missing/")).unwrap();
+    failed("search", "La ruta no existe", None).unwrap();
+    let token = format!("keys/ghp_{}", "a".repeat(36));
+    // A secret-looking name is dropped here too, whatever the caller checked before.
+    for dropped in ["C:/Users/dev/secreto", "/etc/hosts", "../fuera", "docs/./a", "a;rm -rf", "", token.as_str(), "src/.env", "keys/server.pem"] {
+        failed("read_file", "Ruta protegida o no válida", Some(dropped)).unwrap();
+    }
+    let rows: Vec<_> = m.turn_tools(id).unwrap().into_iter().map(|r| (r.kind, r.tool, r.ok, r.summary, r.detail)).collect();
+    let row = |tool: &str, detail: &str| ("tool".to_owned(), tool.to_owned(), false, "falló".to_owned(), detail.to_owned());
+    let mut expected = vec![row("list_dir", "La ruta no existe: docs/missing"), row("search", "La ruta no existe")];
+    expected.extend(vec![row("read_file", "Ruta protegida o no válida"); 9]);
+    assert_eq!(rows, expected);
+    // Only the three local reads, with a cause from the engine.
+    assert!(failed("start_agent", "La ruta no existe", None).is_err());
+    assert!(failed("list_dir", "", None).is_err());
+    let long: &'static str = "x".repeat(81).leak();
+    assert!(failed("list_dir", long, None).is_err());
+}
+
 #[test]
 fn autonomy_slice_metadata_caps_rows_per_turn() {
     use super::autonomy_tools::ToolMetadata::Other;

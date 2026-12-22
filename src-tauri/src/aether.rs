@@ -4669,6 +4669,11 @@ impl Aether {
             let why = self.code_target.lock().unwrap().as_ref().and_then(|turn| turn.refusal(call));
             if let Some(why) = why {
                 if let Some(sources) = sources { sources.local_refused(&call.tool); }
+                // The refusal names project paths: the row keeps only that the question's destination stopped it.
+                let tool = match call.tool.as_str() { "read_file" => Some("read_file"), "list_dir" => Some("list_dir"), "search" => Some("search"), _ => None };
+                if let Some(tool) = tool {
+                    self.record_autonomy_tool(false, autonomy_tools::local_target_refusal(tool));
+                }
                 return self.refuse(&clean(&call.tool, 40), &why);
             }
             self.note_unique_read(call);
@@ -4682,7 +4687,7 @@ impl Aether {
             let ranged = crate::assistant::lookups::local::run_ranged(&call.args, &self.known_projects(), budget, &self.read_cursors, memory.as_deref());
             if ranged.validated {
                 let ok = ranged.json.starts_with(r#"{"state":"ok""#);
-                let argument = self.record_local_tool(&lookup, ok, 0);
+                let argument = self.record_local_tool(&lookup, ok, 0, None);
                 self.emit_console(AetherEvent::Tool { tool: call.tool.clone(), ok, summary: "lectura por rango".into() }, argument, None);
             } else {
                 self.emit(AetherEvent::Tool { tool: call.tool.clone(), ok: false, summary: "rango o cursor no válido".into() });
@@ -4693,7 +4698,8 @@ impl Aether {
         }
         let result=crate::assistant::lookups::local::run(&lookup,&self.known_projects(),memory.as_deref(),budget);
         if let Some(sources) = sources { sources.local_outcome(&call.tool, result.ok, &result.text); }
-        let argument = self.record_local_tool(&lookup, result.ok, result.outside_reads);
+        let failure = result.cause.map(|cause| (cause, result.argument.as_deref()));
+        let argument = self.record_local_tool(&lookup, result.ok, result.outside_reads, failure);
         self.emit_console(AetherEvent::Tool { tool: call.tool.clone(), ok: result.ok, summary: result.summary }, argument, None);
         if result.outside_reads>0 {self.emit(AetherEvent::OutsideRead{count:result.outside_reads});}
         ToolOutcome::Result(result.text)
