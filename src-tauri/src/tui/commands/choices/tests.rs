@@ -28,7 +28,7 @@ fn every_row_runs_a_line_of_its_own_command() {
         missions: vec![("fix-login".into(), "arregla el login".into())],
         roots: vec!["C:/work".into()],
         mcp: vec![("files".into(), true), ("web".into(), false)],
-        watched: vec!["claude".into()],
+        watched: vec![("t-1".into(), "t-1 (claude · «build»)".into())],
         folders: vec!["C:/work/app".into()],
         hidden: vec!["s-9".into()],
         conversations: vec![Conversation { id: "c1".into(), title: "hola".into(), idle_ms: 0, turns: 3, current: true }],

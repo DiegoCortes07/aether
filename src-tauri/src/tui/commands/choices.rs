@@ -155,8 +155,8 @@ pub(crate) struct Data {
     pub(crate) programs: Option<Vec<String>>,
     /// The saved conversations, the most recent first.
     pub(crate) conversations: Vec<Conversation>,
-    /// The agents `/watch` watches, as `/watch off` takes them.
-    pub(crate) watched: Vec<String>,
+    /// The agents `/watch` watches: the ref `/watch off` takes (one word) and the label its row shows.
+    pub(crate) watched: Vec<(String, String)>,
     /// The user's own prompts and commands, by name.
     pub(crate) prompts: Vec<String>,
     /// The folders approved to start agents without asking (`/folders forget`).
@@ -336,7 +336,7 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
             list.extend(agents("watch", Then::Run, "Avisa cuando termine o pida permiso"));
             list
         }
-        ("watch", ["off"]) => data.watched.iter().map(|w| Choice::run(format!("watch off {w}"), w.clone(), "").note("Deja de vigilarlo")).collect(),
+        ("watch", ["off"]) => data.watched.iter().map(|(id, label)| Choice::run(format!("watch off {id}"), label.clone(), "").note("Deja de vigilarlo")).collect(),
         ("diff", []) => {
             // With edits on, the bare form shows AETHER's own pending changes.
             let mut list = if data.edits == Some(true) { vec![Choice::run("diff", "pendientes", "los cambios pendientes de AETHER")] } else { Vec::new() };

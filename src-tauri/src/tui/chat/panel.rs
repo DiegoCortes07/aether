@@ -776,7 +776,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             roots: engine.map(|e| e.live_roots()).unwrap_or_default(),
             mcp: engine.and_then(|e| e.mcp_overview()).map(|o| o.servers.into_iter().map(|s| (s.name, s.enabled)).collect()).unwrap_or_default(),
             folders: self._backend.as_ref().map(|b| b.assistant.launch_folders()).unwrap_or_default(),
-            watched: self.watch.labels(),
+            watched: self.watch.choices(),
             prompts: self.data_root().map(|root| crate::tui::prompts::listing(&root.join(crate::tui::prompts::PROMPTS), |_| false).names).unwrap_or_default(),
             hidden: hidden.unwrap_or_default(),
             conversations: conversations.into_iter().map(|c| commands::choices::Conversation {
