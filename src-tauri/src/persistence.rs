@@ -73,6 +73,9 @@ mod budgets_tests;
 pub(crate) mod usage_ledger;
 #[cfg(test)]
 mod usage_ledger_tests;
+pub mod response_benchmarks;
+#[cfg(test)]
+mod response_benchmarks_tests;
 pub(crate) mod verify_config;
 #[cfg(test)]
 mod verify_config_tests;
@@ -555,6 +558,8 @@ pub struct Memory {
     failures: AtomicU64,
     /// Token rows of agent events waiting for the next flush point (`usage_ledger.rs`).
     usage: Mutex<usage_ledger::UsageBuf>,
+    /// The agents' answers in progress (`response_benchmarks.rs`).
+    turns: Mutex<response_benchmarks::Turns>,
     /// Hidden and deleted sessions (`hidden.rs`); shared with the event store once attached.
     hidden: Mutex<Hidden>,
 }
@@ -664,10 +669,11 @@ impl Memory {
         migrate_audit_transport(&conn)?;
         live_journal::init(&conn)?;
         usage_ledger::init(&conn)?;
+        response_benchmarks::init(&conn)?;
         conn.execute_batch(budgets::TABLE).map_err(|e| e.to_string())?;
         conn.execute_batch(pipelines::TABLE).map_err(|e| e.to_string())?;
         conn.execute_batch(workbenches::TABLE).map_err(|e| e.to_string())?;
-        let this = Self { conn: Mutex::new(conn), acc: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), failures: AtomicU64::new(0), usage: Mutex::new(Default::default()), hidden: Mutex::new(Hidden::default()) };
+        let this = Self { conn: Mutex::new(conn), acc: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), failures: AtomicU64::new(0), usage: Mutex::new(Default::default()), turns: Mutex::new(Default::default()), hidden: Mutex::new(Hidden::default()) };
         // Until a store is attached the memory keeps its own set, so the flags still work and persist.
         let own = Hidden::default();
         this.attach_hidden(&own);
@@ -680,6 +686,7 @@ impl Memory {
         if self.hidden.lock().unwrap().is_deleted(&e.session_id) { return; }
         // Token counts are buffered for the usage ledger (idempotent by call identity); a failure is counted and never stops the event path.
         let mut usage_ok = self.usage_from_event(e);
+        let inference;
         let jobs: Vec<(String, Acc, &'static str, Option<u64>, u64)> = {
             let mut map = self.acc.lock().unwrap();
             if !map.contains_key(&e.session_id) && map.len() >= MAX_TRACKED {
@@ -697,6 +704,7 @@ impl Memory {
             if crate::assistant::is_own_inference_event(e) {
                 acc.inference = true;
             }
+            inference = acc.inference;
             if let (Some(tool), Some(detail)) = (e.tool.as_deref(), e.detail.as_deref()) {
                 if let (Some(kind), Some((path, delta))) = (classify_file_tool(tool), split_detail_path(detail)) {
                     let touch = FileTouch { path: clean(path, 260), kind: kind.into(), delta: delta.map(|d| clean(d, 24)) };
@@ -739,6 +747,7 @@ impl Memory {
         }
         // The same flush points write the buffered token rows, in one transaction.
         if matches!(e.kind, Kind::TurnEnd | Kind::SessionEnd) { usage_ok &= self.usage_flush(); }
+        usage_ok &= self.benchmark_event(e, inference);
         if !usage_ok { self.failures.fetch_add(1, Ordering::Relaxed); }
     }
 
@@ -1353,8 +1362,8 @@ impl Memory {
     /// Wipes derived tool evidence, project/session memory, AETHER turns (the legacy `aether_turns` and every named conversation), the
     /// recorded missions, live counters, and live test runs and notes.
     /// The audit log of supervised actions is a record of what the user authorized: it is never wiped here. Neither are
-    /// `usage_ledger` and `budgets`: accounting and the user's caps survive a memory reset (like `api_spend`); one
-    /// agent's rows go only with `delete_agent`.
+    /// `usage_ledger`, `response_benchmarks` and `budgets`: accounting, measurements and the user's caps survive a memory
+    /// reset (like `api_spend`); one agent's rows go only with `delete_agent`.
     pub fn clear(&self) -> Result<(), String> {
         self.acc.lock().unwrap().clear();
         let mut conn = self.conn.lock().unwrap();
