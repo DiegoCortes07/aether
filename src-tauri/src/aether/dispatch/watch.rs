@@ -39,6 +39,13 @@ impl Settled {
 }
 
 pub(in crate::aether) const STOPPED_BY_USER: &str = "la detuviste tú";
+pub(super) const HALTED: &str = "vigilancia detenida por «parar todo»";
+pub(super) const LOST: &str = "vigilancia interrumpida: sin conexión con las terminales";
+
+/// Whether a mission's bad end says nothing of its work: the user stopped its agent, or only its watch ended.
+pub(in crate::aether) fn inconclusive(why: &str) -> bool {
+    why.starts_with(STOPPED_BY_USER) || why == HALTED || why == LOST || why == Settled::TimedOut.describe()
+}
 
 pub(super) fn describe_user_stop(verdict: Option<&Settled>) -> String {
     match verdict {

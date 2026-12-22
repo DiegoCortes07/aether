@@ -191,7 +191,7 @@ fn below(path: &str, root: &str) -> bool {
     path.strip_prefix(root).and_then(|rest| rest.strip_prefix('/')).is_some_and(|rest| !rest.is_empty())
 }
 
-fn working(row: &SessionRow, now: u64) -> bool {
+pub(in crate::aether) fn working(row: &SessionRow, now: u64) -> bool {
     !row.ended && matches!(row.state, "working" | "running-tool" | "waiting-permission") && now.saturating_sub(row.last_ts) <= assistant::LIVE_WINDOW_MS
 }
 

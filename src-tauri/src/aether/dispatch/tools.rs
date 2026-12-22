@@ -485,7 +485,7 @@ pub(in crate::aether) fn request_needs_handoff(text: &str, task: &str) -> bool {
 
 /// Use the same current screen as first-task delivery. A transcript can retain an
 /// answered question or omit a dialog that is still on screen.
-fn host_waiting(term: &dyn crate::assistant::actions::Terminals, host: &SessionInfo, waiting: &[String]) -> bool {
+pub(in crate::aether) fn host_waiting(term: &dyn crate::assistant::actions::Terminals, host: &SessionInfo, waiting: &[String]) -> bool {
     if !host.alive { return false; }
     crate::assistant::actions::targets(std::slice::from_ref(host)).into_iter().any(|t| t.owner.is_some_and(|o| waiting.contains(&o.session_id)))
         || match term.screen(&host.id) {
@@ -1011,7 +1011,7 @@ impl Aether {
             let verdict = loop {
                 // "parar todo" ends the watch; the mission stays on disk and mission_status still reads it.
                 if epoch.load(Ordering::SeqCst) != born {
-                    let why = "vigilancia detenida por «parar todo»";
+                    let why = watch::HALTED;
                     card.warning = Some(why.into());
                     publish_card(&card, &mut last_card);
                     settle_as(why.into(), true, None);
@@ -1020,7 +1020,7 @@ impl Aether {
                 }
                 std::thread::sleep(poll);
                 let Some(term) = assistant.terminals() else {
-                    let why = "vigilancia interrumpida: sin conexión con las terminales";
+                    let why = watch::LOST;
                     card.warning = Some(why.into());
                     publish_card(&card, &mut last_card);
                     settle_as(why.into(), true, None);

@@ -737,7 +737,7 @@ pidió, recompila. Nunca hace push.
 | `wait_for` | Trabajo que debe terminar antes y que no se integra. Puede ser de otro repositorio. |
 | `repo`, `base` | Solo hacen falta si no se deducen de las misiones conocidas. |
 | `strategy`, `verify`, `rebuild` | Como en `worktrees_integrate_apply`. `verify` es `full` si no se dice otra cosa. |
-| `mode` | `confirm_when_ready` (predeterminado): pregunta cuando el lote esté listo. `preauthorized`: pregunta una vez, al programarlo, y luego integra sin volver a hacerlo. |
+| `mode` | `confirm_when_ready` (predeterminado): pregunta cuando el lote esté listo, y esa pregunta caduca en un minuto. `preauthorized`: pregunta una vez, al programarlo, y luego integra sin volver a hacerlo. |
 
 - **Lo que se integra son ramas.** Da igual si su misión es de otra sesión de AETHER, si la
   detuviste o si no la lanzó AETHER.
@@ -749,8 +749,28 @@ pidió, recompila. Nunca hace push.
 - **La tarjeta avisa** de lo que hoy impediría integrar: base con cambios, verificación sin
   configurar, conflictos previstos o falta de pasos de compilación. Es un aviso, no un rechazo.
 
-Si llegado el momento algo falla, hay conflictos o queda trabajo sin commitear, AETHER se
-detiene sin tocar Git y dice el motivo. `list_scheduled_integrations` muestra las
+#### Cuándo da por terminado a un agente
+
+Cada 20 segundos mira su terminal, su sesión y su worktree, también los de agentes que lanzó
+otra sesión de AETHER:
+
+| Lo que ve | Qué hace |
+|---|---|
+| La terminal o la sesión siguen activas, o quedan subagentes o procesos en segundo plano | Espera. |
+| Te hizo una pregunta, o se cortó por un error después de programar el lote (por ejemplo, por límite de uso) | Espera y te avisa una vez. |
+| 2 minutos en silencio, con cambios sin commitear o un merge a medias | Espera el commit. A los 10 minutos te avisa una vez. |
+| 2 minutos en silencio y todo en su rama, o ya no hay agente | Terminó. |
+| No puede leer las terminales | Espera. A los 10 minutos te avisa una vez. |
+
+- **Una operación a la vez.** Si hay otra en curso en el repositorio, o una pregunta abierta en
+  el chat, el lote espera su turno.
+- **Lo que ya no hace falta, queda fuera.** Una rama que entretanto se integró por otra vía, o
+  que acabó sin commits, sale del lote y se dice.
+- **`preauthorized` vuelve a preguntar** solo si, después de programarlo, un agente se cerró a
+  medio trabajo o terminó con `RAMA LISTA PARA INTEGRAR: no`, o si se alcanzó un tope de gasto.
+
+Si llegado el momento algo falla, hay conflictos o queda trabajo sin commitear y nadie que lo
+termine, AETHER se detiene sin tocar Git y dice el motivo. `list_scheduled_integrations` muestra las
 integraciones programadas y a quién esperan; `cancel_scheduled_integration` las cancela.
 
 ### Herramientas disponibles

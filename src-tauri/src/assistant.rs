@@ -12,6 +12,7 @@ pub mod models;
 pub(crate) mod model_name;
 pub(crate) mod benchmarks;
 pub mod usage;
+pub(crate) mod waits;
 pub mod pricing;
 pub(crate) mod discovery;
 pub(crate) mod registry;

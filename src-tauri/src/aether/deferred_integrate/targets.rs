@@ -9,6 +9,7 @@ use crate::assistant::{clean, redact};
 use crate::persistence::MissionBrief;
 use aether_worktrees::{git, integrate, status};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Branches a refusal lists before saying how many more there are.
@@ -187,11 +188,11 @@ impl Book {
     /// The entry of `branch`, tied to its mission when one is known.
     fn expected(&self, branch: &str, branches: &[String]) -> Expected {
         if let Some(m) = self.0.iter().find(|m| m.branch == branch) {
-            return Expected { mission: m.id.clone(), slug: m.slug.clone(), branch: branch.to_owned(), worktree: m.worktree.clone() };
+            return Expected { mission: m.id.clone(), slug: m.slug.clone(), branch: branch.to_owned(), worktree: m.worktree.clone(), tip: None };
         }
         // Said by its slug only while no other branch answers to it.
         let slug = mission_parts(branch).map(|(slug, _)| slug).filter(|slug| branches.iter().filter(|b| short_for(slug, b)).count() == 1);
-        Expected { mission: String::new(), slug: slug.unwrap_or(branch).to_owned(), branch: branch.to_owned(), worktree: PathBuf::new() }
+        Expected { mission: String::new(), slug: slug.unwrap_or(branch).to_owned(), branch: branch.to_owned(), worktree: PathBuf::new(), tip: None }
     }
 
     /// The branches `names` stand for, each once.
@@ -214,7 +215,7 @@ impl Book {
         for name in names {
             self.refuse_discarded(name)?;
             let entry = match self.named(&name.text).next() {
-                Some(m) => Expected { mission: m.id.clone(), slug: m.slug.clone(), branch: m.branch.clone(), worktree: m.worktree.clone() },
+                Some(m) => Expected { mission: m.id.clone(), slug: m.slug.clone(), branch: m.branch.clone(), worktree: m.worktree.clone(), tip: None },
                 None => self.batch(dir, std::slice::from_ref(name), branches)?.remove(0),
             };
             let same = |e: &Expected| if entry.branch.is_empty() { e.mission == entry.mission } else { e.branch == entry.branch };
@@ -229,10 +230,21 @@ impl Book {
     }
 }
 
+/// Local branches and the commit each one is at.
+pub(super) type Tips = BTreeMap<String, String>;
+
 /// The local branches of the repository at `dir`.
-pub(super) fn local_branches(dir: &Path) -> Result<Vec<String>, String> {
-    let refs = git::stdout_of(dir, &["for-each-ref", "--format=%(refname)", "refs/heads"])?;
-    Ok(refs.lines().filter_map(|line| line.trim().strip_prefix("refs/heads/")).map(str::to_owned).collect())
+pub(super) fn tips(dir: &Path) -> Result<Tips, String> {
+    let refs = git::stdout_of(dir, &["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads"])?;
+    Ok(refs.lines().filter_map(|line| {
+        let (tip, name) = line.trim().split_once(' ')?;
+        Some((name.strip_prefix("refs/heads/")?.to_owned(), tip.to_owned()))
+    }).collect())
+}
+
+/// Whether branch `base` already holds `commit`.
+pub(super) fn in_base(repo: &Path, base: &str, commit: &str) -> bool {
+    git::run(repo, ["merge-base", "--is-ancestor", commit, &format!("refs/heads/{base}")]).is_ok_and(|out| out.success())
 }
 
 /// «; por integrar: a, b» with the branches that hold commits the base lacks, or nothing when it cannot be told.
@@ -283,6 +295,7 @@ pub(super) fn select(plan: &integrate::Plan, candidates: Vec<Expected>, named: b
         let Some(entry) = plan.entries.iter().find(|e| e.branch.as_deref() == Some(item.branch.as_str())) else { continue };
         // Git knows where the branch is checked out now, whatever a mission recorded.
         item.worktree = entry.worktree.clone().unwrap_or_default();
+        item.tip = entry.head.clone();
         let said = |why: &str| format!("«{}»: {}", clean(&item.slug, 80), clean(&redact(why), 300));
         match fit(plan, entry, busy(&item))? {
             Fit::In => selection.items.push(item),

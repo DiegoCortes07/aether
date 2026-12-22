@@ -11,8 +11,11 @@ use crate::assistant::{base_name, clean, norm, redact};
 use aether_worktrees::{base, config, integrate, status};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+mod awaiting;
 mod targets;
 #[cfg(test)]
 mod tests;
@@ -58,6 +61,8 @@ pub(in crate::aether) struct Expected {
     pub branch: String,
     /// Where it is checked out; empty when it is nowhere.
     pub worktree: PathBuf,
+    /// Its last commit seen: it tells a branch that was integrated and deleted meanwhile from one that was lost.
+    pub tip: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,8 +107,10 @@ pub(in crate::aether) struct DeferredIntegration {
     pub missions: Vec<Expected>,
     /// Work that must finish first and is not integrated.
     pub wait_for: Vec<Expected>,
-    /// Who it still waits for, by name, as last looked at.
+    /// Who it still waits for, and why when it is more than working, as last looked at.
     pub waiting_on: Vec<String>,
+    /// What was already said in the chat about whom it waits for.
+    pub told: Vec<String>,
     pub strategy: config::Strategy,
     pub verify: integrate::VerifyChoice,
     pub rebuild: bool,
@@ -137,6 +144,7 @@ impl DeferredIntegration {
             missions,
             wait_for: Vec::new(),
             waiting_on: Vec::new(),
+            told: Vec::new(),
             strategy,
             verify: integrate::VerifyChoice::default(),
             rebuild: false,
@@ -272,6 +280,10 @@ fn folder_key(path: &Path) -> String {
 pub(in crate::aether) struct Schedules {
     items: Arc<Mutex<Vec<DeferredIntegration>>>,
     tick_lock: Arc<Mutex<()>>,
+    /// Whether a look-out runs. It changes only with `items` locked, so what is added while one ends gets another.
+    lookout: Arc<AtomicBool>,
+    /// Since when the terminals cannot be read; 0 while they can.
+    unseen_since: Arc<AtomicU64>,
 }
 
 #[allow(dead_code)]
@@ -311,11 +323,43 @@ impl Schedules {
         true
     }
 
-    /// Notes who a waiting schedule still waits for.
-    fn waits_on(&self, id: &str, names: Vec<String>) {
-        if let Some(item) = self.items.lock().unwrap().iter_mut().find(|x| x.id == id && x.status.is_waiting()) {
-            item.waiting_on = names;
+    /// Notes what a look at a waiting schedule found: who it waits for and the commit each of its branches is at.
+    fn looked(&self, id: &str, waiting_on: Vec<String>, tips: &targets::Tips) {
+        let mut items = self.items.lock().unwrap();
+        let Some(item) = items.iter_mut().find(|x| x.id == id && x.status.is_waiting()) else { return };
+        item.waiting_on = waiting_on;
+        for expected in &mut item.missions {
+            if let Some(tip) = tips.get(&expected.branch) { expected.tip = Some(tip.clone()); }
         }
+    }
+
+    /// How long the terminals have been unreadable, told whether they are now.
+    fn unseen_ms(&self, unseen: bool) -> u64 {
+        let now = crate::collector::now_ms();
+        if !unseen { self.unseen_since.store(0, Ordering::SeqCst); return 0; }
+        now.saturating_sub(self.unseen_since.compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst).map_or_else(|since| since, |_| now))
+    }
+
+    /// Whether `key` had not been said of a waiting schedule yet; from now on it has.
+    fn first_time(&self, id: &str, key: String) -> bool {
+        let mut items = self.items.lock().unwrap();
+        let Some(item) = items.iter_mut().find(|x| x.id == id && x.status.is_waiting() && !x.told.contains(&key)) else { return false };
+        item.told.push(key);
+        true
+    }
+
+    /// Whether the caller has to start a look-out: something waits and none runs.
+    fn begin_lookout(&self) -> bool {
+        let items = self.items.lock().unwrap();
+        items.iter().any(|x| x.status.is_waiting()) && !self.lookout.swap(true, Ordering::SeqCst)
+    }
+
+    /// Whether the look-out that asks goes on; it ends when nothing waits.
+    fn keep_lookout(&self) -> bool {
+        let items = self.items.lock().unwrap();
+        let waiting = items.iter().any(|x| x.status.is_waiting());
+        if !waiting { self.lookout.store(false, Ordering::SeqCst); }
+        waiting
     }
 
     /// Says how a claimed schedule (moved out of `Waiting` by `transition` before it acted) ended up. Only a
@@ -381,7 +425,7 @@ fn failed_before(mission: &Mission, item: &DeferredIntegration) -> bool {
 }
 
 /// What the missions of this run say about `item`. A branch without one (nobody launched it from here, or an earlier run
-/// did) holds nothing up.
+/// did) holds nothing up, and neither does a watch that ended before the work: what is seen of them does (`awaiting`).
 pub(in crate::aether) fn decide(item: &DeferredIntegration, missions: &[Mission]) -> Decision {
     let mut pending = Vec::new();
     for expected in item.awaited() {
@@ -392,7 +436,7 @@ pub(in crate::aether) fn decide(item: &DeferredIntegration, missions: &[Mission]
                 expected.slug, expected.mission
             ));
         }
-        if let Some(err) = found.failed.as_ref().filter(|_| !failed_before(found, item)) {
+        if let Some(err) = found.failed.as_ref().filter(|why| !failed_before(found, item) && !watch::inconclusive(why)) {
             return Decision::Block(format!(
                 "la misión «{}» ({}) terminó con error: {err}",
                 expected.slug, expected.mission
@@ -636,6 +680,28 @@ pub(in crate::aether) fn prepare(
     Ok(Prepared { op, danger, conflicts })
 }
 
+/// What of a due batch is still to be integrated and, said one by one, what no longer is: gone in by other means
+/// meanwhile, or finished without commits. Work left uncommitted stays in, to be refused with its reason.
+fn leave_out(item: &DeferredIntegration, tips: &targets::Tips) -> (DeferredIntegration, Vec<String>) {
+    let mut left = item.clone();
+    let mut out = Vec::new();
+    // Not even one branch is git failing to list them: preparing the batch says why.
+    if tips.is_empty() { return (left, out); }
+    left.missions.retain(|m| {
+        let now = tips.get(&m.branch);
+        if !now.or(m.tip.as_ref()).is_some_and(|tip| targets::in_base(&item.repo, &item.base, tip)) { return true; }
+        let why = match now {
+            None => "ya no existe y su último commit ya está en",
+            // Its card still offers to clean it up.
+            Some(_) if item.mode == Mode::ConfirmWhenReady || !awaiting::settled(m) => return true,
+            Some(_) => "sin commits por delante de",
+        };
+        out.push(format!("«{}» ({why} «{}»)", clean(&m.slug, 80), clean(&item.base, 80)));
+        false
+    });
+    (left, out)
+}
+
 /// What a blocked schedule offers besides the reason: a review of what stopped it.
 const REVIEW: &str = " Revísalo con mission_status o worktrees_status y vuelve a programarla cuando esté lista.";
 
@@ -746,11 +812,20 @@ impl Aether {
         }
     }
 
-    fn spawn_tick_if_settled(&self, item: &DeferredIntegration) {
-        let missions = self.missions.lock().unwrap().clone();
-        if !matches!(decide(item, &missions), Decision::Wait(_)) {
-            self.spawn_scheduled_tick();
-        }
+    /// Looks at the waiting integrations now and then, on one thread, for as long as there are any: that an agent has
+    /// finished is something to be seen, not something it says.
+    pub(in crate::aether) fn look_out(&self) {
+        let Some(me) = self.me.get().cloned() else { return };
+        if !self.scheduled.begin_lookout() { return; }
+        // Six looks per silence that counts as quiet: one every 20 s.
+        let pause = Duration::from_millis((self.settle.lock().unwrap().idle_ms / 6).clamp(10, 20_000));
+        let started = std::thread::Builder::new().name("aether-lookout".into()).spawn(move || loop {
+            std::thread::sleep(pause);
+            let Some(me) = me.upgrade() else { return };
+            if !me.scheduled.keep_lookout() { return; }
+            me.integrations_tick();
+        });
+        if started.is_err() { self.scheduled.lookout.store(false, Ordering::SeqCst); }
     }
 
     /// Reads the call and checks the batch it asks for, changing nothing: the schedule, and what else to say about it.
@@ -773,7 +848,7 @@ impl Aether {
         let dir = self.git_folder_allowed(&repo.to_string_lossy())?;
         self.mission_repo_allowed(&dir)?;
 
-        let branches = targets::local_branches(&dir)?;
+        let branches: Vec<String> = targets::tips(&dir)?.into_keys().collect();
         let batch = book.batch(&dir, &names, &branches)?;
         let base = call.text("base");
         let plan = integrate::plan(
@@ -789,10 +864,11 @@ impl Aether {
                 discard_ignored: false,
             },
         )?;
-        let running = |e: &Expected| missions.iter().any(|m| m.request.id == e.mission && m.settled.is_none() && !m.discarded);
+        let sight = self.sight();
+        let busy = |e: &Expected| awaiting::busy(e, &missions, sight.as_ref());
         let named = !batch.is_empty();
         let candidates = if named { batch } else { book.every(&plan, &branches) };
-        let selection = targets::select(&plan, candidates, named, mode, &running)?;
+        let selection = targets::select(&plan, candidates, named, mode, &busy)?;
 
         let mut item = DeferredIntegration::new(
             plan.checkout.clone(),
@@ -808,9 +884,7 @@ impl Aether {
             item.rebuild_steps = worktree_tools::rebuild_commands(&plan)?;
         }
         item.mode = mode;
-        if let Decision::Wait(names) = decide(&item, &missions) {
-            item.waiting_on = names;
-        }
+        item.waiting_on = awaiting::holding(&item, &missions, sight.as_ref().ok_or(0)).iter().map(awaiting::Holding::label).collect();
 
         let mut notes = Vec::new();
         if !selection.out.is_empty() {
@@ -822,6 +896,9 @@ impl Aether {
                 notes.push(format!("«{}» terminó con error ({why}): entra lo que dejó en su rama.", m.request.plan.slug));
             }
         }
+        if let Some(sight) = &sight {
+            notes.extend(awaiting::known_not_ready(&item, &missions, sight));
+        }
         notes.extend(warnings(&*self.runner, &plan, &item));
         Ok((item, notes))
     }
@@ -832,7 +909,10 @@ impl Aether {
             return Err(format!("ya hay {MAX_KEPT} integraciones diferidas en espera; cancela alguna antes de programar otra"));
         }
         self.scheduled.add(item.clone());
-        self.spawn_tick_if_settled(item);
+        if item.waiting_on.is_empty() {
+            self.spawn_scheduled_tick();
+        }
+        self.look_out();
         Ok(())
     }
 
@@ -980,21 +1060,27 @@ impl Aether {
         Aether::emit_background_notice(&engine, &self.sink, conversation.as_deref(), text);
     }
 
-    /// Evaluates every waiting deferred integration. Must never be called while holding `self.turn`.
+    /// Advances everything that waits for a mission to settle. Must never be called while holding `self.turn`.
     pub(in crate::aether) fn scheduled_tick(&self) {
-        // C4: the pipelines advance on the same settle signal, before the early return for «nothing deferred».
+        // C4: the pipelines advance on the same settle signal, whether or not an integration waits.
         self.pipeline_tick();
         self.workbench_tick();
+        self.integrations_tick();
+    }
+
+    /// Looks at every waiting deferred integration. Must never be called while holding `self.turn`.
+    fn integrations_tick(&self) {
         let _guard = self.scheduled.tick_lock.lock().unwrap();
         let waiting = self.scheduled.waiting();
         if waiting.is_empty() {
             return;
         }
         let missions = self.missions.lock().unwrap().clone();
+        let sight = self.sight();
+        let unseen_ms = self.scheduled.unseen_ms(sight.is_none());
 
         for item in waiting {
             match decide(&item, &missions) {
-                Decision::Wait(names) => self.scheduled.waits_on(&item.id, names),
                 Decision::Cancel(why) => {
                     if self.scheduled.transition(&item.id, Status::Cancelled(why.clone())) {
                         self.say_deferred(format!(
@@ -1003,101 +1089,91 @@ impl Aether {
                         ));
                     }
                 }
-                Decision::Block(why) => {
-                    if self.scheduled.transition(&item.id, Status::Blocked(why.clone())) {
-                        self.say_deferred(format!(
-                            "Integración diferida {} bloqueada: {why}. No toqué Git.{REVIEW}",
-                            item.id
-                        ));
-                    }
-                }
-                Decision::Due => {
-                    let prepared = match prepare(&*self.runner, &item) {
-                        Ok(p) => p,
-                        Err(why) => {
-                            if self.scheduled.transition(&item.id, Status::Blocked(why.clone())) {
-                                self.say_deferred(format!(
-                                    "Integración diferida {} bloqueada: {why}. No toqué Git.{REVIEW}",
-                                    item.id
-                                ));
-                            }
-                            continue;
-                        }
-                    };
-
-                    // C3: a preauthorized integration is an automatic launch; with a cap reached it asks like a confirmed one.
-                    let budget = self.budget_gate(&item.repo, true);
-                    let mode = if item.mode == Mode::Preauthorized && budget.exceeded.is_some() { Mode::ConfirmWhenReady } else { item.mode };
-                    let budget_note = [budget.exceeded.clone(), budget.notes.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n");
-                    match mode {
-                        Mode::ConfirmWhenReady => {
-                            let conflict_note = format_conflict_notice(&prepared.conflicts);
-                            let summary = prepared.op.summary();
-                            let all_branches = prepared.op.request.all_branches;
-                            let _turn = self.turn.lock().unwrap();
-                            let has_pending = self.pending.lock().unwrap().is_some();
-                            // Claimed before the card: a cancel that landed while it prepared wins.
-                            if !self.scheduled.transition(&item.id, Status::Ready(summary.clone())) {
-                                continue;
-                            }
-                            if !has_pending {
-                                let outcome = self.ask_op_noted(
-                                    Op::IntegrateWorktrees(Box::new(prepared.op)),
-                                    prepared.danger,
-                                    (item.mode == Mode::Preauthorized && !budget_note.is_empty()).then(|| budget_note.clone()),
-                                );
-                                let question = match outcome {
-                                    ToolOutcome::Ask(q) => q,
-                                    ToolOutcome::Result(r) => r,
-                                };
-                                self.say_deferred(format!(
-                                    "Integración diferida {} lista.{conflict_note}\n{question}",
-                                    item.id
-                                ));
-                            } else {
-                                let args_hint = json!({
-                                    "folder": redact(&item.repo.to_string_lossy()),
-                                    "base": item.base,
-                                    "strategy": strategy_token(item.strategy),
-                                    "verify": item.verify.token(),
-                                    "only": item.branches(),
-                                    "all_branches": all_branches,
-                                    "rebuild": item.rebuild,
-                                });
-                                self.say_deferred(format!(
-                                    "Integración diferida {} lista, pero ya hay otra confirmación pendiente (no la reemplazo). Plan: {summary}.{conflict_note} Puedes ejecutarla con worktrees_integrate_apply {args_hint}. No toqué Git.",
-                                    item.id
-                                ));
-                            }
-                        }
-                        Mode::Preauthorized => {
-                            // Claimed before anything runs: a cancel or «parar todo» that landed while it prepared
-                            // wins, and one that lands after finds it started.
-                            if !self.scheduled.transition(&item.id, Status::Started("iniciando la integración".into())) {
-                                continue;
-                            }
-                            let mut ran = false;
-                            let msg = self.start_background(
-                                Op::IntegrateWorktrees(Box::new(prepared.op)),
-                                &mut ran,
-                            );
-                            if ran {
-                                self.scheduled.revise(&item.id, Status::Started(msg.clone()));
-                                self.say_deferred(format!(
-                                    "Integración preautorizada {} iniciada. {msg} No haré push: publicarlo sigue siendo publish_branches con su confirmación aparte.",
-                                    item.id
-                                ));
-                            } else {
-                                self.scheduled.revise(&item.id, Status::Blocked(msg.clone()));
-                                self.say_deferred(format!(
-                                    "Integración preautorizada {} bloqueada: {msg}. No toqué Git.{REVIEW}",
-                                    item.id
-                                ));
-                            }
-                        }
+                Decision::Block(why) => self.block_deferred(&item, &why),
+                Decision::Wait(_) | Decision::Due => {
+                    let holding = awaiting::holding(&item, &missions, sight.as_ref().ok_or(unseen_ms));
+                    let tips = targets::tips(&item.repo).unwrap_or_default();
+                    self.scheduled.looked(&item.id, holding.iter().map(awaiting::Holding::label).collect(), &tips);
+                    self.tell_holding(&item, &holding);
+                    if let Some(sight) = sight.as_ref().filter(|_| holding.is_empty()) {
+                        self.integrate_due(&item, &tips, awaiting::doubts(&item, &missions, sight));
                     }
                 }
             }
+        }
+    }
+
+    fn block_deferred(&self, item: &DeferredIntegration, why: &str) {
+        if self.scheduled.transition(&item.id, Status::Blocked(why.to_owned())) {
+            self.say_deferred(format!("Integración diferida {} bloqueada: {why}. No toqué Git.{REVIEW}", item.id));
+        }
+    }
+
+    /// Integrates a batch nobody works on any more, or asks for it when it has to be confirmed or there is something in
+    /// it the user should decide (`doubts`).
+    fn integrate_due(&self, item: &DeferredIntegration, tips: &targets::Tips, doubts: Vec<String>) {
+        let wait = |why: &str| self.scheduled.looked(&item.id, vec![why.to_owned()], tips);
+        // One operation at a time per repository: this one goes after the one that runs there.
+        if self.background.available(&item.repo.to_string_lossy(), crate::collector::now_ms()).is_err() {
+            return wait("la operación en curso en el repositorio");
+        }
+        let (left, out) = leave_out(item, tips);
+        if left.missions.is_empty() {
+            let why = format!("no queda nada por integrar: {}", out.join("; "));
+            if self.scheduled.transition(&item.id, Status::Cancelled(why.clone())) {
+                let rebuild = if item.rebuild { " ni recompilé" } else { "" };
+                self.say_deferred(format!("Integración diferida {}: {why}. No toqué Git{rebuild}.", item.id));
+            }
+            return;
+        }
+        let prepared = match prepare(&*self.runner, &left) {
+            Ok(prepared) => prepared,
+            Err(why) => return self.block_deferred(item, &why),
+        };
+        let out = (!out.is_empty()).then(|| format!("Fuera: {}.", out.join("; ")));
+        // C3: a preauthorized integration is an automatic launch; with a cap reached it asks like a confirmed one.
+        let budget = self.budget_gate(&item.repo, true);
+
+        if item.mode == Mode::ConfirmWhenReady || budget.exceeded.is_some() || !doubts.is_empty() {
+            let _turn = self.turn.lock().unwrap();
+            // An open question is not replaced: this one waits for its answer, or for it to expire.
+            if self.pending.lock().unwrap().as_ref().is_some_and(|open| open.expires_at() >= crate::collector::now_ms()) {
+                return wait("tu respuesta a otra pregunta");
+            }
+            // Claimed before the card: a cancel that landed while it prepared wins.
+            if !self.scheduled.transition(&item.id, Status::Ready(prepared.op.summary())) {
+                return;
+            }
+            let budget = [budget.exceeded, budget.notes].into_iter().flatten().filter(|_| item.mode == Mode::Preauthorized);
+            let notes: Vec<String> = doubts.into_iter().chain(budget).chain(out).collect();
+            let conflict_note = format_conflict_notice(&prepared.conflicts);
+            let outcome = self.ask_op_noted(
+                Op::IntegrateWorktrees(Box::new(prepared.op)),
+                prepared.danger,
+                (!notes.is_empty()).then(|| notes.join("\n")),
+            );
+            let (ToolOutcome::Ask(question) | ToolOutcome::Result(question)) = outcome;
+            self.say_deferred(format!("Integración diferida {} lista.{conflict_note}\n{question}", item.id));
+            return;
+        }
+
+        // Claimed before anything runs: a cancel or «parar todo» that landed while it prepared wins, and one that lands
+        // after finds it started.
+        if !self.scheduled.transition(&item.id, Status::Started("iniciando la integración".into())) {
+            return;
+        }
+        let mut ran = false;
+        let msg = self.start_background(Op::IntegrateWorktrees(Box::new(prepared.op)), &mut ran);
+        if ran {
+            self.scheduled.revise(&item.id, Status::Started(msg.clone()));
+            let out = out.map(|out| format!(" {out}")).unwrap_or_default();
+            self.say_deferred(format!(
+                "Integración preautorizada {} iniciada. {msg}{out} No haré push: publicarlo sigue siendo publish_branches con su confirmación aparte.",
+                item.id
+            ));
+        } else {
+            self.scheduled.revise(&item.id, Status::Blocked(msg.clone()));
+            self.say_deferred(format!("Integración preautorizada {} bloqueada: {msg}. No toqué Git.{REVIEW}", item.id));
         }
     }
 }

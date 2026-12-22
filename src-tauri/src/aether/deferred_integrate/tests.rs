@@ -7,6 +7,7 @@ use crate::aether::workspace::SystemRunner;
 use aether_worktrees::{config, integrate};
 use std::path::{Path, PathBuf};
 
+mod awaiting;
 mod batch;
 
 fn expected(id: &str, slug: &str, branch: &str, wt: &Path) -> Expected {
@@ -15,6 +16,7 @@ fn expected(id: &str, slug: &str, branch: &str, wt: &Path) -> Expected {
         slug: slug.into(),
         branch: branch.into(),
         worktree: wt.to_path_buf(),
+        tip: None,
     }
 }
 
@@ -198,7 +200,7 @@ fn an_end_from_before_the_batch_was_asked_for_does_not_stop_it() {
     let (repo, wt) = (Path::new("/tmp/repo"), Path::new("/tmp/wt1"));
     let item = sample_schedule(repo, vec![expected("m1", "uno", "aether/uno-1", wt)], Mode::Preauthorized);
     let mut m = mission("m1", "uno", "aether/uno-1", repo, wt);
-    m.settled = Some("la detuviste tú (la terminal terminó con código 1)".into());
+    m.settled = Some("el agente terminó (código 1)".into());
     m.failed = m.settled.clone();
     m.settled_ms = Some(item.created_ms);
     assert_eq!(decide(&item, &[m.clone()]), Decision::Due);
