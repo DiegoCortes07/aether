@@ -766,6 +766,9 @@ otra sesión de AETHER:
   el chat, el lote espera su turno.
 - **Lo que ya no hace falta, queda fuera.** Una rama que entretanto se integró por otra vía, o
   que acabó sin commits, sale del lote y se dice.
+- **Cerrar AETHER no cancela la espera.** Mientras está cerrado no integra nada; al abrirlo
+  sigue donde estaba. Un lote `preauthorized` te pide entonces otro «sí»: sin él, te
+  preguntará cuando esté listo.
 - **`preauthorized` vuelve a preguntar** solo si, después de programarlo, un agente se cerró a
   medio trabajo o terminó con `RAMA LISTA PARA INTEGRAR: no`, o si se alcanzó un tope de gasto.
 

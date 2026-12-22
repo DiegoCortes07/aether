@@ -1240,6 +1240,14 @@ pub(in crate::aether) mod tests {
     }
 
     pub(in crate::aether) fn harness(replies: &[&str], root: &Path) -> Harness {
+        let memory = Arc::new(Memory::open_in_memory().unwrap());
+        memory.set_settings(&crate::persistence::AutonomySettings::default(), 1).unwrap();
+        memory.aether_add_root(&root.to_string_lossy(), 2).unwrap();
+        harness_over(replies, memory)
+    }
+
+    /// An engine over a database that another one may have used.
+    pub(in crate::aether) fn harness_over(replies: &[&str], memory: Arc<Memory>) -> Harness {
         let store = Arc::new(EventStore::new(100));
         let script = Arc::new(Script {
             replies: Mutex::new(replies.iter().map(|s| (*s).to_owned()).collect()),
@@ -1251,9 +1259,6 @@ pub(in crate::aether) mod tests {
             Limits::default(),
         ));
         assistant.set_terminals(Arc::new(NoTerminals));
-        let memory = Arc::new(Memory::open_in_memory().unwrap());
-        memory.set_settings(&crate::persistence::AutonomySettings::default(), 1).unwrap();
-        memory.aether_add_root(&root.to_string_lossy(), 2).unwrap();
         assistant.set_memory(Arc::clone(&memory));
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&events);

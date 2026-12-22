@@ -2153,6 +2153,7 @@ impl Aether {
     /// fixture can still take `Arc::get_mut` and calls it only when it needs those threads.
     pub(crate) fn attach(self: &Arc<Self>) {
         let _ = self.me.set(Arc::downgrade(self));
+        self.look_out();
     }
 
     /// The engine as an `Arc`, once `attach`ed and while it is alive.
@@ -2169,6 +2170,8 @@ impl Aether {
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
         engine.recover_workbenches();
+        // An integration that waited goes on waiting; one allowed to act alone needs a new yes for that.
+        engine.recover_schedules();
         engine
     }
 
