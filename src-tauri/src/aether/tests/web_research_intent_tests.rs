@@ -95,7 +95,7 @@ fn web_research_intent_from_ordinary_chat_uses_only_current_text_and_renders_tec
     assert!(prompts[0].contains(research::INTENT_CATALOGUE));
     assert!(calls.lock().unwrap().is_empty());
     let reply = r.aether.say("sí").unwrap().reply;
-    assert!(reply.starts_with("Node.js 24.2.1 es la versión citada."), "{reply}");
+    assert!(reply.starts_with("Busqué «qué cambió en Node.js» con Exa y leí extractos de 1 fuente.\n\nNode.js 24.2.1 es la versión citada."), "{reply}");
     assert!(reply.contains("publicación: 2026-12-01; consulta: 2027-01-02"), "{reply}");
     assert!(reply.contains("https://nodejs.org/en/blog/release/"), "{reply}");
     assert_eq!(calls.lock().unwrap().as_slice(), [QUERY]);

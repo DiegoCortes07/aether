@@ -320,7 +320,7 @@ fn broken_envelope(response: &str) -> bool {
 
 /// The text of the `"say"` string of a broken envelope, tolerating unescaped inner quotes and raw newlines while still
 /// requiring the string's closing quote (so a reply cut mid-sentence is retried instead of shown truncated).
-fn lenient_say(response: &str) -> Option<String> {
+pub(super) fn lenient_say(response: &str) -> Option<String> {
     let at = response.find("\"say\"")? + "\"say\"".len();
     let rest = response[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
     let chars: Vec<char> = rest.chars().collect();

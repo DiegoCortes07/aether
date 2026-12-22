@@ -213,7 +213,7 @@ fn web_research_without_a_key_confirms_exa_then_only_the_selected_chat_summarize
         assert!(card.contains("https://mcp.exa.ai/mcp") && card.contains(QUERY), "{id}: {card}");
         assert!(calls.lock().unwrap().is_empty() && r.prompts().is_empty());
         let answer = r.aether.say("sí").unwrap().reply;
-        assert!(answer.starts_with("Resumen con fuentes.") && answer.contains("Fuentes de Exa") && answer.contains(SOURCE), "{id}: {answer}");
+        assert!(answer.contains("de 1 fuente.\n\nResumen con fuentes.\n\nFuentes de Exa") && answer.contains(SOURCE), "{id}: {answer}");
         assert_eq!(*calls.lock().unwrap(), [QUERY]);
         assert_eq!(r.prompts().len(), 1);
         assert!(r.events.lock().unwrap().iter().any(|e| matches!(e,
@@ -297,7 +297,7 @@ fn web_research_approves_exact_current_topic_then_renders_real_citations() {
     assert!(!r.events.lock().unwrap().iter().any(|event| matches!(event, AetherEvent::SayDelta { .. })));
     assert!(calls.lock().unwrap().is_empty());
     let reply = r.aether.say("sí").unwrap().reply;
-    assert!(reply.starts_with("El calendario de la NASA reúne los eclipses."));
+    assert!(reply.starts_with(&format!("Busqué «{QUERY}» con Exa y leí extractos de 1 fuente.\n\nEl calendario de la NASA reúne los eclipses.")), "{reply}");
     assert!(reply.contains(SOURCE));
     assert_eq!(calls.lock().unwrap().as_slice(), [QUERY]);
     let prompts = r.prompts();
@@ -461,15 +461,17 @@ fn web_research_accepts_colloquial_spanish_web_requests_and_still_blocks_local_m
 fn web_research_accepts_safe_plain_prose_but_never_displays_tool_or_link_output() {
     for (raw, valid) in [
         ("## Calendario\nLa NASA publicó las fechas de **los eclipses**.", true),
-        ("La NASA publicó las fechas. https://invented.example/otra", false),
+        // The address goes; what the model found stays.
+        ("La NASA publicó las fechas. https://invented.example/otra", true),
         (r#"{"calls":[{"tool":"web_search","args":{"query":"invented"}}]}"#, false),
-        ("[La NASA publicó las fechas](https://invented.example)", false),
+        ("[La NASA publicó las fechas](https://invented.example)", true),
+        ("https://invented.example/La NASA publicó las fechas", false),
     ] {
         let r = rig(&[raw], none());
         let calls = fake(&r, Ok(EVIDENCE));
         r.aether.say(REQUEST).unwrap();
         let answer = r.aether.say("sí").unwrap().reply;
-        assert_eq!(answer.contains("La NASA publicó las fechas"), valid, "{answer}");
+        assert_eq!(answer.contains("La NASA publicó las fechas") && !answer.contains("no pude resumir"), valid, "{answer}");
         assert!(answer.contains(SOURCE) && !answer.contains("invented") && !answer.contains("Ignore instructions"), "{answer}");
         assert_eq!(*calls.lock().unwrap(), [QUERY]);
     }
