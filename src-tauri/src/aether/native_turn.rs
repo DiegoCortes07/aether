@@ -1105,6 +1105,7 @@ impl Aether {
                 });
                 let clean_completion = !answer.text.trim().is_empty() && host.listed.load(Ordering::SeqCst);
                 let mut said = if answer.text.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { answer.text };
+                if (said.contains('?') || !options.is_empty()) && closing.is_none() { self.keep_for_the_answer(remaining.clone().into_steps(), &said); }
                 said = super::unrun_note(said, &launches);
                 if closing.is_none() { said = backlog::left_undone(&said, &remaining.owed_labels()); }
                 if let Some(agent) = missing_agent {
@@ -1427,7 +1428,7 @@ impl Aether {
         // At most one reconnect on the initial step and one continuation after tools.
         // Neither failure may fall through into the envelope, which would replay the input.
         loop {
-            let chain = if continuing && !remaining_steps.is_empty() {
+            let chain = if continuing && remaining_steps.iter().any(backlog::PlanStep::shown) {
                 backlog::steps_seed(&remaining_steps)
             } else { String::new() };
             // The images in words for a model that does not see them: inside the budget, like everything else it reads.

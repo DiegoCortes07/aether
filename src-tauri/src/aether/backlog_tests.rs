@@ -437,3 +437,13 @@ fn genuine_chained_requests_with_colons_or_newlines_continue_splitting() {
         ["lee esto", "actualiza la doc", "corre los tests"]
     );
 }
+
+#[test]
+fn only_words_that_take_something_back_end_what_a_closed_question_left() {
+    for (message, ends) in [
+        ("solo el de app-web", true), ("olvida los otros", true), ("ya no los lances", true), ("nada más", true), ("no quiero los otros", true), ("only the first one", true),
+        ("otra vez", false), ("mejor que revisen la seguridad", false), ("con opus", false), ("no sé, pregúntame de nuevo", false), ("vuelve a consultar lo que te pedí", false),
+    ] {
+        assert_eq!(super::backlog::narrows(message), ends, "{message}");
+    }
+}

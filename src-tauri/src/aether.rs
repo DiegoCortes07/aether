@@ -691,6 +691,8 @@ pub struct Aether {
     /// What the reply that asked the open question left to do after it (`backlog.rs`): its later action calls and the
     /// actions its turn left refused.
     backlog: Mutex<Option<backlog::Backlog>>,
+    /// What a question closed by another message left, for when the same is asked again.
+    aside: Mutex<Option<backlog::Aside>>,
     /// Published labels, also while a running continuation owns the backlog instead of the waiting slot.
     live_tasks: Mutex<Vec<String>>,
     /// How the last questions closed (cancelled, denied, dropped, confirmed), for the model's next prompt.
@@ -2167,7 +2169,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), research_sessions: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), aside: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), research_sessions: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
@@ -3076,8 +3078,7 @@ impl Aether {
                 if let Some(token) = pending.action_token() { self.assistant.reject_action(token); }
                 pending.release_shared_images();
                 self.note_closed("se descartó porque el usuario escribió otra cosa en vez de «sí» o «no»", &pending);
-                // What waited behind the question goes with it: nothing queued runs, and the model reads what was left.
-                self.close_backlog();
+                self.set_backlog_aside(question.as_deref());
                 // Rebuild both plans, including their guards. The old question is no longer actionable.
                 if let Pending::Op { op: Op::Compare(pair), expires_at, .. } = &pending {
                     if !voice && now <= *expires_at && user == raw_user.trim() && !self.plan_mode() {
@@ -3096,7 +3097,7 @@ impl Aether {
                 // A «no» cancels the task it answers, not the ones queued behind it. If the question already
                 // expired, queued/dependent actions close while independent consultations remain answerable.
                 let expired = now > pending.expires_at();
-                backlog = if expired { self.take_backlog_on_expiry(question.as_deref()) } else { self.take_backlog(question.as_deref()) };
+                backlog = if expired { self.take_backlog_on_expiry(question.as_deref(), false) } else { self.take_backlog(question.as_deref()) };
                 let cancelled = if backlog.is_some() { pending.summary() } else { String::new() };
                 resolved = Some((false, expired, cancelled));
                 match &pending {
@@ -3125,7 +3126,7 @@ impl Aether {
                 // Take ownership before the action runs; a continuation may hand the remaining work to a new question.
                 // When a question expires, queued/dependent actions never auto-run (and are noted for the model),
                 // while independent consultations/questions still get answered after explaining the expiry.
-                backlog = if expired { self.take_backlog_on_expiry(question.as_deref()) } else { self.take_backlog(question.as_deref()) };
+                backlog = if expired { self.take_backlog_on_expiry(question.as_deref(), true) } else { self.take_backlog(question.as_deref()) };
                 let confirmed = if backlog.is_some() { pending.summary() } else { String::new() };
                 if let Pending::Op { op: op @ Op::WebSearch { .. }, expires_at, .. } = &pending {
                     if now <= *expires_at {
@@ -3303,8 +3304,7 @@ impl Aether {
     /// `user_limit`: the characters of the user's message and of its user turns every step carries (`user_chars` of the
     /// engine the turn started with).
     fn think(&self, user: &str, user_limit: usize, history: &[(String, String)], session_id: Option<&str>, engine: &crate::assistant::engine::EngineSnapshot, profile: Option<&str>, typed_research: Option<&str>, original: &str) -> Result<String, AssistantError> {
-        self.drop_backlog();
-        let steps = backlog::PlanTracker::from_request(user).into_steps();
+        let steps = self.plan_for(user);
         self.think_with_origin(user, user_limit, history, session_id, engine, profile, Vec::new(), steps, MAX_STEPS, false, None, typed_research, Some(original), backlog::ToolGate::Normal)
     }
 
@@ -3576,11 +3576,12 @@ impl Aether {
         // including continuations after confirmations so every provider keeps its native tools.
         // `None` means the resolved engine has no native runner (its CLI is not installed).
         if self.native_applies(engine, delegation_only, typed_research, synthesis_only, append_unverified_if_plain_say) {
+            let all_steps = plan_tracker.clone().into_steps();
             let turn = native_turn::NativeTurn {
                 user, original, user_limit, history, session_id, engine, profile, world: &world, digest: &digest, cut: &cut, deep,
                 terminals: &snapshot.terminals, results: &results, omitted, shortened,
                 research: typed_research.filter(|_| !seeded && results.is_empty()), sources: &mut sources, guests: &guests,
-                continuing, remaining_steps: plan_tracker.steps(), gate, max_steps,
+                continuing, remaining_steps: &all_steps, gate, max_steps,
             };
             if let Some(done) = self.native_branch(turn) { return done; }
         }
@@ -3877,6 +3878,7 @@ impl Aether {
                 let said = if said.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { said };
                 let said = unrun_note(said, &unrun);
                 let asks_back = said.contains('?') || !reply.choices().is_empty();
+                if asks_back && delegation_only.is_none() { self.keep_for_the_answer(plan_tracker.clone().into_steps(), &said); }
                 let said = backlog::left_undone(&said, &if (chain_nudged || continuing) && !asks_back { plan_tracker.labels() } else { plan_tracker.owed_labels() });
                 let named = unrun.iter().any(|(tool, _)| LAUNCH_TOOLS.contains(&tool.as_str()));
                 let said = if announced && !named { format!("{}\n\n{NOT_LAUNCHED}", said.trim_end()) } else { said };

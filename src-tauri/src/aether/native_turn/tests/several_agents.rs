@@ -74,6 +74,14 @@ impl Case {
     fn started(&self) -> Vec<String> {
         self.rig.host_log().iter().filter_map(|line| line.strip_prefix("spawn claude ")).map(|path| path.rsplit(['\\', '/']).next().unwrap().to_owned()).collect()
     }
+    /// More than a minute goes by before the open question gets its answer.
+    fn expire(&self) {
+        match self.rig.aether().pending.lock().unwrap().as_mut() {
+            Some(Pending::Action { expires_at, .. }) => *expires_at = 1,
+            Some(Pending::Selection(picker)) => picker.expires_at = 1,
+            _ => panic!("the start waits as an action or at its model picker"),
+        }
+    }
     fn cards(&self) -> usize { self.rig.sent().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count() }
     /// The project the open question is about, as the user reads it.
     fn asks_about(&self, reply: &str) -> Option<String> {
@@ -137,13 +145,34 @@ fn the_choice_of_model_of_each_agent_opens_after_the_yes_to_the_one_before() {
         c.rig.aether().enable_launch_selection();
         for project in PROJECTS { c.calls(vec![c.launch(project)]); }
         c.say(THREE);
-        for n in 1..=3 {
-            let choice = c.rig.aether().launch_selection().unwrap_or_else(|| panic!("native={}: agent {n} has no choice of its own", c.native));
-            c.rig.aether().choose_launch_model(&choice.id, "claude-opus-5-5").unwrap();
-            let reply = c.say("sí");
-            assert!(reply.starts_with(STARTED), "native={}: agent {n}: {reply}", c.native);
-        }
-        assert!(c.rig.aether().launch_selection().is_none());
+        choose_for_the_three(c);
+        c.over();
+    });
+}
+
+/// Each picker opens after the yes to the agent before it.
+fn choose_for_the_three(c: &Case) {
+    for n in 1..=3 {
+        let choice = c.rig.aether().launch_selection().unwrap_or_else(|| panic!("native={}: agent {n} has no choice of its own", c.native));
+        c.rig.aether().choose_launch_model(&choice.id, "claude-opus-5-5").unwrap();
+        let reply = c.say("sí");
+        assert!(reply.starts_with(STARTED), "native={}: agent {n}: {reply}", c.native);
+    }
+    assert!(c.rig.aether().launch_selection().is_none());
+}
+
+#[test]
+fn a_model_picker_that_ran_out_does_not_lose_the_other_agents() {
+    both(asks_first(), |c| {
+        c.rig.aether().enable_launch_selection();
+        c.calls(PROJECTS.iter().map(|project| c.launch(project)).collect());
+        c.say(THREE);
+        let choice = c.rig.aether().launch_selection().unwrap();
+        c.expire();
+        assert!(c.rig.aether().choose_launch_model(&choice.id, "claude-opus-5-5").is_err(), "its minute is over");
+        for project in PROJECTS { c.calls(vec![c.launch(project)]); }
+        c.say("otra vez");
+        choose_for_the_three(c);
         c.over();
     });
 }
@@ -207,10 +236,7 @@ fn a_stop_esc_an_expired_question_or_plan_mode_start_none_of_the_others() {
                 "stop" => c.rig.aether().stop_all(),
                 "esc" => { c.rig.aether().cancel_turn(); }
                 "plan" => c.rig.aether().set_plan_mode(true),
-                _ => match c.rig.aether().pending.lock().unwrap().as_mut() {
-                    Some(Pending::Action { expires_at, .. }) => *expires_at = 1,
-                    _ => panic!("the first start waits as an action"),
-                },
+                _ => c.expire(),
             }
             if end != "expired" { c.says("No hay nada pendiente."); }
             let late = c.say("sí");
@@ -289,6 +315,118 @@ fn two_orders_in_one_sentence_are_two_things_to_do() {
         assert!(c.rig.host_log().iter().any(|line| line == "kill n7"));
         c.over();
     });
+}
+
+/// 2026-12-22: the same question three times, and after the «sí» nobody answered what came after «y luego».
+#[test]
+fn a_question_asked_again_keeps_the_second_part_of_the_request() {
+    both(asks_first(), |c| {
+        for (id, project) in [("n1", "app-web"), ("n2", "app-movil")] { c.rig.open_agent(id, project); }
+        for _ in 0..3 { c.calls(vec![("stop_agent", json!({"target": "all"}))]); }
+        c.says("Sí, tienes la última versión.");
+        let first = c.say("mata todos los agentes, y luego dime si tengo la última versión compilada");
+        for _ in 0..2 {
+            assert_eq!(c.say("vuelve a consultar lo que te pedí"), first, "native={}", c.native);
+            assert_eq!(c.rig.aether().pending_tasks(), ["dime si tengo la última versión compilada"], "native={}", c.native);
+        }
+        assert!(!c.rig.host_log().iter().any(|line| line.starts_with("kill ")), "nothing runs before the yes");
+        let reply = c.say("sí");
+        assert!(reply.ends_with("Sí, tienes la última versión."), "native={}: {reply}", c.native);
+        assert_eq!(c.rig.host_log().iter().filter(|line| line.starts_with("kill ")).count(), 3, "the two of them and the one the host always has");
+        c.over();
+    });
+}
+
+#[test]
+fn an_agent_asked_about_again_in_other_words_goes_on_with_the_others() {
+    for (calls_at_once, words) in [(1, "mejor que revisen la seguridad"), (3, "mejor que revisen la seguridad"), (1, "late"), (3, "late")] {
+        both(asks_first(), |c| {
+            c.calls(PROJECTS[..calls_at_once].iter().map(|project| c.launch(project)).collect());
+            c.say(THREE);
+            let words = if words == "late" {
+                c.expire();
+                assert_eq!(c.say("sí"), "Pasó más de un minuto, así que no lo hice. Pídemelo otra vez.");
+                "hazlo otra vez"
+            } else { words };
+            for project in PROJECTS { c.calls(vec![c.launch_for(project, "revisa la seguridad")]); }
+            let again = c.say(words);
+            assert_eq!(accept(c, again, &PROJECTS), STARTED, "{calls_at_once} at once, {words}");
+            assert_eq!(c.started(), PROJECTS);
+            c.over();
+        });
+    }
+}
+
+#[test]
+fn a_change_halfway_goes_on_with_the_ones_left() {
+    both(asks_first(), |c| {
+        c.calls(vec![c.launch("app-web")]).calls(vec![c.launch("app-movil")]);
+        let first = c.say(THREE);
+        accept(c, first, &["app-web"]);
+        c.calls(vec![c.launch_for("app-movil", "revisa la seguridad")]).calls(vec![c.launch("app-datos")]);
+        let again = c.say("que ese revise la seguridad");
+        assert_eq!(accept(c, again, &PROJECTS[1..]), STARTED);
+        assert_eq!(c.started(), PROJECTS);
+        c.over();
+    });
+}
+
+#[test]
+fn a_pair_with_a_brief_each_comes_back_whole_after_another_message() {
+    both(asks_first(), |c| {
+        let [one, two] = ["revisar el login", "revisar los tests"].map(|task| c.launch_for("app-web", task));
+        c.calls(vec![one.clone()]).calls(vec![one]).calls(vec![two]);
+        let first = c.say("lanza 2 agentes: uno para revisar el login y otro para revisar los tests");
+        assert_eq!(c.say("otra vez"), first);
+        assert_eq!(c.rig.aether().pending_tasks(), ["Quedó pendiente iniciar el otro agente para revisar los tests."], "native={}", c.native);
+        let second = c.say("sí");
+        assert!(second.starts_with(STARTED) && second.contains("revisar los tests"), "native={}: {second}", c.native);
+        assert_eq!(c.say("sí"), STARTED);
+        assert_eq!(c.started(), ["app-web", "app-web"]);
+        c.over();
+    });
+}
+
+#[test]
+fn a_question_of_the_model_does_not_lose_the_rest_of_the_request() {
+    both(asks_first(), |c| {
+        c.says("¿Con qué modelo los lanzo?");
+        for project in PROJECTS { c.calls(vec![c.launch(project)]); }
+        c.say(THREE);
+        assert!(c.rig.aether().pending_tasks().is_empty(), "nothing is under way yet");
+        let first = c.say("con opus");
+        assert_eq!(accept(c, first, &PROJECTS), STARTED);
+        c.over();
+    });
+}
+
+/// What a closed question left comes back only for the same errand, while the user still wants it.
+#[test]
+fn what_a_closed_question_left_stays_closed_when_the_user_moves_on() {
+    for case in ["narrowed", "another order", "another errand", "esc", "stop", "plan", "too late"] {
+        both(asks_first(), |c| {
+            c.calls(PROJECTS.iter().map(|project| c.launch(project)).collect());
+            c.say(THREE);
+            let (words, project) = match case {
+                "narrowed" => ("solo en app-web, olvida los otros", "app-web"),
+                "another order" => ("mejor lanza un agente en app-web para los tests", "app-web"),
+                "another errand" => ("arregla el proyecto de las notas", "app-notas"),
+                "esc" => { c.rig.aether().cancel_turn(); ("otra vez", "app-web") }
+                "stop" => { c.rig.aether().stop_all(); ("otra vez", "app-web") }
+                "plan" => { for on in [true, false] { c.rig.aether().set_plan_mode(on); } ("otra vez", "app-web") }
+                _ => {
+                    for _ in 0..3 { c.says("Va bien."); assert_eq!(c.say("cómo va el repo"), "Va bien."); }
+                    ("otra vez", "app-web")
+                }
+            };
+            c.calls(vec![c.launch(project)]);
+            let asked = c.say(words);
+            assert!(asked.contains(&c.rig.project(project)), "{case}, native={}: {asked}", c.native);
+            assert_eq!(c.say("sí"), STARTED, "{case}, native={}: one agent and nothing more", c.native);
+            assert_eq!(c.started(), [project], "{case}");
+            c.over();
+        });
+    }
 }
 
 #[test]

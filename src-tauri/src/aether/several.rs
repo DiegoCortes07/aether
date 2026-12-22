@@ -35,11 +35,14 @@ impl Family {
 pub(super) enum Asked { One(Option<Family>), Several(Several) }
 
 impl Asked {
-    fn family(&self) -> Option<Family> {
+    pub(super) fn family(&self) -> Option<Family> {
         match self { Self::One(family) => *family, Self::Several(several) => several.family }
     }
 
     pub(super) fn fits(&self, family: Family) -> bool { self.family().is_none_or(|asked| asked == family) }
+
+    /// A new order for the same kind of thing takes the place of an old one.
+    pub(super) fn replaces(&self, old: Option<Family>) -> bool { old.is_none_or(|old| self.fits(old)) }
 }
 
 /// A step that needs one call per target, and the calls it already had.
@@ -131,6 +134,20 @@ impl Several {
         }
     }
 
+    /// The call was never answered, so its target is to do again. False when it was not one of these.
+    pub(super) fn detach(&mut self, call: &Call) -> bool {
+        if !self.takes(call) { return false; }
+        let mut mine = parse_scope(call) == Ok(TargetScope::All) && self.all;
+        for target in targets(call) {
+            let Some(at) = self.attended.iter().rposition(|t| t.same(&target) || (t.id == target.id && t.brief == target.brief)) else { continue };
+            self.attended.remove(at);
+            if at < self.before { self.before -= 1; }
+            mine = true;
+        }
+        if mine { self.all = false; }
+        mine
+    }
+
     pub(super) fn started(&self) -> bool { self.all || !self.attended.is_empty() }
 
     /// Whether the user said how many.
@@ -192,6 +209,43 @@ fn targets(call: &Call) -> Vec<Target> {
         TargetScope::Single => vec![one(&["folder", "repo", "target", "mission", "session"].iter().map(|key| call.text(key)).find(|value| !value.is_empty()).unwrap_or_default())],
     }
 }
+
+/// What a call was for, to know it again when it comes in other words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Errand { pub(super) call: String, tool: String, args: serde_json::Value, all: bool, targets: Vec<Target> }
+
+impl Errand {
+    /// `text` is the call written out, for the model that has to make it again.
+    pub(super) fn of(call: &Call, text: String) -> Self {
+        Self { call: text, tool: call.tool.clone(), args: call.args.clone(), all: parse_scope(call) == Ok(TargetScope::All), targets: targets(call) }
+    }
+
+    pub(super) fn family(&self) -> Option<Family> { Family::of(&self.tool) }
+
+    /// The same agents and the same brief.
+    pub(super) fn exactly(&self, call: &Call) -> bool {
+        self.is(call) && targets(call).iter().all(|new| self.targets.iter().any(|old| old.brief == new.brief))
+    }
+
+    /// The same call, or one of its kind for the same agents: another model or another brief changes no errand.
+    pub(super) fn is(&self, call: &Call) -> bool {
+        if self.tool == call.tool && self.args == call.args { return true; }
+        let Some(family) = self.family() else {
+            // Anything else is known by what it acts on, not by the reason given for it.
+            let what = |args: &serde_json::Value| ACTS_ON.map(|key| args.get(key).cloned());
+            let mine = what(&self.args);
+            return self.tool == call.tool && mine.iter().any(Option::is_some) && mine == what(&call.args);
+        };
+        if Family::of(&call.tool) != Some(family) { return false; }
+        let all = parse_scope(call) == Ok(TargetScope::All);
+        if self.all || all { return self.all && all; }
+        let theirs = targets(call);
+        !theirs.is_empty() && theirs.len() == self.targets.len() && theirs.iter().all(|new| self.targets.iter().any(|old| old.same(new)))
+    }
+}
+
+/// The arguments that say what a call acts on.
+const ACTS_ON: [&str; 12] = ["folder", "repo", "project", "path", "name", "command", "branch", "mission", "target", "id", "server", "tool"];
 
 /// Whether a step the model wrote is about the target of `call`.
 pub(super) fn is_about(step: &str, call: &Call) -> bool {
@@ -517,6 +571,11 @@ fn names(words: &[Word]) -> Vec<String> {
         if has(AND, &word.text) { parts.push(Vec::new()); last = true; continue; }
         // «… con gpt-6» after the names is about the agents.
         if has("con with usando using", &word.text) { if parts.iter().any(|part| !part.is_empty()) { break; } continue; }
+        // «…, olvida los otros»: a name takes nothing after it, so that one is a verb. After the last name the list is over.
+        if [PLAIN, PLURAL, EACH].iter().any(|list| has(list, &word.text)) && parts.last().is_some_and(|part| !part.is_empty()) {
+            if last { break; }
+            return Vec::new();
+        }
         let filler = [FILLER, PLAIN, PLURAL, EACH, IN, PER, FOR, OF, TO, AGENT, AGENTS, PLACE, PLACES].iter().any(|list| has(list, &word.text)) || number(&word.text).is_some();
         if !filler {
             let own = |part: &Vec<&str>| part.last().is_some_and(|before| before.contains(['-', '_', '/', '\\'])) && word.raw.contains(['-', '_', '/', '\\']);

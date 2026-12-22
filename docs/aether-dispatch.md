@@ -39,6 +39,22 @@ El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de e
 
 `/mission`, `/new` y `/compare` son solicitudes de propuesta, no confirmaciones de ejecución. Argumentos malformados, carpetas no aprobadas, modelos inválidos o programas no iniciables pueden rechazar el lanzamiento; corrige el campo señalado y revisa la nueva tarjeta. Puedes mantener varias misiones, pero cada una tiene ID, base, rama, estado y confirmación propios; una misión fallida no acredita ni cancela por sí sola las demás.
 
+### Pedir varios agentes en un mensaje
+
+Pide todos en la misma frase, por ejemplo «deja agentes en los 3 proyectos» o «lanza un agente en web, otro en móvil y otro en datos». AETHER los propone uno tras otro, sin que tengas que pedir los que faltan. Cada agente tiene su selector de modelo, su tarjeta y, si corresponde, su `AUTORIZO PELIGRO`: aprobar uno no aprueba los demás.
+
+| Si respondes | Qué pasa |
+|---|---|
+| Sí | Inicia ese agente y pregunta por el siguiente. |
+| No | Salta solo ese agente y pregunta por el siguiente. |
+| Otra cosa, por ejemplo «con otro modelo» | Cierra la pregunta y no ejecuta nada de lo que esperaba. Cuando AETHER vuelve a proponer ese agente, sigue también con los que faltaban. |
+| «Solo ese» u «olvida los otros» | Descarta los que faltaban. |
+| «Parar todo», **Ctrl+X** o modo plan | Detiene el resto. |
+
+Si una pregunta vence, no se inicia nada: vuelve a pedirlo y AETHER retoma lo que faltaba, con una confirmación por agente. Lo que quedó de una pregunta cerrada se olvida después de tres mensajes. Lo mismo vale para enviar mensajes a varios agentes y para un pedido con dos partes, como «detén los agentes y luego dime si tengo la última versión».
+
+Si algo del pedido queda sin hacer, la respuesta lo nombra: «Quedó pendiente: … (van 1 de 3; faltan: …)».
+
 ### Cambiar, cancelar y reintentar
 
 Si el modelo no consigue proponer un lanzamiento, el chat muestra el motivo del último rechazo pendiente. Si corrige la propuesta, verás la tarjeta de confirmación en lugar del error anterior. Con `/edits on`, `/tools` muestra cada intento registrado de `dispatch_mission` y la categoría del rechazo, sin copiar la tarea ni las rutas del error.

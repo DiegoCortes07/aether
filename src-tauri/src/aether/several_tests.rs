@@ -252,6 +252,7 @@ fn work_in_several_places_is_a_loose_count() {
         ("actualiza las dependencias en nube4-bot, nube4-notas y nube4-panel-web", "loose any 3 (nube4-bot, nube4-notas, nube4-panel-web)"),
         ("¿y en los otros dos proyectos?", "loose any 2"),
         ("arregla los 3 tests", "-"),
+        ("solo en app-web, olvida los otros", "-"),
         ("arregla los tests en el proyecto", "-"),
     ]);
 }
@@ -374,4 +375,33 @@ fn a_second_call_for_the_same_target_is_a_repeat_and_no_progress() {
     assert!(!step.repeats(&launch("repo", "x")));
     step.attend(&launch("repo", "x"));
     assert!(step.complete());
+}
+
+#[test]
+fn a_call_taken_back_leaves_its_agent_to_do_again() {
+    let mut step = several("deja agentes en los 3 proyectos");
+    let first = launch(r"C:\hack\nube4-bot", "busca mejoras");
+    step.attend(&first);
+    step.attend(&launch(r"C:\hack\nube4-notas", "busca mejoras"));
+    assert_eq!(step.missing(), 1);
+    assert!(step.detach(&first) && !step.repeats(&first));
+    assert_eq!(step.missing(), 2);
+    assert!(!step.detach(&first) && !step.detach(&launch(r"C:\hack\nube4-panel-web", "x")), "only a call it counted");
+}
+
+/// What a closed question was about is known by the kind of call and what it acts on, not by its words.
+#[test]
+fn an_errand_is_the_same_with_another_brief_or_model_and_not_in_another_place() {
+    let errand = Errand::of(&launch(r"C:\hack\nube4-bot", "busca mejoras"), String::new());
+    for same in [launch("C:/hack/nube4-bot/", "revisa la seguridad"), call("dispatch_mission", json!({"repo": r"C:\hack\nube4-bot", "task": "x", "model": "opus"}))] {
+        assert!(errand.is(&same) && !errand.exactly(&same), "{same:?}");
+    }
+    assert!(errand.exactly(&launch(r"C:\hack\nube4-bot", "busca mejoras")));
+    for other in [launch(r"C:\hack\nube4-notas", "busca mejoras"), call("stop_agent", json!({"target": "t-1"})), call("message_agent", json!({"target": "t-1", "text": "busca mejoras"}))] {
+        assert!(!errand.is(&other), "{other:?}");
+    }
+    let all = Errand::of(&call("stop_agent", json!({"target": "all"})), String::new());
+    assert!(all.is(&call("stop_agent", json!({"target": "todos"}))) && !all.is(&call("stop_agent", json!({"target": "t-1"}))));
+    let folder = Errand::of(&call("add_root", json!({"path": r"C:\web", "reason": "para el agente"})), String::new());
+    assert!(folder.is(&call("add_root", json!({"path": r"C:\web", "reason": "otra vez"}))) && !folder.is(&call("add_root", json!({"path": r"C:\datos"}))));
 }

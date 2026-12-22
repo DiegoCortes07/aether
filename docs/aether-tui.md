@@ -69,6 +69,7 @@ Con el menú visible, **↑/↓** elige, **Tab** o **Enter** completa la referen
 ### Cola, decisiones y cancelación
 
 - Si AETHER sigue respondiendo, puedes enviar otro mensaje para dejarlo en cola. Con el compositor vacío, **↑** retira el último mensaje pendiente para corregirlo. Una pregunta que espera tu decisión pausa la cola: el siguiente mensaje pendiente no se usa como respuesta.
+- Si un mensaje pide varias cosas, AETHER las lleva hasta el final con una confirmación por acción. Si escribes otra cosa en lugar de sí o no, esa pregunta se cierra; cuando la acción se vuelve a proponer, continúa con lo que faltaba. Consulta [cómo pedir varios agentes](aether-dispatch.md#pedir-varios-agentes-en-un-mensaje).
 - Si ves un selector, haz clic en una opción o pulsa su número visible (**1**, **2** o **3**) con la entrada vacía. Con texto ya escrito, esos números se añaden al borrador. Una sugerencia del modelo no sustituye una tarjeta de autorización de Aether.
 - **Esc** deja el foco del chat sin cancelar el trabajo. **Ctrl+X** cancela el turno o la confirmación pendiente. Detener la espera no revierte lo que ya se ejecutó.
 - **Ctrl+C** depende del foco: puede quitar una cita, limpiar el borrador, detener primero una línea de shell en curso o cancelar el turno. Si aparece el aviso de salida, repite **Ctrl+C** antes de dos segundos para confirmar. **Ctrl+D** con la entrada vacía también permite solicitar la salida. Dentro de una terminal adjunta, las teclas pertenecen al programa hijo.
