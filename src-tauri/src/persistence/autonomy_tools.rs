@@ -37,7 +37,9 @@ pub(crate) fn failure_argument(raw: &str) -> Option<String> {
     let plain = !path.is_empty() && path.len() <= MAX_ARGUMENT && !path.starts_with('/')
         && path.chars().all(|c| c.is_alphanumeric() || " /._-".contains(c))
         && path.split('/').all(|part| !part.is_empty() && part != "." && part != ".."
-            && !crate::assistant::lookups::secretish(part) && !crate::assistant::lookups::secret_dir(part))
+            && !crate::assistant::lookups::secretish(part) && !crate::assistant::lookups::secret_dir(part)
+            // A credential is known by how its name starts, so one inside a folder only shows part by part.
+            && crate::assistant::redact(part) == part)
         && crate::assistant::redact(path) == path;
     plain.then(|| path.to_owned())
 }
