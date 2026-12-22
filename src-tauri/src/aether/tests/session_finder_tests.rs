@@ -243,6 +243,13 @@ fn the_rules_say_what_a_handoff_is_for() {
     }
 }
 
+/// 2026-12-22: asked for agents in three projects, the model launched one and ended its turn.
+#[test]
+fn the_rules_ask_for_every_agent_of_a_request_in_the_same_reply() {
+    let native = crate::aether::native_tools::turn_rules();
+    for rules in [RULES, native.as_str()] { assert!(rules.contains("one launch call each, all in the same reply")); }
+}
+
 #[test]
 fn the_plain_session_list_example_comes_first_and_the_native_schema_still_lists_every_filter() {
     let at = |needle: &str| RULES.find(needle).unwrap_or_else(|| panic!("RULES lacks {needle}"));
