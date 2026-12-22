@@ -742,7 +742,7 @@ pidió, recompila. Nunca hace push.
 - **Lo que se integra son ramas.** Da igual si su misión es de otra sesión de AETHER, si la
   detuviste o si no la lanzó AETHER.
 - **Sin nombres**, entran todas las ramas con worktree que tengan algo por integrar. La
-  tarjeta dice cuáles quedan fuera y por qué.
+  tarjeta dice cuáles quedan fuera y por qué; las que no tienen worktree hay que nombrarlas.
 - **Una rama nombrada que no puede entrar** (por ejemplo, con cambios sin commitear y sin
   agente que los termine) impide programar el lote; se dicen todos los motivos a la vez. Un
   nombre que vale para varias ramas también se rechaza, con sus nombres completos.

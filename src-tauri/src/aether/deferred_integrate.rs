@@ -245,7 +245,7 @@ impl DeferredIntegration {
             format!("cuando terminen [{}]", self.waiting_on.join(", "))
         };
         format!(
-            "programar la integración preautorizada {} en {}: {when}, {}, sin volver a pedir confirmación. Si algo falla, hay conflictos o queda trabajo sin commitear, me detengo sin tocar Git y digo el motivo. Nunca haré push (publicar sigue siendo publish_branches aparte)",
+            "programar la integración preautorizada {} en {}: {when}, {}. Si algo falla, hay conflictos o queda trabajo sin commitear, me detengo sin tocar Git y digo el motivo. Nunca haré push (publicar sigue siendo publish_branches aparte)",
             self.id,
             clean(&redact(&self.repo.to_string_lossy()), 160),
             self.work(),
@@ -871,8 +871,7 @@ impl Aether {
 
     /// Reads the call and checks the batch it asks for, changing nothing: the schedule, and what else to say about it.
     fn read_schedule(&self, call: &Call) -> Result<(DeferredIntegration, Vec<String>), String> {
-        let mut names = targets::names(call, "branches")?;
-        names.extend(targets::names(call, "missions")?);
+        let names = targets::batch_names(call)?;
         let wait_for = targets::names(call, "wait_for")?;
         let mode = parse_schedule_mode(call)?;
         let strategy = parse_schedule_strategy(call)?;

@@ -33,10 +33,26 @@ pub(super) fn names(call: &Call, key: &str) -> Result<Vec<Name>, String> {
     items
         .iter()
         .map(|item| match item.as_str().map(str::trim) {
-            Some(text) if !text.is_empty() => Ok(Name { text: text.to_owned(), as_branch: key == "branches" }),
+            Some(text) if !text.is_empty() => Ok(Name { text: text.to_owned(), as_branch: matches!(key, "branches" | "only") }),
             _ => Err(wrong()),
         })
         .collect()
+}
+
+/// The branches the call names, under any of the names that list goes by (`only` in the other integration tools): none
+/// when it gives no list. An empty one, or one under another name, is no way to ask for them all.
+pub(super) fn batch_names(call: &Call) -> Result<Vec<Name>, String> {
+    const KEYS: [&str; 3] = ["branches", "only", "missions"];
+    let mut found = Vec::new();
+    for key in KEYS { found.extend(names(call, key)?); }
+    let lists = call.args.as_object().into_iter().flatten().filter(|(key, value)| *key != "wait_for" && value.is_array());
+    for (key, _) in lists {
+        if found.is_empty() || !KEYS.contains(&key.as_str()) {
+            let key = clean(key, 40);
+            return Err(format!("«{key}» no nombra ninguna rama: ponlas en «branches», o quítalo para programar todas las pendientes"));
+        }
+    }
+    Ok(found)
 }
 
 /// A mission, as far as naming its branch goes.
@@ -164,18 +180,21 @@ impl Book {
         }
     }
 
-    /// The local branch `name` stands for: the one of a mission of this run, the one called so, or the only one it is
-    /// short for (which is how the branch of a mission of an earlier run is found).
+    /// The local branch `name` stands for: the one called so, or the only one it is short for, of a mission of this run or
+    /// of an earlier one. Given as a mission, the one of this run called so.
     fn branch(&self, name: &Name, branches: &[String]) -> Result<Option<String>, String> {
         let exact = || branches.iter().find(|branch| **branch == name.text).cloned();
         let mission = || self.named(&name.text).find(|m| m.source.is_some() && branches.contains(&m.branch)).map(|m| m.branch.clone());
-        let found = if name.as_branch { exact().or_else(mission) } else { mission().or_else(exact) };
+        let found = if name.as_branch { exact() } else { mission().or_else(exact) };
         if found.is_some() { return Ok(found); }
-        let short: Vec<String> = branches.iter().filter(|branch| short_for(&name.text, branch)).cloned().collect();
-        if short.len() > 1 {
-            return Err(format!("«{}» puede ser {}: usa el nombre completo de la rama", clean(&name.text, 80), listed(&short)));
+        let mut fits: Vec<String> = mission().into_iter().collect();
+        for branch in branches.iter().filter(|branch| short_for(&name.text, branch)) {
+            if !fits.contains(branch) { fits.push(branch.clone()); }
         }
-        Ok(short.into_iter().next())
+        if fits.len() > 1 {
+            return Err(format!("«{}» puede ser {}: usa el nombre completo de la rama", clean(&name.text, 80), listed(&fits)));
+        }
+        Ok(fits.pop())
     }
 
     fn refuse_discarded(&self, name: &Name) -> Result<(), String> {
@@ -263,6 +282,15 @@ fn pending(dir: &Path) -> String {
     if ahead.is_empty() { String::new() } else { format!("; por integrar: {}", listed(&ahead)) }
 }
 
+/// The branches with commits the base lacks that `plan` does not look at, because they have no worktree.
+fn without_worktree(plan: &integrate::Plan) -> Vec<String> {
+    let base = format!("--no-merged=refs/heads/{}", plan.base.branch);
+    let ahead = git::stdout_of(&plan.checkout, &["for-each-ref", base.as_str(), "--format=%(refname)", "refs/heads"]).unwrap_or_default();
+    ahead.lines().filter_map(|line| line.trim().strip_prefix("refs/heads/"))
+        .filter(|branch| !plan.entries.iter().any(|e| e.branch.as_deref() == Some(*branch)))
+        .map(str::to_owned).collect()
+}
+
 /// What a batch ended up with.
 pub(super) struct Selection {
     pub items: Vec<Expected>,
@@ -318,12 +346,15 @@ pub(super) fn select(plan: &integrate::Plan, candidates: Vec<Expected>, named: b
             Fit::Out(why) => selection.out.push(said(&why)),
         }
     }
+    let bare = if named { Vec::new() } else { without_worktree(plan) };
+    if !bare.is_empty() { selection.out.push(format!("sin worktree: {} (nómbralas si también las quieres)", listed(&bare))); }
     if !wrong.is_empty() {
         return Err(format!("no programé el lote: {}. Resuélvelo o pídelo sin esas ramas", wrong.join("; ")));
     }
     if selection.items.is_empty() {
         let why = if selection.out.is_empty() { String::new() } else { format!(": {}", selection.out.join("; ")) };
-        return Err(format!("no hay ramas por integrar en «{}»{why}", clean(&plan.base.branch, 80)));
+        let any = if why.is_empty() { "por integrar" } else { "que pueda integrar" };
+        return Err(format!("no hay ramas {any} en «{}»{why}", clean(&plan.base.branch, 80)));
     }
     Ok(selection)
 }

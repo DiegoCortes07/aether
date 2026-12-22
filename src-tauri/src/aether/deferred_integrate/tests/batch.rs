@@ -16,7 +16,7 @@ fn branch(slug: &str, id: &str) -> String { format!("aether/{slug}-{id}") }
 
 fn slugs() -> Vec<&'static str> { all().map(|(slug, _)| slug).collect() }
 
-struct Case { repo: TempRepo, h: Harness }
+struct Case { h: Harness, repo: TempRepo }
 
 impl Case {
     fn tree(&self, slug: &str) -> PathBuf { self.repo.root.join(slug) }
@@ -158,6 +158,11 @@ fn a_name_that_fits_several_branches_is_refused_naming_them() {
     add_worktree(&c.repo, "otra", "aether/diagnostico-local-fallos-0a0a0a");
     let why = c.refusal(json!({ "branches": ["diagnostico-local-fallos"], "repo": c.repo.repo.to_string_lossy() }));
     assert!(why.contains("aether/diagnostico-local-fallos-f5ed25") && why.contains("aether/diagnostico-local-fallos-0a0a0a"), "{why}");
+    // The mission of this run called so does not win over another branch in silence.
+    let (slug, id) = RUNNING[0];
+    git(&c.repo.repo, &["branch", &format!("feature/{slug}"), "main"]);
+    let why = c.refusal(json!({ "branches": [slug] }));
+    assert!(why.contains(&branch(slug, id)) && why.contains(&format!("feature/{slug}")), "{why}");
     // The whole name is never ambiguous.
     let said = c.answer(json!({ "branches": ["aether/diagnostico-local-fallos-f5ed25"], "repo": c.repo.repo.to_string_lossy() }));
     assert!(!said.starts_with("refused:"), "{said}");
@@ -183,6 +188,9 @@ fn without_a_list_every_pending_branch_goes_in_and_the_rest_is_said() {
     add_worktree(&c.repo, "ya-integrada", "aether/ya-integrada-111111");
     let fresh = add_worktree(&c.repo, "recien-lanzada", "aether/recien-lanzada-222222");
     c.h.aether.missions.lock().unwrap().push(mission("222222", "recien-lanzada", "aether/recien-lanzada-222222", &c.repo.repo, &fresh));
+    // Two branches without a worktree: one with something of its own.
+    git(&c.repo.repo, &["branch", "feature/suelta", &branch(LEFT[2].0, LEFT[2].1)]);
+    git(&c.repo.repo, &["branch", "feature/vieja", "main"]);
 
     let said = c.answer(json!({}));
     assert!(!said.starts_with("refused:"), "{said}");
@@ -190,7 +198,36 @@ fn without_a_list_every_pending_branch_goes_in_and_the_rest_is_said() {
     expected.sort();
     assert_eq!(c.scheduled(), expected);
     assert!(said.contains(LEFT[0].0) && said.contains("sin commitear"), "what stays out is said: {said}");
-    assert!(!said.contains("ya-integrada"), "an integrated branch is not pending: {said}");
+    assert!(!said.contains("ya-integrada") && !said.contains("feature/vieja"), "an integrated branch is not pending: {said}");
+    assert!(said.contains("sin worktree: feature/suelta (nómbralas si también las quieres)"), "{said}");
+}
+
+#[test]
+fn a_pending_branch_without_a_worktree_is_never_no_pending_branch() {
+    let repo = temp_repo();
+    let c = Case { h: harness(&[], &repo.root), repo };
+    git(&c.repo.repo, &["checkout", "-q", "-b", "feature/suelta"]);
+    commit_file(&c.repo.repo, "suelta.txt", "x");
+    git(&c.repo.repo, &["checkout", "-q", "main"]);
+    let args = |branches: Value| json!({ "repo": c.repo.repo.to_string_lossy(), "branches": branches });
+    let why = c.refusal(args(Value::Null));
+    assert!(why.contains("sin worktree: feature/suelta"), "{why}");
+    let said = c.answer(args(json!(["feature/suelta"])));
+    assert!(!said.starts_with("refused:"), "{said}");
+    assert_eq!(c.scheduled(), ["feature/suelta"]);
+}
+
+#[test]
+fn an_empty_list_is_not_every_branch_and_only_names_them_too() {
+    let c = real_case(&[]);
+    for (key, list) in [("branches", json!([])), ("missions", json!([])), ("ramas", json!([RUNNING[0].0]))] {
+        let why = c.refusal(json!({ key: list }));
+        assert!(why.contains(&format!("«{key}» no nombra ninguna rama")), "{why}");
+    }
+    // The name the other integration tools give to the same list.
+    let said = c.answer(json!({ "only": [RUNNING[0].0], "missions": [], "wait_for": [] }));
+    assert!(!said.starts_with("refused:"), "{said}");
+    assert_eq!(c.scheduled(), [branch(RUNNING[0].0, RUNNING[0].1)]);
 }
 
 #[test]
@@ -215,7 +252,8 @@ fn a_named_branch_that_cannot_go_in_is_refused_with_every_reason_at_once() {
 fn its_card_says_what_a_yes_brings_now_and_later() {
     let brings = |branches: Value| {
         let c = real_case(&[]);
-        assert!(matches!(c.schedule(json!({ "branches": branches, "mode": "preauthorized" })), ToolOutcome::Ask(_)));
+        let ToolOutcome::Ask(question) = c.schedule(json!({ "branches": branches, "mode": "preauthorized" })) else { panic!("it asks once") };
+        assert!(!question.contains("sin volver a pedir confirmación"), "it may have to ask again: {question}");
         let events = c.h.events.lock().unwrap();
         events.iter().find_map(|e| match e { AetherEvent::Confirm { parts, .. } => parts.last().map(|part| part.text.clone()), _ => None }).unwrap()
     };
