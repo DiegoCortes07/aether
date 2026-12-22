@@ -3,7 +3,10 @@
 //! The rule is unchanged: a link reaches the chat only from the search result, never from this text. What changed is the
 //! price of a slip. One stray address, citation mark or unusual symbol used to discard a whole answer and leave a bare
 //! list of links; now only the sentence that carries the address goes, and marks that are only decoration are undone.
-//! Nothing here adds a word: text is kept, unwrapped or removed.
+//! Nothing here adds a word, and a figure is never changed: a character that means something is kept or written in its
+//! plain form («−18» as «-18»), because deleting it would turn a correct figure into a wrong one.
+use std::collections::HashSet;
+use std::sync::LazyLock;
 
 pub(crate) const MAX_PROSE_BYTES: usize = 16_000;
 /// After something was removed, fewer words than this say nothing by themselves («Ver enlace»).
@@ -28,7 +31,7 @@ pub(crate) fn clean(raw: &str, hosts: &[String]) -> Option<String> {
         let body = visible(&undecorated(body));
         let (body, dropped) = without_addresses(&body, hosts);
         cut |= dropped;
-        let body = tidy(&spaced_colons(&body.replace('@', "")));
+        let body = tidy(&spaced_colons(&body));
         if !body.is_empty() { lines.push(format!("{mark}{body}")); }
     }
     let text = shortened(lines.join("\n").trim());
@@ -89,7 +92,8 @@ fn unlink(text: &str) -> (String, bool) {
 
 /// `[1]`, `[1, 2]`, `[^3]`: a mark that points at a list this text does not carry.
 fn is_reference(label: &str) -> bool {
-    label.chars().any(|c| c.is_ascii_digit()) && label.chars().all(|c| c.is_ascii_digit() || matches!(c, '^' | ',' | ' ' | '-' | '–'))
+    // «[0, 1]» is an interval: no list of sources starts at zero.
+    label.chars().any(|c| c.is_ascii_digit()) && !label.starts_with('0') && label.chars().all(|c| c.is_ascii_digit() || matches!(c, '^' | ',' | ' ' | '-' | '–'))
 }
 
 /// The length up to and including the `)` that closes an already open parenthesis on this line.
@@ -117,7 +121,9 @@ fn strip_tags(text: &str) -> (String, bool) {
     while let Some(at) = rest.find('<') {
         out.push_str(&rest[..at]);
         let inner = &rest[at + 1..];
-        let opens = inner.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!'));
+        // `Vec<String>` is a type.
+        let generic = out.ends_with(char::is_alphanumeric) && inner.starts_with(|c: char| c.is_ascii_uppercase());
+        let opens = !generic && inner.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!'));
         match inner.find(['>', '\n']).filter(|end| opens && inner[*end..].starts_with('>')) {
             Some(end) => {
                 out.push(' ');
@@ -154,27 +160,85 @@ fn split_mark(line: &str) -> (String, &str) {
 }
 
 fn undecorated(line: &str) -> String {
-    line.replace("**", "").replace("__", "").replace('`', "").replace(" * ", " × ")
-        .replace(['“', '”'], "\"").replace(['‘', '’'], "'").replace('…', "...")
+    let line = line.replace("**", "").replace("__", "").replace("~~", "").replace('`', "").replace(" * ", " × ")
+        .replace(['“', '”'], "\"").replace(['‘', '’'], "'").replace('…', "...");
+    if !line.contains('*') { return line; }
+    // What is left is emphasis, or a product between figures.
+    let chars: Vec<char> = line.chars().collect();
+    let digit = |at: Option<usize>| at.and_then(|at| chars.get(at)).is_some_and(char::is_ascii_digit);
+    chars.iter().enumerate().filter_map(|(at, &c)| match c {
+        '*' if digit(at.checked_sub(1)) && digit(Some(at + 1)) => Some('×'),
+        '*' => None,
+        c => Some(c),
+    }).collect()
 }
 
-/// Letters, digits and the punctuation of prose, prices, formulas and tables. Control, invisible and direction marks,
-/// emoji and leftovers of markup go; `<` and `>` stay only where they compare or point.
+/// Control, invisible, direction and private-use characters: they can hide an address or reorder what is read.
+fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+        | '\u{ffa0}' | '\u{fff0}'..='\u{fffd}' | '\u{e000}'..='\u{f8ff}' | '\u{e0000}'..='\u{10ffff}')
+}
+
+/// The line as the chat can draw it. Look-alikes of a minus, a hyphen, a dot or a slash become the plain character, so a
+/// figure reads the same and an address cannot hide behind one. Brackets left over from markup go; every other symbol stays.
 fn visible(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
-    chars.iter().enumerate().filter_map(|(at, &c)| {
-        let next = chars[at + 1..].iter().find(|c| **c != ' ');
-        let kept = c.is_alphanumeric() || ('\u{0300}'..='\u{036f}').contains(&c)
-            || " .,-–—;:¿?¡!()'\"«»/&+%‰°$€£¥₿#·=_|@≈≤≥≠±×÷→←↑↓²³¹½¼¾ºª§©®™√∞".contains(c)
-            || matches!(c, '<' | '>') && next.is_some_and(|n| n.is_ascii_digit() || matches!(n, '$' | '€' | '='))
-            || c == '>' && at > 0 && matches!(chars[at - 1], '-' | '=');
-        if kept { Some(c) } else if c == '~' { Some('≈') } else if c == '\u{a0}' || c == '\u{202f}' { Some(' ') } else { None }
-    }).collect()
+    let mut out = String::with_capacity(line.len());
+    for (at, &c) in chars.iter().enumerate() {
+        match c {
+            '\u{2212}' | '\u{2010}' | '\u{2011}' | '\u{fe63}' | '\u{ff0d}' => out.push('-'),
+            '\u{2012}' => out.push('–'),
+            '\u{2032}' => out.push('\''),
+            '\u{2033}' => out.push('"'),
+            '\u{ff0e}' | '\u{2024}' | '\u{ff61}' => out.push('.'),
+            '\u{3002}' => out.push_str(". "),
+            '\u{ff1a}' => out.push(':'),
+            '\u{ff20}' => out.push('@'),
+            '\u{ff0f}' | '\u{2044}' | '\u{2215}' => out.push('/'),
+            '[' | ']' | '{' | '}' => {}
+            // An escape («\$5») or an address that hides its dot; in a path it stays.
+            '\\' if !chars.get(at + 1).is_some_and(|n| n.is_alphanumeric()) => {}
+            // It compares. With a space it can never open a tag.
+            '<' if chars.get(at + 1).is_some_and(|n| n.is_alphabetic() || matches!(n, '/' | '!' | '?')) => out.push_str("< "),
+            c if c.is_whitespace() => out.push(' '),
+            c if hidden(c) => {}
+            c => out.push(c),
+        }
+    }
+    spaced_sentences(&out)
+}
+
+/// «…en abril.No hay precio» is two sentences and not the address `abril.no`: the missing space goes back.
+fn spaced_sentences(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len() + 4);
+    for (at, &c) in chars.iter().enumerate() {
+        out.push(c);
+        if c != '.' || at == 0 || !(chars[at - 1].is_lowercase() || chars[at - 1].is_ascii_digit()) { continue; }
+        let next: String = chars[at + 1..].iter().take_while(|c| c.is_alphanumeric()).collect();
+        let mut letters = next.chars();
+        if letters.next().is_some_and(char::is_uppercase) && letters.next().is_some_and(char::is_lowercase) && is_tld(&next.to_lowercase())
+            && !NAMES.contains(&word_around(&chars, at).to_lowercase().as_str()) { out.push(' '); }
+    }
+    out
+}
+
+fn word_around(chars: &[char], at: usize) -> String {
+    let inside = |c: &&char| c.is_alphanumeric() || matches!(**c, '.' | '-' | '_');
+    let before = chars[..at].iter().rev().take_while(inside).count();
+    let after = chars[at..].iter().take_while(inside).count();
+    chars[at - before..at + after].iter().collect()
 }
 
 /// `line` without the parentheses and, failing that, the sentences that carry an address.
 fn without_addresses(line: &str, hosts: &[String]) -> (String, bool) {
     if !has_address(line, hosts) { return (line.to_owned(), false); }
+    // A row of a table keeps its columns: only the cell goes.
+    if line.trim_start().starts_with('|') {
+        let cells: Vec<String> = line.split('|').map(|cell| if has_address(cell, hosts) { format!(" {} ", without_addresses(cell, hosts).0.trim()) } else { cell.to_owned() }).collect();
+        return (cells.join("|"), true);
+    }
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(at) = rest.find('(') {
@@ -222,48 +286,76 @@ fn has_address(text: &str, hosts: &[String]) -> bool {
         lower.match_indices(':').any(|(at, _)| {
             let scheme = lower[..at].rsplit(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
             SCHEMES.contains(&scheme) && lower[at + 1..].starts_with(|c: char| !matches!(c, '"' | '\'' | ')' | '.' | ',' | ';'))
-        }) || lower.split_once('@').is_some_and(|(user, site)| !user.is_empty() && site.contains('.'))
-    }) || text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '-'))).any(|word| address_word(word, hosts))
+        })
+    }) || addresses(text, hosts)
 }
 
-/// Names of products and formats that only look like a domain.
-const NAMES: &[&str] = &["asp.net", "ado.net", "vb.net", "p.ej", "ph.d", "m.sc", "b.sc"];
-/// Endings no public domain has: a file, or a library named after one (`Node.js`, `package.json`).
-const FILE_ENDINGS: &[&str] = &[
-    "js", "mjs", "cjs", "jsx", "ts", "tsx", "json", "jsonc", "yaml", "yml", "toml", "html", "htm", "css", "scss", "xml", "csv", "sql", "txt",
-    "pdf", "docx", "xlsx", "pptx", "exe", "dll", "ini", "cfg", "conf", "lock", "log", "cpp", "java", "kt", "swift", "ps1", "bat", "png", "jpg",
-    "jpeg", "gif", "svg", "webp", "mp3", "mp4", "gguf", "onnx", "safetensors", "ipynb",
+/// Whether a dotted word of `text` is an address. A verified site may be named («según nodejs.org»); a page of it, a
+/// port or a mailbox is an address like any other: on a shared site the path is somebody else's.
+fn addresses(text: &str, hosts: &[String]) -> bool {
+    let inside = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_');
+    let mut from = 0;
+    while let Some(start) = text[from..].find(inside).map(|at| from + at) {
+        let end = text[start..].find(|c| !inside(c)).map_or(text.len(), |at| start + at);
+        let mut after = text[end..].chars();
+        let leads_on = match after.next() {
+            Some('/' | '?' | '#') => after.next().is_some_and(|c| c.is_alphanumeric() || matches!(c, '/' | '_' | '%' | '-' | '~' | '@' | '=')),
+            Some(':') => after.next().is_some_and(|c| c.is_ascii_digit()),
+            _ => false,
+        };
+        let named = !leads_on && !text[..start].ends_with('@');
+        if address_word(&text[start..end], if named { hosts } else { &[] }) { return true; }
+        from = end;
+    }
+    false
+}
+
+/// Every top-level domain there is. A dotted word that ends in none of them is a version, a figure, an abbreviation, a
+/// file or code (`GPT-5.6`, `2.º`, `EE.UU.`, `package.json`, `torch.compile`), never a site.
+static TLDS: LazyLock<HashSet<&str>> = LazyLock::new(|| include_str!("tlds.txt").lines().filter(|line| !line.starts_with('#')).map(str::trim).collect());
+
+/// Not delegated to anyone, and still the ending of an address: reserved names and those of private networks.
+const PRIVATE_ENDINGS: &[&str] = &["example", "test", "invalid", "localhost", "local", "internal", "lan", "home", "corp", "onion"];
+
+fn is_tld(label: &str) -> bool {
+    TLDS.contains(label) || PRIVATE_ENDINGS.contains(&label)
+        // The list writes «.рф» as `xn--p1ai`. No ending of two letters or more in Latin script needs that form.
+        || label.chars().count() >= 2 && label.chars().all(char::is_alphabetic) && label.chars().any(|c| c > '\u{24f}')
+}
+
+/// Names and abbreviations whose ending is also a top-level domain.
+const NAMES: &[&str] = &["asp.net", "ado.net", "vb.net", "m.sc", "b.sc"];
+/// Endings of source files that are also top-level domains. Their usual names are files; `algo.sh` can be a site.
+const SOURCE_ENDINGS: &[&str] = &["py", "md", "rs", "sh", "cc", "pl", "so", "zip", "ps", "ml", "mk"];
+const SOURCE_NAMES: &[&str] = &[
+    "main", "app", "index", "lib", "mod", "test", "tests", "setup", "config", "settings", "utils", "helpers", "types", "models", "views", "urls",
+    "routes", "server", "client", "run", "build", "install", "script", "train", "model", "manage", "init", "conftest", "example", "demo", "readme",
+    "changelog", "contributing", "license",
 ];
 
 fn address_word(word: &str, hosts: &[String]) -> bool {
-    let word = word.trim_matches(['.', '-']);
+    let word = word.trim_matches(['.', '-', '_']);
     if !word.contains('.') { return false; }
+    if word.parse::<std::net::Ipv4Addr>().is_ok() { return true; }
     let lower = word.to_lowercase();
     let site = lower.strip_prefix("www.").unwrap_or(&lower);
-    if NAMES.contains(&lower.as_str())
-        || hosts.iter().any(|host| host == site || host.strip_suffix(site).is_some_and(|head| head.ends_with('.')))
-    {
+    if NAMES.contains(&lower.as_str()) || hosts.iter().any(|host| host == site || host.strip_suffix(site).is_some_and(|head| head.ends_with('.'))) {
         return false;
     }
     let parts: Vec<&str> = word.split('.').collect();
     // No domain has such a part: an ellipsis with no space after it, «U.S.-based».
     if parts.iter().any(|part| part.is_empty() || part.starts_with('-') || part.ends_with('-')) { return false; }
-    let last = parts[parts.len() - 1].to_lowercase();
-    if FILE_ENDINGS.contains(&last.as_str()) { return false; }
-    // Versions, decimals and grouped figures (v24.2.1, 5.0.0-rc.1, 131.0.6778.86, 1.250.000), never an IP address.
-    let first = parts[0].trim_start_matches(['v', 'V']);
-    if first.starts_with(|c: char| c.is_ascii_digit()) {
-        return word.parse::<std::net::Ipv4Addr>().is_ok() || !(last.chars().any(|c| c.is_ascii_digit()) || last == "x");
+    let (last, name) = (lower.rsplit('.').next().unwrap_or_default(), parts[parts.len() - 2]);
+    if !is_tld(last) || name.contains('_') { return false; }
+    if parts.len() == 2 {
+        // Main.java, README.md, main.py
+        let source = last == "java" || SOURCE_ENDINGS.contains(&last)
+            && (SOURCE_NAMES.contains(&name.to_lowercase().as_str()) || name.chars().count() > 1 && name.chars().all(|c| c.is_uppercase() || c.is_ascii_digit()));
+        // 1.er, 2.do, 3.ra
+        let ordinal = name.chars().all(|c| c.is_ascii_digit()) && name.len() <= 3 && matches!(last, "er" | "do" | "ra" | "ro" | "to" | "ta" | "mo" | "ma" | "vo" | "va" | "no" | "na");
+        if source || ordinal { return false; }
     }
-    // Initials and doubled plurals: U.C.N., a.m., S.A., EE.UU., RR.HH.
-    !parts.iter().all(|part| {
-        let mut chars = part.chars();
-        match (chars.next(), chars.next(), chars.next()) {
-            (Some(a), None, _) => a.is_alphabetic(),
-            (Some(a), Some(b), None) => a == b && a.is_uppercase(),
-            _ => false,
-        }
-    })
+    true
 }
 
 /// `nota:texto` reads as a link target to some renderers: a space after the colon makes it prose. Times and ratios stay.
@@ -312,6 +404,12 @@ mod tests {
             "Node.js 24.2.1, la 5.0.0-rc.1 y Chrome 131.0.6778.86 leen package.json.",
             "Costó $1.250.000 (≈ 1.300 US$), <5 % más → 3 × 2 ≥ 6.",
             "Según nodejs.org y example.org, sale en abril.",
+            "GPT-5.6 cuesta 1,25 US$; DeepSeek-V3.2, Llama-3.3-70B y Python3.12 leen H.264 por USB3.2 con PM2.5.",
+            "El 2.º, la 3.ª y el 1.er puesto; main.py, README.md, Main.java, test_utils.py y torch.compile con react@19.0.0.",
+            "Fueron 10^6 usuarios, 9,1 × 10⁻³¹ kg, ₹79,900, un 40 % ± 2 y 5'9\" de alto.",
+            "| WiFi 7 | ✅ | ❌ |",
+            "Está en C:\\Archivos\\app según la guía.",
+            "¿Lo dice nodejs.org? Sí: a < 3 y x > 2, en el intervalo 0, 1.",
         ] {
             assert_eq!(shown(text).as_deref(), Some(text));
         }
@@ -328,6 +426,14 @@ mod tests {
             ("El dato es firme【4†source】 y reciente, según la agencia.", "El dato es firme y reciente, según la agencia."),
             ("Lo publicó la agencia [[1]](https://invented.example/1), con sede en U.S.-based oficinas... luego siguió.", "Lo publicó la agencia, con sede en U.S.-based oficinas... luego siguió."),
             ("Primer pasaje … segundo pasaje de la página [2] .", "Primer pasaje ... segundo pasaje de la página."),
+            ("La mínima fue de −18 °C (−0,8 % en el día), 10‑15 € en 2024‑2025.", "La mínima fue de -18 °C (-0,8 % en el día), 10-15 € en 2024-2025."),
+            ("- ❌ Exportar a PDF en el plan gratuito", "- ❌ Exportar a PDF en el plan gratuito"),
+            ("Son 5*3 y *mucho* más; el tipo Vec<String> y a<b, en [0, 1].", "Son 5×3 y mucho más; el tipo Vec< String> y a< b, en 0, 1."),
+            ("Descarga el instalador desde nodejs.org/attacker/latest hoy mismo. La versión estable es la 24.", "La versión estable es la 24."),
+            ("Entra en nodejs.org:8080 o nodejs.org?next=x ya. La versión estable es la 24.", "La versión estable es la 24."),
+            ("Escribe a alguien@nodejs.org hoy mismo. La versión estable es la 24.", "La versión estable es la 24."),
+            ("Salió en abril.No hay precio en Chile todavía.", "Salió en abril. No hay precio en Chile todavía."),
+            ("| Plan básico anual | 80 € | invented.example |", "| Plan básico anual | 80 € | |"),
             ("<b>La NASA</b> publicó las fechas nuevas.", "La NASA publicó las fechas nuevas."),
         ] {
             assert_eq!(shown(raw).map(|s| s.trim().to_owned()).as_deref(), Some(want), "{raw}");
@@ -340,7 +446,8 @@ mod tests {
             "https://invented.example/x", "Ver [enlace](https://invented.example/x)", "![img](https://invented.example)",
             "java**script**:alert(1)", "ht**tp**:evil", "mail**to**:usuario", "tel:5551234", "vbscript:msgbox(1)",
             "Servidor interno 192.168.1.10", "Más detalles en **invented.example**", "Escribe a usuario@invented.example",
-            "Mira evil\u{200b}.com ahora mismo por favor", "", "  \n", "🙂",
+            "Mira evil\u{200b}.com ahora mismo por favor", "Mira evil．com ahora mismo por favor", "Mira evil.рф ahora mismo por favor",
+            "Mira 1.evil.xn--p1ai ahora mismo por favor", "Mira algo.sh ahora mismo por favor", "", "  \n", "🙂",
         ] {
             assert_eq!(shown(raw), None, "{raw}");
         }

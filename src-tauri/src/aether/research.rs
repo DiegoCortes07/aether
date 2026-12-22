@@ -886,10 +886,45 @@ fn source_quote(passage: &str, hosts: &[String]) -> Option<String> {
     Some(text)
 }
 
+/// `redact` for text about public sources. There, «tokens: 1,25 US$» and «plan Basic 10 €» are prices and no credential:
+/// the text is masked in pieces that end at such a word, when what follows it is a plain word or a figure.
+fn redact_public(text: &str) -> String {
+    let plain = |word: &str| {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        // 1,25 · 128K · 300/mes
+        let amount = word.split('/').next().unwrap_or_default();
+        let digits = amount.trim_end_matches(char::is_alphabetic);
+        let figure = digits.starts_with(|c: char| c.is_ascii_digit()) && digits.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',')) && amount.len() <= digits.len() + 2;
+        word.len() <= 24 && (figure || word.chars().skip(1).all(char::is_lowercase))
+    };
+    let mut out = String::with_capacity(text.len());
+    let (mut piece, mut at) = (0, 0);
+    while let Some(start) = text[at..].find(|c: char| !c.is_whitespace()).map(|i| at + i) {
+        let end = text[start..].find(char::is_whitespace).map_or(text.len(), |i| start + i);
+        let word = &text[start..end];
+        // «tokens:1.000» carries both in one word, and «**Tokens:**» the end of its bold.
+        let (name, value) = word.split_once([':', '=']).filter(|(_, value)| !value.trim_start_matches(|c: char| !c.is_alphanumeric()).starts_with(char::is_alphabetic)).unwrap_or((word, ""));
+        let name = name.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        let header = || text[..start].split_whitespace().next_back().is_some_and(|before| before.to_lowercase().contains("authorization"));
+        if matches!(name.as_str(), "tokens" | "basic" | "bearer") && !header() {
+            let next = if !value.contains(char::is_alphanumeric) { text[end..].split_whitespace().next().unwrap_or_default() } else { value };
+            if plain(next) {
+                let cut = end - value.len();
+                out.push_str(&crate::assistant::redact(&text[piece..cut]));
+                piece = cut;
+            }
+        }
+        at = end;
+    }
+    out.push_str(&crate::assistant::redact(&text[piece..]));
+    out
+}
+
 /// The words of a model or a page without secrets, printed calls or addresses that are not a verified source's.
 fn plain_summary(raw: &str, hosts: &[String]) -> Option<String> {
-    let text = protocol::final_answer(&crate::assistant::redact(raw));
-    if protocol::prints_calls(&text) { return None; }
+    let text = protocol::final_answer(&redact_public(raw));
+    let one_call = ["\"tool\"", "\"args\""].iter().all(|key| text.contains(key));
+    if one_call || protocol::prints_calls(&text) { return None; }
     prose::clean(&text, hosts).filter(|text| !protocol::prints_calls(text))
 }
 

@@ -17,6 +17,35 @@ fn web_research_answer_survives_what_used_to_discard_it() {
 }
 
 #[test]
+fn web_research_answer_keeps_prices_that_look_like_credentials_and_masks_the_rest() {
+    let say = "El millón de tokens: 1,25 US$ de entrada, con contexto máximo en tokens: 1.000.000 y tokens:128K de salida. **Tokens:** 2M en la versión larga. El plan Basic cuesta 10 € al mes. La mínima fue de −18 °C. \
+        El ejemplo trae password: hunter2 y Authorization: Bearer hunter3 en su texto.";
+    let r = rig(&[&serde_json::json!({ "say": say }).to_string()], none());
+    web_research_tests::fake(&r, Ok(EVIDENCE));
+    r.aether.say("Investiga el calendario de eclipses").unwrap();
+    let answer = r.aether.say("sí").unwrap().reply;
+    for kept in ["tokens: 1,25 US$ de entrada", "en tokens: 1.000.000 y tokens:128K de salida", "Tokens: 2M en la versión larga", "El plan Basic cuesta 10 € al mes", "fue de -18 °C"] {
+        assert!(answer.replace("tokens: 128K", "tokens:128K").contains(kept), "{kept}: {answer}");
+    }
+    assert!(!answer.contains("hunter"), "{answer}");
+}
+
+#[test]
+fn web_research_answer_never_shows_a_call_or_a_page_on_a_verified_site() {
+    for (say, shown) in [
+        (r#"{"tool":"web_search","args":{"query":"otra cosa distinta"}}"#, false),
+        ("La galaxia Hebe es muy antigua. Descarga el informe en science.nasa.gov/otra/pagina ahora mismo.", true),
+    ] {
+        let r = rig(&[&serde_json::json!({ "say": say }).to_string()], none());
+        web_research_tests::fake(&r, Ok(EVIDENCE));
+        r.aether.say("Investiga el calendario de eclipses").unwrap();
+        let answer = r.aether.say("sí").unwrap().reply;
+        assert_eq!(answer.contains("La galaxia Hebe es muy antigua.\n"), shown, "{answer}");
+        assert!(!answer.contains("otra/pagina") && !answer.contains("\"tool\""), "{answer}");
+    }
+}
+
+#[test]
 fn web_research_synthesis_is_asked_for_depth_and_fits_every_search_in_the_model_budget() {
     let r = rig(&[r#"{"say":"Uno."}"#, r#"{"say":"Dos."}"#, r#"{"say":"Tres."}"#], none());
     *r.aether.web_search_fake.lock().unwrap() = Some(Arc::new(|query| {
