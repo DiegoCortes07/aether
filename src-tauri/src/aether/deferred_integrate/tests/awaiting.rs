@@ -75,10 +75,13 @@ impl Case {
     }
 
     /// Asks for both branches and returns what AETHER answers.
-    pub(super) fn ask(&self, mode: &str) -> String {
-        let repo = self.repo.repo.to_string_lossy();
-        let call = Call { tool: "schedule_worktree_integration".into(), args: json!({ "repo": repo, "branches": ["uno", "dos"], "mode": mode }) };
-        match self.h.aether.run_tool(&call, 16_000) { ToolOutcome::Result(text) | ToolOutcome::Ask(text) => text }
+    pub(super) fn ask(&self, mode: &str) -> String { self.schedule(json!({ "branches": ["uno", "dos"], "mode": mode })) }
+
+    fn schedule(&self, mut args: Value) -> String {
+        args["repo"] = json!(self.repo.repo.to_string_lossy());
+        match self.h.aether.run_tool(&Call { tool: "schedule_worktree_integration".into(), args }, 16_000) {
+            ToolOutcome::Result(text) | ToolOutcome::Ask(text) => text,
+        }
     }
 
     /// Asks for both branches without more questions, and says yes to the one that takes.
@@ -114,6 +117,18 @@ fn an_agent_this_run_did_not_launch_is_waited_for_until_it_rests() {
     c.terminal("uno", |t| t.idle_ms = Some(QUIET));
     assert_eq!(c.look(), "ready");
     assert!(c.waiting_on().is_empty());
+}
+
+#[test]
+fn a_branch_it_only_waits_for_needs_no_mission_either() {
+    let c = case();
+    c.terminal("dos", |t| t.idle_ms = Some(500));
+    let said = c.schedule(json!({ "branches": ["uno"], "wait_for": ["dos"] }));
+    assert!(said.contains("espero a [dos]"), "{said}");
+    assert_eq!(c.look(), "waiting");
+    c.terminal("dos", |t| t.idle_ms = Some(QUIET));
+    assert_eq!(c.look(), "ready");
+    assert_eq!(c.h.aether.scheduled.list()[0].branches(), ["aether/uno-a1b2c3"]);
 }
 
 #[test]
@@ -157,6 +172,18 @@ fn an_agent_at_a_question_is_waited_for_and_said_once() {
 
     c.event("uno", Kind::TurnEnd, 0, |e| e.asks = true);
     assert_eq!(c.look(), "waiting", "a question that closes its turn now does count");
+    c.event("uno", Kind::Prompt, 0, |_| {});
+    c.event("uno", Kind::TurnEnd, 0, |_| {});
+    assert_eq!(c.look(), "ready");
+}
+
+#[test]
+fn a_question_counts_too_in_a_terminal_that_is_not_of_aether() {
+    let c = case();
+    c.host.list.lock().unwrap().retain(|t| t.title != "uno");
+    c.event("uno", Kind::ToolStart, QUIET, |e| e.tool = Some("AskUserQuestion".into()));
+    c.ask("confirm_when_ready");
+    assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["uno (te espera en su terminal)".into()]));
     c.event("uno", Kind::Prompt, 0, |_| {});
     c.event("uno", Kind::TurnEnd, 0, |_| {});
     assert_eq!(c.look(), "ready");
@@ -344,6 +371,19 @@ fn a_preauthorized_batch_asks_first_when_an_agent_says_it_is_not_ready_or_was_cu
     c.preauthorize();
     c.event("uno", Kind::ToolStart, 0, |e| e.tool = Some("Bash".into()));
     c.terminal("uno", |t| t.alive = false);
+    assert_eq!(c.look(), "ready", "it asks instead of integrating");
+    assert!(c.said().last().unwrap().contains("El agente de «uno» se detuvo a medio trabajo."), "{:?}", c.said());
+}
+
+#[test]
+fn a_turn_nobody_saw_end_is_asked_about_however_old_it_is() {
+    let c = case();
+    c.terminal("uno", |t| t.idle_ms = Some(500));
+    c.preauthorize();
+    // Asked for before; its last command started so long ago that it no longer counts as work.
+    c.h.aether.scheduled.items.lock().unwrap()[0].created_ms = 1;
+    c.event("uno", Kind::ToolStart, 3 * 60 * 60 * 1000, |e| e.tool = Some("Bash".into()));
+    c.terminal("uno", |t| t.idle_ms = Some(QUIET));
     assert_eq!(c.look(), "ready", "it asks instead of integrating");
     assert!(c.said().last().unwrap().contains("El agente de «uno» se detuvo a medio trabajo."), "{:?}", c.said());
 }

@@ -192,7 +192,12 @@ fn below(path: &str, root: &str) -> bool {
 }
 
 pub(in crate::aether) fn working(row: &SessionRow, now: u64) -> bool {
-    !row.ended && matches!(row.state, "working" | "running-tool" | "waiting-permission") && now.saturating_sub(row.last_ts) <= assistant::LIVE_WINDOW_MS
+    in_turn(row) && now.saturating_sub(row.last_ts) <= assistant::LIVE_WINDOW_MS
+}
+
+/// Whether the last turn of `row` was not seen to end, however long ago it was last heard of.
+pub(in crate::aether) fn in_turn(row: &SessionRow) -> bool {
+    !row.ended && matches!(row.state, "working" | "running-tool" | "waiting-permission")
 }
 
 /// The root session of every session, and which families have a session at work.

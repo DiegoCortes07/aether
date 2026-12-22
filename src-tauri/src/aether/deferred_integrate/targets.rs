@@ -216,7 +216,10 @@ impl Book {
             self.refuse_discarded(name)?;
             let entry = match self.named(&name.text).next() {
                 Some(m) => Expected { mission: m.id.clone(), slug: m.slug.clone(), branch: m.branch.clone(), worktree: m.worktree.clone(), tip: None },
-                None => self.batch(dir, std::slice::from_ref(name), branches)?.remove(0),
+                None => {
+                    let branch = self.batch(dir, std::slice::from_ref(name), branches)?.remove(0);
+                    Expected { worktree: checked_out(dir, &branch.branch)?, ..branch }
+                }
             };
             let same = |e: &Expected| if entry.branch.is_empty() { e.mission == entry.mission } else { e.branch == entry.branch };
             if !batch.iter().chain(&found).any(same) { found.push(entry); }
@@ -240,6 +243,12 @@ pub(super) fn tips(dir: &Path) -> Result<Tips, String> {
         let (tip, name) = line.trim().split_once(' ')?;
         Some((name.strip_prefix("refs/heads/")?.to_owned(), tip.to_owned()))
     }).collect())
+}
+
+/// The worktree `branch` is checked out in; empty for none.
+fn checked_out(dir: &Path, branch: &str) -> Result<PathBuf, String> {
+    let tree = git::worktrees(dir)?.into_iter().find(|tree| tree.branch.as_deref() == Some(branch));
+    Ok(tree.map(|tree| tree.path).unwrap_or_default())
 }
 
 /// Whether branch `base` already holds `commit`.

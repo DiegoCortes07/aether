@@ -3,7 +3,7 @@
 //! wait for one it left in the background. So a branch is finished when nothing says otherwise any more: no terminal
 //! or session at work in its worktree, nobody waiting for the user, nothing left running and nothing uncommitted.
 use super::{DeferredIntegration, Expected};
-use crate::aether::changes::working;
+use crate::aether::changes::{in_turn, working};
 use crate::aether::direct::mission::{inside, live_in};
 use crate::aether::dispatch::tools::{host_waiting, Mission};
 use crate::aether::dispatch::watch;
@@ -87,6 +87,12 @@ impl Holding {
     }
 }
 
+/// Whether the agent of `row` waits for an answer. A question that had closed its turn by `since` does not count: whoever
+/// asked for the branch then knew it.
+fn at_question(row: &SessionRow, since: u64) -> bool {
+    row.state == "waiting-answer" && (!row.open_tools.is_empty() || row.last_ts > since)
+}
+
 /// Whether terminal `t` runs `session` now, or ran it.
 fn runs(t: &SessionInfo, session: &str) -> bool {
     t.linked_session_id.as_deref() == Some(session) || t.agents.iter().any(|run| run.running() && run.session_id.as_deref() == Some(session))
@@ -143,19 +149,20 @@ impl Sight {
         if open.iter().any(|t| self.asks(t, since)) { return Presence::Asking; }
         // What a mission's session said before its terminal ended is over, even when the host has forgotten it.
         let over = mission.filter(|m| !open.iter().any(|t| t.id == m.hosted)).and_then(|m| m.settled_ms).unwrap_or(0);
-        let at_work = self.rows.iter().filter(|row| row.last_ts > over && working(row, self.now)).any(|row| {
+        // Sessions in a terminal that is not AETHER's count too, while they were heard of lately.
+        let sessions: Vec<&SessionRow> = self.rows.iter().filter(|row| row.last_ts > over && self.now.saturating_sub(row.last_ts) <= LIVE_WINDOW_MS).filter(|row| {
             let root = self.root(row);
-            !self.ended(&root.id) && [row, root].into_iter().any(|row| self.belongs(row, &folder, hosted))
-        });
-        if at_work { return Presence::Working; }
+            !self.ended(&root.id) && [*row, root].into_iter().any(|row| self.belongs(row, &folder, hosted))
+        }).collect();
+        if sessions.iter().any(|row| at_question(row, since)) { return Presence::Asking; }
+        if sessions.iter().any(|row| working(row, self.now)) { return Presence::Working; }
         let Some(ms) = open.iter().filter_map(|t| t.idle_ms).min() else { return Presence::Nobody };
         Presence::Quiet { ms, left: open.iter().filter_map(|t| t.linked_session_id.as_deref()).find_map(|session| self.left(session)) }
     }
 
-    /// Whether the agent of `t` waits for the user. A question that had closed its turn by `since` does not count: whoever
-    /// asked for the branch then knew it.
+    /// Whether the agent of `t` waits for the user.
     fn asks(&self, t: &SessionInfo, since: u64) -> bool {
-        self.rows.iter().any(|row| row.state == "waiting-answer" && (!row.open_tools.is_empty() || row.last_ts > since) && runs(t, &row.id))
+        self.rows.iter().any(|row| at_question(row, since) && runs(t, &row.id))
             || self.host.as_deref().is_some_and(|host| host_waiting(host, t, &self.asking))
     }
 
@@ -268,9 +275,9 @@ pub(super) fn doubts(item: &DeferredIntegration, missions: &[Mission], sight: &S
         let mission = mission_of(who, missions);
         let hosted = hosted_of(mission);
         let stopped = mission.is_some_and(|m| m.settled_ms.is_some_and(since) && m.settled.as_deref().is_some_and(|why| why.starts_with(watch::STOPPED_BY_USER)));
-        // Nobody works there now: a session still at work is one whose terminal ended under it.
+        // Nobody works there now, so a turn that was not seen to end is one that was cut off.
         let cut = match sight.last(who, hosted) {
-            Some(last) => working(last, sight.now) && (stopped || since(last.last_ts)) || sight.cut(who, hosted, item.created_ms).is_some(),
+            Some(last) => in_turn(last) && (stopped || since(last.last_ts)) || sight.cut(who, hosted, item.created_ms).is_some(),
             None => stopped,
         };
         if cut { return Some(format!("El agente de «{}» se detuvo a medio trabajo.", who.slug)); }
