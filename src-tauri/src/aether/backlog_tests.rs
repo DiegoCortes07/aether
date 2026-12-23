@@ -297,6 +297,8 @@ fn a_polite_question_keeps_everything_it_asks_for() {
         ("cierra el agente de nube4-bot y crea el proyecto notas", vec![Action, Action]),
         ("haz commit y lanza un agente en nube4-bot", vec![Action, Action]),
         ("arregla el login y deja los tests como están", vec![Action]),
+        ("cierra el agente viejo de nube4-bot y deja el nuevo", vec![Action]),
+        ("mata el agente de nube4-bot y deja solo el que está trabajando", vec![Action]),
         ("crea un script que borre las ramas y mata los procesos", vec![Action]),
         ("pregúntale al de nube4-bot cómo va y qué falta", vec![Action]),
     ] {

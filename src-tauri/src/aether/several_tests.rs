@@ -132,6 +132,18 @@ fn a_number_a_place_or_a_list_says_how_many() {
         ("un agente por proyecto", "any open"),
         ("¿me pones dos agentes en app-web?", "any 2"),
         ("sí, ábrelos", "loose launch open"),
+        ("si abrelos", "loose launch open"),
+        // A word between the order and its agents, and what is typed without accents or in one word.
+        ("lanza también 3 agentes", "launch 3"),
+        ("lanza de una vez los otros dos", "launch 2"),
+        ("ahora si lanza los 3 agentes", "launch 3"),
+        ("reanuda las 2 misiones de ayer", "launch 2"),
+        // The second one comes after the brief of the first.
+        ("manda un agente a nube4-bot para que arregle el login y otro a nube4-notas para que haga los tests", "any 2"),
+        ("lanza un agente con codex en nube4-bot para el login y otro en nube4-notas para los tests", "launch 2"),
+        ("deja un agente en nube4-bot viendo el login y uno en nube4-notas viendo los tests", "any 2"),
+        ("quiero un agente arreglando un error del login y otro haciendo los tests", "any 2"),
+        ("lanza un agente para arreglar el login y otro que haga los tests", "launch 2"),
     ]);
 }
 
@@ -165,6 +177,9 @@ fn messages_and_stops_for_several_agents_count_too() {
         ("mata a los agentes de los 3 proyectos", "end 3"),
         ("cierra el agente de la web y el de la app", "end 2"),
         ("dile al agente de la web y al de la app que paren", "message 2"),
+        ("mata ya los 3 agentes", "end 3"),
+        ("cierra el de nube4-bot y el de nube4-notas porfavor", "end 2 (nube4-bot, nube4-notas)"),
+        ("cierra los 2 agentes y después el servidor", "end 2"),
     ]);
 }
 
@@ -234,6 +249,10 @@ fn one_agent_is_one_whatever_its_brief_counts() {
         ("crea agentes de voz para la app", "one launch"),
         // The other places are told apart from the one it goes to.
         ("lanza uno en app-web, los otros dos proyectos ya están", "one launch"),
+        // Nothing says that the other one is an agent.
+        ("lanza un agente en app-web para que agregue un enlace a la barra y otro a la cabecera", "one launch"),
+        ("lanza un agente en app-web que arregle el menú de la web y otro para la app", "one launch"),
+        ("lanza un agente en app-web arreglando un error en la portada y uno en el perfil", "one launch"),
         ("lanza un agente en app-web, que en los otros dos ya hay", "one launch"),
         ("cierra los 2 agentes, el de app-movil mejor no", "one end"),
         ("un agente en app-web y otro en app-movil chocan por el mismo archivo", "-"),
@@ -304,6 +323,7 @@ fn words_about_agents_or_about_other_things_ask_for_none() {
         ("elimina esto, luego haz esto, luego mergea esto, luego crea un agente en x proyecto", "one launch"),
         ("agrega los 3 proyectos a aether", "-"),
         ("ábrelos", "loose launch open"),
+        ("si lanza 3 agentes se cae la app", "-"),
         ("abre los 3 archivos en el editor", "-"),
         ("corre los tests de los 3 proyectos", "-"),
         ("lee los 3 informes y dame ideas", "-"),

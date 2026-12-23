@@ -376,7 +376,7 @@ const SOME_OF: &str = "los las mis tus sus nuestros nuestras estos estas esos es
 const REST: &str = "otros otras demas resto others rest";
 const BUT: &str = "menos excepto salvo except";
 /// What the name of a target is not made of.
-const FILLER: &str = "lo un una uno one an ya hoy ahora now also tambien please porfa favor mismo misma paralelo parallel respectivamente respectively estos esos these those siguientes following segundo plano background";
+const FILLER: &str = "lo un una uno one an ya hoy ahora now also tambien please porfa porfavor favor mismo misma paralelo parallel respectivamente respectively estos esos these those siguientes following segundo plano background";
 /// Said of what is not to be touched, or not yet: «el de la app déjalo», «… que siga», «… todavía no».
 const LEFT_ALONE: &str = "no ni nunca not never dejalo dejala dejalos dejalas dejas dejes siga sigan sigue siguen espera esperate todavia aun stay stays";
 /// The same of one of them: «…, el segundo lo dejas para mañana».
@@ -411,11 +411,14 @@ const ADDS: &str = "agrega agregar agregues anade anadir anadas suma sumar sumes
 const RUNS: &str = "haz hacer hagas corre correr corras ejecuta ejecutar ejecutes do run";
 /// Nothing but an agent is told to do this: «lanza 3», «mata los otros dos».
 const SURE: &str = "lanza lanzar lances relanza relanzar relances despacha despachar despaches launch relaunch dispatch spawn mata matar mates deten detener detengas kill stop";
-/// «Deja 2 agentes en A» puts them there, and «deja los agentes» or «deja el de A» does nothing to them.
+/// To put agents somewhere, or to put them where a program shows them.
 const PUTS: &str = "pon poner pongas mete meter metas coloca colocar coloques deja dejar dejes leave put keep";
 /// Where a program shows its agents: «pon los agentes en la barra», «deja 3 agentes por fila».
 const ON_SCREEN: &str = "fila filas columna columnas barra menu lista tabla panel pantalla cabecera pie portada color estado orden inicio final vista pestana ventana tarjeta tarjetas selector grupo grupos row rows column columns sidebar bar list table screen header footer home";
+/// «Deja 2 agentes en A» puts them there, and «deja los agentes» or «deja el de A» does nothing to them.
 const LEAVES: &str = "deja dejar dejes leave keep";
+/// Between an order and what it is about: «lanza también 3 agentes», «mata ya los dos».
+const MEANWHILE: &str = "tambien ademas ahora ahorita mismo ya also now";
 const GOES_ON: &str = "sigue continua seguir sigas continuar continues continue";
 
 const WORKING: &str = "trabajando corriendo working running";
@@ -424,7 +427,7 @@ const REMOVES: &str = "elimina eliminar elimines borra borrar borres quita quita
 const OF_A_PROGRAM: &str = "base bd db database tabla table usuario usuarios user users pantalla pantallas screen menu navegador browser cache redis";
 
 /// Words that can come before an order in its clause.
-const OPENERS: &str = "te aun todavia y e and luego despues ahora entonces tambien ademas solo dale ok okay vale bien perfecto listo porfa favor please then now also just so pues genial bueno claro hoy mejor primero aparte ya igual gracias oye hola but pero yo i we you to por";
+const OPENERS: &str = "te aun todavia y e and luego despues ahora entonces tambien ademas solo dale ok okay vale bien perfecto listo porfa porfavor favor please then now also just so pues genial bueno claro hoy mejor primero aparte ya igual gracias oye hola but pero yo i we you to por";
 const ASKING: &str = "puedes podrias podes pueden podrian quiero quisiera necesito queremos necesitamos debes deberias can could would you let's lets please want need";
 const ASKING_THAT: &str = "vamos hay tienes vuelve vuelvas volver quiero necesito quisiera queremos pido gustaria ve want need have like";
 const NEVER: &str = "no nunca jamas tampoco sin dont don't never not";
@@ -498,7 +501,7 @@ impl Verb {
         } else {
             // «Aether lanza 3 agentes» is an order at the start and a description anywhere else.
             let called = has("aether radar", &before.text) && words[..i - 1].iter().all(|w| has(OPENERS, &w.text));
-            before.closes() || called || has(OPENERS, &before.text) || before.raw.eq_ignore_ascii_case("sí") || leading_place(&words[..i]).is_some()
+            before.closes() || called || has(OPENERS, &before.text) || before.raw.eq_ignore_ascii_case("sí") || (before.text == "si" && (earlier == "ahora" || verb.pronoun)) || leading_place(&words[..i]).is_some()
         };
         (asked && !negated).then_some(verb)
     }
@@ -516,6 +519,11 @@ fn leading_place(words: &[Word]) -> Option<&[Word]> {
     let from = words.iter().position(|w| !has(OPENERS, &w.text) || has(PER, &w.text))?;
     let last = words.last()?;
     (any(&[IN, PER, FOR], &words[from].text) && (last.closes() || any(&[PLACE, PLACES, "uno una one"], &last.text))).then_some(&words[from..])
+}
+
+/// «Arreglando el login», «fixing the login»: what an agent is doing.
+fn gerund(word: &str) -> bool {
+    word.len() > 5 && !has("cuando comando", word) && word.chars().all(char::is_alphabetic) && ["ando", "iendo", "yendo", "ing"].iter().any(|end| word.ends_with(end))
 }
 
 /// A verb in the infinitive after «para» or «a»: the brief of the agent starts there.
@@ -547,8 +555,7 @@ fn scope_end(words: &[Word], from: usize) -> usize {
             _ if has(AND, word) => Verb::of(next).is_some() || backlog::asks_something(next) || for_the_user(next),
             // «…, mata el de B» is another order.
             _ if i > from && words[i - 1].closes() && Verb::of(word).is_some_and(|verb| !verb.dependent && verb.kind != Kind::Any) => true,
-            _ => has(BUT, word) || (!led && !has(WORKING, word) && word.len() > 5 && word.chars().all(char::is_alphabetic)
-                && ["ando", "iendo", "yendo", "ing"].iter().any(|end| word.ends_with(end))),
+            _ => has(BUT, word) || (!led && !has(WORKING, word) && gerund(word)),
         };
         if ends { return i; }
         if words[i].colon || words[i].stop { return i + 1; }
@@ -758,28 +765,40 @@ fn others(words: &[Word], scope: std::ops::Range<usize>, several: bool) -> (usiz
 }
 
 /// More agents after the brief of the first one, which starts at `end`: «uno que revise X y otro que revise Y», «un agente
-/// en A arreglando X y otro en B». A brief has its own «otro» («… un menú para la web y otro para la app»), so it has to
-/// be the turn of phrase that opened it.
+/// en A arreglando X y otro en B», «… y uno en B». A brief has its own «otro» («… un menú para la web y otro para la app»), so
+/// it has to be the turn of phrase that opened it, or a place of its own where a whole agent goes.
 fn beyond(words: &[Word], after: usize, end: usize) -> usize {
     let lead = at(words, end);
+    let goes = (after..end).find_map(|i| [IN, TO].into_iter().find(|led| has(led, at(words, i))));
     (end + 1..words.len()).filter(|&i| {
-        if !has("otro otra another", at(words, i)) || !(words[i - 1].comma || has(AND, at(words, i - 1))) { return false; }
-        let next = at(words, i + 1);
-        if has(AGENT, next) { return true; }
+        let other = has("otro otra another", at(words, i));
+        if !(other || has("un uno an one", at(words, i))) || !(words[i - 1].comma || has(AND, at(words, i - 1))) { return false; }
+        if other && has(AGENT, at(words, i + 1)) { return true; }
+        // «Another one in B», «un agente en B».
+        let next = i + 1 + usize::from(any(&[AGENT, "one"], at(words, i + 1)));
         let thing = words[end..i].iter().any(|w| has("un una a an", &w.text));
-        let same = next == lead && (!thing || (infinitive(at(words, i + 2)) && infinitive(at(words, end + 1)) && !words[end + 1..i].iter().any(|w| w.text == lead)));
-        // «Un agente en A … y otro en B»: each has its own place.
-        let name = words[(i + 2).min(words.len())..].iter().find(|w| !any(&[KNOWN, PLACE], &w.text));
-        let placed = has(IN, at(words, after)) && has(IN, next) && name.is_some_and(|name| folder(&name.raw) || (!thing && proper(&name.raw)));
-        same || placed
+        let same = at(words, next) == lead && (!thing || (infinitive(at(words, next + 1)) && infinitive(at(words, end + 1)) && !words[end + 1..i].iter().any(|w| w.text == lead)));
+        // «Un agente arreglando un X y otro haciendo Y», «un agente para arreglar el X y otro que haga Y».
+        let brief = match at(words, next) {
+            "que" | "that" | "who" => true,
+            "para" | "a" => at(words, next + 1) == "que" || infinitive(at(words, next + 1)),
+            "to" => has(ENGLISH_BRIEF, at(words, next + 1)),
+            word => gerund(word),
+        };
+        let doing = brief && (!thing || (gerund(lead) && gerund(at(words, next))));
+        let name = words[(next + 1).min(words.len())..].iter().find(|w| !any(&[KNOWN, PLACE], &w.text));
+        let placed = goes.is_some_and(|goes| has(goes, at(words, next))) && name.is_some_and(|name| folder(&name.raw) || (!thing && proper(&name.raw)));
+        (other && (same || doing)) || placed
     }).count()
 }
 
 /// Whether the words leave some agent out: «…, el segundo mejor no», «…, que sigue trabajando, déjalo». «Los que no responden»
-/// and «porque ya no sirven» only say which ones they are, or why.
+/// and «porque ya no sirven» only say which ones they are, or why, and «…, y después dime» goes on with something else.
 fn spares(words: &[Word]) -> bool {
     let which = |i: usize| has("que porque si pues which that because if", at(words, i)) || (i > 0 && at(words, i) == "ya" && has("que porque", at(words, i - 1)));
-    (0..words.len()).any(|i| has(SPARED, at(words, i)) || (has(LEFT_ALONE, at(words, i)) && !(i > 0 && has("no not sigue siguen", at(words, i)) && which(i - 1))))
+    let next = |i: usize| i > 0 && has("despues luego", at(words, i)) && has(AND, at(words, i - 1));
+    let state = |i: usize| i > 0 && has("no not sigue siguen", at(words, i)) && which(i - 1);
+    (0..words.len()).any(|i| (has(SPARED, at(words, i)) && !next(i)) || (has(LEFT_ALONE, at(words, i)) && !state(i)))
 }
 
 /// Whether what the clause says after the agent named after the «de» at `of` is known not to leave it out: the end, another
@@ -792,7 +811,7 @@ fn whole_name(words: &[Word], of: usize, verb: Verb) -> bool {
     loop {
         if words[i].colon || words[i].stop { return true; }
         let (next, after) = (at(words, i + 1), at(words, i + 2));
-        i += if has("ya ahora hoy tambien porfa gracias please thanks now too", next) { 1 } else if (next == "por" && after == "favor") || (next == "de" && after == "paso") { 2 } else if next == "de" && after == "una" && at(words, i + 3) == "vez" { 3 } else { break };
+        i += if has("ya ahora hoy tambien porfa porfavor gracias please thanks now too", next) { 1 } else if (next == "por" && after == "favor") || (next == "de" && after == "paso") { 2 } else if next == "de" && after == "una" && at(words, i + 3) == "vez" { 3 } else { break };
     }
     let rest = &words[i + 1..];
     let Some(next) = rest.first().map(|w| w.text.as_str()) else { return true };
@@ -887,13 +906,13 @@ fn on_screen(words: &[Word], scope: std::ops::Range<usize>, verb: Verb) -> bool 
     any(&[PUTS, ADDS], verb.word) && scope.end >= words.len() && scope.into_iter().any(|i| any(&[IN, PER, OF, TO, ON], at(words, i)) && place(i))
 }
 
-/// Whether the clause says nothing else: «los otros dos, por favor».
-fn no_more(words: &[Word], from: usize) -> bool { words[from..].iter().all(|w| has("porfa por favor please ya ahora now", &w.text)) }
+/// Whether the clause says nothing else: «los otros dos, por favor», «las 2 misiones de ayer».
+fn no_more(words: &[Word], from: usize) -> bool { words[from..].iter().all(|w| has("porfa porfavor por favor please ya ahora now de ayer anoche antes hoy", &w.text)) }
 
 /// Whether what the clause counts are agents: it names them, or its verb is said of nothing else. Nothing in «pon 2 en la
 /// barra», «crea uno para la web y otro para la app» or «reinicia las misiones del juego» says so.
 fn of_agents(words: &[Word], scope: std::ops::Range<usize>, verb: Verb, noun: &Noun, counted: bool) -> bool {
-    const STATE: &str = "activas abiertas viejas antiguas anteriores previas actuales restantes inactivas colgadas ya ahora porfa por favor active open old idle now please";
+    const STATE: &str = "activas abiertas viejas antiguas anteriores previas actuales restantes inactivas colgadas ya ahora porfa porfavor por favor active open old idle now please";
     let (end, last, ending) = (scope.end, at(words, noun.after.wrapping_sub(1)), verb.family == Some(Family::End));
     let maybe = noun.named && any(&[MAYBE_AGENT, MAYBE_AGENTS], last);
     let named = words[scope.clone()].iter().any(|w| any(&[AGENT, AGENTS], &w.text));
@@ -911,13 +930,23 @@ fn of_agents(words: &[Word], scope: std::ops::Range<usize>, verb: Verb, noun: &N
 /// job in the program that has them.
 const SENT_TO: &str = "revisen prueben testeen arreglen corrijan implementen mejoren investiguen busquen analicen propongan estudien documenten";
 
+/// Past «también», «ahora mismo» or «de una vez», when something else follows.
+fn after_adverbs(words: &[Word], from: usize) -> usize {
+    let mut i = from;
+    loop {
+        i += if has(MEANWHILE, at(words, i)) { 1 } else if (at(words, i), at(words, i + 1), at(words, i + 2)) == ("de", "una", "vez") { 3 } else { break };
+    }
+    if i < words.len() { i } else { from }
+}
+
 fn ask(words: &[Word], i: usize, verb: Verb) -> Option<Asked> {
     if at(words, i + 1) == "que" && (verb.kind == Kind::Wish || has("haz hagas hacer", verb.word)) && has(AGENTS, at(words, i + 3)) && has(SENT_TO, at(words, i + 4)) {
         if let Some(count) = number(at(words, i + 2)).filter(|n| *n > 1) { return Some(Asked::Several(Several { count: Some(count), ..Default::default() })); }
     }
     // «Sigue con los otros», «pon a trabajar 3 agentes».
-    let working = at(words, i + 1) == "a" && has("trabajar correr", at(words, i + 2));
-    let from = i + 1 + if working { 2 } else { usize::from(has(GOES_ON, verb.word) && has("con with", at(words, i + 1))) };
+    let next = after_adverbs(words, i + 1);
+    let working = at(words, next) == "a" && has("trabajar correr", at(words, next + 1));
+    let from = next + if working { 2 } else { usize::from(has(GOES_ON, verb.word) && has("con with", at(words, next))) };
     let end = scope_end(words, from.min(words.len()));
     let there = matches!(verb.family, Some(Family::Message | Family::End));
     let first = leading_place(&words[..i]).map(|words| Places::read(words, there)).unwrap_or_default();
@@ -1137,10 +1166,12 @@ pub(super) fn added(before: &str, rest: &str) -> Added {
 
 /// Where the words for one there is end: «el de B», «el agente de B», «el otro», «los otros dos».
 fn known_one(words: &[Word], from: usize) -> Option<usize> {
+    const THAT_ONE: &str = "nuevo nueva nuevos nuevas viejo vieja viejos viejas ultimo ultima primero primera segundo segunda tercero tercera actual anterior new old last latest first second";
     if !any(&[ARTICLE, "los las"], at(words, from)) { return None; }
-    if any(&[REST, "otro otra other"], at(words, from + 1)) {
+    if any(&[REST, "otro otra other", THAT_ONE], at(words, from + 1)) {
         return Some(from + 2 + usize::from(any(&[AGENT, AGENTS, "one ones"], at(words, from + 2)) || number(at(words, from + 2)).is_some()));
     }
+    if at(words, from + 1) == "mas" && has("reciente recientes nuevo nuevos viejo viejos antiguo antiguos", at(words, from + 2)) { return Some(from + 3); }
     let of = from + 1 + usize::from(any(&[AGENT, AGENTS, "one ones"], at(words, from + 1)));
     if !any(&[OF, IN], at(words, of)) { return None; }
     let name = (of + 1..words.len()).find(|&i| !has(KNOWN, at(words, i)))?;
@@ -1168,9 +1199,9 @@ fn stays(rest: &[Word]) -> bool {
     let no = usize::from(has("no not", at(rest, 0)));
     let done = no == 0 && has("dejar deja dejas conservar conserva conservas mantener manten mantienes respetar respeta respetas leave keep", at(rest, 0));
     let touch = no == 1 && (infinitive(at(rest, 1)) || has("touch close stop kill", at(rest, 1)));
-    // «Mantener abierto el de B», «no tocar a el de B».
-    let of = no + 1 + usize::from(has(STATE, at(rest, no + 1)) || (has(TO, at(rest, no + 1)) && at(rest, no + 1) != "al"));
-    (done || touch) && known_one(rest, of).is_some_and(quiet)
+    // «Mantener abierto el de B», «no tocar a el de B», «dejar solo el que está trabajando».
+    let of = no + 1 + usize::from(has(STATE, at(rest, no + 1)) || has("solo only just", at(rest, no + 1)) || (has(TO, at(rest, no + 1)) && at(rest, no + 1) != "al"));
+    (done || touch) && (known_one(rest, of).is_some_and(quiet) || (has(ARTICLE, at(rest, of)) && at(rest, of + 1) == "que"))
 }
 
 /// «… y decirle que revise los tests», «… y ponerlo a revisar», «… and tell it to review»: for the agent just ordered,
