@@ -388,9 +388,9 @@ fn split_chained_request_raw(request: &str) -> Vec<String> {
         let head = if conjunction { token(marker) } else { first };
         let next = token(marker + 1);
         let width = match (head.as_str(), next.as_str()) {
-            ("después" | "luego", "de") => 0,
-            ("a", "continuación") | ("por", "último") | ("after", "that") => 2,
-            ("luego" | "después" | "finalmente" | "then" | "finally", _) => 1,
+            ("después" | "despues" | "luego", "de") => 0,
+            ("a", "continuación" | "continuacion") | ("por", "último" | "ultimo") | ("after", "that") => 2,
+            ("luego" | "después" | "despues" | "finalmente" | "then" | "finally", _) => 1,
             _ => 0,
         };
         if width != 0 && marker + width < words.len() {
@@ -401,14 +401,14 @@ fn split_chained_request_raw(request: &str) -> Vec<String> {
             // object. A dangling “el hash” would nudge a second model run after
             // a successful read. Keep explicit “y después” and comma boundaries.
             let field = !conjunction && i > 0
-                && matches!(head.as_str(), "después" | "luego" | "finalmente")
+                && matches!(head.as_str(), "después" | "despues" | "luego" | "finalmente")
                 && matches!(after.as_str(), "el" | "la" | "los" | "las" | "un" | "una" | "su" | "sus")
                 && matches!(words[i - 1].1.to_lowercase().as_str(),
                     "añade" | "agrega" | "incluye" | "adjunta" | "muestra" | "indica" | "pon" | "devuelve");
             // An adverb in a feature description is not a new instruction. In particular, «al darle»,
             // «se muestren» and «que estén» introduce dependent clauses, and «poder seleccionar X y luego
             // seleccionar Y» coordinates two infinitives. Leave punctuated infinitive requests alone.
-            let descriptive = matches!(head.as_str(), "luego" | "después" | "finalmente" | "a" | "por")
+            let descriptive = matches!(head.as_str(), "luego" | "después" | "despues" | "finalmente" | "a" | "por")
                 && (matches!(after.as_str(), "al" | "se" | "que")
                     || (spanish_conjunction && !prefix.ends_with([',', ';', ':', '.', '!', '?'])
                         && ["ar", "er", "ir"].iter().any(|ending| after.ends_with(ending))));
@@ -417,8 +417,9 @@ fn split_chained_request_raw(request: &str) -> Vec<String> {
                 i = marker + width;
                 continue;
             }
-            if !before.is_empty() {
-                parts.push(before.to_owned());
+            // «Y por último, lanza un agente»: nothing comes before it, and that «y» is no step.
+            if !before.is_empty() || conjunction {
+                if !before.is_empty() { parts.push(before.to_owned()); }
                 from = end + word.len();
                 i = marker + width;
                 continue;

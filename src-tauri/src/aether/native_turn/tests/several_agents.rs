@@ -207,6 +207,7 @@ fn an_order_the_model_did_not_carry_out_is_named_and_an_answered_question_is_not
     for (request, said, left) in [
         ("lanza un agente en app-web y luego crea el proyecto notas", "Listo.", "\n\nQuedó pendiente: crea el proyecto notas."),
         ("lanza un agente en app-web, y luego dime cuánto cupo queda", "Queda el 40 %.", ""),
+        ("lanza un agente en app-web, y despues dime cuanto cupo queda", "Queda el 40 %.", ""),
         ("lanza un agente en app-web y luego escribe un resumen de lo que hiciste", "Lancé un agente en app-web para que proponga mejoras.", ""),
     ] {
         both(asks_first(), |c| {
@@ -577,6 +578,8 @@ fn a_request_for_one_agent_is_answered_as_before_whatever_its_brief_counts() {
         "deja solo 2 en la portada", "reinicia las misiones cada día", "corrige el error en user_service.py y auth_service.py", "lanza uno en app-web, los otros dos proyectos ya están",
         // What it is told is its brief, and not another message.
         "¿puedes lanzar un agente en app-web y decirle que revise los tests?",
+        // The «y» a message starts with is not something left to do.
+        "y por último, deja un agente en app-web",
     ] {
         both(asks_first(), |c| {
             c.calls(vec![c.launch("app-web")]);

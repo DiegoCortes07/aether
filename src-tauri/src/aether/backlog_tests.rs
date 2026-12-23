@@ -42,6 +42,26 @@ fn an_adverb_before_the_requested_field_is_not_a_second_task() {
     assert_eq!(split_chained_request("consulta el estado, después añade el hash"), ["consulta el estado", "añade el hash"]);
 }
 
+/// They are often typed without their accent, and a message may start with one.
+#[test]
+fn a_sequence_word_splits_the_same_without_its_accent_and_its_conjunction_is_no_step() {
+    use super::backlog::split_chained_request;
+    for (request, steps) in [
+        ("mata todos los agentes, y despues dime si tengo la ultima version", &["mata todos los agentes", "dime si tengo la ultima version"][..]),
+        ("mata todos los agentes. despues dime si tengo la ultima version", &["mata todos los agentes", "dime si tengo la ultima version"]),
+        ("revisa el README. por ultimo, corre los tests", &["revisa el README", "corre los tests"]),
+        ("revisa el README y a continuacion corre los tests", &["revisa el README", "corre los tests"]),
+        ("y por ultimo, deja un agente en nube4-bot", &["deja un agente en nube4-bot"]),
+        ("y por último, deja un agente en nube4-bot", &["deja un agente en nube4-bot"]),
+        ("y luego lanza un agente en nube4-bot, y después dime el cupo", &["lanza un agente en nube4-bot", "dime el cupo"]),
+        ("and then launch an agent in nube4-bot", &["launch an agent in nube4-bot"]),
+        ("Dame el estado. Incluye despues la fecha del último cambio", &["Dame el estado. Incluye despues la fecha del último cambio"]),
+        ("recuérdame esto despues de comer", &["recuérdame esto despues de comer"]),
+    ] {
+        assert_eq!(split_chained_request(request), steps, "{request}");
+    }
+}
+
 #[test]
 fn t9_feature_description_is_one_step_but_independent_commands_still_split() {
     use super::backlog::split_chained_request;
