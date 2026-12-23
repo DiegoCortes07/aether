@@ -292,6 +292,33 @@ fn a_message_for_every_agent_reads_who_is_asking_from_the_screen_drawn_now() {
     assert!(done.contains("1 entregado, 1 omitido") && done.contains("Hooks need review"), "{done}");
 }
 
+/// What an agent asked in its chat stays drawn above its input, so a message for everyone would be the answer. And a screen
+/// with nothing drawn does not say that the dialog in the transcript is gone.
+#[test]
+fn a_message_for_every_agent_never_answers_a_question_that_is_still_open() {
+    let chat = |last: &str| format!("● I changed three files.\n\n  {last}\n\n────────────────\n❯\n────────────────\n  ? for shortcuts");
+    let hooks = "Hooks need review\n6 hooks are new or changed.\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)";
+    for (program, transcript, blank, gets_it) in [
+        ("claude", chat("Do you want me to also delete the old migrations? Nothing reads them since v0.6."), false, false),
+        ("claude", chat("Would you like me to push the branch? I have not pushed it yet."), false, false),
+        ("codex", include_str!("../../../tests/fixtures/pty_wait/codex-chat-question.txt").to_owned(), false, false),
+        ("claude", chat("All the tests pass."), false, true),
+        ("codex", hooks.to_owned(), true, false),
+    ] {
+        let r = rig(vec![live_session("a1", program, r"C:\work\repo-a", 1), live_session("ok", "claude", r"C:\work\repo-b", 2)]);
+        let rows: Vec<String> = transcript.lines().map(str::to_owned).collect();
+        r.host.tails.lock().unwrap().insert("a1".to_owned(), rows.clone());
+        r.host.screens.lock().unwrap().insert("a1".to_owned(), if blank { vec![String::new(); 30] } else { rows });
+        r.model(&[call_json("message_agent", serde_json::json!({"target": "all", "instruction": {"objective": "Hagan commit."}})), r#"{"say":"Listo."}"#.into()]);
+        r.aether.say("dile a todos los agentes que hagan commit").unwrap();
+        let done = r.aether.say("sí").unwrap().reply;
+        let log = r.host.log.lock().unwrap().clone();
+        assert!(log.iter().any(|l| l.starts_with("ok:")), "{log:?}");
+        assert_eq!(log.iter().any(|l| l.starts_with("a1:")), gets_it, "{program}: {transcript}\n{done}");
+        assert_eq!(done.contains("1 omitido"), !gets_it, "{done}");
+    }
+}
+
 #[test]
 fn broadcast_with_include_waiting_true_includes_waiting_agent_when_explicitly_requested() {
     let r = rig(vec![

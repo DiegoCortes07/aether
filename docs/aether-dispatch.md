@@ -57,7 +57,7 @@ Si algo del pedido queda sin hacer, la respuesta lo nombra: «Quedó pendiente: 
 
 ### Si un agente nuevo se detiene en una pregunta suya
 
-Algunos programas preguntan algo antes de empezar. Por ejemplo, Codex pide revisar sus hooks cuando cambian. AETHER lo avisa una vez en el chat, con el nombre del agente y la pregunta, y no la responde por ti. Contéstala en la terminal de ese agente y AETHER le pasa la tarea; espera hasta diez minutos. Mientras tanto el agente figura como a la espera de tu respuesta y no recibe los mensajes que envíes a todos.
+Algunos programas preguntan algo antes de empezar. Por ejemplo, Codex pide revisar sus hooks cuando cambian. AETHER lo avisa una vez en el chat, con el nombre del agente y la pregunta, y no la responde por ti. Contéstala en la terminal de ese agente y AETHER le pasa la tarea; espera hasta diez minutos. Mientras tanto el agente figura como a la espera de tu respuesta y no recibe los mensajes que envíes a todos. Tampoco los recibe un agente que te dejó una pregunta en su chat: el mensaje sería la respuesta.
 
 ### Cambiar, cancelar y reintentar
 

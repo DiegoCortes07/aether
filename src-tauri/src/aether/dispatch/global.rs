@@ -224,11 +224,12 @@ fn waiting_reason(
             });
         }
     }
-    let lines = crate::aether::screen_prompt::lines_now(term, session);
-    if let Some(question) = crate::aether::screen_prompt::question(&lines) {
+    let shown = crate::aether::screen_prompt::shown_now(term, session);
+    if let Some(question) = crate::aether::screen_prompt::question(crate::aether::first_task::current_input(&session.program, &shown)) {
         return Some(format!("esperando respuesta del usuario ({})", clean(&question, 120)));
     }
-    crate::aether::looks_like_question(&lines).then(|| "esperando permiso o pregunta en pantalla".into())
+    // What it asked in its chat stays above its input: the message would be the answer.
+    crate::aether::looks_like_question(&shown).then(|| "esperando permiso o pregunta en pantalla".into())
 }
 
 impl Aether {

@@ -20,14 +20,16 @@ const OPTIONS: [&str; 6] = ["yes,anddon'taskagain", "no,andtellclaude", "yes,all
 
 fn flat(line: &str) -> String { line.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect() }
 
-/// The lines a question of `host` is read from. What is drawn now, from the agent's own input on: a question it already
-/// got its answer to is gone from there. The transcript of a host that draws nothing keeps those too, so its end is
-/// all there is to go by.
+/// What `host` shows now, where a question it already got its answer to is gone. The transcript keeps those too, so its end
+/// is only for a host that draws nothing.
+pub(super) fn shown_now(term: &dyn Terminals, host: &SessionInfo) -> Vec<String> {
+    let drawn = term.screen(&host.id).map(|rows| drawn_end(&rows).to_vec()).unwrap_or_default();
+    if drawn.is_empty() { term.tail(&host.id, 30).unwrap_or_default() } else { drawn }
+}
+
+/// The lines a dialog of `host` is read from: what it shows, from the agent's own input on.
 pub(super) fn lines_now(term: &dyn Terminals, host: &SessionInfo) -> Vec<String> {
-    match term.screen(&host.id) {
-        Ok(rows) => current_input(&host.program, drawn_end(&rows)).to_vec(),
-        Err(_) => term.tail(&host.id, 30).unwrap_or_default(),
-    }
+    current_input(&host.program, &shown_now(term, host)).to_vec()
 }
 
 /// What the screen asks the user, when its last lines draw a question waiting for an answer: the question with the
