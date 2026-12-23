@@ -37,6 +37,8 @@ fn the_requests_that_were_left_half_done_ask_for_several_agents() {
         ("elimina todos los agentes", "end open"),
         ("oculta los agentes terminados", "end open"),
         ("mata todas las sesiones antiguas de agentes", "end open"),
+        ("mata los agentes de la base de datos", "end open"),
+        ("cierra las sesiones de nube4-bot y nube4-notas", "end 2 (nube4-bot, nube4-notas)"),
         ("los que se quedaron sin espacio, diles que continúen", "message open"),
         ("quiero dejar 2 agentes trabajando en aether, el primero debe implementar el informe", "any 2"),
     ]);
@@ -65,6 +67,11 @@ fn a_number_a_place_or_a_list_says_how_many() {
         ("lanza un agente en nube4-bot y otro en nube4-notas", "launch 2 (nube4-bot, nube4-notas)"),
         ("lanza un agente para el frontend y otro para el backend", "launch 2"),
         ("lanza un agente para revisar el README y otro para los tests", "launch 2"),
+        ("lanza un agente para escribir un test y otro para revisar la doc", "launch 2"),
+        ("lanza un agente en nube4-bot y otro que revise los tests", "launch 2"),
+        ("lanza un agente en nube4-bot y además otro en nube4-notas", "launch 2"),
+        ("lanza una sesión en nube4-bot y otra en nube4-notas", "launch 2 (nube4-bot, nube4-notas)"),
+        ("can you launch an agent in nube4-bot and another one in nube4-notas", "launch 2 (nube4-bot, nube4-notas)"),
         ("deja un agente en nube4-bot arreglando el login y otro en nube4-notas con los tests", "any 2"),
         ("lanza uno que revise el README, otro que revise los tests y otro que revise la doc", "launch 3"),
         ("lanza 3 agentes, uno en A, otro en B y otro en C", "launch 3 (A, B, C)"),
@@ -74,6 +81,11 @@ fn a_number_a_place_or_a_list_says_how_many() {
         ("crea un agente por cada error del log", "launch open"),
         ("abre una misión en cada repo", "launch open"),
         ("quiero 3 agentes trabajando en paralelo", "any 3"),
+        ("deja corriendo 3 agentes", "any 3"),
+        ("pon a trabajar 3 agentes en nube4-bot", "any 3"),
+        ("quiero que haya un agente en cada proyecto", "any open"),
+        ("quiero que 3 agentes revisen los 2 repos", "any 3"),
+        ("haz que 2 agentes prueben la web", "any 2"),
         ("usa 3 agentes para revisar el repo", "any 3"),
         ("quiero que lances 2 agentes en aether", "launch 2"),
         ("¿puedes dejar agentes en A y B?", "any 2 (A, B)"),
@@ -83,6 +95,10 @@ fn a_number_a_place_or_a_list_says_how_many() {
         ("sigue con los otros dos", "any 2"),
         ("faltan los otros dos", "any 2"),
         ("faltan los otros agentes", "any open"),
+        ("te faltaron 2 agentes", "any 2"),
+        ("todavía faltan los otros dos", "any 2"),
+        ("¿y los que faltan?", "any open"),
+        ("sí, los otros dos", "any 2"),
         ("lanza los agentes que faltan", "launch open"),
         ("¿y los demás?", "any open"),
         ("¿y los otros dos?", "any 2"),
@@ -103,9 +119,6 @@ fn a_number_a_place_or_a_list_says_how_many() {
         ("divide esto entre dos agentes", "any 2"),
         ("divide el trabajo en 3 agentes", "any 3"),
         ("¿puedes repartir las tareas en dos agentes?", "any 2"),
-        ("quiero que 3 agentes revisen los 2 repos", "any 3"),
-        ("haz que 2 agentes prueben la web", "any 2"),
-        ("que 2 agentes prueben la web", "any 2"),
         ("send agents to the 3 projects", "any 3"),
         ("i need 3 agents on this", "any 3"),
         ("can you launch two agents to review the repo", "launch 2"),
@@ -134,6 +147,8 @@ fn messages_and_stops_for_several_agents_count_too() {
         ("mata todos los agentes menos el de nube4-bot", "end open"),
         ("mata todos menos el de nube4-bot", "end open"),
         ("cierra el agente de nube4-bot y el de nube4-notas", "end 2 (nube4-bot, nube4-notas)"),
+        ("cierra el de nube4-bot, el de nube4-notas y el de nube4-panel, por favor", "end 3 (nube4-bot, nube4-notas, nube4-panel)"),
+        ("stop the agent in nube4-bot and the one in nube4-notas", "end 2 (nube4-bot, nube4-notas)"),
         ("tell the agents to stop", "message open"),
         ("ask both agents for a status", "message 2"),
         ("stop all agents", "end open"),
@@ -194,6 +209,22 @@ fn one_agent_is_one_whatever_its_brief_counts() {
         // What is pasted after the colon is the brief.
         ("envíale al último agente lo que se vio en este chat: quiero dejar 2 agentes en aether", "one any"),
         ("deja un agente arreglando esto: deja agentes en los 3 proyectos", "one any"),
+        // The folder that holds the projects is one place.
+        ("lanza un agente en la carpeta de proyectos", "one launch"),
+        ("lanza un agente en la carpeta Proyectos para que cree una landing", "one launch"),
+        ("crea un agente en el repo de las apps", "one launch"),
+        ("start an agent in the projects folder", "one launch"),
+        ("open an agent in my projects folder to build a landing page", "one launch"),
+        // What the brief lists.
+        ("lanza un agente en app-web para el login y una de las pantallas", "one launch"),
+        ("lanza un agente para el menú y uno de los botones", "one launch"),
+        ("lanza un agente para la portada y una para el perfil", "one launch"),
+        ("lanza un agente en app-web para arreglar un botón en la portada y uno en el perfil", "one launch"),
+        ("dile al agente de app-web que siga y avísame cuando termine", "one message"),
+        // Nothing says that they are agents, or how many.
+        ("pon 2 en la portada y 3 en el perfil", "one any"),
+        ("agrega agentes al juego", "one any"),
+        ("crea agentes de voz para la app", "one launch"),
     ]);
 }
 
@@ -277,6 +308,64 @@ fn words_about_agents_or_about_other_things_ask_for_none() {
     ]);
 }
 
+/// One is closed or launched, and the other one is not to be touched.
+#[test]
+fn an_agent_to_leave_alone_is_not_one_more() {
+    expect(&[
+        ("cierra el agente de app-web y el de app-movil déjalo", "one end"),
+        ("mata el agente de app-web y el de app-movil déjalo trabajando", "one end"),
+        ("mata el agente de app-web y el de app-movil que siga", "one end"),
+        ("cierra el agente de app-web y el de app-movil lo cierro yo", "one end"),
+        ("cierra el agente de app-web y el de app-movil todavía no", "one end"),
+        ("cierra el agente de app-web y el de app-movil ya terminó", "one end"),
+        ("cierra el agente de app-web y deja el de app-movil", "one end"),
+        ("cierra el agente de app-web y mantén el de app-movil", "one end"),
+        ("cierra el agente de app-web pero no el de app-movil", "one end"),
+        ("cierra el agente de app-web, no el de app-movil", "one end"),
+        ("mata el de app-web y deja el de app-movil", "one end"),
+        ("close the agent of app-web and leave the one of app-movil", "one end"),
+        ("lanza el agente de app-web y el de app-movil déjalo para mañana", "one launch"),
+        ("lanza el agente de app-web y el de app-movil ya está corriendo", "one launch"),
+    ]);
+}
+
+/// Sessions, terminals, missions and agents can be things of the program that is being written.
+#[test]
+fn work_on_a_program_that_has_agents_or_sessions_asks_for_none() {
+    expect(&[
+        ("arregla las sesiones que expiran en api-web", "-"),
+        ("implementa sesiones con JWT en api-web", "-"),
+        ("crea sesiones de usuario con JWT en mi api", "-"),
+        ("agrega sesiones persistentes a la api", "-"),
+        ("¿me agregas sesiones con JWT a la api?", "-"),
+        ("¿puedes arreglar el login y agregar sesiones con JWT?", "-"),
+        ("implementa misiones diarias en el juego", "-"),
+        ("agrega misiones diarias al juego", "-"),
+        ("arregla las terminales que se quedan en blanco", "-"),
+        ("mejora las terminales de aether", "-"),
+        ("arregla los agentes de aether: no arrancan", "-"),
+        ("corrige las misiones que no terminan", "-"),
+        ("fix the sessions that expire in api-web", "-"),
+        ("implement sessions with JWT in the api", "-"),
+        ("haz que 2 sesiones del mismo usuario no choquen en api-web", "-"),
+        ("quiero que 2 terminales se vean lado a lado en aether", "-"),
+        ("haz que 2 agentes puedan trabajar en el mismo proyecto de aether", "-"),
+        ("quiero que aether muestre 3 agentes por fila", "-"),
+        ("quiero que los 3 agentes se vean en una tabla", "-"),
+        ("que 2 agentes trabajen en el mismo repo es peligroso", "-"),
+        ("elimina las sesiones expiradas de la base de datos", "-"),
+        ("cierra las sesiones de los usuarios inactivos", "-"),
+        ("¿me quitas los agentes de la pantalla de inicio?", "-"),
+        ("arregla los imports en todas las carpetas", "-"),
+        ("pon los componentes en carpetas separadas", "-"),
+        ("crea un proyecto en la carpeta de proyectos", "-"),
+        ("crea el proyecto notas dentro de mis proyectos", "-"),
+        ("create a project called notas in my projects folder", "-"),
+        ("haz un proyecto nuevo en la carpeta de apps", "-"),
+        ("crea el proyecto agentes", "-"),
+    ]);
+}
+
 /// No agent is named: it counts only if the model answers with agents, and never inside a longer plan.
 #[test]
 fn work_in_several_places_is_a_loose_count() {
@@ -286,6 +375,13 @@ fn work_in_several_places_is_a_loose_count() {
         ("arregla los tests en cada proyecto", "loose any open"),
         ("actualiza las dependencias en nube4-bot, nube4-notas y nube4-panel-web", "loose any 3 (nube4-bot, nube4-notas, nube4-panel-web)"),
         ("¿y en los otros dos proyectos?", "loose any 2"),
+        ("sigue con los demás proyectos", "loose any open"),
+        ("haz lo mismo con los otros 2 proyectos", "loose any 2"),
+        ("repite en los otros dos", "loose any 2"),
+        ("arregla los otros proyectos", "-"),
+        ("arregla el botón en las otras pantallas", "-"),
+        ("sigue con el menú", "-"),
+        ("haz lo mismo con el login", "-"),
         ("arregla los 3 tests", "-"),
         ("solo en app-web, olvida los otros", "-"),
         ("arregla los tests en el proyecto", "-"),

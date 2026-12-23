@@ -429,9 +429,27 @@ fn what_a_closed_question_left_stays_closed_when_the_user_moves_on() {
     }
 }
 
+/// «Cierra el de A y el de B déjalo»: a model that does what it is told to finish would close B too.
+#[test]
+fn the_agent_to_leave_alone_is_neither_closed_nor_asked_about() {
+    for request in ["cierra el agente de app-web y el de app-movil déjalo", "mata el agente de app-web y el de app-movil que siga", "¿puedes cerrar el agente de app-web y dejar el de app-movil?"] {
+        both(asks_first(), |c| {
+            for (id, project) in [("n1", "app-web"), ("n2", "app-movil")] { c.rig.open_agent(id, project); }
+            c.calls(vec![("stop_agent", json!({"target": "t-n1"}))]);
+            c.say(request);
+            assert!(c.rig.aether().pending_tasks().is_empty(), "{request}: {:?}", c.rig.aether().pending_tasks());
+            c.say("sí");
+            assert_eq!(c.rig.host_log().iter().filter(|line| line.starts_with("kill ")).collect::<Vec<_>>(), ["kill n1"], "{request}");
+            c.over();
+        });
+    }
+}
+
 #[test]
 fn a_request_for_one_agent_is_answered_as_before_whatever_its_brief_counts() {
-    for request in ["lanza un agente en app-web que revise los 3 proyectos", "crea un agente para comparar los agentes de app-web y app-movil", "deja un agente en app-web, que corrija los 2 errores y las 4 vistas"] {
+    for request in ["lanza un agente en app-web que revise los 3 proyectos", "crea un agente para comparar los agentes de app-web y app-movil", "deja un agente en app-web, que corrija los 2 errores y las 4 vistas",
+        // The folder that holds the projects is one place, and the sessions are of the program.
+        "lanza un agente en la carpeta de proyectos", "arregla las sesiones que expiran en app-web", "haz que 2 sesiones del mismo usuario no choquen en app-web"] {
         both(asks_first(), |c| {
             c.calls(vec![c.launch("app-web")]);
             let first = c.say(request);
