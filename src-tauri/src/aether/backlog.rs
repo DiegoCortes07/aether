@@ -1156,12 +1156,19 @@ impl PlanTracker {
     pub(super) fn into_steps(mut self) -> Vec<PlanStep> { self.steps.append(&mut self.asleep); self.steps }
 }
 
-/// The model asks whether to go on with what the user already asked for: «Van dos. ¿Sigo con el de datos?».
+/// The model asks whether to go on with what the user already asked for: «Van dos. ¿Sigo con el de datos?». Any other offer
+/// is for the user to answer: «¿Quieres que siga su avance?», «¿Sigo con otra cosa?».
 fn offers_more(said: &str) -> bool {
-    const GOES_ON: [&str; 14] = ["sigo", "continuo", "lanzo", "dejo", "abro", "despacho", "que siga", "que continue", "que lance", "que deje", "shall i", "should i", "want me to", "go on"];
+    const GOES_ON: [&str; 12] = ["sigo", "continuo", "procedo", "que siga", "que continue", "que proceda", "i continue", "i go on", "i proceed", "me to continue", "me to go on", "me to proceed"];
+    const SENDS: [&str; 14] = ["lanzo", "despacho", "abro", "dejo", "que lance", "que despache", "que abra", "que deje", "i launch", "i start", "i open", "me to launch", "me to start", "me to open"];
+    const SOMETHING_ELSE: [&str; 6] = ["otra cosa", "otras cosas", "otro tema", "algo", "something", "anything"];
+    const WHAT_IS_LEFT: [&str; 18] = ["el de", "la de", "el otro", "los otros", "el resto", "los demas", "el siguiente", "el que falta", "los que faltan", "el agente", "un agente", "otro agente", "otro en", "uno en", "the one", "the other", "the rest", "another agent"];
+    let starts = |rest: &str, with: &[&str]| with.iter().any(|words| rest.strip_prefix(words).is_some_and(|after| after.is_empty() || after.starts_with(' ')));
     super::context::work_state::fold(said).split_inclusive(['.', '?', '!', '\n']).filter(|sentence| sentence.ends_with('?')).any(|question| {
         let words = format!(" {} ", question.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
-        GOES_ON.iter().any(|sign| words.contains(&format!(" {sign} ")))
+        let after = |signs: &[&str]| signs.iter().find_map(|sign| words.split_once(&format!(" {sign} ")).map(|(_, rest)| rest.trim()));
+        let goes_on = |rest: &str| rest.is_empty() || rest.strip_prefix("con ").or(rest.strip_prefix("with ")).is_some_and(|what| !starts(what, &SOMETHING_ELSE));
+        after(&GOES_ON).is_some_and(goes_on) || after(&SENDS).is_some_and(|rest| starts(rest.strip_prefix("tambien ").unwrap_or(rest), &WHAT_IS_LEFT))
     })
 }
 

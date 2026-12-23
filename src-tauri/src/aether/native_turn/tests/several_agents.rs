@@ -520,12 +520,28 @@ fn a_request_without_a_number_and_a_question_end_with_the_answer() {
 
 #[test]
 fn an_offer_to_go_on_is_not_the_end_of_a_request_without_a_number() {
-    both(asks_first(), |c| {
-        c.calls(vec![c.launch("app-web")]).calls(vec![c.launch("app-movil")]).says("Van dos. ¿Sigo con el de datos?").calls(vec![c.launch("app-datos")]).says("Esos eran todos.");
-        let first = c.say("lanza agentes en los proyectos del curso, para que propongan mejoras");
-        assert_eq!(accept(c, first, &PROJECTS), format!("{STARTED}\n\nEsos eran todos."), "native={}", c.native);
-        c.over();
-    });
+    for offer in ["Van dos. ¿Sigo con el de datos?", "Van dos. ¿Sigo?", "Ya están los dos primeros. ¿Quieres que lance también el de datos?", "Two are running. Should I start the other one?"] {
+        both(asks_first(), |c| {
+            c.calls(vec![c.launch("app-web")]).calls(vec![c.launch("app-movil")]).says(offer).calls(vec![c.launch("app-datos")]).says("Esos eran todos.");
+            let first = c.say("lanza agentes en los proyectos del curso, para que propongan mejoras");
+            assert_eq!(accept(c, first, &PROJECTS), format!("{STARTED}\n\nEsos eran todos."), "native={}: {offer}", c.native);
+            c.over();
+        });
+    }
+}
+
+/// «¿Quieres que siga su avance?» offers something nobody asked for: the user answers it, and there is nobody left to launch.
+#[test]
+fn an_offer_of_something_else_reaches_the_user() {
+    for offer in ["Los dos agentes ya están trabajando. ¿Quieres que siga su avance y te avise?", "Listo: app-web y app-movil. ¿Quieres que siga con otra cosa?",
+        "Ya están los dos en marcha. ¿Dejo los tests para después?", "Both are running. Want me to keep an eye on them?"] {
+        both(asks_first(), |c| {
+            c.calls(vec![c.launch("app-web")]).calls(vec![c.launch("app-movil")]).says(offer);
+            let first = c.say("lanza agentes en los proyectos del curso, para que propongan mejoras");
+            assert_eq!(accept(c, first, &PROJECTS[..2]), format!("{STARTED}\n\n{offer}"), "native={}", c.native);
+            c.over();
+        });
+    }
 }
 
 /// The question was for everybody and the model asks again with a list of agents, or about each of them.
