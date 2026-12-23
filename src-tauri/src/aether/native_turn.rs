@@ -1057,7 +1057,7 @@ impl Aether {
                 // One-shot continuation when tools ran without confirmation (e.g. hide_agent / auto_create / reads)
                 // and unattended steps remain from the user's request or propose_tasks.
                 let mut remaining = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
-                remaining.close(input.sent_on.is_some());
+                remaining.close(input.sent_on.is_some(), &answer.text);
                 // The user already asked for every agent, so leaving some is no answer and neither is asking whether to go on.
                 // Only while each time does more of them than the one before.
                 let agents_left = remaining.agents_left();
@@ -1105,9 +1105,12 @@ impl Aether {
                 });
                 let clean_completion = !answer.text.trim().is_empty() && host.listed.load(Ordering::SeqCst);
                 let mut said = if answer.text.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { answer.text };
-                if (said.contains('?') || !options.is_empty()) && closing.is_none() { self.keep_for_the_answer(remaining.clone().into_steps(), &said); }
+                let asks_back = said.contains('?') || !options.is_empty();
+                if asks_back && closing.is_none() { self.keep_for_the_answer(remaining.clone().into_steps(), &said); }
+                // «Listo.» says nothing of an order that had no call; a full answer may have done it with words.
+                let brief = input.continuing && !asks_back && !backlog::is_substantive_pre_ask_answer(&said);
                 said = super::unrun_note(said, &launches);
-                if closing.is_none() { said = backlog::left_undone(&said, &remaining.owed_labels()); }
+                if closing.is_none() { said = backlog::left_undone(&said, &if brief { remaining.undone_labels() } else { remaining.owed_labels() }); }
                 if let Some(agent) = missing_agent {
                     said = format!("{said}\n\n{}", agent.note());
                 }

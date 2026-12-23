@@ -62,6 +62,8 @@ pub(super) struct Several {
     attended: Vec<Target>,
     /// How many of them came before this turn.
     before: usize,
+    /// Without a number, how many there are at least, once the model spoke of one more.
+    known: usize,
     /// Where a call was refused and none got through later.
     refused: Vec<String>,
     /// One call was for all of them: `target: "all"`, or a single agent with every target in its brief.
@@ -86,6 +88,9 @@ impl Target {
 }
 
 impl Several {
+    /// Some agents, without saying how many.
+    pub(super) fn of(family: Option<Family>) -> Self { Self { family, ..Self::default() } }
+
     pub(super) fn takes(&self, call: &Call) -> bool {
         Family::of(&call.tool).is_some_and(|family| self.family.is_none_or(|own| own == family))
     }
@@ -158,13 +163,16 @@ impl Several {
 
     pub(super) fn started(&self) -> bool { self.all || !self.attended.is_empty() }
 
-    /// Whether the user said how many.
-    pub(super) fn counted(&self) -> bool { self.count.is_some() }
+    /// The model's word is enough for what is left: the user did not say how many, or named no agent.
+    pub(super) fn is_up_to_the_model(&self) -> bool { self.started() && (self.count.is_none() || self.loose) }
 
     /// How many calls are known to be left. Without a number, the plural asks for two at least.
     pub(super) fn missing(&self) -> usize {
-        if self.all { 0 } else { self.count.unwrap_or(2).saturating_sub(self.attended.len()) }
+        if self.all { 0 } else { self.count.unwrap_or(self.known.max(2)).saturating_sub(self.attended.len()) }
     }
+
+    /// The model says that there is one more: «Van dos. ¿Sigo con X?».
+    pub(super) fn one_more(&mut self) { if self.started() { self.known = self.attended.len() + 1; } }
 
     /// Nothing is left to do for it: all the user counted, or one call for everybody.
     pub(super) fn complete(&self) -> bool {
@@ -229,6 +237,11 @@ impl Errand {
     }
 
     pub(super) fn family(&self) -> Option<Family> { Family::of(&self.tool) }
+
+    /// It was for everybody and the call is for some of them, or for one: the same errand by parts.
+    pub(super) fn covers(&self, call: &Call) -> bool {
+        self.all && self.family().is_some() && self.family() == Family::of(&call.tool) && parse_scope(call) != Ok(TargetScope::All)
+    }
 
     /// The same agents and the same brief.
     pub(super) fn exactly(&self, call: &Call) -> bool {

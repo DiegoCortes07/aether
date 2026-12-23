@@ -3833,7 +3833,7 @@ impl Aether {
                     }
                 }
                 let said = if reply.say.trim().is_empty() { last_say.clone() } else { reply.say.clone() };
-                if reply.calls.is_empty() { plan_tracker.close(sent_on.is_some() || last); }
+                if reply.calls.is_empty() { plan_tracker.close(sent_on.is_some() || last, &said); }
                 // The user already asked for every agent, so leaving some is no answer and neither is asking whether to go on.
                 // Only while each time does more of them than the one before.
                 let agents_left = plan_tracker.agents_left();

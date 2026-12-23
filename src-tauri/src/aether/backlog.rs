@@ -483,7 +483,18 @@ pub(super) struct PlanStep {
 
 /// What wakes the steps of a closed question, and whether it already did.
 #[derive(Debug)]
-struct Waits { errands: Vec<Errand>, woken: AtomicBool }
+struct Waits {
+    errands: Vec<Errand>,
+    woken: AtomicBool,
+    /// The last message orders something of agents itself, so a call for one of them is not the old one for everybody.
+    ordered: AtomicBool,
+}
+
+impl Waits {
+    fn wakes(&self, call: &Call) -> bool {
+        self.errands.iter().any(|errand| errand.is(call) || (!self.ordered.load(Ordering::SeqCst) && errand.covers(call)))
+    }
+}
 
 impl PartialEq for Waits { fn eq(&self, other: &Self) -> bool { std::ptr::eq(self, other) } }
 impl Eq for Waits {}
@@ -962,10 +973,14 @@ impl PlanTracker {
 
     /// `call` asks again for what a closed question was about: what was left behind it goes on with this turn's plan.
     fn wake(&mut self, call: &Call) {
-        if !self.asleep.iter().any(|s| s.waits.as_ref().is_some_and(|w| w.errands.iter().any(|errand| errand.is(call)))) { return; }
+        if !self.asleep.iter().any(|s| s.waits.as_ref().is_some_and(|w| w.wakes(call))) { return; }
         let own = std::mem::take(&mut self.steps);
         for mut step in self.asleep.drain(..) {
             if let Some(waits) = step.waits.take() { waits.woken.store(true, Ordering::SeqCst); }
+            // It was one question for everybody, and now each of the calls counts for it.
+            if let Some(was) = step.was.take_if(|was| !was.is(call) && was.covers(call)) {
+                step.agents = Some(Asked::Several(Several::of(was.family())));
+            }
             if !own.iter().any(|new| new.text == step.text) { self.steps.push(step); }
         }
         self.steps.extend(own);
@@ -1112,13 +1127,23 @@ impl PlanTracker {
     /// The steps they belong to, for the user.
     pub(super) fn owed_labels(&self) -> Vec<String> { self.shown().filter(|s| s.owed() > 0).map(PlanStep::label).collect() }
 
+    /// The same, with every other order that had no call.
+    pub(super) fn undone_labels(&self) -> Vec<String> {
+        let ordered = |s: &PlanStep| s.kind == StepKind::Action && s.several().is_none() && (s.agents.is_some() || is_action_imperative(&s.text));
+        self.shown().filter(|s| s.owed() > 0 || ordered(s)).map(PlanStep::label).collect()
+    }
+
     /// How many more launches the user's own words justify.
     pub(super) fn launches_left(&self) -> usize { self.steps.iter().filter_map(PlanStep::several).map(Several::launches_left).sum() }
 
-    /// The model ended its turn: without a number of agents, it is the one to say that there are no more. The first time
-    /// one alone is not enough for «los agentes»; `last` takes its word.
-    pub(super) fn close(&mut self, last: bool) {
-        self.steps.retain(|s| !s.several().is_some_and(|several| several.closed() || (last && several.started() && !several.counted())));
+    /// The model ended its turn with `said`: without a number of agents, it is the one to say that there are no more. The
+    /// first time one alone is not enough for «los agentes», and neither is an offer to go on; `last` takes its word.
+    pub(super) fn close(&mut self, last: bool, said: &str) {
+        if !last && offers_more(said) { self.steps.iter_mut().filter_map(PlanStep::several_mut).for_each(Several::one_more); }
+        let before = self.steps.len();
+        self.steps.retain(|s| !s.several().is_some_and(|several| several.closed() || (last && several.is_up_to_the_model())));
+        // The words that end it are also the answer to what was only to be told: «…, y luego dime cuánto cupo queda».
+        if self.steps.len() < before && !self.has_unattended_action_or_read() && is_substantive_pre_ask_answer(said) { self.steps.clear(); }
     }
 
     pub(super) fn has_unattended_action_or_read(&self) -> bool {
@@ -1126,6 +1151,15 @@ impl PlanTracker {
     }
 
     pub(super) fn into_steps(mut self) -> Vec<PlanStep> { self.steps.append(&mut self.asleep); self.steps }
+}
+
+/// The model asks whether to go on with what the user already asked for: «Van dos. ¿Sigo con el de datos?».
+fn offers_more(said: &str) -> bool {
+    const GOES_ON: [&str; 14] = ["sigo", "continuo", "lanzo", "dejo", "abro", "despacho", "que siga", "que continue", "que lance", "que deje", "shall i", "should i", "want me to", "go on"];
+    super::context::work_state::fold(said).split_inclusive(['.', '?', '!', '\n']).filter(|sentence| sentence.ends_with('?')).any(|question| {
+        let words = format!(" {} ", question.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
+        GOES_ON.iter().any(|sign| words.contains(&format!(" {sign} ")))
+    })
 }
 
 /// How many messages what a closed question left waits for, the one that closed it included.
@@ -1148,6 +1182,7 @@ impl Aside {
         if request && self.steps.iter().any(|s| s.latent) { return None; }
         // A new order for agents takes the place of the old one, and «solo ese» or «olvida los otros» ends the actions.
         let (orders, narrows) = (agent_orders(message), narrows(message));
+        for waits in self.steps.iter().filter_map(|s| s.waits.as_ref()) { waits.ordered.store(!orders.is_empty(), Ordering::SeqCst); }
         self.steps.retain(|s| s.kind != StepKind::Action || !(narrows || s.order().is_some_and(|old| orders.iter().any(|(_, new)| new.replaces(old)))));
         (!self.steps.is_empty()).then_some(self)
     }
@@ -1524,7 +1559,7 @@ impl Backlog {
     fn asleep(mut self) -> Vec<PlanStep> {
         let pair = self.missing_agent.take().zip(self.asking.as_ref()).map(|(agent, asking)| PlanStep { text: agent.note(), ..PlanStep::again(&agent.call(asking)) });
         let calls: Vec<Call> = self.asking.take().into_iter().chain(self.calls.drain(..)).chain(self.overflow.drain(..)).collect();
-        let waits = Arc::new(Waits { errands: calls.iter().map(|call| Errand::of(call, String::new())).collect(), woken: AtomicBool::new(false) });
+        let waits = Arc::new(Waits { errands: calls.iter().map(|call| Errand::of(call, String::new())).collect(), woken: AtomicBool::new(false), ordered: AtomicBool::new(false) });
         let mut steps = Vec::new();
         for call in &calls {
             // The call of one of several agents goes back to the step that counts them.

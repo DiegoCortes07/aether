@@ -201,6 +201,25 @@ fn what_the_model_never_called_is_named_in_the_answer() {
     });
 }
 
+/// «Listo.» is not enough when no call did the second order, and an answer is enough for what was only to be told.
+#[test]
+fn an_order_the_model_did_not_carry_out_is_named_and_an_answered_question_is_not() {
+    for (request, said, left) in [
+        ("lanza un agente en app-web y luego crea el proyecto notas", "Listo.", "\n\nQuedó pendiente: crea el proyecto notas."),
+        ("lanza un agente en app-web, y luego dime cuánto cupo queda", "Queda el 40 %.", ""),
+        ("lanza un agente en app-web y luego escribe un resumen de lo que hiciste", "Lancé un agente en app-web para que proponga mejoras.", ""),
+    ] {
+        both(asks_first(), |c| {
+            // The envelope names every order without a call, whatever the answer says, as it always did.
+            if !c.native && request.contains("escribe") { return; }
+            c.calls(vec![c.launch("app-web")]).says(said);
+            let first = c.say(request);
+            assert_eq!(accept(c, first, &["app-web"]), format!("{STARTED}\n\n{said}{left}"), "native={}: {request}", c.native);
+            c.over();
+        });
+    }
+}
+
 #[test]
 fn a_target_that_already_had_its_call_is_not_asked_about_again() {
     both(asks_first(), |c| {
@@ -478,6 +497,52 @@ fn an_agent_with_two_errands_gets_each_one_once() {
             let sent = |id: &str, what: &str| log.iter().filter(|line| line.starts_with(id) && line.contains(what)).count();
             assert_eq!((sent("n1", "Guarda tus"), sent("n2", "Guarda tus"), sent("n1", "Detente"), sent("n2", "Detente")), (1, 1, 1, 0), "native={}, at once={at_once}: {log:?}", c.native);
             assert_eq!(c.cards(), 3);
+            c.over();
+        });
+    }
+}
+
+/// What ends the launches is also the answer to the rest, and is not called pending after it.
+#[test]
+fn a_request_without_a_number_and_a_question_end_with_the_answer() {
+    both(asks_first(), |c| {
+        c.calls(vec![c.launch("app-web")]).calls(vec![c.launch("app-movil")]).says("Queda el 40 % del cupo.");
+        let first = c.say("lanza agentes en los proyectos del curso, y luego dime cuánto cupo queda");
+        assert_eq!(accept(c, first, &PROJECTS[..2]), format!("{STARTED}\n\nQueda el 40 % del cupo."), "native={}", c.native);
+        c.over();
+    });
+}
+
+#[test]
+fn an_offer_to_go_on_is_not_the_end_of_a_request_without_a_number() {
+    both(asks_first(), |c| {
+        c.calls(vec![c.launch("app-web")]).calls(vec![c.launch("app-movil")]).says("Van dos. ¿Sigo con el de datos?").calls(vec![c.launch("app-datos")]).says("Esos eran todos.");
+        let first = c.say("lanza agentes en los proyectos del curso, para que propongan mejoras");
+        assert_eq!(accept(c, first, &PROJECTS), format!("{STARTED}\n\nEsos eran todos."), "native={}", c.native);
+        c.over();
+    });
+}
+
+/// The question was for everybody and the model asks again with a list of agents, or about each of them.
+#[test]
+fn a_question_for_everybody_asked_again_by_parts_keeps_the_second_part() {
+    for how in ["a list", "each at once", "each in its turn"] {
+        both(asks_first(), |c| {
+            for (id, project) in [("n1", "app-web"), ("n2", "app-movil")] { c.rig.open_agent(id, project); }
+            let stop = |args: Value| ("stop_agent", args);
+            c.calls(vec![stop(json!({"target": "all"}))]);
+            c.say("mata todos los agentes, y luego dime si tengo la última versión compilada");
+            let each = || ["t-n1", "t-n2"].map(|target| stop(json!({"target": target})));
+            match how {
+                "a list" => { c.calls(vec![stop(json!({"targets": ["t-n1", "t-n2"]}))]); }
+                "each at once" => { c.calls(each().to_vec()); }
+                _ => each().into_iter().for_each(|call| { c.calls(vec![call]); }),
+            }
+            c.says("Sí, tienes la última versión.");
+            c.say("vuelve a consultar lo que te pedí");
+            let mut reply = c.say("sí");
+            if how != "a list" { reply = c.say("sí"); }
+            assert!(reply.ends_with("Sí, tienes la última versión."), "native={}, {how}: {reply}", c.native);
             c.over();
         });
     }
