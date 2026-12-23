@@ -125,6 +125,13 @@ fn a_number_a_place_or_a_list_says_how_many() {
         ("reanuda las 3 sesiones", "launch 3"),
         ("quiero que dejes agentes para competir en cada una de las categorías, un agente en cada categoría", "any open"),
         ("aether lanza 3 agentes", "launch 3"),
+        // Without a verb, when it says no more.
+        ("un agente en app-web y otro en app-movil", "any 2"),
+        ("un agente para app-web y otro para app-movil, los dos con codex", "any 2"),
+        ("agente en app-web, en app-movil y en app-datos", "any 3"),
+        ("un agente por proyecto", "any open"),
+        ("¿me pones dos agentes en app-web?", "any 2"),
+        ("sí, ábrelos", "loose launch open"),
     ]);
 }
 
@@ -222,9 +229,14 @@ fn one_agent_is_one_whatever_its_brief_counts() {
         ("lanza un agente en app-web para arreglar un botón en la portada y uno en el perfil", "one launch"),
         ("dile al agente de app-web que siga y avísame cuando termine", "one message"),
         // Nothing says that they are agents, or how many.
-        ("pon 2 en la portada y 3 en el perfil", "one any"),
+        ("pon 2 en la portada y 3 en el perfil", "-"),
         ("agrega agentes al juego", "one any"),
         ("crea agentes de voz para la app", "one launch"),
+        // The other places are told apart from the one it goes to.
+        ("lanza uno en app-web, los otros dos proyectos ya están", "one launch"),
+        ("lanza un agente en app-web, que en los otros dos ya hay", "one launch"),
+        ("cierra los 2 agentes, el de app-movil mejor no", "one end"),
+        ("un agente en app-web y otro en app-movil chocan por el mismo archivo", "-"),
     ]);
 }
 
@@ -291,7 +303,7 @@ fn words_about_agents_or_about_other_things_ask_for_none() {
         ("compara los 3 proyectos", "-"),
         ("elimina esto, luego haz esto, luego mergea esto, luego crea un agente en x proyecto", "one launch"),
         ("agrega los 3 proyectos a aether", "-"),
-        ("ábrelos", "launch open"),
+        ("ábrelos", "loose launch open"),
         ("abre los 3 archivos en el editor", "-"),
         ("corre los tests de los 3 proyectos", "-"),
         ("lee los 3 informes y dame ideas", "-"),
@@ -329,6 +341,22 @@ fn an_agent_to_leave_alone_is_not_one_more() {
     ]);
 }
 
+/// The second one counts only when everything said after it is understood: nobody can list every way to spare it.
+#[test]
+fn the_second_agent_is_one_more_only_when_what_follows_is_understood() {
+    let heads = ["cierra el agente de app-web y el de app-movil", "mata el de app-web, y el agente de app-movil", "stop the agent in app-web and the one in app-movil"];
+    let spared = [", de momento, déjalo", ", mejor déjalo", " mejor déjalo", ", ese no", ", no", ", al final no", ", que sigue trabajando, déjalo", ", si puedes, déjalo abierto", " mantenlo abierto", " se queda", " más tarde",
+        " cuando termine", " aún lo necesito", " resérvalo", " a ver", " depende", " para qué es", ", which is still busy, leave it running", " for now is still working"];
+    let both = ["", ", por favor", ", gracias", " de una vez", " para liberar memoria", " porque ya acabaron", ", que ya terminaron", " y dime cuánto cupo queda", ", y luego dime cuánto cupo queda"];
+    let mut wrong = Vec::new();
+    for head in heads {
+        for (tails, expected) in [(&spared[..], "one end"), (&both[..], "end 2")] {
+            wrong.extend(tails.iter().map(|tail| format!("{head}{tail}")).filter(|request| !read(request).starts_with(expected)).map(|request| format!("{request} -> {}", read(&request))));
+        }
+    }
+    assert!(wrong.is_empty(), "{} read wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// Sessions, terminals, missions and agents can be things of the program that is being written.
 #[test]
 fn work_on_a_program_that_has_agents_or_sessions_asks_for_none() {
@@ -363,6 +391,21 @@ fn work_on_a_program_that_has_agents_or_sessions_asks_for_none() {
         ("create a project called notas in my projects folder", "-"),
         ("haz un proyecto nuevo en la carpeta de apps", "-"),
         ("crea el proyecto agentes", "-"),
+        // A number without a noun, and what a program shows.
+        ("deja solo 2 en la portada", "-"),
+        ("deja 3 por fila en el móvil", "-"),
+        ("deja 2 y borra el resto", "-"),
+        ("pon los agentes en la barra lateral", "-"),
+        ("agrega 2 agentes por fila en el panel", "-"),
+        ("los botones del pie están rotos: ábrelas al salir", "-"),
+        ("reinicia las misiones cada día", "-"),
+        ("retoma las misiones diarias del juego", "-"),
+        ("inicia las sesiones con Google", "-"),
+        ("open the missions page in a new tab", "-"),
+        // Files and folders of one program, and one text about every project.
+        ("corrige el error en user_service.py y auth_service.py", "-"),
+        ("arregla los imports en src/app y src/lib", "-"),
+        ("haz un resumen por cada proyecto", "-"),
     ]);
 }
 

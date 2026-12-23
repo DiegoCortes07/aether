@@ -309,7 +309,7 @@ fn names_place(name: &str, place: &str) -> bool {
 // Several agents are read only where the words leave no doubt. What could be the brief of one agent, a thing of a program
 // or an agent to leave alone counts as one, or as none: doing more than the user asked is worse than one question more.
 
-struct Word { start: usize, text: String, raw: String, comma: bool, colon: bool, stop: bool }
+struct Word { start: usize, text: String, raw: String, opens: bool, comma: bool, colon: bool, stop: bool }
 
 impl Word {
     fn closes(&self) -> bool { self.comma || self.colon || self.stop }
@@ -334,7 +334,7 @@ fn words(clause: &str) -> Vec<Word> {
         }
         // «En A y B»: a capital on its own is a name, not the preposition.
         let letter = mixed && i > 0 && core.chars().count() == 1 && core.contains(char::is_uppercase);
-        words.push(Word { start, text: if quoted || letter { format!("\"{}", fold(core)) } else { fold(core) }, raw: core.to_owned(), comma, colon, stop });
+        words.push(Word { start, text: if quoted || letter { format!("\"{}", fold(core)) } else { fold(core) }, raw: core.to_owned(), opens: raw.starts_with('¿'), comma, colon, stop });
     }
     words
 }
@@ -372,13 +372,15 @@ const ARTICLE: &str = "el la al the";
 /// Whose agents or places they are: the ones there already are.
 const KNOWN: &str = "el la lo los las al the mi mis tu tus su sus my your ese esa esos esas este esta estos estas this that these those";
 /// Several of something: «uno de los botones» is no agent.
-const SOME_OF: &str = "los las mis tus sus nuestros nuestras estos estas esos esas aquellos aquellas the these those my your our their";
+const SOME_OF: &str = "los las mis tus sus nuestros nuestras estos estas esos esas aquellos aquellas ellos ellas the these those my your our their them";
 const REST: &str = "otros otras demas resto others rest";
 const BUT: &str = "menos excepto salvo except";
 /// What the name of a target is not made of.
 const FILLER: &str = "lo un una uno one an ya hoy ahora now also tambien please porfa favor mismo misma paralelo parallel respectivamente respectively estos esos these those siguientes following segundo plano background";
 /// Said of what is not to be touched, or not yet: «el de la app déjalo», «… que siga», «… todavía no».
 const LEFT_ALONE: &str = "no ni nunca not never dejalo dejala dejalos dejalas dejas dejes siga sigan sigue siguen espera esperate todavia aun stay stays";
+/// The same of one of them: «…, el segundo lo dejas para mañana».
+const SPARED: &str = "dejarlo dejarla dejarlos dejarlas leave keep don't quede queden queda quedan quedarse mantenlo mantenla mantenlos mantenlas manten conserva conservalo conservala respeta respetalo respetala manana despues luego tarde later tomorrow yet still";
 const ASKED: &str = "que cual cuales cuanto cuanta cuantos cuantas cuando donde quien quienes como porque hora what which how when where who why whose";
 
 /// How a verb takes part in a request: it acts on agents, gives them something, wishes for them, or acts on anything.
@@ -407,7 +409,12 @@ const MAKES: &str = "crea crear crees genera generar generes create";
 const ADDS: &str = "agrega agregar agregues anade anadir anadas suma sumar sumes mete meter metas add";
 /// «Corre 3 agentes»: of the verbs for anything, the ones that can start agents.
 const RUNS: &str = "haz hacer hagas corre correr corras ejecuta ejecutar ejecutes do run";
+/// Nothing but an agent is told to do this: «lanza 3», «mata los otros dos».
+const SURE: &str = "lanza lanzar lances relanza relanzar relances despacha despachar despaches launch relaunch dispatch spawn mata matar mates deten detener detengas kill stop";
 /// «Deja 2 agentes en A» puts them there, and «deja los agentes» or «deja el de A» does nothing to them.
+const PUTS: &str = "pon poner pongas mete meter metas coloca colocar coloques deja dejar dejes leave put keep";
+/// Where a program shows its agents: «pon los agentes en la barra», «deja 3 agentes por fila».
+const ON_SCREEN: &str = "fila filas columna columnas barra menu lista tabla panel pantalla cabecera pie portada color estado orden inicio final vista pestana ventana tarjeta tarjetas selector grupo grupos row rows column columns sidebar bar list table screen header footer home";
 const LEAVES: &str = "deja dejar dejes leave keep";
 const GOES_ON: &str = "sigue continua seguir sigas continuar continues continue";
 
@@ -475,10 +482,10 @@ impl Verb {
             return stops.then_some(Self::STOP);
         }
         let (before, next) = (i.checked_sub(1).map(|i| &words[i]), at(words, i + 1));
-        // «¿Me lanzas 3 agentes?» is a polite order; «¿me avisas?» asks AETHER itself.
-        if before.is_some_and(|w| w.text == "me") && words[..i - 1].iter().all(|w| has(OPENERS, &w.text)) {
-            return words[i].text.strip_suffix('s').and_then(Self::of).filter(|verb| !verb.dependent && verb.family != Some(Family::Message));
-        }
+        // «¿Me lanzas 3 agentes?», «¿cierras el de A?» are polite orders; «¿me avisas?» asks AETHER itself.
+        let you = |end: &str| words[i].text.strip_suffix(end).and_then(Self::of).filter(|verb| !verb.dependent && verb.family != Some(Family::Message));
+        if before.is_some_and(|w| w.text == "me") && words[..i - 1].iter().all(|w| has(OPENERS, &w.text)) { return you("s").or_else(|| you("es")); }
+        if words[i].opens { if let Some(verb) = you("s").or_else(|| you("es")) { return Some(verb); } }
         let verb = Self::of(&words[i].text)?;
         // «Tell me», «ask us»: that is AETHER too.
         if verb.family == Some(Family::Message) && has("me us", next) { return None; }
@@ -640,12 +647,16 @@ impl Places {
             let led = i == 0 || any(&[IN, ON, PER, TO, FOR], before) || (has(OF, before) && (whose || inside));
             if (has(EACH, word) && led) || (has(PER, word) && has(PLACE, next)) {
                 found.each = true;
+                found.within |= has(EACH, word) && (inside || i == 0 && whole);
                 found.projects |= has(PROJECT, next) || has("uno una one", next);
             }
             // «Los 3 proyectos», «mis 2 mejores repos», «en ambos»; never «en 2 horas» nor «en la entrega 3».
             let kind = if has(PLACES, next) { next } else { at(words, i + 2) };
             let alone = inside && (i == 0 || any(&[IN, PLURAL, "the"], before)) && (next.is_empty() || words[i].closes() || any(&[AND, OF], next));
-            let number = number(word).filter(|n| *n > 1 && (has(PLACES, kind) || alone));
+            // «Uno en A, los otros dos proyectos ya están»: those are not where it goes.
+            let lead = (0..i).rev().find(|&i| words[i].closes() || !any(&[PLURAL, KNOWN, REST], at(words, i)));
+            let reached = lead.is_none_or(|i| !words[i].closes()) || found.each;
+            let number = number(word).filter(|n| *n > 1 && ((has(PLACES, kind) && reached) || alone));
             found.number = found.number.or(number);
             // «The projects folder» is one place.
             let several = has(PROJECTS, word) && !has(PLACE, next);
@@ -679,7 +690,14 @@ fn folder(name: &str) -> bool { name.contains(['-', '_', '\\', '/']) }
 
 fn written(names: &[String]) -> bool { names.iter().any(|name| proper(name)) }
 
-fn coded(names: &[String]) -> bool { !names.is_empty() && names.iter().all(|name| folder(name) && !name.contains(' ')) }
+fn coded(names: &[String]) -> bool { !names.is_empty() && names.iter().all(|name| folder(name) && !name.contains(' ') && !inside_one(name)) }
+
+/// A file or a folder of a program, and not where a whole agent goes: «login-form.tsx», «src/lib».
+fn inside_one(name: &str) -> bool {
+    let whole = name.starts_with(['/', '\\', '~']) || name.get(1..2) == Some(":");
+    let end = name.rsplit_once('.').map_or("", |(_, end)| end);
+    (!whole && name.contains(['/', '\\'])) || ((1..=5).contains(&end.len()) && end.chars().all(|c| c.is_ascii_alphanumeric()))
+}
 
 /// The targets of «A, B y C». All of them or none: a list with something else in it is not a list of targets.
 fn names(words: &[Word]) -> Vec<String> {
@@ -757,15 +775,41 @@ fn beyond(words: &[Word], after: usize, end: usize) -> usize {
     }).count()
 }
 
-/// Where the name after «el de» ends, when that is all the clause says of it: «el de la app», and never «el de la app
-/// déjalo», «el de la app ya terminó» or «el de la app que siga».
+/// Whether the words leave some agent out: «…, el segundo mejor no», «…, que sigue trabajando, déjalo». «Los que no responden»
+/// and «porque ya no sirven» only say which ones they are, or why.
+fn spares(words: &[Word]) -> bool {
+    let which = |i: usize| has("que porque si pues which that because if", at(words, i)) || (i > 0 && at(words, i) == "ya" && has("que porque", at(words, i - 1)));
+    (0..words.len()).any(|i| has(SPARED, at(words, i)) || (has(LEFT_ALONE, at(words, i)) && !(i > 0 && has("no not sigue siguen", at(words, i)) && which(i - 1))))
+}
+
+/// Whether what the clause says after the agent named after the «de» at `of` is known not to leave it out: the end, another
+/// one of the list, another order, what to tell them or why. Never «el de la app, de momento, déjalo».
 fn whole_name(words: &[Word], of: usize, verb: Verb) -> bool {
     let Some(mut i) = (of + 1..words.len()).find(|&i| !has(KNOWN, at(words, i))) else { return false };
     if has(PLACE, at(words, i)) && !words[i].closes() && words.get(i + 1).is_some_and(|w| proper(&w.raw)) { i += 1; }
-    if words[i].colon || words[i].stop { return true; }
     let comma = words[i].comma;
-    let next = (i + 1..words.len()).map(|i| at(words, i)).find(|word| !has("ya ahora hoy tambien porfa favor por please now too", word)).unwrap_or("");
-    next.is_empty() || any(&[AND, "con with para for"], next) || (verb.kind == Kind::Give && has("que to", next)) || (comma && !has(LEFT_ALONE, next))
+    // «…, por favor», «… de una vez».
+    loop {
+        if words[i].colon || words[i].stop { return true; }
+        let (next, after) = (at(words, i + 1), at(words, i + 2));
+        i += if has("ya ahora hoy tambien porfa gracias please thanks now too", next) { 1 } else if (next == "por" && after == "favor") || (next == "de" && after == "paso") { 2 } else if next == "de" && after == "una" && at(words, i + 3) == "vez" { 3 } else { break };
+    }
+    let rest = &words[i + 1..];
+    let Some(next) = rest.first().map(|w| w.text.as_str()) else { return true };
+    if verb.kind == Kind::Give && any(&["que to if si sobre about", ASKED], next) { return true; }
+    let and = usize::from(has(AND, next));
+    if and == 1 || comma {
+        let from = and + usize::from(has("tambien ademas also a", at(rest, and)) || (and == 1 && has("luego despues then", at(rest, 1))));
+        let word = at(rest, from);
+        let another = has(ARTICLE, word) && any(&[OF, IN], at(rest, from + 1 + usize::from(has("agente agent one", at(rest, from + 1)))));
+        let order = !any(&[LEFT_ALONE, SPARED, "que which that who"], word) && (Verb::of(word).is_some() || backlog::asks_something(word) || for_the_user(word));
+        if another || order || (and == 1 && has("ya listo nada", word)) { return true; }
+    }
+    // «… porque ya acabaron», «…, que ya no sirven»: of both.
+    let both = rest.iter().any(|w| has("estan son sirven hacen funcionan responden terminan they are both ambos", &w.text) || ["aron", "ieron", "eron"].iter().any(|end| w.text.ends_with(end)));
+    // «… y el de la app para qué es»: that asks about it.
+    let asked = has(ASKED, at(rest, 1)) && (rest[1].raw.contains(['é', 'á', 'ó']) || has("es era son fue sirve sirven esta estan is was", at(rest, 2)));
+    !spares(rest) && ((has("con with para porque because since", next) && !asked) || (next == "for" && at(rest, 1) != "now") || both)
 }
 
 /// «El agente de la web, el de la app y el de datos»: how many more of the ones there are come after the first, whose
@@ -827,6 +871,42 @@ pub(super) fn asks(clause: &str) -> Vec<(String, Asked)> {
     }).collect()
 }
 
+/// Whether one of the agents is told apart to be spared: «cierra los 2 agentes, el de B mejor no», «deja agentes en los 3
+/// proyectos, pero en el de datos no».
+fn spares_one(words: &[Word], after: usize, verb: Verb) -> bool {
+    const WHICH: &str = "primero segundo tercero ultimo otro otra first second third last other one";
+    // «Los que siguen abiertos» only says which ones.
+    let from = if at(words, after) == "que" { (after..words.len()).find(|&i| words[i].closes()).map_or(words.len(), |i| i + 1) } else { after };
+    let one = |i: usize| has("el la al the ese esa este esta that", at(words, i)) && any(&[OF, IN, WHICH], at(words, i + 1 + usize::from(has(AGENT, at(words, i + 1)))));
+    (from..words.len()).any(|i| one(i) && spares(&words[i..])) || (verb.family == Some(Family::End) && from < words.len() && spares(&words[from..]))
+}
+
+/// «Pon los agentes en la barra», «agrega 2 agentes por fila»: that is how a program shows them.
+fn on_screen(words: &[Word], scope: std::ops::Range<usize>, verb: Verb) -> bool {
+    let place = |i: usize| words[i + 1..].iter().find(|w| !any(&[KNOWN, "un una a"], &w.text)).is_some_and(|w| has(ON_SCREEN, &w.text));
+    any(&[PUTS, ADDS], verb.word) && scope.end >= words.len() && scope.into_iter().any(|i| any(&[IN, PER, OF, TO, ON], at(words, i)) && place(i))
+}
+
+/// Whether the clause says nothing else: «los otros dos, por favor».
+fn no_more(words: &[Word], from: usize) -> bool { words[from..].iter().all(|w| has("porfa por favor please ya ahora now", &w.text)) }
+
+/// Whether what the clause counts are agents: it names them, or its verb is said of nothing else. Nothing in «pon 2 en la
+/// barra», «crea uno para la web y otro para la app» or «reinicia las misiones del juego» says so.
+fn of_agents(words: &[Word], scope: std::ops::Range<usize>, verb: Verb, noun: &Noun, counted: bool) -> bool {
+    const STATE: &str = "activas abiertas viejas antiguas anteriores previas actuales restantes inactivas colgadas ya ahora porfa por favor active open old idle now please";
+    let (end, last, ending) = (scope.end, at(words, noun.after.wrapping_sub(1)), verb.family == Some(Family::End));
+    let maybe = noun.named && any(&[MAYBE_AGENT, MAYBE_AGENTS], last);
+    let named = words[scope.clone()].iter().any(|w| any(&[AGENT, AGENTS], &w.text));
+    if named || verb.family == Some(Family::Message) || (has(SURE, verb.word) && (counted || !maybe)) { return true; }
+    // «Mata todas las sesiones», «cierra las terminales anteriores», and not «detén las misiones del juego».
+    let which = at(words, end) == "que" && words[scope].iter().any(|w| has("todas todos all", &w.text));
+    let whole = end >= words.len() || any(&[AND, BUT, "porque because"], at(words, end)) || which;
+    let open = whole && (has(SURE, verb.word) || has("terminales terminals", last)) && words[noun.after..end].iter().all(|w| has(STATE, &w.text));
+    // «Reanuda las 3 sesiones», «faltan los otros dos».
+    let left = noun.rest && (verb.kind == Kind::Wish || has(GOES_ON, verb.word) || verb.family == Some(Family::Launch));
+    (ending && maybe && open) || (counted && no_more(words, noun.after) && (left || (maybe && !has(REMOVES, verb.word))))
+}
+
 /// What agents are sent to do: «quiero que 3 agentes revisen los repos». «Haz que 2 agentes puedan trabajar a la vez» is a
 /// job in the program that has them.
 const SENT_TO: &str = "revisen prueben testeen arreglen corrijan implementen mejoren investiguen busquen analicen propongan estudien documenten";
@@ -872,21 +952,23 @@ fn ask(words: &[Word], i: usize, verb: Verb) -> Option<Asked> {
     let named = Some(places.names.len()).filter(|n| *n > 1);
     // «Un agente en mis proyectos» is one: only a number, «cada» or their names give each place its own.
     let spread = places.each || (places.within && (several || places.number.is_some() || named.is_some()));
+    if several && spares_one(words, noun.after, verb) { return Some(Asked::One(verb.family)); }
     // «Deja los agentes trabajando», «deja el de A»: they stay as they are.
     if has(LEAVES, verb.word) && noun.known && !spread { return None; }
     let (inside, told_apart) = others(words, from..end, several);
     let more = known.unwrap_or(0) + if several { 0 } else { beyond(words, noun.after, end) };
     let listed = Some(noun.count.unwrap_or(1) + more + if told_apart { 0 } else { inside }).filter(|_| more > 0 || (inside > 0 && !told_apart));
     if !(several || spread || (there && named.is_some()) || listed.is_some()) { return Some(Asked::One(verb.family)); }
+    if on_screen(words, noun.after..end, verb) { return None; }
     // «Agrega agentes al juego», «crea agentes de voz»: a thing of the program, unless they say how many or where.
     let vague = noun.named && noun.count.is_none() && !(noun.rest || spread || named.is_some() || words[from..noun.after].iter().any(|w| has("mas more", &w.text)));
     let made = has(MAKES, verb.word) && has(OF, at(words, noun.after)) && !has(AGENT, at(words, noun.after + 1));
     if vague && (made || has(ADDS, verb.word)) { return Some(Asked::One(verb.family)); }
-    // «Pon 2 en la barra», «crea uno para la web y otro para la app»: nothing there says that they are agents.
-    let sure = noun.named || noun.rest || spread || written(&places.names) || has(LEAVES, verb.word) || (verb.family.is_some() && !has(MAKES, verb.word));
+    let counted = noun.count > Some(1) || noun.rest || listed.is_some();
+    let sure = places.projects || written(&places.names) || of_agents(words, from..end, verb, &noun, counted);
     // «Quiero los 3»: what the chat was about, whatever that is.
-    let loose = !sure && noun.known && noun.count > Some(1);
-    if !(sure || loose) { return Some(Asked::One(verb.family)); }
+    let loose = !sure && noun.known && noun.count > Some(1) && no_more(words, noun.after);
+    if !(sure || loose) { return None; }
     let count = match noun.count.filter(|n| *n > 1) {
         // «2 agentes por proyecto»: two for each, when it is known how many projects there are.
         Some(n) if places.each => places.number.or(named).map(|places| places * n),
@@ -908,7 +990,13 @@ fn unnamed(words: &[Word], i: usize, scope: std::ops::Range<usize>, verb: Verb, 
     // «Manda un correo a Juan y a Pedro» and «borra a.txt y b.txt» are not about agents.
     let named = if coded(&named) || (verb.family == Some(Family::Message) && written(&named)) { named } else { Vec::new() };
     if verb.pronoun && !verb.several && named.is_empty() { return Some(Asked::One(verb.family)); }
-    if verb.several || !named.is_empty() {
+    // «Ábrelas al salir», «créalos»: of what, only the chat says, and only when they say nothing else.
+    let theirs = verb.several && (verb.family != Some(Family::Launch) || any(&[SURE, "reanuda reanudar reanudes retoma retomar retomes"], verb.word));
+    if verb.several && !theirs && named.is_empty() {
+        let alone = (0..words.len()).all(|at| at == i || any(&[OPENERS, "si yes"], self::at(words, at)));
+        return alone.then(|| Asked::Several(Several { loose: true, ..Several::of(verb.family) }));
+    }
+    if theirs || !named.is_empty() {
         return Some(Asked::Several(Several { family: verb.family, count: Some(named.len()).filter(|n| *n > 1), apart: !named.is_empty(), names: named, ..Default::default() }));
     }
     // One job for each project: «actualiza las dependencias en los 3 proyectos». «Una página en HTML y CSS», «en todas las
@@ -921,7 +1009,8 @@ fn unnamed(words: &[Word], i: usize, scope: std::ops::Range<usize>, verb: Verb, 
     if !coded(&places.names) { places.names.clear(); }
     let rest = places.within && places.projects && words[scope].iter().any(|w| has(REST, &w.text));
     let counted = places.number.is_some() && places.within;
-    let several = (places.projects && (places.each || counted)) || (counted && said) || (places.names.len() > 1 && places.within) || rest;
+    // «Un resumen por cada proyecto» is one job, and «en cada proyecto» one for each.
+    let several = (places.projects && ((places.each && places.within) || counted)) || (counted && said) || (places.names.len() > 1 && places.within) || rest;
     if verb.kind == Kind::Wish || !several { return None; }
     let count = places.number.or(Some(places.names.len()).filter(|n| *n > 1 && !places.each));
     Some(Asked::Several(Several { family: verb.family, count, names: places.names, apart: true, loose: true, ..Default::default() }))
@@ -932,9 +1021,10 @@ fn mention(words: &[Word]) -> Option<Asked> {
     // «Sí, los otros dos».
     let yes = usize::from(words.first().is_some_and(|w| w.closes() && has("si yes", &w.text)));
     let from = (yes..words.len()).find(|&i| !has(OPENERS, &words[i].text))?;
+    let several = |count, names, loose| Some(Asked::Several(Several { count, names, loose, ..Default::default() }));
+    if let Some(count) = listed_alone(words, from) { return several(count, Vec::new(), false); }
     if words.len() > MENTION_WORDS { return None; }
     let end = scope_end(words, from);
-    let several = |count, names, loose| Some(Asked::Several(Several { count, names, loose, ..Default::default() }));
     if has(IN, &words[from].text) {
         let places = Places::read(&words[from..end], false);
         return if end == words.len() && (places.each || places.within) { several(places.number, places.names, true) } else { None };
@@ -953,11 +1043,35 @@ fn mention(words: &[Word]) -> Option<Asked> {
     several(count.filter(|n| *n <= MOST), places.names, !(noun.named || noun.rest || left))
 }
 
+/// «Un agente en A y otro en B», «un agente por proyecto», when the request says no more: how many, if it is known.
+fn listed_alone(words: &[Word], from: usize) -> Option<Option<usize>> {
+    let mut i = from + usize::from(number(at(words, from)) == Some(1));
+    if !has(AGENT, at(words, i)) { return None; }
+    // What comes next is the end, or what they are for.
+    let over = |i: usize| i >= words.len() || has("con with para for que that a", at(words, i));
+    let project = i + 2 + usize::from(has(EACH, at(words, i + 2)));
+    if any(&[IN, PER, FOR], at(words, i + 1)) && has(PROJECT, at(words, project)) { return over(project + 1).then_some(None); }
+    for count in 1.. {
+        i += 1;
+        // The place or the job of this one: «en A», «para el login», and «B» once the list has begun.
+        let bare = count > 1 && words.get(i).is_some_and(|w| folder(&w.raw));
+        if !bare && !any(&[IN, FOR], at(words, i)) { return None; }
+        if !bare { i = (i + 1..words.len()).find(|&i| !any(&[KNOWN, PLURAL, PLACE], at(words, i)))?; }
+        let both = has("los las", at(words, i + 1)) && number(at(words, i + 2)).is_some() || has("ambos both", at(words, i + 1));
+        if over(i + 1) || (words[i].closes() && both) { return (count > 1).then_some(Some(count)); }
+        let and = has(AND, at(words, i + 1));
+        if !and && !words[i].comma { return None; }
+        i += usize::from(and);
+        if has("otro otra another", at(words, i + 1)) { i += 1 + usize::from(has(AGENT, at(words, i + 2))); }
+    }
+    None
+}
+
 /// «Mata todos los agentes y dime cuánto cupo queda»: the order for agents in `before` ends there, and `rest` is for AETHER
 /// itself. What follows a colon is the message for the agent: «dile: haz commit y dime cuando acabes».
 pub(super) fn is_over(before: &str, rest: &str) -> bool {
     let list = words(before);
-    let Some((_, asked)) = asks(before).pop().filter(|_| !list.iter().any(|w| w.colon)) else { return false };
+    let Some((_, asked)) = asks(before).pop().filter(|(_, asked)| !list.iter().any(|w| w.colon) && !matches!(asked, Asked::Several(several) if several.loose)) else { return false };
     let first = words(rest).into_iter().find(|w| !has(OPENERS, &w.text)).map(|w| w.text).unwrap_or_default();
     // «Pregúntale cómo va y qué falta» is all for the agent; what ends one has no brief.
     for_the_user(&first) || asked.family() == Some(Family::End)
