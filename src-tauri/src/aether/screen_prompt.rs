@@ -11,12 +11,14 @@ use crate::terminal::protocol::SessionInfo;
 /// Lines of the screen's end looked at: a prompt is drawn at the bottom.
 const LAST_LINES: usize = 20;
 /// Words a question to the user is drawn with (lowercase, without spaces).
-const ASKS: [&str; 14] = ["doyouwanttoproceed", "doyouwanttomakethisedit", "doyouwanttocreate", "doyouwanttoallow", "doyouwanttorun", "yes,itrustthisfolder", "isthisaprojectyoucreatedoroneyoutrust",
+const ASKS: [&str; 17] = ["doyouwanttoproceed", "doyouwanttomakethisedit", "doyouwanttocreate", "doyouwanttoallow", "doyouwanttorun", "yes,itrustthisfolder", "isthisaprojectyoucreatedoroneyoutrust",
     // Codex's.
     "wouldyouliketorunthefollowingcommand", "wouldyouliketomakethefollowingedits", "wouldyouliketograntthesepermissions", "doyouwanttoapprovenetworkaccess",
-    "hooksneedreview", "hooksareneworchanged.", "hookisneworchanged."];
+    "hooksneedreview", "hooksareneworchanged.", "hookisneworchanged.", "updatenow(runs",
+    // Claude Code's, for the servers of a project.
+    "newmcpserverfoundin", "newmcpserversfoundin"];
 /// The options a permission prompt offers, any of which marks it as one.
-const OPTIONS: [&str; 6] = ["yes,anddon'taskagain", "no,andtellclaude", "yes,allow", "entertoconfirm", "trustallandcontinue", "continuewithouttrusting"];
+const OPTIONS: [&str; 7] = ["yes,anddon'taskagain", "no,andtellclaude", "yes,allow", "entertoconfirm", "trustallandcontinue", "continuewithouttrusting", "skipuntilnextversion"];
 
 fn flat(line: &str) -> String { line.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect() }
 
@@ -51,11 +53,16 @@ const APPROVAL: [&str; 6] = ["requiresapproval", "needsyourapproval", "waitingfo
 
 /// The longest row of options, without its spaces: the prose of an agent also speaks of what it allows and rejects.
 const OPTION_CHARS: usize = 48;
+/// The keys OpenCode draws after its options, in their same row.
+const KEYS: [&str; 3] = ["ctrl+", "⇆", "enterconfirm"];
 
 /// An approval drawn another way: one of [`APPROVAL`], or an «allow» option next to a «deny» or «reject» one.
 fn approval(tail: &[String]) -> Option<String> {
     let flats: Vec<String> = tail.iter().map(|l| flat(l)).collect();
-    let option = |f: &String, words: [&str; 2]| f.chars().count() <= OPTION_CHARS && words.iter().any(|w| f.contains(w));
+    let option = |f: &String, words: [&str; 2]| {
+        let options = &f[..KEYS.iter().filter_map(|key| f.find(key)).min().unwrap_or(f.len())];
+        options.chars().count() <= OPTION_CHARS && words.iter().any(|w| options.contains(w))
+    };
     let at = flats.iter().rposition(|f| APPROVAL.iter().any(|a| f.contains(a)))
         .or_else(|| {
             let deny = flats.iter().rposition(|f| option(f, ["deny", "reject"]))?;
@@ -103,6 +110,31 @@ mod tests {
         for plain in ["• The guard used to allow every hook that had no owner at all, whatever it did,\n  and now it rejects the ones that nobody signed for.", "• 6 hooks are new or changed in this branch\n• Continue without trusting the old numbers", "• Would you like to run the tests next? Tell me and I will.\n\n› Ask Codex to do anything\n\n  ? for shortcuts"] {
             assert!(question(&lines(plain)).is_none(), "{plain}");
         }
+    }
+
+    /// From 80 columns on, OpenCode draws its options and the keys in one row, far from the title when the change is long.
+    #[test]
+    fn the_options_opencode_draws_next_to_its_keys_are_an_approval() {
+        let dialog = |change: &str| format!("┃\n┃  △ Permission required\n┃    → Edit src/main.rs\n┃\n{change}┃\n┃   Allow once   Always allow   Reject                          ctrl+f fullscreen  ⇆ select  enter confirm\n");
+        let wide = dialog("┃    12   -     let port = 80;\n┃    12   +     let port = 8080;\n");
+        let long = dialog(&(1..=16).map(|n| format!("┃ {n:2} +     line {n}\n")).collect::<String>());
+        for screen in [wide.clone(), long, wide.replace("ctrl+f fullscreen  ", ""), wide.replace(' ', "")] {
+            let asked = question(&lines(&screen)).unwrap_or_else(|| panic!("not read: {screen}"));
+            assert!(flat(&asked).contains("allowoncealwaysallowreject"), "{asked}");
+        }
+        assert!(question(&lines(include_str!("../../tests/fixtures/pty_wait/opencode-permission.txt"))).is_some());
+    }
+
+    #[test]
+    fn a_dialog_about_an_update_or_a_new_server_is_a_question_too() {
+        let update = "  ✨ Update available! 0.98.0 -> 0.99.0\n\n  Release notes: https://github.com/openai/codex/releases/latest\n\n› 1. Update now (runs `npm install -g @openai/codex`)\n  2. Skip\n  3. Skip until next version\n\n  Press enter to continue";
+        let server = " New MCP server found in .mcp.json: codegraph\n\n MCP servers may execute code or access system resources.\n\n ❯ 1. Use this and all future MCP servers in this project\n   2. Use this MCP server\n   3. Continue without using this MCP server\n\n Enter to confirm · Esc to cancel";
+        for (screen, about) in [(update, "updatenow"), (server, "codegraph")] {
+            for screen in [screen.to_owned(), screen.replace(' ', "")] {
+                assert!(question(&lines(&screen)).is_some_and(|asked| flat(&asked).contains(about)), "{:?} of {screen}", question(&lines(&screen)));
+            }
+        }
+        assert!(question(&lines("• I would update now and skip the rest.\n• New MCP server found in the config, so I listed it.")).is_none());
     }
 
     #[test]
