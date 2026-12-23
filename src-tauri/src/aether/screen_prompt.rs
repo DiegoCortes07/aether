@@ -10,13 +10,13 @@ use crate::terminal::protocol::SessionInfo;
 
 /// Lines of the screen's end looked at: a prompt is drawn at the bottom.
 const LAST_LINES: usize = 20;
-/// Words a question to the user is drawn with (lowercase, without spaces).
-const ASKS: [&str; 17] = ["doyouwanttoproceed", "doyouwanttomakethisedit", "doyouwanttocreate", "doyouwanttoallow", "doyouwanttorun", "yes,itrustthisfolder", "isthisaprojectyoucreatedoroneyoutrust",
+/// Words a question to the user is drawn with (lowercase, without spaces), and a «Yes» answers.
+const ASKS: [&str; 11] = ["doyouwanttoproceed", "doyouwanttomakethisedit", "doyouwanttocreate", "doyouwanttoallow", "doyouwanttorun", "yes,itrustthisfolder", "isthisaprojectyoucreatedoroneyoutrust",
     // Codex's.
-    "wouldyouliketorunthefollowingcommand", "wouldyouliketomakethefollowingedits", "wouldyouliketograntthesepermissions", "doyouwanttoapprovenetworkaccess",
-    "hooksneedreview", "hooksareneworchanged.", "hookisneworchanged.", "updatenow(runs",
-    // Claude Code's, for the servers of a project.
-    "newmcpserverfoundin", "newmcpserversfoundin"];
+    "wouldyouliketorunthefollowingcommand", "wouldyouliketomakethefollowingedits", "wouldyouliketograntthesepermissions", "doyouwanttoapprovenetworkaccess"];
+/// The ones with options of their own, where a «yes» is only something an agent wrote: Codex's, and Claude Code's for the
+/// servers of a project.
+const ASKS_WITH_OPTIONS: [&str; 6] = ["hooksneedreview", "hooksareneworchanged.", "hookisneworchanged.", "updatenow(runs", "newmcpserverfoundin", "newmcpserversfoundin"];
 /// The options a permission prompt offers, any of which marks it as one.
 const OPTIONS: [&str; 7] = ["yes,anddon'taskagain", "no,andtellclaude", "yes,allow", "entertoconfirm", "trustallandcontinue", "continuewithouttrusting", "skipuntilnextversion"];
 
@@ -40,8 +40,10 @@ pub(super) fn question(screen: &[String]) -> Option<String> {
     let start = screen.len().saturating_sub(LAST_LINES);
     let tail = &screen[start..];
     if let Some(asked) = approval(tail) { return Some(asked); }
-    let at = tail.iter().rposition(|l| { let f = flat(l); ASKS.iter().any(|a| f.contains(a)) })?;
-    let options = tail[at..].iter().any(|l| { let f = flat(l); OPTIONS.iter().any(|o| f.contains(o)) || f.contains("yes") });
+    let draws = |line: &String, words: &[&str]| { let line = flat(line); words.iter().any(|word| line.contains(word)) };
+    let at = tail.iter().rposition(|line| draws(line, &ASKS) || draws(line, &ASKS_WITH_OPTIONS))?;
+    let yes = draws(&tail[at], &ASKS);
+    let options = tail[at..].iter().any(|line| draws(line, &OPTIONS) || (yes && draws(line, &["yes"])));
     if !options { return None; }
     let from = at.saturating_sub(3);
     let text: Vec<String> = tail[from..=at].iter().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty() && !l.chars().all(|c| matches!(c, '─' | '│' | '╭' | '╮' | '╰' | '╯' | ' '))).collect();
@@ -134,7 +136,9 @@ mod tests {
                 assert!(question(&lines(&screen)).is_some_and(|asked| flat(&asked).contains(about)), "{:?} of {screen}", question(&lines(&screen)));
             }
         }
-        assert!(question(&lines("• I would update now and skip the rest.\n• New MCP server found in the config, so I listed it.")).is_none());
+        for prose in ["• I would update now and skip the rest.\n• New MCP server found in the config, so I listed it.", "• New MCP server found in .mcp.json, so yes, the session needs a restart.", "• Hooks need review, so yes, I left them as they were."] {
+            assert!(question(&lines(prose)).is_none(), "{prose}");
+        }
     }
 
     #[test]
