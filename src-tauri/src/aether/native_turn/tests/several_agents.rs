@@ -445,6 +445,44 @@ fn the_agent_to_leave_alone_is_neither_closed_nor_asked_about() {
     }
 }
 
+/// The mark at the end of a polite request does not make its second part more of the first one.
+#[test]
+fn a_polite_request_still_gets_its_second_part_after_the_yes() {
+    for request in [
+        "¿puedes lanzar un agente en app-web y el de app-movil ya terminó?",
+        "¿puedes lanzar un agente en app-web y queda cupo de claude?",
+        "¿puedes lanzar un agente en app-web y revisar el estado de app-movil?",
+        "lanza un agente en app-web y dime cómo va el de app-movil",
+    ] {
+        both(asks_first(), |c| {
+            c.calls(vec![c.launch("app-web")]).says("La respuesta a lo segundo.");
+            let first = c.say(request);
+            assert_eq!(accept(c, first, &["app-web"]), format!("{STARTED}\n\nLa respuesta a lo segundo."), "native={}: {request}", c.native);
+            c.over();
+        });
+    }
+}
+
+/// «Diles que X, y luego dile al de A que Y»: A gets two messages, and neither of them twice.
+#[test]
+fn an_agent_with_two_errands_gets_each_one_once() {
+    for at_once in [true, false] {
+        both(asks_first(), |c| {
+            for (id, project) in [("n1", "app-web"), ("n2", "app-movil")] { c.rig.open_agent(id, project); }
+            let tell = |id: &str, what: &str| ("message_agent", json!({"target": format!("t-{id}"), "instruction": {"objective": what}}));
+            let calls = vec![tell("n1", "Guarda tus cambios"), tell("n2", "Guarda tus cambios"), tell("n1", "Detente al acabar")];
+            if at_once { c.calls(calls); } else { calls.into_iter().for_each(|call| { c.calls(vec![call]); }); }
+            c.say("diles a los agentes de app-web y app-movil que guarden sus cambios, y luego dile al de app-web que se detenga al acabar");
+            for _ in 0..3 { c.say("sí"); }
+            let log = c.rig.host_log();
+            let sent = |id: &str, what: &str| log.iter().filter(|line| line.starts_with(id) && line.contains(what)).count();
+            assert_eq!((sent("n1", "Guarda tus"), sent("n2", "Guarda tus"), sent("n1", "Detente"), sent("n2", "Detente")), (1, 1, 1, 0), "native={}, at once={at_once}: {log:?}", c.native);
+            assert_eq!(c.cards(), 3);
+            c.over();
+        });
+    }
+}
+
 #[test]
 fn a_request_for_one_agent_is_answered_as_before_whatever_its_brief_counts() {
     for request in ["lanza un agente en app-web que revise los 3 proyectos", "crea un agente para comparar los agentes de app-web y app-movil", "deja un agente en app-web, que corrija los 2 errores y las 4 vistas",

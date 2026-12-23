@@ -247,8 +247,18 @@ fn a_polite_question_keeps_everything_it_asks_for() {
         ("can you launch an agent in nube4-bot and another in nube4-notas?", vec![Action]),
         ("¿creas un agente para el menú y el buscador?", vec![Action]),
         ("¿puedes arreglar el menú y el buscador?", vec![Action]),
-        ("¿puedes lanzar un agente en nube4-bot y cerrar el de nube4-notas?", vec![Action]),
         ("¿me lanzas un agente en nube4-bot y también otro en nube4-notas?", vec![Action]),
+        ("¿puedes lanzar un agente en nube4-bot y otro que revise los tests?", vec![Action]),
+        ("¿puedes cerrar el agente de nube4-bot y el de nube4-notas?", vec![Reply]),
+        ("¿puedes cerrar el agente de nube4-bot y el de nube4-notas déjalo?", vec![Reply]),
+        // Another order for AETHER is a step of its own, and the mark of the first one does not make it a question.
+        ("¿puedes lanzar un agente en nube4-bot y cerrar el de nube4-notas?", vec![Action, Action]),
+        ("¿puedes lanzar un agente en nube4-bot y decirle al de nube4-notas que haga commit?", vec![Action, Action]),
+        ("can you launch an agent in nube4-bot and tell the one in nube4-notas to commit?", vec![Action, Action]),
+        ("¿puedes lanzar un agente en nube4-bot y crear el proyecto notas?", vec![Action, Action]),
+        ("¿puedes lanzar uno en nube4-bot y cerrar el de nube4-notas y decirme el cupo?", vec![Action, Action, Reply]),
+        ("¿puedes cerrar el agente de nube4-bot y lanzar uno nuevo?", vec![Action, Action]),
+        ("¿puedes matar todos los agentes y decirme si tengo la última versión compilada?", vec![Action, Reply]),
         // What it asks AETHER, or another question, is still a step of its own.
         ("¿puedes lanzar un agente y decirme cómo va?", vec![Action, Reply]),
         ("¿puedes lanzar un agente en nube4-bot y me dices cómo va el otro?", vec![Action, Reply]),
@@ -259,7 +269,22 @@ fn a_polite_question_keeps_everything_it_asks_for() {
         ("crea un agente para X y qué opinas del menú?", vec![Action, Reply]),
         ("crea un agente para X y el menú está roto?", vec![Action, Reply]),
         ("¿puedes lanzar un agente? y el otro ya terminó?", vec![Action, Reply]),
+        ("¿puedes lanzar un agente en nube4-bot y el de nube4-notas ya terminó?", vec![Action, Reply]),
+        ("¿puedes lanzar un agente en nube4-bot y sabes si el de nube4-notas terminó?", vec![Action, Reply]),
+        ("¿puedes lanzar un agente en nube4-bot y queda cupo de claude?", vec![Action, Reply]),
+        ("¿puedes lanzar un agente en nube4-bot y es seguro si el otro toca lo mismo?", vec![Action, Reply]),
+        ("¿puedes lanzar un agente en nube4-bot y a que hora se renueva el cupo?", vec![Action, Reply]),
+        ("¿puedes lanzar un agente en nube4-bot y revisar el estado de nube4-notas?", vec![Action, Reply]),
+        ("can you launch an agent in nube4-bot and is the other one done?", vec![Action, Reply]),
+        ("¿puedes arreglar el login y está bien el registro?", vec![Action, Reply]),
         ("lanza un agente para X y revisa el estado de los tests", vec![Action, Read]),
+        // The same without a mark: what is ordered of agents ends where the next order starts.
+        ("mata todos los agentes y dime si tengo la última versión compilada", vec![Action, Reply]),
+        ("cierra el agente de nube4-bot y crea el proyecto notas", vec![Action, Action]),
+        ("haz commit y lanza un agente en nube4-bot", vec![Action, Action]),
+        ("arregla el login y deja los tests como están", vec![Action]),
+        ("crea un script que borre las ramas y mata los procesos", vec![Action]),
+        ("pregúntale al de nube4-bot cómo va y qué falta", vec![Action]),
     ] {
         let steps = decompose_request(request);
         assert_eq!(steps.iter().map(|step| step.kind).collect::<Vec<_>>(), kinds, "{request} -> {steps:?}");
@@ -270,6 +295,23 @@ fn a_polite_question_keeps_everything_it_asks_for() {
     let left = PlanTracker::from_request("¿puedes crear un agente en nube4-bot y otro en nube4-notas?").after_ask_steps(&first, &[]);
     assert_eq!(left.len(), 1, "{left:?}");
     assert!(left[0].label().ends_with("(van 1 de 2; falta: nube4-notas)"), "{}", left[0].label());
+}
+
+/// The model may start with the second order: what is left is the other one, not the one it already did.
+#[test]
+fn a_launch_attends_the_step_that_asks_for_it_whatever_the_order() {
+    use super::backlog::PlanTracker;
+    let launch = |task: &str| Call { tool: "start_agent".into(), args: json!({"program": "claude", "folder": "C:/work/app-web", "task": task}) };
+    for (request, call, left) in [
+        ("haz commit y lanza un agente en app-web", launch("propón mejoras"), "haz commit"),
+        ("haz commit y lanza un agente en app-web", call("commit_changes", ""), "lanza un agente en app-web"),
+        // An agent is also a way to do the first one, and then its brief says so.
+        ("arregla el login y lanza un agente para los tests", launch("arregla el login de la app"), "lanza un agente para los tests"),
+        ("arregla el login y lanza un agente para los tests", launch("escribe los tests que faltan"), "arregla el login"),
+    ] {
+        let steps = PlanTracker::from_request(request).after_ask_steps(&call, &[]);
+        assert_eq!(steps.iter().map(|step| step.label()).collect::<Vec<_>>(), [left], "{request}");
+    }
 }
 
 #[test]

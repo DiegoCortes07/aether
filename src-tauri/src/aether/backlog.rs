@@ -9,7 +9,7 @@
 //! The backlog belongs to the question it was kept behind (`Aether::question_identity`): the answer to any other
 //! question never runs it. An answer after the question ran out, a message that is neither yes nor no, a new model turn, «parar todo», `forget` and a new or
 //! compacted conversation drop it.
-use super::several::{self, Asked, Errand, Family, Several};
+use super::several::{self, Added, Asked, Errand, Family, Several};
 use super::*;
 use std::collections::VecDeque;
 
@@ -548,6 +548,12 @@ impl PlanStep {
         }
     }
 
+    /// Whether `call` can be this step and not a second one for a target that already had its own: «diles que hagan commit, y
+    /// luego dile al de A que pare».
+    fn is_free_for(&self, call: &Call) -> bool {
+        self.kind == StepKind::Action && self.may(call) && !self.several().is_some_and(|several| several.had(call))
+    }
+
     /// How many calls it still needs.
     fn left(&self) -> usize { self.several().map_or(1, Several::missing) }
 
@@ -755,7 +761,10 @@ fn reply_step(step: &str) -> bool {
 }
 
 pub(super) fn classify_step(clause: &str) -> StepKind {
-    if reply_step(clause) { StepKind::Reply }
+    // The first half of «¿puedes matar todos los agentes y decirme X?», whose mark went with the second, and «tell the one in
+    // A to stop», which is not «tell me».
+    let order = (clause.starts_with('¿') || first_word_lower(clause) == "tell") && !has_unquoted_question_mark(clause) && !several::asks(clause).is_empty();
+    if reply_step(clause) && !order { StepKind::Reply }
     else if is_read_clause(clause) { StepKind::Read }
     else { StepKind::Action }
 }
@@ -785,17 +794,12 @@ fn immediate_clause<'a>(chunk: &'a str, words: &[(usize, &'a str, bool)], start_
     clean_clause(&chunk[from..end])
 }
 
-/// «¿Puedes crear un agente en A y otro en B?»: the mark closes the question that was already open, and what the «y» adds
-/// is more of the same request, unless it asks AETHER something («… y me dices cómo va?»).
-fn same_question(before: &str, rest: &str) -> bool {
-    if !is_polite_action_question(before) || is_action_imperative(before) || has_unquoted_question_mark(before) { return false; }
-    let rest = rest.trim_end_matches('?').to_lowercase();
-    let mut words = rest.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
-    let first = words.clone().next().unwrap_or("");
-    let to_the_user = matches!(first, "me" | "nos" | "te" | "si") || first.ends_with("rme") || first.ends_with("rnos");
-    let asks = words.any(|w| matches!(w, "qué" | "cómo" | "cuál" | "cuáles" | "cuánto" | "cuánta" | "cuántos" | "cuántas" | "cuándo" | "dónde" | "quién"
-        | "what" | "how" | "which" | "why" | "where" | "when" | "who" | "tell"));
-    !to_the_user && !asks && !reply_step(&rest)
+/// What `rest` adds to the clause before the «y»: the mark at the end closes the polite question that was already open.
+/// `over`: that clause is an order for agents, whatever its verb (`several::is_over`).
+fn added(before: &str, rest: &str, over: bool) -> Added {
+    let before = [" y", " and"].iter().find_map(|and| before.strip_suffix(and)).unwrap_or(before);
+    let open = is_polite_action_question(before) && !is_action_imperative(before);
+    if (open || over) && !has_unquoted_question_mark(before) { several::added(before, rest.trim_end_matches('?')) } else { Added::Question }
 }
 
 /// Split a single non-sequenced chunk only at genuine unquoted multi-intent boundaries
@@ -810,6 +814,9 @@ fn split_compound_chunk(chunk: &str) -> Vec<String> {
         .map_or_else(String::new, |&(_, w, _)| clean_clause(w).to_lowercase());
     let mut parts = Vec::new();
     let mut from = 0usize;
+    // An order does not turn into a question for sharing the mark of the first one: «¿puedes lanzar uno en A y cerrar el de B?».
+    let mut order = false;
+    let unmarked = |part: &str, order: bool| if order { part.trim_end_matches('?').to_owned() } else { part.to_owned() };
     let mut i = 1usize;
     while i < words.len() {
         let (start, _, outside) = words[i];
@@ -831,7 +838,7 @@ fn split_compound_chunk(chunk: &str) -> Vec<String> {
             let next_clause = immediate_clause(chunk, &words, tail_idx);
             let before = clean_clause(&chunk[from..start]);
             if !before.is_empty() && !next_clause.is_empty() && (is_action_imperative(next_clause) || is_imperative_read(next_clause)) {
-                parts.push(before.to_owned());
+                parts.push(unmarked(before, std::mem::take(&mut order)));
                 from = words[tail_idx].0;
                 i = tail_idx + 1;
                 continue;
@@ -853,16 +860,22 @@ fn split_compound_chunk(chunk: &str) -> Vec<String> {
                 let next_clause = immediate_clause(chunk, &words, suffix_idx);
                 if !before.is_empty() && !next_clause.is_empty() {
                     let before_kind = classify_step(before);
-                    let before_is_action = is_explicit_action_clause(before);
+                    let over = several::is_over(before, next_clause) || (is_action_imperative(before) && several::begins_order(before, next_clause));
+                    let before_is_action = order || over || is_explicit_action_clause(before);
                     let more = matches!(w.as_str(), "y" | "and" | "también" | "tambien" | "además" | "ademas" | "also");
-                    let suffix_is_reply = reply_step(next_clause) && !(more && same_question(before, next_clause));
-                    let split_reply_after = before_is_action && suffix_is_reply;
+                    let added = if more { added(before, next_clause, over) } else { Added::Question };
+                    let split_reply_after = before_is_action && match added {
+                        Added::More => false,
+                        Added::Order => true,
+                        Added::Question => reply_step(next_clause) || (over && is_action_imperative(next_clause)),
+                    };
                     let split_action_after = matches!(before_kind, StepKind::Reply | StepKind::Read) && is_action_imperative(next_clause);
                     let split_read_after = before_is_action
                         && (pivot_width > 0 || prev_ended_sent)
                         && is_imperative_read(next_clause);
                     if split_reply_after || split_action_after || split_read_after {
-                        parts.push(before.to_owned());
+                        parts.push(unmarked(before, order));
+                        order = split_reply_after && (added == Added::Order || !reply_step(next_clause));
                         from = words[suffix_idx].0;
                         i = suffix_idx + 1;
                         continue;
@@ -873,7 +886,7 @@ fn split_compound_chunk(chunk: &str) -> Vec<String> {
         i += 1;
     }
     let tail = clean_clause(&chunk[from..]);
-    if !tail.is_empty() { parts.push(tail.to_owned()); }
+    if !tail.is_empty() { parts.push(unmarked(tail, order)); }
     parts
 }
 
@@ -1012,6 +1025,7 @@ impl PlanTracker {
         let action = |s: &PlanStep| s.kind == StepKind::Action;
         let Some(pos) = self.steps.iter().position(|s| s.was.as_ref().is_some_and(|was| was.exactly(call)))
             .or_else(|| self.steps.iter().position(|s| s.was.is_some() && s.may(call)))
+            .or_else(|| self.place_of(call))
             .or_else(|| self.steps.iter().position(|s| action(s) && s.may(call)))
             .or_else(|| self.steps.iter().position(|s| action(s) && !s.latent && s.several().is_none() && s.was.is_none()))
         else {
@@ -1031,6 +1045,21 @@ impl PlanTracker {
         }
         let label = self.steps.remove(pos).label();
         shown.then_some(label)
+    }
+
+    /// The action step `call` is for. One that names no agent can be done by an agent too («arregla el login y lanza un agente
+    /// para los tests»): the words they share tell, and in doubt it is the step that asks for agents.
+    fn place_of(&self, call: &Call) -> Option<usize> {
+        let free: Vec<usize> = (0..self.steps.len()).filter(|&i| self.steps[i].is_free_for(call)).collect();
+        let first = *free.first()?;
+        let agents = free.into_iter().find(|&i| self.steps[i].agents.is_some());
+        let Some(agents) = agents.filter(|&i| i != first && Family::of(&call.tool).is_some()) else { return Some(first) };
+        let said = super::context::work_state::fold(&call.args.to_string());
+        let shared = |i: usize| {
+            let step = super::context::work_state::fold(&self.steps[i].text);
+            step.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 3 && said.contains(w)).count()
+        };
+        Some(if shared(first) > shared(agents) { first } else { agents })
     }
 
     /// What is left once `asking` put its question and `later`, the calls of the same reply, wait behind it.
@@ -1071,9 +1100,10 @@ impl PlanTracker {
         if let Some(several) = self.steps.iter_mut().filter_map(PlanStep::several_mut).find(|several| several.takes(call)) { several.refuse(call); }
     }
 
-    /// Its target already had a call of its own in this request.
+    /// Its target already had a call of its own in this request, and no other step of it asks for one more.
     pub(super) fn repeats(&self, call: &Call) -> bool {
-        self.steps.iter().filter_map(PlanStep::several).any(|several| several.takes(call) && several.repeats(call))
+        let another = self.steps.iter().any(|s| s.agents.is_some() && s.is_free_for(call));
+        self.steps.iter().filter_map(PlanStep::several).any(|several| several.takes(call) && if another { several.said(call) } else { several.repeats(call) })
     }
 
     /// How many agents of the request had no call of their own yet, after others of it did.

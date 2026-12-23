@@ -120,12 +120,20 @@ impl Several {
         })
     }
 
-    /// The call is for a target that already had its own: the same words again, or any in a later turn.
-    pub(super) fn repeats(&self, call: &Call) -> bool {
+    /// Every target of the call already had its own, where `which` holds for that one.
+    fn already(&self, call: &Call, which: impl Fn(usize, &Target, &Target) -> bool) -> bool {
         let targets = targets(call);
-        self.one_each() && !self.all && !targets.is_empty() && targets.iter().all(|new| self.attended.iter().enumerate()
-            .any(|(i, old)| old.same(new) && (i < self.before || old.brief == new.brief)))
+        self.one_each() && !self.all && !targets.is_empty() && targets.iter().all(|new| self.attended.iter().enumerate().any(|(i, old)| old.same(new) && which(i, old, new)))
     }
+
+    /// The call is only for targets that already had their own.
+    pub(super) fn had(&self, call: &Call) -> bool { self.already(call, |_, _, _| true) }
+
+    /// The same words to the same target.
+    pub(super) fn said(&self, call: &Call) -> bool { self.already(call, |_, old, new| old.brief == new.brief) }
+
+    /// The call is for a target that already had its own: the same words again, or any in a later turn.
+    pub(super) fn repeats(&self, call: &Call) -> bool { self.already(call, |i, old, new| i < self.before || old.brief == new.brief) }
 
     pub(super) fn refuse(&mut self, call: &Call) {
         for target in targets(call) {
@@ -930,6 +938,97 @@ fn mention(words: &[Word]) -> Option<Asked> {
     };
     // «Los 3»: of what, the chat says.
     several(count.filter(|n| *n <= MOST), places.names, !(noun.named || noun.rest || left))
+}
+
+/// «Mata todos los agentes y dime cuánto cupo queda»: the order for agents in `before` ends there, and `rest` is for AETHER
+/// itself. What follows a colon is the message for the agent: «dile: haz commit y dime cuando acabes».
+pub(super) fn is_over(before: &str, rest: &str) -> bool {
+    let list = words(before);
+    let Some((_, asked)) = asks(before).pop().filter(|_| !list.iter().any(|w| w.colon)) else { return false };
+    let first = words(rest).into_iter().find(|w| !has(OPENERS, &w.text)).map(|w| w.text).unwrap_or_default();
+    // «Pregúntale cómo va y qué falta» is all for the agent; what ends one has no brief.
+    for_the_user(&first) || asked.family() == Some(Family::End)
+}
+
+/// «Haz commit y mata todos los agentes»: `before` asks nothing of agents, and `rest` starts with an order for them.
+pub(super) fn begins_order(before: &str, rest: &str) -> bool {
+    let (first, list) = (words(before), words(rest));
+    let start = list.iter().position(|w| !has(OPENERS, &w.text)).unwrap_or(0);
+    // After «que» or a colon it is what somebody is told to do, or what a program does.
+    asks(before).is_empty() && !first.iter().any(|w| w.colon || w.text == "que") && Verb::at(&list[start..], 0).is_some_and(|verb| !verb.pronoun && ask(&list[start..], 0, verb).is_some())
+}
+
+/// What the «y» of a polite question adds to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Added {
+    /// More of what it already asks: «¿puedes lanzar uno en A y otro en B?».
+    More,
+    /// Another order: «… y cerrar el de B?».
+    Order,
+    /// Something to answer: «… y el de B ya terminó?».
+    Question,
+}
+
+/// What `rest` is after the polite order `before`. It is a question of its own unless its words can be nothing else.
+pub(super) fn added(before: &str, rest: &str) -> Added {
+    let Some(from) = words(rest).iter().find(|w| !has(OPENERS, &w.text)).map(|w| w.start) else { return Added::Question };
+    let rest = &rest[from..];
+    let counted = matches!(asks(&format!("{before} y {rest}")).first(), Some((_, Asked::Several(_))));
+    let orders = asks(before);
+    // What closes an agent has no brief to go on with: every verb after it is another order.
+    let ends = orders.last().is_some_and(|(_, asked)| asked.family() == Some(Family::End));
+    let orders = !orders.is_empty();
+    let (first, rest) = (&words(before)[..], &words(rest)[..]);
+    // «… y el de B déjalo?», «… y el de B que siga?», «… y dejar el de B?»: nothing to do and nothing to answer.
+    let stays = rest.windows(2).any(|w| w[0].text == "que" && has("siga sigan quede queden", &w[1].text));
+    if stays || rest.iter().any(|w| has("dejalo dejala dejalos dejalas", &w.text)) { return Added::More; }
+    let Some(verb) = Verb::at(rest, 0) else {
+        return if same_kind(first, rest, counted || !orders) { Added::More } else { Added::Question };
+    };
+    let end = scope_end(rest, 1);
+    if has(LEAVES, verb.word) && Noun::read(rest, 1, end, false).is_some_and(|noun| noun.known) { return Added::More; }
+    // Two jobs in the code are for one agent: «¿puedes arreglar el login y agregar sesiones?».
+    let job = verb.kind == Kind::Any || has("agregar anadir poner meter colocar sumar", verb.word);
+    if job && verb.dependent && !orders { return Added::More; }
+    // The brief of the first one may go on: «… para revisar X y cerrar Y?».
+    let brief = (2..first.len()).any(|i| {
+        let (earlier, lead, word) = (at(first, i - 2), at(first, i - 1), at(first, i));
+        let task = lead == "de" && has("tarea encargo mision objetivo plan idea fin", earlier);
+        (infinitive(word) && (task || (has("para a", lead) && !has(ASKING_THAT, earlier)))) || (lead == "to" && has(ENGLISH_BRIEF, word))
+    });
+    let project = orders && has(MAKES, verb.word) && rest[1..end].iter().take(2).any(|w| has(PROJECT, &w.text));
+    if !brief && (project || ends || ask(rest, 0, verb).is_some()) { Added::Order } else { Added::Question }
+}
+
+/// Whether `rest` is one more of what the words before the «y» already had: «otro en B», «el de B», «en B», «el buscador».
+/// `more`: the reader counts it with the agents of the order, or the order is about something else.
+fn same_kind(before: &[Word], rest: &[Word], more: bool) -> bool {
+    let word = |i: usize| at(rest, i);
+    // The clause ends there, or it only says what that one is for.
+    let done = |i: usize, leads: &str| i >= rest.len() || ((any(&[AND, FOR, "con with"], word(i)) || has(leads, word(i))) && (!has(ASKED, word(i + 1)) || (has(FOR, word(i)) && word(i + 1) == "que")));
+    let name = |i: usize| rest.get(i).is_some_and(|w| w.text.len() > 1 || proper(&w.raw)) && !any(&[ASKED, LEFT_ALONE], word(i)) && Verb::of(word(i)).is_none();
+    let skip = |from: usize| (from..rest.len()).find(|&i| !any(&[KNOWN, PLURAL], word(i)) && number(word(i)).is_none()).unwrap_or(rest.len());
+    // «El menú y el buscador»: the same turn of phrase on both sides.
+    let article = |w: &Word| any(&[KNOWN, "un una"], &w.text);
+    let parallel = [2, 4].iter().any(|&back| before.len() >= back && article(&before[before.len() - back]) && (back == 2 || has(OF, &before[before.len() - 2].text)));
+    if has("otro otra another", word(0)) || number(word(0)).is_some() {
+        let i = 1 + usize::from(any(&[AGENT, AGENTS, MAYBE_AGENT, MAYBE_AGENTS, "one"], word(1)));
+        if done(i, "que that who en in a to de of") { return more; }
+    }
+    if any(&[IN, FOR, TO, OF, "con with"], word(0)) {
+        let i = skip(1);
+        let place = has(PLACE, word(i)) && rest.get(i + 1).is_some_and(|w| proper(&w.raw));
+        return name(i) && done(i + 1 + usize::from(place), "");
+    }
+    if rest.first().is_some_and(article) {
+        let whose = 1 + usize::from(has("agente agent one", word(1)));
+        if any(&[OF, IN], word(whose)) { let i = skip(whose + 1); return more && name(i) && done(i + 1, ""); }
+        let i = 1 + usize::from(has("otro otra other", word(1)) && has(PLACE, word(2)));
+        return parallel && !any(&[REST, "otro otra other"], word(i)) && name(i) && (rest.len() == i + 1 || (rest.len() == i + 3 && has(OF, word(i + 1)) && name(i + 2)));
+    }
+    // A name alone: written like one, or the last of a list («en web, móvil y datos»).
+    let listed = before.len() > 1 && before[before.len() - 2].comma && rest.len() == 1;
+    name(0) && ((proper(&rest[0].raw) && done(1, "")) || listed)
 }
 
 #[cfg(test)]
