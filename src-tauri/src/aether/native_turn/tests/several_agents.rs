@@ -453,6 +453,7 @@ fn what_a_closed_question_left_stays_closed_when_the_user_moves_on() {
 fn the_agent_to_leave_alone_is_neither_closed_nor_asked_about() {
     for request in ["cierra el agente de app-web y el de app-movil déjalo", "mata el agente de app-web y el de app-movil que siga", "¿puedes cerrar el agente de app-web y dejar el de app-movil?",
         "cierra el agente de app-web y el de app-movil, de momento, déjalo", "mata el de app-web y el de app-movil, que sigue trabajando, ese no",
+        "¿puedes cerrar el agente de app-web y no tocar el de app-movil?",
     ] {
         both(asks_first(), |c| {
             for (id, project) in [("n1", "app-web"), ("n2", "app-movil")] { c.rig.open_agent(id, project); }
@@ -474,6 +475,8 @@ fn a_polite_request_still_gets_its_second_part_after_the_yes() {
         "¿puedes lanzar un agente en app-web y queda cupo de claude?",
         "¿puedes lanzar un agente en app-web y revisar el estado de app-movil?",
         "lanza un agente en app-web y dime cómo va el de app-movil",
+        "¿puedes lanzar un agente en app-web y conviene que siga el de app-movil?",
+        "¿me dejas un agente en app-web y me explicas qué hizo el de app-movil?",
     ] {
         both(asks_first(), |c| {
             c.calls(vec![c.launch("app-web")]).says("La respuesta a lo segundo.");
@@ -556,6 +559,8 @@ fn a_request_for_one_agent_is_answered_as_before_whatever_its_brief_counts() {
         // The folder that holds the projects is one place, and the sessions are of the program.
         "lanza un agente en la carpeta de proyectos", "arregla las sesiones que expiran en app-web", "haz que 2 sesiones del mismo usuario no choquen en app-web",
         "deja solo 2 en la portada", "reinicia las misiones cada día", "corrige el error en user_service.py y auth_service.py", "lanza uno en app-web, los otros dos proyectos ya están",
+        // What it is told is its brief, and not another message.
+        "¿puedes lanzar un agente en app-web y decirle que revise los tests?",
     ] {
         both(asks_first(), |c| {
             c.calls(vec![c.launch("app-web")]);

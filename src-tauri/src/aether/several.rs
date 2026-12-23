@@ -1098,22 +1098,30 @@ pub(super) enum Added {
 
 /// What `rest` is after the polite order `before`. It is a question of its own unless its words can be nothing else.
 pub(super) fn added(before: &str, rest: &str) -> Added {
-    let Some(from) = words(rest).iter().find(|w| !has(OPENERS, &w.text)).map(|w| w.start) else { return Added::Question };
-    let rest = &rest[from..];
+    let list = words(rest);
+    // «… y ya», «… y nada más».
+    if list.iter().all(|w| has("ya listo nada mas punto eso es todo", &w.text)) { return Added::More; }
+    let from = (0..list.len()).find(|&i| !has(OPENERS, at(&list, i))).map(|i| i + if at(&list, i) == "de" && at(&list, i + 1) == "paso" { 2 } else { 0 });
+    let Some(first) = from.and_then(|i| list.get(i)) else { return Added::Question };
+    // «… y ponerme al día?»: that is for AETHER itself.
+    if for_the_user(&first.text) { return Added::Question; }
+    let rest = &rest[first.start..];
     let counted = matches!(asks(&format!("{before} y {rest}")).first(), Some((_, Asked::Several(_))));
     let orders = asks(before);
     // What closes an agent has no brief to go on with: every verb after it is another order.
-    let ends = orders.last().is_some_and(|(_, asked)| asked.family() == Some(Family::End));
+    let last = orders.last().and_then(|(_, asked)| asked.family());
+    let ends = last == Some(Family::End);
     let orders = !orders.is_empty();
     let (first, rest) = (&words(before)[..], &words(rest)[..]);
-    // «… y el de B déjalo?», «… y el de B que siga?», «… y dejar el de B?»: nothing to do and nothing to answer.
-    let stays = rest.windows(2).any(|w| w[0].text == "que" && has("siga sigan quede queden", &w[1].text));
-    if stays || rest.iter().any(|w| has("dejalo dejala dejalos dejalas", &w.text)) { return Added::More; }
+    // «… y cerrar el de B es seguro?»: it asks about it.
+    let whether = |i: usize| has("es son seria sera hay conviene vale sirve is are", at(rest, i)) || ["está", "están"].contains(&rest[i].raw.to_lowercase().as_str());
+    if (1..rest.len()).take_while(|&i| !has("que si para como that if as", at(rest, i))).any(whether) { return Added::Question; }
+    let launched = orders && last.is_none_or(|family| family == Family::Launch);
+    if stays(rest) || (launched && is_its_errand(rest)) { return Added::More; }
     let Some(verb) = Verb::at(rest, 0) else {
         return if same_kind(first, rest, counted || !orders) { Added::More } else { Added::Question };
     };
     let end = scope_end(rest, 1);
-    if has(LEAVES, verb.word) && Noun::read(rest, 1, end, false).is_some_and(|noun| noun.known) { return Added::More; }
     // Two jobs in the code are for one agent: «¿puedes arreglar el login y agregar sesiones?».
     let job = verb.kind == Kind::Any || has("agregar anadir poner meter colocar sumar", verb.word);
     if job && verb.dependent && !orders { return Added::More; }
@@ -1125,6 +1133,57 @@ pub(super) fn added(before: &str, rest: &str) -> Added {
     });
     let project = orders && has(MAKES, verb.word) && rest[1..end].iter().take(2).any(|w| has(PROJECT, &w.text));
     if !brief && (project || ends || ask(rest, 0, verb).is_some()) { Added::Order } else { Added::Question }
+}
+
+/// Where the words for one there is end: «el de B», «el agente de B», «el otro», «los otros dos».
+fn known_one(words: &[Word], from: usize) -> Option<usize> {
+    if !any(&[ARTICLE, "los las"], at(words, from)) { return None; }
+    if any(&[REST, "otro otra other"], at(words, from + 1)) {
+        return Some(from + 2 + usize::from(any(&[AGENT, AGENTS, "one ones"], at(words, from + 2)) || number(at(words, from + 2)).is_some()));
+    }
+    let of = from + 1 + usize::from(any(&[AGENT, AGENTS, "one ones"], at(words, from + 1)));
+    if !any(&[OF, IN], at(words, of)) { return None; }
+    let name = (of + 1..words.len()).find(|&i| !has(KNOWN, at(words, i)))?;
+    Some(name + 1 + usize::from(has(PLACE, at(words, name)) && words.get(name + 1).is_some_and(|w| proper(&w.raw))))
+}
+
+/// «El de B que siga», «el de B déjalo», «dejar el otro como está», «no tocar el de B»: nothing to do and nothing to answer.
+/// Anything else said of it may be a question: «¿… y el de B sigue vivo?», «¿… y conviene que siga el de B?».
+fn stays(rest: &[Word]) -> bool {
+    const STATE: &str = "trabajando corriendo abierto abierta vivo viva tranquilo tranquila quieto quieta working running open alone alive";
+    let quiet = |i: usize| i >= rest.len() || any(&[STATE, "como asi ahi igual as"], at(rest, i));
+    if let Some(i) = known_one(rest, 0) {
+        let that = i + 1 + usize::from(at(rest, i + 1) == "se");
+        return match at(rest, i) {
+            "que" => has("siga sigan quede queden", at(rest, that)) && quiet(that + 1),
+            "no" => i + 1 == rest.len(),
+            word => has("dejalo dejala dejalos dejalas dejarlo dejarla dejarlos dejarlas", word) && quiet(i + 1),
+        };
+    }
+    // «Deja que el de B siga», «que el de B siga», «let the one in B finish».
+    if has("deja dejar dejas let que", at(rest, 0)) {
+        let one = known_one(rest, 1 + usize::from(at(rest, 1) == "que"));
+        if let Some(i) = one.filter(|&i| has("siga sigan termine terminen acabe acaben trabaje trabajen corra corran quede queden finish run work continue keep", at(rest, i))) { return i + 1 >= rest.len() || quiet(i + 1); }
+    }
+    let no = usize::from(has("no not", at(rest, 0)));
+    let done = no == 0 && has("dejar deja dejas conservar conserva conservas mantener manten mantienes respetar respeta respetas leave keep", at(rest, 0));
+    let touch = no == 1 && (infinitive(at(rest, 1)) || has("touch close stop kill", at(rest, 1)));
+    // «Mantener abierto el de B», «no tocar a el de B».
+    let of = no + 1 + usize::from(has(STATE, at(rest, no + 1)) || (has(TO, at(rest, no + 1)) && at(rest, no + 1) != "al"));
+    (done || touch) && known_one(rest, of).is_some_and(quiet)
+}
+
+/// «… y decirle que revise los tests», «… y ponerlo a revisar», «… and tell it to review»: for the agent just ordered,
+/// unless it says who else: «… y decirle al de B que…».
+fn is_its_errand(rest: &[Word]) -> bool {
+    let first = usize::from(has("le les", at(rest, 0)));
+    let word = at(rest, first);
+    // «Le dices que…», «le pides…», and not «le alcanza el cupo».
+    let gives = |verb: &str| Verb::of(verb).is_some_and(|verb| verb.kind == Kind::Give);
+    let to_it = if first == 1 { has("dices digas das pasas", word) || word.strip_suffix('s').is_some_and(gives) }
+        else if has("tell ask give have let", word) { has("it them", at(rest, 1)) }
+        else { ["le", "les", "lo", "los", "la", "las"].iter().any(|end| word.strip_suffix(end).is_some_and(|verb| infinitive(verb) && (end.starts_with("le") || has("poner dejar", verb)))) };
+    to_it && !rest.iter().any(|w| w.text == "al") && !(at(rest, first + 1) == "a" && !infinitive(at(rest, first + 2)))
 }
 
 /// Whether `rest` is one more of what the words before the «y» already had: «otro en B», «el de B», «en B», «el buscador».
@@ -1140,7 +1199,11 @@ fn same_kind(before: &[Word], rest: &[Word], more: bool) -> bool {
     let parallel = [2, 4].iter().any(|&back| before.len() >= back && article(&before[before.len() - back]) && (back == 2 || has(OF, &before[before.len() - 2].text)));
     if has("otro otra another", word(0)) || number(word(0)).is_some() {
         let i = 1 + usize::from(any(&[AGENT, AGENTS, MAYBE_AGENT, MAYBE_AGENTS, "one"], word(1)));
-        if done(i, "que that who en in a to de of") { return more; }
+        // «Otro en B», «otro en B para los tests», and not «¿… y otro en B serviría de algo?».
+        let after = if has(IN, word(i)) { skip(i + 1) + 1 } else { i };
+        if has(OF, word(i)) && has(SOME_OF, word(i + 1)) { return false; }
+        let after = after + usize::from(after > i && has(PLACE, word(after - 1)) && rest.get(after).is_some_and(|w| proper(&w.raw)));
+        if done(after, "que that who a to de of") || ["ando", "iendo", "ing"].iter().any(|end| word(after).ends_with(end)) { return more; }
     }
     if any(&[IN, FOR, TO, OF, "con with"], word(0)) {
         let i = skip(1);

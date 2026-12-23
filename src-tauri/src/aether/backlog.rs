@@ -809,9 +809,12 @@ fn immediate_clause<'a>(chunk: &'a str, words: &[(usize, &'a str, bool)], start_
 /// `over`: that clause is an order for agents, whatever its verb (`several::is_over`).
 fn added(before: &str, rest: &str, over: bool) -> Added {
     let before = [" y", " and"].iter().find_map(|and| before.strip_suffix(and)).unwrap_or(before);
-    let open = is_polite_action_question(before) && !is_action_imperative(before);
+    let open = !is_action_imperative(before) && (is_polite_action_question(before) || asks_politely(before));
     if (open || over) && !has_unquoted_question_mark(before) { several::added(before, rest.trim_end_matches('?')) } else { Added::Question }
 }
+
+/// «¿Me dejas un agente en A», «¿puedes poner uno en A»: an order for agents in the first half of a question, whatever its verb.
+fn asks_politely(before: &str) -> bool { before.starts_with('¿') && !has_unquoted_question_mark(before) && !several::asks(before).is_empty() }
 
 /// Split a single non-sequenced chunk only at genuine unquoted multi-intent boundaries
 /// (never inside quotes, never noun coordinations like «el menú y la barra», never feature descriptions like T9).
@@ -872,7 +875,7 @@ fn split_compound_chunk(chunk: &str) -> Vec<String> {
                 if !before.is_empty() && !next_clause.is_empty() {
                     let before_kind = classify_step(before);
                     let over = several::is_over(before, next_clause) || (is_action_imperative(before) && several::begins_order(before, next_clause));
-                    let before_is_action = order || over || is_explicit_action_clause(before);
+                    let before_is_action = order || over || is_explicit_action_clause(before) || asks_politely(before);
                     let more = matches!(w.as_str(), "y" | "and" | "también" | "tambien" | "además" | "ademas" | "also");
                     let added = if more { added(before, next_clause, over) } else { Added::Question };
                     let split_reply_after = before_is_action && match added {

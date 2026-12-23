@@ -251,6 +251,13 @@ fn a_polite_question_keeps_everything_it_asks_for() {
         ("¿puedes lanzar un agente en nube4-bot y otro que revise los tests?", vec![Action]),
         ("¿puedes cerrar el agente de nube4-bot y el de nube4-notas?", vec![Reply]),
         ("¿puedes cerrar el agente de nube4-bot y el de nube4-notas déjalo?", vec![Reply]),
+        // Nothing to do and nothing to answer, or the brief of the agent just asked for.
+        ("¿puedes cerrar el agente de nube4-bot y no tocar el de nube4-notas?", vec![Reply]),
+        ("¿puedes cerrar el agente de nube4-bot y mantener abierto el de nube4-notas?", vec![Reply]),
+        ("¿puedes lanzar un agente en nube4-bot y que el de nube4-notas siga?", vec![Action]),
+        ("¿puedes lanzar un agente en nube4-bot y decirle que revise los tests?", vec![Action]),
+        ("¿me pones un agente en nube4-bot y le pides que arregle el login?", vec![Reply]),
+        ("can you launch an agent in nube4-bot and tell it to review the tests?", vec![Action]),
         // Another order for AETHER is a step of its own, and the mark of the first one does not make it a question.
         ("¿puedes lanzar un agente en nube4-bot y cerrar el de nube4-notas?", vec![Action, Action]),
         ("¿puedes lanzar un agente en nube4-bot y decirle al de nube4-notas que haga commit?", vec![Action, Action]),
@@ -277,6 +284,13 @@ fn a_polite_question_keeps_everything_it_asks_for() {
         ("¿puedes lanzar un agente en nube4-bot y revisar el estado de nube4-notas?", vec![Action, Reply]),
         ("can you launch an agent in nube4-bot and is the other one done?", vec![Action, Reply]),
         ("¿puedes arreglar el login y está bien el registro?", vec![Action, Reply]),
+        ("¿puedes lanzar un agente en nube4-bot y conviene que siga el de nube4-notas?", vec![Action, Reply]),
+        ("¿puedes lanzar un agente en nube4-bot y es mejor que quede en otra rama?", vec![Action, Reply]),
+        ("¿puedes lanzar un agente en nube4-bot y cerrar el de nube4-notas es seguro?", vec![Action, Reply]),
+        ("¿puedes lanzar un agente en nube4-bot y otro en nube4-notas serviría de algo?", vec![Action, Reply]),
+        ("¿puedes lanzar un agente en nube4-bot y le alcanza el cupo?", vec![Action, Reply]),
+        ("¿me pones un agente en nube4-bot y me explicas qué hizo el otro?", vec![Action, Reply]),
+        ("¿puedes cerrar el agente de nube4-bot y el de nube4-notas para qué es?", vec![Action, Reply]),
         ("lanza un agente para X y revisa el estado de los tests", vec![Action, Read]),
         // The same without a mark: what is ordered of agents ends where the next order starts.
         ("mata todos los agentes y dime si tengo la última versión compilada", vec![Action, Reply]),
