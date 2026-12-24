@@ -49,6 +49,26 @@ fn verification_is_launched_by_a_separate_worker_and_voice_cannot_start_it() {
 }
 
 #[test]
+fn a_failed_gate_never_updates_a_diverged_agent_checkout() {
+    let f = temp_repo();
+    let repo = project(&f, "diverged", json!(["node", "-e", "process.exit(19)"]));
+    commit_file(&repo, "later.txt", "new work on main");
+    let tree = f.root.join("diverged-agent");
+    git(&repo, &["worktree", "add", "-q", tree.to_str().unwrap(), "aether/diverged-abc123"]);
+    let before = [git_head(&repo), git_head(&tree)];
+    let h = harness(&[], &f.root);
+    h.aether.attach();
+    let card = h.aether.say(ORDER).unwrap().reply;
+    assert_eq!(cards(&h), 1, "{card}");
+    h.aether.say("sí").unwrap();
+    let report = outcome(&h);
+    assert!(report.contains("0/1") && report.contains("Requiere atención"), "{report}");
+    assert_eq!([git_head(&repo), git_head(&tree)], before, "{report}");
+    assert!(!tree.join("later.txt").exists());
+    assert!(git(&tree, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
 fn a_project_checks_the_combined_candidate_once_without_taking_a_personal_branch() {
     let f = temp_repo();
     let count = f.root.join("verification-count");

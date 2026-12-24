@@ -11,6 +11,25 @@ pub fn apply_batch(plan: &Plan, observer: &mut dyn FnMut(Progress)) -> Report {
         return apply(plan, observer);
     }
     let Some(base_worktree) = plan.base_worktree.as_deref() else { return apply(plan, observer) };
+    apply_candidate(plan, base_worktree, None, observer)
+}
+
+/// Strict, opt-in execution for an approved project. Even a single diverged
+/// branch must be checked on a detached candidate, never on the agent's tree.
+/// Refuse rather than falling back to a per-branch update or cleanup.
+pub fn apply_verified_merge(plan: &Plan, approved_base: &str, observer: &mut dyn FnMut(Progress)) -> Report {
+    let refuse = |reason: &str| Report { results: Vec::new(), refused: vec![reason.to_owned()] };
+    let Some(base_worktree) = plan.base_worktree.as_deref() else { return refuse("no hay worktree para la base") };
+    if approved_base.is_empty() || !plan.blockers.is_empty() || plan.strategy != Strategy::Merge
+        || plan.verify != VerifyChoice::Full || !plan.keep || plan.discard_ignored
+        || !plan.verification.as_ref().is_some_and(|v| v.level == verify::Level::Full && !v.steps.is_empty())
+        || plan.entries.is_empty() || plan.entries.iter().any(|e| e.action != Action::Integrate || e.head.is_none()) {
+        return refuse("el plan no permite una fusión aislada con verificación completa");
+    }
+    apply_candidate(plan, base_worktree, Some(approved_base), observer)
+}
+
+fn apply_candidate(plan: &Plan, base_worktree: &Path, approved_base: Option<&str>, observer: &mut dyn FnMut(Progress)) -> Report {
     let run = Run { plan, base_worktree };
     let first = plan.entries.iter().position(|entry| entry.action == Action::Integrate).unwrap();
     let mut failure = None;
@@ -19,6 +38,9 @@ pub fn apply_batch(plan: &Plan, observer: &mut dyn FnMut(Progress)) -> Report {
     let mut succeeded = false;
     let preparation = (|| -> Result<(), String> {
         let before = run.batch_ready()?;
+        if approved_base.is_some_and(|tip| tip != before) {
+            return Err("la base cambió desde la confirmación; no se tocó ninguna rama".into());
+        }
         for entry in plan.entries.iter().filter(|entry| entry.action == Action::Integrate) {
             run.batch_source(entry)?;
         }

@@ -65,7 +65,7 @@ impl Request {
         if op.to_integrate != op.request.only || !op.to_cleanup.is_empty() { return Err(CHANGED.into()); }
         op.approved_batch = Some(snapshot);
         op.reviewed_tips = self.reviewed_tips;
-        worktree_tools::run_integrate_with(&op, &mut |s| { let _ = send(Reply::Step(visible(s))); }, None)
+        worktree_tools::run_agent_merge(&op, &mut |s| { let _ = send(Reply::Step(visible(s))); })
     }
 }
 

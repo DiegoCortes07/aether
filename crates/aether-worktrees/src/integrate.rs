@@ -23,7 +23,7 @@ use std::{
 };
 
 mod batch;
-pub use batch::apply_batch;
+pub use batch::{apply_batch, apply_verified_merge};
 
 /// Which verification runs before a branch reaches the base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

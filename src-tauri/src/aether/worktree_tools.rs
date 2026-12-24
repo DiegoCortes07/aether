@@ -383,6 +383,16 @@ pub(in crate::aether) fn run_integrate(op: &IntegrateOp) -> Result<String, Strin
 
 /// Report branch preparation separately from the per-branch or joint gate, build waits and rebuild.
 pub(in crate::aether) fn run_integrate_with(op: &IntegrateOp, step: &mut dyn FnMut(&str), feed: Option<&Feed>) -> Result<String, String> {
+    run_integration(op, step, feed, None)
+}
+
+/// A project in a multi-project approval never changes an agent checkout.
+pub(super) fn run_agent_merge(op: &IntegrateOp, step: &mut dyn FnMut(&str)) -> Result<String, String> {
+    let (base, _) = op.approved_batch.as_ref().ok_or("falta la base aprobada para este proyecto")?;
+    run_integration(op, step, None, Some(base))
+}
+
+fn run_integration(op: &IntegrateOp, step: &mut dyn FnMut(&str), feed: Option<&Feed>, isolated_base: Option<&str>) -> Result<String, String> {
     let show = |title: &str, detail: &str| {
         if let Some(feed) = feed { feed.send(title, detail, Phase::Running); }
     };
@@ -417,7 +427,7 @@ pub(in crate::aether) fn run_integrate_with(op: &IntegrateOp, step: &mut dyn FnM
     let total = plan.entries.iter().filter(|e| e.action == integrate::Action::Integrate).count();
     let mut index = 0;
     let mut stage = format!("Integración → {}", plan.base.branch);
-    let report = integrate::apply_batch(&plan, &mut |progress| match progress {
+    let mut observe = |progress: integrate::Progress<'_>| match progress {
         integrate::Progress::EntryStarted(entry) => {
             branch = entry.branch.clone().unwrap_or_else(|| "(detached)".into());
             index += 1;
@@ -456,7 +466,11 @@ pub(in crate::aether) fn run_integrate_with(op: &IntegrateOp, step: &mut dyn FnM
             };
             step(&format!("{subject}: {}", result.outcome.token()));
         }
-    });
+    };
+    let report = match isolated_base {
+        Some(base) => integrate::apply_verified_merge(&plan, base, &mut observe),
+        None => integrate::apply_batch(&plan, &mut observe),
+    };
     if !report.refused.is_empty() {
         return Err(format!("integración rechazada: {}", report.refused.join("; ")));
     }

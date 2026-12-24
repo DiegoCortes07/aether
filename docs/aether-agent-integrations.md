@@ -12,7 +12,7 @@ El resultado distingue proyectos integrados y verificados, omitidos y con errore
 
 - Proyectos conocidos y repositorios directamente bajo las raíces de trabajo, sin recorrer recursivamente el disco. Un proyecto visto en el historial no concede permiso de escritura fuera de las raíces. Dos worktrees del mismo repositorio cuentan una sola vez.
 - Ramas locales pendientes de misiones y de espacios de nombres de agentes: `aether/`, `agent/`, `agents/`, `mission/`, `codex/`, `claude/`, `opencode/` y `gemini/`. Incluye ramas sin worktree. Un prefijo no demuestra quién hizo el commit: revisa la lista antes de aceptar. Para otras ramas, pide explícitamente la integración de ese proyecto y esas ramas.
-- Solo se integra en la rama local `main`, con estrategia de fusión y verificación `full` de la base. Una comprobación ausente o fallida, un conflicto, un agente trabajando o cambios sin commit no autorizan saltarse la protección. Si cambian los commits o el plan, pide otro plan para revisar el nuevo estado.
+- Solo se integra en la rama local `main`, con estrategia de fusión y verificación `full` de la base. La fusión se prepara en un worktree temporal incluso si hay una sola rama. `main` solo avanza al commit que pasó las pruebas. Una comprobación ausente o fallida, un conflicto, un agente trabajando o cambios sin commit no autorizan saltarse la protección. Si cambian los commits o el plan, pide otro plan para revisar el nuevo estado.
 - No se descartan cambios, ni se borran ramas o worktrees del usuario, ni se hace push. Una publicación requiere su propia autorización.
 
 ## Herramientas del chat
