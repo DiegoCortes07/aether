@@ -7,6 +7,7 @@
 //! its neighbours included, so two pills never touch and a click between them still lands on one.
 use super::*;
 use crate::aether::computer::{Indicator, STOP_KEY};
+use crate::aether::pilot::Mark;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Control { Attach, Model, Effort, Mode, Computer, Context, Queue, Send }
@@ -47,7 +48,8 @@ fn wide(spans: &[Span<'static>]) -> u16 {
 /// A live permission takes priority over optional controls. Never suggest an
 /// action budget when this window was authorized only for observation.
 fn badge(i: Indicator, room: u16) -> Vec<Span<'static>> {
-    let accent = if i.seconds <= 15 { theme::RUBY } else if i.actions.is_some() { theme::AMBER } else { theme::CYAN };
+    let acting = i.actions.is_some() || matches!(i.pilot, Some(Mark::Acting | Mark::Held));
+    let accent = if i.seconds <= 15 || i.pilot == Some(Mark::Asking) { theme::RUBY } else if acting { theme::AMBER } else { theme::CYAN };
     let clock = format!("{}:{:02}", i.seconds / 60, i.seconds % 60);
     let mut spans = vec![theme::badge("CU", accent)];
     for label in [format!("{clock} · {}", i.counter()), clock] {

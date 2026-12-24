@@ -37,6 +37,7 @@ pub(super) fn of_op(op: &Op) -> Vec<&'static str> {
         Op::Run(r) if r.declared.is_some() => vec!["Corre el código del proyecto en tu equipo con tu usuario; puedes cortarlo mientras corre.", "/undo no deshace lo que los pasos escriban."],
         Op::Run(_) => vec!["Corre en tu equipo con tu usuario, 10 minutos como mucho.", "/undo no deshace lo que el comando escriba."],
         Op::McpCall(_) => vec!["Lo que haga ese programa queda fuera de AETHER: no puedo deshacerlo."],
+        Op::Pilot(_) => vec!["Actúo sobre lo que tengas abierto, con tu usuario y tus sesiones: lo que haga en otros programas no puedo deshacerlo."],
         Op::ComputerUse(_) => vec!["This affects the selected application and cannot be undone by Aether."],
         Op::GlobalAgents(g) => match &g.kind {
             GlobalKind::Message { .. } => vec!["Cada agente lo recibe como si lo escribieras tú y puede actuar sobre tus archivos."],

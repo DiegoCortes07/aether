@@ -2533,6 +2533,7 @@ fn topic(tool: &str) -> Option<&'static str> {
         "mission_status" | "mission_handoff" | "dispatch_mission" | "dispatch_pipeline" => "misiones",
         "verification_status" => "verificación",
         "terminal_tail" | "run_command" => "terminales",
+        "computer_task" | "computer_observe" | "computer_act" => "escritorio",
         "project_card" | "list_projects" | "scan_projects" | "create_project" | "add_root" | "list_workspaces" => "proyectos",
         "audit" => "auditoría",
         "memory" => "memoria",

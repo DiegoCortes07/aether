@@ -719,6 +719,8 @@ pub(in crate::tui) struct Panel {
     shell_timeout: Duration,
     /// The voice (voz-windows D4); `None` while it is off. Started from the saved settings when the chat opens, never in tests.
     voice: Option<crate::voice::runtime::VoiceHandle>,
+    /// This voice was told that the desktop is open: its microphone stays on and «para» stops the hands.
+    voice_on_desktop: bool,
     /// Where the voice settings live; `None`: `voice::dir()`. A test points it at a folder of its own.
     voice_dir: Option<std::path::PathBuf>,
     /// The radar row selected when F2 was pressed: the context of the message that follows.
@@ -829,7 +831,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None }
+        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -920,13 +922,34 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     self.note = Some("Computer Use requires a local Aether session.".into());
                 }
             }
+            // Another program's own command adds the server: that takes seconds, so it runs like a turn.
+            "computer" if aether::pilot::connects(arg) => {
+                if self.turn.is_some() {
+                    self.note = Some(BUSY_NOTE.into());
+                } else if let (Some(backend), Some(engine)) = (&self._backend, self.engine.clone()) {
+                    let (aether, request) = (backend.aether.clone(), arg.to_owned());
+                    self.start(engine, STATE_COMMAND, move |_| {
+                        let result = aether.pilot_command(&request).unwrap_or_default();
+                        Ok(Finished { output: Some(("Escritorio · Conectar un agente".into(), result)), ..Finished::default() })
+                    });
+                }
+            }
             "computer" => {
                 let result = match &self._backend {
-                    Some(_) if !matches!(arg.trim(), "off" | "status" | "") && self.turn.is_some() => BUSY_NOTE.to_owned(),
-                    Some(backend) => backend.aether.computer_command(arg),
+                    // Opening, correcting and stopping the desktop never wait for the chat.
+                    Some(backend) => match backend.aether.pilot_command(arg) {
+                        Some(result) => {
+                            if let Some(goal) = aether::pilot::goal(arg).map(str::to_owned) { self.show_desktop_words(&goal, false); }
+                            result
+                        }
+                        None if !matches!(arg.trim(), "off" | "status" | "") && self.turn.is_some() => BUSY_NOTE.to_owned(),
+                        None => backend.aether.computer_command(arg),
+                    },
                     None => "Computer Use requires a local Aether session.".into(),
                 };
-                if result.contains('\n') {
+                if result.is_empty() {
+                    self.note = None;
+                } else if result.contains('\n') {
                     self.note = None;
                     self.print(("Computer Use · Estado al consultar".into(), result));
                 } else {
@@ -1932,7 +1955,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None }
+        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -2355,11 +2378,25 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             self.answer_autonomy(text);
             return Submit::Sent;
         }
+        // While the desktop is open, what the user says is for it, at once and also in the middle of a turn. An image and the
+        // answer to a question of the chat are still the chat's.
+        if images.is_empty() && !self.question_waits() && self._backend.as_ref().is_some_and(|b| b.aether.pilot_hears(text, voice)) {
+            self.show_desktop_words(text, voice);
+            return Submit::Sent;
+        }
         if self.turn.is_some() {
             self.queue.push_back(Queued { text: text.to_owned(), images, session: session.map(str::to_owned), prompt_save, voice });
             return Submit::Queued;
         }
         if self.send_now(engine, text, images, session, prompt_save, voice) { Submit::Sent } else { Submit::Unavailable }
+    }
+
+    /// Words the desktop took: they stay in the conversation, and the voice is free to listen again.
+    fn show_desktop_words(&mut self, text: &str, voice: bool) {
+        let shown = if voice { format!("{VOICE_MARK}{text}") } else { text.to_owned() };
+        self.log.push(Entry::User(super::Sent::at(&shown, crate::collector::now_ms())));
+        self.rendered.take();
+        if let Some(voice) = self.voice.as_ref().filter(|_| voice) { voice.turn_ended(); }
     }
 
     /// The one way a message reaches the engine, typed or queued: a turn on the background thread, the message in the
@@ -2668,15 +2705,17 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// A turn runs and no Ctrl+C or Ctrl+X has cancelled it yet (`keys` rule 2). The turn of a queued message that starts
     /// after a cancelled one is a new turn: it can be cancelled too.
     pub(in crate::tui) fn uncancelled(&self) -> bool {
-        self.turn.is_some() && !self.cancelling
+        self.turn.is_some() && !self.cancelling || self._backend.as_ref().is_some_and(|b| b.aether.pilot_working())
     }
 
     /// Explicit cancellation: cancels the turn or pending question. Kept separate from focus navigation. The queue stays
     /// (S14): its next message goes once the cancelled turn ends.
     pub(in crate::tui) fn escape(&mut self) -> bool {
         let Some(engine) = &self.engine else { return false };
+        let desktop = self._backend.as_ref().is_some_and(|b| b.aether.pilot_halt());
         if self.turn.is_none() && !self.asking {
-            return false;
+            if desktop { self.note = Some("Deteniendo el escritorio…".into()); }
+            return desktop;
         }
         let note = if self.turn.is_some() { CANCELLING_NOTE } else { QUESTION_CANCELLED_NOTE };
         self.cancelling = self.turn.is_some();

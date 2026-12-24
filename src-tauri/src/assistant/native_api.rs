@@ -11,6 +11,7 @@
 //! (`tool_calls` / `tool` messages; OpenAI and DeepSeek). The key, endpoint, HTTP helper and fixed error wording are each
 //! provider's own. Fail closed: a name the bridge did not list, a server-side tool or any non-function call ends the run
 //! with `tool_use` before anything is called.
+pub(crate) mod driver;
 mod stream;
 mod tool_images;
 
