@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
 mod run;
+pub(crate) mod worker;
 pub(super) use run::Tracker;
 pub(crate) use run::{Step, Stage};
 

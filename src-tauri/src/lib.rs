@@ -105,6 +105,7 @@ pub const AGY_QUOTA_FLAG: &str = "--agy-quota";
 
 /// Entry of the headless observer (`aether-observer` binary and `aether-tui --observer`); returns its process exit code.
 pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
+    if let Some(code) = aether::agent_integration::worker::dispatch(args) { return code; }
     observer::cli::main(args)
 }
 
@@ -114,6 +115,7 @@ pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
 /// to run the normal entry. Must run before any terminal-UI or watcher work.
 pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     let first = args.get(1)?;
+    if let Some(code) = aether::agent_integration::worker::dispatch(&args[1..]) { return Some(code); }
     #[cfg(windows)]
     if first == "--computer-worker" {
         return Some(if args.len() == 2 { aether::computer::entry() } else { 2 });

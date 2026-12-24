@@ -1,6 +1,6 @@
 //! One supervised job per chat. Keep a reservation for *every* approved repository
 //! until the last check finishes, including those still waiting for their turn.
-use super::{visible, Aether, Op, ProjectIntegrationPlan, ProjectPlan};
+use super::{worker, visible, Aether, Op, ProjectIntegrationPlan, ProjectPlan};
 use crate::aether::{deferred_integrate::targets::in_base, record_turn, recent_turns, worktree_tools};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -168,7 +168,10 @@ impl Aether {
         let busy = self.busy_agent_branches(frozen);
         if !busy.is_empty() { return Err(format!("hay agentes activos en {}", busy.join(", "))); }
         let feed = self.merge_feed(&path);
-        let result = worktree_tools::run_integrate_with(work, &mut step, Some(&feed)).and_then(|message| {
+        let result = worker::run(work, |detail| {
+            step(detail);
+            feed.send("Integración", detail, crate::aether::merge_activity::Phase::Running);
+        }).and_then(|message| {
             if frozen.entries.iter().any(|entry| !entry.head.as_ref().is_some_and(|tip| in_base(&path, "main", tip))) {
                 return Err("no pude confirmar que main contenga todos los commits aprobados".into());
             }

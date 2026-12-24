@@ -73,7 +73,7 @@ fn batch_inputs(plan: &integrate::Plan) -> Result<Option<(String, Box<integrate:
     exact_inputs(plan).map(Some)
 }
 
-fn exact_inputs(plan: &integrate::Plan) -> Result<(String, Box<integrate::Plan>), String> {
+pub(super) fn exact_inputs(plan: &integrate::Plan) -> Result<(String, Box<integrate::Plan>), String> {
     let base = git::stdout_of(&plan.checkout, &["rev-parse", &format!("refs/heads/{}", plan.base.branch)])?;
     Ok((base, Box::new(plan.clone())))
 }

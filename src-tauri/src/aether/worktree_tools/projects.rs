@@ -19,6 +19,14 @@ pub(in crate::aether) struct ProjectPlan {
     pub operation: Option<IntegrateOp>,
 }
 
+pub(in crate::aether) fn agent_request(only: Vec<String>) -> integrate::Request {
+    integrate::Request {
+        base: Some("main".into()), strategy: Some(aether_worktrees::config::Strategy::Merge),
+        verify: integrate::VerifyChoice::Full, only, all_branches: true,
+        keep: true, discard_ignored: false,
+    }
+}
+
 impl ProjectPlan {
     fn new(path: PathBuf) -> Self {
         let label = path.file_name().and_then(|s| s.to_str()).unwrap_or("proyecto").to_owned();
@@ -46,11 +54,7 @@ impl ProjectPlan {
         self.branches = refs.keys().filter(|b| *b != "main" && (is_agent_branch(b) || known.contains(*b))).cloned().collect();
         if self.branches.is_empty() { return Ok(()); }
         let base = refs.get("main").ok_or("No existe una rama local main; no voy a elegir otra base.")?;
-        let mut request = integrate::Request {
-            base: Some("main".into()), strategy: Some(aether_worktrees::config::Strategy::Merge),
-            verify: integrate::VerifyChoice::Full, only: self.branches.clone(), all_branches: true,
-            keep: true, discard_ignored: false,
-        };
+        let mut request = agent_request(self.branches.clone());
         let mut plan = integrate::plan(&self.path, &request)?;
         if plan.entries.len() != self.branches.len() || plan.entries.iter().any(|entry|
             entry.branch.as_ref().and_then(|name| refs.get(name)) != entry.head.as_ref()) {

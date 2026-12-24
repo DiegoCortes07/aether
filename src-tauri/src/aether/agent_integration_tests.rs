@@ -28,6 +28,65 @@ fn project(fixture: &TempRepo, name: &str, check: Value) -> PathBuf {
 
 fn success() -> Value { json!(["git", "rev-parse", "--verify", "HEAD"]) }
 
+#[test]
+fn verification_is_launched_by_a_separate_worker_and_voice_cannot_start_it() {
+    let f = temp_repo();
+    let parent = f.root.join("worker.pid");
+    let repo = project(&f, "isolated", json!(["node", "-e",
+        "require('fs').writeFileSync(process.argv[1], String(process.ppid))", parent]));
+    let h = harness(&[], &f.root);
+    h.aether.attach();
+    h.aether.say(ORDER).unwrap();
+    let refusal = h.aether.say_with("sí", true).unwrap().reply;
+    assert!(refusal.contains("voz") && !parent.exists(), "{refusal}");
+    assert!(h.aether.question_expires().is_some());
+    assert!(h.aether.say("sí").unwrap().reply.contains("en segundo plano"));
+    let report = outcome(&h);
+    assert!(report.contains("1/1"), "{report}");
+    let worker: u32 = std::fs::read_to_string(parent).unwrap().parse().unwrap();
+    assert_ne!(worker, std::process::id(), "verification ran under the chat host");
+    assert_integrated(&repo);
+}
+
+#[test]
+fn a_project_checks_the_combined_candidate_once_without_taking_a_personal_branch() {
+    let f = temp_repo();
+    let count = f.root.join("verification-count");
+    let repo = project(&f, "joint", json!(["node", "-e",
+        "const fs=require('fs'); if(!fs.existsSync('agent.txt')||!fs.existsSync('second.txt')) process.exit(1); fs.appendFileSync(process.argv[1],'x')", count]));
+    git(&repo, &["switch", "-q", "-c", "codex/second"]);
+    commit_file(&repo, "second.txt", "second");
+    git(&repo, &["switch", "-q", "main"]);
+    let h = harness(&[], &f.root);
+    h.aether.attach();
+    let card = h.aether.say(ORDER).unwrap().reply;
+    assert!(card.contains("codex/second") && card.contains("aether/joint-abc123"), "{card}");
+    h.aether.say("sí").unwrap();
+    let report = outcome(&h);
+    assert!(report.contains("1/1"), "{report}");
+    assert_integrated(&repo);
+    assert_eq!(std::fs::read_to_string(count).unwrap(), "x");
+    assert!(repo.join("second.txt").exists());
+}
+
+#[test]
+fn a_project_that_changes_its_verifier_after_the_question_cannot_run_it() {
+    let f = temp_repo();
+    let repo = project(&f, "sealed", success());
+    let h = harness(&[], &f.root);
+    h.aether.attach();
+    h.aether.say(ORDER).unwrap();
+    let marker = f.root.join("unexpected");
+    write_project_config(&repo, json!([{"run":["node","-e",
+        "require('fs').writeFileSync(process.argv[1], 'bad')", marker]}]), json!([]));
+    let before = git_head(&repo);
+    h.aether.say("sí").unwrap();
+    let report = outcome(&h);
+    assert!(report.contains("0/1") && report.contains("cambió"), "{report}");
+    assert!(!marker.exists());
+    assert_eq!(git_head(&repo), before);
+}
+
 fn outcome(h: &Harness) -> String {
     let end = Instant::now() + Duration::from_secs(120);
     loop {

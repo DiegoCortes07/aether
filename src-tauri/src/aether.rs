@@ -53,6 +53,8 @@ mod eval_live;
 pub mod mcp_serve;
 /// JSON-RPC/MCP message handling shared by the stdio spike server and the engine bridge (odd/tasks/aether-mcp-native.md T0).
 pub mod mcp_rpc;
+#[cfg(windows)]
+mod child_process;
 pub(crate) mod computer;
 
 /// Seed a mock lease for TUI tests without exposing the lease or touching Windows.
