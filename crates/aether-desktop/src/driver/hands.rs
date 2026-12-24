@@ -13,6 +13,8 @@ const SLICE: Duration = Duration::from_millis(150);
 const EAR: Duration = Duration::from_millis(25);
 /// The same act this many times in a row is still progress; one more is a loop.
 const REPEATS: u32 = 5;
+/// The same act this many times in one reply is a model that got stuck writing, not a button to press many times.
+const STUCK: u32 = 8;
 /// Two points this close, in physical pixels, are the same control.
 const NEAR: u32 = 12;
 
@@ -54,6 +56,8 @@ pub(crate) struct Tally {
     /// An act of this reply was tried, and one of them changed the screen.
     pub tried: bool,
     pub moved: bool,
+    /// Acts of this reply that were the same as the one before.
+    row: u32,
     /// The monitor this reply asked to see.
     pub monitor: Option<u8>,
     /// Acts sent since the task began.
@@ -66,7 +70,7 @@ impl Tally {
     /// For a caller that keeps only the count of acts between one piece of work and the next.
     pub fn after(acts: u32) -> Self { Self { acts, ..Self::default() } }
     /// Before a new reply.
-    pub fn renew(&mut self) { (self.tried, self.moved, self.monitor) = (false, false, None); self.news.clear(); }
+    pub fn renew(&mut self) { (self.tried, self.moved, self.monitor, self.row) = (false, false, None, 0); self.news.clear(); }
     /// The user said something new: doing the same again may be just what they want.
     pub fn forget_repeats(&mut self) { self.last = None; self.repeats = 0; }
 
@@ -215,6 +219,8 @@ impl<'a> Hands<'a> {
             Ok(resolved) => resolved,
             Err(why) => return tally.error(text, &why),
         };
+        tally.row = if tally.last.as_ref().is_some_and(|last| same(last, &resolved)) { tally.row + 1 } else { 1 };
+        if tally.row > STUCK { return tally.error(text, &format!("you already did the same {STUCK} times in a row: look at the screen before going on")); }
         tally.acts += 1;
         match self.send(&resolved, view, &(self.parts.describe)(act)) {
             Sent::Did { changed, settled } => { tally.done(text, resolved, changed, settled); None }

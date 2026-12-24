@@ -43,6 +43,11 @@ pub struct Turn {
     pub image: Option<Arc<Vec<u8>>>,
 }
 
+impl Turn {
+    /// Whether its picture is a whole monitor: the points of the model refer to the last one of these.
+    pub fn whole(&self) -> bool { self.image.is_some() && self.text.lines().any(|line| line.starts_with(prompt::WHOLE)) }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reply { pub text: String, pub input_tokens: u64, pub output_tokens: u64 }
 
@@ -281,8 +286,8 @@ impl Driver<'_> {
         self.view = Some(view);
         lines.push(match (&image, self.hands.grid) {
             (None, _) => "the screen is the same as in the last image".into(),
-            (Some(_), Grid::Pixels) => format!("image: monitor {} now, {}x{} pixels", view.monitor, view.width, view.height),
-            (Some(_), Grid::Thousand) => format!("image: monitor {} now", view.monitor),
+            (Some(_), Grid::Pixels) => format!("{}{} now, {}x{} pixels", prompt::WHOLE, view.monitor, view.width, view.height),
+            (Some(_), Grid::Thousand) => format!("{}{} now", prompt::WHOLE, view.monitor),
         });
         self.history.user(lines.join("\n"), image, true, digest);
 
@@ -377,6 +382,11 @@ impl Driver<'_> {
             }
             Line::Say(words) => { (self.hands.on_event)(Event::Say(words)); None }
             Line::Ask(question) => Some(Ended::Asked(question)),
+            // Written before its own acts showed on the screen: a wish, not a result. One more look tells which.
+            Line::Done(_) if ran.tally.tried && self.requests < self.limits.requests => {
+                ran.tally.news.push("not run: done. You wrote it before seeing what your last lines did: look at the image now, and write done alone if the goal is met".into());
+                Some(Ended::Break(Break::Broken))
+            }
             Line::Done(result) => Some(Ended::Done(result)),
             Line::Fail(why) => Some(Ended::GaveUp(why)),
             Line::Act(_) | Line::Wait { .. } | Line::Monitor { .. } => {

@@ -26,7 +26,7 @@ fn the_first_line_runs_while_the_model_is_still_writing() {
         seen.recv_timeout(LONG).expect("the first line did not run before the reply ended");
         on_text("pe año\ndone listo");
         reply("")
-    }) as Script]);
+    }) as Script, say("done listo")]);
     assert_eq!(go(&brain, &desk, &Control::default()), done("listo"));
     assert_eq!(desk.sent(), ["click 10 20", "type año"]);
 }
@@ -53,9 +53,30 @@ fn a_model_that_counts_in_pixels_is_told_the_size_of_the_image() {
 }
 
 #[test]
+fn a_task_is_done_only_after_its_result_was_seen() {
+    let desk = FakeDesk::new();
+    let brain = FakeBrain::saying(&["click 1 1\ndone suma 61", "click 2 200\ndone suma 61", "done suma 63"]);
+    assert_eq!(go(&brain, &desk, &Control::default()), done("suma 63"), "what it saw, not what it expected");
+    assert_eq!(desk.sent(), ["click 1 1", "click 2 200"]);
+    let news = brain.news(1);
+    assert!(news.contains("did: click 1 1\nnot run: done. You wrote it before seeing") && news.contains("image: monitor 1 now"), "{news}");
+    assert_eq!(go(&FakeBrain::saying(&["wait 1\nsay ya estaba\ndone ok"]), &desk, &Control::default()), done("ok"), "nothing was done, so nothing has to be seen");
+}
+
+#[test]
+fn a_model_that_got_stuck_writing_the_same_act_is_cut_short() {
+    let desk = FakeDesk::new();
+    let stuck = format!("click 5 5\n{}type hola", "click 300 300\nwait 1\n".repeat(30));
+    let brain = FakeBrain::saying(&[&stuck, "click 300 300", "done ok"]);
+    assert_eq!(go(&brain, &desk, &Control::default()), done("ok"));
+    assert_eq!(desk.sent().len(), 10, "one, eight equal ones, and one more after having looked: {:?}", desk.sent());
+    assert!(brain.news(1).contains("error: click 300 300: you already did the same 8 times in a row"), "{}", brain.news(1));
+}
+
+#[test]
 fn a_brain_that_does_not_stream_still_works() {
     let desk = FakeDesk::new();
-    let brain = FakeBrain::new([Box::new(|_: &AtomicBool, _: &(dyn Fn(&str) + Sync)| reply("click 1 1\ndone ok")) as Script]);
+    let brain = FakeBrain::new([Box::new(|_: &AtomicBool, _: &(dyn Fn(&str) + Sync)| reply("click 1 1\ndone ok")) as Script, say("done ok")]);
     assert_eq!(go(&brain, &desk, &Control::default()), done("ok"));
     assert_eq!(desk.sent(), ["click 1 1"]);
 }
@@ -149,7 +170,7 @@ fn the_users_hand_goes_first_and_the_old_reply_is_never_resumed() {
         control.signal(Signal::Human);
         Ok(outcome(Status::Human, false))
     } else { did() });
-    let brain = FakeBrain::saying(&["click 1 1\ntype hola", "type adios\ndone ok"]);
+    let brain = FakeBrain::saying(&["click 1 1\ntype hola", "type adios\ndone ok", "done ok"]);
     let end = go_with(&brain, &desk, &control, limits(), &|event| {
         if event == Event::Held { control.say("ya lo abrí yo"); control.signal(Signal::Released); }
         log.push(event);
@@ -236,7 +257,7 @@ fn careful<'a>() -> FakeDesk<'a> {
 #[test]
 fn an_approved_act_is_done_as_approved_and_the_reply_goes_on() {
     let (control, log, desk) = (Control::default(), Log::default(), careful());
-    let brain = FakeBrain::saying(&["type x\nopen spotify\ndone ok"]);
+    let brain = FakeBrain::saying(&["type x\nopen spotify\ndone ok", "done ok"]);
     let end = std::thread::scope(|s| go_with(&brain, &desk, &control, limits(), &|event| {
         if matches!(event, Event::Review(_)) { s.spawn(|| approve(&control)); }
         log.push(event);
@@ -334,7 +355,7 @@ fn a_question_waits_for_the_answer_and_no_answer_ends_the_task() {
 #[test]
 fn a_zoom_comes_as_one_more_image_and_points_still_refer_to_the_whole_one() {
     let desk = FakeDesk::new();
-    let brain = FakeBrain::saying(&["zoom 100 100 200 200\nclick 5 5", "click 150 150\ndone ok"]);
+    let brain = FakeBrain::saying(&["zoom 100 100 200 200\nclick 5 5", "click 150 150\ndone ok", "done ok"]);
     assert_eq!(go(&brain, &desk, &Control::default()), done("ok"));
     assert_eq!(desk.sent(), ["click 5 5", "click 150 150"]);
     let asked = lock(&brain.asked);
@@ -368,6 +389,7 @@ fn a_monitor_that_is_unplugged_does_not_end_the_task() {
             reply("")
         }) as Script,
         say("click 5 5\ndone ok"),
+        say("done ok"),
     ]);
     assert_eq!(go(&brain, &desk, &Control::default()), done("ok"));
     assert_eq!(desk.sent(), ["click 5 5"]);
@@ -477,7 +499,8 @@ fn each_limit_says_which_it_was_and_what_was_left() {
     assert!(text.starts_with("Llegué al límite de 1 acciones de la tarea; quedaban 8 consultas al modelo y 5"), "{text}");
     assert!(text.ends_with(" Quedó sin hacer: escribe 4 caracteres, abre spotify."), "{text}");
 
-    assert_eq!(run(Limits { acts: 1, ..limits() }, &["click 1 1\ndone listo"]).0, done("listo"), "the last act allowed can be the one that finishes");
+    assert_eq!(run(Limits { acts: 1, ..limits() }, &["click 1 1", "done listo"]).0, done("listo"), "the last act allowed can be the one that finishes");
+    assert_eq!(run(Limits { requests: 1, ..limits() }, &["click 1 1\ndone listo"]).0, done("listo"), "with no request left there is no second look");
 
     let (end, sent) = run(Limits { requests: 2, ..limits() }, &["click 1 1", "click 2 200"]);
     let End::Limit(text) = end else { panic!("{end:?}") };
@@ -572,7 +595,7 @@ fn a_touch_that_cost_no_line_is_told_too() {
 #[test]
 fn what_was_typed_is_told_to_nobody_but_the_model() {
     let (log, desk) = (Log::default(), FakeDesk::new());
-    go_with(&FakeBrain::saying(&["type secreto\nsay voy\ndone ok"]), &desk, &Control::default(), limits(), &|e| log.push(e));
+    go_with(&FakeBrain::saying(&["type secreto\nsay voy\ndone ok", "done ok"]), &desk, &Control::default(), limits(), &|e| log.push(e));
     assert_eq!(log.told()[2], Event::Say("voy".into()));
     assert!(!format!("{:?}{:?}", lock(&log.0), desk.huds()).contains("secreto"));
 }

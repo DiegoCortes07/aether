@@ -1,6 +1,6 @@
 //! The real eyes and hands against a window of its own: `cargo run --release --example bench`.
 //!
-//! It MOVES THE MOUSE AND TYPES for some seconds, only on the window it opens. Do not touch the mouse meanwhile: your hand wins
+//! With `focus` it only brings windows of its own to the front, and moves nothing. Without it, it MOVES THE MOUSE AND TYPES for some seconds, only on the window it opens. Do not touch the mouse meanwhile: your hand wins
 //! and the run ends there. It prints how long each thing takes and whether the window really got it.
 #[cfg(not(windows))]
 fn main() { eprintln!("Windows only"); }
@@ -9,7 +9,9 @@ fn main() { eprintln!("Windows only"); }
 fn main() {
     std::process::exit(match std::env::args().nth(1).as_deref() {
         Some("--worker") => aether_desktop::worker::entry(|_| true),
-        Some("--window") => window::main(),
+        Some("--window") => window::main("Ventana de prueba"),
+        Some("--other") => window::main("Otra cosa"),
+        Some("focus") => bench::focus(),
         _ => bench::main(),
     });
 }
@@ -37,7 +39,15 @@ mod bench {
             while self.value(name) != wanted && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
             self.value(name)
         }
-        fn act(&self, act: &Act<Point>) -> Outcome { self.approved(act, false) }
+        /// Your hand wins: it waits for you to let go and tries again.
+        fn act(&self, act: &Act<Point>) -> Outcome {
+            for _ in 0..12 {
+                let outcome = self.approved(act, false);
+                if outcome.status != Status::Human { return outcome; }
+                std::thread::sleep(Duration::from_millis(700));
+            }
+            self.approved(act, false)
+        }
         fn approved(&self, act: &Act<Point>, approved: bool) -> Outcome {
             self.hands.act(act, self.layout, approved).unwrap_or_else(|fault| { eprintln!("the hands are gone: {}", fault.0); std::process::exit(1) })
         }
@@ -62,6 +72,33 @@ mod bench {
         state
     }
 
+    /// A window that comes to the front because we asked is not the user's hand.
+    pub fn focus() -> i32 {
+        let exe = std::env::current_exe().unwrap();
+        let open = |mode: &str| Command::new(&exe).arg(mode).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let mut windows = [open("--window"), open("--other")];
+        let mut command = Command::new(&exe);
+        command.arg("--worker");
+        let hands_seen = Arc::new(Mutex::new(0));
+        let seen = hands_seen.clone();
+        let hands = Worker::start(command, |_| Some(Box::new(())), move |signal| if signal == Signal::Human { *seen.lock().unwrap() += 1; }).expect("the hands");
+        std::thread::sleep(Duration::from_millis(600));
+        let look = hands.look(&Look { monitor: None, region: None, max_width: 160, max_height: 100, quality: 30 }).expect("a frame");
+        let mut failed = 0;
+        for title in ["Ventana de prueba", "Otra cosa", "Ventana de prueba", "Otra cosa"] {
+            let before = *hands_seen.lock().unwrap();
+            let done = hands.act(&Act::Focus { window: title.into() }, look.view.layout, false).expect("an answer");
+            std::thread::sleep(Duration::from_millis(500));
+            let taken = *hands_seen.lock().unwrap() - before;
+            let ok = done.status == Status::Done && taken == 0;
+            println!("{}  bring «{title}» forward: {:?} in {} ms, taken for your hand {taken} times", if ok { "ok  " } else { "FAIL" }, done.status, done.ms);
+            failed += i32::from(!ok);
+        }
+        hands.end();
+        for window in &mut windows { let _ = window.kill(); let _ = window.wait(); }
+        failed
+    }
+
     pub fn main() -> i32 {
         let exe = std::env::current_exe().unwrap();
         let mut fixture = Command::new(&exe).arg("--window").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
@@ -70,7 +107,12 @@ mod bench {
         let mut command = Command::new(&exe);
         command.arg("--worker");
         // A bench has nothing to outlive: the worker leaves with the pipe.
-        let hands = match Worker::start(command, |_| Some(Box::new(())), |signal| if signal == Signal::Human { println!("      (your hand)") }) {
+        let hands = match Worker::start(command, |_| Some(Box::new(())), |signal| match signal {
+            Signal::Human => println!("      (your hand)"),
+            Signal::Halt => println!("      (you pressed Esc twice: it stops here)"),
+            Signal::Kill => println!("      (you ended it, or nobody hears the keyboard any more)"),
+            _ => {}
+        }) {
             Ok(hands) => hands,
             Err(why) => { eprintln!("{why}"); let _ = fixture.kill(); return 1; }
         };
@@ -109,10 +151,15 @@ mod bench {
         let typed = run.act(&Act::Type { text: text.into() });
         let got = run.wait("edit", text);
         run.check("type with accents", got == text, format!("{} ms; the window has «{got}»", typed.ms));
-        run.act(&Act::Press { chord: Chord { ctrl: true, alt: false, shift: false, win: false, key: Key::Char('a') }, times: 1 });
+        // This plain box of Windows has no Ctrl+A.
+        run.act(&Act::Press { chord: Chord { ctrl: false, alt: false, shift: true, win: false, key: Key::Home }, times: 1 });
         run.act(&Act::Type { text: "otra cosa".into() });
         let got = run.wait("edit", "otra cosa");
-        run.check("replace it with Ctrl+A", got == "otra cosa", format!("«{got}»"));
+        run.check("replace it with Shift+Home", got == "otra cosa", format!("«{got}»"));
+        run.act(&Act::Press { chord: Chord { ctrl: true, alt: false, shift: false, win: false, key: Key::Char('z') }, times: 1 });
+        std::thread::sleep(Duration::from_millis(200));
+        let got = run.value("edit");
+        run.check("undo it with Ctrl+Z", got != "otra cosa", format!("«{got}»"));
 
         let scrolled = run.act(&Act::Scroll { at: Some(run.at["list"]), down: 5, right: 0 });
         std::thread::sleep(Duration::from_millis(200));
@@ -222,12 +269,12 @@ mod window {
         0
     }
 
-    pub fn main() -> i32 {
+    pub fn main(title: &str) -> i32 {
         // SAFETY: plain window creation on this thread; every string outlives its call.
         unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let module = GetModuleHandleW(std::ptr::null());
-            let (class, title) = (wide("AetherDesktopBench"), wide("Ventana de prueba"));
+            let (class, title) = (wide("AetherDesktopBench"), wide(title));
             let mut wc: WNDCLASSW = std::mem::zeroed();
             (wc.lpfnWndProc, wc.hInstance, wc.lpszClassName) = (Some(told as _), module, class.as_ptr());
             (wc.hCursor, wc.hbrBackground) = (LoadCursorW(std::ptr::null_mut(), IDC_ARROW), 16 as _);

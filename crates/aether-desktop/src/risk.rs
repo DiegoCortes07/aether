@@ -106,6 +106,8 @@ const LEAD: &[&str] = &["si", "yes", "ok", "y", "and", "to", "para", "click", "c
 const NOT_AN_ORDER: &[&str] = &["no", "don", "dont", "not", "never", "undo", "deshacer", "how", "what", "why", "when", "where", "como", "que", "cuando", "donde", "por"];
 /// Deleting or resetting these loses nothing, as long as the name says nothing else: a search is not its history.
 const HARMLESS: &[&str] = &["filter", "filters", "filtro", "filtros", "search", "query", "busqueda", "consulta", "zoom", "formatting", "formato", "view", "vista", "all", "todo", "todos", "todas"];
+/// What a calculator deletes is a number on its screen.
+const CALCULATORS: &[&str] = &["calculatorapp", "calculator", "calc", "win32calc"];
 const DRIVES: &[&str] = &["disk", "drive", "volume", "partition", "usb", "card", "disco", "unidad"];
 const LONGEST_NAME: usize = 60;
 
@@ -122,6 +124,7 @@ fn excused(word: &str, rest: &[&str], shape: Shape, process: &str) -> bool {
         // Moving a drawing behind another.
         "send" | "enviar" => matches!(next, "backward" | "backwards" | "fondo" | "atras") || (next == "to" && rest.get(1) == Some(&"back")),
         "allow" | "permitir" => rest.iter().any(|w| matches!(*w, "cookie" | "cookies")),
+        "delete" | "remove" | "erase" | "eliminar" | "borrar" if CALCULATORS.contains(&process) => true,
         "delete" | "remove" | "erase" | "eliminar" | "borrar" | "restablecer" => rest.iter().any(|w| !matches!(*w, "all" | "todo" | "todos" | "todas")) && rest.iter().all(|w| HARMLESS.contains(w)),
         _ => false,
     }
@@ -349,6 +352,13 @@ mod tests {
     fn reviewed(act: &Act<Point>, scene: &Scene) -> bool { matches!(judge(act, scene), Verdict::Review(_)) }
     fn allowed(act: &Act<Point>, scene: &Scene) -> bool { judge(act, scene) == Verdict::Allow }
     fn pressing(process: &str, kind: &str, name: &str) -> Verdict { judge(&click(Button::Left), &scene(process, control(kind, name), false)) }
+
+    #[test]
+    fn a_calculator_clears_its_screen_without_asking() {
+        for name in ["Borrar", "Borrar toda la memoria", "Clear", "Delete"] { assert!(!matches!(pressing("CalculatorApp.exe", "button", name), Verdict::Review(_)), "{name}"); }
+        for process in ["whatsapp.exe", "explorer.exe", "calculatorapp2.exe"] { assert!(matches!(pressing(process, "button", "Borrar"), Verdict::Review(_)), "{process}"); }
+        assert!(matches!(pressing("calculatorapp.exe", "button", "Enviar"), Verdict::Review(_)), "only what deletes");
+    }
 
     #[test]
     fn terminals_password_managers_and_system_prompts_are_never_operated() {

@@ -20,7 +20,7 @@ use windows_sys::Win32::System::RemoteDesktop::{WTSFreeMemory, WTSQuerySessionIn
 use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_READOBJECTS, HDESK, UOI_NAME};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEINPUT, VK_MENU,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MENU,
 };
 use windows_sys::Win32::UI::Shell::{
     AssocQueryStringW, BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_CommonPrograms, FOLDERID_Programs, SHCreateItemFromParsingName, SHGetKnownFolderItem,
@@ -348,7 +348,8 @@ fn fit(asked: &str, window: &Window, browser: &str) -> u8 {
     let browses = BROWSERS.contains(&process);
     if ANY_BROWSER.contains(&asked) { return if process == browser && !browser.is_empty() { 95 } else if browses { IS } else { 0 }; }
     let (stem, app, called) = (stem(process), running_as(process), called(asked));
-    if asked == stem || called.is_some_and(|c| c.processes.contains(&process)) { return 95; }
+    // The list of windows shows the program with its «.exe», and a model asks for what it read.
+    if asked == stem || asked == fold(process) || called.is_some_and(|c| c.processes.contains(&process)) { return 95; }
     let signature = signature(&window.title, browses).unwrap_or_default();
     if asked == signature { return IS; }
     // Asking for an application by its name is not asking for a page that talks about it.
@@ -399,15 +400,16 @@ fn in_front(hwnd: HWND) -> bool {
     }
 }
 
-/// Windows only lets the process that received the last input change the window in front. These two make it this one: a mouse
-/// event that moves nothing, and a tap of Alt. The key without a meaning (0xE8) in the middle keeps the Alt from opening a menu.
+/// Windows only lets the process that received the last input change the window in front. These two make it this one: a tap of
+/// the key without a meaning (0xE8), and one of Alt with that key in the middle, which keeps it from opening a menu. A mouse
+/// event that moves nothing would do too, but it never reaches the hooks, and `hook` takes input it did not see for the
+/// user's hand.
 fn earn_the_front(alt: bool) {
     let tag = super::input::tag();
     let key = |vk, flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: tag } } };
-    let still = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: 0, time: 0, dwExtraInfo: tag } } };
     // In a single call nothing can get in between, so the Alt cannot stay down.
     let tap = [key(VK_MENU, 0), key(0xE8, 0), key(0xE8, KEYEVENTF_KEYUP), key(VK_MENU, KEYEVENTF_KEYUP)];
-    let events: &[INPUT] = if alt { &tap } else { std::slice::from_ref(&still) };
+    let events: &[INPUT] = if alt { &tap } else { &tap[1..3] };
     unsafe { SendInput(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) };
 }
 
@@ -749,7 +751,7 @@ mod tests {
             ("Chrome", "chrome.exe"), ("google chrome", "chrome.exe"), ("Explorador de archivos", "explorer.exe"), ("file explorer", "explorer.exe"),
             ("bloc de notas", "notepad.exe"), ("Notepad", "notepad.exe"), ("vscode", "code.exe"), ("Visual Studio Code", "code.exe"), ("word", "winword.exe"),
             ("configuracion", "systemsettings.exe"), ("Configuración", "systemsettings.exe"), ("ajustes", "systemsettings.exe"), ("spotify", "spotify.exe"),
-            ("la ventana de Word", "winword.exe"), ("adobe photoshop", "photoshop.exe"), ("spotfy", "spotify.exe"),
+            ("la ventana de Word", "winword.exe"), ("adobe photoshop", "photoshop.exe"), ("spotfy", "spotify.exe"), ("Photoshop.exe", "photoshop.exe"), ("chrome.exe", "chrome.exe"),
         ] {
             assert_eq!(found_in(name, &open).as_deref(), Some(process), "{name}");
         }
@@ -960,7 +962,6 @@ mod tests {
 
     /// Run it with the rules of `risk` in place: every name here has to end in a program they forbid.
     #[test]
-    #[ignore = "needs the real risk::forbidden"]
     fn the_rules_know_every_program_that_is_turned_away() {
         for name in ["terminal", "powershell", "cmd", "git bash", "ubuntu", "regedit", "1password", "bitwarden", "keepass", "keepassxc"] {
             assert!(barred(name, "", "", &|process| crate::risk::forbidden(process, "")), "{name}");
