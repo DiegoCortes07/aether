@@ -106,6 +106,13 @@ impl Control {
         inner.stop.is_none() && !inner.human && !inner.paused
     }
 
+    /// Waits for the end of the session. Returns whether it came within the limit.
+    pub fn wait_killed(&self, limit: Duration) -> bool {
+        let inner = self.lock();
+        let (inner, _) = self.wake.wait_timeout_while(inner, limit, |i| i.stop != Some(Stop::Killed)).unwrap_or_else(|e| e.into_inner());
+        inner.stop == Some(Stop::Killed)
+    }
+
     /// Waits for the user's words, a stop or the end of the time.
     pub fn wait_words(&self, limit: Duration) -> Vec<String> {
         let inner = self.lock();

@@ -67,6 +67,8 @@ impl Worker {
         };
         let worker = Self { child: Mutex::new(child), input: Mutex::new(Some(input)), waiting, next: AtomicU64::new(1), gone, _job: job };
         std::thread::Builder::new().name("desktop-events".into()).spawn(reader).map_err(|_| "no se pudo iniciar el control del escritorio".to_owned())?;
+        // Only now: until it is contained the child must not do anything.
+        worker.post(0, Ask::Hello(std::process::id())).map_err(|fault| fault.0)?;
         match started.recv_timeout(START) {
             Ok(Ok(())) => Ok(worker),
             Ok(Err(why)) => Err(why),
@@ -103,12 +105,14 @@ impl Worker {
 
     /// A new task begins: the stop of the one before no longer counts.
     pub fn arm(&self) { let _ = self.post(0, Ask::Arm); }
+    /// Ends the act under way, if there is one. What was already sent stays done.
+    pub fn abandon(&self) { let _ = self.post(0, Ask::Abandon); }
     pub fn reviewing(&self, on: bool) { let _ = self.post(0, Ask::Reviewing(on)); }
     pub fn installed(&self, name: &str) -> bool { matches!(self.ask(Ask::Installed(name.into())), Ok((Answer::Yes(true), _))) }
     pub fn alive(&self) -> bool { !self.gone.load(Ordering::SeqCst) }
 
     /// Asks it to leave, then makes sure. Safe to call twice.
-    fn end(&self) {
+    pub fn end(&self) {
         self.gone.store(true, Ordering::SeqCst);
         // Closing the pipe is the goodbye: it lets go of the keys and leaves.
         if let Some(mut input) = lock(&self.input).take() { let _ = input.flush(); }

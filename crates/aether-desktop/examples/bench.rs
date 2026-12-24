@@ -1,0 +1,257 @@
+//! The real eyes and hands against a window of its own: `cargo run --release --example bench`.
+//!
+//! It MOVES THE MOUSE AND TYPES for some seconds, only on the window it opens. Do not touch the mouse meanwhile: your hand wins
+//! and the run ends there. It prints how long each thing takes and whether the window really got it.
+#[cfg(not(windows))]
+fn main() { eprintln!("Windows only"); }
+
+#[cfg(windows)]
+fn main() {
+    std::process::exit(match std::env::args().nth(1).as_deref() {
+        Some("--worker") => aether_desktop::worker::entry(|_| true),
+        Some("--window") => window::main(),
+        _ => bench::main(),
+    });
+}
+
+#[cfg(windows)]
+mod bench {
+    use aether_desktop::client::Worker;
+    use aether_desktop::{Act, Button, Chord, Desk, Hud, Key, Look, Outcome, Point, Signal, Status};
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// The last thing the window said of each of its controls.
+    type State = Arc<Mutex<HashMap<String, String>>>;
+
+    struct Run { hands: Worker, state: State, layout: u64, at: HashMap<String, Point>, failed: u32 }
+
+    impl Run {
+        fn value(&self, name: &str) -> String { self.state.lock().unwrap().get(name).cloned().unwrap_or_default() }
+        /// The window's own word, as soon as it says what is expected, or what it last said.
+        fn wait(&self, name: &str, wanted: &str) -> String {
+            let until = Instant::now() + Duration::from_millis(1500);
+            while self.value(name) != wanted && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
+            self.value(name)
+        }
+        fn act(&self, act: &Act<Point>) -> Outcome { self.approved(act, false) }
+        fn approved(&self, act: &Act<Point>, approved: bool) -> Outcome {
+            self.hands.act(act, self.layout, approved).unwrap_or_else(|fault| { eprintln!("the hands are gone: {}", fault.0); std::process::exit(1) })
+        }
+        fn click(&self, name: &str) -> Outcome { self.act(&Act::Click { at: self.at[name], button: Button::Left, count: 1 }) }
+        fn check(&mut self, what: &str, ok: bool, detail: impl std::fmt::Display) {
+            println!("{}  {what}: {detail}", if ok { "ok  " } else { "FAIL" });
+            if !ok { self.failed += 1; }
+        }
+    }
+
+    fn median(mut times: Vec<u32>) -> String {
+        times.sort_unstable();
+        format!("median {} ms, worst {} ms, {} times", times[times.len() / 2], times[times.len() - 1], times.len())
+    }
+
+    fn state(child: &mut std::process::Child) -> State {
+        let state = State::default();
+        let (out, theirs) = (child.stdout.take().unwrap(), state.clone());
+        std::thread::spawn(move || for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if let Some((name, value)) = line.split_once('=') { theirs.lock().unwrap().insert(name.into(), value.into()); }
+        });
+        state
+    }
+
+    pub fn main() -> i32 {
+        let exe = std::env::current_exe().unwrap();
+        let mut fixture = Command::new(&exe).arg("--window").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let state = state(&mut fixture);
+        let start = Instant::now();
+        let mut command = Command::new(&exe);
+        command.arg("--worker");
+        // A bench has nothing to outlive: the worker leaves with the pipe.
+        let hands = match Worker::start(command, |_| Some(Box::new(())), |signal| if signal == Signal::Human { println!("      (your hand)") }) {
+            Ok(hands) => hands,
+            Err(why) => { eprintln!("{why}"); let _ = fixture.kill(); return 1; }
+        };
+        println!("ok    the hands start: {} ms", start.elapsed().as_millis());
+        let code = run(Run { hands, state, layout: 0, at: HashMap::new(), failed: 0 });
+        let _ = fixture.kill();
+        let _ = fixture.wait();
+        code
+    }
+
+    fn run(mut run: Run) -> i32 {
+        run.hands.hud(&Hud::Acting("prueba en su propia ventana".into()));
+        std::thread::sleep(Duration::from_millis(400));
+        for name in ["add", "edit", "list", "send", "secret", "title"] {
+            let place = run.value(&format!("at.{name}"));
+            let Some((x, y)) = place.split_once(',') else { run.check("the window opens", false, name); return 1 };
+            run.at.insert(name.into(), Point { x: x.parse().unwrap(), y: y.parse().unwrap() });
+        }
+
+        let look = Look { monitor: None, region: None, max_width: 1280, max_height: 800, quality: 75 };
+        let (mut times, mut size) = (Vec::new(), 0);
+        for _ in 0..15 {
+            let at = Instant::now();
+            let frame = run.hands.look(&look).expect("a frame");
+            times.push(at.elapsed().as_millis() as u32);
+            (run.layout, size) = (frame.view.layout, frame.jpeg.len());
+        }
+        run.check("see the screen", size > 0, format!("{}, {} KB", median(times), size / 1024));
+
+        let times: Vec<u32> = (0..10).map(|_| run.click("add").ms).collect();
+        let count = run.wait("count", "10");
+        run.check("click ten times", count == "10", format!("{}; the window counted {count}", median(times)));
+
+        let text = "Hola, ¿qué tal? Ñandú 100 % · €5 {x}";
+        run.click("edit");
+        let typed = run.act(&Act::Type { text: text.into() });
+        let got = run.wait("edit", text);
+        run.check("type with accents", got == text, format!("{} ms; the window has «{got}»", typed.ms));
+        run.act(&Act::Press { chord: Chord { ctrl: true, alt: false, shift: false, win: false, key: Key::Char('a') }, times: 1 });
+        run.act(&Act::Type { text: "otra cosa".into() });
+        let got = run.wait("edit", "otra cosa");
+        run.check("replace it with Ctrl+A", got == "otra cosa", format!("«{got}»"));
+
+        let scrolled = run.act(&Act::Scroll { at: Some(run.at["list"]), down: 5, right: 0 });
+        std::thread::sleep(Duration::from_millis(200));
+        let top = run.value("list");
+        run.check("scroll a list", top.parse::<u32>().is_ok_and(|n| n > 0), format!("{} ms; first row {top}", scrolled.ms));
+
+        let from = run.at["title"];
+        let moved = run.act(&Act::Drag { path: vec![from, Point { x: from.x + 60, y: from.y + 40 }] });
+        std::thread::sleep(Duration::from_millis(200));
+        let place = run.value("at.title");
+        run.check("drag the window", place == format!("{},{}", from.x + 60, from.y + 40), format!("{} ms; from {},{} to {place}", moved.ms, from.x, from.y));
+        for at in run.at.values_mut() { at.x += 60; at.y += 40; }
+
+        let sent = run.click("send");
+        run.check("sending waits for the user", matches!(sent.status, Status::Review(_)) && run.value("sent").is_empty(), format!("{:?}", sent.status));
+        let sent = run.approved(&Act::Click { at: run.at["send"], button: Button::Left, count: 1 }, true);
+        let got = run.wait("sent", "1");
+        run.check("and goes with their approval", sent.status == Status::Done && got == "1", format!("{:?}", sent.status));
+
+        run.click("secret");
+        let secret = run.act(&Act::Type { text: "no-debe-llegar".into() });
+        std::thread::sleep(Duration::from_millis(200));
+        let got = run.value("secret");
+        run.check("a password field gets nothing", matches!(secret.status, Status::Refused(_)) && got.is_empty(), format!("{:?}; the window has «{got}»", secret.status));
+
+        run.hands.hud(&Hud::Hidden);
+        let at = Instant::now();
+        run.hands.end();
+        run.check("the hands leave", !run.hands.alive(), format!("{} ms", at.elapsed().as_millis()));
+        println!("{}", if run.failed == 0 { "everything worked".into() } else { format!("{} failed", run.failed) });
+        i32::from(run.failed > 0)
+    }
+}
+
+/// A window with ordinary Windows controls that says on stdout what happens to it.
+#[cfg(windows)]
+mod window {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::io::Write;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    const ADD: usize = 1;
+    const EDIT: usize = 2;
+    const LIST: usize = 3;
+    const SEND: usize = 4;
+    const SECRET: usize = 5;
+    const NAMES: [(usize, &str); 5] = [(ADD, "add"), (EDIT, "edit"), (LIST, "list"), (SEND, "send"), (SECRET, "secret")];
+    /// Rows of the list box of Windows, and its message for the first one shown.
+    const TOP_ROW: u32 = 0x018E;
+    const ADD_ROW: u32 = 0x0180;
+    const PASSWORD: u32 = 0x20;
+    const ROWS_SCROLL: u32 = 0x0020_0000;
+
+    thread_local!(static SAID: RefCell<HashMap<String, String>> = RefCell::default());
+
+    /// Prints a value when it is new.
+    fn say(name: &str, value: String) {
+        SAID.with_borrow_mut(|said| if said.get(name) != Some(&value) {
+            println!("{name}={value}");
+            let _ = std::io::stdout().flush();
+            said.insert(name.into(), value);
+        });
+    }
+
+    fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain([0]).collect() }
+
+    fn text(hwnd: HWND) -> String {
+        let mut buffer = [0u16; 512];
+        // SAFETY: the buffer is as long as it is said to be.
+        let n = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+        String::from_utf16_lossy(&buffer[..n.max(0) as usize])
+    }
+
+    fn tell(hwnd: HWND) {
+        // SAFETY: only this thread's own live windows, and a rectangle of this stack.
+        unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            for (id, name) in NAMES {
+                let control = GetDlgItem(hwnd, id as i32);
+                GetWindowRect(control, &mut r);
+                say(&format!("at.{name}"), format!("{},{}", (r.left + r.right) / 2, (r.top + r.bottom) / 2));
+            }
+            GetWindowRect(hwnd, &mut r);
+            say("at.title", format!("{},{}", (r.left + r.right) / 2, r.top + 14));
+            let shown = |id: usize| GetDlgItem(hwnd, id as i32);
+            if !text(shown(EDIT)).is_empty() { say("edit", text(shown(EDIT))); }
+            // Only its length: it must stay empty.
+            let secret = GetWindowTextLengthW(shown(SECRET));
+            if secret > 0 { say("secret", format!("{secret} characters")); }
+            say("list", SendMessageW(shown(LIST), TOP_ROW, 0, 0).to_string());
+        }
+    }
+
+    unsafe extern "system" fn told(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        thread_local!(static COUNT: RefCell<(u32, u32)> = const { RefCell::new((0, 0)) });
+        match message {
+            WM_COMMAND if (w >> 16) == 0 && (w & 0xffff) == ADD => COUNT.with_borrow_mut(|c| { c.0 += 1; say("count", c.0.to_string()); }),
+            WM_COMMAND if (w >> 16) == 0 && (w & 0xffff) == SEND => COUNT.with_borrow_mut(|c| { c.1 += 1; say("sent", c.1.to_string()); }),
+            WM_TIMER => tell(hwnd),
+            WM_DESTROY => PostQuitMessage(0),
+            _ => return DefWindowProcW(hwnd, message, w, l),
+        }
+        0
+    }
+
+    pub fn main() -> i32 {
+        // SAFETY: plain window creation on this thread; every string outlives its call.
+        unsafe {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let module = GetModuleHandleW(std::ptr::null());
+            let (class, title) = (wide("AetherDesktopBench"), wide("Ventana de prueba"));
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            (wc.lpfnWndProc, wc.hInstance, wc.lpszClassName) = (Some(told as _), module, class.as_ptr());
+            (wc.hCursor, wc.hbrBackground) = (LoadCursorW(std::ptr::null_mut(), IDC_ARROW), 16 as _);
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(WS_EX_TOPMOST, class.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 160, 620, 460,
+                std::ptr::null_mut(), std::ptr::null_mut(), module, std::ptr::null());
+            let control = |kind: &str, label: &str, style: u32, id: usize, (x, y, wide_, high): (i32, i32, i32, i32)| {
+                let (kind, label) = (wide(kind), wide(label));
+                CreateWindowExW(0, kind.as_ptr(), label.as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | style, x, y, wide_, high, hwnd, id as _, module, std::ptr::null())
+            };
+            control("BUTTON", "Sumar", 0, ADD, (20, 20, 160, 40));
+            control("BUTTON", "Enviar", 0, SEND, (200, 20, 160, 40));
+            control("EDIT", "", WS_BORDER, EDIT, (20, 80, 540, 32));
+            control("EDIT", "", WS_BORDER | PASSWORD, SECRET, (20, 130, 540, 32));
+            let list = control("LISTBOX", "", WS_BORDER | ROWS_SCROLL, LIST, (20, 180, 540, 200));
+            for n in 0..200 { SendMessageW(list, ADD_ROW, 0, wide(&format!("Fila {n}")).as_ptr() as LPARAM); }
+            SetForegroundWindow(hwnd);
+            SetTimer(hwnd, 1, 20, None);
+            let mut message: MSG = std::mem::zeroed();
+            while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        0
+    }
+}

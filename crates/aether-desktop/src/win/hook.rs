@@ -690,7 +690,7 @@ mod tests {
                         p.chord(&[&keys[..], &[VK_BACK]].concat());
                         assert_eq!(p.take(), [Kill], "{keys:?}");
                         assert!(p.seen.iter().all(|(vk, _)| *vk != VK_BACK));
-                        assert_eq!(p.down, [], "every modifier the application saw go down went up");
+                        assert!(p.down.is_empty(), "every modifier the application saw go down went up");
                     }
                 }
                 for keys in [[ctrl, alt], [alt, ctrl]] {

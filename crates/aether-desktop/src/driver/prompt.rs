@@ -96,7 +96,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "grammar::help is a stub in this unit: run it once the crate is whole"]
     fn the_whole_prompt_stays_under_700_tokens() {
         for grid in [Grid::Pixels, Grid::Thousand] {
             let prompt = crate::driver::system_prompt(grid);

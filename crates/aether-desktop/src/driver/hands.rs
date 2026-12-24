@@ -288,7 +288,9 @@ impl<'a> Hands<'a> {
         if self.left().is_zero() { return Sent::Break(Break::Limit(Limit::Time)); }
         if !free || self.spoken() { return Sent::Break(Break::User); }
         match self.glance(Some(view.monitor)) {
-            Ok(frame) if front(&frame) == before => self.once(act, view.layout, true, what),
+            // Someone who answers «sí» in the chat leaves Aether in front: the hands go back to where the work was, and ask again
+            // if what is there now is not what was approved.
+            Ok(frame) if front(&frame) == before || answered_in_aether(&frame) => self.once(act, view.layout, true, what),
             Ok(_) => {
                 self.report(what, "", Status::Failed("otra ventana pasó al frente antes de hacerlo".into()), 0);
                 Sent::Not("approved, but another window came to the front before it was done: look again".into())
@@ -338,6 +340,8 @@ impl<'a> Hands<'a> {
         }
     }
 }
+
+fn answered_in_aether(frame: &Frame) -> bool { frame.foreground.as_ref().is_some_and(|w| crate::risk::forbidden(&w.process, &w.class)) }
 
 fn front(frame: &Frame) -> Option<(isize, u32)> { frame.foreground.as_ref().map(|w| (w.hwnd, w.pid)) }
 

@@ -9,7 +9,7 @@
 use crate::diff::{self, Patience, Phase, Settle, Thumb};
 use crate::risk::{self, Scene, Verdict};
 use crate::win::{apps, capture, element, hook, input, overlay};
-use crate::{Act, Frame, Hud, Look, Monitor, Outcome, Point, Rect, Signal, Status, View, Window};
+use crate::{Act, Frame, Hud, Key, Look, Monitor, Outcome, Point, Rect, Signal, Status, View, Window};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,10 +22,16 @@ const HEADER: usize = 256 * 1024;
 const PICTURE: usize = 8 * 1024 * 1024;
 /// How often the screen is looked at while it settles.
 const SAMPLE: Duration = Duration::from_millis(16);
+/// Two waits this close are one wait of the user's, asked in slices.
+const SLICES: Duration = Duration::from_millis(120);
+/// How long a program may take to show its first window.
+const APPEAR: Duration = Duration::from_secs(7);
 const NEVER: u8 = 0;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Ask {
+    /// The first message, once this process is contained: who started it.
+    Hello(u32),
     Look(Look),
     Act { act: Act<Point>, layout: u64, approved: bool },
     WaitChange(u32),
@@ -37,6 +43,8 @@ pub(crate) enum Ask {
     Reviewing(bool),
     /// A new task begins: a halt of the one before no longer counts.
     Arm,
+    /// The act under way is no longer wanted: a stop, a pause or new words that came by voice or from the chat.
+    Abandon,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -110,24 +118,33 @@ struct Brake {
     /// Esc twice, until the next task.
     halted: AtomicBool,
     killed: AtomicBool,
+    /// Counts what was abandoned: an act goes on only while the count is the one it began with.
+    abandoned: AtomicU64,
 }
 
 impl Brake {
     fn on(&self) -> bool { self.halted.load(Ordering::SeqCst) || self.killed.load(Ordering::SeqCst) }
+    fn abandoned(&self) -> u64 { self.abandoned.load(Ordering::SeqCst) }
 }
 
-/// The entry of the process. `trusted` is whether the caller checked that its parent is this same program.
-pub fn entry(trusted: bool) -> i32 {
-    if !trusted { return 2; }
+/// The entry of the process. It does nothing until its parent says hello, and `trusted` decides whether that process is this
+/// same program: nobody else may borrow these hands.
+pub fn entry(trusted: impl FnOnce(u32) -> bool) -> i32 {
+    let mut from = std::io::stdin().lock();
+    if !introduced(&mut from, trusted) { return 2; }
     let out = Out(Arc::new(Mutex::new(std::io::stdout())));
-    if let Err(why) = serve(&out) {
+    if let Err(why) = serve(&mut from, &out) {
         out.message(&Message::Refused(why), &[]);
         return 1;
     }
     0
 }
 
-fn serve(out: &Out) -> Result<(), String> {
+fn introduced(from: &mut impl Read, trusted: impl FnOnce(u32) -> bool) -> bool {
+    matches!(request(from), Some(Request { ask: Ask::Hello(parent), .. }) if trusted(parent))
+}
+
+fn serve(from: &mut impl Read, out: &Out) -> Result<(), String> {
     aware()?;
     if elevated() {
         return Err("Aether se ejecuta como administrador: así podría tocar ventanas protegidas. Ábrelo sin elevar.".into());
@@ -159,8 +176,7 @@ fn serve(out: &Out) -> Result<(), String> {
             .map_err(|_| "no se pudo iniciar el control".to_owned())?
     };
     out.message(&Message::Ready, &[]);
-    let mut from = std::io::stdin().lock();
-    while let Some(request) = request(&mut from) {
+    while let Some(request) = request(from) {
         match request.ask {
             Ask::Hud(hud) => {
                 let monitors = capture::monitors();
@@ -169,6 +185,7 @@ fn serve(out: &Out) -> Result<(), String> {
             }
             Ask::Reviewing(on) => reviewing.store(on, Ordering::SeqCst),
             Ask::Arm => brake.halted.store(false, Ordering::SeqCst),
+            Ask::Abandon => { brake.abandoned.fetch_add(1, Ordering::SeqCst); }
             _ => if tx.send(request).is_err() { break },
         }
     }
@@ -213,8 +230,8 @@ fn patience<P>(act: &Act<P>) -> Patience {
         Act::Type { .. } => of(200, 50, 400),
         Act::Scroll { .. } => of(200, 60, 500),
         Act::Move { .. } => of(120, 50, 250),
-        // A program takes seconds to show its first window.
-        Act::Open { .. } => of(5000, 250, 7000),
+        // Its window is already there; what it shows in it comes later.
+        Act::Open { .. } => of(700, 200, 2500),
         Act::Focus { .. } => of(300, 80, 700),
     }
 }
@@ -236,14 +253,24 @@ struct Body {
     target: Option<isize>,
     typed: bool,
     asked: Option<Asked>,
+    /// Where the last wait that saw nothing began, so that one asked in slices misses nothing between them.
+    waited: Option<(u8, Instant, Thumb)>,
 }
 
 impl Body {
     fn new(brake: Arc<Brake>, watch: Arc<hook::Watch>, looked_at: Arc<AtomicU64>) -> Self {
-        Self { brake, watch, looked_at, eyes: capture::Eyes::new(), hands: input::Hands::default(), probe: element::Probe::new(), given: Vec::new(), views: 0, target: None, typed: false, asked: None }
+        Self { brake, watch, looked_at, eyes: capture::Eyes::new(), hands: input::Hands::default(), probe: element::Probe::new(), given: Vec::new(), views: 0, target: None, typed: false, asked: None, waited: None }
+    }
+
+    /// The slow first times happen now, while the user still reads that the session is open.
+    fn warm(&mut self) {
+        for monitor in capture::monitors() { let _ = self.eyes.thumb(&monitor); }
+        // Reads the Start menu.
+        let _ = std::thread::Builder::new().name("desktop-apps".into()).spawn(|| apps::installed("calculadora"));
     }
 
     fn serve(mut self, requests: mpsc::Receiver<Request>, out: &Out) {
+        self.warm();
         while let Ok(Request { id, ask }) = requests.recv() {
             let mut picture = Vec::new();
             let answer = match ask {
@@ -256,7 +283,7 @@ impl Body {
                 Ask::Windows => Ok(Answer::Windows(apps::windows(&capture::monitors()))),
                 Ask::Monitors => Ok(Answer::Monitors(capture::monitors())),
                 Ask::Installed(name) => Ok(Answer::Yes(apps::installed(&name))),
-                Ask::Hud(_) | Ask::Reviewing(_) | Ask::Arm => continue,
+                Ask::Hello(_) | Ask::Hud(_) | Ask::Reviewing(_) | Ask::Arm | Ask::Abandon => continue,
             };
             out.message(&Message::Reply { id, answer }, &picture);
         }
@@ -303,12 +330,17 @@ impl Body {
         let monitors = capture::monitors();
         let index = self.looked_at.load(Ordering::SeqCst) as u8;
         let monitor = monitors.iter().find(|m| m.index == index).copied().or_else(|| self.monitor(None, &monitors)).ok_or("no hay ningún monitor")?;
-        let before = self.eyes.thumb(&monitor)?;
+        let before = match self.waited.take() {
+            Some((index, ended, before)) if index == monitor.index && ended.elapsed() < SLICES => before,
+            _ => self.eyes.thumb(&monitor)?,
+        };
         let until = Instant::now() + Duration::from_millis(ms.into());
-        while Instant::now() < until && !self.brake.on() && !self.watch.human() {
+        let begun = self.brake.abandoned();
+        while Instant::now() < until && !self.brake.on() && !self.watch.human() && self.brake.abandoned() == begun {
             std::thread::sleep(SAMPLE);
             if diff::changed(&before, &self.eyes.thumb(&monitor)?) { return Ok(true); }
         }
+        self.waited = Some((monitor.index, Instant::now(), before));
         Ok(false)
     }
 
@@ -355,11 +387,18 @@ impl Body {
             .or_else(|| scene.window.as_ref().and_then(|w| monitors.iter().find(|m| m.index == w.monitor).copied()))
             .or_else(|| self.monitor(None, &monitors)).ok_or_else(|| Status::Failed("no monitor".into()))?;
         let before = self.eyes.thumb(&watched).map_err(Status::Failed)?;
-        let sent = Instant::now();
+        let mut sent = Instant::now();
+        self.waited = None;
         self.perform(act, &scene).map_err(|why| self.why(why))?;
+        if let (Act::Open { app }, None) = (act, &scene.window) {
+            self.appear(app, &monitors);
+            sent = Instant::now();
+        }
         match act {
             Act::Type { .. } => self.typed = true,
             Act::Click { .. } | Act::Open { .. } | Act::Focus { .. } => self.typed = false,
+            // Sent, or on a new line of its own: what is written next is another text.
+            Act::Press { chord, .. } if chord.key == Key::Enter => self.typed = false,
             _ => {}
         }
         let (changed, settled) = self.settle(before, sent, act, &watched);
@@ -399,14 +438,14 @@ impl Body {
                 Ok(Scene { window: Some(found), element: None, typed: false })
             }
             // Not open yet: `launch` refuses by the name of the program it resolves.
-            Act::Open { app } => Ok(Scene { window: apps::find(app, &apps::windows(monitors)).cloned(), element: None, typed: false }),
+            Act::Open { app } => Ok(Scene { window: apps::running(app, &apps::windows(monitors)).cloned(), element: None, typed: false }),
             _ => Ok(Scene { window: apps::foreground(monitors), element: self.probe.as_ref().and_then(|p| p.focused()), typed: self.typed }),
         }
     }
 
     fn perform(&mut self, act: &Act<Point>, scene: &Scene) -> Result<(), String> {
-        let (brake, watch) = (self.brake.clone(), self.watch.clone());
-        let halt = move || brake.on() || watch.human();
+        let (brake, watch, begun) = (self.brake.clone(), self.watch.clone(), self.brake.abandoned());
+        let halt = move || brake.on() || watch.human() || brake.abandoned() != begun;
         match act {
             Act::Click { at, button, count } => self.hands.click(*at, *button, *count, &halt),
             Act::Move { at } => self.hands.moves(*at),
@@ -425,12 +464,31 @@ impl Body {
         }
     }
 
+    /// Waits for the first window of a program that was just started, and brings it to the front: Windows often leaves it behind.
+    fn appear(&self, app: &str, before: &[Monitor]) {
+        let known: Vec<isize> = apps::windows(before).iter().map(|w| w.hwnd).collect();
+        let (until, begun) = (Instant::now() + APPEAR, self.brake.abandoned());
+        while Instant::now() < until && !self.brake.on() && !self.watch.human() && self.brake.abandoned() == begun {
+            std::thread::sleep(SAMPLE * 2);
+            let monitors = capture::monitors();
+            let front = apps::foreground(&monitors);
+            let open = apps::windows(&monitors);
+            if let Some(window) = apps::running(app, &open) {
+                if front.is_none_or(|w| w.hwnd != window.hwnd) { let _ = apps::focus(window.hwnd); }
+                return;
+            }
+            // Some programs have a name in the menu that their window does not show.
+            if front.is_some_and(|w| !known.contains(&w.hwnd)) { return; }
+        }
+    }
+
     /// Whether the screen answered, and whether it was quiet again in time.
     fn settle(&mut self, before: Thumb, sent: Instant, act: &Act<Point>, monitor: &Monitor) -> (bool, bool) {
         let mut settle = Settle::new(before, sent, patience(act));
+        let begun = self.brake.abandoned();
         loop {
-            // The act is already done: the user's hand only ends the wait.
-            if self.brake.on() || self.watch.human() { return (settle.changed(), false); }
+            // The act is already done: the user's hand or new words only end the wait.
+            if self.brake.on() || self.watch.human() || self.brake.abandoned() != begun { return (settle.changed(), false); }
             std::thread::sleep(SAMPLE);
             let Ok(thumb) = self.eyes.thumb(monitor) else { return (settle.changed(), false) };
             match settle.push(Instant::now(), &thumb) {
@@ -466,7 +524,11 @@ mod tests {
     }
 
     #[test]
-    fn a_process_that_nobody_vouches_for_does_nothing() {
-        assert_eq!(entry(false), 2);
+    fn nothing_is_done_for_a_parent_that_does_not_introduce_itself_or_is_not_trusted() {
+        let wire = |ask| { let mut wire = Vec::new(); send(&mut wire, &serde_json::to_vec(&Request { id: 0, ask }).unwrap(), None).unwrap(); wire };
+        assert!(introduced(&mut &wire(Ask::Hello(7))[..], |parent| parent == 7));
+        assert!(!introduced(&mut &wire(Ask::Hello(8))[..], |parent| parent == 7));
+        assert!(!introduced(&mut &wire(Ask::Windows)[..], |_| true));
+        assert!(!introduced(&mut &[][..], |_| true));
     }
 }
