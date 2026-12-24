@@ -18,7 +18,7 @@ use std::time::Duration;
 
 mod awaiting;
 mod kept;
-mod targets;
+pub(super) mod targets;
 #[cfg(test)]
 mod tests;
 
@@ -288,9 +288,30 @@ impl DeferredIntegration {
     }
 }
 
-fn folder_key(path: &Path) -> String {
+pub(super) fn folder_key(path: &Path) -> String {
     let resolved = workspace::real_path(path).unwrap_or_else(|_| path.to_path_buf());
     norm(&resolved.to_string_lossy())
+}
+
+impl Aether {
+    /// Immediate integrations use the same evidence of activity as scheduled ones. A branch
+    /// name alone isn't a mission identity: different projects often have the same names.
+    pub(super) fn busy_agent_branches(&self, plan: &integrate::Plan) -> Vec<String> {
+        let missions = self.missions.lock().unwrap().clone();
+        let sight = self.sight();
+        let repo = folder_key(&plan.checkout);
+        plan.entries.iter().filter_map(|entry| {
+            let branch = entry.branch.as_ref()?;
+            let mission = missions.iter().rev().find(|m| !m.discarded && m.request.plan.branch == *branch
+                && folder_key(&m.request.plan.repo) == repo);
+            let who = Expected {
+                mission: mission.map(|m| m.request.id.clone()).unwrap_or_default(),
+                slug: branch.clone(), branch: branch.clone(), worktree: entry.worktree.clone().unwrap_or_default(),
+                tip: entry.head.clone(),
+            };
+            awaiting::busy(&who, &missions, sight.as_ref()).then(|| branch.clone())
+        }).collect()
+    }
 }
 
 #[derive(Clone, Default)]

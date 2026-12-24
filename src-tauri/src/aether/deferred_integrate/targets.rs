@@ -253,10 +253,10 @@ impl Book {
 }
 
 /// Local branches and the commit each one is at.
-pub(super) type Tips = BTreeMap<String, String>;
+pub(in crate::aether) type Tips = BTreeMap<String, String>;
 
 /// The local branches of the repository at `dir`.
-pub(super) fn tips(dir: &Path) -> Result<Tips, String> {
+pub(in crate::aether) fn tips(dir: &Path) -> Result<Tips, String> {
     let refs = git::stdout_of(dir, &["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads"])?;
     Ok(refs.lines().filter_map(|line| {
         let (tip, name) = line.trim().split_once(' ')?;
