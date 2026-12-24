@@ -163,7 +163,8 @@ fn neither_plan_mode_nor_extra_tool_arguments_can_open_a_batch_confirmation() {
         let tool = one_call("integrate_agent_projects", args);
         let h = harness(&[&tool, r#"{"say":"No integrado."}"#], &f.root);
         h.aether.set_plan_mode(plan_mode);
-        h.aether.say("Trabaja en el proyecto indicado").unwrap();
+        let order = if plan_mode { "deja todo en main en los repositorios" } else { "Trabaja en el proyecto indicado" };
+        h.aether.say(order).unwrap();
         assert_eq!(cards(&h), 0);
         assert!(h.aether.question_expires().is_none());
         assert!(h.aether.background.running().is_empty());
@@ -197,14 +198,23 @@ fn assert_integrated(path: &Path) {
 
 #[test]
 fn one_yes_runs_the_ordered_verified_plan_while_the_chat_answers_and_keeps_the_report() {
+    for order in [ORDER, "deja todo en main en los repositorios"] {
+        assert_ordered_integration(order);
+    }
+}
+
+fn assert_ordered_integration(order: &str) {
     let f = temp_repo();
     let gate = f.root.join("continue-check");
-    let first = project(&f, "alpha", json!(["node", "-e", WAIT_FOR_FILE, gate]));
+    let worker = f.root.join("checking.pid");
+    let probe = format!("require('fs').writeFileSync(process.argv[2], String(process.ppid));{WAIT_FOR_FILE}");
+    let first = project(&f, "alpha", json!(["node", "-e", probe, gate, worker]));
     let second = project(&f, "beta", success());
     let h = harness(&[r#"{"say":"sin herramienta"}"#], &f.root);
     h.aether.attach();
-    let card = h.aether.say(ORDER).unwrap().reply;
+    let card = h.aether.say(order).unwrap().reply;
     assert_eq!(cards(&h), 1, "{card}");
+    assert_eq!(h.aether.question_expires(), Some(u64::MAX));
     assert!(card.contains("aether/alpha-abc123") && card.contains("aether/beta-abc123")
         && card.contains("main") && card.contains("full"), "{card}");
     assert!(!first.join("agent.txt").exists() && !second.join("agent.txt").exists());
@@ -215,9 +225,17 @@ fn one_yes_runs_the_ordered_verified_plan_while_the_chat_answers_and_keeps_the_r
     assert_eq!(waiting[1].stage, super::agent_integration::Stage::Pending);
     let started = h.aether.say("SI").unwrap().reply;
     assert!(started.contains("en segundo plano"), "{started}");
+    // Wait for the verifier itself, not just the host's initial "started" notice.
+    let until = Instant::now() + Duration::from_secs(90);
+    let pid = loop {
+        if let Some(pid) = std::fs::read_to_string(&worker).ok().and_then(|pid| pid.parse::<u32>().ok()) { break pid; }
+        assert!(Instant::now() < until && !h.aether.background.running().is_empty(), "verification did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_ne!(pid, std::process::id());
     let status = h.aether.say("¿Cómo va la integración?").unwrap().reply;
-    assert!(status.contains("alpha") && status.contains("beta") && status.contains("En curso"), "{status}");
-    assert!(!second.join("agent.txt").exists(), "execution must be sequential");
+    assert!(status.contains("alpha") && status.contains("beta") && status.contains("En curso") && status.contains("Pendiente"), "{status}");
+    assert!(!first.join("agent.txt").exists() && !second.join("agent.txt").exists(), "no main advances while the first gate is blocked");
     std::fs::write(&gate, "").unwrap();
     let end = outcome(&h);
     assert_eq!(cards(&h), 1, "one approval covers both projects");
@@ -245,6 +263,33 @@ fn refusal_does_not_change_either_main_or_consume_another_yes() {
     assert!(h.aether.background.running().is_empty());
     assert!(h.aether.agent_integration_progress().is_none());
     assert_eq!([git_head(&a), git_head(&b)], before);
+}
+
+#[test]
+fn a_dirty_main_keeps_its_bytes_and_the_existing_status_tool_remains_read_only() {
+    use super::{Call, ToolOutcome};
+    let f = temp_repo();
+    let repo = project(&f, "dirty", success());
+    commit_file(&repo, "keep.txt", "original");
+    let before = git_head(&repo);
+    let h = harness(&[], &f.root);
+    h.aether.attach();
+    h.aether.say("deja todo en main en los repositorios").unwrap();
+    assert_eq!(cards(&h), 1);
+    std::fs::write(repo.join("keep.txt"), b"not committed\r\n").unwrap();
+    h.aether.say("SI").unwrap();
+    let report = outcome(&h);
+    assert!(report.contains("0/1") && report.contains("Requiere atención"), "{report}");
+    assert_eq!(git_head(&repo), before);
+    assert!(!repo.join("agent.txt").exists());
+    let state = git(&repo, &["status", "--porcelain"]);
+    let call = Call { tool: "worktrees_status".into(), args: json!({"folder":repo}) };
+    let ToolOutcome::Result(text) = h.aether.run_tool(&call, 32_000) else { panic!("status requested approval") };
+    let status: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(status["base"]["branch"], "main");
+    assert_eq!(git(&repo, &["status", "--porcelain"]), state);
+    assert_eq!(std::fs::read(repo.join("keep.txt")).unwrap(), b"not committed\r\n");
+    assert_eq!(cards(&h), 1);
 }
 
 #[test]
