@@ -1,14 +1,14 @@
 //! One supervised job per chat. Keep a reservation for *every* approved repository
 //! until the last check finishes, including those still waiting for their turn.
-use super::{worker, visible, Aether, Op, ProjectIntegrationPlan, ProjectPlan};
+use super::{visible, worker, Aether, Op, ProjectIntegrationPlan, ProjectPlan};
 use crate::aether::{deferred_integrate::targets::in_base, record_turn, recent_turns, worktree_tools};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Stage { Pending, Running, Done, Failed, Skipped }
+pub(crate) enum Stage { Pending, Waiting, Running, Done, Partial, Failed, Skipped }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Step {
     pub title: String,
     pub stage: Stage,
@@ -19,9 +19,9 @@ impl Step {
     fn new(project: &ProjectPlan) -> Self {
         let name = visible(&project.label);
         let (title, stage) = if project.operation.is_some() {
-            (format!("Verificar y fusionar las ramas de {name} en main"), Stage::Pending)
+            (format!("{name} · verificar y fusionar en main"), Stage::Pending)
         } else {
-            (format!("Revisar las ramas de {name}"), Stage::Skipped)
+            (format!("{name} · revisar las ramas pendientes"), Stage::Skipped)
         };
         Self { title, stage, detail: project.issues() }
     }
@@ -30,10 +30,14 @@ impl Step {
 fn report(steps: &[Step], finished: bool) -> String {
     let done = steps.iter().filter(|s| s.stage == Stage::Done).count();
     let lead = if finished { "Terminó la integración de agentes" } else { "En curso: integración de agentes" };
-    let mut lines = vec![format!("{lead} · {done}/{} proyectos verificados e integrados en main.", steps.len())];
+    let partial = steps.iter().filter(|s| s.stage == Stage::Partial).count();
+    let mut summary = format!("{lead} · {done}/{} proyectos completos en main con verificación full.", steps.len());
+    if partial > 0 { summary.push_str(&format!(" Integración parcial en {partial}.")); }
+    let mut lines = vec![summary];
     for step in steps {
         let state = match step.stage {
             Stage::Pending => "Pendiente", Stage::Running => "En curso", Stage::Done => "Hecho",
+            Stage::Waiting => "Esperando tu confirmación", Stage::Partial => "Parcial",
             Stage::Failed => "Requiere atención", Stage::Skipped => "Sin integrar",
         };
         let detail = if step.detail.is_empty() { String::new() } else { format!(" — {}", step.detail) };
@@ -81,11 +85,17 @@ impl Aether {
     }
 
     pub(crate) fn agent_integration_progress(&self) -> Option<Vec<Step>> {
-        self.background.integrations.steps(&self.integration_chat_key())
+        if let Some(steps) = self.background.integrations.steps(&self.integration_chat_key()) { return Some(steps); }
+        // The UI must not wait on the chat's confirmation lock while it is performing an action.
+        let pending = self.pending.try_lock().ok()?;
+        let Some(crate::aether::Pending::Op { op: Op::AgentIntegration(plan), .. }) = pending.as_ref() else { return None };
+        let mut steps: Vec<_> = plan.projects.iter().map(Step::new).collect();
+        if let Some(first) = steps.iter_mut().find(|s| s.stage == Stage::Pending) { first.stage = Stage::Waiting; }
+        Some(steps)
     }
 
     pub(super) fn agent_integration_status(&self, follow_up: bool) -> Option<String> {
-        if let Some(steps) = self.agent_integration_progress() { return Some(report(&steps, false)); }
+        if let Some(steps) = self.background.integrations.steps(&self.integration_chat_key()) { return Some(report(&steps, false)); }
         let memory = self.assistant.memory()?;
         if follow_up {
             // A generic "¿todo bien?" on another topic is not a request for an old Git result.
@@ -100,7 +110,8 @@ impl Aether {
         match self.spawn_agent_integration(op) {
             Ok(count) => {
                 *ran = true;
-                format!("Empecé la integración de agentes en segundo plano en {count} proyecto(s). Puedes preguntarme «¿Cómo va la integración?» mientras verifico cada uno.")
+                let scope = if count == 1 { "un proyecto".into() } else { format!("{count} proyectos") };
+                format!("Empecé la integración de agentes en segundo plano para {scope}. Puedes preguntarme «¿Cómo va la integración?» mientras trabajo.")
             }
             Err(why) => format!("No pude iniciar la integración: {why}"),
         }
@@ -135,7 +146,10 @@ impl Aether {
                     active.update(index, Stage::Running, detail);
                 });
                 let (stage, mut text) = match result {
-                    Ok(_) => (Stage::Done, format!("{} · verificación full superada", work.to_integrate.join(", "))),
+                    Ok(_) => {
+                        let stage = if project.skipped.is_empty() { Stage::Done } else { Stage::Partial };
+                        (stage, format!("{} · verificación full superada", work.to_integrate.join(", ")))
+                    }
                     Err(why) => (Stage::Failed, why),
                 };
                 if !project.skipped.is_empty() { text.push_str(&format!(" · Sin integrar: {}", project.issues())); }
@@ -143,7 +157,7 @@ impl Aether {
                 active.update(index, stage, &text);
             }
             let steps = active.tracker.steps(&active.chat).unwrap_or_default();
-            let ok = steps.iter().all(|s| s.stage == Stage::Done) && plan.projects.iter().all(|p| p.skipped.is_empty());
+            let ok = !steps.is_empty() && steps.iter().all(|s| s.stage == Stage::Done);
             let mut text = report(&steps, true);
             if !ok { text.push_str("\nNo quedó todo integrado. Revisa las ramas pendientes antes de volver a pedirlo."); }
             if memory.finish_agent_integration(&id, ok, &text).is_err() {

@@ -83,7 +83,8 @@ impl ProjectPlan {
         if self.branches.is_empty() { return Ok(()); }
         if plan.entries.is_empty() { return Err("No hay ramas listas para integrar.".into()); }
         request.only = plan.entries.iter().filter_map(|e| e.branch.clone()).collect();
-        let (mut op, _) = prepare_integrate_op(&plan, request, false)?;
+        let (mut op, danger) = prepare_integrate_op(&plan, request, false)?;
+        if !danger.is_empty() { return Err(danger.join("; ")); }
         // Freeze single branches too. A clean branch may otherwise become dirty, or its
         // verification commands may change, while a different project is running.
         let snapshot = exact_inputs(&plan)?;

@@ -2953,7 +2953,10 @@ impl Aether {
                         Ok(profile) => {
                             let local = standalone && profile.is_none() && !self.plan_mode() && backlog::decompose_request(text).len() <= 1;
                             if let Some(reply) = local.then(|| self.agent_integration_chat(text)).flatten() {
-                                self.finish_turn(&reply, save_transcript)
+                                // Preserve the last projects of a multi-project report in the transcript.
+                                self.state("hablando");
+                                self.publish_turn_say(reply.clone(), true, save_transcript);
+                                reply
                             } else if let Some(reply) = local.then(|| self.comparison_chat(text)).flatten() {
                                 // A bounded pair of fenced previews and patches can exceed the ordinary
                                 // speech excerpt. Keep the closing fence and the action choices visible.

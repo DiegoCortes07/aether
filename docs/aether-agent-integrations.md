@@ -6,7 +6,7 @@ Escribe **«Integra todo lo que hicieron TODOS los agentes en su respectivo proy
 2. Escribe **sí** para autorizar solo ese plan o **no** para cancelarlo. Puedes tomarte el tiempo que necesites mientras siga abierta la pregunta. Una respuesta de voz no puede aprobar la integración.
 3. Sigue trabajando. AETHER procesa los proyectos uno a uno en segundo plano, en un subproceso separado por proyecto. Antes de fusionar, vuelve a comprobar las ramas, la base y las verificaciones que autorizaste. Pregunta **«¿Cómo va la integración?»** o **«¿Quedó todo bien con la integración?»** en el mismo chat para consultar el avance o el último informe.
 
-El resultado distingue proyectos integrados y verificados, omitidos y con errores. Si un proyecto falla, AETHER sigue con los demás que autorizaste: no deshace las integraciones que ya pasaron sus comprobaciones. El informe final se conserva en el registro local de ese chat. Si la aplicación se cerró sin registrar el resultado, no se deduce éxito ni se vuelve a ejecutar la orden.
+El resultado distingue proyectos completos, parciales, omitidos y con errores. Solo cuenta como completo un proyecto si todas sus ramas pendientes se integraron y pasaron las comprobaciones. Si un proyecto falla, AETHER sigue con los demás que autorizaste: no deshace las integraciones que ya pasaron sus comprobaciones. El informe final se conserva en el registro local de ese chat. Si la aplicación se cerró sin registrar el resultado, no se deduce éxito ni se vuelve a ejecutar la orden.
 
 ## Qué entra en el plan
 

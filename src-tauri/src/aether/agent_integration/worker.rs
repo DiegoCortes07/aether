@@ -61,8 +61,8 @@ impl Request {
         let plan = integrate::plan(&self.repo, &request)?;
         let snapshot = worktree_tools::exact_inputs(&plan)?;
         if identity(&snapshot)? != self.approved { return Err(CHANGED.into()); }
-        let (mut op, _) = worktree_tools::prepare_integrate_op(&plan, request, false)?;
-        if op.to_integrate != op.request.only || !op.to_cleanup.is_empty() { return Err(CHANGED.into()); }
+        let (mut op, danger) = worktree_tools::prepare_integrate_op(&plan, request, false)?;
+        if !danger.is_empty() || op.to_integrate != op.request.only || !op.to_cleanup.is_empty() { return Err(CHANGED.into()); }
         op.approved_batch = Some(snapshot);
         op.reviewed_tips = self.reviewed_tips;
         worktree_tools::run_agent_merge(&op, &mut |s| { let _ = send(Reply::Step(visible(s))); })

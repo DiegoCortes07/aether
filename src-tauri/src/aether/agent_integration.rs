@@ -90,7 +90,7 @@ impl Aether {
         let specific = matches!(words.as_str(),
             "como va la integracion" | "como van las integraciones" | "como quedo la integracion" |
             "estado de la integracion" | "quedo todo bien con la integracion" | "como fue la integracion");
-        let follow_up = matches!(words.as_str(), "quedo todo bien" | "esta todo bien" | "ya quedo todo en main" | "como va todo");
+        let follow_up = matches!(words.as_str(), "quedo todo bien" | "esta todo bien" | "va todo bien" | "todo bien" | "ya quedo todo en main" | "como va todo" | "como va");
         if !specific && !follow_up { return None; }
         self.agent_integration_status(follow_up)
     }

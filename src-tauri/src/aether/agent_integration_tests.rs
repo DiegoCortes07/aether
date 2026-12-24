@@ -107,6 +107,70 @@ fn a_project_that_changes_its_verifier_after_the_question_cannot_run_it() {
     assert_eq!(git_head(&repo), before);
 }
 
+#[test]
+fn a_partial_project_never_claims_all_the_branches_are_done() {
+    let f = temp_repo();
+    let repo = project(&f, "partial", success());
+    git(&repo, &["switch", "-q", "-c", "codex/still-working"]);
+    commit_file(&repo, "second.txt", "second");
+    git(&repo, &["switch", "-q", "main"]);
+    let tree = f.root.join("busy-agent");
+    git(&repo, &["worktree", "add", "-q", tree.to_str().unwrap(), "codex/still-working"]);
+    std::fs::write(tree.join("second.txt"), "not committed").unwrap();
+    let before = git_head(&tree);
+    let h = harness(&[], &f.root);
+    h.aether.attach();
+    let card = h.aether.say(ORDER).unwrap().reply;
+    assert!(card.contains("codex/still-working") && card.contains("No se incluye"), "{card}");
+    h.aether.say("sí").unwrap();
+    let report = outcome(&h);
+    assert_integrated(&repo);
+    assert!(!repo.join("second.txt").exists());
+    assert_eq!(git_head(&tree), before);
+    assert_eq!(std::fs::read_to_string(tree.join("second.txt")).unwrap(), "not committed");
+    assert!(report.contains("Parcial") && report.contains("codex/still-working") && !report.contains("1/1"), "{report}");
+    assert!(h.memory.audit_list(10).iter().any(|r| r.action_kind == "aether_agent_integration" && r.execution_status == "failed"));
+}
+
+#[test]
+fn revoking_the_saved_root_after_the_question_blocks_the_worker() {
+    let f = temp_repo();
+    let repo = project(&f, "revoked", success());
+    let before = git_head(&repo);
+    let h = harness(&[], &f.root);
+    h.aether.attach();
+    h.aether.say(ORDER).unwrap();
+    assert_eq!(cards(&h), 1);
+    h.memory.aether_remove_root(&f.root.to_string_lossy(), 3).unwrap();
+    let reply = h.aether.say("sí").unwrap().reply;
+    let report = if reply.contains("en segundo plano") { outcome(&h) } else { reply };
+    assert!(!report.contains("1/1"), "{report}");
+    assert_eq!(git_head(&repo), before);
+    assert!(!repo.join("agent.txt").exists());
+}
+
+#[test]
+fn neither_plan_mode_nor_extra_tool_arguments_can_open_a_batch_confirmation() {
+    let f = temp_repo();
+    let repo = project(&f, "restricted", success());
+    let before = git_head(&repo);
+    for (plan_mode, args) in [
+        (true, json!({"all_projects":true})),
+        (false, json!({"folders":[]})),
+        (false, json!({"all_projects":true, "folders":[repo]})),
+        (false, json!({"all_projects":true, "verify":"none"})),
+    ] {
+        let tool = one_call("integrate_agent_projects", args);
+        let h = harness(&[&tool, r#"{"say":"No integrado."}"#], &f.root);
+        h.aether.set_plan_mode(plan_mode);
+        h.aether.say("Trabaja en el proyecto indicado").unwrap();
+        assert_eq!(cards(&h), 0);
+        assert!(h.aether.question_expires().is_none());
+        assert!(h.aether.background.running().is_empty());
+        assert_eq!(git_head(&repo), before);
+    }
+}
+
 fn outcome(h: &Harness) -> String {
     let end = Instant::now() + Duration::from_secs(120);
     loop {
@@ -144,6 +208,11 @@ fn one_yes_runs_the_ordered_verified_plan_while_the_chat_answers_and_keeps_the_r
     assert!(card.contains("aether/alpha-abc123") && card.contains("aether/beta-abc123")
         && card.contains("main") && card.contains("full"), "{card}");
     assert!(!first.join("agent.txt").exists() && !second.join("agent.txt").exists());
+    let waiting = h.aether.agent_integration_progress().expect("the plan is visible before approval");
+    assert_eq!(waiting.len(), 2);
+    assert!(waiting[0].title.contains("alpha") && waiting[1].title.contains("beta"));
+    assert_eq!(waiting[0].stage, super::agent_integration::Stage::Waiting);
+    assert_eq!(waiting[1].stage, super::agent_integration::Stage::Pending);
     let started = h.aether.say("SI").unwrap().reply;
     assert!(started.contains("en segundo plano"), "{started}");
     let status = h.aether.say("¿Cómo va la integración?").unwrap().reply;
@@ -152,6 +221,9 @@ fn one_yes_runs_the_ordered_verified_plan_while_the_chat_answers_and_keeps_the_r
     std::fs::write(&gate, "").unwrap();
     let end = outcome(&h);
     assert_eq!(cards(&h), 1, "one approval covers both projects");
+    assert!(h.aether.agent_integration_progress().is_none());
+    let followup = h.aether.say("¿Todo bien?").unwrap().reply;
+    assert!(followup.contains("2/2"), "{followup}");
     for repo in [&first, &second] { assert_integrated(repo); }
     assert!(end.contains("2/2") && end.contains("alpha") && end.contains("beta"), "{end}");
     let reopened = harness_over(&[r#"{"say":"sin informe"}"#], h.memory.clone());
@@ -171,6 +243,7 @@ fn refusal_does_not_change_either_main_or_consume_another_yes() {
     h.aether.say("no").unwrap();
     assert!(h.aether.question_expires().is_none());
     assert!(h.aether.background.running().is_empty());
+    assert!(h.aether.agent_integration_progress().is_none());
     assert_eq!([git_head(&a), git_head(&b)], before);
 }
 
