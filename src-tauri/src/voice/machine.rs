@@ -1,8 +1,12 @@
 //! The voice state machine: what each key, host event and reply does, with no process, thread or device. `runtime`
 //! executes the effects it returns; the tests drive it directly (cancellation, silence, permission, missing device or
-//! engine, echo, wake word, barge-in, conversation).
+//! engine, echo, wake word, barge-in, conversation, computer control).
 
 use super::{text, Indicator, Mode, Status, Update};
+
+/// Most phrases of a control session waiting for their turn to be transcribed. With more than these the engine is too far
+/// behind for the oldest to mean anything about what is on screen now.
+const MAX_WAITING: usize = 4;
 
 /// What the Windows host (`host.ps1`) is told to do. One JSON line each (`host::encode`).
 #[derive(Clone, Debug, PartialEq)]
@@ -12,6 +16,9 @@ pub(crate) enum HostCmd {
     Listen { capture: bool },
     /// Listen only for these phrases, locally, until `CancelListen`.
     Keywords { phrases: Vec<String>, purpose: Purpose },
+    /// Keep the microphone open for a control session: every phrase comes back as with `Listen`, one after the other, and
+    /// a stop or pause word as a `Keyword`, with no transcription. It lasts until `StopListen` or `CancelListen`.
+    Attend { capture: bool },
     /// End the phrase now and deliver what was heard.
     StopListen,
     /// Close the microphone and drop what was heard.
@@ -33,6 +40,8 @@ pub(crate) enum Purpose {
     Wake,
     /// «Aether, para» while a reply is read aloud.
     Barge,
+    /// «Para», «espera» among the phrases of a control session.
+    Control,
 }
 
 /// What the host reports. Parsed from its JSON lines (`host::decode`).
@@ -125,11 +134,13 @@ pub(crate) enum Input {
     Wake(bool),
     /// `/voz conversar si|no`.
     Conversation(bool),
+    /// A computer control session began or ended.
+    Control(bool),
     Host(HostEvent),
     /// The engines are ready (the runtime started Whisper), or what it fell back to; `None` keeps the current one.
     Engines { stt: Option<Stt>, tts: Option<Tts>, notice: Option<String> },
-    /// What the speech-to-text engine made of `Effect::Transcribe`.
-    Transcribed(Result<String, String>),
+    /// What the speech-to-text engine made of `Effect::Transcribe`, for the same `phrase`.
+    Transcribed { phrase: u64, result: Result<String, String> },
     /// The WAV of one piece of `Effect::Synthesize`, of the reply generation `gen` that asked for it.
     Synthesized { gen: u64, result: Result<Vec<u8>, String> },
 }
@@ -138,10 +149,12 @@ pub(crate) enum Input {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Effect {
     Host(HostCmd),
-    /// Turn this phrase's WAV into text (`Input::Transcribed` comes back).
-    Transcribe(Vec<u8>),
+    /// Turn the WAV of the phrase number `phrase` into text (`Input::Transcribed` comes back with the same number).
+    Transcribe { phrase: u64, wav: Vec<u8> },
     /// Make the WAV of this piece of the reply of generation `gen` (`Input::Synthesized` comes back with the same `gen`).
     Synthesize { gen: u64, text: String },
+    /// An urgent word of the control session: acted on at once, without waiting for the chat to look.
+    Urgent(text::Urgent),
     Out(Update),
 }
 
@@ -151,9 +164,23 @@ pub(crate) enum Phase {
     #[default]
     Idle,
     Waking,
+    /// The microphone is open for one phrase.
     Listening,
+    /// The microphone is open for a control session, phrase after phrase; what it hears is transcribed meanwhile.
+    Attending,
     Transcribing,
     Speaking,
+}
+
+/// Whether a computer control session has the voice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Control {
+    #[default]
+    Off,
+    /// The microphone is open whenever the voice is not reading, whatever the chat does.
+    On,
+    /// The session goes on with the microphone closed, by the user (Esc, «deja de escuchar») or by a failure, until F2.
+    Hushed,
 }
 
 /// The voice of one mode. Built per mode: changing the mode builds a new one.
@@ -183,8 +210,15 @@ pub(crate) struct Machine {
     /// Which reply is the current one: bumped whenever a reply starts or is abandoned, so a piece of an older one that
     /// arrives late is dropped.
     pub(crate) generation: u64,
-    /// Unclear phrases in a row during a conversation.
+    /// Unclear phrases in a row during a conversation, or failed transcriptions in a row during a control session.
     pub(crate) misses: u8,
+    pub(crate) control: Control,
+    /// How many phrases were sent to be transcribed: the number of the last one.
+    pub(crate) phrases: u64,
+    /// The phrase whose text is awaited; the text of any other is dropped.
+    pub(crate) transcribing: Option<u64>,
+    /// Phrases of a control session that wait for that one, so that they arrive in the order they were said.
+    pub(crate) waiting: std::collections::VecDeque<Vec<u8>>,
     /// The Windows voice for `Tts::Sapi`.
     pub(crate) sapi_voice: Option<String>,
     /// The machine broke down (no microphone, permission): F2 says why again instead of listening.
@@ -204,7 +238,7 @@ impl Machine {
             mode, stt, tts, stt_ready: stt == Stt::Sapi, probe: None, phase: Phase::Idle,
             muted: settings.muted, wake: false, conversation: settings.conversation, conversing: false, awaiting: false,
             speaking: String::new(), last_spoken: String::new(), pending: Default::default(), synthesizing: false, generation: 0, misses: 0,
-            sapi_voice: settings.sapi_voice.clone(), unavailable: None,
+            control: Control::Off, phrases: 0, transcribing: None, waiting: Default::default(), sapi_voice: settings.sapi_voice.clone(), unavailable: None,
         }
     }
 
@@ -215,7 +249,7 @@ impl Machine {
             Phase::Idle if self.probe.is_none() || !self.stt_ready => Status::Starting,
             Phase::Idle => Status::Ready,
             Phase::Waking => Status::Waking,
-            Phase::Listening => Status::Listening,
+            Phase::Listening | Phase::Attending => Status::Listening,
             Phase::Transcribing => Status::Transcribing,
             Phase::Speaking => Status::Speaking,
         };
@@ -244,66 +278,79 @@ impl Machine {
                     (true, false) => "La conversación continua es del modo avanzado: /voz avanzado.",
                 });
             }
+            Input::Control(on) => self.set_control(&mut out, on),
             Input::Host(event) => self.host(&mut out, event),
             Input::Engines { stt, tts, notice: text } => {
                 if let Some(stt) = stt { self.stt = stt; self.stt_ready = true; }
                 if let Some(tts) = tts { self.tts = tts; }
                 if let Some(text) = text { notice(&mut out, text); }
+                if self.control == Control::On { self.enter_control(&mut out); }
             }
-            Input::Transcribed(result) => {
-                // Cancelled while transcribing: what comes back is no longer wanted.
-                if self.phase != Phase::Transcribing { return out; }
-                self.phase = Phase::Idle;
-                match result {
-                    Ok(text) if text::is_hallucination(&text) => self.silence(&mut out),
-                    Ok(text) => self.deliver(&mut out, &text),
-                    Err(e) => {
-                        self.conversing = false;
-                        notice(&mut out, format!("No pude transcribir ({e}). Escribe tu mensaje o pulsa F2 para intentarlo otra vez."));
-                        self.resume_wake(&mut out);
-                    }
-                }
-            }
+            Input::Transcribed { phrase, result } => self.transcribed(&mut out, phrase, result),
             Input::Synthesized { gen, result } => self.synthesized(&mut out, gen, result),
         }
         out
     }
 
     fn host(&mut self, out: &mut Vec<Effect>, event: HostEvent) {
+        let open = matches!(self.phase, Phase::Listening | Phase::Attending);
         match event {
             HostEvent::Ready(probe) => {
                 self.probe = Some(probe);
                 self.unavailable = None;
-                self.resume_wake(out);
+                if self.control == Control::On { self.enter_control(out); } else { self.resume(out); }
             }
+            // Already on its way when the microphone was closed. Words said to a control session still count when only a
+            // reply being read closed it.
+            HostEvent::Heard { .. } | HostEvent::Audio(_) if !open && self.control != Control::On => {}
+            HostEvent::Silence | HostEvent::Unclear | HostEvent::Stopped if !open => {}
             HostEvent::Heard { text, .. } => {
-                self.phase = Phase::Idle;
+                self.phrase_ended();
                 self.deliver(out, &text);
             }
             HostEvent::Audio(wav) => {
-                self.phase = Phase::Transcribing;
-                out.push(Effect::Transcribe(wav));
+                self.transcribe(out, wav);
+                if self.control == Control::Off {
+                    self.phase = Phase::Transcribing;
+                } else {
+                    self.phrase_ended();
+                    self.resume(out);
+                }
             }
-            HostEvent::Silence => self.silence(out),
-            HostEvent::Unclear => self.unclear(out),
+            HostEvent::Silence => {
+                self.phase = Phase::Idle;
+                self.silence(out);
+            }
+            HostEvent::Unclear => {
+                self.phrase_ended();
+                self.unclear(out);
+            }
             HostEvent::Keyword { purpose: Purpose::Wake, .. } => {
                 if self.phase != Phase::Waking { return; }
                 out.push(Effect::Host(HostCmd::Beep));
-                self.conversing = self.conversation && self.mode.advanced();
-                self.misses = 0;
-                self.listen(out);
+                self.begin(out);
             }
             HostEvent::Keyword { purpose: Purpose::Barge, phrase } => {
                 if self.phase != Phase::Speaking || text::contains_phrase(&self.speaking, &phrase) { return; }
-                self.interrupt(out);
-                self.listen(out);
+                match text::urgent(&phrase) {
+                    Some(urgent) if self.control != Control::Off => self.urge(out, urgent),
+                    _ => {
+                        self.interrupt(out);
+                        if self.control == Control::Off { self.listen(out); } else { self.resume(out); }
+                    }
+                }
+            }
+            HostEvent::Keyword { purpose: Purpose::Control, phrase } => {
+                if self.control == Control::Off { return; }
+                if let Some(urgent) = text::urgent(&phrase) { self.urge(out, urgent); }
             }
             HostEvent::Spoke { .. } => {
                 if self.phase != Phase::Speaking || !self.pending.is_empty() || self.synthesizing { return; }
                 self.finish_speaking(out);
             }
             HostEvent::Stopped => {
-                if self.phase == Phase::Listening { self.phase = Phase::Idle; }
+                self.phase = Phase::Idle;
+                if self.control == Control::On { self.attend(out); }
             }
             HostEvent::Listening | HostEvent::Speaking => {}
             HostEvent::Error { kind, message } => self.host_error(out, kind, &message),
@@ -316,8 +363,113 @@ impl Machine {
         self.phase = Phase::Listening;
     }
 
-    /// Back to listening only for «Hola, Aether», when the user turned it on and nothing else is going on.
-    fn resume_wake(&mut self, out: &mut Vec<Effect>) {
+    /// The microphone opens for the control session and stays open. Nothing when something else is going on or it cannot
+    /// listen.
+    fn attend(&mut self, out: &mut Vec<Effect>) {
+        if !matches!(self.phase, Phase::Idle | Phase::Transcribing) || self.refusal().is_some() { return; }
+        out.push(Effect::Host(HostCmd::Attend { capture: self.stt != Stt::Sapi }));
+        self.phase = Phase::Attending;
+    }
+
+    /// The host closed the microphone after its one phrase; a control session's stays open.
+    fn phrase_ended(&mut self) {
+        if self.phase == Phase::Listening { self.phase = Phase::Idle; }
+    }
+
+    /// F2 or the wake word with nothing going on: a control session gets its microphone back, otherwise one phrase is
+    /// awaited, the first of a conversation if the user wants them.
+    fn begin(&mut self, out: &mut Vec<Effect>) {
+        self.misses = 0;
+        if self.control == Control::Off {
+            self.conversing = self.conversation && self.mode.advanced();
+            self.listen(out);
+        } else {
+            self.phase = Phase::Idle;
+            self.control = Control::On;
+            self.attend(out);
+        }
+    }
+
+    fn set_control(&mut self, out: &mut Vec<Effect>, on: bool) {
+        if self.mode == Mode::Off || on == (self.control != Control::Off) { return; }
+        self.misses = 0;
+        if on {
+            self.control = Control::On;
+            return self.enter_control(out);
+        }
+        self.control = Control::Off;
+        // Said to the session that ended: it is no message for the chat.
+        self.forget_phrases();
+        if self.phase == Phase::Attending {
+            out.push(Effect::Host(HostCmd::CancelListen));
+            self.phase = Phase::Idle;
+        }
+        if self.phase == Phase::Idle { self.after_reply(out); }
+    }
+
+    /// The control session takes the microphone, or says why it cannot. A voice still starting says nothing: this runs
+    /// again when it is ready. A phrase already being heard ends first.
+    fn enter_control(&mut self, out: &mut Vec<Effect>) {
+        if self.probe.is_none() || !self.stt_ready { return; }
+        if let Some(why) = self.refusal() { return notice(out, why); }
+        if self.phase == Phase::Waking {
+            out.push(Effect::Host(HostCmd::CancelListen));
+            self.phase = Phase::Idle;
+        }
+        self.attend(out);
+    }
+
+    /// An urgent word of the control session, told before anything else is done. A stop takes back what was said before it.
+    fn urge(&mut self, out: &mut Vec<Effect>, urgent: text::Urgent) {
+        out.push(Effect::Urgent(urgent));
+        if urgent == text::Urgent::Stop { self.forget_phrases(); }
+        if urgent != text::Urgent::Resume && self.phase == Phase::Speaking { self.interrupt(out); }
+        self.resume(out);
+    }
+
+    /// The phrase goes to the speech-to-text engine; in a control session, after the ones said before it.
+    fn transcribe(&mut self, out: &mut Vec<Effect>, wav: Vec<u8>) {
+        if self.control != Control::Off && self.transcribing.is_some() {
+            if self.waiting.len() == MAX_WAITING { self.waiting.pop_front(); }
+            return self.waiting.push_back(wav);
+        }
+        self.phrases += 1;
+        self.transcribing = Some(self.phrases);
+        out.push(Effect::Transcribe { phrase: self.phrases, wav });
+    }
+
+    /// What was being transcribed is no longer wanted.
+    fn forget_phrases(&mut self) {
+        self.transcribing = None;
+        self.waiting.clear();
+    }
+
+    fn transcribed(&mut self, out: &mut Vec<Effect>, phrase: u64, result: Result<String, String>) {
+        // Cancelled while transcribing: what comes back is no longer wanted.
+        if self.transcribing != Some(phrase) { return; }
+        self.transcribing = None;
+        if self.phase == Phase::Transcribing { self.phase = Phase::Idle; } else if self.control == Control::Off { return; }
+        match result {
+            Ok(text) if text::is_hallucination(&text) => self.silence(out),
+            Ok(text) => self.deliver(out, &text),
+            Err(e) if self.control != Control::Off => {
+                // Said once: with the microphone always open, every noise in the room would say it again.
+                if self.misses == 0 { notice(out, format!("No pude transcribir lo que dijiste ({e}). Repítelo o escríbelo.")); }
+                self.misses = self.misses.saturating_add(1);
+            }
+            Err(e) => {
+                self.conversing = false;
+                notice(out, format!("No pude transcribir ({e}). Escribe tu mensaje o pulsa F2 para intentarlo otra vez."));
+                self.resume(out);
+            }
+        }
+        if let Some(next) = self.waiting.pop_front() { self.transcribe(out, next); }
+    }
+
+    /// Back to what listens when nothing else is going on: the control session, or only «Hola, Aether» when the user
+    /// turned it on.
+    fn resume(&mut self, out: &mut Vec<Effect>) {
+        if self.control == Control::On { return self.attend(out); }
         let usable = self.unavailable.is_none() && self.probe.as_ref().is_some_and(|p| p.consent != "Deny" && p.microphones > 0);
         if self.wake && self.mode.advanced() && usable && self.phase == Phase::Idle && !self.awaiting {
             let phrases = text::WAKE_PHRASES.iter().map(|p| (*p).to_owned()).collect();
@@ -326,20 +478,25 @@ impl Machine {
         }
     }
 
-    /// What follows a finished reply: the conversation listens again, otherwise the wake word resumes.
+    /// What follows a finished reply: the conversation listens again once the turn ended, otherwise what listened before
+    /// it resumes.
     fn after_reply(&mut self, out: &mut Vec<Effect>) {
-        if self.conversing { self.listen(out); } else { self.resume_wake(out); }
+        if self.conversing && !self.awaiting && self.control == Control::Off { self.listen(out); } else { self.resume(out); }
     }
 
     /// What the user said, as text: dropped when it is the voice's own echo, run when it is a voice command, otherwise
-    /// sent as the user's message. The phase is already `Idle`.
+    /// sent as the user's message. The phase is already `Idle`, except in a control session, which goes on as it was.
     fn deliver(&mut self, out: &mut Vec<Effect>, heard: &str) {
         let heard = heard.trim();
         if heard.is_empty() { return self.unclear(out); }
+        if self.control != Control::Off {
+            // Before the echo: a stop word is never taken for one.
+            if let Some(urgent) = text::urgent(heard) { return self.urge(out, urgent); }
+        }
         if !self.last_spoken.is_empty() && text::is_echo(heard, &self.last_spoken) {
             self.conversing = false;
             notice(out, "Ignoré lo que parecía mi propia voz.");
-            return self.resume_wake(out);
+            return self.resume(out);
         }
         match text::command(heard) {
             Some(text::Command::StopListening) => {
@@ -350,33 +507,35 @@ impl Machine {
                 out.push(Effect::Out(Update::Cancel));
                 self.conversing = false;
                 notice(out, "Detenido.");
-                self.resume_wake(out);
+                self.resume(out);
             }
             None => {
                 out.push(Effect::Out(Update::Heard(heard.to_owned())));
-                self.awaiting = true;
                 self.misses = 0;
                 self.last_spoken.clear();
-                self.phase = Phase::Idle;
+                // The words of a control session go to its task: no turn has to end before the next ones.
+                if self.control == Control::Off { self.awaiting = true; } else { self.resume(out); }
             }
         }
     }
 
-    /// Nobody spoke, or only noise: a conversation ends, anything else just says so.
+    /// Nobody spoke, or only noise: a conversation ends, anything else just says so. A control session is mostly silence,
+    /// so there it means nothing.
     fn silence(&mut self, out: &mut Vec<Effect>) {
-        self.phase = Phase::Idle;
+        if self.control != Control::Off { return self.resume(out); }
         if self.conversing {
             self.conversing = false;
             notice(out, "No te oí, así que dejo de escuchar. Pulsa F2 o di «Hola, Aether» para seguir.");
         } else {
             notice(out, "No oí nada. Pulsa F2 e inténtalo otra vez, o escribe tu mensaje.");
         }
-        self.resume_wake(out);
+        self.resume(out);
     }
 
-    /// Speech Windows made no words of: a conversation asks again twice, then gives up.
+    /// Speech Windows made no words of: a conversation asks again twice, then gives up. A control session hears every
+    /// noise in the room, so it asks nothing.
     fn unclear(&mut self, out: &mut Vec<Effect>) {
-        self.phase = Phase::Idle;
+        if self.control != Control::Off { return self.resume(out); }
         if self.conversing && self.misses < 2 {
             self.misses += 1;
             notice(out, "No te entendí; repítelo.");
@@ -384,7 +543,7 @@ impl Machine {
         } else {
             self.conversing = false;
             notice(out, "No te entendí. Pulsa F2 y repítelo, o escribe tu mensaje.");
-            self.resume_wake(out);
+            self.resume(out);
         }
     }
 
@@ -412,18 +571,16 @@ impl Machine {
 
     fn talk(&mut self, out: &mut Vec<Effect>) {
         match self.phase {
-            Phase::Listening => out.push(Effect::Host(HostCmd::StopListen)),
+            Phase::Listening | Phase::Attending => out.push(Effect::Host(HostCmd::StopListen)),
             Phase::Transcribing => {}
             Phase::Speaking => {
                 self.interrupt(out);
-                self.listen(out);
+                if self.control == Control::Off { self.listen(out); } else { self.begin(out); }
             }
             Phase::Idle | Phase::Waking => {
                 if let Some(why) = self.refusal() { return notice(out, why); }
                 if self.phase == Phase::Waking { out.push(Effect::Host(HostCmd::CancelListen)); }
-                self.conversing = self.conversation && self.mode.advanced();
-                self.misses = 0;
-                self.listen(out);
+                self.begin(out);
             }
         }
     }
@@ -447,7 +604,7 @@ impl Machine {
 
     fn stop(&mut self, out: &mut Vec<Effect>) {
         let barge = self.phase == Phase::Speaking && self.mode.advanced();
-        if matches!(self.phase, Phase::Listening | Phase::Waking | Phase::Transcribing) || barge {
+        if matches!(self.phase, Phase::Listening | Phase::Attending | Phase::Waking | Phase::Transcribing) || barge {
             out.push(Effect::Host(HostCmd::CancelListen));
         }
         if self.phase == Phase::Speaking {
@@ -455,6 +612,8 @@ impl Machine {
             self.last_spoken = std::mem::take(&mut self.speaking);
         }
         self.abandon_reply();
+        self.forget_phrases();
+        if self.control == Control::On { self.control = Control::Hushed; }
         self.conversing = false;
         self.wake = false;
         self.awaiting = false;
@@ -466,7 +625,7 @@ impl Machine {
         let spoken = text::speakable(reply);
         if spoken.is_empty() { return; }
         match self.phase {
-            Phase::Waking | Phase::Listening => out.push(Effect::Host(HostCmd::CancelListen)),
+            Phase::Waking | Phase::Listening | Phase::Attending => out.push(Effect::Host(HostCmd::CancelListen)),
             Phase::Speaking => {
                 out.push(Effect::Host(HostCmd::StopSpeaking));
             }
@@ -523,14 +682,14 @@ impl Machine {
         self.phase = Phase::Idle;
         self.last_spoken = std::mem::take(&mut self.speaking);
         if self.mode.advanced() { out.push(Effect::Host(HostCmd::CancelListen)); }
-        if !self.awaiting { self.after_reply(out); }
+        self.after_reply(out);
     }
 
     fn mute(&mut self, out: &mut Vec<Effect>, on: bool) {
         self.muted = on;
         if on && self.phase == Phase::Speaking {
             self.interrupt(out);
-            if !self.awaiting { self.after_reply(out); }
+            self.after_reply(out);
         }
         notice(out, if on { "Voz silenciada: las respuestas solo se escriben." } else { "Voz activada: leeré las respuestas." });
     }
@@ -541,7 +700,7 @@ impl Machine {
         }
         self.wake = on;
         if on {
-            self.resume_wake(out);
+            self.resume(out);
             notice(out, "Escucho solo «Hola, Aether», en este PC, hasta que digas o escribas que pare (Esc).");
         } else if self.phase == Phase::Waking {
             out.push(Effect::Host(HostCmd::CancelListen));
@@ -550,6 +709,9 @@ impl Machine {
     }
 
     fn host_error(&mut self, out: &mut Vec<Effect>, kind: HostError, message: &str) {
+        // A control session whose reply could not be read (no speakers) can still hear: if it is the microphone that is
+        // missing, opening it says so next.
+        let hears = self.control == Control::On && self.phase == Phase::Speaking && matches!(kind, HostError::NoDevice | HostError::Synthesizer);
         self.phase = Phase::Idle;
         self.conversing = false;
         self.abandon_reply();
@@ -562,11 +724,17 @@ impl Machine {
             HostError::Synthesizer => format!("La voz de Windows falló ({message}). Puedes seguir escribiendo."),
             HostError::Host => format!("El servicio de voz de Windows no responde ({message}). Puedes seguir escribiendo."),
         };
-        if matches!(kind, HostError::NoDevice | HostError::Permission) {
+        if matches!(kind, HostError::NoDevice | HostError::Permission) && !hears {
             self.unavailable = Some(text.clone());
             self.wake = false;
         }
         notice(out, text);
+        if hears {
+            self.attend(out);
+        } else if self.control == Control::On {
+            // Closed until F2: a dead host answers every attempt with one more error.
+            self.control = Control::Hushed;
+        }
     }
 }
 

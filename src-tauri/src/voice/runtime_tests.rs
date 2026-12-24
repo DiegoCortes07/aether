@@ -1,4 +1,5 @@
 use super::*;
+use crate::voice::machine::Probe;
 use crate::voice::Status;
 
 fn full_tools() -> Tools {
@@ -86,10 +87,67 @@ fn dropping_the_handle_does_not_wait_for_the_thread() {
     let (inputs, _keep) = channel();
     let (_tx, updates) = channel();
     let thread = std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_secs(30)));
-    let handle = VoiceHandle { inputs, updates, indicator: Indicator::default(), shutdown: Arc::new(AtomicBool::new(false)), thread: Some(thread) };
+    let handle = VoiceHandle { inputs, updates, indicator: Indicator::default(), shared: Arc::default(), thread: Some(thread) };
     let started = std::time::Instant::now();
     drop(handle);
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+/// The voice of a control session in the economic mode, with no host behind it, and what it tells the chat.
+fn controlling() -> (Runtime, Receiver<Update>) {
+    let (updates, told) = channel();
+    let machine = Machine::new(Mode::Economico, &Settings { mode: Mode::Economico, ..Settings::default() });
+    let last = machine.indicator();
+    let mut runtime = Runtime {
+        machine, host: None, last, updates, feedback: channel().0, shared: Arc::default(), tools: Tools::default(), whisper: Arc::default(), gemini: None, seam: None,
+    };
+    runtime.handle(Input::Host(HostEvent::Ready(Probe { recognizers: vec!["es-ES".into()], microphones: 1, ..Probe::default() })));
+    runtime.handle(Input::Control(true));
+    told.try_iter().count();
+    (runtime, told)
+}
+
+fn hear(runtime: &mut Runtime, text: &str) { runtime.handle(Input::Host(HostEvent::Heard { text: text.into(), confidence: 0.9 })); }
+
+#[test]
+fn an_urgent_word_calls_who_acts_on_it_and_never_reaches_the_chat() {
+    let (mut runtime, told) = controlling();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (seen, thread) = (calls.clone(), std::thread::current().id());
+    *runtime.shared.on_urgent.lock().unwrap() = Some(Arc::new(move |urgent| seen.lock().unwrap().push((urgent, std::thread::current().id() == thread))));
+    for words in ["espera", "sigue", "¡para!"] { hear(&mut runtime, words); }
+    assert_eq!(*calls.lock().unwrap(), [(Urgent::Pause, true), (Urgent::Resume, true), (Urgent::Stop, true)], "on the thread that heard them");
+    assert_eq!(told.try_iter().count(), 0);
+    hear(&mut runtime, "no, el otro botón");
+    assert_eq!(told.try_iter().collect::<Vec<_>>(), [Update::Heard("no, el otro botón".into())]);
+}
+
+#[test]
+fn a_stop_word_nobody_acts_on_still_cancels_the_turn() {
+    let (mut runtime, told) = controlling();
+    hear(&mut runtime, "espera");
+    assert_eq!(told.try_iter().count(), 0);
+    hear(&mut runtime, "para");
+    assert_eq!(told.try_iter().collect::<Vec<_>>(), [Update::Cancel]);
+}
+
+#[test]
+fn the_handle_passes_control_on_and_changes_who_acts_on_urgent_words() {
+    let (handle, _tx, inputs) = VoiceHandle::detached(Mode::Economico);
+    handle.control(true);
+    handle.control(false);
+    assert_eq!(inputs.try_iter().collect::<Vec<_>>(), [Input::Control(true), Input::Control(false)]);
+    assert!(!handle.urge(Urgent::Stop), "nobody yet");
+    let calls = Arc::new(Mutex::new(0));
+    let (seen, shared) = (calls.clone(), Arc::downgrade(&handle.shared));
+    handle.on_urgent(Some(Arc::new(move |_| {
+        *seen.lock().unwrap() += 1;
+        // Whoever acts may be done with it: replacing itself from inside must not hang the voice.
+        if let Some(shared) = shared.upgrade() { *shared.on_urgent.lock().unwrap() = None; }
+    })));
+    assert!(handle.urge(Urgent::Stop));
+    assert!(!handle.urge(Urgent::Stop));
+    assert_eq!(*calls.lock().unwrap(), 1);
 }
 
 #[cfg(windows)]
