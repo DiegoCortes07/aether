@@ -4,6 +4,8 @@
 
 > Esta copia incorpora la revisión de diseño sobre inyección de instrucciones desde la pantalla, clases de acción, listas blancas, topes por motor, teclado, navegador y self-test. El original del Escritorio no se modifica.
 
+> **Diciembre de 2026.** El control del escritorio completo en tiempo real ya existe y se pide [en el chat, con tus palabras](aether-desktop.md). Este documento describe la versión anterior, de una sola ventana, que sigue disponible con `/computer window`, y las razones de seguridad que comparten las dos.
+
 ## Resumen
 
 Computer Use ya está implementado e integrado en `main` en Aether, pero es una versión **mínima y muy supervisada**: permite autorizar una sola ventana de Windows, observarla (árbol de accesibilidad y, opcionalmente, captura) y ejecutar acciones semánticas o un clic izquierdo, con confirmación manual por acción y límites estrictos.

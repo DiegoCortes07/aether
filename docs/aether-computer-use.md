@@ -1,5 +1,7 @@
 # Control de una ventana en Windows
 
+> Para que Aether use todo el escritorio en tiempo real, ve a [Aether usa tu computador](aether-desktop.md). Esta guía trata de otra cosa: dar acceso a **una sola ventana** y confirmar cada acción.
+
 Computer Use está desactivado hasta que autorices una ventana visible, no elevada. Empieza después de elegir proveedor/modelo y salir de `/plan`. No actives acceso con contraseñas, datos de pago o contenido que no quieras compartir con el proveedor.
 
 ## Elegir el modelo

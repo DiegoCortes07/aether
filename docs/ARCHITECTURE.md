@@ -30,6 +30,7 @@ Las flechas muestran flujos principales. Una CLI alojada puede producir también
 | Modo `--terminal-host` | Dueño de las pseudoterminales, la entrada y la salida de los procesos alojados. | [Host](../src-tauri/src/terminal/host.rs) · [Protocolo](../src-tauri/src/terminal/protocol.rs) |
 | `agent-radar-history` | Consulta archivos de sesiones con raíz y fuente explícitas; no arranca el radar ni consulta su base. | [Contrato CLI](../src-tauri/src/history_cli.rs) · [Ejemplos](history-cli.md) |
 | `aether-worktrees` | Crate independiente y biblioteca compartida para Git, planes, comprobaciones y coordinación de recursos. | [Crate](../crates/aether-worktrees/) · [CLI](../crates/aether-worktrees/src/cli.rs) |
+| `aether-desktop` | Crate del control del escritorio: ojos, manos y bucle, sin saber quién lo usa. [`pilot`](../src-tauri/src/aether/pilot/mod.rs) decide quién y durante cuánto. | [Crate](../crates/aether-desktop/src/lib.rs) · [Guía](aether-desktop.md) |
 | `aether-agy-statusline` | Recibe datos de AGY si el usuario conecta la barra. No es un segundo observador. | [Entrada](../src-tauri/src/bin/aether-agy-statusline.rs) · [Cuotas](agy-gui-probe-windows.md) |
 
 `src-tauri/` conserva el nombre histórico, pero [`Cargo.toml`](../src-tauri/Cargo.toml) define la biblioteca Rust `agent_radar_lib` y el binario predeterminado `aether-tui`. No hay que instalar un frontend de escritorio. Los nombres `agent-radar`, `dev.diegocortes.agentradar` y `aether-radar` también aparecen en rutas o credenciales ya existentes: no los sustituyas por `aether` al diagnosticar una instalación.
@@ -41,6 +42,7 @@ En [instalación](installation.md#equivalencias-de-comandos) tienes las equivale
 - `--observer` y `--terminal-host` mantienen servicios locales fuera de la interfaz.
 - `--mcp-bridge` y `--mcp-serve` transportan llamadas de herramientas. Para configurar un servidor tuyo usa [`mcp-servers.json`](aether-mcp.md), no estos modos.
 - `--pick-images` participa en la selección de adjuntos; `--computer-worker` aísla la interacción con una ventana en Windows.
+- `--desktop-worker` es el proceso con las manos del [control del escritorio](aether-desktop.md); `--computer-mcp`, el servidor MCP que lo ofrece a otros agentes.
 
 Estos modos dependen del entorno y del protocolo que prepara el proceso padre. No forman parte de los pasos manuales de inicio.
 

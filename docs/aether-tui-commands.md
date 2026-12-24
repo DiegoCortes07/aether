@@ -137,7 +137,8 @@ Historial, ramificación y comportamiento de mensajes se explican en [lectura de
 | `/autonomy` | `/autonomy [preset o set o stop] [--project <ruta>]` | Consulta/controla autonomía; `stop` la detiene de inmediato. El alcance de proyecto debe ser explícito si se usa la opción. |
 | `/budget` | `/budget`, `/budget set <ámbito> <valor>` o `/budget clear <ámbito>` | Muestra el consumo de 24 horas y 7 días o cambia los [topes de gasto y de tokens](#presupuestos-y-avisos). |
 | `/benchmarks` | `/benchmarks [modelos o agentes o proveedores] [24h o 7d o 30d o todo] [filtro]` | Compara rapidez, coste, tokens y detalle de las respuestas medidas del chat y de los agentes. Véase [benchmarks](aether-benchmarks.md). |
-| `/computer` | `/computer [window o allow o status o off]` | En Windows 11, muestra/autoriza una ventana o consulta/detiene la sesión. **Ctrl+Alt+Shift+Backspace** es el paro de emergencia indicado por la interfaz. Revisa la ventana exacta antes de autorizar. |
+| `/computer` | `/computer [on [30m] o off o pausa o sigue o para o motor [alias] o connect <agente> o <tarea>]` | En Windows 11, Aether usa tu ratón y tu teclado [en tiempo real](aether-desktop.md). También basta pedirlo en el chat con tus palabras y confirmar la tarjeta. Dos palabras o más tras el comando son una tarea. **Esc** dos veces la detiene y **Ctrl+Alt+Shift+Backspace** cierra el control. |
+| `/computer window` | `/computer window <pick o HWND> [images] [actions] [click]`, `/computer allow <código>` | Autoriza [una sola ventana](aether-computer-use.md) y confirma cada acción. Revisa la ventana exacta antes de autorizar. |
 | `/mcp` | `/mcp [enable o disable o restart <nombre>]` | Consulta servidores MCP y herramientas, o habilita, deshabilita o reinicia un servidor específico. |
 
 ## Sintaxis, alias y errores comunes
