@@ -51,7 +51,9 @@ export function steps(level, extra = []) {
   // Quick type-checks both crates; the small crate's own suite drives git for over a minute, so it runs in full only.
   const worktreesCheck = ['cargo', ['check', '--manifest-path', 'crates/aether-worktrees/Cargo.toml', '--all-targets'], '.'];
   if (level === 'quick') return [['cargo', ['check', '--lib', '--tests'], 'src-tauri'], worktreesCheck, scripts];
-  if (level === 'full') return [['cargo', ['test', ...extra], 'src-tauri'], worktrees, npmTest];
+  // The desktop engine is a library of the main crate, which already type-checks it; its own suite takes seconds.
+  const desktop = ['cargo', ['test', '--manifest-path', 'crates/aether-desktop/Cargo.toml'], '.'];
+  if (level === 'full') return [['cargo', ['test', ...extra], 'src-tauri'], worktrees, desktop, npmTest];
   if (level === 'build') {
     return [
       ['cargo', ['build'], 'src-tauri'],
