@@ -29,6 +29,7 @@ use workspace::Runner;
 pub(crate) mod project_card; // pure card builder (C-01a)
 mod git_tools;
 mod worktree_tools;
+pub(crate) mod agent_integration;
 pub(crate) mod merge_activity;
 mod live_test_tools;
 mod github_ci;
@@ -409,6 +410,8 @@ enum Op {
     Publish(Box<git_tools::publish::Publish>),
     /// Integrate branches/worktrees into the base branch (and optionally rebuild), always after explicit confirmation.
     IntegrateWorktrees(Box<worktree_tools::IntegrateOp>),
+    /// One sealed, ordered approval. The individual jobs retain the worktree gates.
+    AgentIntegration(Box<worktree_tools::projects::ProjectIntegrationPlan>),
     /// Launch an isolated agent in a dedicated resolution worktree to resolve real merge conflicts, always after confirmation.
     ResolveConflicts(Box<worktree_tools::ResolveConflictsOp>),
     ResolveMission(Box<resolve::Request>),
@@ -457,6 +460,7 @@ impl Op {
             Op::PushInitial { .. } => "aether_git_push",
             Op::Publish(_) => "aether_git_publish",
             Op::IntegrateWorktrees(_) => "aether_worktrees_integrate",
+            Op::AgentIntegration(_) => "aether_agent_integration",
             Op::ResolveConflicts(_) => "aether_resolve_conflicts",
             Op::ResolveMission(_) => resolve::AUDIT,
             Op::StopIntegrator(_) => resolve::STOP_AUDIT,
@@ -487,6 +491,7 @@ impl Op {
             Op::CreateRepo { folder, .. } | Op::PushInitial { folder, .. } => folder.to_string_lossy().into_owned(),
             Op::Publish(p) => p.target(),
             Op::IntegrateWorktrees(w) => w.target(),
+            Op::AgentIntegration(batch) => batch.projects.iter().map(|p| p.path.to_string_lossy()).collect::<Vec<_>>().join(" | "),
             Op::ResolveConflicts(r) => r.target(),
             Op::ResolveMission(r) => r.target(),
             Op::StopIntegrator(r) => r.target(),
@@ -514,7 +519,7 @@ impl Op {
     fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_)) }
     /// The confirmed operations that can take minutes and so run on a thread of their own (chat-libre-segundo-plano S1):
     /// a worktree integration (its verification may take most of an hour) and a publish (pushes and pull requests).
-    fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::Publish(_) | Op::ResolveMission(_)) }
+    fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::AgentIntegration(_) | Op::Publish(_) | Op::ResolveMission(_)) }
 }
 
 /// Explicit provenance carried only by code entry points, never tool JSON or telemetry.
@@ -1161,7 +1166,7 @@ Reply with ONE JSON object and nothing else: {\"say\":\"text for the user\",\"ca
 - For agent tasks, treat a request for a future product capability as an implementation task, not as a request to perform the described operation now. Only a command quoted as an example of future input is not immediate authorization. Keep it as an example; preserve explicitly requested implementation or verification commands as instructions. In the handoff, preserve the product to change, the full scope, required behavior and quality constraints. For a genuinely immediate operational request, follow the existing tool and confirmation rules.
 - Ejemplo: si pide otro agente para Aether y dice «quiero poder decirle a Aether “mergea todos los cambios, dejalos en el main”» en cualquier proyecto, el encargo es: Implementar en Aether la capacidad de ejecutar «mergea todos los cambios, dejalos en el main» en cualquier proyecto en el que esté trabajando el usuario: integrar todos los cambios en main, resolver los conflictos que ocurran y seguir las mejores prácticas. No integrar ahora las ramas pendientes. Si añade «Utiliza gentle shell con openai», conserva Gentle Shell con OpenAI como restricción de lanzamiento, no como parte de la funcionalidad. No deduzcas un modelo ni un perfil a partir del nombre de un proveedor. Si pide un proveedor sin modelo ni perfil, consulta primero recommend_agent con ese program; al lanzar conserva el program pedido, deja model y profile vacíos salvo que ya haya elegido uno, y nombra en say sus opciones para que elija en la tarjeta de lanzamiento.
 - For an explicit launch profile use the exact user spelling, even after asking for the task. Do not substitute a recommended or default profile.
-- dispatch_mission uses its own aether/ worktree. If no agent was named, recommend_agent, name its best options (top) with why, then dispatch_mission or start_agent in the same turn. Never claim a launch without its call. Say \"aislado en su rama\", not sandboxed: refs, config and hooks are shared. Report changes from mission_status or its announcement. Never merge or discard directly: only the user's own typed /merge (its committed branch into the clean branch it started from, never pushed) or /discard (deletes its worktree and branch) can, after the user's confirmation. Chat integration uses worktrees_integrate_plan then worktrees_integrate_apply (always confirms, never pushes); resolve_worktree_conflicts handles conflicts.
+- dispatch_mission uses its own aether/ worktree. If no agent was named, recommend_agent, name its best options (top) with why, then dispatch_mission or start_agent in the same turn. Never claim a launch without its call. Say \"aislado en su rama\", not sandboxed: refs, config and hooks are shared. Report changes from mission_status or its announcement. Never merge or discard directly: only the user's own typed /merge (its committed branch into the clean branch it started from, never pushed) or /discard (deletes its worktree and branch) can, after the user's confirmation. Single-project chat integration uses worktrees_integrate_plan then worktrees_integrate_apply (always confirms, never pushes); resolve_worktree_conflicts handles conflicts.
 - The user chooses the agent's model; you only suggest (no elijas tú el modelo: if the user names one, use exactly that). start_agent and dispatch_mission take optional \"model\", \"effort\" and \"profile\" (profile only with program gentle-shell). Model names depend on the program: claude (e.g. opus = claude-opus-5-5, sonnet, haiku), codex (exact ids such as gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-terra, gpt-6-luna; a word that several ids share, such as astra or sol, is refused as ambiguous), agy = Antigravity (Gemini and Claude models whose id carries the effort, e.g. hydrogen = gemini-4-hydrogen-high; never pass a separate effort), opencode and gentle-shell (any plain model name). If the user names a model and no program, leave program empty: Radar picks the program that serves it. Effort is one of the model's levels (e.g. low, medium, high, xhigh, max). When unsure of a name, call recommend_agent: it returns validModels with the efforts of each (modelEfforts), the three best agent-and-model options for the task (top, each with why; estimated means its own results are not public yet), a suggested model and effort and, for Gentle Shell, the orchestrator's model and effort and every saved profile with the recommended one marked. A Gentle Shell launch carries that same recommendation with it: where the user confirms the launch (the launch choice of the terminal UI, the confirmation card of dispatch_mission) Radar shows the recommended model, effort and profile, marked as such beside what will launch, and the user picks another of each there or names it in words; what the user picks is what launches. When you show a recommendation, name the task it is for (task) and summarize the prompt the agent would be sent (promptSummary), then give the suggested model and effort and the other valid ones the user may pick; for Gentle Shell also the orchestrator's model and effort and the full list of profiles, the recommended one with its short reason (profileReason). With several tasks at once, call recommend_agent once per task and show each recommendation under its own task, so the user chooses model and effort per task. A wrong name is refused with the valid ones: read the refusal and tell the user in one sentence what to pick. Never promise a model Radar did not confirm in its question.
 - dispatch_mission is for complex work (read simple requests directly). Its handoff says what is wanted, why and what helps (the project, where things live, decisions), never how. Add constraints, format, plan or acceptance only if the user explicitly asked. Name another agent only in related_agents, only if its work overlaps this task. A suggestion, example or assumption is never a requirement.
 - Mission questions: read mission_status. Compare actual deliverables with mission_handoff criteria; name unverified gaps. Quote its offer if the reason is missing; only ask_mission_agent after acceptance. Later explanations are not original reasons.
@@ -1247,11 +1252,14 @@ Tools:
 {\"tool\":\"create_github_repo\",\"args\":{\"folder\":\"absolute path of a local project\",\"visibility\":\"private|public\",\"description\":\"optional\"}}   (creates the repo on the user's GitHub and links it; pushes nothing)
 {\"tool\":\"push_initial\",\"args\":{\"folder\":\"absolute path\"}}   (first push to GitHub; only when asked)
 {\"tool\":\"publish_branches\",\"args\":{\"folder\":\"absolute path of the repository\",\"branches\":[\"local branch\"],\"pr\":true,\"base\":\"optional, default branch\",\"title\":\"optional, one branch only\",\"body\":\"optional\"}}   (pushes the listed local branches to origin, never forced, and opens one PR per branch into base; Radar asks the user once and its answer reports every push and PR URL; it never commits uncommitted files)
-{\"tool\":\"worktrees_status\",\"args\":{\"folder\":\"absolute path of the repository\",\"base\":\"optional base branch\"}}   (read-only: lists every worktree and local branch classified against the base branch: merged, ahead, diverged, uncommitted count, notes)
-{\"tool\":\"worktrees_integrate_plan\",\"args\":{\"folder\":\"absolute path of the repository\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"only\":[\"optional branch list\"],\"all_branches\":false,\"keep\":false,\"discard_ignored\":false,\"rebuild\":false}}   (read-only dry-run: computes the safe integration/cleanup plan and optional build steps without modifying git)
-{\"tool\":\"worktrees_integrate_apply\",\"args\":{\"folder\":\"absolute path of the repository\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"only\":[\"optional branch list\"],\"all_branches\":false,\"keep\":false,\"discard_ignored\":false,\"rebuild\":false}}   (integrates ready branches into base, cleans up merged worktrees/branches safely, and optionally runs project build steps when rebuild:true; ALWAYS asks for Radar confirmation first, never pushes, and never discards uncommitted work)
-{\"tool\":\"resolve_worktree_conflicts\",\"args\":{\"folder\":\"absolute path of the repository\",\"branch\":\"local branch with real merge conflicts against base\",\"base\":\"optional base branch\",\"program\":\"optional agent program\",\"model\":\"optional\",\"effort\":\"optional\",\"profile\":\"optional, Gentle Shell only\"}}   (when integrating a branch hits real merge conflicts, creates an isolated resolution worktree and branch starting from that branch, runs the merge there leaving conflict markers only in that isolated tree, and launches an isolated agent with a handoff brief to resolve and verify without touching base or the original branch; ALWAYS asks for Radar confirmation first)
-- To integrate/merge branches or worktrees of an allowed project (and optionally rebuild), inspect with worktrees_status or worktrees_integrate_plan first, then call worktrees_integrate_apply so Radar asks the user for confirmation. For several branches into the same target use one confirmed batch, not separate calls. When combinedVerification is true the requested checks run once on the combined result before the target advances, not on each branch. Never push and never discard uncommitted user work.
+{\"tool\":\"worktrees_status\",\"args\":{\"folder\":\"absolute repo path\",\"base\":\"optional base branch\"}} (read-only worktrees and local branches vs base: merged, ahead, diverged, uncommitted count, notes)
+{\"tool\":\"worktrees_integrate_plan\",\"args\":{\"folder\":\"absolute repo path\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"only\":[\"optional branch list\"],\"all_branches\":false,\"keep\":false,\"discard_ignored\":false,\"rebuild\":false}} (read-only dry run: integration, cleanup and optional build steps)
+{\"tool\":\"worktrees_integrate_apply\",\"args\":{\"folder\":\"absolute repo path\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"only\":[\"optional branch list\"],\"all_branches\":false,\"keep\":false,\"discard_ignored\":false,\"rebuild\":false}} (Radar ALWAYS confirms first. Integrates ready branches, safely cleans merged ones, rebuilds if requested. No push or uncommitted work discarded)
+{\"tool\":\"resolve_worktree_conflicts\",\"args\":{\"folder\":\"absolute repo path\",\"branch\":\"local branch with real merge conflicts against base\",\"base\":\"optional base branch\",\"program\":\"optional agent program\",\"model\":\"optional\",\"effort\":\"optional\",\"profile\":\"optional, Gentle Shell only\"}} (real conflicts only. Radar ALWAYS confirms before launching an isolated resolution agent with handoff to resolve and verify. Merge markers stay in a new worktree and branch off the source; original and base untouched)
+{\"tool\":\"integrate_agent_projects\",\"args\":{\"folders\":[\"absolute repo paths in order\"]}} (for all projects pass only all_projects:true)
+{\"tool\":\"agent_integration_status\",\"args\":{}} (progress or outcome)
+- Agent work into main across projects: ONE integrate_agent_projects, not per project. One Radar yes, full checks, local merges in background, keep worktrees. Ask agent_integration_status for results.
+- For one allowed project inspect worktrees_status or worktrees_integrate_plan before worktrees_integrate_apply. Use one confirmed batch per target. combinedVerification checks the combined result once before advancing, not each branch. Never push or discard uncommitted work.
 - Offer resolve_worktree_conflicts for real conflicts against the base. A conflict between sources may need the entire batch to reproduce. A recommendation is not a selected resolver: report the agent on the resolution confirmation, otherwise say the choice is pending.
 {\"tool\":\"schedule_worktree_integration\",\"args\":{\"branches\":[\"branch, or mission id or slug; omit it for every pending one\"],\"wait_for\":[\"optional: other work to wait for, not integrated\"],\"repo\":\"optional absolute path of the repository\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"rebuild\":false,\"mode\":\"optional: confirm_when_ready (default)|preauthorized\"}}   (waits until nobody works on those branches, then integrates them in one batch and, with rebuild:true, runs the build steps; confirm_when_ready asks then without a deadline; preauthorized asks once, now. Never pushes)
 {\"tool\":\"list_scheduled_integrations\",\"args\":{}}   (read-only: status, branches, mode and who each one waits for)
@@ -1269,12 +1277,12 @@ Tools:
 
 /// The tools the model may call in plan mode (aether-tui-terminal-manager S14): the ones that only read. Every other
 /// name, a tool added later included, is refused while plan mode is on.
-const READ_ONLY_TOOLS: [&str; 44] = [
+const READ_ONLY_TOOLS: [&str; 45] = [
     "session_list", "session_read", "source_coverage", "list_dir", "read_file", "search", "terminal_tail", "memory", "audit",
     "project_card", "list_projects", "scan_projects", "agent_status", "last_failure", "agent_tree", "verification_status",
     "conversation_recall", chat_history::TOOL, "memory_status", "memory_projects", "memory_search", "memory_context", "memory_observation", "terminal_agents", mission_question::READ,
     "recommend_agent", "mission_status", "mission_handoff", "hidden_agents", "list_workspaces", "git_status", "git",
-    "worktrees_status", "worktrees_integrate_plan", "list_scheduled_integrations", "pipeline_status", "workbench_status", "workbench_report", live_test_tools::STATUS_TOOL,
+    "worktrees_status", "worktrees_integrate_plan", "list_scheduled_integrations", "agent_integration_status", "pipeline_status", "workbench_status", "workbench_report", live_test_tools::STATUS_TOOL,
     github_ci::PR_TOOL, github_ci::LOG_TOOL, mcp_tools::LIST_TOOL, mcp_tools::DESCRIBE_TOOL, image_reading::TOOL,
 ];
 
@@ -1926,6 +1934,7 @@ fn op_summary(op: &Op) -> String {
         Op::PushInitial { folder, url } => format!("subir todo el contenido de {} a {}", clean(&folder.to_string_lossy(), 200), clean(url, 200)),
         Op::Publish(p) => p.summary(),
         Op::IntegrateWorktrees(w) => w.summary(),
+        Op::AgentIntegration(plan) => plan.summary(),
         Op::ResolveConflicts(r) => r.summary(),
         Op::ResolveMission(r) => r.summary(),
         Op::StopIntegrator(r) => r.summary(),
@@ -2013,6 +2022,7 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         Op::DeliverMission(d) => d.parts(),
         Op::MissionQuestion(q) => q.parts(),
         Op::IntegrateWorktrees(w) => w.parts(),
+        Op::AgentIntegration(plan) => plan.parts(),
         Op::ResolveConflicts(r) => r.parts(),
         Op::ResolveMission(r) => r.parts(),
         Op::ScheduleIntegration(s) => s.confirm_parts(),
@@ -2285,8 +2295,8 @@ impl Aether {
     fn state(&self, state: &'static str) { self.emit(AetherEvent::State { state }); }
 
     fn speak_turn(&self, text: &str, is_final: bool, save_transcript: bool) {
-        // A save approval must display every approved byte, not the ordinary short speech excerpt.
-        let save_confirmation = matches!(&*self.pending.lock().unwrap(), Some(Pending::Op { op: Op::MemorySave { .. }, .. }));
+        // Save and multi-project approvals must display every approved item, not a speech excerpt.
+        let save_confirmation = matches!(&*self.pending.lock().unwrap(), Some(Pending::Op { op: Op::MemorySave { .. } | Op::AgentIntegration(_), .. }));
         let text: String = text.trim().chars().take(if save_confirmation { 45_000 } else { 2_000 }).collect();
         self.publish_turn_say(text, is_final, save_transcript);
     }
@@ -2940,7 +2950,9 @@ impl Aether {
                     }) {
                         Ok(profile) => {
                             let local = standalone && profile.is_none() && !self.plan_mode() && backlog::decompose_request(text).len() <= 1;
-                            if let Some(reply) = local.then(|| self.comparison_chat(text)).flatten() {
+                            if let Some(reply) = local.then(|| self.agent_integration_chat(text)).flatten() {
+                                self.finish_turn(&reply, save_transcript)
+                            } else if let Some(reply) = local.then(|| self.comparison_chat(text)).flatten() {
                                 // A bounded pair of fenced previews and patches can exceed the ordinary
                                 // speech excerpt. Keep the closing fence and the action choices visible.
                                 self.state("hablando");
@@ -3041,6 +3053,7 @@ impl Aether {
                 let computer = matches!(&pending, Pending::Op { op: Op::ComputerUse(_), .. });
                 let mcp_call = matches!(&pending, Pending::Op { op: Op::McpCall(_), .. });
                 let global_agents = matches!(&pending, Pending::Op { op: Op::GlobalAgents(_), .. });
+                let projects = matches!(&pending, Pending::Op { op: Op::AgentIntegration(_), .. });
                 let typed = matches!(&pending, Pending::Op { op, .. } if op.typed_only());
                 *slot = Some(pending);
                 drop(slot);
@@ -3067,6 +3080,8 @@ impl Aether {
                     "Por seguridad, reenviar la tarea de una misión solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if mission_question {
                     "Para enviar la pregunta al agente de la misión, confirma con el teclado. Por voz solo puedes decir «no».".to_owned()
+                } else if projects {
+                    "Para integrar estos proyectos, escribe «sí» en el chat. Por voz solo puedes decir «no».".to_owned()
                 } else if typed {
                     "Por seguridad, integrar o descartar una misión solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else {
@@ -4831,6 +4846,7 @@ impl Aether {
             "worktrees_status" => self.worktrees_status_tool(call, budget),
             "worktrees_integrate_plan" => self.worktrees_integrate_plan_tool(call, budget),
             "worktrees_integrate_apply" => self.worktrees_integrate_apply_tool(call),
+            "integrate_agent_projects" | "agent_integration_status" => self.agent_integration_tool(call, budget),
             "resolve_worktree_conflicts" => self.resolve_worktree_conflicts_tool(call),
             "schedule_worktree_integration" => self.schedule_worktree_integration_tool(call),
             "list_scheduled_integrations" => self.list_scheduled_integrations_tool(budget),
@@ -5609,7 +5625,7 @@ impl Aether {
 
     /// `ask_op`, with `note` (a budget reason or warning) on the card and in the question.
     pub(in crate::aether) fn ask_op_noted(&self, mut op: Op, danger: Vec<String>, note: Option<String>) -> ToolOutcome {
-        // No pending operation (or ticking question deadline) while a reviewer reads the patch.
+        // No pending operation while a reviewer reads the patch.
         let review = self.integration_review(&mut op);
         if review.is_some() && self.stop.load(Ordering::SeqCst) {
             return self.refuse(op.kind(), "revisión cancelada; no se pidió integrar nada");
@@ -5631,6 +5647,9 @@ impl Aether {
             question
         } else { question };
         let parts = consequences::add(parts, &what, consequences::of_op(&op), note.as_deref());
+        if matches!(op, Op::AgentIntegration(_)) && question.chars().count() > 45_000 {
+            return self.refuse(op.kind(), "el plan es demasiado largo para mostrarlo completo; elige menos proyectos");
+        }
         self.emit(AetherEvent::Confirm { title: op.kind().into(), what, danger: danger.clone(), parts, question: question.clone(), expires_at });
         self.state(if danger.is_empty() { "esperando" } else { "peligro" });
         *self.pending.lock().unwrap() = Some(Pending::Op { op, danger, expires_at, transport: crate::persistence::current_transport() });
@@ -5742,6 +5761,7 @@ impl Aether {
         // Set again only once its thread is running.
         *ran = false;
         if let Op::ResolveMission(r) = op { return self.start_integrator(*r, ran); }
+        if matches!(op, Op::AgentIntegration(_)) { return self.start_agent_integration(op, ran); }
         let summary = op_summary(&op);
         // One at a time per repository, whatever branches each one names.
         let folder = match &op {
@@ -5867,6 +5887,9 @@ impl Aether {
                 ));
             }
         }
+        if matches!(op, Op::AgentIntegration(_)) && (!approved || self.stop.load(Ordering::SeqCst) || self.plan_mode()) {
+            return Err("integrar los proyectos requiere una confirmación escrita vigente, fuera del modo plan".into());
+        }
         if matches!(op, Op::IntegrateWorktrees(_) | Op::ResolveConflicts(_)) && !approved {
             return Err("integrar worktrees o lanzar resolución de conflictos requiere tu confirmación explícita; no hice nada".into());
         }
@@ -5919,6 +5942,7 @@ impl Aether {
         }
         let id = uuid::Uuid::new_v4().to_string();
         let payload = match op {
+            Op::AgentIntegration(plan) => plan.summary(),
             Op::Delegate(m) => m.audit_payload(),
             Op::McpCall(c) => c.audit_payload(),
             Op::ComputerUse(c) => c.audit_payload(),
@@ -5943,7 +5967,8 @@ impl Aether {
             _ => String::new(),
         };
         memory.audit_insert(&crate::persistence::AuditEntry {
-            id: id.clone(), timestamp: crate::collector::now_ms(), action_kind: op.kind().into(), target_session: Some(clean(&op.target(), 300)),
+            id: id.clone(), timestamp: crate::collector::now_ms(), action_kind: op.kind().into(),
+            target_session: Some(if matches!(op, Op::AgentIntegration(_)) { self.integration_chat_key() } else { clean(&op.target(), 300) }),
             payload, approved_by_user: approved, execution_status: "pending".into(),
         }).map_err(|_| "no se pudo escribir el registro de auditoría; no se ejecutó nada".to_owned())?;
         Ok((memory, id))
@@ -5971,6 +5996,7 @@ impl Aether {
             Op::PushInitial { folder, url } => self.inside_roots(folder).and_then(|_| workspace::push_initial(&*self.runner, folder, url)),
             Op::Publish(p) => self.git_folder_allowed(&p.folder.to_string_lossy()).and_then(|_| git_tools::publish::run(&*self.runner, p)),
             Op::IntegrateWorktrees(w) => self.git_folder_allowed(&w.repo.to_string_lossy()).and_then(|_| worktree_tools::run_integrate(w)),
+            Op::AgentIntegration(_) => Err("el plan solo se ejecuta en segundo plano tras la confirmación".into()),
             Op::ResolveConflicts(r) => self.mission_repo_allowed(&r.repo).and_then(|_| self.run_resolve_conflicts(r)),
             Op::ResolveMission(_) => Err("el integrador requiere una confirmación desde /resolve".into()),
             Op::StopIntegrator(r) => self.stop_integrator(r),
@@ -7234,6 +7260,8 @@ enum ToolOutcome {
     Ask(String),
 }
 
+#[cfg(test)]
+mod agent_integration_tests;
 #[cfg(test)]
 mod tests;
 

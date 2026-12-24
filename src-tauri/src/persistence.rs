@@ -1204,6 +1204,33 @@ impl Memory {
         }, r.get(7)?))).map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
+    /// Keep the approved scope and the outcome of this job in its own audit row.
+    /// A generated chat message is never evidence that Git succeeded.
+    pub(crate) fn finish_agent_integration(&self, id: &str, ok: bool, report: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        match conn.execute(
+            "UPDATE action_audit_log SET execution_status = ?2, payload = json_object('plan', payload, 'report', ?3)
+             WHERE id = ?1 AND action_kind = 'aether_agent_integration' AND execution_status = 'pending' AND approved_by_user = 1",
+            params![id, if ok { "ok" } else { "failed" }, report],
+        ) {
+            Ok(1) => Ok(()),
+            _ => Err("no se pudo guardar el resultado de la integración".into()),
+        }
+    }
+
+    pub(crate) fn last_agent_integration(&self, chat: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        let payload: String = conn.query_row(
+            "SELECT payload FROM action_audit_log WHERE action_kind = 'aether_agent_integration'
+             AND target_session = ?1 AND approved_by_user = 1 ORDER BY rowid DESC LIMIT 1",
+            [chat], |row| row.get(0),
+        ).optional().ok()??;
+        let outcome = serde_json::from_str::<serde_json::Value>(&payload).ok();
+        Some(outcome.as_ref().and_then(|v| v.get("report")?.as_str()).unwrap_or(
+            "No hay un resultado final confirmado para la última integración de agentes de este chat."
+        ).to_owned())
+    }
+
     pub fn audit_update_status(&self, id: &str, status: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         match conn.execute("UPDATE action_audit_log SET execution_status = ?2 WHERE id = ?1", params![id, status]) {

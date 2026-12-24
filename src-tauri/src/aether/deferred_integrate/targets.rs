@@ -271,7 +271,7 @@ fn checked_out(dir: &Path, branch: &str) -> Result<PathBuf, String> {
 }
 
 /// Whether branch `base` already holds `commit`.
-pub(super) fn in_base(repo: &Path, base: &str, commit: &str) -> bool {
+pub(in crate::aether) fn in_base(repo: &Path, base: &str, commit: &str) -> bool {
     git::run(repo, ["merge-base", "--is-ancestor", commit, &format!("refs/heads/{base}")]).is_ok_and(|out| out.success())
 }
 

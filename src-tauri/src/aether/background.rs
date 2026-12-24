@@ -27,6 +27,7 @@ pub(super) struct Job {
 #[derive(Clone, Default)]
 pub(super) struct Jobs {
     inner: Arc<Mutex<(u64, Vec<Job>)>>,
+    pub(super) integrations: super::agent_integration::Tracker,
 }
 
 impl Jobs {

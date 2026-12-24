@@ -32,31 +32,44 @@ impl Aether {
                     .find(|m| m.request.id == id && !m.discarded).cloned()?;
                 Some(self.review_mission(&mission, &mission.request.plan.repo, branch, base, tip))
             }
-            Op::IntegrateWorktrees(plan) => {
-                let candidates: Vec<_> = self.missions.lock().unwrap().iter()
-                    .filter(|m| !m.discarded && plan.to_integrate.contains(&m.request.plan.branch))
-                    .cloned().collect();
+            Op::IntegrateWorktrees(plan) => self.review_worktree_plan(plan),
+            Op::AgentIntegration(batch) => {
                 let mut reports = Vec::new();
-                for branch in &plan.to_integrate {
-                    let Some(mission) = candidates.iter().find(|m| m.request.plan.branch == *branch
-                        && same_repo(&m.request.plan.repo, &plan.repo)) else { continue };
-                    let tip = match git_tip(&*self.runner, &plan.repo, branch) {
-                        Ok(tip) => tip,
-                        Err(why) => {
-                            reports.push(failure_report(&why));
-                            // No later plan may silently replace an unresolved reviewed revision.
-                            plan.reviewed_tips.push((branch.clone(), String::new()));
-                            continue;
-                        }
-                    };
-                    reports.push(self.review_mission(mission, &plan.repo, branch, &mission.request.plan.commit_base, &tip));
-                    plan.reviewed_tips.push((branch.clone(), tip));
+                for project in &mut batch.projects {
                     if self.stop.load(std::sync::atomic::Ordering::SeqCst) { break; }
+                    let Some(work) = &mut project.operation else { continue };
+                    if let Some(review) = self.review_worktree_plan(work) {
+                        reports.push(format!("{}:\n{review}", assistant::clean(&project.label, 100)));
+                    }
                 }
                 (!reports.is_empty()).then(|| reports.join("\n\n"))
             }
             _ => None,
         }
+    }
+
+    fn review_worktree_plan(&self, plan: &mut crate::aether::worktree_tools::IntegrateOp) -> Option<String> {
+        let candidates: Vec<_> = self.missions.lock().unwrap().iter()
+            .filter(|m| !m.discarded && plan.to_integrate.contains(&m.request.plan.branch))
+            .cloned().collect();
+        let mut reports = Vec::new();
+        for branch in &plan.to_integrate {
+            let Some(mission) = candidates.iter().find(|m| m.request.plan.branch == *branch
+                && same_repo(&m.request.plan.repo, &plan.repo)) else { continue };
+            let tip = match git_tip(&*self.runner, &plan.repo, branch) {
+                Ok(tip) => tip,
+                Err(why) => {
+                    reports.push(failure_report(&why));
+                    // No later plan may silently replace an unresolved reviewed revision.
+                    plan.reviewed_tips.push((branch.clone(), String::new()));
+                    continue;
+                }
+            };
+            reports.push(self.review_mission(mission, &plan.repo, branch, &mission.request.plan.commit_base, &tip));
+            plan.reviewed_tips.push((branch.clone(), tip));
+            if self.stop.load(std::sync::atomic::Ordering::SeqCst) { break; }
+        }
+        (!reports.is_empty()).then(|| reports.join("\n\n"))
     }
 
     fn review_mission(&self, mission: &Mission, repo: &Path, branch: &str, base: &str, tip: &str) -> String {

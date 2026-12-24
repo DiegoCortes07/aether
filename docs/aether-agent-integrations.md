@@ -1,14 +1,22 @@
-# Aether agent-branch integration discovery
+# Integrar el trabajo de los agentes en cada proyecto
 
-The multi-project integration planner finds local agent work; it does not execute it.
+Escribe **«Integra todo lo que hicieron TODOS los agentes en su respectivo proyecto en main»**. AETHER revisa tus proyectos y muestra **una tarjeta** con el orden, los repositorios, las ramas y las comprobaciones. Si prefieres limitar el alcance, nombra los proyectos y el orden en el chat.
 
-## Discovery rules
+1. Revisa qué entrará en cada `main` y qué quedará fuera. Todavía no se ha fusionado nada.
+2. Escribe **sí** para autorizar solo ese plan o **no** para cancelarlo. Puedes tomarte el tiempo que necesites mientras siga abierta la pregunta. Una respuesta de voz no puede aprobar la integración.
+3. Sigue trabajando. AETHER procesa los proyectos uno a uno en segundo plano. Pregunta **«¿Cómo va la integración?»** o **«¿Quedó todo bien con la integración?»** en el mismo chat para consultar el avance o el último informe.
 
-- Automatic discovery is bounded to saved/known projects and direct Git-project children of saved roots. It does not recursively scan a user's filesystem.
-- Every candidate goes through Aether's existing allowed-project guard before repository inspection. Explicit folders remain ordered; an explicitly empty list stays empty.
-- Eligible refs use recognizable agent namespaces (`aether/`, `agent/`, `agents/`, `mission/`, and supported agent names). Aether mission records also contribute their exact project/branch association, including settled prior runs.
-- Active mission branches are blockers. Human-looking branches outside those namespaces are not selected. A branch already integrated is not proposed for cleanup.
+El resultado distingue proyectos integrados y verificados, omitidos y con errores. Si un proyecto falla, AETHER sigue con los demás que autorizaste: no deshace las integraciones que ya pasaron sus comprobaciones. El informe final se conserva en el registro local de ese chat. Si la aplicación se cerró sin registrar el resultado, no se deduce éxito ni se vuelve a ejecutar la orden.
 
-## Integration plan safety
+## Qué entra en el plan
 
-Each project plan requests `main`, merge strategy, full verification, all selected branches, retained worktrees, and no ignored-file discard. Missing verification or any planner blocker is reported rather than weakened. The plan carries the observed base and branch commit IDs so approval-time code can compare them and rebuild the plan. Applying integrations, approval, concurrency, and final guards belong to the caller; discovery itself does not write Git state or push.
+- Proyectos conocidos y repositorios directamente bajo las raíces de trabajo, sin recorrer recursivamente el disco. Un proyecto visto en el historial no concede permiso de escritura fuera de las raíces. Dos worktrees del mismo repositorio cuentan una sola vez.
+- Ramas locales pendientes de misiones y de espacios de nombres de agentes: `aether/`, `agent/`, `agents/`, `mission/`, `codex/`, `claude/`, `opencode/` y `gemini/`. Incluye ramas sin worktree. Un prefijo no demuestra quién hizo el commit: revisa la lista antes de aceptar. Para otras ramas, pide explícitamente la integración de ese proyecto y esas ramas.
+- Solo se integra en la rama local `main`, con estrategia de fusión y verificación `full` de la base. Una comprobación ausente o fallida, un conflicto, un agente trabajando o cambios sin commit no autorizan saltarse la protección. Si cambian los commits o el plan, pide otro plan para revisar el nuevo estado.
+- No se descartan cambios, ni se borran ramas o worktrees del usuario, ni se hace push. Una publicación requiere su propia autorización.
+
+## Herramientas del chat
+
+`integrate_agent_projects` recibe **una** alternativa: `{"all_projects":true}` o `{"folders":["ruta absoluta de A","ruta absoluta de B"]}`. Una lista vacía, un parámetro desconocido o los dos alcances a la vez no autorizan nada. `agent_integration_status` no lleva argumentos y es de solo lectura.
+
+Para esperar a que terminen agentes que siguen trabajando o recompilar después, consulta la [integración programada](aether-worktrees.md).

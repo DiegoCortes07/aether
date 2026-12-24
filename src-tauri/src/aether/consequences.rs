@@ -24,7 +24,7 @@ pub(super) fn of_op(op: &Op) -> Vec<&'static str> {
         Op::CreateRepo { public: false, .. } => vec!["Solo lo verás tú y a quien invites."],
         Op::PushInitial { .. } => vec!["Tu código sale de este equipo y lo ve quien tenga acceso al repositorio."],
         Op::Publish(_) => vec!["Los commits salen de este equipo y los ve quien tenga acceso al repositorio."],
-        Op::IntegrateWorktrees(_) => vec![GOES_ON],
+        Op::IntegrateWorktrees(_) | Op::AgentIntegration(_) => vec![GOES_ON],
         // With nobody to wait for, it starts at once.
         Op::ScheduleIntegration(s) if s.waiting_on.is_empty() => vec![GOES_ON],
         Op::ScheduleIntegration(_) => vec!["Se hará más tarde. Si un agente queda a medias, volveré a preguntarte."],

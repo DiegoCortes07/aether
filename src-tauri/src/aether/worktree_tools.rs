@@ -63,7 +63,7 @@ pub(in crate::aether) struct IntegrateOp {
     pub build_steps: Vec<String>,
     // Keep the approved candidate inputs, not a verification result. A fresh plan
     // must still match when the background job starts, including for "only".
-    approved_batch: Option<(String, Box<integrate::Plan>)>,
+    pub(super) approved_batch: Option<(String, Box<integrate::Plan>)>,
     // Single-branch plans need the same protection against a post-review commit as batches.
     pub(super) reviewed_tips: Vec<(String, String)>,
 }
@@ -1310,7 +1310,7 @@ pub(in crate::aether) mod tests {
     }
 
     /// A verification step that waits until the file given as its argument exists, and fails after a minute.
-    const WAIT_FOR_FILE: &str = "const fs=require('fs');const t=Date.now();while(!fs.existsSync(process.argv[1])){if(Date.now()-t>60000){process.exit(3)}Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20)}";
+    pub(in crate::aether) const WAIT_FOR_FILE: &str = "const fs=require('fs');const t=Date.now();while(!fs.existsSync(process.argv[1])){if(Date.now()-t>60000){process.exit(3)}Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20)}";
 
     /// chat-libre-segundo-plano S1: «necesito que aether JAMAS se quede ocupado sin poder responderme». The yes to an
     /// integration returns at once, the chat answers another question while it verifies, the model's world says what
