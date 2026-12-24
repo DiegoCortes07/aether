@@ -633,7 +633,7 @@ impl TurnTools {
         // can only follow a dispatched call, which already counted in `calls`: the fallback rule (never replay) is unchanged.
         if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner()).skip(&call, &self.aether) { return (skipped, false); }
         if !read_only {
-            // The user can only answer once the turn ends, and the question lives a minute: ask when the message is whole.
+            // The user can only answer once the turn ends: ask when the message is whole.
             let stopped = || self.aether.stop.load(Ordering::SeqCst) || self.cancel.load(Ordering::SeqCst);
             self.idle.message.wait_end(stopped);
             if stopped() { return (STOPPED_RESULT.to_owned(), true); }

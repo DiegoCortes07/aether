@@ -4,6 +4,20 @@ use crate::terminal::protocol::LaunchOptions;
 
 const NOW: u64 = 5_000_000;
 
+#[test]
+fn aether_confirmation_token_has_no_deadline_but_regular_tokens_keep_the_ttl() {
+    let mut s = session("launch-1", "gentle-shell", None, NOW, true);
+    s.agents = vec![AgentRun { run_id: Some(s.id.clone()), agent: s.program.clone(), cwd: s.cwd.clone(), started_ms: s.started_ms, ended_ms: None, session_id: Some("host:launch-1".into()) }];
+    let w = Fake::default();
+    *w.sessions.lock().unwrap() = vec![s];
+    let mem = memory();
+    let ctx = AutoContext { settings: AutonomySettings::default(), memory: Some(&mem), only_sessions: None, waiting: &[], roots: &[], launch_folders: &[], confirm_only: true };
+    let reg = Registry::new();
+    let Issued::Pending(asked) = reg.issue_with_no_deadline(&raw("term_write", "t-launch-1", "hola"), &w, &[], &ctx, NOW).unwrap() else { panic!("expected confirmation") };
+    assert_eq!(asked.expires_at, NO_DEADLINE);
+    assert!(reg.execute(&asked.token, &asked.proposal, &w, Some(&mem), NOW + TOKEN_TTL_MS + 1).is_ok());
+}
+
 #[derive(Default)]
 struct Fake {
     sessions: Mutex<Vec<SessionInfo>>,

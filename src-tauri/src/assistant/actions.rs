@@ -4,7 +4,7 @@
 //! actions (`term_write`, `term_kill`, `term_spawn`). Rust validates it against what Radar can see right
 //! now and issues a single-use token held only on the Rust side. Nothing runs until the user clicks
 //! "Autorizar", which calls `action_execute(token, proposal)`; there Rust re-checks everything, and any
-//! mismatch, expiry (60 s) or reuse fails closed. Every decision is written to the audit log first: if
+//! mismatch, expiry (60 s outside Aether chat) or reuse fails closed. Every decision is written to the audit log first: if
 //! that cannot be written, nothing runs.
 //!
 //! The target is never a raw id from the model: it is a reference (`t-<hosted id>`) taken from the
@@ -447,6 +447,8 @@ pub struct Registry {
 pub const AUTO_WINDOW_MS: u64 = 5 * 60_000;
 pub const MAX_AUTO_PER_WINDOW: usize = 6;
 pub const MAX_AUTO_KILLS_PER_WINDOW: usize = 3;
+/// Canonical absolute timestamp for a human confirmation that has no timer.
+pub(crate) const NO_DEADLINE: u64 = u64::MAX;
 
 /// What `issue_with` needs to know about the user's autonomy choices.
 pub struct AutoContext<'a> {
@@ -545,6 +547,15 @@ impl Registry {
 
     /// Validates a model proposal against the live state and issues the token for it.
     pub fn issue_with(&self, raw: &RawProposal, term: &dyn Terminals, known_projects: &[String], auto: &AutoContext, now: u64) -> Result<Issued, AssistantError> {
+        self.issue_with_deadline(raw, term, known_projects, auto, now, false)
+    }
+
+    /// AETHER's human confirmation is not a provider permission prompt; it remains valid until answered or replaced.
+    pub(crate) fn issue_with_no_deadline(&self, raw: &RawProposal, term: &dyn Terminals, known_projects: &[String], auto: &AutoContext, now: u64) -> Result<Issued, AssistantError> {
+        self.issue_with_deadline(raw, term, known_projects, auto, now, true)
+    }
+
+    fn issue_with_deadline(&self, raw: &RawProposal, term: &dyn Terminals, known_projects: &[String], auto: &AutoContext, now: u64, no_deadline: bool) -> Result<Issued, AssistantError> {
         let title = clean(&visible(&raw.title), 120);
         let explanation = clean(&visible(&raw.explanation), 600);
         let mut danger: Vec<String> = Vec::new();
@@ -679,7 +690,7 @@ impl Registry {
         if auto.only_sessions.is_some() {
             return Err(invalid("Desde una alerta solo se ejecutan acciones automáticas sobre las sesiones de esa alerta"));
         }
-        self.hold(Stored { proposal, plan, audit_target, expires_at: now + TOKEN_TTL_MS, danger, remember }, target_label, screen, now).map(Issued::Pending)
+        self.hold(Stored { proposal, plan, audit_target, expires_at: if no_deadline { NO_DEADLINE } else { now.saturating_add(TOKEN_TTL_MS) }, danger, remember }, target_label, screen, now).map(Issued::Pending)
     }
 
     /// Keeps a checked action until the user answers, and returns what the question needs.
@@ -720,7 +731,7 @@ impl Registry {
         let audit_target = resume_audit(&program.id, &cwd, &launch, session);
         let title = Some(clean(&visible(&request.title), 60)).filter(|t| !t.is_empty()).unwrap_or_else(|| "Asistente".to_owned());
         let plan = Plan::Resume { program: program.id.clone(), cwd, title, launch, session: session.to_owned(), lock: request.lock.clone() };
-        self.hold(Stored { proposal, plan, audit_target, expires_at: now + TOKEN_TTL_MS, danger: Vec::new(), remember: None }, request.sentence.clone(), Vec::new(), now)
+        self.hold(Stored { proposal, plan, audit_target, expires_at: NO_DEADLINE, danger: Vec::new(), remember: None }, request.sentence.clone(), Vec::new(), now)
     }
 
     /// What the pending start of `token` would save once the user says yes (`Stored::remember`); nothing is consumed.

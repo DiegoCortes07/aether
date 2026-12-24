@@ -2662,6 +2662,16 @@ fn a_question_left_open_for_more_than_a_minute_is_not_run_by_a_late_yes() {
 }
 
 #[test]
+fn aether_confirmation_stays_open_and_a_late_yes_executes_without_expiring_its_action_token() {
+    let r = rig(&[&msg_call("hola")], none());
+    r.aether.say("escríbele").unwrap();
+    assert!(matches!(r.aether.pending.lock().unwrap().as_ref(), Some(Pending::Action { expires_at, .. }) if *expires_at == crate::assistant::actions::NO_DEADLINE));
+    let answer = r.aether.say("sí").unwrap().reply;
+    assert!(answer.starts_with("Hecho."), "{answer}");
+    assert!(!r.host.log.lock().unwrap().is_empty(), "the confirmation token remains valid beyond its old TTL");
+}
+
+#[test]
 fn the_users_words_decide_yes_no_and_the_phrase_not_the_model() {
     for t in ["sí", "Sí.", "¡Dale!", "ok", "hazlo", "  SI  ", "yes", "confirmo"] { assert_eq!(protocol::parse_answer(t), Answer::Yes, "{t}"); }
     for t in ["no", "No.", "cancela", "mejor no", "olvídalo"] { assert_eq!(protocol::parse_answer(t), Answer::No, "{t}"); }

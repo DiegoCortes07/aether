@@ -581,11 +581,12 @@ pub(in crate::tui) struct Waiting {
 impl Waiting {
     /// Cells of the bar that empties beside the seconds.
     pub(in crate::tui) const BAR: usize = 10;
-    /// The longest wait that is counted: a question lasts a minute, and a deadline far from that is no countdown.
+    /// The longest wait that is counted: only short, finite deadlines have a countdown.
     const LONGEST_MS: u64 = 60 * 60 * 1000;
 
     /// The question asked at `asked_at` that expires at `expires_at`, seen at `now` (ms since the epoch).
     fn at(asked_at: u64, expires_at: u64, now: u64) -> Waiting {
+        if expires_at == crate::assistant::actions::NO_DEADLINE { return Waiting { left: None, lit: 0 }; }
         let total = expires_at.saturating_sub(asked_at);
         if total == 0 || total > Self::LONGEST_MS { return Waiting { left: None, lit: 0 }; }
         let left = expires_at.saturating_sub(now).min(total).div_ceil(1000);
@@ -1290,6 +1291,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     fn question_line(&self) -> String {
         let now = crate::collector::now_ms();
         match self.engine.as_ref().and_then(|e| e.question_expires()) {
+            Some(crate::assistant::actions::NO_DEADLINE) => "Pregunta pendiente: sí, responde «sí» o «no»".into(),
             Some(at) => format!("Pregunta pendiente: sí, responde «sí» o «no» (caduca en {} s)", at.saturating_sub(now).div_ceil(1000)),
             None => "Pregunta pendiente: no".to_owned(),
         }

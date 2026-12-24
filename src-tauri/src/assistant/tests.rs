@@ -861,6 +861,8 @@ fn with_actions_allowed_the_context_lists_targets_and_a_valid_proposal_comes_bac
     r.expected_hash = Some(preview.context_hash.clone());
     let resp = a.ask(&r).unwrap();
     let p = resp.proposal.clone().expect("a proposal");
+    assert!(p.expires_at <= crate::collector::now_ms() + actions::TOKEN_TTL_MS,
+        "ordinary Radar proposals keep their deadline; only Aether chat can wait indefinitely");
     assert_eq!((p.proposal.action.as_str(), p.proposal.payload.as_str(), p.proposal.target_session.as_str()), ("term_write", "npm test", "t-gs1"));
     assert!(fake.prompts.lock().unwrap()[0].contains("propose exactly one action"));
     let json = serde_json::to_value(&resp).unwrap();

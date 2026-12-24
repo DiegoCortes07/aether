@@ -737,7 +737,7 @@ pidió, recompila. Nunca hace push.
 | `wait_for` | Trabajo que debe terminar antes y que no se integra. Puede ser de otro repositorio. |
 | `repo`, `base` | Solo hacen falta si no se deducen de las misiones conocidas. |
 | `strategy`, `verify`, `rebuild` | Como en `worktrees_integrate_apply`. `verify` es `full` si no se dice otra cosa. |
-| `mode` | `confirm_when_ready` (predeterminado): pregunta cuando el lote esté listo, y esa pregunta caduca en un minuto. `preauthorized`: pregunta una vez, al programarlo, y luego integra sin volver a hacerlo. |
+| `mode` | `confirm_when_ready` (predeterminado): pregunta cuando el lote esté listo; la confirmación queda abierta hasta que respondas o la sustituyas. `preauthorized`: pregunta una vez, al programarlo, y luego integra sin volver a hacerlo. |
 
 - **Lo que se integra son ramas.** Da igual si su misión es de otra sesión de AETHER, si la
   detuviste o si no la lanzó AETHER.

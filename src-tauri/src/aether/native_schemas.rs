@@ -296,7 +296,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("strategy", one_of(&["merge", "rebase"], "How each branch is joined; omit it for the project's own")),
             ("verify", one_of(&["full", "quick", "none"], "Which of the project's checks run before the base moves; full by default")),
             ("rebuild", flag("Run the project's build steps after integrating; false by default")),
-            ("mode", one_of(&["confirm_when_ready", "preauthorized"], "preauthorized: the user confirms now and it goes in by itself; confirm_when_ready (default): it asks when they finish, and that question expires in a minute")),
+            ("mode", one_of(&["confirm_when_ready", "preauthorized"], "preauthorized: the user confirms now and it goes in by itself; confirm_when_ready (default): it asks when they finish, with no time limit to answer")),
         ]),
         "list_scheduled_integrations" => ("Lists the scheduled integrations.", &[], vec![]),
         "cancel_scheduled_integration" => ("Cancels a scheduled integration; give id or repo, not both.", &[], vec![

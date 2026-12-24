@@ -59,7 +59,7 @@ impl DispatchWait {
 /// longer than the cap. Shorter in the tests, which wait for it.
 const MESSAGE_QUIET: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 const MESSAGE_CAP: Duration = Duration::from_secs(60);
-/// The same for the calls that still arrive once a question is on screen: its minute is already running.
+/// The same for the calls that still arrive once a question is on screen.
 const SIBLING_QUIET: Duration = Duration::from_secs(2);
 const SIBLING_CAP: Duration = Duration::from_secs(20);
 const MESSAGE_POLL: Duration = Duration::from_millis(50);
@@ -105,7 +105,7 @@ impl MessageCalls {
     pub(crate) fn reported(&self) -> bool { self.state.lock().unwrap_or_else(|e| e.into_inner()).written > 0 }
 
     /// Holds an acting call until the model ended its message, so the question it raises finds the other calls written
-    /// and the user keeps the whole minute to answer it. `stopped` ends the wait at once.
+    /// before the user can answer it. `stopped` ends the wait at once.
     pub(crate) fn wait_end(&self, stopped: impl Fn() -> bool) {
         let started = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());

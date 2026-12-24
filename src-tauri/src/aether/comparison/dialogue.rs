@@ -1,7 +1,7 @@
 //! A draft has no launch authority. Only a new, fully validated pair can be confirmed.
 use super::{request, Aether, Call, Pair, ToolOutcome, LAUNCH};
 use crate::{
-    aether::{dispatch::{models, router}, workspace, QUESTION_MS},
+    aether::{dispatch::{models, router}, workspace},
     assistant::actions::{is_literal_absolute_path, launch},
     collector::now_ms,
 };
@@ -190,7 +190,7 @@ impl Aether {
             let menu = if choices.is_empty() { "No encontré modelos disponibles.".to_owned() }
                 else { format!("Modelos disponibles: {}.", choices.join(", ")) };
             return Some(self.clarify_comparison(Draft {
-                conversation: self.conversation_key(), expires: now_ms() + QUESTION_MS,
+                conversation: self.conversation_key(), expires: crate::assistant::actions::NO_DEADLINE,
                 task, repo: Some(left.mission.plan.repo.to_string_lossy().into_owned()),
                 models: Some(pair.record.models.clone()),
             }, &format!("{menu}\nA: {} · B: {}. Elige con «usa <modelo A> y <modelo B>» o cambia uno por nombre. No lancé nada.", pair.record.models[0], pair.record.models[1])));
@@ -198,7 +198,7 @@ impl Aether {
         let models = request::change(text, pair.record.models.clone())?;
         let draft = Draft {
             conversation: self.conversation_key(),
-            expires: now_ms() + QUESTION_MS,
+            expires: crate::assistant::actions::NO_DEADLINE,
             task: left.original.clone()?,
             repo: Some(left.mission.plan.repo.to_string_lossy().into_owned()),
             models: Some(models),
@@ -211,7 +211,7 @@ impl Aether {
         let draft = self.comparison_state.lock().unwrap().draft.take();
         if let Some(request) = request::request(text) {
             return Some(self.offer_comparison(Draft {
-                conversation, expires: now_ms() + QUESTION_MS,
+                conversation, expires: crate::assistant::actions::NO_DEADLINE,
                 repo: self.comparison_repo(&request.task), task: request.task,
                 models: request.models,
             }));

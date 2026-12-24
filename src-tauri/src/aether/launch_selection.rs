@@ -272,7 +272,7 @@ impl Aether {
             // A refusal, so the answer names the launch that did not happen (`unrun_note`).
             return ToolOutcome::Result(format!("refused: {STALE}"));
         }
-        let old = slot.replace(Pending::Selection(Box::new(Selection { view, catalog, catalogs, request, danger, expires_at: crate::collector::now_ms() + QUESTION_MS })));
+        let old = slot.replace(Pending::Selection(Box::new(Selection { view, catalog, catalogs, request, danger, expires_at: crate::assistant::actions::NO_DEADLINE })));
         drop(slot);
         if let Some(token) = old.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
         if let Some(old) = &old {
@@ -391,7 +391,7 @@ impl Aether {
         let mut slot = self.pending.lock().unwrap();
         let now = crate::collector::now_ms();
         if let Some(Pending::Selection(s)) = slot.as_mut() {
-            if s.view.id == id && s.expires_at >= now { s.expires_at = now + QUESTION_MS; }
+            if s.view.id == id && s.expires_at != crate::assistant::actions::NO_DEADLINE && s.expires_at >= now { s.expires_at = now.saturating_add(QUESTION_MS); }
         }
     }
 
@@ -489,7 +489,7 @@ impl Aether {
             Request::Agent { raw, then, no_task, recommended } => {
                 let recommended = recommended.as_ref();
                 raw.launch = LaunchOptions { shared_cargo_target: raw.launch.shared_cargo_target, ..launch };
-                let (proposal, rejected, _) = self.assistant.propose_with(raw, None, true);
+                let (proposal, rejected, _) = self.assistant.propose_for_chat(raw, true);
                 let Some(IssuedProposal { token, proposal, target_label, danger: gate, expires_at, .. }) = proposal else {
                     return Err(rejected.unwrap_or_else(|| "No se pudo validar el inicio.".into()));
                 };
@@ -518,7 +518,7 @@ impl Aether {
                     Request::Agent { .. } => unreachable!(),
                 };
                 let what = format!("{}{}", op_summary(&op), op_details(&op));
-                let expires_at = crate::collector::now_ms() + QUESTION_MS;
+                let expires_at = crate::assistant::actions::NO_DEADLINE;
                 let title = op.kind().into();
                 let parts = consequences::add(op_parts(&op), &what, consequences::of_op(&op), None);
                 (Pending::Op { op, danger: danger.clone(), expires_at, transport: crate::persistence::current_transport() }, title, what, parts, expires_at)

@@ -1253,7 +1253,7 @@ Tools:
 {\"tool\":\"resolve_worktree_conflicts\",\"args\":{\"folder\":\"absolute path of the repository\",\"branch\":\"local branch with real merge conflicts against base\",\"base\":\"optional base branch\",\"program\":\"optional agent program\",\"model\":\"optional\",\"effort\":\"optional\",\"profile\":\"optional, Gentle Shell only\"}}   (when integrating a branch hits real merge conflicts, creates an isolated resolution worktree and branch starting from that branch, runs the merge there leaving conflict markers only in that isolated tree, and launches an isolated agent with a handoff brief to resolve and verify without touching base or the original branch; ALWAYS asks for Radar confirmation first)
 - To integrate/merge branches or worktrees of an allowed project (and optionally rebuild), inspect with worktrees_status or worktrees_integrate_plan first, then call worktrees_integrate_apply so Radar asks the user for confirmation. For several branches into the same target use one confirmed batch, not separate calls. When combinedVerification is true the requested checks run once on the combined result before the target advances, not on each branch. Never push and never discard uncommitted user work.
 - Offer resolve_worktree_conflicts for real conflicts against the base. A conflict between sources may need the entire batch to reproduce. A recommendation is not a selected resolver: report the agent on the resolution confirmation, otherwise say the choice is pending.
-{\"tool\":\"schedule_worktree_integration\",\"args\":{\"branches\":[\"branch, or mission id or slug; omit it for every pending one\"],\"wait_for\":[\"optional: other work to wait for, not integrated\"],\"repo\":\"optional absolute path of the repository\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"rebuild\":false,\"mode\":\"optional: confirm_when_ready (default)|preauthorized\"}}   (waits until nobody works on those branches, then integrates them in one batch and, with rebuild:true, runs the build steps; confirm_when_ready asks then, and its question expires in a minute; preauthorized asks once, now. Never pushes)
+{\"tool\":\"schedule_worktree_integration\",\"args\":{\"branches\":[\"branch, or mission id or slug; omit it for every pending one\"],\"wait_for\":[\"optional: other work to wait for, not integrated\"],\"repo\":\"optional absolute path of the repository\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"rebuild\":false,\"mode\":\"optional: confirm_when_ready (default)|preauthorized\"}}   (waits until nobody works on those branches, then integrates them in one batch and, with rebuild:true, runs the build steps; confirm_when_ready asks then without a deadline; preauthorized asks once, now. Never pushes)
 {\"tool\":\"list_scheduled_integrations\",\"args\":{}}   (read-only: status, branches, mode and who each one waits for)
 {\"tool\":\"cancel_scheduled_integration\",\"args\":{\"id\":\"schedule id\",\"repo\":\"or absolute path of the repository\"}}   (cancels waiting ones without touching git; pass exactly one of id or repo)
 - \"Integra las 5 ramas cuando terminen y recompila\" is ONE schedule_worktree_integration call: every branch meant, also those already finished or whose agent was stopped, rebuild true, mode preauthorized (the order is the authorization). Use confirm_when_ready only if the user wants to decide at the end. Publishing still needs publish_branches with its own Radar confirmation.
@@ -5287,7 +5287,7 @@ impl Aether {
     /// `act_noted`; `shared`: the image copies the message names, listed on the card.
     fn act_full(&self, raw: RawProposal, then: Option<Followup>, extra_danger: Vec<String>, confirm_only: bool, note: Option<&str>, shared: &[shared_images::Shared]) -> ToolOutcome {
         self.state("actuando");
-        let (pending, rejected, auto) = self.assistant.propose_with(&raw, None, confirm_only);
+        let (pending, rejected, auto) = self.assistant.propose_for_chat(&raw, confirm_only);
         if let Some(done) = auto {
             self.emit(AetherEvent::Tool { tool: raw.action.clone(), ok: done.status == "ok", summary: clean(&done.target_label, 120) });
             let mut text = format!("{}: {}", if done.status == "ok" { "done" } else { "failed" }, done.message);
@@ -5620,7 +5620,7 @@ impl Aether {
         if let Op::WebSearch { query, .. } = &op { what.push_str(&format!(": «{query}»")); }
         let question = self.ask_text(&what, &danger);
         let question = match &note { Some(note) => format!("{note}\n{question}"), None => question };
-        let expires_at = crate::collector::now_ms() + QUESTION_MS;
+        let expires_at = crate::assistant::actions::NO_DEADLINE;
         let mut what = format!("{what}{}{}", op_details(&op), note.as_ref().map(|n| format!("\n{n}")).unwrap_or_default());
         let mut parts = op_parts(&op);
         let question = if let Some(report) = review {

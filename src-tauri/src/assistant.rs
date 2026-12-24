@@ -1885,6 +1885,15 @@ impl Assistant {
 
     /// Same, optionally never running alone (the user's yes is wanted whatever the switches say).
     pub fn propose_with(&self, raw: &actions::RawProposal, only: Option<&[String]>, confirm_only: bool) -> (Option<actions::IssuedProposal>, Option<String>, Option<actions::AutoAction>) {
+        self.propose_inner(raw, only, confirm_only, false)
+    }
+
+    /// Only an interactive Aether card may keep its token until the user answers or replaces it.
+    pub(crate) fn propose_for_chat(&self, raw: &actions::RawProposal, confirm_only: bool) -> (Option<actions::IssuedProposal>, Option<String>, Option<actions::AutoAction>) {
+        self.propose_inner(raw, None, confirm_only, true)
+    }
+
+    fn propose_inner(&self, raw: &actions::RawProposal, only: Option<&[String]>, confirm_only: bool, chat: bool) -> (Option<actions::IssuedProposal>, Option<String>, Option<actions::AutoAction>) {
         let roots = self.roots();
         let Some(term) = self.terminals.lock().unwrap().clone() else {
             return (None, Some("Las acciones no están disponibles: no hay conexión con las terminales de Radar".into()), None);
@@ -1896,7 +1905,8 @@ impl Assistant {
         let waiting = waiting_sessions(&self.store.snapshot());
         let launch_folders = memory.as_ref().map(|m| m.aether_launch_folders()).unwrap_or_default();
         let auto = actions::AutoContext { settings: memory.as_ref().map(|m| m.settings()).unwrap_or_default(), memory: memory.as_deref(), only_sessions: only, waiting: &waiting, roots: &roots, launch_folders: &launch_folders, confirm_only };
-        match self.actions.issue_with(&raw, &*term, &self.known_projects(), &auto, crate::collector::now_ms()) {
+        let issue = if chat { actions::Registry::issue_with_no_deadline } else { actions::Registry::issue_with };
+        match issue(&self.actions, raw, &*term, &self.known_projects(), &auto, crate::collector::now_ms()) {
             Ok(actions::Issued::Pending(p)) => (Some(p), None, None),
             Ok(actions::Issued::Auto(done)) => (None, None, Some(done)),
             Err(e) => {

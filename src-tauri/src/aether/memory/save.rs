@@ -1,7 +1,7 @@
 //! Proposals only: the user-answer path is the sole caller of the audited write operation.
 use super::*;
 use crate::engram::{SaveFailure, SaveRequest};
-use crate::aether::{Op, Pending, QUESTION_MS, op_summary};
+use crate::aether::{Op, Pending, op_summary};
 
 fn parse(args: &Value) -> Result<SaveRequest, SaveFailure> {
     let object = args.as_object().ok_or(SaveFailure::Invalid)?;
@@ -26,7 +26,7 @@ impl Aether {
         let op = Op::MemorySave { request, client };
         let what = op_summary(&op);
         let question = self.ask_text(&what, &[]);
-        let expires_at = crate::collector::now_ms() + QUESTION_MS;
+        let expires_at = crate::assistant::actions::NO_DEADLINE;
         *slot = Some(Pending::Op { op, danger: vec![], expires_at, transport: crate::persistence::current_transport() });
         drop(slot);
         // No parts and no `question`: this card and the question after it keep their own validated display.

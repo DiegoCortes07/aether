@@ -905,9 +905,11 @@ fn render_preview(buf: &mut Buffer, area: Rect, entry: &Entry, screen: Option<&[
                 put(buf, area.x, y, right, &[Span::styled("pide la frase de peligro", Style::new().fg(theme::AMBER))]);
                 y += 1;
             }
-            let left = asked.expires_at.saturating_sub(now).div_ceil(1000);
-            put(buf, area.x, y, right, &[Span::styled(format!("caduca en {left} s"), muted)]);
-            y += 1;
+            if asked.expires_at != crate::assistant::actions::NO_DEADLINE {
+                let left = asked.expires_at.saturating_sub(now).div_ceil(1000);
+                put(buf, area.x, y, right, &[Span::styled(format!("caduca en {left} s"), muted)]);
+                y += 1;
+            }
         }
         Need::Ready { slug, branch, ready } => {
             put(buf, area.x, y, right, &[Span::styled("Terminó su misión", muted)]);

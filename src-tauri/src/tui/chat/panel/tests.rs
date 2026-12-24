@@ -153,6 +153,15 @@ fn ask(fake: &Fake, tx: &Sender<AetherEvent>, danger: &[&str], at: u64) {
 }
 
 #[test]
+fn indefinite_questions_have_no_countdown_in_status_or_context() {
+    let (fake, _, panel) = fixture(vec![], true);
+    *fake.question.lock().unwrap() = Some(u64::MAX);
+    assert_eq!(panel.question_line(), "Pregunta pendiente: sí, responde «sí» o «no»");
+    *fake.question.lock().unwrap() = Some(crate::collector::now_ms() + 45_000);
+    assert!(panel.question_line().contains("caduca en"));
+}
+
+#[test]
 fn alternative_never_replays_input_or_answers_a_pending_question() {
     let (fake, _, mut panel) = fixture(vec![turn("user", "hazlo"), turn("aether", "Texto")], true);
     *fake.question.lock().unwrap() = Some(u64::MAX);
