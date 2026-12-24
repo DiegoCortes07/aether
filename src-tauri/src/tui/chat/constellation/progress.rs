@@ -72,7 +72,7 @@ pub(super) fn lines(title: &str, items: &[Item], width: usize, rows: usize) -> V
     if rows > 1 {
         out.push(Line::styled(heading, Style::new().fg(theme::LAVENDER).bg(NIGHT).add_modifier(Modifier::BOLD)));
     }
-    if rows == 2 {
+    if rows <= 2 {
         if let (Some(i), Some(j)) = (current, next) {
             let room = width.saturating_sub(3);
             let now = tool_cell_clip(&label(i), room / 2);
@@ -134,9 +134,17 @@ mod tests {
         assert!(lines[5].spans.iter().any(|span| span.content.contains("Siguiente")));
         assert!(lines[1].spans.iter().any(|span| span.style.add_modifier.contains(Modifier::CROSSED_OUT)));
         assert!(lines[2..].iter().all(|line| line.spans.iter().all(|span| !span.style.add_modifier.contains(Modifier::CROSSED_OUT))));
-        let narrow = integration_lines(&steps, 10, 2);
-        assert_eq!(narrow.len(), 2);
-        assert!(narrow.iter().all(|line| line.width() <= 10));
+        let mut failed = steps.clone();
+        failed[2].stage = Stage::Failed;
+        for width in 1..80 {
+            for height in 1..=6 {
+                let clipped = integration_lines(&failed, width, height);
+                assert_eq!(clipped.len(), height);
+                assert!(clipped.iter().all(|line| line.width() <= width));
+                assert!(clipped.iter().filter(|line| line.to_string().contains('×')).all(|line|
+                    line.spans.iter().all(|s| !s.style.add_modifier.contains(Modifier::CROSSED_OUT))));
+            }
+        }
         let compact = integration_lines(&steps, 60, 2);
         assert!(compact[1].spans[0].content.contains("Ahora") && compact[1].spans[0].content.contains("Siguiente"));
     }

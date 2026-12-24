@@ -3523,8 +3523,11 @@ pub(super) struct PinnedLayout { pub(super) parts: universe::Parts, pub(super) p
 pub(super) fn pinned_layout(area: Rect, panel: &Panel) -> PinnedLayout {
     let mut parts = universe::layout(area);
     let rows = panel.progress_rows(parts.figure.is_some());
-    if rows == 0 || area.height < 3 { return PinnedLayout { parts, progress: Rect::default() }; }
-    let height = (rows as u16).min(area.height.saturating_sub(3).max(2));
+    // Keep the header, optional footer and two transcript lines: a user's
+    // message ends with a border, so a one-line transcript hides its text.
+    let reserved = 3 + u16::from(area.height >= 6 && area.width >= 24);
+    let height = (rows as u16).min(area.height.saturating_sub(reserved));
+    if height == 0 { return PinnedLayout { parts, progress: Rect::default() }; }
     let progress = if parts.figure.is_some() {
         let rect = Rect::new(parts.head.x, parts.head.y, parts.head.width, height.min(parts.head.height));
         let taken = rect.height;

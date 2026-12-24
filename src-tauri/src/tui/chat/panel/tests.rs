@@ -145,7 +145,12 @@ fn active_integration_steps_are_pinned_above_chat_with_truthful_crossed_success_
     assert!(!all.contains("terminales.list") && !all.contains("repo_status"), "raw tool names must not reach the rail: {all}");
     let done = rows.iter().find(|row| text_of(row).contains("Proyecto alfa")).expect("confirmed step is visible");
     assert!(done.iter().any(|cell| cell.modifier.contains(Modifier::CROSSED_OUT)), "only a confirmed success is crossed out");
-    assert!(all.contains("historial se conserva"), "pinned progress must not replace the transcript");
+    for (width, height) in [(100, 30), (60, 18), (60, 19), (60, 20), (60, 21), (60, 22)] {
+        let view = all_text(width, height, &panel);
+        let transcript = view.find("historial se conserva").unwrap_or_else(|| panic!("{width}×{height}: {view}"));
+        assert!(view.find("Ahora").is_some_and(|y| y < transcript), "{view}");
+        assert!(view.find("Siguiente").is_some_and(|y| y < transcript), "{view}");
+    }
     let (narrow, _) = screen(30, 8, &panel);
     assert!(narrow.iter().all(|row| row.len() <= 30), "narrow rail stays within the panel");
     let narrow_text = rail_rows(30, 8, &panel).0.iter().map(|r| text_of(r)).collect::<Vec<_>>().join("\n");
