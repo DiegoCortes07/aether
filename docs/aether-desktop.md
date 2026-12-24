@@ -9,18 +9,18 @@ Pídelo con tus palabras («abre Spotify y pon mi lista de favoritos») y confí
 
 1. Escribe `/computer motor` para ver qué modelo mirará la pantalla. Con una clave de API de Anthropic, DeepSeek, OpenAI o Gemini (`/key`) funciona sin elegir nada, y cada paso gasta de esa cuenta. Sin clave, elige tu plan: `/computer motor neon` (Antigravity) o `/computer motor go` (OpenCode Go).
 2. Pide algo en el chat, como se lo dirías a una persona: «abre el bloc de notas y escribe la lista de la compra», «usa mi computador para buscar un vuelo a Lima», «mándale un mensaje a Ana por WhatsApp».
-3. Aparece una tarjeta con lo que va a hacer. Responde «okey», «sí» o «dale» con el teclado y empieza; «no» lo descarta.
+3. Aparece una tarjeta con lo que va a hacer. Responde «okey», «sí» o «dale» con el teclado y empieza; «no» lo descarta. Si la frase era para el chat, envíala otra vez y le llega a él.
 
-Mientras trabaja, lo que escribas es para él: corrígelo sin más («no, el segundo»). Cuando termina, el chat vuelve a ser el de siempre. Durante dos minutos, otra petición del mismo tipo sigue sin preguntar; después el control se cierra.
+Mientras trabaja, lo que escribas es para él: corrígelo sin más («no, el segundo»). Cuando termina, el chat vuelve a ser el de siempre. Durante dos minutos, una orden que solo puede ser para el computador («abre Spotify», «haz clic en…») sigue sin preguntar; cualquier otra muestra su tarjeta. Después el control se cierra.
 
 | Quiero | Escribe |
 |---|---|
 | Empezar sin tarjeta | `/computer abre spotify y pon mi lista de favoritos` |
 | Que todo lo que diga sea para el escritorio | «usa mi computador» y «okey», o `/computer on` |
-| Más tiempo | `/computer on 1h` (30 minutos si no lo dices, dos horas como máximo) |
+| Más tiempo | `/computer on 1h`, también con el control ya abierto (30 minutos si no lo dices, dos horas como máximo) |
 | Terminar | `/computer off` |
 
-Si Aether no reconoce que hablas del computador, dilo: «con computer use» o «usando el mouse».
+Si Aether no reconoce que hablas del computador, empieza por ahí («usa mi computador para…») o termina con «con computer use». Lo que parece una petición sobre código, como «agrega soporte para el mouse», va al chat.
 
 ## Detener
 
@@ -29,7 +29,7 @@ Si Aether no reconoce que hablas del computador, dilo: «con computer use» o «
 | Mover el ratón o pulsar una tecla | Aether suelta el control al instante y espera a que termines. |
 | **Esc** dos veces | Detiene la tarea. El control sigue abierto. |
 | **Ctrl+Alt+Shift+Retroceso** | Cierra el control desde cualquier aplicación. |
-| **Ctrl+X** en el chat, `/computer para` | Detiene la tarea. |
+| **Ctrl+X** en el chat, `/computer para` | Detiene la tarea. Si hay otro agente usando el control, le retira el permiso. |
 | `/computer pausa` y `/computer sigue` | Lo deja quieto y lo reanuda. |
 | `/computer off` | Cierra el control. |
 
@@ -37,7 +37,7 @@ El control también se cierra solo cuando se acaba el tiempo, tras 10 minutos si
 
 ## Lo que te pregunta antes
 
-Aether se detiene y espera tu permiso antes de **enviar, pagar, borrar, publicar o instalar**. Confirma con **Ctrl+Alt+Enter** o escribiendo «sí» en el chat; **Esc** lo descarta. Sin respuesta en 90 segundos no lo hace. Ni la voz ni el modelo pueden confirmar.
+Aether se detiene y espera tu permiso antes de **enviar, pagar, borrar, publicar o instalar**. También si llega ahí con el teclado o arrastrando algo a la papelera. Confirma con **Ctrl+Alt+Enter** o escribiendo «sí» en el chat; **Esc** lo descarta. Sin respuesta en 90 segundos no lo hace. Ni la voz ni el modelo pueden confirmar.
 
 Nunca opera, aunque se lo pidas:
 
@@ -75,15 +75,15 @@ Otros agentes pueden usar el mismo control con su propio modelo y su propia susc
 
 1. Escribe `/computer connect claude` (o `codex`, `opencode`, `agy`). Aether ejecuta el comando con el que ese agente añade un servidor MCP. Cambia la configuración de ese programa.
 2. Reinicia el agente.
-3. Abre el control aquí con `/computer on` y pídele a él lo que necesites. La primera vez, Aether te pregunta si lo dejas.
+3. Abre el control aquí con `/computer on` y pídele a él lo que necesites. La primera vez, Aether te pregunta si lo dejas. Cualquier parada tuya le retira el permiso, y para seguir tiene que pedírtelo otra vez.
 
-El agente recibe dos herramientas: `computer_look`, que mira, y `computer_do`, que ejecuta una lista de pasos y devuelve cómo quedó la pantalla. Le valen las mismas reglas, las mismas teclas para detenerlo y las mismas preguntas. Sin un control abierto no puede hacer nada.
+El agente recibe dos herramientas: `computer_look`, que mira, y `computer_do`, que ejecuta una lista de pasos y devuelve cómo quedó la pantalla. Le valen las mismas reglas, las mismas teclas para detenerlo y las mismas preguntas. Sin un control abierto no puede hacer nada. Si no tienes un modelo con visión para Aether, `/computer on` abre el control solo para estos agentes y el chat sigue igual.
 
 Para añadirlo a mano en otro cliente MCP, el programa es `aether-computer-mcp.exe --computer-mcp`, en la carpeta `bin` de los [datos de Aether](ARCHITECTURE.md#datos-locales). `/computer connect` lo deja ahí.
 
 ## Qué se guarda
 
-El registro local anota cada acción con su tipo, el programa y el resultado. No guarda imágenes, títulos de ventanas ni lo que se escribió. Tus peticiones y las respuestas quedan en el historial del chat, como cualquier mensaje.
+El registro local anota cada acción con su tipo, el programa y el resultado. No guarda imágenes, títulos de ventanas ni lo que se escribió. Tus peticiones y las respuestas quedan en el historial del chat, como cualquier mensaje, salvo en las conversaciones que Aether no guarda.
 
 ## Si algo no va
 
@@ -91,6 +91,7 @@ El registro local anota cada acción con su tipo, el programa y el resultado. No
 |---|---|
 | No hay un modelo con visión listo | Guarda una clave con `/key`, elige tu plan con `/computer motor`, o conecta un agente con `/computer connect`. |
 | No escribe en un programa abierto como administrador | Windows no lo permite. Ábrelo sin permisos de administrador. |
+| Sale la tarjeta y hablabas del código | Responde «no» y envía la frase otra vez. |
 | No aparece la tarjeta | Añade «con computer use» a lo que pides, o usa `/computer <tarea>`. |
 | Se detiene solo | Detectó tu mano en el ratón o el teclado. Suéltalos. |
 | Falla los clics | Prueba un modelo más capaz con `/computer motor`. |

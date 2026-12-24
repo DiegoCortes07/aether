@@ -29,6 +29,8 @@ const ANSWER: Duration = Duration::from_secs(150);
 /// Another agent may take over once the one before has been quiet this long.
 const TURN: Duration = Duration::from_secs(30);
 const NAME: usize = 40;
+/// After a no, the same process does not ask again for this long.
+const NO: Duration = Duration::from_secs(20);
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Ask {
@@ -58,7 +60,13 @@ struct Guest {
     name: String,
     tools: Tools,
     last: Instant,
+    /// The stops of the user there had been when it came in.
+    stops: u64,
 }
+
+/// Who may come in, and who was just told not to.
+#[derive(Default)]
+struct Door { guests: Vec<Guest>, refused: Option<(u32, Instant)> }
 
 pub(super) struct Share { stop: Arc<AtomicBool> }
 
@@ -80,11 +88,11 @@ impl Drop for Share {
 }
 
 fn serve(mut endpoint: LocalIpcEndpoint, session: &Session, stop: &AtomicBool) {
-    let mut guests = Vec::new();
+    let mut door = Door::default();
     while !stop.load(Ordering::SeqCst) && session.live() {
         match endpoint.accept(POLL) {
             // Any failure ends only that connection.
-            Ok(stream) => { let _ = converse(stream, session, &mut guests); }
+            Ok(stream) => { let _ = converse(stream, session, &mut door); }
             Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
             Err(_) => std::thread::sleep(POLL),
         }
@@ -93,33 +101,50 @@ fn serve(mut endpoint: LocalIpcEndpoint, session: &Session, stop: &AtomicBool) {
 }
 
 /// One call: a question and its answer.
-fn converse(mut stream: IpcStream, session: &Session, guests: &mut Vec<Guest>) -> io::Result<()> {
+fn converse(mut stream: IpcStream, session: &Session, door: &mut Door) -> io::Result<()> {
     stream.set_timeout(MESSAGE);
     let pid = stream.peer_pid()?;
     let mut wire = protocol::Session::accept(stream, |s: &IpcStream| s.verify_peer_user())?;
     let ask: Ask = wire.read()?;
-    wire.write(&answer(session, guests, pid, &ask))
+    wire.write(&answer(session, door, pid, &ask))
 }
 
-fn answer(session: &Session, guests: &mut Vec<Guest>, pid: u32, ask: &Ask) -> Answer {
+fn answer(session: &Session, door: &mut Door, pid: u32, ask: &Ask) -> Answer {
+    let answer = answer_with(session, door, pid, ask);
+    // Said while the question was on screen, by someone who did not want to answer it: it is for Aether, not for that agent.
+    if session.sees() && !session.working() {
+        let words = session.control().take_words();
+        if !words.is_empty() { session.hear(&words.join("\n"), false); }
+    }
+    answer
+}
+
+fn answer_with(session: &Session, door: &mut Door, pid: u32, ask: &Ask) -> Answer {
+    let Door { guests, refused } = door;
     if !Tools::list().iter().any(|tool| tool["name"] == ask.tool.as_str()) { return Answer::refused("unknown tool"); }
     let name = Some(super::short(&ask.client, NAME)).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "un agente".into());
     if let Some(other) = guests.iter().find(|g| g.pid != pid && g.last.elapsed() < TURN) {
         return Answer::refused(format!("{} is using the desktop. Try again when it has finished.", other.name));
     }
+    if refused.is_some_and(|(who, when)| who == pid && when.elapsed() < NO) { return Answer::refused("The user has just said no. Ask them in your own chat before you try again."); }
     let _lent = match session.lend(&name) { Ok(lent) => lent, Err(why) => return Answer::refused(why) };
-    // The user stopped the last call: whoever wants to go on has to be let in again.
-    if session.control().stopped() == Some(Stop::Halted) {
-        guests.retain(|g| g.pid != pid);
-        session.rearm();
-    }
+    // The user stopped something since: whoever wants to go on has to be let in again.
+    let stops = session.stops();
+    guests.retain(|g| g.stops == stops);
+    if session.control().stopped() == Some(Stop::Halted) { session.rearm(); }
     if !guests.iter().any(|g| g.pid == pid) {
-        let allowed = session.ask(&format!("Dejar que «{name}» (proceso {pid}) use tu ratón, tu teclado y vea tu pantalla"), APPROVAL);
+        let allowed = session.admit(&format!("Dejar que «{name}» (proceso {pid}) use tu ratón, tu teclado y vea tu pantalla"), APPROVAL);
         session.audit_agent(&name, allowed);
-        if !allowed { return Answer::refused("The user did not let you use the desktop. Ask them in your own chat before you try again."); }
-        guests.push(Guest { pid, _process: hold(pid), name: name.clone(), tools: Tools::new(limits(session)), last: Instant::now() });
+        if !allowed {
+            *refused = Some((pid, Instant::now()));
+            return Answer::refused("The user did not let you use the desktop. Ask them in your own chat before you try again.");
+        }
+        guests.push(Guest { pid, _process: hold(pid), name: name.clone(), tools: Tools::new(limits(session)), last: Instant::now(), stops });
     }
+    // One that came while the last one was being forgotten.
+    if session.stops() != stops { return Answer::refused("The user stopped you. Do not go on until they ask you to."); }
     let Some(guest) = guests.iter_mut().find(|g| g.pid == pid) else { return Answer::refused("not allowed") };
+    guest.tools.until(session.until());
     let done = guest.tools.call(&ask.tool, &ask.arguments, session.desk(), session.control(), &|event| session.note(&event));
     guest.last = Instant::now();
     let mut text = done.text;
@@ -197,17 +222,51 @@ mod tests {
     #[test]
     fn a_no_an_unknown_tool_and_a_busy_desktop_get_nothing() {
         let (session, _said) = open_fake(Fake::default());
-        let mut guests = Vec::new();
-        assert!(answer(&session, &mut guests, 7, &Ask { tool: "format_disk".into(), ..look() }).is_error);
+        let mut door = Door::default();
+        assert!(answer(&session, &mut door, 7, &Ask { tool: "format_disk".into(), ..look() }).is_error);
         let denier = { let session = session.clone(); std::thread::spawn(move || {
             while !session.control().reviewing() { std::thread::sleep(Duration::from_millis(10)); }
             session.control().decide(false);
         }) };
-        let refused = answer(&session, &mut guests, 7, &look());
+        let refused = answer(&session, &mut door, 7, &look());
         denier.join().unwrap();
-        assert!(refused.is_error && refused.image.is_none() && guests.is_empty());
+        assert!(refused.is_error && refused.image.is_none() && door.guests.is_empty());
+        assert!(answer(&session, &mut door, 7, &look()).text.contains("just said no") && !session.control().reviewing(), "it does not insist");
         let _lent = session.lend("otro").ok().unwrap();
-        assert!(answer(&session, &mut guests, 7, &look()).text.contains("otro"));
+        assert!(answer(&session, &mut door, 8, &look()).text.contains("otro"));
+    }
+
+    /// Lets in whoever asks next.
+    fn allow(session: &Arc<Session>) -> std::thread::JoinHandle<()> {
+        let session = session.clone();
+        std::thread::spawn(move || {
+            while !session.control().reviewing() { std::thread::sleep(Duration::from_millis(10)); }
+            std::thread::sleep(Duration::from_millis(400));
+            session.control().decide(true);
+        })
+    }
+
+    #[test]
+    fn any_stop_puts_an_agent_out_even_while_its_model_only_thinks() {
+        let stops: [(&str, fn(&Session)); 3] = [
+            ("the command", |s| assert!(s.halt(), "there was somebody to stop")),
+            ("the keys", |s| s.bell().hear(aether_desktop::Signal::Halt)),
+            ("the keys, and then a task of the user's own", |s| { s.bell().hear(aether_desktop::Signal::Halt); s.rearm(); }),
+        ];
+        for (name, stop) in stops {
+            let (session, _said) = open_fake(Fake::default());
+            let mut door = Door::default();
+            let key = allow(&session);
+            assert!(!answer(&session, &mut door, 7, &look()).is_error, "{name}");
+            key.join().unwrap();
+            assert!(session.has_guest() && !session.working(), "{name}: between two calls");
+            stop(&session);
+            assert!(!session.has_guest(), "{name}");
+            assert!(!session.halt(), "{name}: nobody is left to stop");
+            let key = allow(&session);
+            assert!(!answer(&session, &mut door, 7, &look()).is_error, "{name}");
+            assert!(key.is_finished() || { key.join().unwrap(); true }, "{name}: it was asked again");
+        }
     }
 
     #[test]

@@ -54,6 +54,8 @@ pub(in crate::aether) struct State {
     /// The session that is still opening, so that a stop reaches it too.
     opening: Mutex<Option<Arc<Bell>>>,
     start: Mutex<Option<Start>>,
+    /// The last message the user did not want for the desktop. Sent again, it is for the chat.
+    declined: Mutex<Option<String>>,
     /// The model of the tests, which have no key of any.
     #[cfg(test)]
     brain: Mutex<Option<Arc<dyn aether_desktop::driver::Brain>>>,
@@ -87,6 +89,8 @@ pub(super) struct Request {
     minutes: u32,
     /// It was said, not typed: so are the answers.
     voice: bool,
+    /// The message this was understood from, when nobody but `intent` said that it was for the desktop.
+    guessed: Option<String>,
 }
 
 impl Request {
@@ -118,7 +122,7 @@ fn short(text: &str, chars: usize) -> String {
 /// What `/computer …` asks for. A goal is anything of two words or more that is not one of the command's own: «para» stops, and
 /// «para la música» is something to do.
 #[derive(Debug, PartialEq, Eq)]
-enum Words<'a> { Window, Status, Off, On(Option<u32>), Pause, Resume, Stop, Motor(&'a str), Connect(&'a str), Goal(&'a str), Unknown }
+enum Words<'a> { Window, Status, Off, On(Option<u32>), BadTime, Pause, Resume, Stop, Motor(&'a str), Connect(&'a str), Goal(&'a str), Unknown }
 
 impl<'a> Words<'a> {
     fn of(arg: &'a str) -> Self {
@@ -130,8 +134,8 @@ impl<'a> Words<'a> {
             ("window" | "allow" | "models" | "model", _) => Self::Window,
             ("" | "status" | "estado", 0) => Self::Status,
             ("off" | "apaga" | "apagar" | "cierra" | "cerrar", 0) => Self::Off,
-            ("on" | "activa" | "activar", 0) => Self::On(Some(MINUTES)),
-            ("on", _) => Self::On(minutes(rest)),
+            ("on" | "activa" | "activar", 0) => Self::On(None),
+            ("on", _) => minutes(rest).map_or(Self::BadTime, |minutes| Self::On(Some(minutes))),
             ("pausa" | "pause", 0) => Self::Pause,
             ("sigue" | "continua" | "resume", 0) => Self::Resume,
             ("para" | "stop" | "detente", 0) => Self::Stop,
@@ -208,9 +212,9 @@ impl Aether {
                 self.computer.revoke();
                 "Control del escritorio cerrado.".into()
             }
-            Words::On(None) => format!("El tiempo va de 1 minuto a {MAX_MINUTES}: /computer on 45m."),
-            Words::On(Some(_)) if session.is_some() => { self.with_pilot(|s| s.listen_and_say()) }
-            Words::On(Some(minutes)) => self.pilot_request(Request { goal: None, minutes, voice: false }),
+            Words::BadTime => format!("El tiempo va de 1 minuto a {MAX_MINUTES}: /computer on 45m."),
+            Words::On(minutes) if session.is_some() => self.with_pilot(|s| s.open_again(minutes.map(|m| Duration::from_secs(u64::from(m) * 60)))),
+            Words::On(minutes) => self.pilot_request(Request { goal: None, minutes: minutes.unwrap_or(MINUTES), voice: false, guessed: None }),
             Words::Pause => self.with_pilot(|s| { s.pause(); "En pausa. /computer sigue continúa.".into() }),
             Words::Resume => self.with_pilot(|s| { s.resume(); "Sigo.".into() }),
             Words::Stop => self.with_pilot(|s| if s.halt() { "Deteniendo…".into() } else { "No estaba haciendo nada.".into() }),
@@ -221,7 +225,7 @@ impl Aether {
             Words::Connect(_) => "El control del escritorio necesita Windows.".into(),
             Words::Goal(goal) => match session {
                 Some(session) => { self.pilot_record(goal); session.hear(goal, false); String::new() }
-                None => self.pilot_request(Request { goal: Some(goal.to_owned()), minutes: MINUTES, voice: false }),
+                None => self.pilot_request(Request { goal: Some(goal.to_owned()), minutes: MINUTES, voice: false, guessed: None }),
             },
             Words::Unknown => USAGE.into(),
         })
@@ -253,7 +257,7 @@ impl Aether {
         if let Some(session) = self.pilot.live() {
             return Ok(match &request.goal {
                 Some(goal) => { session.hear(goal, request.voice); "Voy.".into() }
-                None => session.listen_and_say(),
+                None => session.open_again(None),
             });
         }
         let engine = self.me.get().cloned().unwrap_or_default();
@@ -289,7 +293,9 @@ impl Aether {
                     body.end();
                     return;
                 }
-                let session = Session::new(bell, body, brain.ok(), Duration::from_secs(u64::from(request.minutes) * 60), request.goal.is_none(), notifier(engine.clone()), ledger);
+                // Without a model that sees, the desktop is for other agents and the chat goes on being the chat.
+                let direct = request.goal.is_none() && brain.is_ok();
+                let session = Session::new(bell, body, brain.ok(), Duration::from_secs(u64::from(request.minutes) * 60), direct, notifier(engine.clone()), ledger);
                 *lock(&state.live) = Some(session.clone());
                 session
             };
@@ -326,15 +332,22 @@ impl Aether {
                 Answer::Yes | Answer::Phrase if voice => session.say("Eso solo se confirma con el teclado: Ctrl+Alt+Enter."),
                 Answer::Yes | Answer::Phrase => session.control().decide(true),
                 Answer::No => session.control().decide(false),
+                // Another agent waits at the door, and this is not about it: a no for that one, and the words go where they were going.
+                Answer::Other if session.entering() => {
+                    let mine = session.listens_to_user();
+                    if mine { self.pilot_record(text); session.hear(text, voice); }
+                    session.control().decide(false);
+                    return mine;
+                }
                 // Something else instead of a yes is a no, and a correction.
                 Answer::Other => { session.control().decide(false); self.pilot_record(text); session.hear(text, voice); }
             }
             return true;
         }
-        if !session.listens() {
-            // Between tasks the chat is the chat, except for one more thing of the same kind: it was already allowed.
-            if intent::of(text, &|name| session.installed(name)) != Some(intent::Wish::Do) { return false; }
-        } else if crate::voice::text::urgent(text).is_some_and(|urgent| self.pilot_urgent(urgent)) { return true; }
+        if (session.listens() || session.has_guest()) && crate::voice::text::urgent(text).is_some_and(|urgent| self.pilot_urgent(urgent)) { return true; }
+        // Between tasks the chat is the chat, except for one more thing that can only be for the desktop: it was already
+        // allowed. What only seems to be gets its card (`pilot_chat`).
+        if !session.listens() && !(session.sees() && intent::of(text, &|name| session.installed(name)) == Some(intent::Wish::Do { sure: true })) { return false; }
         self.pilot_record(text);
         session.hear(text, voice);
         true
@@ -347,7 +360,7 @@ impl Aether {
         let Some(session) = self.pilot.live() else { return false };
         match urgent {
             Urgent::Stop => { session.halt(); true }
-            Urgent::Pause => { if session.working() { session.pause(); } true }
+            Urgent::Pause => { if session.working() || session.has_guest() { session.pause(); } true }
             Urgent::Resume => { let paused = session.control().paused(); session.resume(); paused }
         }
     }
@@ -381,7 +394,7 @@ impl Aether {
         let goal = call.text("goal");
         let goal = goal.trim();
         if goal.is_empty() || goal.chars().count() > GOAL_CHARS { return self.refuse(TOOL, "falta decir qué hacer, o es demasiado largo"); }
-        let request = Request { goal: Some(goal.to_owned()), minutes: MINUTES, voice: false };
+        let request = Request { goal: Some(goal.to_owned()), minutes: MINUTES, voice: false, guessed: None };
         if let Err(why) = self.pilot_check(&request, true) { return self.refuse(TOOL, &why); }
         self.ask_op(Op::Pilot(Box::new(request)), vec![])
     }
@@ -389,20 +402,40 @@ impl Aether {
     /// An ordinary message that asks for the desktop: the card at once, without waiting for a model. `None` leaves it to the chat.
     pub(super) fn pilot_chat(&self, text: &str, voice: bool) -> Option<String> {
         if !cfg!(windows) { return None; }
-        let goal = match intent::of(text, &installed)? {
+        let wish = intent::of(text, &installed)?;
+        let text = text.trim();
+        // Not for the desktop: the user already said so.
+        if lock(&self.pilot.declined).take_if(|declined| declined.as_str() == text).is_some() { return None; }
+        let goal = match wish {
             intent::Wish::Open => None,
-            intent::Wish::Do => Some(text.trim().to_owned()),
+            // In plan mode nothing is done, and a plan can well be about this.
+            intent::Wish::Do { .. } if self.plan_mode() => return None,
+            intent::Wish::Do { .. } => Some(text.to_owned()),
         };
-        let request = Request { goal, minutes: MINUTES, voice };
-        if let Err(why) = self.pilot_check(&request, true) { return Some(format!("No puedo usar tu computador ahora: {}.", why.trim_end_matches('.'))); }
+        let request = Request { goal, minutes: MINUTES, voice, guessed: Some(text.to_owned()) };
+        if let Err(why) = self.pilot_check(&request, true) {
+            let again = self.pilot_declined(&request).unwrap_or_default();
+            return Some(format!("No puedo usar tu computador ahora: {}. {again}", why.trim_end_matches('.')).trim_end().to_owned());
+        }
         match self.ask_op(Op::Pilot(Box::new(request)), vec![]) {
             ToolOutcome::Ask(question) => Some(question),
             ToolOutcome::Result(why) => Some(why),
         }
     }
 
+    /// The user said no to a card nobody asked for: the same message, sent again, is for the chat. What to tell them about it.
+    pub(super) fn pilot_declined(&self, request: &Request) -> Option<&'static str> {
+        let guessed = request.guessed.clone()?;
+        *lock(&self.pilot.declined) = Some(guessed);
+        Some("Si era para el chat, envíalo otra vez.")
+    }
+
+    /// Whether this conversation is one that is kept.
+    fn pilot_keeps(&self) -> bool { self.thread.portable.saves_transcript(&self.assistant.engine_snapshot()) }
+
     /// The user's words stay in the conversation, so the chat knows later what was asked.
     fn pilot_record(&self, text: &str) {
+        if !self.pilot_keeps() { return; }
         if let Some(memory) = self.assistant.memory() {
             let _ = record_turn(&memory, self.conversation_key().as_ref(), "user", &clean(text, GOAL_CHARS), crate::collector::now_ms());
         }
@@ -410,7 +443,7 @@ impl Aether {
 
     fn pilot_say(&self, text: &str) {
         let conversation = self.conversation_key();
-        if let Some(memory) = self.assistant.memory() { let _ = record_turn(&memory, conversation.as_ref(), "aether", text, crate::collector::now_ms()); }
+        if let Some(memory) = self.assistant.memory().filter(|_| self.pilot_keeps()) { let _ = record_turn(&memory, conversation.as_ref(), "aether", text, crate::collector::now_ms()); }
         Self::emit_background_notice(&self.me.get().cloned().unwrap_or_default(), &self.sink, conversation.as_deref(), text.to_owned());
     }
 }

@@ -92,8 +92,8 @@ fn until(what: &str, done: impl Fn() -> bool) {
 #[test]
 fn a_command_of_two_words_is_something_to_do_and_a_lone_word_is_an_order() {
     for (words, meaning) in [
-        ("", Words::Status), ("off", Words::Off), ("on", Words::On(Some(MINUTES))), ("on 45m", Words::On(Some(45))), ("on 2h", Words::On(Some(120))),
-        ("on 0", Words::On(None)), ("on 9h", Words::On(None)), ("para", Words::Stop), ("para la música", Words::Goal("para la música")),
+        ("", Words::Status), ("off", Words::Off), ("on", Words::On(None)), ("on 45m", Words::On(Some(45))), ("on 2h", Words::On(Some(120))),
+        ("on 0", Words::BadTime), ("on 9h", Words::BadTime), ("on mañana", Words::BadTime), ("para", Words::Stop), ("para la música", Words::Goal("para la música")),
         ("Pausa", Words::Pause), ("motor haiku", Words::Motor("haiku")), ("connect codex", Words::Connect("codex")),
         ("conecta el bluetooth", Words::Goal("conecta el bluetooth")), ("abrir spotify", Words::Goal("abrir spotify")), ("spotify", Words::Unknown),
         ("window pick actions", Words::Window), ("models", Words::Window), ("model opus", Words::Window), ("allow 1234", Words::Window),
@@ -184,7 +184,7 @@ fn opened(fake: &Fake) -> Build2 {
 #[test]
 fn only_the_user_opens_it_never_in_plan_mode_and_only_once() {
     let b = build(vec![], AutonomySettings::default());
-    assert!(b.aether().run_op(&Op::Pilot(Box::new(Request { goal: None, minutes: 5, voice: false })), false).is_err(), "never without the user's yes");
+    assert!(b.aether().run_op(&Op::Pilot(Box::new(Request { goal: None, minutes: 5, voice: false, guessed: None })), false).is_err(), "never without the user's yes");
     assert!(!b.aether().pilot_live());
     b.aether().set_plan_mode(true);
     assert_eq!(b.aether().pilot_command("on").as_deref(), Some(PLAN));
@@ -268,7 +268,7 @@ fn cards(b: &Build2) -> usize { b.sent().iter().filter(|e| matches!(e, AetherEve
 #[test]
 fn asked_in_ones_own_words_it_shows_a_card_and_an_okey_starts_it() {
     let fake = Fake::default();
-    let script = Script::new(&["click 500 500\ndone Suena tu lista.\n", "done Suena tu lista.\n"]);
+    let script = Script::new(&["click 500 500\n", "done Suena tu lista.\n"]);
     let b = ready(&fake, &script);
     let asked = b.aether().say("abre spotify y pon mi lista de favoritos").unwrap().reply;
     assert!(asked.contains("controlar tu ratón y tu teclado") && asked.contains("mi lista de favoritos"), "{asked}");
@@ -288,14 +288,74 @@ fn asked_in_ones_own_words_it_shows_a_card_and_an_okey_starts_it() {
 }
 
 #[test]
-fn a_no_to_the_card_leaves_the_desktop_alone() {
+fn a_no_to_the_card_leaves_the_desktop_alone_and_the_same_words_again_are_for_the_chat() {
     let (fake, script) = (Fake::default(), Script::new(&[]));
     let b = ready(&fake, &script);
-    b.aether().say("usa mi computador para ordenar las fotos").unwrap();
+    let words = "usa mi computador para ordenar las fotos";
+    b.aether().say(words).unwrap();
     assert_eq!(cards(&b), 1);
-    b.aether().say("no").unwrap();
+    assert_eq!(b.aether().say("no").unwrap().reply, "Cancelado. Si era para el chat, envíalo otra vez.");
     std::thread::sleep(Duration::from_millis(100));
     assert!(!b.aether().pilot_live() && lock(&script.asked).is_empty());
+    assert_eq!(b.aether().pilot_chat(words, false), None, "for the chat's model");
+    assert!(b.aether().pilot_chat(words, false).is_some(), "only once: later it can be for the desktop again");
+}
+
+#[test]
+fn a_task_does_not_make_the_next_message_an_order_unless_it_can_be_nothing_else() {
+    let (fake, script) = (Fake::default(), Script::new(&["done Listo.\n"]));
+    let b = ready(&fake, &script);
+    b.aether().say("abre spotify").unwrap();
+    b.aether().say("okey").unwrap();
+    until("the task ends", || lock(&script.asked).len() == 1 && !b.aether().pilot_working());
+    for text in ["haz scroll infinito en la lista", "arregla el bug al usar el mouse en la tabla", "manda los datos a discord"] {
+        assert!(!b.aether().pilot_hears(text, false), "{text}");
+    }
+    assert!(!b.aether().pilot_working() && lock(&script.asked).len() == 1);
+    // It may be for the desktop: it asks.
+    b.aether().say("mandale un mensaje a Ana por whatsapp").unwrap();
+    assert_eq!(cards(&b), 2);
+}
+
+#[test]
+fn without_a_model_that_sees_it_is_for_the_agents_and_the_chat_goes_on() {
+    let b = opened(&Fake::default());
+    let session = b.aether().pilot.live().unwrap();
+    assert!(!session.listens());
+    for text in ["cómo va la misión", "abre spotify", "para"] { assert!(!b.aether().pilot_hears(text, false), "{text}"); }
+    assert!(!session.working());
+    let said = b.aether().pilot_command("on").unwrap();
+    assert!(said.contains("agentes conectados") && !session.listens(), "{said}");
+}
+
+#[test]
+fn the_user_can_give_an_open_session_another_time() {
+    let b = opened(&Fake::default());
+    let session = b.aether().pilot.live().unwrap();
+    assert!(session.left() <= Duration::from_secs(5 * 60));
+    assert!(b.aether().pilot_command("on").unwrap().contains("Ya está abierto: quedan 5 min"));
+    assert!(b.aether().pilot_command("on 1h").unwrap().contains("quedan 60 min"));
+    assert!(session.left() > Duration::from_secs(59 * 60));
+    assert!(b.aether().pilot_command("on 9h").unwrap().contains("de 1 minuto a 120"), "a time that cannot be is said");
+    assert!(session.left() > Duration::from_secs(59 * 60));
+}
+
+#[test]
+fn what_the_user_says_while_an_agent_waits_at_the_door_is_not_lost_nor_a_yes() {
+    let b = opened(&Fake::default());
+    let session = b.aether().pilot.live().unwrap();
+    let door = |session: &Arc<Session>| { let session = session.clone(); std::thread::spawn(move || session.admit("Dejar que «codex» entre", Duration::from_secs(10))) };
+    let asked = door(&session);
+    until("it asks", || session.control().reviewing());
+    assert!(!b.aether().pilot_hears("cómo va la misión de ayer", false), "that is for the chat");
+    assert!(!asked.join().unwrap() && !session.has_guest());
+    let asked = door(&session);
+    until("it asks again", || session.control().reviewing());
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(b.aether().pilot_hears("sí", false));
+    assert!(asked.join().unwrap() && session.has_guest());
+    assert!(b.aether().pilot_hears("para", false), "a stop reaches an agent that is only thinking");
+    assert!(!session.has_guest());
 }
 
 #[test]
@@ -336,7 +396,7 @@ fn a_request_that_cannot_start_says_why_instead_of_asking() {
 
 #[test]
 fn the_audit_of_a_session_says_nothing_of_what_was_asked() {
-    let request = Request { goal: Some("escribe hola a Ana".into()), minutes: 5, voice: false };
+    let request = Request { goal: Some("escribe hola a Ana".into()), minutes: 5, voice: false, guessed: None };
     assert_eq!(request.audit_payload(), r#"{"minutes":5,"task":true}"#);
     let parts = request.parts();
     assert!(parts.iter().any(|p| p.text.contains("escribe hola a Ana")), "the user reads it before the yes");

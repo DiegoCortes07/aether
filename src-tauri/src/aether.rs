@@ -3142,6 +3142,7 @@ impl Aether {
                     Pending::Op { op: Op::ScheduleIntegration(s), .. } if self.scheduled.waiting().iter().any(|x| x.id == s.id) => {
                         "De acuerdo. Sigue en espera: te preguntaré cuando esté lista.".to_owned()
                     }
+                    Pending::Op { op: Op::Pilot(p), .. } => format!("Cancelado. {}", self.pilot_declined(p).unwrap_or("No hice nada.")),
                     _ => "Cancelado. No hice nada.".to_owned(),
                 }
             }

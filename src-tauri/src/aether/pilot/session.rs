@@ -5,7 +5,7 @@ use aether_desktop::driver::{self, Brain, End, Event, Limits, Trouble};
 use aether_desktop::{Act, Desk, Hud, Look, Point, Signal, Status};
 use crate::persistence::AuditEntry;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -55,11 +55,15 @@ impl Body for aether_desktop::client::Worker {
 pub(super) struct Bell {
     pub(super) control: Control,
     talk: AtomicBool,
+    /// Every stop of the user, whatever was going on. Another agent is let in until the next one.
+    stops: AtomicU64,
 }
 
 impl Bell {
     pub(super) fn hear(&self, signal: Signal) {
-        if signal == Signal::Talk { self.talk.store(true, Ordering::SeqCst); } else { self.control.signal(signal); }
+        if signal == Signal::Talk { self.talk.store(true, Ordering::SeqCst); return; }
+        if signal == Signal::Halt { self.stops.fetch_add(1, Ordering::SeqCst); }
+        self.control.signal(signal);
     }
 }
 
@@ -72,6 +76,10 @@ struct View {
     doing: String,
     /// Waiting for the user: a question, or their key for something delicate.
     asking: bool,
+    /// What it waits for is whether another agent may come in.
+    entering: bool,
+    /// Another agent was let in, and how many stops there had been by then: one more and it is out.
+    guest: Option<u64>,
     held: bool,
     acts: u32,
     used: Instant,
@@ -93,7 +101,7 @@ pub(crate) struct Session {
     bell: Arc<Bell>,
     body: Box<dyn Body>,
     brain: Option<Arc<dyn Brain>>,
-    until: Instant,
+    until: Mutex<Instant>,
     /// Opened to talk to the desktop («/computer on»): everything the user says is for it. A session opened for one task
     /// leaves the chat to the chat as soon as the task ends.
     direct: AtomicBool,
@@ -109,8 +117,8 @@ pub(crate) struct Session {
 impl Session {
     pub(super) fn new(bell: Arc<Bell>, body: Box<dyn Body>, brain: Option<Arc<dyn Brain>>, life: Duration, direct: bool, notify: Notify, ledger: Option<mpsc::Sender<AuditEntry>>) -> Arc<Self> {
         let now = Instant::now();
-        let view = View { busy: None, doing: String::new(), asking: false, held: false, acts: 0, used: now, last: VecDeque::new(), before: VecDeque::new(), first_line: Vec::new(), voice: false, speech: Vec::new() };
-        let session = Arc::new(Self { bell, body, brain, until: now + life, direct: AtomicBool::new(direct), aloud: AtomicBool::new(false), view: Mutex::new(view), notify, ledger, me: OnceLock::new() });
+        let view = View { busy: None, doing: String::new(), asking: false, entering: false, guest: None, held: false, acts: 0, used: now, last: VecDeque::new(), before: VecDeque::new(), first_line: Vec::new(), voice: false, speech: Vec::new() };
+        let session = Arc::new(Self { bell, body, brain, until: Mutex::new(now + life), direct: AtomicBool::new(direct), aloud: AtomicBool::new(false), view: Mutex::new(view), notify, ledger, me: OnceLock::new() });
         let _ = session.me.set(Arc::downgrade(&session));
         session.body.hud(&Hud::Idle);
         session
@@ -118,8 +126,11 @@ impl Session {
 
     fn view(&self) -> MutexGuard<'_, View> { self.view.lock().unwrap_or_else(|e| e.into_inner()) }
     pub(super) fn control(&self) -> &Control { &self.bell.control }
+    #[cfg(test)]
+    pub(super) fn bell(&self) -> &Bell { &self.bell }
     pub(super) fn desk(&self) -> &dyn Desk { &*self.body }
-    pub(super) fn left(&self) -> Duration { self.until.saturating_duration_since(Instant::now()) }
+    pub(super) fn until(&self) -> Instant { *self.until.lock().unwrap_or_else(|e| e.into_inner()) }
+    pub(super) fn left(&self) -> Duration { self.until().saturating_duration_since(Instant::now()) }
     pub(super) fn live(&self) -> bool { self.control().stopped() != Some(Stop::Killed) && !self.left().is_zero() }
     /// Whether the user pressed the talk keys since the last time it was asked.
     pub(super) fn take_talk(&self) -> bool { self.bell.talk.swap(false, Ordering::SeqCst) }
@@ -133,12 +144,21 @@ impl Session {
     pub(super) fn working(&self) -> bool { self.view().busy.is_some() }
     /// Whether what the user says now is for the desktop.
     pub(super) fn listens(&self) -> bool { self.direct.load(Ordering::SeqCst) || self.working() }
+    /// The same while an agent that wants to come in keeps the hands busy: then only what was said before it counts.
+    pub(super) fn listens_to_user(&self) -> bool { self.direct.load(Ordering::SeqCst) }
     /// The same, when the user talks to it: only then does the microphone stay open. Typing never opens it.
     pub(super) fn listens_aloud(&self) -> bool { self.listens() && self.aloud.load(Ordering::SeqCst) }
-    /// From now on everything the user says is for the desktop.
-    pub(super) fn listen_and_say(&self) -> String {
+    /// Whether it has a model of its own that looks at the screen.
+    pub(super) fn sees(&self) -> bool { self.brain.is_some() }
+    /// Asked to open again: it stays as it is, or for the time the user says now. With a model that sees, everything the user
+    /// says from here on is for the desktop.
+    pub(super) fn open_again(&self, time: Option<Duration>) -> String {
+        if let Some(time) = time { *self.until.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() + time; }
+        let left = self.left().as_secs().div_ceil(60);
+        let open = if time.is_some() { format!("Listo: quedan {left} min.") } else { format!("Ya está abierto: quedan {left} min.") };
+        if !self.sees() { return format!("{open} Es para los agentes conectados: no hay un modelo con visión listo para mí (/computer motor)."); }
         self.direct.store(true, Ordering::SeqCst);
-        "Ya está abierto. Lo que escribas o digas aquí es para el escritorio hasta que escribas /computer off.".into()
+        format!("{open} Lo que escribas o digas aquí es para el escritorio hasta que escribas /computer off.")
     }
     pub(super) fn installed(&self, name: &str) -> bool { self.body.installed(name) }
 
@@ -177,10 +197,11 @@ impl Session {
             if !self.body.alive() { return Some("El control del escritorio se cerró por un fallo."); }
             if self.left().is_zero() { return Some("Terminó el tiempo del control del escritorio."); }
             let v = self.view();
-            let direct = self.direct.load(Ordering::SeqCst);
-            if v.busy.is_none() && v.used.elapsed() >= if direct { IDLE } else { AFTER_TASK } {
+            // Without a model of its own it was opened for other agents, which take their time.
+            let long = self.direct.load(Ordering::SeqCst) || !self.sees();
+            if v.busy.is_none() && v.used.elapsed() >= if long { IDLE } else { AFTER_TASK } {
                 // The user of a single task already knows that it ended.
-                return direct.then_some("Cerré el control del escritorio: llevaba 10 minutos sin usarse.");
+                return long.then_some("Cerré el control del escritorio: llevaba 10 minutos sin usarse.");
             }
         }
     }
@@ -192,13 +213,22 @@ impl Session {
         self.body.end();
     }
 
-    /// Stops what is being done and keeps the session open. False when nothing was.
+    /// Stops what is being done and keeps the session open. Another agent that was let in is out, also while its model only
+    /// thinks: its next call has to be allowed again. False when there was nothing to stop.
     pub(super) fn halt(&self) -> bool {
-        if !self.working() { return false; }
+        let guest = self.has_guest();
+        self.bell.stops.fetch_add(1, Ordering::SeqCst);
+        if !self.working() { return guest; }
         self.control().stop(Stop::Halted);
         self.body.abandon();
         true
     }
+
+    pub(super) fn stops(&self) -> u64 { self.bell.stops.load(Ordering::SeqCst) }
+    /// Whether another agent may still use the desktop without asking.
+    pub(super) fn has_guest(&self) -> bool { self.view().guest == Some(self.stops()) }
+    /// Whether the question on screen is about letting another agent in.
+    pub(super) fn entering(&self) -> bool { self.view().entering }
 
     pub(super) fn pause(&self) { self.control().pause(); self.body.abandon(); }
     pub(super) fn resume(&self) { self.control().resume(); }
@@ -210,10 +240,11 @@ impl Session {
         v.used = Instant::now();
         v.voice = voice;
         if v.busy.is_some() {
-            drop(v);
-            // Whoever speaks to a paused agent wants it to go on.
+            // Whoever speaks to a paused agent wants it to go on. Under the lock of the view: a task that ends right now either
+            // finds these words or is over, and then they begin another.
             self.resume();
             self.control().say(words);
+            drop(v);
             self.body.abandon();
             return;
         }
@@ -273,7 +304,8 @@ impl Session {
     }
 
     pub(super) fn limits(&self, time: Duration) -> Limits {
-        Limits { until: self.until.min(Instant::now() + time), acts: ACTS, requests: REQUESTS, review: REVIEW, answer: ANSWER }
+        // Not beyond the task: the end of the session, which the user can move, stops everything by itself (`keep`).
+        Limits { until: Instant::now() + time, acts: ACTS, requests: REQUESTS, review: REVIEW, answer: ANSWER }
     }
 
     fn with_before(&self, goal: &str) -> String {
@@ -373,6 +405,17 @@ impl Session {
         v.used = Instant::now();
         v.voice = false;
         Ok(Lent(self))
+    }
+
+    /// Asks whether another agent may come in. It may until the next stop of the user, whatever that one stops.
+    pub(super) fn admit(&self, question: &str, limit: Duration) -> bool {
+        let stops = self.stops();
+        self.view().entering = true;
+        let allowed = self.ask(question, limit) && self.stops() == stops;
+        let mut v = self.view();
+        v.entering = false;
+        if allowed { v.guest = Some(stops); }
+        allowed
     }
 
     /// Asks the user with the keys of the session. No answer is a no.
