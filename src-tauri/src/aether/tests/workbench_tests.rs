@@ -620,7 +620,9 @@ fn pause_and_cancel_act_at_once_and_resume_asks() {
 fn the_read_only_tools_are_in_the_plan_mode_list_and_the_others_are_not() {
     for read in ["workbench_status", "workbench_report"] { assert!(READ_ONLY_TOOLS.contains(&read), "{read}"); }
     for acting in ["workbench_start", "workbench_limits", "workbench_resume", "workbench_pause", "workbench_cancel"] { assert!(!READ_ONLY_TOOLS.contains(&acting), "{acting}"); }
-    assert_eq!(READ_ONLY_TOOLS.len(), 44);
+    assert!(READ_ONLY_TOOLS.contains(&"agent_integration_status"));
+    assert!(!READ_ONLY_TOOLS.contains(&"integrate_agent_projects"));
+    assert_eq!(READ_ONLY_TOOLS.len(), 45);
 }
 
 #[test]
