@@ -34,6 +34,10 @@ const CONSOLE_CLASSES: &[&str] = &["consolewindowclass", "cascadia_hosting_windo
 /// Where Enter sends what was written.
 const MESSENGERS: &[&str] = &["whatsapp", "telegram", "signal", "slack", "discord", "teams", "msteams", "outlook", "olk", "thunderbird", "messenger", "skype", "zoom"];
 /// Boxes of Windows that run what is typed in them.
+const BROWSERS: &[&str] = &["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc"];
+const MAIL: &[&str] = &["outlook", "olk", "hxoutlook", "thunderbird"];
+/// What the Delete key takes away here comes back with an undo, and it is a key of every minute.
+const EDITORS: &[&str] = &["excel", "winword", "powerpnt", "onenote", "photoshop", "illustrator", "figma", "mspaint"];
 const LAUNCHERS: &[&str] = &["explorer", "searchhost", "searchapp", "startmenuexperiencehost"];
 
 /// The executable's name as it is compared: no extension, no spaces, hyphens or underscores.
@@ -165,6 +169,26 @@ fn purpose(element: Option<&Element>) -> Option<Purpose> {
     })
 }
 
+/// Whether the Delete key would throw away something that is kept, and not a letter: a file, a mail, a row.
+fn deletes(element: Option<&Element>, process: &str) -> bool {
+    if process == "explorer" { return true; }
+    if CALCULATORS.contains(&process) || EDITORS.contains(&process) { return false; }
+    match element.map(|e| compact(&e.kind)).unwrap_or_default().as_str() {
+        "edit" | "combobox" | "spinner" => false,
+        "listitem" | "treeitem" | "dataitem" | "list" | "tree" | "table" | "datagrid" => true,
+        // The page itself has the focus, and what is selected in it can be a file or a mail.
+        "document" => BROWSERS.contains(&process) || MAIL.contains(&process),
+        _ => MAIL.contains(&process),
+    }
+}
+
+/// Whether what is dropped on this control goes to the bin.
+fn is_bin(element: &Element) -> bool {
+    let words = words(&element.name);
+    let words: Vec<&str> = words.iter().map(String::as_str).filter(|w| !ARTICLES.contains(w)).collect();
+    words.len() <= 6 && (words.iter().any(|w| matches!(*w, "papelera" | "trash" | "eliminados" | "basura")) || ["recycle bin", "deleted items"].iter().any(|p| has(&words, p)) || words == ["bin"])
+}
+
 /// Whether Enter would send something here. `typed`: text was written before it.
 fn sends(scene: &Scene, process: &str, typed: bool) -> bool {
     match purpose(scene.element.as_ref()) {
@@ -237,7 +261,7 @@ fn has_command(text: &str) -> bool {
     plain(text).split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&' | '|' | '(' | ')')).any(|word| {
         let name = word.rsplit(['\\', '/']).next().unwrap_or_default();
         word.starts_with("\\\\") || word.starts_with("//")
-            || ["powershell", "pwsh", "cmd", "wscript", "cscript", "mshta", "rundll32", "regsvr32"].contains(&name)
+            || ["powershell", "pwsh", "cmd", "wscript", "cscript", "mshta", "rundll32", "regsvr32", "wsl", "bash", "curl", "msiexec", "certutil", "bitsadmin", "schtasks"].contains(&name)
             || [".exe", ".bat", ".cmd", ".ps1", ".vbs", ".msi"].iter().any(|end| name.ends_with(end))
     })
 }
@@ -309,10 +333,13 @@ fn review(act: &Act<Point>, scene: &Scene) -> Option<String> {
             // Shift+Enter only begins another line.
             Key::Enter if (*ctrl || !shift) && sends(scene, &family, scene.typed) => Some(format!("pulsar Enter {}", place(element, process, ""))),
             Key::Delete if family == "explorer" && !ctrl => Some(if *shift { "eliminar para siempre lo seleccionado en el Explorador de archivos" } else { "eliminar lo seleccionado en el Explorador de archivos" }.into()),
+            Key::Delete if !ctrl && deletes(element, &family) => Some(format!("eliminar lo seleccionado en {}", application(process))),
+            Key::Char('d') if *ctrl && MAIL.contains(&family.as_str()) => Some(format!("eliminar lo seleccionado en {}", application(process))),
             // The same, by its other name.
             Key::Char('d') if family == "explorer" && *ctrl => Some("eliminar lo seleccionado en el Explorador de archivos".into()),
             _ => None,
         },
+        Act::Drag { .. } => element.filter(|e| is_bin(e)).map(|e| format!("soltar lo arrastrado en {}", quoted(&e.name))),
         Act::Type { text } => {
             if LAUNCHERS.contains(&family.as_str()) && has_command(text) { return Some(format!("escribir en {} algo que parece un comando", application(process))); }
             if text.contains(['\n', ' ']) && element.is_some_and(|e| shape(&e.kind) == Some(Shape::Button)) { if let Some(what) = pressed() { return Some(what); } }
@@ -323,6 +350,9 @@ fn review(act: &Act<Point>, scene: &Scene) -> Option<String> {
         _ => None,
     }
 }
+
+/// The windows of the Start menu: it is one place for the user and several for Windows.
+pub fn start_menu(process: &str) -> bool { matches!(family(process).as_str(), "searchhost" | "searchapp" | "startmenuexperiencehost" | "shellexperiencehost") }
 
 pub fn judge(act: &Act<Point>, scene: &Scene) -> Verdict {
     // They land on no window: they choose one.
@@ -352,6 +382,27 @@ mod tests {
     fn reviewed(act: &Act<Point>, scene: &Scene) -> bool { matches!(judge(act, scene), Verdict::Review(_)) }
     fn allowed(act: &Act<Point>, scene: &Scene) -> bool { judge(act, scene) == Verdict::Allow }
     fn pressing(process: &str, kind: &str, name: &str) -> Verdict { judge(&click(Button::Left), &scene(process, control(kind, name), false)) }
+
+    #[test]
+    fn the_delete_key_asks_when_it_throws_something_away() {
+        for (process, kind) in [("olk.exe", "list item"), ("outlook.exe", "table"), ("outlook.exe", ""), ("chrome.exe", "document"), ("msedge.exe", "list item"), ("code.exe", "tree item"), ("explorer.exe", "list item"), ("photos.exe", "list item")] {
+            for act in [key(Key::Delete), chord(false, false, true, false, Key::Delete)] { assert!(reviewed(&act, &scene(process, control(kind, "Factura"), false)), "{process} {kind}"); }
+        }
+        assert!(reviewed(&chord(true, false, false, false, Key::Char('d')), &scene("outlook.exe", control("list item", "Factura"), false)));
+        for (process, kind) in [("chrome.exe", "edit"), ("olk.exe", "edit"), ("notepad.exe", "document"), ("excel.exe", "data item"), ("winword.exe", "document"), ("whatsapp.exe", "edit"), ("calculatorapp.exe", "list item")] {
+            assert!(allowed(&key(Key::Delete), &scene(process, control(kind, "x"), false)), "{process} {kind}");
+        }
+    }
+
+    #[test]
+    fn a_drag_is_judged_where_it_lets_go() {
+        let drag = Act::Drag { path: vec![AT, Point { x: 8, y: 8 }] };
+        for name in ["Papelera de reciclaje", "Recycle Bin", "Papelera", "Trash", "Elementos eliminados", "Bin"] {
+            for process in ["explorer.exe", "olk.exe", "chrome.exe"] { assert!(reviewed(&drag, &scene(process, control("list item", name), false)), "{process} {name}"); }
+        }
+        for name in ["Documentos", "Archivo", "Bandeja de entrada", "binario.txt", ""] { assert!(allowed(&drag, &scene("explorer.exe", control("list item", name), false)), "{name}"); }
+        for process in ["windowsterminal.exe", "keepass.exe"] { assert!(refused(&drag, &scene(process, control("list item", "x"), false)), "{process}"); }
+    }
 
     #[test]
     fn a_calculator_clears_its_screen_without_asking() {

@@ -9,7 +9,7 @@
 use crate::diff::{self, Patience, Phase, Settle, Thumb};
 use crate::risk::{self, Scene, Verdict};
 use crate::win::{apps, capture, element, hook, input, overlay};
-use crate::{Act, Frame, Hud, Key, Look, Monitor, Outcome, Point, Rect, Signal, Status, View, Window};
+use crate::{Act, Element, Frame, Hud, Key, Look, Monitor, Outcome, Point, Rect, Signal, Status, View, Window};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,6 +26,8 @@ const SAMPLE: Duration = Duration::from_millis(16);
 const SLICES: Duration = Duration::from_millis(120);
 /// How long a program may take to show its first window.
 const APPEAR: Duration = Duration::from_secs(7);
+/// How long a Tab may take to move the focus.
+const FOLLOW: Duration = Duration::from_millis(120);
 const NEVER: u8 = 0;
 
 #[derive(Serialize, Deserialize)]
@@ -236,8 +238,37 @@ fn patience<P>(act: &Act<P>) -> Patience {
     }
 }
 
-/// The act the user was asked about, so that their yes is for that one and no other.
-struct Asked { act: Act<Point>, question: String }
+/// The act the user was asked about, so that their yes is for that one and no other, and how many of its pieces were done by
+/// then: they are not done twice.
+struct Asked { act: Act<Point>, question: String, done: usize }
+
+/// A part of an act that lands on one control. A Tab or an Enter takes the keyboard to another, so what comes after it is
+/// judged again, on what has the focus by then; and an Enter pressed three times is three of them.
+#[derive(Debug, PartialEq)]
+struct Piece {
+    act: Act<Point>,
+    /// What the rules are asked about: an Enter goes with the text it would send.
+    judged: Act<Point>,
+}
+
+fn pieces(act: &Act<Point>) -> Vec<Piece> {
+    let same = |act: Act<Point>| Piece { judged: act.clone(), act };
+    let write = |text: &str| Act::Type { text: text.to_owned() };
+    match act {
+        Act::Type { text } => {
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            text.split_inclusive(['\n', '\t']).flat_map(|part| {
+                let words = part.strip_suffix(['\n', '\t']).unwrap_or(part);
+                let key = &part[words.len()..];
+                let written = (!words.is_empty()).then(|| same(write(words)));
+                written.into_iter().chain((!key.is_empty()).then(|| Piece { act: write(key), judged: write(part) }))
+            }).collect()
+        }
+        Act::Press { chord, times } if *times > 1 && !chord.alt && !chord.win && matches!(chord.key, Key::Enter | Key::Space) =>
+            (0..*times).map(|_| same(Act::Press { chord: *chord, times: 1 })).collect(),
+        _ => vec![same(act.clone())],
+    }
+}
 
 struct Body {
     brake: Arc<Brake>,
@@ -363,50 +394,91 @@ impl Body {
         // The user answered or corrected from Aether's own window: the work goes back to where it was.
         if keyboard || approved { self.back_to_target(&monitors); }
 
-        let scene = self.scene(act, &monitors)?;
-        if let Some(w) = &scene.window { *landed = format!("{} · {}", w.process, w.title); }
-        match risk::judge(act, &scene) {
-            Verdict::Allow => {}
-            Verdict::Refuse(why) => return Err(Status::Refused(why)),
-            Verdict::Review(question) => {
-                // Their yes was for the control that was there then. Another one under the same point is another question.
-                let same = self.asked.take().is_some_and(|asked| approved && asked.act == *act && asked.question == question);
-                if !same {
-                    self.asked = Some(Asked { act: act.clone(), question: question.clone() });
+        // Their yes was for the control that was there then. Another one under the same point is another question.
+        let asked = self.asked.take().filter(|asked| approved && asked.act == *act);
+        let (from, granted) = asked.map_or((0, None), |asked| (asked.done, Some(asked.question)));
+        let begun = self.brake.abandoned();
+        let mut started = None;
+        let mut moves = true;
+        for (i, piece) in pieces(act).iter().enumerate().skip(from) {
+            if self.brake.on() { return Err(Status::Stopped); }
+            if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
+            let scene = self.scene(&piece.judged, &monitors)?;
+            if let Some(w) = &scene.window { *landed = format!("{} · {}", w.process, w.title); }
+            let verdict = match (risk::judge(&piece.judged, &scene), self.dropped(&piece.act, &monitors)) {
+                (Verdict::Allow, Some(there)) => risk::judge(&piece.judged, &there),
+                (verdict, _) => verdict,
+            };
+            match verdict {
+                Verdict::Allow => {}
+                Verdict::Refuse(why) => return Err(Status::Refused(if i > 0 { format!("{why}. Lo anterior ya se escribió") } else { why })),
+                Verdict::Review(question) => if granted.as_ref() != Some(&question) {
+                    self.asked = Some(Asked { act: act.clone(), question: question.clone(), done: i });
                     return Err(Status::Review(question));
                 }
             }
+            if started.is_none() {
+                let watched = self.watched(act, &scene, &monitors)?;
+                let before = self.eyes.thumb(&watched).map_err(Status::Failed)?;
+                self.waited = None;
+                started = Some((watched, before, Instant::now()));
+            }
+            self.perform(&piece.act, &scene, begun).map_err(|why| self.why(why))?;
+            if let (Act::Open { app }, None, Some(started)) = (act, &scene.window, &mut started) {
+                self.appear(app, &monitors);
+                started.2 = Instant::now();
+            }
+            match &piece.act {
+                Act::Type { text } if text == "\t" => self.follow(scene.element.as_ref(), &mut moves),
+                // Sent, or on a new line of its own: what is written next is another text.
+                Act::Type { text } => self.typed = text != "\n",
+                Act::Click { .. } | Act::Open { .. } | Act::Focus { .. } => self.typed = false,
+                Act::Press { chord, .. } if chord.key == Key::Enter => self.typed = false,
+                _ => {}
+            }
         }
-        let at = match act {
-            Act::Click { at, .. } | Act::Move { at } => Some(*at),
-            Act::Drag { path } => path.last().copied(),
-            Act::Scroll { at, .. } => *at,
-            _ => None,
-        };
-        let watched = at.and_then(|p| monitors.iter().find(|m| m.rect.contains(p)).copied())
-            .or_else(|| scene.window.as_ref().and_then(|w| monitors.iter().find(|m| m.index == w.monitor).copied()))
-            .or_else(|| self.monitor(None, &monitors)).ok_or_else(|| Status::Failed("no monitor".into()))?;
-        let before = self.eyes.thumb(&watched).map_err(Status::Failed)?;
-        let mut sent = Instant::now();
-        self.waited = None;
-        self.perform(act, &scene).map_err(|why| self.why(why))?;
-        if let (Act::Open { app }, None) = (act, &scene.window) {
-            self.appear(app, &monitors);
-            sent = Instant::now();
-        }
-        match act {
-            Act::Type { .. } => self.typed = true,
-            Act::Click { .. } | Act::Open { .. } | Act::Focus { .. } => self.typed = false,
-            // Sent, or on a new line of its own: what is written next is another text.
-            Act::Press { chord, .. } if chord.key == Key::Enter => self.typed = false,
-            _ => {}
-        }
+        let Some((watched, before, sent)) = started else { return Ok((Status::Done, false, true)) };
         let (changed, settled) = self.settle(before, sent, act, &watched);
         if !matches!(act, Act::Move { .. }) {
             // What the act left in front is what the task works on, whether it was clicked or just opened.
             if let Some(front) = apps::foreground(&capture::monitors()).filter(|w| !risk::forbidden(&w.process, &w.class)) { self.target = Some(front.hwnd); }
         }
         Ok((Status::Done, changed, settled))
+    }
+
+    /// The monitor where the act will show.
+    fn watched(&self, act: &Act<Point>, scene: &Scene, monitors: &[Monitor]) -> Result<Monitor, Status> {
+        let at = match act {
+            Act::Click { at, .. } | Act::Move { at } => Some(*at),
+            Act::Drag { path } => path.last().copied(),
+            Act::Scroll { at, .. } => *at,
+            _ => None,
+        };
+        at.and_then(|p| monitors.iter().find(|m| m.rect.contains(p)).copied())
+            .or_else(|| scene.window.as_ref().and_then(|w| monitors.iter().find(|m| m.index == w.monitor).copied()))
+            .or_else(|| self.monitor(None, monitors)).ok_or_else(|| Status::Failed("no monitor".into()))
+    }
+
+    /// Where a drag lets go: that is where it does something.
+    fn dropped(&self, act: &Act<Point>, monitors: &[Monitor]) -> Option<Scene> {
+        let Act::Drag { path } = act else { return None };
+        let last = *path.last()?;
+        Some(Scene { window: apps::under(last, monitors), element: self.under(last), typed: false })
+    }
+
+    /// An application that is asked for the first time can take too long to answer: it is asked once more.
+    fn under(&self, at: Point) -> Option<Element> { let probe = self.probe.as_ref()?; probe.at(at).or_else(|| probe.at(at)) }
+    fn focused(&self) -> Option<Element> { let probe = self.probe.as_ref()?; probe.focused().or_else(|| probe.focused()) }
+
+    /// Waits for a Tab to take the focus somewhere else. In an editor it does not, and there it is waited for only once.
+    fn follow(&self, before: Option<&Element>, moves: &mut bool) {
+        if !*moves { return; }
+        let until = Instant::now() + FOLLOW;
+        while Instant::now() < until {
+            if self.probe.as_ref().and_then(|p| p.focused()).as_ref() != before { return; }
+            std::thread::sleep(SAMPLE);
+        }
+        *moves = false;
     }
 
     /// A long act stops between two events when the user takes the mouse or asks to stop.
@@ -428,7 +500,7 @@ impl Body {
         if let Some(at) = at {
             if !monitors.iter().any(|m| m.rect.contains(at)) { return Err(Status::Failed("that point is on no monitor".into())); }
             // Only a click presses what is under it; the rest does not need the name of the control.
-            let element = matches!(act, Act::Click { .. }).then(|| self.probe.as_ref().and_then(|p| p.at(at))).flatten();
+            let element = matches!(act, Act::Click { .. }).then(|| self.under(at)).flatten();
             return Ok(Scene { window: apps::under(at, monitors), element, typed: self.typed });
         }
         match act {
@@ -439,19 +511,25 @@ impl Body {
             }
             // Not open yet: `launch` refuses by the name of the program it resolves.
             Act::Open { app } => Ok(Scene { window: apps::running(app, &apps::windows(monitors)).cloned(), element: None, typed: false }),
-            _ => Ok(Scene { window: apps::foreground(monitors), element: self.probe.as_ref().and_then(|p| p.focused()), typed: self.typed }),
+            _ => Ok(Scene { window: apps::foreground(monitors), element: self.focused(), typed: self.typed }),
         }
     }
 
-    fn perform(&mut self, act: &Act<Point>, scene: &Scene) -> Result<(), String> {
-        let (brake, watch, begun) = (self.brake.clone(), self.watch.clone(), self.brake.abandoned());
+    fn perform(&mut self, act: &Act<Point>, scene: &Scene, begun: u64) -> Result<(), String> {
+        let (brake, watch) = (self.brake.clone(), self.watch.clone());
         let halt = move || brake.on() || watch.human() || brake.abandoned() != begun;
         match act {
             Act::Click { at, button, count } => self.hands.click(*at, *button, *count, &halt),
             Act::Move { at } => self.hands.moves(*at),
             Act::Drag { path } => self.hands.drag(path, &halt),
             Act::Scroll { at, down, right } => self.hands.scroll(*at, *down, *right, &halt),
-            Act::Type { text } => self.hands.text(text, &halt).map(|_| ()),
+            Act::Type { text } => {
+                // The text is for the window that was judged. The Start menu is several, and passes from one to the next.
+                let judged = scene.window.as_ref().filter(|w| !risk::start_menu(&w.process)).map(|w| w.hwnd);
+                let away = || judged.is_some_and(|hwnd| apps::front() != hwnd);
+                let written = self.hands.text(text, &|| halt() || away());
+                written.map(|_| ()).map_err(|why| if away() && !halt() { "another window came to the front in the middle of the text: look before you write the rest".into() } else { why })
+            }
             Act::Press { chord, times } => self.hands.press(*chord, *times, &halt),
             Act::Open { app } => match &scene.window {
                 Some(open) => apps::focus(open.hwnd),
@@ -503,6 +581,47 @@ impl Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write(text: &str) -> Act<Point> { Act::Type { text: text.into() } }
+    /// What is sent, and what the rules are asked about, piece by piece.
+    fn cut(act: &Act<Point>) -> Vec<(Act<Point>, Act<Point>)> { pieces(act).into_iter().map(|p| (p.act, p.judged)).collect() }
+
+    #[test]
+    fn a_text_is_judged_again_after_each_tab_and_each_enter() {
+        assert_eq!(cut(&write("Ana\nhola Ana\n")), [
+            (write("Ana"), write("Ana")), (write("\n"), write("Ana\n")), (write("hola Ana"), write("hola Ana")), (write("\n"), write("hola Ana\n")),
+        ]);
+        assert_eq!(cut(&write("ana@correo.com\tclave\r\n")), [
+            (write("ana@correo.com"), write("ana@correo.com")), (write("\t"), write("ana@correo.com\t")), (write("clave"), write("clave")), (write("\n"), write("clave\n")),
+        ]);
+        assert_eq!(cut(&write("\t\n")), [(write("\t"), write("\t")), (write("\n"), write("\n"))]);
+        assert_eq!(cut(&write("sin saltos")), [(write("sin saltos"), write("sin saltos"))]);
+        let enter = |times| Act::Press { chord: crate::Chord { ctrl: false, alt: false, shift: false, win: false, key: Key::Enter }, times };
+        assert_eq!(cut(&enter(3)), vec![(enter(1), enter(1)); 3], "each Enter on what the one before left");
+        let tabs = Act::Press { chord: crate::Chord { ctrl: false, alt: true, shift: false, win: false, key: Key::Tab }, times: 2 };
+        assert_eq!(pieces(&tabs).len(), 1, "Alt stays down between them");
+    }
+
+    #[test]
+    fn what_a_tab_or_an_enter_reaches_is_not_what_was_judged_before_it() {
+        let window = |process: &str| Window { hwnd: 1, pid: 1, process: process.into(), title: "t".into(), class: "c".into(), rect: Rect { left: 0, top: 0, right: 9, bottom: 9 }, monitor: 0, minimized: false, elevated: false };
+        // One control for each piece, as the keyboard goes from one to the next.
+        let verdicts = |process: &str, text: &str, controls: &[(&str, &str, bool)]| {
+            let pieces = pieces(&write(text));
+            assert_eq!(pieces.len(), controls.len(), "{text:?}");
+            pieces.iter().zip(controls).map(|(piece, (kind, name, password))| {
+                let element = Element { name: (*name).into(), kind: (*kind).into(), automation_id: String::new(), password: *password };
+                match risk::judge(&piece.judged, &Scene { window: Some(window(process)), element: Some(element), typed: false }) { Verdict::Allow => 'a', Verdict::Review(_) => 'r', Verdict::Refuse(_) => 'x' }
+            }).collect::<String>()
+        };
+        let (search, message) = (("edit", "Buscar un chat o iniciar uno nuevo", false), ("edit", "Escribe un mensaje", false));
+        assert_eq!(verdicts("whatsapp.root.exe", "Ana\nhola Ana\n", &[search, search, message, message]), "aaar", "the message waits, written, for the user");
+        let (user, secret) = (("edit", "Correo electrónico", false), ("edit", "Contraseña", true));
+        assert_eq!(verdicts("chrome.exe", "ana@correo.com\tmiClave123\n", &[user, user, secret, secret]), "aaxx");
+        let (subject, body, send) = (("edit", "Asunto", false), ("edit", "Cuerpo del mensaje", false), ("button", "Enviar (Ctrl-Enter)", false));
+        assert_eq!(verdicts("chrome.exe", "Asunto\tLlego tarde\t\n", &[subject, subject, body, body, send]), "aaaar");
+        assert_eq!(verdicts("chrome.exe", "Asunto\tLlego tarde\t ", &[subject, subject, body, body, send]), "aaaar", "a space presses a button too");
+    }
 
     #[test]
     fn a_message_and_its_picture_travel_whole() {

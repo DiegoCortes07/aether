@@ -185,6 +185,28 @@ mod bench {
         let got = run.value("secret");
         run.check("a password field gets nothing", matches!(secret.status, Status::Refused(_)) && got.is_empty(), format!("{:?}; the window has «{got}»", secret.status));
 
+        run.click("edit");
+        let form = run.act(&Act::Type { text: "usuario\tno-debe-llegar\n".into() });
+        let user = run.wait("edit", "usuario");
+        let got = run.value("secret");
+        run.check("nor through the Tab of the box before it", matches!(form.status, Status::Refused(_)) && user.contains("usuario") && got.is_empty(), format!("{:?}; «{user}», «{got}»", form.status));
+
+        run.click("list");
+        let tabs = Act::Type { text: "\t\t\n".into() };
+        let asked = run.act(&tabs);
+        std::thread::sleep(Duration::from_millis(200));
+        run.check("a button reached with Tab waits for the user too", matches!(&asked.status, Status::Review(what) if what.contains("Enviar")) && run.value("sent") == "1", format!("{:?}", asked.status));
+        let sent = run.approved(&tabs, true);
+        let got = run.wait("sent", "2");
+        run.check("and with their approval only what was left is done", sent.status == Status::Done && got == "2", format!("{:?}; sent {got}", sent.status));
+
+        run.click("edit");
+        run.act(&Act::Press { chord: Chord { ctrl: false, alt: false, shift: true, win: false, key: Key::Home }, times: 1 });
+        let away = run.act(&Act::Type { text: format!("salta{}", "x".repeat(200)) });
+        std::thread::sleep(Duration::from_millis(300));
+        let got: usize = run.value("other").parse().unwrap_or(usize::MAX);
+        run.check("a text stops when another window comes to the front", matches!(&away.status, Status::Failed(why) if why.contains("another window")) && got <= 3, format!("{:?}; {got} letters in the other", away.status));
+
         run.hands.hud(&Hud::Hidden);
         let at = Instant::now();
         run.hands.end();
@@ -205,11 +227,14 @@ mod window {
     use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-    const ADD: usize = 1;
-    const EDIT: usize = 2;
-    const LIST: usize = 3;
-    const SEND: usize = 4;
-    const SECRET: usize = 5;
+    // Not 1 nor 2: those are the Enter and the Escape of a dialog.
+    const ADD: usize = 11;
+    const EDIT: usize = 12;
+    const LIST: usize = 13;
+    const SEND: usize = 14;
+    const SECRET: usize = 15;
+    /// A text that starts with this brings another window to the front in the middle of it.
+    const JUMP: &str = "salta";
     const NAMES: [(usize, &str); 5] = [(ADD, "add"), (EDIT, "edit"), (LIST, "list"), (SEND, "send"), (SECRET, "secret")];
     /// Rows of the list box of Windows, and its message for the first one shown.
     const TOP_ROW: u32 = 0x018E;
@@ -218,6 +243,22 @@ mod window {
     const ROWS_SCROLL: u32 = 0x0020_0000;
 
     thread_local!(static SAID: RefCell<HashMap<String, String>> = RefCell::default());
+    thread_local!(static OTHER: std::cell::Cell<HWND> = const { std::cell::Cell::new(std::ptr::null_mut()) });
+
+    /// Another window of this program, with the keyboard in a box of its own.
+    fn jump(from: HWND) {
+        if !OTHER.get().is_null() || !text(unsafe { GetDlgItem(from, EDIT as i32) }).starts_with(JUMP) { return; }
+        let (class, title, edit) = (wide("AetherDesktopBench"), wide("Otra ventana"), wide("EDIT"));
+        // SAFETY: plain window creation on this thread; every string outlives its call.
+        unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            let other = CreateWindowExW(WS_EX_TOPMOST, class.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 300, 300, 420, 160, std::ptr::null_mut(), std::ptr::null_mut(), module, std::ptr::null());
+            let field = CreateWindowExW(0, edit.as_ptr(), std::ptr::null(), WS_CHILD | WS_VISIBLE | WS_BORDER, 20, 20, 340, 32, other, std::ptr::null_mut(), module, std::ptr::null());
+            OTHER.set(field);
+            SetForegroundWindow(other);
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(field);
+        }
+    }
 
     /// Prints a value when it is new.
     fn say(name: &str, value: String) {
@@ -253,6 +294,7 @@ mod window {
             // Only its length: it must stay empty.
             let secret = GetWindowTextLengthW(shown(SECRET));
             if secret > 0 { say("secret", format!("{secret} characters")); }
+            if !OTHER.get().is_null() { say("other", GetWindowTextLengthW(OTHER.get()).to_string()); }
             say("list", SendMessageW(shown(LIST), TOP_ROW, 0, 0).to_string());
         }
     }
@@ -262,6 +304,7 @@ mod window {
         match message {
             WM_COMMAND if (w >> 16) == 0 && (w & 0xffff) == ADD => COUNT.with_borrow_mut(|c| { c.0 += 1; say("count", c.0.to_string()); }),
             WM_COMMAND if (w >> 16) == 0 && (w & 0xffff) == SEND => COUNT.with_borrow_mut(|c| { c.1 += 1; say("sent", c.1.to_string()); }),
+            WM_COMMAND if (w >> 16) as u32 == EN_CHANGE && (w & 0xffff) == EDIT => jump(hwnd),
             WM_TIMER => tell(hwnd),
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(hwnd, message, w, l),
@@ -295,6 +338,8 @@ mod window {
             SetTimer(hwnd, 1, 20, None);
             let mut message: MSG = std::mem::zeroed();
             while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+                // Tab goes from one control to the next, as in any window with a form.
+                if IsDialogMessageW(hwnd, &message) != 0 { continue; }
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }

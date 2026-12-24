@@ -62,6 +62,9 @@ pub struct Tools { parts: Parts, limits: Limits, pace: Pace, state: Mutex<State>
 impl Tools {
     pub fn new(limits: Limits) -> Self { Self { parts: REAL, limits, pace: PACE, state: Mutex::default() } }
 
+    /// The user gave the session another end.
+    pub fn until(&mut self, until: Instant) { self.limits.until = until; }
+
     /// The MCP tool objects.
     pub fn list() -> Vec<Value> { list(&(REAL.help)()) }
 

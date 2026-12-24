@@ -114,11 +114,15 @@ impl Worker {
     /// Asks it to leave, then makes sure. Safe to call twice.
     pub fn end(&self) {
         self.gone.store(true, Ordering::SeqCst);
-        // Closing the pipe is the goodbye: it lets go of the keys and leaves.
-        if let Some(mut input) = lock(&self.input).take() { let _ = input.flush(); }
-        let mut child = lock(&self.child);
         let until = std::time::Instant::now() + GOODBYE;
+        let mut closed = false;
+        let mut child = lock(&self.child);
         while std::time::Instant::now() < until {
+            // Closing the pipe is the goodbye: it lets go of the keys and leaves. Whoever has it now may be writing to a process
+            // that no longer reads, and that write ends only with the process: it is not waited for.
+            if !closed {
+                if let Ok(mut input) = self.input.try_lock() { if let Some(mut input) = input.take() { let _ = input.flush(); } closed = true; }
+            }
             if let Ok(Some(status)) = child.try_wait() {
                 if !status.success() { crate::win::input::release_everything(); }
                 return;

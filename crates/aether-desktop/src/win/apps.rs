@@ -200,6 +200,9 @@ pub fn windows(monitors: &[Monitor]) -> Vec<Window> {
     all.into_iter().filter(|&hwnd| in_alt_tab(hwnd)).map(|hwnd| describe(hwnd, monitors)).collect()
 }
 
+/// The window with the keyboard, by its handle alone: cheap enough to ask between two letters.
+pub fn front() -> isize { unsafe { GetForegroundWindow() as isize } }
+
 pub fn foreground(monitors: &[Monitor]) -> Option<Window> {
     let hwnd = unsafe { GetForegroundWindow() };
     (!hwnd.is_null()).then(|| describe_any(hwnd, monitors))
