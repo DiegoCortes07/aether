@@ -322,7 +322,8 @@ fn help_prints_the_table_and_status_prints_what_is_known_without_asking_the_host
     r.run("send build hola");
     r.panel.run_command("status");
     let (_, body) = output(&r.last());
-    assert!(body.contains("Pregunta pendiente: sí, responde «sí» o «no» (caduca en "), "{body}");
+    assert_eq!(body.lines().nth(3), Some("Pregunta pendiente: sí, responde «sí» o «no»"), "{body}");
+    assert!(!body.contains("caduca en"), "an open chat confirmation has no countdown: {body}");
     r.panel.run_command("help de más");
     assert_eq!(r.panel.note(), Some(usage_note("help").as_str()));
     assert_eq!(r.calls(), 0);
