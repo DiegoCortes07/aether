@@ -20,3 +20,9 @@ El resultado distingue proyectos completos, parciales, omitidos y con errores. S
 `integrate_agent_projects` recibe **una** alternativa: `{"all_projects":true}` o `{"folders":["ruta absoluta de A","ruta absoluta de B"]}`. Una lista vacía, un parámetro desconocido o los dos alcances a la vez no autorizan nada. `agent_integration_status` no lleva argumentos y es de solo lectura.
 
 Para esperar a que terminen agentes que siguen trabajando o recompilar después, consulta la [integración programada](aether-worktrees.md).
+
+## Avance encima del chat
+
+Durante una integración, la cabecera muestra el proyecto actual y el siguiente. Al terminar un paso verificado, aparece una marca ✓ y se tacha la tarea. Los pasos parciales, omitidos o fallidos no se tachan. Cuando termina el plan, el informe queda en el chat.
+
+En otras tareas de varios pasos, la cabecera sigue el plan activo. Si una tarea sale de la lista sin un resultado confirmado, no se marca como hecha.

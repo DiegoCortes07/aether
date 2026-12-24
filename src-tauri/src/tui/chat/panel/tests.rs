@@ -42,6 +42,7 @@ struct Fake {
     images: Mutex<Vec<Vec<String>>>,
     /// The messages that reached the engine as voice (`say_voice`), in order; they are also in `said`.
     voiced: Mutex<Vec<String>>,
+    integration: Mutex<Option<Vec<aether::agent_integration::Step>>>,
 }
 
 impl Engine for Fake {
@@ -100,6 +101,7 @@ impl Engine for Fake {
         let now = crate::collector::now_ms();
         self.question.lock().unwrap().filter(|at| *at >= now)
     }
+    fn agent_integration_progress(&self) -> Option<Vec<aether::agent_integration::Step>> { self.integration.lock().unwrap().clone() }
 }
 
 #[path = "voice_tests.rs"]
@@ -111,7 +113,7 @@ fn turn(role: &str, text: &str) -> AetherTurn {
 
 fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), plan_on: AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), plan_on: AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None) });
     let (tx, rx) = channel();
     // The chat opens empty; `history` is what a test wants on screen from the start.
     let panel = Panel::new(fake.clone(), rx).seeded(&history);
@@ -125,6 +127,33 @@ fn wait_idle(panel: &mut Panel) {
         assert!(start.elapsed() < Duration::from_secs(5), "the turn never ended");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn active_integration_steps_are_pinned_above_chat_with_truthful_crossed_success_and_next() {
+    let (fake, _, mut panel) = fixture(vec![turn("user", "historial se conserva")], false);
+    *fake.integration.lock().unwrap() = Some(vec![
+        aether::agent_integration::Step { title: "Proyecto alfa · revisar ramas".into(), stage: aether::agent_integration::Stage::Done, detail: "verificación full superada".into() },
+        aether::agent_integration::Step { title: "Proyecto beta · integrar en main".into(), stage: aether::agent_integration::Stage::Running, detail: "validando".into() },
+        aether::agent_integration::Step { title: "Proyecto gamma · integrar en main".into(), stage: aether::agent_integration::Stage::Pending, detail: String::new() },
+    ]);
+    assert!(panel.poll());
+    let (rows, _) = screen(100, 24, &panel);
+    let all = rows.iter().map(|r| text_of(r)).collect::<Vec<_>>().join("\n");
+    assert!(all.contains("Integración de agentes") && all.contains("Ahora") && all.contains("Siguiente"), "{all}");
+    assert!(all.contains("Proyecto beta") && all.contains("Proyecto gamma") && all.contains("Proyecto alfa"), "{all}");
+    assert!(!all.contains("terminales.list") && !all.contains("repo_status"), "raw tool names must not reach the rail: {all}");
+    let done = rows.iter().find(|row| text_of(row).contains("Proyecto alfa")).expect("confirmed step is visible");
+    assert!(done.iter().any(|cell| cell.modifier.contains(Modifier::CROSSED_OUT)), "only a confirmed success is crossed out");
+    assert!(all.contains("historial se conserva"), "pinned progress must not replace the transcript");
+    let (narrow, _) = screen(30, 8, &panel);
+    assert!(narrow.iter().all(|row| row.len() <= 30), "narrow rail stays within the panel");
+    let narrow_text = rail_rows(30, 8, &panel).0.iter().map(|r| text_of(r)).collect::<Vec<_>>().join("\n");
+    assert!(narrow_text.contains("Ahora") && narrow_text.contains("Siguiente"), "{narrow_text}");
+    *fake.integration.lock().unwrap() = None;
+    assert!(panel.poll());
+    let cleared = screen(100, 24, &panel).0.iter().map(|r| text_of(r)).collect::<Vec<_>>().join("\n");
+    assert!(!cleared.contains("Integración de agentes") && cleared.contains("historial se conserva"), "{cleared}");
 }
 
 fn texts(panel: &Panel) -> Vec<String> {
@@ -233,7 +262,7 @@ fn a_header_only_event_keeps_the_laid_out_transcript_and_a_message_still_relays_
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default(), plan_on: std::sync::atomic::AtomicBool::new(false), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default(), plan_on: std::sync::atomic::AtomicBool::new(false), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None) });
     let (_tx, rx) = channel();
     let panel = Panel::new(fake, rx);
     assert_eq!(panel.log().entries().count(), 0);
@@ -1007,6 +1036,7 @@ fn without_the_figure_the_phase_is_said_once_by_the_live_row_and_the_header_keep
     let all = text.join("\n");
     assert_eq!(all.to_lowercase().matches("pensando…").count(), 1, "{all}");
     assert!(all.contains(" ✦ Pensando…") && text[0].trim_start().starts_with("✦ Pendientes · 2"), "{all}");
+    assert_eq!(all.matches("Pendientes · 2").count(), 1, "do not duplicate the pinned plan: {all}");
     // No room for a conversation, so no live row: the header says it, or nobody would.
     let (rows, _) = rail_rows(60, 1, &panel);
     assert!(text_of(&rows[0]).contains("pensando…"), "{:?}", text_of(&rows[0]));

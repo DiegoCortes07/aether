@@ -697,6 +697,14 @@ Desde el chat de AETHER (TUI `aether-tui`) se exponen las mismas operaciones sob
 cualquier proyecto permitido (bajo una raíz de trabajo o visto en sesiones), invocando
 `aether-worktrees` directamente como biblioteca Rust:
 
+### Varios proyectos con un solo sí
+
+Pide **«Deja todo en main en los repositorios»** para [integrar el trabajo de los agentes en cada proyecto](aether-agent-integrations.md).
+Este modo exige raíces de trabajo autorizadas; haber visto un repositorio en una sesión no basta.
+Revisa la lista ordenada y responde por teclado. La pregunta no vence mientras siga abierta.
+La cabecera muestra la tarea actual y la siguiente. El informe distingue los proyectos completos
+de los parciales y los bloqueados. No hay publicación ni limpieza de ramas.
+
 ### Verificación conjunta en el chat
 
 Con estrategia `merge` y al menos dos ramas **por integrar**, AETHER prepara los
@@ -790,6 +798,8 @@ integraciones programadas y a quién esperan; `cancel_scheduled_integration` las
 | `worktrees_status` | Solo lectura | Lista worktrees y ramas clasificadas frente a la base (`merged`, `ahead`, `diverged`, cambios sin commitear, notas). |
 | `worktrees_integrate_plan` | Solo lectura (`dry-run`) | Calcula el plan de integración/limpieza y, con `rebuild: true`, previsualiza los pasos de `build`, sin modificar git. |
 | `worktrees_integrate_apply` | Mutante (siempre con confirmación de Radar) | Ejecuta el plan aprobado en segundo plano. Si se completó y `rebuild: true`, ejecuta `build` sobre la base. No hace push ni descarta cambios sin commitear. El informe distingue ramas integradas y pendientes, y nombra las pruebas fallidas o su última salida. |
+| `integrate_agent_projects` | Mutante (una confirmación para todo el plan) | Verifica en un worktree temporal incluso con una sola rama por proyecto y fusiona en `main`, en orden y en segundo plano. |
+| `agent_integration_status` | Solo lectura | Consulta el avance o el último resultado del plan de este chat. |
 | `schedule_worktree_integration` | Mutante (con confirmación de Radar, al programar o al integrar) | Programa la [integración diferida](#integración-diferida) de un lote de ramas. |
 | `list_scheduled_integrations` | Solo lectura | Lista las integraciones diferidas, su estado y a quién esperan. |
 | `cancel_scheduled_integration` | No toca Git | Cancela las que siguen en espera, por `id` o por `repo`. |

@@ -1310,6 +1310,13 @@ impl Log {
             _ => None,
         })
     }
+
+    pub(super) fn progress_plan(&self) -> Option<&constellation::plan::Plan> {
+        self.plan_open.then(|| self.entries.iter().rev().find_map(|entry| match entry {
+            Entry::Plan(plan) => Some(plan),
+            _ => None,
+        })).flatten()
+    }
 }
 
 fn sanitize_mission_card(mut card: crate::aether::mission_card::MissionCard) -> crate::aether::mission_card::MissionCard {
@@ -3509,6 +3516,29 @@ fn picked_rail(buf: &mut Buffer, area: Rect, ys: std::ops::Range<u16>, user: boo
     }
 }
 
+pub(super) struct PinnedLayout { pub(super) parts: universe::Parts, pub(super) progress: Rect }
+
+/// Reserve the same progress strip for drawing and hit testing. On figure layouts it occupies the top of the existing
+/// header; compact rail layouts get a separate strip above a fresh universe layout.
+pub(super) fn pinned_layout(area: Rect, panel: &Panel) -> PinnedLayout {
+    let mut parts = universe::layout(area);
+    let rows = panel.progress_rows(parts.figure.is_some());
+    if rows == 0 || area.height < 3 { return PinnedLayout { parts, progress: Rect::default() }; }
+    let height = (rows as u16).min(area.height.saturating_sub(3).max(2));
+    let progress = if parts.figure.is_some() {
+        let rect = Rect::new(parts.head.x, parts.head.y, parts.head.width, height.min(parts.head.height));
+        let taken = rect.height;
+        parts.head.y = parts.head.y.saturating_add(taken);
+        parts.head.height = parts.head.height.saturating_sub(taken);
+        rect
+    } else {
+        let rect = Rect::new(area.x, area.y, area.width, height);
+        parts = universe::layout(Rect::new(area.x, area.y.saturating_add(height), area.width, area.height.saturating_sub(height)));
+        rect
+    };
+    PinnedLayout { parts, progress }
+}
+
 /// Draws the panel into `inner` (the block's inside): the universe and, when it fits, the figure; the state pill beside the
 /// figure; the conversation below it, over a star-free text area, with its scroll thumb at the right edge; and the footer
 /// (what the conversation itself has to say: content below the view, or that the view is scrolled). The keys are the
@@ -3523,7 +3553,12 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // look from before tui-constelacion S6). `layout` is the one decision for the drawing and for the text, so the text
     // never runs under the figure.
     universe::paint(frame.buffer_mut(), inner);
-    let parts = universe::layout(inner);
+    let pinned = pinned_layout(inner, panel);
+    let parts = pinned.parts;
+    if pinned.progress.height > 0 {
+        let lines = panel.progress_lines(usize::from(pinned.progress.width), usize::from(pinned.progress.height));
+        if !lines.is_empty() { frame.render_widget(Paragraph::new(lines).style(base()), pinned.progress); }
+    }
     let footer = (inner.height >= 6 && inner.width >= 24).then(|| Rect::new(parts.body.x, inner.y + inner.height - 1, parts.body.width, 1));
     let mut body = parts.body;
     if footer.is_some() && body.height > 1 {
@@ -3536,7 +3571,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     let head_height = usize::from(parts.head.height);
     // What is pending is drawn as a constellation (`constellation`): the star of the task in course twinkles on the
     // running turn's own clock, so it is still at rest and never wakes the loop by itself.
-    let pending = panel.pending_tasks();
+    let pending = panel.header_tasks(pinned.progress.height > 0);
     let (width, height) = (usize::from(body.width), usize::from(body.height));
     let room_for_live = height > 0 && width > 2 * MARGIN;
     let said_below = room_for_live && (panel.activity().is_some() || panel.waiting().is_some());

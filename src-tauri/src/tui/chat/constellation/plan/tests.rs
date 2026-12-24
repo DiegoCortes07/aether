@@ -66,3 +66,32 @@ fn rendered_plan_is_sanitized_and_cell_clipped() {
     assert!(rows.iter().all(|line| !text(std::slice::from_ref(line))[0].contains('\u{1b}')));
     for width in 1..20 { assert!(plan.lines(width).iter().all(|line| line.width() <= width)); }
 }
+
+#[test]
+fn progress_focuses_the_active_step_and_translates_tools_without_claiming_attended_work() {
+    let mut plan = Plan::default();
+    let tasks = ["Preparar el informe", "Revisar datos", "Buscar cambios", "read_file: notas", "Probar cambios"];
+    plan.update(&AetherEvent::Tasks { tasks: tasks.map(String::from).to_vec() });
+    plan.attended(tasks[0]);
+    plan.update(&AetherEvent::ToolStart { tool: "read_file".into(), summary: "notas".into() });
+    let rows = plan.progress_lines(80, 4, &tasks.map(String::from));
+    let display = text(&rows).join("\n");
+    assert!(display.contains("Ahora · Leer notas") && display.contains("Siguiente · Probar cambios"), "{display}");
+    assert!(!display.contains("read_file") && !display.contains('✓'), "{display}");
+    assert!(rows.iter().flat_map(|line| &line.spans).all(|s| !s.style.add_modifier.contains(Modifier::CROSSED_OUT)));
+}
+
+#[test]
+fn pinned_plan_progress_marks_only_confirmed_work_and_keeps_now_and_next() {
+    let mut plan = Plan::default();
+    plan.update(&AetherEvent::Tasks { tasks: vec!["Leer archivo".into(), "Probar cambio".into(), "Revisar salida".into()] });
+    plan.update(&AetherEvent::ToolStart { tool: "read_file".into(), summary: "Leer archivo".into() });
+    plan.update(&AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: "Leer archivo".into() });
+    plan.update(&AetherEvent::ToolStart { tool: "test".into(), summary: "Probar cambio".into() });
+    let rows = plan.progress_lines(80, 4, &["Revisar salida".into()]);
+    assert!(text(&rows)[1].contains("hecho") || rows[1].spans.iter().any(|span| span.style.add_modifier.contains(ratatui::style::Modifier::CROSSED_OUT)));
+    assert!(text(&rows)[2].contains("Ahora"));
+    assert!(text(&rows)[3].contains("Siguiente"));
+    assert!(rows[1].spans.iter().any(|span| span.style.add_modifier.contains(ratatui::style::Modifier::CROSSED_OUT)));
+    assert!(rows[2..].iter().all(|line| line.spans.iter().all(|span| !span.style.add_modifier.contains(ratatui::style::Modifier::CROSSED_OUT))));
+}

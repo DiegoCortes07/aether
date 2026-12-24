@@ -65,7 +65,36 @@ pub(in crate::tui) struct Plan {
     active: Vec<(String, usize)>,
 }
 
+/// Only translate a known tool prefix. Keep the user's own task labels intact
+/// and keep the original strings in the receipt for exact event correlation.
+pub(in crate::tui::chat) fn display_task(label: &str) -> String {
+    let (tool, hint) = label.split_once(": ").unwrap_or((label, ""));
+    let action = match tool {
+        "read_file" => "Leer",
+        "list_dir" => "Revisar la carpeta",
+        "search" => "Buscar",
+        "edit_file" => "Editar",
+        "git_status" | "repo_status" => "Revisar cambios en",
+        "worktrees_status" => "Revisar las ramas de",
+        "worktrees_integrate_plan" => "Preparar la integración en",
+        "worktrees_integrate_apply" => "Integrar las ramas de",
+        "integrate_agent_projects" => return "Verificar e integrar en main el trabajo de los agentes".into(),
+        "agent_integration_status" => return "Comprobar el resultado de la integración".into(),
+        "run_command" => return "Ejecutar el comando solicitado".into(),
+        "dispatch_mission" => "Encargar la tarea a un agente",
+        "start_agent" => "Iniciar el agente",
+        "verification_status" => "Revisar las pruebas de",
+        _ => return super::super::topic(tool).map_or_else(|| label.to_owned(), |topic| format!("Revisar {topic}")),
+    };
+    if hint.is_empty() {
+        action.trim_end_matches(" de").trim_end_matches(" en").to_owned()
+    } else {
+        format!("{action} {hint}")
+    }
+}
+
 impl Plan {
+    pub(in crate::tui::chat) fn steps_len(&self) -> usize { self.steps.len() }
     /// Merge remaining-step snapshots without dropping history or interpreting omission as success.
     pub(in crate::tui::chat) fn update(&mut self, event: &AetherEvent) {
         match event {
@@ -124,12 +153,32 @@ impl Plan {
             let state = tool_cell_clip(&format!("{} {} · ", step.status.glyph(), step.status.label()), width);
             let room = width.saturating_sub(cells(&state));
             let label = tool_cell_clip(&tool_ui_text(&step.label, 240), room);
+            let modifier = if step.status == Status::Done { Modifier::CROSSED_OUT } else { Modifier::empty() };
             lines.push(Line::from(vec![
                 Span::styled(state, Style::new().fg(step.status.color()).bg(NIGHT)),
-                Span::styled(label, Style::new().fg(if step.status == Status::Pending { theme::MUTED } else { theme::TEXT }).bg(NIGHT)),
+                Span::styled(label, Style::new().fg(if step.status == Status::Pending { theme::MUTED } else { theme::TEXT }).bg(NIGHT).add_modifier(modifier)),
             ]));
         }
         lines
+    }
+
+    /// The latest snapshot selects remaining steps, but only a tool result can
+    /// mark one complete. A consumed or missing task must not steal the focus.
+    pub(in crate::tui::chat) fn progress_lines(&self, width: usize, rows: usize, remaining: &[String]) -> Vec<Line<'static>> {
+        use super::progress::{self, Item, Role};
+        let items: Vec<_> = self.steps.iter().map(|step| {
+            let role = match step.status {
+                Status::Running => Role::Active,
+                Status::Waiting => Role::Waiting,
+                Status::Done => Role::Complete,
+                Status::Pending if remaining.contains(&step.label) => Role::Pending,
+                _ => Role::Other,
+            };
+            Item { label: display_task(&step.label), glyph: step.status.glyph(), color: step.status.color(), role }
+        }).collect();
+        let title = if self.unstarted() { format!("Pendientes · {}", items.len()) }
+            else { progress::heading("Tareas", &items) };
+        progress::lines(&title, &items, width, rows)
     }
 
     fn correlated_index(&self, tool: &str, summary: &str) -> Option<usize> {

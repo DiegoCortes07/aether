@@ -248,6 +248,8 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// The missions of this run that wait for the user (bandeja S2): failed, or with a branch ready to integrate. Read
     /// from memory; empty for engines without missions.
     fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> { Vec::new() }
+    /// Current integration progress, as a snapshot; `None` once that chat has no active integration.
+    fn agent_integration_progress(&self) -> Option<Vec<aether::agent_integration::Step>> { None }
     /// What AETHER sent the agent of host terminal `hosted` or whose first prompt is `prompt` (`Aether::sent_request`).
     /// An engine without missions has none to show.
     fn sent_request(&self, _hosted: Option<&str>, _prompt: Option<&str>) -> Result<aether::SentRequest, String> { Err(NO_SENT.to_owned()) }
@@ -371,6 +373,7 @@ impl Engine for aether::Aether {
         self.live_memory().map_or_else(Vec::new, |memory| memory.mission_comparisons())
     }
     fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> { aether::Aether::inbox_missions(self) }
+    fn agent_integration_progress(&self) -> Option<Vec<aether::agent_integration::Step>> { self.agent_integration_progress() }
     fn sent_request(&self, hosted: Option<&str>, prompt: Option<&str>) -> Result<aether::SentRequest, String> { aether::Aether::sent_request(self, hosted, prompt) }
     fn direct(&self, call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> {
         self.run_direct(call)
@@ -688,6 +691,8 @@ pub(in crate::tui) struct Panel {
     queue: VecDeque<Queued>,
     /// Tasks still pending in the engine, in execution order.
     pending_tasks: Vec<String>,
+    /// A run-local integration snapshot, refreshed on poll; `None` hides it without inventing a terminal result.
+    integration_progress: Option<Vec<aether::agent_integration::Step>>,
     /// The newest question a `Confirm` announced, until it is answered, cancelled or expires (S14).
     question: Option<Asked>,
     /// What its live row says, as of the last `poll`: the row is drawn again when this changes, once a second.
@@ -824,7 +829,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None }
+        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1927,7 +1932,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None }
+        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -1971,6 +1976,26 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     pub(in crate::tui) fn busy(&self) -> bool {
         self.turn.is_some()
+    }
+
+    /// Pinned rows for the active integration or an ordinary live multi-step plan.
+    pub(in crate::tui) fn progress_rows(&self, figure: bool) -> usize {
+        if let Some(steps) = self.integration_progress.as_ref().filter(|steps| !steps.is_empty()) {
+            return 1 + steps.len().min(3);
+        }
+        if !(self.busy() || self.asking) { return 0; }
+        // The figure already shows a live constellation for untouched tasks,
+        // including queued follow-ups. Replace it only once there is activity.
+        self.log.progress_plan().filter(|plan| !figure || !plan.unstarted())
+            .map_or(0, |plan| plan.steps_len().min(3).saturating_add(1))
+    }
+
+    pub(in crate::tui) fn progress_lines(&self, width: usize, rows: usize) -> Vec<ratatui::text::Line<'static>> {
+        if let Some(steps) = self.integration_progress.as_ref().filter(|steps| !steps.is_empty()) {
+            return super::constellation::progress::integration_lines(steps, width, rows);
+        }
+        if !(self.busy() || self.asking) { return Vec::new(); }
+        self.log.progress_plan().map_or_else(Vec::new, |plan| plan.progress_lines(width, rows, &self.pending_tasks))
     }
 
     /// Whether something moves on screen: a live row with a spinner, of a running turn (and its tool row) or a running
@@ -2134,7 +2159,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Visible log rows in the last frame, not the sky, header, live status, footer or scroll thumb.
     /// Use the renderer's recorded viewport and its wrapping helper so selection follows scroll and layout.
     pub(in crate::tui) fn transcript_area(&self, inner: ratatui::layout::Rect) -> Option<ratatui::layout::Rect> {
-        let body = super::universe::layout(self.live_test.areas(inner).0).body;
+        let body = super::pinned_layout(self.live_test.areas(inner).0, self).parts.body;
         let (_, talk) = self.view.get();
         let rows = self.rendered_rows().len().saturating_sub(self.scroll.get()).min(talk);
         if rows == 0 || body.width < 2 {
@@ -2444,6 +2469,14 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.pending_tasks.iter().cloned().chain(self.queue.iter().map(|queued| queued.text.clone())).collect()
     }
 
+    /// The ordinary pending list and pinned receipt describe the same plan.
+    /// Queued messages and work running alongside a Git job remain independent.
+    pub(in crate::tui) fn header_tasks(&self, pinned: bool) -> Vec<String> {
+        let queue = self.queue.iter().map(|q| q.text.clone());
+        if pinned && self.integration_progress.is_none() { return queue.collect(); }
+        self.pending_tasks.iter().map(|s| super::constellation::plan::display_task(s)).chain(queue).collect()
+    }
+
     /// How many messages wait in the queue (S14).
     pub(in crate::tui) fn queue_len(&self) -> usize {
         self.queue.len()
@@ -2698,7 +2731,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         // What the voice heard goes in first: it may start the turn whose events this tick then drains.
         let (voice_log, voice_header) = self.poll_voice();
         let (changed, header) = self.poll_events();
-        let (mut changed, header) = (changed | voice_log, header | voice_header);
+        let (mut changed, mut header) = (changed | voice_log, header | voice_header);
+        let progress = self.engine.as_ref().and_then(|engine| engine.agent_integration_progress());
+        if self.integration_progress != progress {
+            self.integration_progress = progress;
+            header = true;
+        }
         if let Some(backend) = &self._backend {
             changed |= self.merges.watch(&backend.aether, &mut self.log);
         }
