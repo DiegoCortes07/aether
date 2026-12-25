@@ -568,6 +568,7 @@ struct Followup {
     images: Vec<(usize, images::ImageInput)>,
 }
 
+mod carry_on;
 mod launch_selection;
 mod sent_request;
 pub(crate) use sent_request::SentRequest;
@@ -719,6 +720,8 @@ pub struct Aether {
     unlaunched: unlaunched::State,
     /// What a question closed by another message left, for when the same is asked again.
     aside: Mutex<Option<backlog::Aside>>,
+    /// A launch listed on an approved card is being staged: its choice was made, so no screen may offer it.
+    accepting_batch: AtomicBool,
     /// Published labels, also while a running continuation owns the backlog instead of the waiting slot.
     live_tasks: Mutex<Vec<String>>,
     /// How the last questions closed (cancelled, denied, dropped, confirmed), for the model's next prompt.
@@ -818,6 +821,9 @@ struct TurnTarget {
     /// Other recognized folders the user's words point to without choosing them.
     pointed: folder_names::Pointed,
 }
+
+/// How the chat says the model gave no answer.
+const CANNOT_THINK: &str = "No pude pensar ahora";
 
 /// A timeline selector on a source that has none: refused for what it is, not "not found" nor "unavailable".
 fn unsupported_capability(call: &Call) -> String {
@@ -1353,7 +1359,7 @@ pub(crate) const NATIVE_MARKUP: &str = "native_markup";
 /// What to say when the model gives no answer: why, and what AETHER does see right now.
 fn fallback_say(reason: &str, events: &[crate::model::AgentEvent], now: u64) -> String {
     use status_brief::{agent, state};
-    let mut out = format!("No pude pensar ahora: {}.
+    let mut out = format!("{CANNOT_THINK}: {}.
 ", reason.trim().trim_end_matches('.'));
     let live = crate::assistant::live_digest(events, now);
     if live.is_empty() {
@@ -2231,7 +2237,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), research_sessions: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), research_sessions: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
@@ -3100,12 +3106,17 @@ impl Aether {
         let mut resolved: Option<(bool, bool, String)> = None;
         let mut backlog: Option<backlog::Backlog> = None;
         let confirmed_now = matches!(answer, Answer::Yes | Answer::Phrase);
+        let mut evidence: Option<String> = None;
         let reply = match answer {
             Answer::Yes | Answer::Phrase if matches!(pending, Pending::Selection(_)) && now <= pending.expires_at() => {
                 let choose = if let Pending::Selection(s) = &pending { s.choose_text() } else { "" };
                 *slot = Some(pending);
                 drop(slot);
-                choose.into()
+                // A typed yes takes what the chooser has marked and goes on to its card; it never starts anything here.
+                match (!voice).then(|| self.choose_preselected()).flatten() {
+                    Some(chosen) => chosen.text(),
+                    None => choose.into(),
+                }
             }
             Answer::Yes | Answer::Phrase if voice && (!pending.danger().is_empty() || !pending.voice_ok()) => {
                 // The question stays open for a typed answer.
@@ -3166,6 +3177,10 @@ impl Aether {
                 if let Some(token) = pending.action_token() { self.assistant.reject_action(token); }
                 pending.release_shared_images();
                 self.note_closed("se descartó porque el usuario escribió otra cosa en vez de «sí» o «no»", &pending);
+                // Live test of 2026-12-25: «¿cómo van?» over an open launch lost it, and the user had to ask for it again.
+                if open_question::asks(raw_user) && matches!(pending, Pending::Selection(_) | Pending::LaunchApproval(..) | Pending::Action { .. } | Pending::Op { op: Op::Dispatch(_), .. }) {
+                    self.ledger.note("el usuario preguntó sin renunciar a esa acción: contéstale y ofrécele retomarla como primera opción (offer_options)");
+                }
                 self.set_backlog_aside(question.as_deref());
                 // Rebuild both plans, including their guards. The old question is no longer actionable.
                 if let Pending::Op { op: Op::Compare(pair), expires_at, .. } = &pending {
@@ -3210,6 +3225,7 @@ impl Aether {
                 let confirmation = (answer == Answer::Phrase && !pending.danger().is_empty()).then_some(MAX_PHRASE);
                 let is_edit_op = matches!(&pending, Pending::Op { op: Op::Edit(_), .. });
                 let checked_project = match &pending { Pending::Op { op: Op::Run(run), .. } => Some(run.project.clone()), _ => None };
+                let is_check = checked_project.is_some();
                 let expired = now > pending.expires_at();
                 self.note_closed(if expired { "caducó (más de un minuto) sin confirmar y no se hizo" } else { "el usuario confirmó y se ejecutó" }, &pending);
                 // Take ownership before the action runs; a continuation may hand the remaining work to a new question.
@@ -3232,15 +3248,21 @@ impl Aether {
                     }
                 }
                 let mut ran = false;
-                let initial_reply = self.run_pending(pending, confirmation, now, &mut ran);
+                // A result the request needed is for the model to read: the chat gets the answer made from it.
+                let instead = backlog.as_ref().filter(|b| b.is_means()).and_then(|_| carry_on::said_instead(&pending));
+                let mut initial_reply = self.run_pending(pending, confirmation, now, &mut ran);
+                if let Some(short) = instead.filter(|_| ran) { evidence = Some(std::mem::replace(&mut initial_reply, short.to_owned())); }
                 resolved = Some((ran, expired, confirmed));
                 let escalate_project = checked_project.filter(|checked| self.delegation_reason.lock().unwrap().as_ref()
                     .is_some_and(|(project, reason)| project == checked && *reason == edit::Reason::VerificationFailed));
                 // A paired backlog owns the remaining launch identity. Keep its concrete calls in order
                 // rather than asking the edit follow-up to reissue them without that identity.
-                if is_edit_op && initial_reply.starts_with("Hecho. ") && !backlog.as_ref().is_some_and(backlog::Backlog::tracks_pair) {
+                // A check that failed on the way to what was asked is what the next step is made from, not the end.
+                let check_on_the_way = is_check && !ran && escalate_project.is_none() && !expired && backlog.as_ref().is_some_and(backlog::Backlog::is_means);
+                if (is_edit_op && initial_reply.starts_with("Hecho. ") || check_on_the_way) && !backlog.as_ref().is_some_and(backlog::Backlog::tracks_pair) {
                     let seed = format!(
-                        "tool: edit_file -> done: {}\n",
+                        "tool: {} -> done: {}\n",
+                        if is_check { "run_command" } else { "edit_file" },
                         initial_reply.trim_start_matches("Hecho. ").trim()
                     );
                     // The step after an edit is the model's own: what waited behind the edit's question goes to it as
@@ -3248,7 +3270,7 @@ impl Aether {
                     let mut seeds = vec![seed];
                     seeds.extend(backlog.as_ref().map(backlog::Backlog::handover).unwrap_or_default());
                     let remaining = backlog.as_ref().map(backlog::Backlog::edit_remaining_steps).unwrap_or_default();
-                    let (request, profile, steps) = match backlog.as_ref().filter(|b| b.has_steps()) {
+                    let (request, profile, steps) = match backlog.as_ref().filter(|b| b.has_steps() || b.is_means()) {
                         Some(b) => (b.request.as_str(), b.profile.as_deref(), backlog::CONTINUE_STEPS),
                         None => (user, None, 2),
                     };
@@ -3258,7 +3280,11 @@ impl Aether {
                     ) {
                         already_spoken = true;
                         backlog = None;
-                        continued
+                        // The turn after it reached no answer: what the edit did is still said.
+                        if carry_on::stopped_short(&continued) && !continued.contains(initial_reply.trim()) {
+                            self.speak_turn(&initial_reply, true, save_transcript);
+                            format!("{continued}\n\n{initial_reply}")
+                        } else { continued }
                     } else {
                         initial_reply
                     }
@@ -3289,7 +3315,7 @@ impl Aether {
         };
         if let (Some((ran, expired, confirmed)), Some(backlog)) = (resolved, backlog) {
             if confirmed_now && !ran && !expired { backlog.asking_failed(self, &reply); }
-            let resume = backlog::Resume { head: reply, head_spoken: already_spoken, ran, expired, confirmed, user_limit, history, session_id, engine, save_transcript };
+            let resume = backlog::Resume { head: reply, head_spoken: already_spoken, ran, expired, yes: confirmed_now && !expired, evidence, confirmed, user_limit, history, session_id, engine, save_transcript };
             return Some(close(self.resume_backlog(backlog, resume)));
         }
         if !already_spoken {
@@ -4191,7 +4217,7 @@ impl Aether {
                             // `plan_tracker` already decomposed the request at turn start (or received continuation steps),
                             // so an empty `remaining` means every step was attended and must not re-decompose `user`.
                             self.keep_backlog(if missing_agent.is_some() { None } else {
-                                backlog::Backlog::after_ask_steps(user, profile, call, later, &unrun, &remaining, true).map(|b| {
+                                backlog::Backlog::behind(user, profile, call, later, &unrun, &remaining, true).map(|b| {
                                     let b = b.with_original(original);
                                     if gate.is_pair() { b.without_more_launches() } else { b }
                                 })

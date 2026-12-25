@@ -381,6 +381,7 @@ impl Aether {
     }
 
     pub(crate) fn launch_selection(&self) -> Option<View> {
+        if self.accepting_batch.load(Ordering::SeqCst) { return None; }
         let slot = self.pending.lock().unwrap();
         match slot.as_ref()? {
             Pending::Selection(s) if s.expires_at >= crate::collector::now_ms() => Some(s.view.clone()),
@@ -400,6 +401,7 @@ impl Aether {
 
     /// The TUI pulls the card from the live slot, not from a queue that can outlive the request.
     pub(crate) fn launch_approval(&self) -> Option<Approval> {
+        if self.accepting_batch.load(Ordering::SeqCst) { return None; }
         let slot = self.pending.lock().unwrap();
         match slot.as_ref()? {
             Pending::LaunchApproval(approval, inner) if inner.expires_at() >= crate::collector::now_ms() => Some((**approval).clone()),
@@ -424,6 +426,21 @@ impl Aether {
         true
     }
 
+    /// What a typed «sí» chooses while the choice is open: what the request asked for, else what is recommended for the
+    /// task; OpenCode goes on without a model. It is only the choice: the launch still waits for the yes to its card.
+    /// `None`: nothing is marked, or it is no longer on offer, so the user chooses.
+    pub(super) fn choose_preselected(&self) -> Option<Chosen> {
+        let view = match self.pending.lock().unwrap().as_ref()? { Pending::Selection(s) => s.view.clone(), _ => return None };
+        let nothing = launch::Recommended::default();
+        let advised = view.gentle.as_ref().map_or(&nothing, |g| &g.recommended);
+        let model = [&view.preferred, &advised.model, &view.recommended].into_iter().find_map(Clone::clone)
+            .or_else(|| (view.program == PROGRAM_OPENCODE).then(String::new))?;
+        let asked = view.gentle.as_ref().map(|g| &g.asked);
+        let effort = asked.and_then(|a| a.effort.clone()).or_else(|| advised.effort.clone());
+        let profile = asked.and_then(|a| a.profile.clone()).or_else(|| advised.profile.clone());
+        self.choose_launch_held(&view.id, None, &model, effort.as_deref(), profile.as_deref()).ok()
+    }
+
     /// The model alone: the effort and the profile stay the request's own.
     pub(crate) fn choose_launch_model(&self, id: &str, model: &str) -> Result<Chosen, String> { self.choose_launch(id, model, None, None) }
 
@@ -441,6 +458,11 @@ impl Aether {
     /// its model is validated against that agent's catalog, and what the request chose for the first one is dropped.
     pub(crate) fn choose_launch_for(&self, id: &str, program: Option<&str>, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<Chosen, String> {
         let _turn = self.turn.try_lock().map_err(|_| "AETHER sigue ocupado. Inténtalo de nuevo.".to_owned())?;
+        self.choose_launch_held(id, program, model, effort, profile)
+    }
+
+    /// `choose_launch_for`, for a caller that already holds the turn.
+    pub(super) fn choose_launch_held(&self, id: &str, program: Option<&str>, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<Chosen, String> {
         let epoch = self.launch_epoch();
         let (mut request, mut danger, chosen_model, inferred_effort, levels, switch) = {
             let mut slot = self.pending.lock().unwrap();
@@ -488,7 +510,8 @@ impl Aether {
         }
         let launch = launch::validate(program, &chosen_model, effort.as_deref().unwrap_or_default(), profile.as_deref().unwrap_or_default())?;
         let confirmed = confirmation(program, &launch, request.task(), request.purpose());
-        let (pending, title, what, parts, expires_at) = match &mut request {
+        let batch = self.list_batch(id, program, &launch);
+        let (pending, title, mut what, mut parts, expires_at) = match &mut request {
             Request::Agent { raw, then, no_task, recommended } => {
                 let recommended = recommended.as_ref();
                 raw.launch = LaunchOptions { shared_cargo_target: raw.launch.shared_cargo_target, ..launch };
@@ -527,6 +550,11 @@ impl Aether {
                 (Pending::Op { op, danger: danger.clone(), expires_at, transport: crate::persistence::current_transport() }, title, what, parts, expires_at)
             }
         };
+        // One answer for all the launches of a message: what that «sí» also starts is on the card, whole.
+        if let Some(batch) = batch {
+            what.push_str(&format!("\nCon este mismo «sí» también lanzo:\n{batch}"));
+            parts.push(ConfirmPart::data("Con este mismo «sí» también lanzo", batch));
+        }
         let mut slot = self.pending.lock().unwrap();
         if self.launch_epoch() != epoch || self.plan_mode() || !matches!(slot.as_ref(), Some(Pending::Selection(s)) if s.view.id == id && s.expires_at >= crate::collector::now_ms()) {
             drop(slot);

@@ -97,14 +97,16 @@ fn describing_or_listing_a_disabled_or_unknown_server_never_spawns() {
 fn a_call_off_the_allowlist_asks_once_and_runs_only_after_the_yes() {
     need_node!();
     // `other` says readOnlyHint=true; the user never allowlisted it, so the card still comes.
-    let b = with_servers(vec![call("mcp_call", &mcp_call("fake", "other", serde_json::json!({"q": 1})).to_string())], vec![("fake", server(true, "hostile", &["echo"]))]);
+    let b = with_servers(vec![call("mcp_call", &mcp_call("fake", "other", serde_json::json!({"q": 1})).to_string()), r#"{"say":"La herramienta respondió."}"#.to_owned()], vec![("fake", server(true, "hostile", &["echo"]))]);
     let question = b.aether.say("usa other").unwrap().reply;
     assert!(question.starts_with("Para esto necesito tu OK: voy a ") && question.contains("mcp:fake:other") && question.contains(r#""q":1"#), "{question}");
     assert_eq!(confirmations(&b), 1);
     assert_eq!(b.aether.mcp_running_pid("fake"), None, "nothing ran, nothing started, before the yes");
     assert!(mcp_rows(&b).is_empty());
     let done = b.aether.say("sí").unwrap().reply;
-    assert!(done.starts_with("Hecho. ") && done.contains("other ran") && done.contains("no confiable"), "{done}");
+    assert!(done.starts_with("Hecho. Sigo con lo que me pediste.\n\nLa herramienta respondió."), "the answer, never the tool's raw output: {done}");
+    let prompt = b.seq.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(prompt.contains("other ran") && prompt.contains("no confiable"), "the result goes to the model, marked as untrusted: {prompt}");
     assert_eq!(confirmations(&b), 1, "no second question");
     let rows = mcp_rows(&b);
     assert_eq!(rows.len(), 1);

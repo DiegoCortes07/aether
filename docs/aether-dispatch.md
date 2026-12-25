@@ -41,11 +41,11 @@ El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de e
 
 ### Pedir varios agentes en un mensaje
 
-Pide todos en la misma frase, por ejemplo «deja agentes en los 3 proyectos» o «lanza un agente en web, otro en móvil y otro en datos»; también como pregunta: «¿puedes lanzar uno en web y otro en móvil?». AETHER los propone uno tras otro, sin que tengas que pedir los que faltan. Cada agente tiene su selector de modelo, su tarjeta y, si corresponde, su `AUTORIZO PELIGRO`: aprobar uno no aprueba los demás. Di cuántos son o nombra los proyectos: si la frase no lo deja claro, AETHER entiende un solo agente.
+Pide todos en la misma frase, por ejemplo «deja agentes en los 3 proyectos» o «lanza un agente en web, otro en móvil y otro en datos»; también como pregunta: «¿puedes lanzar uno en web y otro en móvil?». AETHER los prepara todos, sin que tengas que pedir los que faltan. Eliges el modelo del primero y su tarjeta lista también los demás, cada uno con su modelo y su tarea, bajo «Con este mismo «sí» también lanzo». Solo entran en esa lista las misiones en su propia rama. Un agente en una carpeta directa, o uno que necesita `AUTORIZO PELIGRO`, se pregunta aparte. Di cuántos son o nombra los proyectos: si la frase no lo deja claro, AETHER entiende un solo agente.
 
 | Si respondes | Qué pasa |
 |---|---|
-| Sí | Inicia ese agente y pregunta por el siguiente. |
+| Sí | Inicia ese agente y los que lista la tarjeta; después pregunta por los que quedan aparte. |
 | No | Salta solo ese agente y pregunta por el siguiente. |
 | Otra cosa, por ejemplo «con otro modelo» | Cierra la pregunta y no ejecuta nada de lo que esperaba. Cuando AETHER vuelve a proponer ese agente, sigue también con los que faltaban. |
 | «Solo ese» u «olvida los otros» | Descarta los que faltaban. |

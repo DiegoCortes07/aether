@@ -258,7 +258,6 @@ fn launch_selection_requires_choice_and_then_a_separate_approval() {
     r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "claude", "no_task": true}))]);
     let reply = r.aether.say("Crea un agente Claude sin tarea").unwrap().reply;
     assert_eq!(reply, "Elige el modelo y el esfuerzo del agente antes de confirmar su inicio.");
-    assert!(r.aether.say("sí").unwrap().reply.contains("Elige el modelo"));
     assert!(r.host.spawned.lock().unwrap().is_empty());
     let view = r.aether.launch_selection().unwrap();
     assert!(view.models.iter().any(|m| m == "claude-opus-5-5"));
@@ -274,6 +273,29 @@ fn launch_selection_requires_choice_and_then_a_separate_approval() {
     r.aether.say("sí").unwrap();
     assert_eq!(*r.host.launches.lock().unwrap(), [format!("claude {} Some(\"claude-opus-5-5\")/None/None", r.repo())]);
     assert!(r.host.log.lock().unwrap().is_empty());
+}
+
+// Live test of 2026-12-25: «sí» to the choice of model was answered with the same sentence, for ever, wherever the chooser is
+// not on screen. A typed yes takes what it has marked and goes on to the card, which still asks; a spoken one never does.
+#[test]
+fn a_typed_yes_to_the_choice_of_model_takes_what_it_has_marked_and_starts_nothing_yet() {
+    let r = rig();
+    *r.host.listed_program.lock().unwrap() = Some("opencode");
+    r.aether.enable_launch_selection();
+    let model = "opencode/deepseek-v4.1-flash-free";
+    *r.aether.launch_fixture.lock().unwrap() = Some(vec![crate::terminal::launch_models::Choice { id: model.into(), efforts: None }]);
+    for (asked, said) in [("", "Decidiste continuar sin elegir modelo"), (model, "Escogiste el modelo opencode/deepseek-v4.1-flash-free")] {
+        r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "opencode", "no_task": true, "model": asked}))]);
+        let choose = r.aether.say("Crea un agente OpenCode sin tarea").unwrap().reply;
+        assert_eq!(r.aether.say_with("sí", true).unwrap().reply, choose, "a voice chooses nothing");
+        assert!(r.aether.launch_selection().is_some() && r.aether.launch_approval().is_none());
+        let reply = r.aether.say("sí").unwrap().reply;
+        assert!(reply.starts_with(said) && reply.ends_with("Falta confirmar el inicio de OpenCode."), "{reply}");
+        assert!(r.aether.launch_selection().is_none() && r.aether.launch_approval().is_some());
+        assert!(r.host.spawned.lock().unwrap().is_empty(), "the card still asks");
+        r.aether.say("no").unwrap();
+        assert!(r.aether.launch_approval().is_none() && r.host.spawned.lock().unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -4297,6 +4319,19 @@ fn stopping_everything_forgetting_and_a_new_conversation_drop_the_whole_queue() 
     }
 }
 
+// Live test of 2026-12-25: «como van?» over an open launch lost it, and nothing offered it again.
+#[test]
+fn a_question_over_an_open_launch_starts_nothing_and_asks_the_model_to_offer_it_again() {
+    for (asked, offered) in [("como van?", true), ("usa mejor otra carpeta", false)] {
+        let r = rig();
+        r.model(&[two_agents(&r), DONE.into()]);
+        r.aether.say(TWO_AGENTS).unwrap();
+        r.aether.say(asked).unwrap();
+        assert!(spawns(&r).is_empty() && r.aether.pending.lock().unwrap().is_none(), "{asked}: it is closed as always");
+        assert_eq!(r.script.prompts.lock().unwrap()[1].contains("ofrécele retomarla como primera opción"), offered, "{asked}");
+    }
+}
+
 #[test]
 fn another_message_closes_the_question_runs_nothing_queued_and_tells_the_model_what_was_left() {
     let r = rig();
@@ -4380,6 +4415,78 @@ fn a_blocked_mission_of_a_batch_is_named_stays_in_sight_and_is_told_when_the_bat
     r.aether.say("ya se lo pasaste a todos?").unwrap();
     let prompt = r.script.prompts.lock().unwrap().last().unwrap().clone();
     assert!(prompt.contains("siguen SIN lanzar") && prompt.contains("dispatch_mission «flinch»"), "the model knows which one is missing");
+    r.aether.stop_all();
+}
+
+fn claude_mission(r: &Rig, slug: &str, task: &str) -> serde_json::Value {
+    let mut call = mission(r, slug, task);
+    call["args"]["program"] = "claude".into();
+    call
+}
+
+/// The card of the launch the user is about to confirm, after choosing its model.
+fn chosen_card(r: &Rig) -> String {
+    let view = r.aether.launch_selection().expect("the picker is open");
+    r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    let AetherEvent::Confirm { what, parts, .. } = r.aether.launch_approval().unwrap().card else { panic!("a card") };
+    let shown: Vec<String> = parts.into_iter().map(|p| format!("{}\n{}", p.label, p.text)).collect();
+    format!("{what}\n----\n{}", shown.join("\n"))
+}
+
+#[test]
+fn one_yes_starts_every_launch_listed_on_the_card_and_nothing_else() {
+    // 2026-12-25: five agents asked in one message took five pickers and five confirmations.
+    let r = rig();
+    r.aether.enable_launch_selection();
+    r.model(&[batch(&[claude_mission(&r, "uno", "mejora el menú"), claude_mission(&r, "dos", "lee https://example.com/guia y mejora el buscador"),
+        claude_mission(&r, "tres", BLOCKED_TASK), claude_mission(&r, "cuatro", "haz git push de la rama"), claude_mission(&r, "cinco", "ordena los iconos")]), DONE.into()]);
+    r.aether.say("lanza las cinco misiones").unwrap();
+    let card = chosen_card(&r);
+    let (what, shown) = card.split_once("\n----\n").unwrap();
+    for text in [what, shown] {
+        for listed in ["«dos» · claude con modelo claude-opus-5-5", "lee https://example.com/guia y mejora el buscador", "«cinco» · claude con modelo claude-opus-5-5", "ordena los iconos"] {
+            assert!(text.contains(listed), "{listed} is on the card: {text}");
+        }
+        assert!(text.contains("Con este mismo «sí» también lanzo"), "{text}");
+        assert!(!text.contains("«tres»") && !text.contains("«cuatro»") && !text.contains("git push"), "what the guard blocks or needs the phrase is not covered by this yes: {text}");
+    }
+    assert!(spawns(&r).is_empty());
+
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert_eq!(r.host.launches.lock().unwrap().len(), 3, "uno, dos and cinco: {reply}");
+    assert!(reply.contains("Hecho. Creé el worktree «dos» y lancé Claude Code con modelo claude-opus-5-5.\n\nHecho. Creé el worktree «cinco»"), "one line each: {reply}");
+    assert_eq!(r.aether.missions.lock().unwrap().iter().map(|m| m.request.plan.slug.clone()).collect::<Vec<_>>(), ["uno", "dos", "cinco"]);
+    assert!(r.host.launches.lock().unwrap().iter().all(|l| l.contains("claude-opus-5-5")), "with the model the card showed");
+    assert!(reply.contains("dispatch_mission «tres» — Bloqueado por seguridad"), "the blocked one is named: {reply}");
+    // The one with a push keeps its own picker, says why, and its own exact phrase.
+    assert!(reply.contains("«cuatro»: Elige el modelo") && reply.contains("AUTORIZO PELIGRO porque el encargo envía o descarga cosas por la red"), "{reply}");
+    chosen_card(&r);
+    assert!(r.aether.say("sí").unwrap().reply.contains("escribe exactamente AUTORIZO PELIGRO"));
+    assert_eq!(r.host.launches.lock().unwrap().len(), 3);
+    let approved = r.memory.audit_list(80).iter().filter(|e| e.action_kind == "aether_dispatch_mission" && e.approved_by_user && e.execution_status == "ok").count();
+    assert_eq!(approved, 3, "each launch has its own audit row");
+    r.aether.stop_all();
+}
+
+#[test]
+fn a_no_starts_no_listed_launch_and_a_failed_one_does_not_stop_the_others() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    r.model(&[batch(&[claude_mission(&r, "uno", "mejora el menú"), claude_mission(&r, "dos", "mejora el buscador")]), DONE.into()]);
+    r.aether.say("lanza las dos misiones").unwrap();
+    assert!(chosen_card(&r).contains("«dos»"));
+    let reply = r.aether.say("no").unwrap().reply;
+    assert!(r.host.launches.lock().unwrap().is_empty() && reply.contains("«dos»: Elige el modelo"), "the other one is asked on its own: {reply}");
+    r.aether.say("no").unwrap();
+
+    r.model(&[batch(&[claude_mission(&r, "tres", "mejora el menú"), claude_mission(&r, "cuatro", "mejora el buscador")]), DONE.into()]);
+    r.aether.say("lanza otras dos misiones").unwrap();
+    chosen_card(&r);
+    // The first one cannot be created any more: its folder appeared meanwhile.
+    std::fs::create_dir_all(r.t.root.join("proj-worktrees").join("tres")).unwrap();
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with("No pude hacerlo: "), "{reply}");
+    assert_eq!(r.aether.missions.lock().unwrap().iter().map(|m| m.request.plan.slug.clone()).collect::<Vec<_>>(), ["cuatro"], "{reply}");
     r.aether.stop_all();
 }
 

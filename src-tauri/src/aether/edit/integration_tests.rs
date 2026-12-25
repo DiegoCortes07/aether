@@ -1145,6 +1145,57 @@ fn switch_off_forbids_writes_and_asks_to_turn_it_on_and_plan_mode_refuses_edit_f
     assert!(std::fs::read_to_string(rig_plan.repo.join("src_a.rs")).unwrap().contains("let x = 1;"));
 }
 
+// Live test of 2026-12-25: «arregla tú mismo los tests», «sí», «sí» and «sí» were each answered with «activa la edición en
+// los ajustes». One «sí» turns it on, the request goes on by itself, and the edit still asks for its own.
+#[test]
+fn a_yes_to_turning_edits_on_goes_on_with_the_request_and_the_edit_still_asks() {
+    let rig = setup_rig(&[], false);
+    let edit = || edit_call_json(&rig.repo, "src_a.rs", "let x = 1;", "let x = 2;");
+    let written = || std::fs::read_to_string(rig.repo.join("src_a.rs")).unwrap().contains("let x = 2;");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![edit(), edit(), r#"{"say":"Listo: x vale 2."}"#.to_owned()]);
+    rig.aether.say("arregla x tú mismo").unwrap();
+    assert!(!rig.aether.edits_enabled() && !written(), "nothing is on nor written before the yes");
+    rig.aether.say("sí").unwrap();
+    assert!(rig.aether.edits_enabled());
+    assert!(!written(), "turning it on writes nothing");
+    assert_eq!(rig.confirms().len(), 2, "the edit asks for its own yes");
+    assert!(rig.prompts()[1].contains("arregla x tú mismo") && rig.prompts()[1].contains("AUTONOMY CONTRACT"), "the same request goes on, with the edits' rules");
+    rig.aether.say("sí").unwrap();
+    assert!(written());
+}
+
+// The same live test: the check that failed on the way to «arregla los tests» ended the request there.
+#[test]
+fn a_check_that_fails_on_the_way_to_a_fix_goes_on_with_it_and_one_that_was_the_request_ends() {
+    for (asked, turns) in [("arregla los tests tú mismo", 2), ("corre los tests", 1)] {
+        let rig = setup_rig(&[], true);
+        rig.aether.mock_check_failure.store(true, std::sync::atomic::Ordering::SeqCst);
+        *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![run_call_json(&rig.repo, "node --test"), r#"{"say":"Falla el envío: lo corrijo ahora."}"#.to_owned()]);
+        rig.aether.say(asked).unwrap();
+        let reply = rig.aether.say("sí").unwrap().reply;
+        assert_eq!(rig.prompts().len(), turns, "{asked}: {reply}");
+        if turns == 2 { assert!(rig.prompts()[1].contains(asked) && rig.prompts()[1].contains("tool: run_command -> done") && reply.contains("lo corrijo ahora"), "{reply}"); }
+    }
+}
+
+// A spoken yes never turns them on, and neither does one given after plan mode came on.
+#[test]
+fn turning_edits_on_needs_a_typed_yes_outside_plan_mode() {
+    let rig = setup_rig(&[], false);
+    let ask = || {
+        *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![edit_call_json(&rig.repo, "src_a.rs", "let x = 1;", "let x = 2;"), r#"{"say":"ok"}"#.to_owned()]);
+        rig.aether.say("arregla x tú mismo").unwrap();
+    };
+    ask();
+    rig.aether.say_with("sí", true).unwrap();
+    assert!(!rig.aether.edits_enabled());
+    rig.aether.say("no").unwrap();
+    ask();
+    rig.aether.set_plan_mode(true);
+    let _ = rig.aether.say("sí");
+    assert!(!rig.aether.edits_enabled());
+}
+
 #[test]
 fn post_commit_or_manual_user_edit_is_protected_as_dirty_tree_and_never_resurrected_in_ledger() {
     // Part A: AETHER edits src_a.rs, user commits, then user makes a manual uncommitted edit -> dirty_tree

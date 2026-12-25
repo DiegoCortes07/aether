@@ -1503,6 +1503,10 @@ pub(super) struct Backlog {
     transport: &'static str,
     /// Validated images attached in the turn that opened this backlog, so queued or continued calls can still share them.
     images: Vec<(usize, super::images::ImageInput)>,
+    /// The question was only a means for the request, which goes on once it ran (`carry_on.rs`).
+    means: bool,
+    /// The queued launches the card of the open question lists: its «sí» is theirs too.
+    pub(super) listed: Vec<super::carry_on::Listed>,
 }
 
 impl Backlog {
@@ -1515,6 +1519,15 @@ impl Backlog {
     }
 
     pub(super) fn after_ask_steps(
+        request: &str, profile: Option<&str>, asking: &Call, later: &[Call], unrun: &[(String, String)],
+        remaining_steps: &[PlanStep], explicit_plan: bool,
+    ) -> Option<Self> {
+        Self::behind(request, profile, asking, later, unrun, remaining_steps, explicit_plan).filter(|b| b.has_calls() || b.unfinished())
+    }
+
+    /// `after_ask_steps`, also when nothing is left: whether the request itself was answered depends on what was asked
+    /// (`keep_backlog`).
+    pub(super) fn behind(
         request: &str, profile: Option<&str>, asking: &Call, later: &[Call], unrun: &[(String, String)],
         remaining_steps: &[PlanStep], explicit_plan: bool,
     ) -> Option<Self> {
@@ -1532,9 +1545,20 @@ impl Backlog {
             steps.extend(inferred);
         }
         let pair_waiting = missing_agent.as_ref().map(|_| true);
-        let mut backlog = Self { question: String::new(), asking: Some(asking.clone()), request: request.to_owned(), original: None, profile: profile.map(str::to_owned), calls, overflow, steps, missing_agent, pair_waiting, refused, attended: 1, total, transport: "envelope", images: Vec::new() };
+        let mut backlog = Self { question: String::new(), asking: Some(asking.clone()), request: request.to_owned(), original: None, profile: profile.map(str::to_owned), calls, overflow, steps, missing_agent, pair_waiting, refused, attended: 1, total, transport: "envelope", images: Vec::new(), means: false, listed: Vec::new() };
         backlog.asked(&asking.tool);
-        (backlog.has_calls() || backlog.unfinished()).then_some(backlog)
+        Some(backlog)
+    }
+
+    pub(super) fn is_behind(&self, question: &str) -> bool { self.question == question }
+    pub(super) fn is_means(&self) -> bool { self.means }
+    pub(super) fn has_images(&self) -> bool { !self.images.is_empty() }
+    pub(super) fn queued(&self) -> &VecDeque<Call> { &self.calls }
+
+    /// The listed launches go first: a question of another call must not leave them behind a second answer.
+    pub(super) fn listed_first(&mut self) {
+        let (first, rest): (Vec<Call>, Vec<Call>) = self.calls.drain(..).partition(|call| self.listed.iter().any(|l| l.is(call)));
+        self.calls = first.into_iter().chain(rest).collect();
     }
 
     /// When a confirmation expires, queued or dependent actions must never auto-run; preserve only
@@ -1652,7 +1676,7 @@ impl Backlog {
     }
 
     fn should_continue(&self, ran: bool) -> bool {
-        self.has_steps() || !self.overflow.is_empty() || (ran && !self.refused.is_empty()) || self.missing_agent.is_some()
+        self.has_steps() || !self.overflow.is_empty() || (ran && (self.means || !self.refused.is_empty())) || self.missing_agent.is_some()
     }
 
     /// The next queued call, with its place among the tasks of its reply («N de M»).
@@ -1748,6 +1772,10 @@ pub(super) struct Resume<'a> {
     pub ran: bool,
     /// The confirmation had already expired before the user answered it.
     pub expired: bool,
+    /// The answer was a yes in time, whatever became of the action.
+    pub yes: bool,
+    /// The whole result of a question that was only a means, when the chat was told something shorter.
+    pub evidence: Option<String>,
     /// What was confirmed (`Pending::summary`).
     pub confirmed: String,
     pub user_limit: usize,
@@ -1757,8 +1785,8 @@ pub(super) struct Resume<'a> {
     pub save_transcript: bool,
 }
 
-/// Model step budget for a continuation after an answer.
-pub(super) const CONTINUE_STEPS: usize = 6;
+/// Model step budget for a continuation after an answer: what is left of a request can be most of it.
+pub(super) const CONTINUE_STEPS: usize = 24;
 
 impl Aether {
     /// What stays the same while a question is the same one: a launch keeps its id from the picker (even after
@@ -1777,7 +1805,8 @@ impl Aether {
     /// Keeps `backlog` behind the question open now. With no question open nothing would ever take it up, so what it
     /// held is noted for the model instead.
     pub(super) fn keep_backlog(&self, backlog: Option<Backlog>) {
-        let Some(mut backlog) = backlog.filter(|b| b.has_calls() || b.unfinished()) else {
+        let backlog = backlog.map(|mut b| { b.means = self.open_question_is_means(&b.request); b.listed.clear(); b });
+        let Some(mut backlog) = backlog.filter(|b| b.has_calls() || b.unfinished() || b.means) else {
             // A launch of the batch that did not start stays in sight while one of its questions is open.
             let asking = self.question_identity().is_some();
             self.publish_tasks(if asking { self.with_unlaunched(Vec::new()) } else { Vec::new() });
@@ -1861,6 +1890,8 @@ impl Aether {
         self.publish_tasks(Vec::new());
         let Some(backlog) = taken else { return };
         self.note_left(&backlog);
+        // Nothing waited but the answer to the request itself: the new message takes its place.
+        if !backlog.has_calls() && !backlog.unfinished() { return; }
         if question == Some(backlog.question.as_str()) { *self.aside.lock().unwrap() = Some(Aside { steps: backlog.asleep(), messages: ASIDE_MESSAGES }); }
     }
 
@@ -1923,7 +1954,7 @@ impl Aether {
     /// cancellation or failure; refused-only work still requires an action that ran.
     /// Nothing runs after a stop, and with nothing to go on with the reply is the answer's own, said once.
     pub(super) fn resume_backlog(&self, mut backlog: Backlog, resume: Resume) -> String {
-        let Resume { head, head_spoken, ran, expired, confirmed, user_limit, history, session_id, engine, save_transcript } = resume;
+        let Resume { head, head_spoken, ran, expired, yes, evidence, confirmed, user_limit, history, session_id, engine, save_transcript } = resume;
         let say_head = || if !head_spoken { self.speak_turn(&head, true, save_transcript); };
         // A question the answered task opened itself (the delegation after a failed check) is the one open now.
         if self.pending.lock().unwrap().is_some() {
@@ -1966,6 +1997,8 @@ impl Aether {
             self.publish_tasks(self.with_unlaunched(backlog.pending_labels()));
             // The rows and questions of a call read the transport it came over, not the thread of the user's answer.
             let _transport = crate::persistence::transport_scope(backlog.transport);
+            let listed = backlog.listed.iter().find(|l| yes && l.is(&call)).cloned();
+            let accepting = listed.is_some().then(|| super::carry_on::Accepting::new(&self.accepting_batch));
             let outcome = self.dispatch_call_with_origin(&call, &backlog.request, backlog.profile.as_deref(), None, context::TOOL_RESULT_BYTES.saturating_sub(128), None, backlog.original.as_deref());
             self.track_launch(&call, &outcome, super::unlaunched::Origin::Queue);
             match outcome {
@@ -1977,6 +2010,20 @@ impl Aether {
                     results.push(format!("tool: {} -> {}\n", clean(&call.tool, 30), clean(&text, 400)));
                 }
                 ToolOutcome::Ask(question) => {
+                    let accepted = listed.and_then(|l| self.accept_listed(&l));
+                    drop(accepting);
+                    if let Some((done, started)) = accepted {
+                        backlog.asked(&call.tool);
+                        results.push(format!("tool: {} -> {}\n", clean(&call.tool, 30), clean(&done, 400)));
+                        if started {
+                            // The card already said where each one works.
+                            said.push(done.lines().filter(|l| !l.trim().is_empty() && !["- **Carpeta:**", "- **Rama:**", "- **Por comprobar:**"].iter().any(|b| l.starts_with(b))).collect::<Vec<_>>().join("\n"));
+                        } else {
+                            said.push(format!("{}: {done}", super::unlaunched::label(&call)));
+                            self.launch_failed(&call, &done);
+                        }
+                        continue;
+                    }
                     said.push(format!("Siguiente encargo ({place} de {total}){}: {question}", super::unlaunched::of_mission(&call)));
                     backlog.asked(&call.tool);
                     backlog.track_queued_pair(&call);
@@ -1987,7 +2034,10 @@ impl Aether {
                 }
             }
         }
-        let answered = clean(&head, 300);
+        let answered = match &evidence {
+            Some(result) => context::tool_text_flagged(result, context::TOOL_RESULT_BYTES).0,
+            None => clean(&head, 300),
+        };
         let mut reply = head;
         if !said.is_empty() {
             let more = said.join("\n\n");
@@ -2014,6 +2064,9 @@ impl Aether {
             "the preceding action failed or was cancelled; do not retry it"
         };
         let mut seeds = vec![format!("[AETHER] {status}: {} -> {}\n", clean(&confirmed, 300), answered)];
+        if ran && backlog.means {
+            seeds.push("[AETHER] That was only a step towards the user's request, which is still not answered. Go on with it now, from this result, until it is done or answered; do not end by announcing what you will do next.\n".into());
+        }
         seeds.extend(results);
         seeds.extend(backlog.unfinished_seed());
         let independent = backlog.has_steps() || !backlog.overflow.is_empty() || !backlog.refused.is_empty();
@@ -2049,7 +2102,11 @@ impl Aether {
         let limit = CONTINUE_STEPS;
         let left: Vec<String> = remaining_steps.iter().map(PlanStep::label).collect();
         match self.think_with_origin(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, remaining_steps, limit, false, None, None, backlog.original.as_deref(), gate) {
-            Ok(continued) if !continued.is_empty() => format!("{reply}\n\n{continued}"),
+            Ok(continued) if !continued.is_empty() => {
+                let shown = evidence.filter(|_| super::carry_on::stopped_short(&continued) && !stopped())
+                    .map(|result| format!("\n\n{}", self.finish_turn(&result, save_transcript))).unwrap_or_default();
+                format!("{reply}\n\n{continued}{shown}")
+            }
             Err(e) if !left.is_empty() && missing.is_none() && !stopped() => {
                 self.publish_tasks(Vec::new());
                 let note = self.finish_turn(&left_undone(&format!("No pude seguir con el resto del pedido: {}", clean(&e.message, 200)), &left), save_transcript);
@@ -2060,6 +2117,10 @@ impl Aether {
                 if let Some(agent) = missing.filter(|_| !stopped()) {
                     let note = self.finish_turn(&agent.note(), save_transcript);
                     format!("{reply}\n\n{note}")
+                } else if let Some(result) = evidence.filter(|_| !stopped()) {
+                    // The model could not go on: the user gets at least what was read.
+                    let shown = self.finish_turn(&result, save_transcript);
+                    format!("{reply}\n\n{shown}")
                 } else { reply }
             }
         }

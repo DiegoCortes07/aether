@@ -973,7 +973,7 @@ impl Aether {
                 self.keep_backlog(if missing_agent.is_some() {
                     None
                 } else {
-                    backlog::Backlog::after_ask_steps(input.user, input.profile, &asked.call, &later, &unrun, &remaining, true).map(|b| {
+                    backlog::Backlog::behind(input.user, input.profile, &asked.call, &later, &unrun, &remaining, true).map(|b| {
                         let b = b.with_original(original).from_native_turn();
                         if is_pair_gate { b.without_more_launches() } else { b }
                     })
