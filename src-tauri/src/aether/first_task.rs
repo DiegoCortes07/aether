@@ -174,9 +174,9 @@ impl Delivery {
     /// none of them says the work is done.
     pub(super) fn report(self, agent: &str) -> String {
         match self {
-            Delivery::Started(Proof::Feed) => format!("Ya le pasé la tarea al agente nuevo ({agent}) y la recibió: su actividad ya aparece en el radar. Aún no hay prueba de trabajo completado."),
-            Delivery::Started(Proof::Screen) => format!("Ya le pasé la tarea al agente nuevo ({agent}) y su terminal se puso a trabajar tras el envío. Aún no hay prueba de trabajo completado."),
-            Delivery::Sent => format!("Ya le pasé la tarea al agente nuevo ({agent}). Texto enviado a la terminal; aún no hay prueba de ejecución o trabajo completado."),
+            Delivery::Started(Proof::Feed) => format!("Ya le pasé la tarea al agente nuevo ({agent}) y la recibió."),
+            Delivery::Started(Proof::Screen) => format!("Ya le pasé la tarea al agente nuevo ({agent}) y se puso a trabajar."),
+            Delivery::Sent => format!("Ya le pasé la tarea al agente nuevo ({agent}); aún no veo actividad suya."),
             Delivery::Refused => format!("Escribí la tarea en la terminal del agente nuevo ({agent}), pero sigue arrancando y todavía no la aceptó. El texto quedó en su editor: pulsa Enter en su terminal cuando termine de arrancar."),
             Delivery::Question => format!("Escribí la tarea en la terminal del agente nuevo ({agent}), pero ahora parece estar preguntándote algo y no pulsé Enter para no responderle por ti. Respóndele en su terminal y pulsa Enter para enviarla."),
             Delivery::Stopped => format!("Escribí la tarea en la terminal del agente nuevo ({agent}), pero la entrega se detuvo antes de pulsar Enter. El texto quedó en su entrada sin enviar: pulsa Enter en su terminal si quieres que la haga."),
@@ -611,7 +611,7 @@ mod tests {
             assert_eq!(text.starts_with("Ya le pasé la tarea"), outcome.sent(), "{text}");
             assert!(!text.contains("terminó") && !text.contains("completó la tarea"), "{text}");
         }
-        assert!(Delivery::Sent.report("codex").contains("aún no hay prueba de ejecución"));
+        assert!(Delivery::Sent.report("codex").contains("aún no veo actividad suya"));
         assert!(Delivery::Refused.report("gentle-shell").contains("quedó en su editor"));
     }
 }

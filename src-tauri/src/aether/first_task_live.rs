@@ -106,8 +106,8 @@ fn agy_first_task_echo_survives_a_split_prompt_repaint_but_enter_never_answers_a
         (result, entered, host.writes.into_inner().unwrap())
     };
     for (screen, after_settling, expected, report) in [
-        (tail(&format!("> {task}")), None, Delivery::Sent, "Ya le pasé la tarea al agente nuevo (agy). Texto enviado a la terminal; aún no hay prueba de ejecución o trabajo completado."),
-        (split.clone(), None, Delivery::Sent, "Ya le pasé la tarea al agente nuevo (agy). Texto enviado a la terminal; aún no hay prueba de ejecución o trabajo completado."),
+        (tail(&format!("> {task}")), None, Delivery::Sent, "Ya le pasé la tarea al agente nuevo (agy); aún no veo actividad suya."),
+        (split.clone(), None, Delivery::Sent, "Ya le pasé la tarea al agente nuevo (agy); aún no veo actividad suya."),
         (split, Some(dialog), Delivery::Question, "Escribí la tarea en la terminal del agente nuevo (agy), pero ahora parece estar preguntándote algo y no pulsé Enter para no responderle por ti. Respóndele en su terminal y pulsa Enter para enviarla."),
     ] {
         let (result, entered, writes) = run(std::iter::once(screen.clone()).chain(after_settling).chain(std::iter::once(screen)).collect());

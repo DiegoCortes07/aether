@@ -40,7 +40,7 @@ fn said(r: &Rig, predicate: impl Fn(&str) -> bool) -> bool {
 fn input(r: &Rig) -> Vec<String> { r.writes().into_iter().filter(|w| w.starts_with("n5:")).collect() }
 
 fn delivered(r: &Rig, before: Vec<String>) {
-    assert!(wait_for(|| said(r, |s| s == "Ya le pasé la tarea al agente nuevo (claude). Texto enviado a la terminal; aún no hay prueba de ejecución o trabajo completado.")), "automatic delivery did not resume");
+    assert!(wait_for(|| said(r, |s| s == "Ya le pasé la tarea al agente nuevo (claude); aún no veo actividad suya.")), "automatic delivery did not resume");
     assert_eq!(input(r), [format!("n5:{TASK} {FINISH_LINE}"), "n5:\r".into()]);
     assert_eq!(r.audit("aether_task"), [(true, "ok".into())]);
     assert_eq!(snapshot(&r.t.repo), before);
@@ -225,7 +225,7 @@ fn external_claude_submits_a_wrapped_task_after_manual_trust_clearance() {
         assert!(r.audit("aether_task").is_empty());
         state.cleared = true; // Simulate the user clearing trust, without an Aether write.
     }
-    assert!(wait_for(|| said(&r, |s| s == "Ya le pasé la tarea al agente nuevo (claude). Texto enviado a la terminal; aún no hay prueba de ejecución o trabajo completado.")),
+    assert!(wait_for(|| said(&r, |s| s == "Ya le pasé la tarea al agente nuevo (claude); aún no veo actividad suya.")),
         "delivery did not submit: writes {:?}; events {:?}", host.state.lock().unwrap().writes, r.events.lock().unwrap().iter().filter_map(|e| match e {
             AetherEvent::Say { text, .. } => Some(text), _ => None,
         }).collect::<Vec<_>>());

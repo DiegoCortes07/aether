@@ -5443,6 +5443,8 @@ impl Aether {
         let born = epoch.load(Ordering::SeqCst);
         let conversation = self.conversation_key();
         let engine = self.me.get().cloned().unwrap_or_default();
+        // The mission's card already shows that its agent got the task and works: the chat says only what went wrong.
+        let carded = mission.is_some() && self.console_events.lock().unwrap().is_some();
         std::thread::spawn(move || {
             let say = |text: &str| {
                 if let Some(m) = assistant.memory() { let _ = record_turn(&m, conversation.as_ref(), "aether", text, crate::collector::now_ms()); }
@@ -5624,7 +5626,9 @@ impl Aether {
                     }
                 }
                 // Text is in the terminal: the user is told what became of it even after «parar todo».
-                say(&outcome.report(&clean(&t.agent, 30)));
+                if !(carded && matches!(outcome, first_task::Delivery::Started(_) | first_task::Delivery::Sent)) {
+                    say(&outcome.report(&clean(&t.agent, 30)));
+                }
                 return;
             }
             // Check once at the deadline too: an observed OpenCode exit is not a readiness timeout.

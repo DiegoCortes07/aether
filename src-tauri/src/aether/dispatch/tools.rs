@@ -390,15 +390,15 @@ enum Readiness {
 }
 
 impl Readiness {
-    fn sentence(&self) -> String {
+    /// `files`: how many files the mission touched, when that is known.
+    fn sentence(&self, files: Option<usize>) -> String {
         match self {
             Readiness::Not(why) => why.clone(),
             Readiness::Ready { base, ahead, behind } => {
-                let behind = if *behind > 0 { format!("; {} avanzó {} {} desde entonces", clean(base, 60), behind, if *behind == 1 { "commit" } else { "commits" }) } else { String::new() };
-                format!(
-                    "Git: Lista para integrar en {}: {} {}, árbol limpio{behind}. La verificación del proyecto no la ejecutó AETHER: `aether-worktrees integrate` la corre antes de integrar (docs/aether-worktrees.md). Esto no confirma que se cumplió la petición.",
-                    clean(base, 60), ahead, if *ahead == 1 { "commit" } else { "commits" },
-                )
+                let commits = |n: u64| format!("{n} {}", if n == 1 { "commit" } else { "commits" });
+                let files = files.map(|n| format!(", {n} {}", if n == 1 { "archivo" } else { "archivos" })).unwrap_or_default();
+                let behind = if *behind > 0 { format!(" ({0} avanzó {1} desde entonces)", clean(base, 60), commits(*behind)) } else { String::new() };
+                format!("Lista para integrar en {}: {}{files}{behind}.", clean(base, 60), commits(*ahead))
             }
         }
     }
@@ -537,11 +537,26 @@ fn mission_usage(memory: Option<&crate::persistence::Memory>, id: &str) -> Optio
     Some(memory?.usage_totals(&LedgerScope::Mission(id.to_owned()), 0).map_or_else(|_| NO_USAGE.to_owned(), |t| t.mission_line()))
 }
 
-/// What the mission's final report opens with. A mission with no commit and no diff is never announced as finished
-/// work, however its terminal ended: it says «sin cambios» first, and what was observed after.
-fn settle_headline(why: &str, changes: &str, unchanged: bool) -> String {
-    if !unchanged { return format!("{why}. {changes}"); }
-    format!("sin cambios. Lo observado: {why}; el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar. {changes}")
+/// The mission's closing notice: what became of it, and one line with what is left for the user to do. The files, the
+/// branch and the usage are in its card and in `mission_status`. A mission with no commit and no diff is never announced
+/// as finished work, however its terminal ended: it says «sin cambios» first.
+fn settle_notice(slug: &str, why: &str, read: &Result<diff::MissionDiff, String>, facts: Option<&Readiness>, merged: Option<&str>, verified: bool) -> String {
+    if let Some(commit) = merged { return format!("{why}. Su rama ya se integró en tu árbol con tu /merge (commit {}).", short(commit)); }
+    let changes = match read {
+        Ok(d) if d.is_empty() => return format!("sin cambios: {why}. No hay nada que revisar ni integrar."),
+        Ok(d) => d,
+        Err(unread) => return format!("{why}. No pude leer sus cambios: {}.", clean(unread, 160)),
+    };
+    let Some(facts) = facts else { return format!("{why}.") };
+    let said = format!("{why}. {}", facts.sentence((!changes.truncated).then(|| changes.file_count())));
+    if !matches!(facts, Readiness::Ready { .. }) { return said; }
+    let checked = if verified { "La verificación completa pasó en este commit." } else { "Falta la verificación completa de este commit." };
+    format!("{said}\n{checked} Para integrarla escribe /merge {slug}.")
+}
+
+/// What tells one result of a mission from the next: its commit and what is not committed.
+fn result_mark(read: &Result<diff::MissionDiff, String>) -> Option<(Option<String>, Vec<(String, String)>)> {
+    read.as_ref().ok().map(|d| (d.head.clone(), d.uncommitted.clone()))
 }
 
 /// What suits a task once the program is chosen: the one advice `recommend_agent` answers with and a Gentle Shell
@@ -991,6 +1006,8 @@ impl Aether {
                 let mut missions = missions.lock().unwrap();
                 let why = if stopped { watch::describe_user_stop(verdict) } else { why };
                 if let Some(x) = missions.iter_mut().find(|x| x.request.id == m.id) {
+                    // A stop recorded after the first notice keeps its author.
+                    if x.settled.as_deref().is_some_and(|told| told.starts_with(watch::STOPPED_BY_USER)) { return why; }
                     x.settled = Some(why.clone());
                     x.settled_ms = Some(now_ms());
                     if failed { x.failed = Some(why.clone()); }
@@ -1007,8 +1024,15 @@ impl Aether {
             };
             let poll = Duration::from_millis((settle.active_ms / 2).clamp(10, 2_000));
             let mut watch = watch::Watch::new(now_ms(), settle);
-            let mut told_waiting = false;
+            let mut told_waiting: Option<String> = None;
+            // When a long silence last read the tree, and the result the user was last told, with the card that said it.
+            let mut calm_read_ms = 0;
+            let mut told: Option<(_, crate::aether::mission_card::MissionCard)> = None;
+            loop {
+            let mut asks_at_close = false;
             let verdict = loop {
+                // The user knows how it ended: from here on this only looks for an agent that is given more work.
+                if told.is_some() && (epoch.load(Ordering::SeqCst) != born || engine.upgrade().is_none() || assistant.terminals().is_none()) { return; }
                 // "parar todo" ends the watch; the mission stays on disk and mission_status still reads it.
                 if epoch.load(Ordering::SeqCst) != born {
                     let why = watch::HALTED;
@@ -1018,7 +1042,8 @@ impl Aether {
                     tick();
                     return;
                 }
-                std::thread::sleep(poll);
+                // Often enough to see any output: a terminal counts as at work only `active_ms` after it.
+                std::thread::sleep(if told.is_some() { Duration::from_millis(settle.active_ms / 2) } else { poll });
                 let Some(term) = assistant.terminals() else {
                     let why = watch::LOST;
                     card.warning = Some(why.into());
@@ -1036,7 +1061,9 @@ impl Aether {
                     if let Some(now) = observe(&list).filter(|now| running.as_ref() != Some(now)) {
                         let changed = running.as_ref().map(|seen| effective::differs(&approved, seen)) != Some(effective::differs(&approved, &now));
                         let line = effective::sentence(&approved, Some(&now));
-                        if changed && !line.is_empty() { say(format!("Misión «{}» con {}: {line}", m.plan.slug, clean(&m.label, 40))); }
+                        // The card shows the model; the chat is for one that was not approved.
+                        let wrong = effective::differs(&approved, &now) == Some(true);
+                        if changed && !line.is_empty() && (wrong || console.is_none()) { say(format!("Misión «{}» con {}: {line}", m.plan.slug, clean(&m.label, 40))); }
                         card.observed_model = now.model.clone();
                         card.observed_effort = now.effort.clone();
                         card.warning = (effective::differs(&approved, &now) == Some(true)).then_some(line);
@@ -1082,24 +1109,58 @@ impl Aether {
                     .is_some_and(|session| host_waiting(term.as_ref(), session, &crate::assistant::waiting_sessions(&assistant.events())));
                 if !waiting {
                     if check_start { continue; }
-                    break watch::Settled::Idle;
+                    // The first silence is a pause unless the session itself closed its turn.
+                    let events = assistant.events();
+                    let row = seen.as_ref().and_then(|s| s.linked_session_id.as_deref())
+                        .and_then(|id| crate::assistant::session_rows(&events).into_iter().find(|r| r.id == id));
+                    let now = now_ms();
+                    let calm = || {
+                        if now.saturating_sub(calm_read_ms) < settle.idle_ms / 2 { return false; }
+                        calm_read_ms = now;
+                        read_changes(&m.plan).is_ok_and(|d| !d.truncated && d.uncommitted.is_empty() && !d.committed.is_empty())
+                    };
+                    let idle = seen.as_ref().and_then(|s| s.idle_ms).unwrap_or_default();
+                    match watch::Quiet::of(row.as_ref(), &events, now).settles(idle, settle, calm) {
+                        Some(verdict) => {
+                            asks_at_close = row.is_some_and(|r| r.state == "waiting-answer");
+                            break verdict;
+                        }
+                        None => continue,
+                    }
                 }
                 card.waiting = true;
                 publish_card(&card, &mut last_card);
                 watch.rearm();
-                if !std::mem::replace(&mut told_waiting, true) {
-                    say(format!("La misión «{}» con {} parece esperar una respuesta tuya en su terminal; sigo vigilando.", m.plan.slug, clean(&m.label, 40)));
+                // Each question is said once, with its words when the screen shows them.
+                let asked = seen.as_ref().and_then(|s| crate::aether::screen_prompt::question(&crate::aether::screen_prompt::lines_now(term.as_ref(), s)))
+                    .map(|q| crate::assistant::redact(&q)).unwrap_or_default();
+                if told_waiting.as_ref() != Some(&asked) {
+                    let words = if asked.is_empty() { String::new() } else { format!(": «{asked}»") };
+                    say(format!("La misión «{}» con {} parece esperar una respuesta tuya en su terminal{words}.", m.plan.slug, clean(&m.label, 40)));
+                    told_waiting = Some(asked);
                 }
             };
-            let why = settle_as(verdict.describe(), crate::aether::deferred_integrate::failure_of(&verdict).is_some(), Some(&verdict));
+            // Told once already: only a result that is not the one the user knows is worth saying.
+            let quiet = matches!(verdict, watch::Settled::TurnOver | watch::Settled::Idle);
+            if let Some((mark, shown)) = &told {
+                if *mark == result_mark(&read_changes(&m.plan)) {
+                    if !quiet { return; }
+                    card = shown.clone();
+                    publish_card(&card, &mut last_card);
+                    watch.rearm();
+                    continue;
+                }
+                if missions.lock().unwrap().iter().find(|x| x.request.id == m.id).is_none_or(|x| x.merged.is_some() || x.discarded) { return; }
+            }
+            let failed = told.is_none() && crate::aether::deferred_integrate::failure_of(&verdict).is_some();
+            let why = settle_as(verdict.describe(), failed, Some(&verdict));
             card.waiting = false;
             if card.phase == Phase::Verifying { card.phase = Phase::Working; }
             if m.plan.is_folder() {
                 card.warning = Some(why.clone());
                 publish_card(&card, &mut last_card);
-                let used = mission_usage(assistant.memory().as_deref(), &m.id).filter(|u| u != NO_USAGE).map_or_else(String::new, |u| format!(" Uso: {u}."));
                 say(format!(
-                    "Misión «{}» con {}: {why}. Trabajó directamente sobre la carpeta {} (sin worktree Git ni rama): sus cambios están ahí, no hay nada que integrar ni descartar.{used}",
+                    "Misión «{}» con {}: {why}. Trabajó directamente sobre la carpeta {} (sin worktree Git ni rama): sus cambios están ahí, no hay nada que integrar ni descartar.",
                     m.plan.slug, clean(&m.label, 40), m.plan.path.to_string_lossy(),
                 ));
                 tick();
@@ -1115,24 +1176,29 @@ impl Aether {
                 return;
             }
             let merged_already = merged.is_some();
-            let integrated = match merged {
-                Some(commit) => format!("su rama se integró en tu árbol con tu /merge (commit {})", short(&commit)),
-                None => "nada se integró en tu árbol".to_owned(),
-            };
-            let ran = match effective::sentence(&approved, running.as_ref()) { line if line.is_empty() => line, line => format!(" {line}") };
             let read = read_changes(&m.plan);
             card.files = read.as_ref().ok().filter(|diff| !diff.truncated).map(|diff| diff.file_count());
             card.clean = read.as_ref().ok().filter(|diff| !m.plan.is_folder() && !diff.truncated && diff.head.is_some())
                 .map(|diff| diff.uncommitted.is_empty());
-            let (changes, unchanged) = changes_said(&m.plan, &read);
+            let unchanged = read.as_ref().is_ok_and(diff::MissionDiff::is_empty);
             // A mission with no change has nothing to integrate and already said so; one the user merged is past this.
             let facts = (!unchanged && !merged_already).then(|| readiness_of(&m.plan, &mut card.commits));
-            let ready = facts.as_ref().map_or_else(String::new, |facts| format!(" {}", facts.sentence()));
-            let next = if unchanged || merged_already { String::new() } else {
-                completion_evidence(&m.plan, read.as_ref().ok(), false)["next"].as_str()
-                    .map(|s| format!(" {s}")).unwrap_or_default()
-            };
+            let ready = facts.as_ref().map_or_else(String::new, |facts| format!(" {}", facts.sentence(None)));
+            let verified = matches!(facts, Some(Readiness::Ready { .. }))
+                && completion_evidence(&m.plan, read.as_ref().ok(), false)["verification"] == "full_passed";
+            let mut notice = settle_notice(&m.plan.slug, &why, &read, facts.as_ref(), merged.as_deref(), verified);
+            // Which model it ran on is said only when it is not the approved one, or when it left nothing behind and it
+            // may never have answered.
+            let wrong_model = running.as_ref().is_some_and(|now| effective::differs(&approved, now) == Some(true));
+            let ran = if wrong_model || unchanged && running.is_none() { effective::sentence(&approved, running.as_ref()) } else { String::new() };
+            if !ran.is_empty() { notice.push_str(&format!("\n{ran}")); }
+            if asks_at_close { notice.push_str("\nTe dejó una pregunta en su terminal."); }
             // The Bandeja lists a branch that is ready (bandeja S2): the facts this sentence was said from are kept.
+            if !matches!(facts, Some(Readiness::Ready { .. })) {
+                if let Some(x) = missions.lock().unwrap().iter_mut().find(|x| x.request.id == m.id) { x.ready = None; }
+            }
+            // What an earlier result warned of no longer holds; a model nobody approved still does.
+            card.warning = wrong_model.then(|| ran.clone());
             if let Some(Readiness::Ready { base, ahead, behind }) = facts {
                 let files = read.as_ref().map(|d| d.committed.iter().map(|c| c.path.clone()).chain(d.uncommitted.iter().map(|(p, _)| p.clone())).take(SUMMARY_FILES).collect()).unwrap_or_default();
                 if let Some(x) = missions.lock().unwrap().iter_mut().find(|x| x.request.id == m.id) {
@@ -1148,13 +1214,13 @@ impl Aether {
                 card.warning = Some(format!("{why}{ready}"));
             }
             publish_card(&card, &mut last_card);
-            // Only when the ledger has rows for it: a mission with no usage says nothing here (mission_status says «sin datos de uso»).
-            let used = mission_usage(assistant.memory().as_deref(), &m.id).filter(|u| u != NO_USAGE).map_or_else(String::new, |u| format!(" Uso: {u}."));
-            // The result, then a line for each fact that follows from it.
-            let place = format!("Rama `{}` en `{}`; {integrated}.", m.plan.branch, m.plan.path.to_string_lossy());
-            let facts: String = [ran.as_str(), &ready, &used, &next, &place].iter().map(|fact| fact.trim()).filter(|fact| !fact.is_empty()).map(|fact| format!("\n- {fact}")).collect();
-            say(format!("Misión «{}» con {}: {}\n{facts}", m.plan.slug, clean(&m.label, 40), settle_headline(&why, &changes, unchanged)));
+            say(format!("Misión «{}» con {}: {notice}", m.plan.slug, clean(&m.label, 40)));
             tick();
+            // Its agent can still be given more work in the same terminal: what comes of it is said too.
+            if !quiet || merged_already { return; }
+            told = Some((result_mark(&read), card.clone()));
+            watch.rearm();
+            }
         });
     }
 
