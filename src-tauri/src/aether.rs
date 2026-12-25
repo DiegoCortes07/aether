@@ -3138,7 +3138,7 @@ impl Aether {
                 // The question stays open for a typed answer.
                 let dangerous = !pending.danger().is_empty();
                 let save = matches!(&pending, Pending::Op { op: Op::MemorySave { .. }, .. });
-                let autonomy_op = matches!(&pending, Pending::Op { op: Op::Edit(_) | Op::Run(_), .. });
+                let autonomy_op = matches!(&pending, Pending::Op { op: Op::Edit(_) | Op::Run(_) | Op::EditsOn, .. });
                 let delivery = matches!(&pending, Pending::Op { op: Op::DeliverMission(_), .. });
                 let mission_question = matches!(&pending, Pending::Op { op: Op::MissionQuestion(_), .. });
                 let live_test = matches!(&pending, Pending::Op { op: Op::LiveTest(_), .. });
@@ -3331,7 +3331,7 @@ impl Aether {
         };
         if let (Some((ran, expired, confirmed)), Some(backlog)) = (resolved, backlog) {
             if confirmed_now && !ran && !expired { backlog.asking_failed(self, &reply); }
-            let resume = backlog::Resume { head: reply, head_spoken: already_spoken, ran, expired, yes: confirmed_now && !expired, evidence, confirmed, user_limit, history, session_id, engine, save_transcript };
+            let resume = backlog::Resume { head: reply, head_spoken: already_spoken, ran, expired, yes: confirmed_now && !expired && !voice, evidence, confirmed, user_limit, history, session_id, engine, save_transcript };
             return Some(close(self.resume_backlog(backlog, resume)));
         }
         if !already_spoken {

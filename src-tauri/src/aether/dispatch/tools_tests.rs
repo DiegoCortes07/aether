@@ -4424,6 +4424,19 @@ fn claude_mission(r: &Rig, slug: &str, task: &str) -> serde_json::Value {
     call
 }
 
+#[test]
+fn a_spoken_yes_to_an_agent_never_starts_the_missions_listed_behind_it() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    let agent = serde_json::json!({"tool":"start_agent","args":{"folder":r.repo(),"program":"claude","no_task":true}});
+    r.model(&[batch(&[agent, claude_mission(&r, "dos", "mejora el buscador")]), DONE.into()]);
+    r.aether.say("abre un agente claude sin tarea y lanza la misión del buscador").unwrap();
+    assert!(chosen_card(&r).contains("«dos»"));
+    let reply = r.aether.say_with("sí", true).unwrap().reply;
+    assert!(r.aether.missions.lock().unwrap().is_empty(), "{reply}");
+    r.aether.stop_all();
+}
+
 /// The card of the launch the user is about to confirm, after choosing its model.
 fn chosen_card(r: &Rig) -> String {
     let view = r.aether.launch_selection().expect("the picker is open");

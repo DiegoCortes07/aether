@@ -1164,6 +1164,54 @@ fn a_yes_to_turning_edits_on_goes_on_with_the_request_and_the_edit_still_asks() 
     assert!(written());
 }
 
+// With an answer asked next to the fix, the turn after the yes could only read: edits stayed on and nothing was fixed.
+#[test]
+fn turning_edits_on_for_a_fix_with_an_answer_behind_it_still_makes_the_fix() {
+    let rig = setup_rig(&[], false);
+    let edit = || edit_call_json(&rig.repo, "src_a.rs", "let x = 1;", "let x = 2;");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![edit(), edit(), r#"{"say":"Cambié x a 2."}"#.to_owned()]);
+    rig.aether.say("arregla x tú mismo y dime qué cambiaste").unwrap();
+    rig.aether.say("sí").unwrap();
+    assert!(rig.aether.edits_enabled());
+    assert_eq!(rig.confirms().len(), 2, "the edit asks for its own yes");
+    let reply = rig.aether.say("sí").unwrap().reply;
+    assert!(std::fs::read_to_string(rig.repo.join("src_a.rs")).unwrap().contains("let x = 2;") && reply.contains("Cambié x a 2."), "{reply}");
+}
+
+// A «sí» to a list of launches is not a yes to take back an edit the list said nothing about.
+#[test]
+fn a_listed_launch_that_would_take_back_an_edit_waits_for_its_own_answer() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/aether-autonomy-tests").join(uuid::Uuid::new_v4().to_string());
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join("local.rs"), "SYNTHETIC_BODY").unwrap();
+    let launch = |slug: &str| serde_json::json!({"tool":"dispatch_mission","args":{"repo":repo,"program":"claude","slug":slug,"task":format!("Improve {slug}"),
+        "handoff":{"objective":format!("Improve {slug}"),"context":"CONTEXT","constraints":"Preserve API","format":"Report","plan":"Update","acceptance":"Tests pass"}}});
+    let proposal = serde_json::json!({"calls":[launch("one"), launch("two")]}).to_string();
+    let runner = Arc::new(DelegationGit { root: root.clone(), mission: Mutex::new(None) });
+    let rig = rig_with_runner(root.clone(), repo.clone(), root.join("checkpoints"), &[&proposal], true, runner);
+    rig.memory.aether_add_root(&root.to_string_lossy(), 1).unwrap();
+    rig.host.record_mission.store(true, std::sync::atomic::Ordering::SeqCst);
+    rig.aether.mock_mission_spawn.store(true, std::sync::atomic::Ordering::SeqCst);
+    *rig.aether.handoff_store.lock().unwrap() = Some(super::handoff::HandoffStore::new(root.join("agent-radar")));
+    let dir = root.join("checkpoints/tui/1");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("backup"), "\u{feff}original\r\n").unwrap();
+    let manifest = super::checkpoint::Manifest { turn_id: 1, project: repo.to_string_lossy().into_owned(), files: vec![
+        super::checkpoint::ManifestEntry { path: "local.rs".into(), backup: "backup".into(), hash_before: "b".repeat(40), hash_after: "c".repeat(40) }
+    ]};
+    std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    rig.aether.enable_launch_selection();
+    let proposed = rig.aether.say("lanza las dos mejoras").unwrap().reply;
+    let view = rig.aether.launch_selection().unwrap_or_else(|| panic!("the picker is open: {proposed}"));
+    rig.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    assert!(matches!(rig.aether.launch_approval().unwrap().card, AetherEvent::Confirm { what, .. } if what.contains("«two»")), "both are on the card");
+    let reply = rig.aether.say("sí, conserva").unwrap().reply;
+    assert!(reply.starts_with("Hecho."), "{reply}");
+    assert_eq!(std::fs::read_to_string(repo.join("local.rs")).unwrap(), "SYNTHETIC_BODY", "{reply}");
+    assert!(rig.aether.launch_approval().is_some(), "the second asks for its own answer: {reply}");
+}
+
 // The same live test: the check that failed on the way to «arregla los tests» ended the request there.
 #[test]
 fn a_check_that_fails_on_the_way_to_a_fix_goes_on_with_it_and_one_that_was_the_request_ends() {

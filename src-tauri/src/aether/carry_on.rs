@@ -67,9 +67,10 @@ impl Listed {
     pub(super) fn is(&self, call: &Call) -> bool { self.call.tool == call.tool && self.call.args == call.args }
 }
 
-/// The name of the folder of a path, as the card says it.
+/// The folder of a path as the card says it, with the one it is in: two repositories may have the same name.
 fn place(path: &str) -> String {
-    clean(path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or_default(), 60)
+    let parts: Vec<&str> = path.split(['\\', '/']).filter(|part| !part.is_empty()).collect();
+    clean(&parts[parts.len().saturating_sub(2)..].join("/"), 80)
 }
 
 /// Everything the brief of `call` says, as the card shows it. `None`: it does not fit whole, so it is not listed.
@@ -130,7 +131,8 @@ impl Aether {
     }
 
     /// The question `listed` just opened, answered with the «sí» its card already got. `None`: it needs an answer of its
-    /// own (its model is not on offer, or it asks for the phrase) and stays open, asked as always.
+    /// own (its model is not on offer, it asks for the phrase, or it takes back an edit of AETHER, which the list did not
+    /// say) and stays open, asked as always.
     pub(super) fn accept_listed(&self, listed: &Listed) -> Option<(String, bool)> {
         let selection = match self.pending.lock().unwrap().as_ref()? {
             Pending::Selection(s) => Some(s.id().to_owned()),
@@ -142,11 +144,12 @@ impl Aether {
             let (effort, profile) = (or_none(&listed.launch.effort), or_none(&listed.launch.profile));
             self.choose_launch_held(&id, None, &or_none(&listed.launch.model), Some(&effort), Some(&profile)).ok()?;
         }
+        let covered = |op: &Op| match op { Op::Dispatch(_) => true, Op::Delegate(d) => d.checkpoint.is_none(), _ => false };
         let pending = {
             let mut slot = self.pending.lock().unwrap();
             let ready = match slot.as_ref()? {
-                Pending::LaunchApproval(_, inner) => matches!(**inner, Pending::Op { op: Op::Dispatch(_) | Op::Delegate(_), .. }),
-                Pending::Op { .. } => true,
+                Pending::LaunchApproval(_, inner) => matches!(&**inner, Pending::Op { op, .. } if covered(op)),
+                Pending::Op { op, .. } => covered(op),
                 _ => false,
             };
             if !ready || !slot.as_ref()?.danger().is_empty() || self.stop.load(Ordering::SeqCst) { return None; }

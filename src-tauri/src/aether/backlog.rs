@@ -1772,7 +1772,7 @@ pub(super) struct Resume<'a> {
     pub ran: bool,
     /// The confirmation had already expired before the user answered it.
     pub expired: bool,
-    /// The answer was a yes in time, whatever became of the action.
+    /// The answer was a typed yes in time, whatever became of the action: a spoken one covers nothing but its question.
     pub yes: bool,
     /// The whole result of a question that was only a means, when the chat was told something shorter.
     pub evidence: Option<String>,
@@ -2083,7 +2083,8 @@ impl Aether {
             .filter_map(|call| PlanStep::new(&call_label(call)))
             .chain(backlog.steps.iter().cloned())
             .collect();
-        let read_or_reply_only = !backlog.steps.is_empty()
+        // A means is not the action: what it was for is still to be done, whatever else was asked with it.
+        let read_or_reply_only = !(ran && backlog.means) && !backlog.steps.is_empty()
             && backlog.steps.iter().all(|s| matches!(s.kind, StepKind::Reply | StepKind::Read))
             && backlog.overflow.is_empty() && (!ran || backlog.refused.is_empty()) && missing.is_none();
         let gate = if read_or_reply_only {
