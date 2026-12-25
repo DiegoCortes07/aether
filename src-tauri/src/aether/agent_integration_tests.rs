@@ -359,3 +359,56 @@ fn changed_tip_and_failed_verification_are_not_success_and_other_projects_still_
     assert_eq!(cards(&h), 1);
     assert!(h.memory.audit_list(10).iter().any(|r| r.approved_by_user && r.action_kind == "aether_agent_integration" && r.execution_status == "failed"));
 }
+
+#[test]
+fn conflict_subagent_resumes_the_verified_batch_with_one_approval() {
+    let f = temp_repo();
+    let count = f.root.join("checks");
+    let repo = project(&f, "merge", json!(["node", "-e",
+        "const fs=require('fs'); if(!fs.existsSync('last.txt') || fs.readFileSync('agent.txt','utf8').trim().replaceAll('\\r','') !== 'merge\\nsecond') process.exit(1); fs.appendFileSync(process.argv[1],'x')", count]));
+    git(&repo, &["switch", "-q", "-c", "codex/second"]);
+    commit_file(&repo, "agent.txt", "second\n");
+    git(&repo, &["switch", "-q", "main"]);
+    git(&repo, &["switch", "-q", "-c", "codex/third"]);
+    commit_file(&repo, "last.txt", "third");
+    git(&repo, &["switch", "-q", "main"]);
+    let h = harness(&[r#"{"replacement":"merge\nsecond\n"}"#], &f.root);
+    h.aether.attach();
+    let before = git_head(&repo);
+    let question = h.aether.say(ORDER).unwrap().reply;
+    assert_eq!(git_head(&repo), before);
+    assert_eq!(cards(&h), 1);
+    assert!(h.aether.say("sí").unwrap().reply.contains("en segundo plano"));
+    let report = outcome(&h);
+    assert!(report.contains("1/1") && report.contains("subagente"), "{report}");
+    assert!(question.contains("subagente") && question.contains("script"), "{question}");
+    assert_eq!(cards(&h), 1);
+    assert_integrated(&repo);
+    assert_eq!(std::fs::read_to_string(count).unwrap(), "x");
+    let merged = git(&repo, &["branch", "--merged", "main"]);
+    assert!(merged.contains("codex/second") && merged.contains("codex/third"));
+    assert_eq!(git(&repo, &["show", "codex/second:agent.txt"]), "second");
+}
+
+#[test]
+fn conflict_subagent_cannot_issue_commands_or_advance_main_on_a_failed_gate() {
+    for (reply, reason) in [
+        (r#"{"tool":"worktrees_integrate_apply","args":{}}"#, "subagente"),
+        (r#"{"replacement":"ours\ntheirs\n"}"#, "verificación"),
+    ] {
+        let f = temp_repo();
+        let repo = project(&f, "ours", json!(["node", "-e", "process.exit(27)"]));
+        commit_file(&repo, "agent.txt", "theirs\n");
+        let before = git_head(&repo);
+        let h = harness(&[reply], &f.root);
+        h.aether.attach();
+        h.aether.say(ORDER).unwrap();
+        h.aether.say("sí").unwrap();
+        let report = outcome(&h);
+        assert!(report.contains("0/1") && report.contains(reason), "{report}");
+        assert_eq!(cards(&h), 1);
+        assert_eq!(git_head(&repo), before);
+        assert!(git(&repo, &["status", "--porcelain"]).is_empty());
+        assert_eq!(std::fs::read_to_string(repo.join("agent.txt")).unwrap(), "theirs\n");
+    }
+}

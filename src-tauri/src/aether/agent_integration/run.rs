@@ -133,6 +133,7 @@ impl Aether {
         let active = self.background.integrations.begin(self.integration_chat_key(), plan)?;
         let (memory, id) = self.admit_op(&op, true)?;
         let conversation = self.conversation_key();
+        let epoch = self.mission_epoch.load(std::sync::atomic::Ordering::SeqCst);
         let audit = (memory.clone(), id.clone());
         let Op::AgentIntegration(plan) = op else { unreachable!() };
         let spawned = std::thread::Builder::new().name("aether-agent-integration".into()).spawn(move || {
@@ -141,14 +142,20 @@ impl Aether {
                 let Some(work) = &project.operation else { continue };
                 let ticket = reserved.next().expect("one ticket for each approved project");
                 active.update(index, Stage::Running, "Comprobando las ramas autorizadas");
-                let result = engine.run_agent_project(work, |detail| {
+                let mut resolved = 0;
+                let result = engine.run_agent_project(work, |conflict| {
+                    let text = engine.resolve_agent_conflict(plan.resolver.as_ref(), conversation.as_ref(), epoch, work, conflict)?;
+                    resolved += 1;
+                    Ok(text)
+                }, |detail| {
                     ticket.step(detail);
                     active.update(index, Stage::Running, detail);
                 });
                 let (stage, mut text) = match result {
                     Ok(_) => {
                         let stage = if project.skipped.is_empty() { Stage::Done } else { Stage::Partial };
-                        (stage, format!("{} · verificación full superada", work.to_integrate.join(", ")))
+                        let note = if resolved > 0 { format!(" · bloques resueltos por el subagente: {resolved}") } else { String::new() };
+                        (stage, format!("{} · verificación full superada{note}", work.to_integrate.join(", ")))
                     }
                     Err(why) => (Stage::Failed, why),
                 };
@@ -175,14 +182,16 @@ impl Aether {
         Ok(count)
     }
 
-    fn run_agent_project(&self, work: &worktree_tools::IntegrateOp, mut step: impl FnMut(&str)) -> Result<String, String> {
+    fn run_agent_project(&self, work: &worktree_tools::IntegrateOp,
+        resolve: impl FnMut(super::resolver::Conflict) -> Result<String, String>, mut step: impl FnMut(&str),
+    ) -> Result<String, String> {
         let path = self.agent_repository(&work.repo.to_string_lossy())?;
         if path != work.repo { return Err("cambió el repositorio autorizado".into()); }
         let (_, frozen) = work.approved_batch.as_ref().ok_or("no se fijaron las ramas de este proyecto")?;
         let busy = self.busy_agent_branches(frozen);
         if !busy.is_empty() { return Err(format!("hay agentes activos en {}", busy.join(", "))); }
         let feed = self.merge_feed(&path);
-        let result = worker::run(work, |detail| {
+        let result = worker::run(work, resolve, |detail| {
             step(detail);
             feed.send("Integración", detail, crate::aether::merge_activity::Phase::Running);
         }).and_then(|message| {

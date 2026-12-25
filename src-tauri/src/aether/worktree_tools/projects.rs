@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
 pub(in crate::aether) struct ProjectIntegrationPlan {
     pub projects: Vec<ProjectPlan>,
+    pub resolver: Option<crate::aether::agent_integration::Target>,
 }
 
 #[derive(Debug, Clone)]
@@ -114,7 +115,8 @@ impl Aether {
             if let Err(why) = project.prepare(self) { project.blockers.push(why); }
             if !automatic || !project.branches.is_empty() || !project.blockers.is_empty() { projects.push(project); }
         }
-        Ok(ProjectIntegrationPlan { projects })
+        let resolver = crate::aether::agent_integration::Target::prepare(self);
+        Ok(ProjectIntegrationPlan { projects, resolver })
     }
 
     /// Only saved roots can authorize a bulk write. A "seen" folder or a link to

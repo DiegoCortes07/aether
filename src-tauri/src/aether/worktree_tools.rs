@@ -387,12 +387,12 @@ pub(in crate::aether) fn run_integrate_with(op: &IntegrateOp, step: &mut dyn FnM
 }
 
 /// A project in a multi-project approval never changes an agent checkout.
-pub(super) fn run_agent_merge(op: &IntegrateOp, step: &mut dyn FnMut(&str)) -> Result<String, String> {
+pub(super) fn run_agent_merge(op: &IntegrateOp, step: &mut dyn FnMut(&str), resolver: &mut integrate::ConflictResolver<'_>) -> Result<String, String> {
     let (base, _) = op.approved_batch.as_ref().ok_or("falta la base aprobada para este proyecto")?;
-    run_integration(op, step, None, Some(base))
+    run_integration(op, step, None, Some((base, resolver)))
 }
 
-fn run_integration(op: &IntegrateOp, step: &mut dyn FnMut(&str), feed: Option<&Feed>, isolated_base: Option<&str>) -> Result<String, String> {
+fn run_integration(op: &IntegrateOp, step: &mut dyn FnMut(&str), feed: Option<&Feed>, isolated_base: Option<(&str, &mut integrate::ConflictResolver<'_>)>) -> Result<String, String> {
     let show = |title: &str, detail: &str| {
         if let Some(feed) = feed { feed.send(title, detail, Phase::Running); }
     };
@@ -468,7 +468,7 @@ fn run_integration(op: &IntegrateOp, step: &mut dyn FnMut(&str), feed: Option<&F
         }
     };
     let report = match isolated_base {
-        Some(base) => integrate::apply_verified_merge(&plan, base, &mut observe),
+        Some((base, resolver)) => integrate::apply_verified_merge_resolving(&plan, base, &mut observe, resolver),
         None => integrate::apply_batch(&plan, &mut observe),
     };
     if !report.refused.is_empty() {

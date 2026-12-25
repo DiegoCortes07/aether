@@ -9,6 +9,8 @@ use crate::assistant::{clean, redact};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
+mod resolver;
+pub(super) use resolver::Target;
 mod run;
 mod scope;
 pub(crate) mod worker;
@@ -47,7 +49,8 @@ impl ProjectPlan {
 
 impl ProjectIntegrationPlan {
     pub(in crate::aether) fn summary(&self) -> String {
-        let mut lines = vec!["integrar en main el trabajo de los agentes, en este orden y con verificación full. Conservaré las ramas y los worktrees. Un solo sí autoriza este plan local, sin publicar:".to_owned()];
+        let mut lines = vec!["integrar en main el trabajo de los agentes, en este orden y con verificación full. Conservaré las ramas y los worktrees. Un solo sí autoriza este plan local, sin publicar:".to_owned(),
+            Target::consent(self.resolver.as_ref())];
         for (index, project) in self.projects.iter().enumerate() {
             lines.push(format!("{}. {}", index + 1, project.description()));
         }
@@ -56,6 +59,7 @@ impl ProjectIntegrationPlan {
 
     pub(in crate::aether) fn parts(&self) -> Vec<ConfirmPart> {
         let mut parts = vec![ConfirmPart::action("Integrar en main el trabajo de los agentes en orden, con verificación full. Un solo sí autoriza el plan local. Conservo ramas y worktrees; no publico nada.")];
+        parts.push(ConfirmPart::action(Target::consent(self.resolver.as_ref())));
         for (index, project) in self.projects.iter().enumerate() {
             let label = if project.operation.is_some() { "Proyecto" } else { "Sin integrar" };
             parts.push(ConfirmPart::data(format!("{label} {}", index + 1), project.description()));

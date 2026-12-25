@@ -5,10 +5,18 @@ Para integrar el trabajo del proyecto actual, escribe **«mergea todos los cambi
 Para integrar todos los proyectos de forma explícita, escribe **«Integra todo lo que hicieron TODOS los agentes en su respectivo proyecto en main»** o **«integra en todos los proyectos sus ramas para dejar todo en main»**. AETHER muestra **una tarjeta** con el orden, los repositorios, las ramas y las comprobaciones. Si prefieres otro alcance, nombra los proyectos y el orden en el chat.
 
 1. Revisa qué entrará en cada `main` y qué quedará fuera. Todavía no se ha fusionado nada.
-2. Escribe **sí** para autorizar solo ese plan o **no** para cancelarlo. Puedes tomarte el tiempo que necesites mientras siga abierta la pregunta. Una respuesta de voz no puede aprobar la integración.
+2. Escribe **sí** para autorizar solo ese plan, incluida la resolución de conflictos que indica la tarjeta, o **no** para cancelarlo. Puedes tomarte el tiempo que necesites mientras siga abierta la pregunta. Una respuesta de voz no puede aprobar la integración.
 3. Sigue trabajando. AETHER procesa los proyectos uno a uno en segundo plano, en un subproceso separado por proyecto. Antes de fusionar, vuelve a comprobar las ramas, la base y las verificaciones que autorizaste. Pregunta **«¿Cómo va la integración?»** o **«¿Quedó todo bien con la integración?»** en el mismo chat para consultar el avance o el último informe.
 
 El resultado distingue proyectos completos, parciales, omitidos y con errores. Solo cuenta como completo un proyecto si todas sus ramas pendientes se integraron y pasaron las comprobaciones. Si un proyecto falla, AETHER sigue con los demás que autorizaste: no deshace las integraciones que ya pasaron sus comprobaciones. El informe final se conserva en el registro local de ese chat. Si la aplicación se cerró sin registrar el resultado, no se deduce éxito ni se vuelve a ejecutar la orden.
+
+## Si dos ramas chocan
+
+AETHER conserva la fusión en una copia temporal. Por cada bloque de texto en conflicto, el subagente recibe el nombre del archivo, el bloque y hasta tres líneas de contexto a cada lado. Usa el motor y modelo indicados en la tarjeta, sin cambiar de proveedor. No recibe herramientas ni ejecuta Git: solo propone el texto que sustituirá al bloque.
+
+AETHER comprueba la respuesta y los padres del commit, continúa con las demás ramas y ejecuta la verificación completa **una vez sobre el resultado conjunto**. El chat muestra cuándo interviene el subagente y cuántos bloques resolvió. No hace falta otra confirmación por rama.
+
+Si encuentra datos protegidos, conflictos no textuales, una respuesta ambigua o un cambio en el plan, detiene ese proyecto sin avanzar su `main` e informa del motivo. Lo mismo ocurre si no hay un motor disponible o falla la verificación. Los demás proyectos del plan siguen su curso. El comando manual `resolve_worktree_conflicts` conserva su confirmación independiente.
 
 ## Qué entra en el plan
 

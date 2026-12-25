@@ -1,7 +1,7 @@
 //! Execute exactly one already-approved project in a private copy of this
 //! executable. The chat host owns the reservations, consent, audit and UI.
 //! Never put commands, environment variables or project names in argv.
-use super::visible;
+use super::{resolver::Conflict, visible};
 use crate::aether::worktree_tools::{self, projects::agent_request, IntegrateOp};
 use aether_worktrees::integrate;
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,23 @@ struct Request {
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Step(String),
+    Resolve(Conflict),
     Finished(Result<String, String>),
+}
+
+// Keep the original private pipe open for lockstep conflict requests. The child
+// can request text only, and cannot choose a provider or a new project.
+fn write_frame(pipe: &mut impl Write, value: &impl Serialize) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value).map_err(|_| UNAVAILABLE)?;
+    if bytes.len() > LIMIT { return Err("los datos exceden el límite del subproceso".into()); }
+    pipe.write_all(&bytes).and_then(|_| pipe.write_all(b"\n")).and_then(|_| pipe.flush()).map_err(|_| UNAVAILABLE.into())
+}
+
+fn read_frame<T: serde::de::DeserializeOwned>(pipe: &mut impl BufRead) -> Result<T, String> {
+    let mut bytes = Vec::new();
+    pipe.take((LIMIT + 1) as u64).read_until(b'\n', &mut bytes).map_err(|_| UNAVAILABLE)?;
+    if !bytes.ends_with(b"\n") { return Err(UNAVAILABLE.into()); }
+    serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE.into())
 }
 
 // Reconstruct the fixed main/merge/full/keep policy on the other side of the
@@ -55,7 +71,7 @@ fn identity((base, plan): &(String, Box<integrate::Plan>)) -> Result<Value, Stri
 }
 
 impl Request {
-    fn execute(self) -> Result<String, String> {
+    fn execute(self, input: &mut impl BufRead) -> Result<String, String> {
         if self.only.is_empty() || !self.repo.is_absolute() { return Err(CHANGED.into()); }
         let request = agent_request(self.only);
         let plan = integrate::plan(&self.repo, &request)?;
@@ -65,7 +81,16 @@ impl Request {
         if !danger.is_empty() || op.to_integrate != op.request.only || !op.to_cleanup.is_empty() { return Err(CHANGED.into()); }
         op.approved_batch = Some(snapshot);
         op.reviewed_tips = self.reviewed_tips;
-        worktree_tools::run_agent_merge(&op, &mut |s| { let _ = send(Reply::Step(visible(s))); })
+        let mut resolve = |branch: &str, file: &str, hunk: &str, before: &str, after: &str| {
+            if branch.len() + file.len() + hunk.len() + before.len() + after.len() > 64 * 1024 {
+                return Err("el bloque es demasiado grande para el subagente".into());
+            }
+            send(Reply::Resolve(Conflict {
+                branch: branch.into(), file: file.into(), hunk: hunk.into(), before: before.into(), after: after.into(),
+            })).map_err(|_| UNAVAILABLE)?;
+            read_frame::<Result<String, String>>(input)?
+        };
+        worktree_tools::run_agent_merge(&op, &mut |s| { let _ = send(Reply::Step(visible(s))); }, &mut resolve)
     }
 }
 
@@ -96,11 +121,10 @@ fn send(reply: Reply) -> io::Result<()> {
 fn entry() -> i32 {
     let input = io::stdin();
     if input.is_terminal() { return 2; }
-    let mut bytes = Vec::new();
-    if input.lock().take((LIMIT + 1) as u64).read_to_end(&mut bytes).is_err() || bytes.len() > LIMIT { return 2; }
-    let Ok(request) = serde_json::from_slice::<Request>(&bytes) else { return 2 };
+    let mut input = input.lock();
+    let Ok(request) = read_frame::<Request>(&mut input) else { return 2 };
     if !trusted_parent(request.owner) { return 2; }
-    let result = request.execute().map(|s| visible(&s)).map_err(|s| visible(&s));
+    let result = request.execute(&mut input).map(|s| visible(&s)).map_err(|s| visible(&s));
     let ok = result.is_ok();
     if send(Reply::Finished(result)).is_err() || !ok { 1 } else { 0 }
 }
@@ -110,12 +134,13 @@ pub(crate) fn dispatch(args: &[std::ffi::OsString]) -> Option<i32> {
     Some(if args.len() == 1 { entry() } else { 2 })
 }
 
-fn receive(pipe: impl Read, mut step: impl FnMut(&str)) -> Result<Result<String, String>, String> {
+fn receive(pipe: impl Read, input: &mut impl Write, mut resolve: impl FnMut(Conflict) -> Result<String, String>,
+    mut step: impl FnMut(&str)) -> Result<Result<String, String>, String> {
     let mut pipe = BufReader::new(pipe);
     let mut line = String::new();
     loop {
         line.clear();
-        let n = pipe.by_ref().take(64 * 1024).read_line(&mut line).map_err(|_| UNAVAILABLE)?;
+        let n = pipe.by_ref().take(LIMIT as u64).read_line(&mut line).map_err(|_| UNAVAILABLE)?;
         if n == 0 || !line.ends_with('\n') { return Err(UNAVAILABLE.into()); }
         // The test runner prints its own banner before entering the helper.
         #[cfg(test)]
@@ -123,12 +148,17 @@ fn receive(pipe: impl Read, mut step: impl FnMut(&str)) -> Result<Result<String,
         let data = line.strip_prefix(PREFIX).ok_or(UNAVAILABLE)?;
         match serde_json::from_str(data).map_err(|_| UNAVAILABLE)? {
             Reply::Step(detail) => step(&detail),
+            Reply::Resolve(conflict) => {
+                step(&format!("Subagente resolviendo un conflicto en {}", visible(&conflict.branch)));
+                write_frame(input, &resolve(conflict))?;
+            }
             Reply::Finished(result) => return Ok(result),
         }
     }
 }
 
-pub(super) fn run(work: &IntegrateOp, step: impl FnMut(&str)) -> Result<String, String> {
+pub(super) fn run(work: &IntegrateOp, resolve: impl FnMut(Conflict) -> Result<String, String>,
+    step: impl FnMut(&str)) -> Result<String, String> {
     let request = Request {
         owner: std::process::id(),
         repo: work.repo.clone(),
@@ -136,8 +166,6 @@ pub(super) fn run(work: &IntegrateOp, step: impl FnMut(&str)) -> Result<String, 
         approved: identity(work.approved_batch.as_ref().ok_or(CHANGED)?)?,
         reviewed_tips: work.reviewed_tips.clone(),
     };
-    let bytes = serde_json::to_vec(&request).map_err(|_| UNAVAILABLE)?;
-    if bytes.len() > LIMIT { return Err("el plan es demasiado grande para enviarlo al subproceso".into()); }
     let mut command = Command::new(std::env::current_exe().map_err(|_| UNAVAILABLE)?);
     #[cfg(windows)]
     {
@@ -157,8 +185,9 @@ pub(super) fn run(work: &IntegrateOp, step: impl FnMut(&str)) -> Result<String, 
     let exchange = (|| {
         #[cfg(windows)]
         if job.is_none() { return Err("no pude aislar el subproceso de integración".into()); }
-        child.stdin.take().ok_or(UNAVAILABLE)?.write_all(&bytes).map_err(|_| UNAVAILABLE)?;
-        receive(child.stdout.take().ok_or(UNAVAILABLE)?, step)
+        let mut input = child.stdin.take().ok_or(UNAVAILABLE)?;
+        write_frame(&mut input, &request)?;
+        receive(child.stdout.take().ok_or(UNAVAILABLE)?, &mut input, resolve, step)
     })();
     if exchange.is_err() { let _ = child.kill(); }
     let status = child.wait().map_err(|_| UNAVAILABLE)?;
@@ -176,5 +205,5 @@ fn private_worker() {
     }
     assert!(!trusted_parent(std::process::id()));
     assert_eq!(dispatch(&[FLAG.into(), "unexpected".into()]), Some(2));
-    assert!(receive(&b"@aether:{\"Step\":\"working\"}\n"[..], |_| {}).is_err());
+    assert!(receive(&b"@aether:{\"Step\":\"working\"}\n"[..], &mut io::sink(), |_| unreachable!(), |_| {}).is_err());
 }
