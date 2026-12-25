@@ -71,10 +71,19 @@ pub(crate) struct GentleChoice {
     pub recommended: launch::Recommended,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Approval {
     pub id: String,
     pub card: AetherEvent,
+    selection: Option<Arc<Selection>>,
+}
+
+impl Approval {
+    /// The exact TUI picker prompt superseded by an automatic preview, if it was an ordinary safe launch.
+    pub(crate) fn superseded_choice(&self) -> Option<&'static str> {
+        let selection = self.selection.as_deref()?;
+        (selection.danger.is_empty() && selection.view.note.is_none()).then(|| selection.view.choose_text())
+    }
 }
 
 #[derive(Clone)]
@@ -176,14 +185,18 @@ impl Request {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Selection {
     view: View,
+    /// The original backlog gate stays stable if the TUI gives a reopened chooser a new scope id.
+    backlog_id: String,
     catalog: Vec<launch_models::Choice>,
     /// The catalog of every other tab's program, what a choice made on that tab is validated against.
     catalogs: Vec<(String, Vec<launch_models::Choice>)>,
     request: Request,
     pub danger: Vec<String>,
     pub expires_at: u64,
+    manual: bool,
 }
 
 impl View {
@@ -274,7 +287,7 @@ impl Aether {
             // A refusal, so the answer names the launch that did not happen (`unrun_note`).
             return ToolOutcome::Result(format!("refused: {STALE}"));
         }
-        let old = slot.replace(Pending::Selection(Box::new(Selection { view, catalog, catalogs, request, danger, expires_at: crate::assistant::actions::NO_DEADLINE })));
+        let old = slot.replace(Pending::Selection(Box::new(Selection { backlog_id: id.clone(), view, catalog, catalogs, request, danger, expires_at: crate::assistant::actions::NO_DEADLINE, manual: false })));
         drop(slot);
         if let Some(token) = old.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
         if let Some(old) = &old {
@@ -408,6 +421,35 @@ impl Aether {
         }
     }
 
+    /// Form the existing full confirmation card for a safe, idle TUI launch; never executes it.
+    pub(crate) fn preview_preselected_launch(&self, id: &str) -> bool {
+        if self.accepting_batch.load(Ordering::SeqCst) || self.plan_mode() { return false; }
+        let _turn = match self.turn.try_lock() { Ok(turn) => turn, Err(_) => return false };
+        let safe = match self.pending.lock().unwrap().as_ref() {
+            Some(Pending::Selection(s)) => s.view.id == id && !s.manual && s.danger.is_empty() && s.view.gentle.is_none()
+                && s.view.note.is_none() && (s.view.preferred.is_some() || s.view.recommended.is_some() || s.view.program == PROGRAM_OPENCODE),
+            _ => false,
+        };
+        safe && self.choose_preselected_for_preview().is_some()
+    }
+
+    /// Restore the exact validated picker behind an unapproved preview card.
+    pub(crate) fn reopen_launch_selection(&self, id: &str) -> bool {
+        if self.accepting_batch.load(Ordering::SeqCst) || self.plan_mode() { return false; }
+        let _turn = match self.turn.try_lock() { Ok(turn) => turn, Err(_) => return false };
+        let mut slot = self.pending.lock().unwrap();
+        let Some(Pending::LaunchApproval(approval, pending)) = slot.as_ref() else { return false };
+        if approval.id != id || pending.expires_at() < crate::collector::now_ms() { return false; }
+        let Some(mut selection) = approval.selection.as_ref().map(|s| (**s).clone()) else { return false; };
+        let token = pending.action_token().map(str::to_owned);
+        selection.view.id = uuid::Uuid::new_v4().to_string();
+        selection.manual = true;
+        *slot = Some(Pending::Selection(Box::new(selection)));
+        drop(slot);
+        if let Some(token) = token { self.assistant.reject_action(&token); }
+        true
+    }
+
     pub(crate) fn cancel_launch_selection(&self, id: &str) -> bool {
         let mut slot = self.pending.lock().unwrap();
         let matches = match slot.as_ref() {
@@ -429,15 +471,28 @@ impl Aether {
     /// task; OpenCode goes on without a model. It is only the choice: the launch still waits for the yes to its card.
     /// `None`: nothing is marked, or it is no longer on offer, so the user chooses.
     pub(super) fn choose_preselected(&self) -> Option<Chosen> {
+        self.choose_preselected_with_selection(false)
+    }
+
+    fn choose_preselected_for_preview(&self) -> Option<Chosen> {
+        self.choose_preselected_with_selection(true)
+    }
+
+    fn choose_preselected_with_selection(&self, retain_selection: bool) -> Option<Chosen> {
         let view = match self.pending.lock().unwrap().as_ref()? { Pending::Selection(s) => s.view.clone(), _ => return None };
         let nothing = launch::Recommended::default();
         let advised = view.gentle.as_ref().map_or(&nothing, |g| &g.recommended);
-        let model = [&view.preferred, &advised.model, &view.recommended].into_iter().find_map(Clone::clone)
-            .or_else(|| (view.program == PROGRAM_OPENCODE).then(String::new))?;
+        let model = if view.program == PROGRAM_OPENCODE && view.preferred.is_none() {
+            // OpenCode's explicit default is no model override; a recommendation must not silently replace it.
+            String::new()
+        } else {
+            [&view.preferred, &advised.model, &view.recommended].into_iter().find_map(Clone::clone)
+                .or_else(|| (view.program == PROGRAM_OPENCODE).then(String::new))?
+        };
         let asked = view.gentle.as_ref().map(|g| &g.asked);
         let effort = asked.and_then(|a| a.effort.clone()).or_else(|| advised.effort.clone());
         let profile = asked.and_then(|a| a.profile.clone()).or_else(|| advised.profile.clone());
-        self.choose_launch_held(&view.id, None, &model, effort.as_deref(), profile.as_deref()).ok()
+        self.choose_launch_held_with_selection(&view.id, None, &model, effort.as_deref(), profile.as_deref(), retain_selection).ok()
     }
 
     /// The model alone: the effort and the profile stay the request's own.
@@ -462,8 +517,12 @@ impl Aether {
 
     /// `choose_launch_for`, for a caller that already holds the turn.
     pub(super) fn choose_launch_held(&self, id: &str, program: Option<&str>, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<Chosen, String> {
+        self.choose_launch_held_with_selection(id, program, model, effort, profile, false)
+    }
+
+    fn choose_launch_held_with_selection(&self, id: &str, program: Option<&str>, model: &str, effort: Option<&str>, profile: Option<&str>, retain_selection: bool) -> Result<Chosen, String> {
         let epoch = self.launch_epoch();
-        let (mut request, mut danger, chosen_model, inferred_effort, levels, switch) = {
+        let (mut request, mut danger, chosen_model, inferred_effort, levels, switch, backlog_id, saved_selection) = {
             let mut slot = self.pending.lock().unwrap();
             let now = crate::collector::now_ms();
             if matches!(slot.as_ref(), Some(Pending::Selection(s)) if s.expires_at < now) {
@@ -492,7 +551,8 @@ impl Aether {
                 (choice.id.clone(), choice.efforts.clone())
             };
             let switch = tab.map(|t| (t.program.clone(), t.gentle.as_ref().map(|g| g.recommended.clone()), t.reason.clone()));
-            (s.request.clone(), s.danger.clone(), chosen_model, inferred, levels, switch)
+            (s.request.clone(), s.danger.clone(), chosen_model, inferred, levels, switch, s.backlog_id.clone(),
+                retain_selection.then(|| Arc::new((**s).clone())))
         };
         if let Some((program, recommended, reason)) = switch { request.switch_to(&program, recommended, &reason); }
         let (program, options) = request.options();
@@ -509,7 +569,7 @@ impl Aether {
         }
         let launch = launch::validate(program, &chosen_model, effort.as_deref().unwrap_or_default(), profile.as_deref().unwrap_or_default())?;
         let confirmed = confirmation(program, &launch, request.task(), request.purpose());
-        let batch = self.list_batch(id, program, &launch);
+        let batch = self.list_batch(&backlog_id, program, &launch);
         let (pending, title, mut what, mut parts, expires_at) = match &mut request {
             Request::Agent { raw, then, no_task, recommended } => {
                 let recommended = recommended.as_ref();
@@ -554,6 +614,10 @@ impl Aether {
             what.push_str(&format!("\nCon este mismo «sí» también lanzo:\n{batch}"));
             parts.push(ConfirmPart::data("Con este mismo «sí» también lanzo", batch));
         }
+        if saved_selection.is_some() {
+            what.push_str("\nPuedes responder «cambiar modelo» para volver a la elección antes de confirmar.");
+            parts.push(ConfirmPart::data("Cambiar modelo", "Responde «cambiar modelo» para volver a la elección antes de confirmar."));
+        }
         let mut slot = self.pending.lock().unwrap();
         if self.launch_epoch() != epoch || self.plan_mode() || !matches!(slot.as_ref(), Some(Pending::Selection(s)) if s.view.id == id && s.expires_at >= crate::collector::now_ms()) {
             drop(slot);
@@ -562,7 +626,7 @@ impl Aether {
         }
         // No `question`: this card is published by the screen once the picker closes, with nothing said after it.
         let card = AetherEvent::Confirm { title, what, danger: danger.clone(), parts, question: String::new(), expires_at };
-        *slot = Some(Pending::LaunchApproval(Box::new(Approval { id: id.into(), card }), Box::new(pending)));
+        *slot = Some(Pending::LaunchApproval(Box::new(Approval { id: id.into(), card, selection: saved_selection }), Box::new(pending)));
         drop(slot);
         // A progress notification only. A queued notification cannot publish or restore a card.
         self.state(if danger.is_empty() { "esperando" } else { "peligro" });

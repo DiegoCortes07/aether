@@ -10,7 +10,8 @@
 //!
 //! - `AETHER_CHAT_SCRIPT`: a JSON array of what the user types, one line each. `!wait 60` waits that many seconds, `!enter`
 //!   takes what the launch picker has marked (`!enter <model>`, that model), `!open` opens the last activity (Ctrl+O), and
-//!   a line that starts with `/` is a command.
+//!   a line that starts with `/` is a command. `!approve-launch` types «sí» only for a single, safe OpenCode worktree
+//!   card with the configured model in the test repository. It fails the test rather than answering a different prompt.
 //! - `AETHER_CHAT_OUT`: where `NN.txt` (the whole chat after line NN), `NN-<agent>.txt` (the screen of each agent then)
 //!   and `turns.json` (what was saved) go.
 //! - `AETHER_CHAT_MODEL`: the OpenCode model AETHER thinks with. `AETHER_CHAT_SIZE`: the window, `130x60` by default.
@@ -44,8 +45,12 @@ fn screen(panel: &Panel, w: u16, h: u16) -> String {
 /// Lets the panel follow the engine for `time`, or until its turn ends when `idle` is asked.
 fn follow(panel: &mut Panel, time: Duration, idle: bool) -> bool {
     let start = Instant::now();
+    let mut state = State::default();
+    let mut picker = crate::tui::provider::Picker::default();
     while start.elapsed() < time {
         panel.poll();
+        // The full TUI synchronizes the launch window after polling the panel, including at idle.
+        if crate::tui::sync_launch_picker(&mut state, &mut picker, panel, true) { panel.poll(); }
         if idle && !panel.busy() { return true; }
         std::thread::sleep(Duration::from_millis(30));
     }
@@ -67,11 +72,11 @@ fn chat_live() {
     if env("AGENT_RADAR_ASSISTANT_OPENCODE_DIR").is_none() { std::env::set_var("AGENT_RADAR_ASSISTANT_OPENCODE_DIR", dir("opencode")); }
     std::env::set_var("AETHER_EVAL_BRIDGE_EXE", &exe);
     tests_host::set(Host::from_lookup(&|k| std::env::var_os(k)));
-    crate::aether::REAL_NATIVE_ROOTS.store(true, std::sync::atomic::Ordering::SeqCst);
-
     let events: Option<Vec<crate::model::AgentEvent>> = env("AETHER_CHAT_EVENTS").map(|file| {
         serde_json::from_slice(&std::fs::read(file).expect("AETHER_CHAT_EVENTS")).expect("a JSON array of AgentEvents")
     });
+    // The observer and session_read use different sources. A fixture must isolate both.
+    crate::aether::REAL_NATIVE_ROOTS.store(events.is_none(), std::sync::atomic::Ordering::SeqCst);
     let headless = Headless::start(&DataRoot::new(dir("data")).unwrap(), Config {
         addr: "127.0.0.1:0".into(),
         roots: Roots {
@@ -103,6 +108,8 @@ fn chat_live() {
     aether.set_native_runner_for(Arc::new(|id: &str| (id == "opencode")
         .then(|| Arc::new(crate::assistant_opencode::OpenCodeProvider::for_engine().native_runner()) as Arc<dyn crate::aether::native_turn::NativeRunner>)));
     aether.enable_launch_selection();
+    // Match production: scripted unit tests turn prefetch off, this real conversation does not.
+    aether.set_prefetch(true);
     // As the app does: an edit or a check of AETHER's own needs a conversation to be recorded in.
     aether.bind_last_conversation("chat-live");
     let mut panel = Panel::new(aether.clone(), rx);
@@ -138,6 +145,18 @@ fn chat_live() {
             screen(&panel, w, h);
             panel.toggle_activity();
         } else {
+            let line = if line == "!approve-launch" {
+                let approval = aether.launch_approval().expect("no launch card to confirm");
+                let AetherEvent::Confirm { danger, parts, .. } = approval.card else { panic!("not a confirmation") };
+                assert!(panel.asking() && danger.is_empty() && !parts.iter().any(|p| p.label.contains("también lanzo")));
+                let action = &parts[0];
+                assert_eq!(action.kind, crate::aether::PartKind::Action);
+                assert_eq!(action.text.lines().next(), Some("Crear un worktree aislado y lanzar OpenCode"));
+                assert!(action.text.lines().any(|s| s.strip_prefix("Modelo: ") == Some(model.as_str())));
+                let base = format!(" de {};", cwd.display());
+                assert!(action.text.lines().any(|s| s.starts_with("Base: commit ") && s.contains(&base)));
+                "sí"
+            } else { line.as_str() };
             match line.strip_prefix('/') {
                 Some(command) => panel.run_command(command),
                 None => note = format!("{:?}", panel.submit_input(line, None)),

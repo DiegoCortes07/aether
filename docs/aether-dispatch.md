@@ -5,7 +5,7 @@ Desde AETHER puedes proponer un agente para una tarea o iniciar una misión aisl
 ## Flujo recomendado
 
 1. Escribe la tarea con el resultado esperado, las condiciones y las restricciones importantes. Ejemplo: «Implementa exportar a CSV en el listado de informes; conserva el filtro actual, añade pruebas y no cambies la API».
-2. Revisa la propuesta: agente, modelo/esfuerzo/perfil si aplica, tarea, handoff, carpeta, rama/base y avisos. Cambia agente u opciones antes de confirmar si algo no coincide.
+2. Revisa la propuesta: agente, modelo/esfuerzo/perfil si aplica, tarea, handoff, carpeta, rama/base y avisos. Si la tarjeta ya muestra lo que pediste, no necesitas pasar por el selector. Escribe **cambiar modelo** si prefieres elegir otra opción antes de confirmar.
 3. Confirma la tarjeta de inicio. La misión empieza en la revisión confirmada del repositorio; los cambios sin commit de tu checkout no se trasladan al worktree.
 4. Observa la sesión y `/missions`. Tras terminar, revisa el estado, commits, cambios y criterios. El estado «terminó sin error» no prueba que cumplió la tarea.
 5. Para integrar, solicita `/merge <misión>` y revisa la confirmación de integración; para eliminar el trabajo usa `/discard <misión>` con su confirmación aparte. El lanzamiento y el merge descritos aquí no hacen push; publicar ramas es una operación distinta que requiere su propio flujo explícito.
@@ -15,6 +15,8 @@ Desde AETHER puedes proponer un agente para una tarea o iniciar una misión aisl
 El router clasifica el texto por palabras clave (interfaz, backend, refactorización, documentación, búsqueda o revisión) y propone las tres mejores opciones de agente y modelo entre los programas disponibles. Las ordena por los resultados públicos de cada modelo en ese tipo de trabajo y por la cuota que queda. En [Cómo se recomienda un agente](aether-agent-routing-decisions.md) están las medidas, los pesos y las fuentes.
 
 La recomendación no es una garantía de capacidad: comprueba que el host tiene la CLI, sesión y permisos que necesitas. Un programa que no aparece como disponible no se instala ni se autentica por AETHER.
+
+En el chat de terminal, una propuesta ordinaria con una selección válida pasa directamente a la tarjeta. **Nada se inicia al mostrarla**. Confirma una vez o cancela. Si escribes **cambiar modelo**, se descarta la aprobación anterior y se vuelve a mostrar la tarjeta completa con tu nueva elección. Si falta una decisión, por ejemplo el perfil de Gentle Shell, se mantiene el selector. Las autorizaciones de peligro no se sustituyen por un «sí».
 
 El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de esfuerzo puede requerir otra elección. Los catálogos y opciones de modelo dependen de la CLI/proveedor. OpenCode no tiene catálogo de AETHER: el modelo elegido debe existir en la configuración de OpenCode. Una sugerencia puede indicar alternativa porque la primera opción no está disponible; puedes revisar o rechazarla.
 
@@ -41,7 +43,7 @@ El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de e
 
 ### Pedir varios agentes en un mensaje
 
-Pide todos en la misma frase, por ejemplo «deja agentes en los 3 proyectos» o «lanza un agente en web, otro en móvil y otro en datos»; también como pregunta: «¿puedes lanzar uno en web y otro en móvil?». AETHER los prepara todos, sin que tengas que pedir los que faltan. Eliges el modelo del primero y su tarjeta lista también los demás, cada uno con su modelo y su tarea, bajo «Con este mismo «sí» también lanzo». Solo entran en esa lista las misiones en su propia rama. Un agente en una carpeta directa, o uno que necesita `AUTORIZO PELIGRO`, se pregunta aparte. Di cuántos son o nombra los proyectos: si la frase no lo deja claro, AETHER entiende un solo agente.
+Pide todos en la misma frase, por ejemplo «deja agentes en los 3 proyectos» o «lanza un agente en web, otro en móvil y otro en datos»; también como pregunta: «¿puedes lanzar uno en web y otro en móvil?». AETHER los prepara todos, sin que tengas que pedir los que faltan. La tarjeta del primero lista también los demás, cada uno con su modelo y su tarea, bajo «Con este mismo «sí» también lanzo». Solo entran en esa lista las misiones en su propia rama. Un agente en una carpeta directa, o uno que necesita `AUTORIZO PELIGRO`, se pregunta aparte. Di cuántos son o nombra los proyectos: si la frase no lo deja claro, AETHER entiende un solo agente.
 
 | Si respondes | Qué pasa |
 |---|---|
