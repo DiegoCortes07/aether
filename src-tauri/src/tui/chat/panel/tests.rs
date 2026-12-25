@@ -4586,6 +4586,23 @@ fn merge_activity_left_cycles_projects_and_preserves_current_and_recent_stages()
     assert!(!strip.active() && strip.lines(64, 7).is_empty());
 }
 
+// Chat review of 2026-12-25: «10 s», «20 s», «30 s» filled the six steps with one wait.
+#[test]
+fn a_wait_whose_seconds_go_up_is_one_step() {
+    use aether::merge_activity::{Phase, Update};
+    let mut strip = super::super::merge::Strip::default();
+    let mut send = |detail: &str| strip.update(Update { project: "C:/uno".into(), title: "Integración → main".into(), detail: detail.into(), phase: Phase::Running });
+    send("Preparando voz-1");
+    send("Preparando voz-2");
+    for s in [10, 20, 30] { send(&format!("Esperando turno de compilación · {s} s · voz-2")); }
+    for s in [10, 20] { send(&format!("lote: esperando turno de compilación (otra compilación ocupa la máquina, {s} s)")); }
+    strip.toggle();
+    let text = strip.lines(100, 12).iter().map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
+    assert_eq!(text.matches("Esperando turno").count(), 1, "{text}");
+    assert!(text.contains("30 s") && !text.contains("10 s"), "the last figure stays: {text}");
+    assert!(text.contains("ocupa la máquina, 20 s") && text.contains("Preparando voz-1") && text.contains("Preparando voz-2"), "{text}");
+}
+
 #[test]
 fn merge_activity_pins_the_resolver_and_surfaces_its_prompt_during_another_turn() {
     let (_, tx, mut panel) = fixture(vec![], false);

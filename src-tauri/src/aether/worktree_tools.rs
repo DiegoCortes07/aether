@@ -96,7 +96,7 @@ impl IntegrateOp {
             actions.push(format!("limpiar ya mergeadas [{}]", self.to_cleanup.join(", ")));
         }
         if actions.is_empty() {
-            actions.push("sin ramas pendientes de integrar ni limpiar".into());
+            actions.push("comprobar que no quedan ramas por integrar ni limpiar".into());
         }
         let skipped = if self.skipped > 0 {
             format!(" ({} omitida(s) sin tocar)", self.skipped)
@@ -123,14 +123,14 @@ impl IntegrateOp {
             String::new()
         };
         format!(
-            "en {} (base {}, estrategia {}, {}): {}{}{}. No haré push ni descartaré trabajo sin commitear.",
+            "{}{}{} en {} (base {}, estrategia {}, {}). No haré push ni descartaré trabajo sin commitear.",
+            actions.join("; "),
+            skipped,
+            rebuild_text,
             clean(&redact(&self.repo.to_string_lossy()), 160),
             clean(&self.base, 80),
             strategy,
             verify_text,
-            actions.join("; "),
-            skipped,
-            rebuild_text,
         )
     }
 
