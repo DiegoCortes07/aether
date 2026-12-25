@@ -181,7 +181,25 @@ impl Sentence {
         Some(at)
     }
     fn tail(&self, from: usize) -> String { self.text.chars().skip(from).collect() }
+
+    /// Whether it orders work of its own: not a question, a greeting, a permission, an order to stop, or a word more for
+    /// an agent already at work.
+    fn orders_work(&self) -> bool {
+        if self.question || self.text.split_whitespace().count() < 4 { return false; }
+        let mut words = self.low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).skip_while(|w| OPENERS.contains(w));
+        let (Some(first), second) = (words.next(), words.next().unwrap_or_default()) else { return false };
+        ORDERS.contains(&first) || (matches!(first, "quiero" | "necesito" | "quisiera") && (second == "que" || second.len() > 3 && second.ends_with('r'))) || (first == "i" && matches!(second, "want" | "need"))
+    }
 }
+
+/// Words a sentence can open with before what it says.
+const OPENERS: &[&str] = &["ok", "vale", "dale", "bueno", "ya", "ahora", "entonces", "y", "pero", "tambien", "ademas", "hola", "aether", "por", "favor",
+    "si", "please", "now", "also", "then", "and"];
+/// Verbs that start a work of their own. «Dile», «mata», «para» or «sigue» speak of one already under way.
+const ORDERS: &[&str] = &["crea", "lanza", "genera", "haz", "hazme", "implementa", "arregla", "corrige", "mejora", "cambia", "modifica", "actualiza", "anade",
+    "agrega", "escribe", "prepara", "investiga", "revisa", "analiza", "deja", "dejame", "encarga", "elimina", "borra", "quita", "integra", "mergea",
+    "despacha", "disena", "optimiza", "migra", "create", "build", "implement", "fix", "add", "write", "improve", "change", "update", "remove",
+    "review", "refactor", "design", "investigate", "launch"];
 
 /// Sentences outside fenced code and quotes; a dot inside `file.rs` or `v1.2` does not end one.
 fn sentences(text: &str) -> Vec<Sentence> {
@@ -284,8 +302,14 @@ impl WorkState {
 
     fn user(&mut self, row: &Row) {
         let mut discarded_now: Vec<String> = Vec::new();
+        // The first order of a message is what the chat is about from then on, until the next one.
+        let mut renewed = false;
         for s in sentences(row.text) {
             if s.has(HYPOTHETICAL) { continue; }
+            if !renewed && s.orders_work() {
+                self.objective = Some(Fact { text: short(&s.text, 200), source: row.id });
+                renewed = true;
+            }
             if (self.objective.is_none() && s.text.split_whitespace().count() >= 3) || s.has(OBJECTIVE_RESET) {
                 if !s.question || self.objective.is_none() {
                     self.objective = Some(Fact { text: short(&s.text, 200), source: row.id });
@@ -357,6 +381,8 @@ impl WorkState {
     }
 
     fn decide(&mut self, choice: String, reason: Option<String>, source: i64, discarded: &mut Vec<String>, switch: bool) {
+        // «…» or a lone sign is what a cut sentence leaves, never something the user chose.
+        if !choice.chars().any(char::is_alphanumeric) { return; }
         let folded = fold(&choice);
         if self.decisions.iter().any(|d| d.status == Status::Active && fold(&d.choice) == folded) { return; }
         // The new choice must not be the option this same message discarded.
