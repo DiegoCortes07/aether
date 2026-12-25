@@ -3,6 +3,50 @@ use super::*;
 const ASK: &str = "¿Puedes averiguar qué cambió en Node.js?";
 const QUERY: &str = "qué cambió en Node.js";
 const INTENT: &str = r#"{"calls":[{"tool":"web_research_intent","args":{}}]}"#;
+const SEND_THEN_SEARCH: &str = "igualmente, con lo que vimos de la busqueda de internet, enviale el mensaje a codex sobre lo situacion que ocurrio sobre la busqueda de internet, luego de eso, INVESTIGA sobre la hackaton en este enlace: https://fly.io/hackmas/";
+
+#[test]
+fn ordered_handoff_offers_only_the_public_tail_after_the_message_has_its_own_approval() {
+    let search = "hackaton fly.io hackmas";
+    for accept_message in [true, false] {
+        let r = rig(&[&msg_call("Revisa el problema con la búsqueda de internet"), INTENT, r#"{"say":"Hay una convocatoria."}"#], none());
+        let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+        let card = r.aether.say(SEND_THEN_SEARCH).unwrap().reply;
+        assert!(card.contains("escribir en") && !card.contains("mcp.exa.ai"), "{card}");
+        assert!(r.host.log.lock().unwrap().is_empty() && calls.lock().unwrap().is_empty());
+        let next = r.aether.say(if accept_message { "sí" } else { "no" }).unwrap().reply;
+        assert!(calls.lock().unwrap().is_empty(), "message consent is not web consent");
+        if !accept_message {
+            assert!(r.host.log.lock().unwrap().is_empty() && r.aether.question_expires().is_none(), "{next}");
+            continue;
+        }
+        assert!(next.contains(&format!("«{search}»")) && next.contains("mcp.exa.ai"), "{next}");
+        assert_eq!(r.prompts().len(), 1, "the web preview is not generated from chat history");
+        assert!(!r.prompts()[0].contains("https://fly.io/hackmas/"), "keep the URL out of the handoff task");
+        assert_eq!(r.host.log.lock().unwrap().len(), 2, "one message, one Enter");
+        let reply = r.aether.say("sí").unwrap().reply;
+        assert!(reply.starts_with(&format!("Busqué «{search}»")), "{reply}");
+        assert_eq!(calls.lock().unwrap().as_slice(), [search]);
+        assert_eq!(r.host.log.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn ordered_handoff_never_searches_local_material_or_a_quoted_instruction() {
+    for request in [
+        "Envía el mensaje a Codex con mi código, luego investiga sobre https://fly.io/hackmas/",
+        "Envíale el mensaje a Codex sobre src/main.rs, luego investiga sobre https://fly.io/hackmas/",
+        "Envía el mensaje a Codex, luego investiga sobre la función calcular en https://fly.io/",
+        "Dile a Codex «envía el mensaje a Codex, luego investiga sobre https://fly.io/»",
+        "Lee mi README, luego investiga sobre la hackatón en este enlace: https://fly.io/",
+    ] {
+        let r = rig(&[&msg_call("Revisa el problema"), INTENT, r#"{"say":"Listo."}"#], none());
+        let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+        let _ = r.aether.say(request).unwrap();
+        let reply = r.aether.say("sí").unwrap().reply;
+        assert!(!reply.contains("mcp.exa.ai") && calls.lock().unwrap().is_empty(), "{request}: {reply}");
+    }
+}
 const EVIDENCE: &str = r#"{"evidence":[{"title":"Node.js releases","url":"https://nodejs.org/en/blog/release/","source_passage":"The Node.js 24.2.1 release.","publication_date":"2026-12-01T14:05:22+01:00","retrieval_date":"2027-01-02T09:00:00Z"}]}"#;
 
 #[test]
@@ -248,6 +292,9 @@ fn web_research_does_not_extract_a_public_tail_from_a_mixed_local_or_message_req
 
     for request in [
         "Revisa si existe una carpeta local con el nombre Bruma",
+        "Revisa si existe calcularSaldoPrivado en https://fly.io/",
+        "Revisa si existe main.cpp",
+        "Revisa si existe el módulo de pagos aquí: https://fly.io/",
         "revisa si existe un archivo README",
         "revisa si existe una función cargarDatos",
         "revisa si hay una hackatón sin buscar en internet",

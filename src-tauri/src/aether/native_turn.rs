@@ -534,7 +534,11 @@ impl mcp_rpc::ToolHost for TurnTools {
         self.listed_plan.store(plan, Ordering::SeqCst);
         let window = self.window.as_ref().filter(|_| self.delegation_only.is_none());
         let desktop = if self.delegation_only.is_none() { self.aether.pilot_tools() } else { Vec::new() };
-        Self::catalog(plan, &self.extra_catalogs, window, self.research.is_some(), desktop)
+        let mut tools = Self::catalog(plan, &self.extra_catalogs, window, self.research.is_some(), desktop);
+        if matches!(self.gate, backlog::OwnedToolGate::MessageThenSearch(_)) {
+            tools.retain(|tool| tool["name"].as_str().is_some_and(|name| self.gate.advertises(name)));
+        }
+        tools
     }
 
     fn take_list_changed(&self) -> bool {
@@ -788,7 +792,8 @@ impl Aether {
         let host = Arc::new(TurnTools {
             draft: input.draft.clone(),
             idle: idle_timeout.into(),
-            window: self.computer_access(input.engine, input.model.unwrap_or_default()),
+            window: if matches!(input.gate, backlog::OwnedToolGate::MessageThenSearch(_)) { None }
+                else { self.computer_access(input.engine, input.model.unwrap_or_default()) },
             ticket: binding.as_ref().map(|chat| chat.lease.ticket.clone()),
             aether: engine,
             user: input.user.to_owned(),
@@ -979,7 +984,9 @@ impl Aether {
                 let remaining = plan.after_ask_declared(&asked.call, &later, &declared);
                 let unrun = std::mem::take(&mut *host.unrun.lock().unwrap_or_else(|e| e.into_inner()));
                 let is_pair_gate = matches!(input.gate, backlog::OwnedToolGate::PairRecover(_) | backlog::OwnedToolGate::PairNoMoreLaunches);
-                self.keep_backlog(if missing_agent.is_some() {
+                self.keep_backlog(if let backlog::OwnedToolGate::MessageThenSearch(query) = &input.gate {
+                    backlog::Backlog::after_message(&asked.call, query)
+                } else if missing_agent.is_some() {
                     None
                 } else {
                     backlog::Backlog::behind(input.user, input.profile, &asked.call, &later, &unrun, &remaining, true).map(|b| {
@@ -1475,7 +1482,8 @@ impl Aether {
             // The images in words for a model that does not see them: inside the budget, like everything else it reads.
             let seen = if sees || attached.is_empty() { String::new() } else { format!("\n{}\n", t.engine.image_text(native.id)) };
             let max_turns = if attempt > 0 { backlog::CONTINUE_STEPS as u32 } else { (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS) };
-            let window = self.computer_access(native.id, &native.model);
+            let window = if matches!(gate, backlog::OwnedToolGate::MessageThenSearch(_)) { None }
+                else { self.computer_access(native.id, &native.model) };
             let read_only = gate.is_read_only_only() || self.plan.load(Ordering::SeqCst);
             let catalog = TurnTools::catalog(read_only, &catalogs, window.as_ref(), attempt == 0 && research.is_some(), self.pilot_tools());
             let has_image_guide = !image_guide.is_empty();

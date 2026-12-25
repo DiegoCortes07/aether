@@ -11,7 +11,7 @@ pub(super) const INTENT: &str = "web_research_intent";
 pub(super) const INTENT_CATALOGUE: &str = "\n{\"tool\":\"web_research_intent\",\"args\":{}} — sole call whenever the user asks to search or look up any public topic on the internet/web (including colloquial requests like «búscame a X», «puedes buscarme en LinkedIn», «quiero salir a internet y ver…», «averigua…»); Radar confirms the typed topic. Never use for local data or ask for a URL.\n";
 pub(super) const OFFLINE: &str = "Modo sin conexión: no se envió la consulta web.";
 pub(super) const APPROVAL_REQUIRED: &str = "La consulta web requiere confirmación escrita vigente, fuera del modo plan.";
-const INVALID_QUERY: &str = "Envía un tema público breve en un mensaje separado, sin URL, datos locales ni credenciales.";
+const INVALID_QUERY: &str = "Envía un tema público breve o un enlace HTTPS público sencillo en un mensaje separado, sin datos locales ni credenciales.";
 const PROVIDER_FAILURE: &str = "No pude consultar Tavily. Comprueba que TAVILY_API_KEY_FILE esté configurada o inténtalo de nuevo.";
 
 /// Keep the exact selected runner, not a dispatcher that can silently fall back.
@@ -207,10 +207,8 @@ fn explicit_public_topic(user: &str) -> Option<String> {
             .iter().find_map(|s| strip_trailing_folded(rest, s)).unwrap_or(rest);
         trim_public_article(rest)
     };
-    let mut terms = vec![subject, host.as_str()];
-    if let Some(slug) = slug.as_deref() { terms.push(slug); }
-    let terms: Vec<_> = terms.into_iter().filter(|s| !s.is_empty()).collect();
-    let query = terms.join(" ");
+    let terms = [subject, &host, slug.as_deref().unwrap_or_default()];
+    let query = terms.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
     validate_query(&query).ok()?;
     Some(query)
 }
@@ -220,14 +218,49 @@ fn explicit_public_topic(user: &str) -> Option<String> {
 fn public_subject(text: &str) -> bool {
     let folded = fold_ascii(text);
     !local_or_mixed(text) && !declines_lookup(&folded)
+        // A bare lowerCamelCase symbol can be the only clue that "does X exist?"
+        // is about code. Inspect the original casing, even when there is also a link.
+        && !text.split(|c: char| !c.is_alphanumeric()).any(|word| {
+            word.chars().take_while(|c| c.is_lowercase()).count() >= 2 && word.chars().any(char::is_uppercase)
+        })
+        && !folded.split_whitespace().filter_map(|word| word.trim_end_matches(['.', ',', '?', '!']).rsplit_once('.'))
+            .any(|(_, ext)| matches!(ext, "c" | "h" | "cc" | "cpp" | "hpp" | "kt" | "swift" | "rb" | "php"
+                | "sh" | "bash" | "ps1" | "bat" | "cmd" | "html" | "css" | "vue" | "svelte" | "dart"))
         && !folded.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w,
             "codigo" | "codigos" | "repo" | "repositorio" | "proyecto" | "git" | "rama" | "commit"
             | "archivo" | "archivos" | "carpeta" | "carpetas" | "directorio" | "ruta" | "readme"
             | "local" | "locales" | "worktree" | "workspace" | "log" | "logs" | "src" | "diff"
-            | "funcion" | "metodo" | "variable" | "dependencia" | "config" | "configuracion" | "env"
+            | "funcion" | "funciones" | "metodo" | "clase" | "variable" | "modulo" | "dependencia" | "config" | "configuracion" | "env"
             | "agente" | "sesion" | "chat" | "mensaje" | "enviale" | "envia" | "mandale" | "dile"
-            | "clave" | "credenciales" | "password" | "token" | "contrasena" | "secreto" | "privado"
+            | "clave" | "credenciales" | "password" | "token" | "contrasena" | "contraseña" | "secreto" | "privado"
             | "file" | "files" | "code" | "directory" | "project" | "repository" | "folder" | "function"))
+}
+
+/// The sole exception to standalone routing is *two* independent user decisions:
+/// an explicit message to an agent, then a complete public-link request. Never pass
+/// the head or history to the search parser, or let a model manufacture a boundary.
+pub(super) fn after_message(user: &str) -> Option<(&str, String)> {
+    if user.len() > 900 || !user.contains("https://") || user.chars().any(char::is_control)
+        || user.contains(['\u{2028}', '\u{2029}', '"', '\'', '«', '»', '“', '”', '`', ';']) { return None; }
+    // Work on character boundaries: folding accents changes offsets in Spanish.
+    let (index, tail) = user.match_indices(' ').find_map(|(i, _)| {
+        let rest = user[i..].trim_start();
+        after_phrase(rest, &["luego de eso", "despues de eso", "luego", "despues"])
+            .map(|tail| (i, tail.trim_start_matches(',').trim_start()))
+    })?;
+    let head = user[..index].trim_end_matches([',', ' ']);
+    let head = strip_trailing_folded(head, " y").unwrap_or(head);
+    if !head.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | ',')) { return None; }
+    let folded = fold_ascii(head);
+    let (lead, order) = folded.rsplit_once(',').unwrap_or(("", &folded));
+    let recipient = after_phrase(order.trim(), &["enviale el mensaje a", "envia el mensaje a",
+        "mandale el mensaje a", "manda el mensaje a"])?;
+    if !matches!(recipient.split_whitespace().next()?, "codex" | "claude" | "opencode" | "gemini")
+        || !public_subject(lead) || !public_subject(recipient)
+        || folded.split_whitespace().any(|w| matches!(w, "no" | "sin" | "nunca" | "ni" | "y"))
+        || !tail.contains("https://") || after_phrase(tail, &["investiga", "revisa", "busca en internet", "busca en la web"]).is_none()
+    { return None; }
+    Some((head, explicit_public_topic(tail)?))
 }
 
 fn trim_public_article(subject: &str) -> &str {
@@ -1104,6 +1137,25 @@ impl Aether {
                 Some(self.propose_web_search_with(&query, choice, engine, true, None))
             }
         }
+    }
+
+    /// Run just the first instruction, with no desktop or search tools. The action token
+    /// owns the remaining topic; a model cannot add, edit, or approve a search.
+    pub(super) fn message_then_search(
+        &self, message: &str, query: &str, limit: usize, history: &[(String, String)],
+        selected: Option<&str>, engine: &EngineSnapshot, save: bool,
+    ) -> Result<String, AssistantError> {
+        if self.assistant.terminals().and_then(|host| host.list().ok())
+            .is_some_and(|terms| !terms.iter().any(|t| t.alive && !self.assistant.internal_terminal(t)))
+        {
+            let notice = "No hay un agente activo al que enviarle el mensaje. No lo envié. Esta confirmación es solo para la búsqueda web.";
+            let (choice, query) = search_choice(query);
+            let card = self.propose_web_search_with(query, choice, engine, false, Some(notice));
+            return Ok(self.finish_turn(&card, save));
+        }
+        let step = backlog::PlanStep::new(message).into_iter().collect();
+        self.think_with_origin(message, limit, history, selected, engine, None, Vec::new(), step, MAX_STEPS,
+            false, None, None, Some(message), backlog::ToolGate::MessageThenSearch(query))
     }
 
     pub(super) fn propose_web_search(&self, query: &str, engine: &EngineSnapshot) -> String {

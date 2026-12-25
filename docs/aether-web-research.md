@@ -15,6 +15,12 @@ Escribe una pregunta en un mensaje independiente. No necesitas saber qué herram
 
 Puedes pegar un enlace HTTPS público al final de la pregunta o enviarlo solo. Aether admite un dominio y, opcionalmente, un nombre de página corto como `/hackmas/`. No extrae temas de enlaces con usuarios, contraseñas, puertos, direcciones IP, sitios internos, parámetros o fragmentos. Si el enlace no es apto, escribe solo el tema público.
 
+## Enviar un mensaje y después investigar
+
+«Envíale el mensaje a Codex, luego investiga sobre https://fly.io/hackmas/» pide **dos acciones distintas**. Primero revisa el destinatario y el texto. Si autorizas el mensaje y se confirma el envío, verás otra tarjeta con la consulta **fly.io hackmas**. Solo un nuevo «sí» escrito autoriza la búsqueda. Si cancelas el envío, se descarta la continuación. Si no hay ningún agente activo, Aether te lo indica y la tarjeta solo propone buscar.
+
+La consulta se obtiene de la instrucción pública final, no del texto para el agente ni de la conversación. La separación requiere un envío explícito y una segunda petición de búsqueda con enlace público. No se extrae una consulta de citas, archivos, código local ni instrucciones ambiguas. En esos casos escribe el tema público por separado.
+
 ## Decir «búscalo» sobre lo que estaban hablando
 
 No hace falta repetir el tema. Después de hablar de algo público, escribe **búscalo**, «búscalo directamente», «haz tú la búsqueda web directa desde el chat», «búscalo en internet», «investígalo», «averígualo y dime qué encuentras», «busca más sobre eso» o «búscalo en GitHub». Si AETHER termina su mensaje ofreciéndose a buscarlo en internet, también basta con **sí**.

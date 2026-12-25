@@ -1398,7 +1398,23 @@ pub(super) enum ToolGate<'a> {
     Normal,
     /// Only read-only and presentation tools may run; mutating/launch tools are blocked so resolved actions never repeat.
     ReadOnlyOnly,
+    /// The message is the only action. The separate, validated public query is
+    /// held by the engine, never by a model-proposed step or queued tool call.
+    MessageThenSearch(&'a str),
     Pair(PairContinuation<'a>),
+}
+
+fn handoff_tool(name: &str) -> bool {
+    matches!(name, "message_agent" | "terminal_agents" | "terminal_tail" | "agent_status" | "mission_status"
+        | "chat_history" | "conversation_recall" | "session_list" | "session_read")
+}
+
+fn handoff_block(call: &Call) -> Option<&'static str> {
+    let message = call.tool == "message_agent";
+    let target = call.text("target");
+    (!handoff_tool(&call.tool) || (message && (call.args.get("instruction").is_none()
+        || call.args.get("targets").is_some() || matches!(target.trim().to_ascii_lowercase().as_str(), "" | "*" | "todos" | "all"))))
+        .then_some("Solo se puede proponer un mensaje con instruction a un agente concreto. La consulta web se autoriza aparte.")
 }
 
 impl<'a> ToolGate<'a> {
@@ -1416,6 +1432,7 @@ impl<'a> ToolGate<'a> {
     pub(super) fn block_reason(&self, call: &Call) -> Option<&'static str> {
         match self {
             Self::Normal => None,
+            Self::MessageThenSearch(_) => handoff_block(call),
             Self::ReadOnlyOnly => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()))
                 .then_some("La acción anterior ya se resolvió; esta continuación solo responde o consulta lo pendiente sin repetir ni iniciar acciones."),
             Self::Pair(pair) => pair.blocks(call)
@@ -1426,6 +1443,7 @@ impl<'a> ToolGate<'a> {
     pub(super) fn to_owned(&self) -> OwnedToolGate {
         match self {
             Self::Normal => OwnedToolGate::Normal,
+            Self::MessageThenSearch(query) => OwnedToolGate::MessageThenSearch((*query).to_owned()),
             Self::ReadOnlyOnly => OwnedToolGate::ReadOnlyOnly,
             Self::Pair(PairContinuation::Recover(agent)) => OwnedToolGate::PairRecover((*agent).clone()),
             Self::Pair(PairContinuation::NoMoreLaunches) => OwnedToolGate::PairNoMoreLaunches,
@@ -1439,6 +1457,7 @@ pub(super) enum OwnedToolGate {
     #[default]
     Normal,
     ReadOnlyOnly,
+    MessageThenSearch(String),
     PairRecover(MissingAgent),
     PairNoMoreLaunches,
 }
@@ -1451,6 +1470,7 @@ impl OwnedToolGate {
     pub(super) fn advertises(&self, name: &str) -> bool {
         match self {
             Self::Normal => true,
+            Self::MessageThenSearch(_) => handoff_tool(name),
             Self::ReadOnlyOnly => READ_ONLY_TOOLS.contains(&name),
             Self::PairRecover(agent) => READ_ONLY_TOOLS.contains(&name) || matches!((&agent.route, name),
                 (PairRoute::Start, "start_agent") | (PairRoute::Worktree(_), "dispatch_mission")),
@@ -1461,6 +1481,7 @@ impl OwnedToolGate {
     pub(super) fn block_reason(&self, call: &Call) -> Option<&'static str> {
         match self {
             Self::Normal => None,
+            Self::MessageThenSearch(_) => handoff_block(call),
             Self::ReadOnlyOnly => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()))
                 .then_some("La acción anterior ya se resolvió; esta continuación solo responde o consulta lo pendiente sin repetir ni iniciar acciones."),
             Self::PairRecover(agent) => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !agent.matches(call))
@@ -1496,6 +1517,8 @@ pub(super) fn is_substantive_pre_ask_answer(text: &str) -> bool {
 
 #[derive(Clone)]
 pub(super) struct Backlog {
+    /// A typed public topic paired with exactly one pending message token.
+    public_query: Option<String>,
     /// The question it waits behind, and the call that asked it.
     question: String,
     asking: Option<Call>,
@@ -1529,6 +1552,13 @@ pub(super) struct Backlog {
 }
 
 impl Backlog {
+    pub(super) fn after_message(asking: &Call, query: &str) -> Option<Self> {
+        if asking.tool != "message_agent" { return None; }
+        let mut backlog = Self::behind("", None, asking, &[], &[], &[], true)?;
+        backlog.public_query = Some(query.to_owned());
+        Some(backlog)
+    }
+
     /// What the turn of `request` leaves when its call `asking` asks: `later` are the calls of the same reply after that
     /// one, `unrun` the actions the turn had left refused. `None` when it leaves nothing.
     #[cfg(test)]
@@ -1569,7 +1599,7 @@ impl Backlog {
             steps.extend(inferred);
         }
         let pair_waiting = missing_agent.as_ref().map(|_| true);
-        let mut backlog = Self { question: String::new(), asking: Some(asking.clone()), request: request.to_owned(), original: None, profile: profile.map(str::to_owned), calls, overflow, steps, missing_agent, pair_waiting, refused, attended: 1, total, transport: "envelope", images: Vec::new(), means: false, listed: Vec::new() };
+        let mut backlog = Self { public_query: None, question: String::new(), asking: Some(asking.clone()), request: request.to_owned(), original: None, profile: profile.map(str::to_owned), calls, overflow, steps, missing_agent, pair_waiting, refused, attended: 1, total, transport: "envelope", images: Vec::new(), means: false, listed: Vec::new() };
         backlog.asked(&asking.tool);
         Some(backlog)
     }
@@ -1679,13 +1709,14 @@ impl Backlog {
     pub(super) fn has_calls(&self) -> bool { !self.calls.is_empty() }
 
     /// Whether a continuation is needed for a refused action, an overflow call, or a remaining step.
-    pub(super) fn unfinished(&self) -> bool { self.has_steps() || self.missing_agent.is_some() || !self.refused.is_empty() || !self.overflow.is_empty() }
+    pub(super) fn unfinished(&self) -> bool { self.public_query.is_some() || self.has_steps() || self.missing_agent.is_some() || !self.refused.is_empty() || !self.overflow.is_empty() }
 
     pub(super) fn has_steps(&self) -> bool { !self.steps.is_empty() }
 
     pub(super) fn tracks_pair(&self) -> bool { self.pair_waiting.is_some() }
 
     pub(super) fn pending_labels(&self) -> Vec<String> {
+        if let Some(query) = &self.public_query { return vec![format!("Confirmar búsqueda web: {query}")]; }
         bounded_labels(self.calls.iter().chain(&self.overflow).map(call_label)
             .chain(self.refused.iter().map(|(tool, why)| format!("{tool} ({why})")))
             .chain(self.steps.iter().map(PlanStep::label)).chain(self.missing_agent.iter()
@@ -1989,6 +2020,13 @@ impl Aether {
         let stopped = || self.stop.load(Ordering::SeqCst);
         // The answer's own reply reaches the screen before the next card does.
         say_head();
+        if let Some(query) = backlog.public_query.take() {
+            self.publish_tasks(Vec::new());
+            if stopped() || !ran || !yes || expired || self.plan_mode() { return head; }
+            // Consent to write is spent. The normal web card still needs its own typed yes.
+            let card = self.propose_web_search(&query, engine);
+            return format!("{head}\n\n{}", self.finish_turn(&card, save_transcript));
+        }
         if backlog.pair_waiting == Some(true) {
             backlog.pair_waiting = Some(false);
             if !ran {
