@@ -13,7 +13,7 @@
 //!   a line that starts with `/` is a command. `!approve-launch` types «sí» only for a single, safe OpenCode worktree
 //!   card with the configured model in the test repository. It fails the test rather than answering a different prompt.
 //! - `AETHER_CHAT_OUT`: where `NN.txt` (the whole chat after line NN), `NN-<agent>.txt` (the screen of each agent then)
-//!   and `turns.json` (what was saved) go.
+//!   `NN-trace.json` (last turn timing and tool names, no arguments), and `turns.json` (what was saved) go.
 //! - `AETHER_CHAT_MODEL`: the OpenCode model AETHER thinks with. `AETHER_CHAT_SIZE`: the window, `130x60` by default.
 //! - `AETHER_CHAT_EXE`: a built `aether-tui`, which serves the tools' bridge and the terminal host.
 //! - `AETHER_CHAT_EVENTS`: optional JSON array of AgentEvents instead of personal session feeds. Use `[]` for a
@@ -167,6 +167,18 @@ fn chat_live() {
         let shown = format!("> {line}\n[{:.1} s] {note}\nnote: {:?}\n\n{}", start.elapsed().as_secs_f32(), panel.note(), screen(&panel, w, h));
         println!("===== {:02} {line} · {:.1} s {note}", n + 1, start.elapsed().as_secs_f32());
         std::fs::write(out.join(format!("{:02}.txt", n + 1)), shown).unwrap();
+        // The TUI receives tool events through its console queue, not the background sink.
+        let mut tools = Vec::new();
+        for entry in panel.log().entries() {
+            match entry {
+                crate::tui::chat::Entry::User(_) => tools.clear(),
+                crate::tui::chat::Entry::Tool { tool, ok, times, .. } =>
+                    tools.push(serde_json::json!({"tool":tool, "ok":ok, "times":times})),
+                _ => {}
+            }
+        }
+        let trace = serde_json::json!({"lastTurn":aether.latency(), "tools":tools});
+        std::fs::write(out.join(format!("{:02}-trace.json", n + 1)), trace.to_string()).unwrap();
         for agent in terminals.client.list().unwrap_or_default() {
             let rows = terminals.client.screen(&agent.id).unwrap_or_default().join("\n");
             std::fs::write(out.join(format!("{:02}-{}-{}.txt", n + 1, agent.program, agent.id)), rows).unwrap();
