@@ -163,6 +163,57 @@ fn batch_conflict_aborts_the_detached_merge_without_partial_target_update() {
 }
 
 #[test]
+fn verified_merge_resolver_continues_text_conflicts_on_one_candidate() {
+    use aether_worktrees::integrate;
+    let w = batch_world(r#"{"verify":{"full":[{"run":"git --version"}]}}"#);
+    w.repo.write("shared file.txt", "base\n");
+    w.repo.git(&["add", "shared file.txt"]);
+    w.repo.git(&["commit", "-m", "shared base"]);
+    for branch in ["first", "second"] {
+        let tree = w.sandbox.path(&format!("wt-{branch}"));
+        common::write_file(&tree.join("shared file.txt"), branch);
+        w.repo.git_in(&tree, &["add", "shared file.txt"]);
+        w.repo.git_in(&tree, &["commit", "-m", "edit shared"]);
+    }
+    let mut plan = integrate::plan(&w.repo.dir, &integrate::Request { keep: true, verify: integrate::VerifyChoice::Full, only: vec!["first".into(), "second".into()], ..Default::default() }).unwrap();
+    plan.entries.retain(|entry| entry.action == integrate::Action::Integrate);
+    let approved = w.repo.git(&["rev-parse", "HEAD"]);
+    let mut seen = 0;
+    let report = integrate::apply_verified_merge_resolving(&plan, &approved, &mut |_| {}, &mut |branch, file, conflict, before, after| {
+        seen += 1;
+        assert!(branch == "first" || branch == "second");
+        assert_eq!(file, "shared file.txt");
+        assert!(conflict.contains("<<<<<<<") && before.len() <= 3 && after.len() <= 3);
+        Ok("resolved\n".into())
+    });
+    assert!(report.completed(), "{report:?}");
+    assert_eq!(seen, 2);
+    assert_eq!(w.repo.git(&["show", "trunk:shared file.txt"]), "resolved");
+}
+
+#[test]
+fn verified_merge_resolver_failure_keeps_approved_base_unchanged() {
+    use aether_worktrees::integrate;
+    let w = batch_world(r#"{"verify":{"full":[{"run":"git --version"}]}}"#);
+    w.repo.write("shared file.txt", "base\n");
+    w.repo.git(&["add", "shared file.txt"]);
+    w.repo.git(&["commit", "-m", "shared base"]);
+    for branch in ["first", "second"] {
+        let tree = w.sandbox.path(&format!("wt-{branch}"));
+        common::write_file(&tree.join("shared file.txt"), branch);
+        w.repo.git_in(&tree, &["add", "shared file.txt"]);
+        w.repo.git_in(&tree, &["commit", "-m", "edit shared"]);
+    }
+    let mut plan = integrate::plan(&w.repo.dir, &integrate::Request { keep: true, verify: integrate::VerifyChoice::Full, only: vec!["first".into(), "second".into()], ..Default::default() }).unwrap();
+    plan.entries.retain(|entry| entry.action == integrate::Action::Integrate);
+    let before = w.repo.git(&["rev-parse", "HEAD"]);
+    let report = integrate::apply_verified_merge_resolving(&plan, &before, &mut |_| {}, &mut |_, _, _, _, _| Err("callback unavailable".into()));
+    assert!(!report.completed(), "{report:?}");
+    assert!(report.results.iter().any(|entry| entry.outcome == integrate::Outcome::Conflict && entry.detail.contains("callback unavailable")), "{report:?}");
+    assert_eq!(w.repo.git(&["rev-parse", "HEAD"]), before);
+}
+
+#[test]
 fn batch_refuses_changed_sources_and_ignored_target_collisions() {
     use aether_worktrees::integrate;
     for changed in ["tip", "dirty", "ignored", "untracked"] {

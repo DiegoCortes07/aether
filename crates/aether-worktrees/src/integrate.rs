@@ -23,7 +23,11 @@ use std::{
 };
 
 mod batch;
-pub use batch::{apply_batch, apply_verified_merge};
+pub use batch::{apply_batch, apply_verified_merge, apply_verified_merge_resolving};
+
+/// Replaces one Git conflict hunk. Arguments: branch, literal relative path, marker-delimited
+/// conflict, up to three preceding lines, up to three following lines.
+pub type ConflictResolver<'a> = dyn FnMut(&str, &str, &str, &str, &str) -> Result<String, String> + 'a;
 
 /// Which verification runs before a branch reaches the base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

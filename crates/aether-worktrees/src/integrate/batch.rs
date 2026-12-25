@@ -11,25 +11,49 @@ pub fn apply_batch(plan: &Plan, observer: &mut dyn FnMut(Progress)) -> Report {
         return apply(plan, observer);
     }
     let Some(base_worktree) = plan.base_worktree.as_deref() else { return apply(plan, observer) };
-    apply_candidate(plan, base_worktree, None, observer)
+    apply_candidate(plan, base_worktree, None, observer, None)
 }
 
 /// Strict, opt-in execution for an approved project. Even a single diverged
 /// branch must be checked on a detached candidate, never on the agent's tree.
 /// Refuse rather than falling back to a per-branch update or cleanup.
 pub fn apply_verified_merge(plan: &Plan, approved_base: &str, observer: &mut dyn FnMut(Progress)) -> Report {
-    let refuse = |reason: &str| Report { results: Vec::new(), refused: vec![reason.to_owned()] };
-    let Some(base_worktree) = plan.base_worktree.as_deref() else { return refuse("no hay worktree para la base") };
-    if approved_base.is_empty() || !plan.blockers.is_empty() || plan.strategy != Strategy::Merge
-        || plan.verify != VerifyChoice::Full || !plan.keep || plan.discard_ignored
-        || !plan.verification.as_ref().is_some_and(|v| v.level == verify::Level::Full && !v.steps.is_empty())
-        || plan.entries.is_empty() || plan.entries.iter().any(|e| e.action != Action::Integrate || e.head.is_none()) {
-        return refuse("el plan no permite una fusión aislada con verificación completa");
-    }
-    apply_candidate(plan, base_worktree, Some(approved_base), observer)
+    verified_candidate(plan, approved_base, observer, None)
 }
 
-fn apply_candidate(plan: &Plan, base_worktree: &Path, approved_base: Option<&str>, observer: &mut dyn FnMut(Progress)) -> Report {
+/// Strict verified merge with an opt-in text-conflict resolver. Only genuine text
+/// conflicts on the detached candidate reach the callback, before the full gate.
+pub fn apply_verified_merge_resolving(
+    plan: &Plan,
+    approved_base: &str,
+    observer: &mut dyn FnMut(Progress),
+    resolver: &mut ConflictResolver<'_>,
+) -> Report {
+    verified_candidate(plan, approved_base, observer, Some(resolver))
+}
+
+fn verified_candidate(
+    plan: &Plan,
+    approved_base: &str,
+    observer: &mut dyn FnMut(Progress),
+    resolver: Option<&mut ConflictResolver<'_>>,
+) -> Report {
+    let refuse = |reason: &str| Report { results: Vec::new(), refused: vec![reason.to_owned()] };
+    let Some(base_worktree) = plan.base_worktree.as_deref() else { return refuse("no hay worktree para la base") };
+    if approved_base.is_empty() || !strict_merge_plan(plan) {
+        return refuse("el plan no permite una fusión aislada con verificación completa");
+    }
+    apply_candidate(plan, base_worktree, Some(approved_base), observer, resolver)
+}
+
+fn strict_merge_plan(plan: &Plan) -> bool {
+    plan.blockers.is_empty() && plan.strategy == Strategy::Merge && plan.verify == VerifyChoice::Full
+        && plan.keep && !plan.discard_ignored
+        && plan.verification.as_ref().is_some_and(|v| v.level == verify::Level::Full && !v.steps.is_empty())
+        && !plan.entries.is_empty() && plan.entries.iter().all(|e| e.action == Action::Integrate && e.head.is_some())
+}
+
+fn apply_candidate(plan: &Plan, base_worktree: &Path, approved_base: Option<&str>, observer: &mut dyn FnMut(Progress), mut resolver: Option<&mut super::ConflictResolver<'_>>) -> Report {
     let run = Run { plan, base_worktree };
     let first = plan.entries.iter().position(|entry| entry.action == Action::Integrate).unwrap();
     let mut failure = None;
@@ -58,9 +82,18 @@ fn apply_candidate(plan: &Plan, base_worktree: &Path, approved_base: Option<&str
         for (index, entry) in plan.entries.iter().enumerate().filter(|(_, entry)| entry.action == Action::Integrate) {
             observer(Progress::EntryStarted(entry));
             let tip = run.batch_source(entry)?;
-            if let Err(problem) = run_git(&path, &["merge", "--no-ff", "--no-edit", &tip]) {
+            let parent = resolver.as_ref().map(|_| git::stdout_of(&path, &["rev-parse", "HEAD"])).transpose()?;
+            if let Err(mut problem) = run_git(&path, &["merge", "--no-ff", "--no-edit", &tip]) {
                 let files = git::stdout_of(&path, &["diff", "--name-only", "--diff-filter=U"])
                     .unwrap_or_default().lines().filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+                if let (Some(resolve), Some(parent), Some(branch)) =
+                    (resolver.as_deref_mut(), parent, entry.branch.as_deref().filter(|_| !files.is_empty()))
+                {
+                    match resolve_merge(&path, branch, &parent, &tip, resolve) {
+                        Ok(()) => continue,
+                        Err(why) => problem = format!("no se pudo resolver el conflicto de forma segura: {why}"),
+                    }
+                }
                 let aborted = if status::operation_in(&path).is_some() { run_git(&path, &["merge", "--abort"]) } else { Ok(()) };
                 let mut result = EntryResult::new(entry, if files.is_empty() { Outcome::Failed } else { Outcome::Conflict },
                     format!("no se pudo preparar el lote: {problem}; las ramas originales y {} no cambiaron", run.base()));
@@ -207,3 +240,130 @@ fn candidate_ready(path: &Path, expected: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+fn resolve_merge(candidate: &Path, branch: &str, parent: &str, tip: &str, resolver: &mut ConflictResolver<'_>) -> Result<(), String> {
+    resolve_text_conflicts(candidate, branch, resolver)?;
+    let tree = git::stdout_of(candidate, &["write-tree"])?;
+    run_git(candidate, &["commit", "--no-edit"])?;
+    if git::stdout_of(candidate, &["rev-parse", "HEAD^{tree}"])? != tree {
+        return Err("un hook modificó el árbol de la fusión resuelta".into());
+    }
+    let parents = git::stdout_of(candidate, &["show", "-s", "--format=%P", "HEAD"])?;
+    if parents != format!("{parent} {tip}") {
+        return Err("la fusión resuelta no conservó exactamente los padres esperados".into());
+    }
+    Ok(())
+}
+
+fn resolve_text_conflicts(candidate: &Path, branch: &str, resolver: &mut ConflictResolver<'_>) -> Result<(), String> {
+    let raw = git::stdout_of(candidate, &["ls-files", "-u", "-z"])?;
+    let mut stages = std::collections::BTreeMap::<String, (bool, bool)>::new();
+    for record in raw.split('\0').filter(|record| !record.is_empty()) {
+        let (metadata, file) = record.split_once('\t').ok_or("Git devolvió una entrada de conflicto mal formada")?;
+        let mut fields = metadata.split_whitespace();
+        let mode = fields.next().ok_or("falta el modo del archivo en conflicto")?;
+        let _object = fields.next().ok_or("falta el objeto del archivo en conflicto")?;
+        let stage = fields.next().ok_or("falta la etapa del archivo en conflicto")?;
+        if fields.next().is_some() { return Err("entrada de conflicto Git mal formada".into()); }
+        if !matches!(mode, "100644" | "100755") { return Err(format!("tipo de archivo no admitido en conflicto: {file}")); }
+        if file.contains(['\u{fffd}', ':']) || unsafe_repo_path(file) { return Err(format!("ruta de conflicto insegura: {file}")); }
+        let flags = stages.entry(file.to_owned()).or_default();
+        match stage { "2" => flags.0 = true, "3" => flags.1 = true, _ => {} }
+    }
+    if stages.is_empty() { return Err("Git no informó etapas de conflicto".into()); }
+    for (file, (ours, theirs)) in stages {
+        if !ours || !theirs { return Err(format!("{file} no tiene las etapas 2 y 3 requeridas")); }
+        let path = candidate.join(&file);
+        ensure_safe_path(candidate, &path, &file)?;
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+            return Err(format!("{file} no es un archivo regular"));
+        }
+        let bytes = fs::read(&path).map_err(|err| format!("no se pudo leer {file}: {err}"))?;
+        if bytes.contains(&0) { return Err(format!("{file} contiene bytes NUL y no es texto seguro")); }
+        let text = String::from_utf8(bytes).map_err(|_| format!("{file} no es texto UTF-8"))?;
+        let resolved = resolve_marked_text(&text, branch, &file, resolver)?;
+        ensure_safe_path(candidate, &path, &file)?;
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file())
+            || fs::read(&path).as_deref().ok() != Some(text.as_bytes()) {
+            return Err(format!("{file} cambió durante la resolución"));
+        }
+        fs::write(&path, resolved).map_err(|err| format!("no se pudo escribir {file}: {err}"))?;
+        run_git(candidate, &["--literal-pathspecs", "add", "--", &file])?;
+    }
+    if !git::stdout_of(candidate, &["diff", "--name-only", "--diff-filter=U"])?.trim().is_empty() {
+        return Err("quedaron archivos con etapas de conflicto sin resolver".into());
+    }
+    Ok(())
+}
+
+fn unsafe_repo_path(file: &str) -> bool {
+    let path = Path::new(file);
+    path.is_absolute() || path.components().any(|part| matches!(part, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+}
+
+fn ensure_safe_path(root: &Path, path: &Path, file: &str) -> Result<(), String> {
+    let candidate = root;
+    let root = root.canonicalize().map_err(|err| format!("no se pudo canonicalizar el candidato: {err}"))?;
+    let parent = path.parent().ok_or_else(|| format!("ruta sin directorio padre: {file}"))?;
+    let canonical_parent = parent.canonicalize().map_err(|err| format!("no se pudo validar el directorio de {file}: {err}"))?;
+    if !canonical_parent.starts_with(&root) {
+        return Err(format!("la ruta de {file} sale del candidato"));
+    }
+    let relative = parent.strip_prefix(candidate).map_err(|_| format!("la ruta de {file} sale del candidato"))?;
+    let mut cursor = root;
+    for component in relative.components() {
+        cursor.push(component);
+        let info = fs::symlink_metadata(&cursor).map_err(|err| format!("no se pudo validar el padre de {file}: {err}"))?;
+        if info.file_type().is_symlink() || !info.is_dir() { return Err(format!("directorio inseguro en la ruta de {file}")); }
+    }
+    Ok(())
+}
+
+fn resolve_marked_text(text: &str, branch: &str, file: &str, resolver: &mut ConflictResolver<'_>) -> Result<String, String> {
+    if text.contains('\0') { return Err(format!("{file} contiene bytes NUL")); }
+    let crlf = text.contains("\r\n");
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut output = String::with_capacity(text.len());
+    let mut line = 0;
+    let mut conflicts = 0;
+    while line < lines.len() {
+        if !marker_line(lines[line], "<<<<<<<") {
+            if marker_line(lines[line], "=======") || marker_line(lines[line], ">>>>>>>") {
+                return Err(format!("marcadores Git mal formados en {file}"));
+            }
+            output.push_str(lines[line]);
+            line += 1;
+            continue;
+        }
+        let start = line;
+        conflicts += 1;
+        let mut separator = None;
+        let mut end = None;
+        line += 1;
+        while line < lines.len() {
+            if marker_line(lines[line], "<<<<<<<") { return Err(format!("marcadores de conflicto anidados en {file}")); }
+            if marker_line(lines[line], "=======") && separator.replace(line).is_some() {
+                return Err(format!("separadores de conflicto duplicados en {file}"));
+            }
+            if marker_line(lines[line], ">>>>>>>") { end = Some(line); break; }
+            line += 1;
+        }
+        let separator = separator.ok_or_else(|| format!("falta el separador de conflicto en {file}"))?;
+        let end = end.ok_or_else(|| format!("falta el cierre de conflicto en {file}"))?;
+        if end <= separator { return Err(format!("orden de marcadores inválido en {file}")); }
+        let before = lines[start.saturating_sub(3)..start].concat();
+        let after = lines[end + 1..(end + 4).min(lines.len())].concat();
+        let conflict = lines[start..=end].concat();
+        let replacement = resolver(branch, file, &conflict, &before, &after).map_err(|why| format!("el resolvedor rechazó {file}: {why}"))?;
+        if replacement.contains('\0') || replacement.lines().any(|line| ["<<<<<<<", "|||||||", "=======", ">>>>>>>"]
+            .iter().any(|marker| marker_line(line.trim_start(), marker))) {
+            return Err(format!("la respuesta conserva marcadores de conflicto en {file}"));
+        }
+        output.push_str(&if crlf { replacement.replace("\r\n", "\n").replace('\n', "\r\n") } else { replacement });
+        line = end + 1;
+    }
+    if conflicts == 0 { return Err(format!("no se encontraron marcadores Git de texto en {file}")); }
+    Ok(output)
+}
+
+fn marker_line(line: &str, marker: &str) -> bool { line.trim_end_matches(['\r', '\n']).starts_with(marker) }
