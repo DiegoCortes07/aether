@@ -1,6 +1,14 @@
 # Ocultar y eliminar agentes observados
 
+Esta guía describe cómo revisar y gestionar las sesiones de agentes que AETHER observa, sin confundir esa visibilidad con control sobre el historial nativo del proveedor.
+
 La acción depende de lo que quieras conseguir: **ocultar** retira una sesión de las vistas, pero conserva los datos para poder mostrarla otra vez; **eliminar** olvida los datos de actividad que Radar guardó y, si es una terminal alojada, pide detenerla después de confirmar. Ninguna opción borra los archivos de Claude, Codex, OpenCode, AGY o Gentle Shell.
+
+## Preguntas pendientes de agentes
+
+Si un agente espera tu respuesta, el chat muestra la pregunta y un borrador. Radar toma la respuesta marcada en la pantalla actual de la terminal o propone una pregunta neutral. No copia lo que estés escribiendo. Si no hay una terminal vinculada, puedes copiar el texto a la conversación original.
+
+**Responde a #…** rellena el campo de texto. Al enviar el borrador, Radar comprueba de nuevo la sesión y la pregunta y te pide confirmación antes de escribir en la terminal. **Reanuda la sesión …** es otra acción: permite retomar una conversación cerrada con trabajo pendiente y también requiere confirmación.
 
 ## Ver la actividad de un subagente
 

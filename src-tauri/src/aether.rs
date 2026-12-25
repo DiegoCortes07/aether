@@ -2933,7 +2933,11 @@ impl Aether {
         let reply = match self.answer_pending(&user, text, voice, save_transcript, limit, &history, session_id, &engine) {
             Some(r) => r,
             None => {
-                let web_question = (!voice).then(|| {
+                let local_question = (!voice).then(|| {
+                    // A notice draft is a single action. Its payload must not become a search or a backlog.
+                    if standalone && !self.plan_mode() {
+                        if let Some(reply) = self.action_from_notice(text) { return Some(reply); }
+                    }
                     self.propose_web_research_followup(text.trim(), &engine, allow_research_number)
                         .or_else(|| {
                             // «Búscalo»: the topic is in the chat. With an attachment, «it» is what came with the message.
@@ -2953,7 +2957,7 @@ impl Aether {
                             Some(self.propose_web_search(&query, &engine))
                         })
                 }).flatten();
-                if let Some(question) = web_question {
+                if let Some(question) = local_question {
                     self.finish_turn(&question, save_transcript)
                 } else {
                     self.note_research_drift();
@@ -2963,9 +2967,7 @@ impl Aether {
                     }) {
                         Ok(profile) => {
                             let local = standalone && profile.is_none() && !self.plan_mode() && backlog::decompose_request(text).len() <= 1;
-                            if let Some(reply) = local.then(|| self.resume_from_notice(text)).flatten() {
-                                self.finish_turn(&reply, save_transcript)
-                            } else if let Some(reply) = local.then(|| self.agent_integration_chat(text)).flatten() {
+                            if let Some(reply) = local.then(|| self.agent_integration_chat(text)).flatten() {
                                 // Preserve the last projects of a multi-project report in the transcript.
                                 self.state("hablando");
                                 self.publish_turn_say(reply.clone(), true, save_transcript);

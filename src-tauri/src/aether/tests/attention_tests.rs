@@ -9,6 +9,179 @@ fn with_events(add: impl FnOnce(&EventStore, &str)) -> Rig {
     rig_events_runner_in(seq.clone(), seq, none(), Arc::new(workspace::SystemRunner), dir, add)
 }
 
+#[test]
+fn attention_question_surfaces_same_call_with_terminal_suggestion_as_an_editable_draft() {
+    let now = crate::collector::now_ms();
+    let r = with_events(|store, cwd| {
+        emit(store, now - 100, "same-call-session", cwd, Kind::Prompt, None);
+        emit(store, now, "same-call-session", cwd, Kind::Message,
+            Some("¿Apostamos por Same Call y empiezo por esos 30 segundos?"));
+        emit(store, now + 1, "same-call-session", cwd, Kind::TurnEnd, None);
+        emit(store, now + 2, "same-call-session", cwd, Kind::SessionEnd, None);
+    });
+    r.aether.bind_conversation("tui");
+    let mut lookout = attention::Lookout::default();
+    lookout.check(&r.aether, now);
+    lookout.check(&r.aether, now);
+    attention::Lookout::default().check(&r.aether, now);
+    let notices = r.says();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("Same Call") && notices[0].contains("30 segundos"), "{}", notices[0]);
+    assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Suggestions { suggestions } if suggestions.iter().any(|s| s.contains("¿Qué opción recomiendas y por qué?")))), "{:?}", r.events());
+    assert!(r.host.log.lock().unwrap().is_empty(), "detection must never write to the terminal");
+    assert!(notices[0].contains("¿Qué opción recomiendas y por qué?"), "persisted notice must retain the editable reply");
+}
+
+#[test]
+fn attention_question_keeps_closed_session_evidence_and_confirmed_resume_option_together() {
+    let now = crate::collector::now_ms();
+    let id = "closed-question";
+    let r = with_events(|store, cwd| {
+        emit(store, now - 100, id, cwd, Kind::Prompt, None);
+        emit(store, now, id, cwd, Kind::Message, Some("¿Qué opción prefieres?"));
+        emit(store, now + 1, id, cwd, Kind::SessionEnd, None);
+    });
+    r.memory.verify_receipt_insert(&receipt(id, &r.host.cwd, "failed", "not chat content"), now + 2, ReceiptPolicy::default()).unwrap();
+    r.aether.bind_conversation("tui");
+    attention::Lookout::default().check(&r.aether, now + 3);
+    let notice = r.says().pop().expect("the closed question and evidence share one notice");
+    assert!(notice.contains("¿Qué opción prefieres?") && notice.contains("prueba registrada terminó con fallos"), "{notice}");
+    assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Suggestions { suggestions } if suggestions.iter().any(|s| s.starts_with("Reanuda la sesión ")))), "resume remains a confirmation-only action");
+    assert!(r.host.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn attention_question_reply_action_only_opens_the_existing_confirmation_for_the_exact_live_session() {
+    let now = crate::collector::now_ms();
+    let r = with_events(|store, cwd| emit(store, now, "same-call-session", cwd, Kind::Message,
+        Some("¿Apostamos por Same Call y empiezo por esos 30 segundos?")));
+    r.host.extra.lock().unwrap().push(SessionInfo {
+        linked_session_id: Some("same-call-session".into()), id: "live1".into(),
+        program: "claude".into(), title: "Same Call".into(), cwd: r.host.cwd.clone(),
+        started_ms: now - 200, alive: true, exit_code: None, idle_ms: Some(1), agents: vec![],
+    });
+    *r.host.screen_for.lock().unwrap() = Some("live1".into());
+    *r.host.screen.lock().unwrap() = Some(vec![
+        "¿Apostamos por Same Call y empiezo por esos 30 segundos?".into(),
+        "Respuesta sugerida: Revisa primero los datos públicos y luego recomienda el siguiente paso.".into(),
+    ]);
+    r.aether.bind_conversation("tui");
+    attention::Lookout::default().check(&r.aether, now);
+    let suggestion = r.events().into_iter().find_map(|e| match e {
+        AetherEvent::Suggestions { suggestions } => suggestions.into_iter().next(), _ => None,
+    }).expect("the detected reply must arrive through Suggestions");
+    assert!(suggestion.starts_with("Responde a #"), "{suggestion}");
+    let card = r.aether.say(&suggestion).unwrap().reply;
+    assert_eq!(r.states().last(), Some(&"reposo"));
+    assert!(card.contains("Para esto necesito tu OK") && card.contains("¿Lo hago?"), "{card}");
+    let (title, what, parts) = r.events().into_iter().rev().find_map(|e| if let AetherEvent::Confirm { title, what, parts, .. } = e { Some((title, what, parts)) } else { None }).unwrap();
+    assert_eq!(title, "Mensaje a un agente");
+    assert!(what.contains("escribir en claude") && parts.iter().any(|part| part.text.contains("Revisa primero los datos públicos")), "{what}; {parts:?}");
+    assert!(r.host.log.lock().unwrap().is_empty(), "the user's draft is not sent while offering the card");
+    assert!(r.aether.say("no").unwrap().reply.contains("Cancelado"));
+    assert!(r.host.log.lock().unwrap().is_empty(), "declining the card does not write to the terminal");
+    *r.host.screen.lock().unwrap() = Some(vec!["Answer complete: compared the public options.".into()]);
+    let stale = r.aether.say(&suggestion).unwrap().reply;
+    assert!(stale.contains("ya no está pendiente") && r.host.log.lock().unwrap().is_empty(), "{stale}");
+    r.host.extra.lock().unwrap().clear();
+    let no_owner = r.aether.say(&suggestion).unwrap().reply;
+    assert!(no_owner.contains("terminal") && !no_owner.contains("OK"), "{no_owner}");
+    assert!(r.host.log.lock().unwrap().is_empty(), "a missing owner cannot receive a draft");
+}
+
+#[test]
+fn attention_question_ignores_unmarked_terminal_text_and_permission_prompts() {
+    let now = crate::collector::now_ms();
+    let r = with_events(|store, cwd| {
+        emit(store, now - 200, "screen-session", cwd, Kind::Prompt, None);
+        emit(store, now - 100, "screen-session", cwd, Kind::Message, Some("¿Apostamos por Same Call?"));
+        emit(store, now, "screen-session", cwd, Kind::Prompt, None);
+    });
+    r.host.extra.lock().unwrap().push(SessionInfo {
+        linked_session_id: Some("screen-session".into()), id: "screen1".into(), program: "claude".into(),
+        title: "Same Call".into(), cwd: r.host.cwd.clone(), started_ms: now - 300,
+        alive: true, exit_code: None, idle_ms: Some(1), agents: vec![],
+    });
+    *r.host.screen_for.lock().unwrap() = Some("screen1".into());
+    *r.host.screen.lock().unwrap() = Some(vec!["Unsaved draft: ¿Apostamos por Same Call?".into(), "maybe yes".into()]);
+    r.aether.bind_conversation("tui");
+    attention::Lookout::default().check(&r.aether, now);
+    assert!(r.says().is_empty(), "an answered question and arbitrary current screen text are not pending");
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Suggestions { .. })));
+}
+
+#[test]
+fn attention_question_marked_terminal_reply_alone_is_suggested_without_a_question_mark() {
+    let now = crate::collector::now_ms();
+    let r = with_events(|store, cwd| emit(store, now, "reply-only", cwd, Kind::Prompt, None));
+    r.host.extra.lock().unwrap().push(SessionInfo {
+        linked_session_id: Some("reply-only".into()), id: "replyterm".into(), program: "claude".into(),
+        title: "Same Call".into(), cwd: r.host.cwd.clone(), started_ms: now - 100,
+        alive: true, exit_code: None, idle_ms: Some(1), agents: vec![],
+    });
+    *r.host.screen_for.lock().unwrap() = Some("replyterm".into());
+    *r.host.screen.lock().unwrap() = Some(vec!["Respuesta sugerida: Resume el análisis en tres puntos.".into()]);
+    r.aether.bind_conversation("tui");
+    attention::Lookout::default().check(&r.aether, now);
+    let notices = r.says();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("Resume el análisis en tres puntos"), "{notices:?}");
+    assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Suggestions { suggestions } if suggestions.iter().any(|s| s.contains("Resume el análisis")))));
+    assert!(r.host.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn attention_question_is_dropped_after_new_prompt_answer_tool_permission_or_interruption() {
+    let now = crate::collector::now_ms();
+    let r = with_events(|store, cwd| {
+        for (id, tail) in [
+            ("new-prompt", "prompt"), ("answered", "answer"), ("tool-result", "tool"),
+            ("permission", "permission"), ("interrupted", "interrupted"),
+        ] {
+            emit(store, now - 500, id, cwd, Kind::Prompt, None);
+            emit(store, now - 400, id, cwd, Kind::Message, Some("¿Apostamos por Same Call?"));
+            match tail {
+                "prompt" => emit(store, now - 300, id, cwd, Kind::Prompt, None),
+                "answer" => emit(store, now - 300, id, cwd, Kind::Message, Some("La respuesta es comparar opciones.")),
+                "tool" => {
+                    let mut start = AgentEvent::new(Agent::Claude, id, now - 300, Kind::ToolStart);
+                    start.project = Some(cwd.into()); start.tool = Some("Read".into()); start.call_id = Some("call-1".into()); store.push(start);
+                    let mut end = AgentEvent::new(Agent::Claude, id, now - 250, Kind::ToolEnd);
+                    end.project = Some(cwd.into()); end.call_id = Some("call-1".into()); store.push(end);
+                }
+                "permission" => emit(store, now - 300, id, cwd, Kind::PermissionRequest, None),
+                "interrupted" => {
+                    let mut end = AgentEvent::new(Agent::Claude, id, now - 300, Kind::TurnEnd);
+                    end.project = Some(cwd.into()); end.detail = Some(crate::model::TURN_ABORTED.into()); store.push(end);
+                }
+                _ => unreachable!(),
+            }
+            if matches!(tail, "prompt" | "tool") {
+                emit(store, now - 50, id, cwd, Kind::SessionEnd, None);
+            }
+        }
+    });
+    let screen_question = with_events(|store, cwd| {
+        emit(store, now - 100, "permission-screen", cwd, Kind::Message, Some("¿Apostamos por Same Call?"));
+        emit(store, now, "permission-screen", cwd, Kind::TurnEnd, None);
+    });
+    screen_question.host.extra.lock().unwrap().push(SessionInfo {
+        linked_session_id: Some("permission-screen".into()), id: "permission-screen-term".into(), program: "claude".into(),
+        title: "Same Call".into(), cwd: screen_question.host.cwd.clone(), started_ms: now - 200,
+        alive: true, exit_code: None, idle_ms: Some(1), agents: vec![],
+    });
+    *screen_question.host.screen_for.lock().unwrap() = Some("permission-screen-term".into());
+    *screen_question.host.screen.lock().unwrap() = Some(vec![
+        "Do you want to proceed?".into(), "Yes, allow".into(), "No, and tell Claude what to do differently".into(),
+    ]);
+    screen_question.aether.bind_conversation("tui");
+    attention::Lookout::default().check(&screen_question.aether, now);
+    assert!(screen_question.says().is_empty(), "the whole current permission screen suppresses an earlier question");
+    r.aether.bind_conversation("tui");
+    attention::Lookout::default().check(&r.aether, now);
+    assert!(r.says().is_empty(), "resolved, interrupted, and permission-blocked questions are not pending: {:?}", r.says());
+}
+
 fn emit(store: &EventStore, at: u64, id: &str, folder: &str, kind: Kind, text: Option<&str>) {
     let mut e = AgentEvent::new(Agent::Claude, id, at, kind);
     e.project = Some(folder.into());

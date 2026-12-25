@@ -7,7 +7,10 @@ use crate::persistence::verify_receipts::ReceiptFilter;
 use std::collections::HashMap;
 
 const RESUME: &str = "Reanuda la sesión ";
+const REPLY: &str = "Responde a #";
 const RETRY_MS: u64 = 60_000;
+
+mod questions;
 
 /// Owned by the lookout thread, not a second scheduler. A fresh prompt opens a new
 /// episode in the same session. Remember a clean Git probe too: tomorrow's edits
@@ -41,6 +44,10 @@ fn notice_tag(id: &str) -> String {
     if id.len() >= 32 { assistant::short_session(id) } else { id.to_owned() }
 }
 
+fn reply_tag(id: &str) -> String {
+    assistant::short_session(id).trim_start_matches(['-', '.', ':']).to_owned()
+}
+
 impl Lookout {
     pub(super) fn check(&mut self, aether: &Aether, now: u64) {
         let mut events = aether.assistant.events();
@@ -48,7 +55,7 @@ impl Lookout {
         events.sort_by_key(|e| e.ts);
         let hidden = aether.hidden_session_ids();
         let rows: Vec<_> = assistant::session_rows(&events).into_iter().filter(|row| {
-            !row.spawned && row.parent.is_none() && usable_id(&row.id)
+            !row.spawned && row.parent.is_none() && row.state != "interrupted" && usable_id(&row.id)
                 && !hidden.contains(read_progress::bare_session_id(&row.id))
                 && now.saturating_sub(row.last_ts) <= LIVE_WINDOW_MS
         }).collect();
@@ -67,19 +74,31 @@ impl Lookout {
             let Some(own) = by_id.get(row.id.as_str()) else { continue };
             let last = own.iter().copied().rev().find(|e| matches!(e.kind, Kind::Message | Kind::SessionStart | Kind::Prompt));
             if last.is_some_and(AgentEvent::declares_task_done) { continue; }
-            let live = terminals.iter().find(|t| t.alive && awaiting::runs(t, &row.id));
-            let ended = live.is_none() && (row.ended || awaiting::ended_by_host(row, &terminals, now));
-            if !ended { continue; }
             let started = own.iter().rev().find(|e| matches!(e.kind, Kind::SessionStart | Kind::Prompt)).map_or(row.last_ts, |e| e.ts);
             let episode = self.episodes.entry(row.id.clone()).or_default();
             if episode.started != started { *episode = Episode { started, ..Episode::default() }; }
             if episode.delivered { continue; }
+            let live = terminals.iter().find(|t| t.alive && awaiting::runs(t, &row.id));
+            let ended = live.is_none() && (row.ended || awaiting::ended_by_host(row, &terminals, now));
+            let screen = live.and_then(|t| host.as_ref().and_then(|h| h.screen(&t.id).ok()));
+            let question = questions::pending(own, row.state, screen.as_deref());
+            if question.is_none() && !ended { continue; }
             let folder = own.iter().rev().find_map(|e| e.project.as_deref().filter(|p| !p.is_empty()));
-            let Some(notice) = episode.unfinished(aether, row, folder, now) else { continue };
-            let draft = format!("{RESUME}{}", notice_tag(&row.id));
+            let evidence = ended.then(|| episode.unfinished(aether, row, folder, now)).flatten();
             let agent = label(row, folder);
-            let text = format!("{agent}: no vi una declaración de fin. En el registro figura: {notice}.\nPara continuar con su conversación, escribe «{draft}». Te pediré confirmación.");
-            if aether.send_notice(row, "unfinished", started, text, draft, now) {
+            let (kind, mut text, mut draft) = if let Some(q) = question {
+                let reply = format!("{REPLY}{}: {}", reply_tag(&row.id), q.suggestion);
+                let help = if live.is_some() { "Puedes editarla antes de confirmar el envío." }
+                    else { "Puedes copiarla en la conversación original." };
+                ("question", format!("{agent} · Pregunta pendiente: {}\nRespuesta sugerida: {}\n{help}", q.text, q.suggestion), reply)
+            } else {
+                ("unfinished", agent, String::new())
+            };
+            if let Some(notice) = evidence {
+                draft = format!("{RESUME}{}", notice_tag(&row.id));
+                text.push_str(&format!("\nNo vi una declaración de fin. En el registro figura: {notice}.\nPara continuar con su conversación, escribe «{draft}». Te pediré confirmación."));
+            }
+            if !draft.is_empty() && aether.send_notice(row, kind, started, text, draft, now) {
                 episode.delivered = true;
             }
         }
@@ -137,7 +156,12 @@ impl Aether {
     }
 
     /// The exact, editable draft is deterministic. It queues the existing card, never an execution.
-    pub(super) fn resume_from_notice(&self, text: &str) -> Option<String> {
+    pub(super) fn action_from_notice(&self, text: &str) -> Option<String> {
+        if let Some(rest) = text.trim().strip_prefix(REPLY) {
+            if let Some((tag, reply)) = rest.split_once(": ") {
+                return Some(self.reply_from_notice(tag, reply));
+            }
+        }
         let tag = text.trim().strip_prefix(RESUME)?;
         if !usable_id(tag) { return None; }
         // Prefer the exact observed session. If the feed rotated, the existing
@@ -156,5 +180,45 @@ impl Aether {
             ToolOutcome::Ask(question) => question,
             ToolOutcome::Result(reply) => reply.strip_prefix("refused: ").unwrap_or(&reply).to_owned(),
         })
+    }
+
+    fn reply_from_notice(&self, tag: &str, reply: &str) -> String {
+        let reply = reply.trim().to_owned();
+        if !usable_id(tag) || reply.is_empty() || reply.chars().count() > super::protocol::SUGGESTION_CHARS
+            || super::protocol::suggested(std::slice::from_ref(&reply)) != [reply.clone()] {
+            return "No pude validar esa respuesta. Revísala y vuelve a escribirla.".into();
+        }
+        let mut events = self.assistant.events();
+        events.sort_by_key(|e| e.ts);
+        let ids: std::collections::HashSet<_> = events.iter()
+            .filter(|e| root(e) && usable_id(&e.session_id) && reply_tag(&e.session_id) == tag)
+            .map(|e| e.session_id.clone()).collect();
+        if ids.len() != 1 { return "La sesión ya no se puede identificar con seguridad. Copia la respuesta en su terminal.".into(); }
+        let id = ids.into_iter().next().unwrap();
+        if self.hidden_session_ids().contains(read_progress::bare_session_id(&id)) {
+            return "Esa sesión está oculta y no enviaré la respuesta.".into();
+        }
+        let Some(host) = self.assistant.terminals() else {
+            return "No hay una terminal alojada para esa sesión. Copia la respuesta en la terminal original.".into();
+        };
+        let Ok(terminals) = host.list() else { return "No pude verificar la terminal; no envié nada.".into(); };
+        let mut matches = terminals.iter().filter(|t| t.alive && awaiting::runs(t, &id));
+        let Some(terminal) = matches.next() else {
+            return "La sesión ya no tiene una terminal activa asociada. Copia la respuesta en su terminal original.".into();
+        };
+        if matches.next().is_some() { return "Hay más de una terminal asociada; no envié nada.".into(); }
+        let own: Vec<_> = events.iter().filter(|e| root(e) && e.session_id == id).collect();
+        let row = assistant::session_rows(&events).into_iter().find(|row| row.id == id);
+        let screen = host.screen(&terminal.id).ok();
+        if row.is_none_or(|row| row.spawned || row.parent.is_some()
+            || crate::collector::now_ms().saturating_sub(row.last_ts) > LIVE_WINDOW_MS
+            || !questions::still_current(&own, row.state, screen.as_deref())) {
+            return "La pregunta ya no está pendiente en esa terminal. No envié nada.".into();
+        }
+        let call = Call { tool: "message_agent".into(), args: serde_json::json!({"target": format!("t-{}", terminal.id), "text": reply}) };
+        match self.message_agent_with(&call, true) {
+            ToolOutcome::Ask(question) => question,
+            ToolOutcome::Result(reply) => reply.strip_prefix("refused: ").unwrap_or(&reply).to_owned(),
+        }
     }
 }
