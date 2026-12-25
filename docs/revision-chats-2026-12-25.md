@@ -236,7 +236,7 @@ Estos fallos aparecen en los chats y tienen arreglo integrado. No comprobé el r
 | 6 | La respuesta repetida se guarda y se muestra una vez. |
 | 7 | La revisión independiente es una línea en español; el informe queda aparte. |
 | 8 | Una espera es un solo paso con el tiempo al día. |
-| 9 | Nombrar una carpeta o una misión permite leerla para esa pregunta, sin ampliar las raíces. |
+| 9 | Nombrar una carpeta o una misión permite leerla para esa pregunta, sin ampliar las raíces. Las misiones que lanzó Aether se leen sin preguntar. |
 | 10 | La carpeta se busca entre todos los proyectos de Engram. |
 | 11 | La caché no pasa del 100 % y el aviso de Codex cuenta como pregunta. |
 | 12 | El botón envía el texto completo. Un mensaje demasiado largo avisa antes de salir. |
