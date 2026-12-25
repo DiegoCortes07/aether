@@ -3800,7 +3800,7 @@ impl Aether {
                 &world, window, user, &mut results, &mut omitted, &mut shortened, last, user_limit,
                 budget, &suffix, &digest, &guests,
             );
-            self.show_history_window(window, kept);
+            self.show_history_window(window, kept, &prompt);
             // Reserve the exact bytes above; insert at the trusted boundary, not after the user.
             if !research_tool.is_empty() { prompt.insert_str(stable_prompt_prefix().len(), research_tool); }
             let base = base + research_tool.len();
@@ -3820,7 +3820,7 @@ impl Aether {
                         &mut shortened, last, user_limit, budget, &retry_suffix, &digest, &guests);
                     if !research_tool.is_empty() { smaller.insert_str(stable_prompt_prefix().len(), research_tool); }
                     if smaller.len() < prompt.len() {
-                        self.show_history_window(&short, kept);
+                        self.show_history_window(&short, kept, &prompt);
                         prompt = smaller;
                         reduced_history = Some(short);
                         recovered = true;

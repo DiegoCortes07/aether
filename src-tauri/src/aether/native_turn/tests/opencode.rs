@@ -466,6 +466,14 @@ fn an_answer_written_again_after_its_options_is_said_once() {
     let first = "Hay dos ramas pendientes en este repositorio. La primera tiene conflictos con main en tres archivos y la segunda está lista para integrar sin tocar nada más.\n\n¿Cómo quieres seguir?";
     let again = "Hay dos ramas pendientes en este repositorio: la primera tiene conflictos con main en tres archivos y la segunda está lista para integrar sin tocar nada más.\n\nDime cómo quieres seguir.";
     assert_eq!(merge(first, again), again);
+    // Live test of 2026-12-25: the second one was a third shorter, with the same words.
+    let shorter = "Hay dos ramas pendientes en este repositorio: la primera tiene conflictos con main en tres archivos y la segunda está lista para integrar.";
+    assert_eq!(merge(first, shorter), shorter);
+    // The same test: after the whole answer, two lines that sent the user back to it.
+    let long = format!("{first}\n\nLos cambios de la segunda siguen sin publicar y nadie más trabaja en ella ahora mismo.");
+    assert_eq!(merge(&long, "Ya está lo importante arriba: la segunda rama está lista y la primera tiene conflictos."), long);
+    let news = "La carpeta de arriba tiene conflictos. ¿Los resuelvo?";
+    assert_eq!(merge(&long, news), format!("{long}\n\n{news}"), "a question is never dropped");
     // What goes on from the answer, sums it up or only starts like it is not the answer again.
     let more = "Hay dos ramas pendientes en este repositorio y conviene empezar por la segunda, porque desbloquea la publicación del instalador de Windows que espera desde ayer por la tarde.";
     let summary = "Hay dos ramas pendientes en este repositorio: la primera tiene conflictos con main en tres archivos.";
