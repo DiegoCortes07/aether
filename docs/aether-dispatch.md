@@ -65,6 +65,12 @@ Si la guarda de seguridad bloquea uno de los agentes, o su lanzamiento falla, lo
 
 Lanzar un agente en su propia rama se confirma con «sí», aunque la tarea lleve enlaces o hable de publicar o desplegar: el agente trabaja aislado y nada sale del equipo por lanzarlo. `AUTORIZO PELIGRO` queda para tareas que piden subir cambios, publicar, borrar, usar credenciales o permisos de administrador. El chat dice el motivo cuando la pide. Un agente que trabaja directamente en tu carpeta conserva la regla anterior.
 
+### Enviar un mensaje a un agente abierto
+
+Si pides «cuéntale esto mismo … y luego dile que …», revisa los dos detalles en **una sola tarjeta**. Añadir un detalle al mismo encargo no autoriza otro envío. Si quieres dos mensajes, pídelo por separado.
+
+Con Codex, que el texto aparezca en el cuadro de entrada no prueba que se haya enviado. Aether espera a verlo antes de pulsar Enter una sola vez. Solo indica «Mensaje enviado» si detecta el texto nuevo en la conversación y el cuadro de entrada vuelve a estar libre. Si no puede comprobarlo, avisa de la duda y no lo reintenta. Revisa la conversación y el cuadro de entrada de Codex antes de enviarlo por tu cuenta.
+
 ### Qué te cuenta el chat de una misión
 
 - La tarjeta de la misión muestra la entrega de la tarea y el modelo. El chat solo habla de eso si algo falla o el modelo no es el que aprobaste.

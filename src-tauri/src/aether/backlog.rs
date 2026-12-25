@@ -918,10 +918,29 @@ fn decompose_raw(text: &str) -> Vec<PlanStep> {
     steps
 }
 
+/// «Cuéntale esto mismo ... y luego dile que ...» describes the contents of one
+/// handoff. A fresh request, another addressee or an explicit separate delivery
+/// must still use the ordinary queue. This is not a cross-turn message cache.
+fn handoff_addenda(request: &str) -> bool {
+    if request.len() > 1200 || request.contains(['\r', '\n', ';', '?', '«', '"', '`']) { return false; }
+    let text = super::investigation_intent::fold(strip_discourse_openers(request));
+    if !matches!(first_word_lower(&text).as_str(), "cuentale" | "explicale" | "dile" | "enviale" | "mandale")
+        || !["esto mismo", "el mismo mensaje", "exactamente el mensaje", "este mismo mensaje"]
+            .iter().any(|s| text.contains(s))
+        || ["por separado", "otro mensaje", "segundo mensaje", "dos mensajes", "otro agente", "por segunda vez"]
+            .iter().any(|s| text.contains(s)) { return false; }
+    let parts = decompose_raw(&text);
+    parts.len() > 1 && parts[1..].iter().all(|step| {
+        let clause = strip_discourse_openers(&step.text);
+        ["dile que ", "cuentale que ", "explicale que ", "mandale exactamente el mensaje ",
+            "enviale exactamente el mensaje "].iter().any(|prefix| clause.starts_with(prefix))
+    })
+}
+
 /// Decompose a user request into ordered steps, honoring quotes, explicit sequence markers,
 /// consultations/questions with or without «¿», attached/pasted material, and preserving simple single-action requests intact.
 pub(super) fn decompose_request(request: &str) -> Vec<PlanStep> {
-    if paired_agent_scopes(request).is_some() {
+    if paired_agent_scopes(request).is_some() || handoff_addenda(request) {
         return PlanStep::new(request).into_iter().collect();
     }
     match classify_request_shape(request) {
@@ -1533,6 +1552,11 @@ impl Backlog {
     ) -> Option<Self> {
         // A live test is a single independently approved plan, not a backlog of model actions.
         if asking.tool == super::live_test_tools::PLAN_TOOL { return None; }
+        // Even an explicit model plan can repeat the handoff in different words.
+        // The card already showed the whole outgoing message; do not re-draft it on approval.
+        if asking.tool == "message_agent" && handoff_addenda(request) && later.iter().all(|c|
+            READ_ONLY_TOOLS.contains(&c.tool.as_str()) || (c.tool == asking.tool && c.text("target") == asking.text("target")))
+        { return None; }
         let mut actions = later.iter().filter(|call| !READ_ONLY_TOOLS.contains(&call.tool.as_str())).cloned();
         let calls: VecDeque<Call> = actions.by_ref().take(MAX_QUEUED).collect();
         let overflow: Vec<Call> = actions.collect();

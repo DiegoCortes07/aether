@@ -72,31 +72,31 @@ fn host_owned_native_launch_accepts_text_before_feed_link() {
         session_id: Some("host:launch-1".into()) }];
     let owner = targets(&[s.clone()])[0].owner.clone();
     assert_eq!(owner, Some(ExpectedOwner { session_id: "host:launch-1".into(), run_id: Some("launch-1".into()) }));
-    let w = Fake::default();
-    *w.sessions.lock().unwrap() = vec![s.clone()];
+    let w = Echoing::new("codex", |text| format!("\u{203a}{text}"), Some(3));
+    *w.host.sessions.lock().unwrap() = vec![s.clone()];
     let reg = Registry::new();
     let mem = memory();
     let issued = reg.issue_with(&raw("term_write", "t-launch-1", "hola"), &w, &[],
         &AutoContext { settings: all_on(), memory: Some(&mem), only_sessions: None,
             waiting: &[], roots: &[], launch_folders: &[], confirm_only: false }, NOW).unwrap();
     let Issued::Pending(issued) = issued else { panic!("no blind automatic Enter without telemetry") };
-    assert!(w.log().is_empty());
+    assert!(w.host.log().is_empty());
     let out = reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap();
     assert_eq!((out.status, out.message.as_str()), ("ok", "Mensaje enviado."));
-    assert_eq!(w.log(), ["write launch-1 \"hola\" host:launch-1/Some(\"launch-1\")", "write launch-1 \"\\r\" host:launch-1/Some(\"launch-1\")"]);
+    assert_eq!(w.host.log(), ["write launch-1 \"hola\" host:launch-1/Some(\"launch-1\")", "write launch-1 \"\\r\" host:launch-1/Some(\"launch-1\")"]);
     for change in ["replace", "dead", "link"] {
-        *w.sessions.lock().unwrap() = vec![s.clone()];
-        w.log.lock().unwrap().clear();
+        *w.host.sessions.lock().unwrap() = vec![s.clone()];
+        w.host.log.lock().unwrap().clear();
         let issued = reg.issue(&raw("term_write", "t-launch-1", "hola"), &w, &[], NOW + 2).unwrap();
         match change {
-            "replace" => w.sessions.lock().unwrap()[0].agents[0].run_id = Some("replacement".into()),
-            "dead" => w.sessions.lock().unwrap()[0].alive = false,
-            _ => w.sessions.lock().unwrap()[0].linked_session_id = Some("feed".into()),
+            "replace" => w.host.sessions.lock().unwrap()[0].agents[0].run_id = Some("replacement".into()),
+            "dead" => w.host.sessions.lock().unwrap()[0].alive = false,
+            _ => w.host.sessions.lock().unwrap()[0].linked_session_id = Some("feed".into()),
         }
-        let before = w.sessions.lock().unwrap().clone();
+        let before = w.host.sessions.lock().unwrap().clone();
         assert!(reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 3).is_err());
-        assert!(w.log().is_empty());
-        assert_eq!(*w.sessions.lock().unwrap(), before);
+        assert!(w.host.log().is_empty());
+        assert_eq!(*w.host.sessions.lock().unwrap(), before);
     }
     s.agents.clear();
     assert!(targets(&[s.clone()])[0].owner.is_none(), "legacy hosts still refuse");
@@ -813,8 +813,15 @@ struct Echoing {
     draws: fn(&str) -> String,
     shows_after: Option<usize>,
     unreadable: bool,
+    tail_unreadable: bool,
+    codex_receipt: bool,
+    codex_prior_message: Option<String>,
+    codex_older_empty_prompt: bool,
+    codex_paste_only: bool,
     typed: Mutex<Option<(String, usize)>>,
     shown_at_enter: Mutex<Option<bool>>,
+    screen_shown_before_enter: Mutex<bool>,
+    entered: Mutex<bool>,
     at: Mutex<Vec<std::time::Instant>>,
 }
 
@@ -822,7 +829,7 @@ impl Echoing {
     fn new(program: &str, draws: fn(&str) -> String, shows_after: Option<usize>) -> Self {
         let host = Fake::default();
         *host.sessions.lock().unwrap() = vec![session("a1", program, Some("radar-sess-1"), 100, true)];
-        Self { host, draws, shows_after, unreadable: false, typed: Mutex::new(None), shown_at_enter: Mutex::new(None), at: Mutex::new(vec![]) }
+        Self { host, draws, shows_after, unreadable: false, tail_unreadable: false, codex_receipt: true, codex_prior_message: None, codex_older_empty_prompt: false, codex_paste_only: false, typed: Mutex::new(None), shown_at_enter: Mutex::new(None), screen_shown_before_enter: Mutex::new(false), entered: Mutex::new(false), at: Mutex::new(vec![]) }
     }
     fn shown(&self, reads: usize) -> bool { self.shows_after.is_some_and(|after| reads >= after) }
     /// The bytes written, in order.
@@ -837,7 +844,9 @@ impl Terminals for Echoing {
         self.at.lock().unwrap().push(std::time::Instant::now());
         let mut typed = self.typed.lock().unwrap();
         if bytes == b"\r" {
-            *self.shown_at_enter.lock().unwrap() = Some(typed.as_ref().is_some_and(|(_, reads)| self.shown(*reads)));
+            let tail_echo = typed.as_ref().is_some_and(|(_, reads)| self.shown(*reads));
+            *self.shown_at_enter.lock().unwrap() = Some(tail_echo || *self.screen_shown_before_enter.lock().unwrap());
+            *self.entered.lock().unwrap() = true;
         } else {
             *typed = Some((String::from_utf8_lossy(bytes).into_owned(), 0));
         }
@@ -845,13 +854,40 @@ impl Terminals for Echoing {
     }
     fn kill(&self, id: &str) -> Result<(), TermError> { self.host.kill(id) }
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> {
-        if self.unreadable { return Err(TermError::io()); }
+        if self.unreadable || self.tail_unreadable { return Err(TermError::io()); }
         let mut screen = self.host.tail(id, lines)?;
         if let Some((text, reads)) = self.typed.lock().unwrap().as_mut() {
             *reads += 1;
             if self.shows_after.is_some_and(|after| *reads >= after) { screen.push((self.draws)(text)); }
         }
         Ok(screen)
+    }
+    fn screen(&self, _: &str) -> Result<Vec<String>, TermError> {
+        if self.unreadable { return Err(TermError::io()); }
+        if self.entered.lock().unwrap().to_owned() {
+            let (text, _) = self.typed.lock().unwrap().clone().unwrap_or_default();
+            if self.codex_receipt {
+                let mut rows = self.codex_prior_message.iter().map(|old| format!("\u{203a} {old}")).collect::<Vec<_>>();
+                if self.codex_prior_message.is_none() {
+                    rows.push(if self.codex_paste_only { "\u{203a} [Pasted Content 1040 chars]".into() } else { format!("\u{203a} {text}") });
+                }
+                rows.extend(["\u{203a}   type, or / for commands".into(), "? for shortcuts".into()]);
+                Ok(rows)
+            } else {
+                let mut rows = if self.codex_older_empty_prompt { vec!["\u{203a}".into()] } else { vec![] };
+                rows.extend([format!("\u{203a} {text}"), "? for shortcuts".into()]);
+                Ok(rows)
+            }
+        } else {
+            if let Some((text, _)) = self.typed.lock().unwrap().as_ref() {
+                *self.screen_shown_before_enter.lock().unwrap() = true;
+                return Ok(vec![format!("\u{203a} {text}"), "? for shortcuts".into()]);
+            }
+            let mut rows = if self.codex_older_empty_prompt { vec!["\u{203a}".into()] } else { vec![] };
+            rows.extend(self.codex_prior_message.iter().map(|text| format!("\u{203a} {text}")));
+            rows.extend(["\u{203a}   type, or / for commands".into(), "? for shortcuts".into()]);
+            Ok(rows)
+        }
     }
     fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError> { self.host.spawn(program, cwd, title) }
 }
@@ -903,6 +939,65 @@ fn a_terminal_that_never_shows_the_message_still_gets_its_enter_but_not_right_be
         let at = w.at.lock().unwrap();
         assert!(at[1] - at[0] >= echo::Pace::of_run().echo, "unreadable {unreadable}: Enter came {:?} after the text", at[1] - at[0]);
     }
+}
+
+#[test]
+fn codex_message_without_receipt_is_reported_uncertain_once_and_never_as_sent() {
+    let w = Echoing { codex_receipt: false, ..Echoing::new("codex", |t| format!("›{t}"), Some(1)) };
+    let mem = memory();
+    let reg = Registry::new();
+    let issued = reg.issue(&raw("term_write", "t-a1", "mensaje único"), &w, &[], NOW).unwrap();
+    let err = reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap_err();
+    assert_eq!(err.code, "delivery_unconfirmed");
+    assert!(err.message.contains("Enter") && err.message.contains("no lo reenviaré"), "{}", err.message);
+    assert_eq!(w.writes(), ["\"mensaje único\"", "\"\\r\""], "one text and one Enter; no retry");
+    assert_eq!(mem.audit_list(5)[0].execution_status, "failed");
+}
+
+#[test]
+fn codex_old_transcript_text_does_not_prove_a_new_message_was_received() {
+    let w = Echoing { codex_prior_message: Some("mensaje único".into()), ..Echoing::new("codex", |t| format!("\u{203a}{t}"), Some(1)) };
+    let mem = memory();
+    let reg = Registry::new();
+    let issued = reg.issue(&raw("term_write", "t-a1", "mensaje único"), &w, &[], NOW).unwrap();
+    let err = reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap_err();
+    assert_eq!(err.code, "delivery_unconfirmed");
+    assert_eq!(w.writes(), ["\"mensaje único\"", "\"\\r\""], "one text and one Enter; never retry");
+    assert_eq!(mem.audit_list(5)[0].execution_status, "failed");
+}
+
+#[test]
+fn codex_rendered_input_echo_can_submit_when_the_transcript_tail_is_unavailable() {
+    let w = Echoing { tail_unreadable: true, ..Echoing::new("codex", |t| format!("\u{203a}{t}"), Some(1)) };
+    let mem = memory();
+    let reg = Registry::new();
+    let issued = reg.issue(&raw("term_write", "t-a1", "mensaje único"), &w, &[], NOW).unwrap();
+    let out = reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap();
+    assert_eq!((out.status, out.message.as_str()), ("ok", "Mensaje enviado."));
+    assert_eq!(w.writes(), ["\"mensaje único\"", "\"\\r\""]);
+    assert_eq!(mem.audit_list(5)[0].execution_status, "ok");
+}
+
+#[test]
+fn codex_older_empty_prompt_cannot_hide_the_still_full_composer() {
+    let w = Echoing { codex_receipt: false, codex_older_empty_prompt: true, ..Echoing::new("codex", |t| format!("\u{203a}{t}"), Some(1)) };
+    let mem = memory();
+    let reg = Registry::new();
+    let issued = reg.issue(&raw("term_write", "t-a1", "mensaje único"), &w, &[], NOW).unwrap();
+    let err = reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap_err();
+    assert_eq!(err.code, "delivery_unconfirmed");
+    assert_eq!(w.writes(), ["\"mensaje único\"", "\"\\r\""]);
+}
+
+#[test]
+fn codex_paste_marker_alone_is_not_a_delivery_receipt() {
+    let w = Echoing { codex_paste_only: true, ..Echoing::new("codex", |t| format!("\u{203a}{t}"), Some(1)) };
+    let mem = memory();
+    let reg = Registry::new();
+    let issued = reg.issue(&raw("term_write", "t-a1", &"mensaje largo ".repeat(20)), &w, &[], NOW).unwrap();
+    let err = reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap_err();
+    assert_eq!(err.code, "delivery_unconfirmed");
+    assert_eq!(w.writes().len(), 2, "one text and one Enter; no retry");
 }
 
 #[test]

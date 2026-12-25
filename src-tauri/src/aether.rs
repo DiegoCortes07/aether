@@ -3400,7 +3400,7 @@ impl Aether {
                 }
                 Err(e) => {
                     self.emit(AetherEvent::Tool { tool: proposal.action.clone(), ok: false, summary: clean(&e.message, 160) });
-                    format!("No pude hacerlo: {}", e.message)
+                    if e.code == "delivery_unconfirmed" { e.message } else { format!("No pude hacerlo: {}", e.message) }
                 }
             },
             // Minutes of git, verification or network: the chat must not wait for them (chat-libre-segundo-plano S1).

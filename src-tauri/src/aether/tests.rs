@@ -2251,6 +2251,35 @@ fn the_model_can_investigate_with_tools_and_sees_the_results_in_the_next_step() 
 }
 
 #[test]
+fn ordered_handoff_addenda_are_one_authorized_message_not_another_delivery() {
+    let request = "cuentale esto mismo al agente de codex en aether, que incluso en un caso real (estabamos utilziando aether) y mandale exactamente el mensaje que te envie, y luego dile que utilizaste el computer user";
+    let facts = "Explica que se usó computer use para abrir https://fly.io/hackmas/";
+    let again = msg_call("Vuelve a informar que se usó el escritorio para abrir la página.");
+    let r = rig(&[&msg_call(facts), &again], none());
+    let card = r.aether.say(request).unwrap().reply;
+    assert!(card.contains("AUTORIZO PELIGRO"), "{card}");
+    assert!(r.host.log.lock().unwrap().is_empty());
+    let result = r.aether.say("AUTORIZO PELIGRO").unwrap().reply;
+    assert_eq!(r.prompts().len(), 1, "must not replan a second version: {result}");
+    assert_eq!(*r.host.log.lock().unwrap(), [format!("gs1:Objetivo: {facts}"), "gs1:\r".to_owned()]);
+    assert!(r.aether.question_expires().is_none(), "{result}");
+    assert_eq!(r.events().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count(), 1);
+}
+
+#[test]
+fn ordered_handoff_preserves_explicitly_separate_messages_and_approvals() {
+    let r = rig(&[&msg_call("Informa del cierre"), &msg_call("Recuerda la revisión")], none());
+    let first = r.aether.say("Cuéntale esto mismo al agente y luego dile que haga la revisión en otro mensaje").unwrap().reply;
+    assert!(first.contains("Informa del cierre"), "{first}");
+    let second = r.aether.say("sí").unwrap().reply;
+    assert!(second.contains("Recuerda la revisión"), "{second}");
+    assert_eq!(*r.host.log.lock().unwrap(), ["gs1:Objetivo: Informa del cierre", "gs1:\r"]);
+    r.aether.say("no").unwrap();
+    assert_eq!(r.host.log.lock().unwrap().len(), 2);
+    assert!(r.aether.question_expires().is_none());
+}
+
+#[test]
 fn an_action_that_needs_a_yes_asks_in_the_chat_and_only_the_users_yes_runs_it() {
     let r = rig(&[&msg_call("pasa los tests")], none());
     let out = r.aether.say("dile a Claude que pase los tests").unwrap();
