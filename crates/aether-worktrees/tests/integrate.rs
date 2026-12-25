@@ -192,25 +192,61 @@ fn verified_merge_resolver_continues_text_conflicts_on_one_candidate() {
 }
 
 #[test]
-fn verified_merge_resolver_failure_keeps_approved_base_unchanged() {
+fn verified_merge_resolver_preserves_context_and_rejects_late_changes() {
     use aether_worktrees::integrate;
-    let w = batch_world(r#"{"verify":{"full":[{"run":"git --version"}]}}"#);
-    w.repo.write("shared file.txt", "base\n");
-    w.repo.git(&["add", "shared file.txt"]);
-    w.repo.git(&["commit", "-m", "shared base"]);
-    for branch in ["first", "second"] {
-        let tree = w.sandbox.path(&format!("wt-{branch}"));
-        common::write_file(&tree.join("shared file.txt"), branch);
-        w.repo.git_in(&tree, &["add", "shared file.txt"]);
-        w.repo.git_in(&tree, &["commit", "-m", "edit shared"]);
+    for mode in ["success", "markers", "refusal", "late-source"] {
+        let w = world(Some(PASSING));
+        w.repo.git(&["config", "core.autocrlf", "false"]);
+        w.repo.commit_file("shared.txt", "prefix\nbase\nsuffix\n", "shared ancestor");
+        let left = w.repo.add_worktree("left", "trunk");
+        let right = w.repo.add_worktree("right", "trunk");
+        w.repo.commit_file_in(&left, "shared.txt", "prefix\nleft intent\nsuffix\n", "left");
+        w.repo.commit_file_in(&right, "shared.txt", "prefix\nright intent\nsuffix\n", "right");
+        let request = integrate::Request {
+            keep: true, verify: integrate::VerifyChoice::Full,
+            only: vec!["left".into(), "right".into()], ..Default::default()
+        };
+        let mut plan = integrate::plan(&w.repo.dir, &request).unwrap();
+        plan.entries.retain(|e| e.action == integrate::Action::Integrate);
+        let base = w.tip("trunk");
+        let heads = [w.tip("left"), w.tip("right")];
+        let bytes = [fs::read(left.join("shared.txt")).unwrap(), fs::read(right.join("shared.txt")).unwrap()];
+        let mut calls = 0;
+        let mut verified = false;
+        let result = integrate::apply_verified_merge_resolving(&plan, &base,
+            &mut |p| if matches!(p, integrate::Progress::Verification(_)) { verified = true; },
+            &mut |_, file, hunk, before, after| {
+                calls += 1;
+                assert_eq!(file, "shared.txt");
+                assert!(hunk.contains("left intent") && hunk.contains("right intent"));
+                assert_eq!(before.replace("\r\n", "\n"), "prefix\n");
+                assert_eq!(after.replace("\r\n", "\n"), "suffix\n");
+                match mode {
+                    "refusal" => return Err("callback unavailable".into()),
+                    "markers" => return Ok("<<<<<<< still unresolved\n".into()),
+                    "late-source" => w.repo.commit_file_in(&right, "late.txt", "changed plan", "unapproved"),
+                    _ => {}
+                }
+                Ok("left intent\nright intent\n".into())
+            });
+        assert_eq!(calls, 1);
+        assert_eq!(fs::read(left.join("shared.txt")).unwrap(), bytes[0]);
+        assert_eq!(fs::read(right.join("shared.txt")).unwrap(), bytes[1]);
+        assert_eq!(w.tip("left"), heads[0]);
+        assert!(w.repo.git(&["status", "--porcelain"]).is_empty());
+        if mode == "success" {
+            assert!(result.completed() && verified, "{result:?}");
+            assert_eq!(w.repo.git(&["show", "trunk:shared.txt"]), "prefix\nleft intent\nright intent\nsuffix");
+            for head in &heads { w.repo.git(&["merge-base", "--is-ancestor", head, "trunk"]); }
+        } else {
+            assert!(!result.completed() && !verified, "{mode}: {result:?}");
+            assert_eq!(w.tip("trunk"), base);
+            if mode == "refusal" {
+                assert!(result.results.iter().any(|entry| entry.outcome == integrate::Outcome::Conflict
+                    && entry.detail.contains("callback unavailable")), "{result:?}");
+            }
+        }
     }
-    let mut plan = integrate::plan(&w.repo.dir, &integrate::Request { keep: true, verify: integrate::VerifyChoice::Full, only: vec!["first".into(), "second".into()], ..Default::default() }).unwrap();
-    plan.entries.retain(|entry| entry.action == integrate::Action::Integrate);
-    let before = w.repo.git(&["rev-parse", "HEAD"]);
-    let report = integrate::apply_verified_merge_resolving(&plan, &before, &mut |_| {}, &mut |_, _, _, _, _| Err("callback unavailable".into()));
-    assert!(!report.completed(), "{report:?}");
-    assert!(report.results.iter().any(|entry| entry.outcome == integrate::Outcome::Conflict && entry.detail.contains("callback unavailable")), "{report:?}");
-    assert_eq!(w.repo.git(&["rev-parse", "HEAD"]), before);
 }
 
 #[test]
