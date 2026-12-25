@@ -1461,6 +1461,7 @@ impl Aether {
         let (mut omitted, mut shortened) = (t.omitted, t.shortened);
         let mut remaining_steps = t.remaining_steps.to_vec();
         let mut continuing = t.continuing;
+        let scoped = matches!(t.gate, backlog::ToolGate::Observations(_));
         let mut gate = t.gate.to_owned();
         let mut sources = std::mem::take(t.sources);
         let mut prior_committed: Vec<String> = Vec::new();
@@ -1494,7 +1495,7 @@ impl Aether {
             let header = context::turn_header(native.id, &native.model, limit, IDLE_TIMEOUT, max_turns as usize, 1);
             let recovery = if reduced_history.is_some() { context::RECOVERY } else { "" };
             let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}{recovery}{header}{active}", t.cut);
-            let mut binding = if window.is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }
+            let mut binding = if scoped || window.is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }
                 else { self.chat_binding(native.id, &native.model, t.profile) };
             let local = reduced_history.as_deref().unwrap_or(t.history);
             let attached = if reduced_history.is_some() {
@@ -1503,7 +1504,7 @@ impl Aether {
             let history = binding.as_ref().map_or(std::borrow::Cow::Borrowed(local), |chat| chat.history_with_delta(local));
             let history = history.as_ref();
             let mut typed = None;
-            if reduced_history.is_none() && binding.is_none() && native.runner.accepts_history(native.effort.as_deref()) {
+            if !scoped && reduced_history.is_none() && binding.is_none() && native.runner.accepts_history(native.effort.as_deref()) {
                 if let Some(mut projection) = self.thread.portable.api_history(history, budget, t.user_limit, t.guests, if sees { attached } else { &[] }) {
                     // A failed fit must not mutate the normal fallback's tool results.
                     let (mut trial, mut om, mut sh) = (results.clone(), omitted, shortened);

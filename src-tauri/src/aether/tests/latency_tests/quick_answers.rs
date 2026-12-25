@@ -14,43 +14,41 @@ fn every_standalone_greeting_is_answered_by_the_configured_model() {
         assert_eq!(r.aether.history().last().unwrap().text, reply);
         let prompts = r.prompts();
         assert_eq!(prompts.len(), i + 1);
-        assert!(prompts[i].contains(phrase) && !prompts[i].contains("## Agents and sessions"));
+        assert!(prompts[i].contains(phrase));
+        assert_catalog(&prompts[i]);
+    }
+}
+
+fn assert_catalog(prompt: &str) {
+    for tool in ["list_projects", "git_status", "git", "agent_tree", "terminal_agents", "session_list", "session_read", "search", "read_file", "message_agent"] {
+        assert!(prompt.contains(&format!(r#""tool":"{tool}""#)), "missing {tool}");
     }
 }
 
 #[test]
-fn a_repo_question_uses_the_guarded_readme_intro_and_records_its_source() {
-    let r = rig(&[r#"{"say":"Según el README, el proyecto coordina sensores de campo."}"#], none());
-    std::fs::write(r.folder.join("README.md"), "# Bruma\n\nBruma coordina sensores de campo y publica reportes para sus operadores.\n\n## Instalación\nNo repetir esta sección.\n").unwrap();
-    r.memory.aether_add_root(&r.folder.to_string_lossy(), 1).unwrap();
-    r.aether.set_prefetch(true);
+fn the_model_can_choose_a_deep_project_read_before_answering_a_natural_question() {
+    for (question, path) in [("¿Qué hace este repositorio?", "README.md"), ("¿Quién es Inés Lagos?", "equipo.md")] {
+        let r = rig(&[], none());
+        let lead = "# Bruma\n\nBrief introduction about a different topic that cannot answer this question.\n";
+        std::fs::write(r.folder.join("README.md"), lead).unwrap();
+        std::fs::write(r.folder.join(path), format!("{lead}{}Inés Lagos valida los sensores de Bruma.\n", "texto intermedio\n".repeat(65))).unwrap();
+        r.memory.aether_add_root(&r.folder.to_string_lossy(), 1).unwrap();
+        r.aether.set_prefetch(true);
+        *r.seq.replies.lock().unwrap() = VecDeque::from([
+            serde_json::json!({"calls":[{"tool":"read_file","args":{"folder":r.folder,"path":path}}]}).to_string(),
+            r#"{"say":"Inés Lagos valida los sensores de Bruma."}"#.into(),
+        ]);
 
-    let reply = r.aether.say("¿Qué hace este repositorio?").unwrap().reply;
-
-    assert!(reply.starts_with("Según el README"), "the model must attribute its answer to the README: {reply}");
-    assert!(reply.contains("Lectura de archivos"), "the guarded read must be cited: {reply}");
-    assert!(!reply.contains("No repetir esta sección"), "do not present setup instructions as the introduction: {reply}");
-    assert_eq!(r.prompts().len(), 1, "a grounded answer must use the configured model");
-    assert!(r.prompts()[0].contains("\"source\":\"README.md\"") && r.prompts()[0].contains("Bruma coordina sensores de campo"), "the model must receive the source and guarded README evidence");
-    assert!(!r.prompts()[0].contains("No repetir esta sección"), "setup text must not enter the compact evidence");
-}
-
-#[test]
-fn an_exact_person_name_with_local_evidence_answers_but_an_unknown_name_falls_through() {
-    let r = rig(&[r#"{"say":"Inés participa en las pruebas de campo."}"#], none());
-    std::fs::write(r.folder.join("README.md"), "# Bruma\n\n- Inés Lagos coordina las pruebas de campo y valida los sensores.\n").unwrap();
-    r.memory.aether_add_root(&r.folder.to_string_lossy(), 1).unwrap();
-    r.aether.set_prefetch(true);
-
-    let known = r.aether.say("¿Quién es Inés Lagos?").unwrap().reply;
-    assert!(known.contains("Inés participa en las pruebas de campo."), "{known}");
-    assert!(known.contains("Lectura de archivos"), "{known}");
-    assert_eq!(r.prompts().len(), 1, "known local evidence should use the configured model");
-    assert!(r.prompts()[0].contains("Inés Lagos coordina las pruebas de campo"), "the model must receive guarded README evidence");
-
-    let unknown = r.aether.say("¿Quién es Jane Goodall?").unwrap().reply;
-    assert!(unknown.contains("consulta pública a Exa") && unknown.contains("Quién es Jane Goodall"), "{unknown}");
-    assert_eq!(r.prompts().len(), 1, "the public unknown keeps its existing consent route");
+        let reply = r.aether.say(question).unwrap().reply;
+        let prompts = r.prompts();
+        assert_catalog(&prompts[0]);
+        assert!(prompts[0].contains(question));
+        assert!(!prompts[0].contains("Brief introduction") && !prompts[0].contains("texto intermedio"), "no automatic excerpts");
+        assert_eq!(prompts.len(), 2, "{question}: {reply}");
+        assert!(prompts[1].contains("[1.1] read_file ->") && prompts[1].contains("Inés Lagos valida los sensores de Bruma."));
+        assert!(reply.starts_with("Inés Lagos") && reply.contains("Lectura de archivos"), "{question}: {reply}");
+        assert!(r.aether.question_expires().is_none());
+    }
 }
 
 #[test]

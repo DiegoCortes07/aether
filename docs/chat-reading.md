@@ -10,11 +10,11 @@ Si todavía hay varias opciones, indica la ruta. Mover el cursor en el radar no 
 
 ## Qué usa el modelo para responder
 
-Incluso un «hola» o un «gracias» lo responde el modelo que elegiste. Un saludo aislado no necesita el inventario de tus proyectos ni el catálogo de herramientas. «Hola, revisa el proyecto» sí inicia un turno normal.
+El modelo que elegiste responde tanto «hola» y «gracias» como las preguntas sobre tus proyectos. Recibe las herramientas permitidas para ese turno y decide cuáles usar. Un saludo puede contestarse en una frase, sin ejecutar ninguna. Tener una herramienta disponible **no** autoriza al modelo a actuar por ti.
 
-Para «¿Qué hace este repositorio?» o «¿Quién es Inés Lagos en Bruma?», Aether puede leer el inicio del README de la carpeta autorizada y pasarle al modelo solo el fragmento pertinente. La respuesta indica la fuente. Una descripción del README no demuestra que el código ya haga lo que promete. Si preguntas por alguien **en este proyecto** y faltan datos, Aether puede consultar otras fuentes locales en lugar de proponer una búsqueda pública del nombre.
+Para «¿Qué hace este repositorio?» o «¿Quién es Inés Lagos en Bruma?» el modelo puede buscar en el proyecto, leer archivos completos por páginas y contrastar la documentación con el código y con Git. No recibe una respuesta predeterminada a partir de las primeras líneas del README. Si hay un proyecto activo, una pregunta por una persona no manda su nombre al buscador automáticamente.
 
-«¿Qué hizo el último agente de este proyecto?» usa el informe de la última sesión visible cuando se puede identificar sin ambigüedad. El modelo distingue lo que el agente dijo de lo que se verificó: un cambio en Git por sí solo no permite atribuírselo.
+Para «¿Qué hizo el último agente de este proyecto?» puede consultar la sesión, sus eventos, los archivos y los tiempos observados. Un informe del agente no prueba que un cambio se haya aplicado, ni un diff de Git identifica por sí solo a su autor. En una consulta de estado o sobre una sesión seleccionada se mantienen las restricciones de lectura. Si pides más detalle, por ejemplo «¿Qué modificó y qué pruebas ejecutó?», el modelo puede seguir consultando las fuentes.
 
 ## Recorrer y buscar
 

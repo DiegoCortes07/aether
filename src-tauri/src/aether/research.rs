@@ -130,6 +130,11 @@ pub(super) fn topic(user: &str) -> Option<String> {
     explicit_public_topic(user).or_else(|| direct_topic(user)).or_else(|| colloquial_web_search(user))
 }
 
+/// Unlike an explicit web search, a name alone can refer to a local contributor.
+pub(super) fn person_question(user: &str) -> bool {
+    strip_lead_ins(user).is_some_and(|text| after_phrase(text, &["quien es", "quienes son", "who is"]).is_some())
+}
+
 /// Strong public lookup cues can go straight to the preview even on engines that
 /// never call tools. Ambiguous questions stay in chat, not in the outbound queue.
 pub(super) fn public_lookup(user: &str) -> Option<String> {

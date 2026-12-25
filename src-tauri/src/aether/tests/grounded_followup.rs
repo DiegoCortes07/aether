@@ -36,7 +36,24 @@ fn fixture() -> (Rig, Arc<RecordingRunner>) {
 }
 
 #[test]
-fn standalone_followups_use_one_compact_selected_provider_request() {
+fn a_selected_agent_question_allows_a_model_read_without_automatically_exposing_other_sessions() {
+    let (r, _) = fixture();
+    *r.seq.replies.lock().unwrap() = [
+        r#"{"calls":[{"tool":"agent_status","args":{"limit":1}}]}"#.to_owned(),
+        r#"{"say":"El agente informó del progreso."}"#.to_owned(),
+    ].into();
+    let reply = r.aether.say_scoped("¿En qué anda el agente?", false, Some("radar-1")).unwrap().reply;
+    let prompts = r.prompts();
+    assert!(!prompts[0].contains(FOREIGN) && !prompts[0].contains(SECRET));
+    assert!(prompts[0].contains(r#""tool":"agent_status""#));
+    assert!(reply.starts_with("El agente informó del progreso."), "{reply}");
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("[1.1] agent_status ->"));
+    assert!(r.host.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn standalone_followups_expose_scoped_context_and_leave_the_read_choice_to_the_model() {
     for (question, fact, excluded) in [
         ("¿Por qué estamos haciendo esto así?", REASON, Some(PROGRESS)),
         ("Why are we doing it this way?", REASON, Some(PROGRESS)),
@@ -59,7 +76,7 @@ fn standalone_followups_use_one_compact_selected_provider_request() {
         let prompt = &prompts[0];
         assert!(prompt.contains(question) && prompt.contains(fact), "{question}: missing scoped evidence");
         assert!(!prompt.contains(FOREIGN) && !prompt.contains(SECRET), "{question}: leaked evidence");
-        assert!(!prompt.contains("\"tool\":\"session_list\""), "{question}: tool menu in synthesis");
+        assert!(prompt.contains("\"tool\":\"session_list\""), "{question}: missing session tools");
         if let Some(excluded) = excluded {
             assert!(!prompt.contains(excluded), "{question}: unrelated progress in rationale");
         }
@@ -92,7 +109,7 @@ fn why_keeps_one_approach_and_omits_unrelated_progress() {
     let prompts = r.prompts();
     assert_eq!(prompts.len(), 1);
     assert!(prompts[0].contains("RATIONALE-MARKER") && !prompts[0].contains(PROGRESS) && !prompts[0].contains(SECRET));
-    assert!(!prompts[0].contains("\"tool\":\"session_list\""));
+    assert!(prompts[0].contains("\"tool\":\"session_list\""));
     assert!(r.host.log.lock().unwrap().is_empty());
 }
 
@@ -116,7 +133,7 @@ fn uncued_spanish_explanation_reaches_the_model_as_an_attributed_claim() {
     assert_eq!(prompts.len(), 1);
     assert_eq!(followup_input(&prompts[0])["captured_agent_approach_claim"], CLAIM);
     assert!(!prompts[0].contains(PROGRESS) && !prompts[0].contains(SECRET));
-    assert!(!prompts[0].contains("\"tool\":\"session_list\""));
+    assert!(prompts[0].contains("\"tool\":\"session_list\""));
 }
 
 #[test]
@@ -165,7 +182,7 @@ fn status_and_eta_anchor_recency_to_the_selected_action_not_foreign_activity() {
 
 fn followup_input(prompt: &str) -> serde_json::Value {
     let (_, input) = prompt.split_once("\n<input>").unwrap();
-    serde_json::from_str(input.strip_suffix("</input>").unwrap()).unwrap()
+    serde_json::from_str(input.split_once("</input>").unwrap().0).unwrap()
 }
 
 #[test]
@@ -304,7 +321,8 @@ fn persisted_handoff_facts_require_the_selected_stream_and_matching_worktree() {
         assert_eq!(r.aether.say_scoped("¿Te parece una buena forma de resolverlo?", false, Some("radar-1")).unwrap().reply, ANSWER);
         let prompts = r.prompts();
         assert_eq!(prompts.len(), 1);
-        assert_eq!(prompts[0].contains("\"tool\":\"session_list\""), !matching);
+        assert!(prompts[0].contains("\"tool\":\"session_list\""));
+        assert_eq!(prompts[0].contains("recorded_launch_rationale"), matching);
         if matching {
             assert!(prompts[0].contains("OBJ-MARKER") && prompts[0].contains(REASON) && prompts[0].contains("PLAN-MARKER"));
             assert!(!prompts[0].contains("handoffs/a1b2c3.md"));
@@ -317,11 +335,10 @@ fn persisted_handoff_facts_require_the_selected_stream_and_matching_worktree() {
 }
 
 #[test]
-fn a_tool_call_in_the_synthesis_is_not_run_or_retried() {
+fn an_action_in_a_selected_status_answer_is_not_run_or_retried() {
     let (r, runner) = fixture();
-    *r.seq.replies.lock().unwrap() = [r#"{"say":"I will act.","calls":[{"tool":"session_list","args":{}}]}"#.to_owned()].into();
-    assert_eq!(r.aether.say_scoped("¿En qué anda el agente?", false, Some("radar-1")).unwrap().reply,
-        "No pude preparar una respuesta con lo observado en la sesión seleccionada.");
+    *r.seq.replies.lock().unwrap() = [r#"{"say":"I will act.","calls":[{"tool":"stop_agent","args":{"target":"t-gs1"}}]}"#.to_owned()].into();
+    assert!(r.aether.say_scoped("¿En qué anda el agente?", false, Some("radar-1")).is_err());
     assert_eq!(r.prompts().len(), 1);
     assert!(r.host.log.lock().unwrap().is_empty());
     assert!(runner.0.lock().unwrap().is_empty());

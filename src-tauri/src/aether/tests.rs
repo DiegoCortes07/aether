@@ -2251,7 +2251,7 @@ fn the_model_can_investigate_with_tools_and_sees_the_results_in_the_next_step() 
 }
 
 #[test]
-fn latest_project_report_uses_one_model_call_and_only_the_visible_agents_own_claim() {
+fn latest_project_report_keeps_the_full_catalog_and_allows_the_model_to_choose_its_sources() {
     let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"El agente informó que revisó el umbral."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
     let r = rig_events(seq.clone(), seq, none(), |store, cwd| {
         let now = crate::collector::now_ms();
@@ -2265,8 +2265,11 @@ fn latest_project_report_uses_one_model_call_and_only_the_visible_agents_own_cla
     assert_eq!(out.reply, "El agente informó que revisó el umbral.");
     let prompts = r.prompts();
     assert_eq!(prompts.len(), 1);
-    assert!(prompts[0].contains("Revisé el umbral") && prompts[0].contains("reported_by_agent"));
-    assert!(!prompts[0].contains("OTHER_PRIVATE_REPORT") && !prompts[0].contains("radar-1"));
+    for tool in ["session_list", "session_read", "agent_status", "agent_tree", "git", "read_file"] {
+        assert!(prompts[0].contains(&format!(r#""tool":"{tool}""#)), "missing {tool}");
+    }
+    assert!(!prompts[0].contains("[0.1] already read"), "the agent report is not predetermined");
+    assert!(prompts[0].contains("¿Qué hizo el último agente de este proyecto?"));
     assert!(r.host.log.lock().unwrap().is_empty() && r.aether.question_expires().is_none());
 }
 
@@ -7349,22 +7352,22 @@ fn the_reads_a_question_names_run_before_the_first_step_and_the_answer_lists_the
     assert!(!r.prompts()[0].contains("[0.1]"));
 }
 
-/// S6: a question about an agent's state whose session the turn read before its first step is answered on that step:
-/// the seeds are every source such an answer uses. A request to act on the agent keeps its steps.
 #[test]
-fn a_question_about_an_agent_s_state_with_its_session_seeded_answers_on_its_first_step() {
+fn a_question_about_an_active_agent_lets_the_model_investigate_instead_of_closing_after_seeds() {
     let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([
-        r#"{"say":"Lee su sesión.","calls":[{"tool":"list_workspaces","args":{}}]}"#.to_owned(), r#"{"say":"no debe llegar"}"#.to_owned()])), prompts: Mutex::new(vec![]) });
+        r#"{"calls":[{"tool":"agent_tree","args":{"limit":6}}]}"#.to_owned(),
+        r#"{"say":"El agente tiene una auditoría asignada."}"#.to_owned()])), prompts: Mutex::new(vec![]) });
     let r = rig_events(seq.clone(), seq, none(), |store, cwd| {
         store.push(ev(Agent::Claude, "live-1", Kind::Prompt, crate::collector::now_ms(), Some(cwd), Some("Audita el módulo")));
     });
     r.aether.set_prefetch(true);
     let reply = r.aether.say("¿Qué está haciendo ahora mismo el agente activo?").unwrap().reply;
     let prompts = r.prompts();
-    assert_eq!(prompts.len(), 1, "one model call");
-    assert!(prompts[0].contains("These are all the tool steps you get"), "{}", prompts[0]);
-    assert!(prompts[0].contains("already read (the index of the agent's session)") && prompts[0].contains("already read (the latest text of the agent's session)") && prompts[0].contains("already read (the agent tree)"), "the seeds it answers from");
-    assert!(reply.starts_with("Lee su sesión."), "{reply}");
+    assert!(prompts[0].contains(r#""tool":"session_read""#) && !prompts[0].contains("These are all the tool steps you get"));
+    assert!(!prompts[0].contains("[0.1] already read"));
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("[1.1] agent_tree ->"));
+    assert!(reply.starts_with("El agente tiene una auditoría asignada."), "{reply}");
 }
 
 /// S6: a broken envelope or a line of placeholders is not an answer: the step is asked once more; a second broken

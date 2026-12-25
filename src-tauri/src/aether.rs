@@ -116,7 +116,6 @@ mod direct_investigation;
 mod grounded_followup;
 mod status_brief;
 mod prefetch;
-mod quick_answers;
 mod thread;
 pub(crate) mod history_window;
 mod research;
@@ -1788,7 +1787,9 @@ const EDIT_NAMES: &str = "{\"tool\":\"edit_file\",\"args\":{}}\n{\"tool\":\"run_
 /// forgot them.
 const PLAIN_NOTE: &str = "\n[Only what the user needs: not how you looked, gaps, a clean tree, other projects nor AETHER:TASK_DONE.]\n";
 /// The same for an everyday question, which also has a length.
-const BRIEF_NOTE: &str = "\n[Two to six lines, only what the user needs: not how you looked, gaps, a clean tree, other projects nor AETHER:TASK_DONE.]\n";
+const BRIEF_NOTE: &str = "\n[Choose tools as needed. Greetings or thanks: one short line, no tools. Otherwise 1–2 sentences, no extras or AETHER:TASK_DONE.]\n";
+const PROJECT_NOTE: &str = "\n[Choose the relevant project tools. Batch independent reads now. For purpose or a person's role, search or read the relevant files, following pages if needed. Answer just that in 1–2 sentences in Spanish. Attribute documented intent; don't imply you verified implementation unless you read it. No unsolicited audit, Git status or next steps.]\n";
+const SESSION_NOTE: &str = "\n[Inspect session and workspace tools as needed for actions, changed files and times. A Git diff alone never identifies its author. A short tag is an ID suffix, NEVER a session name: if no title is recorded, say so. Distinguish reports from verified results. Give only the requested detail.]\n";
 
 /// Words of a request whose answer needs room.
 const NEEDS_ROOM: [&str; 24] = ["expl", "detall", "resum", "inform", "report", "compar", "revis", "anali", "audit", "plan", "lista", "tabla", "document",
@@ -1797,7 +1798,16 @@ const NEEDS_ROOM: [&str; 24] = ["expl", "detall", "resum", "inform", "report", "
 /// `BRIEF_NOTE` for a short request that asks for nothing long; `PLAIN_NOTE` otherwise.
 fn brief_note(user: &str) -> &'static str {
     let request = context::work_state::fold(user);
-    if user.chars().count() > 160 || NEEDS_ROOM.iter().any(|word| request.contains(word)) { PLAIN_NOTE } else { BRIEF_NOTE }
+    if user.chars().count() > 160 { return PLAIN_NOTE; }
+    let question = request.trim().trim_start_matches('¿');
+    if question.contains("sesion") || question.contains("session") || question.contains("agent") || question.starts_with("que hizo ") {
+        return SESSION_NOTE;
+    }
+    if NEEDS_ROOM.iter().any(|word| request.contains(word)) { return PLAIN_NOTE; }
+    if ["que hace ", "quien es ", "who is ", "what does "].iter().any(|start| question.starts_with(start)) {
+        return PROJECT_NOTE;
+    }
+    BRIEF_NOTE
 }
 
 /// What every step of an explanatory question is reminded of. The reads go in `calls`: a note that only said
@@ -3031,22 +3041,13 @@ impl Aether {
             self.answer_pending(&user, text, voice, save_transcript, limit, &history, session_id, &engine)
                 .or_else(|| desktop.then(|| self.pilot_chat(text, voice)).flatten().map(|reply| { self.drop_backlog(); self.finish_turn(&reply, save_transcript) }))
         };
-        let mut quick_sources = response::Sources::default();
-        let quick = if answered.is_none() && standalone && !self.plan_mode() && self.prefetch.load(Ordering::SeqCst) {
-            self.quick_input(text.trim(), session_id, &mut quick_sources)
-        } else {
-            quick_answers::Outcome::NotApplicable
-        };
-        let reply = match (answered, quick) {
-            (Some(r), _) => r,
-            (None, quick_answers::Outcome::Greeting) => self.synthesize_status(
-                &quick_answers::social_prompt(text.trim()), &engine, save_transcript,
-            ).inspect_err(|_| self.state("reposo"))?,
-            (None, quick_answers::Outcome::Evidence(excerpt)) => self.synthesize_status_with_sources(
-                &quick_answers::readme_prompt(text.trim(), &excerpt), &engine, save_transcript, Some(&quick_sources),
-            ).inspect_err(|_| self.state("reposo"))?,
-            (None, quick_answers::Outcome::LocalQuestion) => self.think(&effective_user, limit, &history, session_id, &engine, None, None, text)?,
-            (None, quick_answers::Outcome::NotApplicable) => {
+        let reply = match answered {
+            Some(r) => r,
+            None => {
+                // A bare "who is…" can refer to a teammate. Let the model investigate
+                // the active project rather than putting the name in a public query.
+                let project_person = research::person_question(text.trim())
+                    && (session_id.is_some() || self.assistant.memory().is_some_and(|m| !m.aether_roots().is_empty()));
                 let local_question = typed_lookup.then(|| {
                     // A notice draft is a single action. Its payload must not become a search or a backlog.
                     if standalone && !self.plan_mode() {
@@ -3062,7 +3063,7 @@ impl Aether {
                             }
                             // Implicit lookups must not displace an attachment, a choice or work in progress.
                             let query = research::topic(text.trim()).or_else(|| {
-                                if !standalone || self.plan_mode() || crate::offline::enabled() { return None; }
+                                if !standalone || project_person || self.plan_mode() || crate::offline::enabled() { return None; }
                                 research::public_lookup(text.trim())
                             })?;
                             self.drop_backlog();
@@ -3090,12 +3091,19 @@ impl Aether {
                                 self.state("hablando");
                                 self.publish_turn_say(reply.clone(), true, save_transcript);
                                 reply
-                            } else if let Some(reply) = local.then(|| self.grounded_followup(&user, session_id, &engine)).flatten() {
-                                self.finish_turn(&reply, save_transcript)
-                            } else if let Some(prompt) = local.then(|| self.status_prompt(&user, session_id, &engine)).flatten() {
-                                self.synthesize_status(&prompt, &engine, save_transcript).inspect_err(|_| self.state("reposo"))?
+                            } else if let Some(clarification) = local.then(|| self.missing_memory_project(&user, session_id)).flatten() {
+                                self.finish_turn(&clarification, save_transcript)
+                            } else if let Some(observations) = local.then(|| {
+                                self.followup_context(&user, session_id, &engine)
+                                    .or_else(|| self.status_context(&user, session_id, &engine))
+                            }).flatten() {
+                                // Only the scoped observations enter this read-only turn. The model
+                                // can inspect more via the same guarded tools as in ordinary chat.
+                                self.think_with_origin(&user, limit, &[], session_id, &engine, None, Vec::new(), Vec::new(),
+                                    MAX_STEPS, false, None, None, None, backlog::ToolGate::Observations(&observations))?
                             } else {
-                                self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), typed_lookup.then_some(text.trim()), text)?
+                                let lookup = (typed_lookup && !project_person).then_some(text.trim());
+                                self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), lookup, text)?
                             }
                         }
                         Err(why) => self.finish_turn(&why, save_transcript),
@@ -3521,6 +3529,7 @@ impl Aether {
         original: Option<&str>,
         gate: backlog::ToolGate<'_>,
     ) -> Result<String, AssistantError> {
+        let observations = match gate { backlog::ToolGate::Observations(text) => Some(text), _ => None };
         let missing_agent = gate.missing();
         let mut plan_tracker = backlog::PlanTracker::from_steps(remaining_steps);
         let mut pre_ask_answers: Vec<String> = Vec::new();
@@ -3600,7 +3609,7 @@ impl Aether {
         // Only agent questions can use a live host listing. Share one discovery between folder
         // selection and screen prefetch, never across turns or with the checks that guard actions.
         let host = std::cell::LazyCell::new(|| {
-            if !prefetch::asks_about_an_agent(user) { return Vec::new(); }
+            if observations.is_some() || !prefetch::asks_about_an_agent(user) { return Vec::new(); }
             self.assistant.terminals().and_then(|t| t.list().ok()).unwrap_or_default()
         });
         // «El agente activo» among several recognized folders (S10): the one where AETHER's terminal host runs a live
@@ -3624,9 +3633,10 @@ impl Aether {
         let chat_db = self.assistant.memory();
         let synthesizer = chat_db.as_deref().filter(|m| m.memory_synthesis_enabled()).and_then(|_| context::synthesis::ProviderSynthesizer::new(
             selected_engine, engine.provider_for(selected_engine), engine.limits_for(selected_engine), &self.stop));
-        let projected = self.thread.portable.project_with(chat_db.as_deref(), destination, history, session_budget, current_turn,
-            user.len() + stable_prompt_prefix().len(), synthesizer.as_ref().map(|s| s as &dyn context::synthesis::Synthesizer));
-        let history = projected.as_ref();
+        let projected = observations.is_none().then(|| self.thread.portable.project_with(chat_db.as_deref(), destination, history,
+            session_budget, current_turn, user.len() + stable_prompt_prefix().len(),
+            synthesizer.as_ref().map(|s| s as &dyn context::synthesis::Synthesizer)));
+        let history = projected.as_deref().unwrap_or_default();
         // A standalone local investigation has a bounded, tool-free answer in either chat transport.
         // Use the current user's input only; a continuation or injected option cannot authorize a new read.
         // It reads one fixed folder, so a question that also points to another one («lee entrega3.md de dsm») is the model's.
@@ -3639,13 +3649,17 @@ impl Aether {
             }
         }
         let continuation = self.continuation_block(&turn_target);
-        let world = format!("{}{}{correction_world}{status_world}{focus}{}{}{continuation}{}", self.world_with_events(&snapshot, &events, &roots), self.selected_session_with(session_id, &snapshot, &events), self.project_state.context(user, &roots, &events), turn_target.block(), context::evidence(&events, &snapshot, session_id, user, crate::collector::now_ms(), &missions));
-        let digest = self.prior_tool_digest();
+        let world = observations.map(str::to_owned).unwrap_or_else(|| format!("{}{}{correction_world}{status_world}{focus}{}{}{continuation}{}",
+            self.world_with_events(&snapshot, &events, &roots), self.selected_session_with(session_id, &snapshot, &events),
+            self.project_state.context(user, &roots, &events), turn_target.block(),
+            context::evidence(&events, &snapshot, session_id, user, crate::collector::now_ms(), &missions)));
+        let digest = if observations.is_some() { String::new() } else { self.prior_tool_digest() };
         let cut = cut_note(user, user_limit, self.user_cut.load(Ordering::SeqCst));
-        // What the question itself says to read, read before the first model step (S6): the same guarded dispatch as the
-        // model's own calls, so the first step starts from the evidence instead of spending a whole call to ask for it.
+        // Overlap reads only for an explicitly named source. Ordinary questions,
+        // including agent status, start with the question and the whole tool catalog.
         let mut seeded = false;
-        if !continuing && delegation_only.is_none() && !self.plan.load(Ordering::SeqCst) && self.prefetch.load(Ordering::SeqCst) {
+        if observations.is_none() && !continuing && delegation_only.is_none() && !self.plan.load(Ordering::SeqCst)
+            && self.prefetch.load(Ordering::SeqCst) && prefetch::explicit_source(user) {
             let mut seeds = if let Some(subject) = &status {
                 prefetch::status_seeds(subject)
             } else {
@@ -3741,9 +3755,10 @@ impl Aether {
                 }
             }
             seeded = n > 0;
-            // A question about an agent whose session was read with its git state and tree already has every source such an
-            // answer uses: its first step is the answer (S6: each further step was the model asking for the same again).
-            if seeded && status.is_none() && turn_target.pointed.is_empty() && prefetch::answers_from_seeds(user, &seeds) { synthesis_only = true; }
+            // Good coverage is a latency hint, not a loss of authority to inspect more.
+            if seeded && status.is_none() && turn_target.pointed.is_empty() && prefetch::answers_from_seeds(user, &seeds) {
+                results.push("[0] Session evidence is available. Answer directly if sufficient; inspect missing details with your tools.\n".into());
+            }
             // What the code read shows without the model (S8): a function nothing calls, an id no page has, a held key that
             // repeats its action. Facts with their lines, so a review names them and never has to guess them.
             let lower = user.to_lowercase();
@@ -3999,6 +4014,10 @@ impl Aether {
                         return Ok(finish(&question));
                     }
                 }
+            }
+            // Never publish a claimed action in a status answer or turn it into a proposal.
+            if observations.is_some() && (!reply.tasks.is_empty() || reply.calls.iter().any(|call| gate.block_reason(call).is_some())) {
+                return Err(AssistantError::new("invalid_response", "Esta consulta de estado solo permite lecturas. No se ejecutó ninguna acción."));
             }
             let declared = if delegation_only.is_none() { backlog::clean_steps(reply.tasks.iter().cloned()) } else { Vec::new() };
             // On a read-only-only continuation, if the model already wrote its text answer and only tried to

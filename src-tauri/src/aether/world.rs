@@ -252,7 +252,7 @@ fn session_tree(events: &[AgentEvent], now: u64) -> String {
     roots.sort_by_key(|n| !n.any_live()); // stable: newest first inside each group
     let total: usize = roots.iter().map(Node::count).sum();
     let live_count = rows.iter().filter(|r| live_at(r.last_ts, r.ended)).count();
-    let mut out = format!("Session tree ({live_count} live of {total} seen; subagents nested under their caller; pass the full [id: …] as sessionId to session_read)\n");
+    let mut out = format!("Session tree ({live_count} live of {total} seen; tags are ID suffixes, NOT names; use full [id: …] for session_read)\n");
     let budget = TREE_CHARS.saturating_sub(out.chars().count() + 100);
     let render = |n: &Node, level: &Level| { let mut s = String::new(); n.render(&mut s, 0, level, n.any_live()); s };
     for level in &LEVELS {
@@ -307,7 +307,6 @@ pub fn world_text(w: &WorldInput) -> String {
     let waiting = assistant::waiting_sessions(w.events);
     if w.events.is_empty() {out.push_str("sin datos: no captured agent events in this observation window.\n");}
     else {
-        out.push_str("Short tags before [id: …] are ID suffixes, not session names or titles. A Git diff alone does not identify its author.\n");
         out.push_str(&session_tree(w.events, w.now));
         if w.events.iter().any(|e| e.source.as_deref() == Some(crate::pi_session::SOURCE)) {
             out.push_str("Note: source=gentle-shell is the Gentle Shell/Pi harness, whatever its agent says: read those sessions with source \"pi\" (or \"gentle-shell\"), never the native codex or claude store.\n");

@@ -1391,13 +1391,15 @@ impl<'a> PairContinuation<'a> {
     }
 }
 
-/// Gate applied to a continuation turn across both native MCP and envelope transports.
+/// Turn restrictions shared by both native MCP and envelope transports.
 #[derive(Clone, Copy, Default)]
 pub(super) enum ToolGate<'a> {
     #[default]
     Normal,
     /// Only read-only and presentation tools may run; mutating/launch tools are blocked so resolved actions never repeat.
     ReadOnlyOnly,
+    /// A focused status question: same read tools, but no unrelated history or automatic reads.
+    Observations(&'a str),
     /// The message is the only action. The separate, validated public query is
     /// held by the engine, never by a model-proposed step or queued tool call.
     MessageThenSearch(&'a str),
@@ -1425,7 +1427,7 @@ impl<'a> ToolGate<'a> {
         }
     }
 
-    pub(super) fn is_read_only_only(&self) -> bool { matches!(self, Self::ReadOnlyOnly) }
+    pub(super) fn is_read_only_only(&self) -> bool { matches!(self, Self::ReadOnlyOnly | Self::Observations(_)) }
 
     pub(super) fn is_pair(&self) -> bool { matches!(self, Self::Pair(_)) }
 
@@ -1433,6 +1435,8 @@ impl<'a> ToolGate<'a> {
         match self {
             Self::Normal => None,
             Self::MessageThenSearch(_) => handoff_block(call),
+            Self::Observations(_) => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()))
+                .then_some("Esta consulta de estado solo permite lecturas."),
             Self::ReadOnlyOnly => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()))
                 .then_some("La acción anterior ya se resolvió; esta continuación solo responde o consulta lo pendiente sin repetir ni iniciar acciones."),
             Self::Pair(pair) => pair.blocks(call)
@@ -1444,7 +1448,7 @@ impl<'a> ToolGate<'a> {
         match self {
             Self::Normal => OwnedToolGate::Normal,
             Self::MessageThenSearch(query) => OwnedToolGate::MessageThenSearch((*query).to_owned()),
-            Self::ReadOnlyOnly => OwnedToolGate::ReadOnlyOnly,
+            Self::ReadOnlyOnly | Self::Observations(_) => OwnedToolGate::ReadOnlyOnly,
             Self::Pair(PairContinuation::Recover(agent)) => OwnedToolGate::PairRecover((*agent).clone()),
             Self::Pair(PairContinuation::NoMoreLaunches) => OwnedToolGate::PairNoMoreLaunches,
         }
