@@ -307,6 +307,7 @@ pub fn world_text(w: &WorldInput) -> String {
     let waiting = assistant::waiting_sessions(w.events);
     if w.events.is_empty() {out.push_str("sin datos: no captured agent events in this observation window.\n");}
     else {
+        out.push_str("Short tags before [id: …] are ID suffixes, not session names or titles. A Git diff alone does not identify its author.\n");
         out.push_str(&session_tree(w.events, w.now));
         if w.events.iter().any(|e| e.source.as_deref() == Some(crate::pi_session::SOURCE)) {
             out.push_str("Note: source=gentle-shell is the Gentle Shell/Pi harness, whatever its agent says: read those sessions with source \"pi\" (or \"gentle-shell\"), never the native codex or claude store.\n");

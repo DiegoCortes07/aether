@@ -86,6 +86,7 @@ fn inventory(scope: &str, rows: impl ExactSizeIterator<Item = Value>) -> Option<
 impl Aether {
     pub(super) fn status_prompt(&self, user: &str, selected: Option<&str>, engine: &EngineSnapshot) -> Option<String> {
         if selected.is_some() { return None; }
+        if let Some(prompt) = self.latest_project_prompt(user, engine) { return Some(prompt); }
         let evidence = self.status_evidence(Question::parse(user)?)?;
         let cut = if evidence.get("omitted").is_some() { " Mention how many were omitted." } else { "" };
         let input = json!({"question": user, "evidence": evidence}).to_string().replace('<', "\\u003c");

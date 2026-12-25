@@ -2251,6 +2251,26 @@ fn the_model_can_investigate_with_tools_and_sees_the_results_in_the_next_step() 
 }
 
 #[test]
+fn latest_project_report_uses_one_model_call_and_only_the_visible_agents_own_claim() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"El agente informó que revisó el umbral."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let r = rig_events(seq.clone(), seq, none(), |store, cwd| {
+        let now = crate::collector::now_ms();
+        store.push(ev(Agent::Claude, "radar-1", Kind::Message, now + 1, Some(cwd), Some("Revisé el umbral. Queda pendiente validar la lluvia negativa.")));
+        store.push(ev(Agent::Claude, "radar-1", Kind::SessionEnd, now + 2, Some(cwd), None));
+        store.push(ev(Agent::Claude, "other", Kind::Message, now + 3, Some("other"), Some("OTHER_PRIVATE_REPORT")));
+    });
+    r.memory.aether_add_root(&r.folder.to_string_lossy(), 1).unwrap();
+    r.aether.set_prefetch(true);
+    let out = r.aether.say("¿Qué hizo el último agente de este proyecto?").unwrap();
+    assert_eq!(out.reply, "El agente informó que revisó el umbral.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("Revisé el umbral") && prompts[0].contains("reported_by_agent"));
+    assert!(!prompts[0].contains("OTHER_PRIVATE_REPORT") && !prompts[0].contains("radar-1"));
+    assert!(r.host.log.lock().unwrap().is_empty() && r.aether.question_expires().is_none());
+}
+
+#[test]
 fn ordered_handoff_addenda_are_one_authorized_message_not_another_delivery() {
     let request = "cuentale esto mismo al agente de codex en aether, que incluso en un caso real (estabamos utilziando aether) y mandale exactamente el mensaje que te envie, y luego dile que utilizaste el computer user";
     let facts = "Explica que se usó computer use para abrir https://fly.io/hackmas/";
