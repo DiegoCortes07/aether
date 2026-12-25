@@ -206,3 +206,67 @@ fn web_research_intent_handles_colloquial_requests_without_rigid_wrappers() {
         assert_eq!(research::intent_topic(rejected), "", "should reject: {rejected}");
     }
 }
+
+#[test]
+fn web_research_natural_public_existence_requests_with_or_without_a_link_use_typed_confirmation() {
+    for (request, expected_query) in [
+        ("revisa si existe una hackaton aqui: https://fly.io/", "hackaton fly.io"),
+        ("revisa si existe una hackaton de Fly.io", "hackaton de Fly.io"),
+        ("revisa si existe una hackaton", "hackaton"),
+        ("¿Hay una hackatón en https://fly.io/?", "hackatón fly.io"),
+        ("Investiga sobre la hackatón en este enlace: https://fly.io/hackmas/", "hackatón fly.io hackmas"),
+        ("Investiga sobre https://fly.io/hackmas/", "fly.io hackmas"),
+        ("Investiga https://fly.io/hackmas/", "fly.io hackmas"),
+        ("¿Puedes revisar si hay una hackatón en https://fly.io/?", "hackatón fly.io"),
+        ("Revisa este enlace: https://fly.io/hackmas/", "fly.io hackmas"),
+        ("https://fly.io/hackmas/", "fly.io hackmas"),
+    ] {
+        let r = rig(&[INTENT, r#"{"say":"Hay una convocatoria pública."}"#], none());
+        let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+        let proposed = r.aether.say(request).unwrap().reply;
+        assert!(proposed.contains(&format!("«{expected_query}»")), "{request} => {proposed}");
+        assert!(proposed.contains("mcp.exa.ai"), "{request} => {proposed}");
+        assert!(r.aether.question_expires().is_some(), "{request}");
+        assert!(r.prompts().is_empty(), "the model must not decide whether to offer research");
+        assert!(calls.lock().unwrap().is_empty(), "no search before confirmation");
+        let reply = r.aether.say("sí").unwrap().reply;
+        assert!(reply.starts_with(&format!("Busqué «{expected_query}»")), "{reply}");
+        assert_eq!(calls.lock().unwrap().as_slice(), [expected_query]);
+    }
+}
+
+#[test]
+fn web_research_does_not_extract_a_public_tail_from_a_mixed_local_or_message_request() {
+    let mixed = "Igualmente, con lo que vimos de la búsqueda de internet, envíale el mensaje a Codex sobre la situación que ocurrió sobre la búsqueda de internet, luego de eso, INVESTIGA sobre la hackaton en este enlace: https://fly.io/hackmas/";
+    for script in [r#"{"say":"Seguimos en el chat local."}"#, INTENT] {
+        let r = rig(&[script], none());
+        let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+        let reply = r.aether.say(mixed).unwrap().reply;
+        assert!(!reply.contains("mcp.exa.ai"), "{reply}");
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    for request in [
+        "Revisa si existe una carpeta local con el nombre Bruma",
+        "revisa si existe un archivo README",
+        "revisa si existe una función cargarDatos",
+        "revisa si hay una hackatón sin buscar en internet",
+        "revisa si existe un archivo en https://fly.io/",
+        "revisa si existe una hackatón y lee src/lib.rs en https://fly.io/",
+        "revisa si existe una hackatón luego revisa mi código: https://fly.io/",
+        "Investiga sobre la hackatón y envíale el código al agente: https://fly.io/",
+        "Investiga sobre https://host.LOCAL/",
+        "Investiga sobre una hackaton en https://fly.io/?token=secret",
+        "Investiga sobre una hackaton en https://user@fly.io/",
+        "Investiga sobre una hackaton en https://127.0.0.1/",
+        "Investiga sobre una hackaton en https://service.internal/",
+        "Investiga sobre una hackaton en https://fly.io/hackmas/details/",
+        "Investiga sobre una hackaton en https://fly.io/%2Fhackmas/",
+    ] {
+        let r = rig(&[INTENT], none());
+        let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+        let reply = r.aether.say(request).unwrap().reply;
+        assert!(!reply.contains("mcp.exa.ai"), "{request}: {reply}");
+        assert!(calls.lock().unwrap().is_empty(), "{request}");
+    }
+}

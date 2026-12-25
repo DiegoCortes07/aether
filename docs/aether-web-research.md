@@ -6,6 +6,14 @@ Escribe una pregunta en un mensaje independiente. No necesitas saber qué herram
 - ¿Cuánto cuesta el dólar hoy en Chile?
 - Búscame a Diego Cortés en LinkedIn.
 - Busca información sobre el telescopio Webb.
+- Revisa si existe una hackatón de Fly.io.
+- Investiga sobre https://fly.io/hackmas/
+
+## Buscar a partir de un enlace
+
+«Revisa si existe una hackaton aqui: https://fly.io/» propone **hackaton fly.io**. «Investiga sobre https://fly.io/hackmas/» propone **fly.io hackmas**. Es una búsqueda de información pública, no una orden para abrir el navegador: Aether no visita el enlace ni controla el escritorio para hacerla.
+
+Puedes pegar un enlace HTTPS público al final de la pregunta o enviarlo solo. Aether admite un dominio y, opcionalmente, un nombre de página corto como `/hackmas/`. No extrae temas de enlaces con usuarios, contraseñas, puertos, direcciones IP, sitios internos, parámetros o fragmentos. Si el enlace no es apto, escribe solo el tema público.
 
 ## Decir «búscalo» sobre lo que estaban hablando
 
@@ -27,7 +35,7 @@ Las preguntas generales o ambiguas pueden seguir en el chat. Si preguntas «¿Qu
 4. **Comprueba las fuentes.** Los enlaces salen de los resultados del buscador, no del texto generado por el modelo: si el modelo escribe una dirección propia, se quita esa frase, paréntesis o celda y se conserva el resto. Puede nombrar el sitio de una fuente («según nodejs.org»), pero no una página de él. Verás hasta ocho por búsqueda y doce sin duplicados al encadenar rondas, con las fuentes de la última consulta primero. AETHER lee hasta 5.000 caracteres de cada página; no equivale a haberla leído completa.
 5. **Encadena búsquedas para profundizar.** Escribe **sigue buscando**, elige una sugerencia (`1`–`3`) o pide otro enfoque, como «búscalo en GitHub». Si entretanto la conversación pasó a otro tema, «búscalo» se refiere al nuevo. Si el modelo no propone nada, AETHER puede buscar fuentes oficiales, noticias recientes, estudios y análisis sobre el mismo tema. Cada consulta vuelve a la tarjeta para que la confirmes, hasta cinco rondas.
 
-No mezcles el tema con otra tarea local: «Investiga X y revisa mi repo» no es una consulta pública aislada. Envía un tema de hasta **400 bytes UTF-8**, sin URL, rutas, datos del proyecto ni credenciales. El filtro es conservador; revisa tú también el texto.
+No mezcles el tema con otra tarea local: «Investiga X y revisa mi repo» no es una consulta pública aislada. La consulta que sale del equipo tiene hasta **400 bytes UTF-8** y no incluye la URL original, rutas locales, datos del proyecto ni credenciales. Revisa siempre el texto de la tarjeta antes de aprobarlo.
 
 ## Elegir quién busca
 

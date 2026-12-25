@@ -127,7 +127,7 @@ pub(super) type Fake = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>
 /// or selected session contributes bytes to it. A request that names none («búscalo») is `reference`'s.
 pub(super) fn topic(user: &str) -> Option<String> {
     if user.chars().any(char::is_control) || user.contains(['\u{2028}', '\u{2029}']) { return None; }
-    direct_topic(user).or_else(|| colloquial_web_search(user))
+    explicit_public_topic(user).or_else(|| direct_topic(user)).or_else(|| colloquial_web_search(user))
 }
 
 /// Strong public lookup cues can go straight to the preview even on engines that
@@ -168,6 +168,101 @@ pub(super) fn public_lookup(user: &str) -> Option<String> {
     }
     validate_query(query).ok()?;
     Some(query.to_owned())
+}
+
+/// Natural public lookups may name a topic and a public link, but the transport only receives
+/// a short search topic. This intentionally parses a tiny URL subset and never fetches a link.
+fn explicit_public_topic(user: &str) -> Option<String> {
+    const CHECK: &[&str] = &["revisa si existe", "revisa si hay", "revisa si existen",
+        "revisar si existe", "revisar si hay", "verifica si existe", "comprueba si hay"];
+    let text = strip_lead_ins(user)?;
+    let Some(link_at) = text.find("https://") else {
+        let tail = after_phrase(text, CHECK)?;
+        if !public_subject(tail) { return None; }
+        let subject = trim_public_article(tail.trim().trim_end_matches(['.', '?', '!']));
+        validate_query(subject).ok()?;
+        return Some(subject.to_owned());
+    };
+
+    let raw_link = &text[link_at..];
+    if raw_link.chars().any(char::is_whitespace) { return None; }
+    let link = raw_link.trim_end_matches(['.', '?', '!', ',']);
+    let (host, slug) = safe_public_link(link)?;
+    // A single punctuation mark immediately before the final link is a separator,
+    // never a license to drop a clause or to relax the ordinary mixed-request check.
+    let prefix = text[..link_at].trim_end();
+    let prefix = prefix.strip_suffix([':', ',']).unwrap_or(prefix).trim_end();
+    if !public_subject(prefix) { return None; }
+    let cue = fold_ascii(prefix);
+    let subject = if matches!(cue.as_str(), "" | "investiga" | "investiga sobre" | "investiga este enlace"
+        | "investiga en este enlace" | "revisa" | "revisa este enlace" | "revisa este link"
+        | "busca en internet" | "busca en la web" | "research" | "research about") {
+        ""
+    } else {
+        let rest = after_phrase(prefix, CHECK).or_else(|| after_phrase(prefix, &[
+            "investiga sobre", "investiga si existe", "investiga si hay", "investiga",
+            "busca en internet", "busca en la web", "hay", "existe", "research about",
+        ]))?;
+        let rest = [" en este enlace", " en este link", " aqui", " en", " at"]
+            .iter().find_map(|s| strip_trailing_folded(rest, s)).unwrap_or(rest);
+        trim_public_article(rest)
+    };
+    let mut terms = vec![subject, host.as_str()];
+    if let Some(slug) = slug.as_deref() { terms.push(slug); }
+    let terms: Vec<_> = terms.into_iter().filter(|s| !s.is_empty()).collect();
+    let query = terms.join(" ");
+    validate_query(&query).ok()?;
+    Some(query)
+}
+
+/// "Check whether ... exists" can be about a local function just as easily as a public event.
+/// Check the original words, before removing articles or treating a link as public evidence.
+fn public_subject(text: &str) -> bool {
+    let folded = fold_ascii(text);
+    !local_or_mixed(text) && !declines_lookup(&folded)
+        && !folded.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w,
+            "codigo" | "codigos" | "repo" | "repositorio" | "proyecto" | "git" | "rama" | "commit"
+            | "archivo" | "archivos" | "carpeta" | "carpetas" | "directorio" | "ruta" | "readme"
+            | "local" | "locales" | "worktree" | "workspace" | "log" | "logs" | "src" | "diff"
+            | "funcion" | "metodo" | "variable" | "dependencia" | "config" | "configuracion" | "env"
+            | "agente" | "sesion" | "chat" | "mensaje" | "enviale" | "envia" | "mandale" | "dile"
+            | "clave" | "credenciales" | "password" | "token" | "contrasena" | "secreto" | "privado"
+            | "file" | "files" | "code" | "directory" | "project" | "repository" | "folder" | "function"))
+}
+
+fn trim_public_article(subject: &str) -> &str {
+    ["una ", "un ", "el ", "la ", "los ", "las "]
+        .iter().find_map(|article| strip_prefix_folded(subject, article))
+        .unwrap_or(subject).trim()
+}
+
+/// The only accepted link shape is HTTPS + a public DNS name + no path or one short slug.
+/// Reject rather than normalize credentials, IPs, ports, query strings, fragments, or embeds.
+fn safe_public_link(link: &str) -> Option<(String, Option<String>)> {
+    let rest = link.strip_prefix("https://")?;
+    if rest.is_empty() || !rest.is_ascii() || rest.contains(['?', '#', '@', '%', '\\', ':']) { return None; }
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if host.is_empty() || host.len() > 253 || host.parse::<std::net::IpAddr>().is_ok() { return None; }
+    let labels: Vec<_> = host.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|label| {
+        label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) { return None; }
+    let tld = labels.last()?;
+    if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic())
+        || matches!(tld.to_ascii_lowercase().as_str(), "localhost" | "local" | "internal" | "test" | "invalid"
+            | "example" | "lan" | "home" | "corp" | "intranet" | "onion" | "arpa")
+    { return None; }
+    let slug = if path.is_empty() {
+        None
+    } else {
+        let slug = path.strip_suffix('/').unwrap_or(path);
+        if slug.is_empty() || slug.len() > 48 || slug.contains('/')
+            || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || slug.starts_with('-') || slug.ends_with('-') { return None; }
+        Some(slug.to_ascii_lowercase())
+    };
+    Some((host.to_ascii_lowercase(), slug))
 }
 
 // Check for a negated search across intervening words ("sin consultar internet",
