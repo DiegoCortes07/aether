@@ -559,6 +559,15 @@ fn result_mark(read: &Result<diff::MissionDiff, String>) -> Option<(Option<Strin
     read.as_ref().ok().map(|d| (d.head.clone(), d.uncommitted.clone()))
 }
 
+/// Whether what is there `now` is nothing new for a user who was told of `told`: the same, no longer there to read, or
+/// all of it in the base already, by whatever way it was integrated. Uncommitted work that is gone is news.
+fn nothing_new(plan: &worktree::Plan, told: &Option<(Option<String>, Vec<(String, String)>)>, now: &Option<(Option<String>, Vec<(String, String)>)>) -> bool {
+    if now.is_none() || now == told { return true; }
+    let (Some((Some(told), unsaved)), Some((Some(now), dirty))) = (told, now) else { return false };
+    unsaved.is_empty() && dirty.is_empty() && aether_worktrees::base::resolve(&plan.repo, plan.source_branch.as_deref(), None)
+        .is_ok_and(|base| [told, now].iter().all(|commit| crate::aether::deferred_integrate::targets::in_base(&plan.repo, &base.branch, commit)))
+}
+
 /// What suits a task once the program is chosen: the one advice `recommend_agent` answers with and a Gentle Shell
 /// launch carries.
 struct Advised {
@@ -1145,7 +1154,7 @@ impl Aether {
             // Told once already: only a result that is not the one the user knows is worth saying.
             let quiet = matches!(verdict, watch::Settled::TurnOver | watch::Settled::Idle);
             if let Some((mark, shown)) = &told {
-                if *mark == result_mark(&read_changes(&m.plan)) {
+                if nothing_new(&m.plan, mark, &result_mark(&read_changes(&m.plan))) {
                     if !quiet { return; }
                     card = shown.clone();
                     publish_card(&card, &mut last_card);

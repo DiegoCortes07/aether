@@ -5705,7 +5705,7 @@ impl Aether {
                     }
                 }
                 // Text is in the terminal: the user is told what became of it even after «parar todo».
-                if !(carded && matches!(outcome, first_task::Delivery::Started(_) | first_task::Delivery::Sent)) {
+                if !(carded && matches!(outcome, first_task::Delivery::Started(_))) {
                     say(&outcome.report(&clean(&t.agent, 30)));
                 }
                 return;

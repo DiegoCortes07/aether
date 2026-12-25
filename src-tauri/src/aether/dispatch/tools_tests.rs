@@ -5382,15 +5382,74 @@ fn with_the_missions_card_on_screen_the_chat_does_not_repeat_what_the_card_shows
     *r.host.listed_program.lock().unwrap() = Some("gentle-shell");
     *r.host.tail.lock().unwrap() = vec!["waiting for input".into()];
     r.aether.set_launch_ack(Arc::new(|_: &SessionInfo| None));
+    // Its own events prove that it took the task, and on which model.
+    let store = r.store.clone();
+    *r.host.on_write.lock().unwrap() = Some(Box::new(move |host: &Host, bytes: &[u8]| {
+        if bytes == b"\r" {
+            let mut event = crate::model::AgentEvent::new(crate::model::Agent::Claude, "radar-n1", crate::collector::now_ms(), crate::model::Kind::Prompt);
+            event.model = Some("gemini-4-neon".into());
+            store.push(event);
+        } else {
+            host.tail.lock().unwrap().push(format!("> {}", String::from_utf8_lossy(bytes)));
+        }
+    }));
     dispatch_gentle(&r, "neon", "antigravity/gemini-4-neon");
     assert!(wait_for(|| r.memory.audit_list(20).iter().any(|e| e.action_kind == "aether_task" && e.execution_status == "ok")), "the task was typed");
-    let mut event = crate::model::AgentEvent::new(crate::model::Agent::Claude, "radar-n1", crate::collector::now_ms(), crate::model::Kind::Prompt);
-    event.model = Some("gemini-4-neon".into());
-    r.store.push(event);
     std::thread::sleep(Duration::from_millis(400));
     let said = r.memory.conversation_turns("aether", 50).into_iter().chain(r.memory.conversation_turns("tui", 50)).map(|t| t.text).collect::<Vec<_>>();
     for repeated in ["Ya le pasé la tarea", "Modelo efectivo"] {
         assert!(!r.says().iter().chain(&said).any(|s| s.contains(repeated)), "{repeated}: {:?} {said:?}", r.says());
     }
     drop(shown);
+}
+
+#[test]
+fn a_mission_integrated_from_the_chat_is_not_told_again_when_its_terminal_closes() {
+    for keep_worktree in [false, true] {
+        let r = rig();
+        r.aether.attach();
+        assert!(dispatch(&r, "integrada").starts_with("Hecho."));
+        assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+        let tree = r.t.root.join("proj-worktrees").join("integrada");
+        std::fs::write(tree.join("menu.css"), "nav{}\n").unwrap();
+        git(&tree, &["add", "menu.css"]);
+        git(&tree, &["commit", "-q", "-m", "menu"]);
+        session_event(&r, crate::model::Kind::Prompt, |_| {});
+        std::thread::sleep(Duration::from_millis(5));
+        session_event(&r, crate::model::Kind::TurnEnd, |_| {});
+        r.host.idle.store(0, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+        r.host.idle.store(5_000, Ordering::SeqCst);
+        assert!(wait_for(|| notices(&r, "integrada").len() == 1), "{:?}", r.says());
+        let branch = r.aether.missions.lock().unwrap()[0].request.plan.branch.clone();
+        let repo = std::path::PathBuf::from(r.repo());
+        git(&repo, &["merge", "-q", "--no-ff", "-m", "merge", &branch]);
+        // Integrated and kept, the branch may be brought up to the base; integrated and cleaned, there is nothing to read.
+        if keep_worktree { git(&tree, &["merge", "-q", "--ff-only", "main"]); } else { git(&repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]); }
+        r.host.alive.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert_eq!(notices(&r, "integrada").len(), 1, "{:?}", r.says());
+    }
+}
+
+#[test]
+fn work_an_agent_threw_away_after_its_notice_is_told() {
+    let r = rig();
+    r.aether.attach();
+    assert!(dispatch(&r, "tirada").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    let tree = r.t.root.join("proj-worktrees").join("tirada");
+    std::fs::write(tree.join("menu.css"), "nav{}\n").unwrap();
+    session_event(&r, crate::model::Kind::Prompt, |_| {});
+    std::thread::sleep(Duration::from_millis(5));
+    session_event(&r, crate::model::Kind::TurnEnd, |_| {});
+    r.host.idle.store(0, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(150));
+    r.host.idle.store(5_000, Ordering::SeqCst);
+    assert!(wait_for(|| notices(&r, "tirada").len() == 1), "{:?}", r.says());
+    assert!(notices(&r, "tirada")[0].contains("sin commitear"), "{:?}", r.says());
+    std::fs::remove_file(tree.join("menu.css")).unwrap();
+    r.host.alive.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| notices(&r, "tirada").len() == 2), "{:?}", r.says());
+    assert!(notices(&r, "tirada")[1].contains("sin cambios"), "{:?}", notices(&r, "tirada"));
 }
