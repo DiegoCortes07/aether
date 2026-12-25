@@ -258,7 +258,6 @@ fn launch_selection_requires_choice_and_then_a_separate_approval() {
     r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "claude", "no_task": true}))]);
     let reply = r.aether.say("Crea un agente Claude sin tarea").unwrap().reply;
     assert_eq!(reply, "Elige el modelo y el esfuerzo del agente antes de confirmar su inicio.");
-    assert!(r.aether.say("sí").unwrap().reply.contains("Elige el modelo"));
     assert!(r.host.spawned.lock().unwrap().is_empty());
     let view = r.aether.launch_selection().unwrap();
     assert!(view.models.iter().any(|m| m == "claude-opus-5-5"));
@@ -274,6 +273,29 @@ fn launch_selection_requires_choice_and_then_a_separate_approval() {
     r.aether.say("sí").unwrap();
     assert_eq!(*r.host.launches.lock().unwrap(), [format!("claude {} Some(\"claude-opus-5-5\")/None/None", r.repo())]);
     assert!(r.host.log.lock().unwrap().is_empty());
+}
+
+// Live test of 2026-12-25: «sí» to the choice of model was answered with the same sentence, for ever, wherever the chooser is
+// not on screen. A typed yes takes what it has marked and goes on to the card, which still asks; a spoken one never does.
+#[test]
+fn a_typed_yes_to_the_choice_of_model_takes_what_it_has_marked_and_starts_nothing_yet() {
+    let r = rig();
+    *r.host.listed_program.lock().unwrap() = Some("opencode");
+    r.aether.enable_launch_selection();
+    let model = "opencode/deepseek-v4.1-flash-free";
+    *r.aether.launch_fixture.lock().unwrap() = Some(vec![crate::terminal::launch_models::Choice { id: model.into(), efforts: None }]);
+    for (asked, said) in [("", "Decidiste continuar sin elegir modelo"), (model, "Escogiste el modelo opencode/deepseek-v4.1-flash-free")] {
+        r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "opencode", "no_task": true, "model": asked}))]);
+        let choose = r.aether.say("Crea un agente OpenCode sin tarea").unwrap().reply;
+        assert_eq!(r.aether.say_with("sí", true).unwrap().reply, choose, "a voice chooses nothing");
+        assert!(r.aether.launch_selection().is_some() && r.aether.launch_approval().is_none());
+        let reply = r.aether.say("sí").unwrap().reply;
+        assert!(reply.starts_with(said) && reply.ends_with("Falta confirmar el inicio de OpenCode."), "{reply}");
+        assert!(r.aether.launch_selection().is_none() && r.aether.launch_approval().is_some());
+        assert!(r.host.spawned.lock().unwrap().is_empty(), "the card still asks");
+        r.aether.say("no").unwrap();
+        assert!(r.aether.launch_approval().is_none() && r.host.spawned.lock().unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -533,7 +555,7 @@ fn launch_selection_mission_preserves_task_and_never_creates_worktree_before_app
     let [plan, sent, after] = parts.as_slice() else { panic!("{parts:?}") };
     assert!(after.kind == crate::aether::PartKind::Consequence && after.text.contains("una carpeta y una rama nuevas") && after.text.contains("/discard"), "{after:?}");
     assert!(plan.kind == crate::aether::PartKind::Action && plan.text.starts_with("Crear un worktree aislado y lanzar Codex") && plan.text.contains("\nCarpeta: ") && plan.text.contains("\nRama: aether/picker-") && plan.text.contains("gpt-6.2-astra") && !plan.text.contains(task), "{plan:?}");
-    assert!(sent.kind == crate::aether::PartKind::Prompt && sent.text == format!("{task} {}", crate::aether::edit::handoff::FINISH_LINE) && sent.label.starts_with("Tarea para "), "{sent:?}");
+    assert!(sent.kind == crate::aether::PartKind::Prompt && sent.text == task && sent.label.starts_with("Tarea para "), "{sent:?}");
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
     assert!(r.t.root.join("proj-worktrees").exists());
     assert!(r.host.launches.lock().unwrap()[0].ends_with("Some(\"gpt-6.2-astra\")/None/None"));
@@ -969,7 +991,7 @@ fn successful_guarded_delivery_occurs_once_and_does_not_claim_execution() {
     assert!(wait_for(|| watched.load(Ordering::SeqCst)));
     assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?} {:?}", r.says(), r.host.log.lock().unwrap());
     assert_eq!(*r.host.log.lock().unwrap(), ["n1:exact user task", "n1:\r"]);
-    assert!(r.says().iter().any(|s| s.contains("aún no hay prueba de ejecución o trabajo completado")));
+    assert!(r.says().iter().any(|s| s.contains("aún no veo actividad suya")));
     assert_eq!(r.memory.audit_list(20).iter().filter(|a| a.action_kind == "aether_task" && a.execution_status == "ok").count(), 1);
 }
 
@@ -1025,7 +1047,7 @@ fn an_enter_refused_by_a_starting_gentle_shell_is_pressed_again_and_the_text_is_
     assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?} {:?}", r.says(), r.host.log.lock().unwrap());
     assert_eq!(*r.host.log.lock().unwrap(), ["n1:exact user task", "n1:\r", "n1:\r", "n1:\r"], "the text once, Enter until it is taken");
     assert_eq!(enters.load(Ordering::SeqCst), 3);
-    assert!(r.says().iter().any(|s| s == "Ya le pasé la tarea al agente nuevo (gentle-shell) y su terminal se puso a trabajar tras el envío. Aún no hay prueba de trabajo completado."), "{:?}", r.says());
+    assert!(r.says().iter().any(|s| s == "Ya le pasé la tarea al agente nuevo (gentle-shell) y se puso a trabajar."), "{:?}", r.says());
     assert_eq!(task_rows(&r), ["ok"]);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(enters.load(Ordering::SeqCst), 3, "no Enter into an agent that is already working");
@@ -1036,7 +1058,7 @@ fn a_gentle_shell_that_takes_the_first_enter_gets_exactly_one() {
     let r = rig();
     let enters = pi_like(&r, 1);
     r.aether.deliver_later("n1".into(), "exact user task".into(), false);
-    assert!(wait_for(|| r.says().iter().any(|s| s.contains("se puso a trabajar tras el envío"))), "{:?}", r.says());
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("y se puso a trabajar"))), "{:?}", r.says());
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(*r.host.log.lock().unwrap(), ["n1:exact user task", "n1:\r"]);
     assert_eq!(enters.load(Ordering::SeqCst), 1);
@@ -1072,7 +1094,7 @@ fn the_agents_own_events_after_the_typing_prove_it_took_the_task() {
         }
     }));
     r.aether.deliver_later("n1".into(), "exact user task".into(), false);
-    assert!(wait_for(|| r.says().iter().any(|s| s == "Ya le pasé la tarea al agente nuevo (claude) y la recibió: su actividad ya aparece en el radar. Aún no hay prueba de trabajo completado.")), "{:?}", r.says());
+    assert!(wait_for(|| r.says().iter().any(|s| s == "Ya le pasé la tarea al agente nuevo (claude) y la recibió.")), "{:?}", r.says());
     assert_eq!(*r.host.log.lock().unwrap(), ["n1:exact user task", "n1:\r"]);
     assert_eq!(task_rows(&r), ["ok"]);
 }
@@ -1092,7 +1114,7 @@ fn events_from_before_the_typing_or_from_another_session_prove_nothing() {
         }
     }));
     r.aether.deliver_later("n1".into(), "exact user task".into(), false);
-    assert!(wait_for(|| r.says().iter().any(|s| s.contains("aún no hay prueba de ejecución o trabajo completado"))), "{:?}", r.says());
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("aún no veo actividad suya"))), "{:?}", r.says());
     assert!(!r.says().iter().any(|s| s.contains("la recibió") || s.contains("se puso a trabajar")));
     assert_eq!(*r.host.log.lock().unwrap(), ["n1:exact user task", "n1:\r"]);
 }
@@ -1419,9 +1441,7 @@ fn a_mission_asks_once_then_works_in_its_own_worktree_and_reports_its_diff() {
     r.host.alive.store(false, Ordering::SeqCst);
     assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «menu-css»"))), "{:?}", r.says());
     let report = r.says().into_iter().find(|s| s.starts_with("Misión «menu-css»")).unwrap();
-    for part in ["el agente terminó", "menu.css añadido", "notes.md nuevo sin commitear", "nada se integró en tu árbol"] {
-        assert!(report.contains(part), "{part} missing from: {report}");
-    }
+    assert_eq!(report, "Misión «menu-css» con Claude Code: el agente terminó (código 0). No está lista para integrar: tiene 1 cambio sin commitear; falta hacer commit.", "the result and what is missing, in one line");
     assert_eq!(git(&r.t.repo, &["status", "--porcelain"]), user_status, "the user's tree never changed");
     assert_eq!(git(&r.t.repo, &["branch", "--show-current"]), user_branch);
 
@@ -3011,11 +3031,15 @@ fn an_agent_quiet_at_a_question_is_not_reported_as_finished() {
     r.host.idle.store(5_000, Ordering::SeqCst);
     assert!(wait_for(|| r.says().iter().any(|s| s.contains("parece esperar una respuesta tuya"))), "{:?}", r.says());
     assert!(!r.says().iter().any(|s| s.starts_with("Misión «pregunta»")), "waiting is not done");
-    // The user answers; it works again and then goes quiet for real.
+    // The user answers; it works again and pauses: a first silence is not an end either.
     *r.host.tail.lock().unwrap() = vec!["done".into()];
     r.host.idle.store(0, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(150));
     r.host.idle.store(5_000, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!r.says().iter().any(|s| s.starts_with("Misión «pregunta»")), "{:?}", r.says());
+    // Quiet for good, with nothing known of its session.
+    r.host.idle.store(7_000, Ordering::SeqCst);
     assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «pregunta»") && s.contains("silencio"))), "{:?}", r.says());
     assert_eq!(r.says().iter().filter(|s| s.contains("parece esperar")).count(), 1, "said once");
 }
@@ -3253,10 +3277,10 @@ fn a_mission_whose_session_runs_another_model_than_the_approved_one_is_warned_on
     const WARNING: &str = "⚠ La sesión NO corre en lo aprobado: aprobaste antigravity/gemini-4-neon y corre en claude-bridge/claude-sonnet-5-5 · esfuerzo high. Motivo: su proveedor no tiene credenciales configuradas en Gentle Shell.";
     assert!(wait_for(|| r.says().iter().any(|s| s == &format!("Misión «neon» con Gentle Shell: {WARNING}"))), "{:?}", r.says());
     r.host.alive.store(false, Ordering::SeqCst);
-    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «neon» con Gentle Shell: sin cambios. Lo observado: el agente terminó"))), "{:?}", r.says());
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «neon» con Gentle Shell: sin cambios: el agente terminó"))), "{:?}", r.says());
     let says = r.says();
     assert_eq!(says.iter().filter(|s| s.as_str() == format!("Misión «neon» con Gentle Shell: {WARNING}")).count(), 1, "said once while it runs: {says:?}");
-    let report = says.iter().find(|s| s.starts_with("Misión «neon» con Gentle Shell: sin cambios. Lo observado: el agente terminó")).unwrap();
+    let report = says.iter().find(|s| s.starts_with("Misión «neon» con Gentle Shell: sin cambios: el agente terminó")).unwrap();
     assert!(report.contains(WARNING), "and again in the final report: {report}");
 }
 
@@ -3283,8 +3307,8 @@ fn a_mission_that_ends_before_its_model_is_known_says_it_could_not_check() {
     r.aether.set_launch_ack(Arc::new(|_: &SessionInfo| None));
     dispatch_gentle(&r, "neon", "antigravity/gemini-4-neon");
     r.host.alive.store(false, Ordering::SeqCst);
-    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «neon» con Gentle Shell: sin cambios. Lo observado: el agente terminó"))), "{:?}", r.says());
-    let report = r.says().into_iter().find(|s| s.starts_with("Misión «neon» con Gentle Shell: sin cambios. Lo observado: el agente terminó")).unwrap();
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «neon» con Gentle Shell: sin cambios: el agente terminó"))), "{:?}", r.says());
+    let report = r.says().into_iter().find(|s| s.starts_with("Misión «neon» con Gentle Shell: sin cambios: el agente terminó")).unwrap();
     assert!(report.contains("Aún no pude comprobar en qué modelo corre la sesión (aprobado: antigravity/gemini-4-neon)."), "{report}");
 }
 
@@ -3382,9 +3406,7 @@ fn a_mission_that_ends_with_no_commit_and_no_diff_is_reported_as_sin_cambios_nev
     r.host.alive.store(false, Ordering::SeqCst);
     assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «nada»"))), "{:?}", r.says());
     let report = r.says().into_iter().find(|s| s.starts_with("Misión «nada»")).unwrap();
-    assert!(report.starts_with("Misión «nada» con Claude Code: sin cambios. Lo observado: el agente terminó"), "{report}");
-    assert!(report.contains("el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar"), "{report}");
-    assert!(report.contains("La misión está sin cambios respecto a"), "{report}");
+    assert_eq!(report, "Misión «nada» con Claude Code: sin cambios: el agente terminó (código 0). No hay nada que revisar ni integrar.");
 }
 
 #[test]
@@ -3401,7 +3423,7 @@ fn a_mission_with_work_is_not_called_unchanged_whether_it_is_committed_or_not() 
     r.host.alive.store(false, Ordering::SeqCst);
     assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «algo»"))), "{:?}", r.says());
     let report = r.says().into_iter().find(|s| s.starts_with("Misión «algo»")).unwrap();
-    assert!(report.starts_with("Misión «algo» con Claude Code: el agente terminó (código 0). La misión cambió 1 archivo"), "{report}");
+    assert!(report.starts_with("Misión «algo» con Claude Code: el agente terminó (código 0). Lista para integrar en main: 1 commit, 1 archivo."), "{report}");
     assert!(!report.contains("sin cambios"), "{report}");
 }
 
@@ -3685,8 +3707,7 @@ fn a_mission_is_typed_with_how_to_leave_its_branch_ready_and_its_report_says_whe
     r.host.alive.store(false, Ordering::SeqCst);
     assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «lista»"))), "{:?}", r.says());
     let report = r.says().into_iter().find(|s| s.starts_with("Misión «lista»")).unwrap();
-    assert!(report.contains("Lista para integrar en main: 1 commit, árbol limpio."), "{report}");
-    assert!(report.contains("`aether-worktrees integrate` la corre antes de integrar"), "it never claims a verification it did not run: {report}");
+    assert_eq!(report, "Misión «lista» con Claude Code: el agente terminó (código 0). Lista para integrar en main: 1 commit, 1 archivo.\nFalta la verificación completa de este commit. Para integrarla escribe /merge lista.", "it never claims a verification it did not see");
 }
 
 #[test]
@@ -4298,6 +4319,19 @@ fn stopping_everything_forgetting_and_a_new_conversation_drop_the_whole_queue() 
     }
 }
 
+// Live test of 2026-12-25: «como van?» over an open launch lost it, and nothing offered it again.
+#[test]
+fn a_question_over_an_open_launch_starts_nothing_and_asks_the_model_to_offer_it_again() {
+    for (asked, offered) in [("como van?", true), ("usa mejor otra carpeta", false)] {
+        let r = rig();
+        r.model(&[two_agents(&r), DONE.into()]);
+        r.aether.say(TWO_AGENTS).unwrap();
+        r.aether.say(asked).unwrap();
+        assert!(spawns(&r).is_empty() && r.aether.pending.lock().unwrap().is_none(), "{asked}: it is closed as always");
+        assert_eq!(r.script.prompts.lock().unwrap()[1].contains("ofrécele retomarla como primera opción"), offered, "{asked}");
+    }
+}
+
 #[test]
 fn another_message_closes_the_question_runs_nothing_queued_and_tells_the_model_what_was_left() {
     let r = rig();
@@ -4381,6 +4415,91 @@ fn a_blocked_mission_of_a_batch_is_named_stays_in_sight_and_is_told_when_the_bat
     r.aether.say("ya se lo pasaste a todos?").unwrap();
     let prompt = r.script.prompts.lock().unwrap().last().unwrap().clone();
     assert!(prompt.contains("siguen SIN lanzar") && prompt.contains("dispatch_mission «flinch»"), "the model knows which one is missing");
+    r.aether.stop_all();
+}
+
+fn claude_mission(r: &Rig, slug: &str, task: &str) -> serde_json::Value {
+    let mut call = mission(r, slug, task);
+    call["args"]["program"] = "claude".into();
+    call
+}
+
+#[test]
+fn a_spoken_yes_to_an_agent_never_starts_the_missions_listed_behind_it() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    let agent = serde_json::json!({"tool":"start_agent","args":{"folder":r.repo(),"program":"claude","no_task":true}});
+    r.model(&[batch(&[agent, claude_mission(&r, "dos", "mejora el buscador")]), DONE.into()]);
+    r.aether.say("abre un agente claude sin tarea y lanza la misión del buscador").unwrap();
+    assert!(chosen_card(&r).contains("«dos»"));
+    let reply = r.aether.say_with("sí", true).unwrap().reply;
+    assert!(r.aether.missions.lock().unwrap().is_empty(), "{reply}");
+    r.aether.stop_all();
+}
+
+/// The card of the launch the user is about to confirm, after choosing its model.
+fn chosen_card(r: &Rig) -> String {
+    let view = r.aether.launch_selection().expect("the picker is open");
+    r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    let AetherEvent::Confirm { what, parts, .. } = r.aether.launch_approval().unwrap().card else { panic!("a card") };
+    let shown: Vec<String> = parts.into_iter().map(|p| format!("{}\n{}", p.label, p.text)).collect();
+    format!("{what}\n----\n{}", shown.join("\n"))
+}
+
+#[test]
+fn one_yes_starts_every_launch_listed_on_the_card_and_nothing_else() {
+    // 2026-12-25: five agents asked in one message took five pickers and five confirmations.
+    let r = rig();
+    r.aether.enable_launch_selection();
+    r.model(&[batch(&[claude_mission(&r, "uno", "mejora el menú"), claude_mission(&r, "dos", "lee https://example.com/guia y mejora el buscador"),
+        claude_mission(&r, "tres", BLOCKED_TASK), claude_mission(&r, "cuatro", "haz git push de la rama"), claude_mission(&r, "cinco", "ordena los iconos")]), DONE.into()]);
+    r.aether.say("lanza las cinco misiones").unwrap();
+    let card = chosen_card(&r);
+    let (what, shown) = card.split_once("\n----\n").unwrap();
+    for text in [what, shown] {
+        for listed in ["«dos» · claude con modelo claude-opus-5-5", "lee https://example.com/guia y mejora el buscador", "«cinco» · claude con modelo claude-opus-5-5", "ordena los iconos"] {
+            assert!(text.contains(listed), "{listed} is on the card: {text}");
+        }
+        assert!(text.contains("Con este mismo «sí» también lanzo"), "{text}");
+        assert!(!text.contains("«tres»") && !text.contains("«cuatro»") && !text.contains("git push"), "what the guard blocks or needs the phrase is not covered by this yes: {text}");
+    }
+    assert!(spawns(&r).is_empty());
+
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert_eq!(r.host.launches.lock().unwrap().len(), 3, "uno, dos and cinco: {reply}");
+    assert!(reply.contains("Hecho. Creé el worktree «dos» y lancé Claude Code con modelo claude-opus-5-5.\n\nHecho. Creé el worktree «cinco»"), "one line each: {reply}");
+    assert_eq!(r.aether.missions.lock().unwrap().iter().map(|m| m.request.plan.slug.clone()).collect::<Vec<_>>(), ["uno", "dos", "cinco"]);
+    assert!(r.host.launches.lock().unwrap().iter().all(|l| l.contains("claude-opus-5-5")), "with the model the card showed");
+    assert!(reply.contains("dispatch_mission «tres» — Bloqueado por seguridad"), "the blocked one is named: {reply}");
+    // The one with a push keeps its own picker, says why, and its own exact phrase.
+    assert!(reply.contains("«cuatro»: Elige el modelo") && reply.contains("AUTORIZO PELIGRO porque el encargo envía o descarga cosas por la red"), "{reply}");
+    chosen_card(&r);
+    assert!(r.aether.say("sí").unwrap().reply.contains("escribe exactamente AUTORIZO PELIGRO"));
+    assert_eq!(r.host.launches.lock().unwrap().len(), 3);
+    let approved = r.memory.audit_list(80).iter().filter(|e| e.action_kind == "aether_dispatch_mission" && e.approved_by_user && e.execution_status == "ok").count();
+    assert_eq!(approved, 3, "each launch has its own audit row");
+    r.aether.stop_all();
+}
+
+#[test]
+fn a_no_starts_no_listed_launch_and_a_failed_one_does_not_stop_the_others() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    r.model(&[batch(&[claude_mission(&r, "uno", "mejora el menú"), claude_mission(&r, "dos", "mejora el buscador")]), DONE.into()]);
+    r.aether.say("lanza las dos misiones").unwrap();
+    assert!(chosen_card(&r).contains("«dos»"));
+    let reply = r.aether.say("no").unwrap().reply;
+    assert!(r.host.launches.lock().unwrap().is_empty() && reply.contains("«dos»: Elige el modelo"), "the other one is asked on its own: {reply}");
+    r.aether.say("no").unwrap();
+
+    r.model(&[batch(&[claude_mission(&r, "tres", "mejora el menú"), claude_mission(&r, "cuatro", "mejora el buscador")]), DONE.into()]);
+    r.aether.say("lanza otras dos misiones").unwrap();
+    chosen_card(&r);
+    // The first one cannot be created any more: its folder appeared meanwhile.
+    std::fs::create_dir_all(r.t.root.join("proj-worktrees").join("tres")).unwrap();
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with("No pude hacerlo: "), "{reply}");
+    assert_eq!(r.aether.missions.lock().unwrap().iter().map(|m| m.request.plan.slug.clone()).collect::<Vec<_>>(), ["cuatro"], "{reply}");
     r.aether.stop_all();
 }
 
@@ -5207,4 +5326,143 @@ fn failed_mission_launch_and_undo_clean_up_shared_images() {
     assert!(!sent[0].contains("[Imagen #1]"), "undone image must never be forwarded after /undo: {sent:?}");
 
     let _ = std::fs::remove_dir_all(&source);
+}
+
+/// Events of the session «radar-n1», linked to the mission's terminal, as its hooks would send them.
+fn session_event(r: &Rig, kind: crate::model::Kind, change: impl FnOnce(&mut crate::model::AgentEvent)) {
+    let mut event = crate::model::AgentEvent::new(crate::model::Agent::Claude, "radar-n1", crate::collector::now_ms(), kind);
+    change(&mut event);
+    r.store.push(event);
+}
+
+fn notices(r: &Rig, slug: &str) -> Vec<String> { r.says().into_iter().filter(|s| s.starts_with(&format!("Misión «{slug}»"))).collect() }
+
+#[test]
+fn an_agent_that_waits_for_its_subagents_is_paused_and_its_end_is_told_once() {
+    let r = rig();
+    // As the app does: the watch goes on after its first notice only while AETHER is open.
+    r.aether.attach();
+    assert!(dispatch(&r, "pausa").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    let worktree = r.t.root.join("proj-worktrees").join("pausa");
+    std::fs::write(worktree.join("menu.css"), "nav { color: red }\n").unwrap();
+    git(&worktree, &["add", "menu.css"]);
+    git(&worktree, &["commit", "-q", "-m", "menu"]);
+    if r.host.list().unwrap()[0].linked_session_id.is_none() { panic!("the rig links the terminal to its session"); }
+    session_event(&r, crate::model::Kind::Prompt, |_| {});
+    session_event(&r, crate::model::Kind::SubagentStart, |e| e.call_id = Some("child".into()));
+    std::thread::sleep(Duration::from_millis(5));
+    session_event(&r, crate::model::Kind::TurnEnd, |_| {});
+    r.host.idle.store(0, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(150));
+    r.host.idle.store(5_000, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(notices(&r, "pausa").is_empty(), "its sub-agent still works: {:?}", r.says());
+
+    // The sub-agent ends, the agent closes its own turn: now it is an end, told once.
+    r.host.idle.store(0, Ordering::SeqCst);
+    session_event(&r, crate::model::Kind::SubagentEnd, |e| e.call_id = Some("child".into()));
+    std::thread::sleep(Duration::from_millis(5));
+    session_event(&r, crate::model::Kind::Prompt, |_| {});
+    std::thread::sleep(Duration::from_millis(5));
+    session_event(&r, crate::model::Kind::TurnEnd, |_| {});
+    r.host.idle.store(5_000, Ordering::SeqCst);
+    assert!(wait_for(|| !notices(&r, "pausa").is_empty()), "{:?}", r.says());
+    assert_eq!(notices(&r, "pausa"), ["Misión «pausa» con Claude Code: el agente cerró su turno. Lista para integrar en main: 1 commit, 1 archivo.\nFalta la verificación completa de este commit. Para integrarla escribe /merge pausa."]);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(notices(&r, "pausa").len(), 1, "told once");
+
+    // It moves its screen and goes quiet with nothing new: nothing to say. Then it works again: that is said.
+    r.host.idle.store(0, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(200));
+    r.host.idle.store(5_000, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(notices(&r, "pausa").len(), 1, "the same result is not told again: {:?}", r.says());
+    std::fs::write(worktree.join("more.css"), "a { color: red }\n").unwrap();
+    git(&worktree, &["add", "more.css"]);
+    git(&worktree, &["commit", "-q", "-m", "more"]);
+    r.host.idle.store(0, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1_500));
+    r.host.idle.store(5_000, Ordering::SeqCst);
+    assert!(wait_for(|| notices(&r, "pausa").len() == 2), "{:?}", r.says());
+    assert!(notices(&r, "pausa")[1].contains("Lista para integrar en main: 2 commits, 2 archivos."), "{:?}", notices(&r, "pausa"));
+}
+
+#[test]
+fn with_the_missions_card_on_screen_the_chat_does_not_repeat_what_the_card_shows() {
+    let r = rig();
+    let shown = r.aether.console_events();
+    *r.host.listed_program.lock().unwrap() = Some("gentle-shell");
+    *r.host.tail.lock().unwrap() = vec!["waiting for input".into()];
+    r.aether.set_launch_ack(Arc::new(|_: &SessionInfo| None));
+    // Its own events prove that it took the task, and on which model.
+    let store = r.store.clone();
+    *r.host.on_write.lock().unwrap() = Some(Box::new(move |host: &Host, bytes: &[u8]| {
+        if bytes == b"\r" {
+            let mut event = crate::model::AgentEvent::new(crate::model::Agent::Claude, "radar-n1", crate::collector::now_ms(), crate::model::Kind::Prompt);
+            event.model = Some("gemini-4-neon".into());
+            store.push(event);
+        } else {
+            host.tail.lock().unwrap().push(format!("> {}", String::from_utf8_lossy(bytes)));
+        }
+    }));
+    dispatch_gentle(&r, "neon", "antigravity/gemini-4-neon");
+    assert!(wait_for(|| r.memory.audit_list(20).iter().any(|e| e.action_kind == "aether_task" && e.execution_status == "ok")), "the task was typed");
+    std::thread::sleep(Duration::from_millis(400));
+    let said = r.memory.conversation_turns("aether", 50).into_iter().chain(r.memory.conversation_turns("tui", 50)).map(|t| t.text).collect::<Vec<_>>();
+    for repeated in ["Ya le pasé la tarea", "Modelo efectivo"] {
+        assert!(!r.says().iter().chain(&said).any(|s| s.contains(repeated)), "{repeated}: {:?} {said:?}", r.says());
+    }
+    drop(shown);
+}
+
+#[test]
+fn a_mission_integrated_from_the_chat_is_not_told_again_when_its_terminal_closes() {
+    for keep_worktree in [false, true] {
+        let r = rig();
+        r.aether.attach();
+        assert!(dispatch(&r, "integrada").starts_with("Hecho."));
+        assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+        let tree = r.t.root.join("proj-worktrees").join("integrada");
+        std::fs::write(tree.join("menu.css"), "nav{}\n").unwrap();
+        git(&tree, &["add", "menu.css"]);
+        git(&tree, &["commit", "-q", "-m", "menu"]);
+        session_event(&r, crate::model::Kind::Prompt, |_| {});
+        std::thread::sleep(Duration::from_millis(5));
+        session_event(&r, crate::model::Kind::TurnEnd, |_| {});
+        r.host.idle.store(0, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+        r.host.idle.store(5_000, Ordering::SeqCst);
+        assert!(wait_for(|| notices(&r, "integrada").len() == 1), "{:?}", r.says());
+        let branch = r.aether.missions.lock().unwrap()[0].request.plan.branch.clone();
+        let repo = std::path::PathBuf::from(r.repo());
+        git(&repo, &["merge", "-q", "--no-ff", "-m", "merge", &branch]);
+        // Integrated and kept, the branch may be brought up to the base; integrated and cleaned, there is nothing to read.
+        if keep_worktree { git(&tree, &["merge", "-q", "--ff-only", "main"]); } else { git(&repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]); }
+        r.host.alive.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert_eq!(notices(&r, "integrada").len(), 1, "{:?}", r.says());
+    }
+}
+
+#[test]
+fn work_an_agent_threw_away_after_its_notice_is_told() {
+    let r = rig();
+    r.aether.attach();
+    assert!(dispatch(&r, "tirada").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    let tree = r.t.root.join("proj-worktrees").join("tirada");
+    std::fs::write(tree.join("menu.css"), "nav{}\n").unwrap();
+    session_event(&r, crate::model::Kind::Prompt, |_| {});
+    std::thread::sleep(Duration::from_millis(5));
+    session_event(&r, crate::model::Kind::TurnEnd, |_| {});
+    r.host.idle.store(0, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(150));
+    r.host.idle.store(5_000, Ordering::SeqCst);
+    assert!(wait_for(|| notices(&r, "tirada").len() == 1), "{:?}", r.says());
+    assert!(notices(&r, "tirada")[0].contains("sin commitear"), "{:?}", r.says());
+    std::fs::remove_file(tree.join("menu.css")).unwrap();
+    r.host.alive.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| notices(&r, "tirada").len() == 2), "{:?}", r.says());
+    assert!(notices(&r, "tirada")[1].contains("sin cambios"), "{:?}", notices(&r, "tirada"));
 }

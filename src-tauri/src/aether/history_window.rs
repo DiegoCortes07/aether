@@ -16,9 +16,26 @@ pub(crate) fn turn_key(user: bool, text: &str) -> u64 {
     hash.finish()
 }
 
+/// How many of the last turns of `older` are in `prompt` too. Told by the user's messages: an answer is kept there without
+/// its sources or with its options, so its own text may not match.
+fn also_read(older: &[(String, String)], prompt: &str) -> usize {
+    let mut read = 0;
+    for (n, (role, text)) in older.iter().rev().enumerate() {
+        match role.as_str() {
+            "aether" => {}
+            "user" if prompt.contains(text.trim()) => read = n + 1,
+            _ => break,
+        }
+    }
+    read
+}
+
 impl Aether {
-    pub(super) fn show_history_window(&self, history: &[(String, String)], kept: usize) {
+    /// `prompt` is what the model reads: a turn that is in it, wherever it is (the conversation kept whole in memory
+    /// among others), was not left out.
+    pub(super) fn show_history_window(&self, history: &[(String, String)], kept: usize, prompt: &str) {
         self.emit_console_block(|| {
+            let kept = kept + also_read(&history[..history.len() - kept], prompt);
             let turns = history[history.len() - kept..].iter()
                 .map(|(role, text)| turn_key(role == "user", text)).collect();
             ConsoleMessage::Context(Window { turns, facts: self.visible_facts() })
@@ -37,5 +54,20 @@ impl Aether {
             facts.push(format!("sesión: {}", focus.source));
         }
         facts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::also_read;
+
+    #[test]
+    fn a_turn_the_model_reads_in_its_memory_was_not_left_out() {
+        let turn = |role: &str, text: &str| (role.to_owned(), text.to_owned());
+        let history = [turn("user", "hola"), turn("aether", "Hola."), turn("user", "¿qué hace?"), turn("aether", "Una tienda.\n\nFuentes: 1")];
+        assert_eq!(also_read(&history, "[user]\nhola\n[user]\n¿qué hace?\n[aether]\nUna tienda.\n"), 4);
+        assert_eq!(also_read(&history, "[user]\n¿qué hace?\n[aether]\nUna tienda.\n"), 2, "what was cut stays cut");
+        assert_eq!(also_read(&history, ""), 0);
+        assert_eq!(also_read(&[turn("memory", "resumen"), turn("aether", "Hola.")], "resumen"), 0);
     }
 }

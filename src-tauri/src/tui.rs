@@ -3548,7 +3548,7 @@ where
                 }
                 Some(Submit::Empty) | None => {},
                 // The line comes back as it was typed, chips included.
-                Some(Submit::Unavailable) => state.restore_submitted(text),
+                Some(Submit::Unavailable | Submit::TooLong) => state.restore_submitted(text),
             }
         }
         // A typed `!` line (terminal-manager S14, keys rule 24): run now, in the radar-selected row's folder (the rule

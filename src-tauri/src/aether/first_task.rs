@@ -174,9 +174,9 @@ impl Delivery {
     /// none of them says the work is done.
     pub(super) fn report(self, agent: &str) -> String {
         match self {
-            Delivery::Started(Proof::Feed) => format!("Ya le pasé la tarea al agente nuevo ({agent}) y la recibió: su actividad ya aparece en el radar. Aún no hay prueba de trabajo completado."),
-            Delivery::Started(Proof::Screen) => format!("Ya le pasé la tarea al agente nuevo ({agent}) y su terminal se puso a trabajar tras el envío. Aún no hay prueba de trabajo completado."),
-            Delivery::Sent => format!("Ya le pasé la tarea al agente nuevo ({agent}). Texto enviado a la terminal; aún no hay prueba de ejecución o trabajo completado."),
+            Delivery::Started(Proof::Feed) => format!("Ya le pasé la tarea al agente nuevo ({agent}) y la recibió."),
+            Delivery::Started(Proof::Screen) => format!("Ya le pasé la tarea al agente nuevo ({agent}) y se puso a trabajar."),
+            Delivery::Sent => format!("Ya le pasé la tarea al agente nuevo ({agent}); aún no veo actividad suya."),
             Delivery::Refused => format!("Escribí la tarea en la terminal del agente nuevo ({agent}), pero sigue arrancando y todavía no la aceptó. El texto quedó en su editor: pulsa Enter en su terminal cuando termine de arrancar."),
             Delivery::Question => format!("Escribí la tarea en la terminal del agente nuevo ({agent}), pero ahora parece estar preguntándote algo y no pulsé Enter para no responderle por ti. Respóndele en su terminal y pulsa Enter para enviarla."),
             Delivery::Stopped => format!("Escribí la tarea en la terminal del agente nuevo ({agent}), pero la entrega se detuvo antes de pulsar Enter. El texto quedó en su entrada sin enviar: pulsa Enter en su terminal si quieres que la haga."),
@@ -435,6 +435,19 @@ mod tests {
         "",
     ];
 
+    /// 2026-12-25: OpenCode's input only had room for the last rows of two long tasks: they were typed and never sent.
+    #[test]
+    fn an_input_that_only_shows_the_end_of_a_long_task_shows_the_task() {
+        let task = "Objetivo: Arreglar el envío | Contexto: el carrito está en src/carrito.js y las pruebas en test/carrito.test.js | Restricciones: ocúpate solo del envío; el cupón lo trabaja otro agente en esta misma carpeta, no toques esa parte.";
+        let empty = lines(&["┃ Ask anything…", "┃", "Build · DeepSeek"]);
+        let scrolled = lines(&["┃ ocúpate solo del envío; el cupón lo trabaja otro", "┃ agente en esta misma carpeta, no toques esa parte.", "Build · DeepSeek"]);
+        assert!(screen_shows(&empty, &scrolled, task));
+        assert!(!screen_shows(&scrolled, &scrolled, task), "what was there before the typing proves nothing");
+        for part in [&["┃ no toques esa parte."][..], &["┃ ocúpate solo del envío; el cupón lo trabaja otro"][..], &["¿Confías en esta carpeta?", "1. Sí"][..]] {
+            assert!(!screen_shows(&empty, &lines(part), task), "{part:?}");
+        }
+    }
+
     #[test]
     fn a_rendered_screen_shows_a_wrapped_task_and_its_last_short_row_is_not_a_question() {
         let typed = lines(&CLAUDE_TYPED);
@@ -611,7 +624,7 @@ mod tests {
             assert_eq!(text.starts_with("Ya le pasé la tarea"), outcome.sent(), "{text}");
             assert!(!text.contains("terminó") && !text.contains("completó la tarea"), "{text}");
         }
-        assert!(Delivery::Sent.report("codex").contains("aún no hay prueba de ejecución"));
+        assert!(Delivery::Sent.report("codex").contains("aún no veo actividad suya"));
         assert!(Delivery::Refused.report("gentle-shell").contains("quedó en su editor"));
     }
 }

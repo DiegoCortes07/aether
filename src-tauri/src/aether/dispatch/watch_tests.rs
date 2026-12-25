@@ -1,4 +1,4 @@
-use super::watch::{Settle, Settled, Watch};
+use super::watch::{Quiet, Settle, Settled, Watch};
 use crate::terminal::protocol::SessionInfo;
 
 fn term(alive: bool, idle_ms: Option<u64>, exit_code: Option<i64>) -> SessionInfo {
@@ -7,7 +7,44 @@ fn term(alive: bool, idle_ms: Option<u64>, exit_code: Option<i64>) -> SessionInf
 
 #[test]
 fn silence_never_claims_work_or_completion() {
-    assert_eq!(Settled::Idle.describe(), "la terminal está en silencio tras emitir salida; no confirma trabajo ni tarea completada");
+    assert_eq!(Settled::Idle.describe(), "el agente lleva un buen rato en silencio sin cerrar su turno");
+    assert_eq!(Settled::TurnOver.describe(), "el agente cerró su turno");
+}
+
+#[test]
+fn a_first_silence_ends_the_watch_only_when_the_session_closed_its_turn() {
+    let never = || -> bool { panic!("the tree is read only when it decides") };
+    // Closed turn: the usual silence is enough.
+    assert_eq!(Quiet::TurnOver.settles(10_000, S, never), Some(Settled::TurnOver));
+    assert_eq!(Quiet::TurnOver.settles(9_999, S, never), None);
+    // Nothing known, or its turn is open: a pause.
+    assert_eq!(Quiet::Unknown.settles(10_000, S, never), None);
+    assert_eq!(Quiet::Unknown.settles(50_000, S, || false), None, "long, but with work not committed yet");
+    assert_eq!(Quiet::Unknown.settles(50_000, S, || true), Some(Settled::Idle), "committed work, clean tree and a long calm");
+    assert_eq!(Quiet::Unknown.settles(150_000, S, never), Some(Settled::Idle), "it is never left unsaid for ever");
+    // Its sub-agents or processes still work: clean commits do not end it.
+    assert_eq!(Quiet::LeftRunning.settles(599_999, S, never), None);
+    assert_eq!(Quiet::LeftRunning.settles(600_000, S, never), Some(Settled::Idle));
+}
+
+#[test]
+fn what_a_session_says_of_its_quiet_terminal() {
+    use crate::model::{Agent, AgentEvent, Kind};
+    let quiet = |events: &[AgentEvent]| {
+        let rows = crate::assistant::session_rows(events);
+        Quiet::of(rows.iter().find(|r| r.id == "s"), events, 1_000)
+    };
+    let event = |ts, kind| AgentEvent::new(Agent::Claude, "s", ts, kind);
+    assert_eq!(quiet(&[]), Quiet::Unknown, "no session");
+    assert_eq!(quiet(&[event(1, Kind::Prompt)]), Quiet::Unknown, "an open turn");
+    let mut tool = event(2, Kind::ToolStart);
+    tool.tool = Some("Bash".into());
+    tool.call_id = Some("c1".into());
+    assert_eq!(quiet(&[event(1, Kind::Prompt), tool]), Quiet::Unknown, "a command still runs");
+    assert_eq!(quiet(&[event(1, Kind::Prompt), event(3, Kind::TurnEnd)]), Quiet::TurnOver);
+    let mut child = event(2, Kind::SubagentStart);
+    child.call_id = Some("child".into());
+    assert_eq!(quiet(&[event(1, Kind::Prompt), child, event(3, Kind::TurnEnd)]), Quiet::LeftRunning, "it waits for its sub-agent");
 }
 
 const S: Settle = Settle { active_ms: 1_000, idle_ms: 10_000, max_ms: 100_000 };

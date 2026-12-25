@@ -141,6 +141,21 @@ fn a_priced_api_call_carries_the_local_table_cost_in_usd() {
     assert_eq!((r.pricing_source, r.estimated_usd), (PricingSource::LocalTable, Some(micro as f64 / 1_000_000.0)));
 }
 
+// Chat review of 2026-12-25: «cache hit 6950074 %». These programs count the cached part apart from the input.
+#[test]
+fn a_cache_counted_apart_is_part_of_the_input_and_never_passes_100_percent() {
+    let m = Memory::open_in_memory().unwrap();
+    for (i, source) in [Source::GentleShell, Source::Opencode, Source::Agy, Source::Claude].into_iter().enumerate() {
+        let apart = source != Source::Claude;
+        let mission = format!("m{i}");
+        let used = UsageRow { source, mission_id: Some(mission.clone()), input_tokens: if apart { 10 } else { 1_000 }, cached_input_tokens: 990, ..row(&mission, None) };
+        assert_eq!(m.usage_record(&used), Ok(true));
+        let t = m.usage_totals(&LedgerScope::Mission(mission), 0).unwrap();
+        assert_eq!((t.input, t.cached, t.tokens(), t.cache_hit_pct()), (1_000, 990, 1_010, Some(99)), "{source:?}");
+    }
+    assert_eq!(Totals { input: 1, cached: 69_500, ..Totals::default() }.cache_hit_pct(), Some(100));
+}
+
 #[test]
 fn observing_events_with_tokens_writes_rows_and_reobserving_the_same_ones_adds_none() {
     let m = Memory::open_in_memory().unwrap();
@@ -152,7 +167,7 @@ fn observing_events_with_tokens_writes_rows_and_reobserving_the_same_ones_adds_n
     for e in read() { m.observe(&e); }
     assert_eq!(count(&m), 2, "the same events again add nothing");
     let t = m.usage_totals(&LedgerScope::Mission("abc123".into()), 0).unwrap();
-    assert_eq!((t.input, t.output, t.cached, t.usd_known, t.unpriced_rows), (30, 5, 4, None, 2));
+    assert_eq!((t.input, t.output, t.cached, t.usd_known, t.unpriced_rows), (34, 5, 4, None, 2), "OpenCode writes the cached part apart");
     m.observe(&call("s1", T0 + 3000, tokens(1, 1, 0)));
     m.observe(&AgentEvent::new(Agent::Opencode, "s1", T0 + 3500, Kind::TurnEnd));
     assert_eq!(count(&m), 3, "a different call is a new row");

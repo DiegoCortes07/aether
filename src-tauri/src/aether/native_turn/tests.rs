@@ -781,19 +781,25 @@ fn a_native_turn_offers_aethers_own_edit_and_check_only_while_edits_are_on_and_t
         answer("listo")
     }));
     let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
-    for (on, plan, offered) in [(false, false, 0), (true, false, 2), (true, true, 0)] {
+    // With them off they are listed too: calling one asks the user to turn them on, and nothing else. Without a
+    // conversation to record an edit in, there is nothing to turn on.
+    r.aether.say("revisa el proyecto").unwrap();
+    assert!(seen.lock().unwrap().pop().unwrap().1.contains("refused"));
+    r.aether.bind_conversation("tui");
+    for (on, plan, offered) in [(false, false, 2), (true, false, 2), (true, true, 0)] {
         r.aether.set_edits_enabled(on).unwrap();
         r.aether.set_plan_mode(plan);
         r.aether.say("revisa el proyecto").unwrap();
         let (listed, said) = seen.lock().unwrap().pop().unwrap();
         assert_eq!(listed, offered, "edits {on}, plan {plan}");
-        assert!(said.contains("refused"), "offering a tool never opens its gate: {said}");
+        assert!(said.contains(if on { "refused" } else { "Se preguntó al usuario" }), "offering a tool never opens its gate: {said}");
         let prompt = fake.seen().prompt;
         assert!(!prompt.lines().any(|line| line.trim_start().starts_with("{\"tool\":\"")), "the call shapes live in the tool list");
         assert_eq!(prompt.contains("AUTONOMY CONTRACT"), on, "{prompt}");
-        assert_eq!(prompt.contains("read-only (switch_off)") && prompt.contains("/edits on"), !on, "{prompt}");
+        assert_eq!(prompt.contains("read-only (switch_off)"), !on, "{prompt}");
     }
-    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
+    let asked: Vec<_> = r.events().into_iter().filter_map(|e| match e { AetherEvent::Confirm { title, .. } => Some(title), _ => None }).collect();
+    assert_eq!(asked, ["aether_edits_on"]);
 }
 
 #[test]

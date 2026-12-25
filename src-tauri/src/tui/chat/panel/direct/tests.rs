@@ -386,7 +386,7 @@ fn the_existing_commands_answer_as_before() {
     r.panel.run_command("login openai");
     assert!(r.panel.note().unwrap().contains("codex login"));
     r.panel.run_command("zzz");
-    assert_eq!(r.panel.note(), Some(crate::tui::commands::unknown_note().as_str()));
+    assert_eq!(r.panel.note(), Some(crate::tui::commands::unknown_note("zzz").as_str()));
     r.panel.run_command("clear");
     assert!(r.panel.note().unwrap().contains("limpiada"));
     assert!(!r.panel.busy() && r.calls() == 0);

@@ -650,7 +650,7 @@ fn lab_small_dispatch_leaves_an_explicit_slug_collision_to_the_user() {
 fn settlement(r: &Rig, slug: &str) -> String {
     let prefix = format!("Misión «{slug}» con ");
     let report = || r.events.lock().unwrap().iter().find_map(|e| match e {
-        AetherEvent::Say { text, is_final: true } if text.starts_with(&prefix) && text.contains("nada se integró") => Some(text.clone()),
+        AetherEvent::Say { text, is_final: true } if text.starts_with(&prefix) && text.contains("sin cambios: ") => Some(text.clone()),
         _ => None,
     });
     assert!(wait_for(|| report().is_some()), "the watch reported {slug}");
@@ -693,7 +693,8 @@ fn lab_small_dispatch_reports_an_approved_stop_as_the_users_action_but_not_a_fai
         let report = settlement(&r, slug);
         let state = row(&r, slug);
         let agent = state["agent"].as_str().unwrap();
-        assert_eq!(report, format!("Misión «{slug}» con {agent}: sin cambios. Lo observado: {why}; el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar. La misión está sin cambios respecto a {base}.\n\n- Rama `{branch}` en `{}`; nada se integró en tu árbol.", tree.display()));
+        assert_eq!(report, format!("Misión «{slug}» con {agent}: sin cambios: {why}. No hay nada que revisar ni integrar."));
+        assert!(row(&r, slug).to_string().contains(&base) && branch.contains(slug), "the base and the branch are in its status");
         assert_eq!(state["state"], why);
         assert_eq!(r.audit("term_kill"), [(true, audit_status.to_owned())]);
         assert_eq!(r.writes(), [writes, vec![format!("kill {hosted}")]].concat());
@@ -999,8 +1000,8 @@ fn a_mission_merged_while_its_agent_ran_is_announced_as_integrated_when_it_ends(
     stopped(&r, "m8", &hosted);
     let said: Vec<String> = r.events.lock().unwrap().iter().filter_map(|e| if let AetherEvent::Say { text, .. } = e { Some(text.clone()) } else { None }).collect();
     let report = said.iter().find(|s| s.starts_with("Misión «m8» con")).unwrap();
-    assert!(report.ends_with(&format!("; su rama se integró en tu árbol con tu /merge (commit {merged}).")), "{report}");
-    assert!(!report.contains("nada se integró"), "{report}");
+    assert!(report.ends_with(&format!(". Su rama ya se integró en tu árbol con tu /merge (commit {merged}).")), "{report}");
+    assert!(!report.contains("Lista para integrar"), "{report}");
 }
 
 #[test]

@@ -55,7 +55,33 @@ pub(crate) fn merge_presentation_answer(preserved: &str, final_text: &str) -> St
     if looks_like_options_pointer(last) {
         return prev.to_owned();
     }
+    if points_back(prev, last) { return prev.to_owned(); }
+    if restates(prev, last) { return last.to_owned(); }
     format!("{prev}\n\n{last}")
+}
+
+/// Whether `last` opens by sending the reader back to `prev` («Ya está lo importante arriba: …») and only sums it up.
+fn points_back(prev: &str, last: &str) -> bool {
+    let opening: String = last.chars().take(90).collect::<String>().to_lowercase();
+    last.chars().count() * 2 < prev.chars().count() && !last.contains(['?', '¿'])
+        && opening.split(['.', '\n', ':']).next().is_some_and(|first| first.split_whitespace().any(|word| word.trim_matches(',') == "arriba"))
+}
+
+/// Whether `last` is `prev` written again: some models repeat their whole answer after `offer_options`, with a few
+/// words changed. The five of the saved chats share 97 to 100 % of their words and have the same length within 4 %; two of
+/// a live test share 86 and 90 % and one is a third shorter. All start the same. A summary of `prev` or an answer that
+/// goes on from it does not reach that.
+fn restates(prev: &str, last: &str) -> bool {
+    fn words(text: &str) -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric()).filter(|word| word.chars().count() > 3).map(str::to_lowercase).collect()
+    }
+    let (old, new) = (words(prev), words(last));
+    let (short, long) = (old.len().min(new.len()), old.len().max(new.len()));
+    if short < 12 || short * 10 < long * 6 || old[..4] != new[..4] { return false; }
+    let mut left = std::collections::HashMap::<&str, usize>::new();
+    for word in &old { *left.entry(word.as_str()).or_default() += 1; }
+    let shared = new.iter().filter(|word| left.get_mut(word.as_str()).filter(|n| **n > 0).map(|n| *n -= 1).is_some()).count();
+    shared * 10 >= short * 8
 }
 
 fn looks_like_options_pointer(text: &str) -> bool {
@@ -440,7 +466,7 @@ impl TurnTools {
         if options.is_empty() {
             return (format!("{OFFER_OPTIONS}: ninguna opción sirve (vacías, o un «sí»/confirmación que solo escribe el usuario); no se ofreció nada"), true);
         }
-        let text = format!("Opciones registradas ({}): se mostrarán como botones debajo de tu respuesta final. Escribe ahora tu respuesta completa al usuario (nunca respondas solo «elige una opción» ni «ya te lo expliqué arriba»).", options.len());
+        let text = format!("Opciones registradas ({}): se mostrarán como botones debajo de tu respuesta. Si ya la escribiste entera, termina sin repetirla; si no, escríbela ahora completa (nunca solo «elige una opción» ni «ya te lo expliqué arriba»).", options.len());
         *self.options.lock().unwrap_or_else(|e| e.into_inner()) = options;
         (text, false)
     }
@@ -956,7 +982,7 @@ impl Aether {
                 self.keep_backlog(if missing_agent.is_some() {
                     None
                 } else {
-                    backlog::Backlog::after_ask_steps(input.user, input.profile, &asked.call, &later, &unrun, &remaining, true).map(|b| {
+                    backlog::Backlog::behind(input.user, input.profile, &asked.call, &later, &unrun, &remaining, true).map(|b| {
                         let b = b.with_original(original).from_native_turn();
                         if is_pair_gate { b.without_more_launches() } else { b }
                     })
@@ -1405,7 +1431,7 @@ impl Aether {
         let native = self.native_engine(t.engine)?;
         let plan = if self.plan.load(Ordering::SeqCst) { super::plan_rules() } else { String::new() };
         let autonomy = self.autonomy_prompt(t.session_id, t.terminals);
-        let depth = if t.deep { NATIVE_DEPTH_NOTE } else { "" };
+        let depth = if t.deep { NATIVE_DEPTH_NOTE } else { super::brief_note(t.user) };
         // The tool lines of these sections become the tool list; the prose stays in the message.
         let image_guide = self.image_prompt(t.engine, native.id, &native.model);
         let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), self.workbench_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.resume_prompt(t.user).to_owned(), self.mcp_prompt(),
@@ -1494,7 +1520,7 @@ impl Aether {
                 *chat.session.after_replay.lock().unwrap() = Some(short.to_owned());
                 Some(chat.session.clone())
             });
-            if replay.is_none() { self.show_history_window(history, kept); }
+            if replay.is_none() { self.show_history_window(history, kept, &prompt); }
             let message = prompt.strip_prefix(super::stable_prompt_prefix())?;
             if results.len() == 1 && results[0].len() > context::results_budget(limit) { sources.clipped(); }
             let images = if sees { &attached[..image_count] } else { &[][..] };
@@ -1514,7 +1540,8 @@ impl Aether {
             let outcome = self.native_turn_with_origin(&input, native.runner.as_ref(), IDLE_TIMEOUT, Some(&t), binding.as_mut(), allow_nudge, !continuing && !retried);
             if let Some(session) = replay {
                 let recovered = session.after_replay.lock().unwrap().is_none();
-                self.show_history_window(history, if recovered { 0 } else { kept });
+                // Recovered, the engine read this very conversation back by itself: nothing of it was left out.
+                self.show_history_window(history, if recovered { history.len() } else { kept }, &prompt);
             }
             match outcome {
                 NativeOutcome::Done(result) => {

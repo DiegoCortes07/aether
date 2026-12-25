@@ -423,6 +423,40 @@ pub fn danger(text: &str) -> Danger { classify(text, true) }
 /// the credentials-plus-send refusal and every other tier are shared with `danger`.
 pub fn content_danger(text: &str) -> Danger { classify(text, false) }
 
+/// Commands that publish or deploy and have no more than the plain word to be told by, as whole words.
+const PUBLISH_COMMANDS: &[&str] = &[
+    "yarn publish", "pnpm publish", "pnpm r publish", "npm run publish", "bun publish", "poetry publish", "uv publish", "vsce publish", "wrangler publish",
+    "gradle publish", "gradlew publish", "mvn deploy",
+    "firebase deploy", "vercel deploy", "netlify deploy", "wrangler deploy", "fly deploy", "flyctl deploy", "serverless deploy", "sls deploy", "cdk deploy",
+    "sam deploy", "gcloud app deploy", "gcloud run deploy", "gcloud functions deploy", "supabase functions deploy", "npm run deploy", "yarn run deploy",
+    "pnpm run deploy", "bun run deploy", "yarn deploy", "pnpm deploy", "make deploy",
+];
+
+/// What only talks about the network: a link to read, or the plain word for publishing a page or a product.
+const NETWORK_MENTIONS: &[&str] = &["://", "deploy", "despliega", "desplegar", "publish", "publicar", "publica"];
+
+/// Risk of the brief of an agent launched in a worktree and a branch of its own, which the user reads and confirms.
+///
+/// Same as `danger`, except that a link or the word «publicar» in the brief is not by itself something sent out: it
+/// takes the user's «sí» and not the exact phrase. The commands that push or publish keep their reason, as do deleting,
+/// credentials, administration and decoded code, and everything `danger` refuses is refused here too.
+pub fn launch_danger(text: &str) -> Danger {
+    let Danger::Max(mut reasons) = danger(text) else { return danger(text) };
+    if !network_named(text, NETWORK_MENTIONS) { reasons.retain(|why| why != NETWORK_WHY); }
+    if reasons.is_empty() { Danger::None } else { Danger::Max(reasons) }
+}
+
+const NETWORK_WHY: &str = "envía o descarga cosas por la red o publica cambios";
+
+/// Whether `text` names something that goes over the network, leaving out the listed ways of saying it.
+fn network_named(text: &str, except: &[&str]) -> bool {
+    let (lower, left) = (fold(text), |list: &[&'static str]| list.iter().copied().filter(|w| !except.contains(w)).collect::<Vec<_>>());
+    let ws = words(&lower);
+    let said = format!(" {} ", ws.join(" "));
+    any_phrase(&lower, &left(NETWORK_PHRASES)) || any_word(&ws, &left(NETWORK_WORDS))
+        || PUBLISH_COMMANDS.iter().any(|command| said.contains(&format!(" {command} ")))
+}
+
 /// The one classifier behind `danger` (`typed`) and `content_danger` (not `typed`).
 fn classify(text: &str, typed: bool) -> Danger {
     let lower = fold(text);
@@ -447,7 +481,7 @@ fn classify(text: &str, typed: bool) -> Danger {
     let mut reasons = Vec::new();
     if credentials { reasons.push("menciona credenciales, claves o archivos secretos".to_owned()); }
     if any_phrase(&lower, DESTRUCTIVE_PHRASES) || deletes_remote_branch(&lower) { reasons.push("puede borrar o destruir datos de forma masiva o forzada".to_owned()); }
-    if any_phrase(&lower, NETWORK_PHRASES) || any_word(&ws, NETWORK_WORDS) { reasons.push("envía o descarga cosas por la red o publica cambios".to_owned()); }
+    if network_named(text, &[]) { reasons.push(NETWORK_WHY.to_owned()); }
     if any_phrase(&lower, ADMIN_PHRASES) || any_word(&ws, ADMIN_WORDS) { reasons.push("usa permisos de administrador o cambia la configuración del sistema".to_owned()); }
     if typed && decodes_and_executes_inline(&ws) { reasons.push("ejecutaría código decodificado dentro de un intérprete".to_owned()); }
     if reasons.is_empty() { Danger::None } else { Danger::Max(reasons) }

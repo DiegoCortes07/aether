@@ -1057,7 +1057,7 @@ mod tests {
         let dir = repo();
         let mut here = events[0].clone();
         here.project = Some(dir.to_string_lossy().into_owned());
-        let turn = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()], roots: vec![], pointed: Default::default() };
+        let turn = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()], roots: vec![], pointed: Default::default(), said: String::new() };
         let calls = seeds("¿Qué está haciendo ahora mismo el agente activo?", &turn, &[here]);
         let tools: Vec<&str> = calls.iter().map(|c| c.tool.as_str()).collect();
         assert_eq!(tools, ["git", "git", "git", "session_read", "session_read", "agent_tree"]);
@@ -1099,7 +1099,7 @@ mod tests {
             tool_event("elsewhere", &other, t0 + 10, "Write", "game.js"),
         ];
         assert_eq!(touched_files(&events, &dir), ["PLAN.md", "game.js", "index.html", "styles.css", "data.json"], "a task list, then code, then the newest written; never a read, a command, a missing file or one outside");
-        let turn = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()], roots: vec![], pointed: Default::default() };
+        let turn = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()], roots: vec![], pointed: Default::default(), said: String::new() };
         let calls = seeds("¿Cuánto le falta para terminar según sus tareas o progreso observado?", &turn, &events);
         let read: Vec<&str> = calls.iter().filter(|c| c.tool == "read_file").map(|c| c.args["path"].as_str().unwrap()).collect();
         assert_eq!(read, ["PLAN.md", "game.js", "index.html", "styles.css"], "at most four, after the session reads: {:?}", shape(&calls));
@@ -1149,7 +1149,7 @@ mod tests {
     #[test]
     fn an_agent_question_reads_the_screen_of_the_live_hosted_agent_in_its_folder_and_no_other() {
         let dir = repo();
-        let turn = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()], roots: vec![], pointed: Default::default() };
+        let turn = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()], roots: vec![], pointed: Default::default(), said: String::new() };
         let session = |id: &str, program: &str, cwd: &str, started: u64, alive: bool| crate::terminal::protocol::SessionInfo {
             id: id.into(), program: program.into(), title: "t".into(), cwd: cwd.into(), linked_session_id: None, started_ms: started, alive, exit_code: None, idle_ms: None, agents: vec![] };
         let here = dir.to_string_lossy().replace('\\', "/");
@@ -1229,7 +1229,7 @@ mod tests {
         ], "pure git status question skips README noise");
         let t0 = crate::collector::now_ms() + 60_000;
         let events = vec![tool_event("live", &dir, t0, "Edit", "theme.rs")];
-        let turn = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()], roots: vec![], pointed: Default::default() };
+        let turn = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()], roots: vec![], pointed: Default::default(), said: String::new() };
         let wt_q = seeds("¿Qué hizo el último agente que trabajó en este repositorio o en sus worktrees y qué falta por integrar?", &turn, &events);
         let wt_shape = shape(&wt_q);
         assert!(wt_shape.contains(&r#"git ["worktree","list"]"#.to_owned()), "{wt_shape:?}");
@@ -1273,7 +1273,7 @@ mod tests {
         gs2.project = Some("C:/wt/two".into());
         let mut other = AgentEvent::new(Agent::Codex, "cx-1", 300, crate::model::Kind::Message);
         other.project = Some("C:/wt/three".into());
-        let ambig = TurnTarget { target: CodeTarget::Ambiguous { candidates: vec![dir.clone()], reason: "multiple_actors" }, recognized: vec![dir.clone()], roots: vec![], pointed: Default::default() };
+        let ambig = TurnTarget { target: CodeTarget::Ambiguous { candidates: vec![dir.clone()], reason: "multiple_actors" }, recognized: vec![dir.clone()], roots: vec![], pointed: Default::default(), said: String::new() };
         let calls = seeds(q, &ambig, &[gs1, gs2, other]);
         assert_eq!(calls[0].tool, "agent_tree");
         let read_ids: Vec<&str> = calls.iter().filter(|c| c.tool == "session_read").filter_map(|c| c.args["sessionId"].as_str()).collect();
@@ -1281,7 +1281,7 @@ mod tests {
         // Cold observer (only agy events in memory when asking about Gentle Shell): seeds session_list + agent_tree, never agy or unrelated files.
         let mut agy = AgentEvent::new(Agent::Agy, "agy:self", 400, crate::model::Kind::Message);
         agy.project = Some(dir.to_string_lossy().into_owned());
-        let resolved = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()], roots: vec![], pointed: Default::default() };
+        let resolved = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()], roots: vec![], pointed: Default::default(), said: String::new() };
         let cold = seeds(q, &resolved, &[agy]);
         let cold_tools: Vec<&str> = cold.iter().map(|c| c.tool.as_str()).collect();
         assert_eq!(cold_tools, ["session_list", "agent_tree"], "never reads unrelated agy session or files: {:?}", shape(&cold));

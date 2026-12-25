@@ -60,7 +60,10 @@ impl Aether {
         let roots: Vec<PathBuf> = roots.into_iter().map(PathBuf::from).collect();
         if let Some(owner) = linked_worktree_owner(&folder, &roots) {
             if !safe_local_config(&owner) { return Err(UNSAFE.into()); }
-            let granted = stored.as_deref() == Some(owner.to_string_lossy().as_ref());
+            // Its repository is inside a saved root already. Besides a stored yes, the read is granted for the worktree of
+            // a mission AETHER launched with the user's yes, and, for this question only, for the one the user points to.
+            let granted = stored.as_deref() == Some(owner.to_string_lossy().as_ref())
+                || self.launched_worktree(&folder, &owner) || self.question_is_about(&folder);
             return Ok(Access::Linked { folder, owner, granted });
         }
         // Previously seen ordinary projects retain their old guard. A broken or unauthorized
@@ -69,6 +72,24 @@ impl Aether {
             return Err(DENIED_FOLDER.into());
         }
         self.git_folder_allowed(raw).map(Access::Ordinary)
+    }
+
+    /// Whether AETHER made `folder` for a mission the user confirmed: one of this run, or one its memory keeps from
+    /// before a restart. The caller has checked that it still is a worktree of an authorized repository.
+    fn launched_worktree(&self, folder: &Path, owner: &Path) -> bool {
+        let same = |a: &Path, b: &Path| crate::assistant::norm(&a.to_string_lossy()) == crate::assistant::norm(&b.to_string_lossy());
+        self.missions.lock().unwrap().iter().any(|m| {
+            let plan = &m.request.plan;
+            !plan.is_folder() && same(&plan.path, folder) && same(&plan.repo, owner)
+        }) || self.assistant.memory().is_some_and(|m| m.mission_briefs().iter()
+            .any(|brief| !brief.branch.is_empty() && same(Path::new(&brief.worktree), folder)))
+    }
+
+    /// Whether the user's own words name `folder`: never what a file, an agent or the model says.
+    fn question_is_about(&self, folder: &Path) -> bool {
+        let named = |target: &Path| crate::assistant::norm(&target.to_string_lossy()) == crate::assistant::norm(&folder.to_string_lossy());
+        self.code_target.lock().unwrap().as_ref().is_some_and(|turn| turn.names(folder) || matches!(&turn.target,
+            crate::aether::CodeTarget::Resolved { target, via: crate::aether::Via::User | crate::aether::Via::Actor, .. } if named(target)))
     }
 
     pub(super) fn read_or_ask(&self, access: Access, tool: &str, args: &[String], budget: usize) -> Result<PathBuf, ToolOutcome> {

@@ -589,7 +589,8 @@ fn a_watch_that_ended_before_the_work_or_a_stop_of_the_user_does_not_fail_the_ba
     let item = sample_schedule(repo, vec![expected("m1", "uno", "aether/uno-1", wt)], Mode::Preauthorized);
     let mut m = mission("m1", "uno", "aether/uno-1", repo, wt);
     m.settled_ms = Some(item.created_ms + 1);
-    for why in ["se alcanzó el tiempo máximo de vigilancia", "vigilancia interrumpida: sin conexión con las terminales", "la detuviste tú (la terminal terminó con código 1)"] {
+    for why in ["se alcanzó el tiempo máximo de vigilancia", "dejé de vigilarla al llegar al tiempo máximo; su agente puede seguir trabajando",
+        "vigilancia interrumpida: sin conexión con las terminales", "la detuviste tú (la terminal terminó con código 1)"] {
         m.settled = Some(why.into());
         m.failed = m.settled.clone();
         assert_eq!(decide(&item, &[m.clone()]), Decision::Due, "{why}");

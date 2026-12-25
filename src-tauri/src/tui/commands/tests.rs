@@ -63,12 +63,14 @@ fn find_and_matching_ignore_case_and_match_by_prefix() {
 }
 
 #[test]
-fn the_unknown_note_lists_every_command_of_the_table() {
-    let note = unknown_note();
-    assert!(note.starts_with("Comando desconocido. Disponibles: "), "{note}");
-    for c in &COMMANDS {
-        assert!(note.contains(c.usage), "{} missing from {note}", c.usage);
+fn the_unknown_note_names_the_command_it_looks_like_and_fits_in_a_line() {
+    for (typed, meant) in [("statsu", "status"), ("satus", "status"), ("mision", "mission"), ("provder", "provider"), ("expo", "export"), ("/helo", "help"), ("estado", "status"), ("Ayuda", "help"), ("gasto", "cost")] {
+        assert_eq!(unknown_note(typed), format!("Comando desconocido. ¿Querías /{meant}? Escribe / para verlos todos."), "{typed}");
     }
+    for typed in ["", "zz", "frobnicate", "impostor"] {
+        assert_eq!(unknown_note(typed), "Comando desconocido. Escribe / para ver los que hay.", "{typed}");
+    }
+    for c in &COMMANDS { assert!(unknown_note(&format!("{}x", c.name)).chars().count() <= 90, "{}", c.name); }
 }
 
 #[test]
@@ -222,7 +224,7 @@ fn effort_takes_a_level_and_says_so_in_the_table() {
     assert_eq!((effort.usage, effort.takes_args), ("/effort <nivel>", true));
     assert_eq!(effort.about, "elige el esfuerzo de pensamiento del modelo");
     assert!(matches!(Preview::for_line("effort ", 0), Some(Preview::Usage(c)) if c == effort), "no levels known: the plain usage row");
-    assert!(unknown_note().contains("/effort <nivel>"), "the help lists it");
+
 }
 
 #[test]

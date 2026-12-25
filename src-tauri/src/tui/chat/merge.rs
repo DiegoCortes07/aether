@@ -17,6 +17,17 @@ struct Job {
     steps: VecDeque<String>,
 }
 
+/// Whether two details are the same step seen at different times: only a count of seconds («20 s») tells them apart.
+fn same_step(old: &str, new: &str) -> bool {
+    fn untimed(text: &str) -> Vec<&str> {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let is_seconds = |at: usize| words[at].bytes().all(|b| b.is_ascii_digit())
+            && words.get(at + 1).is_some_and(|unit| unit.trim_end_matches([')', ',', '.']) == "s");
+        (0..words.len()).filter(|at| !is_seconds(*at)).map(|at| words[at]).collect()
+    }
+    untimed(old) == untimed(new)
+}
+
 impl Strip {
     pub(in crate::tui) fn active(&self) -> bool { !self.jobs.is_empty() }
 
@@ -32,7 +43,7 @@ impl Strip {
             if job.update.phase == Phase::Failed {
                 job.steps.clear();
                 job.since = Instant::now();
-            } else if job.update.detail != update.detail {
+            } else if !same_step(&job.update.detail, &update.detail) {
                 if job.steps.len() == 6 { job.steps.pop_front(); }
                 job.steps.push_back(std::mem::take(&mut job.update.detail));
             }

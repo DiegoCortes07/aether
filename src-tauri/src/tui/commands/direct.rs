@@ -109,7 +109,7 @@ impl Key {
 pub(crate) fn usage_note(name: &str) -> String {
     match find(name) {
         Some(c) => format!("Uso: {} — {}.", c.usage, c.about),
-        None => super::unknown_note(),
+        None => super::unknown_note(name),
     }
 }
 

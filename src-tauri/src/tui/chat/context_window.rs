@@ -54,7 +54,8 @@ impl Log {
             && self.entries.iter().take(first).any(|e| key(e).is_some());
         let facts: Vec<_> = window.facts.iter().take(6).map(|s| tool_ui_text(s, 160))
             .filter(|s| !s.trim().is_empty()).collect();
-        if !cut && facts.is_empty() { return old.is_some(); }
+        // What is still remembered matters only once something was left out.
+        if !cut { return old.is_some(); }
         let entry = Entry::Context(Divider { cut, facts });
         let changed = previous != Some(first) || old.as_ref() != Some(&entry);
         self.details.entry_shift(first, true);
@@ -72,7 +73,8 @@ impl Divider {
             let rule = "─".repeat(inner.saturating_sub(cells(&label)));
             lines.push(Line::from(vec![margin(), Span::styled(label, base().fg(MUTED)), Span::styled(rule, base().fg(theme::NEUTRAL))]));
         }
-        let facts = if self.facts.is_empty() { "sin datos".to_owned() } else { self.facts.join(" · ") };
+        if self.facts.is_empty() { return lines; }
+        let facts = self.facts.join(" · ");
         for row in last::wrap(&format!("Hechos fijados · {facts}"), inner) {
             lines.push(Line::from(vec![margin(), Span::styled(row, base().fg(LAVENDER))]));
         }
@@ -106,7 +108,7 @@ mod tests {
         log.show_history(&turns(n + 1));
         assert!(matches!(log.entries.get(1), Some(Entry::Context(_))), "one older turn is outside the estimate");
         let text = screen(&log);
-        assert!(text.contains("Fuera de contexto") && text.contains("Hechos fijados · sin datos"));
+        assert!(text.contains("Fuera de contexto") && !text.contains("Hechos fijados"), "nothing is said of facts nobody pinned");
         log.clear();
         assert!(screen(&log).is_empty());
     }

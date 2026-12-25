@@ -302,3 +302,14 @@ fn resolve_target_dir_never_escapes_project_on_dot_empty_or_duplicate_manifest_p
         );
     }
 }
+
+// Live test of 2026-12-25: a failed `npm test` was told as «verificación fallida: ℹ tests 3».
+#[test]
+fn the_counts_of_node_are_told_as_a_sentence_with_the_tests_that_failed() {
+    use super::run::told;
+    let failed = "✔ aplica el cupón (9.9ms)\n✖ envío gratis desde 30000 (15.1ms)\nℹ tests 3\nℹ suites 0\nℹ pass 2\nℹ fail 1\n✖ failing tests:\n✖ envío gratis desde 30000 (15.1ms)\n";
+    assert_eq!(told(failed, "ℹ tests 3"), "2 de 3 pruebas pasan; falla «envío gratis desde 30000»");
+    assert_eq!(told("ℹ tests 3\nℹ pass 3\nℹ fail 0\n", "ℹ tests 3"), "3 de 3 pruebas pasan");
+    assert_eq!(told("# tests 9\n# pass 4\n# fail 5\n", "# tests 9"), "4 de 9 pruebas pasan; fallan 5");
+    for own in ["test result: ok. 10 passed; 0 failed", ""] { assert_eq!(told("running 10 tests\n", own), own, "another runner's summary stays as it is"); }
+}

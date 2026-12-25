@@ -128,3 +128,23 @@ fn malformed_and_truncated_discovery_are_honest_and_budgeted() {
     assert!(super::super::super::block(&out.to_string(), "tool_results").len() <= 900);
     assert_eq!(out["state"], "partial");
 }
+
+// Chat review of 2026-12-25: with 132 projects in Engram the lookup failed 68 times out of 68, because only 50 were read.
+#[test]
+fn the_folder_is_found_among_more_projects_than_are_shown() {
+    let mut rows: Vec<_> = (0..131).map(|i| serde_json::json!({"name":format!("project-{i:03}"),"directories":[format!("/work/{i}")]})).collect();
+    rows.push(serde_json::json!({"name":"the-last-one","directories":["C:\\work\\mine"]}));
+    // Engram writes no folders for a project that has none.
+    rows[3]["directories"] = Value::Null;
+    for budget in [12000, 900] {
+        let out = discover(serde_json::json!({"projects":rows,"count":132}), Some("C:/work/mine"), budget);
+        assert_eq!(out["mapping"]["status"], "exact", "{out}");
+        assert_eq!((&out["mapping"]["project"], &out["keys"][0]), (&serde_json::json!("the-last-one"), &serde_json::json!("the-last-one")));
+        assert_eq!((&out["state"], &out["truncated"]), (&serde_json::json!("available"), &serde_json::json!(true)));
+        assert!(out["keys"].as_array().unwrap().len() <= 50);
+        assert!(super::super::super::block(&out.to_string(), "tool_results").len() <= budget);
+    }
+    // A list Engram did not send whole still proves nothing: another project could have the same folder.
+    let out = discover(serde_json::json!({"projects":rows,"count":140}), Some("C:/work/mine"), 12000);
+    assert_eq!((&out["state"], out["mapping"]["project"].is_null()), (&serde_json::json!("partial"), true));
+}

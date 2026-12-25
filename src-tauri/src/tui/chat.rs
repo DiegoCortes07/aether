@@ -1018,6 +1018,10 @@ impl Log {
 
     pub(super) fn push_diff(&mut self, diff: &str) {
         self.drop_draft();
+        // The user just said yes to this very diff on its card, which is still there.
+        let on_its_card = self.entries.iter().rev().find_map(|e| match e { Entry::Confirm { parts, .. } => Some(parts), _ => None })
+            .is_some_and(|parts| parts.iter().any(|part| part.text.trim() == diff.trim()));
+        if on_its_card { return; }
         self.push_clean(Entry::Diff(last::sanitize_head(diff, OUTPUT_CHARS)));
     }
 
@@ -1099,6 +1103,12 @@ impl Log {
         self.drop_draft();
         self.push_tool(tool, true, argument, None);
         if let Some(Entry::Tool { waiting: slot, .. }) = self.entries.back_mut() { *slot = Some(tool_ui_text(waiting, 40)); }
+    }
+
+    /// The model of the last answer before the entry `index`, when its engine reported one.
+    fn model_before(&self, index: usize) -> Option<&str> {
+        let before = (0..index).rev().find(|&at| matches!(self.entries.get(at), Some(Entry::Aether { is_final: true, .. })))?;
+        self.details.answer_meta.get(&before)?.model.as_deref()
     }
 
     /// Opens the activity whose calls are the entries `first..=last`, or closes it when it is open (Ctrl+O): where it
@@ -1330,17 +1340,18 @@ fn sanitize_mission_card(mut card: crate::aether::mission_card::MissionCard) -> 
     card
 }
 
-/// The labels of an answer's options as buttons show them (and as choosing one sends it). Which ones are offered is
+/// The options of an answer as choosing one sends them; a button shows the first `protocol::OPTION_CHARS` characters
+/// (`Entry::Options`). Which ones are offered is
 /// the engine's own rule, applied again to whatever arrives (`protocol::offered`: the first three of the list, none
 /// that says yes to a confirmation, no invisible characters); each is then the model's text cleaned like every text of
 /// the log (`last::sanitize`: no escape sequences, no control characters), on one line and cut with «…» at
-/// `protocol::OPTION_CHARS` characters. The engine already sends them so (`Reply::choices`); the screen does not rely
+/// `protocol::OPTION_SENT_CHARS` characters. The engine already sends them so (`Reply::choices`); the screen does not rely
 /// on it.
 fn option_labels(options: &[String]) -> Vec<String> {
     crate::aether::protocol::offered(options).iter()
         .map(|label| {
             let flat = last::sanitize(label).split_whitespace().collect::<Vec<_>>().join(" ");
-            super::commands::clip(&flat, crate::aether::protocol::OPTION_CHARS)
+            super::commands::clip(&flat, crate::aether::protocol::OPTION_SENT_CHARS)
         })
         .filter(|label| !label.is_empty())
         .collect()
@@ -1508,7 +1519,9 @@ fn said(mut lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
 fn signature(model: Option<&str>, width: usize) -> Line<'static> {
     let mut spans = vec![margin(), Span::styled(SIGNATURE, base().fg(LAVENDER).add_modifier(Modifier::BOLD))];
     let room = width.saturating_sub(2 * MARGIN + cells(SIGNATURE) + 2);
-    if let Some(model) = model.map(str::trim).filter(|model| !model.is_empty() && room >= HINT_MIN) {
+    // The provider the model is served by is in the model picker, not in every answer.
+    let model = model.map(|model| model.trim().rsplit('/').next().unwrap_or_default());
+    if let Some(model) = model.filter(|model| !model.is_empty() && room >= HINT_MIN) {
         spans.push(Span::styled(format!("  {}", tool_cell_clip(model, room)), base().fg(MUTED)));
     }
     Line::from(spans)
@@ -2004,6 +2017,24 @@ fn markdown_tracked(text: &str, inner: usize, paper: Paper, mut headings: Option
 /// every second would be laid out again and would break a selection.
 fn launch_parts(parts: &[ConfirmPart]) -> bool {
     parts.iter().any(|part| part.kind == PartKind::Prompt && part.label.starts_with("Tarea para "))
+}
+
+/// Rows of a check's output the chat shows.
+const CHECK_ROWS: usize = 12;
+
+/// The part of a check's output that says what happened, and how many lines were left out: neither the frames of a stack,
+/// nor the counts that are zero, nor a time.
+fn worth_reading(body: &str) -> (String, usize) {
+    fn noise(line: &str) -> bool {
+        let text = line.trim();
+        let count = text.trim_start_matches(['ℹ', '#', ' ']);
+        text.is_empty() || text.starts_with("at ") || text.starts_with("(file:") || text.starts_with("> ")
+            || count.starts_with("duration_ms") || (count.len() < text.len() && count.ends_with(" 0"))
+    }
+    let lines: Vec<&str> = body.lines().collect();
+    let kept: Vec<&str> = lines.iter().copied().filter(|line| !noise(line)).take(CHECK_ROWS).collect();
+    let left = lines.iter().filter(|line| !line.trim().is_empty()).count() - kept.len();
+    (kept.join("\n"), left)
 }
 
 /// What an open card says of itself at the right of its title.
@@ -2589,10 +2620,11 @@ impl Run {
     }
 
     /// The line in `width` cells after its mark, on the column of an answer's words. Closed: how many calls, what they
-    /// were about, how many sources, how long it took and how many calls failed. Open, over all of it: the same without
-    /// the subjects, which are there to be read, and with the effort. The time is the whole turn's when the engine
-    /// reported it, else that of its calls. Too narrow, the effort goes first, then the subjects, the time and the
-    /// sources; the count and the failures stay.
+    /// were about and how long it took; a call that failed is said only when the turn did too, for one the answer went on
+    /// without asks nothing of the user. Open, over all of it: how many sources and how many calls failed, without the
+    /// subjects, which are there to be read, and with the effort. The time is the whole turn's when the engine reported
+    /// it, else that of its calls. Too narrow, the effort goes first, then the subjects, the time and the sources; the
+    /// count and the failures stay.
     fn line(&self, width: usize, live_engine: bool) -> Line<'static> {
         let quiet = base().fg(MUTED);
         let some = |one: &str, many: &str, count: usize| if count == 1 { format!("1 {one}") } else { format!("{count} {many}") };
@@ -2605,7 +2637,10 @@ impl Run {
         let time = self.took.or(self.spent).map(|ms| (spent(ms), quiet, 3));
         let subjects = Some(self.subjects()).filter(|words| !self.open && !words.is_empty()).map(|words| (words, quiet, 2));
         let effort = self.effort.as_deref().map(str::trim).filter(|effort| self.open && !effort.is_empty()).map(|effort| (format!("esfuerzo {effort}"), quiet, 1));
-        let mut shown: Vec<(String, Style, u8)> = if self.open { [count, failed, sources, time, effort] } else { [count, subjects, sources, time, failed] }.into_iter().flatten().collect();
+        let mut shown: Vec<(String, Style, u8)> = if self.open { [count, failed, sources, time, effort] } else {
+            // With no call to count, the sources are all there is to open.
+            [count, subjects, sources.filter(|_| self.steps == 0), time, failed.filter(|_| self.broke)]
+        }.into_iter().flatten().collect();
         let wide = |parts: &[(String, Style, u8)]| parts.iter().map(|(words, ..)| cells(words)).sum::<usize>() + 3 * parts.len().saturating_sub(1);
         while wide(&shown) > width {
             let Some((at, _)) = shown.iter().enumerate().filter(|(_, (.., worth))| *worth > 0).min_by_key(|(_, (.., worth))| *worth) else { break };
@@ -2652,14 +2687,32 @@ fn focus_activity(line: &mut Line<'static>, width: usize) {
     if line.width() + cells(&key) + MARGIN <= width { line.spans.push(Span::styled(key, base().fg(MUTED))); }
 }
 
+/// What a call that waits for the user is about, in the user's words and never the tool's name nor a whole path: the
+/// agent it starts and the last folder of where, else only that folder.
+fn awaited(tool: &str, hint: &str) -> String {
+    let place = if hint.contains(['/', '\\']) { hint.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(hint) } else { hint };
+    let what = match tool {
+        "start_agent" | "dispatch_mission" => "nuevo agente",
+        "dispatch_pipeline" => "nuevos agentes",
+        "run_command" => "comprobación",
+        "edit_file" => "cambio",
+        _ => "",
+    };
+    match (what, place) {
+        ("", place) => place.to_owned(),
+        (what, "") => what.to_owned(),
+        (what, place) => format!("{what} en {place}"),
+    }
+}
+
 /// The row of a call that stopped at a question the user has not answered, in `width` cells after its mark: what it
-/// waits for first, in the colour of a question, then which call and what it acts on while they fit.
+/// waits for first, in the colour of a question, then what it is about while it fits.
 fn pending_line(waiting: &str, tool: &str, hint: &str, width: usize) -> Line<'static> {
     let mut chars = waiting.chars();
     let said: String = chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default();
     let said = tool_cell_clip(&said, width);
-    let what = if hint.is_empty() { tool.to_owned() } else { format!("{tool} {hint}") };
-    let room = width.saturating_sub(cells(&said) + 3);
+    let what = awaited(tool, hint);
+    let room = if what.is_empty() { 0 } else { width.saturating_sub(cells(&said) + 3) };
     let mut spans = vec![margin(), Span::styled("◆ ", base().fg(theme::AMBER)), Span::styled(said, base().fg(theme::AMBER))];
     if room >= HINT_MIN {
         spans.extend([Span::styled(" · ", base().fg(theme::FAINT)), Span::styled(tool_cell_clip(&what, room), base().fg(MUTED))]);
@@ -2726,7 +2779,8 @@ fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Li
         }
         Entry::Options { labels, pick } => {
             // Under the answer they belong to: indented like its words and as wide as they are.
-            let drawn = selector::draw(labels, *pick, inner.saturating_sub(INDENT).max(1), NIGHT);
+            let shown: Vec<String> = labels.iter().map(|label| super::commands::clip(label, crate::aether::protocol::OPTION_CHARS)).collect();
+            let drawn = selector::draw(&shown, *pick, inner.saturating_sub(INDENT).max(1), NIGHT);
             if *pick == Pick::Open {
                 hits.extend(drawn.hits.iter().map(|hit| selector::Hit { x: hit.x + MARGIN + INDENT, ..*hit }));
             }
@@ -2795,7 +2849,8 @@ fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Li
         Entry::Check { header, body, truncated } => {
             let mut lines: Vec<_> = last::wrap(header, inner).into_iter().map(|text| Line::from(vec![margin(), Span::styled(text, aether)])).collect();
             let width = inner.saturating_sub(INDENT).max(1);
-            for text in last::wrap(body, width).into_iter().chain(truncated.then(|| tool_cell_clip("[salida truncada]", width))) {
+            let (body, left) = worth_reading(body);
+            for text in last::wrap(&body, width).into_iter().chain((left > 0).then(|| tool_cell_clip(&format!("… {left} líneas de detalle más"), width))).chain(truncated.then(|| tool_cell_clip("[salida truncada]", width))) {
                 lines.push(Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(text, muted)]));
             }
             lines
@@ -3093,7 +3148,8 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
         if speaks(entry) {
             words |= content_rows > 0 && matches!(entry, Entry::Aether { .. });
             if answer {
-                model = model.or_else(|| meta.and_then(|meta| meta.model.clone()));
+                // The model is news only when it is not the one of the answer before.
+                model = model.or_else(|| meta.and_then(|meta| meta.model.clone())).filter(|model| log.model_before(index) != Some(model.as_str()));
                 newest |= Some(index) == newest_answer;
             }
             // An answer ends what it was the answer of: what AETHER says after it is signed again.

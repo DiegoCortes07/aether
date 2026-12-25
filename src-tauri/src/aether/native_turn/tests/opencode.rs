@@ -149,6 +149,20 @@ fn turn_rows(r: &Rig) -> Vec<(crate::persistence::AuditEntry, String)> {
     r.memory.audit_list_with_transport(20).into_iter().filter(|(e, _)| e.action_kind != "engine_settings").collect()
 }
 
+/// Live test of 2026-12-25: every turn after the first was drawn as out of context, though OpenCode had read them back.
+#[test]
+fn what_a_resumed_session_read_back_is_not_shown_as_left_out() {
+    let c = chat(|_| Value::Null, true);
+    let events = c.r.aether.console_events();
+    c.say("Keep the blue branch");
+    assert_eq!(c.say("Go on"), "opencode answer 2");
+    assert_eq!(c.history(1), "", "OpenCode already holds that exchange");
+    let window = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|e| match e { ConsoleMessage::Context(window) => Some(window), _ => None }).last().unwrap();
+    let key = crate::aether::history_window::turn_key;
+    assert!(window.turns.ends_with(&[key(true, "Keep the blue branch"), key(false, "opencode answer 1")]), "{:?}", window.turns);
+}
+
 #[test]
 fn opencode_keeps_its_session_across_turns_and_catches_up_after_another_provider() {
     let c = chat(|_| Value::Null, true);
@@ -456,4 +470,26 @@ fn live_opencode_refused_dispatch() {
     assert!(reply.contains("ruta completa"));
     assert!(cards(&r) == 0 && pending_op(&r).is_none());
     assert_eq!(r.final_says(), [reply]);
+}
+
+// Chat review of 2026-12-25 (#2762, #4133, #4254, #4465, #4493): the model wrote its answer, offered the options and then
+// wrote the answer again with a few words changed, and the chat got both.
+#[test]
+fn an_answer_written_again_after_its_options_is_said_once() {
+    use super::super::merge_presentation_answer as merge;
+    let first = "Hay dos ramas pendientes en este repositorio. La primera tiene conflictos con main en tres archivos y la segunda está lista para integrar sin tocar nada más.\n\n¿Cómo quieres seguir?";
+    let again = "Hay dos ramas pendientes en este repositorio: la primera tiene conflictos con main en tres archivos y la segunda está lista para integrar sin tocar nada más.\n\nDime cómo quieres seguir.";
+    assert_eq!(merge(first, again), again);
+    // Live test of 2026-12-25: the second one was a third shorter, with the same words.
+    let shorter = "Hay dos ramas pendientes en este repositorio: la primera tiene conflictos con main en tres archivos y la segunda está lista para integrar.";
+    assert_eq!(merge(first, shorter), shorter);
+    // The same test: after the whole answer, two lines that sent the user back to it.
+    let long = format!("{first}\n\nLos cambios de la segunda siguen sin publicar y nadie más trabaja en ella ahora mismo.");
+    assert_eq!(merge(&long, "Ya está lo importante arriba: la segunda rama está lista y la primera tiene conflictos."), long);
+    let news = "La carpeta de arriba tiene conflictos. ¿Los resuelvo?";
+    assert_eq!(merge(&long, news), format!("{long}\n\n{news}"), "a question is never dropped");
+    // What goes on from the answer, sums it up or only starts like it is not the answer again.
+    let more = "Hay dos ramas pendientes en este repositorio y conviene empezar por la segunda, porque desbloquea la publicación del instalador de Windows que espera desde ayer por la tarde.";
+    let summary = "Hay dos ramas pendientes en este repositorio: la primera tiene conflictos con main en tres archivos.";
+    for last in [more, summary] { assert_eq!(merge(first, last), format!("{first}\n\n{last}")); }
 }

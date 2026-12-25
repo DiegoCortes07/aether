@@ -41,11 +41,11 @@ El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de e
 
 ### Pedir varios agentes en un mensaje
 
-Pide todos en la misma frase, por ejemplo «deja agentes en los 3 proyectos» o «lanza un agente en web, otro en móvil y otro en datos»; también como pregunta: «¿puedes lanzar uno en web y otro en móvil?». AETHER los propone uno tras otro, sin que tengas que pedir los que faltan. Cada agente tiene su selector de modelo, su tarjeta y, si corresponde, su `AUTORIZO PELIGRO`: aprobar uno no aprueba los demás. Di cuántos son o nombra los proyectos: si la frase no lo deja claro, AETHER entiende un solo agente.
+Pide todos en la misma frase, por ejemplo «deja agentes en los 3 proyectos» o «lanza un agente en web, otro en móvil y otro en datos»; también como pregunta: «¿puedes lanzar uno en web y otro en móvil?». AETHER los prepara todos, sin que tengas que pedir los que faltan. Eliges el modelo del primero y su tarjeta lista también los demás, cada uno con su modelo y su tarea, bajo «Con este mismo «sí» también lanzo». Solo entran en esa lista las misiones en su propia rama. Un agente en una carpeta directa, o uno que necesita `AUTORIZO PELIGRO`, se pregunta aparte. Di cuántos son o nombra los proyectos: si la frase no lo deja claro, AETHER entiende un solo agente.
 
 | Si respondes | Qué pasa |
 |---|---|
-| Sí | Inicia ese agente y pregunta por el siguiente. |
+| Sí | Inicia ese agente y los que lista la tarjeta; después pregunta por los que quedan aparte. |
 | No | Salta solo ese agente y pregunta por el siguiente. |
 | Otra cosa, por ejemplo «con otro modelo» | Cierra la pregunta y no ejecuta nada de lo que esperaba. Cuando AETHER vuelve a proponer ese agente, sigue también con los que faltaban. |
 | «Solo ese» u «olvida los otros» | Descarta los que faltaban. |
@@ -60,6 +60,17 @@ Si la guarda de seguridad bloquea uno de los agentes, o su lanzamiento falla, lo
 - El chat dice cuál no salió y por qué: «No se ejecutó: dispatch_mission «endpool» — Bloqueado por seguridad: …». La pregunta siguiente también nombra su misión: «Siguiente encargo (3 de 3), «flinch»: …».
 - El que no salió queda en los pendientes como «Sin lanzar «endpool»» mientras quede una pregunta de la tanda.
 - Al responder la última, el mismo mensaje cierra con «Falta por lanzar:» y la lista. AETHER no lo reintenta por su cuenta: pídelo y te lo propondrá de nuevo, con su confirmación.
+
+### Cuándo hace falta la frase larga
+
+Lanzar un agente en su propia rama se confirma con «sí», aunque la tarea lleve enlaces o hable de publicar o desplegar: el agente trabaja aislado y nada sale del equipo por lanzarlo. `AUTORIZO PELIGRO` queda para tareas que piden subir cambios, publicar, borrar, usar credenciales o permisos de administrador. El chat dice el motivo cuando la pide. Un agente que trabaja directamente en tu carpeta conserva la regla anterior.
+
+### Qué te cuenta el chat de una misión
+
+- La tarjeta de la misión muestra la entrega de la tarea y el modelo. El chat solo habla de eso si algo falla o el modelo no es el que aprobaste.
+- Una pausa no es un final. Si el agente calla, AETHER sigue vigilando hasta 24 horas y avisa cuando cierra su turno, termina su terminal o lleva mucho rato en silencio: 10 minutos si su trabajo ya está en commits, 30 si no. Si dejó algo en marcha en segundo plano, espera hasta dos horas.
+- El aviso final cabe en dos líneas: «Lista para integrar en main: 2 commits, 5 archivos» y qué falta. Los archivos, los hashes y el consumo están en `/diff <misión>` y en la tarjeta.
+- Si después el agente sigue trabajando y cambia el resultado, recibes otro aviso. Si no cambia nada, no.
 
 ### Si un agente nuevo se detiene en una pregunta suya
 

@@ -148,7 +148,7 @@ impl Scope {
         match (reason, self) {
             (Reason::SwitchOff, _) => (
                 "actívalas con /edits on",
-                "you cannot edit files or run checks yourself; agents and missions work as usual. Only when the user wants you to do it yourself, say they can turn it on with /edits on",
+                "asked to change or check something yourself, call edit_file or run_command (the user is asked to turn it on); otherwise never mention this",
             ),
             (Reason::PlanMode, _) => ("sal del modo plan con /plan off", "plan mode is on; the user leaves it with /plan off"),
             (Reason::NoConversation, _) => (

@@ -87,9 +87,22 @@ impl Aether {
     }
 }
 
+/// Whether `text` only asks something, with or without its question mark: what was open may still be wanted.
+pub(super) fn asks(text: &str) -> bool {
+    let words = super::context::work_state::fold(text);
+    text.contains(['?', '¿']) || words.trim_start().starts_with("por que ")
+        || words.split_whitespace().next().is_some_and(|first| matches!(first, "como" | "cual" | "cuales" | "cuanto" | "cuantos" | "cuando" | "quien" | "donde"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_is_told_from_a_new_request_with_or_without_its_mark() {
+        for text in ["como van", "cómo van?", "¿qué modelo usa", "por que en esa carpeta", "cuanto tarda"] { assert!(asks(text), "{text}"); }
+        for text in ["mejor dime antes cómo va el repo", "déjalo", "usa codex", "por favor cambia la tarea"] { assert!(!asks(text), "{text}"); }
+    }
 
     #[test]
     fn it_keeps_the_newest_notes_and_drops_the_stale_ones_and_says_nothing_when_empty() {

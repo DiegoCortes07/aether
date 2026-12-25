@@ -144,13 +144,19 @@ pub(crate) fn task_rows(before: &[String], rows: &[String], task: &str) -> Vec<b
     marked
 }
 
+/// Characters of the end of a task that tell it as well as its start does: longer, as a task can end like another text.
+const END_CHARS: usize = 40;
+
 /// The rendered screen shows `task` in an input, where the screen `before` the typing did not: its start, wrapped or
-/// not, or the marker an input folds a long paste into.
+/// not, its end when the input only has room for its last rows (OpenCode's keeps the cursor in view: 2026-12-25, two
+/// long tasks typed and never sent), or the marker an input folds a long paste into.
 pub(crate) fn screen_shows(before: &[String], rows: &[String], task: &str) -> bool {
-    let start: String = bare(task).chars().take(24).collect();
+    let whole = bare(task);
+    let start: String = whole.chars().take(24).collect();
+    let end: String = whole.chars().skip(whole.chars().count().saturating_sub(END_CHARS)).collect();
     let joined: String = rows.iter().zip(task_rows(before, rows, task)).filter(|(_, mine)| *mine).map(|(row, _)| core(row)).collect();
     let old: std::collections::HashSet<&str> = before.iter().map(String::as_str).collect();
-    (!start.is_empty() && joined.contains(start.as_str()))
+    (!start.is_empty() && (joined.contains(start.as_str()) || (whole.chars().count() > END_CHARS && joined.contains(end.as_str()))))
         || rows.iter().filter(|row| !old.contains(row.as_str())).any(|row| { let b = bare(row); b.contains("[pasted") || b.contains("[paste#") })
 }
 

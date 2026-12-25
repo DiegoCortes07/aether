@@ -319,7 +319,7 @@ fn claude_ready_screen() -> Vec<String> {
     ].iter().map(|line| line.to_string()).collect()
 }
 
-const SENT_TO_GENTLE_SHELL: &str = "Ya le pasé la tarea al agente nuevo (gentle-shell). Texto enviado a la terminal; aún no hay prueba de ejecución o trabajo completado.";
+const SENT_TO_GENTLE_SHELL: &str = "Ya le pasé la tarea al agente nuevo (gentle-shell); aún no veo actividad suya.";
 
 fn said(r: &Rig, what: impl Fn(&str) -> bool) -> bool {
     r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Say { text, .. } if what(text)))

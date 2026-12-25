@@ -4353,13 +4353,12 @@ fn without_a_chat_effort_answers_in_the_chat_and_opens_no_picker() {
 }
 
 #[test]
-fn the_help_note_lists_effort_next_to_model() {
-    let frame = bare_chat_screen(command("zzz"));
-    // The note as its words: where a line of it wraps depends on the width the figure leaves the header.
-    let text = aether_note(&frame);
-    let model = text.find("/model").unwrap_or_else(|| panic!("model command is visible:\n{frame}"));
-    let effort = text.find("/effort <nivel>").unwrap_or_else(|| panic!("effort command and argument are visible:\n{frame}"));
-    assert!(model < effort && text[model..effort].contains("<nombre>"), "the model's argument precedes effort: {frame}");
+fn an_unknown_command_gets_the_one_it_looks_like_or_where_they_all_are() {
+    for (typed, said) in [("zzz", "Comando desconocido. Escribe / para ver los que hay."), ("modle", "Comando desconocido. ¿Querías /model? Escribe / para verlos todos.")] {
+        let frame = bare_chat_screen(command(typed));
+        // The note as its words: where a line of it wraps depends on the width the figure leaves the header.
+        assert!(aether_note(&frame).contains(said), "{typed}:\n{frame}");
+    }
 }
 
 // ---- T6 (S2, S6): bare `/effort` opens a picker modal, the text forms stay -----------------------------------------

@@ -123,7 +123,7 @@ impl Totals {
 
     /// Cached ÷ input in whole percent; `None` when no input was counted (there is no ratio, which is not 0 %).
     pub fn cache_hit_pct(&self) -> Option<u64> {
-        (self.input > 0).then(|| (self.cached as u128 * 100 / self.input as u128) as u64)
+        (self.input > 0).then(|| (self.cached as u128 * 100 / self.input as u128).min(100) as u64)
     }
 
     /// The cost as words: an exact figure, «al menos …» when some rows have no price, or `None` when none has one
@@ -245,7 +245,9 @@ impl Memory {
     #[cfg(test)]
     pub(super) fn usage_buffered(&self) -> usize { self.usage.lock().unwrap_or_else(|e| e.into_inner()).rows.len() }
 
-    /// Totals of `scope` for rows at or after `since_ms`.
+    /// Totals of `scope` for rows at or after `since_ms`. A row keeps the counts as its program wrote them, and Gentle
+    /// Shell, OpenCode and Antigravity write the cached part apart from the input: it is added here, so rows stored
+    /// before this was known read right too.
     pub fn usage_totals(&self, scope: &LedgerScope, since_ms: u64) -> Result<Totals, String> {
         let (filter, key): (&str, Option<String>) = match scope {
             LedgerScope::Global => ("?2 IS NULL", None),
@@ -254,7 +256,7 @@ impl Memory {
         };
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
-            &format!("SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(cached_input_tokens),0), COALESCE(SUM(output_tokens),0), \
+            &format!("SELECT COUNT(*), COALESCE(SUM(input_tokens + CASE WHEN source IN ('gentle_shell','opencode','agy') THEN cached_input_tokens ELSE 0 END),0), COALESCE(SUM(cached_input_tokens),0), COALESCE(SUM(output_tokens),0), \
                 COUNT(estimated_usd), SUM(estimated_usd) FROM usage_ledger WHERE ts_ms >= ?1 AND {filter}"),
             params![clamp(since_ms), key],
             |r| {

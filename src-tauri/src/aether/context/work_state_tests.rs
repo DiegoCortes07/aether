@@ -147,3 +147,27 @@ fn rendering_is_bounded_and_keeps_what_is_in_force_first() {
     let text = state.render(600);
     assert!(text.contains("Objective (user)") && text.contains("(more items omitted)"), "{text}");
 }
+
+#[test]
+fn the_objective_follows_the_users_last_order_and_nothing_else_moves_it() {
+    let objective = |rows: &[(i64, &str, &str)]| derive(rows).objective.map(|o| (o.text, o.source));
+    let first = (1, "user", "Quiero implementar autenticación con Firebase.");
+    // 2026-12-25: a chat about five projects kept the objective of its first message for days.
+    assert_eq!(objective(&[first, (3, "user", "ya, ahora deja un agente arreglando el scroll del chat. Que lo pruebe en la terminal.")]),
+        Some(("ya, ahora deja un agente arreglando el scroll del chat".into(), 3)));
+    assert_eq!(objective(&[first, (3, "user", "quiero que revises la documentacion de aether")]).unwrap().1, 3);
+    for (what, said) in [("a greeting", "hola aether, como vas"), ("a permission", "sí"), ("the phrase", "AUTORIZO PELIGRO"), ("a status question", "¿cómo van los agentes de aether?"),
+        ("an order to stop", "mata todos los agentes activos"), ("a word for an agent at work", "dile que use la documentación oficial"), ("a push to go on", "continua con los agentes que no enviaste"),
+        ("a short order", "haz las mejoras"), ("a hypothesis", "si pudieras, crea una app nueva quizás?")] {
+        assert_eq!(objective(&[first, (3, "user", said)]).unwrap().1, 1, "{what} is not a new objective: {said}");
+    }
+    // The first order of the message, not its last sentence.
+    assert_eq!(objective(&[(1, "user", "Arregla el menú de la página principal. Corrige también los iconos del pie de página.")]).unwrap().0, "Arregla el menú de la página principal");
+}
+
+#[test]
+fn a_choice_with_no_words_is_not_a_decision() {
+    for said in ["Usemos … porque sí.", "Decidimos usar «»."] {
+        assert!(derive(&[(1, "user", said)]).decisions.is_empty(), "{said}");
+    }
+}
