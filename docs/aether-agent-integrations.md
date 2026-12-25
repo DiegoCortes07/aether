@@ -1,6 +1,8 @@
-# Integrar el trabajo de los agentes en cada proyecto
+﻿# Integrar el trabajo de los agentes en cada proyecto
 
-Escribe **«Integra todo lo que hicieron TODOS los agentes en su respectivo proyecto en main»**. AETHER revisa tus proyectos y muestra **una tarjeta** con el orden, los repositorios, las ramas y las comprobaciones. Si prefieres limitar el alcance, nombra los proyectos y el orden en el chat.
+Para integrar el trabajo del proyecto actual, escribe **«mergea todos los cambios, déjalos en el main»**. AETHER usa solo ese proyecto si puede identificarlo sin ambigüedad y muestra **una tarjeta** con el repositorio, las ramas y las comprobaciones. Si hay varios proyectos posibles, nombra la carpeta del proyecto; AETHER no ampliará una petición ambigua a todos.
+
+Para integrar todos los proyectos de forma explícita, escribe **«Integra todo lo que hicieron TODOS los agentes en su respectivo proyecto en main»** o **«integra en todos los proyectos sus ramas para dejar todo en main»**. AETHER muestra **una tarjeta** con el orden, los repositorios, las ramas y las comprobaciones. Si prefieres otro alcance, nombra los proyectos y el orden en el chat.
 
 1. Revisa qué entrará en cada `main` y qué quedará fuera. Todavía no se ha fusionado nada.
 2. Escribe **sí** para autorizar solo ese plan o **no** para cancelarlo. Puedes tomarte el tiempo que necesites mientras siga abierta la pregunta. Una respuesta de voz no puede aprobar la integración.
@@ -17,7 +19,7 @@ El resultado distingue proyectos completos, parciales, omitidos y con errores. S
 
 ## Herramientas del chat
 
-`integrate_agent_projects` recibe **una** alternativa: `{"all_projects":true}` o `{"folders":["ruta absoluta de A","ruta absoluta de B"]}`. Una lista vacía, un parámetro desconocido o los dos alcances a la vez no autorizan nada. `agent_integration_status` no lleva argumentos y es de solo lectura.
+`integrate_agent_projects` recibe **una** alternativa: `{"all_projects":true}` solo tras una petición explícita de todos los proyectos, o `{"folders":["ruta absoluta de A","ruta absoluta de B"]}` para el alcance indicado. Una lista vacía, un parámetro desconocido o los dos alcances a la vez no autorizan nada. Si el proyecto actual no se identifica con claridad, pide que el usuario lo nombre; no uses `all_projects` como alternativa. `agent_integration_status` no lleva argumentos y es de solo lectura.
 
 Para esperar a que terminen agentes que siguen trabajando o recompilar después, consulta la [integración programada](aether-worktrees.md).
 

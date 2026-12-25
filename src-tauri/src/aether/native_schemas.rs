@@ -283,9 +283,9 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         ]),
         "worktrees_integrate_plan" => ("Plans an integration without changing anything.", &["folder"], integration()),
         "worktrees_integrate_apply" => ("Integrates the ready branches after the user confirms.", &["folder"], integration()),
-        "integrate_agent_projects" => ("One confirmed, ordered plan to verify and merge agent work into each local main. Use one of the two scopes.", &[], vec![
-            ("all_projects", flag("True only when asked for all projects; omit when listing folders.")),
-            ("folders", list(text("Absolute local Git project path."), "The requested projects in order. Omit when all_projects is true.")),
+        "integrate_agent_projects" => ("One confirmed, ordered plan to verify and merge agent work into local main branches. Use folders for the current or named projects; use all_projects only for an explicit request covering every project. If current scope is ambiguous, ask instead of widening it.", &[], vec![
+            ("all_projects", flag("True only when the user explicitly asked to integrate every project; never use for an unclear current-project request.")),
+            ("folders", list(text("Absolute local Git project path."), "The current or explicitly named projects in order. Omit only for an explicit all-projects request.")),
         ]),
         "agent_integration_status" => ("Current progress or last verified Git integration result in this chat.", &[], vec![]),
         "resolve_worktree_conflicts" => ("Launches an agent to resolve a branch's conflicts.", &["folder", "branch"], [vec![

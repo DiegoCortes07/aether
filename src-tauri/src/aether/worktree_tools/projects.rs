@@ -140,7 +140,7 @@ impl Aether {
     }
 }
 
-fn discover_projects(aether: &Aether) -> Vec<String> {
+pub(in crate::aether) fn discover_projects(aether: &Aether) -> Vec<String> {
     let mut candidates: BTreeSet<String> = aether.known_projects().into_iter().collect();
     candidates.extend(aether.missions.lock().unwrap().iter().map(|m| m.request.plan.repo.to_string_lossy().into_owned()));
     for root in aether.roots() {

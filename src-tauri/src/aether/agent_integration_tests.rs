@@ -198,9 +198,51 @@ fn assert_integrated(path: &Path) {
 
 #[test]
 fn one_yes_runs_the_ordered_verified_plan_while_the_chat_answers_and_keeps_the_report() {
-    for order in [ORDER, "deja todo en main en los repositorios"] {
+    for order in [ORDER, "deja todo en main en los repositorios", "integra en todos los proyectos sus ramas para dejar todo en main"] {
         assert_ordered_integration(order);
     }
+}
+
+#[test]
+fn plain_merge_all_changes_routes_to_the_only_unambiguous_project() {
+    let f = temp_repo();
+    let repo = project(&f, "current", success());
+    let h = harness(&[r#"{"say":"sin herramienta"}"#], &repo);
+    h.aether.attach();
+    let card = h.aether.say("mergea todos los cambios, dejalos en el main").unwrap().reply;
+    assert_eq!(cards(&h), 1, "{card}");
+    assert!(card.contains("current") && card.contains("main"), "{card}");
+    assert!(!repo.join("agent.txt").exists());
+    h.aether.say("no").unwrap();
+    let unknown = h.aether.say("mergea todos los cambios de current plus, dejalos en el main").unwrap().reply;
+    assert_eq!(cards(&h), 1, "{unknown}");
+}
+
+#[test]
+fn plain_merge_all_changes_asks_for_scope_when_projects_are_ambiguous() {
+    let f = temp_repo();
+    let _first = project(&f, "alpha", success());
+    let _second = project(&f, "beta", success());
+    let h = harness(&[r#"{"say":"sin herramienta"}"#], &f.root);
+    h.aether.attach();
+    let answer = h.aether.say("mergea todos los cambios, dejalos en el main").unwrap().reply;
+    assert_eq!(cards(&h), 0, "{answer}");
+    assert!(answer.contains("alpha") && answer.contains("beta"), "{answer}");
+    assert!(answer.contains("todos los proyectos") || answer.contains("nombre"), "{answer}");
+    assert!(h.aether.question_expires().is_none());
+}
+
+#[test]
+fn plain_merge_all_changes_honors_a_named_project_when_others_are_known() {
+    let f = temp_repo();
+    let alpha = project(&f, "alpha", success());
+    let beta = project(&f, "beta", success());
+    let h = harness(&[r#"{"say":"sin herramienta"}"#], &f.root);
+    h.aether.attach();
+    let card = h.aether.say("mergea todos los cambios de alpha, dejalos en el main").unwrap().reply;
+    assert_eq!(cards(&h), 1, "{card}");
+    assert!(card.contains("alpha") && !card.contains("beta"), "{card}");
+    assert!(!alpha.join("agent.txt").exists() && !beta.join("agent.txt").exists());
 }
 
 fn assert_ordered_integration(order: &str) {

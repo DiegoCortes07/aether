@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
 mod run;
+mod scope;
 pub(crate) mod worker;
 pub(super) use run::Tracker;
 pub(crate) use run::{Step, Stage};
@@ -74,6 +75,7 @@ fn all_agents_order(text: &str) -> bool {
             | "todo lo que hicieron todos los agentes en main"
             | "todo lo que hicieron los agentes en main"
             | "todo el trabajo de los agentes en main"
+            | "en todos los proyectos sus ramas para dejar todo en main"
             | "todo en main en los repositorios" | "todo en main en todos los repositorios"
             | "todo en main en todos los proyectos" | "todo en main en los repos"
             | "las ramas de todos los agentes en main")
@@ -81,10 +83,18 @@ fn all_agents_order(text: &str) -> bool {
 
 impl Aether {
     pub(super) fn agent_integration_chat(&self, user: &str) -> Option<String> {
-        let words = fold(user.trim().trim_matches(['¿', '?', '¡', '!', '.'])).split_whitespace().collect::<Vec<_>>().join(" ");
+        let words = fold(user.trim().trim_matches(['¿', '?', '¡', '!', '.'])).replace(',', " ").split_whitespace().collect::<Vec<_>>().join(" ");
         if all_agents_order(&words) {
             return Some(match self.propose_agent_integrations(None) {
                 ToolOutcome::Ask(message) | ToolOutcome::Result(message) => message,
+            });
+        }
+        if scope::current_project_order(&words) {
+            return Some(match scope::current_project(self, &words) {
+                Ok(folder) => match self.propose_agent_integrations(Some(&[folder])) {
+                    ToolOutcome::Ask(message) | ToolOutcome::Result(message) => message,
+                },
+                Err(message) => message,
             });
         }
         let specific = matches!(words.as_str(),
