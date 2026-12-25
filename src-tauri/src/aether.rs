@@ -3015,9 +3015,12 @@ impl Aether {
         self.state("escuchando");
         // An unrelated reply can close a pending confirmation; it must still take the ordinary route. A message with images
         // goes to the model, which alone can see them: no local answer takes it.
-        let standalone = !voice && total <= limit && saved_options.as_ref().is_none_or(Vec::is_empty)
+        // A link next to a local attachment isn't a standalone public request, even if the
+        // attachment could not be decoded. The same restriction applies to model tool calls.
+        let typed_lookup = !voice && paths.is_empty() && attached.is_empty() && total <= limit;
+        let standalone = typed_lookup && saved_options.as_ref().is_none_or(Vec::is_empty)
             && self.pending.lock().unwrap().is_none() && self.backlog.lock().unwrap().is_none()
-            && self.thread.continuation(key.as_ref()).is_none() && attached.is_empty();
+            && self.thread.continuation(key.as_ref()).is_none();
         let allow_research_number = saved_options.as_ref().is_none_or(Vec::is_empty);
         // «Abre spotify»: spoken or typed, when nothing else waits for these words. It only opens a card.
         let desktop = total <= limit && attached.is_empty() && saved_options.as_ref().is_none_or(Vec::is_empty) && self.pending.lock().unwrap().is_none();
@@ -3044,7 +3047,7 @@ impl Aether {
             ).inspect_err(|_| self.state("reposo"))?,
             (None, quick_answers::Outcome::LocalQuestion) => self.think(&effective_user, limit, &history, session_id, &engine, None, None, text)?,
             (None, quick_answers::Outcome::NotApplicable) => {
-                let local_question = (!voice).then(|| {
+                let local_question = typed_lookup.then(|| {
                     // A notice draft is a single action. Its payload must not become a search or a backlog.
                     if standalone && !self.plan_mode() {
                         if let Some(reply) = self.action_from_notice(text) { return Some(reply); }
@@ -3052,12 +3055,10 @@ impl Aether {
                     self.propose_web_research_followup(text.trim(), &engine, allow_research_number)
                         .or_else(|| {
                             // «Búscalo»: the topic is in the chat. With an attachment, «it» is what came with the message.
-                            if attached.is_empty() && total <= limit {
-                                match self.propose_from_chat(text.trim(), &history, &engine, allow_research_number) {
-                                    research::FromChat::Reply(reply) => return Some(reply),
-                                    research::FromChat::Ordinary => return None,
-                                    research::FromChat::NotAReference => {}
-                                }
+                            match self.propose_from_chat(text.trim(), &history, &engine, allow_research_number) {
+                                research::FromChat::Reply(reply) => return Some(reply),
+                                research::FromChat::Ordinary => return None,
+                                research::FromChat::NotAReference => {}
                             }
                             // Implicit lookups must not displace an attachment, a choice or work in progress.
                             let query = research::topic(text.trim()).or_else(|| {
@@ -3094,7 +3095,7 @@ impl Aether {
                             } else if let Some(prompt) = local.then(|| self.status_prompt(&user, session_id, &engine)).flatten() {
                                 self.synthesize_status(&prompt, &engine, save_transcript).inspect_err(|_| self.state("reposo"))?
                             } else {
-                                self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), (!voice).then_some(text.trim()), text)?
+                                self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), typed_lookup.then_some(text.trim()), text)?
                             }
                         }
                         Err(why) => self.finish_turn(&why, save_transcript),

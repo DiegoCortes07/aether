@@ -252,6 +252,17 @@ fn web_research_intent_handles_colloquial_requests_without_rigid_wrappers() {
 }
 
 #[test]
+fn web_research_does_not_send_a_public_question_with_a_local_attachment() {
+    let r = rig(&[INTENT, r#"{"say":"Sin búsqueda."}"#], none());
+    let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+    let reply = r.aether.say_with_images("revisa si existe una hackaton aqui: https://fly.io/",
+        &["missing-test-image.png".into()], false, None, None).unwrap().reply;
+    assert!(reply.contains("Sin búsqueda."), "{reply}");
+    assert!(r.aether.question_expires().is_none() && calls.lock().unwrap().is_empty());
+    assert!(!r.prompts()[0].contains(research::INTENT_CATALOGUE));
+}
+
+#[test]
 fn web_research_natural_public_existence_requests_with_or_without_a_link_use_typed_confirmation() {
     for (request, expected_query) in [
         ("revisa si existe una hackaton aqui: https://fly.io/", "hackaton fly.io"),
