@@ -3,7 +3,7 @@
 //! instead of asking the user to look. Every command goes through the workspace `Runner`: no shell, a time limit,
 //! capped output and git's code-running settings (hooks, fsmonitor) pinned off. Output is masked and reaches the model
 //! as untrusted data.
-use super::{Aether, Call, ToolOutcome, projects};
+use super::{Aether, Call, Op, ToolOutcome, projects};
 use super::workspace::Runner;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -353,7 +353,9 @@ impl Aether {
     pub(super) fn git_status_tool(&self, call: &Call, budget: usize) -> ToolOutcome {
         const TOOL: &str = "git_status";
         self.state("investigando");
-        let dir = match self.git_folder(call) { Ok(d) => d, Err(why) => return self.refuse(TOOL, &why) };
+        let access = match self.git_read_access(&call.text("folder")) { Ok(a) => a, Err(why) => return self.refuse(TOOL, &why) };
+        let args = ["status".into(), "--porcelain=v1".into(), "--branch".into()];
+        let dir = match self.read_or_ask(access, TOOL, &args, budget) { Ok(d) => d, Err(reply) => return reply };
         let fetch = call.args.get("fetch").and_then(Value::as_bool).unwrap_or(false);
         let mut value = status(&*self.runner, &dir, fetch, &self.stop);
         // "Unavailable" is either git not answering or a folder with no repository in it: only the second is said so.
@@ -371,13 +373,14 @@ impl Aether {
     pub(super) fn git_tool(&self, call: &Call, budget: usize) -> ToolOutcome {
         const TOOL: &str = "git";
         self.state("investigando");
-        let dir = match self.git_folder(call) { Ok(d) => d, Err(why) => return self.refuse(TOOL, &why) };
+        let access = match self.git_read_access(&call.text("folder")) { Ok(a) => a, Err(why) => return self.refuse(TOOL, &why) };
         let Some(list) = call.args.get("args").and_then(Value::as_array) else { return self.refuse(TOOL, "falta «args»: la lista de argumentos, empezando por el subcomando (p. ej. [\"log\",\"--oneline\",\"-n\",\"20\"])") };
         let Some(args) = list.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<Vec<String>>>() else { return self.refuse(TOOL, "«args» debe ser una lista de textos") };
         let Some((sub, rest)) = args.split_first() else { return self.refuse(TOOL, "falta el subcomando de git") };
         let full = match read_only_args(sub, rest) { Ok(f) => f, Err(why) => return self.refuse(TOOL, &why) };
         let shown = crate::assistant::clean(&format!("git {}", args.join(" ")), 200);
         if self.stop.load(Ordering::SeqCst) { return self.refuse(TOOL, "cancelado"); }
+        let dir = match self.read_or_ask(access, TOOL, &args, budget) { Ok(d) => d, Err(reply) => return reply };
         match self.runner.run("git", &full, &dir) {
             Ok((code, out)) if code != 0 && not_a_repository(&out) => {
                 self.emit(super::AetherEvent::Tool { tool: TOOL.into(), ok: false, summary: "la carpeta no es un repositorio git".into() });
@@ -421,3 +424,5 @@ pub(super) mod publish;
 
 #[cfg(test)]
 mod tests;
+
+mod worktree;
