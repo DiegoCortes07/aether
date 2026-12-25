@@ -55,6 +55,21 @@ fn linked_worktree_requires_reciprocal_git_pointer_and_authorized_repo_anchor() 
 }
 
 #[test]
+fn worktree_read_preserves_checkout_line_endings_when_git_rechecks_a_clean_file() {
+    let fixture = WorktreeScratch::new("line-endings");
+    // Force an actual comparison, not an index stat-cache hit. Git for Windows
+    // can check out CRLF via the system config even in a repository with LF blobs.
+    let file = std::fs::File::options().write(true).open(fixture.linked.join("README.md")).unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+    drop(file);
+    let args = ["status", "--porcelain=v1", "--branch"];
+    let normal = git(&fixture.linked, &["--no-optional-locks", "status", "--porcelain=v1", "--branch"]);
+    assert_eq!(normal, "## feature");
+    let out = worktree::run_worktree_read(&SystemRunner, &fixture.linked, &fixture.repo, &args).unwrap();
+    assert_eq!(out["output"].as_str().unwrap().trim(), normal);
+}
+
+#[test]
 fn confirmed_worktree_git_status_is_local_and_refuses_configured_filters() {
     let fixture = WorktreeScratch::new("status");
     let out = worktree::run_worktree_read(&SystemRunner, &fixture.linked, &fixture.repo, &["status", "--porcelain=v1", "--branch"]).unwrap();

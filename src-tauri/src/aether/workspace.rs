@@ -124,6 +124,9 @@ fn null_device() -> &'static str { if cfg!(windows) { "NUL" } else { "/dev/null"
 /// The real thing: no shell, no console window, a time limit, git's code-running settings pinned off.
 pub struct SystemRunner;
 
+// Only this fixed, non-recursive query may see the normal checkout setting.
+const CHECKOUT_EOL: [&str; 4] = ["config", "--no-includes", "--get", "core.autocrlf"];
+
 impl Runner for SystemRunner {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec(program, args, cwd, false, None) }
 
@@ -144,6 +147,24 @@ impl SystemRunner {
     }
 
     fn exec_readonly_git(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+        // An LF blob checked out as CRLF by Git for Windows otherwise looks
+        // modified whenever the index must actually re-read the file. Carry
+        // over this one typed setting, never a filter, hook or include.
+        if args.iter().any(|s| matches!(s.as_str(), "status" | "diff" | "ls-files" | "blame")) {
+            let query = CHECKOUT_EOL.map(str::to_owned);
+            if let Ok((0, value)) = self.exec_up_to(256, "git", &query, cwd, false, None, true) {
+                let mode = match value.trim().to_ascii_lowercase().as_str() {
+                    "true" | "yes" | "on" | "1" => Some("true"),
+                    "input" => Some("input"),
+                    _ => None,
+                };
+                if let Some(mode) = mode {
+                    let mut adjusted = vec!["-c".to_owned(), format!("core.autocrlf={mode}")];
+                    adjusted.extend_from_slice(args);
+                    return self.exec_up_to(OUTPUT_LIMIT, "git", &adjusted, cwd, false, None, true);
+                }
+            }
+        }
         self.exec_up_to(OUTPUT_LIMIT, "git", args, cwd, false, None, true)
     }
 
@@ -158,9 +179,11 @@ impl SystemRunner {
         pin_git_env(&mut cmd);
         if readonly_git {
             cmd.env_remove("GIT_CONFIG_PARAMETERS").env_remove("GIT_CONFIG").env("GIT_ALLOW_PROTOCOL", "")
-                .env("GIT_CONFIG_GLOBAL", null_device()).env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_OPTIONAL_LOCKS", "0").env("GIT_PAGER", "cat").env("PAGER", "cat")
                 .env("GIT_TERMINAL_PROMPT", "0").env("GIT_ATTR_NOSYSTEM", "1");
+            if args != CHECKOUT_EOL {
+                cmd.env("GIT_CONFIG_GLOBAL", null_device()).env("GIT_CONFIG_NOSYSTEM", "1");
+            }
         }
         if gh_env { cmd.env_remove("GH_REPO").env_remove("GH_HOST"); }
         #[cfg(windows)]
