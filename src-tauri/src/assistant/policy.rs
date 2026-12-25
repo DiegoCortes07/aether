@@ -423,6 +423,15 @@ pub fn danger(text: &str) -> Danger { classify(text, true) }
 /// the credentials-plus-send refusal and every other tier are shared with `danger`.
 pub fn content_danger(text: &str) -> Danger { classify(text, false) }
 
+/// Commands that publish or deploy and have no more than the plain word to be told by, as whole words.
+const PUBLISH_COMMANDS: &[&str] = &[
+    "yarn publish", "pnpm publish", "pnpm r publish", "npm run publish", "bun publish", "poetry publish", "uv publish", "vsce publish", "wrangler publish",
+    "gradle publish", "gradlew publish", "mvn deploy",
+    "firebase deploy", "vercel deploy", "netlify deploy", "wrangler deploy", "fly deploy", "flyctl deploy", "serverless deploy", "sls deploy", "cdk deploy",
+    "sam deploy", "gcloud app deploy", "gcloud run deploy", "gcloud functions deploy", "supabase functions deploy", "npm run deploy", "yarn run deploy",
+    "pnpm run deploy", "bun run deploy", "yarn deploy", "pnpm deploy", "make deploy",
+];
+
 /// What only talks about the network: a link to read, or the plain word for publishing a page or a product.
 const NETWORK_MENTIONS: &[&str] = &["://", "deploy", "despliega", "desplegar", "publish", "publicar", "publica"];
 
@@ -442,7 +451,10 @@ const NETWORK_WHY: &str = "envía o descarga cosas por la red o publica cambios"
 /// Whether `text` names something that goes over the network, leaving out the listed ways of saying it.
 fn network_named(text: &str, except: &[&str]) -> bool {
     let (lower, left) = (fold(text), |list: &[&'static str]| list.iter().copied().filter(|w| !except.contains(w)).collect::<Vec<_>>());
-    any_phrase(&lower, &left(NETWORK_PHRASES)) || any_word(&words(&lower), &left(NETWORK_WORDS))
+    let ws = words(&lower);
+    let said = format!(" {} ", ws.join(" "));
+    any_phrase(&lower, &left(NETWORK_PHRASES)) || any_word(&ws, &left(NETWORK_WORDS))
+        || PUBLISH_COMMANDS.iter().any(|command| said.contains(&format!(" {command} ")))
 }
 
 /// The one classifier behind `danger` (`typed`) and `content_danger` (not `typed`).
