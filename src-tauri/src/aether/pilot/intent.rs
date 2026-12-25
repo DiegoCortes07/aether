@@ -48,7 +48,10 @@ const TELL: &[&str] = &[
 ];
 /// «Entra a whatsapp», «ve a youtube».
 const GO: &[&str] = &["entra", "entres", "entrar", "ve", "vayas", "ir", "anda"];
+/// Looking for something is the chat's own work, on the web too («búscame a Ana en LinkedIn»): only in a browser the user names
+/// is it theirs.
 const FIND: &[&str] = &["busca", "buscame", "busques", "buscar"];
+const BROWSERS: &[&str] = &["chrome", "edge", "firefox", "brave", "opera"];
 const ACTIONS: &[&str] = &["haz", "hagas", "entra", "entres", "entrar", "busca", "busques", "buscar", "ve", "vayas", "instala", "instales", "cambia", "cambies", "ordena", "ordenes", "arrastra", "copia"];
 const ARTICLES: &[&str] = &["el", "la", "los", "las", "mi", "un", "una", "the"];
 /// What may come after the name of a program: another thing to do with it.
@@ -76,6 +79,8 @@ const MAKING: &[&str] = &[
     "commit", "commits", "repo", "repositorio", "rama", "branch", "pr", "issue", "headless", "playwright", "selenium", "cypress", "puppeteer", "rust", "python", "javascript", "typescript", "react", "css", "html",
     "cuando", "automatico", "automatica", "automaticamente",
 ];
+/// What Aether's own orders are about, anywhere in the name and whatever is installed: «lanza un agente en notas».
+const OURS: &[&str] = &["agente", "agentes", "mision", "misiones", "worktree", "worktrees", "sesion", "sesiones", "conversacion", "conversaciones", "terminal", "terminales", "proyecto", "proyectos", "archivo", "archivos", "logs", "radar"];
 /// Aether opens these itself, or never operates them.
 const ITS_OWN: &[&str] = &["aether", "claude", "codex", "opencode", "agy", "antigravity", "gentle", "gentle shell", "terminal", "powershell", "cmd", "consola", "wsl", "bash", "git", "node", "python"];
 
@@ -120,17 +125,17 @@ fn opens(words: &[&str], installed: &dyn Fn(&str) -> bool) -> Option<bool> {
     (1..=name.len().min(5)).rev().find_map(|n| {
         let what = name[..n].join(" ");
         let what = what.as_str();
-        if name.get(n).is_some_and(|next| !JOINERS.contains(next)) || ITS_OWN.contains(&what) { return None; }
+        if name.get(n).is_some_and(|next| !JOINERS.contains(next)) || ITS_OWN.contains(&what) || name[..n].iter().any(|w| OURS.contains(w)) { return None; }
         if EVERYDAY.contains(&what) { return Some(!COMMON.contains(&what)); }
         (what.chars().count() >= 3 && !PARTS.contains(&what) && installed(what)).then_some(false)
     })
 }
 
-/// Whether the message names an everyday program as the place where to do it: «por whatsapp», «en word».
-fn in_a_program(words: &[&str]) -> bool {
+/// Whether the message names one of these programs as the place where to do it: «por whatsapp», «en word».
+fn in_one_of(programs: &[&str], words: &[&str]) -> bool {
     (0..words.len()).any(|at| matches!(words[at], "en" | "por" | "desde" | "a") && {
         let name = match &words[at + 1..] { [first, rest @ ..] if ARTICLES.contains(first) => rest, words => words };
-        starts_any(name, EVERYDAY) > 0
+        starts_any(name, programs) > 0
     })
 }
 
@@ -176,7 +181,7 @@ pub(super) fn of(text: &str, installed: &dyn Fn(&str) -> bool) -> Option<Wish> {
     let orders = order(first);
     let here = (0..words.len()).any(|at| starts(&words[at..], "en mi") > 0 && words.get(at + 2).is_some_and(|w| MACHINE.contains(w) || *w == "pantalla") && words.get(at + 3) != Some(&"de"));
     if orders && with_the_computer(words) { return Some(Wish::Do { sure: true }); }
-    (orders && here || GO.contains(&first) && goes_into(&words[1..]) || (TELL.contains(&first) || FIND.contains(&first)) && in_a_program(&words[1..])).then_some(Wish::Do { sure: false })
+    (orders && here || GO.contains(&first) && goes_into(&words[1..]) || TELL.contains(&first) && in_one_of(EVERYDAY, &words[1..]) || FIND.contains(&first) && in_one_of(BROWSERS, &words[1..])).then_some(Wish::Do { sure: false })
 }
 
 #[cfg(test)]
@@ -209,6 +214,23 @@ mod tests {
         for text in ["abre spotify", "cierra whatsapp", "usa el mouse para cerrar esa ventana", "haz clic en aceptar", "haz clic en el boton aceptar", "entra a mi correo con computer use"] { assert_eq!(wish(text), Some(Wish::Do { sure: true }), "{text}"); }
         for text in ["mandale un mensaje a Ana por WhatsApp", "pon musica en spotify", "entra a youtube", "abre el navegador y prueba el login", "abre la calculadora y cambia el color de los numeros", "abre la grabadora", "abre visual studio code",
             "haz clic en la fila y que el evento llegue al backend"] { assert_eq!(wish(text), Some(Wish::Do { sure: false }), "{text}"); }
+    }
+
+    /// Whatever this computer has installed.
+    #[test]
+    fn what_aether_opens_itself_is_never_a_program() {
+        for text in [
+            "lanza un agente", "lanza 3 agentes, uno en A, otro en B y otro en C", "lanza un agente en notas", "inicia un agente que investigue el manual", "cierra el agente de app-web y el de app-movil", "lanza una misión con gentle shell",
+            "inicia un worktree y un agente", "cierra las sesiones de los usuarios inactivos", "abre una conversación", "abre los logs en 3 terminales", "abre otro archivo", "abre Radar",
+        ] { assert_eq!(of(text, &|_| true), None, "{text}"); }
+    }
+
+    #[test]
+    fn a_search_on_the_web_stays_in_the_chat() {
+        for text in [
+            "búscame a Ana Pérez en LinkedIn", "¿puedes buscarme en LinkedIn a Ana Pérez?", "busca en internet el clima de Lima", "quiero salir a internet y ver quién es Ana Pérez", "mira en Google qué es Rust",
+            "busca en youtube un curso de rust", "averigua en la web sobre Ana Pérez", "busca en facebook la pagina del municipio",
+        ] { assert_eq!(wish(text), None, "{text}"); }
     }
 
     #[test]
