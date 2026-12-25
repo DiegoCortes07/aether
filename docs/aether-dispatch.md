@@ -55,6 +55,12 @@ Si una pregunta vence, no se inicia nada: vuelve a pedirlo y AETHER retoma lo qu
 
 Si algo del pedido queda sin hacer, la respuesta lo nombra: «Quedó pendiente: … (van 1 de 3; faltan: …)».
 
+Si la guarda de seguridad bloquea uno de los agentes, o su lanzamiento falla, los demás siguen adelante:
+
+- El chat dice cuál no salió y por qué: «No se ejecutó: dispatch_mission «endpool» — Bloqueado por seguridad: …». La pregunta siguiente también nombra su misión: «Siguiente encargo (3 de 3), «flinch»: …».
+- El que no salió queda en los pendientes como «Sin lanzar «endpool»» mientras quede una pregunta de la tanda.
+- Al responder la última, el mismo mensaje cierra con «Falta por lanzar:» y la lista. AETHER no lo reintenta por su cuenta: pídelo y te lo propondrá de nuevo, con su confirmación.
+
 ### Si un agente nuevo se detiene en una pregunta suya
 
 Algunos programas preguntan algo antes de empezar. Por ejemplo, Codex pide revisar sus hooks cuando cambian. AETHER lo avisa una vez en el chat, con el nombre del agente y la pregunta, y no la responde por ti. Contéstala en la terminal de ese agente y AETHER le pasa la tarea; espera hasta diez minutos. Mientras tanto el agente figura como a la espera de tu respuesta y no recibe los mensajes que envíes a todos. Tampoco los recibe un agente que te dejó una pregunta en su chat: el mensaje sería la respuesta.
