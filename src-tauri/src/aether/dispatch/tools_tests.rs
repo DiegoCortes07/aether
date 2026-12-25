@@ -2096,6 +2096,12 @@ fn hosted_agent_without_telemetry_is_addressable_but_cannot_bypass_owner_guard()
 #[test]
 fn native_host_owned_agent_receives_chat_message_without_feed_after_confirmation() {
     let r = rig();
+    *r.host.screen.lock().unwrap() = Some(vec!["›".into()]);
+    *r.host.on_write.lock().unwrap() = Some(Box::new(|host, bytes| {
+        let mut screen = host.screen.lock().unwrap();
+        if bytes == b"\r" { screen.as_mut().unwrap().push("›".into()); }
+        else { *screen = Some(vec![format!("› {}", String::from_utf8_lossy(bytes))]); }
+    }));
     let session = SessionInfo { id: "native".into(), program: "codex".into(), title: "task".into(),
         cwd: r.repo(), linked_session_id: None, started_ms: 1, alive: true, exit_code: None,
         idle_ms: None, agents: vec![crate::terminal::protocol::native_launch_run("native", "codex", &r.repo(), 1).unwrap()] };
