@@ -202,6 +202,7 @@ pub fn windows(monitors: &[Monitor]) -> Vec<Window> {
 
 /// The window with the keyboard, by its handle alone: cheap enough to ask between two letters.
 pub fn front() -> isize { unsafe { GetForegroundWindow() as isize } }
+pub fn process_of(hwnd: isize) -> String { program(application_of(hwnd as HWND)).0 }
 
 pub fn foreground(monitors: &[Monitor]) -> Option<Window> {
     let hwnd = unsafe { GetForegroundWindow() };

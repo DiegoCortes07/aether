@@ -218,7 +218,11 @@ impl Session {
     pub(super) fn halt(&self) -> bool {
         let guest = self.has_guest();
         self.bell.stops.fetch_add(1, Ordering::SeqCst);
-        if !self.working() { return guest; }
+        if !self.working() {
+            // Whoever is let in next does not wait for a «sigue» nobody would think of.
+            self.resume();
+            return guest;
+        }
         self.control().stop(Stop::Halted);
         self.body.abandon();
         true

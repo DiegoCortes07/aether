@@ -248,8 +248,9 @@ mod tests {
 
     #[test]
     fn any_stop_puts_an_agent_out_even_while_its_model_only_thinks() {
-        let stops: [(&str, fn(&Session)); 3] = [
+        let stops: [(&str, fn(&Session)); 4] = [
             ("the command", |s| assert!(s.halt(), "there was somebody to stop")),
+            ("a pause, and then the command", |s| { s.pause(); assert!(s.halt() && !s.control().paused()); }),
             ("the keys", |s| s.bell().hear(aether_desktop::Signal::Halt)),
             ("the keys, and then a task of the user's own", |s| { s.bell().hear(aether_desktop::Signal::Halt); s.rearm(); }),
         ];

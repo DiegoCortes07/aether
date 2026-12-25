@@ -60,6 +60,15 @@ const EVERYDAY: &[&str] = &[
     "word", "excel", "powerpoint", "chrome", "edge", "firefox", "brave", "opera", "paint", "calculadora", "bloc de notas", "notepad", "steam", "photoshop", "canva", "figma", "obs", "vlc",
     "explorador de archivos", "configuracion de windows", "navegador",
 ];
+/// Those of them that are also a part of what a developer writes, or something to try it in: «abre el navegador y prueba el
+/// login». They get a card also after a task.
+const COMMON: &[&str] = &["navegador", "calculadora", "word", "edge", "zoom", "teams", "opera"];
+/// Parts of any program, although the Start menu finds something for each: «panel» is the Control Panel. `installed` is not
+/// asked about them.
+const PARTS: &[&str] = &[
+    "panel", "editor", "monitor", "chat", "cliente", "code", "ajustes", "configuracion", "menu", "ventana", "proyecto", "archivo", "archivos", "carpeta", "documentacion", "log", "logs", "notas", "servidor", "sesion", "vista",
+    "pagina", "pantalla", "modo", "tarjeta", "formulario", "tabla", "lista", "web", "app", "aplicacion", "herramientas", "opciones", "ayuda", "inicio", "administrador", "visor", "consulta", "conexion",
+];
 /// A message with one of these is about a program somebody writes, or about something that has to happen by itself.
 const MAKING: &[&str] = &[
     "bug", "bot", "boton", "icono", "componente", "modal", "footer", "header", "funcion", "metodo", "clase", "codigo", "script", "scripts", "macro", "lector", "libreria", "modulo", "test", "tests", "e2e", "mock",
@@ -104,14 +113,16 @@ fn with_the_computer(words: &[&str]) -> bool {
     (1..words.len()).any(|at| WITH.contains(&words[at]) && machine(&words[at + 1..], words[at] == "con").is_some_and(|end| essence(&words[at + 1 + end..]).is_empty()))
 }
 
-/// The program an order opens: the longest name that exists and that ends where the order goes on to something else.
-fn opens(words: &[&str], installed: &dyn Fn(&str) -> bool) -> bool {
+/// The program an order opens: the longest name that exists and that ends where the order goes on to something else. Whether
+/// that name can be nothing else: the Start menu finds a program for many an ordinary word.
+fn opens(words: &[&str], installed: &dyn Fn(&str) -> bool) -> Option<bool> {
     let name = match words { [first, rest @ ..] if ARTICLES.contains(first) => rest, words => words };
-    (1..=name.len().min(5)).rev().any(|n| {
+    (1..=name.len().min(5)).rev().find_map(|n| {
         let what = name[..n].join(" ");
-        name.get(n).is_none_or(|next| JOINERS.contains(next))
-            && !ITS_OWN.contains(&what.as_str())
-            && (EVERYDAY.contains(&what.as_str()) || what.chars().count() >= 3 && installed(&what))
+        let what = what.as_str();
+        if name.get(n).is_some_and(|next| !JOINERS.contains(next)) || ITS_OWN.contains(&what) { return None; }
+        if EVERYDAY.contains(&what) { return Some(!COMMON.contains(&what)); }
+        (what.chars().count() >= 3 && !PARTS.contains(&what) && installed(what)).then_some(false)
     })
 }
 
@@ -142,7 +153,8 @@ pub(super) fn of(text: &str, installed: &dyn Fn(&str) -> bool) -> Option<Wish> {
     let first = words[0];
     // «Usar el mouse en la tabla rompe el scroll»: an infinitive is an order only after a «quiero» or a «puedes».
     if words.len() == all.len() && ["ar", "er", "ir", "arme", "irme", "arle", "irle", "erle"].iter().any(|end| first.ends_with(end)) { return None; }
-    let making = words.iter().any(|w| MAKING.contains(w)) || words.windows(2).any(|w| w[0] == "al" && w[1].len() >= 6 && ["ar", "er", "ir", "arse", "erse", "irse"].iter().any(|end| w[1].ends_with(end)));
+    let about_code = |w: &&str| MAKING.contains(w);
+    let making = words.iter().any(about_code) || words.windows(2).any(|w| w[0] == "al" && w[1].len() >= 6 && ["ar", "er", "ir", "arse", "erse", "irse"].iter().any(|end| w[1].ends_with(end)));
     let order = |word: &str| [OPEN, TELL, ACTIONS, GO, FIND, USE].iter().any(|verbs| verbs.contains(&word));
     if USE.contains(&first) || START.contains(&first) {
         if let Some(end) = machine(&words[1..], !USE.contains(&first)) {
@@ -156,10 +168,11 @@ pub(super) fn of(text: &str, installed: &dyn Fn(&str) -> bool) -> Option<Wish> {
         return (!making && rest.first().is_some_and(|word| order(word))).then_some(Wish::Do { sure: true });
     }
     let scrolls = starts(words, "haz scroll") > 0 && words.get(2).is_none_or(|next| FAR.contains(next)) && !making;
-    // What is under a button may well be a «boton», but not something that happens «cuando».
-    if scrolls || starts_any(words, HANDS) > 0 && !words.contains(&"cuando") { return Some(Wish::Do { sure: true }); }
+    if scrolls { return Some(Wish::Do { sure: true }); }
+    // What is under the mouse may well be a «boton», but not something that happens «cuando».
+    if starts_any(words, HANDS) > 0 && !words.contains(&"cuando") { return Some(Wish::Do { sure: !words.iter().filter(|w| !matches!(**w, "boton" | "icono")).any(about_code) }); }
     if making { return None; }
-    if OPEN.contains(&first) && opens(&words[1..], installed) { return Some(Wish::Do { sure: true }); }
+    if OPEN.contains(&first) { if let Some(sure) = opens(&words[1..], installed) { return Some(Wish::Do { sure }); } }
     let orders = order(first);
     let here = (0..words.len()).any(|at| starts(&words[at..], "en mi") > 0 && words.get(at + 2).is_some_and(|w| MACHINE.contains(w) || *w == "pantalla") && words.get(at + 3) != Some(&"de"));
     if orders && with_the_computer(words) { return Some(Wish::Do { sure: true }); }
@@ -170,7 +183,10 @@ pub(super) fn of(text: &str, installed: &dyn Fn(&str) -> bool) -> Option<Wish> {
 mod tests {
     use super::*;
 
-    fn wish(text: &str) -> Option<Wish> { of(text, &|name| ["visual studio code", "steam", "notas", "python"].contains(&name)) }
+    /// Like the Start menu of any computer: besides the names of its programs, it finds something for many a common word.
+    fn wish(text: &str) -> Option<Wish> {
+        of(text, &|name| ["visual studio code", "steam", "notas", "python", "panel", "editor", "monitor", "chat", "code", "cliente", "ajustes", "configuracion", "recortes", "grabadora", "camara"].contains(&name))
+    }
 
     #[test]
     fn an_order_for_the_desktop_is_understood_in_ones_own_words() {
@@ -189,9 +205,10 @@ mod tests {
 
     /// What may go on without another card after a task: nothing that could be about a program somebody is writing.
     #[test]
-    fn only_what_names_the_computer_or_opens_a_program_is_sure() {
-        for text in ["abre spotify", "usa el mouse para cerrar esa ventana", "haz clic en aceptar", "entra a mi correo con computer use"] { assert_eq!(wish(text), Some(Wish::Do { sure: true }), "{text}"); }
-        for text in ["mandale un mensaje a Ana por WhatsApp", "pon musica en spotify", "entra a youtube"] { assert_eq!(wish(text), Some(Wish::Do { sure: false }), "{text}"); }
+    fn only_what_names_the_computer_or_a_program_like_no_other_is_sure() {
+        for text in ["abre spotify", "cierra whatsapp", "usa el mouse para cerrar esa ventana", "haz clic en aceptar", "haz clic en el boton aceptar", "entra a mi correo con computer use"] { assert_eq!(wish(text), Some(Wish::Do { sure: true }), "{text}"); }
+        for text in ["mandale un mensaje a Ana por WhatsApp", "pon musica en spotify", "entra a youtube", "abre el navegador y prueba el login", "abre la calculadora y cambia el color de los numeros", "abre la grabadora", "abre visual studio code",
+            "haz clic en la fila y que el evento llegue al backend"] { assert_eq!(wish(text), Some(Wish::Do { sure: false }), "{text}"); }
     }
 
     #[test]
@@ -209,6 +226,7 @@ mod tests {
             "arregla el bug con computer use", "agrega un comando para usar computer use en opencode", "abrir spotify deberia ser mas rapido",
             "envia un correo por gmail al terminar el proceso", "cambia el color en mi pantalla de login", "con computer use no anda bien el scroll", "abre git", "inicia node", "el mouse no funciona en la lista",
             "usa mi pc como runner de ci", "necesito usar el mouse en la lista", "arregla que al dar clic se cierra", "activa computer use en los tests",
+            "abre el chat y revisa por que no hace scroll", "abre el panel con una animacion", "abre los ajustes y agrega una opcion de tema", "abre la configuracion y cambia el puerto por defecto", "abre el cliente y prueba el login",
         ] { assert_eq!(wish(text), None, "{text}"); }
     }
 

@@ -11,6 +11,7 @@ use crate::risk::{self, Scene, Verdict};
 use crate::win::{apps, capture, element, hook, input, overlay};
 use crate::{Act, Element, Frame, Hud, Key, Look, Monitor, Outcome, Point, Rect, Signal, Status, View, Window};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -249,6 +250,15 @@ struct Piece {
     act: Act<Point>,
     /// What the rules are asked about: an Enter goes with the text it would send.
     judged: Act<Point>,
+}
+
+/// Whether a text is no longer for the window that was judged. The Start menu is several windows, and passes from one to the
+/// next with none in between; what it opens is not one of them.
+fn left(own: &Cell<isize>, menu: bool, front: isize, process: impl Fn(isize) -> String) -> bool {
+    if front == own.get() || menu && front == 0 { return false; }
+    let still = menu && risk::start_menu(&process(front));
+    if still { own.set(front); }
+    !still
 }
 
 fn pieces(act: &Act<Point>) -> Vec<Piece> {
@@ -524,9 +534,8 @@ impl Body {
             Act::Drag { path } => self.hands.drag(path, &halt),
             Act::Scroll { at, down, right } => self.hands.scroll(*at, *down, *right, &halt),
             Act::Type { text } => {
-                // The text is for the window that was judged. The Start menu is several, and passes from one to the next.
-                let judged = scene.window.as_ref().filter(|w| !risk::start_menu(&w.process)).map(|w| w.hwnd);
-                let away = || judged.is_some_and(|hwnd| apps::front() != hwnd);
+                let judged = scene.window.as_ref().map(|w| (Cell::new(w.hwnd), risk::start_menu(&w.process)));
+                let away = || judged.as_ref().is_some_and(|(own, menu)| left(own, *menu, apps::front(), apps::process_of));
                 let written = self.hands.text(text, &|| halt() || away());
                 written.map(|_| ()).map_err(|why| if away() && !halt() { "another window came to the front in the middle of the text: look before you write the rest".into() } else { why })
             }
@@ -600,6 +609,16 @@ mod tests {
         assert_eq!(cut(&enter(3)), vec![(enter(1), enter(1)); 3], "each Enter on what the one before left");
         let tabs = Act::Press { chord: crate::Chord { ctrl: false, alt: true, shift: false, win: false, key: Key::Tab }, times: 2 };
         assert_eq!(pieces(&tabs).len(), 1, "Alt stays down between them");
+    }
+
+    #[test]
+    fn a_text_for_the_start_menu_does_not_go_on_into_what_it_opens() {
+        let process = |hwnd: isize| match hwnd { 1 => "startmenuexperiencehost.exe", 2 => "searchhost.exe", _ => "windowsterminal.exe" }.to_owned();
+        let own = Cell::new(1);
+        assert!(!left(&own, true, 1, process) && !left(&own, true, 0, process) && !left(&own, true, 2, process), "from one of its windows to another");
+        assert!(left(&own, true, 3, process));
+        let own = Cell::new(3);
+        assert!(!left(&own, false, 3, process) && left(&own, false, 0, process) && left(&own, false, 2, process), "any other window is only itself");
     }
 
     #[test]

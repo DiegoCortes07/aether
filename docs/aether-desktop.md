@@ -11,7 +11,7 @@ Pídelo con tus palabras («abre Spotify y pon mi lista de favoritos») y confí
 2. Pide algo en el chat, como se lo dirías a una persona: «abre el bloc de notas y escribe la lista de la compra», «usa mi computador para buscar un vuelo a Lima», «mándale un mensaje a Ana por WhatsApp».
 3. Aparece una tarjeta con lo que va a hacer. Responde «okey», «sí» o «dale» con el teclado y empieza; «no» lo descarta. Si la frase era para el chat, envíala otra vez y le llega a él.
 
-Mientras trabaja, lo que escribas es para él: corrígelo sin más («no, el segundo»). Cuando termina, el chat vuelve a ser el de siempre. Durante dos minutos, una orden que solo puede ser para el computador («abre Spotify», «haz clic en…») sigue sin preguntar; cualquier otra muestra su tarjeta. Después el control se cierra.
+Mientras trabaja, lo que escribas es para él: corrígelo sin más («no, el segundo»). Cuando termina, el chat vuelve a ser el de siempre. Durante dos minutos, una orden que solo puede ser para el computador («abre Spotify», «haz clic en…») sigue sin preguntar; cualquier otra, como «abre el navegador», muestra su tarjeta. Después el control se cierra.
 
 | Quiero | Escribe |
 |---|---|
