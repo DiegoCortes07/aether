@@ -45,7 +45,7 @@ fn truncated_review_input_discloses_omitted_patch_and_is_not_presented_as_comple
 
 #[test]
 fn unavailable_review_is_explicit_and_does_not_claim_success() {
-    let report = failure_report("review provider unavailable");
+    let report = failure_report("review provider unavailable").line;
 
     assert!(report.contains("review provider unavailable"));
     assert!(!report.to_ascii_lowercase().contains("passed"));
@@ -65,9 +65,31 @@ fn report_masks_output_and_names_truncation_without_implying_approval() {
     };
     let report = render_report("agy", "counting", &input, &format!("token=supersecretvalue {}", "x".repeat(2_500)));
 
-    assert!(!report.contains("supersecretvalue"));
-    assert!(report.contains("resultado informativo, no es aprobación"));
-    assert!(report.contains("respuesta del revisor truncada"));
+    assert!(!report.report.contains("supersecretvalue") && !report.line.contains("supersecretvalue"));
+    assert!(report.report.contains("resultado informativo, no es aprobación"));
+    assert!(report.report.contains("respuesta del revisor truncada"));
+    assert!(report.line.contains("no dio un recuento"), "a count the reviewer did not give is never made up: {}", report.line);
+}
+
+// Chat review of 2026-12-25: up to 2,000 characters in English stood between the user and the question.
+#[test]
+fn the_review_is_asked_for_in_spanish_and_its_verdict_is_one_line() {
+    let mut input = ReviewInput { mission: "pagos".into(), author: "a".into(), base: "1234567".into(), tip: "7654321".into(),
+        acceptance: "no duplicar cobros".into(), diff: "patch".into(), truncated: true };
+    let prompt = prompt_for(&input);
+    assert!(prompt.contains("in Spanish") && prompt.contains("GRAVES: n"), "{prompt}");
+
+    let two = render_report("agy", "m", &input, "**GRAVES: 2**\n- El reintento cobra dos veces (pagos.rs).\n- Falta la prueba.\n- Un nombre confuso.");
+    assert_eq!(two.line, "Revisión independiente de «pagos»: 2 problemas graves; el primero: El reintento cobra dos veces (pagos.rs). Solo vio una parte de los cambios.");
+    assert!(two.report.contains("Un nombre confuso") && !two.report.contains("GRAVES"), "{}", two.report);
+
+    input.truncated = false;
+    let one = render_report("agy", "m", &input, "GRAVES: 1\nPierde el último pago.");
+    assert_eq!(one.line, "Revisión independiente de «pagos»: 1 problema grave: Pierde el último pago.");
+    let none = render_report("agy", "m", &input, "GRAVES: 0\nNo encontré problemas respaldados por el parche.");
+    assert_eq!(none.line, "Revisión independiente de «pagos»: sin problemas graves a la vista.");
+    let unreadable = render_report("agy", "m", &input, " ");
+    assert!(unreadable.line.contains("resultado no disponible"), "{}", unreadable.line);
 }
 
 #[test]

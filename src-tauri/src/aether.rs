@@ -5411,6 +5411,8 @@ impl Aether {
     }
 
     fn ask_text(&self, what: &str, danger: &[String]) -> String {
+        // The sentence goes on after `what`, which may end in a period of its own.
+        let what = what.trim_end().trim_end_matches('.');
         if danger.is_empty() {
             format!("Para esto necesito tu OK: voy a {what}. ¿Lo hago? (responde sí o no)")
         } else {
@@ -5706,11 +5708,16 @@ impl Aether {
         let expires_at = crate::assistant::actions::NO_DEADLINE;
         let mut what = format!("{what}{}{}", op_details(&op), note.as_ref().map(|n| format!("\n{n}")).unwrap_or_default());
         let mut parts = op_parts(&op);
-        let question = if let Some(report) = review {
-            // The TUI draws structured parts instead of `what`. Quote findings as data, never as the action.
-            what.push_str(&format!("\n{report}"));
-            let question = format!("{report}\n\n{question}");
-            parts.push(ConfirmPart::data("Revisión independiente", report));
+        let question = if let Some(review) = review {
+            // The TUI draws structured parts instead of `what`. Quote findings as data, never as the action. The chat gets
+            // the line; the report waits folded in the card.
+            what.push_str(&format!("\n{}", review.line));
+            let question = format!("{}\n\n{question}", review.line);
+            parts.push(ConfirmPart::data("Revisión independiente", review.line));
+            if !review.report.is_empty() {
+                what.push_str(&format!("\n{}", review.report));
+                parts.push(ConfirmPart::document("Informe de la revisión", review.report));
+            }
             question
         } else { question };
         let parts = consequences::add(parts, &what, consequences::of_op(&op), note.as_deref());
