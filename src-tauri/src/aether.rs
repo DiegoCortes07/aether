@@ -48,7 +48,7 @@ mod profile_intent;
 #[cfg(test)]
 mod first_task_live;
 #[cfg(all(test, windows))] // drives the Windows-only headless observer
-mod eval_live;
+pub(crate) mod eval_live;
 /// Spike (odd/tasks/aether-mcp-spike.md): the read-only tools as a stdio MCP server, over the same headless observer.
 #[cfg(windows)]
 pub mod mcp_serve;

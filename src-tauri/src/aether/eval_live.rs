@@ -274,7 +274,7 @@ fn start_hosted(terminals: &HostedTerminals, program: &str, cwd: &std::path::Pat
 enum LiveAgent { Process(std::process::Child), Hosted(String) }
 
 /// The real terminal host as AETHER's terminals (as `first_task_live` wires it).
-struct HostedTerminals { client: crate::terminal::client::TerminalClient }
+pub(crate) struct HostedTerminals { pub(crate) client: crate::terminal::client::TerminalClient }
 impl crate::assistant::actions::Terminals for HostedTerminals {
     fn list(&self) -> Result<Vec<crate::terminal::protocol::SessionInfo>, crate::terminal::protocol::TermError> { self.client.list() }
     fn programs(&self) -> Result<Vec<crate::terminal::protocol::ProgramInfo>, crate::terminal::protocol::TermError> { self.client.programs() }
@@ -283,6 +283,7 @@ impl crate::assistant::actions::Terminals for HostedTerminals {
     }
     fn kill(&self, id: &str) -> Result<(), crate::terminal::protocol::TermError> { self.client.kill(id) }
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, crate::terminal::protocol::TermError> { self.client.tail(id, lines) }
+    fn screen(&self, id: &str) -> Result<Vec<String>, crate::terminal::protocol::TermError> { self.client.screen(id) }
     fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, crate::terminal::protocol::TermError> { self.client.spawn(program, cwd, Some(title), 120, 30).map(|s| s.id) }
     fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &crate::terminal::protocol::LaunchOptions) -> Result<String, crate::terminal::protocol::TermError> {
         self.client.spawn_launch(program, cwd, Some(title), None, options, 120, 30).map(|s| s.id)

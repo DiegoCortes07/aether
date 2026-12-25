@@ -1,0 +1,154 @@
+//! A real conversation with the real AETHER, drawn as the user sees it: the engine, its tools, the permissions, the
+//! missions' notices and the chat panel are the app's own. Its memory is a new one in RAM, its terminals live in a host of
+//! their own and its only working root is the folder it is given, so the user's chats are never read nor written; Engram is not connected. Ignored
+//! by default: it spends turns of the user's own subscription.
+//!
+//! ```text
+//! AETHER_CHAT_SCRIPT=script.json AETHER_CHAT_OUT=<folder> AETHER_CHAT_CWD=<repository> AETHER_CHAT_EXE=<aether-tui.exe> \
+//!   cargo test --lib chat_live -- --ignored --nocapture
+//! ```
+//!
+//! - `AETHER_CHAT_SCRIPT`: a JSON array of what the user types, one line each. `!wait 60` waits that many seconds, `!enter`
+//!   takes what the launch picker has marked (`!enter <model>`, that model), `!open` opens the last activity (Ctrl+O), and
+//!   a line that starts with `/` is a command.
+//! - `AETHER_CHAT_OUT`: where `NN.txt` (the whole chat after line NN), `NN-<agent>.txt` (the screen of each agent then)
+//!   and `turns.json` (what was saved) go.
+//! - `AETHER_CHAT_MODEL`: the OpenCode model AETHER thinks with. `AETHER_CHAT_SIZE`: the window, `130x60` by default.
+//! - `AETHER_CHAT_EXE`: a built `aether-tui`, which serves the tools' bridge and the terminal host.
+use super::{rail_frame, Panel, State};
+use crate::tui::interface;
+use crate::aether::{Aether, AetherEvent};
+use crate::assistant::{availability::{tests_host, Host}, Assistant, Limits};
+use crate::observer::{capture::Roots, data_root::DataRoot, headless::{Config, Headless}};
+use crate::persistence::{AutonomySettings, Memory};
+use crate::terminal::client::{ClientConfig, TerminalClient};
+use std::path::PathBuf;
+use std::sync::{mpsc::channel, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn env(name: &str) -> Option<String> { std::env::var(name).ok().filter(|v| !v.trim().is_empty()) }
+
+/// Every row of the chat that says something, as text.
+fn screen(panel: &Panel, w: u16, h: u16) -> String {
+    interface::set(interface::Interface::Rail);
+    let buf = rail_frame(w, h, &State::default(), true, panel);
+    interface::set(interface::Interface::Classic);
+    let mut rows: Vec<String> = (0..buf.area.height)
+        .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_owned()).collect();
+    rows.dedup_by(|a, b| a.is_empty() && b.is_empty());
+    rows.join("\n")
+}
+
+/// Lets the panel follow the engine for `time`, or until its turn ends when `idle` is asked.
+fn follow(panel: &mut Panel, time: Duration, idle: bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < time {
+        panel.poll();
+        if idle && !panel.busy() { return true; }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    !idle
+}
+
+#[test]
+#[ignore = "talks to the real AETHER with the user's own OpenCode subscription"]
+fn chat_live() {
+    let script: Vec<String> = serde_json::from_str(&std::fs::read_to_string(env("AETHER_CHAT_SCRIPT").expect("AETHER_CHAT_SCRIPT")).unwrap()).expect("a JSON array of lines");
+    let out = PathBuf::from(env("AETHER_CHAT_OUT").expect("AETHER_CHAT_OUT"));
+    let exe = PathBuf::from(env("AETHER_CHAT_EXE").expect("AETHER_CHAT_EXE: a built aether-tui"));
+    let model = env("AETHER_CHAT_MODEL").unwrap_or_else(|| "opencode-go/deepseek-v4.1-flash".into());
+    let cwd = std::path::absolute(env("AETHER_CHAT_CWD").expect("AETHER_CHAT_CWD: the only working root")).unwrap();
+    let (w, h) = env("AETHER_CHAT_SIZE").and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))).unwrap_or((130u16, 60u16));
+    std::fs::create_dir_all(&out).unwrap();
+    let scratch = std::env::temp_dir().join(format!("aether-chat-live-{}", uuid::Uuid::new_v4()));
+    let dir = |name: &str| { let p = scratch.join(name); std::fs::create_dir_all(&p).unwrap(); p };
+    if env("AGENT_RADAR_ASSISTANT_OPENCODE_DIR").is_none() { std::env::set_var("AGENT_RADAR_ASSISTANT_OPENCODE_DIR", dir("opencode")); }
+    std::env::set_var("AETHER_EVAL_BRIDGE_EXE", &exe);
+    tests_host::set(Host::from_lookup(&|k| std::env::var_os(k)));
+    crate::aether::REAL_NATIVE_ROOTS.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let headless = Headless::start(&DataRoot::new(dir("data")).unwrap(), Config {
+        addr: "127.0.0.1:0".into(),
+        roots: Roots { claude: crate::tailer::claude_projects_dir(), agy: vec![dir("agy")], codex: vec![dir("codex")], pi: vec![dir("pi")] },
+        capture_text: true,
+        usage_pollers: false,
+        opencode: true,
+    }).expect("the in-process observer starts");
+    let memory = Arc::new(Memory::open_in_memory().unwrap());
+    memory.set_settings(&AutonomySettings::default(), 1).unwrap();
+    memory.aether_add_root(&cwd.to_string_lossy(), 1).unwrap();
+    let assistant = Arc::new(Assistant::new(headless.events_arc(), Arc::new(crate::assistant_agy::AgyProvider::detect()), None, Limits::from_env()));
+    assistant.set_memory(memory.clone());
+    assistant.set_opencode(Arc::new(crate::assistant_opencode::OpenCodeProvider::for_engine()));
+    let client = TerminalClient::new(ClientConfig { exe, base_dir: dir("host"), host_env: vec![] }, Arc::new(|_| {}));
+    let terminals = Arc::new(crate::aether::eval_live::HostedTerminals { client });
+    assistant.set_terminals(terminals.clone());
+    assistant.set_engine_and_model("opencode", &model, 1).expect("an OpenCode model");
+
+    let (tx, rx) = channel();
+    let tx = Mutex::new(tx);
+    let aether = Aether::with(assistant, Arc::new(crate::monitor::Monitor::new(Arc::new(|_| {}))),
+        Arc::new(move |e: &AetherEvent| { let _ = tx.lock().unwrap().send(e.clone()); }), Arc::new(crate::aether::workspace::SystemRunner), Duration::from_secs(60));
+    aether.attach();
+    aether.set_quota_source(Arc::new(|| "Claude: 5 h 42 % usado, semana 9 % usado. Codex: semana 0 % usado. OpenCode Go: 5 h 0 % usado, semana 0 % usado, mes 22 % usado.".into()));
+    aether.set_native_runner_for(Arc::new(|id: &str| (id == "opencode")
+        .then(|| Arc::new(crate::assistant_opencode::OpenCodeProvider::for_engine().native_runner()) as Arc<dyn crate::aether::native_turn::NativeRunner>)));
+    aether.enable_launch_selection();
+    // As the app does: an edit or a check of AETHER's own needs a conversation to be recorded in.
+    aether.bind_last_conversation("chat-live");
+    let mut panel = Panel::new(aether.clone(), rx);
+    panel.set_console_events(aether.console_events());
+
+    for (n, line) in script.iter().enumerate() {
+        let start = Instant::now();
+        let mut note = String::new();
+        if let Some(secs) = line.strip_prefix("!wait ") {
+            follow(&mut panel, Duration::from_secs(secs.trim().parse().unwrap()), false);
+        } else if let Some(model) = line.strip_prefix("!enter") {
+            // The picker is a window of its own over the chat: Enter through its steps, as the loop does.
+            match aether.launch_selection() {
+                Some(view) => {
+                    let id = view.id.clone();
+                    let mut picker = crate::tui::provider::Picker::for_launch(view);
+                    let chosen = (0..6).find_map(|_| picker.launch_enter());
+                    match chosen {
+                        Some(chosen) => {
+                            let model = Some(model.trim()).filter(|m| !m.is_empty()).unwrap_or(&chosen.model).to_owned();
+                            note = format!("picker: {:?} {model:?}", chosen.program);
+                            let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
+                            panel.choose_launch(&id, chosen.program.as_deref(), &model, rest);
+                        }
+                        None => note = "the picker chose nothing".into(),
+                    }
+                }
+                None => note = "no picker is open".into(),
+            }
+            follow(&mut panel, Duration::from_secs(20), true);
+            follow(&mut panel, Duration::from_millis(600), false);
+        } else if line == "!open" {
+            screen(&panel, w, h);
+            panel.toggle_activity();
+        } else {
+            match line.strip_prefix('/') {
+                Some(command) => panel.run_command(command),
+                None => note = format!("{:?}", panel.submit_input(line, None)),
+            }
+            if !follow(&mut panel, Duration::from_secs(300), true) { note.push_str(" · the turn did not end in 300 s"); }
+            follow(&mut panel, Duration::from_millis(600), false);
+        }
+        let shown = format!("> {line}\n[{:.1} s] {note}\nnote: {:?}\n\n{}", start.elapsed().as_secs_f32(), panel.note(), screen(&panel, w, h));
+        println!("===== {:02} {line} · {:.1} s {note}", n + 1, start.elapsed().as_secs_f32());
+        std::fs::write(out.join(format!("{:02}.txt", n + 1)), shown).unwrap();
+        for agent in terminals.client.list().unwrap_or_default() {
+            let rows = terminals.client.screen(&agent.id).unwrap_or_default().join("\n");
+            std::fs::write(out.join(format!("{:02}-{}-{}.txt", n + 1, agent.program, agent.id)), rows).unwrap();
+        }
+    }
+    let turns: Vec<serde_json::Value> = aether.history().into_iter()
+        .map(|t| serde_json::json!({"role": t.role, "text": t.text})).collect();
+    std::fs::write(out.join("turns.json"), serde_json::to_string_pretty(&turns).unwrap()).unwrap();
+    for s in crate::assistant::actions::Terminals::list(&*terminals).unwrap_or_default() { let _ = crate::assistant::actions::Terminals::kill(&*terminals, &s.id); }
+    let _ = terminals.client.shutdown_host();
+    headless.stop();
+    let _ = std::fs::remove_dir_all(&scratch);
+}

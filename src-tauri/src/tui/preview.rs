@@ -28,6 +28,8 @@ use std::fmt::Write as _;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+#[cfg(windows)] // drives the Windows-only headless observer
+mod live;
 mod selectors;
 
 const NOW: u64 = 10_000_000_000;
