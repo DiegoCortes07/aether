@@ -784,7 +784,7 @@ fn a_native_turn_offers_aethers_own_edit_and_check_only_while_edits_are_on_and_t
     // With them off they are listed too: calling one asks the user to turn them on, and nothing else. Without a
     // conversation to record an edit in, there is nothing to turn on.
     r.aether.say("revisa el proyecto").unwrap();
-    assert_eq!(seen.lock().unwrap().pop().unwrap().0, 0);
+    assert!(seen.lock().unwrap().pop().unwrap().1.contains("refused"));
     r.aether.bind_conversation("tui");
     for (on, plan, offered) in [(false, false, 2), (true, false, 2), (true, true, 0)] {
         r.aether.set_edits_enabled(on).unwrap();
