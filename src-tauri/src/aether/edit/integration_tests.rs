@@ -1117,7 +1117,7 @@ fn crlf_and_utf8_bom_are_preserved_end_to_end() {
 }
 
 #[test]
-fn switch_off_forbids_writes_keeps_prompt_identical_and_plan_mode_refuses_edit_file() {
+fn switch_off_forbids_writes_and_asks_to_turn_it_on_and_plan_mode_refuses_edit_file() {
     let rig_off = setup_rig(&[], false);
     let audit_before = rig_off.memory.audit_list(50).len();
     let call = edit_call_json(&rig_off.repo, "src_a.rs", "let x = 1;", "let x = 2;");
@@ -1126,11 +1126,13 @@ fn switch_off_forbids_writes_keeps_prompt_identical_and_plan_mode_refuses_edit_f
 
     let prompt = &rig_off.prompts()[0];
     assert!(!prompt.contains("AUTONOMY CONTRACT"));
-    assert!(!prompt.contains("\"tool\":\"edit_file\""));
-    assert!(prompt.contains("switch_off") && prompt.contains("/edits on"));
-    assert!(rig_off.prompts()[1].contains("switch_off"));
+    assert!(prompt.contains("\"tool\":\"edit_file\"") && prompt.contains("switch_off"), "the model can call it, and knows the user is asked");
+    assert_eq!(rig_off.prompts().len(), 1, "the turn stops at the question");
+    assert_eq!(rig_off.confirms().len(), 1);
     assert!(std::fs::read_to_string(rig_off.repo.join("src_a.rs")).unwrap().contains("let x = 1;"));
     assert_eq!(rig_off.memory.audit_list(50).len(), audit_before);
+    rig_off.aether.say("no").unwrap();
+    assert!(!rig_off.aether.edits_enabled() && std::fs::read_to_string(rig_off.repo.join("src_a.rs")).unwrap().contains("let x = 1;"));
 
     // Plan mode with edits == true refuses edit_file.
     let rig_plan = setup_rig(&[], true);
@@ -1491,7 +1493,7 @@ fn two_consecutive_failed_checks_trigger_verification_failed_and_escalate_subseq
 }
 
 #[test]
-fn run_command_refuses_disallowed_commands_plan_mode_and_switch_off_with_identical_prompt() {
+fn run_command_refuses_disallowed_commands_and_plan_mode_and_asks_first_with_the_switch_off() {
     let rig = setup_rig(&[], true);
     for bad_cmd in ["echo hi", "cargo clippy --fix", "powershell -c whoami"] {
         let call = run_call_json(&rig.repo, bad_cmd);
@@ -1524,15 +1526,15 @@ fn run_command_refuses_disallowed_commands_plan_mode_and_switch_off_with_identic
         rig.prompts().last().unwrap()
     );
 
-    // Switch edits == false refuses run_command, writes zero audit rows, and keeps prompt identical
+    // Switch edits == false: run_command asks to turn it on, runs nothing and writes zero audit rows
     let rig_off = setup_rig(&[], false);
     let audit_before = rig_off.memory.audit_list(50).len();
     let off_call = run_call_json(&rig_off.repo, "node --test");
     *rig_off.seq.replies.lock().unwrap() = VecDeque::from(vec![off_call, r#"{"say":"apagado"}"#.to_owned()]);
     rig_off.aether.say("corre test apagado").unwrap();
     assert!(!rig_off.prompts()[0].contains("AUTONOMY CONTRACT"));
-    assert!(!rig_off.prompts()[0].contains("\"tool\":\"run_command\""));
-    assert!(rig_off.prompts()[1].contains("switch_off"));
+    assert!(rig_off.prompts()[0].contains("\"tool\":\"run_command\""));
+    assert_eq!((rig_off.prompts().len(), rig_off.confirms().len()), (1, 1));
     assert_eq!(rig_off.memory.audit_list(50).len(), audit_before);
 }
 

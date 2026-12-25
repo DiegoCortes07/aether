@@ -32,6 +32,8 @@ Los cambios se guardan y auditan localmente. Revisa el estado efectivo tras un c
 
 `/edits on` activa **dos** interruptores: `edits` y `enabled`. Deja intactos los demás, incluidos los que ya estuvieran guardados. `/edits off` desactiva solo `edits` y retira confirmaciones pendientes de edición o ejecución asociadas. **No apaga el maestro**. Si necesitas cortar la autonomía en general, usa `/autonomy stop`.
 
+También puedes pedirlo con tus palabras: si dices «arréglalo tú» con las ediciones apagadas, Aether pregunta una vez si las activa. Un «sí» escrito las enciende, igual que `/edits on`, y sigue con lo que pediste. Cada cambio y cada comprobación mantienen su propia confirmación. No se activan por voz ni en modo plan.
+
 Una edición directa mediante `edit_file` se limita a **un archivo existente ya seguido por Git y como máximo 20 líneas cambiadas**, sumando añadidas y retiradas. También cuentan los cambios pendientes del asistente en la conversación. No se admite:
 
 - Un archivo con cambios tuyos sin confirmar ni un proyecto con un agente en ejecución.
@@ -52,7 +54,7 @@ Cuando el estado es de solo lectura dice el motivo y cómo salir de él:
 
 | Motivo | Causa | Salida |
 |---|---|---|
-| `switch_off` | Las ediciones están apagadas. | `/edits on` |
+| `switch_off` | Las ediciones están apagadas. | `/edits on`, o responde «sí» cuando Aether pregunte |
 | `plan_mode` | El modo plan está activo. | `/plan off` |
 | `no_conversation` | No hay conversación abierta donde registrar el cambio. | Abre una conversación. |
 | `project_not_allowed` | No hay proyecto ligado, hay varios posibles, la sesión seleccionada no tiene carpeta conocida o la carpeta está fuera de las raíces de trabajo. El texto dice cuál de las cuatro es. | Selecciona una sesión del proyecto, nombra su carpeta o añádela con `/roots add <ruta>`. |

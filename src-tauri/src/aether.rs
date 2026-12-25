@@ -414,6 +414,9 @@ enum Op {
     Publish(Box<git_tools::publish::Publish>),
     /// One read-only local Git query in a linked worktree; its exact folder grant follows a typed user yes.
     WorktreeRead { folder: PathBuf, owner: PathBuf, args: Vec<String> },
+    /// `/edits on` asked instead of typed: the user wants AETHER to make the change or run the check itself and its own
+    /// edits are off. It allows none by itself: each edit and each check still asks as always.
+    EditsOn,
     /// Integrate branches/worktrees into the base branch (and optionally rebuild), always after explicit confirmation.
     IntegrateWorktrees(Box<worktree_tools::IntegrateOp>),
     /// One sealed, ordered approval. The individual jobs retain the worktree gates.
@@ -468,6 +471,7 @@ impl Op {
             Op::PushInitial { .. } => "aether_git_push",
             Op::Publish(_) => "aether_git_publish",
             Op::WorktreeRead { .. } => "aether_worktree_git_read",
+            Op::EditsOn => "aether_edits_on",
             Op::IntegrateWorktrees(_) => "aether_worktrees_integrate",
             Op::AgentIntegration(_) => "aether_agent_integration",
             Op::ResolveConflicts(_) => "aether_resolve_conflicts",
@@ -501,6 +505,7 @@ impl Op {
             Op::CreateRepo { folder, .. } | Op::PushInitial { folder, .. } => folder.to_string_lossy().into_owned(),
             Op::Publish(p) => p.target(),
             Op::WorktreeRead { folder, .. } => folder.to_string_lossy().into_owned(),
+            Op::EditsOn => "edits".into(),
             Op::IntegrateWorktrees(w) => w.target(),
             Op::AgentIntegration(batch) => batch.projects.iter().map(|p| p.path.to_string_lossy()).collect::<Vec<_>>().join(" | "),
             Op::ResolveConflicts(r) => r.target(),
@@ -528,7 +533,7 @@ impl Op {
         }
     }
     /// The ops only a command the user typed proposes (or that must never be confirmed by voice).
-    fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::WorktreeRead { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_)) }
+    fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::EditsOn | Op::WorktreeRead { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_)) }
     /// The confirmed operations that can take minutes and so run on a thread of their own (chat-libre-segundo-plano S1):
     /// a worktree integration (its verification may take most of an hour) and a publish (pushes and pull requests).
     fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::AgentIntegration(_) | Op::Publish(_) | Op::ResolveMission(_)) }
@@ -1726,6 +1731,28 @@ const LAUNCH_TOOLS: [&str; 2] = ["start_agent", "dispatch_mission"];
 
 /// Why an action call the loop never ran is named in the answer (`unrun_note`): it came after the calls a step runs, or
 /// on the step that takes none. 2026-11-23: a fourth call, the launch, was dropped without a word to the model or the user.
+/// The lines of AETHER's own edits and checks. They are not in the rules: a turn in plan mode never has them.
+const EDIT_CATALOG: &str = "{\"tool\":\"edit_file\",\"args\":{\"folder\":\"absolute path of the git repository\",\"path\":\"relative existing tracked file\",\"edits\":[{\"old\":\"exact existing text\",\"new\":\"replacement text\"}]}}\n{\"tool\":\"run_command\",\"args\":{\"folder\":\"<repo>\",\"command\":\"verify.quick | verify.full | <allowed check command>\"}}\n";
+
+/// The same with them off: calling either one asks the user to turn them on, whatever its arguments.
+const EDIT_NAMES: &str = "{\"tool\":\"edit_file\",\"args\":{}}\n{\"tool\":\"run_command\",\"args\":{}}\n";
+
+/// What a turn reads right by the question: the rules say it too, but they are far away and the models of a live test
+/// forgot them.
+const PLAIN_NOTE: &str = "\n[Only what the user needs: not how you looked, gaps, a clean tree, other projects nor AETHER:TASK_DONE.]\n";
+/// The same for an everyday question, which also has a length.
+const BRIEF_NOTE: &str = "\n[Two to six lines, only what the user needs: not how you looked, gaps, a clean tree, other projects nor AETHER:TASK_DONE.]\n";
+
+/// Words of a request whose answer needs room.
+const NEEDS_ROOM: [&str; 24] = ["expl", "detall", "resum", "inform", "report", "compar", "revis", "anali", "audit", "plan", "lista", "tabla", "document",
+    "por que", "porque", "que hizo", "que hicieron", "a fondo", "paso a paso", "diferencia", "propon", "redact", "escrib", "investiga"];
+
+/// `BRIEF_NOTE` for a short request that asks for nothing long; `PLAIN_NOTE` otherwise.
+fn brief_note(user: &str) -> &'static str {
+    let request = context::work_state::fold(user);
+    if user.chars().count() > 160 || NEEDS_ROOM.iter().any(|word| request.contains(word)) { PLAIN_NOTE } else { BRIEF_NOTE }
+}
+
 /// What every step of an explanatory question is reminded of. The reads go in `calls`: a note that only said
 /// «read» made Gemini through AGY reach for native functions.
 const DEPTH_NOTE: &str = "
@@ -1949,6 +1976,7 @@ fn op_summary(op: &Op) -> String {
             if description.is_empty() { String::new() } else { format!("; descripción pública: «{}»", clean(description, 200)) }),
         Op::PushInitial { folder, url } => format!("subir todo el contenido de {} a {}", clean(&folder.to_string_lossy(), 200), clean(url, 200)),
         Op::Publish(p) => p.summary(),
+        Op::EditsOn => "activar mis ediciones para hacerlo yo en vez de lanzar un agente".into(),
         Op::WorktreeRead { folder, args, .. } => format!("guardar permiso de solo lectura de Git para {} y consultar «git {}» sin red", projects::display_path(folder), clean(&crate::assistant::redact(&args.join(" ")), 200)),
         Op::IntegrateWorktrees(w) => w.summary(),
         Op::AgentIntegration(plan) => plan.summary(),
@@ -5936,6 +5964,9 @@ impl Aether {
         if matches!(op, Op::WorktreeRead { .. }) && (!approved || self.stop.load(Ordering::SeqCst) || self.plan_mode()) {
             return Err("el acceso de Git al worktree requiere tu confirmación escrita y vigente, fuera del modo plan".into());
         }
+        if matches!(op, Op::EditsOn) && (!approved || self.stop.load(Ordering::SeqCst) || self.plan_mode()) {
+            return Err("activar mis ediciones requiere tu confirmación escrita y vigente, fuera del modo plan".into());
+        }
         if matches!(op, Op::MemorySave { .. }) && (!approved || self.stop.load(Ordering::SeqCst)) {
             return Err("Guardado cancelado; requiere confirmación escrita vigente.".into());
         }
@@ -6088,6 +6119,11 @@ impl Aether {
             Op::PushInitial { folder, url } => self.inside_roots(folder).and_then(|_| workspace::push_initial(&*self.runner, folder, url)),
             Op::Publish(p) => self.git_folder_allowed(&p.folder.to_string_lossy()).and_then(|_| git_tools::publish::run(&*self.runner, p)),
             Op::WorktreeRead { folder, owner, args } => self.approve_worktree_read(folder, owner, args),
+            Op::EditsOn => self.set_edits_enabled(true).map(|_| {
+                // The request goes on in this same turn, which now reads what it may do.
+                self.turn_edits.store(true, Ordering::SeqCst);
+                "Activé mis ediciones; se apagan con /edits off.".to_owned()
+            }),
             Op::IntegrateWorktrees(w) => self.git_folder_allowed(&w.repo.to_string_lossy()).and_then(|_| worktree_tools::run_integrate(w)),
             Op::AgentIntegration(_) => Err("el plan solo se ejecuta en segundo plano tras la confirmación".into()),
             Op::ResolveConflicts(r) => self.mission_repo_allowed(&r.repo).and_then(|_| self.run_resolve_conflicts(r)),
@@ -6332,10 +6368,11 @@ impl Aether {
     fn autonomy_prompt(&self, session_id: Option<&str>, terminals: &[crate::terminal::protocol::SessionInfo]) -> String {
         if !self.turn_edits_frozen() {
             let off = edit::Reason::SwitchOff;
-            return format!("\nAutonomy: read-only ({}): {}.\n", off.code(), edit::Scope::Unbound.way_out(off).1);
+            let state = format!("\nAutonomy: read-only ({}): {}.\n", off.code(), edit::Scope::Unbound.way_out(off).1);
+            // Without their lines the model says it has no such tools instead of calling them, and nobody is asked.
+            return if self.plan_mode() || self.conversation_key().is_none() { state } else { state + EDIT_NAMES };
         }
         const CONTRACT: &str = "\nAUTONOMY CONTRACT:\n- Default is read-only. You may write only through edit_file, and only when the gate allows it.\n- A micro edit changes 1 existing tracked file and at most 20 changed lines (added plus removed), counting this conversation's pending AETHER changes; no dependency, lockfile, CI, infra, build script, agent-instruction, secret, .aether or .git path; the file has no uncommitted user changes; no live agent in the project.\n- Anything else must be delegated with dispatch_mission and a handoff (what is wanted, why and what helps; never how).\n- Never split a larger task into several micro edits, across files or turns, to slip past the gate.\n- If the gate refuses, do not retry the same change through another path; escalate or ask.\n- After every edit, propose its check with run_command before you call the change done: the project's own verification when the line below names one (command verify.quick; verify.full only for a broad change or when the user asks), otherwise an allowed test runner. The user confirms each run. Never claim success without a passing check; say the change is unverified.\n";
-        const CATALOG_LINE: &str = "{\"tool\":\"edit_file\",\"args\":{\"folder\":\"absolute path of the git repository\",\"path\":\"relative existing tracked file\",\"edits\":[{\"old\":\"exact existing text\",\"new\":\"replacement text\"}]}}\n{\"tool\":\"run_command\",\"args\":{\"folder\":\"<repo>\",\"command\":\"verify.quick | verify.full | <allowed check command>\"}}\n";
 
         let has_conversation = self.conversation_key().is_some();
         let plan_mode = self.plan.load(Ordering::SeqCst);
@@ -6404,7 +6441,7 @@ impl Aether {
         // next to the task, and every call of the turn was refused. Only `objective` is required now: the example
         // shows the two fields every handoff can fill, and the rest are named as what the user must have asked for.
         const T3_CALL: &str = "For T3 call dispatch_mission with repo, task (one short line that names the work) and handoff, a JSON object inside args: {\"tool\":\"dispatch_mission\",\"args\":{\"repo\":\"…\",\"task\":\"…\",\"handoff\":{\"objective\":\"what is wanted and why\",\"context\":\"what helps\"}}}. Add constraints, format, plan or acceptance only when the user explicitly asked. Radar adds files_read and partial_diff itself; never write them. If the call is refused, change exactly what the refusal names and call it again in the same turn.\n";
-        format!("{CONTRACT}{CATALOG_LINE}{status}{T3_CALL}")
+        format!("{CONTRACT}{EDIT_CATALOG}{status}{T3_CALL}")
     }
 
     fn is_secret_or_unsafe_for_audit(raw: &str) -> bool {
@@ -6531,17 +6568,18 @@ impl Aether {
         });
     }
 
-    fn run_command_tool(&self, call: &Call) -> ToolOutcome {
-        if !self.turn_edits_frozen() {
-            return self.refuse(
-                "run_command",
-                &format!(
-                    "{} ({})",
-                    edit::Reason::SwitchOff.code(),
-                    edit::Reason::SwitchOff.message()
-                ),
-            );
+    /// An edit or a check called with AETHER's own edits off: the user is asked once to turn them on, instead of being
+    /// told which command to type and to ask again. The call itself is not kept: with the yes the request goes on.
+    fn ask_edits_on(&self, tool: &str) -> ToolOutcome {
+        let reason = if self.plan_mode() { edit::Reason::PlanMode } else { edit::Reason::SwitchOff };
+        if reason == edit::Reason::PlanMode || self.assistant.memory().is_none() || self.conversation_key().is_none() {
+            return self.refuse(tool, &format!("{} ({})", reason.code(), reason.message()));
         }
+        self.ask_op(Op::EditsOn, vec![])
+    }
+
+    fn run_command_tool(&self, call: &Call) -> ToolOutcome {
+        if !self.turn_edits_frozen() { return self.ask_edits_on("run_command"); }
 
         let folder = call.text("folder");
         let command = call.text("command");
@@ -6684,16 +6722,7 @@ impl Aether {
     }
 
     fn edit_file_tool(&self, call: &Call) -> ToolOutcome {
-        if !self.turn_edits_frozen() {
-            return self.refuse(
-                "edit_file",
-                &format!(
-                    "{} ({})",
-                    edit::Reason::SwitchOff.code(),
-                    edit::Reason::SwitchOff.message()
-                ),
-            );
-        }
+        if !self.turn_edits_frozen() { return self.ask_edits_on("edit_file"); }
 
         let folder = call.text("folder");
         let path = call.text("path");
