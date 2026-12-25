@@ -9,7 +9,8 @@
 //!
 //! `machine` decides what every key, event and reply does, with no process or device; `runtime` runs it with the
 //! Windows host (`host`), Whisper (`whisper`), Piper (`piper`) and Gemini (`gemini`). The microphone opens only on an
-//! explicit act of the user (F2, or the wake word the user turned on this session), audio lives in memory only, and a
+//! explicit act of the user (F2, or the wake word the user turned on this session) and stays open while they talk to
+//! the desktop Aether is controlling for them (`aether::pilot`), audio lives in memory only, and a
 //! voice turn reaches the engine as voice, so it can never approve a protected action (`Aether::say_with`).
 
 pub(crate) mod gemini;

@@ -1125,7 +1125,7 @@ pub fn parse_answer(text: &str) -> Answer {
     if text.trim() == crate::assistant::policy::MAX_PHRASE { return Answer::Phrase; }
     let cleaned: String = text.trim().to_lowercase().chars().filter(|c| !matches!(c, '¡' | '!' | '¿' | '?' | '.' | ',' | ';' | ':')).collect();
     let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    const YES: &[&str] = &["si", "sí", "dale", "ok", "okay", "vale", "hazlo", "hazlo ya", "confirmo", "adelante", "yes", "claro", "procede", "sí hazlo", "si hazlo", "sí por favor", "si por favor", "sí, hazlo"];
+    const YES: &[&str] = &["si", "sí", "dale", "ok", "okay", "okey", "ok dale", "okey dale", "dale ok", "vale", "hazlo", "hazlo ya", "confirmo", "adelante", "yes", "claro", "procede", "sí hazlo", "si hazlo", "sí por favor", "si por favor", "sí, hazlo"];
     const NO: &[&str] = &["no", "cancela", "cancelar", "olvídalo", "olvidalo", "no lo hagas", "mejor no", "para", "detente", "nada", "cancelalo", "cancélalo"];
     if YES.contains(&cleaned.as_str()) { Answer::Yes } else if NO.contains(&cleaned.as_str()) { Answer::No } else { Answer::Other }
 }

@@ -883,6 +883,24 @@ impl Memory {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// The model that looks at the screen when Aether controls the desktop (`/computer motor`); `None` when nothing was saved.
+    pub(crate) fn desktop_motor(&self) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'desktop_motor'", [], |r| r.get::<_, String>(0)).optional().ok().flatten()
+    }
+
+    /// Saves it, audited in the same step like every other setting.
+    pub(crate) fn set_desktop_motor(&self, motor: &str, now: u64) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'desktop_motor',NULL,?3,1,'ok')",
+            params![uuid::Uuid::new_v4().to_string(), now as i64, motor],
+        ).map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('desktop_motor', ?1)", [motor]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     /// The saved engine choice (the default when nothing was saved or the stored value is unreadable or unknown).
     /// The row may also carry `models` (T3); it is read apart (`engine_models`), so a bad one can never reset this.
     pub fn engine_settings(&self) -> EngineSettings {

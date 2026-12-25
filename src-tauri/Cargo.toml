@@ -37,6 +37,8 @@ png = "0.18"
 # The generic worktree status and integration tool (crates/aether-worktrees): a mission's report says whether its branch
 # is ready to integrate with the same facts `aether-worktrees status` reads.
 aether-worktrees = { path = "../crates/aether-worktrees" }
+# Eyes, hands and loop of the real-time desktop control (crates/aether-desktop); `aether::pilot` decides who may use them.
+aether-desktop = { path = "../crates/aether-desktop" }
 # Documents a `read_file` hands to the engines as text (src/assistant/lookups/documents.rs): workbooks (xlsx, xlsm,
 # xlsb, xls, ods) in pure Rust, PDF text on lopdf without its default features, and DOCX through the zip and XML
 # readers calamine already brings (same versions, no new copies).
@@ -69,6 +71,12 @@ keyring = { version = "3", default-features = false, features = ["sync-secret-se
 # Panics and backtraces keep file and line numbers; only inspecting variables in a debugger is lost. The test binary is
 # far smaller to write and link.
 debug = "line-tables-only"
+
+# Every step of the desktop control scales and compresses a picture of the screen: without optimising that takes 350 ms, not 13.
+[profile.dev.package.aether-desktop]
+opt-level = 3
+[profile.dev.package.jpeg-encoder]
+opt-level = 3
 
 [profile.dev.package."*"]
 # Dependencies need no debug info at all.

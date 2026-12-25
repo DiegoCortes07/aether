@@ -6,6 +6,7 @@ use super::host::Host;
 use super::machine::{Effect, HostCmd, HostError, HostEvent, Input, Machine, Stt, Tts};
 use super::whisper::WhisperServer;
 use super::{piper, Indicator, Mode, Settings, Tools, Update};
+pub(crate) use super::text::Urgent;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,14 +19,36 @@ type Seam = Option<PathBuf>;
 #[cfg(not(test))]
 type Seam = ();
 
+/// Whoever acts on the urgent words of a control session. Called on the voice thread, which hears nothing until it
+/// returns.
+pub(crate) type OnUrgent = Arc<dyn Fn(Urgent) + Send + Sync>;
+
+/// What the handle and its thread share besides the channels.
+#[derive(Default)]
+struct Shared {
+    /// Set on drop: the thread ends at its next input (the drop sends one). The thread holds a sender of its own (the
+    /// results of its workers come back as inputs), so the channel alone would never close.
+    shutdown: AtomicBool,
+    on_urgent: Mutex<Option<OnUrgent>>,
+}
+
+impl Shared {
+    /// Calls who acts on urgent words; false when nobody does.
+    fn urge(&self, urgent: Urgent) -> bool {
+        // Called with the lock released: it may well replace itself.
+        let act = self.on_urgent.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(act) = act else { return false };
+        act(urgent);
+        true
+    }
+}
+
 /// What the chat holds of the voice.
 pub(crate) struct VoiceHandle {
     inputs: Sender<Input>,
     updates: Receiver<Update>,
     indicator: Indicator,
-    /// Set on drop: the thread ends at its next input (the drop sends one). The thread holds a sender of its own (the
-    /// results of its workers come back as inputs), so the channel alone would never close.
-    shutdown: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     /// The voice thread; `None` when detached or after drop.
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -45,13 +68,13 @@ impl VoiceHandle {
         let (inputs, input_rx) = channel();
         let (update_tx, updates) = channel();
         let indicator = Indicator { mode: settings.mode, ..Indicator::default() };
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let (settings, feedback, stop) = (settings.clone(), inputs.clone(), shutdown.clone());
+        let shared = Arc::new(Shared::default());
+        let (settings, feedback, theirs) = (settings.clone(), inputs.clone(), shared.clone());
         let thread = std::thread::Builder::new()
             .name("aether-voice".into())
-            .spawn(move || run(settings, dir, input_rx, feedback, update_tx, stop, seam))
+            .spawn(move || run(settings, dir, input_rx, feedback, update_tx, theirs, seam))
             .ok()?;
-        Some(Self { inputs, updates, indicator, shutdown, thread: Some(thread) })
+        Some(Self { inputs, updates, indicator, shared, thread: Some(thread) })
     }
 
     /// A handle with no thread behind it: the test sends the updates the voice would send and reads what the chat told
@@ -61,8 +84,12 @@ impl VoiceHandle {
         let (inputs, input_rx) = channel();
         let (update_tx, updates) = channel();
         let indicator = Indicator { mode, ..Indicator::default() };
-        (Self { inputs, updates, indicator, shutdown: Arc::new(AtomicBool::new(false)), thread: None }, update_tx, input_rx)
+        (Self { inputs, updates, indicator, shared: Arc::default(), thread: None }, update_tx, input_rx)
     }
+
+    /// What the voice thread does when it hears an urgent word, for a handle that has no thread.
+    #[cfg(test)]
+    pub(crate) fn urge(&self, urgent: Urgent) -> bool { self.shared.urge(urgent) }
 
     /// F2.
     pub(crate) fn talk(&self) { self.send(Input::Talk); }
@@ -75,6 +102,15 @@ impl VoiceHandle {
     pub(crate) fn mute(&self, on: bool) { self.send(Input::Mute(on)); }
     pub(crate) fn wake(&self, on: bool) { self.send(Input::Wake(on)); }
     pub(crate) fn conversation(&self, on: bool) { self.send(Input::Conversation(on)); }
+    /// A computer control session began or ended. While it lasts the microphone stays open and every phrase is an
+    /// `Update::Heard`, except the urgent words, which go to `on_urgent`.
+    pub(crate) fn control(&self, on: bool) { self.send(Input::Control(on)); }
+
+    /// Who acts on «para», «espera» and «sigue» during a control session, from the next one heard on. With nobody, a stop
+    /// word is an `Update::Cancel`, as outside control, and the others do nothing.
+    pub(crate) fn on_urgent(&self, act: Option<OnUrgent>) {
+        *self.shared.on_urgent.lock().unwrap_or_else(|e| e.into_inner()) = act;
+    }
 
     /// What the voice said since the last call; the last indicator is also kept for `indicator`.
     pub(crate) fn poll(&mut self) -> Vec<Update> {
@@ -105,7 +141,7 @@ impl VoiceHandle {
 
 impl Drop for VoiceHandle {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        self.shared.shutdown.store(true, Ordering::SeqCst);
         // Never joined: this runs on the UI thread, and the voice thread may be starting Whisper (up to 60 s) or
         // waiting for the host to quit (up to 1.5 s). The Stop wakes it; it sees `shutdown`, ends, and drops the host
         // and the Whisper server by itself.
@@ -167,6 +203,7 @@ struct Runtime {
     last: Indicator,
     updates: Sender<Update>,
     feedback: Sender<Input>,
+    shared: Arc<Shared>,
     tools: Tools,
     whisper: Arc<Mutex<Option<Arc<WhisperServer>>>>,
     gemini: Option<Arc<Gemini>>,
@@ -185,8 +222,11 @@ impl Runtime {
                             queue.push_back(Input::Host(HostEvent::Error { kind: HostError::Host, message }));
                         }
                     }
-                    Effect::Transcribe(wav) => self.transcribe(wav),
+                    Effect::Transcribe { phrase, wav } => self.transcribe(phrase, wav),
                     Effect::Synthesize { gen, text } => self.synthesize(gen, text),
+                    Effect::Urgent(urgent) => {
+                        if !self.shared.urge(urgent) && urgent == Urgent::Stop { let _ = self.updates.send(Update::Cancel); }
+                    }
                     Effect::Out(update) => { let _ = self.updates.send(update); }
                 }
             }
@@ -202,7 +242,7 @@ impl Runtime {
             return match cmd {
                 // The microphone stays closed in tests: no keyword listening.
                 HostCmd::Keywords { .. } => Ok(()),
-                HostCmd::Listen { .. } => host.send_raw(&with_input_wav(&super::host::encode(cmd), wav)),
+                HostCmd::Listen { .. } | HostCmd::Attend { .. } => host.send_raw(&with_input_wav(&super::host::encode(cmd), wav)),
                 _ => host.send(cmd),
             };
         }
@@ -211,7 +251,7 @@ impl Runtime {
         host.send(cmd)
     }
 
-    fn transcribe(&self, wav: Vec<u8>) {
+    fn transcribe(&self, phrase: u64, wav: Vec<u8>) {
         let feedback = self.feedback.clone();
         let (stt, whisper, gemini) = (self.machine.stt, self.whisper.lock().ok().and_then(|g| g.clone()), self.gemini.clone());
         std::thread::spawn(move || {
@@ -220,7 +260,7 @@ impl Runtime {
                 (Stt::Cloud, _, Some(gemini)) => gemini.transcribe(&wav),
                 _ => Err("no hay un motor de reconocimiento disponible".to_owned()),
             };
-            let _ = feedback.send(Input::Transcribed(result));
+            let _ = feedback.send(Input::Transcribed { phrase, result });
         });
     }
 
@@ -238,7 +278,7 @@ impl Runtime {
     }
 }
 
-/// `line` (a `listen` command) with the WAV the host should hear.
+/// `line` (a `listen` or `attend` command) with the WAV the host should hear.
 #[cfg(test)]
 fn with_input_wav(line: &str, wav: &Path) -> String {
     let mut value: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
@@ -247,7 +287,7 @@ fn with_input_wav(line: &str, wav: &Path) -> String {
 }
 
 /// The voice thread: the machine, the host and the engines, until `shutdown` or the end of the channel.
-fn run(settings: Settings, dir: PathBuf, inputs: Receiver<Input>, feedback: Sender<Input>, updates: Sender<Update>, shutdown: Arc<AtomicBool>, seam: Seam) {
+fn run(settings: Settings, dir: PathBuf, inputs: Receiver<Input>, feedback: Sender<Input>, updates: Sender<Update>, shared: Arc<Shared>, seam: Seam) {
     let machine = Machine::new(settings.mode, &settings);
     let last = machine.indicator();
     let _ = updates.send(Update::Indicator(last));
@@ -288,9 +328,9 @@ fn run(settings: Settings, dir: PathBuf, inputs: Receiver<Input>, feedback: Send
     }
 
     let gemini = gemini.and_then(Result::ok).map(Arc::new);
-    let mut runtime = Runtime { machine, host, last, updates, feedback, tools, whisper, gemini, seam };
+    let mut runtime = Runtime { machine, host, last, updates, feedback, shared, tools, whisper, gemini, seam };
     while let Ok(input) = inputs.recv() {
-        if shutdown.load(Ordering::SeqCst) { break; }
+        if runtime.shared.shutdown.load(Ordering::SeqCst) { break; }
         runtime.handle(input);
     }
     // Dropping the runtime drops the host (it quits PowerShell) and the Whisper server (it kills the process).

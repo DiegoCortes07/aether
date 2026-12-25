@@ -102,8 +102,27 @@ impl Panel {
         self.submit_as(text, Vec::new(), session, None, true)
     }
 
+    /// Keeps the voice in step with the desktop: while the user talks to it the microphone stays open, an urgent word stops the
+    /// hands without waiting for this loop, and what a task asked aloud answers is read aloud.
+    fn follow_desktop(&mut self) {
+        let Some(aether) = self._backend.as_ref().map(|b| b.aether.clone()) else { return };
+        let live = aether.pilot_listens_aloud();
+        if aether.pilot_take_talk() { self.voice_talk(None); }
+        let Some(voice) = &self.voice else { return };
+        if self.voice_on_desktop != live {
+            let hands = std::sync::Arc::downgrade(&aether);
+            voice.on_urgent(live.then(|| std::sync::Arc::new(move |urgent| {
+                if let Some(aether) = hands.upgrade() { aether.pilot_urgent(urgent); }
+            }) as crate::voice::runtime::OnUrgent));
+            voice.control(live);
+            self.voice_on_desktop = live;
+        }
+        for text in aether.pilot_take_speech() { voice.speak(&text); }
+    }
+
     /// Drains what the voice says: (the log changed, only the header changed).
     pub(super) fn poll_voice(&mut self) -> (bool, bool) {
+        self.follow_desktop();
         let Some(voice) = self.voice.as_mut() else { return (false, false) };
         let (mut log, mut header) = (false, false);
         for update in voice.poll() {
@@ -262,6 +281,7 @@ impl Panel {
         }
         // The old voice ends (host and engines with it) before the new one starts.
         self.voice = None;
+        self.voice_on_desktop = false;
         self.voice = start_handle(&settings, dir.to_path_buf());
         self.note = Some(match mode {
             Mode::Off => "Voz apagada: el micrófono no se usa.".to_owned(),

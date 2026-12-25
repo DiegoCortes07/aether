@@ -10,6 +10,7 @@ Aether se usa desde una terminal. El **radar** observa sesiones, el **chat de AE
 |---|---|
 | Ver qué hacen mis agentes | [Conectar las fuentes](aether-setup.md#integraciones-de-observación) → [leer el radar](aether-tui.md) → [interpretar el estado](fin-real-de-tarea.md) |
 | Consultar código sin modificarlo | [Elegir motor](aether-providers.md) → [seleccionar carpeta](aether-setup.md#autorizar-la-carpeta-adecuada) → [usar `/plan on`](aether-autonomy.md) |
+| Que Aether use mis programas | [Pedirle que use el computador](aether-desktop.md) → [hablarle](aether-voz.md) |
 | Encargar un cambio y revisarlo | [Crear una misión](aether-dispatch.md) → [revisar cambios](aether-changes.md) → [comparar e integrar ramas](aether-worktrees.md) |
 | Investigar un problema de instalación | [Identificar el ejecutable](installation.md#equivalencias-de-comandos) → [diagnosticar el entorno](aether-setup.md) → [localizar los datos](ARCHITECTURE.md#datos-locales) |
 
@@ -39,7 +40,7 @@ Los ejemplos que empiezan por `aether` o `aether-tui` se ejecutan en la terminal
 | Servidor en el equipo | [Motor local compatible](aether-local-engine.md) |
 | Datos que recibe el modelo | [Imágenes y lectores](aether-images.md) · [PDF, Word y hojas de cálculo](aether-documents.md) · [Investigación web](aether-web-research.md) |
 | Acciones permitidas | [Modo plan, autonomía y ediciones pequeñas](aether-autonomy.md) · [Catálogo de herramientas nativas](aether-native-tools.md) |
-| Integraciones opcionales | [Servidores MCP](aether-mcp.md) · [Control de una ventana en Windows](aether-computer-use.md) · [Diseño y visión de Computer Use](computer-use-en-aether.md) |
+| Integraciones opcionales | [Servidores MCP](aether-mcp.md) · [Control del computador en tiempo real](aether-desktop.md) · [Control de una sola ventana en Windows](aether-computer-use.md) · [Diseño y visión de Computer Use](computer-use-en-aether.md) |
 
 ## Historial y memoria
 

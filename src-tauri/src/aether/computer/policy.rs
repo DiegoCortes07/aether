@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 const OFF: &str =
-    "Computer Use is off. Use /computer window <pick|HWND> [images] [actions] [click].";
+    "Computer Use is off. Todo el escritorio, en tiempo real: /computer on. Una sola ventana: /computer window <pick|HWND> [images] [actions] [click].";
 const USAGE: &str = "Use /computer window <pick|HWND> [images] [actions] [click], /computer allow <code>, /computer status or /computer off.";
 pub(crate) const STOP_KEY: &str = "Ctrl+Alt+Shift+Backspace";
 const LIFE: Duration = Duration::from_secs(180);
@@ -76,10 +76,21 @@ pub(crate) struct Indicator {
     pub(crate) actions: Option<u8>,
     images: Option<usize>,
     click: bool,
+    /// The real-time control of the whole desktop is open: this is about it, not about a window.
+    pub(crate) pilot: Option<crate::aether::pilot::Mark>,
 }
 
 impl Indicator {
     pub(crate) fn counter(self) -> String {
+        use crate::aether::pilot::Mark;
+        if let Some(mark) = self.pilot {
+            return match mark {
+                Mark::Ready => "Listo",
+                Mark::Acting => "Actuando",
+                Mark::Held => "En pausa",
+                Mark::Asking => "Confirma",
+            }.into();
+        }
         match self.actions {
             Some(n) => format!("Acciones {n}/{MAX_ACTIONS}"),
             None => format!("AX {}/{MAX_READS}", self.reads),
@@ -98,6 +109,7 @@ impl Lease {
             actions: modes.actions.then_some(budget.actions),
             images: modes.images.then_some(budget.screenshots.len()),
             click: modes.click,
+            pilot: None,
         }
     }
 
@@ -386,7 +398,8 @@ impl Aether {
     }
 
     pub(crate) fn computer_indicator(&self) -> Option<Indicator> {
-        self.computer.active().map(|access| access.indicator())
+        let pilot = self.pilot_indicator().map(|(mark, seconds)| Indicator { seconds, reads: 0, actions: None, images: None, click: false, pilot: Some(mark) });
+        pilot.or_else(|| self.computer.active().map(|access| access.indicator()))
     }
 
     pub(crate) fn computer_command(&self, arg: &str) -> String {
@@ -397,6 +410,9 @@ impl Aether {
         }
         if words.is_empty() || words == ["status"] {
             return self.computer.active().map_or_else(|| OFF.into(), |access| access.status());
+        }
+        if self.pilot_live() {
+            return "Primero cierra el control del escritorio: /computer off.".into();
         }
         let Ok(_turn) = self.turn.try_lock() else {
             return "Wait for the current turn to finish.".into();

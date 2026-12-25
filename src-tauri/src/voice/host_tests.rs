@@ -11,7 +11,7 @@ fn encodes_every_command_as_one_json_line() {
     assert_eq!(enc(HostCmd::Listen { capture: false })["capture"], json!(false));
     assert_eq!(
         enc(HostCmd::Keywords { phrases: vec!["hola éter".into()], purpose: Purpose::Wake }),
-        json!({"cmd":"keywords","phrases":["hola éter"],"purpose":"wake","min_confidence":0.6})
+        json!({"cmd":"keywords","phrases":["hola éter"],"purpose":"wake","min_confidence":0.6,"end_ms":200,"ambiguous_ms":500})
     );
     assert_eq!(enc(HostCmd::Keywords { phrases: vec![], purpose: Purpose::Barge })["purpose"], json!("barge"));
     assert_eq!(enc(HostCmd::StopListen), json!({"cmd":"stop_listen"}));
@@ -22,6 +22,21 @@ fn encodes_every_command_as_one_json_line() {
     assert_eq!(enc(HostCmd::StopSpeaking), json!({"cmd":"stop_speaking"}));
     assert_eq!(enc(HostCmd::Beep), json!({"cmd":"beep"}));
     assert!(!encode(&HostCmd::Speak { text: "a\nb".into(), voice: None }).contains('\n'));
+}
+
+#[test]
+fn a_control_session_listens_for_phrases_and_urgent_words_with_a_shorter_silence() {
+    let line = enc(HostCmd::Attend { capture: true });
+    assert_eq!((&line["cmd"], &line["capture"], &line["purpose"], &line["end_ms"]), (&json!("attend"), &json!(true), &json!("control"), &json!(600)));
+    assert_eq!(line["phrases"], json!(text::URGENT_PHRASES));
+    assert_eq!(line["initial_ms"], Value::Null, "nobody has to speak for it to stay open");
+    assert_eq!(decode(r#"{"ev":"keyword","phrase":"para","purpose":"control"}"#), Some(HostEvent::Keyword { phrase: "para".into(), purpose: Purpose::Control }));
+}
+
+#[test]
+fn the_script_is_ascii_and_fits_in_an_environment_variable() {
+    assert!(SCRIPT.is_ascii());
+    assert!(SCRIPT.len() < 32_000, "{}", SCRIPT.len());
 }
 
 #[test]
@@ -233,6 +248,36 @@ mod windows {
         assert_eq!(purpose, Purpose::Wake);
         assert!(normalize(&phrase).contains("hola"), "{phrase:?}");
         cleanup(&wav);
+    }
+
+    /// Sends `text`, spoken into a WAV, to a control session's listening; returns what the first event about it is and how
+    /// long it took.
+    fn attended(name: &str, text: &str) -> (HostEvent, Duration) {
+        let wav = speech_wav(name, text);
+        let (mut host, rx, _) = start();
+        let mut line = enc(HostCmd::Attend { capture: false });
+        line["input_wav"] = json!(wav);
+        host.send_raw(&line.to_string()).unwrap();
+        let sent = Instant::now();
+        let event = wait(&rx, 60, |e| match e {
+            HostEvent::Error { .. } | HostEvent::Stopped => panic!("unexpected {e:?}"),
+            HostEvent::Listening => None,
+            _ => Some(e.clone()),
+        });
+        let took = sent.elapsed();
+        wait(&rx, 60, |e| (*e == HostEvent::Stopped).then_some(()));
+        eprintln!("{text:?}: {event:?} after {took:?}");
+        cleanup(&wav);
+        (event, took)
+    }
+
+    #[test]
+    #[ignore = "needs Windows speech; run: cargo test --lib voice::host -- --ignored --nocapture"]
+    fn a_control_session_tells_a_stop_word_from_a_phrase_in_a_wav() {
+        let (event, _) = attended("stop-word", "detente");
+        assert!(matches!(&event, HostEvent::Keyword { phrase, purpose: Purpose::Control } if normalize(phrase) == "detente"), "{event:?}");
+        let (event, _) = attended("phrase", PHRASE);
+        assert!(matches!(&event, HostEvent::Heard { text, .. } if shared_words(text) * 2 >= normalize(PHRASE).split_whitespace().count()), "{event:?}");
     }
 
     #[test]

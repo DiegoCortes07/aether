@@ -62,6 +62,51 @@ pub(crate) fn command(heard: &str) -> Option<Command> {
     }
 }
 
+/// What an urgent word asks of a computer control session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Urgent {
+    /// «para»: the hands stop and the task ends.
+    Stop,
+    /// «espera»: the hands stay still until «sigue».
+    Pause,
+    /// «sigue».
+    Resume,
+}
+
+const STOP: [&str; 9] = ["para", "para ya", "detente", "alto", "basta", "cancela", "cancelar", "frena", "stop"];
+const PAUSE: [&str; 5] = ["espera", "espera un momento", "un momento", "aguanta", "pausa"];
+const RESUME: [&str; 4] = ["sigue", "ya sigue", "continua", "reanuda"];
+/// Words that before one of `STOP` make it part of an instruction: «pulsa cancelar» names a button, «más alto» a place.
+const NOT_A_NAME: [&str; 32] = [
+    "el", "la", "un", "una", "al", "de", "en", "y", "o", "que", "es", "mas", "menos", "muy", "tan", "pulsa", "presiona", "aprieta",
+    "toca", "clic", "click", "dale", "elige", "selecciona", "marca", "busca", "escribe", "pon", "boton", "tecla", "opcion", "volumen",
+];
+
+/// The stop and pause phrases the Windows recognizer listens for by itself while it takes dictation, so that they need no
+/// transcription. No resume word is here: one heard by mistake would set the hands moving.
+pub(crate) const URGENT_PHRASES: [&str; 20] = [
+    "para", "para ya", "no para", "detente", "alto", "basta", "cancela", "cancelar", "frena", "stop", "aether para", "éter para",
+    "espera", "espera un momento", "un momento", "aguanta", "no espera", "pausa", "aether espera", "éter espera",
+];
+
+/// What an utterance asks of a control session when it is all it says: «para el servidor» asks nothing urgent. One unknown
+/// word may come before a stop word, because Whisper writes «Aether» in many ways.
+pub(crate) fn urgent(heard: &str) -> Option<Urgent> {
+    let heard = normalize(heard);
+    let mut words: Vec<&str> = heard.split(' ').filter(|w| !matches!(*w, "aether" | "eter")).collect();
+    // «¡Para, para, para!» is one «para».
+    words.dedup();
+    if words.ends_with(&["por", "favor"]) { words.truncate(words.len() - 2); }
+    let all = words.join(" ");
+    let all = all.as_str();
+    if STOP.contains(&all) { return Some(Urgent::Stop); }
+    if PAUSE.contains(&all) { return Some(Urgent::Pause); }
+    if RESUME.contains(&all) { return Some(Urgent::Resume); }
+    let (first, rest) = all.split_once(' ')?;
+    if STOP.contains(&rest) && !NOT_A_NAME.contains(&first) { return Some(Urgent::Stop); }
+    (first == "no" && PAUSE.contains(&rest)).then_some(Urgent::Pause)
+}
+
 /// Whether `phrase` appears word for word in `text`: a keyword the voice is itself reading is no user's word.
 pub(crate) fn contains_phrase(text: &str, phrase: &str) -> bool {
     let (text, phrase) = (normalize(text), normalize(phrase));

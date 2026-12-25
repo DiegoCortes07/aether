@@ -485,7 +485,8 @@ impl TurnTools {
 }
 
 impl TurnTools {
-    fn catalog(plan: bool, extra: &str, window: Option<&super::computer::Access>, research: bool) -> Vec<Value> {
+    /// `desktop`: the tool that takes the user's screen, mouse and keyboard, when there is a model that can (`pilot_tools`).
+    fn catalog(plan: bool, extra: &str, window: Option<&super::computer::Access>, research: bool, desktop: Vec<Value>) -> Vec<Value> {
         let mut tools = native_tools::tools_for(plan, extra);
         // build_tools adds new names at the end. Keep presentation schemas in
         // the common prefix, but retain any per-turn changes to base schemas.
@@ -493,6 +494,7 @@ impl TurnTools {
         tools.splice(split..split, Self::effect_free_tools());
         if !plan {
             if let Some(access) = window { tools.extend(super::computer::tools(access)); }
+            tools.extend(desktop);
             if research { tools.push(Self::research_intent_tool()); }
         }
         tools
@@ -505,7 +507,8 @@ impl mcp_rpc::ToolHost for TurnTools {
         let plan = self.gate.is_read_only_only() || self.aether.plan.load(Ordering::SeqCst);
         self.listed_plan.store(plan, Ordering::SeqCst);
         let window = self.window.as_ref().filter(|_| self.delegation_only.is_none());
-        Self::catalog(plan, &self.extra_catalogs, window, self.research.is_some())
+        let desktop = if self.delegation_only.is_none() { self.aether.pilot_tools() } else { Vec::new() };
+        Self::catalog(plan, &self.extra_catalogs, window, self.research.is_some(), desktop)
     }
 
     fn take_list_changed(&self) -> bool {
@@ -1448,7 +1451,7 @@ impl Aether {
             let max_turns = if attempt > 0 { backlog::CONTINUE_STEPS as u32 } else { (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS) };
             let window = self.computer_access(native.id, &native.model);
             let read_only = gate.is_read_only_only() || self.plan.load(Ordering::SeqCst);
-            let catalog = TurnTools::catalog(read_only, &catalogs, window.as_ref(), attempt == 0 && research.is_some());
+            let catalog = TurnTools::catalog(read_only, &catalogs, window.as_ref(), attempt == 0 && research.is_some(), self.pilot_tools());
             let has_image_guide = !image_guide.is_empty();
             let active = context::active_tools(
                 catalog.iter().filter_map(|t| t["name"].as_str()).filter(|&n| has_image_guide || n != super::image_reading::TOOL),

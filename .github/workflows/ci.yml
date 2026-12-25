@@ -42,6 +42,10 @@ jobs:
       - name: cargo test (aether-worktrees)
         run: cargo test --manifest-path crates/aether-worktrees/Cargo.toml
 
+      # The engine of the desktop control: a library of the main crate with a suite of its own. No test moves the real mouse.
+      - name: cargo test (aether-desktop)
+        run: cargo test --manifest-path crates/aether-desktop/Cargo.toml
+
       - name: cargo test
         working-directory: src-tauri
         run: cargo test
@@ -76,6 +80,10 @@ jobs:
           TMP: ${{ runner.temp }}
           TMPDIR: ${{ runner.temp }}
         run: cargo test --manifest-path crates/aether-worktrees/Cargo.toml
+
+      # The engine of the desktop control: a library of the main crate with a suite of its own. No test moves the real mouse.
+      - name: cargo test (aether-desktop)
+        run: cargo test --manifest-path crates/aether-desktop/Cargo.toml
 
       # The two suites are independent: the script tests (`npm test`) read nothing the Rust
       # suite writes, so either order works; this one is simply the order they always ran in.

@@ -306,6 +306,24 @@ impl Assistant {
         self.direct_api.lock().unwrap().insert(engine, provider);
     }
 
+    /// The provider of an engine that answers over its own HTTP API, whatever engine the chat uses; `None` when it is not
+    /// wired here. Its key is not checked.
+    pub(crate) fn direct_provider(&self, engine: &str) -> Option<Arc<dyn Provider>> {
+        if engine == "deepseek" { return self.deepseek.lock().unwrap().clone(); }
+        api::Engine::from_id(engine).and_then(|api| self.api_provider(api))
+    }
+
+    /// The provider of any engine wired here, a direct API or a program of a subscription, whatever engine the chat uses.
+    pub(crate) fn wired_provider(&self, engine: &str) -> Option<Arc<dyn Provider>> {
+        match engine {
+            "agy" => Some(self.primary.clone()),
+            "claude" => self.claude.lock().unwrap().clone(),
+            "openai" => self.openai.lock().unwrap().clone(),
+            "opencode" => self.opencode.lock().unwrap().clone(),
+            _ => self.direct_provider(engine),
+        }
+    }
+
     fn api_provider(&self, engine: api::Engine) -> Option<Arc<dyn Provider>> {
         self.direct_api.lock().unwrap().get(&engine).cloned()
     }

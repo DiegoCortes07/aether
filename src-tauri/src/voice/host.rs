@@ -3,7 +3,7 @@
 //! base64 and never touches a file (S7).
 
 use super::machine::{HostCmd, HostError, HostEvent, Probe, Purpose};
-use super::wav;
+use super::{text, wav};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -18,6 +18,13 @@ const SCRIPT: &str = include_str!("host.ps1");
 /// How long the user may stay silent before a phrase, and how long a silence ends it (milliseconds).
 const INITIAL_SILENCE_MS: u32 = 8000;
 const END_SILENCE_MS: u32 = 900;
+/// The silence that ends a phrase in a control session: shorter, because the screen is waiting for it. The urgent words
+/// heard among the phrases wait as long: Microsoft does not say whether the engine takes dictation for complete input, and
+/// a shorter limit for that could cut a phrase at every breath.
+const CONTROL_END_SILENCE_MS: u32 = 600;
+/// The silence that ends a keyword, and one that could still grow into a longer phrase («Aether…, para»).
+const KEYWORD_END_SILENCE_MS: u32 = 200;
+const KEYWORD_HALF_SAID_MS: u32 = 500;
 /// Keywords below this recognizer confidence are ignored, so a «hola» in a conversation does not wake the voice.
 const KEYWORD_CONFIDENCE: f64 = 0.6;
 
@@ -26,9 +33,12 @@ pub(crate) fn encode(cmd: &HostCmd) -> String {
     let value = match cmd {
         HostCmd::Listen { capture } => json!({"cmd": "listen", "capture": capture, "initial_ms": INITIAL_SILENCE_MS, "end_ms": END_SILENCE_MS}),
         HostCmd::Keywords { phrases, purpose } => {
-            let purpose = match purpose { Purpose::Wake => "wake", Purpose::Barge => "barge" };
-            json!({"cmd": "keywords", "phrases": phrases, "purpose": purpose, "min_confidence": KEYWORD_CONFIDENCE})
+            let purpose = match purpose { Purpose::Wake => "wake", Purpose::Barge => "barge", Purpose::Control => "control" };
+            json!({"cmd": "keywords", "phrases": phrases, "purpose": purpose, "min_confidence": KEYWORD_CONFIDENCE,
+                "end_ms": KEYWORD_END_SILENCE_MS, "ambiguous_ms": KEYWORD_HALF_SAID_MS})
         }
+        HostCmd::Attend { capture } => json!({"cmd": "attend", "capture": capture, "phrases": text::URGENT_PHRASES, "purpose": "control",
+            "min_confidence": KEYWORD_CONFIDENCE, "end_ms": CONTROL_END_SILENCE_MS}),
         HostCmd::StopListen => json!({"cmd": "stop_listen"}),
         HostCmd::CancelListen => json!({"cmd": "cancel_listen"}),
         HostCmd::Speak { text, voice } => json!({"cmd": "speak", "text": text, "voice": voice}),
@@ -46,6 +56,7 @@ pub(crate) fn decode(line: &str) -> Option<HostEvent> {
     let purpose = || match value.get("purpose").and_then(Value::as_str)? {
         "wake" => Some(Purpose::Wake),
         "barge" => Some(Purpose::Barge),
+        "control" => Some(Purpose::Control),
         _ => None,
     };
     Some(match value.get("ev")?.as_str()? {

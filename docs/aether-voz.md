@@ -10,6 +10,8 @@ La voz es una entrada y salida opcional del chat de AETHER en Windows: la transc
 
 Para el modo avanzado local, instala los cuatro componentes indicados debajo y luego usa `/voz avanzado`. Si falta uno, `/voz` enumera qué falta. También se reconocen `economico`, `basico`, `windows`; `avanzado`, `local`, `whisper`; y `nube`, `gemini`, `google` (las tildes no son necesarias).
 
+Si le hablas al [control del computador](aether-desktop.md#hablarle), el micrófono permanece abierto mientras te atiende, y «para», «espera» y «sigue» actúan al momento.
+
 ## Motores y componentes
 
 | Modo | Reconocimiento y respuesta hablada | Requisitos y alcance |

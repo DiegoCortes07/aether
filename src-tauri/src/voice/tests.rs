@@ -1,4 +1,5 @@
-use super::machine::{Effect, HostCmd, HostError, HostEvent, Input, Machine, Phase, Probe, Purpose, Stt, Tts};
+use super::machine::{Control, Effect, HostCmd, HostError, HostEvent, Input, Machine, Phase, Probe, Purpose, Stt, Tts};
+use super::text::Urgent;
 use super::*;
 use std::path::PathBuf;
 
@@ -44,6 +45,16 @@ fn synth(m: &Machine, result: Result<Vec<u8>, String>) -> Input {
 /// The request for `text` of the current reply.
 fn synth_fx(m: &Machine, text: &str) -> Effect {
     Effect::Synthesize { gen: m.generation, text: text.to_owned() }
+}
+
+/// The text of the last phrase sent to be transcribed.
+fn transcribed(m: &Machine, result: Result<String, String>) -> Input {
+    Input::Transcribed { phrase: m.phrases, result }
+}
+
+/// The request for the text of the last phrase.
+fn transcribe_fx(m: &Machine, wav: Vec<u8>) -> Effect {
+    Effect::Transcribe { phrase: m.phrases, wav }
 }
 
 fn good_probe() -> Probe { probe("Allow", 1, &["es-ES"]) }
@@ -337,7 +348,7 @@ fn heard_is_sent_as_the_message_and_awaits_the_reply() {
 fn talk_while_transcribing_does_nothing() {
     let mut m = adv(false);
     m.step(Input::Talk);
-    assert_eq!(host(&mut m, HostEvent::Audio(vec![1, 2, 3])), vec![Effect::Transcribe(vec![1, 2, 3])]);
+    assert_eq!(host(&mut m, HostEvent::Audio(vec![1, 2, 3])), vec![transcribe_fx(&m, vec![1, 2, 3])]);
     assert_eq!(m.indicator().status, Status::Transcribing);
     assert!(m.step(Input::Talk).is_empty());
     assert_eq!(m.phase, Phase::Transcribing);
@@ -414,8 +425,8 @@ fn advanced_conversation_synthesizes_by_pieces_and_listens_again_after_the_last(
     let mut m = adv(true);
     assert_eq!(m.step(Input::Talk), vec![listen(true)]);
     assert!(m.conversing);
-    assert_eq!(host(&mut m, HostEvent::Audio(vec![9])), vec![Effect::Transcribe(vec![9])]);
-    assert_eq!(m.step(Input::Transcribed(Ok("cuéntame algo".into()))), vec![Effect::Out(Update::Heard("cuéntame algo".into()))]);
+    assert_eq!(host(&mut m, HostEvent::Audio(vec![9])), vec![transcribe_fx(&m, vec![9])]);
+    assert_eq!(m.step(transcribed(&m, Ok("cuéntame algo".into()))), vec![Effect::Out(Update::Heard("cuéntame algo".into()))]);
     let fx = m.step(Input::Speak(format!("{A} {B}")));
     assert_eq!(fx, vec![synth_fx(&m, A), barge_keywords()]);
     assert!(m.synthesizing);
@@ -435,7 +446,7 @@ fn advanced_conversation_listens_when_the_turn_ended_before_the_voice_did() {
     let mut m = adv(true);
     m.step(Input::Talk);
     host(&mut m, HostEvent::Audio(vec![9]));
-    m.step(Input::Transcribed(Ok("hola qué tal".into())));
+    m.step(transcribed(&m, Ok("hola qué tal".into())));
     m.step(Input::Speak(A.into()));
     m.step(synth(&m, Ok(vec![1])));
     assert!(m.step(Input::TurnEnded).is_empty(), "still speaking");
@@ -448,7 +459,7 @@ fn advanced_without_conversation_does_not_listen_again() {
     m.step(Input::Talk);
     assert!(!m.conversing);
     host(&mut m, HostEvent::Audio(vec![9]));
-    m.step(Input::Transcribed(Ok("hola qué tal".into())));
+    m.step(transcribed(&m, Ok("hola qué tal".into())));
     m.step(Input::Speak(A.into()));
     m.step(synth(&m, Ok(vec![1])));
     host(&mut m, spoke());
@@ -461,7 +472,7 @@ fn transcribed_hallucination_is_a_silence() {
     let mut m = adv(false);
     m.step(Input::Talk);
     host(&mut m, HostEvent::Audio(vec![9]));
-    let fx = m.step(Input::Transcribed(Ok("Subtítulos realizados por la comunidad de Amara.org".into())));
+    let fx = m.step(transcribed(&m, Ok("Subtítulos realizados por la comunidad de Amara.org".into())));
     assert_eq!(fx, vec![note("No oí nada. Pulsa F2 e inténtalo otra vez, o escribe tu mensaje.")]);
     assert_eq!(m.phase, Phase::Idle);
     assert!(!m.awaiting);
@@ -512,7 +523,7 @@ fn transcription_failure_falls_back_to_text() {
     let mut m = adv(true);
     m.step(Input::Talk);
     host(&mut m, HostEvent::Audio(vec![9]));
-    let fx = m.step(Input::Transcribed(Err("sin servidor".into())));
+    let fx = m.step(transcribed(&m, Err("sin servidor".into())));
     assert_eq!(fx, vec![note("No pude transcribir (sin servidor). Escribe tu mensaje o pulsa F2 para intentarlo otra vez.")]);
     assert_eq!(m.phase, Phase::Idle);
     assert!(!m.conversing);
@@ -540,7 +551,7 @@ fn stop_while_transcribing_drops_the_late_result() {
     m.step(Input::Talk);
     host(&mut m, HostEvent::Audio(vec![9]));
     assert_eq!(m.step(Input::Stop), vec![cmd(HostCmd::CancelListen)]);
-    assert!(m.step(Input::Transcribed(Ok("abre todo".into()))).is_empty());
+    assert!(m.step(transcribed(&m, Ok("abre todo".into()))).is_empty());
     assert!(!m.awaiting);
 }
 
@@ -583,7 +594,7 @@ fn spoken_stop_listening_acts_like_stop() {
     m.step(Input::Wake(true));
     host(&mut m, keyword("hola aether", Purpose::Wake));
     host(&mut m, HostEvent::Audio(vec![9]));
-    let fx = m.step(Input::Transcribed(Ok("Aether, deja de escuchar".into())));
+    let fx = m.step(transcribed(&m, Ok("Aether, deja de escuchar".into())));
     assert_eq!(fx, vec![note("Dejo de escuchar.")]);
     assert_eq!((m.phase, m.wake, m.conversing, m.awaiting), (Phase::Idle, false, false, false));
 }
@@ -645,12 +656,12 @@ fn echo_ends_a_conversation_and_a_real_answer_clears_the_echo_memory() {
     m.step(Input::Talk);
     assert!(m.conversing);
     host(&mut m, HostEvent::Audio(vec![1]));
-    let fx = m.step(Input::Transcribed(Ok("voy a abrir el archivo de configuración".into())));
+    let fx = m.step(transcribed(&m, Ok("voy a abrir el archivo de configuración".into())));
     assert_eq!(fx, vec![note("Ignoré lo que parecía mi propia voz.")]);
     assert!(!m.conversing);
     m.step(Input::Talk);
     host(&mut m, HostEvent::Audio(vec![1]));
-    let fx = m.step(Input::Transcribed(Ok("sí, gracias".into())));
+    let fx = m.step(transcribed(&m, Ok("sí, gracias".into())));
     assert_eq!(fx, vec![Effect::Out(Update::Heard("sí, gracias".into()))]);
     assert!(m.last_spoken.is_empty());
 }
@@ -705,7 +716,7 @@ fn wake_resumes_after_the_reply_and_not_while_a_turn_is_pending() {
     m.step(Input::Wake(true));
     host(&mut m, keyword("hola aether", Purpose::Wake));
     host(&mut m, HostEvent::Audio(vec![1]));
-    m.step(Input::Transcribed(Ok("hola qué tal".into())));
+    m.step(transcribed(&m, Ok("hola qué tal".into())));
     assert_eq!(m.phase, Phase::Idle);
     assert!(m.step(Input::Speak(A.into())).contains(&synth_fx(&m, A)));
     m.step(synth(&m, Ok(vec![1])));
@@ -966,4 +977,400 @@ fn at_most_one_piece_of_a_reply_is_made_at_a_time() {
     assert_eq!(fx.iter().filter(|e| matches!(e, Effect::Synthesize { .. })).count(), 1);
     let fx = m.step(synth(&m, Ok(vec![1])));
     assert_eq!(fx.iter().filter(|e| matches!(e, Effect::Synthesize { .. })).count(), 1, "one more, only after the last came back");
+}
+
+// ---- text: urgent words ----
+
+#[test]
+fn urgent_words_are_whole_phrases_whatever_their_accents_and_capitals() {
+    for stop in ["para", "¡Para ya!", "no para", "No, para.", "Detente", "alto", "¡BASTA!", "cancela", "Cancelar.", "frena", "Stop", "Aether, para", "éter para"] {
+        assert_eq!(text::urgent(stop), Some(Urgent::Stop), "{stop}");
+    }
+    for pause in ["espera", "Espera un momento…", "un momento", "aguanta", "No, espera", "pausa", "Aether, espera", "espera, por favor"] {
+        assert_eq!(text::urgent(pause), Some(Urgent::Pause), "{pause}");
+    }
+    for resume in ["sigue", "Continúa", "ya sigue", "reanuda", "Aether, sigue"] {
+        assert_eq!(text::urgent(resume), Some(Urgent::Resume), "{resume}");
+    }
+}
+
+#[test]
+fn a_sentence_that_starts_with_an_urgent_word_is_not_one() {
+    for words in ["para el servidor", "espera a que cargue y pulsa aceptar", "no, el otro botón", "para de escuchar", "sigue bajando", "un momento antes", "Aether", "no", ""] {
+        assert_eq!(text::urgent(words), None, "{words}");
+    }
+}
+
+#[test]
+fn one_unknown_word_may_come_before_a_stop_word() {
+    for stop in ["Izar, para", "Eder, detente", "oye Aether, para", "¡Para, para, para!", "no, no, para", "para, Aether"] {
+        assert_eq!(text::urgent(stop), Some(Urgent::Stop), "{stop}");
+    }
+    assert_eq!(text::urgent("vamos a ver para"), None, "only one");
+    for button in ["pulsa cancelar", "clic cancelar", "botón stop", "más alto", "muy alto"] {
+        assert_eq!(text::urgent(button), None, "{button} is an instruction");
+    }
+    for unsure in ["Izar, espera", "Izar, sigue"] {
+        assert_eq!(text::urgent(unsure), None, "{unsure}: only a stop word is taken with a doubt");
+    }
+}
+
+#[test]
+fn every_phrase_the_recognizer_listens_for_in_control_stops_or_pauses() {
+    for phrase in text::URGENT_PHRASES {
+        assert!(matches!(text::urgent(phrase), Some(Urgent::Stop | Urgent::Pause)), "{phrase}");
+    }
+}
+
+// ---- machine: control session ----
+
+fn attend(capture: bool) -> Effect { cmd(HostCmd::Attend { capture }) }
+fn urgent(urgent: Urgent) -> Effect { Effect::Urgent(urgent) }
+fn said(text: &str) -> Effect { Effect::Out(Update::Heard(text.into())) }
+fn audio(n: u8) -> HostEvent { HostEvent::Audio(vec![n]) }
+
+/// `m` with a control session begun while nothing else was going on.
+fn in_control(mut m: Machine) -> Machine {
+    let capture = m.stt != Stt::Sapi;
+    assert_eq!(m.step(Input::Control(true)), vec![attend(capture)]);
+    assert_eq!((m.phase, m.indicator().status), (Phase::Attending, Status::Listening));
+    m
+}
+
+#[test]
+fn control_does_nothing_with_the_voice_off() {
+    let mut m = with(Mode::Off, false);
+    host(&mut m, HostEvent::Ready(good_probe()));
+    assert!(m.step(Input::Control(true)).is_empty());
+    assert_eq!((m.control, m.phase), (Control::Off, Phase::Idle));
+    assert_eq!(m.step(Input::Talk), vec![note("La voz está apagada. Actívala con /voz economico o /voz avanzado.")]);
+    assert!(m.step(Input::Control(false)).is_empty());
+}
+
+#[test]
+fn a_phrase_during_a_chat_turn_is_heard_and_the_microphone_stays_open() {
+    let mut m = econ();
+    m.step(Input::Talk);
+    host(&mut m, heard("abre spotify"));
+    assert!(m.awaiting, "the turn runs");
+    let mut m = in_control(m);
+    assert_eq!(host(&mut m, heard("no, el otro botón")), vec![said("no, el otro botón")]);
+    assert_eq!(host(&mut m, heard("el de abajo")), vec![said("el de abajo")]);
+    assert_eq!(m.phase, Phase::Attending);
+    assert!(m.step(Input::TurnEnded).is_empty(), "it was listening already");
+    assert_eq!(m.phase, Phase::Attending);
+}
+
+#[test]
+fn phrases_of_a_control_session_await_no_turn_of_their_own() {
+    let mut m = in_control(econ());
+    host(&mut m, heard("el de abajo"));
+    assert!(!m.awaiting, "a typed turn would never end it");
+}
+
+#[test]
+fn a_phrase_said_while_another_is_transcribed_waits_for_it() {
+    let mut m = in_control(adv(false));
+    assert_eq!(host(&mut m, audio(1)), vec![Effect::Transcribe { phrase: 1, wav: vec![1] }]);
+    assert_eq!(m.phase, Phase::Attending, "the microphone does not close to transcribe");
+    assert!(host(&mut m, audio(2)).is_empty());
+    let fx = m.step(transcribed(&m, Ok("baja un poco".into())));
+    assert_eq!(fx, vec![said("baja un poco"), Effect::Transcribe { phrase: 2, wav: vec![2] }]);
+    assert_eq!(m.step(transcribed(&m, Ok("y pulsa aceptar".into()))), vec![said("y pulsa aceptar")]);
+}
+
+#[test]
+fn a_slow_engine_keeps_only_the_last_phrases() {
+    let mut m = in_control(adv(false));
+    for n in 1..=6 { host(&mut m, audio(n)); }
+    let fx = m.step(transcribed(&m, Ok("uno".into())));
+    assert_eq!(fx, vec![said("uno"), Effect::Transcribe { phrase: 2, wav: vec![3] }], "the second is too old");
+}
+
+#[test]
+fn silence_and_noise_in_control_say_nothing_and_keep_listening() {
+    let mut m = in_control(adv(true));
+    assert_eq!(host(&mut m, HostEvent::Silence), vec![attend(true)], "the host closed the microphone");
+    for _ in 0..4 { assert!(host(&mut m, HostEvent::Unclear).is_empty()); }
+    host(&mut m, audio(1));
+    assert!(m.step(transcribed(&m, Ok("Subtítulos realizados por la comunidad de Amara.org".into()))).is_empty());
+    host(&mut m, audio(2));
+    assert!(m.step(transcribed(&m, Ok("  ".into()))).is_empty());
+    assert_eq!(m.phase, Phase::Attending);
+}
+
+#[test]
+fn a_stop_word_is_told_at_once_and_is_no_message() {
+    let mut m = in_control(adv(false));
+    assert_eq!(host(&mut m, keyword("para", Purpose::Control)), vec![urgent(Urgent::Stop)]);
+    assert_eq!(m.phase, Phase::Attending);
+    host(&mut m, audio(1));
+    assert_eq!(m.step(transcribed(&m, Ok("Izar, para.".into()))), vec![urgent(Urgent::Stop)], "the recognizer missed it, Whisper did not");
+    let mut m = in_control(econ());
+    assert_eq!(host(&mut m, heard("Detente")), vec![urgent(Urgent::Stop)]);
+}
+
+#[test]
+fn a_stop_word_takes_back_what_was_said_before_it() {
+    let mut m = in_control(adv(false));
+    host(&mut m, audio(1));
+    host(&mut m, audio(2));
+    assert_eq!(host(&mut m, keyword("para ya", Purpose::Control)), vec![urgent(Urgent::Stop)]);
+    assert!(m.step(transcribed(&m, Ok("pulsa enviar".into()))).is_empty());
+    assert_eq!(host(&mut m, audio(3)), vec![Effect::Transcribe { phrase: 2, wav: vec![3] }], "the next phrase does not wait for the old one");
+}
+
+#[test]
+fn pause_and_resume_are_told_and_take_nothing_back() {
+    let mut m = in_control(adv(false));
+    host(&mut m, audio(1));
+    assert_eq!(host(&mut m, keyword("espera", Purpose::Control)), vec![urgent(Urgent::Pause)]);
+    assert_eq!(m.step(transcribed(&m, Ok("no, el otro".into()))), vec![said("no, el otro")]);
+    host(&mut m, audio(2));
+    assert_eq!(m.step(transcribed(&m, Ok("sigue".into()))), vec![urgent(Urgent::Resume)]);
+    assert_eq!(m.phase, Phase::Attending);
+}
+
+#[test]
+fn urgent_words_are_nothing_new_outside_control() {
+    let mut m = econ();
+    for words in ["espera", "sigue", "no para"] {
+        m.step(Input::Talk);
+        assert_eq!(host(&mut m, heard(words)), vec![said(words)]);
+    }
+    m.step(Input::Talk);
+    assert_eq!(host(&mut m, heard("para")), vec![Effect::Out(Update::Cancel), note("Detenido.")]);
+    assert!(host(&mut m, keyword("para", Purpose::Control)).is_empty(), "late, from a session that ended");
+}
+
+#[test]
+fn a_stop_word_is_never_taken_for_the_echo_of_the_voice() {
+    let mut m = in_control(econ());
+    m.step(Input::Speak("Espera un momento mientras abro el archivo de configuración.".into()));
+    host(&mut m, spoke());
+    assert_eq!(host(&mut m, heard("espera un momento")), vec![urgent(Urgent::Pause)]);
+    assert_eq!(host(&mut m, heard("mientras abro el archivo de configuración")), vec![note("Ignoré lo que parecía mi propia voz.")]);
+    assert_eq!(m.phase, Phase::Attending);
+}
+
+#[test]
+fn a_phrase_being_heard_when_control_begins_ends_first() {
+    let mut m = econ();
+    m.step(Input::Talk);
+    assert!(m.step(Input::Control(true)).is_empty(), "the user is talking");
+    assert_eq!(host(&mut m, heard("para")), vec![urgent(Urgent::Stop), attend(false)]);
+    let mut m = adv(false);
+    m.step(Input::Talk);
+    m.step(Input::Control(true));
+    assert_eq!(host(&mut m, audio(1)), vec![transcribe_fx(&m, vec![1]), attend(true)]);
+    assert_eq!(m.step(transcribed(&m, Ok("baja".into()))), vec![said("baja")]);
+}
+
+#[test]
+fn control_opens_the_microphone_while_a_phrase_is_transcribed() {
+    let mut m = adv(false);
+    m.step(Input::Talk);
+    host(&mut m, audio(1));
+    let mut m = in_control(m);
+    assert_eq!(m.step(transcribed(&m, Ok("abre spotify".into()))), vec![said("abre spotify")]);
+    assert_eq!(m.phase, Phase::Attending);
+}
+
+#[test]
+fn control_turned_off_while_listening_closes_the_microphone_and_drops_what_is_on_its_way() {
+    let mut m = in_control(econ());
+    assert_eq!(m.step(Input::Control(false)), vec![cmd(HostCmd::CancelListen)]);
+    assert_eq!((m.phase, m.control), (Phase::Idle, Control::Off));
+    for late in [heard("pulsa enviar"), HostEvent::Silence, HostEvent::Unclear, HostEvent::Stopped, audio(1)] {
+        assert!(host(&mut m, late).is_empty());
+        assert_eq!((m.phase, m.awaiting), (Phase::Idle, false));
+    }
+    assert_eq!(m.step(Input::Talk), vec![listen(false)], "F2 is for one phrase again");
+    assert_eq!(host(&mut m, HostEvent::Silence), vec![note("No oí nada. Pulsa F2 e inténtalo otra vez, o escribe tu mensaje.")]);
+}
+
+#[test]
+fn control_turned_off_while_transcribing_drops_the_late_text() {
+    let mut m = in_control(adv(false));
+    host(&mut m, audio(1));
+    host(&mut m, audio(2));
+    assert_eq!(m.step(Input::Control(false)), vec![cmd(HostCmd::CancelListen)]);
+    assert!(m.step(transcribed(&m, Ok("pulsa enviar".into()))).is_empty());
+    assert!(!m.awaiting);
+    let mut m = in_control(m);
+    assert_eq!(host(&mut m, audio(3)), vec![Effect::Transcribe { phrase: 2, wav: vec![3] }]);
+}
+
+#[test]
+fn control_turned_off_leaves_a_push_to_talk_phrase_alone() {
+    let mut m = econ();
+    m.step(Input::Talk);
+    m.step(Input::Control(true));
+    assert!(m.step(Input::Control(false)).is_empty());
+    assert_eq!(host(&mut m, heard("hola qué tal")), vec![said("hola qué tal")]);
+    assert!(m.awaiting, "a message for the chat, as always");
+}
+
+#[test]
+fn the_wake_word_waits_for_the_control_session_to_end() {
+    let mut m = adv(false);
+    m.step(Input::Wake(true));
+    assert_eq!(m.step(Input::Control(true)), vec![cmd(HostCmd::CancelListen), attend(true)]);
+    assert!(host(&mut m, keyword("hola aether", Purpose::Wake)).is_empty());
+    assert_eq!(m.step(Input::Control(false)), vec![cmd(HostCmd::CancelListen), wake_keywords()]);
+    assert_eq!(m.phase, Phase::Waking);
+}
+
+#[test]
+fn a_conversation_goes_on_after_the_control_session() {
+    let mut m = adv(true);
+    m.step(Input::Talk);
+    host(&mut m, audio(1));
+    m.step(transcribed(&m, Ok("abre spotify".into())));
+    let mut m = in_control(m);
+    host(&mut m, HostEvent::Silence);
+    assert_eq!(m.step(Input::Control(false)), vec![cmd(HostCmd::CancelListen)], "its turn has not ended");
+    assert_eq!(m.step(Input::TurnEnded), vec![listen(true)]);
+}
+
+#[test]
+fn a_reply_read_aloud_closes_the_microphone_only_while_it_lasts() {
+    let mut m = in_control(adv(false));
+    m.awaiting = true;
+    host(&mut m, audio(1));
+    let fx = m.step(Input::Speak(A.into()));
+    assert_eq!(fx, vec![cmd(HostCmd::CancelListen), synth_fx(&m, A), barge_keywords()]);
+    assert_eq!(m.step(transcribed(&m, Ok("el de abajo".into()))), vec![said("el de abajo")], "said just before the reply");
+    assert_eq!(m.phase, Phase::Speaking);
+    m.step(synth(&m, Ok(vec![1])));
+    assert_eq!(host(&mut m, spoke()), vec![cmd(HostCmd::CancelListen), attend(true)], "without waiting for the turn to end");
+    let mut m = in_control(econ());
+    assert_eq!(m.step(Input::Speak("Hola.".into())), vec![cmd(HostCmd::CancelListen), cmd(HostCmd::Speak { text: "Hola.".into(), voice: None })]);
+    assert_eq!(host(&mut m, spoke()), vec![attend(false)]);
+}
+
+#[test]
+fn a_stop_word_cuts_the_reply_and_the_session_listens_again() {
+    let cut = |first: Option<Urgent>| {
+        let mut fx: Vec<Effect> = first.map(urgent).into_iter().collect();
+        fx.extend([cmd(HostCmd::StopSpeaking), cmd(HostCmd::CancelListen), attend(true)]);
+        fx
+    };
+    for (phrase, asks) in [("aether para", Some(Urgent::Stop)), ("éter espera", Some(Urgent::Pause)), ("silencio", None)] {
+        let mut m = in_control(adv(false));
+        m.step(Input::Speak(A.into()));
+        assert_eq!(host(&mut m, keyword(phrase, Purpose::Barge)), cut(asks), "{phrase}");
+    }
+    let mut m = in_control(adv(false));
+    m.step(Input::Speak("Pulsa detente para parar.".into()));
+    assert!(host(&mut m, keyword("detente", Purpose::Barge)).is_empty(), "the voice said it");
+    assert_eq!(m.step(Input::Talk), cut(None), "F2 cuts it as well");
+    let mut m = in_control(adv(false));
+    m.step(Input::Speak("Lo abro para ti.".into()));
+    assert_eq!(host(&mut m, keyword("para", Purpose::Control)), cut(Some(Urgent::Stop)), "heard before the voice began, so it is the user");
+}
+
+#[test]
+fn muting_the_voice_does_not_close_the_microphone_of_a_control_session() {
+    let mut m = in_control(econ());
+    assert_eq!(m.step(Input::Mute(true)), vec![note("Voz silenciada: las respuestas solo se escriben.")]);
+    assert!(m.step(Input::Speak("Hola.".into())).is_empty());
+    assert_eq!(m.phase, Phase::Attending);
+}
+
+#[test]
+fn f2_in_control_ends_the_phrase_and_the_microphone_opens_again() {
+    let mut m = in_control(adv(false));
+    assert_eq!(m.step(Input::Talk), vec![cmd(HostCmd::StopListen)]);
+    assert_eq!(host(&mut m, audio(1)), vec![transcribe_fx(&m, vec![1])]);
+    assert_eq!(host(&mut m, HostEvent::Stopped), vec![attend(true)]);
+}
+
+#[test]
+fn closing_the_microphone_in_control_lasts_until_f2() {
+    let mut m = in_control(adv(true));
+    host(&mut m, audio(1));
+    assert_eq!(m.step(Input::Stop), vec![cmd(HostCmd::CancelListen)]);
+    assert_eq!((m.phase, m.control), (Phase::Idle, Control::Hushed));
+    assert!(m.step(transcribed(&m, Ok("pulsa enviar".into()))).is_empty());
+    assert!(host(&mut m, audio(2)).is_empty() && m.step(Input::TurnEnded).is_empty() && m.step(Input::Control(true)).is_empty());
+    assert_eq!(m.step(Input::Talk), vec![attend(true)]);
+    assert!(!m.conversing, "F2 gives the session its microphone back, it starts no conversation");
+    m.step(Input::Stop);
+    m.step(Input::Wake(true));
+    assert_eq!(m.phase, Phase::Waking);
+    assert_eq!(host(&mut m, keyword("hola aether", Purpose::Wake)), vec![cmd(HostCmd::Beep), attend(true)], "so does the wake word");
+    let mut m = in_control(econ());
+    assert_eq!(host(&mut m, heard("deja de escuchar")), vec![cmd(HostCmd::CancelListen), note("Dejo de escuchar.")]);
+    assert!(m.step(Input::Control(false)).is_empty());
+    assert_eq!(m.step(Input::Talk), vec![listen(false)]);
+}
+
+#[test]
+fn control_begun_before_the_voice_is_ready_listens_as_soon_as_it_is() {
+    let mut m = with(Mode::Economico, false);
+    assert!(m.step(Input::Control(true)).is_empty());
+    assert_eq!(host(&mut m, HostEvent::Ready(good_probe())), vec![attend(false)]);
+    let mut m = with(Mode::Avanzado, false);
+    assert!(m.step(Input::Control(true)).is_empty());
+    assert!(host(&mut m, HostEvent::Ready(good_probe())).is_empty(), "Whisper is loading");
+    let fx = m.step(Input::Engines { stt: Some(Stt::Whisper), tts: Some(Tts::Piper), notice: Some("Listo.".into()) });
+    assert_eq!(fx, vec![note("Listo."), attend(true)]);
+}
+
+#[test]
+fn control_without_a_microphone_says_why_once() {
+    let mut m = with(Mode::Economico, false);
+    host(&mut m, HostEvent::Ready(probe("Deny", 1, &["es-ES"])));
+    let fx = m.step(Input::Control(true));
+    assert!(notice_text(&fx).contains("Privacidad"));
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Host(_))));
+    assert!(m.step(Input::TurnEnded).is_empty());
+}
+
+#[test]
+fn the_death_of_the_host_in_control_is_told_once_and_f2_tries_again() {
+    let died = || HostEvent::Error { kind: HostError::Host, message: "se cerró".into() };
+    let mut m = in_control(adv(false));
+    host(&mut m, audio(1));
+    let fx = host(&mut m, died());
+    assert!(notice_text(&fx).contains("se cerró"));
+    assert_eq!((fx.len(), m.phase), (1, Phase::Idle), "nothing is asked of a dead host");
+    assert_eq!(m.step(transcribed(&m, Ok("el de abajo".into()))), vec![said("el de abajo")], "Whisper lives on");
+    assert!(m.step(Input::TurnEnded).is_empty());
+    assert_eq!(m.step(Input::Talk), vec![attend(true)]);
+    assert_eq!(host(&mut m, died()).len(), 1);
+    assert!(m.step(Input::Control(false)).is_empty());
+    assert_eq!(m.step(Input::Talk), vec![listen(true)]);
+}
+
+#[test]
+fn a_reply_that_cannot_be_read_does_not_deafen_the_session() {
+    for kind in [HostError::NoDevice, HostError::Synthesizer] {
+        let mut m = in_control(econ());
+        m.step(Input::Speak("Hola.".into()));
+        let fx = host(&mut m, HostEvent::Error { kind, message: "sin altavoces".into() });
+        notice_text(&fx);
+        assert_eq!(fx[1..], [attend(false)]);
+        assert_eq!(m.indicator().status, Status::Listening);
+    }
+    let mut m = in_control(econ());
+    assert_eq!(host(&mut m, HostEvent::Error { kind: HostError::NoDevice, message: String::new() }).len(), 1);
+    assert_eq!(m.indicator().status, Status::Unavailable, "without a microphone it cannot go on");
+}
+
+#[test]
+fn an_engine_that_fails_in_control_says_so_once_until_it_works_again() {
+    let mut m = in_control(adv(false));
+    let fail = |m: &mut Machine| {
+        host(m, audio(1));
+        let input = transcribed(m, Err("sin servidor".into()));
+        m.step(input)
+    };
+    assert_eq!(fail(&mut m), vec![note("No pude transcribir lo que dijiste (sin servidor). Repítelo o escríbelo.")]);
+    assert!(fail(&mut m).is_empty());
+    host(&mut m, audio(2));
+    m.step(transcribed(&m, Ok("baja".into())));
+    assert_eq!(fail(&mut m).len(), 1);
+    assert_eq!(m.phase, Phase::Attending);
 }

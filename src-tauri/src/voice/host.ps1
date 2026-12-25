@@ -63,10 +63,10 @@ function Get-Consent {
 
 $script:rec = $null        # one engine for the whole run, created at the first listen
 $script:dict = $null       # the dictation grammar, loaded once and toggled
-$script:words = $null      # the keyword grammar of the running keywords, if any
+$script:words = $null      # the keyword grammar of the recognition running, if any
 $script:input = 'none'     # none | mic | wav: what the engine reads
-$script:cur = $null        # the recognition running: kind, capture, purpose, minc, got, stopping, cancelled
-$script:next = $null       # a listen/keywords that waits for the running one to complete
+$script:cur = $null        # the recognition running: kind, capture, phrases, purpose, minc, got, stopping, cancelled
+$script:next = $null       # a listen/keywords/attend that waits for the running one to complete
 $script:cancelAt = $null
 
 function Get-Recognizer {
@@ -105,34 +105,35 @@ function Start-Recognition($c) {
         return
     }
     $kind = [string]$c['cmd']
+    $phrases = @(Opt $c 'phrases' @())
     try {
         if ($script:words) { $rec.UnloadGrammar($script:words); $script:words = $null }
         $cur = @{ kind = $kind; capture = [bool](Opt $c 'capture' $false); got = $false; stopping = $false; cancelled = $false
-                  purpose = [string](Opt $c 'purpose' 'wake'); minc = [double](Opt $c 'min_confidence' 0.6) }
-        if ($kind -eq 'listen') {
-            $script:dict.Enabled = $true
-            $rec.InitialSilenceTimeout = [TimeSpan]::FromMilliseconds([double](Opt $c 'initial_ms' 8000))
-            $end = [TimeSpan]::FromMilliseconds([double](Opt $c 'end_ms' 900))
-            $rec.EndSilenceTimeout = $end
-            $rec.EndSilenceTimeoutAmbiguous = $end
-            $rec.BabbleTimeout = [TimeSpan]::Zero
-            $script:cur = $cur
-            $rec.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Single)
-            Emit 'listening' $null
-        } else {
+                  phrases = $phrases; purpose = [string](Opt $c 'purpose' 'wake'); minc = [double](Opt $c 'min_confidence' 0.6) }
+        if ($kind -ne 'listen') {
             $choices = New-Object System.Speech.Recognition.Choices
-            foreach ($p in @(Opt $c 'phrases' @())) { $choices.Add([string]$p) }
+            foreach ($p in $phrases) { $choices.Add([string]$p) }
             $builder = New-Object System.Speech.Recognition.GrammarBuilder
             $builder.Culture = $script:culture
             [void]$builder.Append($choices)
             $script:words = New-Object System.Speech.Recognition.Grammar($builder)
             $rec.LoadGrammar($script:words)
-            $script:dict.Enabled = $false
-            $rec.InitialSilenceTimeout = [TimeSpan]::Zero
-            $rec.BabbleTimeout = [TimeSpan]::Zero
-            $script:cur = $cur
+        }
+        # 'attend' takes dictation with the keyword grammar loaded beside it.
+        $script:dict.Enabled = ($kind -ne 'keywords')
+        # The engine keeps its timeouts from one recognition to the next, so every one sets them all. Zero: no limit.
+        $end = [double](Opt $c 'end_ms' 900)
+        $rec.EndSilenceTimeout = [TimeSpan]::FromMilliseconds($end)
+        $rec.EndSilenceTimeoutAmbiguous = [TimeSpan]::FromMilliseconds([double](Opt $c 'ambiguous_ms' $end))
+        $rec.InitialSilenceTimeout = [TimeSpan]::FromMilliseconds([double](Opt $c 'initial_ms' 0))
+        $rec.BabbleTimeout = [TimeSpan]::Zero
+        $script:cur = $cur
+        if ($kind -eq 'listen') {
+            $rec.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Single)
+        } else {
             $rec.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple)
         }
+        if ($kind -ne 'keywords') { Emit 'listening' $null }
     } catch {
         $script:cur = $null
         Emit-Error 'recognizer' $_.Exception.Message
@@ -180,12 +181,14 @@ function On-Recognized($e, $rejected) {
     $cur = $script:cur
     if (-not $cur -or $cur.cancelled) { return }
     $result = $e.Result
-    if ($cur.kind -eq 'keywords') {
-        if (-not $rejected -and $result.Confidence -ge $cur.minc) {
-            Emit 'keyword' ([ordered]@{ phrase = [string]$result.Text; purpose = $cur.purpose })
-        }
+    # While attending, dictation may win a keyword over the keyword grammar: its text says it as well. One heard badly
+    # goes on as a phrase, so that a better engine decides.
+    $word = $cur.kind -eq 'keywords' -or ($cur.kind -eq 'attend' -and ($result.Grammar -eq $script:words -or $cur.phrases -contains $result.Text))
+    if ($word -and -not $rejected -and $result.Confidence -ge $cur.minc) {
+        Emit 'keyword' ([ordered]@{ phrase = [string]$result.Text; purpose = $cur.purpose })
         return
     }
+    if ($cur.kind -eq 'keywords') { return }
     $cur.got = $true
     if ($cur.capture) {
         $wav = Get-AudioBase64 $result
@@ -204,6 +207,8 @@ function On-Completed($e) {
             Emit-Error 'recognizer' $e.Error.Message
         } elseif ($cur.kind -eq 'listen' -and -not $cur.got) {
             if ($cur.stopping) { Emit 'stopped' $null } else { Emit 'silence' $null }
+        } elseif ($cur.kind -eq 'attend') {
+            Emit 'stopped' $null
         }
     }
     Complete-Recognition
@@ -311,8 +316,9 @@ function Handle-Command($line) {
     switch ([string]$c['cmd']) {
         'listen' { Request-Recognition $c }
         'keywords' { Request-Recognition $c }
+        'attend' { Request-Recognition $c }
         'stop_listen' {
-            if ($script:cur -and $script:cur.kind -eq 'listen' -and -not $script:cur.cancelled) {
+            if ($script:cur -and $script:cur.kind -ne 'keywords' -and -not $script:cur.cancelled) {
                 $script:cur.stopping = $true
                 try { $script:rec.RecognizeAsyncStop() } catch { Emit-Error 'recognizer' $_.Exception.Message }
             } else { Emit 'stopped' $null }

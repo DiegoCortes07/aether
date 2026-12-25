@@ -134,7 +134,11 @@ impl PipeStream {
         Self { handle, role, timeout, buffer: vec![0; BUFFER].into_boxed_slice(), _lease: None }
     }
 
-    fn peer_pid(&self) -> io::Result<u32> {
+    /// The deadline of each read and write from here on.
+    pub(crate) fn set_timeout(&mut self, timeout: Duration) { self.timeout = timeout; }
+
+    /// The process at the other end, as the kernel recorded it when it connected.
+    pub(crate) fn peer_pid(&self) -> io::Result<u32> {
         let (raw, mut pid) = (self.handle.as_raw_handle(), 0u32);
         let ok = unsafe { match self.role {
             Role::Server => GetNamedPipeClientProcessId(raw, &mut pid),

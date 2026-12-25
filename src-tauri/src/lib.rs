@@ -120,6 +120,15 @@ pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     if first == "--computer-worker" {
         return Some(if args.len() == 2 { aether::computer::entry() } else { 2 });
     }
+    // The eyes and hands of a desktop session, and the MCP server through which other agents reach the open one.
+    #[cfg(windows)]
+    if first == aether::pilot::WORKER_FLAG {
+        return Some(if args.len() == 2 { aether::pilot::worker_entry() } else { 2 });
+    }
+    #[cfg(windows)]
+    if first == aether::pilot::shim::FLAG {
+        return Some(if args.len() == 2 { aether::pilot::shim::main() } else { 2 });
+    }
     // The terminal host is the same executable; it must never reach the terminal UI or watchers.
     if first == terminal::HOST_FLAG {
         return Some(terminal::host::main());
