@@ -57,6 +57,10 @@ mod tests {
     #[test]
     fn recognizes_only_plain_current_project_orders() {
         assert!(current_project_order("mergea todos los cambios dejalos en el main"));
+        assert!(!super::super::all_agents_order("mergea todos los cambios dejalos en el main"));
+        assert_eq!(named_scope("mergea todos los cambios de alpha beta dejalos en main"), Some("alpha beta"));
+        assert!(!current_project_order("mergea todos los cambios de alpha cuando termine dejalos en main"));
+        assert!(!super::super::all_agents_order("integra en todos los proyectos sus ramas para dejar todo en main excepto beta"));
         assert!(current_project_order("mergea todos los cambios de alpha dejalos en el main"));
         assert!(!current_project_order("mergea todos los cambios de alpha excepto beta dejalos en el main"));
         assert!(!current_project_order("integra todo lo que hicieron todos los agentes en su respectivo proyecto en main"));
