@@ -1,6 +1,6 @@
 //! For a standalone inventory Radar supplies the observations, not the answer.
 //! Missing observations are not a zero: let the regular turn investigate.
-use super::{context, investigation_intent, portable, protocol, turn_progress::{Brake, Draft}, Aether};
+use super::{context, investigation_intent, portable, protocol, response, turn_progress::{Brake, Draft}, Aether};
 use crate::assistant::{self, actions::targets, base_name, clean, engine::EngineSnapshot, AssistantError};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -159,6 +159,11 @@ impl Aether {
     // One metered text step on the selected engine. No native tool catalogue, dispatch or
     // synthetic inventory on failure. Keep streaming, cancellation and the configured fallback.
     pub(super) fn synthesize_status(&self, prompt: &str, engine: &EngineSnapshot, save: bool) -> Result<String, AssistantError> {
+        self.synthesize_status_with_sources(prompt, engine, save, None)
+    }
+
+    pub(super) fn synthesize_status_with_sources(&self, prompt: &str, engine: &EngineSnapshot, save: bool,
+        sources: Option<&response::Sources>) -> Result<String, AssistantError> {
         let interrupt = |brake, draft: &Draft| self.interrupt_turn(brake, draft, &[], &Default::default(), false, false, save);
         let mut draft = Draft::default();
         if self.stop.load(Ordering::SeqCst) { return Ok(interrupt(Brake::Stop, &draft)); }
@@ -186,6 +191,10 @@ impl Aether {
             || super::announces_work(&say) || super::announces_launch(&say) {
             return Err(invalid());
         }
+        let say = match sources {
+            Some(sources) => sources.finish(&say, false, false),
+            None => say,
+        };
         Ok(self.finish_turn(&say, save))
     }
 }

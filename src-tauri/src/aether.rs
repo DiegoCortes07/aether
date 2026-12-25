@@ -116,6 +116,7 @@ mod direct_investigation;
 mod grounded_followup;
 mod status_brief;
 mod prefetch;
+mod quick_answers;
 mod thread;
 pub(crate) mod history_window;
 mod research;
@@ -3027,9 +3028,22 @@ impl Aether {
             self.answer_pending(&user, text, voice, save_transcript, limit, &history, session_id, &engine)
                 .or_else(|| desktop.then(|| self.pilot_chat(text, voice)).flatten().map(|reply| { self.drop_backlog(); self.finish_turn(&reply, save_transcript) }))
         };
-        let reply = match answered {
-            Some(r) => r,
-            None => {
+        let mut quick_sources = response::Sources::default();
+        let quick = if answered.is_none() && standalone && !self.plan_mode() && self.prefetch.load(Ordering::SeqCst) {
+            self.quick_input(text.trim(), session_id, &mut quick_sources)
+        } else {
+            quick_answers::Outcome::NotApplicable
+        };
+        let reply = match (answered, quick) {
+            (Some(r), _) => r,
+            (None, quick_answers::Outcome::Greeting) => self.synthesize_status(
+                &quick_answers::social_prompt(text.trim()), &engine, save_transcript,
+            ).inspect_err(|_| self.state("reposo"))?,
+            (None, quick_answers::Outcome::Evidence(excerpt)) => self.synthesize_status_with_sources(
+                &quick_answers::readme_prompt(text.trim(), &excerpt), &engine, save_transcript, Some(&quick_sources),
+            ).inspect_err(|_| self.state("reposo"))?,
+            (None, quick_answers::Outcome::LocalQuestion) => self.think(&effective_user, limit, &history, session_id, &engine, None, None, text)?,
+            (None, quick_answers::Outcome::NotApplicable) => {
                 let local_question = (!voice).then(|| {
                     // A notice draft is a single action. Its payload must not become a search or a backlog.
                     if standalone && !self.plan_mode() {

@@ -8,6 +8,14 @@ Si hay dos carpetas llamadas `Bruma` y preguntas «¿Qué hace Bruma?», Aether 
 
 Si todavía hay varias opciones, indica la ruta. Mover el cursor en el radar no elige un proyecto. Una petición para comparar ambas carpetas no se reduce a una sola.
 
+## Qué usa el modelo para responder
+
+Incluso un «hola» o un «gracias» lo responde el modelo que elegiste. Un saludo aislado no necesita el inventario de tus proyectos ni el catálogo de herramientas. «Hola, revisa el proyecto» sí inicia un turno normal.
+
+Para «¿Qué hace este repositorio?» o «¿Quién es Inés Lagos en Bruma?», Aether puede leer el inicio del README de la carpeta autorizada y pasarle al modelo solo el fragmento pertinente. La respuesta indica la fuente. Una descripción del README no demuestra que el código ya haga lo que promete. Si preguntas por alguien **en este proyecto** y faltan datos, Aether puede consultar otras fuentes locales en lugar de proponer una búsqueda pública del nombre.
+
+«¿Qué hizo el último agente de este proyecto?» usa el informe de la última sesión visible cuando se puede identificar sin ambigüedad. El modelo distingue lo que el agente dijo de lo que se verificó: un cambio en Git por sí solo no permite atribuírselo.
+
 ## Recorrer y buscar
 
 | Tecla | Acción |
