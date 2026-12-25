@@ -706,6 +706,29 @@ fn native_natural_chat_keeps_the_same_tool_choices_for_greetings_and_project_rea
 }
 
 #[test]
+fn explicit_source_pages_keep_the_same_scope_in_the_native_catalog_and_dispatch() {
+    let (r, _) = saved_chat();
+    let folder = r.folder();
+    std::fs::write(r.folder.join("notes.md"), format!("{}VERIFIED_LATE\n", "EARLY_PAGE\n".repeat(220))).unwrap();
+    std::fs::write(r.folder.join("other.md"), "UNREQUESTED_SOURCE").unwrap();
+    let reader = Arc::new(Fake::new(move |mcp, _, _| {
+        assert_eq!(mcp.names(), ["read_file"]);
+        let range = |path| json!({"folder":folder, "path":path, "startLine":221, "endLine":221});
+        let (page, error) = mcp.call("read_file", range("notes.md"));
+        assert!(!error && page.contains("VERIFIED_LATE"), "{page}");
+        let (other, error) = mcp.call("read_file", json!({"folder":folder, "path":"other.md", "startLine":1, "endLine":1}));
+        assert!(error && !other.contains("UNREQUESTED_SOURCE"));
+        assert!(mcp.call("start_agent", json!({"folder":folder, "program":"claude", "task":"other"})).1);
+        answer("Leí el acuerdo.")
+    }));
+    r.aether.set_native_runner_for(every_id(&reader));
+    let reply = r.aether.say("¿Qué contiene el archivo notes.md después de la línea 220?").unwrap().reply;
+    assert!(reply.starts_with("Leí el acuerdo.") && reply.contains("Lectura de archivos"), "{reply}");
+    assert!(!reader.seen().prompt.contains("EARLY_PAGE"));
+    assert_eq!(cards(&r), 0);
+}
+
+#[test]
 fn a_native_turn_reads_through_the_bridge_and_answers_with_the_sources_footer() {
     let r = rig(true);
     let folder = r.folder();

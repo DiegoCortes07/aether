@@ -14,6 +14,8 @@ El modelo que elegiste responde tanto «hola» y «gracias» como las preguntas 
 
 Para «¿Qué hace este repositorio?» o «¿Quién es Inés Lagos en Bruma?» el modelo puede buscar en el proyecto, leer archivos completos por páginas y contrastar la documentación con el código y con Git. No recibe una respuesta predeterminada a partir de las primeras líneas del README. Si hay un proyecto activo, una pregunta por una persona no manda su nombre al buscador automáticamente.
 
+Si pides un archivo concreto, por ejemplo «¿Qué contiene el archivo README.md después de la línea 220?», el modelo puede pedir el rango de líneas que necesita. Si el archivo no cabe entero, recibe su ubicación, no un recorte inicial presentado como si bastara. Para una consulta limitada a fuentes locales solo puede continuar leyendo esas fuentes, sin ampliar tu selección ni lanzar un agente.
+
 Para «¿Qué hizo el último agente de este proyecto?» puede consultar la sesión, sus eventos, los archivos y los tiempos observados. Un informe del agente no prueba que un cambio se haya aplicado, ni un diff de Git identifica por sí solo a su autor. En una consulta de estado o sobre una sesión seleccionada se mantienen las restricciones de lectura. Si pides más detalle, por ejemplo «¿Qué modificó y qué pruebas ejecutó?», el modelo puede seguir consultando las fuentes.
 
 ## Recorrer y buscar

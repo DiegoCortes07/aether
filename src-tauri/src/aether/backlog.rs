@@ -1400,6 +1400,8 @@ pub(super) enum ToolGate<'a> {
     ReadOnlyOnly,
     /// A focused status question: same read tools, but no unrelated history or automatic reads.
     Observations(&'a str),
+    /// Additional pages of user-selected local sources, not the rest of the project.
+    LocalSources(&'a super::direct_investigation::Scope),
     /// The message is the only action. The separate, validated public query is
     /// held by the engine, never by a model-proposed step or queued tool call.
     MessageThenSearch(&'a str),
@@ -1427,7 +1429,7 @@ impl<'a> ToolGate<'a> {
         }
     }
 
-    pub(super) fn is_read_only_only(&self) -> bool { matches!(self, Self::ReadOnlyOnly | Self::Observations(_)) }
+    pub(super) fn is_read_only_only(&self) -> bool { matches!(self, Self::ReadOnlyOnly | Self::Observations(_) | Self::LocalSources(_)) }
 
     pub(super) fn is_pair(&self) -> bool { matches!(self, Self::Pair(_)) }
 
@@ -1435,6 +1437,7 @@ impl<'a> ToolGate<'a> {
         match self {
             Self::Normal => None,
             Self::MessageThenSearch(_) => handoff_block(call),
+            Self::LocalSources(scope) => scope.block_reason(call),
             Self::Observations(_) => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()))
                 .then_some("Esta consulta de estado solo permite lecturas."),
             Self::ReadOnlyOnly => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()))
@@ -1448,6 +1451,7 @@ impl<'a> ToolGate<'a> {
         match self {
             Self::Normal => OwnedToolGate::Normal,
             Self::MessageThenSearch(query) => OwnedToolGate::MessageThenSearch((*query).to_owned()),
+            Self::LocalSources(scope) => OwnedToolGate::LocalSources((*scope).clone()),
             Self::ReadOnlyOnly | Self::Observations(_) => OwnedToolGate::ReadOnlyOnly,
             Self::Pair(PairContinuation::Recover(agent)) => OwnedToolGate::PairRecover((*agent).clone()),
             Self::Pair(PairContinuation::NoMoreLaunches) => OwnedToolGate::PairNoMoreLaunches,
@@ -1461,19 +1465,21 @@ pub(super) enum OwnedToolGate {
     #[default]
     Normal,
     ReadOnlyOnly,
+    LocalSources(super::direct_investigation::Scope),
     MessageThenSearch(String),
     PairRecover(MissingAgent),
     PairNoMoreLaunches,
 }
 
 impl OwnedToolGate {
-    pub(super) fn is_read_only_only(&self) -> bool { matches!(self, Self::ReadOnlyOnly) }
+    pub(super) fn is_read_only_only(&self) -> bool { matches!(self, Self::ReadOnlyOnly | Self::LocalSources(_)) }
 
     /// Prompt discovery only. The actual call still needs its arguments,
     /// authorization and the exact pending scope checked by `block_reason`.
     pub(super) fn advertises(&self, name: &str) -> bool {
         match self {
             Self::Normal => true,
+            Self::LocalSources(_) => name == "read_file",
             Self::MessageThenSearch(_) => handoff_tool(name),
             Self::ReadOnlyOnly => READ_ONLY_TOOLS.contains(&name),
             Self::PairRecover(agent) => READ_ONLY_TOOLS.contains(&name) || matches!((&agent.route, name),
@@ -1485,6 +1491,7 @@ impl OwnedToolGate {
     pub(super) fn block_reason(&self, call: &Call) -> Option<&'static str> {
         match self {
             Self::Normal => None,
+            Self::LocalSources(scope) => scope.block_reason(call),
             Self::MessageThenSearch(_) => handoff_block(call),
             Self::ReadOnlyOnly => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()))
                 .then_some("La acción anterior ya se resolvió; esta continuación solo responde o consulta lo pendiente sin repetir ni iniciar acciones."),

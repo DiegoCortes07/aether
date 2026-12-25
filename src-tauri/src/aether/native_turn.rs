@@ -535,7 +535,7 @@ impl mcp_rpc::ToolHost for TurnTools {
         let window = self.window.as_ref().filter(|_| self.delegation_only.is_none());
         let desktop = if self.delegation_only.is_none() { self.aether.pilot_tools() } else { Vec::new() };
         let mut tools = Self::catalog(plan, &self.extra_catalogs, window, self.research.is_some(), desktop);
-        if matches!(self.gate, backlog::OwnedToolGate::MessageThenSearch(_)) {
+        if matches!(self.gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) {
             tools.retain(|tool| tool["name"].as_str().is_some_and(|name| self.gate.advertises(name)));
         }
         tools
@@ -621,6 +621,9 @@ impl TurnTools {
     }
 
     fn dispatch(&self, name: &str, args: Value, before: usize) -> (String, bool) {
+        if matches!(self.gate, backlog::OwnedToolGate::LocalSources(_)) && !self.gate.advertises(name) {
+            return ("refused: Solo se permiten lecturas de las fuentes solicitadas.".into(), true);
+        }
         match name {
             research::INTENT => return self.research_intent(before == 0),
             OFFER_OPTIONS => return self.offer_options(&args),
@@ -792,7 +795,7 @@ impl Aether {
         let host = Arc::new(TurnTools {
             draft: input.draft.clone(),
             idle: idle_timeout.into(),
-            window: if matches!(input.gate, backlog::OwnedToolGate::MessageThenSearch(_)) { None }
+            window: if matches!(input.gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) { None }
                 else { self.computer_access(input.engine, input.model.unwrap_or_default()) },
             ticket: binding.as_ref().map(|chat| chat.lease.ticket.clone()),
             aether: engine,
@@ -1461,7 +1464,7 @@ impl Aether {
         let (mut omitted, mut shortened) = (t.omitted, t.shortened);
         let mut remaining_steps = t.remaining_steps.to_vec();
         let mut continuing = t.continuing;
-        let scoped = matches!(t.gate, backlog::ToolGate::Observations(_));
+        let scoped = matches!(t.gate, backlog::ToolGate::Observations(_) | backlog::ToolGate::LocalSources(_));
         let mut gate = t.gate.to_owned();
         let mut sources = std::mem::take(t.sources);
         let mut prior_committed: Vec<String> = Vec::new();
@@ -1483,7 +1486,7 @@ impl Aether {
             // The images in words for a model that does not see them: inside the budget, like everything else it reads.
             let seen = if sees || attached.is_empty() { String::new() } else { format!("\n{}\n", t.engine.image_text(native.id)) };
             let max_turns = if attempt > 0 { backlog::CONTINUE_STEPS as u32 } else { (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS) };
-            let window = if matches!(gate, backlog::OwnedToolGate::MessageThenSearch(_)) { None }
+            let window = if matches!(gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) { None }
                 else { self.computer_access(native.id, &native.model) };
             let read_only = gate.is_read_only_only() || self.plan.load(Ordering::SeqCst);
             let catalog = TurnTools::catalog(read_only, &catalogs, window.as_ref(), attempt == 0 && research.is_some(), self.pilot_tools());

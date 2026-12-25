@@ -26,6 +26,27 @@ fn assert_read_only(r: &Rig) {
 }
 
 #[test]
+fn the_model_can_read_a_requested_file_past_the_old_single_excerpt() {
+    let r = rig(&[], none());
+    r.aether.set_prefetch(true);
+    write_source(&r, "README.md", &format!("{}LATE_DECISION: dos sensores por parcela.\n", "NOT_THE_ANSWER\n".repeat(220)));
+    *r.seq.replies.lock().unwrap() = VecDeque::from([
+        serde_json::json!({"calls":[{"tool":"read_file","args":{
+            "folder": r.folder, "path": "README.md", "startLine": 219, "endLine": 225
+        }}]}).to_string(),
+        r#"{"say":"Dos sensores por parcela, según README.md."}"#.into(),
+    ]);
+    let reply = r.aether.say("¿Qué contiene el archivo README.md después de la línea 220?").unwrap().reply;
+    let prompts = r.prompts();
+    assert!(prompts[0].contains(r#""tool":"read_file""#), "the model needs the paged reading tool");
+    assert!(!prompts[0].contains("NOT_THE_ANSWER"), "do not select a partial excerpt in place of the requested range");
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("LATE_DECISION"));
+    assert!(reply.contains("Dos sensores por parcela") && reply.contains("Lectura de archivos"), "{reply}");
+    assert_read_only(&r);
+}
+
+#[test]
 fn explains_a_named_file_in_the_current_turn() {
     let r = rig(&[ANSWER], none());
     let reply = r.aether.say("Explícame el archivo notes.md").unwrap().reply;
@@ -182,6 +203,24 @@ fn missing_or_refused_files_are_not_reported_as_read() {
         assert!(!reply.contains("Fuentes consultadas (este turno)"), "{reply}");
         assert_read_only(&r);
     }
+}
+
+#[test]
+fn further_reads_cannot_escape_the_explicit_source_scope() {
+    let r = rig(&[], none());
+    write_source(&r, "other.md", "OTHER_PRIVATE_CONTENT\n");
+    *r.seq.replies.lock().unwrap() = VecDeque::from([
+        serde_json::json!({"calls":[{"tool":"read_file","args":{
+            "folder": r.folder, "path": "other.md", "startLine": 1, "endLine": 10
+        }}]}).to_string(),
+        ANSWER.into(),
+    ]);
+    let reply = r.aether.say("Explícame el archivo notes.md").unwrap().reply;
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("refused") && !prompts[1].contains("OTHER_PRIVATE_CONTENT"));
+    assert!(!reply.contains("OTHER_PRIVATE_CONTENT"));
+    assert_read_only(&r);
 }
 
 #[test]

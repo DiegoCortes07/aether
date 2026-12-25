@@ -1788,8 +1788,8 @@ const EDIT_NAMES: &str = "{\"tool\":\"edit_file\",\"args\":{}}\n{\"tool\":\"run_
 const PLAIN_NOTE: &str = "\n[Only what the user needs: not how you looked, gaps, a clean tree, other projects nor AETHER:TASK_DONE.]\n";
 /// The same for an everyday question, which also has a length.
 const BRIEF_NOTE: &str = "\n[Choose tools as needed. Greetings or thanks: one short line, no tools. Otherwise 1–2 sentences, no extras or AETHER:TASK_DONE.]\n";
-const PROJECT_NOTE: &str = "\n[Choose the relevant project tools. Batch independent reads now. For purpose or a person's role, search or read the relevant files, following pages if needed. Answer just that in 1–2 sentences in Spanish. Attribute documented intent; don't imply you verified implementation unless you read it. No unsolicited audit, Git status or next steps.]\n";
-const SESSION_NOTE: &str = "\n[Inspect session and workspace tools as needed for actions, changed files and times. A Git diff alone never identifies its author. A short tag is an ID suffix, NEVER a session name: if no title is recorded, say so. Distinguish reports from verified results. Give only the requested detail.]\n";
+const PROJECT_NOTE: &str = "\n[Choose project tools to verify the answer. Batch independent reads, e.g. search and read relevant files together; follow pages as needed. Give just the purpose or role in 1–2 short sentences. Distinguish documented intent from verified behavior. No unsolicited audit, Git status or next steps.]\n";
+const SESSION_NOTE: &str = "\n[For a simple question, answer in 1–2 sentences (under 45 words). Use the latest relevant record; inspect missing details with parallel session and workspace tools. Stop once answered. No audit or retries on unavailable sources. A report isn't proof; Git diff alone can't identify an author. A short tag is an ID suffix, not a title. Expand when asked for details.]\n";
 
 /// Words of a request whose answer needs room.
 const NEEDS_ROOM: [&str; 24] = ["expl", "detall", "resum", "inform", "report", "compar", "revis", "anali", "audit", "plan", "lista", "tabla", "document",
@@ -3633,21 +3633,32 @@ impl Aether {
         let chat_db = self.assistant.memory();
         let synthesizer = chat_db.as_deref().filter(|m| m.memory_synthesis_enabled()).and_then(|_| context::synthesis::ProviderSynthesizer::new(
             selected_engine, engine.provider_for(selected_engine), engine.limits_for(selected_engine), &self.stop));
+        // Resolve only a standalone explicit local request, never a continuation or an injected option.
+        // Keep the question in the ordinary model turn, including read_file for further pages.
+        let local = if matches!(gate, backlog::ToolGate::Normal) && turn_target.pointed.is_empty() && !continuing
+            && delegation_only.is_none() && plan_tracker.is_empty() && !self.plan.load(Ordering::SeqCst)
+            && self.user_cut.load(Ordering::SeqCst) == 0
+        {
+            original.filter(|raw| raw.trim() == user.trim()).and_then(investigation_intent::request)
+        } else { None };
+        let prepared = match local {
+            Some(request) => {
+                self.clear_offered_options();
+                match self.direct_sources(request, user, &turn_target.target, &mut sources) {
+                    Ok(prepared) => Some(prepared),
+                    Err(reason) => return Ok(finish(&reason)),
+                }
+            }
+            None => None,
+        };
+        let (gate, observations, typed_research) = match &prepared {
+            Some((scope, context)) => (backlog::ToolGate::LocalSources(scope), Some(context.as_str()), None),
+            None => (gate, observations, typed_research),
+        };
         let projected = observations.is_none().then(|| self.thread.portable.project_with(chat_db.as_deref(), destination, history,
             session_budget, current_turn, user.len() + stable_prompt_prefix().len(),
             synthesizer.as_ref().map(|s| s as &dyn context::synthesis::Synthesizer)));
         let history = projected.as_deref().unwrap_or_default();
-        // A standalone local investigation has a bounded, tool-free answer in either chat transport.
-        // Use the current user's input only; a continuation or injected option cannot authorize a new read.
-        // It reads one fixed folder, so a question that also points to another one («lee entrega3.md de dsm») is the model's.
-        if turn_target.pointed.is_empty() && !continuing && delegation_only.is_none() && plan_tracker.is_empty()
-            && !self.plan.load(Ordering::SeqCst) && self.user_cut.load(Ordering::SeqCst) == 0
-        {
-            if let Some(request) = original.filter(|raw| raw.trim() == user.trim()).and_then(investigation_intent::request) {
-                self.clear_offered_options();
-                return Ok(finish(&self.investigate_direct(request, user, &turn_target.target, engine)));
-            }
-        }
         let continuation = self.continuation_block(&turn_target);
         let world = observations.map(str::to_owned).unwrap_or_else(|| format!("{}{}{correction_world}{status_world}{focus}{}{}{continuation}{}",
             self.world_with_events(&snapshot, &events, &roots), self.selected_session_with(session_id, &snapshot, &events),
@@ -4015,8 +4026,13 @@ impl Aether {
                     }
                 }
             }
-            // Never publish a claimed action in a status answer or turn it into a proposal.
-            if observations.is_some() && (!reply.tasks.is_empty() || reply.calls.iter().any(|call| gate.block_reason(call).is_some())) {
+            // Never publish a claimed action in a scoped answer or turn it into a proposal.
+            if matches!(gate, backlog::ToolGate::LocalSources(_)) && (!reply.tasks.is_empty()
+                || reply.calls.iter().any(|call| call.tool != "read_file") || announces_launch(&reply.say)) {
+                return Ok(finish("Esta consulta solo permite leer las fuentes solicitadas. No se ejecutó ninguna acción."));
+            }
+            if matches!(gate, backlog::ToolGate::Observations(_))
+                && (!reply.tasks.is_empty() || reply.calls.iter().any(|call| gate.block_reason(call).is_some())) {
                 return Err(AssistantError::new("invalid_response", "Esta consulta de estado solo permite lecturas. No se ejecutó ninguna acción."));
             }
             let declared = if delegation_only.is_none() { backlog::clean_steps(reply.tasks.iter().cloned()) } else { Vec::new() };
