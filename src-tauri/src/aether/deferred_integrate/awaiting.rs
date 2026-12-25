@@ -128,11 +128,21 @@ fn at_question(row: &SessionRow, since: u64) -> bool {
 fn was_cut(row: &SessionRow) -> bool { matches!(row.state, "error" | "interrupted") }
 
 /// Whether terminal `t` runs `session` now, or ran it.
-fn runs(t: &SessionInfo, session: &str) -> bool {
+pub(in crate::aether) fn runs(t: &SessionInfo, session: &str) -> bool {
     t.linked_session_id.as_deref() == Some(session) || t.agents.iter().any(|run| run.running() && run.session_id.as_deref() == Some(session))
 }
 fn ran(t: &SessionInfo, session: &str) -> bool {
     t.linked_session_id.as_deref() == Some(session) || t.agents.iter().any(|run| run.session_id.as_deref() == Some(session))
+}
+
+/// Host evidence shared by integration waits and chat follow-ups. A quiet terminal is not an exit.
+pub(in crate::aether) fn ended_by_host(row: &SessionRow, terminals: &[SessionInfo], now: u64) -> bool {
+    let known: Vec<&SessionInfo> = terminals.iter().filter(|t| ran(t, &row.id)).collect();
+    if known.iter().any(|t| t.alive && runs(t, &row.id)) { return false; }
+    // A terminal that closed wrote for the last time then; a console says when each agent left it.
+    let closed = |t: &&SessionInfo| t.agents.iter().filter(|run| run.session_id.as_deref() == Some(row.id.as_str())).filter_map(|run| run.ended_ms).max()
+        .or(t.idle_ms.map(|ms| now.saturating_sub(ms))).unwrap_or(now);
+    known.iter().map(closed).max().is_some_and(|closed| row.last_ts <= closed.saturating_add(AFTERWARDS_MS))
 }
 
 /// The terminals of `host`; `None` when it fails to say. A host that misses its short probe reads as one without
@@ -232,12 +242,7 @@ impl Sight {
     /// Whether `row` closed with its terminal: the host knows one of its terminals, none runs it any more and it has done
     /// nothing since.
     fn ended(&self, row: &SessionRow) -> bool {
-        let known: Vec<&SessionInfo> = self.terminals.iter().filter(|t| ran(t, &row.id)).collect();
-        if known.iter().any(|t| t.alive && runs(t, &row.id)) { return false; }
-        // A terminal that closed wrote for the last time then; a console says when each agent left it.
-        let closed = |t: &&SessionInfo| t.agents.iter().filter(|run| run.session_id.as_deref() == Some(row.id.as_str())).filter_map(|run| run.ended_ms).max()
-            .or(t.idle_ms.map(|ms| self.now.saturating_sub(ms))).unwrap_or(self.now);
-        known.iter().map(closed).max().is_some_and(|closed| row.last_ts <= closed.saturating_add(AFTERWARDS_MS))
+        ended_by_host(row, &self.terminals, self.now)
     }
 
     /// Whether `row` is of `folder`: it was opened there or is there now, or its terminal is there.

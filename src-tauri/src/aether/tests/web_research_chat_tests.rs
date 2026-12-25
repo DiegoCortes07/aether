@@ -33,6 +33,38 @@ fn web_research_chat_reference_shows_the_resolved_topic_before_anything_leaves()
 }
 
 #[test]
+fn web_research_chat_reference_understands_direct_chat_search_requests() {
+    for request in [
+        "haz tú la búsqueda web directa desde el chat",
+        "Haz una búsqueda web directa desde el chat",
+        "Haz la búsqueda directamente en este chat",
+        "Haz la búsqueda directa desde el chat, por favor",
+        "Haz tú, por favor, una búsqueda web directa desde este chat",
+        "búscalo directamente",
+    ] {
+        let r = rig(&[TALKED, RESOLVED], none());
+        let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+        r.aether.say(TALK).unwrap();
+        let card = r.aether.say(request).unwrap().reply;
+        assert!(card.contains(&format!("«{QUERY}»")) && card.contains("te refieres a este tema"), "{request}: {card}");
+        assert!(r.aether.question_expires().is_some() && calls.lock().unwrap().is_empty() && searches(&r) == 0,
+            "{request}: the topic needs typed confirmation before it leaves");
+    }
+}
+
+#[test]
+fn web_research_chat_unclear_reference_explains_how_to_name_a_public_topic() {
+    let empty = rig(&[], none());
+    let reply = empty.aether.say("búscalo directamente").unwrap().reply;
+    assert!(reply.contains("Por ejemplo: «Busca en internet") && empty.aether.question_expires().is_none() && searches(&empty) == 0, "{reply}");
+    let r = rig(&[TALKED, r#"{"scope":"unclear","query":""}"#], none());
+    r.aether.say(TALK).unwrap();
+    let reply = r.aether.say("búscalo directamente").unwrap().reply;
+    assert!(reply.contains("No me queda claro") && reply.contains("Por ejemplo: «Busca en internet el precio del dólar hoy en Chile»"), "{reply}");
+    assert!(r.aether.question_expires().is_none() && searches(&r) == 0, "clarification does not authorize or send a search");
+}
+
+#[test]
 fn web_research_chat_reference_can_be_declined_and_never_opens_by_voice_or_in_plan_mode() {
     let r = rig(&[TALKED, RESOLVED], none());
     let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
@@ -64,6 +96,7 @@ fn web_research_chat_reference_about_local_work_stays_in_the_chat() {
     assert_eq!(r.aether.say("búscalo").unwrap().reply, "Lo busco en el código.");
     let reply = r.aether.say("búscalo en internet").unwrap().reply;
     assert!(reply.contains("no lo envío a internet"), "{reply}");
+    assert!(reply.contains("Busca en internet") && reply.contains("precio del dólar hoy en Chile"), "{reply}");
     assert!(r.aether.question_expires().is_none() && calls.lock().unwrap().is_empty() && searches(&r) == 0);
 }
 
@@ -130,6 +163,7 @@ fn web_research_chat_reference_never_proposes_what_the_chat_did_not_say_or_must_
         r.aether.say(TALK).unwrap();
         let reply = r.aether.say("búscalo").unwrap().reply;
         assert!(reply.contains("No me queda claro qué tema público"), "{query}: {reply}");
+        assert!(reply.contains("Por ejemplo: «Busca en internet el precio del dólar hoy en Chile»"), "{query}: {reply}");
         assert!(query.len() < 12 || !reply.contains(query), "{reply}");
         assert!(r.aether.question_expires().is_none() && calls.lock().unwrap().is_empty(), "{query}");
     }

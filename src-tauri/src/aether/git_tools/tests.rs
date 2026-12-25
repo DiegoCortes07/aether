@@ -3,6 +3,19 @@
 use super::*;
 use crate::aether::dispatch::worktree_tests::{git, temp_repo, TempRepo};
 use crate::aether::workspace::SystemRunner;
+use std::path::PathBuf;
+
+struct WorktreeScratch { _repo: TempRepo, repo: PathBuf, linked: PathBuf }
+impl WorktreeScratch {
+    fn new(name: &str) -> Self {
+        let fixture = temp_repo();
+        let repo = fixture.repo.clone();
+        let linked = fixture.root.join(format!("linked-{name}"));
+        git(&repo, &["worktree", "add", "-q", "-b", "feature", &linked.to_string_lossy()]);
+        let linked = crate::aether::workspace::real_path(&linked).unwrap();
+        Self { _repo: fixture, repo, linked }
+    }
+}
 
 /// A repository whose `main` is pushed to a local bare `origin`, then moved on locally.
 fn published() -> (TempRepo, std::path::PathBuf) {
@@ -23,6 +36,59 @@ fn commit(dir: &std::path::Path, file: &str, text: &str) {
 
 fn names(rows: &serde_json::Value) -> Vec<String> {
     rows.as_array().unwrap().iter().map(|r| r["branch"].as_str().unwrap_or("").to_owned()).collect()
+}
+
+#[test]
+fn linked_worktree_requires_reciprocal_git_pointer_and_authorized_repo_anchor() {
+    let fixture = WorktreeScratch::new("pointers");
+    assert_eq!(worktree::linked_worktree_owner(&fixture.linked, &[fixture.repo.clone()]), Some(fixture.repo.clone()));
+    assert_eq!(worktree::linked_worktree_owner(&fixture.linked, &[fixture._repo.root.clone()]), Some(fixture.repo.clone()), "the owner may be a repository inside a saved root");
+    let unrelated = WorktreeScratch::new("unrelated");
+    assert_eq!(worktree::linked_worktree_owner(&unrelated.repo, &[fixture.repo.clone()]), None);
+    assert_eq!(worktree::linked_worktree_owner(&fixture.repo, &[fixture.repo.clone()]), None);
+    let admin = std::fs::read_dir(fixture.repo.join(".git/worktrees")).unwrap().next().unwrap().unwrap().path();
+    let backlink = admin.join("gitdir");
+    let old = std::fs::read_to_string(&backlink).unwrap();
+    std::fs::write(&backlink, "C:/not-this-worktree/.git\n").unwrap();
+    assert_eq!(worktree::linked_worktree_owner(&fixture.linked, &[fixture.repo.clone()]), None);
+    std::fs::write(backlink, old).unwrap();
+}
+
+#[test]
+fn worktree_read_preserves_checkout_line_endings_when_git_rechecks_a_clean_file() {
+    let fixture = WorktreeScratch::new("line-endings");
+    // Force an actual comparison, not an index stat-cache hit. Git for Windows
+    // can check out CRLF via the system config even in a repository with LF blobs.
+    let file = std::fs::File::options().write(true).open(fixture.linked.join("README.md")).unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+    drop(file);
+    let args = ["status", "--porcelain=v1", "--branch"];
+    let normal = git(&fixture.linked, &["--no-optional-locks", "status", "--porcelain=v1", "--branch"]);
+    assert_eq!(normal, "## feature");
+    let out = worktree::run_worktree_read(&SystemRunner, &fixture.linked, &fixture.repo, &args).unwrap();
+    assert_eq!(out["output"].as_str().unwrap().trim(), normal);
+}
+
+#[test]
+fn confirmed_worktree_git_status_is_local_and_refuses_configured_filters() {
+    let fixture = WorktreeScratch::new("status");
+    let out = worktree::run_worktree_read(&SystemRunner, &fixture.linked, &fixture.repo, &["status", "--porcelain=v1", "--branch"]).unwrap();
+    assert_eq!(out["state"], "available", "{out}");
+    assert_eq!(out["command"], "git status --porcelain=v1 --branch");
+    assert!(out["output"].as_str().unwrap().contains("## feature"), "{out}");
+    let config = fixture.repo.join(".git/config");
+    let old = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{old}\n[filter \"bad\"]\n clean = cmd /c arbitrary\n")).unwrap();
+    assert!(worktree::run_worktree_read(&SystemRunner, &fixture.linked, &fixture.repo, &["status", "--porcelain=v1", "--branch"]).unwrap_err().contains("filtros"));
+    std::fs::write(&config, format!("{old}\n[extensions]\n worktreeConfig = true\n")).unwrap();
+    assert!(!worktree::safe_local_config(&fixture.repo), "an unchecked config.worktree can supply executable filters");
+    std::fs::write(config, old).unwrap();
+}
+
+#[test]
+fn worktree_read_permission_is_typed_only() {
+    let op = super::super::Op::WorktreeRead { folder: PathBuf::from("worktree"), owner: PathBuf::from("repo"), args: vec!["status".into()] };
+    assert!(op.typed_only());
 }
 
 #[test]

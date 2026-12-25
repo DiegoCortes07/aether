@@ -31,14 +31,24 @@ pub(crate) fn worktree_project(path: &Path) -> Option<WorktreeProject> {
     if let Some((_, _, result)) = cache.lock().unwrap().iter().find(|(p, at, _)| p == path && at.elapsed() < Duration::from_secs(5)) {
         return result.clone();
     }
+    let result = linked_worktree(path);
+    let mut cache = cache.lock().unwrap();
+    cache.retain(|(p, _, _)| p != path);
+    if cache.len() >= 64 { cache.remove(0); }
+    cache.push((path.to_path_buf(), Instant::now(), result.clone()));
+    result
+}
+
+/// Revalidates a worktree's bounded pointer chain without consulting the short-lived display cache.
+pub(crate) fn linked_worktree(path: &Path) -> Option<WorktreeProject> {
     fn pointer(path: &Path) -> Option<String> {
         use std::io::Read;
-        if std::fs::symlink_metadata(path).ok()?.file_type().is_symlink() { return None; }
+        if !std::fs::symlink_metadata(path).ok()?.is_file() { return None; }
         let mut text = String::new();
         std::fs::File::open(path).ok()?.take(4097).read_to_string(&mut text).ok()?;
         (text.len() <= 4096).then(|| text.trim().to_owned())
     }
-    let result = (|| {
+    (|| {
         if !path.is_absolute() || path.to_string_lossy().replace('\\', "/").starts_with("//") { return None; }
         #[cfg(windows)] {
             let text = path.to_string_lossy();
@@ -61,19 +71,18 @@ pub(crate) fn worktree_project(path: &Path) -> Option<WorktreeProject> {
         let gitdir = path.join(target).canonicalize().ok()?;
         // Worktree administrative directories are under <parent>/.git/worktrees/<id>.
         if gitdir.parent()?.file_name()? != "worktrees" || gitdir.parent()?.parent()?.file_name()? != ".git" { return None; }
-        let common = gitdir.join(pointer(&gitdir.join("commondir"))?).canonicalize().ok()?;
+        let common = pointer(&gitdir.join("commondir"))?;
+        if common.replace('\\', "/").starts_with("//") { return None; }
+        let common = gitdir.join(common).canonicalize().ok()?;
         if common.file_name()? != ".git" || gitdir.parent()? != common.join("worktrees") { return None; }
         // Reciprocal pointer prevents a forged .git file from claiming somebody else's worktree.
-        let backlink = PathBuf::from(pointer(&gitdir.join("gitdir"))?).canonicalize().ok()?;
+        let backlink = pointer(&gitdir.join("gitdir"))?;
+        if backlink.replace('\\', "/").starts_with("//") { return None; }
+        let backlink = gitdir.join(backlink).canonicalize().ok()?;
         if backlink != git_file.canonicalize().ok()? { return None; }
         let branch = pointer(&gitdir.join("HEAD")).and_then(|head| head.strip_prefix("ref: refs/heads/").map(str::to_owned));
         Some(WorktreeProject { parent: real_path(common.parent()?).ok()?, path: real_path(&path).ok()?, branch })
-    })();
-    let mut cache = cache.lock().unwrap();
-    cache.retain(|(p, _, _)| p != path);
-    if cache.len() >= 64 { cache.remove(0); }
-    cache.push((path.to_path_buf(), Instant::now(), result.clone()));
-    result
+    })()
 }
 
 /// Pins git for a folder we do not trust: nothing from `GIT_*` in our own environment, and command-line level settings
@@ -91,6 +100,9 @@ pub(crate) fn pin_git_env(cmd: &mut std::process::Command) {
 /// Runs a program in a folder and returns (exit code, stdout+stderr).
 pub trait Runner: Send + Sync {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String>;
+
+    /// Git for an explicitly confirmed read-only worktree; production overrides this with safer config isolation.
+    fn run_readonly_git(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.run("git", args, cwd) }
 
     /// `run` for the list of a whole folder's files, which may be much longer than what anything else reads. The default is
     /// plain `run`, so every other runner behaves as before.
@@ -112,10 +124,15 @@ fn null_device() -> &'static str { if cfg!(windows) { "NUL" } else { "/dev/null"
 /// The real thing: no shell, no console window, a time limit, git's code-running settings pinned off.
 pub struct SystemRunner;
 
+// Only this fixed, non-recursive query may see the normal checkout setting.
+const CHECKOUT_EOL: [&str; 4] = ["config", "--no-includes", "--get", "core.autocrlf"];
+
 impl Runner for SystemRunner {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec(program, args, cwd, false, None) }
 
-    fn run_long(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec_up_to(LONG_LIMIT, program, args, cwd, false, None) }
+    fn run_readonly_git(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec_readonly_git(args, cwd) }
+
+    fn run_long(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec_up_to(LONG_LIMIT, program, args, cwd, false, None, false) }
 
     fn run_gh(&self, args: &[String], cwd: &Path, keep_tail: bool) -> Result<(i32, String), String> {
         self.exec("gh", args, cwd, true, keep_tail.then_some(TAIL_KEEP))
@@ -126,10 +143,32 @@ impl SystemRunner {
     /// `gh_env` drops `GH_REPO`/`GH_HOST` so gh cannot be pointed elsewhere; `keep_tail` keeps only the last bytes (lossy UTF-8)
     /// instead of failing when the output is long.
     pub(crate) fn exec(&self, program: &str, args: &[String], cwd: &Path, gh_env: bool, keep_tail: Option<usize>) -> Result<(i32, String), String> {
-        self.exec_up_to(OUTPUT_LIMIT, program, args, cwd, gh_env, keep_tail)
+        self.exec_up_to(OUTPUT_LIMIT, program, args, cwd, gh_env, keep_tail, false)
     }
 
-    fn exec_up_to(&self, limit: usize, program: &str, args: &[String], cwd: &Path, gh_env: bool, keep_tail: Option<usize>) -> Result<(i32, String), String> {
+    fn exec_readonly_git(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+        // An LF blob checked out as CRLF by Git for Windows otherwise looks
+        // modified whenever the index must actually re-read the file. Carry
+        // over this one typed setting, never a filter, hook or include.
+        if args.iter().any(|s| matches!(s.as_str(), "status" | "diff" | "ls-files" | "blame")) {
+            let query = CHECKOUT_EOL.map(str::to_owned);
+            if let Ok((0, value)) = self.exec_up_to(256, "git", &query, cwd, false, None, true) {
+                let mode = match value.trim().to_ascii_lowercase().as_str() {
+                    "true" | "yes" | "on" | "1" => Some("true"),
+                    "input" => Some("input"),
+                    _ => None,
+                };
+                if let Some(mode) = mode {
+                    let mut adjusted = vec!["-c".to_owned(), format!("core.autocrlf={mode}")];
+                    adjusted.extend_from_slice(args);
+                    return self.exec_up_to(OUTPUT_LIMIT, "git", &adjusted, cwd, false, None, true);
+                }
+            }
+        }
+        self.exec_up_to(OUTPUT_LIMIT, "git", args, cwd, false, None, true)
+    }
+
+    fn exec_up_to(&self, limit: usize, program: &str, args: &[String], cwd: &Path, gh_env: bool, keep_tail: Option<usize>, readonly_git: bool) -> Result<(i32, String), String> {
         use std::io::Read;
         use std::process::{Command, Stdio};
         use std::sync::{Arc, Condvar, Mutex};
@@ -138,6 +177,14 @@ impl SystemRunner {
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         pin_git_env(&mut cmd);
+        if readonly_git {
+            cmd.env_remove("GIT_CONFIG_PARAMETERS").env_remove("GIT_CONFIG").env("GIT_ALLOW_PROTOCOL", "")
+                .env("GIT_OPTIONAL_LOCKS", "0").env("GIT_PAGER", "cat").env("PAGER", "cat")
+                .env("GIT_TERMINAL_PROMPT", "0").env("GIT_ATTR_NOSYSTEM", "1");
+            if args != CHECKOUT_EOL {
+                cmd.env("GIT_CONFIG_GLOBAL", null_device()).env("GIT_CONFIG_NOSYSTEM", "1");
+            }
+        }
         if gh_env { cmd.env_remove("GH_REPO").env_remove("GH_HOST"); }
         #[cfg(windows)]
         {

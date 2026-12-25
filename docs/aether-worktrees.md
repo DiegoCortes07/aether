@@ -697,6 +697,17 @@ Desde el chat de AETHER (TUI `aether-tui`) se exponen las mismas operaciones sob
 cualquier proyecto permitido (bajo una raíz de trabajo o visto en sesiones), invocando
 `aether-worktrees` directamente como biblioteca Rust:
 
+### Leer Git en un worktree enlazado fuera de las raíces
+
+Si `git` o `git_status` apunta a un worktree real fuera de las raíces guardadas,
+AETHER comprueba que Git lo enlaza en ambos sentidos con un repositorio en una
+raíz autorizada. Antes de leerlo pregunta una vez para esa carpeta exacta.
+El sí guarda solo un permiso de lectura local de Git: no añade una raíz, no
+autoriza carpetas vecinas, escritura, comandos, agentes ni acceso a GitHub. Si
+el enlace deja de coincidir o la raíz pierde autorización, el permiso ya no sirve.
+Las consultas de este permiso no refrescan remotos; una configuración local que
+pueda ejecutar filtros o incluir otra configuración se rechaza.
+
 ### Varios proyectos con un solo sí
 
 Pide **«Deja todo en main en los repositorios»** para [integrar el trabajo de los agentes en cada proyecto](aether-agent-integrations.md).

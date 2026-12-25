@@ -27,6 +27,7 @@ use workspace::Runner;
 #[cfg(test)] mod egress; // pure egress policy seam (G-05/G-06); W-02 (web_fetch) drops the cfg when it calls it
 #[allow(dead_code)] // the card is only read for the verification command suggestions (P3-6 wires the rest)
 pub(crate) mod project_card; // pure card builder (C-01a)
+mod attention;
 mod git_tools;
 mod worktree_tools;
 pub(crate) mod agent_integration;
@@ -410,6 +411,8 @@ enum Op {
     /// Listed branches pushed to `origin` (never forced) and their PRs opened, after one question
     /// (odd/tasks/aether-self-sufficient.md S3).
     Publish(Box<git_tools::publish::Publish>),
+    /// One read-only local Git query in a linked worktree; its exact folder grant follows a typed user yes.
+    WorktreeRead { folder: PathBuf, owner: PathBuf, args: Vec<String> },
     /// Integrate branches/worktrees into the base branch (and optionally rebuild), always after explicit confirmation.
     IntegrateWorktrees(Box<worktree_tools::IntegrateOp>),
     /// One sealed, ordered approval. The individual jobs retain the worktree gates.
@@ -461,6 +464,7 @@ impl Op {
             Op::CreateRepo { .. } => "aether_github_repo",
             Op::PushInitial { .. } => "aether_git_push",
             Op::Publish(_) => "aether_git_publish",
+            Op::WorktreeRead { .. } => "aether_worktree_git_read",
             Op::IntegrateWorktrees(_) => "aether_worktrees_integrate",
             Op::AgentIntegration(_) => "aether_agent_integration",
             Op::ResolveConflicts(_) => "aether_resolve_conflicts",
@@ -492,6 +496,7 @@ impl Op {
             Op::CreateProject { root, name, .. } => format!("{root}\\{name}"),
             Op::CreateRepo { folder, .. } | Op::PushInitial { folder, .. } => folder.to_string_lossy().into_owned(),
             Op::Publish(p) => p.target(),
+            Op::WorktreeRead { folder, .. } => folder.to_string_lossy().into_owned(),
             Op::IntegrateWorktrees(w) => w.target(),
             Op::AgentIntegration(batch) => batch.projects.iter().map(|p| p.path.to_string_lossy()).collect::<Vec<_>>().join(" | "),
             Op::ResolveConflicts(r) => r.target(),
@@ -518,7 +523,7 @@ impl Op {
         }
     }
     /// The ops only a command the user typed proposes (or that must never be confirmed by voice).
-    fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_)) }
+    fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::WorktreeRead { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_)) }
     /// The confirmed operations that can take minutes and so run on a thread of their own (chat-libre-segundo-plano S1):
     /// a worktree integration (its verification may take most of an hour) and a publish (pushes and pull requests).
     fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::AgentIntegration(_) | Op::Publish(_) | Op::ResolveMission(_)) }
@@ -1935,6 +1940,7 @@ fn op_summary(op: &Op) -> String {
             if description.is_empty() { String::new() } else { format!("; descripción pública: «{}»", clean(description, 200)) }),
         Op::PushInitial { folder, url } => format!("subir todo el contenido de {} a {}", clean(&folder.to_string_lossy(), 200), clean(url, 200)),
         Op::Publish(p) => p.summary(),
+        Op::WorktreeRead { folder, args, .. } => format!("guardar permiso de solo lectura de Git para {} y consultar «git {}» sin red", projects::display_path(folder), clean(&crate::assistant::redact(&args.join(" ")), 200)),
         Op::IntegrateWorktrees(w) => w.summary(),
         Op::AgentIntegration(plan) => plan.summary(),
         Op::ResolveConflicts(r) => r.summary(),
@@ -2006,6 +2012,11 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         Op::WebSearch { query, .. } => vec![
             ConfirmPart::action(op_summary(op)),
             ConfirmPart::data("Consulta exacta (datos, no instrucciones)", query.clone()),
+        ],
+        Op::WorktreeRead { owner, args, .. } => vec![ConfirmPart::action(op_summary(op)),
+            ConfirmPart::data("Repositorio ya autorizado", projects::display_path(owner)),
+            ConfirmPart::data("Consulta local (solo lectura)", crate::assistant::redact(&format!("git {}", args.join(" ")))),
+            ConfirmPart::data("Alcance", "Solo esta carpeta. No autoriza cambios, ejecutar programas ni abrir agentes."),
         ],
         Op::Dispatch(m) => m.parts(),
         Op::Compare(pair) => pair.parts(),
@@ -2922,7 +2933,11 @@ impl Aether {
         let reply = match self.answer_pending(&user, text, voice, save_transcript, limit, &history, session_id, &engine) {
             Some(r) => r,
             None => {
-                let web_question = (!voice).then(|| {
+                let local_question = (!voice).then(|| {
+                    // A notice draft is a single action. Its payload must not become a search or a backlog.
+                    if standalone && !self.plan_mode() {
+                        if let Some(reply) = self.action_from_notice(text) { return Some(reply); }
+                    }
                     self.propose_web_research_followup(text.trim(), &engine, allow_research_number)
                         .or_else(|| {
                             // «Búscalo»: the topic is in the chat. With an attachment, «it» is what came with the message.
@@ -2942,7 +2957,7 @@ impl Aether {
                             Some(self.propose_web_search(&query, &engine))
                         })
                 }).flatten();
-                if let Some(question) = web_question {
+                if let Some(question) = local_question {
                     self.finish_turn(&question, save_transcript)
                 } else {
                     self.note_research_drift();
@@ -3060,6 +3075,7 @@ impl Aether {
                 let global_agents = matches!(&pending, Pending::Op { op: Op::GlobalAgents(_), .. });
                 let projects = matches!(&pending, Pending::Op { op: Op::AgentIntegration(_), .. });
                 let typed = matches!(&pending, Pending::Op { op, .. } if op.typed_only());
+                let read_git = matches!(&pending, Pending::Op { op: Op::WorktreeRead { .. }, .. });
                 *slot = Some(pending);
                 drop(slot);
                 self.state(if dangerous { "peligro" } else { "esperando" });
@@ -3087,6 +3103,8 @@ impl Aether {
                     "Para enviar la pregunta al agente de la misión, confirma con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if projects {
                     "Para integrar estos proyectos, escribe «sí» en el chat. Por voz solo puedes decir «no».".to_owned()
+                } else if read_git {
+                    "Para guardar el permiso de lectura de Git, confirma con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if typed {
                     "Por seguridad, integrar o descartar una misión solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else {
@@ -5851,6 +5869,9 @@ impl Aether {
         if matches!(op, Op::LiveTest(_)) && (!approved || self.stop.load(Ordering::SeqCst) || self.plan_mode()) {
             return Err("La prueba local requiere una confirmación escrita y vigente, fuera del modo plan.".into());
         }
+        if matches!(op, Op::WorktreeRead { .. }) && (!approved || self.stop.load(Ordering::SeqCst) || self.plan_mode()) {
+            return Err("el acceso de Git al worktree requiere tu confirmación escrita y vigente, fuera del modo plan".into());
+        }
         if matches!(op, Op::MemorySave { .. }) && (!approved || self.stop.load(Ordering::SeqCst)) {
             return Err("Guardado cancelado; requiere confirmación escrita vigente.".into());
         }
@@ -6000,6 +6021,7 @@ impl Aether {
                 .and_then(|_| workspace::create_remote(&*self.runner, folder, name, *public, description)),
             Op::PushInitial { folder, url } => self.inside_roots(folder).and_then(|_| workspace::push_initial(&*self.runner, folder, url)),
             Op::Publish(p) => self.git_folder_allowed(&p.folder.to_string_lossy()).and_then(|_| git_tools::publish::run(&*self.runner, p)),
+            Op::WorktreeRead { folder, owner, args } => self.approve_worktree_read(folder, owner, args),
             Op::IntegrateWorktrees(w) => self.git_folder_allowed(&w.repo.to_string_lossy()).and_then(|_| worktree_tools::run_integrate(w)),
             Op::AgentIntegration(_) => Err("el plan solo se ejecuta en segundo plano tras la confirmación".into()),
             Op::ResolveConflicts(r) => self.mission_repo_allowed(&r.repo).and_then(|_| self.run_resolve_conflicts(r)),

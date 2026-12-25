@@ -15,8 +15,8 @@ const MAX_REFERENCE_CHARS: usize = 240;
 const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 const RESOLVED_NOTE: &str = "Entendí que te refieres a este tema de la conversación. Si no es, responde «no» y dime cuál.";
-const NO_SUBJECT: &str = "No me queda claro qué tema público de esta conversación quieres que busque, así que no envié nada. Dímelo por su nombre: «Busca en internet …».";
-const LOCAL_SUBJECT: &str = "Lo último que hablábamos es de tu equipo o de tus proyectos, y eso no lo envío a internet. Si quieres buscar un tema público, dímelo por su nombre: «Busca en internet …».";
+const NO_SUBJECT: &str = "No me queda claro qué tema público de esta conversación quieres que busque, así que no envié nada. Por ejemplo: «Busca en internet el precio del dólar hoy en Chile».";
+const LOCAL_SUBJECT: &str = "Estábamos hablando de tu equipo o de tus proyectos, y eso no lo envío a internet. Dime qué tema público quieres buscar. Por ejemplo: «Busca en internet el precio del dólar hoy en Chile».";
 
 /// What the turn does with a message, before any other route reads it.
 pub(in crate::aether) enum FromChat {
@@ -161,6 +161,23 @@ fn after_fillers(text: &str) -> &str {
     rest
 }
 
+/// A polite, topicless request to search directly from this chat. The bounded vocabulary leaves any named topic to the
+/// ordinary query parser, so a local or explicit public subject is never silently treated as a conversation reference.
+fn direct_chat_search(text: &str) -> bool {
+    let all = words(after_fillers(text));
+    let Some((verb, rest)) = all.split_first() else { return false };
+    let search = match verb.as_str() {
+        "haz" | "hazme" => rest.iter().any(|w| w == "busqueda"),
+        "buscalo" | "buscala" | "buscamelo" | "buscamela" => true,
+        _ => false,
+    };
+    search && rest.iter().any(|w| is(&["web", "internet", "directa", "directo", "directamente"], w))
+        && rest.iter().all(|w| is(&[
+            "tu", "mismo", "misma", "la", "una", "busqueda", "web", "internet", "directa", "directo", "directamente",
+            "desde", "en", "el", "este", "chat", "por", "favor", "porfa", "porfavor", "please", "gracias",
+        ], w))
+}
+
 /// «… y dime qué encuentras» asks for the answer, which the search gives anyway. Any other second task stays one.
 fn without_report(text: &str) -> &str {
     for separator in [" y ", ", ", " and "] {
@@ -198,9 +215,12 @@ pub(super) fn chat_reference(user: &str) -> Option<Reference> {
     let request = without_report(text);
     let request = [" tu mismo", " tu", " por mi", " tambien", " entonces"].iter().find_map(|end| strip_trailing_folded(request, end)).unwrap_or(request);
     let all = words(request);
-    if local_or_mixed(after_fillers(request)) || !folded.contains("internet") && names_local_place(request) { return None; }
+    // Check the original verb before "haz una búsqueda" becomes "busca".
+    let direct_chat = direct_chat_search(without_report(asked));
     let choice = [" con ", " with "].iter().find_map(|with| request.find(with))
         .map_or(Choice::Selected, |at| search_choice(&format!("{} ", request[at..].trim())).0);
+    if direct_chat { return Some(Reference { web: true, bare: true, chat_can_answer: false, choice }); }
+    if local_or_mixed(after_fillers(request)) || !folded.contains("internet") && names_local_place(request) { return None; }
     let neutral = |w: &String| is(NEUTRAL, w) || is(FILLERS, w) || is(POINTERS, w) || is(DESTINATIONS, w) || w == "google";
     let work = all.iter().any(|w| w.starts_with("investig") || w.starts_with("averigu") || w == "research");
     let found = |bare: bool| Some(Reference { web, bare, chat_can_answer: work && !web, choice });

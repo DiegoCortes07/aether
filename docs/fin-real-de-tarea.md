@@ -42,3 +42,13 @@ Trata el aviso como una declaración del agente y verifica el trabajo de forma i
 3. Decide por separado si se debe integrar, publicar o cerrar el proceso.
 
 Aether no usa la marca para convertir pruebas no ejecutadas en éxito, no infiere autorización para un commit o merge y no reemplaza el estado de Git. Código: `src-tauri/src/model.rs` (`AgentEvent::declares_task_done`) y `src-tauri/src/tui/finished.rs` (agregación de declaración, bloqueos y esperas).
+
+## Cuando falta una declaración
+
+Si Radar observa el cierre de una sesión raíz reciente (evento de fin o salida comprobada en su terminal) y no encuentra la declaración, busca indicios concretos. Un turno en pausa, el silencio y una consola que sigue ejecutando al agente no bastan. El aviso del chat describe lo observado, no atribuye los cambios al agente ni da por perdida la tarea:
+
+- Muestra el recuento de cambios sin commit y si la rama local tiene commits que no están en `main` o `master`. No consulta la red. Fuera de las raíces, necesita el [permiso de lectura del worktree](aether-worktrees.md); el aviso no lo concede.
+- Si la comprobación más reciente de esa sesión y proyecto falló, dice «la última prueba registrada terminó con fallos». No ejecuta pruebas ni asegura que sigan fallando. No copia comandos, archivos ni salidas de la comprobación.
+- Sin indicios no hay aviso. Se guarda una sola vez por episodio, incluso si se vuelve a abrir el chat. Un nuevo encargo en la misma sesión puede generar otro.
+
+El borrador **Reanuda la sesión …** usa la referencia corta de World para los identificadores largos. Al enviarlo, Radar comprueba que identifica una única sesión, que se puede reanudar y muestra la tarjeta habitual. No abre la terminal por su cuenta ni convierte un permiso de lectura de Git en permiso para iniciar agentes.

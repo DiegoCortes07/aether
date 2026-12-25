@@ -25,6 +25,8 @@ mod web_research_answer_tests;
 mod web_research_chat_tests;
 mod topic_change_tests;
 mod envelope_salvage_tests;
+mod worktree_read_tests;
+mod attention_tests;
 use crate::agent_digest::extract::{Confidence, Record, Source};
 use crate::assistant::actions::Terminals;
 use crate::assistant::{Limits, Provider, ProviderReply};
@@ -57,7 +59,7 @@ impl Provider for Seq {
 }
 
 /// A host with one agent terminal (t-gs1, owned by the Radar session radar-1) open in `cwd`.
-struct Host { cwd: String, log: Mutex<Vec<String>>, tailed: Mutex<Vec<String>>, extra: Mutex<Vec<SessionInfo>> }
+struct Host { cwd: String, log: Mutex<Vec<String>>, tailed: Mutex<Vec<String>>, screen_for: Mutex<Option<String>>, screen: Mutex<Option<Vec<String>>>, extra: Mutex<Vec<SessionInfo>> }
 impl Host {
     /// Terminals whose buffer was read: the counter that proves a read tool never touched one.
     fn tail_calls(&self) -> Vec<String> { self.tailed.lock().unwrap().clone() }
@@ -77,6 +79,10 @@ impl Terminals for Host {
     }
     fn kill(&self, id: &str) -> Result<(), TermError> { self.log.lock().unwrap().push(format!("kill {id}")); Ok(()) }
     fn tail(&self, id: &str, _: usize) -> Result<Vec<String>, TermError> { self.tailed.lock().unwrap().push(id.to_owned()); Ok(vec![format!("tail of {id}")]) }
+    fn screen(&self, id: &str) -> Result<Vec<String>, TermError> {
+        if self.screen_for.lock().unwrap().as_deref() != Some(id) { return Err(TermError::bad_request()); }
+        self.screen.lock().unwrap().clone().ok_or_else(TermError::bad_request)
+    }
     fn spawn(&self, program: &str, cwd: &str, _: &str) -> Result<String, TermError> { self.log.lock().unwrap().push(format!("spawn {program} {cwd}")); Ok("n".into()) }
 }
 
@@ -311,7 +317,7 @@ fn rig_events_runner_in(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: Au
     store.push(e);
     more(&store, &cwd);
     let assistant = Arc::new(Assistant::new(store, provider, None, Limits::default()));
-    let host = Arc::new(Host { cwd, log: Mutex::new(vec![]), tailed: Mutex::new(vec![]), extra: Mutex::new(vec![]) });
+    let host = Arc::new(Host { cwd, log: Mutex::new(vec![]), tailed: Mutex::new(vec![]), screen_for: Mutex::new(None), screen: Mutex::new(None), extra: Mutex::new(vec![]) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&settings, 1).unwrap();
