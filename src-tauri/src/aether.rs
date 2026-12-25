@@ -820,6 +820,8 @@ struct TurnTarget {
     roots: Vec<PathBuf>,
     /// Other recognized folders the user's words point to without choosing them.
     pointed: folder_names::Pointed,
+    /// The user's words, lowercase and with `/` in the paths (`names`).
+    said: String,
 }
 
 /// How the chat says the model gave no answer.
@@ -1085,6 +1087,19 @@ fn resolve_code_target(user: &str, recognized: &[PathBuf], aliases: &[(String, P
 }
 
 impl TurnTarget {
+    /// Whether the user's words hold `folder` itself: its whole path, or its whole name when it is one nobody writes by
+    /// chance («rediseno-menu», never «docs»).
+    fn names(&self, folder: &Path) -> bool {
+        let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+        let holds = |needle: &str| self.said.match_indices(needle).any(|(at, hit)| {
+            let after = self.said[at + hit.len()..].chars().next();
+            !self.said[..at].chars().next_back().is_some_and(|c| word(c) || c == '/') && !after.is_some_and(|c| word(c) || c == '/')
+        });
+        let path = strip_verbatim(folder.to_path_buf()).to_string_lossy().replace('\\', "/").to_lowercase();
+        let name = label(folder).to_lowercase();
+        (!path.is_empty() && holds(&path)) || (name.chars().count() >= 8 && name.contains(['-', '_']) && holds(&name))
+    }
+
     /// `pointed` for `target` (S7): with an inherited destination one word of another folder's name is enough, because the
     /// subject may have changed; next to a project the user named, only the other folder's whole name is.
     fn pointed(user: &str, recognized: &[PathBuf], target: &CodeTarget) -> folder_names::Pointed {
@@ -4807,7 +4822,7 @@ impl Aether {
         }
         let roots = roots.iter().map(PathBuf::from).collect();
         let pointed = TurnTarget::pointed(user, &recognized, &target);
-        let turn = TurnTarget { target, recognized, roots, pointed };
+        let turn = TurnTarget { target, recognized, roots, pointed, said: user.to_lowercase().replace('\\', "/") };
         *self.code_target.lock().unwrap() = Some(turn.clone());
         turn
     }

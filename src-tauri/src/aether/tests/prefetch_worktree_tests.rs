@@ -19,7 +19,7 @@ impl Tree {
         Tree { base }
     }
     fn dir(&self, name: &str) -> PathBuf { self.base.join("Aether-worktrees").join(name) }
-    fn target(&self) -> TurnTarget { TurnTarget { target: CodeTarget::Unresolved, recognized: vec![self.dir("aether-mcp-native")], roots: vec![], pointed: Default::default() } }
+    fn target(&self) -> TurnTarget { TurnTarget { target: CodeTarget::Unresolved, recognized: vec![self.dir("aether-mcp-native")], roots: vec![], pointed: Default::default(), said: String::new() } }
 }
 impl Drop for Tree { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.base); } }
 
@@ -195,7 +195,7 @@ fn the_list_of_a_named_folder_reads_only_its_newest_session_and_a_plain_list_sti
 }
 
 fn resolved(dir: PathBuf, via: Via, recognized: Vec<PathBuf>) -> TurnTarget {
-    TurnTarget { target: CodeTarget::Resolved { target: dir, via, actor: None }, recognized, roots: vec![], pointed: Default::default() }
+    TurnTarget { target: CodeTarget::Resolved { target: dir, via, actor: None }, recognized, roots: vec![], pointed: Default::default(), said: String::new() }
 }
 
 // L49 F1: the thread's kept focus is another folder; a worktree the question names is still the question's subject.
@@ -229,7 +229,7 @@ fn two_named_recognized_worktrees_are_each_seeded_not_reduced_to_the_first() {
     std::fs::create_dir_all(tree.dir(other)).unwrap();
     let ambiguous = TurnTarget {
         target: CodeTarget::Ambiguous { candidates: vec![tree.dir(WORKTREE), tree.dir(other)], reason: "multiple_matches" },
-        recognized: vec![tree.dir(WORKTREE), tree.dir(other)], roots: vec![], pointed: Default::default(),
+        recognized: vec![tree.dir(WORKTREE), tree.dir(other)], roots: vec![], pointed: Default::default(), said: String::new(),
     };
     let question = format!("¿Qué hizo la sesión más reciente del worktree {WORKTREE} y la de {other}? Compáralas.");
     let seeds = prefetch::seeds(&question, &ambiguous, &foreign_events(&tree));
@@ -272,7 +272,7 @@ fn a_codex_question_about_a_named_worktree_seeds_no_foreign_read() {
 // L50 F5: the first question of a run has no recognized project yet (they come from the observed events), so the worktree
 // is looked for under the configured roots.
 fn cold(tree: &Tree, roots: Vec<PathBuf>) -> TurnTarget {
-    TurnTarget { target: CodeTarget::Unresolved, recognized: vec![], roots, pointed: Default::default() }
+    TurnTarget { target: CodeTarget::Unresolved, recognized: vec![], roots, pointed: Default::default(), said: String::new() }
 }
 
 #[test]
