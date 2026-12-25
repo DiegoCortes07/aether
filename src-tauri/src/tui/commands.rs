@@ -172,10 +172,44 @@ pub(crate) fn matching(prefix: &str) -> Vec<&'static Command> {
     matches
 }
 
-/// The note for a command that does not exist: what does, built from the table.
-pub(crate) fn unknown_note() -> String {
-    let usages: Vec<&str> = COMMANDS.iter().map(|c| c.usage).collect();
-    format!("Comando desconocido. Disponibles: {}.", usages.join(", "))
+/// The note for a command that does not exist: the one `word` looks like, when there is one, and where they all are.
+/// What was typed is not repeated.
+pub(crate) fn unknown_note(word: &str) -> String {
+    match closest(word) {
+        Some(c) => format!("Comando desconocido. ¿Querías /{}? Escribe / para verlos todos.", c.name),
+        None => "Comando desconocido. Escribe / para ver los que hay.".to_owned(),
+    }
+}
+
+/// The command `word` was most likely meant to be: the only one it begins, else the nearest at one or two letters.
+fn closest(word: &str) -> Option<&'static Command> {
+    let word = word.trim().trim_start_matches('/').to_lowercase();
+    let letters = word.chars().count();
+    if letters < 3 { return None; }
+    // The Spanish word for a command that has an English name.
+    const SAID: [(&str, &str); 14] = [("estado", "status"), ("ayuda", "help"), ("modelo", "model"), ("agentes", "agents"), ("misiones", "missions"),
+        ("coste", "cost"), ("costo", "cost"), ("gasto", "cost"), ("deshacer", "undo"), ("nuevo", "new"), ("memoria", "memory"), ("alertas", "alerts"),
+        ("proyecto", "project"), ("carpetas", "folders")];
+    if let Some((_, name)) = SAID.iter().find(|(said, _)| *said == word) { return COMMANDS.iter().find(|c| c.name == *name); }
+    if let [only] = COMMANDS.iter().filter(|c| c.name.starts_with(&word)).collect::<Vec<_>>()[..] { return Some(only); }
+    let near = COMMANDS.iter().map(|c| (apart(&word, c.name), c)).min_by_key(|(apart, _)| *apart)?;
+    (near.0 <= if letters > 4 { 2 } else { 1 }).then_some(near.1)
+}
+
+/// How many letters are added, dropped, changed or swapped with the next one between `a` and `b`.
+fn apart(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut rows = vec![(0..=b.len()).collect::<Vec<_>>()];
+    for i in 1..=a.len() {
+        let mut row = vec![i];
+        for j in 1..=b.len() {
+            let mut least = (rows[i - 1][j] + 1).min(row[j - 1] + 1).min(rows[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]));
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] { least = least.min(rows[i - 2][j - 2] + 1); }
+            row.push(least);
+        }
+        rows.push(row);
+    }
+    rows[a.len()][b.len()]
 }
 
 /// Runtime data refreshed outside rendering, using the existing project/profile helpers.

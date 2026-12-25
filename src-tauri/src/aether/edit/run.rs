@@ -221,3 +221,23 @@ pub(crate) fn run_allowed_with_scratch(
         })
     }
 }
+
+/// What a check says of its tests, for a person. node writes one line for each count: together they are a sentence, with
+/// the names of the tests that failed. Any other runner's own summary already is one.
+pub(crate) fn told(output: &str, summary: &str) -> String {
+    let count = |name: &str| output.lines().rev().find_map(|line| {
+        let line = line.trim();
+        line.strip_prefix("ℹ ").or_else(|| line.strip_prefix("# "))?.strip_prefix(name)?.trim().parse::<u64>().ok()
+    });
+    let (Some(total), Some(pass), Some(fail)) = (count("tests "), count("pass "), count("fail ")) else { return summary.to_owned() };
+    if fail == 0 { return format!("{pass} de {total} pruebas pasan"); }
+    let mut names: Vec<&str> = Vec::new();
+    for line in output.lines() {
+        let Some(name) = line.trim().strip_prefix("✖ ").and_then(|rest| rest.rsplit_once(" (")).map(|(name, _)| name.trim()) else { continue };
+        if !names.contains(&name) { names.push(name); }
+    }
+    let shown = names.iter().take(3).map(|name| format!("«{name}»")).collect::<Vec<_>>().join(", ");
+    let rest = if names.len() > 3 { format!(" y {} más", names.len() - 3) } else { String::new() };
+    let failing = if shown.is_empty() { format!("; fallan {fail}") } else { format!("; {} {shown}{rest}", if names.len() == 1 { "falla" } else { "fallan" }) };
+    format!("{pass} de {total} pruebas pasan{failing}")
+}

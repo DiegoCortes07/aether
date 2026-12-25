@@ -180,7 +180,7 @@ impl MissionRequest {
         let mut parts = if self.task.is_empty() {
             vec![ConfirmPart::action(format!("{}\nTarea: {}", self.card_text(), crate::aether::NO_TASK))]
         } else {
-            vec![ConfirmPart::action(self.card_text()), ConfirmPart::prompt(format!("Tarea para {}", clean(&self.label, 40)), clean(&self.task, crate::aether::FIRST_TASK_CHARS))]
+            vec![ConfirmPart::action(self.card_text()), ConfirmPart::prompt(format!("Tarea para {}", clean(&self.label, 40)), clean(task_without_closing_instruction(&self.task), crate::aether::FIRST_TASK_CHARS))]
         };
         if !self.shared_images.is_empty() {
             parts.push(ConfirmPart::data(crate::aether::SHARED_LABEL, crate::aether::shared_images::card_lines(&self.shared_images)));
@@ -198,7 +198,7 @@ fn gentle_shell_serves(model: &str, programs: &[crate::terminal::protocol::Progr
     (programs.iter().any(|p| p.id == program && p.available) && crate::terminal::launch_models::gentle_shell_names().contains(&canonical.as_str())).then(|| program.to_owned())
 }
 
-fn task_without_closing_instruction(task: &str) -> &str {
+pub(in crate::aether) fn task_without_closing_instruction(task: &str) -> &str {
     use crate::aether::edit::handoff::{FINISH_LINE, SHORT_FINISH_LINE, TASK_DONE_INSTRUCTION};
     let body = [FINISH_LINE, SHORT_FINISH_LINE, TASK_DONE_INSTRUCTION].into_iter()
         .find_map(|instruction| task.strip_suffix(instruction)).map_or(task, str::trim_end);

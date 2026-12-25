@@ -997,7 +997,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     Some(Err(usage)) => self.note = Some(usage),
                     // The user's own commands (S14) come after every built-in, which always wins.
                     None if self.user_command(word, arg, session) => {}
-                    None => self.note = Some(commands::unknown_note()),
+                    None => self.note = Some(commands::unknown_note(word)),
                 },
             },
         }

@@ -69,7 +69,11 @@ pub(in crate::tui) struct Plan {
 /// and keep the original strings in the receipt for exact event correlation.
 pub(in crate::tui::chat) fn display_task(label: &str) -> String {
     let (tool, hint) = label.split_once(": ").unwrap_or((label, ""));
+    // A step that was refused carries the reason, in the engine's words: that is for the model.
+    let refused = label.split_once(" (").map(|(tool, _)| tool).filter(|tool| !tool.is_empty() && tool.bytes().all(|c| c.is_ascii_lowercase() || c == b'_') && tool.contains('_'));
+    let (tool, hint) = refused.map_or((tool, hint), |tool| (tool, ""));
     let action = match tool {
+        "edit_file" if hint.is_empty() => return "Otro cambio".into(),
         "read_file" => "Leer",
         "list_dir" => "Revisar la carpeta",
         "search" => "Buscar",
@@ -81,8 +85,11 @@ pub(in crate::tui::chat) fn display_task(label: &str) -> String {
         "integrate_agent_projects" => return "Verificar e integrar en main el trabajo de los agentes".into(),
         "agent_integration_status" => return "Comprobar el resultado de la integración".into(),
         "run_command" => return "Ejecutar el comando solicitado".into(),
-        "dispatch_mission" => "Encargar la tarea a un agente",
-        "start_agent" => "Iniciar el agente",
+        // The hint is where it works: the name of the folder says it, its whole path is on the card.
+        "dispatch_mission" | "start_agent" => {
+            let place = hint.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or_default();
+            return if place.is_empty() { "Nuevo agente".into() } else { format!("Nuevo agente en {place}") };
+        }
         "verification_status" => "Revisar las pruebas de",
         _ => return super::super::topic(tool).map_or_else(|| label.to_owned(), |topic| format!("Revisar {topic}")),
     };
@@ -146,13 +153,14 @@ impl Plan {
 
     /// Render every known step in order, clipped by terminal cells and sanitized as a single line.
     pub(in crate::tui::chat) fn lines(&self, width: usize) -> Vec<Line<'static>> {
-        if self.steps.is_empty() || width == 0 { return Vec::new(); }
+        // One step is no plan: the row of the activity and the pending ones already say it.
+        if self.steps.len() < 2 || width == 0 { return Vec::new(); }
         let heading = tool_cell_clip(&format!("✦ Plan · {}", self.steps.len()), width);
         let mut lines = vec![Line::styled(heading, Style::new().fg(theme::LAVENDER).bg(NIGHT).add_modifier(Modifier::BOLD))];
         for step in &self.steps {
             let state = tool_cell_clip(&format!("{} {} · ", step.status.glyph(), step.status.label()), width);
             let room = width.saturating_sub(cells(&state));
-            let label = tool_cell_clip(&tool_ui_text(&step.label, 240), room);
+            let label = tool_cell_clip(&display_task(&tool_ui_text(&step.label, 240)), room);
             let modifier = if step.status == Status::Done { Modifier::CROSSED_OUT } else { Modifier::empty() };
             lines.push(Line::from(vec![
                 Span::styled(state, Style::new().fg(step.status.color()).bg(NIGHT)),
@@ -201,3 +209,16 @@ impl Plan {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod label_tests {
+    use super::display_task;
+
+    #[test]
+    fn a_launch_is_named_by_its_folder_and_never_by_its_whole_path() {
+        for (label, said) in [("start_agent: C:\\Trabajo\\tienda", "Nuevo agente en tienda"), ("dispatch_mission: /home/ana/tienda/", "Nuevo agente en tienda"), ("start_agent", "Nuevo agente"), ("Arreglar el cupón", "Arreglar el cupón"),
+            ("edit_file (budget (supera el límite de 1 archivo))", "Otro cambio"), ("Revisar tienda (rápido)", "Revisar tienda (rápido)")] {
+            assert_eq!(display_task(label), said);
+        }
+    }
+}

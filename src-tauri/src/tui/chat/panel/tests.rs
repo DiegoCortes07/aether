@@ -784,17 +784,20 @@ fn live_step_plan_keeps_one_receipt_per_request_and_leaves_the_queue_out() {
     tx.send(AetherEvent::ToolStart { tool: "read_file".into(), summary: "notas".into() }).unwrap();
     assert!(panel.poll());
     let text = |panel: &Panel| panel.rendered_rows().iter().map(|row| row.to_string()).collect::<Vec<_>>().join("\n");
-    assert!(text(&panel).contains("en curso · read_file: notas"), "{}", text(&panel));
+    assert!(text(&panel).contains("en curso · Leer notas"), "{}", text(&panel));
     tx.send(AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: "leído".into() }).unwrap();
     tx.send(AetherEvent::Tasks { tasks: vec!["Probar".into()] }).unwrap();
     assert!(panel.poll());
     let shown = text(&panel);
     assert_eq!(shown.matches("✦ Plan ·").count(), 1, "{shown}");
-    assert!(shown.contains("hecho · read_file: notas") && shown.contains("pendiente · Probar"), "{shown}");
+    assert!(shown.contains("hecho · Leer notas") && shown.contains("pendiente · Probar"), "{shown}");
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     assert_eq!(panel.submit("Otra petición"), Submit::Sent);
     tx.send(AetherEvent::Tasks { tasks: vec!["Otro paso".into()] }).unwrap();
+    assert!(panel.poll());
+    assert_eq!(text(&panel).matches("✦ Plan ·").count(), 1, "one step is no plan");
+    tx.send(AetherEvent::Tasks { tasks: vec!["Otro paso".into(), "Y otro".into()] }).unwrap();
     assert!(panel.poll());
     assert_eq!(text(&panel).matches("✦ Plan ·").count(), 2);
     fake.release.send(Ok(())).unwrap();
@@ -1960,10 +1963,8 @@ fn login_and_model_commands_are_answered_with_fixed_notes_and_start_nothing() {
     assert!(panel.note().unwrap().contains("modelo"), "no chat, no model to change: {:?}", panel.note());
     assert!(!panel.note().unwrap().contains("gpt-x"), "the typed name is never echoed");
     panel.run_command("frobnicate now");
-    assert_eq!(panel.note(), Some(crate::tui::commands::unknown_note().as_str()), "an unknown command is answered, never silently dropped");
-    for command in &crate::tui::commands::COMMANDS {
-        assert!(panel.note().unwrap().contains(command.usage), "the note lists {} from the table", command.usage);
-    }
+    assert_eq!(panel.note(), Some(crate::tui::commands::unknown_note("frobnicate").as_str()), "an unknown command is answered, never silently dropped");
+
     assert!(fake.said.lock().unwrap().is_empty(), "no command is ever sent to the model");
 }
 
@@ -2823,7 +2824,7 @@ fn grounded_synthesis_fixture_survives_full_and_narrow_terminal_layouts() {
         let terminal = context_drawn(w, h, &panel);
         let text: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
         // The calls are one row in words; their names are only where the answer itself cites them.
-        for expected in ["✦ Aether", "Resultado", "▸ 3 pasos · memoria y sesiones · "] {
+        for expected in ["✦ Aether", "Resultado", "▸ 3 pasos · memoria y sesiones"] {
             assert!(text.contains(expected), "{w}x{h} missing {expected}: {text}");
         }
         assert!(!text.contains("observation_481") && !text.contains("memory_search, memory_observation"), "source details stay in the collapsed line of the turn: {w}x{h} {text}");
@@ -3288,7 +3289,7 @@ fn the_tool_in_use_is_one_quiet_row_under_its_activity_that_says_what_the_turn_i
     panel.poll();
     assert_eq!(panel.using(), None);
     let all = all_text(120, 60, &panel);
-    assert!(all.contains("▸ 1 paso · archivos · 1 falló") && !all.contains("read_file") && !all.contains("sin acceso") && !all.contains('◑'), "{all}");
+    assert!(all.contains("▸ 1 paso · archivos") && !all.contains("falló") && !all.contains("read_file") && !all.contains("sin acceso") && !all.contains('◑'), "{all}");
     // The next tool hangs right under that summary.
     tx.send(AetherEvent::ToolStart { tool: "terminal_agents".into(), summary: String::new() }).unwrap();
     panel.poll();
@@ -3300,7 +3301,7 @@ fn the_tool_in_use_is_one_quiet_row_under_its_activity_that_says_what_the_turn_i
     wait_idle(&mut panel);
     assert_eq!(panel.using(), None);
     let all = all_text(120, 60, &panel);
-    assert!(!all.contains("agentes") && all.contains("▸ 1 paso · archivos · 1 falló"), "{all}");
+    assert!(!all.contains("agentes") && all.contains("▸ 1 paso · archivos") && !all.contains("falló"), "{all}");
 }
 
 #[test]
@@ -3741,9 +3742,9 @@ fn a_built_in_always_wins_over_an_own_command_and_an_unknown_one_is_still_unknow
     panel.run_command("help");
     assert_eq!(last_output(&panel).0, "Comandos", "the built-in /help");
     panel.run_command("deploy");
-    assert_eq!(panel.note(), Some(crate::tui::commands::unknown_note().as_str()), "Deploy.md is no valid name, so no /deploy");
+    assert_eq!(panel.note(), Some(crate::tui::commands::unknown_note("deploy").as_str()), "Deploy.md is no valid name, so no /deploy");
     panel.run_command("zzz");
-    assert_eq!(panel.note(), Some(crate::tui::commands::unknown_note().as_str()));
+    assert_eq!(panel.note(), Some(crate::tui::commands::unknown_note("zzz").as_str()));
     assert!(said(&fake).is_empty());
 }
 
@@ -4864,9 +4865,9 @@ fn a_tool_call_that_ends_at_a_confirmation_is_a_waiting_row_with_no_duration_tha
     send(AetherEvent::ToolWaiting { tool: "dispatch_mission".into(), summary: "esperando confirmación".into() }, 361);
     panel.poll();
     let text = screen(80, 24, &panel).0.iter().map(|row| text_of(row)).collect::<Vec<_>>().join("\n");
-    let row = text.lines().find(|row| row.contains("dispatch_mission")).unwrap().trim_end_matches(['│', ' ']);
-    assert!(row.ends_with(" ◆ Esperando confirmación · dispatch_mission C:/proj"), "{text}");
-    assert!(!text.contains("falló") && !text.contains("361 ms") && text.matches("dispatch_mission").count() == 1, "{text}");
+    let row = text.lines().find(|row| row.contains("Esperando confirmación")).unwrap().trim_end_matches(['│', ' ']);
+    assert!(row.ends_with(" ◆ Esperando confirmación · nuevo agente en proj"), "{text}");
+    assert!(!text.contains("falló") && !text.contains("361 ms") && !text.contains("dispatch_mission"), "{text}");
 }
 
 #[test]
@@ -5344,7 +5345,7 @@ fn engine_feedback_a_question_retains_its_step_and_never_claims_success() {
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     let shown = all_text(96, 24, &panel);
-    for label in ["Esperando confirmación", "edit_file", "Paso 4/8", "caduca en"] {
+    for label in ["Esperando confirmación · cambio", "Paso 4/8", "caduca en"] {
         assert!(shown.contains(label), "{label}: {shown}");
     }
     assert!(!shown.contains("✓ edit_file") && !shown.contains("falló") && !shown.contains("Ejecutando"));

@@ -17,6 +17,8 @@ fn snapshots_keep_all_steps_and_do_not_guess_that_removed_steps_are_done() {
 fn only_an_exact_unique_tool_summary_can_advance_a_step() {
     let mut plan = Plan::default();
     plan.update(&AetherEvent::Tasks { tasks: vec!["Leer".into()] });
+    assert!(plan.lines(60).is_empty(), "one step is no plan");
+    plan.update(&AetherEvent::Tasks { tasks: vec!["Leer".into(), "Probar".into()] });
     plan.update(&AetherEvent::ToolStart { tool: "read_file".into(), summary: "Leer".into() });
     assert!(text(&plan.lines(60))[1].starts_with("◉ en curso"));
     plan.update(&AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: "Leer".into() });
@@ -36,7 +38,7 @@ fn ambiguous_duplicate_labels_and_unmatched_events_do_not_change_states() {
 #[test]
 fn attended_marks_engine_consumption_without_claiming_completion() {
     let mut plan = Plan::default();
-    plan.update(&AetherEvent::Tasks { tasks: vec!["Escribir pruebas".into()] });
+    plan.update(&AetherEvent::Tasks { tasks: vec!["Escribir pruebas".into(), "Probar".into()] });
     plan.attended("Escribir pruebas");
     assert!(text(&plan.lines(60))[1].contains("atendido"));
     assert!(!text(&plan.lines(60))[1].contains("hecho"));

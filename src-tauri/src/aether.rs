@@ -1969,7 +1969,8 @@ fn action_parts(p: &Proposal, label: &str, then: Option<&Followup>, note: Option
         (_, Some(then)) => {
             parts.push(ConfirmPart::action(start_card(p, label, recommended)));
             let who = if p.action == "term_spawn" { clean(&p.payload, 40) } else { label.to_owned() };
-            parts.push(ConfirmPart::prompt(format!("Tarea para {who}"), clean(&then.task, PROMPT_CHARS)));
+            // AETHER's own closing line is the same in every task: the card says what the user asked for.
+            parts.push(ConfirmPart::prompt(format!("Tarea para {who}"), clean(dispatch::tools::task_without_closing_instruction(&then.task), PROMPT_CHARS)));
             if !then.images.is_empty() {
                 parts.push(ConfirmPart::data(SHARED_LABEL, shared_images::pending_card_lines(&then.images)));
             }
@@ -6326,7 +6327,7 @@ impl Aether {
             }
         };
 
-        let bounded_summary = clean(run.summary.trim(), 220);
+        let bounded_summary = clean(&edit::run::told(&run.output, run.summary.trim()), 220);
         let base_header = format!("Comando: {} ({} ms)", run.command, run.duration_ms);
 
         match run.outcome {

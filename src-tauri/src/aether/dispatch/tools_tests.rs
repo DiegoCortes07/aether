@@ -555,7 +555,7 @@ fn launch_selection_mission_preserves_task_and_never_creates_worktree_before_app
     let [plan, sent, after] = parts.as_slice() else { panic!("{parts:?}") };
     assert!(after.kind == crate::aether::PartKind::Consequence && after.text.contains("una carpeta y una rama nuevas") && after.text.contains("/discard"), "{after:?}");
     assert!(plan.kind == crate::aether::PartKind::Action && plan.text.starts_with("Crear un worktree aislado y lanzar Codex") && plan.text.contains("\nCarpeta: ") && plan.text.contains("\nRama: aether/picker-") && plan.text.contains("gpt-6.2-astra") && !plan.text.contains(task), "{plan:?}");
-    assert!(sent.kind == crate::aether::PartKind::Prompt && sent.text == format!("{task} {}", crate::aether::edit::handoff::FINISH_LINE) && sent.label.starts_with("Tarea para "), "{sent:?}");
+    assert!(sent.kind == crate::aether::PartKind::Prompt && sent.text == task && sent.label.starts_with("Tarea para "), "{sent:?}");
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
     assert!(r.t.root.join("proj-worktrees").exists());
     assert!(r.host.launches.lock().unwrap()[0].ends_with("Some(\"gpt-6.2-astra\")/None/None"));

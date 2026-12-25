@@ -430,7 +430,7 @@ fn a_finished_turn_is_its_signature_one_line_and_its_answer() {
     log.apply(&say("Va bien.\n\n### Fuentes consultadas (este turno)\n- Git (disponible): estado", true));
     let index = log.entries().count() - 1;
     let closed = plain(&rows(&log, 80, 40));
-    assert_eq!(closed[4..], [" ✦ Aether", " ▸ 2 pasos · agentes y git · 1 fuente · 3,0 s", "", "   Va bien."], "{closed:#?}");
+    assert_eq!(closed[4..], [" ✦ Aether", " ▸ 2 pasos · agentes y git · 3,0 s", "", "   Va bien."], "{closed:#?}");
     // The time of the whole turn, once the engine reports it, is what the user waited.
     assert!(log.annotate_answer(index, None, Some("high".into()), Some(8_400)));
     assert!(plain(&rows(&log, 80, 40))[5].ends_with(" · 8,4 s"));
@@ -447,8 +447,11 @@ fn a_finished_turn_is_its_signature_one_line_and_its_answer() {
 }
 
 #[test]
-fn each_answer_is_signed_with_its_own_model() {
+fn an_answer_is_signed_with_its_model_only_when_it_is_not_the_one_of_the_answer_before() {
     let mut log = Log::from_history(&[turn("user", "uno"), turn("aether", "primera"), turn("user", "dos"), turn("aether", "segunda"), turn("aether", "aviso suelto")]);
+    for (index, model) in [(1, "proveedor/modelo-a"), (3, "proveedor/modelo-a")] { assert!(log.annotate_answer(index, Some(model.into()), None, None)); }
+    let signed = |log: &Log| plain(&rows(log, 80, 80)).iter().filter(|row| row.contains('✦')).map(|row| row.trim().to_owned()).collect::<Vec<_>>();
+    assert_eq!(signed(&log), ["✦ Aether  modelo-a", "✦ Aether", "✦ Aether"], "the same model is said once, without its provider");
     for (index, model) in [(1, "modelo-a"), (3, "modelo-b")] { assert!(log.annotate_answer(index, Some(model.into()), Some("high".into()), Some(900))); }
     let text = plain(&rows(&log, 80, 80));
     let signed: Vec<_> = text.iter().filter(|row| row.contains('✦')).map(|row| row.trim()).collect();
@@ -520,7 +523,7 @@ fn intermediate_steps_are_dim_and_a_tool_is_a_quiet_chip_behind_its_state_that_o
     let words = lines[2].spans.iter().find(|s| s.content.contains("pensando")).unwrap();
     assert_eq!(words.style.fg, Some(MUTED));
     // Its calls are one quiet row until the user opens them.
-    assert_eq!(plain(&lines)[3..], ["", " ▸ 2 pasos · sesiones y archivos · 1 falló"]);
+    assert_eq!(plain(&lines)[3..], ["", " ▸ 2 pasos · sesiones y archivos"]);
     log.toggle_newest_activity();
     let lines = rows(&log, 60, 10).split_off(4);
     // tui-constelacion S6: a tool is a quiet chip, its name in neutral text on the pill colour; chat-design-proposals,
@@ -624,16 +627,16 @@ fn the_calls_of_a_turn_fold_to_one_quiet_row_with_total_time() {
     log.apply(&say("Sigue en curso.", true));
     let lines = rows(&log, 80, 20);
     let text = plain(&lines);
-    assert_eq!(text[3..], ["", " ✦ Aether", " ▸ 10 pasos · agentes, sesiones, MCP y más · 2,3 s · 1 falló", "", "   Sigue en curso."], "{text:#?}");
+    assert_eq!(text[3..], ["", " ✦ Aether", " ▸ 10 pasos · agentes, sesiones, MCP y más · 2,3 s", "", "   Sigue en curso."], "{text:#?}");
     let all = text.join("\n");
     for hidden in ["agent_tree", "session_read", "mcp_list", "git_status", "mission_status", "terminal_agents", "read_file", " ms", "×"] {
         assert!(!all.contains(hidden), "{hidden}: {all}");
     }
     // Quiet: muted words, a faint separator and a failure the turn got over that is said, not shouted. Nothing bold.
     let summary = &lines[5].spans;
-    assert_eq!(summary.iter().map(|s| s.content.as_ref()).collect::<Vec<_>>(), [" ", "▸ ", "10 pasos", " · ", "agentes, sesiones, MCP y más", " · ", "2,3 s", " · ", "1 falló"]);
+    assert_eq!(summary.iter().map(|s| s.content.as_ref()).collect::<Vec<_>>(), [" ", "▸ ", "10 pasos", " · ", "agentes, sesiones, MCP y más", " · ", "2,3 s"]);
     assert_eq!([summary[1].style.fg, summary[2].style.fg, summary[3].style.fg, summary[4].style.fg], [Some(MUTED), Some(MUTED), Some(theme::FAINT), Some(MUTED)]);
-    assert!(summary[8].style.fg == Some(theme::NEUTRAL) && summary.iter().all(|s| !s.style.add_modifier.contains(Modifier::BOLD) && s.style.bg == Some(NIGHT)), "{summary:?}");
+    assert!(summary.iter().all(|s| !s.style.add_modifier.contains(Modifier::BOLD) && s.style.bg == Some(NIGHT)), "{summary:?}");
     // Every call is still in the log, as it was: folding is only how it is drawn.
     assert_eq!(log.entries().filter(|e| matches!(e, Entry::Tool { .. })).count(), 9);
     // Opened, it says how many, how many failed and the time of all of them, over every call with its own.
@@ -666,7 +669,7 @@ fn the_summary_of_an_activity_names_subjects_in_the_order_they_came_up() {
 }
 
 #[test]
-fn a_narrow_summary_gives_up_its_subjects_and_never_its_count_nor_its_failures() {
+fn a_narrow_summary_gives_up_its_subjects_and_never_its_count_and_opened_nor_its_failures() {
     let mut log = Log::default();
     for (tool, ok) in [("agent_tree", true), ("session_read", true), ("git_status", true), ("read_file", false), ("read_file", false)] {
         log.complete_tool(tool, ok, Some("algo"), Some(1_200));
@@ -675,16 +678,16 @@ fn a_narrow_summary_gives_up_its_subjects_and_never_its_count_nor_its_failures()
         for open in [false, true] {
             let all = plain(&rows(&log, width, usize::MAX));
             assert!(cells(&all[0]) < width, "{width}: {all:?}");
-            assert!(width < 24 || all[0].contains("5 pasos") && all[0].contains("2 fallaron"), "{width}: {all:?}");
+            assert!(width < 24 || all[0].contains("5 pasos") && all[0].contains("2 fallaron") == open, "{width}: {all:?}");
             assert_eq!(all[0].starts_with(" ▾ "), open, "{width}: {all:?}");
             log.toggle_newest_activity();
         }
     }
     let wide = plain(&rows(&log, 60, 5));
-    assert!(wide[0].contains("5 pasos") && wide[0].contains("2 fallaron"), "{wide:?}");
+    assert!(wide[0].contains("5 pasos") && !wide[0].contains("fallaron"), "{wide:?}");
     assert!(wide[0].contains("ms") || wide[0].contains("s"), "reported durations remain available: {wide:?}");
-    assert_eq!(plain(&rows(&log, 40, 5)), [" ▸ 5 pasos · 6,0 s · 2 fallaron"]);
-    assert_eq!(plain(&rows(&log, 24, 5)), [" ▸ 5 pasos · 2 fallaron"]);
+    assert_eq!(plain(&rows(&log, 40, 5)), [" ▸ 5 pasos · 6,0 s"]);
+    assert_eq!(plain(&rows(&log, 14, 5)), [" ▸ 5 pasos"]);
 }
 
 #[test]
@@ -693,7 +696,7 @@ fn a_call_that_waits_for_an_answer_is_never_folded_away_until_it_is_answered() {
     log.push(Entry::User("lanza un agente".into()));
     log.complete_tool("list_projects", true, None, Some(3));
     log.wait_tool("dispatch_mission", "esperando confirmación", Some("C:/proj"));
-    let pending = " ◆ Esperando confirmación · dispatch_mission C:/proj";
+    let pending = " ◆ Esperando confirmación · nuevo agente en proj";
     let text = plain(&rows(&log, 70, 30));
     // The summary is of what was done; the call that waits says so on its own row.
     assert!(text.iter().any(|row| row.contains("1 paso · proyectos") && row.contains("3 ms")), "duration belongs to the completed activity: {text:#?}");
@@ -726,8 +729,8 @@ fn a_call_that_waits_for_an_answer_is_never_folded_away_until_it_is_answered() {
     assert!(text[3].is_empty() && text[4].contains("Iniciar agente"), "{text:#?}");
 }
 
-/// 2026-12-09: a call that failed inside a turn that went on is no alarm: its count is said in plain words. It is said
-/// in the colour of an error only when the turn itself ended in one. The row of the call, once opened, is unchanged.
+/// 2026-12-25: a call that failed inside a turn that went on asks nothing of the user: the closed line does not say it.
+/// It is said, in the colour of an error, when the turn itself ended in one. The row of the call, once opened, always is.
 #[test]
 fn the_failures_of_an_activity_are_an_alarm_only_when_the_turn_ended_in_an_error() {
     let said = |log: &Log| -> Vec<Option<Color>> {
@@ -736,13 +739,13 @@ fn the_failures_of_an_activity_are_an_alarm_only_when_the_turn_ended_in_an_error
     let mut log = Log::default();
     log.push(Entry::User("uno".into()));
     log.complete_tool("read_file", false, Some("a.rs"), Some(1));
-    assert_eq!(said(&log), [Some(theme::NEUTRAL)], "while the turn runs");
+    assert_eq!(said(&log), [], "while the turn runs");
     log.apply(&say("Listo.", true));
-    assert_eq!(said(&log), [Some(theme::NEUTRAL)], "the turn answered");
+    assert_eq!(said(&log), [], "the turn answered");
     log.push(Entry::User("dos".into()));
     log.complete_tool("read_file", false, Some("b.rs"), Some(1));
     log.push(Entry::Error("sin respuesta del motor".into()));
-    assert_eq!(said(&log), [Some(theme::NEUTRAL), Some(theme::RUBY)], "only the turn that ended in an error");
+    assert_eq!(said(&log), [Some(theme::RUBY)], "only the turn that ended in an error");
     log.toggle_newest_activity();
     let open = rows(&log, 70, 40);
     let call = open.iter().find(|line| plain(std::slice::from_ref(line))[0].contains("✕  read_file")).expect("the row of the call");
@@ -1273,7 +1276,7 @@ fn completed_answer_after_tool_activity_stands_alone_under_one_line() {
         let lines = rows(&log, width, 60);
         let text = plain(&lines).join("\n");
         assert!(!text.contains("Voy a contrastar") && !text.contains("memory_"), "what led to it is folded: {text}");
-        assert!(text.starts_with(" ✦ Aether\n ▸ 2 pasos · memoria · 1 fuente\n\n   Resultado\n"), "{text}");
+        assert!(text.starts_with(" ✦ Aether\n ▸ 2 pasos · memoria\n\n   Resultado\n"), "{text}");
         assert!(lines.iter().all(|l| l.width() <= width));
     }
 }
@@ -1701,12 +1704,12 @@ fn a_tool_that_stopped_at_a_question_says_what_it_waits_for_and_never_that_it_fa
     let lines = rows(&log, 60, 10);
     let text = plain(&lines);
     // It leads with what it waits for, in words; which call it is comes after, quietly.
-    assert_eq!(text, [" ◆ Esperando confirmación · dispatch_mission"]);
+    assert_eq!(text, [" ◆ Esperando confirmación · nuevo agente"]);
     assert!(!text[0].contains("falló") && !text[0].contains(" ok"), "{text:?}");
     // Amber, the colour of something pending: not the ruby of a failure nor the muted grey of a finished call.
     let status = &lines[0].spans[2];
     assert_eq!((status.content.as_ref(), status.style.fg, status.style.bg), ("Esperando confirmación", Some(theme::AMBER), Some(NIGHT)));
-    assert_eq!(lines[0].spans.last().map(|s| (s.content.as_ref(), s.style.fg)), Some(("dispatch_mission", Some(MUTED))));
+    assert_eq!(lines[0].spans.last().map(|s| (s.content.as_ref(), s.style.fg)), Some(("nuevo agente", Some(MUTED))));
     for width in 6..60 {
         let row = plain(&rows(&log, width, 3)).remove(0);
         assert!(cells(&row) < width && (width < 28 || row.contains("Esperando confirmación")), "{width}: {row:?}");
@@ -2717,4 +2720,47 @@ fn the_sources_of_a_turn_are_a_row_a_kind() {
     for other in ["texto suelto", "- uno\n- dos", "antes\n- Git (disponible): log"] {
         assert!(details::by_kind(&markdown(other, 100, Paper::CHAT), 100).is_none(), "{other}");
     }
+}
+
+#[test]
+fn a_call_that_waits_is_named_in_the_words_of_the_user() {
+    for (tool, hint, said) in [
+        ("start_agent", "C:\\Trabajo\\tienda", "nuevo agente en tienda"), ("dispatch_mission", "/home/ana/tienda/", "nuevo agente en tienda"),
+        ("start_agent", "", "nuevo agente"), ("run_command", "C:/x/tienda", "comprobación en tienda"), ("git", "C:/x/tienda", "tienda"), ("message_agent", "t-7", "t-7"), ("otra", "", ""),
+    ] { assert_eq!(awaited(tool, hint), said, "{tool} {hint}"); }
+}
+
+#[test]
+fn what_is_remembered_is_said_only_once_something_was_left_out() {
+    use crate::aether::history_window::{turn_key, Window};
+    let mut log = Log::from_history(&[turn("user", "uno"), turn("aether", "primera"), turn("user", "dos")]);
+    let facts = vec!["repo: tienda".to_owned()];
+    log.show_window(Window { turns: vec![turn_key(true, "uno"), turn_key(false, "primera")], facts: facts.clone() });
+    assert!(!plain(&rows(&log, 80, 40)).join("\n").contains("repo: tienda"));
+    log.show_window(Window { turns: vec![], facts });
+    assert!(plain(&rows(&log, 80, 40)).join("\n").contains("repo: tienda"));
+}
+
+#[test]
+fn the_output_of_a_check_shows_what_happened_and_never_a_stack() {
+    let body = "> tienda@0.3.0 test\n✔ aplica el cupón (9.9ms)\n✖ envío gratis (15.1ms)\nℹ tests 3\nℹ suites 0\nℹ pass 2\nℹ fail 1\nℹ duration_ms 875.3\n3990 !== 0\n    at Test.run (node:internal/test_runner/test:1106:25)\n";
+    let mut log = Log::default();
+    log.push_check("npm test", body, false);
+    let shown = plain(&rows(&log, 80, 40)).join("\n");
+    for said in ["npm test", "✖ envío gratis", "ℹ pass 2", "ℹ fail 1", "3990 !== 0", "… 4 líneas de detalle más"] { assert!(shown.contains(said), "{said}: {shown}"); }
+    for noise in ["test_runner", "suites", "duration_ms", "tienda@"] { assert!(!shown.contains(noise), "{noise}: {shown}"); }
+    log.push_check("npm test", &(0..40).map(|i| format!("línea {i}")).collect::<Vec<_>>().join("\n"), false);
+    assert!(plain(&rows(&log, 80, 80)).join("\n").contains("… 28 líneas de detalle más"));
+}
+
+#[test]
+fn a_diff_the_user_just_accepted_on_its_card_is_not_drawn_again() {
+    let diff = "--- a/x.js\n+++ b/x.js\n-viejo\n+nuevo";
+    let shown = |log: &Log| plain(&rows(log, 80, 60)).join("\n").matches("+nuevo").count();
+    let mut log = Log::default();
+    log.apply(&AetherEvent::Confirm { title: "aether_edit".into(), what: "editar x.js".into(), danger: vec![], parts: vec![ConfirmPart::action("editar x.js"), ConfirmPart::data("Diff de x.js", diff)], question: "¿Lo hago?".into(), expires_at: 0 });
+    log.push_diff(diff);
+    assert_eq!(shown(&log), 1);
+    log.push_diff("--- a/y.js\n+++ b/y.js\n-viejo\n+nuevo");
+    assert_eq!(shown(&log), 2, "one that nobody was shown is drawn");
 }

@@ -115,8 +115,7 @@ impl Request {
             Self::Mission(m) => &m.task,
             Self::Delegation(m) => &m.mission.task,
         };
-        task.strip_suffix(crate::aether::edit::handoff::FINISH_LINE)
-            .or_else(|| task.strip_suffix(crate::aether::edit::handoff::SHORT_FINISH_LINE)).map_or(task, str::trim_end)
+        dispatch::tools::task_without_closing_instruction(task)
     }
 
     /// What the agent is for, in the words the user approves it by: a delegation's objective (its typed task only points to
@@ -596,8 +595,8 @@ impl Chosen {
         // A delegation's typed task only points to its handoff: what the agent is for is what tells the request apart.
         let what = match (self.task.is_empty(), self.purpose.is_empty()) {
             (true, true) => format!("iniciar {} sin tarea", self.agent),
-            (_, false) if self.purpose != self.task => format!("«{}»", self.purpose),
-            _ => format!("la tarea «{}»", self.task),
+            (_, false) if self.purpose != self.task => format!("«{}»", objective(&self.purpose)),
+            _ => format!("la tarea «{}»", objective(&self.task)),
         };
         let decision = if self.model == NO_MODEL_CHOSEN {
             "Decidiste continuar sin elegir modelo".to_owned()
@@ -606,6 +605,11 @@ impl Chosen {
         };
         format!("{decision} para {what}. Falta confirmar el inicio de {}.", self.agent)
     }
+}
+
+/// What the user asked for, of an instruction written in parts («Objetivo: … | Contexto: …»): the card has it whole.
+fn objective(task: &str) -> &str {
+    task.strip_prefix("Objetivo: ").map_or(task, |rest| rest.split(" | ").next().unwrap_or(rest))
 }
 
 /// What the chat shows once the launch choice is made (`Chosen`).
