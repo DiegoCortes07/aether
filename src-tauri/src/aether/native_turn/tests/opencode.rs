@@ -149,6 +149,20 @@ fn turn_rows(r: &Rig) -> Vec<(crate::persistence::AuditEntry, String)> {
     r.memory.audit_list_with_transport(20).into_iter().filter(|(e, _)| e.action_kind != "engine_settings").collect()
 }
 
+/// Live test of 2026-12-25: every turn after the first was drawn as out of context, though OpenCode had read them back.
+#[test]
+fn what_a_resumed_session_read_back_is_not_shown_as_left_out() {
+    let c = chat(|_| Value::Null, true);
+    let events = c.r.aether.console_events();
+    c.say("Keep the blue branch");
+    assert_eq!(c.say("Go on"), "opencode answer 2");
+    assert_eq!(c.history(1), "", "OpenCode already holds that exchange");
+    let window = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|e| match e { ConsoleMessage::Context(window) => Some(window), _ => None }).last().unwrap();
+    let key = crate::aether::history_window::turn_key;
+    assert!(window.turns.ends_with(&[key(true, "Keep the blue branch"), key(false, "opencode answer 1")]), "{:?}", window.turns);
+}
+
 #[test]
 fn opencode_keeps_its_session_across_turns_and_catches_up_after_another_provider() {
     let c = chat(|_| Value::Null, true);
