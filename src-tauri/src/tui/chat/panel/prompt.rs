@@ -133,6 +133,7 @@ impl Panel {
         self.note = match self.submit_scoped(&text, session) {
             Submit::Sent | Submit::Queued => None,
             Submit::Empty => Some(format!("/{word} no tiene texto que enviar: no envié nada.")),
+            Submit::TooLong => self.note.clone(),
             Submit::Unavailable => Some(format!("Sin chat no hay AETHER a quien enviar /{word}.")),
         };
         true

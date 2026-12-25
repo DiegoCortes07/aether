@@ -1330,17 +1330,18 @@ fn sanitize_mission_card(mut card: crate::aether::mission_card::MissionCard) -> 
     card
 }
 
-/// The labels of an answer's options as buttons show them (and as choosing one sends it). Which ones are offered is
+/// The options of an answer as choosing one sends them; a button shows the first `protocol::OPTION_CHARS` characters
+/// (`Entry::Options`). Which ones are offered is
 /// the engine's own rule, applied again to whatever arrives (`protocol::offered`: the first three of the list, none
 /// that says yes to a confirmation, no invisible characters); each is then the model's text cleaned like every text of
 /// the log (`last::sanitize`: no escape sequences, no control characters), on one line and cut with «…» at
-/// `protocol::OPTION_CHARS` characters. The engine already sends them so (`Reply::choices`); the screen does not rely
+/// `protocol::OPTION_SENT_CHARS` characters. The engine already sends them so (`Reply::choices`); the screen does not rely
 /// on it.
 fn option_labels(options: &[String]) -> Vec<String> {
     crate::aether::protocol::offered(options).iter()
         .map(|label| {
             let flat = last::sanitize(label).split_whitespace().collect::<Vec<_>>().join(" ");
-            super::commands::clip(&flat, crate::aether::protocol::OPTION_CHARS)
+            super::commands::clip(&flat, crate::aether::protocol::OPTION_SENT_CHARS)
         })
         .filter(|label| !label.is_empty())
         .collect()
@@ -2726,7 +2727,8 @@ fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Li
         }
         Entry::Options { labels, pick } => {
             // Under the answer they belong to: indented like its words and as wide as they are.
-            let drawn = selector::draw(labels, *pick, inner.saturating_sub(INDENT).max(1), NIGHT);
+            let shown: Vec<String> = labels.iter().map(|label| super::commands::clip(label, crate::aether::protocol::OPTION_CHARS)).collect();
+            let drawn = selector::draw(&shown, *pick, inner.saturating_sub(INDENT).max(1), NIGHT);
             if *pick == Pick::Open {
                 hits.extend(drawn.hits.iter().map(|hit| selector::Hit { x: hit.x + MARGIN + INDENT, ..*hit }));
             }

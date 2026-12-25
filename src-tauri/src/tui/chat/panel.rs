@@ -526,6 +526,8 @@ pub(in crate::tui) enum Submit {
     Queued,
     /// There is no chat: refused.
     Unavailable,
+    /// Longer than the engine reads: said, and back in the input. Sent again as it is, it goes.
+    TooLong,
     /// Blank text.
     Empty,
 }
@@ -675,6 +677,8 @@ pub(in crate::tui) struct Panel {
     /// The last message the user sent in the current conversation (`/retry`), never an answer to a question; forgotten
     /// when the conversation changes.
     last_submitted: Option<String>,
+    /// The message the user was told is longer than the engine reads, still not sent.
+    long_told: Option<String>,
     /// The paths of the images `last_submitted` carried, which `/retry` sends again with it.
     last_images: Vec<String>,
     /// The model that does not see, and who reads for it, as this conversation was last told (`tell_reader`).
@@ -831,7 +835,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1955,7 +1959,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -2384,6 +2388,15 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             self.show_desktop_words(text, voice);
             return Submit::Sent;
         }
+        let length = text.chars().count();
+        if let Some(max) = engine.message_chars().filter(|max| !voice && length > *max) {
+            if self.long_told.as_deref() != Some(text) {
+                self.long_told = Some(text.to_owned());
+                self.note = Some(format!("Tu mensaje tiene {length} caracteres y este motor lee hasta {max}: no llegarían los últimos {}. Acórtalo o divídelo; si lo envías otra vez así, va recortado.", length - max));
+                return Submit::TooLong;
+            }
+        }
+        self.long_told = None;
         if self.turn.is_some() {
             self.queue.push_back(Queued { text: text.to_owned(), images, session: session.map(str::to_owned), prompt_save, voice });
             return Submit::Queued;

@@ -22,8 +22,10 @@ fn tasks_list<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<S
 
 /// Most options a final answer may offer: a screen draws one button each, numbered from 1.
 pub const MAX_OPTIONS: usize = 3;
-/// Characters one option keeps: it is a button's label, not a paragraph.
+/// Characters a button shows of an option: it is a label, not a paragraph.
 pub const OPTION_CHARS: usize = 60;
+/// Characters an option keeps: choosing it sends all of them, also what its button does not show.
+pub const OPTION_SENT_CHARS: usize = 300;
 /// Most replies a final answer may suggest the user could write next (`suggested`).
 pub const MAX_SUGGESTIONS: usize = 3;
 /// Characters one suggested reply keeps: a short message the user may still edit, not a paragraph.
@@ -51,12 +53,12 @@ impl Reply {
 ///
 /// Only the first `MAX_OPTIONS` of the list count, whatever is dropped among them: a later label never takes the place
 /// of a dropped one. A label is the model's text, so it is cleaned like any other (no terminal escapes or control
-/// characters, one line, `OPTION_CHARS` at most) and loses its invisible characters (`invisible`); an empty one is
+/// characters, one line, `OPTION_SENT_CHARS` at most) and loses its invisible characters (`invisible`); an empty one is
 /// dropped. A label the user's words would say yes to a confirmation with («sí», «dale», the max-permission phrase:
 /// `parse_answer`) is dropped too: choosing an option sends its label as the user's message, and the model must never
 /// be able to write the user's yes. One that says no («Cancelar») is offered: a no authorizes nothing.
 pub fn offered(options: &[String]) -> Vec<String> {
-    kept(options, MAX_OPTIONS, OPTION_CHARS)
+    kept(options, MAX_OPTIONS, OPTION_SENT_CHARS)
 }
 
 /// The replies of `suggestions` a screen may offer as what the user could write next: the one rule for the engine that
@@ -1007,9 +1009,11 @@ mod tests {
     fn an_option_is_the_models_text_so_it_is_cleaned_bounded_and_never_an_answer_to_a_confirmation() {
         let reply = parse_reply("{\"say\":\"elige\",\"options\":[\"\\u001b[31mrojo\\u001b[0m\\n y\\tverde\\u0007\",\"sí\",\"otra cosa\"]}");
         assert_eq!(reply.choices(), ["rojo y verde", "otra cosa"], "no escapes, one line; a label that would say yes to a card is dropped");
-        let long = format!(r#"{{"say":"elige","options":["{}"]}}"#, "palabra ".repeat(40));
+        let long = format!(r#"{{"say":"elige","options":["{}"]}}"#, "palabra ".repeat(60));
         let label = &parse_reply(&long).choices()[0];
-        assert!(label.chars().count() <= OPTION_CHARS && label.ends_with('…'), "{label}");
+        assert!(label.chars().count() <= OPTION_SENT_CHARS && label.ends_with('…'), "{label}");
+        let whole = "Agregar Aether a las raíces autorizadas y leer después el código de sus misiones";
+        assert_eq!(parse_reply(&format!(r#"{{"say":"elige","options":["{whole}"]}}"#)).choices(), [whole], "a choice longer than its button is sent whole");
     }
 
     #[test]

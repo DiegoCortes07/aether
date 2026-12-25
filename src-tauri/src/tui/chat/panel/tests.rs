@@ -4042,7 +4042,14 @@ fn a_message_longer_than_the_engine_reads_says_how_much_aether_received() {
     assert_eq!(panel.note(), None, "a message the engine reads whole says nothing");
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
-    assert_eq!(panel.submit_scoped(&"x".repeat(25), None), Submit::Sent);
+    // Told before it goes: nothing is sent until the user sends it again as it is.
+    let long = "x".repeat(25);
+    assert_eq!(panel.submit_scoped(&long, None), Submit::TooLong);
+    assert_eq!(panel.note(), Some("Tu mensaje tiene 25 caracteres y este motor lee hasta 10: no llegarían los últimos 15. Acórtalo o divídelo; si lo envías otra vez así, va recortado."));
+    assert_eq!(fake.said.lock().unwrap().len(), 1, "the long one did not go");
+    assert_eq!(panel.submit_scoped(&"y".repeat(12), None), Submit::TooLong, "another long message is told on its own");
+    assert_eq!(panel.submit_scoped(&long, None), Submit::TooLong);
+    assert_eq!(panel.submit_scoped(&long, None), Submit::Sent);
     assert_eq!(panel.note(), Some("Tu mensaje tiene 25 caracteres; con este motor AETHER lee hasta 10: recibió los primeros 10 (se omitieron 15)."));
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);

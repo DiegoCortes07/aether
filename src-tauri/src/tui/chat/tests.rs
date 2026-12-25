@@ -1560,12 +1560,14 @@ fn an_answer_without_options_is_drawn_exactly_as_before() {
 fn option_labels_are_cleaned_like_every_text_of_the_log_and_only_three_are_kept() {
     let mut log = Log::default();
     log.apply(&say("elige", true));
-    let long = "palabra ".repeat(40);
+    let long = "palabra ".repeat(30);
     log.apply(&options(&["\u{1b}[31mrojo\u{1b}[0m\ny\tverde\u{7}", &long, "tres", "cuatro"]));
     let labels = log.open_options().expect("the options are open").to_vec();
     assert_eq!(labels.len(), 3, "{labels:?}");
     assert_eq!((labels[0].as_str(), labels[2].as_str()), ("rojo y verde", "tres"), "no escapes, one line, the fourth ignored");
-    assert!(labels[1].chars().count() <= crate::aether::protocol::OPTION_CHARS && labels[1].ends_with('…'), "{:?}", labels[1]);
+    assert_eq!(labels[1], long.trim(), "choosing it sends the whole option");
+    let screen = plain(&rows(&log, 200, 40)).join(" ");
+    assert!(screen.contains(&super::super::commands::clip(long.trim(), crate::aether::protocol::OPTION_CHARS)) && !screen.contains(long.trim()), "its button shows a short one: {screen}");
     for row in plain(&rows(&log, 60, 40)) {
         assert!(row.chars().count() <= 60 && !row.chars().any(char::is_control), "{row:?}");
     }
