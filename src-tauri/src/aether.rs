@@ -5140,6 +5140,15 @@ impl Aether {
     /// no shell escape, at most `FIRST_TASK_CHARS` characters, and the danger classifier. A missing task asks for clarification
     /// without leaving a launch pending; otherwise returns the cleaned task, danger reasons and confirmation rule.
     fn first_task(&self, tool: &str, raw_task: &str) -> Result<(String, Vec<String>, bool), ToolOutcome> {
+        self.first_task_checked(tool, raw_task, policy::danger)
+    }
+
+    /// `first_task`, for an agent that starts in a worktree and a branch of its own (`policy::launch_danger`).
+    fn isolated_first_task(&self, tool: &str, raw_task: &str) -> Result<(String, Vec<String>, bool), ToolOutcome> {
+        self.first_task_checked(tool, raw_task, policy::launch_danger)
+    }
+
+    fn first_task_checked(&self, tool: &str, raw_task: &str, danger_of: fn(&str) -> Danger) -> Result<(String, Vec<String>, bool), ToolOutcome> {
         // The same cleaning every typed message gets: one line, no control or invisible characters.
         let task = crate::assistant::actions::clean_message(raw_task);
         if task.is_empty() {
@@ -5155,7 +5164,7 @@ impl Aether {
         }
         let mut danger: Vec<String> = Vec::new();
         let mut confirm_only = false;
-        match policy::danger(&task) {
+        match danger_of(&task) {
             Danger::Deny(why) => return Err(self.refuse(tool, &format!("Bloqueado por seguridad: {why}"))),
             Danger::Max(reasons) => { danger = reasons; confirm_only = true; }
             Danger::None => {}

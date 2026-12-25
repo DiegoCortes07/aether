@@ -262,7 +262,10 @@ impl Aether {
             view.tabs = tabs;
         }
         let note = view.note.clone();
-        let choose = view.choose_text();
+        // The phrase is asked after the choice: why, said from the start and with its exact reasons.
+        let choose = if danger.is_empty() { view.choose_text().to_owned() } else {
+            format!("{} Después te pediré escribir {} porque el encargo {}.", view.choose_text(), crate::assistant::policy::MAX_PHRASE, danger.join("; "))
+        };
         let mut slot = self.pending.lock().unwrap();
         if self.launch_epoch() != epoch || self.plan_mode() || self.stop.load(Ordering::SeqCst) {
             drop(slot);
@@ -280,7 +283,7 @@ impl Aether {
             self.note_closed("se reemplazó por otra propuesta", old);
         }
         self.waiting_row(WAITING_CHOICE);
-        ToolOutcome::Ask(match note { Some(why) => format!("{} {choose}", clean(&why, 400)), None => choose.into() })
+        ToolOutcome::Ask(match note { Some(why) => format!("{} {choose}", clean(&why, 400)), None => choose })
     }
 
     /// The choice of one agent for the request: its models and, for Gentle Shell, its profiles, efforts and recommended

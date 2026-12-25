@@ -61,6 +61,17 @@ Si la guarda de seguridad bloquea uno de los agentes, o su lanzamiento falla, lo
 - El que no salió queda en los pendientes como «Sin lanzar «endpool»» mientras quede una pregunta de la tanda.
 - Al responder la última, el mismo mensaje cierra con «Falta por lanzar:» y la lista. AETHER no lo reintenta por su cuenta: pídelo y te lo propondrá de nuevo, con su confirmación.
 
+### Cuándo hace falta la frase larga
+
+Lanzar un agente en su propia rama se confirma con «sí», aunque la tarea lleve enlaces o hable de publicar o desplegar: el agente trabaja aislado y nada sale del equipo por lanzarlo. `AUTORIZO PELIGRO` queda para tareas que piden subir cambios, publicar, borrar, usar credenciales o permisos de administrador. El chat dice el motivo cuando la pide. Un agente que trabaja directamente en tu carpeta conserva la regla anterior.
+
+### Qué te cuenta el chat de una misión
+
+- La tarjeta de la misión muestra la entrega de la tarea y el modelo. El chat solo habla de eso si algo falla o el modelo no es el que aprobaste.
+- Una pausa no es un final. Si el agente calla, AETHER sigue vigilando hasta 24 horas y avisa cuando cierra su turno, termina su terminal o lleva mucho rato en silencio: 10 minutos si su trabajo ya está en commits, 30 si no. Si dejó algo en marcha en segundo plano, espera hasta dos horas.
+- El aviso final cabe en dos líneas: «Lista para integrar en main: 2 commits, 5 archivos» y qué falta. Los archivos, los hashes y el consumo están en `/diff <misión>` y en la tarjeta.
+- Si después el agente sigue trabajando y cambia el resultado, recibes otro aviso. Si no cambia nada, no.
+
 ### Si un agente nuevo se detiene en una pregunta suya
 
 Algunos programas preguntan algo antes de empezar. Por ejemplo, Codex pide revisar sus hooks cuando cambian. AETHER lo avisa una vez en el chat, con el nombre del agente y la pregunta, y no la responde por ti. Contéstala en la terminal de ese agente y AETHER le pasa la tarea; espera hasta diez minutos. Mientras tanto el agente figura como a la espera de tu respuesta y no recibe los mensajes que envíes a todos. Tampoco los recibe un agente que te dejó una pregunta en su chat: el mensaje sería la respuesta.

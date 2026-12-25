@@ -47,7 +47,7 @@ impl Pair {
 impl Aether {
     pub(super) fn propose_comparison(&self, call: &Call) -> ToolOutcome {
         let original = call.text("task");
-        let (original, mut danger, _) = match self.first_task(LAUNCH, &original) {
+        let (original, mut danger, _) = match self.isolated_first_task(LAUNCH, &original) {
             Ok(accepted) => accepted, Err(outcome) => return outcome,
         };
         let (task, criteria) = original.split_once(" | ").unwrap_or((&original, ""));

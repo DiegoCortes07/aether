@@ -710,7 +710,9 @@ impl Aether {
                 }
                 None => call.text("task"),
             };
-            match self.first_task(TOOL, &first) {
+            // Only a mission with a branch of its own: one that works on a folder keeps the check of any typed message.
+            let checked = if matches!(call.text("isolation").trim(), "" | "worktree") { self.isolated_first_task(TOOL, &first) } else { self.first_task(TOOL, &first) };
+            match checked {
                 Ok((task, danger, _)) => (task, danger),
                 Err(refused) => return Err(refused),
             }

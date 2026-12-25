@@ -224,7 +224,9 @@ impl Aether {
         };
         let handoff = handoff.with_shared_images(&shared).map_err(&release_on_err)?;
         let handoff = match original { Some(text) => handoff.with_user_request(text).map_err(&release_on_err)?, None => handoff };
-        match crate::assistant::policy::danger(handoff.markdown()) {
+        // The brief carries the user's own message: a link pasted there is not a reason to ask for the exact phrase.
+        let check = if mission.plan.is_folder() { crate::assistant::policy::danger } else { crate::assistant::policy::launch_danger };
+        match check(handoff.markdown()) {
             crate::assistant::policy::Danger::Deny(why) => return Err(release_on_err(format!("Bloqueado por seguridad: {why}"))),
             crate::assistant::policy::Danger::Max(reasons) => danger.extend(reasons),
             crate::assistant::policy::Danger::None => (),
