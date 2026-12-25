@@ -1431,7 +1431,7 @@ impl Aether {
         let native = self.native_engine(t.engine)?;
         let plan = if self.plan.load(Ordering::SeqCst) { super::plan_rules() } else { String::new() };
         let autonomy = self.autonomy_prompt(t.session_id, t.terminals);
-        let depth = if t.deep { NATIVE_DEPTH_NOTE } else { "" };
+        let depth = if t.deep { NATIVE_DEPTH_NOTE } else { super::brief_note(t.user) };
         // The tool lines of these sections become the tool list; the prose stays in the message.
         let image_guide = self.image_prompt(t.engine, native.id, &native.model);
         let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), self.workbench_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.resume_prompt(t.user).to_owned(), self.mcp_prompt(),
