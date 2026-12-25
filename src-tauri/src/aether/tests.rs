@@ -6924,7 +6924,7 @@ fn u3_named_project_disambiguates_bare_harness_topic_without_weakening_conflicts
     // code question mentioning «agy» resolves to the unique recognized folder instead of refusing all code reads.
     let only = vec![r.folder.clone()];
     let agy_no_tree = Bound { focus: thread::Focus { source: "agy".into(), session_id: "agy-self".into(), actor: None }, trees: Vec::new() };
-    let target = resolve_code_target("¿Cómo invoca AETHER al motor agy internamente?", &only, &[], &[agy_no_tree], None, None);
+    let target = resolve_code_target("¿Cómo invoca AETHER al motor agy internamente?", &only, &[], &[agy_no_tree], None, None, &[]);
     assert!(matches!(target, CodeTarget::Resolved { target: ref p, via: Via::Unique, actor: None } if p == &r.folder), "{target:?}");
 }
 
@@ -7081,12 +7081,12 @@ fn resolve_code_target_matches_natural_language_worktree_slug_and_allows_fleet_o
     let rail = PathBuf::from(r"C:\Users\diego\Aether-worktrees\riel-izquierdo-cristalino");
     let recognized = vec![main.clone(), visual.clone(), rail.clone()];
     // Natural-language phrase «pruebas visuales» resolves uniquely to «pruebas-visuales-live».
-    let got = resolve_code_target("el documento de pruebas visuales, que dice?", &recognized, &[], &[], None, None);
+    let got = resolve_code_target("el documento de pruebas visuales, que dice?", &recognized, &[], &[], None, None, &[]);
     assert_eq!(got, CodeTarget::Resolved { target: visual.clone(), via: Via::User, actor: None });
     // Fleet overview («resúmeme qué hicieron todos los agentes») overrides a prior single-worktree thread anchor (`kept`)
     // and allows read_file across recognized worktrees.
     let prior = thread::Destination { worktree: rail.clone(), label: "riel-izquierdo-cristalino".into(), actor: None };
-    let fleet = resolve_code_target("resumeme, que hicieron todos los agentes?", &recognized, &[], &[], None, Some(&prior));
+    let fleet = resolve_code_target("resumeme, que hicieron todos los agentes?", &recognized, &[], &[], None, Some(&prior), &[]);
     assert!(matches!(fleet, CodeTarget::Ambiguous { reason: "fleet_overview", .. }), "{fleet:?}");
     let turn = TurnTarget { target: fleet, recognized: recognized.clone(), roots: vec![], pointed: Default::default(), said: String::new() };
     let call = Call { tool: "read_file".into(), args: serde_json::json!({"folder": visual.to_string_lossy(), "path": "docs/aether-live-visual-proposals.md"}) };

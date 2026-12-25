@@ -983,7 +983,8 @@ fn slug_phrase_matches(user_folded: &str, slug: &str) -> bool {
 /// mission's slug or id names its worktree. Priority (S2, S7): the user's words (a folder, or an actor and its folder), then
 /// the thread's verified destination, then the only recognized candidate. An actor whose references disagree, several
 /// actors in several trees, or an actor and a folder that do not match, are shown as options and never read.
-fn resolve_code_target(user: &str, recognized: &[PathBuf], aliases: &[(String, PathBuf)], bounds: &[Bound], selected: Option<&str>, kept: Option<&thread::Destination>) -> CodeTarget {
+fn resolve_code_target(user: &str, recognized: &[PathBuf], aliases: &[(String, PathBuf)], bounds: &[Bound],
+    selected: Option<&str>, kept: Option<&thread::Destination>, active_roots: &[PathBuf]) -> CodeTarget {
     let text = user.to_lowercase().replace('\\', "/");
     let text_folded: String = text.chars().map(|c| match c {
         'á' | 'à' | 'ä' | 'â' => 'a',
@@ -1074,6 +1075,30 @@ fn resolve_code_target(user: &str, recognized: &[PathBuf], aliases: &[(String, P
             _ => None,
         };
         return CodeTarget::Resolved { target: tree, via: Via::Actor, actor };
+    }
+    // A bare homonym («Bruma») can use a verified thread destination, then the sole saved working root, but never
+    // arbitrary event/recency order. Explicit paths, mission aliases, multi-target wording and actor matches are stronger.
+    let multiple = || ["las dos", "los dos", "ambas", "ambos", "todas", "todos", "both", "each", "compare", "compara", "comparar"]
+        .iter().any(|phrase| named(phrase));
+    if explicit.len() > 1 && !text.contains('/') && !multiple()
+        && explicit.iter().all(|p| label(p).eq_ignore_ascii_case(&label(explicit[0])))
+        && !aliases.iter().any(|(alias, path)| recognized.contains(path)
+            && (named(&alias.to_lowercase()) || slug_phrase_matches(&text_folded, alias)))
+    {
+        let kept_match = kept.and_then(|destination| explicit.iter().copied().find(|p| **p == destination.worktree));
+        let mut active = explicit.iter().copied().filter(|candidate| active_roots.contains(candidate));
+        if let Some(preferred) = kept_match.or_else(|| active.next().filter(|_| active.next().is_none())) {
+            return CodeTarget::Resolved { target: preferred.clone(), via: Via::User, actor: None };
+        }
+    }
+    // Deictic wording («este repositorio») points to the one active saved project, never to an arbitrary observed session.
+    // A kept thread destination remains the stronger context and explicit names/paths above are never replaced here.
+    if explicit.is_empty() && kept.is_none() && active_roots.len() == 1 && recognized.contains(&active_roots[0])
+        && ["este repositorio", "este repo", "este proyecto", "this repository", "this repo", "this project",
+            "repositorio actual", "repo actual", "proyecto actual"].iter().any(|phrase| named(phrase))
+        && !multiple()
+    {
+        return CodeTarget::Resolved { target: active_roots[0].clone(), via: Via::User, actor: None };
     }
     match (explicit.len(), recognized.len()) {
         (1, _) => CodeTarget::Resolved { target: explicit[0].clone(), via: Via::User, actor: None },
@@ -4774,6 +4799,11 @@ impl Aether {
     /// Recognized project and worktree folders: saved roots and observed projects that pass `projects::guarded`, without
     /// Aether's own cwd. A folder that only contains another recognized one is a container, not a destination.
     fn recognized_projects_with(&self, events: &[crate::model::AgentEvent], roots: &[String]) -> Vec<PathBuf> {
+        self.projects_and_active_roots(events, roots).0
+    }
+
+    /// Keep the provenance of saved roots in the same guarded pass. An observed project is not a saved preference.
+    fn projects_and_active_roots(&self, events: &[crate::model::AgentEvent], roots: &[String]) -> (Vec<PathBuf>, Vec<PathBuf>) {
         // A default root nobody saved is where new projects would go, not a project the user pointed Aether at.
         let saved = self.assistant.memory().is_some_and(|m| !m.aether_roots().is_empty());
         let mut seen: Vec<String> = Vec::new();
@@ -4783,16 +4813,22 @@ impl Aether {
         let access = projects::Access { roots: roots.to_vec(), seen: seen.clone() };
         let cwd = std::env::current_dir().ok().map(|p| settled(&p));
         let mut found: Vec<PathBuf> = Vec::new();
-        for entry in if saved { roots.to_vec() } else { Vec::new() }.into_iter().chain(seen) {
-            let Ok(path) = projects::guarded(&entry, &access, false) else { continue };
+        let mut active = Vec::new();
+        let saved = roots.iter().filter(|_| saved).map(|entry| (entry, true));
+        for (entry, is_root) in saved.chain(seen.iter().map(|entry| (entry, false))) {
+            let Ok(path) = projects::guarded(entry, &access, false) else { continue };
             let path = settled(&path);
-            if cwd.as_ref() != Some(&path) && !found.contains(&path) { found.push(path); }
+            if cwd.as_ref() != Some(&path) && !found.contains(&path) {
+                if is_root { active.push(path.clone()); }
+                found.push(path);
+            }
             if found.len() >= 64 { break; }
         }
         let all = found.clone();
         found.retain(|p| !all.iter().any(|other| other != p && other.starts_with(p)));
         found.sort();
-        found
+        active.retain(|p| found.contains(p));
+        (found, active)
     }
 
     /// Binds this turn's code question to a destination before the model reads anything. `selected` is the radar's
@@ -4808,7 +4844,7 @@ impl Aether {
         missions: &[crate::persistence::MissionBrief],
         roots: &[String],
     ) -> TurnTarget {
-        let recognized = self.recognized_projects_with(events, roots);
+        let (recognized, active_roots) = self.projects_and_active_roots(events, roots);
         let key = self.conversation_key();
         let bounds = bind_actors(events, &snapshot.terminals, &recognized);
         let aliases: Vec<(String, PathBuf)> = missions.iter()
@@ -4817,7 +4853,7 @@ impl Aether {
         let kept = held.clone().filter(|d| recognized.contains(&d.worktree)
             && !d.actor.as_ref().is_some_and(|a| bounds.iter().any(|b| b.focus.same(a) && b.trees != [d.worktree.clone()])));
         if held.is_some() && kept.is_none() { self.thread.drop_destination(key.as_ref()); }
-        let target = resolve_code_target(user, &recognized, &aliases, &bounds, selected, kept.as_ref());
+        let target = resolve_code_target(user, &recognized, &aliases, &bounds, selected, kept.as_ref(), &active_roots);
         if let CodeTarget::Resolved { target: tree, via, actor } = &target {
             if *via != Via::Unique { self.thread.set_destination(key.as_ref(), thread::Destination { worktree: tree.clone(), label: label(tree), actor: actor.clone() }); }
         }

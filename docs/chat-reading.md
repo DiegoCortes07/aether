@@ -2,6 +2,12 @@
 
 La conversación conserva mensajes y respuestas completas aunque la vista pliegue una sección o recorte una tarjeta larga. Los atajos actúan sobre el mensaje o el panel con foco; no envían el borrador salvo que pulses **Enter**.
 
+## De qué proyecto hablamos
+
+Si hay dos carpetas llamadas `Bruma` y preguntas «¿Qué hace Bruma?», Aether sigue en la que ya usaste en este chat si aún está disponible. Si no hay una carpeta previa, prefiere la única de esas carpetas guardada como raíz de trabajo. «Este repositorio» también puede señalar la única raíz de trabajo activa.
+
+Si todavía hay varias opciones, indica la ruta. Mover el cursor en el radar no elige un proyecto. Una petición para comparar ambas carpetas no se reduce a una sola.
+
 ## Recorrer y buscar
 
 | Tecla | Acción |
