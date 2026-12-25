@@ -9,13 +9,13 @@ Escribe una pregunta en un mensaje independiente. No necesitas saber qué herram
 
 ## Decir «búscalo» sobre lo que estaban hablando
 
-No hace falta repetir el tema. Después de hablar de algo público, escribe **búscalo**, «búscalo en internet», «investígalo», «averígualo y dime qué encuentras», «busca más sobre eso» o «búscalo en GitHub». Si AETHER termina su mensaje ofreciéndose a buscarlo en internet, también basta con **sí**.
+No hace falta repetir el tema. Después de hablar de algo público, escribe **búscalo**, «búscalo directamente», «haz tú la búsqueda web directa desde el chat», «búscalo en internet», «investígalo», «averígualo y dime qué encuentras», «busca más sobre eso» o «búscalo en GitHub». Si AETHER termina su mensaje ofreciéndose a buscarlo en internet, también basta con **sí**.
 
 El modelo de tu chat lee los últimos mensajes de la conversación y escribe una consulta completa. Por ejemplo, después de hablar de la Steam Deck 2, «búscalo, quiero saber cuánto cuesta» se convierte en «precio de la Steam Deck 2». **La tarjeta muestra ese tema exacto antes de enviar nada**: si no es el que querías, responde **no** y di cuál es.
 
 - El modelo solo recibe esos mensajes, sin archivos, resultados de herramientas ni memoria guardada. La consulta que propone pasa los mismos filtros que una escrita por ti y debe nombrar algo que se dijo en el chat. Si pegaste un texto ajeno, revisa la tarjeta con más cuidado: lo pegado también cuenta como dicho.
 - Si hablaban de tu código, tus proyectos o tus agentes, no se propone una búsqueda web: responde el chat normal, o AETHER te lo aclara si pediste internet.
-- Si no queda claro qué tema es, AETHER puede proponerte en la tarjeta tu última pregunta pública («¿Qué es …?»). Si no hay ninguna, te lo dice o responde en el chat, sin enviar nada.
+- Si no queda claro qué tema es, AETHER puede proponerte en la tarjeta tu última pregunta pública («¿Qué es …?»). Si no hay ninguna, no envía nada y te da un ejemplo para concretar el tema: «Busca en internet el precio del dólar hoy en Chile».
 
 ## Pedir una búsqueda paso a paso
 
