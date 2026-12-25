@@ -9,6 +9,8 @@ Lo que más mejoraría la experiencia, en este orden:
 3. **Pedir un permiso por encargo**, no uno por agente, y reservar la frase larga para lo irreversible.
 4. **Arreglar lo que Aether recuerda del chat**: hoy guarda como objetivo el primer mensaje y no lo cambia.
 
+> **Actualización, mismo día:** las trece mejoras se implementaron en esta rama. El detalle está en [Qué se implementó](#qué-se-implementó). El resto del informe describe Aether como estaba antes.
+
 ## Qué se revisó
 
 - Los 28 chats guardados, del 8 al 25 de diciembre: 2.754 mensajes. También el registro de herramientas, el de consumo y la memoria de cada chat.
@@ -99,7 +101,7 @@ Si solo se hace una tanda, conviene empezar por 1, 2 y 3. Las mejoras 6, 7, 8 y 
 - Para lanzar un agente en una rama aislada basta «sí», aunque el texto lleve enlaces. La frase queda para subir, publicar, borrar o tocar credenciales.
 - Mostrar en el chat el motivo exacto cuando se pida la frase. Hoy el mensaje guardado solo dice «Elige el modelo y el esfuerzo».
 
-Esto cambia una protección: conviene decidirlo expresamente antes de tocar el código.
+Esto cambia una protección: el usuario lo pidió expresamente después de leer este informe.
 
 ### 4. Aether no retiene de qué trata el chat
 
@@ -133,9 +135,11 @@ El usuario repitió el mismo mensaje seguido 18 veces, sin contar permisos ni pr
 
 ### 6. Respuestas impresas dos veces
 
-Cinco respuestas salen enteras dos veces en el mismo mensaje: #2762, #4133, #4254, #4465 y #4493. Cuatro son del motor OpenCode con DeepSeek. **No localicé la causa.**
+Cinco respuestas salen dos veces en el mismo mensaje: #2762, #4133, #4254, #4465 y #4493. Cuatro son del motor OpenCode con DeepSeek.
 
-**Propuesta.** Descartar la segunda copia antes de guardar y mostrar, y capturar un caso para encontrar el origen.
+**Causa.** El modelo escribe la respuesta, ofrece los botones y vuelve a escribir la respuesta con unas palabras cambiadas. Aether juntaba los dos textos.
+
+**Propuesta.** Quedarse con la última versión cuando las dos dicen lo mismo.
 
 ### 7. La revisión independiente estorba más de lo que ayuda
 
@@ -218,4 +222,42 @@ Estos fallos aparecen en los chats y tienen arreglo integrado. No comprobé el r
 - Los chats guardan el texto, no la pantalla. Lo que se dice de la interfaz sale del código y de una captura de texto que pegó el usuario (#4500).
 - Los recuentos por tipo usan patrones de texto; pueden variar en unas pocas unidades.
 - Parte del chat del 19 de diciembre lo escribió otro agente en nombre del usuario. Sus quejas no se citan como suyas.
-- No se cambió código ni se probó ninguna propuesta.
+- El informe se escribió antes de cambiar código. Lo implementado se comprobó con pruebas automáticas y con conversaciones reales cortas en un proyecto de ejemplo, no con un uso de varios días.
+
+## Qué se implementó
+
+| # | Cómo queda |
+|---|---|
+| 1 | La entrega y el modelo van en la tarjeta. El aviso final ocupa una o dos líneas. |
+| 2 | Una pausa no termina la vigilancia. Avisa al cerrar el agente su turno, y otra vez si después cambia el resultado. |
+| 3 | Un «sí» lanza todos los agentes que lista la tarjeta. La frase larga queda para subir, publicar, borrar o credenciales. |
+| 4 | El objetivo sigue a la última orden de trabajo. «Hechos fijados» solo aparece si hay alguno. |
+| 5 | Tras un permiso, Aether retoma lo pedido y contesta. Si el motor falla, muestra lo que leyó. |
+| 6 | La respuesta repetida se guarda y se muestra una vez. |
+| 7 | La revisión independiente es una línea en español; el informe queda aparte. |
+| 8 | Una espera es un solo paso con el tiempo al día. |
+| 9 | Nombrar una carpeta o una misión permite leerla para esa pregunta, sin ampliar las raíces. |
+| 10 | La carpeta se busca entre todos los proyectos de Engram. |
+| 11 | La caché no pasa del 100 % y el aviso de Codex cuenta como pregunta. |
+| 12 | El botón envía el texto completo. Un mensaje demasiado largo avisa antes de salir. |
+| 13 | Una línea por agente; el detalle, si se pide. |
+
+Además, Aether ya no se queda a medias después de una pregunta. El permiso para leer, conectar o editar es un paso del encargo, no su final. Puede seguir hasta 24 pasos (antes 6) y, si no puede acabar, dice qué falta.
+
+## Qué se vio al usar el chat
+
+Se mantuvieron conversaciones reales con Aether (motor OpenCode, modelo `deepseek-v4.1-flash`) sobre un proyecto pequeño con dos pruebas rotas: pedir estado, cuota y cambios, lanzar uno o dos agentes y pedirle que lo arreglara él. Para repetirlas: `src-tauri/src/tui/preview/live.rs`.
+
+| Lo que pasaba | Cómo queda |
+|---|---|
+| «sí» al elegir el modelo repetía la misma frase sin fin | El «sí» acepta lo marcado y pasa a la tarjeta, que sigue pidiendo confirmación |
+| «Arréglalo tú» acababa en «no tengo herramientas, actívalo en los ajustes» | Pregunta una vez si activa sus ediciones y sigue con lo pedido; cada cambio se confirma |
+| Una prueba que fallaba a mitad del arreglo terminaba el turno | Sigue con el arreglo; tras dos fallos seguidos propone delegar, como antes |
+| Un encargo largo podía quedar escrito en OpenCode sin enviarse | También se reconoce por su final. Reproducido solo con pruebas, no con OpenCode |
+| Preguntar algo con un lanzamiento abierto lo perdía | Se descarta igual, pero la respuesta ofrece retomarlo |
+| El motor repetía o resumía su respuesta | Se muestra una vez |
+| «Fuera de contexto» sobre mensajes que Aether recordaba | Solo aparece si de verdad quedaron fuera |
+| Sobraban las trazas de las pruebas, el diff repetido, las rutas completas, los nombres internos, el modelo en cada respuesta, los contadores de fuentes y fallos y la línea `AETHER:TASK_DONE` | Fuera de la vista. De una prueba se lee «2 de 3 pruebas pasan; falla «…»» |
+| Un comando mal escrito listaba los noventa | Propone el más parecido, también en español: `/estado` → `/status` |
+
+Sigue pendiente: un «hola» tarda unos 8 segundos y una pregunta sobre el repositorio, unos 26. Si hay varias carpetas con el mismo nombre, Aether pregunta cuál en vez de tomar la de trabajo. Elegir el modelo y confirmar la tarjeta son dos pasos seguidos para un lanzamiento sin riesgo.
