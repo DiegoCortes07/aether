@@ -1623,6 +1623,11 @@ impl Backlog {
     /// The backlog of a native turn: its queued calls came over the MCP bridge, so they read `mcp` when they run.
     pub(super) fn from_native_turn(mut self) -> Self { self.transport = "mcp"; self }
 
+    /// The call that asked was confirmed and failed: a launch is not lost while the rest of its batch goes on.
+    pub(super) fn asking_failed(&self, aether: &Aether, reply: &str) {
+        if let Some(call) = &self.asking { aether.launch_failed(call, reply); }
+    }
+
     pub(super) fn has_calls(&self) -> bool { !self.calls.is_empty() }
 
     /// Whether a continuation is needed for a refused action, an overflow call, or a remaining step.
@@ -1709,7 +1714,7 @@ fn call_label(call: &Call) -> String {
 }
 
 /// A queued call in a line: its tool and its arguments.
-fn call_text(call: &Call, max: usize) -> String {
+pub(super) fn call_text(call: &Call, max: usize) -> String {
     // A queued UI proposal is not authorization, and may include private input.
     if call.tool.starts_with("computer_") { return clean(&call.tool, max); }
     // Unvalidated web proposals can be queued behind another question. Do not echo their arguments.
@@ -1723,10 +1728,10 @@ fn not_run_seed(what: &str, call: &Call) -> String {
 }
 
 /// What the user is told about a queued call that ran without asking, in one line.
-fn queued_line(tool: &str, result: &str) -> String {
-    let tool = clean(tool, 40);
+fn queued_line(call: &Call, result: &str) -> String {
+    let tool = clean(&call.tool, 40);
     if let Some(why) = result.strip_prefix("refused: ") {
-        return format!("No se ejecutó: {tool} — {}.", clean(why, 160).trim().trim_end_matches('.'));
+        return format!("No se ejecutó: {} — {}.", super::unlaunched::label(call), clean(why, 160).trim().trim_end_matches('.'));
     }
     match result.strip_prefix("done: ") {
         Some(done) => format!("Hecho ({tool}): {}", clean(done, 200)),
@@ -1773,7 +1778,9 @@ impl Aether {
     /// held is noted for the model instead.
     pub(super) fn keep_backlog(&self, backlog: Option<Backlog>) {
         let Some(mut backlog) = backlog.filter(|b| b.has_calls() || b.unfinished()) else {
-            self.publish_tasks(Vec::new());
+            // A launch of the batch that did not start stays in sight while one of its questions is open.
+            let asking = self.question_identity().is_some();
+            self.publish_tasks(if asking { self.with_unlaunched(Vec::new()) } else { Vec::new() });
             return;
         };
         match self.question_identity() {
@@ -1782,7 +1789,7 @@ impl Aether {
                 if backlog.images.is_empty() {
                     backlog.images = self.turn_images.lock().unwrap().clone();
                 }
-                let labels = backlog.pending_labels();
+                let labels = self.with_unlaunched(backlog.pending_labels());
                 let mut slot = self.backlog.lock().unwrap();
                 if self.stop.load(Ordering::SeqCst) { return; }
                 *slot = Some(backlog);
@@ -1828,6 +1835,7 @@ impl Aether {
     pub(super) fn drop_backlog(&self) {
         *self.aside.lock().unwrap() = None;
         *self.backlog.lock().unwrap() = None;
+        self.drop_unlaunched();
         self.publish_tasks(Vec::new());
     }
 
@@ -1849,6 +1857,7 @@ impl Aether {
     /// same is asked again it goes on from there, every action with a question of its own.
     pub(super) fn set_backlog_aside(&self, question: Option<&str>) {
         let taken = self.backlog.lock().unwrap().take();
+        self.set_unlaunched_aside();
         self.publish_tasks(Vec::new());
         let Some(backlog) = taken else { return };
         self.note_left(&backlog);
@@ -1899,6 +1908,7 @@ impl Aether {
     pub(super) fn close_backlog(&self) {
         *self.aside.lock().unwrap() = None;
         let taken = self.backlog.lock().unwrap().take();
+        self.set_unlaunched_aside();
         self.publish_tasks(Vec::new());
         if let Some(backlog) = taken { self.note_left(&backlog); }
     }
@@ -1953,19 +1963,21 @@ impl Aether {
                 // The concrete second call is being attended; do not send it back to the model as inferred work.
                 backlog.missing_agent = None;
             }
-            self.publish_tasks(backlog.pending_labels());
+            self.publish_tasks(self.with_unlaunched(backlog.pending_labels()));
             // The rows and questions of a call read the transport it came over, not the thread of the user's answer.
             let _transport = crate::persistence::transport_scope(backlog.transport);
-            match self.dispatch_call_with_origin(&call, &backlog.request, backlog.profile.as_deref(), None, context::TOOL_RESULT_BYTES.saturating_sub(128), None, backlog.original.as_deref()) {
+            let outcome = self.dispatch_call_with_origin(&call, &backlog.request, backlog.profile.as_deref(), None, context::TOOL_RESULT_BYTES.saturating_sub(128), None, backlog.original.as_deref());
+            self.track_launch(&call, &outcome, super::unlaunched::Origin::Queue);
+            match outcome {
                 ToolOutcome::Result(text) => {
                     backlog.record(&call.tool, &text);
                     if text.starts_with("refused: ") { backlog.steps.iter_mut().filter_map(PlanStep::several_mut).any(|several| several.detach(&call)); }
-                    self.publish_tasks(backlog.pending_labels());
-                    said.push(queued_line(&call.tool, &text));
+                    self.publish_tasks(self.with_unlaunched(backlog.pending_labels()));
+                    said.push(queued_line(&call, &text));
                     results.push(format!("tool: {} -> {}\n", clean(&call.tool, 30), clean(&text, 400)));
                 }
                 ToolOutcome::Ask(question) => {
-                    said.push(format!("Siguiente encargo ({place} de {total}): {question}"));
+                    said.push(format!("Siguiente encargo ({place} de {total}){}: {question}", super::unlaunched::of_mission(&call)));
                     backlog.asked(&call.tool);
                     backlog.track_queued_pair(&call);
                     backlog.asking = Some(call.clone());

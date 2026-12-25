@@ -641,7 +641,9 @@ impl TurnTools {
         // Rows the tool writes read `mcp`; the scope ends with this call, on this (bridge) thread only.
         let _transport = crate::persistence::transport_scope("mcp");
         let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
-        match self.aether.dispatch_call_with_origin(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut sources), self.original.as_deref()) {
+        let outcome = self.aether.dispatch_call_with_origin(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut sources), self.original.as_deref());
+        if self.delegation_only.is_none() { self.aether.track_launch(&call, &outcome, super::unlaunched::Origin::Turn); }
+        match outcome {
             ToolOutcome::Result(text) => {
                 let (attended, left) = {
                     let mut guards = self.guards.lock().unwrap_or_else(|e| e.into_inner());
@@ -906,8 +908,10 @@ impl Aether {
         };
         // The bridge has drained. As in the envelope loop, only the last redacted
         // refusal of a launch that never got through belongs in the transcript.
-        let launches: Vec<_> = host.unrun.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        let mut launches: Vec<_> = host.unrun.lock().unwrap_or_else(|e| e.into_inner()).iter()
             .filter(|(tool, _)| super::LAUNCH_TOOLS.contains(&tool.as_str())).cloned().collect();
+        // Nor is one lost because another of its batch, or a security block, took its place there.
+        if input.delegation_only.is_none() { self.add_unlaunched(&mut launches); }
         let finish = |text: &str| if input.delegation_only.is_some() { String::new() } else {
             self.publish_tasks(Vec::new());
             let text = super::unrun_note(text.to_owned(), &launches);
@@ -934,6 +938,11 @@ impl Aether {
             if input.delegation_only.is_some() { return NativeOutcome::Done(Ok(asked.question)); }
             // What the model called after the question, and what the turn left, wait behind it instead of being dropped
             // (the research card keeps nothing behind it, as in the envelope loop).
+            let mut committed = committed;
+            if let Some(left) = self.unlaunched_before(&asked.call) {
+                self.speak_turn(&left, true, input.save_transcript);
+                committed.push(left);
+            }
             if !asked.intent {
                 let plan = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
                 let later = plan.without_repeats(&asked.call, &asked.later);

@@ -268,6 +268,26 @@ impl Errand {
 /// The arguments that say what a call acts on.
 const ACTS_ON: [&str; 12] = ["folder", "repo", "project", "path", "name", "command", "branch", "mission", "target", "id", "server", "tool"];
 
+/// Whether two launch calls are for the same agent. Its name says it; without one, the same program in the same folder for
+/// much the same brief: a launch corrected after a refusal changes some words of it. With `moved` the folder may have
+/// been the mistake.
+pub(super) fn same_launch(old: &Call, new: &Call, moved: bool) -> bool {
+    let (slug, again) = (fold(&old.text("slug")), fold(&new.text("slug")));
+    let named = !slug.is_empty() && !again.is_empty();
+    let place = |call: &Call| targets(call).into_iter().next().map(|target| target.id).unwrap_or_default();
+    let same_place = place(old) == place(new);
+    if named && slug == again { return same_place || moved; }
+    if !same_place { return moved && !named; }
+    let (program, other) = (fold(&old.text("program")), fold(&new.text("program")));
+    if !program.is_empty() && !other.is_empty() && program != other { return false; }
+    // Another name over the very same brief is no correction of a blocked one: it would be blocked again.
+    if named && !moved && ["task", "instruction"].iter().all(|key| old.args.get(key) == new.args.get(key)) { return false; }
+    let words = |call: &Call| super::context::work_state::stems(&brief(call));
+    let (before, after) = (words(old), words(new));
+    let least = before.len().min(after.len());
+    least == 0 || before.intersection(&after).count() * 10 >= least * 6
+}
+
 /// Whether a step the model wrote is about the target of `call`.
 pub(super) fn is_about(step: &str, call: &Call) -> bool {
     let step = spaced(step);
