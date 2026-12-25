@@ -435,6 +435,19 @@ mod tests {
         "",
     ];
 
+    /// 2026-12-25: OpenCode's input only had room for the last rows of two long tasks: they were typed and never sent.
+    #[test]
+    fn an_input_that_only_shows_the_end_of_a_long_task_shows_the_task() {
+        let task = "Objetivo: Arreglar el envío | Contexto: el carrito está en src/carrito.js y las pruebas en test/carrito.test.js | Restricciones: ocúpate solo del envío; el cupón lo trabaja otro agente en esta misma carpeta, no toques esa parte.";
+        let empty = lines(&["┃ Ask anything…", "┃", "Build · DeepSeek"]);
+        let scrolled = lines(&["┃ ocúpate solo del envío; el cupón lo trabaja otro", "┃ agente en esta misma carpeta, no toques esa parte.", "Build · DeepSeek"]);
+        assert!(screen_shows(&empty, &scrolled, task));
+        assert!(!screen_shows(&scrolled, &scrolled, task), "what was there before the typing proves nothing");
+        for part in [&["┃ no toques esa parte."][..], &["┃ ocúpate solo del envío; el cupón lo trabaja otro"][..], &["¿Confías en esta carpeta?", "1. Sí"][..]] {
+            assert!(!screen_shows(&empty, &lines(part), task), "{part:?}");
+        }
+    }
+
     #[test]
     fn a_rendered_screen_shows_a_wrapped_task_and_its_last_short_row_is_not_a_question() {
         let typed = lines(&CLAUDE_TYPED);
