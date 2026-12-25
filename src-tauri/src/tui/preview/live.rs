@@ -15,6 +15,8 @@
 //!   and `turns.json` (what was saved) go.
 //! - `AETHER_CHAT_MODEL`: the OpenCode model AETHER thinks with. `AETHER_CHAT_SIZE`: the window, `130x60` by default.
 //! - `AETHER_CHAT_EXE`: a built `aether-tui`, which serves the tools' bridge and the terminal host.
+//! - `AETHER_CHAT_EVENTS`: optional JSON array of AgentEvents instead of personal session feeds. Use `[]` for a
+//!   reproducible empty radar. Events do not grant working roots. The chat and launched agents still use real providers.
 use super::{rail_frame, Panel, State};
 use crate::tui::interface;
 use crate::aether::{Aether, AetherEvent};
@@ -67,13 +69,20 @@ fn chat_live() {
     tests_host::set(Host::from_lookup(&|k| std::env::var_os(k)));
     crate::aether::REAL_NATIVE_ROOTS.store(true, std::sync::atomic::Ordering::SeqCst);
 
+    let events: Option<Vec<crate::model::AgentEvent>> = env("AETHER_CHAT_EVENTS").map(|file| {
+        serde_json::from_slice(&std::fs::read(file).expect("AETHER_CHAT_EVENTS")).expect("a JSON array of AgentEvents")
+    });
     let headless = Headless::start(&DataRoot::new(dir("data")).unwrap(), Config {
         addr: "127.0.0.1:0".into(),
-        roots: Roots { claude: crate::tailer::claude_projects_dir(), agy: vec![dir("agy")], codex: vec![dir("codex")], pi: vec![dir("pi")] },
+        roots: Roots {
+            claude: if events.is_some() { dir("claude") } else { crate::tailer::claude_projects_dir() },
+            agy: vec![dir("agy")], codex: vec![dir("codex")], pi: vec![dir("pi")],
+        },
         capture_text: true,
         usage_pollers: false,
-        opencode: true,
+        opencode: events.is_none(),
     }).expect("the in-process observer starts");
+    for event in events.into_iter().flatten() { headless.events().push(event); }
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
     memory.aether_add_root(&cwd.to_string_lossy(), 1).unwrap();
