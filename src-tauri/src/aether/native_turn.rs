@@ -55,7 +55,24 @@ pub(crate) fn merge_presentation_answer(preserved: &str, final_text: &str) -> St
     if looks_like_options_pointer(last) {
         return prev.to_owned();
     }
+    if restates(prev, last) { return last.to_owned(); }
     format!("{prev}\n\n{last}")
+}
+
+/// Whether `last` is `prev` written again: some models repeat their whole answer after `offer_options`, with a few
+/// words changed. The five of the saved chats share 97 to 100 % of their words, start the same and have the same length
+/// within 4 %; a summary of `prev` or an answer that goes on from it does not.
+fn restates(prev: &str, last: &str) -> bool {
+    fn words(text: &str) -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric()).filter(|word| word.chars().count() > 3).map(str::to_lowercase).collect()
+    }
+    let (old, new) = (words(prev), words(last));
+    let (short, long) = (old.len().min(new.len()), old.len().max(new.len()));
+    if short < 12 || short * 10 < long * 8 || old[..4] != new[..4] { return false; }
+    let mut left = std::collections::HashMap::<&str, usize>::new();
+    for word in &old { *left.entry(word.as_str()).or_default() += 1; }
+    let shared = new.iter().filter(|word| left.get_mut(word.as_str()).filter(|n| **n > 0).map(|n| *n -= 1).is_some()).count();
+    shared * 10 >= short * 9
 }
 
 fn looks_like_options_pointer(text: &str) -> bool {

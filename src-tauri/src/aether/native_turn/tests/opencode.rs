@@ -457,3 +457,17 @@ fn live_opencode_refused_dispatch() {
     assert!(cards(&r) == 0 && pending_op(&r).is_none());
     assert_eq!(r.final_says(), [reply]);
 }
+
+// Chat review of 2026-12-25 (#2762, #4133, #4254, #4465, #4493): the model wrote its answer, offered the options and then
+// wrote the answer again with a few words changed, and the chat got both.
+#[test]
+fn an_answer_written_again_after_its_options_is_said_once() {
+    use super::super::merge_presentation_answer as merge;
+    let first = "Hay dos ramas pendientes en este repositorio. La primera tiene conflictos con main en tres archivos y la segunda está lista para integrar sin tocar nada más.\n\n¿Cómo quieres seguir?";
+    let again = "Hay dos ramas pendientes en este repositorio: la primera tiene conflictos con main en tres archivos y la segunda está lista para integrar sin tocar nada más.\n\nDime cómo quieres seguir.";
+    assert_eq!(merge(first, again), again);
+    // What goes on from the answer, sums it up or only starts like it is not the answer again.
+    let more = "Hay dos ramas pendientes en este repositorio y conviene empezar por la segunda, porque desbloquea la publicación del instalador de Windows que espera desde ayer por la tarde.";
+    let summary = "Hay dos ramas pendientes en este repositorio: la primera tiene conflictos con main en tres archivos.";
+    for last in [more, summary] { assert_eq!(merge(first, last), format!("{first}\n\n{last}")); }
+}
