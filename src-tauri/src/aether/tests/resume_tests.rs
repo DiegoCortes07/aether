@@ -92,6 +92,22 @@ impl World {
 }
 
 #[test]
+fn attention_resume_draft_uses_the_saved_session_and_waits_for_confirmation() {
+    let w = world();
+    let dir = w.dir("app");
+    w.claude(CLAUDE, &dir, &dir, "default");
+    let reply = w.r.aether.say(&format!("Reanuda la sesión {CLAUDE}")).unwrap().reply;
+    assert!(reply.contains("ya existe") && w.card().contains("50a58829"), "{reply}");
+    assert!(w.log().is_empty() && w.r.prompts().is_empty());
+    assert!(w.r.aether.say("no").unwrap().reply.contains("Cancelado"));
+    assert!(w.log().is_empty());
+    let short = crate::assistant::short_session(CLAUDE);
+    let reply = w.r.aether.say(&format!("Reanuda la sesión {short}")).unwrap().reply;
+    assert!(reply.contains("ya existe") && w.card().contains("50a58829"), "{reply}");
+    assert!(w.log().is_empty() && w.r.prompts().is_empty());
+}
+
+#[test]
 fn a_saved_claude_session_is_continued_after_the_yes_with_its_folder_and_its_permissions() {
     let w = world();
     let (repo, web) = (w.dir("app"), w.dir("app/web"));

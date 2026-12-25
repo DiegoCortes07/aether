@@ -1,0 +1,160 @@
+//! Session follow-ups in the chat. A paused turn is not an exit. The lookout can
+//! offer a draft; only the person at the keyboard may start the normal resume flow.
+use super::{continuous, deferred_integrate::awaiting, protocol::Call, read_progress, resume, Aether, AetherEvent, ToolOutcome};
+use crate::assistant::{self, clean, redact, SessionRow, LIVE_WINDOW_MS};
+use crate::model::{AgentEvent, Kind};
+use crate::persistence::verify_receipts::ReceiptFilter;
+use std::collections::HashMap;
+
+const RESUME: &str = "Reanuda la sesión ";
+const RETRY_MS: u64 = 60_000;
+
+/// Owned by the lookout thread, not a second scheduler. A fresh prompt opens a new
+/// episode in the same session. Remember a clean Git probe too: tomorrow's edits
+/// must not become evidence about an earlier exit.
+#[derive(Default)]
+pub(super) struct Lookout {
+    episodes: HashMap<String, Episode>,
+}
+
+#[derive(Default)]
+struct Episode {
+    started: u64,
+    last_check: u64,
+    git: Option<Vec<String>>,
+    delivered: bool,
+}
+
+fn root(event: &AgentEvent) -> bool {
+    event.actor_id.is_none() && event.actor.is_none() && event.parent_session_id.is_none()
+}
+
+fn usable_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 160 && id.bytes().all(|c| c.is_ascii_alphanumeric() || b".:_-".contains(&c))
+        && !id.starts_with(['-', '.', ':']) && !id.contains("..")
+        && (redact(id) == id || uuid::Uuid::parse_str(read_progress::bare_session_id(id)).is_ok())
+}
+
+/// The ordinary chat sanitizer masks UUIDs. Show World’s short tag instead of
+/// bypassing redaction; keep the full identity for evidence, deduplication and actions.
+fn notice_tag(id: &str) -> String {
+    if id.len() >= 32 { assistant::short_session(id) } else { id.to_owned() }
+}
+
+impl Lookout {
+    pub(super) fn check(&mut self, aether: &Aether, now: u64) {
+        let mut events = aether.assistant.events();
+        if events.is_empty() { self.episodes.clear(); return; }
+        events.sort_by_key(|e| e.ts);
+        let hidden = aether.hidden_session_ids();
+        let rows: Vec<_> = assistant::session_rows(&events).into_iter().filter(|row| {
+            !row.spawned && row.parent.is_none() && usable_id(&row.id)
+                && !hidden.contains(read_progress::bare_session_id(&row.id))
+                && now.saturating_sub(row.last_ts) <= LIVE_WINDOW_MS
+        }).collect();
+        self.episodes.retain(|id, _| rows.iter().any(|r| r.id == *id));
+        if rows.is_empty() { return; }
+        let host = aether.assistant.terminals();
+        let terminals = match host.as_ref() {
+            Some(host) => match host.list() { Ok(list) => list, Err(_) => return },
+            None => vec![],
+        };
+        let mut by_id: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
+        for e in events.iter().filter(|e| root(e)) {
+            by_id.entry(&e.session_id).or_default().push(e);
+        }
+        for row in &rows {
+            let Some(own) = by_id.get(row.id.as_str()) else { continue };
+            let last = own.iter().copied().rev().find(|e| matches!(e.kind, Kind::Message | Kind::SessionStart | Kind::Prompt));
+            if last.is_some_and(AgentEvent::declares_task_done) { continue; }
+            let live = terminals.iter().find(|t| t.alive && awaiting::runs(t, &row.id));
+            let ended = live.is_none() && (row.ended || awaiting::ended_by_host(row, &terminals, now));
+            if !ended { continue; }
+            let started = own.iter().rev().find(|e| matches!(e.kind, Kind::SessionStart | Kind::Prompt)).map_or(row.last_ts, |e| e.ts);
+            let episode = self.episodes.entry(row.id.clone()).or_default();
+            if episode.started != started { *episode = Episode { started, ..Episode::default() }; }
+            if episode.delivered { continue; }
+            let folder = own.iter().rev().find_map(|e| e.project.as_deref().filter(|p| !p.is_empty()));
+            let Some(notice) = episode.unfinished(aether, row, folder, now) else { continue };
+            let draft = format!("{RESUME}{}", notice_tag(&row.id));
+            let agent = label(row, folder);
+            let text = format!("{agent}: no vi una declaración de fin. En el registro figura: {notice}.\nPara continuar con su conversación, escribe «{draft}». Te pediré confirmación.");
+            if aether.send_notice(row, "unfinished", started, text, draft, now) {
+                episode.delivered = true;
+            }
+        }
+    }
+}
+
+fn label(row: &SessionRow, folder: Option<&str>) -> String {
+    let agent = clean(&row.agent, 48);
+    match folder {
+        Some(dir) => format!("{agent} · {}", clean(&redact(assistant::base_name(dir)), 80)),
+        None => agent,
+    }
+}
+
+impl Episode {
+    fn unfinished(&mut self, aether: &Aether, row: &SessionRow, folder: Option<&str>, now: u64) -> Option<String> {
+        if self.git.is_none() && (self.last_check == 0 || now.saturating_sub(self.last_check) >= RETRY_MS) {
+            self.last_check = now;
+            self.git = folder.and_then(|dir| aether.pending_git(dir));
+        }
+        let mut evidence = self.git.clone().unwrap_or_default();
+        let filter = ReceiptFilter { session_id: Some(&row.id), project: folder };
+        // Newest only. A later pass (or an inconclusive run) displaces a prior failure.
+        if aether.assistant.memory().and_then(|m| m.verify_receipts(filter, 1).ok())
+            .and_then(|mut rows| rows.pop()).is_some_and(|r| r.verdict == "failed") {
+            evidence.push("la última prueba registrada terminó con fallos".into());
+        }
+        (!evidence.is_empty()).then(|| evidence.join("; "))
+    }
+}
+
+impl Aether {
+    /// No interruption of an active turn, approval or draft. A busy chat retries on the next look.
+    fn send_notice(&self, row: &SessionRow, kind: &str, episode: u64, text: String, draft: String, now: u64) -> bool {
+        let Ok(_turn) = self.turn.try_lock() else { return false };
+        if self.question_expires().is_some() || self.backlog.lock().unwrap().is_some() { return false; }
+        // Git can take time. Do not offer a stale resume after a newer prompt or a late declaration.
+        if self.assistant.events().iter().any(|e| e.session_id == row.id && e.ts > row.last_ts && root(e)) { return false; }
+        if self.hidden_session_ids().contains(read_progress::bare_session_id(&row.id)) { return false; }
+        let conversation = self.conversation_key();
+        if let Some(memory) = self.assistant.memory() {
+            match memory.add_agent_notice(conversation.as_deref(), &row.id, kind, episode, &text, now) {
+                Ok(true) => continuous::record(&memory, conversation.as_deref(), "aether", &text),
+                Ok(false) => return true, // another window already recorded it
+                Err(_) => return false,
+            }
+        }
+        let engine = self.me.get().cloned().unwrap_or_default();
+        Aether::emit_background_notice(&engine, &self.sink, conversation.as_deref(), text);
+        if !draft.is_empty() && draft.chars().count() <= super::protocol::SUGGESTION_CHARS && self.conversation_key() == conversation {
+            let suggestions = super::protocol::suggested(std::slice::from_ref(&draft));
+            if suggestions == [draft] { self.emit(AetherEvent::Suggestions { suggestions }); }
+        }
+        true
+    }
+
+    /// The exact, editable draft is deterministic. It queues the existing card, never an execution.
+    pub(super) fn resume_from_notice(&self, text: &str) -> Option<String> {
+        let tag = text.trim().strip_prefix(RESUME)?;
+        if !usable_id(tag) { return None; }
+        // Prefer the exact observed session. If the feed rotated, the existing
+        // resume resolver can still disambiguate a tag in the saved transcripts.
+        let ids: std::collections::HashSet<_> = self.assistant.events().into_iter()
+            .map(|e| e.session_id).filter(|id| usable_id(id) && notice_tag(id) == tag).collect();
+        if ids.len() > 1 { return Some("Hay varias sesiones con esa referencia. Copia el id completo de World.".into()); }
+        let id = match ids.into_iter().next() {
+            Some(id) => id,
+            None if uuid::Uuid::parse_str(read_progress::bare_session_id(tag)).is_ok()
+                || tag.len() == 8 && tag.bytes().all(|c| c.is_ascii_hexdigit()) => tag.to_owned(),
+            None => return None, // e.g. «la sesión anterior»
+        };
+        let call = Call { tool: resume::TOOL.into(), args: serde_json::json!({"session": id}) };
+        Some(match self.run_tool_recorded(&call, 12_000, None) {
+            ToolOutcome::Ask(question) => question,
+            ToolOutcome::Result(reply) => reply.strip_prefix("refused: ").unwrap_or(&reply).to_owned(),
+        })
+    }
+}

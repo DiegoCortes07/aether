@@ -27,6 +27,7 @@ use workspace::Runner;
 #[cfg(test)] mod egress; // pure egress policy seam (G-05/G-06); W-02 (web_fetch) drops the cfg when it calls it
 #[allow(dead_code)] // the card is only read for the verification command suggestions (P3-6 wires the rest)
 pub(crate) mod project_card; // pure card builder (C-01a)
+mod attention;
 mod git_tools;
 mod worktree_tools;
 pub(crate) mod agent_integration;
@@ -2962,7 +2963,9 @@ impl Aether {
                     }) {
                         Ok(profile) => {
                             let local = standalone && profile.is_none() && !self.plan_mode() && backlog::decompose_request(text).len() <= 1;
-                            if let Some(reply) = local.then(|| self.agent_integration_chat(text)).flatten() {
+                            if let Some(reply) = local.then(|| self.resume_from_notice(text)).flatten() {
+                                self.finish_turn(&reply, save_transcript)
+                            } else if let Some(reply) = local.then(|| self.agent_integration_chat(text)).flatten() {
                                 // Preserve the last projects of a multi-project report in the transcript.
                                 self.state("hablando");
                                 self.publish_turn_say(reply.clone(), true, save_transcript);

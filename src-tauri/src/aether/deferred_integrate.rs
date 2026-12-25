@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-mod awaiting;
+pub(super) mod awaiting;
 mod kept;
 pub(super) mod targets;
 #[cfg(test)]
@@ -918,10 +918,16 @@ impl Aether {
         let Some(me) = self.me.get().cloned() else { return };
         // Six looks per silence that counts as quiet: one every 20 s.
         let pause = Duration::from_millis((self.settle.lock().unwrap().idle_ms / 6).clamp(10, 20_000));
+        let mut followups = super::attention::Lookout::default();
+        let lookout_stop = Arc::default();
         let _ = std::thread::Builder::new().name("aether-lookout".into()).spawn(move || loop {
             std::thread::sleep(pause);
             let Some(me) = me.upgrade() else { return };
             me.integrations_tick();
+            // Do not let a slow worktree consume the next integration check.
+            crate::tool_time::bounded(Duration::from_secs(6), &lookout_stop, || {
+                followups.check(&me, crate::collector::now_ms());
+            });
         });
     }
 

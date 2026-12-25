@@ -26,6 +26,7 @@ mod web_research_chat_tests;
 mod topic_change_tests;
 mod envelope_salvage_tests;
 mod worktree_read_tests;
+mod attention_tests;
 use crate::agent_digest::extract::{Confidence, Record, Source};
 use crate::assistant::actions::Terminals;
 use crate::assistant::{Limits, Provider, ProviderReply};

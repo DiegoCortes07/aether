@@ -133,6 +133,10 @@ CREATE TABLE IF NOT EXISTS jarvis_settings (
 );
 -- A user-approved, exact linked-worktree folder with read-only Git access; never a working root.
 CREATE TABLE IF NOT EXISTS aether_worktree_reads (folder TEXT PRIMARY KEY, owner TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS aether_agent_notices (
+    session_id TEXT NOT NULL, kind TEXT NOT NULL, episode INTEGER NOT NULL, ts INTEGER NOT NULL,
+    PRIMARY KEY(session_id, kind, episode)
+);
 CREATE TABLE IF NOT EXISTS aether_turns (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts INTEGER NOT NULL,
@@ -1255,7 +1259,10 @@ impl Memory {
     // ---- AETHER: conversation and working roots ---------------------------------------------------
 
     pub fn aether_add_turn(&self, role: &str, text: &str, ts: u64) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
+        Self::insert_legacy_turn(&self.conn.lock().unwrap(), role, text, ts)
+    }
+
+    fn insert_legacy_turn(conn: &Connection, role: &str, text: &str, ts: u64) -> Result<(), String> {
         conn.execute("INSERT INTO aether_turns (ts, role, text) VALUES (?1, ?2, ?3)", params![ts as i64, role, text]).map_err(|e| e.to_string())?;
         // Only the latest lines are kept.
         conn.execute("DELETE FROM aether_turns WHERE id <= (SELECT MAX(id) FROM aether_turns) - 500", []).map(|_| ()).map_err(|e| e.to_string())
@@ -1281,11 +1288,34 @@ impl Memory {
 
     /// Return this particular insert, not the last user line at the time of a second lookup.
     pub(crate) fn insert_chat_turn(&self, conversation: &str, role: &str, text: &str, ts: u64) -> Result<i64, String> {
+        Self::insert_named_turn(&self.conn.lock().unwrap(), conversation, role, text, ts)
+    }
+
+    fn insert_named_turn(conn: &Connection, conversation: &str, role: &str, text: &str, ts: u64) -> Result<i64, String> {
         let text = crate::assistant::redact(text);
-        let conn = self.conn.lock().unwrap();
         conn.execute("INSERT INTO aether_conversation_turns (conversation, ts, role, text) VALUES (?1, ?2, ?3, ?4)",
             params![conversation, ts as i64, role, text]).map_err(|e| e.to_string())?;
         Ok(conn.last_insert_rowid())
+    }
+
+    /// Claim this session episode and write its message together. Two windows (or a
+    /// restart) cannot post the same alert twice, and a failed write loses no alert.
+    pub(crate) fn add_agent_notice(&self, conversation: Option<&str>, id: &str, kind: &str, episode: u64, text: &str, now: u64) -> Result<bool, String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO aether_agent_notices (session_id, kind, episode, ts) VALUES (?1, ?2, ?3, ?4)",
+            params![id, kind, episode as i64, now as i64],
+        ).map_err(|e| e.to_string())?;
+        if inserted == 0 { return Ok(false); }
+        match conversation {
+            Some(key) => { Self::insert_named_turn(&tx, key, "aether", text, now)?; }
+            None => Self::insert_legacy_turn(&tx, "aether", text, now)?,
+        }
+        let expire = now.saturating_sub(2 * crate::assistant::LIVE_WINDOW_MS);
+        tx.execute("DELETE FROM aether_agent_notices WHERE ts < ?1", [expire as i64]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
     /// The last `n` lines of a named conversation, oldest first.
