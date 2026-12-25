@@ -36,9 +36,9 @@ impl Aether {
 
 fn discovery(projects: engram::Projects, folder: Option<&str>, budget: usize) -> Value {
     let mut partial = projects.partial;
-    let mut truncated = projects.truncated || projects.items.len() > engram::MAX_PROJECTS;
     let (mut keys, mut exact, mut candidates) = (Vec::new(), Vec::new(), Vec::new());
-    for identity in projects.items.iter().take(engram::MAX_PROJECTS) {
+    // The folder is looked for in every project; only what is shown is cut.
+    for identity in &projects.items {
         if !engram::safe_key(&identity.key) || keys.contains(&identity.key) { partial = true; continue; }
         keys.push(identity.key.clone());
         if let Some(folder) = folder {
@@ -49,22 +49,31 @@ fn discovery(projects: engram::Projects, folder: Option<&str>, budget: usize) ->
             }
         }
     }
-    partial |= truncated;
+    partial |= projects.truncated;
     let selected = if !partial && exact.len() == 1 { exact.first().cloned() } else { None };
     let status = if selected.is_some() { "exact" } else if exact.is_empty() && !candidates.is_empty() { "candidate" } else { "select" };
-    let mut v = envelope(if partial { "partial" } else { "available" });
+    // The key that was asked for goes first, so no cut takes it.
+    if let Some(at) = selected.as_ref().and_then(|key| keys.iter().position(|k| k == key)) { keys[..=at].rotate_right(1); }
+    let mut truncated = projects.truncated || keys.len() > engram::MAX_PROJECTS;
+    keys.truncate(engram::MAX_PROJECTS);
+    // With the exact key found the question is answered, however many other projects are left out of the list.
+    let complete = !partial && (selected.is_some() || !truncated);
+    let mut v = envelope(if complete { "available" } else { "partial" });
     v["keys"] = json!(keys);
     v["mapping"] = json!({"status":status,"project":selected,"candidates":if exact.is_empty() { candidates } else { exact }});
     v["diagnostic"] = json!(if selected.is_some() { EXACT } else { SELECT });
     v["truncated"] = json!(truncated);
     while super::super::block(&v.to_string(), "tool_results").len() > budget {
-        v["state"] = json!("partial");
         truncated = true;
         v["truncated"] = json!(truncated);
-        // Once keys are removed, no mapping may claim completeness or reference a removed key.
+        let keys = v["keys"].as_array_mut().unwrap();
+        if selected.is_some() && keys.len() > 1 { keys.pop(); continue; }
+        // No mapping may claim completeness or name a key that is no longer in the list.
+        let left = keys.pop().is_some();
+        v["state"] = json!("partial");
         v["mapping"] = json!({"status":"select","project":null,"candidates":[]});
         v["diagnostic"] = json!(SELECT);
-        if v["keys"].as_array_mut().unwrap().pop().is_none() { break; }
+        if !left { break; }
     }
     v
 }
