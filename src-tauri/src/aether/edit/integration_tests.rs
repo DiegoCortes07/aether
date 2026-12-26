@@ -637,7 +637,7 @@ fn a_delegation_launch_choice_ranks_its_agent_tabs_by_the_delegated_task_not_by_
     assert_eq!(view.task, "revisa el diff de la rama");
     // With no pending edit there is nothing else to ask: choosing is enough.
     assert!(view.facts.place.starts_with("rama y carpeta propias (aether/review") && !view.facts.asks, "{:?}", view.facts);
-    let chosen = rig.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    let chosen = rig.aether.choose_launch_model(&view.id, "claude-opus-5-6").unwrap();
     assert!(rig.aether.launch_approval().unwrap().settled_by(&view.id, &[]));
     assert_eq!(chosen.purpose, "revisa el diff de la rama");
     assert!(chosen.task.starts_with("Lee primero el handoff"), "{chosen:?}");

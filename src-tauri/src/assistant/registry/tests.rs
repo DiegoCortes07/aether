@@ -67,7 +67,7 @@ fn a_model_joins_its_family_by_the_engine_it_is_listed_on() {
 fn claude_aliases_stay_accepted_on_both_claude_engines_and_nowhere_else() {
     for engine in ["claude", "anthropic-api"] {
         assert_eq!(models::canonical(engine, "sonnet"), "claude-sonnet-5-5", "{engine}");
-        assert_eq!(models::canonical(engine, "opus"), "claude-opus-5-5", "{engine}");
+        assert_eq!(models::canonical(engine, "opus"), "claude-opus-5-6", "{engine}");
         assert_eq!(models::canonical(engine, "fable"), "claude-fable-5-2", "{engine}");
         assert_eq!(models::canonical(engine, "Sonnet"), "Sonnet", "{engine}");
         assert_eq!(models::find(engine, "SONNET"), Some("sonnet"), "{engine}");

@@ -2563,7 +2563,7 @@ fn computer_model_menu_fits_the_narrow_chat_with_the_consequence_of_switching() 
     assert!(panel.set_provider_model("deepseek", "deepseek-flash"));
     panel.run_command("computer models");
     let terminal = selection_script(VecDeque::from([press(KeyCode::Char('i'))]), panel, 80, 24);
-    for text in ["Actual:", "deepseek-flash", "claude-opus-5-5", "gpt-6.3-astra", "/computer model", "revoca el acceso"] {
+    for text in ["Actual:", "deepseek-flash", "claude-opus-5-6", "gpt-6.3-astra", "/computer model", "revoca el acceso"] {
         find(&terminal, text);
     }
 }
@@ -2777,7 +2777,7 @@ fn the_saved_model_of_a_provider_is_the_stored_one_or_the_active_providers_own()
 
 #[test]
 fn a_stored_claude_alias_is_shown_by_its_full_name_and_opening_never_rewrites_the_row() {
-    for (alias, full, effort) in [("sonnet", "claude-sonnet-5-5", "high"), ("opus", "claude-opus-5-5", "medium"), ("fable", "claude-fable-5-2", "high")] {
+    for (alias, full, effort) in [("sonnet", "claude-sonnet-5-5", "high"), ("opus", "claude-opus-5-6", "medium"), ("fable", "claude-fable-5-2", "high")] {
         let (_dir, db, mut panel) = real_panel();
         panel._backend.as_ref().unwrap().assistant.set_engine("claude", true, 1).unwrap();
         panel.run_command(&format!("model {alias}"));

@@ -1569,11 +1569,11 @@ fn recommend_agent_suggests_among_the_programs_the_host_can_start() {
     // The three best answers, the first one being the program and the model of the recommendation.
     let top = ui["top"].as_array().unwrap();
     assert_eq!(top.iter().map(|p| (p["rank"].as_u64().unwrap(), p["program"].as_str().unwrap(), p["model"].as_str().unwrap())).collect::<Vec<_>>(),
-        [(1, "claude", "claude-opus-5-5"), (2, "codex", "gpt-6.2-astra"), (3, "claude", "claude-sonnet-5-5")], "{ui}");
+        [(1, "claude", "claude-opus-5-6"), (2, "codex", "gpt-6.2-astra"), (3, "claude", "claude-sonnet-5-5")], "{ui}");
     assert_eq!((&top[0]["model"], &top[0]["effort"]), (&ui["model"], &ui["effort"]));
     assert_eq!((top[1]["why"].as_str(), ui["sources"].as_str()), (Some("2.º en Arena WebDev y 2.º en Arena Agent"), Some("Arena, 2026-12-15")));
     // A review starts with Gentle Shell when a saved profile suits it: its orchestrator says which model it would use.
-    r.aether.set_profile_source(Arc::new(|| vec![saved_profile("gemini-anthropic-mix", "claude-bridge/claude-opus-5-5", "medium")]));
+    r.aether.set_profile_source(Arc::new(|| vec![saved_profile("gemini-anthropic-mix", "claude-bridge/claude-opus-5-6", "medium")]));
     let review: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": "revisa el diff de esta rama"}) }, 4_000))).unwrap();
     assert_eq!((review["program"].as_str(), review["kind"].as_str()), (Some("gentle-shell"), Some("review")), "{review}");
     assert!(result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({}) }, 4_000)).starts_with("refused:"));
@@ -1887,11 +1887,11 @@ fn start_agent_asks_naming_the_model_effort_and_starts_through_spawn_launch() {
     // A folder where a terminal of the host already runs is startable.
     r.host.spawned.lock().unwrap().push(("seed".into(), r.repo()));
     let q = ask(&r, "start_agent", folder_args(&r, serde_json::json!({"program": "claude", "model": "opus", "effort": "high"})));
-    assert!(q.starts_with("Para esto necesito tu OK: voy a iniciar claude con modelo claude-opus-5-5, esfuerzo high en "), "{q}");
+    assert!(q.starts_with("Para esto necesito tu OK: voy a iniciar claude con modelo claude-opus-5-6, esfuerzo high en "), "{q}");
     assert!(r.host.launches.lock().unwrap().is_empty() && r.host.log.lock().unwrap().is_empty(), "asking starts nothing");
     let done = r.aether.say("sí").unwrap().reply;
     assert!(done.starts_with("Hecho."), "{done}");
-    assert_eq!(*r.host.launches.lock().unwrap(), vec![format!("claude {} Some(\"claude-opus-5-5\")/Some(\"high\")/None", r.repo())]);
+    assert_eq!(*r.host.launches.lock().unwrap(), vec![format!("claude {} Some(\"claude-opus-5-6\")/Some(\"high\")/None", r.repo())]);
     assert!(r.host.log.lock().unwrap().is_empty(), "a choice never goes through plain spawn");
 }
 
@@ -2083,10 +2083,10 @@ fn a_mission_with_a_model_choice_on_a_host_of_another_build_keeps_the_choice_wit
     let q = ask(&r, "dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla", "program": "claude", "model": "opus", "slug": "elegido"}));
     assert!(q.starts_with("Para esto necesito tu OK"), "{q}");
     let done = r.aether.say("sí").unwrap().reply;
-    assert!(done.starts_with("Hecho.") && done.contains(NO_SHARED_CARGO) && done.contains("claude-opus-5-5"), "{done}");
+    assert!(done.starts_with("Hecho.") && done.contains(NO_SHARED_CARGO) && done.contains("claude-opus-5-6"), "{done}");
     assert!(r.t.root.join("proj-worktrees").join("elegido").exists());
     assert_eq!(r.host.launches.lock().unwrap().len(), 1, "{:?}", r.host.launches.lock().unwrap());
-    assert!(r.host.launches.lock().unwrap()[0].contains("claude-opus-5-5"));
+    assert!(r.host.launches.lock().unwrap()[0].contains("claude-opus-5-6"));
 }
 
 #[test]
@@ -2103,21 +2103,21 @@ fn recommend_agent_also_recommends_a_model_from_the_catalog_and_real_profiles() 
         serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": task, "program": program}) }, 8_000))).unwrap()
     };
     let ui = rec("arregla el CSS del menú", "");
-    assert_eq!((ui["program"].as_str(), ui["model"].as_str()), (Some("claude"), Some("claude-opus-5-5")), "{ui}");
-    assert!(ui["modelReason"].as_str().unwrap().contains("Claude Opus 5.5"));
-    assert!(ui["validModels"].as_array().unwrap().iter().any(|m| m == "claude-opus-5-5"), "the model can list what it may choose from");
+    assert_eq!((ui["program"].as_str(), ui["model"].as_str()), (Some("claude"), Some("claude-opus-5-6")), "{ui}");
+    assert!(ui["modelReason"].as_str().unwrap().contains("Claude Opus 5.6"));
+    assert!(ui["validModels"].as_array().unwrap().iter().any(|m| m == "claude-opus-5-6"), "the model can list what it may choose from");
     assert!(!ui["efforts"].as_array().unwrap().is_empty());
     let design = rec("diseña la arquitectura del módulo", "claude");
-    assert_eq!(design["model"], "claude-opus-5-5");
+    assert_eq!(design["model"], "claude-opus-5-6");
     assert_eq!(rec("implementa el parser con TDD", "codex")["model"], "gpt-6.2-astra", "the user's program is kept");
     // Gentle Shell: a profile the machine really has, never an invented one.
     let none = rec("implementa el parser con TDD", "gentle-shell");
     assert_eq!(none["profile"], serde_json::Value::Null);
     assert!(none["modelReason"].as_str().unwrap().contains("no hay perfiles"));
-    r.aether.set_profile_source(Arc::new(|| vec![crate::terminal::gentle_profiles::ProfileInfo { name: "opus-sonnet-deepseek".into(), orchestrator_model: Some("claude-bridge/claude-opus-5-5".into()), orchestrator_thinking: Some("medium".into()), worker_model: None, active: true }]));
+    r.aether.set_profile_source(Arc::new(|| vec![crate::terminal::gentle_profiles::ProfileInfo { name: "opus-sonnet-deepseek".into(), orchestrator_model: Some("claude-bridge/claude-opus-5-6".into()), orchestrator_thinking: Some("medium".into()), worker_model: None, active: true }]));
     let gs = rec("implementa el parser con TDD", "gentle-shell");
     assert_eq!(gs["profile"], "opus-sonnet-deepseek");
-    assert_eq!(gs["profiles"][0]["orchestrator"], "claude-bridge/claude-opus-5-5");
+    assert_eq!(gs["profiles"][0]["orchestrator"], "claude-bridge/claude-opus-5-6");
 }
 
 #[test]
@@ -3355,7 +3355,7 @@ fn a_profile_newly_saved_in_gentle_shell_is_listed_and_kept_as_last_known_when_i
 fn gentle_shell_profiles_are_remembered_in_memory_and_recommended_by_remaining_quota() {
     let r = rig();
     r.memory.seed_gentle_profiles().unwrap();
-    assert_eq!(r.aether.profiles().len(), 4);
+    assert_eq!(r.aether.profiles().len(), 5);
     // Backend work that names a migration is high risk, so it gets the claude-gemini family (not the default profile).
     let rec = |task: &str| -> serde_json::Value {
         serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": task, "program": "gentle-shell"}) }, 8_000))).unwrap()
@@ -3768,9 +3768,9 @@ fn what_the_user_chooses_for_a_gentle_shell_mission_is_what_the_card_says_and_wh
             "con modelo claude-bridge/claude-sonnet-5-5 (recomendado: claude-bridge/claude-opus-5-5), esfuerzo high (recomendado: medium), perfil deepseek-only (recomendado: opus-sonnet-deepseek)",
             "Some(\"claude-bridge/claude-sonnet-5-5\")/Some(\"high\")/Some(\"deepseek-only\")"),
         // The recommended model with no effort and no profile: an empty choice is "none", not the request's or the profile's.
-        ("claude-bridge/claude-opus-5-5", Some(""), Some(""),
-            "con modelo claude-bridge/claude-opus-5-5 (recomendado), esfuerzo por defecto (recomendado: medium), sin perfil (recomendado: opus-sonnet-deepseek)",
-            "Some(\"claude-bridge/claude-opus-5-5\")/None/None"),
+        ("claude-bridge/claude-opus-5-6", Some(""), Some(""),
+            "con modelo claude-bridge/claude-opus-5-6 (recomendado: claude-bridge/claude-opus-5-5), esfuerzo por defecto (recomendado: medium), sin perfil (recomendado: opus-sonnet-deepseek)",
+            "Some(\"claude-bridge/claude-opus-5-6\")/None/None"),
         // The model alone, as `choose_launch_model` does: the effort and the profile stay as the request left them.
         ("deepseek/deepseek-flash", None, None,
             "con modelo deepseek/deepseek-flash (recomendado: claude-bridge/claude-opus-5-5), esfuerzo por defecto (recomendado: medium), sin perfil (recomendado: opus-sonnet-deepseek)",
@@ -4065,15 +4065,15 @@ fn a_mission_launch_choice_explains_its_recommendation_and_choosing_says_the_mod
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "task": "arregla el CSS del menú"}))]);
     r.aether.say("Que Claude arregle el CSS del menú").unwrap();
     let view = r.aether.launch_selection().unwrap();
-    assert!(view.reason.ends_with(": el encargo es de interfaz (UI, TUI o frontend); Claude Opus 5.5, 1.º en Arena WebDev y 1.º en Arena Agent"), "{}", view.reason);
+    assert!(view.reason.ends_with(": el encargo es de interfaz (UI, TUI o frontend); Claude Opus 5.6, aún sin resultados públicos: se estima por Claude Opus 5.5"), "{}", view.reason);
     // What the recommended model is for, in a few words and without naming it: what its row says in the choice. Its place
     // among the best answers goes first, and the other ones of this agent are marked with theirs.
     assert_eq!(view.brief, "1.º para interfaz");
-    assert_eq!(view.places, [("claude-opus-5-5".to_owned(), 1), ("claude-sonnet-5-5".to_owned(), 3)]);
+    assert_eq!(view.places, [("claude-opus-5-6".to_owned(), 1), ("claude-sonnet-5-5".to_owned(), 3)]);
     assert!(view.recommended.as_ref().is_none_or(|m| view.models.contains(m)), "{:?}", view.recommended);
-    let chosen = r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
-    assert_eq!(chosen, crate::aether::ChosenLaunch { agent: "Claude Code".into(), model: "claude-opus-5-5".into(), effort: None, profile: None, task: "arregla el CSS del menú".into(), purpose: "arregla el CSS del menú".into() });
-    assert_eq!(chosen.text(), "Escogiste el modelo claude-opus-5-5 para la tarea «arregla el CSS del menú». Falta confirmar el inicio de Claude Code.");
+    let chosen = r.aether.choose_launch_model(&view.id, "claude-opus-5-6").unwrap();
+    assert_eq!(chosen, crate::aether::ChosenLaunch { agent: "Claude Code".into(), model: "claude-opus-5-6".into(), effort: None, profile: None, task: "arregla el CSS del menú".into(), purpose: "arregla el CSS del menú".into() });
+    assert_eq!(chosen.text(), "Escogiste el modelo claude-opus-5-6 para la tarea «arregla el CSS del menú». Falta confirmar el inicio de Claude Code.");
     assert!(r.host.spawned.lock().unwrap().is_empty(), "choosing is not launching");
 }
 
@@ -4787,7 +4787,7 @@ fn one_yes_starts_every_launch_listed_on_the_card_and_nothing_else() {
     assert!(r.host.launches.lock().unwrap().iter().all(|l| l.contains("claude-opus-5-5")), "with the model the card showed");
     assert!(reply.contains("dispatch_mission «tres» — Bloqueado por seguridad"), "the blocked one is named: {reply}");
     // The one with a push keeps its own picker, says why, and its own exact phrase.
-    assert!(reply.contains("«cuatro»: Elige el modelo") && reply.contains("Ojo: el encargo envía o descarga cosas por la red. Elegir en la pantalla de inicio también autoriza ese riesgo."), "{reply}");
+    assert!(reply.contains("«cuatro»: Elige el modelo") && reply.contains("Ojo: el encargo envía o descarga cosas por la red o publica cambios. Elegir en la pantalla de inicio también autoriza ese riesgo."), "{reply}");
     chosen_card(&r);
     assert!(r.aether.say("sí").unwrap().reply.contains("escribe exactamente AUTORIZO PELIGRO"));
     assert_eq!(r.host.launches.lock().unwrap().len(), 3);

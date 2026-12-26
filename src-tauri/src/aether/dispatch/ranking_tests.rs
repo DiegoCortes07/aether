@@ -35,9 +35,9 @@ fn the_three_best_answers_come_from_every_agent_and_change_with_the_work() {
     // Gemini is clearly ahead in writing: by only a place or two it would be a near tie, which the user's order settles.
     let writing = ["Gemini 4 Neon", "Other One 1", "Other Two 1", "Other Three 1", "GPT-6.1 Terra", "Claude Opus 5.5"];
     let _boards = inject(&[(Board::Web, &web), (Board::Agent, &web), (Board::Writing, &writing)]);
-    assert_eq!(best(WEB, &every()), pairs(&[("claude", "claude-opus-5-5"), ("codex", "gpt-6.2-astra"), ("agy", "gemini-4-neon-high")]),
+    assert_eq!(best(WEB, &every()), pairs(&[("claude", "claude-opus-5-6"), ("codex", "gpt-6.2-astra"), ("agy", "gemini-4-neon-high")]),
         "a near tie goes to the agent the user puts first");
-    assert_eq!(best(DOCS, &every()), pairs(&[("agy", "gemini-4-neon-medium"), ("claude", "claude-opus-5-5"), ("codex", "gpt-6.1-terra")]));
+    assert_eq!(best(DOCS, &every()), pairs(&[("agy", "gemini-4-neon-medium"), ("claude", "claude-opus-5-6"), ("codex", "gpt-6.1-terra")]));
 }
 
 #[test]
@@ -81,15 +81,15 @@ fn a_maker_takes_two_of_the_three_places_at_most_unless_it_is_alone() {
     let order = ["Claude Opus 5.5", "Claude Fable 5.2", "Claude Sonnet 5.5", "Claude Haiku 5.5", "GPT-6.2 Astra"];
     let _boards = inject(&[(Board::Web, &order), (Board::Agent, &order)]);
     let names = |means: &Means| best(WEB, means).into_iter().map(|(_, model)| model).collect::<Vec<_>>();
-    assert_eq!(names(&every()), ["claude-opus-5-5", "claude-fable-5-2", "gpt-6.2-astra"]);
-    assert_eq!(names(&means(&["claude"])), ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5"]);
+    assert_eq!(names(&every()), ["claude-opus-5-6", "claude-fable-5-2", "gpt-6.2-astra"]);
+    assert_eq!(names(&means(&["claude"])), ["claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-5"]);
 }
 
 #[test]
 fn an_older_version_never_takes_the_place_of_another_line() {
     let order = ["Claude Opus 5.5", "Claude Opus 5", "Claude Opus 4.8", "Claude Haiku 5.5"];
     let _boards = inject(&[(Board::Web, &order), (Board::Agent, &order)]);
-    assert_eq!(best(WEB, &means(&["claude"])), pairs(&[("claude", "claude-opus-5-5"), ("claude", "claude-haiku-5-5")]));
+    assert_eq!(best(WEB, &means(&["claude"])), pairs(&[("claude", "claude-opus-5-6"), ("claude", "claude-haiku-5-5")]));
 }
 
 #[test]

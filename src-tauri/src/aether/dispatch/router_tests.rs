@@ -173,7 +173,7 @@ fn the_ranked_agents_are_the_startable_ones_best_first_and_each_says_why_it_stan
     let ids: Vec<&str> = got.iter().map(|r| r.program.as_str()).collect();
     assert_eq!(ids, ["claude", "gentle-shell", "codex", "opencode"], "the console left out");
     assert_eq!(got[0].program, recommend(task, &programs).unwrap().program, "the first is what recommend picks");
-    assert_eq!(got[0].why, "el encargo es de interfaz (UI, TUI o frontend); Claude Opus 5.5, 1.º en Arena WebDev y 1.º en Arena Agent");
+    assert_eq!(got[0].why, "el encargo es de interfaz (UI, TUI o frontend); Claude Opus 5.6, aún sin resultados públicos: se estima por Claude Opus 5.5");
     assert_eq!(got[2].why, "opción 3 para este encargo; GPT-6.2-Astra, 2.º en Arena WebDev y 2.º en Arena Agent");
     assert_eq!(got[3].why, "opción 4 para este encargo; usa el modelo que tenga configurado; no hay resultados públicos con los que compararlo");
     for r in &got {

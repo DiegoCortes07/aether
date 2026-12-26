@@ -207,7 +207,7 @@ pub(crate) fn test_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEv
     open_the_picker(&mut state, &mut picker, &mut panel, &aether);
     // The choice opens on the recommended model with every model listed: no family has to be chosen first. Its
     // families are a filter: Tab turns one on and Shift+Tab back to «todas», and neither is a choice.
-    assert_eq!((picker.launch_model(), picker.group_on()), (Some("claude-opus-5-5"), Some(0)));
+    assert_eq!((picker.launch_model(), picker.group_on()), (Some("claude-opus-5-6"), Some(0)));
     let tab = state.handle(event::KeyEvent::new(KeyCode::Tab, event::KeyModifiers::NONE));
     assert_eq!(tab, Action::ModalGroup(true));
     assert!(picker.cycle_group(true) && picker.group_on() == Some(1));
@@ -215,7 +215,7 @@ pub(crate) fn test_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEv
     assert_eq!(state.handle(event::KeyEvent::new(KeyCode::BackTab, event::KeyModifiers::SHIFT)), Action::ModalGroup(false));
     assert!(picker.cycle_group(false) && picker.group_on() == Some(0));
     assert!(picker.pick(1));
-    assert_eq!(picker.launch_model(), Some("claude-opus-5-5"));
+    assert_eq!(picker.launch_model(), Some("claude-opus-5-6"));
     // A click outside the picker is not a choice nor a cancel: the request stays pending and the picker stays open.
     let stray = event::MouseEvent { kind: event::MouseEventKind::Down(event::MouseButton::Left), column: 0, row: 29, modifiers: event::KeyModifiers::NONE };
     let view = mouse::View { area: Rect::new(0, 0, 120, 30), content: None, modal: true, help: false, chat: true, picker: &picker, preview: None, input_rows: 1, typing: false };
@@ -244,7 +244,7 @@ pub(crate) fn test_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEv
         return;
     }
     let text = launched_with_no_question(&mut state, &mut picker, &mut panel, &aether);
-    assert!(only_the_choice(&text).contains("claude-opus-5-5"), "{text}");
+    assert!(only_the_choice(&text).contains("claude-opus-5-6"), "{text}");
     assert!(terminal_keys_allowed(&state, true, false), "modal dismissal restores attached routing when focused");
 }
 
@@ -262,7 +262,7 @@ pub(crate) fn test_gentle_launch_handoff(aether: Arc<Aether>, events: Receiver<A
     let all = |picker: &Picker| (0..picker.len()).map(|i| picker.row_text(i)).collect::<Vec<_>>();
     assert_eq!(picker.group_on(), Some(0), "the providers are a filter with «todos» on, not a step");
     let steps = [
-        ("opus-sonnet-deepseek · claude-bridge/claude-opus-5-5 · medium  ★ 1.º para backend", "  sin perfil"),
+        ("opus-sonnet-deepseek · claude-bridge/claude-opus-5-5 · medium  ★ para backend", "  sin perfil"),
         ("antigravity/gemini-4-neon (solicitado)", "  claude-bridge/claude-opus-5-5  ★ recomendado"),
         ("medium  ★ recomendado", "  por defecto · el del perfil: medium"),
     ];

@@ -452,8 +452,8 @@ fn the_model_step_lists_every_model_of_the_provider_with_its_name_and_id() {
 
 #[test]
 fn the_default_is_marked_and_the_saved_model_is_actual_with_the_cursor_on_it() {
-    let p = models_step("claude", Some("claude-opus-5-5"));
-    assert_eq!(p.cursor_model(), Some(("claude", "claude-opus-5-5")));
+    let p = models_step("claude", Some("claude-opus-5-6"));
+    assert_eq!(p.cursor_model(), Some(("claude", "claude-opus-5-6")));
     assert!(text(&p, 1).contains("(actual)") && !text(&p, 1).contains("predeterminado"), "{}", text(&p, 1));
     assert!(text(&p, 0).contains("(predeterminado)") && !text(&p, 0).contains("(actual)"), "{}", text(&p, 0));
     let fresh = models_step("claude", None);
@@ -759,7 +759,7 @@ fn a_line_under_the_models_says_the_efforts_of_the_one_under_the_cursor_and_agy_
     };
     let mut p = models_step("claude", None);
     assert_eq!(efforts(&p).as_deref(), Some("Esfuerzo  low · medium · high · xhigh · max"));
-    for _ in 0..10 {
+    for _ in 0..11 {
         p.step(Dir::Down);
     }
     assert_eq!(p.cursor_model(), Some(("claude", "claude-opus-4-6")));
