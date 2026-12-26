@@ -121,6 +121,7 @@ impl Aether {
             roots::LIST => self.list_roots(),
             roots::ADD => self.add_root_typed(&call),
             roots::REMOVE => self.remove_root(&call),
+            mission::MERGE | mission::DISCARD | "mission_status" if call.text("mission").contains(':') => self.night_decision(&call.text("mission"), &call.tool),
             mission::MERGE => self.merge_mission(&call),
             mission::DISCARD => self.discard_mission(&call),
             deliver::DELIVER => self.deliver_mission(&call),

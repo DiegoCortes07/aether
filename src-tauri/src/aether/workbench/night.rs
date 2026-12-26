@@ -122,7 +122,13 @@ pub struct Finding {
 }
 
 pub(crate) mod assessment;
+mod binding;
+pub(crate) mod daemon;
 pub(crate) mod drivers;
+mod engine;
+pub(in crate::aether) mod entry;
+pub(in crate::aether) mod manual;
+mod morning;
 mod schedule;
 pub(crate) mod trees;
 pub(crate) mod verify;

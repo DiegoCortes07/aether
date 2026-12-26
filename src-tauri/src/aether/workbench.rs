@@ -472,7 +472,7 @@ impl Workbench {
 
     /// Whether a wake is due now: running, nothing in flight, a decision pending and wakes left.
     pub fn wants_wake(&self) -> bool {
-        self.status == Status::Running && self.in_flight.is_none() && self.needs_decision && self.wakes < MAX_WAKES
+        self.night.is_none() && self.status == Status::Running && self.in_flight.is_none() && self.needs_decision && self.wakes < MAX_WAKES
     }
 
     pub fn pause(&mut self, reason: &str) -> Result<(), String> {
@@ -613,6 +613,7 @@ fn elapsed(ms: u64) -> String {
 
 /// The encargo's report in Markdown: what was asked, the limits, the plan, every iteration and the proposals by area.
 pub fn render_report(w: &Workbench, entries: &[Entry]) -> String {
+    if let Some(n)=&w.night { return n.report(w); }
     let mut out = format!("# Encargo {}\n\n- Objetivo ({}): {}\n- Repositorio: {} (base {})\n- Estado: {}{}\n- Independencia: {}\n- Iteraciones: {}\n",
         w.id, if w.kind == Kind::Goal { "objetivo concreto" } else { "mejora abierta" }, w.objective, w.repo, w.base_branch, status_word(w.status),
         w.pause_reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default(), describe(&w.limits), w.iterations);
