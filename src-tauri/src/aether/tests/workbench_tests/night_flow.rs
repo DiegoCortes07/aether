@@ -46,6 +46,37 @@ fn one_written_grant_no_pty_and_no_second_coordinator() {
 }
 
 #[test]
+fn stop_all_after_identity_cancels_the_live_night_without_replay() {
+    thread_local! { static CLIENT: std::cell::RefCell<Option<Arc<Aether>>> = const { std::cell::RefCell::new(None) }; }
+    let w = world();
+    let id = begin_night(&w);
+    CLIENT.with(|c| c.replace(Some(w.r.aether.clone())));
+    w.r.aether
+        .night_run(
+            &w.r.memory,
+            load(&w, &id),
+            |_, _, _, _, _, _, _, stop, identity| {
+                identity("1.0", "reserved")?;
+                CLIENT.with(|c| c.take().unwrap().stop_all());
+                assert!(stop(), "owner ignored a durable stop request");
+                Err("cancelled".into())
+            },
+        )
+        .unwrap();
+    let saved = load(&w, &id);
+    assert_eq!(saved.status, WbStatus::Paused);
+    let attempts = saved.night.unwrap().attempts;
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].state, "blocked");
+    assert_eq!(attempts[0].session.as_deref(), Some("reserved"));
+    wb::night::daemon::run_queue(&w.r.aether, &w.r.memory, synthetic_turn, |_| {
+        panic!("replay")
+    })
+    .unwrap();
+    assert_eq!(spawns(&w), 0);
+}
+
+#[test]
 fn no_local_unattended_work_on_git_only_even_with_cloud_checks() {
     let w = world();
     w.r.memory.cloud_enable_for_test(&w.repo.repo);
@@ -361,6 +392,10 @@ fn real_visual_artifacts_block_a_clipped_candidate_and_chain_only_after_repair()
 
 #[test]
 fn restarting_a_two_project_queue_never_duplicates_an_uncertain_or_expired_turn() {
+    restarting_queue(|| {});
+}
+
+fn restarting_queue(when_queued: impl FnOnce()) {
     let w = world();
     let other = temp_repo();
     let m = &w.r.memory;
@@ -409,6 +444,7 @@ fn restarting_a_two_project_queue_never_duplicates_an_uncertain_or_expired_turn(
             m.night_save(&mut run, 3).unwrap();
         }
     }
+    when_queued();
     let mut order = Vec::new();
     for _ in 0..2 {
         m.night_recover(crate::collector::now_ms()).unwrap();
@@ -432,4 +468,75 @@ fn restarting_a_two_project_queue_never_duplicates_an_uncertain_or_expired_turn(
     for id in ["older", "later"] {
         assert!(w.reports.join(format!("{id}.md")).is_file())
     }
+}
+
+// A short-lived client launches the same test executable in a detached session.
+// Use a loopback barrier so the queue cannot drain until the client has exited.
+// No provider, account, desktop observer or user database is involved.
+#[test]
+fn detached_queue_survives_client_exit() {
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        process::{Command, Stdio},
+        time::Duration,
+    };
+    const MODE: &str = "AETHER_TEST_NIGHT_BARRIER";
+    let this = || {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "aether::tests::workbench_tests::night_flow::detached_queue_survives_client_exit",
+            "--nocapture",
+        ]);
+        cmd
+    };
+    let duration = Duration::from_secs(40);
+    if let Ok(mode) = std::env::var(MODE) {
+        let (role, port) = mode.split_once(':').unwrap();
+        let port: u16 = port.parse().unwrap();
+        if role == "client" {
+            let mut cmd = this();
+            cmd.env(MODE, format!("owner:{port}"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            wb::night::daemon::detach(&mut cmd);
+            let _child = cmd.spawn().unwrap();
+            std::io::stdin().read_exact(&mut [0; 1]).unwrap();
+            return;
+        }
+        assert_eq!(role, "owner");
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(duration)).unwrap();
+        let mut go = [0; 1];
+        restarting_queue(|| {
+            stream.write_all(b"Q").unwrap();
+            stream.read_exact(&mut go).unwrap();
+            assert_eq!(go, *b"G");
+        });
+        stream.write_all(b"D").unwrap();
+        return;
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(listener.accept());
+    });
+    let mut client = this()
+        .stdin(Stdio::piped())
+        .env(MODE, format!("client:{port}"))
+        .spawn()
+        .unwrap();
+    let (mut stream, _) = rx.recv_timeout(duration).unwrap().unwrap();
+    stream.set_read_timeout(Some(duration)).unwrap();
+    let mut ack = [0; 1];
+    stream.read_exact(&mut ack).unwrap();
+    assert_eq!(ack, *b"Q");
+    client.stdin.take().unwrap().write_all(b"X").unwrap();
+    assert!(client.wait().unwrap().success());
+    stream.write_all(b"G").unwrap();
+    stream.read_exact(&mut ack).unwrap();
+    assert_eq!(ack, *b"D");
 }

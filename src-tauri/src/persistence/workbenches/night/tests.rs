@@ -19,7 +19,7 @@ fn run(discover: bool) -> (Memory, Workbench) {
     w.night = Some(
         Night::new(
             &serde_json::json!({"kind":kind,"objective":"objetivo",
-        "plan":["uno","dos"],"checks":[["check"]],"executors":[{"program":"agy"}]}),
+        "plan":["uno","dos"],"checks":[["cargo","test"]],"executors":[{"program":"agy"}]}),
             &"a".repeat(40),
             &w.limits,
             1,
@@ -57,6 +57,44 @@ fn refused(m: &Memory, mut w: Workbench) {
     assert_eq!(w.night.unwrap().revision, rev);
     assert_eq!(m.workbench_load("w").unwrap(), before);
     assert_eq!(m.audit_list(100).len(), count);
+}
+
+#[test]
+fn stop_all_fences_daemon_at_reservation_and_identity_barriers() {
+    for acknowledged in [false, true] {
+        let (m, mut daemon) = run(false);
+        let mut stale = m.workbenches_active().unwrap().pop().unwrap();
+        reserve(&mut daemon, "F1");
+        m.night_save(&mut daemon, 3).unwrap();
+        if acknowledged {
+            let a = &mut daemon.night.as_mut().unwrap().attempts[0];
+            a.state = "running".into();
+            a.session = Some("session".into());
+            m.night_save(&mut daemon, 4).unwrap();
+        }
+        stale.pause(super::STOP_ALL).unwrap();
+        refused(&m, stale);
+
+        let mut expected = daemon.clone();
+        expected.pause(super::STOP_ALL).unwrap();
+        expected.night.as_mut().unwrap().revision += 1;
+        assert_eq!(m.night_pause_running(5).unwrap(), [expected.clone()]);
+        assert_eq!(m.workbench_load("w").unwrap(), Some(expected));
+        assert!(m.night_pause_running(6).unwrap().is_empty());
+        daemon.night.as_mut().unwrap().attempts[0].state = "ok".into();
+        refused(&m, daemon);
+
+        // If the owner dies before observing cancellation, recovery must not replay it.
+        m.night_recover(7).unwrap();
+        let paused = m.workbench_load("w").unwrap().unwrap();
+        assert_eq!(paused.status, Status::Paused);
+        assert_eq!(
+            paused.night.as_ref().unwrap().attempts[0].state,
+            "uncertain"
+        );
+        m.night_recover(8).unwrap();
+        assert_eq!(m.workbench_load("w").unwrap(), Some(paused));
+    }
 }
 
 #[test]

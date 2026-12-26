@@ -9,6 +9,7 @@ mod rows;
 #[cfg(test)]
 mod tests;
 
+const STOP_ALL: &str = "detenido por «parar todo»";
 const INVALID: &str = "transición nocturna no válida";
 const UNCERTAIN: &str = "intento interrumpido sin confirmación; no se relanzará";
 
@@ -281,13 +282,58 @@ impl Memory {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(unavailable)?;
         let before = load_in(&tx, &w.id)?.ok_or(NOT_FOUND)?;
+        let next = Self::stage_night(&tx, &before, w, now)?;
+        tx.commit().map_err(unavailable)?;
+        *w = next;
+        Ok(())
+    }
+
+    /// Select only after taking SQLite's writer lock: no daemon can advance
+    /// between selection and pause, including a daemon on another connection.
+    /// Leave live attempts to the owner observing the pause, or restart recovery.
+    pub(crate) fn night_pause_running(&self, now: u64) -> Result<Vec<Workbench>, String> {
+        let mut conn = self.conn.lock().map_err(unavailable)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(unavailable)?;
+        let ids = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id FROM workbenches WHERE status='running' ORDER BY created_ms, id",
+                )
+                .map_err(unavailable)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(unavailable)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(unavailable)?
+        };
+        let mut paused = Vec::new();
+        for id in ids {
+            let before = load_in(&tx, &id)?.ok_or(NOT_FOUND)?;
+            if before.night.is_none() {
+                continue;
+            }
+            let mut w = before.clone();
+            w.pause(STOP_ALL)?;
+            paused.push(Self::stage_night(&tx, &before, &w, now)?);
+        }
+        tx.commit().map_err(unavailable)?;
+        Ok(paused)
+    }
+
+    fn stage_night(
+        tx: &Transaction,
+        before: &Workbench,
+        w: &Workbench,
+        now: u64,
+    ) -> Result<Workbench, String> {
         let n = w.night.as_ref().ok_or(INVALID)?;
-        let kind = transition(&before, w, n)?;
+        let kind = transition(before, w, n)?;
         let mut next = w.clone();
         let journal = next.night.as_mut().ok_or(INVALID)?;
         journal.revision = n.revision.checked_add(1).ok_or(INVALID)?;
-        audit(&tx, kind, &next, "night", Some(before.status), now)?;
-        rows::sync(&tx, &next, next.night.as_ref().ok_or(INVALID)?)?;
+        audit(tx, kind, &next, "night", Some(before.status), now)?;
+        rows::sync(tx, &next, next.night.as_ref().ok_or(INVALID)?)?;
         tx.execute(
             "UPDATE workbenches SET status=?2, updated_ms=?3, state=?4 WHERE id=?1",
             params![
@@ -298,9 +344,7 @@ impl Memory {
             ],
         )
         .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        *w = next;
-        Ok(())
+        Ok(next)
     }
 
     /// Requires the daemon lock. Never infer that an unanswered launch was safe to repeat.

@@ -256,8 +256,26 @@ impl Aether {
     /// The caller holds `State::hold`.
     pub(in crate::aether) fn pause_workbenches_for_stop(&self) {
         let Some(memory) = self.assistant.memory() else { return };
-        let Ok(active) = memory.workbenches_active() else { return };
-        for mut w in active.into_iter().filter(|w| w.status == Status::Running) {
+        let warn = |text: String| {
+            let weak = self.me.get().cloned().unwrap_or_default();
+            Aether::emit_background_notice(&weak, &self.sink, None, text);
+        };
+        let now = crate::collector::now_ms();
+        match memory.night_pause_running(now) {
+            Ok(paused) => for w in paused {
+                let reason = w.pause_reason.as_deref().unwrap_or("detenido por «parar todo»");
+                if let Err(why) = memory.workbench_add_entry(&w.id, EntryKind::Pause, None, None, reason, now) {
+                    warn(format!("Encargo {} en pausa, pero no pude anotarlo en el diario: {why}", w.id));
+                }
+                self.write_report(&memory, &w);
+            },
+            Err(why) => warn(format!("No pude confirmar la pausa de los encargos nocturnos: {why}. Pueden seguir ejecutándose.")),
+        }
+        let active = match memory.workbenches_active() {
+            Ok(active) => active,
+            Err(why) => return warn(format!("No pude consultar los encargos para pausarlos: {why}")),
+        };
+        for mut w in active.into_iter().filter(|w| w.night.is_none() && w.status == Status::Running) {
             if w.pause("detenido por «parar todo»").is_ok() && self.store(&memory, &w) {
                 self.entry(&memory, &w.id, EntryKind::Pause, None, None, "detenido por «parar todo»");
                 self.store(&memory, &w);

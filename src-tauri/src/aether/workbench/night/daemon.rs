@@ -34,16 +34,8 @@ fn acknowledged(mut reader: impl std::io::Read) -> Result<(), String> {
     }
 }
 
-#[cfg(not(test))]
-pub(crate) fn launch(m: &Memory) -> Result<(), String> {
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-    child
-        .arg(FLAG)
-        .env(EXPECTED, tag(&m.night_database()?))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+// The headless queue owner is independent from the client terminal.
+pub(in crate::aether) fn detach(child: &mut std::process::Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -64,6 +56,19 @@ pub(crate) fn launch(m: &Memory) -> Result<(), String> {
             });
         }
     }
+}
+
+#[cfg(not(test))]
+pub(crate) fn launch(m: &Memory) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    child
+        .arg(FLAG)
+        .env(EXPECTED, tag(&m.night_database()?))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    detach(&mut child);
     let (tx, rx) = std::sync::mpsc::channel();
     // Bound the caller's wait, not the lifetime of a shared queue owner.
     std::thread::Builder::new()
