@@ -139,6 +139,9 @@ impl Batch {
         self.attempt = attempt;
         self.stage = Stage::Submitting;
         self.run = None;
+        // A closed or retargeted PR from a prior attempt cannot supply a verdict
+        // or prevent this run reaching review. Rebind only via confirmed review.
+        self.pr = None;
         self.platforms.clear();
         self.error = None;
         self.approval = None;

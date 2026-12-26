@@ -58,12 +58,14 @@ fn corrections_drop_previous_receipts_and_spend_the_retry_budget() {
     let mut batch = Batch::new(vec![d], base.clone(), control.clone());
     batch.candidate = Some("3".repeat(40));
     batch.run = Some(70);
+    batch.pr = Some(31);
     batch.failure("bad build".into(), p.profile.retries);
     assert_eq!(batch.stage, Stage::Fix);
     assert!(batch.advance(&base, &control, Some("3".repeat(40)), 1).is_err());
     batch.advance(&base, &control, Some("4".repeat(40)), 1).unwrap();
     assert_eq!((batch.attempt, batch.fixes), (1, 1));
     assert!(batch.run.is_none() && batch.candidate.is_none() && batch.error.is_none());
+    assert!(batch.pr.is_none(), "a closed or outdated review PR must not block the new run");
     batch.failure("still broken".into(), 1);
     assert_eq!(batch.stage, Stage::Escalated);
     assert!(batch.advance(&base, &control, Some("5".repeat(40)), 1).is_err());
@@ -74,6 +76,7 @@ fn changed_base_requires_fresh_platform_and_review_evidence() {
     let mut b = Batch::new(vec![sample("a", "a")], "1".repeat(40), "2".repeat(40));
     b.stage = Stage::Verified;
     b.run = Some(10);
+    b.pr = Some(32);
     b.candidate = Some("3".repeat(40));
     b.approval = Some(Approval { login: "external".into(), id: 7 });
     b.stale();
@@ -81,7 +84,7 @@ fn changed_base_requires_fresh_platform_and_review_evidence() {
     assert!(b.approval.is_none());
     b.advance(&"4".repeat(40), &"2".repeat(40), Some("3".repeat(40)), 3).unwrap();
     assert_eq!((b.fixes, b.attempt), (0, 1));
-    assert!(b.run.is_none() && b.candidate.is_none() && b.platforms.is_empty());
+    assert!(b.run.is_none() && b.pr.is_none() && b.candidate.is_none() && b.platforms.is_empty());
 }
 
 #[test]
