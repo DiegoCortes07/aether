@@ -59,6 +59,80 @@ fn explains_a_named_file_in_the_current_turn() {
 }
 
 #[test]
+fn an_unpinned_file_question_can_find_the_source_in_a_second_project() {
+    let (r, _beta) = u1_two_repos();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([ANSWER.into()]);
+    let reply = r.aether.say("Explícame el archivo b-notes.md").unwrap().reply;
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1, "{reply}");
+    assert!(prompts[0].contains("BETA_ONLY_MARKER") && !prompts[0].contains("FOUND_ME"));
+    assert!(reply.contains("beta-repo") && reply.contains("b-notes.md"), "{reply}");
+    assert!(reply.contains("fuentes localizadas en 1 de 2 proyectos"), "{reply}");
+    assert!(u3_destination(&r).is_none() && offered(&r).is_empty());
+    assert_read_only(&r);
+}
+
+#[test]
+fn the_same_requested_file_in_two_named_projects_keeps_both_sources_distinct() {
+    let (r, beta) = u1_two_repos();
+    std::fs::write(beta.0.join("notes.md"), "BETA_NOTES_ONLY\n").unwrap();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([ANSWER.into()]);
+    let reply = r.aether.say("Resume notes.md de alpha-repo y beta-repo").unwrap().reply;
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1, "{reply}");
+    assert!(prompts[0].contains("FOUND_ME") && prompts[0].contains("BETA_NOTES_ONLY"));
+    assert!(!prompts[0].contains("BETA_ONLY_MARKER"), "b-notes.md was not requested");
+    assert!(reply.contains("alpha-repo") && reply.contains("beta-repo"), "{reply}");
+    assert!(u3_destination(&r).is_none());
+    assert_read_only(&r);
+}
+
+#[test]
+fn a_direct_comparison_reports_the_source_limit_instead_of_claiming_every_project() {
+    let (r, beta) = u1_two_repos();
+    let tree = ScratchTree::new();
+    for dir in [&beta.0, &tree.project("gamma-repo"), &tree.project("omega-repo")] {
+        save_root(&r, dir);
+        std::fs::write(dir.join("notes.md"), "A further source.\n").unwrap();
+    }
+    *r.seq.replies.lock().unwrap() = VecDeque::from([ANSWER.into()]);
+    let reply = r.aether.say("Resume notes.md de alpha-repo, beta-repo, gamma-repo y omega-repo").unwrap().reply;
+    assert!(reply.contains("fuentes localizadas en 3 de 4 proyectos") && reply.contains("Proyectos sin consultar: 1"), "{reply}");
+    assert_eq!(reply.matches("`notes.md`").count(), 3);
+    assert!(u3_destination(&r).is_none());
+    assert_read_only(&r);
+}
+
+#[test]
+fn a_scoped_file_request_in_one_named_project_does_not_fall_back_to_its_neighbor() {
+    let (r, _beta) = u1_two_repos();
+    let reply = r.aether.say("Explícame el archivo b-notes.md en alpha-repo").unwrap().reply;
+    assert!(reply.contains("b-notes.md") && !reply.contains("BETA_ONLY_MARKER"), "{reply}");
+    assert!(r.prompts().is_empty(), "the requested project has no such file");
+    assert_eq!(u3_destination(&r).unwrap().label, "alpha-repo");
+    assert_read_only(&r);
+}
+
+#[test]
+fn a_multi_project_search_can_page_only_the_exact_folder_and_path_pairs_it_found() {
+    let (r, beta) = u1_two_repos();
+    write_source(&r, "docs/one.md", "Nimbus: ALPHA_SOURCE\n");
+    std::fs::create_dir_all(beta.0.join("docs")).unwrap();
+    std::fs::write(beta.0.join("docs/two.md"), "Nimbus: BETA_SOURCE\n").unwrap();
+    std::fs::write(beta.0.join("docs/one.md"), "OTHER_PRIVATE_CONTENT\n").unwrap();
+    std::fs::write(beta.0.join("outside.md"), "Nimbus: OUTSIDE_THE_REQUEST\n").unwrap();
+    u1_script(&r, vec![u2_range(&beta.0, "docs/one.md", 1.into(), 10.into())], "Consulté ambas fuentes.");
+    let reply = r.aether.say("Busca Nimbus en `docs` de alpha-repo y beta-repo").unwrap().reply;
+    let p = r.prompts();
+    assert_eq!(p.len(), 2, "{reply}");
+    assert!(p[0].contains("ALPHA_SOURCE") && p[0].contains("BETA_SOURCE"));
+    assert!(p[1].contains("refused"), "a filename in one root cannot be used in the other");
+    assert!(!p.iter().any(|page| page.contains("OTHER_PRIVATE_CONTENT") || page.contains("OUTSIDE_THE_REQUEST")));
+    assert!(reply.contains("docs/one.md") && reply.contains("docs/two.md"), "{reply}");
+    assert_read_only(&r);
+}
+
+#[test]
 fn finds_decision_records_and_reads_local_documentation_before_answering() {
     for (request, path, passage) in [
         ("¿Por qué se tomó la decisión de arquitectura sobre Quartz?", "docs/adr/001-quartz.md", "Quartz uses append-only records to preserve history."),
