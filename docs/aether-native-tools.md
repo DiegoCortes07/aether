@@ -62,6 +62,8 @@ Siete herramientas condicionales gobiernan los [encargos](aether-workbench.md): 
 
 ## Transporte y aprobación
 
+En el chat, `message_agent` puede enviar un mensaje a un agente activo aunque haya más de 12 terminales. Si el destinatario queda fuera de las 12 que ofrece el asistente de escritorio, AETHER siempre pide confirmación. Al aprobar, comprueba que la terminal siga activa y pertenezca al mismo agente.
+
 El registro indica qué motores pueden usar llamadas nativas. Después de resolver `auto`, AETHER comprueba que tenga un adaptador listo para el motor y modelo efectivos:
 
 - **Claude Code, Codex, AGY y OpenCode:** la CLI debe estar disponible. OpenCode necesita además un modelo. El puente autenticado `aether-tui --mcp-bridge` es interno, no un paso de instalación.

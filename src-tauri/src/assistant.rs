@@ -1908,8 +1908,10 @@ impl Assistant {
         let waiting = waiting_sessions(&self.store.snapshot());
         let launch_folders = memory.as_ref().map(|m| m.aether_launch_folders()).unwrap_or_default();
         let auto = actions::AutoContext { settings: memory.as_ref().map(|m| m.settings()).unwrap_or_default(), memory: memory.as_deref(), only_sessions: only, waiting: &waiting, roots: &roots, launch_folders: &launch_folders, confirm_only };
-        let issue = if chat { actions::Registry::issue_with_no_deadline } else { actions::Registry::issue_with };
-        match issue(&self.actions, raw, &*term, &self.known_projects(), &auto, crate::collector::now_ms()) {
+        let visible = |session: &crate::terminal::protocol::SessionInfo| !self.internal_terminal(session);
+        let issued = self.actions.issue_in_context(raw, &*term, &self.known_projects(), &auto, crate::collector::now_ms(),
+            if chat { Some(&visible) } else { None });
+        match issued {
             Ok(actions::Issued::Pending(p)) => (Some(p), None, None),
             Ok(actions::Issued::Auto(done)) => (None, None, Some(done)),
             Err(e) => {

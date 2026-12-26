@@ -557,28 +557,34 @@ impl Registry {
 
     /// Validates a model proposal against the live state and issues the token for it.
     pub fn issue_with(&self, raw: &RawProposal, term: &dyn Terminals, known_projects: &[String], auto: &AutoContext, now: u64) -> Result<Issued, AssistantError> {
-        self.issue_with_deadline(raw, term, known_projects, auto, now, false)
+        self.issue_in_context(raw, term, known_projects, auto, now, None)
     }
 
-    /// AETHER's human confirmation is not a provider permission prompt; it remains valid until answered or replaced.
-    pub(crate) fn issue_with_no_deadline(&self, raw: &RawProposal, term: &dyn Terminals, known_projects: &[String], auto: &AutoContext, now: u64) -> Result<Issued, AssistantError> {
-        self.issue_with_deadline(raw, term, known_projects, auto, now, true)
-    }
-
-    fn issue_with_deadline(&self, raw: &RawProposal, term: &dyn Terminals, known_projects: &[String], auto: &AutoContext, now: u64, no_deadline: bool) -> Result<Issued, AssistantError> {
+    /// Only interactive chat supplies its recipient visibility rule. Its confirmation remains valid until answered or replaced.
+    pub(super) fn issue_in_context(&self, raw: &RawProposal, term: &dyn Terminals, known_projects: &[String],
+        auto: &AutoContext, now: u64, chat_visible: Option<&dyn Fn(&SessionInfo) -> bool>) -> Result<Issued, AssistantError> {
         let title = clean(&visible(&raw.title), 120);
         let explanation = clean(&visible(&raw.explanation), 600);
         let mut danger: Vec<String> = Vec::new();
         let mut screen: Vec<String> = Vec::new();
-        // A start in a folder the user does not already work in: never alone (`start_folder`).
+        // New folders and chat recipients outside the desktop context must never run automatically.
         let mut ask_first = false;
         let mut remember = None;
         let (proposal, plan, target_label) = match raw.action.as_str() {
             ACTION_WRITE | ACTION_KILL => {
                 let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
-                // Only what the context offered: the same cut as `context_section`.
-                let target = targets(&list).into_iter().take(MAX_TARGETS).find(|t| t.reference == raw.target_session)
-                    .ok_or_else(|| invalid("La terminal elegida no existe, ya no está activa o no la aloja Radar"))?;
+                let unavailable = || invalid("La terminal elegida no existe, ya no está activa o no la aloja Radar");
+                let (index, target) = targets(&list).into_iter().enumerate()
+                    .find(|(_, t)| t.reference == raw.target_session).ok_or_else(unavailable)?;
+                // Chat's terminal_agents lists newest first, not the oldest MAX_TARGETS offered by context_section.
+                // Match the exact live ID, never a position from a previous snapshot.
+                if let Some(visible) = chat_visible {
+                    if !list.iter().any(|s| s.id == target.hosted_id && visible(s)) { return Err(unavailable()); }
+                }
+                if index >= MAX_TARGETS {
+                    if chat_visible.is_none() || raw.action != ACTION_WRITE { return Err(unavailable()); }
+                    ask_first = true;
+                }
                 if raw.action == ACTION_KILL {
                     (Proposal { title, target_session: target.reference.clone(), action: raw.action.clone(), payload: String::new(), explanation, launch: LaunchOptions::default() },
                         Plan::Kill { hosted_id: target.hosted_id.clone(), owner: target.owner.clone() }, label(&target))
@@ -700,7 +706,7 @@ impl Registry {
         if auto.only_sessions.is_some() {
             return Err(invalid("Desde una alerta solo se ejecutan acciones automáticas sobre las sesiones de esa alerta"));
         }
-        self.hold(Stored { proposal, plan, audit_target, expires_at: if no_deadline { NO_DEADLINE } else { now.saturating_add(TOKEN_TTL_MS) }, danger, remember }, target_label, screen, now).map(Issued::Pending)
+        self.hold(Stored { proposal, plan, audit_target, expires_at: if chat_visible.is_some() { NO_DEADLINE } else { now.saturating_add(TOKEN_TTL_MS) }, danger, remember }, target_label, screen, now).map(Issued::Pending)
     }
 
     /// Keeps a checked action until the user answers, and returns what the question needs.
