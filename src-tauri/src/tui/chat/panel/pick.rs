@@ -11,6 +11,7 @@ pub(in crate::tui) struct Picked {
     user: bool,
     code: bool,
     details: bool,
+    sections: bool,
 }
 
 impl Picked {
@@ -19,6 +20,7 @@ impl Picked {
         if self.user { return vec![Choice::Copy, Choice::Edit]; }
         let mut offers = vec![Choice::Copy, Choice::Quote, Choice::Regenerate];
         if self.code { offers.push(Choice::Code); }
+        if self.sections { offers.push(Choice::Expand); }
         if self.details { offers.push(Choice::Details); }
         offers
     }
@@ -39,14 +41,22 @@ impl Panel {
     }
 
     pub(in crate::tui) fn picked(&self) -> Option<Picked> {
-        let index = self.log.details.picked?;
+        self.message_at(self.log.details.picked?)
+    }
+
+    pub(in crate::tui) fn action_target(&self) -> Option<Picked> {
+        self.message_at(self.log.details.picked.or(self.log.details.hovered)?)
+    }
+
+    fn message_at(&self, index: usize) -> Option<Picked> {
         match self.log.entries.get(index)? {
-            Entry::User(sent) => Some(Picked { text: sent.text.clone(), user: true, code: false, details: false }),
+            Entry::User(sent) => Some(Picked { text: sent.text.clone(), user: true, code: false, details: false, sections: false }),
             Entry::Aether { text, is_final: true } => Some(Picked {
                 text: text.clone(),
                 user: false,
                 code: crate::tui::commands::conversation::last_code_block(text).is_some(),
-                details: self.picked_line().is_some(),
+                details: self.activity_at(index).is_some(),
+                sections: !self.section_ids(index).is_empty(),
             }),
             _ => None,
         }
@@ -61,15 +71,69 @@ impl Panel {
 
     /// The line of the turn of the answer chosen (`Run`): what its details are.
     fn picked_line(&self) -> Option<super::super::Shown> {
-        let index = self.log.details.picked?;
+        self.activity_at(self.log.details.picked?)
+    }
+
+    fn activity_at(&self, index: usize) -> Option<super::super::Shown> {
         self.rendered_rows();
         let cache = self.rendered.borrow();
         cache.as_ref()?.2.activity.iter().find(|shown| shown.last == index || shown.last + 1 == index).copied()
     }
 
+    fn section_ids(&self, index: usize) -> Vec<(usize, usize)> {
+        self.rendered_rows();
+        let cache = self.rendered.borrow();
+        let Some((_, _, noted)) = cache.as_ref() else { return Vec::new() };
+        let Some(block) = noted.answers.iter().find(|b| b.index == index) else { return Vec::new() };
+        noted.titles.iter().filter(|t| t.up <= block.up && block.up - t.up < block.rows)
+            .map(|t| t.id).collect()
+    }
+
+    pub(in crate::tui) fn expand_picked(&mut self) {
+        let Some(block) = self.picked_block() else { return };
+        let ids = self.section_ids(block.index);
+        let Some(&(reply, _)) = ids.first() else { return };
+        self.keep_row(block.up, 1, true, |panel| {
+            let open = &mut panel.log.details.replies[reply];
+            let expand = ids.iter().any(|(_, source)| !(open.keep_reading ^ open.toggles.contains(source)));
+            for (_, source) in ids {
+                if expand == open.keep_reading { open.toggles.remove(&source); }
+                else { open.toggles.insert(source); }
+            }
+        });
+    }
+
+    pub(in crate::tui) fn hover_answer(&mut self, row: Option<usize>) -> bool {
+        let next = row.filter(|_| self.log.details.picked.is_none()).and_then(|row| {
+            let up = self.rendered_rows().len().checked_sub(row + 1)?;
+            let cache = self.rendered.borrow();
+            cache.as_ref()?.2.answers.iter().find(|b| b.up >= up && b.up - up < b.rows).map(|b| b.index)
+        });
+        std::mem::replace(&mut self.log.details.hovered, next) != next
+    }
+
+    /// Called only after a left press on a rendered action.
+    pub(in crate::tui) fn choose_hovered(&mut self) {
+        if let Some(index) = self.log.details.hovered.take() { self.log.details.picked = Some(index); }
+    }
+
+    /// Put a hovered answer's controls in its blank leading row when that row is visible.
+    pub(in crate::tui) fn hover_bar(&self, area: ratatui::layout::Rect) -> Option<ratatui::layout::Rect> {
+        let index = self.log.details.hovered?;
+        let rows = self.rendered_rows();
+        let cache = self.rendered.borrow();
+        let block = cache.as_ref()?.2.answers.iter().find(|b| b.index == index)?;
+        let row = rows.len().checked_sub(block.up + 2)?;
+        if !rows.get(row)?.to_string().trim().is_empty() { return None; }
+        drop(cache);
+        let offset = row.checked_sub(self.transcript_top())?;
+        (offset < usize::from(area.height)).then(|| ratatui::layout::Rect::new(area.x + 1, area.y + offset as u16, area.width.saturating_sub(1), 1))
+    }
+
     /// A click on the row `row` of the conversation: chooses the message there, or lets go of it when it was the one
     /// chosen or there is none. True when that changed something.
     pub(in crate::tui) fn pick(&mut self, row: usize) -> bool {
+        self.log.details.hovered = None;
         let count = self.rendered_rows().len();
         let hit = self.messages().into_iter().find(|block| count.checked_sub(block.up + 1).is_some_and(|first| (first..first + block.rows).contains(&row)));
         let next = hit.map(|block| block.index).filter(|index| self.log.details.picked != Some(*index));
@@ -78,6 +142,7 @@ impl Panel {
 
     /// Alt+M: the newest message in view, then the one before it each time, brought into view. At the oldest it stays.
     pub(in crate::tui) fn pick_previous(&mut self) -> bool {
+        self.log.details.hovered = None;
         let messages = self.messages();
         let (below, height) = (self.scroll.get(), self.view.get().1.max(1));
         let next = match self.picked_block() {

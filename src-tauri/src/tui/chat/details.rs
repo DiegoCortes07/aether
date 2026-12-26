@@ -14,6 +14,8 @@ pub(super) struct Details {
     pub user_expanded: HashSet<usize>,
     /// The message chosen to act on (`panel::pick`), by its current log entry index.
     pub picked: Option<usize>,
+    /// Pointer preview only; never a keyboard target or an implicit selection.
+    pub hovered: Option<usize>,
     /// The block of code last copied from its header: its entry and which of its blocks (`CodeSpot`).
     pub copied: Option<(usize, usize)>,
 }
@@ -32,6 +34,7 @@ impl Details {
         self.user_expanded = std::mem::take(&mut self.user_expanded).into_iter()
             .filter_map(remap).collect();
         self.picked = self.picked.and_then(remap);
+        self.hovered = None;
         self.copied = self.copied.and_then(|(index, block)| remap(index).map(|index| (index, block)));
     }
 }

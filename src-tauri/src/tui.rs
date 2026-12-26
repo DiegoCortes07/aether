@@ -2408,7 +2408,8 @@ where
                     }
                     // What can be done with the passage selected, or with the message chosen.
                     if area.is_some() && answer_actions::free(state) && !board.inbox.is_open() && !board.window_open() {
-                        answer_actions::render(frame, answer_actions::row(&p), &answer_actions::offered(selection.as_deref_mut(), panel));
+                        let bar = area.and_then(|area| panel.hover_bar(area)).unwrap_or_else(|| answer_actions::row(&p));
+                        answer_actions::render(frame, bar, &answer_actions::offered(selection.as_deref_mut(), panel));
                     }
                 }
                 if let Some(selection) = selection {
@@ -3149,14 +3150,32 @@ where
                 } else { None };
                 // A press anywhere but on the conversation or on its actions lets go of the message chosen.
                 let mut dropped = false;
+                if let (Screen::Panels(p), Some(panel)) = (screen, panel.as_mut()) {
+                    let at = Position::new(event.column, event.row);
+                    let bar = transcript.and_then(|area| panel.hover_bar(area)).unwrap_or_else(|| answer_actions::row(&p));
+                    let over_bar = bar.contains(at) && at.y + 1 == bar.bottom();
+                    if event.kind == MouseEventKind::Moved && !over_bar {
+                        let row = transcript.filter(|area| area.contains(at) && answer_actions::free(&state)
+                            && !board.window_open() && !board.inbox.is_open() && state.inspector == inspector::View::General
+                            && !selection.as_ref().is_some_and(|s| s.held() || !s.is_empty()))
+                            .map(|area| panel.transcript_top() + usize::from(at.y - area.y));
+                        dropped = panel.hover_answer(row);
+                    } else if event.kind != MouseEventKind::Moved && !over_bar {
+                        dropped = panel.hover_answer(None);
+                    }
+                }
                 let control = if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
                     && state.modal.is_none() && state.secret.is_none() && !board.window_open() {
                     let at = Position::new(event.column, event.row);
                     if let (Screen::Panels(p), Some(panel)) = (screen, panel.as_mut()) {
                         let mut passage = selection.as_mut().filter(|s| !s.held() && !s.is_empty());
                         let offered = answer_actions::offered(passage.as_deref_mut(), panel);
-                        let clicked = answer_actions::hit(answer_actions::row(&p), &offered, at).is_some_and(|choice| answer_actions::apply(choice, passage, panel, &mut state));
-                        dropped = !clicked && !transcript.is_some_and(|area| area.contains(at)) && panel.unpick();
+                        let bar = transcript.and_then(|area| panel.hover_bar(area)).unwrap_or_else(|| answer_actions::row(&p));
+                        let clicked = answer_actions::hit(bar, &offered, at).is_some_and(|choice| {
+                            if passage.is_none() { panel.choose_hovered(); }
+                            answer_actions::apply(choice, passage, panel, &mut state)
+                        });
+                        dropped |= !clicked && !transcript.is_some_and(|area| area.contains(at)) && panel.unpick();
                         let satellite = board.content().filter(|_| !clicked && state.inspector == inspector::View::General
                             && p.quota.height > 1 && p.quota.contains(at))
                             .and_then(|c| orbit_hit_map(p.quota, &c.tree, c.selected, &c.travel, c.phase)

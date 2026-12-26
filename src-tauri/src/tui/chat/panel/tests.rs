@@ -5091,6 +5091,26 @@ fn choosable() -> Panel {
 }
 
 #[test]
+fn hovering_an_answer_offers_actions_without_choosing_or_running_them() {
+    use crate::tui::answer_actions::Choice;
+    let mut panel = choosable();
+    panel.set_view(80, 40);
+    let before = panel.rendered_rows();
+    let at = before.iter().position(|l| l.to_string().contains("Va bien.")).unwrap();
+    assert!(panel.hover_answer(Some(at)));
+    assert!(!panel.hover_answer(Some(at)));
+    assert!(panel.picked().is_none());
+    let offers = panel.action_target().unwrap().offers();
+    assert!(offers.contains(&Choice::Copy) && offers.contains(&Choice::Regenerate) && offers.contains(&Choice::Details));
+    assert_eq!(panel.rendered_rows(), before);
+    assert!(panel.hover_answer(None));
+    assert!(panel.action_target().is_none());
+    panel.pick(at);
+    assert!(!panel.hover_answer(Some(at)));
+    assert!(panel.picked().is_some());
+}
+
+#[test]
 fn a_click_chooses_the_message_under_it_and_offers_only_what_it_can_do() {
     use crate::tui::answer_actions::Choice;
     let mut panel = choosable();

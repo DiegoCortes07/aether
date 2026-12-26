@@ -4,7 +4,7 @@ use super::*;
 use crossterm::event::{KeyCode, KeyModifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Choice { Copy, Quote, Regenerate, Code, Details, Edit }
+pub(super) enum Choice { Copy, Quote, Regenerate, Code, Details, Expand, Edit }
 
 /// What a passage dragged over an answer offers: the three that make sense of part of one.
 const PASSAGE: [Choice; 3] = [Choice::Copy, Choice::Quote, Choice::Regenerate];
@@ -18,7 +18,8 @@ impl Choice {
             Choice::Regenerate if full => ("↻", "Regenerar · solo texto"),
             Choice::Regenerate => ("↻", "Regenerar"),
             Choice::Code => ("≡", "Código"),
-            Choice::Details => ("▸", "Detalles"),
+            Choice::Details => ("▸", "Fuentes y detalles"),
+            Choice::Expand => ("↕", "Ampliar"),
             Choice::Edit => ("✎", "Editar y reenviar"),
         }
     }
@@ -68,7 +69,7 @@ pub(super) fn hit(area: Rect, offered: &[Choice], at: Position) -> Option<Choice
 /// What is offered now: for the passage dragged over an answer, else for the message chosen.
 pub(super) fn offered(selected: Option<&mut selection::Selection>, panel: &Panel) -> Vec<Choice> {
     if selected.is_some_and(|selected| panel.selected_response(selected).is_some()) { return PASSAGE.to_vec(); }
-    panel.picked().map(|picked| picked.offers()).unwrap_or_default()
+    panel.action_target().map(|picked| picked.offers()).unwrap_or_default()
 }
 
 /// Whether the screen is the conversation's: nothing over it and no other use of the input.
@@ -117,6 +118,7 @@ pub(super) fn apply(action: Choice, selected: Option<&mut selection::Selection>,
             panel.alternative(text);
         }
         Choice::Details => panel.toggle_picked(),
+        Choice::Expand => panel.expand_picked(),
         // A draft is never written over, nor mixed with another message.
         Choice::Edit if !state.text().trim().is_empty() => panel.tell_transient("Vacía el borrador antes de editar un mensaje anterior.".into()),
         Choice::Edit => {

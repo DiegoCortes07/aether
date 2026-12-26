@@ -1,5 +1,7 @@
 # Chat answer presentation
 
+Hover a completed reply or select it with Alt+M to copy, quote or regenerate it. Expand folded sections with **Ampliar** and inspect available sources via **Fuentes y detalles**. Alt+↑ and Alt+↓ move between questions.
+
 AETHER should choose a useful presentation for each answer rather than defaulting to a wall of prose. Keep ordinary facts brief; use a compact comparison table for comparable options, a small labeled text chart for a real measured trend, or an arrow flow for a process. For multiple agents, favor compact `Agent · Task · Status` rows and include a concrete next action when the evidence supports one.
 
 For inventories, checks, requirements, progress and compliance, prefer one row per item with an explicit status. For example, `Elemento | Recibido` and `Constelación de bienvenida | Sí` report receipt, not implementation or verification.
