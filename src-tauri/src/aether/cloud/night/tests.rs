@@ -131,10 +131,56 @@ fn receipt_requires_bound_run_complete_platforms_and_exact_sha() {
             assert_eq!(value["sha"], value["checked_sha"]);
             assert_eq!(value["checked_sha"], "c".repeat(40));
             assert_eq!(value["platforms"][0]["test"], "success");
+            assert_eq!(value["review_batch"], json!(candidate));
         } else {
             assert!(result.is_err(), "{case}");
         }
     }
+}
+
+#[test]
+fn handoff_rejects_incomplete_or_rebound_receipts_and_leases_both_heads() {
+    let p = profile();
+    let key = "1".repeat(32);
+    let a = Attempt {
+        key: key.clone(), branch: format!("aether/night-{key}-111111"),
+        head: Some("c".repeat(40)), ..Default::default()
+    };
+    let g = Grant {
+        cloud: true, base_sha: "b".repeat(40), scope: json!({"control":"d".repeat(40)}),
+        ..Default::default()
+    };
+    let mut row = delivery(&g, &p, "develop", &a).unwrap();
+    row.published = true;
+    let mut b = Batch::new(vec![row], g.base_sha.clone(), "d".repeat(40));
+    b.id = key.clone();
+    b.stage = Stage::Running;
+    b.run = Some(7);
+    let remote = Remote {
+        base: b.base.clone(), control: b.control.clone(), temporary: a.head.clone(),
+        login: "owner".into(), node: "repo".into(),
+    };
+    let api = Github { title: b.title(), missing: false, divergent: false };
+    let client = Client::new(&api, Path::new("."), &p);
+    let value = refresh(&client, &mut b, &remote, 0).unwrap().unwrap();
+    assert_eq!(handoff::bound(&g, &p, &a, &value).unwrap(), b);
+    for field in ["review_batch", "checked_sha", "platforms", "batch", "run"] {
+        let mut bad = value.clone();
+        bad[field] = Value::Null;
+        assert!(handoff::bound(&g, &p, &a, &bad).is_err());
+    }
+    for field in ["pr", "approval", "id", "stage"] {
+        let mut bad = value.clone();
+        bad["review_batch"][field] = json!(42);
+        assert!(handoff::bound(&g, &p, &a, &bad).is_err());
+    }
+    let args = handoff::leases(&[b]);
+    assert!(args.contains(&"--atomic".to_owned()));
+    for name in [a.branch, format!("aether-cloud/{key}")] {
+        assert!(args.contains(&format!("--force-with-lease=refs/heads/{name}:{}", "c".repeat(40))));
+        assert!(args.contains(&format!(":refs/heads/{name}")));
+    }
+    assert_eq!(args.iter().filter(|s| s.starts_with(':')).count(), 2);
 }
 
 #[test]

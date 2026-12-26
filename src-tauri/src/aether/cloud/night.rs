@@ -1,7 +1,8 @@
 //! One campaign grant, one temporary source and one workflow-owned batch ref.
 //! The workflow forbids `aether-cloud/` as input: Publish can only create the
 //! attempt's `aether/night-…` source. Dispatch owns `aether-cloud/<batch>`.
-//! No manual queue, approval, promotion or PR is created by this path.
+//! Only the separate human handoff can install a batch for manual review.
+mod handoff;
 use super::{
     github::{same_account, Client},
     state::oid,
@@ -194,6 +195,12 @@ fn equivalent(client: &Client<'_>, source: &str, checked: &str) -> Result<(), St
     Ok(())
 }
 
+fn receipt(p: &Profile, b: &Batch) -> Value {
+    json!({"sha":b.deliveries[0].sha,"checked_sha":b.candidate,"base":b.base,
+        "control":b.control,"repository":p.repository,"batch":b.id,"attempt":b.attempt,
+        "run":b.run,"platforms":b.platforms,"review_batch":b})
+}
+
 fn refresh(
     client: &Client<'_>,
     b: &mut Batch,
@@ -214,11 +221,7 @@ fn refresh(
             if checked != source {
                 return Err("Cloud: el SHA comprobado no es el candidato entregado.".into());
             }
-            Ok(Some(
-                json!({"sha":source,"checked_sha":checked,"base":b.base,
-                "control":b.control,"repository":client.profile.repository,
-                "batch":b.id,"attempt":b.attempt,"run":b.run,"platforms":b.platforms}),
-            ))
+            Ok(Some(receipt(client.profile, b)))
         }
         Stage::Fix if b.fixes < limit && b.candidate != remote.temporary => {
             let revision = remote.temporary.as_deref().ok_or(CHANGED)?;
