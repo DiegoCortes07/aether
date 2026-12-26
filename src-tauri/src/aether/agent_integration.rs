@@ -126,10 +126,18 @@ impl Aether {
     fn propose_agent_integrations(&self, folders: Option<&[String]>) -> ToolOutcome {
         if self.plan_mode() { return self.refuse(APPLY, PLAN_REFUSAL); }
         self.state("investigando");
-        let plan = match self.agent_integration_plan(folders) {
+        let mut plan = match self.agent_integration_plan(folders) {
             Ok(plan) => plan,
             Err(why) => return self.refuse(APPLY, &visible(&why)),
         };
+        for project in &mut plan.projects {
+            if let Some(operation) = &project.operation {
+                if let Some(why) = crate::aether::cloud_policy::local_execution_refusal(self, &operation.repo, "integrar ramas") {
+                    project.skipped.push(why);
+                    project.operation = None;
+                }
+            }
+        }
         if !plan.projects.iter().any(|p| p.operation.is_some()) {
             let mut text = "No encontré ramas de agentes listas para integrar en main en los proyectos permitidos. No cambié nada.".to_owned();
             for p in &plan.projects { text.push_str(&format!("\n• {}", p.description())); }

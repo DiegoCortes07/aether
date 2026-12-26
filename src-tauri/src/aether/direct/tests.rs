@@ -167,6 +167,22 @@ impl Rig {
 
 fn rig() -> Rig { rig_with(Arc::new(workspace::SystemRunner)) }
 
+#[test]
+fn typed_cloud_command_is_routed_through_the_regular_recorded_tool_path() {
+    let rig = rig();
+    assert!(super::TOOLS.contains(&"cloud_integration"));
+    assert!(matches!(rig.direct("cloud_integration", serde_json::json!({"action":"status"})), Direct::Answer(_)));
+    assert_eq!(rig.model_calls(), 0, "typed direct calls do not invoke the model");
+}
+
+#[test]
+fn typed_cloud_command_with_missing_folder_is_refused_without_a_confirmation() {
+    let rig = rig();
+    assert!(matches!(rig.direct("cloud_integration", serde_json::json!({"action":"dispatch"})), Direct::Refused(_)));
+    assert_eq!(rig.confirms(), 0);
+    assert_eq!(rig.model_calls(), 0);
+}
+
 /// The rig with the git runner a test chooses (one that does something of its own around a git command).
 fn rig_with(runner: Arc<dyn workspace::Runner>) -> Rig { rig_with_wait(runner, Duration::from_millis(1_500)) }
 

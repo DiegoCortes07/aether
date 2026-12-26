@@ -1401,6 +1401,100 @@ fn declare_check(rig: &EditRig, code: u8) {
 }
 
 #[test]
+fn git_only_build_runs_on_the_pc_only_after_the_current_explicit_request_and_written_yes() {
+    let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let rig = setup_rig(&[], true);
+    declare_check(&rig, 0);
+    let recipe = rig.repo.join(".aether/project.json");
+    std::fs::write(&recipe, r#"{"build":{"steps":[{"run":"node check.mjs --build"}],"timeoutSecs":120}}"#).unwrap();
+    rig.memory.cloud_enable_for_test(&rig.repo);
+    let call = run_call_json(&rig.repo, "build");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call.clone()]);
+    rig.aether.say("quiero recompilar en local").unwrap();
+    let cards = rig.confirms();
+    let [AetherEvent::Confirm { title, what, parts, .. }] = cards.as_slice() else { panic!("{cards:?}") };
+    assert_eq!(title, "aether_run");
+    assert!(what.contains("este PC") && what.contains("node check.mjs --build"), "{what}");
+    assert!(parts.iter().any(|p| p.text.contains("git-only") && p.text.contains("una sola vez")));
+    assert!(!rig.repo.join("ran.txt").exists());
+    rig.aether.say_with("sí", true).unwrap();
+    assert!(!rig.repo.join("ran.txt").exists(), "voice is not written confirmation");
+    let result = rig.aether.say("sí").unwrap();
+    assert!(result.reply.contains("compilación local completada"), "{}", result.reply);
+    assert_eq!(std::fs::read_to_string(rig.repo.join("ran.txt")).unwrap(), "ran");
+    assert!(rig.memory.cloud_git_only(&rig.repo));
+    assert!(rig.memory.audit_list(20).iter().any(|e| e.approved_by_user && e.action_kind == "aether_run"
+        && e.execution_status == "ok" && e.payload.contains("node check.mjs --build")));
+    assert!(rig.aether.current_turn_tools().unwrap().iter()
+        .any(|tool| tool.tool == "run_command" && tool.ok && tool.detail == "build"));
+    assert!(rig.memory.cloud_projects().unwrap()[0].batch.is_none());
+    rig.clear_events();
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call, r#"{"say":"sin permiso","calls":[]}"#.into()]);
+    rig.aether.say("compila").unwrap();
+    assert!(rig.confirms().is_empty());
+}
+
+#[test]
+fn git_only_check_needs_explicit_local_intent_and_refuses_a_changed_recipe() {
+    let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let rig = setup_rig(&[], true);
+    declare_check(&rig, 0);
+    rig.memory.cloud_enable_for_test(&rig.repo);
+    let call = run_call_json(&rig.repo, "verify.quick");
+    for request in ["verifica", "falló la nube", "no verifiques en local", "recompila en local"] {
+        *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call.clone(), r#"{"say":"sin permiso","calls":[]}"#.into()]);
+        rig.aether.say(request).unwrap();
+        assert!(rig.confirms().is_empty(), "{request}");
+        assert!(!rig.repo.join("ran.txt").exists());
+    }
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call.clone()]);
+    rig.aether.say("verifica en local").unwrap();
+    assert_eq!(rig.confirms().len(), 1);
+    rig.aether.say("no").unwrap();
+    assert!(!rig.repo.join("ran.txt").exists());
+    rig.clear_events();
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call]);
+    rig.aether.say("verifica en mi PC").unwrap();
+    assert_eq!(rig.confirms().len(), 1);
+    std::fs::write(rig.repo.join(".aether/project.json"), r#"{"verify":{"quick":[{"run":"node check.mjs changed"}]}}"#).unwrap();
+    rig.aether.say("sí").unwrap();
+    assert!(!rig.repo.join("ran.txt").exists());
+    assert!(rig.memory.cloud_git_only(&rig.repo));
+}
+
+#[test]
+fn changing_the_project_record_after_a_local_confirmation_card_requires_a_new_request() {
+    let rig = setup_rig(&[], true);
+    declare_check(&rig, 0);
+    rig.memory.cloud_enable_for_test(&rig.repo);
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![run_call_json(&rig.repo, "verify.quick")]);
+    rig.aether.say("verifica localmente").unwrap();
+    assert_eq!(rig.confirms().len(), 1);
+    let mut changed = rig.memory.cloud_projects().unwrap().remove(0);
+    changed.enabled = false;
+    rig.memory.cloud_store(&mut changed).unwrap();
+    rig.aether.say("sí").unwrap();
+    assert!(!rig.repo.join("ran.txt").exists());
+}
+
+#[test]
+fn a_fresh_local_verification_does_not_approve_a_cloud_run_or_relax_branch_protection() {
+    let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let rig = setup_rig(&[], true);
+    declare_check(&rig, 0);
+    rig.memory.cloud_enable_for_test(&rig.repo);
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![run_call_json(&rig.repo, "verify.quick")]);
+    rig.aether.say("ejecuta las pruebas en local").unwrap();
+    assert_eq!(rig.confirms().len(), 1);
+    assert!(!rig.repo.join("ran.txt").exists());
+    let result = rig.aether.say("sí").unwrap();
+    assert!(result.reply.contains("verificado en este PC"), "{}", result.reply);
+    assert!(rig.repo.join("ran.txt").exists());
+    assert!(rig.memory.cloud_projects().unwrap()[0].batch.is_none());
+    assert!(crate::aether::cloud_policy::local_execution_refusal(&rig.aether, &rig.repo, "integrar ramas").is_some());
+}
+
+#[test]
 fn a_micro_edit_closes_verified_with_the_check_the_project_declares() {
     let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let rig = setup_rig(&[], true);

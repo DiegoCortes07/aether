@@ -5,6 +5,7 @@ mod session_finder_tests;
 mod page_brake_tests;
 mod latency_tests;
 mod adhoc_folder_tests;
+mod cloud_profile_tests;
 mod autonomy_scope_tests;
 mod budget_gate_tests;
 mod folder_mission_tests;

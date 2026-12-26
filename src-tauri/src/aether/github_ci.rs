@@ -81,7 +81,7 @@ fn invisible(c: char) -> bool {
 
 /// `github.com/owner/repo` of a validated GitHub origin address, or nothing when it is not exactly that (extra path, odd
 /// characters). The host is spelled out so gh never resolves a bare `owner/repo` against another host it is signed in to.
-fn repo_slug(url: &str) -> Option<String> {
+pub(super) fn repo_slug(url: &str) -> Option<String> {
     let path = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"].iter().find_map(|p| url.strip_prefix(p))?;
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);

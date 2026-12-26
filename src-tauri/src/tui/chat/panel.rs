@@ -82,6 +82,7 @@ use std::time::{Duration, Instant};
 mod autonomy;
 mod answers;
 mod inspector;
+mod integrations;
 pub(in crate::tui) use inspector::InspectorMemory;
 mod budget;
 mod benchmarks;
@@ -250,6 +251,8 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> { Vec::new() }
     /// Current integration progress, as a snapshot; `None` once that chat has no active integration.
     fn agent_integration_progress(&self) -> Option<Vec<aether::agent_integration::Step>> { None }
+    /// Persisted, app-local Cloud Integration records. Read once per command, never during draw.
+    fn cloud_projects(&self) -> Result<Vec<crate::aether::cloud::Project>, String> { Ok(Vec::new()) }
     /// What AETHER sent the agent of host terminal `hosted` or whose first prompt is `prompt` (`Aether::sent_request`).
     /// An engine without missions has none to show.
     fn sent_request(&self, _hosted: Option<&str>, _prompt: Option<&str>) -> Result<aether::SentRequest, String> { Err(NO_SENT.to_owned()) }
@@ -379,6 +382,7 @@ impl Engine for aether::Aether {
     }
     fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> { aether::Aether::inbox_missions(self) }
     fn agent_integration_progress(&self) -> Option<Vec<aether::agent_integration::Step>> { self.agent_integration_progress() }
+    fn cloud_projects(&self) -> Result<Vec<crate::aether::cloud::Project>, String> { aether::Aether::cloud_projects(self) }
     fn sent_request(&self, hosted: Option<&str>, prompt: Option<&str>) -> Result<aether::SentRequest, String> { aether::Aether::sent_request(self, hosted, prompt) }
     fn direct(&self, call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> {
         self.run_direct(call)
@@ -711,6 +715,8 @@ pub(in crate::tui) struct Panel {
     pending_tasks: Vec<String>,
     /// A run-local integration snapshot, refreshed on poll; `None` hides it without inventing a terminal result.
     integration_progress: Option<Vec<aether::agent_integration::Step>>,
+    /// Local snapshot only. Never polls while drawing.
+    integrations: Option<integrations::View>,
     /// The newest question a `Confirm` announced, until it is answered, cancelled or expires (S14).
     question: Option<Asked>,
     /// What its live row says, as of the last `poll`: the row is drawn again when this changes, once a second.
@@ -861,7 +867,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1389,6 +1395,17 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// folder to go to; otherwise a job on the turn thread (`direct::run`). Its result lands in the log when `poll` sees
     /// it end. `/watch` alone and `/watch off` answer at once from the panel's own list.
     fn direct_command(&mut self, command: Direct, session: Option<&str>) {
+        if let Direct::Integrations { action: None, folder } = &command {
+            let Some(engine) = &self.engine else {
+                self.note = Some("Sin chat no hay AETHER que lea las integraciones.".into());
+                return;
+            };
+            match engine.cloud_projects() {
+                Ok(projects) => self.integrations = Some(integrations::View::new(projects, folder.as_deref())),
+                Err(why) => self.note = Some(format!("No pude leer el estado local de integraciones: {why}")),
+            }
+            return;
+        }
         match &command {
             Direct::WatchList => return self.watch_list(),
             Direct::Unwatch { agent } => {
@@ -1985,7 +2002,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer

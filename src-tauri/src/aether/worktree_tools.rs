@@ -718,6 +718,9 @@ impl Aether {
             Ok(dir) => dir,
             Err(why) => return self.refuse(TOOL, &why),
         };
+        if let Some(why) = crate::aether::cloud_policy::local_execution_refusal(self, &dir, "integrar ramas") {
+            return self.refuse(TOOL, &why);
+        }
         if let Err(why) = validate_only_branches(&dir, &request.only) {
             return self.refuse(TOOL, &why);
         }

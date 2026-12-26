@@ -34,6 +34,13 @@ pub(crate) mod agent_integration;
 pub(crate) mod merge_activity;
 mod live_test_tools;
 mod github_ci;
+mod cloud_guide;
+#[cfg(test)]
+mod cloud_guide_tests;
+pub(crate) mod cloud;
+mod cloud_policy;
+#[cfg(test)]
+mod cloud_policy_tests;
 mod resume;
 mod mcp_tools;
 pub use mcp_tools::{McpOverview, McpServerView};
@@ -380,6 +387,8 @@ struct EditOp {
 #[derive(Clone)]
 struct RunOp {
     project: PathBuf,
+    /// Only a fresh written request can put a one-off exception on this card.
+    local: Option<cloud_policy::LocalCheck>,
     /// The allowed command, or the name of the declared verification.
     command: String,
     /// The steps of the project's own verification, as the user reads and confirms them; `None` for an allowed command.
@@ -390,10 +399,11 @@ struct RunOp {
 impl RunOp {
     /// What runs, for the sentence of the card and the audit rows.
     fn shown(&self) -> String {
-        match &self.declared {
+        let command = match &self.declared {
             Some(declared) => format!("{}: {}", self.command, declared.line()),
             None => self.command.clone(),
-        }
+        };
+        if self.local.is_some() { format!("git-only · local once · {command}") } else { command }
     }
 }
 
@@ -457,6 +467,8 @@ enum Op {
     /// A global multi-agent action (`message_agent` / `stop_agent` with `target: "all"` or `targets: [...]`):
     /// always confirmed once with all recipients and omitted agents listed.
     GlobalAgents(Box<dispatch::global::GlobalAgentsOp>),
+    /// One explicitly confirmed cloud-integration operation.
+    Cloud(Box<cloud::Plan>),
 }
 
 impl Op {
@@ -494,6 +506,7 @@ impl Op {
             Op::ComputerUse(_) => "computer_use",
             Op::Pilot(_) => pilot::AUDIT,
             Op::GlobalAgents(g) => g.kind(),
+            Op::Cloud(_) => "aether_cloud_integration",
         }
     }
     fn target(&self) -> String {
@@ -530,10 +543,11 @@ impl Op {
             Op::ComputerUse(c) => c.target(),
             Op::Pilot(p) => p.target(),
             Op::GlobalAgents(g) => g.target(),
+            Op::Cloud(p) => p.target(),
         }
     }
     /// The ops only a command the user typed proposes (or that must never be confirmed by voice).
-    fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::EditsOn | Op::WorktreeRead { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_)) }
+    fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::EditsOn | Op::WorktreeRead { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_) | Op::Cloud(_)) }
     /// The confirmed operations that can take minutes and so run on a thread of their own (chat-libre-segundo-plano S1):
     /// a worktree integration (its verification may take most of an hour) and a publish (pushes and pull requests).
     fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::AgentIntegration(_) | Op::Publish(_) | Op::ResolveMission(_)) }
@@ -681,6 +695,8 @@ pub struct Aether {
     /// The images this turn's message carried, already checked (`images::attach`), with their 0-based positions in it:
     /// what `message_agent`, `start_agent` and `dispatch_mission` share with an agent by path (`shared_images`). Empty outside a turn that has them.
     turn_images: Mutex<Vec<(usize, images::ImageInput)>>,
+    local_checks: cloud_policy::Requests,
+    cloud_offers: Mutex<cloud::Offers>,
     /// Most recent accepted images of the active chat (keyed by conversation key), retained across turns so a follow-up
     /// `dispatch_mission`, `start_agent`, or `message_agent` can still forward them from history by path.
     chat_images: Mutex<Option<(Option<String>, Vec<(usize, images::ImageInput)>)>>,
@@ -2082,12 +2098,17 @@ fn op_summary(op: &Op) -> String {
         Op::ComputerUse(c) => c.summary(),
         Op::Pilot(p) => p.summary(),
         Op::GlobalAgents(g) => g.summary(),
+        Op::Cloud(p) => p.summary(),
         Op::Run(r) => run_summary(r),
     }
 }
 
 fn run_summary(r: &RunOp) -> String {
     let project = clean(&r.project.to_string_lossy(), 200);
+    if r.local.is_some() {
+        let action = if r.command == edit::declared::BUILD { "recompilar" } else { "verificar" };
+        return format!("{action} en este PC una sola vez · {} · {project}", clean(&r.command, 300));
+    }
     match &r.declared {
         Some(declared) => format!("ejecutar la verificación «{}» que declara el proyecto en {project}", declared.name()),
         None => format!("ejecutar «{}» en {project}", clean(&r.command, 200)),
@@ -2107,12 +2128,15 @@ fn op_details(op: &Op) -> String {
         Op::LiveTest(plan) => format!(":\n{}", plan.description()),
         Op::Pipeline(p) => p.details(),
         Op::Workbench(b) => b.details(),
+        Op::Cloud(p) => format!(":\n{}", p.details()),
         Op::Run(r) => {
             let project = clean(&r.project.to_string_lossy(), 200);
-            match &r.declared {
+            let mut details = match &r.declared {
                 Some(declared) => format!("\n{}:\n{}\nCarpeta: {project}", declared_label(declared), declared.steps()),
                 None => format!("\nComando: {}\nCarpeta: {project}", clean(&r.command, 200)),
-            }
+            };
+            if r.local.is_some() { details.push_str(&format!("\n{}", cloud_policy::LOCAL_NOTE)); }
+            details
         }
         _ => String::new(),
     }
@@ -2157,6 +2181,7 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         Op::ComputerUse(c) => c.parts(),
         Op::Pilot(p) => p.parts(),
         Op::GlobalAgents(g) => g.parts(),
+        Op::Cloud(p) => p.parts(),
         Op::Edit(e) => vec![
             ConfirmPart::action(format!(
                 "editar {} ({} líneas cambiadas)",
@@ -2170,6 +2195,10 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         ],
         Op::Run(r) => {
             let mut parts = vec![ConfirmPart::action(run_summary(r))];
+            if r.local.is_some() {
+                parts.push(ConfirmPart::data("Solo esta ejecución", cloud_policy::LOCAL_NOTE));
+                parts.push(ConfirmPart::data("Carpeta local", clean(&r.project.to_string_lossy(), 1024)));
+            }
             if let Some(declared) = &r.declared { parts.push(ConfirmPart::data(declared_label(declared), declared.steps())); }
             parts
         }
@@ -2306,7 +2335,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), research_sessions: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), research_sessions: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
@@ -2862,6 +2891,8 @@ impl Aether {
     /// `say_with_images` once it holds the turn.
     fn say_locked(&self, text: &str, paths: &[String], voice: bool, session_id: Option<&str>, prompt_save: Option<&std::sync::OnceLock<bool>>) -> Result<TurnOutcome, AssistantError> {
         let user = text.trim();
+        let _local_request = self.local_checks.enter(user, voice);
+        let profile_offer = self.take_profile_offer();
         let mut attached = images::attach(paths);
         // Held for `message_agent`, `start_agent` and `dispatch_mission` while this turn runs, and gone when it ends.
         let turn_attached: Vec<(usize, images::ImageInput)> = attached.ordinals.iter().copied().zip(attached.images.iter().cloned()).collect();
@@ -3058,13 +3089,17 @@ impl Aether {
         // «Abre spotify»: spoken or typed, when nothing else waits for these words. It only opens a card.
         let desktop = total <= limit && attached.is_empty() && saved_options.as_ref().is_none_or(Vec::is_empty) && self.pending.lock().unwrap().is_none();
         let ordered = (standalone && !self.plan_mode()).then(|| research::after_message(text.trim())).flatten();
-        let answered = if let Some((message, query)) = ordered {
+        let draft = profile_offer.as_deref().filter(|_| standalone)
+            .and_then(|root| self.answer_profile_offer(root, text));
+        let answered = if let Some(reply) = draft {
+            Some(self.finish_turn(&reply, save_transcript))
+        } else if let Some((message, query)) = ordered {
             Some(self.message_then_search(message, &query, limit, &history, session_id, &engine, save_transcript)?)
         } else {
             self.answer_pending(&user, text, voice, save_transcript, limit, &history, session_id, &engine)
                 .or_else(|| desktop.then(|| self.pilot_chat(text, voice)).flatten().map(|reply| { self.drop_backlog(); self.finish_turn(&reply, save_transcript) }))
         };
-        let reply = match answered {
+        let mut reply = match answered {
             Some(r) => r,
             None => {
                 // A bare "who is…" can refer to a teammate. Let the model investigate
@@ -3134,6 +3169,15 @@ impl Aether {
                 }
             }
         };
+        if !self.stop.load(Ordering::SeqCst) && self.question_expires().is_none()
+            && self.backlog.lock().unwrap().is_none() && !self.plan_mode()
+        {
+            if let Some(offer) = self.queued_profile_offer() {
+                self.speak_turn(&offer, true, save_transcript);
+                reply.push_str("\n\n");
+                reply.push_str(&offer);
+            }
+        }
         if (!self.stop.load(Ordering::SeqCst) || self.thread.portable.progress_saved()) && self.question_expires().is_none() {
             let turn_id = *self.current_turn_id.lock().unwrap();
             portable.complete(memory.as_deref(), turn_id);
@@ -3848,6 +3892,8 @@ impl Aether {
             let workbench = self.workbench_prompt(user);
             // Same for PRs and CI: the schema of pr_status / ci_failure_log only on a turn that speaks of them.
             let github = github_ci::prompt_for(user);
+            let cloud = cloud_guide::prompt_for(user);
+            let local = self.local_checks.guide(original);
             let resume = self.resume_prompt(user);
             // Only when a server is enabled: its name and what it is for, and the three tools.
             let mut mcp = self.mcp_prompt();
@@ -3875,7 +3921,7 @@ impl Aether {
             // covered by the call itself (`EngineSnapshot::run_with_images`).
             let seen = if engine.blind(id, &model) { format!("\n{}\n", engine.image_text(id)) } else { String::new() };
             let close = if activity.closing.is_some() { turn_progress::CLOSE } else { "" };
-            let sections = format!("{live_test}{pipelines}{workbench}{github}{resume}{mcp}");
+            let sections = format!("{live_test}{pipelines}{workbench}{github}{cloud}{local}{resume}{mcp}");
             let read_only = !plan.is_empty() || gate.is_read_only_only();
             let mut names = if last { Vec::new() } else { native_tools::names_for(read_only, &sections) };
             if !last && !read_only {
@@ -5146,6 +5192,7 @@ impl Aether {
             "workbench_report" => self.workbench_report_tool(call, budget),
             github_ci::PR_TOOL => self.pr_status_tool(call, budget),
             github_ci::LOG_TOOL => self.ci_failure_log_tool(call, budget),
+            "cloud_integration" => self.cloud_tool(call, budget),
             image_reading::TOOL => self.look_at_image_tool(call, budget),
             mcp_tools::LIST_TOOL => self.mcp_list_tool(call, budget),
             mcp_tools::DESCRIBE_TOOL => self.mcp_describe_tool(call, budget),
@@ -5168,7 +5215,7 @@ impl Aether {
             "computer_observe" | "computer_act" => return self.computer_tool(call, budget),
             pilot::TOOL => self.pilot_tool(call),
             "edit_file" => self.edit_file_tool(call),
-            "run_command" => self.run_command_tool(call),
+            "run_command" => self.run_command_tool(call, original),
             other => ToolOutcome::Result(format!("refused: unknown tool {}", clean(other, 40))),
         };
         if self.turn_edits_frozen() && !matches!(call.tool.as_str(), "read_file" | "list_dir" | "search") {
@@ -6110,6 +6157,17 @@ impl Aether {
     /// The gates of an operation and its audit row, which goes in before anything runs: with no audit log nothing runs.
     /// Returns the log and the row's id for the caller to update when the operation ends.
     fn admit_op(&self, op: &Op, approved: bool) -> Result<(Arc<crate::persistence::Memory>, String), String> {
+        // Foreground and background confirmations share this last gate.
+        let integration = match op {
+            Op::IntegrateWorktrees(work) => Some(&work.repo),
+            Op::ResolveConflicts(work) => Some(&work.repo),
+            _ => None,
+        };
+        if let Some(repo) = integration {
+            if let Some(why) = cloud_policy::local_execution_refusal(self, repo, "integrar ramas") {
+                return Err(why);
+            }
+        }
         if let Op::WebSearch { query, .. } = op {
             if crate::offline::enabled() { return Err(research::OFFLINE.into()); }
             if !approved || self.stop.load(Ordering::SeqCst) || self.plan_mode() {
@@ -6201,11 +6259,18 @@ impl Aether {
         if matches!(op, Op::DeliverMission(_)) && !approved {
             return Err("reenviar una tarea de misión requiere un comando escrito y tu confirmación; no hice nada".into());
         }
+        let cloud_draft = matches!(op, Op::Dispatch(m) if m.cloud_draft());
+        if (matches!(op, Op::Cloud(_)) || cloud_draft)
+            && (!approved || self.stop.load(Ordering::SeqCst) || self.plan_mode())
+        {
+            return Err("Cloud Integration requiere tu confirmación escrita vigente y no puede ejecutarse en modo plan ni después de detener AETHER; no hice nada".into());
+        }
         if op.typed_only() && !approved {
             return Err("integrar o descartar una misión solo se hace desde un comando que escribiste, siempre con tu confirmación; no hice nada".into());
         }
         let memory = self.assistant.memory().ok_or_else(|| "no hay registro de auditoría; no se ejecuta nada sin dejar constancia".to_owned())?;
         match op {
+            Op::Dispatch(m) => m.check_cloud_draft(&m.plan.repo)?,
             Op::Delegate(m) => self.delegation_ready(m, approved)?,
             Op::Compare(pair) => {
                 for candidate in &pair.candidates { self.delegation_ready(candidate, approved)?; }
@@ -6229,6 +6294,7 @@ impl Aether {
             Op::ComputerUse(c) => c.audit_payload(),
             Op::Pilot(p) => p.audit_payload(),
             Op::GlobalAgents(g) => g.audit_payload(),
+            Op::Cloud(p) => format!("{}\n{}", p.summary(), p.details()),
             Op::MissionQuestion(q) => q.audit_payload(),
             Op::Edit(e) => autonomy_audit_payload(
                 "in_place",
@@ -6271,6 +6337,7 @@ impl Aether {
             }),
             Op::RemoveRoot { path } => memory.aether_remove_root(path, crate::collector::now_ms()).map(|()| format!("Quité {path} de las raíces de trabajo.")),
             Op::CreateProject { root, name, description, git } => workspace::create_project_with(&*self.runner, root, name, description, *git).map(|c| {
+                self.queue_profile_offer(&c.path.to_string_lossy(), true);
                 format!("Creé el proyecto en {}{}.", c.path.to_string_lossy(), if !c.git { " sin Git (no se ejecutó git init)" } else if c.committed { " con su primer commit" } else { " (sin primer commit: falta configurar tu identidad de git)" })
             }),
             Op::CreateRepo { folder, name, public, description } => self.inside_roots(folder)
@@ -6311,6 +6378,7 @@ impl Aether {
             Op::ComputerUse(c) => self.execute_computer(c),
             Op::Pilot(p) => self.pilot_open(p),
             Op::GlobalAgents(g) => self.execute_global_agents(g),
+            Op::Cloud(plan) => self.execute_cloud(plan, memory),
         }
     }
 
@@ -6363,6 +6431,13 @@ impl Aether {
     }
 
     fn run_command_op(&self, op: &RunOp, duration: &mut Option<u128>) -> Result<String, String> {
+        if let Some(local) = &op.local {
+            local.consume(self, &op.project, &op.command)?;
+        } else if op.declared.is_some() || cloud_policy::blocks_command(&op.command) {
+            if let Some(why) = cloud_policy::local_execution_refusal(self, &op.project, "ejecutar comprobaciones locales") {
+                return Err(why);
+            }
+        }
         #[cfg(test)]
         let timeout = *self.run_timeout.lock().unwrap();
         #[cfg(not(test))]
@@ -6455,7 +6530,11 @@ impl Aether {
                 } else {
                     format!("{base_header} · {bounded_summary}")
                 };
-                let footer = format!("verificado: {}", run.command);
+                let footer = match (op.local.is_some(), op.command.as_str()) {
+                    (true, edit::declared::BUILD) => format!("compilación local completada: {} · sin validación externa", run.command),
+                    (true, _) => format!("verificado en este PC: {} · sin validación externa", run.command),
+                    (false, _) => format!("verificado: {}", run.command),
+                };
                 Ok(format_bounded(&header, &raw_output, &footer))
             }
             edit::run::RunOutcome::Failed { detail, .. } => {
@@ -6580,10 +6659,13 @@ impl Aether {
                         _ => "none".to_owned(),
                     };
                     // Only the fixed names: what they run is text of the repository, and the user reads it on the card.
-                    let checks = match edit::declared::available(&project).as_slice() {
+                    let mut checks = match edit::declared::available(&project).as_slice() {
                         [] => "none declared by the project; only allowed test runners".to_owned(),
                         own => own.join(", "),
                     };
+                    if self.cloud_git_only(&project) {
+                        checks.push_str(". Git-only overrides post-edit checks: no automatic local execution or integration. Use external validation unless this user turn explicitly requests a one-time check or build on this PC");
+                    }
                     if !live.is_empty() {
                         format!("Autonomy: delegate required (live_agent); pending AETHER changes: {pending}.\nProject checks for run_command: {checks}.\n")
                     } else {
@@ -6738,7 +6820,7 @@ impl Aether {
         self.ask_op(Op::EditsOn, vec![])
     }
 
-    fn run_command_tool(&self, call: &Call) -> ToolOutcome {
+    fn run_command_tool(&self, call: &Call, original: Option<&str>) -> ToolOutcome {
         if !self.turn_edits_frozen() { return self.ask_edits_on("run_command"); }
 
         let folder = call.text("folder");
@@ -6832,21 +6914,39 @@ impl Aether {
             }
         };
 
-        // An allowed command stays an allowed command; only what the list refuses may be the project's own verification.
+        // An exception belongs to this user's current chat request, not to model
+        // arguments or to a future turn. The two existing execution paths still
+        // validate the command and require a written confirmation.
+        let git_only = self.cloud_git_only(&project);
+        let requested = self.local_checks.requested(original);
+        let blocked = |why: &str| {
+            self.record_autonomy_decision_with_command("read_only", &[], 0, edit::Reason::Category, Some(&command), None);
+            self.refuse("run_command", why)
+        };
+        if git_only && requested.is_none() && cloud_policy::blocks_command(&command) {
+            return blocked(cloud_policy::CLOUD_ALTERNATIVE);
+        }
+        let exception = |name: &str| {
+            if !git_only { return Ok(None); }
+            let action = if name == edit::declared::BUILD { cloud_policy::Intent::Build } else { cloud_policy::Intent::Verify };
+            if requested != Some(action) { return Err(cloud_policy::CLOUD_ALTERNATIVE.to_owned()); }
+            cloud_policy::LocalCheck::propose(self, &project, action, name).map(Some)
+        };
         let allowed = crate::verify::allowlist::check_aether(&command);
-        let declared = if allowed.is_err() { edit::declared::asked(&project, &command) } else { None };
+        let declared = if git_only && requested == Some(cloud_policy::Intent::Build) {
+            Some(edit::declared::local_build(&project, &command))
+        } else if allowed.is_err() {
+            edit::declared::asked(&project, &command)
+        } else { None };
         if let Some(declared) = declared {
-            let ready = declared.and_then(|d| d.danger().map(|danger| (d, danger)));
-            return match ready {
-                Ok((declared, danger)) => self.ask_op(
-                    Op::Run(Box::new(RunOp { project, command: declared.name().to_owned(), declared: Some(declared), conversation })),
-                    danger,
-                ),
-                Err(why) => {
-                    self.record_autonomy_decision_with_command("read_only", &[], 0, edit::Reason::Category, Some(&command), None);
-                    self.refuse("run_command", &clean(&why, 300))
-                }
+            let ready = declared.and_then(|d| Ok((d.danger()?, exception(d.name())?, d)));
+            let (danger, local, declared) = match ready {
+                Ok(ready) => ready,
+                Err(why) => return blocked(&clean(&why, 300)),
             };
+            return self.ask_op(Op::Run(Box::new(RunOp {
+                project, local, command: declared.name().to_owned(), declared: Some(declared), conversation,
+            })), danger);
         }
         let checked = match allowed {
             Ok(c) => c,
@@ -6870,10 +6970,19 @@ impl Aether {
             }
         };
 
+        let command = checked.display();
+        let local = if cloud_policy::blocks_command(&command) {
+            match exception(&command) {
+                Ok(local) => local,
+                Err(why) => return blocked(&why),
+            }
+        } else { None };
+
         self.ask_op(
             Op::Run(Box::new(RunOp {
                 project,
-                command: checked.display(),
+                local,
+                command,
                 declared: None,
                 conversation,
             })),

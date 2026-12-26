@@ -3007,7 +3007,9 @@ where
                 sync_own_commands(&mut state, panel.as_ref(), &mut own_read, &board);
                 // F2 talks and Esc silences the voice (voz-windows D4), before the key machine could give Esc any of its
                 // other meanings; Esc is the voice's only while it listens or speaks. A modal or the secret entry keeps its keys.
-                let voice_key = match (keys::voice_key(key), panel.as_mut()) {
+                let cloud_key = state.modal.is_none() && state.secret.is_none()
+                    && panel.as_mut().is_some_and(|p| p.integrations_key(key));
+                let voice_key = !cloud_key && match (keys::voice_key(key), panel.as_mut()) {
                     (Some(keys::VoiceKey::Talk), Some(panel)) if state.modal.is_none() && state.secret.is_none() => {
                         panel.voice_talk(board.selected_session());
                         true
@@ -3015,7 +3017,7 @@ where
                     (Some(keys::VoiceKey::Stop), Some(panel)) if state.modal.is_none() && state.secret.is_none() => panel.voice_escape(),
                     _ => false,
                 };
-                let special = if answer_actions::free(&state) && !state.window && key.kind == KeyEventKind::Press {
+                let special = if !cloud_key && answer_actions::free(&state) && !state.window && key.kind == KeyEventKind::Press {
                     panel.as_mut().is_some_and(|p| {
                         if let Some(choice) = answer_actions::key(key) {
                             if answer_actions::apply(choice, previous.as_mut().filter(|s| !s.is_empty()), p, &mut state) { return true; }
@@ -3033,7 +3035,7 @@ where
                 } else { false };
                 let editing = state.takes_paste_keys() && (matches!(keys::paste_key(key), Some(keys::PasteKey::Text(_)))
                     || matches!(key.code, KeyCode::Backspace | KeyCode::Delete));
-                let action = if voice_key || special { Action::Redraw } else { match state.handle(key) {
+                let action = if cloud_key || voice_key || special { Action::Redraw } else { match state.handle(key) {
                     Action::Redraw if editing => {
                         local_input = true;
                         Action::Redraw

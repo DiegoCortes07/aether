@@ -159,7 +159,7 @@ pub(in crate::aether) fn discover_projects(aether: &Aether) -> Vec<String> {
     candidates.into_iter().collect()
 }
 
-fn is_agent_branch(name: &str) -> bool {
+pub(in crate::aether) fn is_agent_branch(name: &str) -> bool {
     ["agent/", "agents/", "aether/", "mission/", "codex/", "claude/", "opencode/", "gemini/"]
         .iter().any(|prefix| name.starts_with(prefix))
 }

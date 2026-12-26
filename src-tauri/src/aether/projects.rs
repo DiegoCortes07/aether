@@ -35,7 +35,13 @@ impl Aether {
             let key=if call.tool=="project_card" {"path"} else {"base"};
             let path=call.args.as_object().filter(|args|args.len()==1).and_then(|args|args.get(key)).and_then(Value::as_str);
             match path {
-                Some(path) if !path.trim().is_empty() => self.project_job(path.to_owned(),call.tool=="scan_projects",Access{roots,seen:known}),
+                Some(path) if !path.trim().is_empty() => {
+                    let result = self.project_job(path.to_owned(),call.tool=="scan_projects",Access{roots,seen:known});
+                    if call.tool == "project_card" && result["state"] == "available" {
+                        self.queue_profile_offer(path, false);
+                    }
+                    result
+                }
                 _ => missing("refused"),
             }
         };

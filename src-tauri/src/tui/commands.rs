@@ -64,7 +64,7 @@ pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | ag
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. El chat guarda el historial localmente al cambiar de proveedor. /prompt guardar no guarda mensajes de API directa. local: un servidor en tu propio PC (Ollama), sin clave ni cobro; solo si lo eliges, nunca entra en auto ni en el respaldo. Elige su modelo con /model <nombre>. openrouter: API compatible con OpenAI, facturación en tu cuenta de OpenRouter (AETHER no estima el gasto); guarda tu clave con /key openrouter y elige el modelo con /model <proveedor/modelo>; solo si lo eliges, nunca entra en auto. groq, kimi, zai y gemini funcionan igual: /key groq, /key kimi (o moonshot), /key zai o /key gemini, y /model <nombre>.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 80] = [
+pub(crate) const COMMANDS: [Command; 81] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek|anthropic|openai|opencode-go", about: "guarda una API key con entrada oculta; sin motor, elige el proveedor en una lista", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -137,6 +137,7 @@ pub(crate) const COMMANDS: [Command; 80] = [
     Command { name: "pipelines", usage: "/pipelines", about: "pipelines de misiones: grafo y estado de cada paso (solo lectura)", takes_args: false },
     Command { name: "planet", usage: "/planet [corazón|nombre]", about: "enciende o apaga el corazón o el nombre del planeta (se guarda)", takes_args: true },
     Command { name: "prs", usage: "/prs", about: "PRs abiertos del proyecto con semáforo de CI: verde, rojo o pendiente (solo lectura)", takes_args: false },
+    Command { name: "integrations", usage: "/integrations [show <ruta>|refresh <ruta>|cancel <ruta>]", about: "panel local de integraciones; refresh y cancel piden confirmación", takes_args: true },
     Command { name: "interfaz", usage: "/interfaz [riel|clásica]", about: "cambia entre la interfaz clásica y Riel · Órbita (se guarda)", takes_args: true },
     Command { name: "cuotas", usage: "/cuotas [agregar|quitar <nombre>]", about: "elige qué cuotas se muestran en pantalla (se guarda)", takes_args: true },
     Command { name: "integrador", usage: "/integrador", about: "muestra la fase y la salida enmascarada del integrador", takes_args: false },

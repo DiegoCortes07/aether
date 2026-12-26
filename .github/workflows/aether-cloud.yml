@@ -1,0 +1,139 @@
+name: Aether Cloud
+run-name: Aether Cloud ${{ inputs.batch }}.${{ inputs.attempt }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch:
+        description: 32 lowercase hex characters identifying this batch
+        required: true
+        type: string
+      attempt:
+        description: Dispatch index within this batch, starting at zero
+        required: true
+        type: string
+      control:
+        description: Full trusted control revision SHA; must equal this workflow's github.sha
+        required: true
+        type: string
+      base:
+        description: Current target branch SHA
+        required: true
+        type: string
+      sources:
+        description: JSON array of 1 to 10 {"branch":"...","sha":"..."} exact published tips
+        required: true
+        type: string
+      revision:
+        description: Optional current SHA of aether-cloud/<batch> for correction or reconciliation
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Prepare
+    if: github.ref_protected && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.sha == inputs.control
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      candidate: ${{ steps.prepare.outputs.candidate }}
+      matrix: ${{ steps.prepare.outputs.matrix }}
+    steps:
+      - name: Checkout trusted control
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Prepare isolated merge candidate
+        id: prepare
+        working-directory: control
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_BATCH: ${{ inputs.batch }}
+          INPUT_ATTEMPT: ${{ inputs.attempt }}
+          INPUT_CONTROL: ${{ inputs.control }}
+          INPUT_BASE: ${{ inputs.base }}
+          INPUT_SOURCES: ${{ inputs.sources }}
+          INPUT_REVISION: ${{ inputs.revision }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/aether-cloud/runner.mjs prepare
+
+  check:
+    name: Check ${{ matrix.platform.id }} @ ${{ needs.prepare.outputs.candidate }}
+    needs: prepare
+    if: needs.prepare.result == 'success'
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted control
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Checkout isolated candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.candidate }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up configured toolchain
+        working-directory: control
+        env:
+          CANDIDATE_DIR: ${{ github.workspace }}/candidate
+          CANDIDATE_SHA: ${{ needs.prepare.outputs.candidate }}
+          PLATFORM_ID: ${{ matrix.platform.id }}
+        run: node .github/aether-cloud/runner.mjs matrix setup
+      - name: Test
+        working-directory: control
+        env:
+          CANDIDATE_DIR: ${{ github.workspace }}/candidate
+          CANDIDATE_SHA: ${{ needs.prepare.outputs.candidate }}
+          PLATFORM_ID: ${{ matrix.platform.id }}
+        run: node .github/aether-cloud/runner.mjs matrix test
+      - name: Build
+        working-directory: control
+        env:
+          CANDIDATE_DIR: ${{ github.workspace }}/candidate
+          CANDIDATE_SHA: ${{ needs.prepare.outputs.candidate }}
+          PLATFORM_ID: ${{ matrix.platform.id }}
+        run: node .github/aether-cloud/runner.mjs matrix build
+      - name: Verify configured artifacts
+        if: matrix.platform.artifacts
+        working-directory: control
+        env:
+          CANDIDATE_DIR: ${{ github.workspace }}/candidate
+          CANDIDATE_SHA: ${{ needs.prepare.outputs.candidate }}
+          PLATFORM_ID: ${{ matrix.platform.id }}
+        run: node .github/aether-cloud/runner.mjs matrix artifacts
+      - name: Upload configured artifacts
+        if: matrix.platform.artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-${{ matrix.platform.id }}-${{ needs.prepare.outputs.candidate }}
+          path: ${{ runner.temp }}/aether-artifacts
+          if-no-files-found: error
+          retention-days: 14

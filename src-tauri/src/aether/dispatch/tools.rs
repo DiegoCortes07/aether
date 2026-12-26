@@ -783,6 +783,13 @@ impl Aether {
         // the same in its own section). It is part of the task the card shows, so what is approved is what is typed.
         let task = match (brief.is_some(), folder.is_some()) {
             (true, _) => task,
+            (false, false) if !task.is_empty() && self.cloud_git_only(&plan.repo) => {
+                let task = format!("{task}\n\n{}", crate::aether::cloud_policy::MISSION_INSTRUCTION);
+                if task.chars().count() > crate::aether::FIRST_TASK_CHARS {
+                    return Err(self.refuse(TOOL, "Use a handoff to include the Git-only project policy."));
+                }
+                with_finish(task)
+            }
             (false, false) => with_finish(task),
             (false, true) => crate::aether::edit::handoff::with_task_done_instruction(task),
         };
@@ -856,6 +863,7 @@ impl Aether {
 
     /// After the user's yes (inside `run_op`, so the audit row already exists): worktree, agent, first instruction.
     pub(in crate::aether) fn run_dispatch(&self, m: &MissionRequest) -> Result<String, String> {
+        m.check_cloud_draft(&m.plan.repo)?;
         // Check terminal host parity before creating any git worktree so a stale host fails immediately with no rollback.
         if let Some(term) = self.assistant.terminals() {
             term.preflight_launch(&m.program, &m.launch).map_err(|e| launch::spawn_error(&m.program, &e))?;
@@ -878,6 +886,8 @@ impl Aether {
     /// `spawn_mission_terminal`, also saying whether the agent runs without the shared Cargo directory (the host of the
     /// terminals refused it and the start was retried without it).
     fn spawn_mission_terminal_noted(&self, m: &MissionRequest) -> Result<(String, bool), String> {
+        m.check_cloud_draft(&m.plan.repo)?;
+        m.check_cloud_draft(&m.plan.path)?;
         let raw = RawProposal {
             title: "Iniciar un agente en una misión".into(), target_session: m.plan.path.to_string_lossy().into_owned(),
             action: "term_spawn".into(), payload: m.program.clone(), explanation: format!("Misión {} aprobada por el usuario", m.id),

@@ -128,6 +128,7 @@ impl Aether {
             let engine = self.engine().ok_or("el motor de Aether no está disponible")?;
             let term = self.assistant.terminals().ok_or("no hay conexión con el host de terminales de Radar")?;
             self.resolve_still_current(&req)?;
+            if self.cloud_git_only(&req.mission.plan.repo) { return Err(super::cloud_policy::CLOUD_ALTERNATIVE.to_owned()); }
             let ticket = self.background.start(AUDIT, &req.mission.plan.repo.to_string_lossy(), &format!("integrador de «{}»", req.slug), now_ms())?;
             let (memory, audit) = self.admit_op(&Op::ResolveMission(Box::new(req.clone())), true)?;
             let conversation = self.conversation_key();

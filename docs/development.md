@@ -4,6 +4,8 @@ Para ejecutar la aplicación consulta [los requisitos e instrucciones de compila
 
 ## Validación en otra máquina
 
+Para coordinar varias ramas con GitHub Actions, consulta el [piloto de Aether Cloud Integration](cloud-integration.md). Preparar el perfil no activa el proyecto ni autoriza publicar código.
+
 **En el PC de trabajo se edita y se revisa el diff. Las pruebas y la compilación se hacen en otra máquina.** Esta es la [regla para los agentes del repositorio](../AGENTS.md), no un bloqueo de los comandos. También se aplica a las pruebas filtradas y a `quick`, que puede compilar dependencias. No inicies una integración local que ejecute esos pasos.
 
 1. **Prepara la entrega.** Revisa `git status --short --branch` y `git diff --check`. Identifica cada rama y su commit completo con `git rev-parse HEAD` en su copia. Los cambios sin commit no están en ese identificador.
@@ -60,7 +62,7 @@ Los módulos internos, procesos y almacenes se describen en [arquitectura](ARCHI
 git diff --check
 ```
 
-En la máquina externa, `npm test` ejecuta el grupo de siete archivos de pruebas de Node definido por el paquete raíz: extensión de perfiles, verificador, comparación, captura de fixtures, navegador de pruebas, lanzador npm y selección de pruebas. No significa «todas las pruebas Rust» ni «cada archivo `*.test.*` del repositorio». Para una comprobación aún más concreta puedes ejecutar, por ejemplo, `node --test scripts/npm-wrapper.test.mjs`.
+En la máquina externa, `npm test` ejecuta el grupo de ocho archivos de pruebas de Node definido por el paquete raíz: [runner de Cloud](cloud-runner.md), extensión de perfiles, verificador, comparación, captura de fixtures, navegador de pruebas, lanzador npm y selección de pruebas. No significa «todas las pruebas Rust» ni «cada archivo `*.test.*` del repositorio». Para una comprobación aún más concreta puedes ejecutar, por ejemplo, `node --test scripts/npm-wrapper.test.mjs`.
 
 En la máquina de validación, elige **una** de las dos entradas de cada fila. No hay que ejecutar ambas. El gestor `aether-worktrees` debe corresponder al esquema de la copia. Si solo tienes el paquete npm, el prefijo equivalente es `aether worktrees`.
 
