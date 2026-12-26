@@ -1,7 +1,7 @@
 //! Only the typed request can start a native search. Neither assistant transport
 //! can propose one, queue one behind an unrelated confirmation or supply a topic.
 use super::*;
-use super::web_research_tests::{fake, EVIDENCE};
+use super::web_research_tests::{fake, sample};
 
 const INTENT: &str = r#"{"calls":[{"tool":"web_research_intent","args":{}}]}"#;
 const SEND_THEN_SEARCH: &str = "igualmente, con lo que vimos de la busqueda de internet, enviale el mensaje a codex sobre lo situacion que ocurrio sobre la busqueda de internet, luego de eso, INVESTIGA sobre la hackaton en este enlace: https://fly.io/hackmas/";
@@ -10,7 +10,7 @@ const SEND_THEN_SEARCH: &str = "igualmente, con lo que vimos de la busqueda de i
 fn ordered_handoff_sends_only_the_public_tail_after_the_message_has_its_own_approval() {
     for accept in [true, false] {
         let r = rig(&[&msg_call("Revisa el problema con la búsqueda de internet")], none());
-        let calls = fake(&r, Ok(EVIDENCE));
+        let calls = fake(&r, Ok(sample()));
         let card = r.aether.say(SEND_THEN_SEARCH).unwrap().reply;
         assert!(card.contains("escribir en"), "{card}");
         assert!(r.host.log.lock().unwrap().is_empty() && calls.lock().unwrap().is_empty());
@@ -33,7 +33,7 @@ fn ordered_handoff_sends_only_the_public_tail_after_the_message_has_its_own_appr
 #[test]
 fn changing_the_engine_does_not_redirect_an_ordered_search() {
     let r = rig(&[&msg_call("Revisa el problema")], none());
-    let calls = fake(&r, Ok(EVIDENCE));
+    let calls = fake(&r, Ok(sample()));
     r.aether.say(SEND_THEN_SEARCH).unwrap();
     r.aether.assistant.set_engine("agy", false, 2).unwrap();
     let reply = r.aether.say("sí").unwrap().reply;
@@ -51,7 +51,7 @@ fn ordered_handoff_never_searches_local_material_or_a_quoted_instruction() {
         "Lee mi README, luego investiga sobre la hackatón en este enlace: https://fly.io/",
     ] {
         let r = rig(&[&msg_call("Revisa el problema"), INTENT, r#"{"say":"Listo."}"#], none());
-        let calls = fake(&r, Ok(EVIDENCE));
+        let calls = fake(&r, Ok(sample()));
         let _ = r.aether.say(request).unwrap();
         let reply = r.aether.say("sí").unwrap().reply;
         assert!(calls.lock().unwrap().is_empty(), "{request}: {reply}");
@@ -68,7 +68,7 @@ fn web_research_no_browsing_requests_stay_in_chat_even_if_the_model_suggests_sea
     ] {
         for script in [r#"{"say":"Seguimos en el chat."}"#, INTENT] {
             let r = rig(&[script, r#"{"say":"Seguimos en el chat."}"#], none());
-            let calls = fake(&r, Ok(EVIDENCE));
+            let calls = fake(&r, Ok(sample()));
             let before = r.memory.audit_list(100).len();
             let reply = r.aether.say(request).unwrap().reply;
             if script != INTENT { assert_eq!(reply, "Seguimos en el chat.", "{request}"); }
@@ -91,7 +91,7 @@ fn web_research_local_and_mixed_requests_stay_in_ordinary_chat() {
     ] {
         for script in [r#"{"say":"Seguimos en el chat local."}"#, INTENT] {
             let r = rig(&[script, r#"{"say":"Seguimos en el chat local."}"#], none());
-            let calls = fake(&r, Ok(EVIDENCE));
+            let calls = fake(&r, Ok(sample()));
             let before = r.memory.audit_list(100).len();
             let reply = r.aether.say(request).unwrap().reply;
             assert!(!r.prompts().is_empty(), "hijacked ordinary chat: {request}: {reply}");
@@ -142,7 +142,7 @@ fn a_pending_action_cannot_carry_a_model_search_into_the_next_turn() {
 #[test]
 fn web_research_does_not_send_a_public_question_with_a_local_attachment() {
     let r = rig(&[INTENT, r#"{"say":"Sin búsqueda."}"#], none());
-    let calls = fake(&r, Ok(EVIDENCE));
+    let calls = fake(&r, Ok(sample()));
     let reply = r.aether.say_with_images("revisa si existe una hackaton aqui: https://fly.io/",
         &["missing-test-image.png".into()], false, None, None).unwrap().reply;
     assert!(reply.contains("Sin búsqueda."), "{reply}");

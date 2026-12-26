@@ -2,13 +2,12 @@
 use super::*;
 use super::web_research_tests::{fake, REQUEST};
 
-const EVIDENCE: &str = r#"{"evidence":[{"title":"Webb details first stars","url":"https://science.nasa.gov/webb/hebe/","source_passage":"Hebe existed 440 million years after the big bang.","publication_date":"2026-12-18","retrieval_date":"2026-12-21"}]}"#;
-
 fn answer_with(summary: &str) -> String {
     let r = rig(&[], none());
-    let mut evidence: serde_json::Value = serde_json::from_str(EVIDENCE).unwrap();
-    evidence["summary"] = summary.into();
-    fake(&r, Ok(&evidence.to_string()));
+    let evidence = crate::web_research::native_evidence(summary, vec![
+        ("Webb details first stars".into(), "https://science.nasa.gov/webb/hebe/".into()),
+    ], None).unwrap();
+    fake(&r, Ok(evidence));
     let reply = r.aether.say(REQUEST).unwrap().reply;
     assert!(r.prompts().is_empty());
     assert!(reply.contains("https://science.nasa.gov/webb/hebe/"), "{reply}");
@@ -53,7 +52,7 @@ fn web_research_answer_never_shows_a_call_or_a_page_on_a_verified_site() {
 fn a_completed_search_without_source_metadata_is_labeled_not_given_invented_sources() {
     let r = rig(&[], none());
     let data = crate::web_research::native_evidence("El eclipse será visible. [1](https://invented.example)", Vec::new(), None).unwrap();
-    fake(&r, Ok(&data));
+    fake(&r, Ok(data));
     let answer = r.aether.say(REQUEST).unwrap().reply;
     assert!(answer.contains("El eclipse será visible") && answer.contains("sin enlaces verificables"), "{answer}");
     assert!(!answer.contains("invented") && !answer.contains("https://"), "{answer}");

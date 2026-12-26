@@ -2,7 +2,7 @@
 //! words, never the local prompt, tool outputs, a model proposal or past turns.
 use super::*;
 use crate::assistant::engine::EngineSnapshot;
-use crate::web_research::{self, prose, NativeSearch};
+use crate::web_research::{self, prose, Citation, NativeAnswer, NativeSearch};
 use super::investigation_intent::fold as fold_ascii;
 
 // Audit kind and retired tool names. Neither is a model-callable tool.
@@ -264,23 +264,13 @@ pub(super) fn validate_query(query: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(serde::Deserialize)]
-struct Evidence { evidence: Vec<Citation>, summary: Option<String> }
-
-#[derive(serde::Deserialize)]
-struct Citation {
-    title: String,
-    url: String,
-}
-
-fn citation_line(row: &Citation) -> Option<String> {
-    // Rendering never turns model prose into a URL, even on a cited host.
-    if !web_research::citation_url(&row.url, "\0") { return None; }
+fn citation_line(row: &Citation) -> String {
+    // URLs come only from structured provider metadata. Make titles inert.
     let title: String = clean(&row.title, 160).chars().map(|c| {
         if c.is_alphanumeric() || " -–—,¿?¡!()'".contains(c) { c } else { ' ' }
     }).collect();
     let title = title.trim();
-    Some(if title.is_empty() { format!("- {}", row.url) } else { format!("- {title} — {}", row.url) })
+    if title.is_empty() { format!("- {}", row.url) } else { format!("- {title} — {}", row.url) }
 }
 
 /// A price, an amount or a range: 1,25 · 128K · 300/mes · 5-10.
@@ -346,19 +336,17 @@ fn plain_summary(raw: &str, hosts: &[String]) -> Option<String> {
     prose::clean(&text, hosts).filter(|text| !protocol::prints_calls(text))
 }
 
-fn render(data: &str, label: &str) -> Option<String> {
-    let response: Evidence = serde_json::from_str(data).ok()?;
-    let sources: Vec<_> = response.evidence.iter().filter_map(citation_line).take(web_research::MAX_RESULTS).collect();
-    let hosts: Vec<_> = response.evidence.iter().filter(|row| web_research::citation_url(&row.url, "\0"))
-        .filter_map(|row| prose::host(&row.url)).collect();
-    let summary = response.summary.as_deref().and_then(|text| plain_summary(text, &hosts));
-    if sources.is_empty() {
+fn render(answer: NativeAnswer, label: &str) -> Option<String> {
+    let hosts: Vec<_> = answer.sources.iter().filter_map(|row| prose::host(&row.url)).collect();
+    let summary = plain_summary(&answer.summary, &hosts);
+    if answer.sources.is_empty() {
         // Some versions of Codex emit a completed web_search item with the
         // query only. Show the answer, but never imply it came with citations.
         return Some(format!("{}\n\nBúsqueda de {label} sin enlaces verificables.", summary?));
     }
     let summary = summary.unwrap_or_else(|| "La búsqueda no devolvió un resumen que pueda mostrarte.".to_owned());
-    Some(format!("{summary}\n\nFuentes de {label}:\n{}", sources.join("\n")))
+    let sources: Vec<_> = answer.sources.iter().map(citation_line).collect();
+    Some(format!("{summary}\n\nFuentes de {label} (consulta: {}):\n{}", answer.retrieved, sources.join("\n")))
 }
 
 impl Aether {
@@ -427,7 +415,7 @@ impl Aether {
         if !web_research::active(&self.stop) || self.plan_mode() { return Err(CANCELLED.into()); }
         // Provider errors can contain raw HTTP/CLI diagnostics. Never echo them,
         // retry another engine or send the answer through the local tool loop.
-        result.ok().and_then(|data| render(&data, target.label)).ok_or_else(||
+        result.ok().and_then(|answer| render(answer, target.label)).ok_or_else(||
             format!("{} no pudo completar la búsqueda web. No se usó otro proveedor.", target.label))
     }
 

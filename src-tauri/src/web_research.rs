@@ -1,6 +1,5 @@
 //! Shared safety checks for model-hosted web search. No independent HTTP
 //! search client, credential source, query planner or fallback service.
-use serde::Serialize;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,7 +23,22 @@ pub(crate) const MAX_RESULTS: usize = 8;
 const MAX_URL_BYTES: usize = 2048;
 const MAX_TITLE_CHARS: usize = 160;
 
-type SearchCall = dyn Fn(&str, &AtomicBool) -> Result<String, String> + Send + Sync;
+/// Native answers are internal values, never a chat tool call or a JSON
+/// envelope that could be interpreted as another action.
+#[derive(Clone, Debug)]
+pub(crate) struct NativeAnswer {
+    pub(crate) summary: String,
+    pub(crate) sources: Vec<Citation>,
+    pub(crate) retrieved: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Citation {
+    pub(crate) title: String,
+    pub(crate) url: String,
+}
+
+type SearchCall = dyn Fn(&str, &AtomicBool) -> Result<NativeAnswer, String> + Send + Sync;
 
 /// Created from the selected provider without fetching a key or launching a process.
 #[derive(Clone)]
@@ -35,11 +49,11 @@ pub struct NativeSearch {
 }
 
 impl NativeSearch {
-    pub(crate) fn new(label: &'static str, destination: &'static str, call: impl Fn(&str, &AtomicBool) -> Result<String, String> + Send + Sync + 'static) -> Self {
+    pub(crate) fn new(label: &'static str, destination: &'static str, call: impl Fn(&str, &AtomicBool) -> Result<NativeAnswer, String> + Send + Sync + 'static) -> Self {
         Self { label, destination, call: Arc::new(call) }
     }
 
-    pub(crate) fn execute(&self, query: &str, stop: &AtomicBool) -> Result<String, String> {
+    pub(crate) fn execute(&self, query: &str, stop: &AtomicBool) -> Result<NativeAnswer, String> {
         validate_query(query)?;
         if !active(stop) { return Err("cancelled".into()); }
         (self.call)(query, stop)
@@ -52,11 +66,9 @@ pub(crate) fn active(stop: &AtomicBool) -> bool {
 
 /// Accept source metadata only from a search result block, never links in the model's answer.
 /// Native transports already return prose; do not send it to another provider for synthesis.
-pub(crate) fn native_evidence(summary: &str, sources: Vec<(String, String)>, key: Option<&str>) -> Result<String, String> {
-    let today = retrieval_date()?;
+pub(crate) fn native_evidence(summary: &str, sources: Vec<(String, String)>, key: Option<&str>) -> Result<NativeAnswer, String> {
     let secret = key.unwrap_or("\0");
-    let hosts: Vec<String> = sources.iter().filter(|(_, url)| citation_url(url, secret)).filter_map(|(_, url)| prose::host(url)).collect();
-    let mut evidence: Vec<Citation<'_>> = Vec::new();
+    let mut evidence: Vec<Citation> = Vec::new();
     for (title, url) in sources {
         if !citation_url(&url, secret) || title.contains(secret) { continue; }
         let title = source_text(&title, MAX_TITLE_CHARS);
@@ -65,18 +77,12 @@ pub(crate) fn native_evidence(summary: &str, sources: Vec<(String, String)>, key
         if let Some(row) = evidence.iter_mut().find(|row| row.url == url) {
             if row.title.is_empty() { row.title = title; }
         } else if evidence.len() < MAX_RESULTS {
-            evidence.push(Citation { title, url, retrieval_date: &today });
+            evidence.push(Citation { title, url });
         }
     }
+    let hosts: Vec<_> = evidence.iter().filter_map(|row| prose::host(&row.url)).collect();
     let summary = if summary.contains(secret) { String::new() } else { prose::clean(summary, &hosts).unwrap_or_default() };
-    Ok(serde_json::json!({ "summary": summary, "evidence": evidence }).to_string())
-}
-
-#[derive(Serialize)]
-struct Citation<'a> {
-    title: String,
-    url: String,
-    retrieval_date: &'a str,
+    Ok(NativeAnswer { summary, sources: evidence, retrieved: retrieval_date()? })
 }
 
 fn private_suffix(suffix: &str) -> bool {

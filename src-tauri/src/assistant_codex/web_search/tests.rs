@@ -42,8 +42,8 @@ fn completed_web_search_accepts_structured_result_metadata_only() {
     assert_eq!(parsed.summary, "Marte tiene una atmósfera tenue. Visita https://invented.example/");
     assert_eq!(parsed.sources, vec![("NASA Mars".to_owned(), "https://science.nasa.gov/mars/".to_owned())]);
     let evidence = web_research::native_evidence(&parsed.summary, parsed.sources, None).unwrap();
-    assert!(evidence.contains("science.nasa.gov/mars"));
-    assert!(!evidence.contains("invented.example"));
+    assert_eq!(evidence.sources[0].url, "https://science.nasa.gov/mars/");
+    assert!(!evidence.summary.contains("invented.example"));
 }
 
 #[test]

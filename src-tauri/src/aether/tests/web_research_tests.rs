@@ -2,13 +2,19 @@
 //! and native public requests have separate recorders.
 use super::*;
 use crate::assistant::api::Engine;
+use crate::web_research::{native_evidence, NativeAnswer};
 
 pub(super) const REQUEST: &str = "Investiga el calendario de eclipses";
-pub(super) const EVIDENCE: &str = r#"{"summary":"El próximo eclipse será visible en Chile.","evidence":[{"title":"NASA Eclipse Calendar","url":"https://science.nasa.gov/eclipses/","publication_date":"2026-12-01","retrieval_date":"2027-01-02"}]}"#;
+
+pub(super) fn sample() -> NativeAnswer {
+    native_evidence("El próximo eclipse será visible en Chile.", vec![
+        ("NASA Eclipse Calendar".into(), "https://science.nasa.gov/eclipses/".into()),
+    ], None).unwrap()
+}
 
 struct SearchProvider {
     calls: Arc<Mutex<Vec<String>>>,
-    result: Result<String, String>,
+    result: Result<NativeAnswer, String>,
     ordinary: Arc<Seq>,
 }
 
@@ -28,15 +34,15 @@ impl Provider for SearchProvider {
     }
 }
 
-fn provider(r: &Rig, result: Result<&str, &str>) -> Arc<SearchProvider> {
+fn provider(r: &Rig, result: Result<NativeAnswer, &str>) -> Arc<SearchProvider> {
     Arc::new(SearchProvider {
         calls: Arc::new(Mutex::new(Vec::new())),
-        result: result.map(str::to_owned).map_err(str::to_owned),
+        result: result.map_err(str::to_owned),
         ordinary: r.seq.clone(),
     })
 }
 
-pub(super) fn fake(r: &Rig, result: Result<&str, &str>) -> Arc<Mutex<Vec<String>>> {
+pub(super) fn fake(r: &Rig, result: Result<NativeAnswer, &str>) -> Arc<Mutex<Vec<String>>> {
     let selected = provider(r, result);
     r.aether.assistant.set_claude(selected.clone());
     r.aether.assistant.set_engine("claude", true, 1).unwrap();
@@ -46,7 +52,7 @@ pub(super) fn fake(r: &Rig, result: Result<&str, &str>) -> Arc<Mutex<Vec<String>
 #[test]
 fn native_search_answers_in_one_turn_without_a_card_or_another_model() {
     let r = rig(&[], none());
-    let calls = fake(&r, Ok(EVIDENCE));
+    let calls = fake(&r, Ok(sample()));
     let reply = r.aether.say(REQUEST).unwrap().reply;
     assert!(reply.contains("El próximo eclipse") && reply.contains("Claude Code"), "{reply}");
     assert!(reply.contains("NASA Eclipse Calendar") && reply.contains("https://science.nasa.gov/eclipses/"), "{reply}");
@@ -66,8 +72,8 @@ fn native_search_answers_in_one_turn_without_a_card_or_another_model() {
 fn native_search_respects_the_selected_direct_api_even_when_another_provider_is_named() {
     for api in [Engine::Anthropic, Engine::OpenAi] {
         let r = rig(&[], none());
-        let other = fake(&r, Ok(EVIDENCE));
-        let selected = provider(&r, Ok(EVIDENCE));
+        let other = fake(&r, Ok(sample()));
+        let selected = provider(&r, Ok(sample()));
         r.aether.assistant.set_api(api, selected.clone());
         r.aether.assistant.set_engine(api.id(), false, 1).unwrap();
         let request = "Investiga con Claude Code sobre el calendario de eclipses";
@@ -82,7 +88,7 @@ fn native_search_respects_the_selected_direct_api_even_when_another_provider_is_
 #[test]
 fn an_unsupported_engine_never_uses_a_different_provider_or_simulates_a_search() {
     let r = rig(&[], none());
-    let other = provider(&r, Ok(EVIDENCE));
+    let other = provider(&r, Ok(sample()));
     r.aether.assistant.set_api(Engine::OpenAi, other.clone());
     r.aether.assistant.set_engine("agy", true, 1).unwrap();
     let reply = r.aether.say("Investiga con OpenAI API sobre eclipses").unwrap().reply;
@@ -94,7 +100,7 @@ fn an_unsupported_engine_never_uses_a_different_provider_or_simulates_a_search()
 
 #[test]
 fn a_failed_native_search_does_not_retry_expose_diagnostics_or_fall_back() {
-    for failure in [Err("sensitive-marker"), Ok("not JSON: sensitive-marker"), Ok(r#"{"evidence":[]}"#)] {
+    for failure in [Err("sensitive-marker"), Ok(native_evidence("", Vec::new(), None).unwrap())] {
         let r = rig(&[], none());
         let calls = fake(&r, failure);
         let reply = r.aether.say(REQUEST).unwrap().reply;
@@ -117,7 +123,7 @@ fn web_research_offline_never_opens_a_card_or_sends_a_query() {
         return;
     }
     let r = rig(&[], none());
-    let calls = fake(&r, Ok(EVIDENCE));
+    let calls = fake(&r, Ok(sample()));
     let reply = r.aether.say(REQUEST).unwrap().reply;
     assert!(reply.contains("sin conexión"), "{reply}");
     let task = "Busca en internet el calendario de eclipses";

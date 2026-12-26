@@ -1,7 +1,7 @@
 //! The model gets the standalone public question, not an Aether-generated
 //! keyword query, a local chat prompt or an assistant-authored continuation.
 use super::*;
-use super::web_research_tests::{fake, EVIDENCE, REQUEST};
+use super::web_research_tests::{fake, sample, REQUEST};
 
 #[test]
 fn native_search_accepts_natural_public_requests_without_a_fixed_command() {
@@ -32,7 +32,7 @@ fn native_search_accepts_natural_public_requests_without_a_fixed_command() {
         "Research the history of Mount Everest",
     ] {
         let r = rig(&[], none());
-        let calls = fake(&r, Ok(EVIDENCE));
+        let calls = fake(&r, Ok(sample()));
         let reply = r.aether.say(request).unwrap().reply;
         assert!(reply.contains("El próximo eclipse"), "{request}: {reply}");
         assert_eq!(calls.lock().unwrap().as_slice(), [request]);
@@ -50,7 +50,7 @@ fn a_public_link_contributes_only_its_checked_host_and_optional_slug() {
         ("https://fly.io/hackmas/", "fly.io hackmas"),
     ] {
         let r = rig(&[], none());
-        let calls = fake(&r, Ok(EVIDENCE));
+        let calls = fake(&r, Ok(sample()));
         let reply = r.aether.say(request).unwrap().reply;
         assert!(reply.contains("El próximo eclipse"), "{request}: {reply}");
         let calls = calls.lock().unwrap();
@@ -143,7 +143,7 @@ fn an_unsafe_public_destination_is_not_sent_to_the_ordinary_model_as_a_fallback(
         "Busca en la web sk-synthetic-marker-123456789",
     ] {
         let r = rig(&[], none());
-        let calls = fake(&r, Ok(EVIDENCE));
+        let calls = fake(&r, Ok(sample()));
         let reply = r.aether.say(request).unwrap().reply;
         assert!(reply.contains("tema público") && !reply.contains("synthetic-marker"), "{reply}");
         assert!(r.prompts().is_empty() && calls.lock().unwrap().is_empty());
@@ -154,7 +154,7 @@ fn an_unsafe_public_destination_is_not_sent_to_the_ordinary_model_as_a_fallback(
 #[test]
 fn native_search_sends_no_history_suggestions_or_local_context() {
     let r = rig(&[r#"{"say":"assistant-marker. ¿Lo busco en la web?"}"#], none());
-    let calls = fake(&r, Ok(EVIDENCE));
+    let calls = fake(&r, Ok(sample()));
     r.aether.say("Hola, user-marker").unwrap();
     r.aether.say("sí").unwrap();
     assert!(calls.lock().unwrap().is_empty());
@@ -167,7 +167,7 @@ fn native_search_sends_no_history_suggestions_or_local_context() {
 fn a_reference_with_no_public_topic_is_not_resolved_from_private_history() {
     for reference in ["búscalo", "búscalo en internet", "busca eso en la web", "look it up"] {
         let r = rig(&[r#"{"say":"assistant-marker"}"#], none());
-        let calls = fake(&r, Ok(EVIDENCE));
+        let calls = fake(&r, Ok(sample()));
         r.aether.say("Revisa mi proyecto private-marker").unwrap();
         let reply = r.aether.say(reference).unwrap().reply;
         assert!(reply.contains("tema público"), "{reference}: {reply}");
@@ -178,7 +178,7 @@ fn a_reference_with_no_public_topic_is_not_resolved_from_private_history() {
 #[test]
 fn voice_plan_and_selected_agent_context_cannot_trigger_public_search() {
     let r = rig(&[r#"{"say":"Respuesta local."}"#], none());
-    let calls = fake(&r, Ok(EVIDENCE));
+    let calls = fake(&r, Ok(sample()));
     r.aether.say_with(REQUEST, true).unwrap();
     r.aether.say_scoped("¿Quién es Jane Goodall?", false, Some("radar-1")).unwrap();
     r.aether.set_plan_mode(true);

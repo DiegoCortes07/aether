@@ -363,7 +363,7 @@ fn ambiguous_compound_and_continuation_turns_keep_the_regular_route() {
 #[test]
 fn a_question_in_place_of_an_action_approval_is_not_a_standalone_lookup() {
     let (r, _) = fixture();
-    let calls = web_research_tests::fake(&r, Ok(web_research_tests::EVIDENCE));
+    let calls = web_research_tests::fake(&r, Ok(web_research_tests::sample()));
     r.seq.replies.lock().unwrap().push_front(msg_call("pasa los tests"));
     r.aether.say("Pide al agente que pase los tests").unwrap();
     assert!(r.aether.question_expires().is_some());

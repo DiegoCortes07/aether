@@ -24,7 +24,7 @@ pub(super) fn capability(provider: &OpenAiProvider) -> NativeSearch {
     NativeSearch::new("OpenAI Codex", "Codex CLI · búsqueda web", move |query, stop| run(&snapshot, query, stop))
 }
 
-fn run(provider: &OpenAiProvider, query: &str, stop: &AtomicBool) -> Result<String, String> {
+fn run(provider: &OpenAiProvider, query: &str, stop: &AtomicBool) -> Result<web_research::NativeAnswer, String> {
     if !web_research::active(stop) { return Err("cancelled".into()); }
     std::fs::create_dir_all(&provider.workspace).map_err(|_| ERROR)?;
     let mut command = provider.isolated_command(true);

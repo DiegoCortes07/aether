@@ -160,7 +160,8 @@ fn only_a_native_public_search_enables_live_web_on_the_isolated_command() {
     assert!(!seen.exists());
 
     let result = lookup.execute("Venus", &AtomicBool::new(false)).unwrap();
-    assert!(result.contains("science.nasa.gov/venus") && result.contains("atmósfera densa"));
+    assert!(result.sources[0].url.contains("science.nasa.gov/venus"));
+    assert!(result.summary.contains("atmósfera densa"));
     let request: Value = serde_json::from_slice(&std::fs::read(seen).unwrap()).unwrap();
     let mut expected = expected_argv(folder.to_str().unwrap(), Some("test-model"));
     let mode = expected.iter().position(|arg| arg == "web_search=disabled").unwrap();

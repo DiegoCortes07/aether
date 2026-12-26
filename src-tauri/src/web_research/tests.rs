@@ -1,16 +1,15 @@
 use super::*;
-use serde_json::Value;
 
 #[test]
 fn native_answers_keep_their_words_and_lose_every_address_of_their_own() {
     let sources = vec![("Webb".to_owned(), "https://science.nasa.gov/webb/".to_owned())];
     let answer = format!("## Hallazgo\nEl telescopio midió **440 millones** de años ([nasa](https://invented.example/a)). {}", "Dato con cifra 12,5. ".repeat(300));
-    let rows: Value = serde_json::from_str(&native_evidence(&answer, sources.clone(), None).unwrap()).unwrap();
-    let summary = rows["summary"].as_str().unwrap();
+    let rows = native_evidence(&answer, sources.clone(), None).unwrap();
+    let summary = &rows.summary;
     assert!(summary.starts_with("### Hallazgo\nEl telescopio midió 440 millones de años") && summary.len() > 4_000, "{summary}");
-    assert!(!rows.to_string().contains("invented"));
-    let leaked: Value = serde_json::from_str(&native_evidence("La clave es synthetic-key-1.", sources, Some("synthetic-key-1")).unwrap()).unwrap();
-    assert_eq!(leaked["summary"], "");
+    assert!(!format!("{rows:?}").contains("invented"));
+    let leaked = native_evidence("La clave es synthetic-key-1.", sources, Some("synthetic-key-1")).unwrap();
+    assert!(leaked.summary.is_empty());
 }
 
 #[test]
@@ -37,10 +36,16 @@ fn refuses_private_or_invalid_queries_before_entering_a_native_provider() {
 
 #[test]
 fn public_queries_reach_the_selected_capability_byte_for_byte() {
-    let search = NativeSearch::new("Test", "web", |query, _| Ok(query.to_owned()));
+    let long = "é ".repeat(120);
     for query in ["Node.js vs. Next.js  para aplicaciones Vue.js: rendimiento",
-        "diferencia entre claves API y OAuth", "solar energy in Asia", "é ".repeat(120).trim_end()] {
-        assert_eq!(search.execute(query, &AtomicBool::new(false)).unwrap(), query);
+        "diferencia entre claves API y OAuth", "solar energy in Asia", long.trim_end()] {
+        let expected = query.to_owned();
+        let search = NativeSearch::new("Test", "web", move |actual, _| {
+            assert_eq!(actual, expected);
+            native_evidence("Respuesta.", Vec::new(), None)
+        });
+        let result = search.execute(query, &AtomicBool::new(false)).unwrap();
+        assert_eq!(result.summary, "Respuesta.");
     }
 }
 
@@ -56,18 +61,16 @@ fn discards_unsafe_citations_and_bounds_native_source_fields() {
         "https://example.org/synthetic-fixture-key", "https://example.org/%73ynthetic-fixture-key",
     ].into_iter().map(|url| ("title".to_owned(), url.to_owned())).collect();
     sources.push((KEY.to_owned(), "https://example.org/key".to_owned()));
-    let unsafe_only: Value = serde_json::from_str(&native_evidence("", sources.clone(), Some(KEY)).unwrap()).unwrap();
-    assert!(unsafe_only["evidence"].as_array().unwrap().is_empty());
+    let unsafe_only = native_evidence("", sources.clone(), Some(KEY)).unwrap();
+    assert!(unsafe_only.sources.is_empty());
     for n in 0..=MAX_RESULTS {
         sources.push(("é".repeat(500), format!("https://example.org/article/{n}")));
     }
     let result = native_evidence("Resumen.", sources, Some(KEY)).unwrap();
-    assert!(!result.contains(KEY));
-    let value: Value = serde_json::from_str(&result).unwrap();
-    let evidence = value["evidence"].as_array().unwrap();
-    assert_eq!(evidence.len(), MAX_RESULTS);
-    assert_eq!(evidence[0]["url"], "https://example.org/article/0");
-    assert_eq!(evidence[0]["title"].as_str().unwrap().chars().count(), MAX_TITLE_CHARS);
+    assert!(!format!("{result:?}").contains(KEY));
+    assert_eq!(result.sources.len(), MAX_RESULTS);
+    assert_eq!(result.sources[0].url, "https://example.org/article/0");
+    assert_eq!(result.sources[0].title.chars().count(), MAX_TITLE_CHARS);
 }
 
 #[test]
