@@ -356,7 +356,8 @@ fn a_task_cut_because_the_control_closed_still_leaves_what_it_did() {
     assert!(b.aether().pilot_command("off").is_some() && !b.aether().pilot_live());
     let over = Mutex::new(Vec::new());
     until("it is told", || { lock(&over).extend(b.aether().pilot_take_over()); !lock(&over).is_empty() });
-    assert_eq!((lock(&over).len(), lock(&over)[0].trail.acts), (1, 1));
+    let over = over.into_inner().unwrap();
+    assert_eq!((over.len(), over[0].trail.acts), (1, 1));
 }
 
 #[test]

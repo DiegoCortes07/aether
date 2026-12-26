@@ -5836,6 +5836,8 @@ fn a_card_whose_result_was_told_never_keeps_the_last_thing_its_agent_did() {
         session_event(&r, Kind::ToolEnd, |e| (e.tool, e.status, e.call_id) = (Some("Bash".into()), Some(Status::Ok), Some("cargo test".into())));
         std::thread::sleep(Duration::from_millis(5));
         session_event(&r, Kind::TurnEnd, |_| {});
+        // Its screen moves for a few more looks: a silence with no work seen before it is no end.
+        std::thread::sleep(Duration::from_millis(150));
         r.host.idle.store(5_000, Ordering::SeqCst);
         assert!(doing(&|now| now.is_none()), "its result: {ending}: {last:?}");
         // The user gives it more work in the same terminal, and it never gets to finish it.
