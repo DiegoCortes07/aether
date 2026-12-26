@@ -24,7 +24,7 @@ La **barra de Aether** sobre el escritorio dice la acción de cada momento. El c
 
 - **✓** se hizo y **✕** no se pudo. Dice en qué programa, nunca qué texto escribió ni el título de la ventana.
 - **◆** significa que espera: tu respuesta, que sueltes el ratón o que le digas «sigue».
-- Al terminar queda una línea, `12 acciones en tu computador · 34,2 s`, y debajo su respuesta. Con el control aún abierto, `/computer` muestra las últimas acciones.
+- Al terminar queda una línea, `12 acciones en tu computador · 34,2 s`, y debajo su respuesta. Si cierras el control a medias, queda solo la línea. Con el control aún abierto, `/computer` muestra las últimas acciones.
 
 Estas filas cambian cuando el modelo vuelve a mirar la pantalla, no durante cada acción. Tampoco tienen animación ni segundos: si la terminal está a la vista, Aether tomaría ese movimiento por un efecto de lo que hizo.
 

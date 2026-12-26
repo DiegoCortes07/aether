@@ -58,6 +58,8 @@ pub(in crate::aether) struct State {
     live: Mutex<Option<Arc<Session>>>,
     /// The session that is still opening, so that a stop reaches it too.
     opening: Mutex<Option<Arc<Bell>>>,
+    /// The tasks that ended and the chat did not say yet: one that was cut because its session closed is among them.
+    over: Arc<Mutex<Vec<Over>>>,
     start: Mutex<Option<Start>>,
     /// The last message the user did not want for the desktop. Sent again, it is for the chat.
     declined: Mutex<Option<String>>,
@@ -300,7 +302,7 @@ impl Aether {
                 }
                 // Without a model that sees, the desktop is for other agents and the chat goes on being the chat.
                 let direct = request.goal.is_none() && brain.is_ok();
-                let session = Session::new(bell, body, brain.ok(), Duration::from_secs(u64::from(request.minutes) * 60), direct, notifier(engine.clone()), ledger);
+                let session = Session::new(bell, body, brain.ok(), Duration::from_secs(u64::from(request.minutes) * 60), direct, notifier(engine.clone()), ledger, state.over.clone());
                 *lock(&state.live) = Some(session.clone());
                 session
             };
@@ -390,7 +392,7 @@ impl Aether {
     /// The user's task on the desktop, for the rows the chat shows while it lasts.
     pub(crate) fn pilot_progress(&self) -> Option<Progress> { self.pilot.live()?.progress() }
     /// The tasks that ended since the last time, for the line each one leaves in the chat.
-    pub(crate) fn pilot_take_over(&self) -> Vec<Over> { self.pilot.live().map(|s| s.take_over()).unwrap_or_default() }
+    pub(crate) fn pilot_take_over(&self) -> Vec<Over> { std::mem::take(&mut *lock(&self.pilot.over)) }
 
     /// The tool of the chat's model, only while it can work: a model that sees is ready, the user is not in plan mode, and the
     /// desktop is not already busy.

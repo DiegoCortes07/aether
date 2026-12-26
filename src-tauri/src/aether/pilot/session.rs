@@ -140,8 +140,6 @@ struct View {
     began: Instant,
     /// The same, as it was when the model was last asked for the next step (`Session::progress`).
     told: Trail,
-    /// The tasks that ended and the chat did not say yet.
-    over: Vec<Over>,
     /// Waiting for the user: a question, or their key for something delicate.
     asking: bool,
     /// What it waits for is whether another agent may come in.
@@ -175,6 +173,8 @@ pub(crate) struct Session {
     /// The last thing asked was said, not typed.
     aloud: AtomicBool,
     view: Mutex<View>,
+    /// The tasks that ended and the chat did not say yet. It reads them once the session closed too.
+    over: Arc<Mutex<Vec<Over>>>,
     notify: Notify,
     ledger: Option<mpsc::Sender<AuditEntry>>,
     /// To hand itself to the thread of a task.
@@ -182,10 +182,11 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(super) fn new(bell: Arc<Bell>, body: Box<dyn Body>, brain: Option<Arc<dyn Brain>>, life: Duration, direct: bool, notify: Notify, ledger: Option<mpsc::Sender<AuditEntry>>) -> Arc<Self> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(bell: Arc<Bell>, body: Box<dyn Body>, brain: Option<Arc<dyn Brain>>, life: Duration, direct: bool, notify: Notify, ledger: Option<mpsc::Sender<AuditEntry>>, over: Arc<Mutex<Vec<Over>>>) -> Arc<Self> {
         let now = Instant::now();
-        let view = View { busy: None, trail: Trail::default(), began: now, told: Trail::default(), over: Vec::new(), asking: false, entering: false, guest: None, held: false, used: now, last: VecDeque::new(), before: VecDeque::new(), first_line: Vec::new(), voice: false, speech: Vec::new() };
-        let session = Arc::new(Self { bell, body, brain, until: Mutex::new(now + life), direct: AtomicBool::new(direct), aloud: AtomicBool::new(false), view: Mutex::new(view), notify, ledger, me: OnceLock::new() });
+        let view = View { busy: None, trail: Trail::default(), began: now, told: Trail::default(), asking: false, entering: false, guest: None, held: false, used: now, last: VecDeque::new(), before: VecDeque::new(), first_line: Vec::new(), voice: false, speech: Vec::new() };
+        let session = Arc::new(Self { bell, body, brain, until: Mutex::new(now + life), direct: AtomicBool::new(direct), aloud: AtomicBool::new(false), view: Mutex::new(view), over, notify, ledger, me: OnceLock::new() });
         let _ = session.me.set(Arc::downgrade(&session));
         session.body.hud(&Hud::Idle);
         session
@@ -217,7 +218,8 @@ impl Session {
     }
 
     /// The tasks that did something and ended since the last time it was asked.
-    pub(super) fn take_over(&self) -> Vec<Over> { std::mem::take(&mut self.view().over) }
+    #[cfg(test)]
+    pub(super) fn take_over(&self) -> Vec<Over> { std::mem::take(&mut *super::lock(&self.over)) }
 
     pub(super) fn working(&self) -> bool { self.view().busy.is_some() }
     /// Whether what the user says now is for the desktop.
@@ -361,7 +363,7 @@ impl Session {
                 v.used = Instant::now();
                 if v.trail.acts > 0 {
                     let over = Over { trail: std::mem::take(&mut v.trail), took: v.began.elapsed() };
-                    v.over.push(over);
+                    super::lock(&self.over).push(over);
                 }
                 let words = self.control().take_words();
                 if words.is_empty() || self.control().stopped().is_some() { v.busy = None; None } else {

@@ -76,7 +76,7 @@ type Said = Arc<Mutex<Vec<String>>>;
 fn session(fake: Fake, brain: Option<Arc<dyn Brain>>, ledger: Option<mpsc::Sender<crate::persistence::AuditEntry>>) -> (Arc<Session>, Said) {
     let said = Said::default();
     let sink = said.clone();
-    (Session::new(Arc::new(Bell::default()), Box::new(fake), brain, Duration::from_secs(60), true, Box::new(move |t: &str| lock(&sink).push(t.into())), ledger), said)
+    (Session::new(Arc::new(Bell::default()), Box::new(fake), brain, Duration::from_secs(60), true, Box::new(move |t: &str| lock(&sink).push(t.into())), ledger, Arc::default()), said)
 }
 
 pub(super) fn open_fake(fake: Fake) -> (Arc<Session>, Said) { session(fake, None, None) }
@@ -346,6 +346,17 @@ pub(crate) fn at_work(aether: &Aether, goal: &str, replies: &[&'static str]) {
     *lock(&aether.pilot.brain) = Some(script.clone());
     assert_eq!(aether.pilot_command(goal).as_deref(), Some(OPENING));
     until("the model thinks", || lock(&script.asked).len() > replies.len());
+}
+
+#[test]
+fn a_task_cut_because_the_control_closed_still_leaves_what_it_did() {
+    let b = build(vec![], AutonomySettings::default());
+    at_work(b.aether(), "escribe la clave-secreta en el bloc", &["click 500 500\n"]);
+    assert!(b.aether().pilot_take_over().is_empty(), "it goes on");
+    assert!(b.aether().pilot_command("off").is_some() && !b.aether().pilot_live());
+    let over = Mutex::new(Vec::new());
+    until("it is told", || { lock(&over).extend(b.aether().pilot_take_over()); !lock(&over).is_empty() });
+    assert_eq!((lock(&over).len(), lock(&over)[0].trail.acts), (1, 1));
 }
 
 #[test]
