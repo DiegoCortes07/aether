@@ -606,6 +606,60 @@ fn finished_and_recent_sections_use_real_rows_and_stable_fold_ids() {
     assert!(folded.iter().any(TreeLine::is_project_header), "project attribution stays distinct from sub-sections");
 }
 
+/// The list of the designs: two rows for who works, waits or finished, one row of icons for all the ones that rest.
+#[test]
+fn the_designs_list_gives_two_rows_to_who_is_at_something_and_an_icon_to_who_rests() {
+    crate::tui::interface::set(crate::tui::interface::Interface::Rail);
+    let mut finished = nicked(row("e", 0, "opencode", "aether", "idle", 1), Some("sprites"), None);
+    finished.done = true;
+    let fleet = [
+        nicked(row("w", 0, "claude", "aether", "working", 2), Some("migrar"), Some("Bash")),
+        nicked(row("m", 0, "codex", "aether", "working", 3), Some("paleta"), None),
+        nicked(row("j", 0, "claude", "aether", "idle", 900), Some("temas"), None),
+        finished,
+        row("r1", 0, "agy", "aether", "idle", 900),
+        row("r2", 0, "deepseek", "aether", "idle", 900),
+    ];
+    let lines = tree(&fleet, &HashSet::new());
+    let stages = [("m".to_owned(), Stage { reached: 3, all: 5 }), ("j".to_owned(), Stage { reached: 5, all: 5 })];
+    let list = brief(&lines, None, &stages, 30, true);
+    let rows = drawn(&list, 30);
+    let under = |name: &str| rows[rows.iter().position(|row| row.contains(name)).unwrap_or_else(|| panic!("{name} in {rows:#?}")) + 1].clone();
+    assert!(under("migrar").contains("trabajando · Bash"), "{rows:#?}");
+    assert!(under("paleta").contains(&"━".repeat(12)), "a mission shows its stages: {rows:#?}");
+    assert!(under("temas").contains("Listo para unir"), "{rows:#?}");
+    assert!(under("sprites").contains("Terminó"), "{rows:#?}");
+    assert!(under("2 en reposo").contains(theme::identity("agy").icon), "{rows:#?}");
+    assert!(!rows.iter().any(|row| row.contains("migrar") && row.contains("claude")), "one name each: {rows:#?}");
+    // The cursor on a resting session names it in place of the count, on the row over its icon.
+    let calm = line_id(&lines, "r1");
+    let list = brief(&lines, Some(calm), &stages, 30, true);
+    let rows = drawn(&list, 30);
+    assert!(!rows.iter().any(|row| row.contains("en reposo")), "{rows:#?}");
+    assert_eq!(list.selected.as_ref().map(ExactSizeIterator::len), Some(2), "{rows:#?}");
+}
+
+#[test]
+fn every_line_of_the_designs_list_is_on_it_once_and_nothing_overlaps_at_any_width() {
+    let lines = rail_lines();
+    let stages = [("c".to_owned(), Stage { reached: 2, all: 5 })];
+    for (width, airy) in (16..60).flat_map(|width| [(width, true), (width, false)]) {
+        for selected in std::iter::once(None).chain((0..lines.len()).map(Some)) {
+            let list = brief(&lines, selected, &stages, width, airy);
+            let mut taken = HashSet::new();
+            for mark in &list.marks {
+                let cells = mark.width();
+                assert!(mark.x + cells <= width && mark.y < list.height, "{width} {selected:?}: {}", text(mark));
+                for x in mark.x..mark.x + cells { assert!(taken.insert((x, mark.y)), "{width} {selected:?}: two marks on ({x}, {})", mark.y); }
+            }
+            for (at, line) in lines.iter().enumerate().filter(|(_, line)| matches!(line, TreeLine::Session { row, .. } if row.depth == 0)) {
+                assert!(list.marks.iter().any(|mark| mark.line == Some(at)), "{width} {selected:?}: no row for {}", line.id());
+            }
+            assert_eq!(list.selected.is_some(), selected.is_some(), "{width} {selected:?}");
+        }
+    }
+}
+
 /// The three-line card keeps the observed mission title, semantic state and current tool at the rail's 24 cells.
 #[test]
 fn the_rail_cards_show_observed_titles_state_and_tool_activity() {

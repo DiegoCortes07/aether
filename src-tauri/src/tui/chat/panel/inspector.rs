@@ -24,6 +24,27 @@ impl Panel {
         cards.next().is_none().then_some(first)
     }
 
+    /// How far each mission in the conversation has come, by the terminal it runs in: only where exactly one mission
+    /// is linked to that terminal, as `mission_for_host`.
+    pub(in crate::tui) fn mission_stages(&self) -> Vec<(String, crate::tui::roster::Stage)> {
+        use crate::aether::mission_card::Phase;
+        self.log.entries.iter().filter_map(|entry| match entry {
+            Entry::MissionCard(card) => self.mission_for_host(&card.hosted),
+            _ => None,
+        }).map(|card| (card.hosted.clone(), crate::tui::roster::Stage { reached: card.phase as u8 + 1, all: Phase::Ready as u8 + 1 })).collect()
+    }
+
+    /// The steps of the plan in course that are done, of all of them: what the pinned rows of the chat list. `None`
+    /// while nothing runs or there is no plan.
+    pub(in crate::tui) fn plan_steps(&self) -> Option<(usize, usize)> {
+        use crate::aether::agent_integration::Stage;
+        if let Some(steps) = self.integration_progress.as_ref().filter(|steps| !steps.is_empty()) {
+            return Some((steps.iter().filter(|step| matches!(step.stage, Stage::Done | Stage::Partial | Stage::Failed | Stage::Skipped)).count(), steps.len()));
+        }
+        if !(self.busy() || self.asking()) { return None; }
+        self.log.progress_plan().map(|plan| plan.gone()).filter(|(_, all)| *all > 1)
+    }
+
     pub(in crate::tui) fn question_host_at(&self, row: usize) -> Option<String> {
         let n = self.rendered_rows().len();
         let cached = self.rendered.borrow();

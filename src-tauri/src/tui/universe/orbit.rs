@@ -128,6 +128,13 @@ impl Leg {
         self.gone + self.since.zip(frame).map_or(0, |(since, now)| now.saturating_sub(since))
     }
 
+    /// How far round it is at `frame`, from 0 to 1: from the top, clockwise. Between two pixels of the path too, for a
+    /// larger orbit than this one (`designs`).
+    pub(in crate::tui) fn turn(self, frame: Option<u64>) -> f64 {
+        let len = path().len() as f64;
+        ((self.home as f64 + self.frames(frame) as f64 / FRAMES_PER_STEP as f64) / len).fract()
+    }
+
     /// The pixel of the path it is on at `frame`.
     pub(in crate::tui) fn place(self, frame: Option<u64>) -> usize {
         let len = path().len() as u64;

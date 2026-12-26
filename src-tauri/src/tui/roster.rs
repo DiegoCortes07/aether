@@ -794,6 +794,198 @@ fn pane(spans: Vec<Span<'static>>, selected: bool, width: usize) -> Vec<Span<'st
     out
 }
 
+/// The row of a sub-agent under its session on the rail: its branch, its role and what it does, and its dot at the right.
+fn rail_kid(kid: &RadarRow, last: bool, picked: bool, width: usize) -> Vec<Span<'static>> {
+    let branch = alert_colour(kid.state).map_or(quiet(picked), |colour| Style::new().fg(colour));
+    let text = if kid.state == "idle" && !picked { quiet(picked) } else { Style::new().fg(if picked { theme::TEXT } else { theme::NEUTRAL }) };
+    let indent = 2 * kid.depth;
+    let room = width.saturating_sub(2 + indent + 2 + GAP + 1 + END);
+    let label = format!("{} · {}", kid.role.as_deref().unwrap_or(NO_ROLE), kid.word);
+    let left = vec![gutter(picked), blank(indent), Span::styled(if last { "└ " } else { "├ " }, branch), Span::styled(cut(&label, room), text)];
+    pane(joined(left, vec![dot(kid), blank(END)], width, false), picked, width)
+}
+
+// ---------- The list of the designs ----------
+
+/// How far the mission of a session has come: the stages it has reached, of all the ones a mission goes through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Stage {
+    pub(super) reached: u8,
+    pub(super) all: u8,
+}
+
+impl Stage {
+    /// The last stage: its branch waits to be joined.
+    fn ready(self) -> bool {
+        self.reached >= self.all
+    }
+
+    pub(super) fn share(self) -> f64 {
+        f64::from(self.reached) / f64::from(self.all.max(1))
+    }
+}
+
+/// What a design says a root session does. Only what was observed: a session with no mission linked to it has no stage,
+/// so it gets its state in words and never a bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Telling {
+    /// It needs the user, or it failed: the word and its colour, one of the theme's constants.
+    Alert(&'static str, Color),
+    /// It works on a mission.
+    Mission(Stage),
+    /// It works: what it is doing, in a word or two.
+    Working(String),
+    /// It finished.
+    Done(&'static str),
+    /// It rests.
+    Resting,
+}
+
+pub(super) fn telling(row: &RadarRow, stage: Option<Stage>) -> Telling {
+    if let Some(colour) = alert_colour(row.state) { return Telling::Alert(word(row.state), colour); }
+    let works = doing(row) == Doing::Working && !row.done;
+    match stage {
+        Some(stage) if stage.ready() && !works => Telling::Done("Listo para unir"),
+        Some(stage) if works => Telling::Mission(stage),
+        _ if row.done => Telling::Done("Terminó"),
+        _ if works => Telling::Working(match row.tool.as_deref() {
+            Some(tool) => format!("{} · {}", word(row.state), clean(tool, MAX_FIELD)),
+            None => word(row.state).to_owned(),
+        }),
+        _ => Telling::Resting,
+    }
+}
+
+/// The stage the board noted for a session (`Content::stages`).
+pub(super) fn stage_of(stages: &[(String, Stage)], id: &str) -> Option<Stage> {
+    stages.iter().find(|(of, _)| of == id).map(|(_, stage)| *stage)
+}
+
+/// The one name a design calls a session by: the one this computer gave its terminal, what it was seen to be at, or
+/// its program's. Its icon says the program already.
+pub(super) fn called(row: &RadarRow) -> String {
+    row.alias.as_deref().or(row.nick.as_deref()).map(|name| clean(name, MAX_FIELD)).filter(|name| !name.is_empty())
+        .unwrap_or_else(|| clean(theme::display_name(&row.agent, row.source.as_deref()), MAX_FIELD))
+}
+
+/// Every root session of `tree` with the lines it takes, in the tree's order, the finished ones included.
+pub(super) fn roots(tree: &[TreeLine]) -> impl Iterator<Item = (&RadarRow, Range<usize>)> {
+    animation_families(tree)
+}
+
+/// Cells of the bar of a mission's stages.
+const STAGE_BAR: usize = 12;
+
+/// The list of the designs (`designs`): two rows for each session that works, waits, failed or finished (its icon and
+/// its name; how it goes and its age) and one row of icons for all the ones that rest, under how many they are. The
+/// same tree lines as `rail`, so the keys, the scroll and a click work on it the same way: a project's name folds it, a
+/// resting session is picked on its icon and then named in place of the count, and the sub-agents of the selected
+/// session are listed under it. `airy` parts the sessions with a blank row.
+pub(super) fn brief(tree: &[TreeLine], selected: Option<usize>, stages: &[(String, Stage)], width: usize, airy: bool) -> Roster {
+    let mut out = Roster::default();
+    let mut y = 0;
+    let air = usize::from(airy);
+    let place = |out: &mut Roster, x: usize, y: usize, spans: Vec<Span<'static>>, line: Option<usize>| {
+        if line.is_some() && line == selected {
+            let start = out.selected.as_ref().map_or(y, |rows| rows.start);
+            out.selected = Some(start..y + 1);
+        }
+        out.height = out.height.max(y + 1);
+        out.marks.push(Mark { x, y, spans, line, turning: false });
+    };
+    for group in projects(tree, selected) {
+        if let Some((at, (name, collapsed, sessions))) = group.header.and_then(|(at, line)| Some((at, heading(line)?))) {
+            let picked = selected == Some(at);
+            let suffix = if collapsed { format!(" · {sessions}") } else { String::new() };
+            let mark = if collapsed { "▸ " } else { "" };
+            let style = if picked { Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD) } else { quiet(false) };
+            let name = cut(name, width.saturating_sub(wide(mark) + wide(&suffix) + END));
+            place(&mut out, 0, y, pane(vec![Span::styled(format!("{mark}{name}{suffix}"), style)], picked, width), Some(at));
+            y += 1;
+            if collapsed || group.families.is_empty() {
+                y += air;
+                continue;
+            }
+        }
+        let told: Vec<(&Family, Telling)> = group.families.iter().map(|family| (family, telling(family.row, stage_of(stages, &family.row.id)))).collect();
+        for (family, telling) in told.iter().filter(|(_, telling)| *telling != Telling::Resting) {
+            let picked = selected == Some(family.at);
+            let [first, second] = brief_card(family, telling, picked, width);
+            place(&mut out, 0, y, first, Some(family.at));
+            place(&mut out, 0, y + 1, second, Some(family.at));
+            y += 2;
+            if family.open {
+                for (at, kid, last) in &family.kids {
+                    place(&mut out, 0, y, rail_kid(kid, *last, selected == Some(*at), width), Some(*at));
+                    y += 1;
+                }
+            }
+            y += air;
+        }
+        let resting: Vec<&Family> = told.iter().filter(|(_, telling)| *telling == Telling::Resting).map(|(family, _)| *family).collect();
+        if resting.is_empty() { continue; }
+        // The count, or the one the cursor is on: moving over the icons names them one by one in the same row.
+        let on = resting.iter().find(|family| family.open);
+        let picked = on.is_some_and(|family| selected == Some(family.at));
+        let (said, age) = match on {
+            Some(family) => (called(family.row), family.age.clone()),
+            None if resting.len() == 1 => (called(resting[0].row), resting[0].age.clone()),
+            None => (format!("{} en reposo", resting.len()), String::new()),
+        };
+        let ink = if picked { Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD) } else { quiet(false) };
+        let room = width.saturating_sub(wide(&age) + GAP + END);
+        let row = joined(vec![Span::styled(cut(&said, room), ink)], vec![Span::styled(age, quiet(picked)), blank(END)], width, false);
+        place(&mut out, 0, y, pane(row, picked, width), on.map(|family| family.at));
+        y += 1;
+        let across = (width / 2).max(1);
+        for (n, family) in resting.iter().enumerate() {
+            let who = theme::identity_of(&family.row.agent, family.row.source.as_deref());
+            let lit = family.open || family.row.unread;
+            let style = Style::new().fg(if lit { who.color } else { theme::mix(NIGHT, who.color, 0.55) });
+            let style = if family.open { style.bg(theme::SELECTED_BG).add_modifier(Modifier::BOLD) } else { style };
+            place(&mut out, n % across * 2, y + n / across, vec![Span::styled(who.icon, style)], Some(family.at));
+        }
+        y += resting.len().div_ceil(across);
+        for (at, kid, last) in on.iter().flat_map(|family| &family.kids) {
+            place(&mut out, 0, y, rail_kid(kid, *last, selected == Some(*at), width), Some(*at));
+            y += 1;
+        }
+        y += air;
+    }
+    out
+}
+
+/// The two rows of a session of `brief` that is not resting.
+fn brief_card(family: &Family, telling: &Telling, picked: bool, width: usize) -> [Vec<Span<'static>>; 2] {
+    let who = theme::identity_of(&family.row.agent, family.row.source.as_deref());
+    let mut marks = Vec::new();
+    if family.row.unread { marks.extend([Span::raw(" "), unread()]); }
+    if !family.open && !family.kids.is_empty() {
+        let rows: Vec<&RadarRow> = family.kids.iter().map(|(_, kid, _)| *kid).collect();
+        marks.extend([Span::raw(" "), kids(&rows, picked)]);
+    }
+    let room = width.saturating_sub(2 + cells(&marks) + END);
+    let ink = if picked { theme::CYAN } else { theme::TEXT };
+    let mut first = vec![Span::styled(who.icon, Style::new().fg(who.color)), blank(1), Span::styled(cut(&called(family.row), room), Style::new().fg(ink).add_modifier(Modifier::BOLD))];
+    first.extend(marks);
+    let age = vec![Span::styled(family.age.clone(), quiet(picked)), blank(END)];
+    let room = width.saturating_sub(2 + GAP + cells(&age));
+    let mut second = vec![blank(2)];
+    match telling {
+        Telling::Alert(word, colour) => second.push(Span::styled(cut(word, room), Style::new().fg(*colour).add_modifier(Modifier::BOLD))),
+        Telling::Done(word) => second.push(Span::styled(cut(word, room), Style::new().fg(theme::EMERALD))),
+        Telling::Working(what) => second.push(Span::styled(cut(what, room), quiet(picked))),
+        Telling::Resting => second.push(Span::styled(word(family.row.state), quiet(picked))),
+        Telling::Mission(stage) => {
+            let bar = STAGE_BAR.min(room);
+            let filled = ((bar as f64 * stage.share()).round() as usize).clamp(usize::from(stage.reached > 0), bar);
+            second.push(Span::styled("━".repeat(filled), Style::new().fg(who.color)));
+            second.push(Span::styled("━".repeat(bar - filled), Style::new().fg(theme::TRACK)));
+        }
+    }
+    [pane(first, picked, width), pane(joined(second, age, width, false), picked, width)]
+}
+
 /// The list of «Riel · Órbita» (bandeja-riel-orbita S9) for an inner width of `width`: one list, the projects as quiet
 /// headings and every root session as one row with its state mark, its brand icon, its name and, while its
 /// sub-agents are not listed under it, one dot per sub-agent at the right (ruby for one that failed). The same tree
@@ -846,14 +1038,7 @@ pub(super) fn rail(tree: &[TreeLine], selected: Option<usize>, width: usize) -> 
             rows.push((status, family.at, false));
             if family.open {
                 for (at, kid, last) in &family.kids {
-                    let picked = selected == Some(*at);
-                    let branch = alert_colour(kid.state).map_or(quiet(picked), |colour| Style::new().fg(colour));
-                    let text = if kid.state == "idle" && !picked { quiet(picked) } else { Style::new().fg(if picked { theme::TEXT } else { theme::NEUTRAL }) };
-                    let indent = 2 * kid.depth;
-                    let room = width.saturating_sub(2 + indent + 2 + GAP + 1 + END);
-                    let label = format!("{} · {}", kid.role.as_deref().unwrap_or(NO_ROLE), kid.word);
-                    let left = vec![gutter(picked), blank(indent), Span::styled(if *last { "└ " } else { "├ " }, branch), Span::styled(cut(&label, room), text)];
-                    rows.push((pane(joined(left, vec![dot(kid), blank(END)], width, false), picked, width), *at, false));
+                    rows.push((rail_kid(kid, *last, selected == Some(*at), width), *at, false));
                 }
             }
         }

@@ -25,6 +25,7 @@ mod composer_controls;
 mod inspector;
 mod clipboard;
 mod commands;
+mod designs;
 mod detail;
 mod coordinator;
 mod finished;
@@ -58,6 +59,7 @@ mod radar;
 mod shell;
 mod search;
 mod roster;
+mod scene;
 mod sprite;
 mod theme;
 mod terminal_view;
@@ -348,6 +350,8 @@ struct Content {
     detail: Vec<String>,
     /// What the render layer styles (S19, S20): the radar tree lines (same order as `radar`).
     tree: Vec<tree::TreeLine>,
+    /// How far the mission of each session with one has come, by the id of its row.
+    stages: Vec<(String, roster::Stage)>,
     /// What the detail panel shows of the selected session (detail windows): its header, its sub-agents, its activity,
     /// its files and the last thing it said (S22); `None` while a project header is selected, or nothing is.
     session: Option<detail::Model>,
@@ -406,6 +410,7 @@ impl Content {
             && self.session == other.session
             && self.nav == other.nav
             && self.stats == other.stats
+            && self.stages == other.stages
             && identity(self) == identity(other)
     }
 }
@@ -430,6 +435,8 @@ struct Board {
     mission_groups: Vec<(String, String)>,
     mission_briefs: Vec<crate::persistence::MissionBrief>,
     mission_comparisons: Vec<crate::persistence::missions::MissionComparison>,
+    /// How far the missions of the conversation have come, by the terminal each runs in (`Panel::mission_stages`).
+    stages: Vec<(String, roster::Stage)>,
     hosted: Vec<crate::terminal::protocol::SessionInfo>,
     host_current: bool,
     host_known: bool,
@@ -551,7 +558,9 @@ impl Board {
         let groups = panel.map_or_else(Vec::new, Panel::mission_project_groups);
         let briefs = panel.map_or_else(Vec::new, Panel::mission_briefs);
         let comparisons = panel.map_or_else(Vec::new, Panel::mission_comparisons);
-        if self.mission_groups == groups && self.mission_briefs == briefs && self.mission_comparisons == comparisons { return hosted; }
+        let stages = panel.map_or_else(Vec::new, Panel::mission_stages);
+        if self.mission_groups == groups && self.mission_briefs == briefs && self.mission_comparisons == comparisons && self.stages == stages { return hosted; }
+        self.stages = stages;
         self.nicks.retain(|_, nick| !nick.awaiting_brief.as_ref().is_some_and(|id| briefs.iter().any(|b| b.id == *id)));
         self.mission_briefs = briefs;
         self.mission_comparisons = comparisons;
@@ -1117,7 +1126,8 @@ impl Board {
         self.travel.note(travellers.iter().map(|(id, going)| (id.as_str(), *going)), self.motion.phase());
         let moving = roster::moving(&tree) || (interface::rail() && travellers.iter().any(|(_, going)| *going));
         let selected_host = self.selected_terminal().filter(|_| self.host_current).map(|terminal| terminal.id.clone());
-        let content = Content { selected_host, header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, observed: true, moving, travel: self.travel.clone(), phase: self.phase };
+        let stages = self.stages.iter().filter_map(|(hosted, stage)| self.hosted.iter().find(|s| s.id == *hosted).map(|s| (radar::host_row_id(s), *stage))).collect();
+        let content = Content { selected_host, header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, stages, filter, observed: true, moving, travel: self.travel.clone(), phase: self.phase };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
@@ -3146,6 +3156,8 @@ where
                 let screen = live_screen(screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom)), panel.as_ref());
                 let transcript = if state.modal.is_none() {
                     match (screen, panel.as_ref()) {
+                        // Under the list of agents that floats over it the conversation takes nothing.
+                        (Screen::Panels(p), Some(_)) if layout::floats(&p) && p.radar.contains(Position::new(event.column, event.row)) => None,
                         (Screen::Panels(p), Some(panel)) => panel.transcript_area(theme::block(AETHER_TITLE).inner(chat_pane(&p))),
                         _ => None,
                     }
@@ -3178,9 +3190,8 @@ where
                             answer_actions::apply(choice, passage, panel, &mut state)
                         });
                         dropped |= !clicked && !transcript.is_some_and(|area| area.contains(at)) && panel.unpick();
-                        let satellite = board.content().filter(|_| !clicked && state.inspector == inspector::View::General
-                            && p.quota.height > 1 && p.quota.contains(at))
-                            .and_then(|c| orbit_hit_map(p.quota, &c.tree, c.selected, &c.travel, c.phase)
+                        let satellite = board.content().filter(|_| !clicked && state.inspector == inspector::View::General)
+                            .and_then(|c| agents_drawn(Rect::new(0, 0, size.width, size.height), &p, c)
                                 .into_iter().find(|(rect, _)| rect.contains(at)).map(|(_, id)| id));
                         let question = transcript.filter(|area| area.contains(at) && !clicked
                             && state.inspector == inspector::View::General && attached.is_none())
@@ -3968,6 +3979,10 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
                         render_input_box(frame, p.input, state.focus == Focus::Input && state.modal.is_none());
                         render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), panel.and_then(Panel::ghost), universe::NIGHT);
                     }
+                    None if designs::drawn(area).is_some() => {
+                        designs::render(frame, &designs::View { area, p: &p, state, content, panel, quota, bar });
+                        render_sheet(frame, area, p.detail, content);
+                    }
                     None => {
                         render_rail(frame, &p, state, content, panel, quota, label.as_deref(), bar);
                         render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), panel.and_then(Panel::ghost), universe::NIGHT);
@@ -4103,12 +4118,59 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &C
     if !alone {
         render_constellation(frame.buffer_mut(), p, lit);
     }
-    let used = if p.radar.is_empty() { 0 } else {
-        render_radar(frame, p.radar, content, theme::Halo::Idle, false)
-    };
-    // Standing on a session of the rail shows what one needs to know of it, under the rows (S9).
+    render_agents(frame, p, state, content, panel);
+    // Over the chat and its rule: the engine at the left and, at the right, the mode in force. Nothing else: AETHER's name
+    // is over the rail and signs each answer, and the model and its effort are the composer's, where they are changed.
+    let top = Rect::new(chat_area.x, p.aether.y.saturating_sub(1), chat_area.width, 1);
+    if let Some(engine) = label.filter(|_| !alone).and_then(|label| label.split(" · ").next()).filter(|name| !name.is_empty()) {
+        frame.render_widget(Paragraph::new(format!(" {engine}")).style(quiet), top);
+    }
+    render_modes(frame, top, panel);
+    if let Some(panel) = panel {
+        chat::render(frame, chat_area, panel);
+    }
+    let input_box = render_input_box(frame, p.input, focus);
+    // The key hints under it, as every other key bar says them: each key in its cap, its word quiet (chat-mejoras S1).
+    let hints_y = input_box.y + input_box.height;
+    if hints_y < frame.area().y + frame.area().height {
+        let bar = if alone && bar == shortcuts::BAR_ENTRADA { shortcuts::BAR_CONCENTRACION } else { bar };
+        render_key_hints(frame, Rect::new(input_box.x + 2, hints_y, input_box.width.saturating_sub(2), 1), panel, bar);
+    }
+    render_right(frame, p.quota, quota, content, panel);
+}
+
+/// The mode in force at the right of the row `area`: PLAN or EDITA and the autonomy's profile; nothing in any other.
+fn render_modes(frame: &mut Frame, area: Rect, panel: Option<&Panel>) {
+    let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode), auto: panel.and_then(Panel::autonomy_badge).map(str::to_owned) };
+    let mut modes = Vec::new();
+    for pill in hud::modes(&chat, panel.is_some_and(Panel::edits_mode)) {
+        if !modes.is_empty() {
+            modes.push(Span::raw(" "));
+        }
+        modes.push(pill);
+    }
+    if !modes.is_empty() {
+        frame.render_widget(Paragraph::new(Line::from(modes).right_aligned()), area);
+    }
+}
+
+/// The key hints of `bar` in the row `area`, after the key that stops the use of the computer while it is in use.
+fn render_key_hints(frame: &mut Frame, area: Rect, panel: Option<&Panel>, bar: &'static [shortcuts::Hint]) {
+    let mut hints = if panel.and_then(Panel::computer_indicator).is_some() {
+        composer_controls::stop_hint(area.width)
+    } else { Vec::new() };
+    let used: usize = hints.iter().map(Span::width).sum();
+    hints.extend(keybar::spans(bar, usize::from(area.width).saturating_sub(used)));
+    frame.render_widget(Paragraph::new(Line::from(hints)), area);
+}
+
+/// The list of agents of `p.radar` without its box and, under its rows, the live run in course (S13) and what one needs
+/// to know of the session the cursor stands on (S9), as far as there is room for each.
+fn render_agents(frame: &mut Frame, p: &layout::Panels, state: &State, content: &Content, panel: Option<&Panel>) {
+    if p.radar.is_empty() { return; }
+    let list = theme::block("Radar").inner(p.radar);
+    let used = render_radar(frame, p.radar, content, theme::Halo::Idle, false);
     let mut top = list.y + u16::try_from(used).unwrap_or(u16::MAX).saturating_add(1);
-    // The live run in course, a row under the agents (S13), when there is room for it.
     if let Some(progress) = panel.and_then(|panel| panel.live_test.progress()) {
         if top < list.y + list.height {
             frame.render_widget(Paragraph::new(live_row(progress, usize::from(list.width), content.phase.filter(|_| content.moving))), Rect::new(list.x, top, list.width, 1));
@@ -4120,40 +4182,6 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &C
             render_peek(frame, Rect::new(list.x, top, list.width, list.y + list.height - top), session);
         }
     }
-    // Over the chat and its rule: the engine at the left and, at the right, the mode in force. Nothing else: AETHER's name
-    // is over the rail and signs each answer, and the model and its effort are the composer's, where they are changed.
-    let top = Rect::new(chat_area.x, p.aether.y.saturating_sub(1), chat_area.width, 1);
-    if let Some(engine) = label.filter(|_| !alone).and_then(|label| label.split(" · ").next()).filter(|name| !name.is_empty()) {
-        frame.render_widget(Paragraph::new(format!(" {engine}")).style(quiet), top);
-    }
-    let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode), auto: panel.and_then(Panel::autonomy_badge).map(str::to_owned) };
-    let mut modes = Vec::new();
-    for pill in hud::modes(&chat, panel.is_some_and(Panel::edits_mode)) {
-        if !modes.is_empty() {
-            modes.push(Span::raw(" "));
-        }
-        modes.push(pill);
-    }
-    if !modes.is_empty() {
-        frame.render_widget(Paragraph::new(Line::from(modes).right_aligned()), top);
-    }
-    if let Some(panel) = panel {
-        chat::render(frame, chat_area, panel);
-    }
-    let input_box = render_input_box(frame, p.input, focus);
-    // The key hints under it, as every other key bar says them: each key in its cap, its word quiet (chat-mejoras S1).
-    let hints_y = input_box.y + input_box.height;
-    if hints_y < frame.area().y + frame.area().height {
-        let bar = if alone && bar == shortcuts::BAR_ENTRADA { shortcuts::BAR_CONCENTRACION } else { bar };
-        let room = input_box.width.saturating_sub(2);
-        let mut hints = if panel.and_then(Panel::computer_indicator).is_some() {
-            composer_controls::stop_hint(room)
-        } else { Vec::new() };
-        let used: usize = hints.iter().map(Span::width).sum();
-        hints.extend(keybar::spans(bar, usize::from(room).saturating_sub(used)));
-        frame.render_widget(Paragraph::new(Line::from(hints)), Rect::new(input_box.x + 2, hints_y, room, 1));
-    }
-    render_right(frame, p.quota, quota, content, panel);
 }
 
 /// Which zone of «Riel · Órbita» the keys are in: the lines beside it wear its colour.
@@ -4306,15 +4334,18 @@ fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content,
         let quota_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
         frame.render_widget(Paragraph::new(lines), Rect::new(area.x + RIGHT_INSET, area.y + RIGHT_QUOTAS_AT, width, area.height - RIGHT_QUOTAS_AT));
         // Leave the orbit and quota bars intact, and only occupy unused rows.
-        let spare = area.height.saturating_sub(RIGHT_QUOTAS_AT).saturating_sub(quota_rows);
-        if area.width >= 22 && spare >= 6 {
-            let snapshot = coordinator::latest();
-            if snapshot.active {
-                let height = spare.min(10);
-                let monitor = Rect::new(area.x, area.bottom().saturating_sub(height), area.width, height);
-                detail::coordinator::render(frame, monitor, &snapshot);
-            }
-        }
+        render_monitor(frame, area, area.height.saturating_sub(RIGHT_QUOTAS_AT).saturating_sub(quota_rows));
+    }
+}
+
+/// The coordinator's monitor on the last rows of the column `area`, of which `spare` are free, while it is at work.
+fn render_monitor(frame: &mut Frame, area: Rect, spare: u16) {
+    if area.width < 22 || spare < 6 { return; }
+    let snapshot = coordinator::latest();
+    if snapshot.active {
+        let height = spare.min(10);
+        let monitor = Rect::new(area.x, area.bottom().saturating_sub(height), area.width, height);
+        detail::coordinator::render(frame, monitor, &snapshot);
     }
 }
 
@@ -4370,6 +4401,14 @@ fn selected_project(content: &Content) -> Option<String> {
         tree::TreeLine::Section { .. } => None,
         tree::TreeLine::Session { row, .. } => row.project.as_deref().map(crate::assistant::base_name).map(str::to_owned),
     }
+}
+
+/// Where the screen shows an agent outside its list, with the id of its row: the moons of the orbit, or what stands for
+/// each agent in the design drawn. A click there opens its session.
+fn agents_drawn(area: Rect, p: &layout::Panels, content: &Content) -> Vec<(Rect, String)> {
+    if layout::is_rail(p) && designs::drawn(area).is_some() { return designs::agents_at(area, p, content); }
+    if p.quota.height <= 1 { return Vec::new(); }
+    orbit_hit_map(p.quota, &content.tree, content.selected, &content.travel, content.phase)
 }
 
 /// Only mouse input needs owned IDs. Drawing reuses the moons it just painted and the rows they came from.
@@ -5060,7 +5099,15 @@ struct RadarView {
 fn radar_view(content: &Content, width: usize, height: usize, rail: bool) -> RadarView {
     let header_rows = usize::from(content.header.is_some());
     let room = height.saturating_sub(header_rows);
-    let list = if rail { roster::rail(&content.tree, content.selected, width) } else { roster::roster(&content.tree, content.selected, width) };
+    let list = match (rail, interface::designed()) {
+        (false, _) => roster::roster(&content.tree, content.selected, width),
+        (true, false) => roster::rail(&content.tree, content.selected, width),
+        // With more sessions than rows they give up the air between them before the list scrolls.
+        (true, true) => {
+            let brief = |airy| roster::brief(&content.tree, content.selected, &content.stages, width, airy);
+            Some(brief(true)).filter(|list| list.height <= room).unwrap_or_else(|| brief(false))
+        }
+    };
     let scroll = roster::scroll(&list, room);
     RadarView { header_rows, list, scroll, room }
 }

@@ -786,6 +786,32 @@ fn everything() -> Quota {
     model(&usage, None).with_balance(Some(&left(5.0, "USD"))).with_spend(&[spent("anthropic-api", 123_400, 3_400_000, 0), spent("openai-api", 20_000, 50_000, 0)])
 }
 
+/// What the designs show (`gauges`): of several windows the one that will stop the work, and the money after them.
+#[test]
+fn a_gauge_is_the_tightest_window_of_a_provider_and_money_and_missing_readings_go_last() {
+    let gauges = everything().gauges();
+    assert_eq!(gauges.iter().map(|gauge| gauge.name).take(2).collect::<Vec<_>>(), ["Claude", "Codex"]);
+    for gauge in &gauges[..2] {
+        let Said::Left { left, short, label, reset } = &gauge.said else { panic!("{gauge:?}") };
+        assert_eq!((*left, *short, label.as_str()), (58, Short::Enough, "5h"));
+        assert!(reset.as_deref().is_some_and(|reset| reset.contains(':') && !reset.contains('↻')), "{reset:?}");
+    }
+    assert!(gauges[2..gauges.len() - 1].iter().all(|gauge| matches!(&gauge.said, Said::Money(sum) if sum.contains('$'))), "{gauges:?}");
+    assert_eq!(gauges.last().map(|gauge| (gauge.name, &gauge.said)), Some(("Antigravity", &Said::Nothing)));
+}
+
+#[test]
+fn a_window_is_short_when_little_is_left_or_it_goes_much_faster_than_its_time() {
+    let short = |used: f64, ahead_mins: u64| {
+        let q = model(&[plan(Agent::Claude, vec![window("Weekly", Some(10_080), used, Some(ahead_mins * MIN))])], None);
+        match q.gauges().into_iter().next().map(|gauge| gauge.said) { Some(Said::Left { short, .. }) => short, other => panic!("{other:?}") }
+    };
+    assert_eq!(short(50.0, 5_000), Short::Enough, "half left for half the week");
+    assert_eq!(short(50.0, 9_360), Short::Low, "half left with almost the whole week ahead");
+    assert_eq!(short(80.0, 60), Short::Low, "a fifth is little however soon it resets");
+    assert_eq!(short(95.0, 60), Short::Critical);
+}
+
 #[test]
 fn a_forty_cell_panel_keeps_the_windows_as_they_were_and_shows_both_sums_of_each_key_whole() {
     // The quota panel of a 100 to 130 column terminal: 40 cells by 10 rows.
