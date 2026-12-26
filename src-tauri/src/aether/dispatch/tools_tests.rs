@@ -2361,14 +2361,17 @@ fn delegation_preserves_approved_visuals_when_the_last_turn_only_refines_the_pro
     let r = rig();
     r.aether.bind_conversation("design");
     *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
-    let proposal = "Propuesta: Obsidian 90 % + Nebula 10 %. Fondo #0D0F14, Aether #B4A0FF.\n✦ Aether ▁▂▄▆▄▂▁ Revisando los cambios…\n┌─────────────────────────────────┐\n│ Codex · Refactorización · Activo │\n└─────────────────────────────────┘\nAl pasar el cursor: copiar, repetir, ampliar y consultar fuentes.";
+    let design = "Diseño: Obsidian 90 % + Nebula 10 %. Fondo #0D0F14, Aether #B4A0FF.\n✦ Aether ▁▂▄▆▄▂▁ Revisando los cambios…\n┌─────────────────────────────────┐\n│ Codex · Refactorización · Activo │\n└─────────────────────────────────┘\nAl pasar el cursor: copiar, repetir, ampliar y consultar fuentes.";
+    let proposal = "Propuesta: aplicar ese diseño con marcas laterales para saltar entre preguntas.";
     let correction = "Mantén la estrella de cuatro puntas, negrita blanca sin dorado.";
     for (i, (role, text)) in [
-        ("user", "TAREA-ANTERIOR"), ("aether", proposal), ("user", "Sí"),
+        ("user", "TAREA-ANTERIOR"), ("aether", "Terminado."),
+        ("user", design), ("aether", proposal), ("user", "Sí"),
         ("aether", "Entendido."), ("user", correction), ("aether", "Anotado."),
     ].into_iter().enumerate() {
         r.memory.conversation_add_turn("design", role, text, i as u64 + 1).unwrap();
     }
+    r.memory.conversation_add_turn("other", "user", "OTRO-CHAT", 42).unwrap();
     let current = "no solo eso, si no en sus respuestas del dia a dia, que intente siempre buscar la mejor manera de desplegar la informacion, no solo texto!";
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "Rediseñar el chat", "slug": "redesign"}))]);
     let reply = r.aether.say(current).unwrap().reply;
@@ -2377,9 +2380,9 @@ fn delegation_preserves_approved_visuals_when_the_last_turn_only_refines_the_pro
         AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| &p.text),
         _ => None,
     }).unwrap_or_else(|| panic!("expected the handoff preview: {reply}"));
-    assert!(document.contains(proposal) && document.contains(correction), "{document}");
+    assert!(document.contains(design) && document.contains(proposal) && document.contains(correction), "{document}");
     assert!(document.split_once("## user_request").unwrap().1.contains(current));
-    assert!(!document.contains("TAREA-ANTERIOR"));
+    assert!(!document.contains("TAREA-ANTERIOR") && !document.contains("OTRO-CHAT"));
     assert!(r.host.spawned.lock().unwrap().is_empty() && r.memory.mission_briefs().is_empty());
 }
 

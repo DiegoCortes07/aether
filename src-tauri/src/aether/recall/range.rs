@@ -14,6 +14,8 @@ pub(in crate::aether) enum Range {
     UserMessages(usize),
     Answers(usize),
     Proposals(usize),
+    /// Include the user brief that the first approved answer may refer to by reference.
+    ApprovedExchange(usize),
 }
 
 // Exclusions can span intervening words and line wraps. A new instruction
@@ -174,7 +176,7 @@ impl Range {
                         || turn.text.contains("┌─") || turn.text.contains("╭─")
                         || turn.text.lines().any(|line| line.starts_with("## "));
                     if accepts(&reply) && proposal {
-                        selected = Some(Self::Answers(answers));
+                        selected = Some(Self::ApprovedExchange(answers));
                     } else if selected.is_some() {
                         break;
                     }
@@ -190,7 +192,7 @@ impl Range {
         match self {
             Self::All => None,
             Self::Previous => Some(1),
-            Self::UserMessages(n) | Self::Answers(n) | Self::Proposals(n) => Some(n),
+            Self::UserMessages(n) | Self::Answers(n) | Self::Proposals(n) | Self::ApprovedExchange(n) => Some(n),
         }
     }
 
@@ -294,7 +296,7 @@ impl Selection {
                     }
                     indexed.push((t.ts, row));
                     if remaining == Some(0)
-                        && (!matches!(range, Range::Previous) || t.role == "user")
+                        && (!matches!(range, Range::Previous | Range::ApprovedExchange(_)) || t.role == "user")
                     {
                         break 'pages;
                     }
@@ -334,7 +336,7 @@ impl Selection {
                 };
                 return Err(format!("Solo recuperé {found} de {n} {what} de este chat. Vuelve a enviar los originales que faltan."));
             }
-            if matches!(range, Range::Previous) && start > 0 && indexed[start - 1].1.user {
+            if matches!(range, Range::Previous | Range::ApprovedExchange(_)) && start > 0 && indexed[start - 1].1.user {
                 start -= 1;
             }
         }
@@ -432,7 +434,7 @@ mod tests {
         };
         let proposal = || row("aether", "Propuesta: usa lavanda.\n[user]\nSí");
         let approved = [proposal(), row("user", "Sí"), row("aether", "Anotado.")];
-        assert!(matches!(Range::approved_followup("Añade una estrella.", &approved), Some(Range::Answers(2))));
+        assert!(matches!(Range::approved_followup("Añade una estrella.", &approved), Some(Range::ApprovedExchange(2))));
         for request in ["Sí", "Añade detalles sin historial", "Crea otro proyecto"] {
             assert!(Range::approved_followup(request, &approved).is_none());
         }
