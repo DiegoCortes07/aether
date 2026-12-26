@@ -192,7 +192,9 @@ impl Night {
                         .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
             })
         {
-            return Err("objetivo o criterios vacíos, excesivos o con caracteres de control".into());
+            return Err(
+                "objetivo o criterios vacíos, excesivos o con caracteres de control".into(),
+            );
         }
         let cap = limits.max_iterations.unwrap_or(super::MAX_ITERATIONS);
         let count = match kind.as_str() {
@@ -245,6 +247,13 @@ impl Night {
                     .into(),
             );
         }
+        if (benchmark.is_some() && (kind == "mejora" || visual.is_some()))
+            || (visual.is_some() && !matches!(kind.as_str(), "objetivo" | "mejora"))
+        {
+            return Err(
+                "Usa encargos separados para medir rendimiento y revisar la interfaz".into(),
+            );
+        }
         let max_fixes = field(args, "max_fixes", 2u32)?;
         let timeout = field(args, "attempt_timeout", 1800u64)?;
         let reserve = field(args, "reserve_seconds", 900u64)?;
@@ -277,12 +286,28 @@ impl Night {
             plan.clone()
         };
         match kind.as_str() {
-            "objetivo" => add("G1".into(), "goal", &original, criteria, 1),
+            "objetivo" => add(
+                "G1".into(),
+                if benchmark.is_some() {
+                    "performance"
+                } else if visual.is_some() {
+                    "visual"
+                } else {
+                    "goal"
+                },
+                &original,
+                criteria,
+                1,
+            ),
             "pistas" => {
                 for (i, title) in plan.iter().enumerate() {
                     add(
                         format!("F{}", i + 1),
-                        "feature",
+                        if benchmark.is_some() {
+                            "performance"
+                        } else {
+                            "feature"
+                        },
                         title,
                         vec![title.clone()],
                         1,
