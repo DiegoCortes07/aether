@@ -5780,6 +5780,45 @@ fn the_missions_card_follows_its_agent_from_its_launch_to_its_result() {
     assert!(doing(&|now| now.is_none()), "{:?}", cards.borrow());
 }
 
+/// What its agent does is followed after its result was told too: however that ends, the card does not go on saying it.
+#[test]
+fn a_card_whose_result_was_told_never_keeps_the_last_thing_its_agent_did() {
+    use crate::aether::{mission_card::Doing, ConsoleMessage};
+    use crate::model::{Kind, Status};
+    for ending in ["closed", "stopped", "integrated"] {
+        let r = rig();
+        r.aether.attach();
+        let shown = r.aether.console_events();
+        assert!(dispatch(&r, "sigue").starts_with("Hecho."));
+        let last = std::cell::RefCell::new(None);
+        let doing = |wanted: &dyn Fn(&Option<Doing>) -> bool| wait_for(|| {
+            for message in shown.try_iter() { if let ConsoleMessage::MissionCard { card, .. } = message { *last.borrow_mut() = Some(card.doing); } }
+            last.borrow().as_ref().is_some_and(wanted)
+        });
+        let works_on = |command: &str| {
+            r.host.idle.store(0, Ordering::SeqCst);
+            session_event(&r, Kind::Prompt, |_| {});
+            session_event(&r, Kind::ToolStart, |e| (e.tool, e.detail, e.call_id) = (Some("Bash".into()), Some(command.into()), Some(command.into())));
+            assert!(doing(&|now| matches!(now, Some(Doing::Call(call)) if call.on.as_deref() == Some(command))), "{ending}: {last:?}");
+        };
+        assert!(doing(&|now| *now == Some(Doing::Given)), "{ending}: {last:?}");
+        works_on("cargo test");
+        session_event(&r, Kind::ToolEnd, |e| (e.tool, e.status, e.call_id) = (Some("Bash".into()), Some(Status::Ok), Some("cargo test".into())));
+        std::thread::sleep(Duration::from_millis(5));
+        session_event(&r, Kind::TurnEnd, |_| {});
+        r.host.idle.store(5_000, Ordering::SeqCst);
+        assert!(doing(&|now| now.is_none()), "its result: {ending}: {last:?}");
+        // The user gives it more work in the same terminal, and it never gets to finish it.
+        works_on("git status");
+        if ending == "integrated" {
+            std::fs::write(r.t.root.join("proj-worktrees").join("sigue").join("menu.css"), "nav{}\n").unwrap();
+            r.aether.missions.lock().unwrap()[0].merged = Some("main".into());
+        }
+        if ending == "stopped" { r.aether.stop_all(); } else { r.host.alive.store(false, Ordering::SeqCst); }
+        assert!(doing(&|now| now.is_none()), "{ending}: {last:?}");
+    }
+}
+
 #[test]
 fn a_mission_integrated_from_the_chat_is_not_told_again_when_its_terminal_closes() {
     for keep_worktree in [false, true] {

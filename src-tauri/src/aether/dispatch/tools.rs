@@ -1072,8 +1072,13 @@ impl Aether {
             loop {
             let mut asks_at_close = false;
             let verdict = loop {
-                // The user knows how it ended: from here on this only looks for an agent that is given more work.
-                if told.is_some() && (epoch.load(Ordering::SeqCst) != born || engine.upgrade().is_none() || assistant.terminals().is_none()) { return; }
+                // The user knows how it ended: from here on this only looks for an agent that is given more work. Nobody
+                // follows it after that, so its card stops saying what it does.
+                if told.is_some() && (epoch.load(Ordering::SeqCst) != born || engine.upgrade().is_none() || assistant.terminals().is_none()) {
+                    card.doing = None;
+                    publish_card(&card, &mut last_card);
+                    return;
+                }
                 // "parar todo" ends the watch; the mission stays on disk and mission_status still reads it.
                 if epoch.load(Ordering::SeqCst) != born {
                     let why = watch::HALTED;
@@ -1190,13 +1195,16 @@ impl Aether {
             let quiet = matches!(verdict, watch::Settled::TurnOver | watch::Settled::Idle);
             if let Some((mark, shown)) = &told {
                 if nothing_new(&m.plan, mark, &result_mark(&read_changes(&m.plan))) {
-                    if !quiet { return; }
                     card = shown.clone();
                     publish_card(&card, &mut last_card);
+                    if !quiet { return; }
                     watch.rearm();
                     continue;
                 }
-                if missions.lock().unwrap().iter().find(|x| x.request.id == m.id).is_none_or(|x| x.merged.is_some() || x.discarded) { return; }
+                if missions.lock().unwrap().iter().find(|x| x.request.id == m.id).is_none_or(|x| x.merged.is_some() || x.discarded) {
+                    publish_card(&card, &mut last_card);
+                    return;
+                }
             }
             let failed = told.is_none() && crate::aether::deferred_integrate::failure_of(&verdict).is_some();
             let why = settle_as(verdict.describe(), failed, Some(&verdict));
