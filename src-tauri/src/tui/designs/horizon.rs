@@ -42,7 +42,8 @@ pub(super) fn panels(area: Rect, chat: bool, input_rows: u16) -> layout::Panels 
     // The line, a row of air and the one of the modes; a low screen has no air to give.
     let top = area.y + if alone { 1 } else if area.height >= BANDS[1].0 { 4 } else { 3 };
     // A longer draft takes the rows of the light first, then the conversation's.
-    let bottom = (area.y + prompt_row(area) - band).min(input_y - 1);
+    // `aether` ends one cell lower than what is drawn in it, and the composer's box starts one row over its text.
+    let bottom = (area.y + prompt_row(area) - band).min(input_y - 2);
     // The user's prompt hangs out of the margin, here and in the composer, so all the words start at the same column.
     let aether = Rect::new(area.x + margin - HANG - 1, top - 1, area.width - 2 * margin + HANG + 2, bottom - top + 2);
     layout::Panels {
