@@ -443,6 +443,8 @@ struct Place {
     user_expanded: bool,
     /// The design the entry is dressed for, `None` with the interfaces that are not one of them.
     look: Option<Interface>,
+    /// The missions that share a row with this one, itself included, in a design; 0 for anything else.
+    beside: usize,
 }
 
 /// How a tool call is drawn inside its activity. A call of an activity that is closed, and waits for nothing, has no
@@ -2864,7 +2866,7 @@ fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Li
             }
             rows.into_iter().map(|(text, color)| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(text, base().fg(color))])).collect()
         }
-        Entry::MissionCard(card) if place.look.is_some() => card.plate(inner),
+        Entry::MissionCard(card) if place.look.is_some() => card.plate(inner, place.beside),
         Entry::MissionCard(card) => card.lines(inner),
         Entry::Check { header, body, truncated } => {
             let mut lines: Vec<_> = last::wrap(header, inner).into_iter().map(|text| Line::from(vec![margin(), Span::styled(text, aether)])).collect();
@@ -2985,8 +2987,8 @@ pub(super) struct CodeSpot {
 /// What a walk over the whole log notes besides its rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Noted {
-    /// Visible question links as (rows above bottom, stable entry index).
-    mission_links: Vec<(usize, usize)>,
+    /// The questions that missions wait on, where their cards say so.
+    mission_links: Vec<Link>,
     /// Final reply bounds for quoting, excluding the separator below each reply.
     answers: Vec<Block>,
     /// The rows of each message of the user's, the newest first.
@@ -3004,6 +3006,59 @@ struct Noted {
     user_folds: Vec<UserFold>,
     /// The headers of the blocks of code that offer «Copiar», the newest answer's first.
     codes: Vec<CodeSpot>,
+}
+
+/// The question a mission waits on: its row, counted from the newest one, the cells of its card (every one, but where
+/// several share the row) and the entry of the mission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Link {
+    up: usize,
+    cells: std::ops::Range<usize>,
+    index: usize,
+}
+
+/// How the plate of a mission stands with the ones launched with it: how many share a row, and whether the one before
+/// it and the one after it are in its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Beside {
+    row: usize,
+    before: bool,
+    after: bool,
+}
+
+/// Whether `entry` is the call that launched a mission, done well and closed: the plate of the mission says all of it.
+fn launched(entry: &Entry) -> bool {
+    matches!(entry, Entry::Tool { tool, ok: true, waiting: None, expanded: false, .. }
+        if matches!(tool.strip_prefix("aether_").unwrap_or(tool), "start_agent" | "dispatch_mission" | "resume_agent"))
+}
+
+impl Beside {
+    /// Whether the entry at `index` is only the call of a launch, between two missions: it has no row there, or each
+    /// plate would stand on its own.
+    fn hides(entries: &VecDeque<Entry>, index: usize) -> bool {
+        let mission = |entry: &Entry| matches!(entry, Entry::MissionCard(_));
+        entries.get(index).is_some_and(launched)
+            && entries.iter().take(index).rev().find(|entry| !launched(entry)).is_some_and(mission)
+            && entries.iter().skip(index + 1).find(|entry| !launched(entry)).is_some_and(mission)
+    }
+
+    /// Of the mission at `index`, in `room` cells. The calls that launched them do not part two missions (`hides`).
+    fn of(entries: &VecDeque<Entry>, index: usize, room: usize) -> Self {
+        let together = |entry: &&Entry| matches!(entry, Entry::MissionCard(_)) || launched(entry);
+        let mission = |entry: &&Entry| matches!(entry, Entry::MissionCard(_));
+        let before = entries.iter().take(index).rev().take_while(together).filter(mission).count();
+        let after = entries.iter().skip(index + 1).take_while(together).filter(mission).count();
+        let row = (before + 1 + after).min(mission_card::fit(room)).max(1);
+        Self { row, before: before % row != 0, after: after > 0 && (before + 1) % row != 0 }
+    }
+}
+
+/// The row of plates the walk of `lay` is in: its chunk, its rows without the blank one under them, and the first of
+/// its links.
+struct Plates {
+    chunk: usize,
+    rows: usize,
+    links: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3059,6 +3114,8 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
     // Whether the turn of the entry the walk is at ended in an error.
     let mut broke = false;
     let mut reply = log.details.replies.len();
+    // In a design: the row of plates in course, and whether a plate of it is still to come.
+    let (mut plates, mut owed) = (None::<Plates>, false);
     for (index, entry) in log.entries.iter().enumerate().rev() {
         let answer = matches!(entry, Entry::Aether { is_final: true, .. });
         // Still a question: nothing of the user's came after it, and the card it opened (if one did) still waits.
@@ -3075,6 +3132,10 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
         };
         // A step said on the way is folded with the work it was part of; a search still finds what it says.
         let aside = inside == Some(false) && !log.details.searching && matches!(entry, Entry::Aether { .. });
+        let beside = if look.is_some() && matches!(entry, Entry::MissionCard(_)) {
+            Beside::of(&log.entries, index, width.saturating_sub(2 * MARGIN + INDENT))
+        } else { Beside::default() };
+        let hidden = look.is_some() && Beside::hides(&log.entries, index);
         let place = Place {
             resend: log.resend && Some(index) == newest_error,
             joined: fold == Fold::Open && matches!((entry, newer), (Entry::Tool { .. }, Some(Entry::Tool { .. }))),
@@ -3084,6 +3145,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
             index,
             user_expanded: log.details.user_expanded.contains(&index),
             look,
+            beside: beside.row,
         };
         let mut hits = Vec::new();
         // A call that waits says so on its row, unless its question is an open card below it: then the card says it.
@@ -3135,11 +3197,11 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
         // between the parts of one turn does not. Above the question, so the rows of every other entry stay its own.
         let lead = usize::from(matches!(entry, Entry::User(_)) && index > 0 && !lines.is_empty());
         if lead > 0 { lines.insert(0, Line::default()); }
-        let unseen = merged || (carded && !matches!(previous, Some(Entry::Tool { .. }))) || matches!(entry, Entry::Suggestions { open: false, .. }) || (inside.is_some() && lines.is_empty());
+        let unseen = merged || hidden || (carded && !matches!(previous, Some(Entry::Tool { .. }))) || matches!(entry, Entry::Suggestions { open: false, .. }) || (inside.is_some() && lines.is_empty());
         if !unseen && newer.is_some_and(|n| !matches!((entry, n), (Entry::Tool { .. }, Entry::Tool { .. }) | (_, Entry::Options { .. } | Entry::Suggestions { open: true, .. }))) {
             lines.push(Line::default());
         }
-        if let Entry::Tool { tool, ok, duration_ms, expanded, times, .. } = entry {
+        if let Some(Entry::Tool { tool, ok, duration_ms, expanded, times, .. }) = (!hidden).then_some(entry) {
             let run = run.get_or_insert_with(|| Run { last: index, open: *expanded, broke, ..Run::default() });
             // A call that still waits for the user says so on its own row: the summary is of what was done.
             if fold != Fold::Pending {
@@ -3187,6 +3249,41 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
                 model = None;
             }
         }
+        // Missions launched together stand side by side: this one goes before the ones after it, in their rows.
+        if beside.after && head == 0 {
+            if let Some(row) = plates.take().filter(|row| chunks[row.chunk + 1..].iter().all(Vec::is_empty)) {
+                lines.truncate(content_rows);
+                let question = mission_card::question_row(&lines);
+                let cells = lines.first().map_or(0, Line::width);
+                let mut right = std::mem::take(&mut chunks[row.chunk]);
+                let under = right.split_off(row.rows);
+                let mut all = mission_card::beside(lines, right);
+                let (rows, grown) = (all.len(), all.len() - row.rows);
+                all.extend(under);
+                chunks[row.chunk] = all;
+                total_rows += grown;
+                if let Some(noted) = noted.as_deref_mut() {
+                    for link in &mut noted.mission_links[row.links..] {
+                        let moved = cells + mission_card::PLATE_GAP - (MARGIN + INDENT);
+                        link.up += grown;
+                        link.cells = link.cells.start.max(MARGIN + INDENT) + moved..link.cells.end.saturating_add(moved);
+                    }
+                    if let Some(question) = question.filter(|_| matches!(entry, Entry::MissionCard(card) if card.waiting)) {
+                        noted.mission_links.push(Link { up: total_rows - question - 1, cells: 0..cells, index });
+                    }
+                }
+                plates = Some(Plates { rows, ..row });
+                owed = beside.before;
+                newer = Some(entry);
+                continue;
+            }
+        }
+        if beside.row > 1 && head == 0 {
+            plates = Some(Plates { chunk: chunks.len(), rows: content_rows, links: noted.as_deref().map_or(0, |noted| noted.mission_links.len()) });
+            owed = beside.before;
+        } else if !lines.is_empty() {
+            (plates, owed) = (None, false);
+        }
         let pending = matches!(entry, Entry::Tool { waiting: Some(_), .. }) && waits(index);
         answered |= matches!(entry, Entry::User(_));
         broke = match entry { Entry::Error(_) => true, Entry::User(_) => false, _ => broke };
@@ -3198,7 +3295,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
             }
             if matches!(entry, Entry::MissionCard(card) if card.waiting) {
                 if let Some(row) = mission_card::question_row(&lines) {
-                    noted.mission_links.push((below - row - 1, index));
+                    noted.mission_links.push(Link { up: below - row - 1, cells: 0..usize::MAX, index });
                 }
             }
             if place.draft { noted.draft_rows = lines.len(); }
@@ -3248,7 +3345,8 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
         chunks.push(lines);
         // A choice that is not drawn is no neighbour: the entry over it gets no blank row for it.
         if !merged { newer = Some(entry); }
-        if total_rows >= need {
+        // A row of plates is finished before the walk stops at what fits.
+        if total_rows >= need && !owed {
             whole = index == 0;
             break;
         }

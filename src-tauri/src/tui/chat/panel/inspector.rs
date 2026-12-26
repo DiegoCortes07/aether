@@ -45,11 +45,12 @@ impl Panel {
         self.log.progress_plan().map(|plan| plan.gone()).filter(|(_, all)| *all > 1)
     }
 
-    pub(in crate::tui) fn question_host_at(&self, row: usize) -> Option<String> {
+    /// The terminal of the mission whose question is said at the row `row` and the cell `x` of the conversation.
+    pub(in crate::tui) fn question_host_at(&self, row: usize, x: usize) -> Option<String> {
         let n = self.rendered_rows().len();
         let cached = self.rendered.borrow();
-        let (_, index) = cached.as_ref()?.2.mission_links.iter().find(|(up, _)| *up + row + 1 == n)?;
-        match self.log.entries.get(*index)? {
+        let link = cached.as_ref()?.2.mission_links.iter().find(|link| link.up + row + 1 == n && link.cells.contains(&x))?;
+        match self.log.entries.get(link.index)? {
             Entry::MissionCard(card) if card.waiting => Some(card.hosted.clone()),
             _ => None,
         }

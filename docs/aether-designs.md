@@ -47,7 +47,7 @@ Son los mismos atajos de [Riel](aether-tui.md). Lo propio de los diseños:
 
 ## Límites
 
-- Las tarjetas de misión van una debajo de otra, no lado a lado.
+- Las tarjetas de misiones lanzadas seguidas van lado a lado mientras a cada una le queden 40 columnas; si no, bajan a la fila siguiente. Entre dos tarjetas no se repite la línea de la herramienta que lanzó la misión, salvo que haya fallado o esté abierta. Lo que quede escrito entre ellas, como una confirmación respondida, las separa.
 - La prueba en vivo a pantalla completa y una terminal abierta se ven igual en todas las interfaces.
 - Con más agentes de los que caben, la línea de Horizonte y la franja de Colonia dicen cuántos faltan; la lista los tiene todos.
 

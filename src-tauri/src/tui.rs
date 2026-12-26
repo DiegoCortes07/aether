@@ -3197,7 +3197,7 @@ where
                                 .into_iter().find(|(rect, _)| rect.contains(at)).map(|(_, id)| id));
                         let question = transcript.filter(|area| area.contains(at) && !clicked
                             && state.inspector == inspector::View::General && attached.is_none())
-                            .and_then(|area| panel.question_host_at(panel.transcript_top() + usize::from(at.y - area.y)));
+                            .and_then(|area| panel.question_host_at(panel.transcript_top() + usize::from(at.y - area.y), usize::from(at.x - area.x)));
                         if let Some(hosted) = question {
                             let items = inbox_items(&board, Some(panel), shown.as_ref());
                             if board.host_current && board.inbox.open_question_for(&items, &hosted) {

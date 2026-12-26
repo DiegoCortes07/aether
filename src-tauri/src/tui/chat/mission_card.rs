@@ -118,9 +118,10 @@ impl MissionCard {
 
     /// The card as the designs draw it: four rows on a plate, under the words of the answer. Its icon, its name and how
     /// far it has come; what it does; what does it; and a bar of the stages behind it. What the card does not know is
-    /// left out, and a warning or a question it waits on has a row of its own over the bar.
-    pub(super) fn plate(&self, inner: usize) -> Vec<Line<'static>> {
-        let width = inner.saturating_sub(super::INDENT).min(PLATE).max(1);
+    /// left out, and a warning or a question it waits on has a row of its own over the bar. It takes its part of a row
+    /// that `row` missions share (`beside`).
+    pub(super) fn plate(&self, inner: usize, row: usize) -> Vec<Line<'static>> {
+        let width = ((inner.saturating_sub(super::INDENT) + PLATE_GAP) / row.max(1)).saturating_sub(PLATE_GAP).clamp(1, PLATE);
         if width < 24 { return self.lines(inner); }
         let ink = |color| Style::new().fg(color).bg(theme::SURFACE);
         let room = width - 6;
@@ -177,8 +178,32 @@ impl MissionCard {
     }
 }
 
-/// The widest a mission's plate is.
+/// The widest a mission's plate is, the narrowest it is made to stand beside others, and the cells between two.
 const PLATE: usize = 90;
+const NARROWEST: usize = 40;
+pub(super) const PLATE_GAP: usize = 2;
+
+/// How many plates share a row of `room` cells.
+pub(super) fn fit(room: usize) -> usize {
+    ((room + PLATE_GAP) / (NARROWEST + PLATE_GAP)).max(1)
+}
+
+/// The rows of the plate `left` and, after it, of the ones already side by side in `right`. The first two spans of a row
+/// are the margin and the indent of the answer (`plate`): the ones of `right` are the gap between them here.
+pub(super) fn beside(left: Vec<Line<'static>>, right: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    let blank = |cells: usize| Span::styled(" ".repeat(cells), base());
+    let width = left.first().map_or(0, Line::width);
+    let rows = left.len().max(right.len());
+    let (mut left, mut right) = (left.into_iter(), right.into_iter());
+    (0..rows).map(|_| {
+        let mut line = left.next().unwrap_or_else(|| Line::from(vec![margin(), blank(super::INDENT), blank(width.saturating_sub(super::MARGIN + super::INDENT))]));
+        if let Some(other) = right.next() {
+            line.spans.push(blank(PLATE_GAP));
+            line.spans.extend(other.spans.into_iter().skip(2));
+        }
+        line
+    }).collect()
+}
 
 #[cfg(test)]
 mod tests {
@@ -190,21 +215,83 @@ mod tests {
         let card = MissionCard { id: "mission-17".into(), hosted: "terminal-1".into(), branch: None, clean: None, name: "revisar transcripción".into(), program: "codex".into(), chosen_model: Some("gpt-6.3-astra".into()), chosen_effort: Some("ultra".into()), observed_model: None, observed_effort: None, phase: Phase::Working, started_ms: 1_000, age_at_ms: 9_000, files: None, waiting: false, subagents: Some(1), commits: Some(2), warning: None };
         let said = |lines: &[Line]| lines.iter().map(|line| line.to_string()).collect::<Vec<_>>();
         for inner in [30, 60, 200] {
-            let lines = card.plate(inner);
+            let lines = card.plate(inner, 1);
             let width = lines[0].width();
             assert_eq!(lines.len(), 4);
             assert!(lines.iter().all(|line| line.width() == width) && width <= (inner + super::super::MARGIN).min(PLATE + 3), "{inner}: {:#?}", said(&lines));
         }
-        let rows = said(&card.plate(100));
+        let rows = said(&card.plate(100, 1));
         assert!(rows[0].contains("revisar transcripción") && rows[0].trim_end().ends_with("3 de 5"), "{rows:#?}");
         assert!(rows[1].contains("trabajando, 1 subagente, 2 commits") && rows[1].trim_end().ends_with("hace 8 s"), "{rows:#?}");
         assert!(rows[2].contains("codex, gpt-6.3-astra, ultra (sin confirmar)"), "{rows:#?}");
         assert!(!rows.join("\n").contains("sin datos"), "{rows:#?}");
         // A question it waits on is found by its row, as in the other card.
         let waiting = MissionCard { waiting: true, ..card };
-        assert_eq!(question_row(&waiting.plate(100)), Some(3));
+        assert_eq!(question_row(&waiting.plate(100, 1)), Some(3));
         let ready = MissionCard { waiting: false, phase: Phase::Ready, ..waiting };
-        assert!(said(&ready.plate(100))[0].trim_end().ends_with("lista"));
+        assert!(said(&ready.plate(100, 1))[0].trim_end().ends_with("lista"));
+    }
+
+    /// Missions launched one after another share the width of the conversation in a design, as many to a row as fit, and
+    /// a click tells the question of one from its neighbour's.
+    #[test]
+    fn the_plates_of_missions_launched_together_stand_side_by_side() {
+        use crate::tui::interface::{self, Interface};
+        let mission = |n: usize, waiting: bool| MissionCard { id: format!("m-{n}"), hosted: format!("terminal-{n}"), branch: None, clean: None, name: format!("tarea {n}"), program: "codex".into(), chosen_model: None, chosen_effort: None, observed_model: None, observed_effort: None, phase: Phase::Working, started_ms: 10, age_at_ms: 10, files: None, waiting, subagents: None, commits: None, warning: None };
+        let mut log = super::super::Log::default();
+        for card in [mission(1, true), mission(2, false), mission(3, true)] { assert!(log.apply_mission_card(card, true)); }
+        let drawn = |design, width| {
+            interface::set(design);
+            let (lines, noted) = super::super::laid_out(&log, width);
+            interface::set(Interface::Classic);
+            assert!(lines.iter().all(|line| line.width() <= width), "{width}: {lines:#?}");
+            (lines.iter().map(|line| line.to_string()).collect::<Vec<_>>(), noted.mission_links)
+        };
+        let heads = |rows: &[String]| rows.iter().map(|row| row.matches("tarea").count()).filter(|n| *n > 0).collect::<Vec<_>>();
+        let (rows, links) = drawn(Interface::Horizon, 160);
+        assert_eq!(heads(&rows), [3], "{rows:#?}");
+        assert!(rows[0].find("tarea 1") < rows[0].find("tarea 2") && rows[0].find("tarea 2") < rows[0].find("tarea 3"), "{rows:#?}");
+        // Both questions are on the same row, each over the cells of its own plate.
+        assert_eq!(links.len(), 2);
+        let at = |index: usize| links.iter().find(|link| link.index == index).unwrap();
+        assert_eq!(at(0).up, at(2).up);
+        let said = &rows[rows.len() - 1 - at(0).up];
+        let marks: Vec<usize> = said.chars().enumerate().filter(|(_, c)| *c == '◆').map(|(x, _)| x).collect();
+        assert_eq!(marks.len(), 2, "{said}");
+        assert!(at(0).cells.contains(&marks[0]) && !at(0).cells.contains(&marks[1]), "{links:?}");
+        assert!(at(2).cells.contains(&marks[1]) && !at(2).cells.contains(&marks[0]), "{links:?}");
+        // Two to a row, then the one left; one to a row where two do not fit; and the rail as it was.
+        assert_eq!(heads(&drawn(Interface::Colony, 100).0), [2, 1]);
+        assert_eq!(heads(&drawn(Interface::Orbit, 70).0), [1, 1, 1]);
+        assert_eq!(heads(&drawn(Interface::Rail, 160).0), [1, 1, 1]);
+    }
+
+    /// Each launch leaves its call after its card. Between two missions it has no row in a design; any other call has.
+    #[test]
+    fn the_call_that_launched_a_mission_does_not_part_it_from_the_next() {
+        use crate::aether::AetherEvent;
+        use crate::tui::interface::{self, Interface};
+        let mission = |n: usize| MissionCard { id: format!("m-{n}"), hosted: format!("terminal-{n}"), branch: None, clean: None, name: format!("tarea {n}"), program: "codex".into(), chosen_model: None, chosen_effort: None, observed_model: None, observed_effort: None, phase: Phase::Working, started_ms: 10, age_at_ms: 10, files: None, waiting: false, subagents: None, commits: None, warning: None };
+        let heads = |design, between: &str, ok: bool| {
+            let mut log = super::super::Log::default();
+            for n in [1, 2] {
+                assert!(log.apply_mission_card(mission(n), true));
+                log.apply(&AetherEvent::Tool { tool: between.into(), ok, summary: String::new() });
+            }
+            interface::set(design);
+            let lines = super::super::laid_out(&log, 160).0;
+            interface::set(Interface::Classic);
+            let rows: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+            let first = rows.iter().position(|row| row.contains("tarea 1")).unwrap();
+            let second = rows.iter().position(|row| row.contains("tarea 2")).unwrap();
+            // The rows with words after the plates: the call of the last one keeps its own.
+            assert!(rows.iter().skip(second + 4).any(|row| !row.trim().is_empty()), "{rows:#?}");
+            first == second
+        };
+        assert!(heads(Interface::Horizon, "dispatch_mission", true) && heads(Interface::Colony, "aether_dispatch_mission", true));
+        assert!(!heads(Interface::Horizon, "dispatch_mission", false), "a launch that failed is told");
+        assert!(!heads(Interface::Horizon, "read_file", true));
+        assert!(!heads(Interface::Rail, "dispatch_mission", true));
     }
 
     #[test]
@@ -238,7 +325,7 @@ mod tests {
         assert!(log.apply_mission_card(waiting.clone(), true));
         let (rows, noted) = super::super::laid_out(&log, 64);
         let row = rows.iter().position(|line| line.to_string().contains(VIEW_QUESTION)).unwrap();
-        assert_eq!(noted.mission_links, [(rows.len() - row - 1, 0)]);
+        assert_eq!(noted.mission_links, [super::super::Link { up: rows.len() - row - 1, cells: 0..usize::MAX, index: 0 }]);
         assert!(log.apply_mission_card(MissionCard { waiting: false, ..waiting }, false));
         assert!(super::super::laid_out(&log, 64).1.mission_links.is_empty());
     }
