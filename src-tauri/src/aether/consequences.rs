@@ -40,6 +40,15 @@ pub(super) fn of_op(op: &Op) -> Vec<&'static str> {
         Op::McpCall(_) => vec!["Lo que haga ese programa queda fuera de AETHER: no puedo deshacerlo."],
         Op::Pilot(_) => vec!["Actúo sobre lo que tengas abierto, con tu usuario y tus sesiones: lo que haga en otros programas no puedo deshacerlo."],
         Op::ComputerUse(_) => vec!["This affects the selected application and cannot be undone by Aether."],
+        Op::Cloud(p) if p.origin.is_some() => match p.action {
+            super::cloud::Action::Publish => vec!["The listed commits leave this PC using the Git credential for origin."],
+            super::cloud::Action::Promote => vec!["This advances the configured integration branch. It does not update the default branch."],
+            super::cloud::Action::Refresh | super::cloud::Action::Notify => vec!["This reads GitHub evidence with the indicated session. It grants no write access."],
+            super::cloud::Action::Download => vec!["This writes the selected artifact to a new local folder. It does not run it."],
+            super::cloud::Action::Cancel => vec!["This requests cancellation of the current GitHub run. It does not delete branches."],
+            _ => vec!["This contacts GitHub and can trigger hosted workflows or incur provider charges."],
+        },
+        Op::Cloud(_) => vec!["This changes only the shown project's Cloud integration state; it does not authorize any other operation."],
         Op::GlobalAgents(g) => match &g.kind {
             GlobalKind::Message { .. } => vec!["Cada agente lo recibe como si lo escribieras tú y puede actuar sobre tus archivos."],
             GlobalKind::Stop => vec![KEPT],

@@ -34,6 +34,9 @@ pub(crate) mod agent_integration;
 pub(crate) mod merge_activity;
 mod live_test_tools;
 mod github_ci;
+mod cloud_guide;
+#[cfg(test)]
+mod cloud_guide_tests;
 pub(crate) mod cloud;
 mod cloud_policy;
 #[cfg(test)]
@@ -461,6 +464,8 @@ enum Op {
     /// A global multi-agent action (`message_agent` / `stop_agent` with `target: "all"` or `targets: [...]`):
     /// always confirmed once with all recipients and omitted agents listed.
     GlobalAgents(Box<dispatch::global::GlobalAgentsOp>),
+    /// One explicitly confirmed cloud-integration operation.
+    Cloud(Box<cloud::Plan>),
 }
 
 impl Op {
@@ -498,6 +503,7 @@ impl Op {
             Op::ComputerUse(_) => "computer_use",
             Op::Pilot(_) => pilot::AUDIT,
             Op::GlobalAgents(g) => g.kind(),
+            Op::Cloud(_) => "aether_cloud_integration",
         }
     }
     fn target(&self) -> String {
@@ -534,10 +540,11 @@ impl Op {
             Op::ComputerUse(c) => c.target(),
             Op::Pilot(p) => p.target(),
             Op::GlobalAgents(g) => g.target(),
+            Op::Cloud(p) => p.target(),
         }
     }
     /// The ops only a command the user typed proposes (or that must never be confirmed by voice).
-    fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::EditsOn | Op::WorktreeRead { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_)) }
+    fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::EditsOn | Op::WorktreeRead { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_) | Op::Cloud(_)) }
     /// The confirmed operations that can take minutes and so run on a thread of their own (chat-libre-segundo-plano S1):
     /// a worktree integration (its verification may take most of an hour) and a publish (pushes and pull requests).
     fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::AgentIntegration(_) | Op::Publish(_) | Op::ResolveMission(_)) }
@@ -2087,6 +2094,7 @@ fn op_summary(op: &Op) -> String {
         Op::ComputerUse(c) => c.summary(),
         Op::Pilot(p) => p.summary(),
         Op::GlobalAgents(g) => g.summary(),
+        Op::Cloud(p) => p.summary(),
         Op::Run(r) => run_summary(r),
     }
 }
@@ -2112,6 +2120,7 @@ fn op_details(op: &Op) -> String {
         Op::LiveTest(plan) => format!(":\n{}", plan.description()),
         Op::Pipeline(p) => p.details(),
         Op::Workbench(b) => b.details(),
+        Op::Cloud(p) => format!(":\n{}", p.details()),
         Op::Run(r) => {
             let project = clean(&r.project.to_string_lossy(), 200);
             match &r.declared {
@@ -2162,6 +2171,7 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         Op::ComputerUse(c) => c.parts(),
         Op::Pilot(p) => p.parts(),
         Op::GlobalAgents(g) => g.parts(),
+        Op::Cloud(p) => p.parts(),
         Op::Edit(e) => vec![
             ConfirmPart::action(format!(
                 "editar {} ({} líneas cambiadas)",
@@ -3853,6 +3863,7 @@ impl Aether {
             let workbench = self.workbench_prompt(user);
             // Same for PRs and CI: the schema of pr_status / ci_failure_log only on a turn that speaks of them.
             let github = github_ci::prompt_for(user);
+            let cloud = cloud_guide::prompt_for(user);
             let resume = self.resume_prompt(user);
             // Only when a server is enabled: its name and what it is for, and the three tools.
             let mut mcp = self.mcp_prompt();
@@ -3880,7 +3891,7 @@ impl Aether {
             // covered by the call itself (`EngineSnapshot::run_with_images`).
             let seen = if engine.blind(id, &model) { format!("\n{}\n", engine.image_text(id)) } else { String::new() };
             let close = if activity.closing.is_some() { turn_progress::CLOSE } else { "" };
-            let sections = format!("{live_test}{pipelines}{workbench}{github}{resume}{mcp}");
+            let sections = format!("{live_test}{pipelines}{workbench}{github}{cloud}{resume}{mcp}");
             let read_only = !plan.is_empty() || gate.is_read_only_only();
             let mut names = if last { Vec::new() } else { native_tools::names_for(read_only, &sections) };
             if !last && !read_only {
@@ -5151,6 +5162,7 @@ impl Aether {
             "workbench_report" => self.workbench_report_tool(call, budget),
             github_ci::PR_TOOL => self.pr_status_tool(call, budget),
             github_ci::LOG_TOOL => self.ci_failure_log_tool(call, budget),
+            "cloud_integration" => self.cloud_tool(call, budget),
             image_reading::TOOL => self.look_at_image_tool(call, budget),
             mcp_tools::LIST_TOOL => self.mcp_list_tool(call, budget),
             mcp_tools::DESCRIBE_TOOL => self.mcp_describe_tool(call, budget),
@@ -6217,6 +6229,9 @@ impl Aether {
         if matches!(op, Op::DeliverMission(_)) && !approved {
             return Err("reenviar una tarea de misión requiere un comando escrito y tu confirmación; no hice nada".into());
         }
+        if matches!(op, Op::Cloud(_)) && (!approved || self.stop.load(Ordering::SeqCst) || self.plan_mode()) {
+            return Err("Cloud Integration requiere tu confirmación escrita vigente y no puede ejecutarse en modo plan ni después de detener AETHER; no hice nada".into());
+        }
         if op.typed_only() && !approved {
             return Err("integrar o descartar una misión solo se hace desde un comando que escribiste, siempre con tu confirmación; no hice nada".into());
         }
@@ -6245,6 +6260,7 @@ impl Aether {
             Op::ComputerUse(c) => c.audit_payload(),
             Op::Pilot(p) => p.audit_payload(),
             Op::GlobalAgents(g) => g.audit_payload(),
+            Op::Cloud(p) => format!("{}\n{}", p.summary(), p.details()),
             Op::MissionQuestion(q) => q.audit_payload(),
             Op::Edit(e) => autonomy_audit_payload(
                 "in_place",
@@ -6327,6 +6343,7 @@ impl Aether {
             Op::ComputerUse(c) => self.execute_computer(c),
             Op::Pilot(p) => self.pilot_open(p),
             Op::GlobalAgents(g) => self.execute_global_agents(g),
+            Op::Cloud(plan) => self.execute_cloud(plan, memory),
         }
     }
 
