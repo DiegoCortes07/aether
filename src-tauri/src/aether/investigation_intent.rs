@@ -42,7 +42,10 @@ pub(super) fn file_project(user: &str, path: &str) -> Option<String> {
     ].iter().find_map(|&prefix| clause.strip_prefix(prefix))?;
     let subject = subject.trim_matches(|c: char| !c.is_alphanumeric());
     let first = subject.split_whitespace().next()?;
-    if matches!(first, "este" | "esta" | "aqui" | "nuevo" | "forma" | "manera" | "principio" | "this" | "here")
+    if matches!(first, "este" | "esta" | "aqui" | "nuevo" | "forma" | "manera" | "principio" | "this" | "here"
+        | "mi" | "nuestro" | "my" | "our" | "arriba" | "corrido" | "inicio" | "punta" | "top" | "start")
+        // «de una vez», «de la raíz», «de la carpeta principal»: how or where to read, not another project.
+        || ["una vez", "una pasada", "la raiz", "la carpeta", "el directorio", "the root", "the folder"].iter().any(|lead| subject.starts_with(lead))
         || matches!(subject, "actual" | "proyecto" | "repositorio" | "current project")
         || subject.chars().count() > 80 { return None; }
     Some(subject.to_owned())

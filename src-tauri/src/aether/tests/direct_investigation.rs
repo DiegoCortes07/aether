@@ -311,3 +311,17 @@ fn the_model_cannot_turn_simple_investigation_into_an_agent_launch() {
         assert_read_only(&r);
     }
 }
+
+/// «de arriba a abajo» says how to read the file of the project already in hand, not which project to look for.
+#[test]
+fn a_manner_or_a_place_after_the_file_is_not_another_project() {
+    for request in ["Explícame el archivo notes.md de arriba a abajo", "Lee notes.md de una vez", "Resume notes.md de la raíz",
+        "Lee notes.md de corrido", "Read notes.md from top to bottom", "Resume notes.md de alpha", "Explícame notes.md de mi proyecto"] {
+        let (r, _beta) = u1_two_repos();
+        *r.seq.replies.lock().unwrap() = VecDeque::from([ANSWER.into(), ANSWER.into()]);
+        r.aether.say("Explícame el archivo notes.md en alpha-repo").unwrap();
+        let reply = r.aether.say(request).unwrap().reply;
+        assert_eq!(r.prompts().len(), 2, "{request}: {reply}");
+        assert!(r.prompts()[1].contains("FOUND_ME"), "{request}: {reply}");
+    }
+}

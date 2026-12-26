@@ -79,6 +79,10 @@ impl Aether {
         }
         let Some(subject) = file_project(user, path) else { return Ok(None) };
         let query = projects::clue(&subject);
+        // Part of the bound folder's own name («alpha» for alpha-repo) already says which project.
+        if let CodeTarget::Resolved { target, .. } = &turn.target {
+            if format!(" {} ", projects::clue(&super::label(target))).contains(&format!(" {query} ")) { return Ok(None); }
+        }
         // Cache hits only affect order. Use the current guarded inventory and recheck the title
         // through the same ranged reader as the eventual file, even on a warm cache.
         let hints = self.projects.title_hints(&query);
