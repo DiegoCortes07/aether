@@ -186,18 +186,27 @@ impl Publish {
 
 /// After the user's yes: push each pinned commit, set its upstream, open the PRs; one line per branch. `Err` only when
 /// nothing at all could be done.
-pub(in crate::aether) fn run(runner: &dyn Runner, p: &Publish) -> Result<String, String> {
+pub(in crate::aether) fn run(runner: &dyn Runner, p: &Publish) -> Result<String, String> { run_telling(runner, p, &mut |_| {}) }
+
+/// `run`, and `part` hears what it is about to do right before each part that goes to the network or reads commits.
+pub(in crate::aether) fn run_telling(runner: &dyn Runner, p: &Publish, part: &mut dyn FnMut(&str)) -> Result<String, String> {
     if workspace::origin_url(runner, &p.folder)? != p.url { return Err("el remoto «origin» cambió desde que te lo mostré; no subí nada".into()); }
     // What leaves is decided by what origin has at push time: scan again against it, right before pushing.
     let tips: Vec<String> = p.branches.iter().filter(|b| p.pushes(b)).map(|b| b.oid.clone()).collect();
-    if !tips.is_empty() { push_safety::inspect_outgoing(runner, &p.folder, &tips, &known(&remote_heads(runner, &p.folder)?))?; }
+    if !tips.is_empty() {
+        part("Revisando los commits que salen");
+        push_safety::inspect_outgoing(runner, &p.folder, &tips, &known(&remote_heads(runner, &p.folder)?))?;
+    }
     let mut lines = Vec::new();
     let mut done = 0;
-    for b in &p.branches {
+    for (at, b) in p.branches.iter().enumerate() {
         let name = crate::assistant::clean(&b.name, 80);
         if let Some(why) = &b.skip { lines.push(format!("{name}: no la subí; {why}")); continue; }
+        // Its place among the listed ones, when there are several.
+        let place = if p.branches.len() > 1 { format!(" · {}/{}", at + 1, p.branches.len()) } else { String::new() };
         let mut pushed = !p.pushes(b);
         if p.pushes(b) {
+            part(&format!("Subiendo {name}{place}"));
             let refspec = format!("{}:refs/heads/{}", b.oid, b.name);
             match git(runner, &p.folder, &["push", "--no-verify", "--no-follow-tags", "--recurse-submodules=no", "origin", &refspec]) {
                 Some((0, _)) => {
@@ -215,6 +224,7 @@ pub(in crate::aether) fn run(runner: &dyn Runner, p: &Publish) -> Result<String,
         }
         if let Some(url) = &b.open_pr { lines.push(format!("{name}: su PR ya estaba abierta: {url}")); }
         if pushed && p.opens_pr(b) {
+            part(&format!("Abriendo la PR de {name}{place}"));
             let mut args: Vec<String> = ["pr", "create", "--base", &p.base, "--head", &b.name].iter().map(|s| (*s).to_owned()).collect();
             if p.title.is_empty() { args.push("--fill".into()); } else { args.extend(["--title".into(), p.title.clone(), "--body".into(), p.body.clone()]); }
             match runner.run("gh", &args, &p.folder) {

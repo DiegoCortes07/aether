@@ -6111,17 +6111,27 @@ impl Aether {
         let said = label.clone();
         let feed = match &op {
             Op::IntegrateWorktrees(w) => Some(self.merge_feed(&w.repo)),
+            Op::Publish(p) => Some(self.merge_feed(&p.folder)),
             _ => None,
         };
+        // A publication ends with its report in the chat, however it went; an integration can leave work to settle.
+        let publishes = matches!(op, Op::Publish(_));
         let row = (memory.clone(), id.clone());
         let spawned = std::thread::Builder::new().name("aether-background".into()).spawn(move || {
             let result = match &op {
                 Op::IntegrateWorktrees(w) => worktree_tools::run_integrate_with(w, &mut |step| ticket.step(step), feed.as_ref()),
-                Op::Publish(p) => git_tools::publish::run(&*runner, p),
+                Op::Publish(p) => git_tools::publish::run_telling(&*runner, p, &mut |part| {
+                    ticket.step(part);
+                    if let Some(feed) = &feed { feed.send("Publicación en GitHub", part, merge_activity::Phase::Running); }
+                }),
                 _ => Err("esta operación no corre en segundo plano".to_owned()),
             };
             let _ = memory.audit_update_status(&id, if result.is_ok() { "ok" } else { "failed" });
-            if let Some(feed) = &feed { feed.finish(&result); }
+            match &feed {
+                Some(feed) if publishes => feed.send("", "", merge_activity::Phase::Done),
+                Some(feed) => feed.finish(&result),
+                None => {}
+            }
             // Off the list before it is said, so a question asked right after the outcome never reads it as running.
             drop(ticket);
             let text = match result {
@@ -6129,7 +6139,7 @@ impl Aether {
                 Err(why) => format!("Terminó {said} (en segundo plano). No pude hacerlo: {why}"),
             };
             let _ = record_turn(&memory, conversation.as_ref(), "aether", &text, crate::collector::now_ms());
-            if !feed.as_ref().is_some_and(|f| f.summary(&text)) {
+            if publishes || !feed.as_ref().is_some_and(|f| f.summary(&text)) {
                 Aether::emit_background_notice(&engine, &sink, conversation.as_deref(), text);
             }
         });
