@@ -18,6 +18,12 @@ fn review_is_independent_current_and_not_overruled() {
     assert_eq!(verdict(&[yes.clone(), review("peer", "DISMISSED")]), Decision::Wait);
     assert_eq!(verdict(&[yes.clone(), review("another", "CHANGES_REQUESTED")]), Decision::Changes);
     assert_eq!(verdict(&[review("peer", "CHANGES_REQUESTED"), yes.clone()]), Decision::Approve(Approval { id: 123, login: "peer".into() }));
+    // A request for changes on an earlier candidate still blocks, without a new correction, until that reviewer votes again.
+    let mut before = review("another", "CHANGES_REQUESTED");
+    before["sha"] = json!("b".repeat(40));
+    assert_eq!(verdict(&[before.clone(), yes.clone()]), Decision::Wait);
+    assert_eq!(verdict(&[before.clone(), review("another", "DISMISSED"), yes.clone()]), Decision::Approve(Approval { id: 123, login: "peer".into() }));
+    assert_eq!(verdict(&[before, review("another", "APPROVED")]), Decision::Approve(Approval { id: 123, login: "another".into() }));
     for (field, value) in [("sha", json!("b".repeat(40))), ("association", json!("NONE")), ("state", json!("COMMENTED"))] {
         let mut wrong = yes.clone();
         wrong[field] = value;

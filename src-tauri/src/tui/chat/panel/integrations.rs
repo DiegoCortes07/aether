@@ -2,7 +2,7 @@
 use super::Panel;
 use crate::{
     aether::cloud::{Project, Stage},
-    tui::{chat::{tool_cell_clip, wrap_keeping_spaces}, commands::direct::{CloudAction, Direct}, theme},
+    tui::{chat::{tool_cell_clip, wrap_keeping_spaces}, commands::direct::{CloudAction, Direct}, keys::Question, theme},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{
@@ -24,6 +24,8 @@ pub(super) struct View {
     tab: Tab,
     offset: Cell<usize>,
     end: Cell<usize>,
+    /// Whether the last frame drew this view. Only then are the keys its own.
+    shown: Cell<bool>,
 }
 
 fn phase(p: &Project) -> &'static str {
@@ -55,7 +57,7 @@ impl View {
         }));
         Self {
             projects, selected: found.unwrap_or(0), missing: root.filter(|_| found.is_none()).map(str::to_owned),
-            tab: Tab::Summary, offset: Cell::new(0), end: Cell::new(0),
+            tab: Tab::Summary, offset: Cell::new(0), end: Cell::new(0), shown: Cell::new(false),
         }
     }
 
@@ -209,13 +211,31 @@ impl View {
 }
 
 impl Panel {
+    /// The view that takes the conversation's place now. A question that waits is always seen: while one does, the
+    /// conversation with its card is what is drawn, clicked and typed to, and the view comes back after it.
+    fn integrations_view(&self) -> Option<&View> {
+        self.integrations.as_ref().filter(|_| !self.question_waits() && self.question_keys() == Question::None)
+    }
+
+    /// Whether the conversation is covered, so nothing of it can be clicked or chosen.
+    pub(super) fn integrations_cover(&self) -> bool { self.integrations_view().is_some() }
+
+    /// A new frame starts: nothing is on it yet.
+    pub(in crate::tui) fn integrations_frame(&self) {
+        if let Some(view) = &self.integrations { view.shown.set(false); }
+    }
+
+    pub(in crate::tui) fn integrations_shown(&self) -> bool { self.integrations.as_ref().is_some_and(|view| view.shown.get()) }
+
     pub(in crate::tui) fn render_integrations(&self, frame: &mut Frame, area: Rect) -> bool {
-        let Some(view) = &self.integrations else { return false };
+        let Some(view) = self.integrations_view() else { return false };
         view.render(frame, area);
+        view.shown.set(true);
         true
     }
 
     pub(in crate::tui) fn integrations_key(&mut self, key: KeyEvent) -> bool {
+        if !self.integrations_shown() || !self.integrations_cover() { return false; }
         let Some(view) = self.integrations.as_mut() else { return false };
         if key.kind == KeyEventKind::Release { return true; }
         if !key.modifiers.is_empty() { return false; }

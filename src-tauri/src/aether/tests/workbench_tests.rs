@@ -268,6 +268,17 @@ fn the_yes_wakes_the_model_which_launches_a_mission_with_no_further_question() {
 }
 
 #[test]
+fn a_mission_of_an_encargo_in_a_git_only_project_is_told_the_policy_whole() {
+    let w = world();
+    w.r.memory.cloud_enable_for_test(&w.repo.repo);
+    reply(&w, launch("claude", "rendimiento", &"Mide y optimiza la lectura del caché. ".repeat(60)));
+    let id = begin(&w, "");
+    let task = mission_of(&w, &id).request.task;
+    assert!(task.contains(crate::aether::cloud_policy::MISSION_INSTRUCTION), "{task}");
+    assert!(task.starts_with("Mide y optimiza") && task.contains("No hagas push ni merge.") && !task.contains('\n'), "{task}");
+}
+
+#[test]
 fn a_settled_mission_is_read_into_the_journal_and_wakes_the_model_again_which_continues_in_its_branch() {
     let w = world();
     reply(&w, launch("claude", "rendimiento", "Primera mejora"));

@@ -3937,6 +3937,7 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
 fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Option<&HudModel>, content: Option<&Content>, picker: &Picker, panel: Option<&Panel>) {
     // One base coat for both layouts: the rail's universe::NIGHT is theme::CANVAS.
     paint_canvas(frame, area);
+    if let Some(panel) = panel { panel.integrations_frame(); }
     match screen_for(area, state) {
         Screen::TooSmall(area) => {
             frame.render_widget(Paragraph::new("terminal demasiado pequeño").style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true }), area);
@@ -3985,8 +3986,11 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
                 if !window { chat::finish_chat(frame.buffer_mut(), p.aether); }
                 render_input(frame, state, p.input, bar, panel.and_then(Panel::find_status), panel.and_then(Panel::ghost), theme::SURFACE);
             }
-            if let Some(panel) = panel.filter(|_| state.inspector != inspector::View::General && !content.window_open()) {
-                let side = if layout::is_rail(&p) && p.quota.height > 1 { p.quota } else { p.aether };
+            let beside = layout::is_rail(&p) && p.quota.height > 1;
+            // With no room beside the chat the inspector covers it, but never the integrations view, whose keys are live.
+            if let Some(panel) = panel.filter(|panel| state.inspector != inspector::View::General && !content.window_open()
+                && (beside || !panel.integrations_shown())) {
+                let side = if beside { p.quota } else { p.aether };
                 frame.render_widget(ratatui::widgets::Clear, side);
                 inspector::render(frame, side, state.inspector, content.selected.and_then(|i| content.tree.get(i)), content.session.as_ref(), panel, content.selected_host.as_deref());
             }
@@ -4816,6 +4820,7 @@ fn paint_canvas(frame: &mut Frame, area: Rect) {
 fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>, view: &mut terminal_view::Attached) {
     let area = frame.area();
     paint_canvas(frame, area);
+    if let Some(panel) = panel { panel.integrations_frame(); }
     // No room for the layout: the view is not drawn, so its terminal is not resized either (it fits once there is room).
     let Some(l) = layout::attached(area, input_rows(state, area, Some(view.zoom)), view.zoom) else {
         frame.render_widget(Paragraph::new(terminal_view::TOO_SMALL).style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true }), area);

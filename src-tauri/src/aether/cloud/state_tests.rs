@@ -144,6 +144,32 @@ fn an_interrupted_dispatch_is_not_implicitly_retried_or_verified() {
 }
 
 #[test]
+fn a_run_that_never_matches_its_batch_can_be_released_locally_and_reviewed_work_cannot() {
+    let mut p = project();
+    let mut delivery = sample("topic", "a");
+    delivery.published = true;
+    p.queue = vec![delivery.clone()];
+    p.begin_batch(vec![delivery], &Remote {
+        base: "1".repeat(40), control: "2".repeat(40), temporary: None, login: "me".into(), node: "repo".into()
+    }).unwrap();
+    for stage in [Stage::Running, Stage::Cancelling] {
+        let mut stuck = p.clone();
+        let b = stuck.batch.as_mut().unwrap();
+        b.stage = stage;
+        b.run = Some(7);
+        stuck.recover(123).unwrap();
+        let b = stuck.batch.as_ref().unwrap();
+        assert_eq!((b.stage, b.run), (Stage::Cancelled, Some(7)));
+        assert!(b.error.as_deref().unwrap().contains("no remote cancellation"));
+        assert!(stuck.release().is_err() && !stuck.active());
+        stuck.validate_record().unwrap();
+    }
+    p.batch.as_mut().unwrap().stage = Stage::Fix;
+    p.recover(123).unwrap();
+    assert_eq!(p.batch.unwrap().stage, Stage::Fix);
+}
+
+#[test]
 fn a_live_reservation_cannot_be_cleared_by_a_second_window() {
     let mut p = project();
     p.pending = Some("1000 Publish".into());

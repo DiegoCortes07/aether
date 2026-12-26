@@ -25,7 +25,8 @@ pub(super) fn prompt_for(user: &str) -> &'static str {
     let has = |options: &[&str]| words.iter().any(|word| options.contains(word));
     let pair = |left: &[&str], right: &[&str]| words.windows(2).any(|pair| left.contains(&pair[0]) && right.contains(&pair[1]));
     let named = has(&["cloud", "cloud_integration", "dots", "duet"])
-        || (has(&["develop"]) && has(&["main", "ready", "listo", "status", "estado", "avísame", "avisame", "notify", "integrate", "integra"]))
+        || (has(&["develop"]) && has(&["main", "ready", "listo", "status", "estado", "avísame", "avisame", "notify", "integrate", "integra",
+            "entrega", "deliver", "promote", "promueve", "candidate", "candidato"]))
         || (has(&["batch", "lote"]) && has(&["reintenta", "retry", "cancel", "cancela", "review", "revisión", "refresh", "actualiza", "publica", "promueve"]))
         || pair(&["github"], &["actions"])
         || ((has(&["external", "externa"]) || lower.contains("validación externa") || lower.contains("validacion externa"))

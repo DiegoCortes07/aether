@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { compose, matrixEnvironment, parseDispatch, validateProfile, validateRefName } from "./runner.mjs";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { assertCandidate, compose, matrixEnvironment, parseDispatch, validateProfile, validateRefName } from "./runner.mjs";
 
 const profile = {
   provider: "github-actions", repository: "DiegoCortes07/aether", control: "main",
@@ -77,4 +81,23 @@ test("a conflict keeps the last good parent and never reports success", () => {
   const result = compose(input, () => false, (head) => head === sha
     ? { head: partial } : { conflict: "conflicting paths" });
   assert.deepEqual(result, { head: partial, conflict: "conflicting paths" });
+});
+
+test("a stage that edits a tracked file or moves HEAD does not prove the candidate; new output does not matter", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aether-candidate-"));
+  const git = (...args) => execFileSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+    "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" }).trim();
+  try {
+    git("init", "-q");
+    fs.writeFileSync(path.join(root, "source.txt"), "one\n");
+    git("add", "source.txt");
+    git("commit", "-q", "-m", "candidate");
+    const head = git("rev-parse", "HEAD");
+    fs.writeFileSync(path.join(root, "output.bin"), "built");
+    assertCandidate(root, head);
+    fs.writeFileSync(path.join(root, "source.txt"), "two\n");
+    assert.throws(() => assertCandidate(root, head), /tracked candidate files/);
+    git("commit", "-q", "-am", "moved");
+    assert.throws(() => assertCandidate(root, head), /checkout changed/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

@@ -3,8 +3,10 @@ use super::{
     github::{same_account, Client, INCOMPLETE}, Action, Batch, Delivery, Plan, Profile, Project, Remote, Stage,
 };
 use crate::{aether::{workspace, Aether}, assistant::clean, collector::now_ms, persistence::Memory};
-use std::sync::atomic::Ordering;
+use std::{sync::atomic::Ordering, time::Duration};
 
+/// The window after which an operation counts as interrupted (`Project::recover`). Each command keeps its own shorter limit.
+const RESERVED: Duration = Duration::from_secs(30 * 60);
 const CHANGED: &str = "The project, account or refs changed after the preview. Refresh and confirm again.";
 
 impl Project {
@@ -20,13 +22,15 @@ impl Project {
     pub(super) fn recover(&mut self, now: u64) -> Result<(), String> {
         if let Some(pending) = &self.pending {
             let since = pending.split(' ').next().and_then(|s| s.parse::<u64>().ok()).ok_or(INCOMPLETE)?;
-            if now.saturating_sub(since) < 30 * 60_000 {
+            if u128::from(now.saturating_sub(since)) < RESERVED.as_millis() {
                 return Err("An operation may still be running. Wait 30 minutes and inspect GitHub before recovery.".into());
             }
         }
-        if let Some(b) = self.batch.as_mut().filter(|b| b.stage == Stage::Submitting) {
+        if let Some(b) = self.batch.as_mut().filter(|b| b.stage.untracked()) {
             b.stage = Stage::Cancelled;
-            b.error = Some("Stopped tracking an unconfirmed dispatch. Check GitHub; no remote cancellation or approval inferred.".into());
+            b.approval = None;
+            b.error = Some("Stopped tracking an unconfirmed run. Check GitHub; no remote cancellation or approval inferred.".into());
+            self.notify = false;
         }
         self.pending = None;
         self.observer = None;
@@ -139,7 +143,8 @@ impl Aether {
         // the same version, even from another Aether window. Keep no DB lock during I/O.
         p.pending = Some(format!("{} {}", now_ms(), action.label()));
         db.cloud_store(&mut p)?;
-        let result = self.remote_cloud(plan, db, &mut p);
+        // Cancelling the turn stops the command in flight and every later one: no further remote write starts.
+        let result = crate::tool_time::bounded(RESERVED, &self.stop, || self.remote_cloud(plan, db, &mut p));
         p.pending = None;
         if result.is_err() && matches!(action, Refresh | Promote | Download) {
             if let Some(b) = p.batch.as_mut().filter(|b| b.stage == Stage::Verified) {

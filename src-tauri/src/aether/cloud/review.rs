@@ -12,9 +12,10 @@ enum Decision { Wait, Changes, Approve(Approval) }
 
 fn decide(rows: &[Value], authors: &HashSet<String>, sha: &str) -> Result<Decision, String> {
     let mut latest = BTreeMap::new();
-    // Reviews are returned in chronological order. A later comment is not a vote.
+    // Reviews are returned in chronological order. A later comment is not a vote. Votes on earlier candidates count too:
+    // as on GitHub, a reviewer who asked for changes still blocks until they vote again, whoever else approves.
     for r in rows {
-        if r["sha"] != sha || !matches!(r["association"].as_str(), Some("OWNER" | "MEMBER" | "COLLABORATOR")) {
+        if !matches!(r["association"].as_str(), Some("OWNER" | "MEMBER" | "COLLABORATOR")) {
             continue;
         }
         let login = string(r, "login")?.to_ascii_lowercase();
@@ -22,8 +23,11 @@ fn decide(rows: &[Value], authors: &HashSet<String>, sha: &str) -> Result<Decisi
             latest.insert(login, r);
         }
     }
-    if latest.values().any(|r| r["state"] == "CHANGES_REQUESTED") { return Ok(Decision::Changes); }
-    let Some((login, row)) = latest.into_iter().find(|(_, r)| r["state"] == "APPROVED") else {
+    let blocks = |r: &&Value| r["state"] == "CHANGES_REQUESTED";
+    if latest.values().any(|r| blocks(r) && r["sha"] == sha) { return Ok(Decision::Changes); }
+    // Answered by this candidate, perhaps, but not yet by its reviewer. No correction is spent on it.
+    if latest.values().any(|r| blocks(r)) { return Ok(Decision::Wait); }
+    let Some((login, row)) = latest.into_iter().find(|(_, r)| r["state"] == "APPROVED" && r["sha"] == sha) else {
         return Ok(Decision::Wait);
     };
     Ok(Decision::Approve(Approval { login, id: number(row, "id")? }))

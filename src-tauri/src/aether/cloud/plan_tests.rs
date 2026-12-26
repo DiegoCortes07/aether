@@ -35,10 +35,27 @@ fn approval_card_identifies_every_outgoing_commit_and_destination() {
         project: p, action: Action::Publish, names: vec!["one".into()],
         rows: vec![Delivery { branch:"one".into(), sha:"e".repeat(40), summary:"summary".into(),
             checks: vec![], pending: vec![], published:false }],
-        origin: Some("https://github.com/DiegoCortes07/aether".into()), download: None, platform: None,
+        origin: Some("https://github.com/DiegoCortes07/aether".into()), download: None, platform: None, doubts: vec![],
     };
     assert!(plan.summary().contains("DiegoCortes07/aether"));
     assert!(plan.details().contains(&"e".repeat(40)));
     assert!(plan.details().contains("gh"));
     assert!(!plan.danger().is_empty());
+}
+
+#[test]
+fn a_long_scope_is_shown_whole_and_each_command_keeps_its_arguments_apart() {
+    let mut p = Project::new(std::env::temp_dir(), Profile::parse(include_str!("../../../../.aether/cloud.json")).unwrap());
+    p.profile.platforms[0].test = vec![vec!["tool".into(), "two words".into()], vec!["tool".into(), "x".repeat(2048)], vec!["last".into(), "y".repeat(2048)]];
+    let plan = Plan { project: p, action: Action::Dispatch, names: vec![], rows: vec![], origin: None, download: None, platform: None,
+        doubts: vec!["The agent says it is not ready.".into()] };
+    let details = plan.details();
+    assert!(details.contains(r#"["tool","two words"]"#), "{details}");
+    let parts = plan.parts();
+    assert!(parts.len() > 2, "{}", parts.len());
+    assert!(parts.iter().all(|part| part.text.chars().count() <= PART_CHARS));
+    let shown: String = parts[1..].iter().map(|part| part.text.as_str()).collect();
+    let bare = |text: &str| text.replace('\n', "");
+    assert_eq!(bare(&shown), bare(&details), "nothing approved is left out of the card");
+    assert!(shown.contains("not ready"));
 }

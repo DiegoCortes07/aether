@@ -37,6 +37,10 @@ pub(crate) enum Stage {
 impl Stage {
     pub fn final_state(self) -> bool { matches!(self, Self::Cancelled | Self::Delivered) }
 
+    /// Waiting on a run whose evidence may never match (for example, `main` moved just before GitHub started it).
+    /// Refresh and cancel both refuse such a run, so the owner may stop tracking it here.
+    pub(super) fn untracked(self) -> bool { matches!(self, Self::Submitting | Self::Running | Self::Cancelling) }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Submitting => "Awaiting run ID",

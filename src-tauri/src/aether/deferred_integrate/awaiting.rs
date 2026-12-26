@@ -315,6 +315,11 @@ fn unfinished(who: &Expected) -> Result<Option<Why>, String> {
 /// Whether everything done in the worktree of `who` is in its branch.
 pub(super) fn settled(who: &Expected) -> bool { matches!(unfinished(who), Ok(None)) }
 
+/// What the agents of `branches` closed saying is missing, for those whose last word was that their branch is not ready.
+pub(super) fn said_not_ready(branches: &[Expected], missions: &[Mission], sight: &Sight) -> Vec<String> {
+    branches.iter().filter_map(|who| sight.not_ready(who, hosted_of(mission_of(who, missions))).map(|(_, said)| said)).collect()
+}
+
 /// Whether somebody is still on `who`, so that what its branch shows now is not what it will end up with.
 pub(super) fn busy(who: &Expected, missions: &[Mission], sight: Option<&Sight>) -> bool {
     let mission = mission_of(who, missions);

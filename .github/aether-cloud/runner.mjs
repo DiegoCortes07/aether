@@ -248,10 +248,18 @@ function runCommands(commands) {
   }
 }
 
+// A command may write ignored or untracked output, never the sources that are being proved.
+export function assertCandidate(root, sha) {
+  if (git(["-C", root, "rev-parse", "HEAD"]) !== sha) fail("Candidate checkout changed.");
+  if (git(["-C", root, "status", "--porcelain", "--untracked-files=no"])) {
+    fail("A configured command changed tracked candidate files. Nothing here proves the candidate commit.");
+  }
+}
+
 function runMatrix(stage) {
   const platform = loadPlatform();
   const root = fs.realpathSync(process.env.CANDIDATE_DIR);
-  if (git(["-C", root, "rev-parse", "HEAD"]) !== process.env.CANDIDATE_SHA) fail("Candidate checkout changed.");
+  assertCandidate(root, process.env.CANDIDATE_SHA);
   if (stage === "setup") runCommands(platform.setup ?? []);
   else if (stage === "test") runCommands(platform.test);
   else if (stage === "build") runCommands(platform.build);
@@ -269,6 +277,7 @@ function runMatrix(stage) {
       fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
     }
   } else fail("Unknown matrix stage.");
+  assertCandidate(root, process.env.CANDIDATE_SHA);
 }
 
 if (import.meta.main) {

@@ -1447,6 +1447,19 @@ fn a_cloud_profile_draft_uses_an_isolated_branch_and_never_activates_the_project
 }
 
 #[test]
+fn a_git_only_mission_types_its_policy_on_the_line_of_the_task() {
+    let r = rig();
+    r.memory.cloud_enable_for_test(&r.t.repo);
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla el CSS del menú", "slug": "menu-css"}))]);
+    let q = r.aether.say("que un agente arregle el CSS del menú en proj").unwrap().reply;
+    r.aether.say(if q.contains("AUTORIZO PELIGRO") { "AUTORIZO PELIGRO" } else { "sí" }).unwrap();
+    let typed = wait_for_delivered_task(&r);
+    let policy = crate::aether::cloud_policy::MISSION_INSTRUCTION;
+    assert!(typed.contains(&format!("arregla el CSS del menú {policy} ")), "{typed}");
+    assert!(!typed.contains(['\n', '\r']), "a line feed would send the task half typed: {typed:?}");
+}
+
+#[test]
 fn a_mission_asks_once_then_works_in_its_own_worktree_and_reports_its_diff() {
     let r = rig();
     std::fs::write(r.t.repo.join("README.md"), "# proj\nuser work in progress\n").unwrap();

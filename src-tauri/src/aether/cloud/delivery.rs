@@ -1,7 +1,7 @@
 //! Freeze a local queue from Git, never from a model's claim that a mission passed.
 use super::{state::oid, Delivery, Profile, Project};
 use crate::aether::{
-    deferred_integrate::{folder_key, targets::tips, Expected},
+    deferred_integrate::{folder_key, targets::tips, Expected}, dispatch::tools::Mission,
     workspace::Runner, worktree_tools::projects::is_agent_branch, Aether,
 };
 use crate::assistant::clean;
@@ -37,7 +37,11 @@ impl Aether {
         for mut p in projects {
             if !p.enabled || p.pending.is_some() || p.waiting.is_empty() { continue; }
             if self.agent_repository(&p.root.to_string_lossy()).as_deref() != Ok(p.root.as_path()) { continue; }
-            let result = self.cloud_rows(&p, &p.waiting).and_then(|rows| p.enqueue(rows));
+            // Nobody reads a card here, so an agent that closed saying its branch is not ready keeps the wait open.
+            let result = self.cloud_rows(&p, &p.waiting).and_then(|rows| match self.cloud_doubts(&p, &p.waiting)?.as_slice() {
+                [] => p.enqueue(rows),
+                said => Err(said.join(" ")),
+            });
             let ready = result.is_ok();
             let text = match result {
                 Ok(()) => {
@@ -79,11 +83,29 @@ impl Aether {
         Ok(names)
     }
 
+    pub(super) fn cloud_doubts(&self, p: &Project, names: &[String]) -> Result<Vec<String>, String> {
+        let missions = self.missions.lock().unwrap().clone();
+        Ok(self.cloud_not_ready(&self.cloud_expected(p, names, &missions)?, &missions))
+    }
+
     pub(super) fn cloud_rows(&self, p: &Project, names: &[String]) -> Result<Vec<Delivery>, String> {
+        let refs = tips(&p.root)?;
+        let missions = self.missions.lock().unwrap().clone();
+        let expected = self.cloud_expected(p, names, &missions)?;
+        self.cloud_idle(&expected, &missions)?;
+        let rows: Vec<_> = names.iter().map(|name| capture(self.runner.as_ref(), &p.root, &p.profile, name, refs.get(name).ok_or("A selected branch disappeared.")?))
+            .collect::<Result<_, _>>()?;
+        let after = tips(&p.root)?;
+        if rows.iter().any(|d| after.get(&d.branch) != Some(&d.sha)) {
+            return Err("A branch changed while recording its delivery. Refresh the selection.".into());
+        }
+        Ok(rows)
+    }
+
+    fn cloud_expected(&self, p: &Project, names: &[String], missions: &[Mission]) -> Result<Vec<Expected>, String> {
         let refs = tips(&p.root)?;
         let trees = git::worktrees(&p.root)?;
         let key = folder_key(&p.root);
-        let missions = self.missions.lock().unwrap().clone();
         let mut expected = Vec::new();
         for name in names {
             let sha = refs.get(name).ok_or("A selected branch disappeared.")?;
@@ -98,14 +120,7 @@ impl Aether {
                 worktree: tree.map(|t| t.path.clone()).unwrap_or_default(),
             });
         }
-        self.cloud_idle(&expected, &missions)?;
-        let rows: Vec<_> = names.iter().map(|name| capture(self.runner.as_ref(), &p.root, &p.profile, name, &refs[name]))
-            .collect::<Result<_, _>>()?;
-        let after = tips(&p.root)?;
-        if rows.iter().any(|d| after.get(&d.branch) != Some(&d.sha)) {
-            return Err("A branch changed while recording its delivery. Refresh the selection.".into());
-        }
-        Ok(rows)
+        Ok(expected)
     }
 }
 

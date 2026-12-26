@@ -306,6 +306,11 @@ impl Aether {
         Ok(())
     }
 
+    /// What the agents of `branches` said is missing. Whoever queues them by hand reads it on the card; a wait holds for it.
+    pub(super) fn cloud_not_ready(&self, branches: &[Expected], missions: &[Mission]) -> Vec<String> {
+        self.sight().map_or_else(Vec::new, |sight| awaiting::said_not_ready(branches, missions, &sight))
+    }
+
     /// Immediate integrations use the same evidence of activity as scheduled ones. A branch
     /// name alone isn't a mission identity: different projects often have the same names.
     pub(super) fn busy_agent_branches(&self, plan: &integrate::Plan) -> Vec<String> {

@@ -4,6 +4,7 @@ use super::{Batch, Delivery, Profile, Project, Stage};
 use crate::aether::{workspace, Aether, ConfirmPart};
 use crate::assistant::{clean, norm};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -33,6 +34,27 @@ pub(crate) struct Plan {
     pub origin: Option<String>,
     pub download: Option<PathBuf>,
     pub platform: Option<String>,
+    /// Agents whose last word was that their branch is not ready. Shown, never a verdict.
+    pub doubts: Vec<String>,
+}
+
+/// The chat keeps this much of one part of a card. A longer scope takes more parts: nothing approved is ever clipped.
+const PART_CHARS: usize = 3_000;
+
+fn pages(text: &str) -> Vec<String> {
+    let mut pages = vec![String::new()];
+    let mut room = PART_CHARS;
+    for line in text.split('\n') {
+        let chars: Vec<char> = line.chars().collect();
+        for (i, piece) in chars.chunks(PART_CHARS - 1).enumerate().chain(chars.is_empty().then_some((0, &[][..]))) {
+            if piece.len() + 1 > room { pages.push(String::new()); room = PART_CHARS; }
+            let page = pages.last_mut().unwrap();
+            if i == 0 && !page.is_empty() { page.push('\n'); }
+            page.extend(piece);
+            room = room.saturating_sub(piece.len() + 1);
+        }
+    }
+    pages
 }
 
 impl Project {
@@ -122,12 +144,16 @@ impl Plan {
             for platform in &config.platforms {
                 let stages = [&platform.setup, &platform.test, &platform.build];
                 lines.push(format!("{} ({}) · {}", platform.id, platform.runner,
-                    stages.iter().flat_map(|steps| steps.iter()).map(|cmd| cmd.join(" ")).collect::<Vec<_>>().join(" ; ")));
+                    // The argument arrays themselves: joined with spaces, two different commands can read the same.
+                    stages.iter().flat_map(|steps| steps.iter()).map(|cmd| json!(cmd).to_string()).collect::<Vec<_>>().join(" ; ")));
             }
         }
         if self.action == Action::Wait { lines.push(format!("Only: {}. Publication asks again.", self.names.join(", "))); }
         if self.action == Action::Recover {
             lines.push("Only after checking GitHub for any outstanding writes. Unknown runs are not cancelled or treated as successes.".into());
+            if let Some(run) = p.batch.as_ref().filter(|b| b.stage.untracked()).and_then(|b| b.run) {
+                lines.push(format!("Stops tracking run {run} on this PC. It may still be running on GitHub."));
+            }
         }
         if matches!(self.action, Action::Dispatch | Action::Retry) {
             lines.push("Writes only a temporary batch branch. Hosted minutes and storage may be billed.".into());
@@ -137,6 +163,7 @@ impl Plan {
         }
         if matches!(self.action, Action::Review | Action::MainPr) { lines.push("PR creation can trigger repository workflows.".into()); }
         for d in &self.rows { lines.push(format!("{} @ {}", d.branch, d.sha)); }
+        lines.extend(self.doubts.iter().cloned());
         let batch = if self.download.is_some() { p.release().ok() } else { p.batch.as_ref() };
         if let Some(b) = batch {
             lines.push(format!("{} · {} · {}", b.title(), b.temporary(), b.stage.label()));
@@ -151,7 +178,14 @@ impl Plan {
     }
 
     pub(in crate::aether) fn parts(&self) -> Vec<ConfirmPart> {
-        vec![ConfirmPart::action(self.summary()), ConfirmPart::data("Scope · no other operation is authorized", self.details())]
+        let pages = pages(&self.details());
+        let total = pages.len();
+        let mut parts = vec![ConfirmPart::action(self.summary())];
+        parts.extend(pages.into_iter().enumerate().map(|(i, page)| {
+            let of = if total > 1 { format!(" ({}/{total})", i + 1) } else { String::new() };
+            ConfirmPart::data(format!("Scope{of} · no other operation is authorized"), page)
+        }));
+        parts
     }
 
     pub(in crate::aether) fn danger(&self) -> Vec<String> {
@@ -190,6 +224,7 @@ impl Aether {
         let mut rows = Vec::new();
         let mut download = None;
         let mut platform = req.platform;
+        let mut doubts = Vec::new();
         match req.action {
             Status | Brief | Draft => return Err("This request does not create a cloud operation.".into()),
             Enable | Disable if p.active() || !p.waiting.is_empty() => return Err("Cancel or finish the batch and wait before changing its policy.".into()),
@@ -204,7 +239,10 @@ impl Aether {
             Queue | Wait => {
                 if !p.waiting.is_empty() { return Err("Cancel or finish the current local wait first.".into()); }
                 names = self.cloud_names(&p, &names)?;
-                if req.action == Queue { rows = self.cloud_rows(&p, &names)?; }
+                if req.action == Queue {
+                    rows = self.cloud_rows(&p, &names)?;
+                    doubts = self.cloud_doubts(&p, &names)?;
+                }
                 if req.action == Wait && p.active() { return Err("Finish the active batch before scheduling a wait.".into()); }
             }
             Remove | Publish | Dispatch => {
@@ -229,7 +267,7 @@ impl Aether {
                 let base = crate::platform_paths::local_state_dir().ok_or("No local state directory.")?;
                 download = Some(base.join("aether").join("downloads").join(uuid::Uuid::new_v4().to_string()));
             }
-            Recover if p.pending.is_none() && !p.batch.as_ref().is_some_and(|b| b.stage == Stage::Submitting) =>
+            Recover if p.pending.is_none() && !p.batch.as_ref().is_some_and(|b| b.stage.untracked()) =>
                 return Err("Nothing to recover.".into()),
             _ => {}
         }
@@ -241,7 +279,7 @@ impl Aether {
             }
             Some(p.profile.origin(self.runner.as_ref(), &root)?)
         } else { None };
-        Ok(Plan { project: p, action: req.action, names, rows, origin, download, platform })
+        Ok(Plan { project: p, action: req.action, names, rows, origin, download, platform, doubts })
     }
 }
 

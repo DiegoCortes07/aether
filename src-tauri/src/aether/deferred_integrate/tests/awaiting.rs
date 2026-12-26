@@ -559,6 +559,35 @@ fn a_preauthorized_batch_asks_first_when_an_agent_says_it_is_not_ready_or_was_cu
 }
 
 #[test]
+fn a_cloud_wait_holds_for_an_agent_that_says_it_is_not_ready_until_it_says_otherwise() {
+    use crate::aether::cloud::Project;
+    let c = case();
+    let memory = c.h.aether.assistant.memory().unwrap();
+    memory.cloud_enable_for_test(&c.repo.repo);
+    let stored = || -> Project { memory.cloud_projects().unwrap().remove(0) };
+    let mut p = stored();
+    p.waiting = vec!["aether/uno-a1b2c3".into()];
+    memory.cloud_store(&mut p).unwrap();
+    // The agent says it and is closed: nobody is left in its worktree.
+    let closes = |said: &str| {
+        c.event("uno", Kind::Message, 0, |e| e.text = Some(said.into()));
+        c.event("uno", Kind::TurnEnd, 0, |_| {});
+        c.event("uno", Kind::SessionEnd, 0, |_| {});
+    };
+    c.terminal("uno", |t| t.alive = false);
+    closes("RAMA LISTA PARA INTEGRAR: no, falta la migración");
+    c.h.aether.cloud_waiting_tick();
+    let held = stored();
+    assert!(held.queue.is_empty() && held.waiting.len() == 1, "{:?}", held.notice);
+    let why = held.notice.unwrap();
+    assert!(why.contains("falta la migración"), "{why}");
+    closes("RAMA LISTA PARA INTEGRAR: sí");
+    c.h.aether.cloud_waiting_tick();
+    let queued = stored();
+    assert!(queued.waiting.is_empty() && queued.queue.len() == 1, "{:?}", queued.notice);
+}
+
+#[test]
 fn a_turn_nobody_saw_end_is_asked_about_however_old_it_is() {
     let c = case();
     c.terminal("uno", |t| t.idle_ms = Some(500));

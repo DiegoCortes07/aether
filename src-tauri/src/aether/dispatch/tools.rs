@@ -784,7 +784,8 @@ impl Aether {
         let task = match (brief.is_some(), folder.is_some()) {
             (true, _) => task,
             (false, false) if !task.is_empty() && self.cloud_git_only(&plan.repo) => {
-                let task = format!("{task}\n\n{}", crate::aether::cloud_policy::MISSION_INSTRUCTION);
+                // On the same line: the agent's terminal reads a line feed as the end of the message.
+                let task = format!("{task} {}", crate::aether::cloud_policy::MISSION_INSTRUCTION);
                 if task.chars().count() > crate::aether::FIRST_TASK_CHARS {
                     return Err(self.refuse(TOOL, "Use a handoff to include the Git-only project policy."));
                 }

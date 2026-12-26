@@ -447,17 +447,15 @@ impl Aether {
         let area_line = ask.area.map(|a| format!(" Trabaja solo en: {}.", a.label())).unwrap_or_default();
         // The task line stays within TASK_CHARS: what the agent must always be told is fixed, the constraints take what the
         // objective's minimum leaves, and the objective gets the rest.
-        let mut fixed = format!("{area_line} {NO_PUSH_LINE} {DOCUMENT_LINE}");
-        if memory.cloud_git_only(repo) {
-            fixed.push(' ');
-            fixed.push_str(crate::aether::cloud_policy::MISSION_INSTRUCTION);
-        }
+        let policy = if memory.cloud_git_only(repo) { format!(" {}", crate::aether::cloud_policy::MISSION_INSTRUCTION) } else { String::new() };
+        let closing = format!(" {NO_PUSH_LINE} {DOCUMENT_LINE}{policy}");
+        let fixed = format!("{area_line}{closing}");
         let constraints_room = TASK_CHARS.saturating_sub(fixed.chars().count() + OBJECTIVE_MIN_CHARS);
         let constraints = if ask.constraints.is_empty() || constraints_room < 40 { String::new() } else {
             format!(" {}", clean_cut(&format!("Restricciones: {}.", ask.constraints.join("; ")), constraints_room))
         };
         let room = TASK_CHARS.saturating_sub(fixed.chars().count() + constraints.chars().count());
-        let task = format!("{}{area_line}{constraints} {NO_PUSH_LINE} {DOCUMENT_LINE}", clean_cut(&ask.objective.split_whitespace().collect::<Vec<_>>().join(" "), room));
+        let task = format!("{}{area_line}{constraints}{closing}", clean_cut(&ask.objective.split_whitespace().collect::<Vec<_>>().join(" "), room));
         let request = MissionRequest {
             id: mission_id.clone(), plan, program: program.id.clone(), label: program.label.clone(),
             reason: format!("iteración {} del encargo {}", w.iterations + 1, clean(&w.id, 40)), task: crate::aether::dispatch::tools::with_finish(task),

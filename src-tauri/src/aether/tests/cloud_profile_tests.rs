@@ -94,3 +94,33 @@ fn draft_never_targets_a_link_an_outside_folder_or_an_extra_tool_argument() {
     assert!(matches!(b.aether.cloud_tool(&profile_call(&folder, "draft"), 8000), ToolOutcome::Result(_)));
     assert!(b.aether.question_expires().is_none() && b.host.spawned.lock().unwrap().is_empty());
 }
+
+/// Real Git with a GitHub origin; the first call to `gh` is when the user cancels.
+struct Cancelling { engine: std::sync::OnceLock<Arc<Aether>>, seen: Mutex<Vec<bool>> }
+impl workspace::Runner for Cancelling {
+    fn run(&self, program: &str, args: &[String], cwd: &std::path::Path) -> Result<(i32, String), String> {
+        if args.first().is_some_and(|arg| arg == "remote") { return Ok((0, "https://github.com/DiegoCortes07/aether.git\n".into())); }
+        workspace::SystemRunner.run(program, args, cwd)
+    }
+    fn run_gh(&self, _: &[String], _: &std::path::Path, _: bool) -> Result<(i32, String), String> {
+        self.engine.get().unwrap().stop.store(true, Ordering::SeqCst);
+        self.seen.lock().unwrap().push(crate::tool_time::cancelled());
+        Err("stopped".into())
+    }
+}
+
+#[test]
+fn cancelling_the_turn_reaches_the_commands_of_a_confirmed_remote_operation() {
+    let b = build(vec![], none());
+    let runner = Arc::new(Cancelling { engine: Default::default(), seen: Mutex::default() });
+    let aether = Aether::with(b.aether.assistant.clone(), Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_: &AetherEvent| {}), runner.clone(), Duration::from_millis(1500));
+    assert!(runner.engine.set(aether.clone()).is_ok());
+    let folder = b.project("app");
+    assert!(std::process::Command::new("git").args(["-C", &folder, "init", "-q"]).status().unwrap().success());
+    b.memory.cloud_enable_for_test(std::path::Path::new(&folder));
+    let request = serde_json::from_value(serde_json::json!({"action":"refresh","folder":folder})).unwrap();
+    let plan = aether.cloud_plan(request).unwrap();
+    assert!(aether.execute_cloud(&plan, &b.memory).is_err());
+    assert_eq!(*runner.seen.lock().unwrap(), [true]);
+    assert!(b.memory.cloud_projects().unwrap().remove(0).pending.is_none(), "the reservation is released");
+}

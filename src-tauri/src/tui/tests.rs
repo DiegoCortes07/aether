@@ -3090,6 +3090,45 @@ fn a_click_on_a_button_of_a_card_chooses_it_through_the_loop_and_a_click_beside_
     assert!(frame.contains("crear el repo demo") && !frame.contains(" 1  Sí"), "a card nobody holds open has no buttons: {frame}");
 }
 
+/// Types `/integrations` and Enter, with a frame drawn after it.
+fn open_integrations() -> Vec<Option<Event>> {
+    let mut script = vec![Some(press(KeyCode::Char('i')))];
+    script.extend("/integrations".chars().map(|c| Some(press(KeyCode::Char(c)))));
+    script.extend([Some(press(KeyCode::Enter)), None]);
+    script
+}
+
+#[test]
+fn the_integrations_view_never_hides_a_question_that_still_takes_clicks_and_keys() {
+    let later = crate::collector::now_ms() + 60_000;
+    let card = vec![crate::aether::AetherEvent::Confirm { title: "Crear repo".into(), what: "crear el repo demo".into(), danger: vec![], parts: vec![], question: String::new(), expires_at: later }];
+    let (frame, said) = selector_run(card.clone(), Some(later), open_integrations());
+    assert!(said.is_empty(), "{said:?}");
+    assert!(frame.contains(" 1  Sí") && frame.contains("crear el repo demo") && !frame.contains("INTEGRATIONS"), "{frame}");
+    let answer = [open_integrations(), vec![left_press(frame_cell(&frame, "2  No"))]].concat();
+    assert_eq!(selector_run(card, Some(later), answer).1, ["no"], "the card that is seen is the one that answers");
+}
+
+#[test]
+fn what_the_integrations_view_covers_takes_no_click_and_its_keys_are_its_own_only_while_it_is_seen() {
+    let events = || vec![
+        crate::aether::AetherEvent::Say { text: "¿Cuál?".into(), is_final: true },
+        crate::aether::AetherEvent::Options { options: vec!["Primera".into(), "Segunda".into()] },
+    ];
+    let (before, _) = selector_run(events(), None, vec![Some(press(KeyCode::Char('i'))), None]);
+    let option = left_press(frame_cell(&before, "Segunda"));
+    assert_eq!(selector_run(events(), None, vec![option.clone()]).1, ["Segunda"]);
+    let (frame, said) = selector_run(events(), None, [open_integrations(), vec![option, Some(press(KeyCode::Char('2')))]].concat());
+    assert!(said.is_empty() && frame.contains("INTEGRATIONS") && !frame.contains("Segunda"), "{said:?}\n{frame}");
+    let (frame, _) = selector_run(events(), None, [open_integrations(), vec![Some(press(KeyCode::Esc))]].concat());
+    assert!(frame.contains("Segunda") && !frame.contains("INTEGRATIONS"), "{frame}");
+    // The inspector (F4) has no room beside this chat: it gives way to the view that takes the keys.
+    let (frame, _) = selector_run(events(), None, vec![Some(press(KeyCode::F(4)))]);
+    assert!(!frame.contains("Segunda"), "the inspector covers the chat on this screen: {frame}");
+    let (frame, _) = selector_run(events(), None, [vec![Some(press(KeyCode::F(4)))], open_integrations()].concat());
+    assert!(frame.contains("INTEGRATIONS"), "{frame}");
+}
+
 #[test]
 fn an_option_of_the_models_is_sent_by_its_digit_or_a_click_and_shows_as_what_the_user_said() {
     let events = || vec![

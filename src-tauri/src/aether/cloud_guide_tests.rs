@@ -11,6 +11,8 @@ fn every_cloud_example_gets_the_dynamic_chat_adapter_and_unrelated_chat_does_not
         "Avísame cuando DEVELOP esté listo",
         "Descarga la última compilación verificada",
         "Integra DEVELOP en main",
+        "Entrega el candidato verificado en develop",
+        "Deliver the verified candidate to develop",
         "enable external validation for this project",
         "wait for every agent and queue their branches",
         "publish completed branches and make sure they build",

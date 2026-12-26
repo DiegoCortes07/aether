@@ -2229,6 +2229,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Visible log rows in the last frame, not the sky, header, live status, footer or scroll thumb.
     /// Use the renderer's recorded viewport and its wrapping helper so selection follows scroll and layout.
     pub(in crate::tui) fn transcript_area(&self, inner: ratatui::layout::Rect) -> Option<ratatui::layout::Rect> {
+        if self.integrations_cover() { return None; }
         let body = super::pinned_layout(self.live_test.areas(inner).0, self).parts.body;
         let (_, talk) = self.view.get();
         let rows = self.rendered_rows().len().saturating_sub(self.scroll.get()).min(talk);
