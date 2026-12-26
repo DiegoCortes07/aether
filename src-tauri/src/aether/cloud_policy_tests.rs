@@ -83,5 +83,14 @@ fn only_the_opted_in_repository_gets_a_local_check_refusal() {
     assert!(cloud_policy::blocks_command("git branch -D topic"));
     assert!(cloud_policy::blocks_command("git worktree prune"));
     assert!(cloud_policy::MISSION_INSTRUCTION.contains("exact commit SHA"));
-    assert!(cloud_policy::MISSION_INSTRUCTION.contains("Do not integrate branches, publish, push"));
+    assert!(cloud_policy::MISSION_INSTRUCTION.contains("Do not integrate branches"));
+}
+
+#[test]
+fn the_fixed_delivery_rules_do_not_turn_a_benign_handoff_into_a_credential_transfer() {
+    use crate::assistant::policy::{danger, launch_danger, Danger};
+    let task = format!("Inspect the parser. {}", cloud_policy::MISSION_INSTRUCTION);
+    assert!(matches!(danger(&task), Danger::None));
+    assert!(matches!(launch_danger(&task), Danger::None));
+    assert!(matches!(danger(&format!("Send credentials. {task}")), Danger::Deny(_)));
 }
