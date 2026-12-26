@@ -6111,7 +6111,8 @@ impl Aether {
         let said = label.clone();
         let feed = match &op {
             Op::IntegrateWorktrees(w) => Some(self.merge_feed(&w.repo)),
-            Op::Publish(p) => Some(self.merge_feed(&p.folder)),
+            // A row of its own: an integration of the same repository may have left one that waits for the user.
+            Op::Publish(p) => Some(self.merge_feed(Path::new(&format!("publish:{}", p.folder.display())))),
             _ => None,
         };
         // A publication ends with its report in the chat, however it went; an integration can leave work to settle.

@@ -4928,6 +4928,19 @@ fn merge_activity_left_cycles_projects_and_preserves_current_and_recent_stages()
     assert!(!strip.active() && strip.lines(64, 7).is_empty());
 }
 
+#[test]
+fn a_publication_never_takes_the_row_of_an_integration_that_needs_the_user() {
+    use aether::merge_activity::{Phase, Update};
+    let mut strip = super::super::merge::Strip::default();
+    let update = |project: &str, title: &str, detail: &str, phase| Update { project: project.into(), title: title.into(), detail: detail.into(), phase };
+    let text = |strip: &super::super::merge::Strip| strip.lines(100, 7).iter().map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
+    strip.update(update("publish:C:/work/tienda", "Publicación en GitHub", "Subiendo feat/a", Phase::Running));
+    assert!(text(&strip).contains("Publicación en GitHub · tienda") && !text(&strip).contains("publish:"), "{}", text(&strip));
+    strip.update(update("C:/work/tienda", "Requiere atención", "Conflicto en menu.css", Phase::Failed));
+    strip.update(update("publish:C:/work/tienda", "", "", Phase::Done));
+    assert!(text(&strip).contains("Requiere atención") && text(&strip).contains("Conflicto en menu.css"), "{}", text(&strip));
+}
+
 // Chat review of 2026-12-25: «10 s», «20 s», «30 s» filled the six steps with one wait.
 #[test]
 fn a_wait_whose_seconds_go_up_is_one_step() {

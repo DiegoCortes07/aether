@@ -3825,6 +3825,8 @@ fn a_publication_in_the_background_shows_each_part_and_leaves_only_its_report() 
     let call = one_call("publish_branches", serde_json::json!({ "folder": repo.repo.to_string_lossy(), "branches": ["feat/a"] }));
     let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([call])), prompts: Mutex::new(vec![]) });
     let r = rig_events_runner_in(seq.clone() as Arc<dyn Provider>, seq, none(), h, repo.repo.clone(), |_, _| {});
+    // As the app does: without it what ends in the background is told by voice only.
+    r.aether.attach();
     r.aether.say("sube feat/a y abre su PR").unwrap();
     let console = r.aether.console_events();
     assert!(r.aether.say("sí").unwrap().reply.contains("en segundo plano"));
@@ -3832,7 +3834,10 @@ fn a_publication_in_the_background_shows_each_part_and_leaves_only_its_report() 
     let mut parts = Vec::new();
     let said = loop {
         match console.try_recv() {
-            Ok(ConsoleMessage::Merge(u)) => parts.push((u.title, u.detail, u.phase == merge_activity::Phase::Done)),
+            Ok(ConsoleMessage::Merge(u)) => {
+                assert!(u.project.starts_with("publish:"), "not the row of the repository's integrations: {}", u.project);
+                parts.push((u.title, u.detail, u.phase == merge_activity::Phase::Done));
+            }
             Ok(ConsoleMessage::BackgroundSay(text)) => break text,
             _ => std::thread::sleep(Duration::from_millis(5)),
         }
