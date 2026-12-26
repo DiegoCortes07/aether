@@ -551,7 +551,12 @@ fn autonomy_delegate_handoff_is_project_scoped_and_requires_approval() {
         if toggle == "picker" {
             let view = rig.aether.launch_selection().expect("T3 must use the normal model picker");
             assert!(!base.exists());
+            // What happens to the pending edit is a decision of its own: the screen says it will be asked, and the choice of
+            // agent neither answers it nor starts anything.
+            assert!(view.facts.asks && view.facts.also.iter().any(|fact| fact.starts_with("antes te pregunto en el chat si conservo mi cambio en ")), "{:?}", view.facts);
             rig.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+            assert!(!rig.aether.launch_approval().unwrap().settled_by(&view.id, &view.facts.danger));
+            assert_eq!(rig.aether.launch_chosen(&view.id, &view.facts.danger, None).unwrap_err().code, "stale");
             assert!(matches!(rig.aether.launch_approval().unwrap().card, AetherEvent::Confirm { what, .. } if what.contains("handoff")));
         } else {
             assert!(matches!(rig.confirms().as_slice(), [AetherEvent::Confirm { what, .. }] if what.contains("handoff") && (program != "opencode" || what.contains("OpenCode"))), "{proposed}");
@@ -625,7 +630,10 @@ fn a_delegation_launch_choice_ranks_its_agent_tabs_by_the_delegated_task_not_by_
     assert!(view.star && view.program == "claude");
     // What the agent is for is the delegated objective, not the pointer the agent is typed (2026-12-01, «PARA QUÉ»).
     assert_eq!(view.task, "revisa el diff de la rama");
+    // With no pending edit there is nothing else to ask: choosing is enough.
+    assert!(view.facts.place.starts_with("rama y carpeta propias (aether/review") && !view.facts.asks, "{:?}", view.facts);
     let chosen = rig.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    assert!(rig.aether.launch_approval().unwrap().settled_by(&view.id, &[]));
     assert_eq!(chosen.purpose, "revisa el diff de la rama");
     assert!(chosen.task.starts_with("Lee primero el handoff"), "{chosen:?}");
     assert!(chosen.text().contains("para «revisa el diff de la rama»"), "{}", chosen.text());

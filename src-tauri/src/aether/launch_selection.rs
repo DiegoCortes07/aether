@@ -1,14 +1,21 @@
-//! A TUI selection is not an approval. It holds no executable action token.
+//! The launch choice of the TUI: agent, model, effort and profile, picked on one screen that is also the whole
+//! confirmation of the launch.
+//!
+//! - A pending `Selection` holds no executable action token. Choosing derives the exact launch (`choose_launch_for`, a
+//!   `LaunchApproval`), and the same Enter then starts it (`launch_chosen`): the chat asks nothing after it.
+//! - The screen says what it approves besides the choice (`Facts`): where the agent works, what goes with the task, what
+//!   else starts and the risks of the task. `launch_chosen` covers exactly that. A risk the screen did not say, a decision
+//!   of its own (`Approval::asks`) or a choice typed in the chat keeps the card, with its «sí» or its phrase.
 use super::*;
 use crate::assistant::actions::IssuedProposal;
 use crate::terminal::{launch_models, protocol::{LaunchOptions, PROGRAM_OPENCODE}};
 
-const CHOOSE: &str = "Elige el modelo del agente antes de confirmar su inicio.";
-const CHOOSE_OPENCODE: &str = "Elige un modelo de OpenCode o continúa sin elegirlo antes de confirmar su inicio.";
+const CHOOSE: &str = "Elige el modelo del agente para lanzarlo.";
+const CHOOSE_OPENCODE: &str = "Elige un modelo de OpenCode, o continúa sin elegirlo, para lanzar el agente.";
 /// The same for a launch whose catalog confirms efforts beside the model (Claude Code, Codex): both are chosen.
-const CHOOSE_EFFORT: &str = "Elige el modelo y el esfuerzo del agente antes de confirmar su inicio.";
+const CHOOSE_EFFORT: &str = "Elige el modelo y el esfuerzo del agente para lanzarlo.";
 /// The same for a Gentle Shell launch, whose choice is the three.
-const CHOOSE_GENTLE: &str = "Elige el perfil, el modelo y el esfuerzo del agente antes de confirmar su inicio.";
+const CHOOSE_GENTLE: &str = "Elige el perfil, el modelo y el esfuerzo del agente para lanzarlo.";
 pub(super) const STALE: &str = "La solicitud de inicio ya no está pendiente.";
 const NO_MODEL_CHOSEN: &str = "sin elegir modelo";
 
@@ -52,6 +59,33 @@ pub(crate) struct View {
     /// of the task's chain; this choice's own program is among them. Picking on another tab launches that agent instead.
     /// Empty when the host could not say which programs it starts: the choice is of this program alone.
     pub tabs: Vec<View>,
+    /// What choosing approves besides the agent, whichever tab it is made on. Empty on the tabs' own views.
+    pub facts: Facts,
+}
+
+/// What the launch screen says besides the choice, because choosing is the whole confirmation of the launch. Every text is
+/// already cleaned and bounded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Facts {
+    /// Where the agent will work: a branch and a folder of its own, or a folder as it is.
+    pub place: String,
+    /// What else goes with the launch, one fact each: shared images, the chat's history, the agents its brief mentions.
+    pub also: Vec<String>,
+    /// The launches queued behind this one that the same choice starts.
+    pub queued: Vec<Queued>,
+    /// Why the task is risky, in the gate's own words: choosing authorizes these reasons and no other.
+    pub danger: Vec<String>,
+    /// The choice starts nothing yet: a decision of its own is asked after it in the chat (`Approval::asks`).
+    pub asks: bool,
+}
+
+/// A launch queued behind another one, as the screen of the first says it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Queued {
+    /// «slug» with its agent, its place and the start of its brief.
+    pub text: String,
+    /// It names no model of its own: it starts with what is chosen for this agent, and only if that is the agent chosen.
+    pub follows: Option<String>,
 }
 
 /// What a Gentle Shell launch chooses besides the model, and what marks each choice.
@@ -75,14 +109,33 @@ pub(crate) struct GentleChoice {
 pub(crate) struct Approval {
     pub id: String,
     pub card: AetherEvent,
+    /// The selection the user can revisit from a TUI confirmation.
     selection: Option<Arc<Selection>>,
+    /// The launch waits for a decision that is not which agent, model or effort (whether an edit of AETHER is kept or
+    /// taken back): no choice on the launch screen answers it, so its card always asks.
+    asks: bool,
 }
 
 impl Approval {
-    /// The selection the user can revisit from a TUI confirmation.
-    pub(crate) fn superseded_choice(&self) -> Option<&'static str> {
-        let selection = self.selection.as_deref()?;
-        (selection.danger.is_empty() && selection.view.note.is_none()).then(|| selection.view.choose_text())
+    /// What the chat said to ask for the choice, which the choice already answered.
+    pub(crate) fn superseded_choice(&self) -> Option<&str> { self.selection.as_deref().map(|s| s.asked.as_str()) }
+
+    /// Whether choosing `id` on the launch screen, which said the risks `accepted`, is all the confirmation this launch
+    /// needs: it is that launch, it asks nothing else, and it has no risk the screen did not say.
+    pub(crate) fn settled_by(&self, id: &str, accepted: &[String]) -> bool {
+        let AetherEvent::Confirm { danger, .. } = &self.card else { return false };
+        self.id == id && !self.asks && danger.iter().all(|risk| accepted.contains(risk))
+    }
+}
+
+/// The choice the user just made on the launch screen: the launch it is of, and the risks that screen said.
+pub(super) struct Picked<'a> { id: &'a str, accepted: &'a [String] }
+
+impl Picked<'_> {
+    /// Whether the question open now is exactly the launch chosen there, still valid and settled by that choice.
+    pub(super) fn covers(&self, open: Option<&Pending>, now: u64) -> bool {
+        matches!(open, Some(Pending::LaunchApproval(approval, inner)) if now <= inner.expires_at()
+            && approval.settled_by(self.id, self.accepted) && inner.danger().iter().all(|risk| self.accepted.contains(risk)))
     }
 }
 
@@ -188,6 +241,8 @@ impl Request {
 #[derive(Clone)]
 pub(super) struct Selection {
     view: View,
+    /// What the chat said to ask for this choice.
+    asked: String,
     /// The original backlog gate stays stable if the TUI gives a reopened chooser a new scope id.
     backlog_id: String,
     catalog: Vec<launch_models::Choice>,
@@ -202,7 +257,7 @@ impl View {
     /// Whether the effort is chosen after the model, outside Gentle Shell: some model of the catalog accepts one.
     pub(crate) fn chooses_effort(&self) -> bool { self.gentle.is_none() && self.efforts.iter().any(|e| !e.is_empty()) }
 
-    /// What the user is told while the choice is open: what is still to be chosen before the confirmation.
+    /// What the user is told while the choice is open: what is still to be chosen for the launch.
     fn choose_text(&self) -> &'static str {
         if self.program == PROGRAM_OPENCODE { CHOOSE_OPENCODE } else if self.gentle.is_some() { CHOOSE_GENTLE } else if self.chooses_effort() { CHOOSE_EFFORT } else { CHOOSE }
     }
@@ -217,7 +272,7 @@ impl Selection {
         self.request.shared_mission_key()
     }
 
-    /// What the user is told while the choice is open: what is still to be chosen before the confirmation.
+    /// What the user is told while the choice is open: what is still to be chosen for the launch.
     pub(super) fn choose_text(&self) -> &'static str { self.view.choose_text() }
 
     /// What is being asked, before the model is chosen: the program and, when there is one, the whole task.
@@ -272,11 +327,12 @@ impl Aether {
             }
             view.tabs = tabs;
         }
-        let note = view.note.clone();
-        // The phrase is asked after the choice: why, said from the start and with its exact reasons.
+        view.facts = self.launch_facts(&request, &danger);
+        // A risky task is chosen knowing it: the exact reasons are said from the start, here and on the screen itself.
         let choose = if danger.is_empty() { view.choose_text().to_owned() } else {
-            format!("{} Después te pediré escribir {} porque el encargo {}.", view.choose_text(), crate::assistant::policy::MAX_PHRASE, danger.join("; "))
+            format!("{} Ojo: el encargo {}. Elegir en la pantalla de inicio también autoriza ese riesgo.", view.choose_text(), danger.join("; "))
         };
+        let asked = match &view.note { Some(why) => format!("{} {choose}", clean(why, 400)), None => choose };
         let mut slot = self.pending.lock().unwrap();
         if self.launch_epoch() != epoch || self.plan_mode() || self.stop.load(Ordering::SeqCst) {
             drop(slot);
@@ -286,7 +342,7 @@ impl Aether {
             // A refusal, so the answer names the launch that did not happen (`unrun_note`).
             return ToolOutcome::Result(format!("refused: {STALE}"));
         }
-        let old = slot.replace(Pending::Selection(Box::new(Selection { backlog_id: id.clone(), view, catalog, catalogs, request, danger, expires_at: crate::assistant::actions::NO_DEADLINE })));
+        let old = slot.replace(Pending::Selection(Box::new(Selection { backlog_id: id.clone(), view, asked: asked.clone(), catalog, catalogs, request, danger, expires_at: crate::assistant::actions::NO_DEADLINE })));
         drop(slot);
         if let Some(token) = old.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
         if let Some(old) = &old {
@@ -294,7 +350,34 @@ impl Aether {
             self.note_closed("se reemplazó por otra propuesta", old);
         }
         self.waiting_row(WAITING_CHOICE);
-        ToolOutcome::Ask(match note { Some(why) => format!("{} {choose}", clean(&why, 400)), None => choose })
+        ToolOutcome::Ask(asked)
+    }
+
+    /// What the launch screen says of `request` besides its choices (`Facts`): everything the user approves by choosing.
+    /// The launches queued behind it are read when the screen opens (`launch_selection`).
+    fn launch_facts(&self, request: &Request, danger: &[String]) -> Facts {
+        let (place, images, saved) = match request {
+            Request::Agent { raw, then, .. } => {
+                let (folder, saved) = self.assistant.launch_place(raw).unwrap_or_else(|| (raw.target_session.clone(), None));
+                (dispatch::tools::folder_place(&folder), then.as_ref().map_or(0, |t| t.images.len()), saved.is_some())
+            }
+            Request::Mission(m) => (m.place_text(), m.shared_images.len(), false),
+            Request::Delegation(d) => (d.mission.place_text(), d.mission.shared_images.len(), false),
+        };
+        let mut also = Vec::new();
+        match images { 0 => {} 1 => also.push("comparte con el agente 1 imagen de este chat".to_owned()), n => also.push(format!("comparte con el agente {n} imágenes de este chat")) }
+        // As in `act_noted`: a yes here also saves a folder outside the roots (`actions::folders`).
+        if saved { also.push("recuerdo esta carpeta para no volver a preguntar por ella".to_owned()); }
+        let mut asks = false;
+        if let Request::Delegation(d) = request {
+            if d.history_preview().is_some() { also.push("el encargo incluye el historial de este chat".to_owned()); }
+            if let Some(related) = d.related_note() { also.push(format!("el encargo habla de otros agentes: {}", clean(&related.replace('\n', " · "), FACT_CHARS))); }
+            if let Some(edit) = &d.checkpoint {
+                asks = true;
+                also.push(format!("antes te pregunto en el chat si conservo mi cambio en {}", clean(&edit.path.to_string_lossy(), 200)));
+            }
+        }
+        Facts { place, also, queued: Vec::new(), danger: danger.to_vec(), asks }
     }
 
     /// The choice of one agent for the request: its models and, for Gentle Shell, its profiles, efforts and recommended
@@ -387,17 +470,23 @@ impl Aether {
         let view = View {
             id: id.to_owned(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available, catalog_note, note,
             gentle, efforts, effort, brief, recommended, places, task: dispatch::router::brief(request.purpose(), PURPOSE_CHARS), reason, star, tabs: Vec::new(),
+            facts: Facts::default(),
         };
         (view, catalog)
     }
 
     pub(crate) fn launch_selection(&self) -> Option<View> {
         if self.accepting_batch.load(Ordering::SeqCst) { return None; }
-        let slot = self.pending.lock().unwrap();
-        match slot.as_ref()? {
-            Pending::Selection(s) if s.expires_at >= crate::collector::now_ms() => Some(s.view.clone()),
-            _ => None,
-        }
+        // The question is let go before its queue is read: `pending_tasks` takes the two locks in the other order.
+        let (mut view, behind) = {
+            let slot = self.pending.lock().unwrap();
+            match slot.as_ref()? {
+                Pending::Selection(s) if s.expires_at >= crate::collector::now_ms() => (s.view.clone(), s.backlog_id.clone()),
+                _ => return None,
+            }
+        };
+        view.facts.queued = self.batch_preview(&behind);
+        Some(view)
     }
 
     /// Renews the deadline of the selection `id` while its picker is on screen, so the chooser stays until the user
@@ -604,11 +693,28 @@ impl Aether {
         }
         // No `question`: this card is published by the screen once the picker closes, with nothing said after it.
         let card = AetherEvent::Confirm { title, what, danger: danger.clone(), parts, question: String::new(), expires_at };
-        *slot = Some(Pending::LaunchApproval(Box::new(Approval { id: id.into(), card, selection: saved_selection }), Box::new(pending)));
+        let asks = matches!(&pending, Pending::Op { op: Op::Delegate(m), .. } if m.checkpoint.is_some());
+        *slot = Some(Pending::LaunchApproval(Box::new(Approval { id: id.into(), card, selection: saved_selection, asks }), Box::new(pending)));
         drop(slot);
         // A progress notification only. A queued notification cannot publish or restore a card.
         self.state(if danger.is_empty() { "esperando" } else { "peligro" });
         Ok(confirmed)
+    }
+
+    /// Starts the launch `id` the user just chose on the launch screen, with no question after it: that choice is the
+    /// confirmation, for exactly what the screen showed (`accepted`: the risks it said). One whole turn, as the «sí» to its
+    /// card is: the same gates, the same audit rows, and what waited behind it goes on. Anything the choice does not cover
+    /// (`Picked::covers`) is an error here, runs nothing and leaves the question open for its card.
+    pub(crate) fn launch_chosen(&self, id: &str, accepted: &[String], session: Option<&str>) -> Result<TurnOutcome, AssistantError> {
+        let Ok(_turn) = self.turn.try_lock() else { return Err(AssistantError::new("busy", "Sigo con lo anterior")) };
+        let picked = Picked { id, accepted };
+        if self.plan_mode() || !picked.covers(self.pending.lock().unwrap().as_ref(), crate::collector::now_ms()) {
+            return Err(AssistantError::new("stale", STALE));
+        }
+        let _latency = self.latency.start();
+        let result = self.say_locked("", &[], false, session, None, Some(&picked));
+        self.benchmark_turn(&result);
+        result
     }
 }
 
@@ -674,6 +780,9 @@ pub(crate) const PURPOSE_CHARS: usize = 600;
 
 /// Characters of the task the choice's confirmation names: enough to tell which request it answers.
 const CONFIRMED_TASK_CHARS: usize = 120;
+
+/// Characters of one fact of the launch screen that quotes other text (the agents a brief mentions).
+const FACT_CHARS: usize = 300;
 
 /// `recommended`: what AETHER advises for a Gentle Shell start whose choice was just made; `None` anywhere else.
 pub(super) fn launch_summary(proposal: &Proposal, target: &str, then: Option<&Followup>, note: Option<&str>, recommended: Option<&launch::Recommended>) -> String {

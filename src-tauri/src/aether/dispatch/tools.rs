@@ -33,6 +33,9 @@ const NO_PROGRAMS: &str = "no se pudo consultar los programas disponibles del ho
 /// What a folder mission's card and status say about it: nothing isolates it from the folder's contents.
 pub(crate) const FOLDER_NOTICE: &str = "Sin worktree Git: el agente trabaja directamente sobre esta carpeta (sin rama aislada)";
 
+/// Where an agent with no branch of its own works, as its launch screen says it.
+pub(in crate::aether) fn folder_place(path: &str) -> String { format!("directo en {}, sin rama aparte", clean(path, 200)) }
+
 pub(in crate::aether) struct PlannedMission {
     pub request: MissionRequest,
     pub danger: Vec<String>,
@@ -148,6 +151,15 @@ impl MissionRequest {
             lines.push(format!("Base: commit {} de {}; los cambios sin commitear de tu árbol no entran", short(&self.plan.commit_base), clean(&self.plan.repo.to_string_lossy(), 200)));
         }
         lines.join("\n")
+    }
+
+    /// Where the agent will work, in the one line its launch screen has for it (`launch_selection::Facts`).
+    pub fn place_text(&self) -> String {
+        if self.plan.is_folder() { return folder_place(&self.plan.path.to_string_lossy()); }
+        format!(
+            "rama y carpeta propias ({}) desde {} de {}; tus cambios sin commitear no entran",
+            self.plan.branch, short(&self.plan.commit_base), clean(&self.plan.repo.to_string_lossy(), 200),
+        )
     }
 
     /// What was chosen for the agent, and why this one: the words both forms of the plan share.

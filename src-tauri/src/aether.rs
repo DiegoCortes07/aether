@@ -595,7 +595,9 @@ mod consequences;
 mod resolve;
 #[cfg(test)]
 mod backlog_tests;
-pub(crate) use launch_selection::{Approval as LaunchApproval, Chosen as ChosenLaunch, GentleChoice as GentleLaunchChoice, View as LaunchSelection};
+pub(crate) use launch_selection::{Approval as LaunchApproval, Chosen as ChosenLaunch, Facts as LaunchFacts, GentleChoice as GentleLaunchChoice, View as LaunchSelection};
+#[cfg(test)]
+pub(crate) use launch_selection::Queued as QueuedLaunch;
 
 enum Pending {
     Selection(Box<launch_selection::Selection>),
@@ -2876,13 +2878,14 @@ impl Aether {
         let Ok(_turn) = self.turn.try_lock() else { return Err(AssistantError::new("busy", "Sigo con lo anterior")) };
         if text.trim().is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
         let _latency = self.latency.start();
-        let result = self.say_locked(text, paths, voice, session_id, prompt_save);
+        let result = self.say_locked(text, paths, voice, session_id, prompt_save, None);
         self.benchmark_turn(&result);
         result
     }
 
-    /// `say_with_images` once it holds the turn.
-    fn say_locked(&self, text: &str, paths: &[String], voice: bool, session_id: Option<&str>, prompt_save: Option<&std::sync::OnceLock<bool>>) -> Result<TurnOutcome, AssistantError> {
+    /// `say_with_images` once it holds the turn. `picked`: there is no message; the user chose a launch on its screen
+    /// (`launch_chosen`), and the turn only starts that launch and goes on with what waited behind it.
+    fn say_locked(&self, text: &str, paths: &[String], voice: bool, session_id: Option<&str>, prompt_save: Option<&std::sync::OnceLock<bool>>, picked: Option<&launch_selection::Picked<'_>>) -> Result<TurnOutcome, AssistantError> {
         let user = text.trim();
         let _local_request = self.local_checks.enter(user, voice);
         let profile_offer = self.take_profile_offer();
@@ -3041,7 +3044,11 @@ impl Aether {
         if pin == continuous::PinResult::Full {
             return Err(AssistantError::new("memory_full", "No se fijó el dato: se guardan hasta 10 hechos de 220 caracteres. Usa «Desfijar: <hecho>» para quitar uno o acórtalo."));
         }
-        if save_transcript {
+        if picked.is_some() {
+            // A choice on a screen is no message, and none is invented for it: the turn belongs to the one that asked.
+            *self.current_turn_id.lock().unwrap() = memory.as_ref().filter(|_| save_transcript).zip(key.as_ref())
+                .and_then(|(m, chat)| m.conversation_last_user_turn_id(chat).ok().flatten());
+        } else if save_transcript {
             if let Some(m) = &memory {
                 let marked;
                 let stored = if total > limit {
@@ -3069,7 +3076,7 @@ impl Aether {
         }
         if !volatile.is_empty() { projected.memory.push_str(&format!("\nVolatile session context:\n{volatile}")); }
         let history = projected.history();
-        self.state("escuchando");
+        if picked.is_none() { self.state("escuchando"); }
         // An unrelated reply can close a pending confirmation; it must still take the ordinary route. A message with images
         // goes to the model, which alone can see them: no local answer takes it.
         // Never use a voice transcript, truncated input, attachments (even failed ones),
@@ -3083,12 +3090,16 @@ impl Aether {
         let ordered = (standalone && !self.plan_mode()).then(|| research::after_message(text.trim())).flatten();
         let draft = profile_offer.as_deref().filter(|_| standalone)
             .and_then(|root| self.answer_profile_offer(root, text));
-        let answered = if let Some(reply) = draft {
+        let answered = if picked.is_some() {
+            // It starts the launch chosen or it is an error: it never becomes a message for the model.
+            let launched = self.answer_pending(&user, text, false, save_transcript, limit, &history, session_id, &engine, picked);
+            Some(launched.ok_or_else(|| AssistantError::new("stale", launch_selection::STALE))?)
+        } else if let Some(reply) = draft {
             Some(self.finish_turn(&reply, save_transcript))
         } else if let Some((message, query)) = ordered {
             Some(self.message_then_search(message, &query, limit, &history, session_id, &engine, save_transcript)?)
         } else {
-            self.answer_pending(&user, text, voice, save_transcript, limit, &history, session_id, &engine)
+            self.answer_pending(&user, text, voice, save_transcript, limit, &history, session_id, &engine, None)
                 .or_else(|| desktop.then(|| self.pilot_chat(text, voice)).flatten().map(|reply| { self.drop_backlog(); self.finish_turn(&reply, save_transcript) }))
         };
         let mut reply = match answered {
@@ -3154,7 +3165,9 @@ impl Aether {
         Ok(TurnOutcome { reply })
     }
 
-    /// If a question is pending, the user's own words answer it. `None` = not an answer, carry on.
+    /// If a question is pending, the user's own words answer it. `None` = not an answer, carry on. `picked`: there are no
+    /// words; the launch screen was the answer, and only for the launch chosen there (`None` for any other question,
+    /// which stays open and untouched).
     fn answer_pending(
         &self,
         user: &str,
@@ -3165,15 +3178,19 @@ impl Aether {
         history: &[(String, String)],
         session_id: Option<&str>,
         engine: &crate::assistant::engine::EngineSnapshot,
+        picked: Option<&launch_selection::Picked<'_>>,
     ) -> Option<String> {
         let now = crate::collector::now_ms();
         // Which question this is, read before it leaves the slot: the backlog kept behind it goes on only with its answer.
         let question = self.question_identity();
         let mut slot = self.pending.lock().unwrap();
+        if picked.is_some_and(|choice| !choice.covers(slot.as_ref(), now)) { return None; }
         let mut pending = slot.take()?;
         self.clear_offered_options();
+        // The screen said every risk of the launch (`covers`), so choosing there is also the phrase they need.
+        let chosen = picked.map(|_| if pending.danger().is_empty() { Answer::Yes } else { Answer::Phrase });
         let operation = match &mut pending { Pending::LaunchApproval(_, inner) => inner.as_mut(), other => other };
-        let answer = if matches!(operation, Pending::Op { op: Op::Compare(_), .. }) {
+        let answer = if let Some(chosen) = chosen { chosen } else if matches!(operation, Pending::Op { op: Op::Compare(_), .. }) {
             // Never convert a question, a truncated turn, or an image caption into pair authorization.
             if raw_user.contains(['?', '¿']) || user != raw_user.trim() { Answer::Other }
             else { parse_answer(user) }
@@ -3315,7 +3332,7 @@ impl Aether {
                 let checked_project = match &pending { Pending::Op { op: Op::Run(run), .. } => Some(run.project.clone()), _ => None };
                 let is_check = checked_project.is_some();
                 let expired = now > pending.expires_at();
-                self.note_closed(if expired { "caducó (más de un minuto) sin confirmar y no se hizo" } else { "el usuario confirmó y se ejecutó" }, &pending);
+                self.note_closed(if expired { "caducó (más de un minuto) sin confirmar y no se hizo" } else if picked.is_some() { "el usuario lo eligió y lo lanzó desde la pantalla de inicio" } else { "el usuario confirmó y se ejecutó" }, &pending);
                 // Take ownership before the action runs; a continuation may hand the remaining work to a new question.
                 // When a question expires, queued/dependent actions never auto-run (and are noted for the model),
                 // while independent consultations/questions still get answered after explaining the expiry.
