@@ -37,6 +37,17 @@ fn snapshots_forget_the_steps_that_never_began_and_never_call_them_done() {
     assert_eq!(text(&twice.lines(60)), ["✦ Plan · 3", "○ pendiente · Revisar", "○ pendiente · Probar", "○ pendiente · Publicar"]);
 }
 
+/// Each launch changes what the step for several agents says, and it used to jump behind the steps that depend on it.
+#[test]
+fn a_step_for_several_agents_keeps_its_place_with_every_new_count() {
+    let mut plan = Plan::default();
+    for count in ["", " (van 1 de 3; ya: app-web)", " (van 2 de 3; ya: app-web, app-movil)"] {
+        let first = format!("Lanzar los 3 agentes{count}");
+        plan.update(&tasks(&[&first, "Integrar las ramas", "Publicar la rama"]));
+        assert_eq!(text(&plan.lines(90)), ["✦ Plan · 3".to_owned(), format!("○ pendiente · {first}"), "○ pendiente · Integrar las ramas".to_owned(), "○ pendiente · Publicar la rama".to_owned()]);
+    }
+}
+
 #[test]
 fn a_forgotten_step_leaves_the_running_one_its_own_result() {
     let mut plan = Plan::default();

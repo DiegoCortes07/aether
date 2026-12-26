@@ -113,6 +113,7 @@ impl Plan {
     pub(in crate::tui::chat) fn update(&mut self, event: &AetherEvent) {
         match event {
             AetherEvent::Tasks { tasks } => {
+                self.recount(tasks);
                 for label in tasks {
                     if !label.trim().is_empty() {
                         let wanted = tasks.iter().filter(|candidate| *candidate == label).count();
@@ -145,6 +146,22 @@ impl Plan {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// A step for several agents says how many it already had («… (van 1 de 3)»). With another count it is the same step, and
+    /// it stays where it was.
+    fn recount(&mut self, tasks: &[String]) {
+        const COUNT: &str = " (van ";
+        // A longer count leaves less room for the words before it.
+        let said = |label: &str| label.split(COUNT).next().unwrap_or_default().trim_end_matches(['…', ' ']).to_owned();
+        for label in tasks {
+            if !label.contains(COUNT) || self.count(label) > 0 { continue; }
+            let own = said(label);
+            let same = |old: &str| { let old = said(old); own.starts_with(&old) || old.starts_with(&own) };
+            if let Some(step) = self.steps.iter_mut().find(|step| step.status == Status::Pending && !tasks.contains(&step.label) && same(&step.label)) {
+                step.label.clone_from(label);
+            }
         }
     }
 
