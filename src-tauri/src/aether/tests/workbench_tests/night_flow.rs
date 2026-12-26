@@ -294,13 +294,25 @@ fn real_visual_artifacts_block_a_clipped_candidate_and_chain_only_after_repair()
     input["plan"] = json!(["mostrar la fila"]);
     input["objective"] = json!("Mejorar la fila");
     input["count"] = json!(2);
-    input["visual"]=json!(["node","-e","const f=require('fs');const name=f.readFileSync('README.md','utf8').trim();f.copyFileSync(require('path').join(process.argv[1],['fixed','clipped','polished'].includes(name)?name:'base'),process.env.AETHER_VISUAL_OUTPUT)",w.reports]);
+    let render = format!("const inputDir={};\n", json!(w.reports))
+        + r#"const f=require('fs');const name=f.readFileSync('README.md','utf8').trim();f.copyFileSync(require('path').join(inputDir,['fixed','clipped','polished'].includes(name)?name:'base'),process.env.AETHER_VISUAL_OUTPUT)"#;
+    std::fs::write(w.repo.repo.join("render.cjs"), render).unwrap();
+    git(&w.repo.repo, &["add", "render.cjs"]);
+    git(&w.repo.repo, &["commit", "-m", "visual fixture"]);
+    input["visual"] = json!(["node", "render.cjs"]);
     asked(tool(&w, "workbench_start", input));
     let id = only(&w).id;
     yes(&w);
     let original = git(&w.repo.repo, &["rev-parse", "main"]);
-    w.r.aether.night_run(&w.r.memory,load(&w,&id),|e,path,brief,_,images,ro,_,_,identity|{
-        identity("synthetic-visual",&uuid::Uuid::new_v4().to_string())?;
+    w.r.aether.night_run(&w.r.memory,load(&w,&id),|e,path,brief,resume,images,ro,_,_,identity|{
+        const FIRST:&str="10000000-0000-4000-8000-000000000000";
+        if brief.starts_with("Aether · fix"){
+            assert_eq!(resume,Some(FIRST));
+        } else {
+            assert!(resume.is_none(),"unrelated pass reused a session");
+        }
+        if !ro && e.program=="codex" { identity("synthetic-visual",FIRST)?; }
+        else { identity("synthetic-visual",&uuid::Uuid::new_v4().to_string())?; }
         if !ro {
             let prev=std::fs::read_to_string(path.join("README.md")).unwrap();
             let next=match prev.trim(){

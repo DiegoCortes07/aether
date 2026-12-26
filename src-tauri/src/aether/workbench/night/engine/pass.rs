@@ -28,6 +28,22 @@ impl Aether {
             .rev()
             .find(|c| c.track == a.track)
             .cloned();
+        // Only a direct descendant may resume its own author. Reviewers,
+        // sibling tracks, variants and failover executors always start clean.
+        let resume = prior
+            .as_ref()
+            .filter(|c| edit && c.sha == a.base && (role == "fix" || g.mode == "encadenado"))
+            .and_then(|c| {
+                n.attempts.iter().find(|old| {
+                    old.id == c.attempt
+                        && old.track == a.track
+                        && old.executor == a.executor
+                        && old.state == "ok"
+                        && old.delivery == "delivered"
+                        && old.head.as_ref() == Some(&c.sha)
+                })
+            })
+            .and_then(|old| old.session.clone());
         let findings: Vec<_> = n
             .findings
             .iter()
@@ -90,9 +106,14 @@ impl Aether {
         let mut identity = |version: &str, session: &str| {
             let n = w.night.as_mut().unwrap();
             if session.is_empty()
-                || n.attempts[..idx]
-                    .iter()
-                    .any(|old| old.session.as_deref() == Some(session))
+                || resume.as_deref().is_some_and(|id| id != session)
+                || n.attempts[..idx].iter().any(|old| {
+                    old.session.as_deref() == Some(session)
+                        && (resume.as_deref() != Some(session)
+                            || old.track != a.track
+                            || old.executor != a.executor
+                            || !matches!(old.role.as_str(), "implement" | "fix"))
+                })
             {
                 return Err("identidad de sesión no independiente".into());
             }
@@ -114,7 +135,7 @@ impl Aether {
             &g.executors[a.executor],
             &a.path,
             &brief,
-            None,
+            resume.as_deref(),
             images.as_ref(),
             !edit,
             until,
