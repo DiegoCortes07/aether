@@ -2088,16 +2088,17 @@ fn right_click_paste(state: &mut State, panel: Option<&mut Panel>) -> Action {
 /// trailing Tab still completes. Releases are looked past. Windows Terminal types a long paste a line at a time, the
 /// queue empty for a moment after each line's Enter (measured: at most 1 ms, over a 10.8 KB paste that took 1.5 s): from
 /// the paste's second key on, an empty queue is waited on for `PASTE_GRACE` before it ends the paste, so that moment
-/// neither splits it nor sends its line. A key typed alone is never waited on. Returns the paste, or `None` when `first`
-/// stood alone; every event read that is not part of the paste goes back to the front of `ahead`, in order, for the loop.
-fn keystroke_paste(first: crossterm::event::KeyEvent, next_event: &mut impl FnMut(Duration) -> io::Result<Option<Event>>, ahead: &mut VecDeque<Event>) -> io::Result<Option<String>> {
+/// neither splits it nor sends its line. A key typed alone is never waited on, unless `wait_first` says that `first` may
+/// be the empty line a paste begins with. Returns the paste, or `None` when `first` stood alone; every event read that is
+/// not part of the paste goes back to the front of `ahead`, in order, for the loop.
+fn keystroke_paste(first: crossterm::event::KeyEvent, wait_first: bool, next_event: &mut impl FnMut(Duration) -> io::Result<Option<Event>>, ahead: &mut VecDeque<Event>) -> io::Result<Option<String>> {
     let mut text = String::new();
     // Keys taken into `text`, and the line breaks (with their events, read from the queue) not yet followed by text.
     let mut taken = 0;
     let mut pending = String::new();
     let mut held: Vec<Event> = Vec::new();
-    // The paste's keys read so far, `first` included.
-    let mut seen = 1;
+    // The paste's keys read so far, `first` included, which counts as two when it is waited on.
+    let mut seen = 1 + usize::from(wait_first);
     match keys::paste_key(first) {
         Some(keys::PasteKey::Text(c)) => {
             text.push(c);
@@ -2561,7 +2562,7 @@ where
         let event = match event {
             // Typed into the editor of «Cambios», they are one paste too, the line breaks it ended with included.
             Some(Event::Key(key)) if board.changes.is_open() => match keys::paste_key(key).filter(|_| board.changes.takes_text()) {
-                Some(_) => match keystroke_paste(key, &mut next_event, &mut ahead)? {
+                Some(_) => match keystroke_paste(key, false, &mut next_event, &mut ahead)? {
                     Some(mut text) => {
                         while let Some(Some(keys::PasteKey::Break(c))) = ahead.front().map(|event| if let Event::Key(key) = event { keys::paste_key(*key) } else { None }) {
                             text.push(c);
@@ -2573,7 +2574,7 @@ where
                 },
                 None => Some(Event::Key(key)),
             },
-            Some(Event::Key(key)) if !terminal_keys && state.takes_paste_keys() && keys::paste_key(key).is_some() => match keystroke_paste(key, &mut next_event, &mut ahead)? {
+            Some(Event::Key(key)) if !terminal_keys && state.takes_paste_keys() && keys::paste_key(key).is_some() => match keystroke_paste(key, false, &mut next_event, &mut ahead)? {
                 Some(text) => {
                     // Its trailing line breaks were put back first in `ahead`, in order.
                     burst_breaks = ahead.iter().take_while(|event| is_break(event)).count();
@@ -2582,9 +2583,9 @@ where
                 None => Some(Event::Key(key)),
             },
             // A launch choice opens by itself and its Enter starts the agent, so a text pasted for the chat must not answer
-            // it with its line breaks: a run of keys that holds one, inside or at its end, is dropped whole, as a paste is
-            // under any window. A run without any is the keys it was, one by one (`ahead` then has the rest, already seen).
-            Some(Event::Key(key)) if ahead.is_empty() && state.modal == Some(Modal::Provider) && picker.launch_id().is_some() && keys::paste_key(key).is_some() => match keystroke_paste(key, &mut next_event, &mut ahead)? {
+            // it with its line breaks: a run of keys that holds one, wherever it is, is dropped whole, as a paste is under
+            // any window. A run without any is the keys it was, one by one (`ahead` then has the rest, already seen).
+            Some(Event::Key(key)) if ahead.is_empty() && state.modal == Some(Modal::Provider) && picker.launch_id().is_some() && keys::paste_key(key).is_some() => match keystroke_paste(key, is_break(&Event::Key(key)), &mut next_event, &mut ahead)? {
                 Some(text) => {
                     let breaks = ahead.iter().take_while(|event| is_break(event)).count();
                     if breaks > 0 || text.contains(['\n', '\t']) {
@@ -2605,7 +2606,7 @@ where
             // overflowed the pane's queue, and each Enter of a multi-line one reached a hosted agent as the user's. A
             // `Ctrl+B` command, the history mode and its search keep their keys.
             Some(Event::Key(key)) if terminal_keys && attached.as_ref().is_some_and(terminal_view::Attached::takes_paste_keys) && keys::paste_key(key).is_some() => {
-                if let Some(mut text) = keystroke_paste(key, &mut next_event, &mut ahead)? {
+                if let Some(mut text) = keystroke_paste(key, false, &mut next_event, &mut ahead)? {
                     // A paste of more than one line is pasted whole, as a terminal pastes it: the line breaks it ended
                     // with go inside it, never as Enters of their own.
                     if text.contains('\n') {

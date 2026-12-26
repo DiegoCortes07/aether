@@ -4804,6 +4804,9 @@ fn a_text_pasted_over_a_launch_choice_launches_nothing_and_the_keys_of_the_user_
         ([pasted(&["corrige el pie"]), enter()].concat(), &["gpt-6.2-astra"][..]),
         (pasted(&["corrige el pie", "y el buscador"]), &[]),
         ([pasted(&["corrige el pie"]), typed("y el buscador")].concat(), &[]),
+        // One that begins with empty lines: each has its moment with nothing behind it, as the user's own Enter.
+        (pasted(&["", "corrige el pie"]), &[]),
+        ([pasted(&["", ""]), typed("corrige el pie")].concat(), &[]),
         // What was typed while the loop was busy comes together too, and is still the keys it was.
         ([vec![Some(press(KeyCode::Char('/'))), None], typed("sol"), enter()].concat(), &["gpt-6.2-sol"]),
         ([typed("jj"), enter()].concat(), &["gpt-6.2-sol"]),
