@@ -7,6 +7,14 @@ Cada herramienta de este catálogo lleva un esquema JSON declarado en [`native_s
 
 Al añadir una línea a `RULES`, declara también su esquema; una prueba falla si falta la herramienta o uno de sus argumentos.
 
+## Consultar varios proyectos en un chat
+
+El proyecto del hilo orienta las preguntas de seguimiento; **no delimita las lecturas**. Puedes preguntar «¿Cómo ejecuto el videojuego Same Call?» aunque estés hablando de Aether, o «Compara cómo arrancan estos dos proyectos». No necesitas cambiar de chat, elegir una carpeta ni saber su nombre exacto.
+
+AETHER puede listar, buscar y leer en varios proyectos reconocidos en el mismo turno. Si hay varias sesiones o carpetas posibles, primero contrasta las fuentes y distingue a qué proyecto pertenece cada hallazgo. Si todavía no puede distinguirlos, puede pedirte una pista. Leer otro proyecto no selecciona a su agente ni autoriza cambios.
+
+Se conservan los filtros de credenciales y rutas, el enmascaramiento y la auditoría. La lectura por rango o cursor sigue limitada a proyectos reconocidos. Las lecturas locales ordinarias fuera de proyecto mantienen su política y su aviso propios. Las acciones, los escaneos y las confirmaciones conservan sus permisos independientes.
+
 ## Catálogo base
 
 | Tarea | Nombres exactos |
