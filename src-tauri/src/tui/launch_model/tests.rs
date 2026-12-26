@@ -92,6 +92,7 @@ pub(crate) fn test_launch_from_the_picker(aether: Arc<Aether>, events: Receiver<
     assert!(conversation(&panel).contains("Elige un modelo de OpenCode, o continúa sin elegirlo, para lanzar el agente."), "{}", conversation(&panel));
     assert_eq!(launches(), 0, "opening the picker starts nothing");
 
+    picker.show(120, 50);
     press_enter(&mut state, &mut picker, &mut panel);
     let text = launched_with_no_question(&mut state, &mut picker, &mut panel, &aether);
     assert_eq!(launches(), 1, "{text}");
@@ -99,26 +100,28 @@ pub(crate) fn test_launch_from_the_picker(aether: Arc<Aether>, events: Receiver<
     assert!(choice.contains(model) && choice.contains(task), "{text}");
 }
 
-/// A risk the screen did not show is never authorized by its Enter: the card asks for it, and «cambiar modelo» opens the
-/// picker again under an id of its own. Chosen with that risk on screen, the agent starts with no question.
-pub(crate) fn test_risky_launch_from_the_picker(aether: Arc<Aether>, events: Receiver<AetherEvent>, launches: impl Fn() -> usize) {
+/// What the screen had no room to say is never settled by its Enter, be it a risk (`risky`) or not: the card asks, and
+/// «cambiar modelo» opens the picker again under an id of its own. Chosen with all of it on screen, the agent starts with no
+/// question.
+pub(crate) fn test_launch_from_a_short_screen(aether: Arc<Aether>, events: Receiver<AetherEvent>, risky: bool, launches: impl Fn() -> usize) {
     let mut panel = Panel::new(aether.clone(), events);
     panel.submit("lanza una misión");
     let (mut state, mut picker) = (State::default(), Picker::default());
     open_the_picker(&mut state, &mut picker, &mut panel, &aether);
     let danger = panel.launch_selection().expect("the choice is open").facts.danger;
-    assert!(!danger.is_empty());
-    assert!(conversation(&panel).contains("Ojo: el encargo"), "{}", conversation(&panel));
-    // No frame was drawn, so the screen never said the risk.
-    assert!(picker.launch_danger().is_empty());
+    assert_eq!(!danger.is_empty(), risky);
+    assert!(!risky || conversation(&panel).contains("Ojo: el encargo"), "{}", conversation(&panel));
+    // Four lines inside its frame: the rows of the list take three.
+    picker.show(80, 6);
+    assert_eq!(picker.launch_accepts(), None);
     let model = picker.launch_model().expect("a model is preselected").to_owned();
     enter_the_model(&mut state, &mut picker, &mut panel, &aether);
     press_enter(&mut state, &mut picker, &mut panel);
     until(|| { panel.poll(); !panel.busy() });
-    let asked = aether.launch_approval().expect("the risk still asks").id;
+    let asked = aether.launch_approval().expect("the launch still asks").id;
     assert!(sync_launch_picker(&mut state, &mut picker, &panel, true) && state.modal.is_none());
     panel.poll();
-    assert!(panel.asking() && panel.question_keys() == keys::Question::Danger);
+    assert!(panel.asking() && panel.question_keys() == if risky { keys::Question::Danger } else { keys::Question::Plain });
     assert_eq!(launches(), 0);
 
     assert_eq!(panel.submit("cambiar modelo"), crate::tui::Submit::Sent);
@@ -128,8 +131,8 @@ pub(crate) fn test_risky_launch_from_the_picker(aether: Arc<Aether>, events: Rec
     assert_ne!(reopened, asked);
     assert!(!aether.cancel_launch_selection(&asked), "the stale approval cannot cancel the new choice");
 
-    // The same choice, with the risks the screen says once it is drawn.
-    panel.choose_launch(&reopened, None, &model, None, &danger);
+    // The same choice, with all of it on the screen.
+    panel.choose_launch(&reopened, None, &model, None, Some(&danger));
     let text = launched_with_no_question(&mut state, &mut picker, &mut panel, &aether);
     assert_eq!(launches(), 1, "{text}");
     assert!(text.contains(super::chat::CHOICE_TITLE), "what starts is the choice made again, not the card before it: {text}");
@@ -224,6 +227,7 @@ pub(crate) fn test_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEv
     assert!(picker.launch_id().is_some() && state.modal.is_some(), "the picker stays drawn");
     assert!(!terminal_keys_allowed(&state, true, false), "an attached terminal cannot receive picker keys");
     assert_eq!(panel.question_keys(), keys::Question::None);
+    picker.show(120, 50);
     enter_the_model(&mut state, &mut picker, &mut panel, &aether);
     press_enter(&mut state, &mut picker, &mut panel);
     // Wait for the real backend to derive the approval, but leave the chooser on screen.
@@ -266,6 +270,7 @@ pub(crate) fn test_gentle_launch_handoff(aether: Arc<Aether>, events: Receiver<A
         assert_eq!(under_cursor(&picker), format!("{}{preselected}", tree::CURSOR), "step {}: {:?}", n + 1, all(&picker));
         assert!(all(&picker).iter().any(|row| row == also), "step {}: {:?}", n + 1, all(&picker));
         assert!(aether.launch_approval().is_none() && !panel.busy(), "step {}: nothing is chosen before the last Enter", n + 1);
+        picker.show(120, 50);
         press_enter(&mut state, &mut picker, &mut panel);
         assert!(state.modal.is_some() && picker.launch_id().is_some(), "the picker stays on screen");
     }

@@ -34,8 +34,8 @@
 //!
 //! Enter on its last step launches: nothing is asked after it, so the modal also says what that Enter settles
 //! (`LaunchSelection::facts`) — what the agent is for, where it works, what goes with it, what else starts and the risks
-//! of the task. A risk is the last line a short screen gives up, and one that was not drawn is not authorized
-//! (`Picker::launch_danger`). As it opens by itself, it takes no key until the user stops typing for the chat
+//! of the task. On a screen too short for all of it nothing is settled: that Enter only chooses, and the chat asks for the
+//! rest (`Picker::launch_accepts`). As it opens by itself, it takes no key until the user stops typing for the chat
 //! (`Picker::takes_key`).
 //!
 //! How a row looks, its columns, its marks, the keys of the border and the scroll bar are `select`'s, the same for every
@@ -209,7 +209,8 @@ pub(super) struct Launch {
     pub(super) program: Option<String>,
 }
 
-/// The keys of a launch choice's step that another step follows, in its bottom border (as wide as the last step's).
+/// The keys of a launch choice's step that another step, or a question in the chat, follows, in its bottom border (as wide
+/// as the last step's).
 const LAUNCH_NEXT_HINT: &str = "Enter sigue · Esc cancela";
 /// The keys of its last step: that Enter starts the agent.
 const LAUNCH_HINT: &str = "Enter lanza · Esc cancela";
@@ -221,8 +222,9 @@ const TABS_HINT: &str = "←/→ agente";
 /// ends in «…» on its last line, as does one a short screen cuts: `purpose_cut`).
 const PURPOSE_LABEL: &str = "Para qué: ";
 const PURPOSE_LINES: usize = 10;
-/// What heads the lines of what launching settles besides the choice, and the most lines of each: where the agent works,
-/// what goes with it, and every launch that starts with this one.
+/// What heads the lines of what launching settles besides the choice: where the agent works, what goes with it, and every
+/// launch that starts with this one. The most lines of the place and of each launch, which say first what counts; what goes
+/// with the agent is several things in one text, and a cut would hide one of them.
 const PLACE_LABEL: &str = "Dónde: ";
 const ALSO_LABEL: &str = "Además: ";
 const QUEUED_LABEL: &str = "También lanza: ";
@@ -678,8 +680,8 @@ pub(super) struct Picker {
     /// What else launching settles, said after it: the same on every tab, but for the queued launches that follow the
     /// choice of one agent.
     facts: crate::aether::LaunchFacts,
-    /// The last frame showed every risk of `facts` whole.
-    risk_seen: Cell<bool>,
+    /// The last frame said everything that launching settles (`launch_accepts`).
+    told: Cell<bool>,
     /// A launch choice that opened by itself: when it starts taking keys (`takes_key`).
     settles: Option<Instant>,
     /// The levels of a command's choices, the open one last; empty for every other picker.
@@ -736,7 +738,7 @@ impl Default for Picker {
 
 impl Picker {
     pub(super) fn new(caps: &[EngineCapability], current: Option<&str>) -> Self {
-        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, model_watch: discovery::Watch::default(), flow: None, effort_choice: None, tabs: Vec::new(), tab: 0, purpose: String::new(), facts: Default::default(), risk_seen: Cell::new(false), settles: None, choices: Vec::new(), command: String::new() }
+        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, model_watch: discovery::Watch::default(), flow: None, effort_choice: None, tabs: Vec::new(), tab: 0, purpose: String::new(), facts: Default::default(), told: Cell::new(false), settles: None, choices: Vec::new(), command: String::new() }
     }
 
     /// A picker that is one list (`step`) from the start: the effort modal, a launch choice.
@@ -806,10 +808,19 @@ impl Picker {
         false
     }
 
-    /// The risks of the task that launching from here authorizes: what the last frame said. A screen too short to say them
-    /// authorizes none, and the chat asks for them.
-    pub(super) fn launch_danger(&self) -> &[String] {
-        if self.risk_seen.get() { &self.facts.danger } else { &[] }
+    /// The risks of the task that launching from here authorizes. `None` when the last frame had no room for everything that
+    /// launching settles: what else starts or goes with the agent was not said, so the choice is only a choice and the chat
+    /// asks for the rest.
+    pub(super) fn launch_accepts(&self) -> Option<&[String]> {
+        self.told.get().then_some(self.facts.danger.as_slice())
+    }
+
+    /// Draws this picker on a screen of its own, as the loop does before it waits for a key: what Enter settles is what the
+    /// last frame said.
+    #[cfg(test)]
+    pub(super) fn show(&self, w: u16, h: u16) {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        terminal.draw(|frame| render(frame, Rect::new(0, 0, w, h), self)).unwrap();
     }
 
     /// ←/→ in a launch choice with agent tabs: the next (`forward`) or previous agent's choice opens from its first step,
@@ -1306,7 +1317,8 @@ impl Picker {
                 purpose_cut(lines, cut, width)
             };
             let purpose = if self.purpose.is_empty() { Vec::new() } else { short(&format!("{PURPOSE_LABEL}{}", self.purpose), PURPOSE_LINES) };
-            let facts = self.fact_texts().into_iter().flat_map(|fact| short(&fact, FACT_LINES)).map(Head::Fact);
+            let most = |fact: &str| if fact.starts_with(ALSO_LABEL) { usize::MAX } else { FACT_LINES };
+            let facts = self.fact_texts().into_iter().flat_map(|fact| short(&fact, most(&fact))).map(Head::Fact);
             group(purpose.into_iter().map(Head::Purpose).chain(facts).collect());
             group(self.risk_text().iter().flat_map(|risk| wrap(risk, width)).map(Head::Risk).collect());
             if !self.tabs.is_empty() { group(vec![Head::Tabs, Head::Rule]); }
@@ -1367,11 +1379,10 @@ impl Picker {
         match (&step.launch, &step.list) {
             (Some(_), _) if step.rows.is_empty() => "Esc cancela",
             // A choice that starts nothing yet goes on in the chat: one with a decision of its own (`LaunchFacts::asks`) or
-            // with a risk this screen had no room to say.
-            (Some(_), _) if self.facts.asks || !self.last_step(step) => LAUNCH_NEXT_HINT,
+            // with something that this screen had no room to say (`launch_accepts`).
+            (Some(_), _) if self.facts.asks || !self.last_step(step) || !self.told.get() => LAUNCH_NEXT_HINT,
             (Some(_), _) if self.facts.danger.is_empty() => LAUNCH_HINT,
-            (Some(_), _) if self.risk_seen.get() => LAUNCH_RISK_HINT,
-            (Some(_), _) => LAUNCH_NEXT_HINT,
+            (Some(_), _) => LAUNCH_RISK_HINT,
             (None, Some((kind, _))) => kind.hint(),
             (None, None) if step.rows.is_empty() => "Esc vuelve",
             (None, None) => MODELS_HINT,
@@ -1818,10 +1829,12 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     let plan = plan(picker, area);
     let width = usize::from(plan.inner.width);
     let text = select::text_width(width);
-    // Only a risk said whole on the screen, lines of rows included, is one the user authorizes by launching.
-    let risk = picker.risk_text().map_or(0, |risk| wrap(&risk, text).len());
-    let risk_drawn = plan.head.iter().take(usize::from(plan.inner.height)).filter(|head| matches!(head, Head::Risk(_))).count();
-    picker.risk_seen.set(risk > 0 && risk_drawn == risk);
+    // Enter settles what the screen says and nothing else: every line of the facts and of the risks, and at least the first
+    // one of what the agent is for.
+    let drawn = &plan.head[..plan.head.len().min(usize::from(plan.inner.height))];
+    let settled = |head: &[Head]| head.iter().filter(|line| matches!(line, Head::Fact(_) | Head::Risk(_))).count();
+    let purpose = picker.purpose.is_empty() || drawn.iter().any(|line| matches!(line, Head::Purpose(_)));
+    picker.told.set(purpose && settled(drawn) == settled(&picker.head_lines(text)));
     let step = picker.models.as_ref();
     if let Some(step) = step { window_top(step, plan.cap); }
     let (top, visible, cursor) = (picker.top(plan.cap), picker.visible(), picker.at());

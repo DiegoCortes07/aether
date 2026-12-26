@@ -3635,7 +3635,7 @@ where
 #[path = "tui/launch_model/tests.rs"]
 mod launch_model_tests;
 #[cfg(test)]
-pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_gentle_launch_handoff, test_launch_from_the_picker, test_launch_handoff, test_launch_picker_outlives_deadline, test_risky_launch_from_the_picker};
+pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_gentle_launch_handoff, test_launch_from_a_short_screen, test_launch_from_the_picker, test_launch_handoff, test_launch_picker_outlives_deadline};
 
 fn terminal_keys_allowed(state: &State, attached_focused: bool, global_key: bool) -> bool {
     attached_focused && state.modal.is_none() && !global_key
@@ -3647,11 +3647,11 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
     match action {
         // Enter chooses on the last step: the model at once, or for Gentle Shell after its profile and its model (nothing
         // is chosen until the effort). A family or a provider is only a filter of the rows, never a step. That Enter is the
-        // whole confirmation: the agent starts, with the risks the picker said authorized by it.
+        // whole confirmation of what the picker said: the agent starts, with those risks authorized by it.
         Action::ModalChoose => {
             if let Some(chosen) = picker.launch_enter() {
                 let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
-                panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest, picker.launch_danger());
+                panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest, picker.launch_accepts());
             }
         }
         Action::ModalClose => {

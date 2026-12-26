@@ -304,16 +304,18 @@ fn the_picker_is_the_whole_confirmation_its_enter_starts_the_agent_with_its_task
 
 /// The Enter of the screen approves what the screen said, and only that.
 #[test]
-fn a_risk_the_picker_did_not_show_still_asks_and_the_one_it_showed_does_not() {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });
-    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
-    r.aether.enable_launch_selection();
-    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "model": "opus", "slug": "sube", "task": "haz git push de la rama"}))]);
-    let host = r.host.clone();
-    crate::tui::test_risky_launch_from_the_picker(r.aether.clone(), rx, move || host.launches.lock().unwrap().len());
-    assert_eq!(approved_missions(&r), 1);
-    r.aether.stop_all();
+fn what_the_picker_did_not_show_still_asks_and_what_it_showed_does_not() {
+    for (task, risky) in [("haz git push de la rama", true), ("mejora el menú", false)] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });
+        *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
+        r.aether.enable_launch_selection();
+        r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "model": "opus", "slug": "sube", "task": task}))]);
+        let host = r.host.clone();
+        crate::tui::test_launch_from_a_short_screen(r.aether.clone(), rx, risky, move || host.launches.lock().unwrap().len());
+        assert_eq!(approved_missions(&r), 1, "{task}");
+        r.aether.stop_all();
+    }
 }
 
 /// How many missions ran with the user's approval, by the audit.

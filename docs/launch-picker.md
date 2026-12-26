@@ -15,7 +15,7 @@ El borde inferior dice siempre qué hará Enter: «Enter sigue», «Enter lanza�
 
 ## Qué dice antes de lanzar
 
-Como no hay otra confirmación, la pantalla muestra lo mismo que mostraba la tarjeta del chat:
+Como no hay otra confirmación, la pantalla dice todo lo que decide ese Enter:
 
 - **Para qué**: la tarea del agente.
 - **Dónde**: su rama y carpeta propias, con el commit del que parte, o la carpeta en la que trabajará directamente.
@@ -23,13 +23,15 @@ Como no hay otra confirmación, la pantalla muestra lo mismo que mostraba la tar
 - **También lanza**: los demás agentes del mismo mensaje que empiezan con esta elección. Uno que no nombra su modelo usa el que elijas, y solo si es para el mismo agente.
 - **Riesgo**: por qué la tarea es peligrosa. Enter la autoriza y el pie lo dice.
 
+Los textos largos se abrevian y terminan en «…»: la tarea, a diez líneas; la carpeta y cada agente que también se lanza, a dos. Los riesgos y lo que va con el encargo salen siempre enteros.
+
 El modelo que pediste, o el recomendado, aparece marcado. Aether valida modelo, esfuerzo y perfil contra el catálogo antes de lanzar; si algo no existe, lo dice sobre la lista.
 
 ## Cuándo sigue preguntando el chat
 
 La elección autoriza lo que la pantalla mostró, y nada más. Aparece la tarjeta de siempre, con su «sí» o su `AUTORIZO PELIGRO`, cuando:
 
-- La terminal es tan baja que un riesgo no cupo entero. El pie dice «Enter sigue».
+- La terminal es tan baja que algo de lo anterior no cupo: un agente que también se lanza, lo que va con el encargo, un riesgo. El pie dice «Enter sigue».
 - El encargo depende de otra decisión, por ejemplo si conservas o deshaces un cambio que Aether hizo en tu carpeta.
 - Eliges escribiendo en el chat en vez de usar la pantalla: un «sí» toma lo marcado y pasa a la tarjeta. Por voz nunca se autoriza un inicio.
 

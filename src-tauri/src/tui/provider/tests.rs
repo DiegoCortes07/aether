@@ -1563,14 +1563,14 @@ fn a_launch_choice_says_above_its_tabs_everything_its_enter_settles() {
 fn the_risks_of_a_task_are_said_whole_on_every_step_and_tab_and_enter_says_that_it_authorizes_them() {
     for (w, h) in [(80, 24), (180, 50)] {
         let mut p = Picker::for_launch(settled_view(&RISKS));
-        assert!(p.launch_danger().is_empty(), "nothing is authorized before it was on the screen");
+        assert_eq!(p.launch_accepts(), None, "nothing is authorized before it was on the screen");
         for _ in 0..3 {
             loop {
                 let (rows, _, area) = drawn(w, h, &p);
                 assert_only_inside(&rows, area);
                 let text = rows.join("\n");
                 assert!(words(&rows).contains("Riesgo: el encargo envía o descarga cosas por la red; borra archivos"), "{text}");
-                assert_eq!(p.launch_danger(), RISKS, "{text}");
+                assert!(p.launch_accepts().is_some_and(|risks| risks == RISKS), "{text}");
                 let risk = cell_of(&p, w, h, "Riesgo:", "Riesgo");
                 assert!(risk.fg == theme::RUBY && risk.modifier.contains(Modifier::BOLD), "{risk:?}");
                 let last = p.clone().launch_enter().is_some();
@@ -1585,26 +1585,69 @@ fn the_risks_of_a_task_are_said_whole_on_every_step_and_tab_and_enter_says_that_
 }
 
 #[test]
-fn a_short_screen_gives_up_everything_else_before_a_risk_and_authorizes_none_it_could_not_say() {
+fn a_short_screen_gives_up_everything_else_before_a_risk_and_authorizes_none_unless_it_says_it_all() {
     let p = Picker::for_launch(settled_view(&RISKS));
     for h in [13, 11, 9] {
         let (rows, _, area) = drawn(80, h, &p);
         assert_only_inside(&rows, area);
-        assert!(words(&rows).contains("Riesgo: el encargo envía o descarga cosas por la red; borra archivos"), "{}", rows.join("\n"));
-        assert_eq!(p.launch_danger(), RISKS);
-        assert!(model_rows(&p, &rows, area).iter().any(|r| r.starts_with(CURSOR)), "the row under the cursor stays\n{}", rows.join("\n"));
+        let text = rows.join("\n");
+        assert!(words(&rows).contains("Riesgo: el encargo envía o descarga cosas por la red; borra archivos"), "{text}");
+        assert!(model_rows(&p, &rows, area).iter().any(|r| r.starts_with(CURSOR)), "the row under the cursor stays\n{text}");
+        // The agents that also start were left out: this Enter launches none of them, and the chat asks.
+        assert!(!text.contains("«iconos»"), "{text}");
+        assert!(p.launch_accepts().is_none() && text.contains("Enter sigue · Esc cancela") && !text.contains("autoriza"), "{text}");
     }
-    // More risks than the screen has lines: what could not be read is not authorized, and the chat asks for it.
+    // More risks than the screen has lines: what could not be read is not authorized either.
     let many: Vec<String> = (1..=12).map(|n| format!("hace algo peligroso número {n}")).collect();
     let p = Picker::for_launch(settled_view(&many.iter().map(String::as_str).collect::<Vec<_>>()));
     let (rows, _, area) = drawn(80, 9, &p);
     assert_only_inside(&rows, area);
     let text = rows.join("\n");
-    assert!(p.launch_danger().is_empty() && text.contains("Enter sigue · Esc cancela") && !text.contains("autoriza"), "{text}");
+    assert!(p.launch_accepts().is_none() && text.contains("Enter sigue · Esc cancela") && !text.contains("autoriza"), "{text}");
     assert!(model_rows(&p, &rows, area).iter().any(|r| r.starts_with(CURSOR)), "{text}");
-    // The same choice on a taller screen says them all.
+    // The same choice on a taller screen says it all.
     let text = drawn(80, 40, &p).0.join("\n");
-    assert!(p.launch_danger() == many && text.contains("Enter autoriza y lanza · Esc cancela"), "{text}");
+    assert!(p.launch_accepts().is_some_and(|risks| risks == many) && text.contains("Enter autoriza y lanza · Esc cancela"), "{text}");
+}
+
+/// Enter starts every launch of the message: on any screen it does so only when each of them, and all that goes with them,
+/// can be read on it.
+#[test]
+fn enter_launches_only_what_the_screen_had_room_to_say() {
+    let queued = |n: usize| crate::aether::QueuedLaunch { text: format!("«tarea{n}» · Codex"), follows: None };
+    let view = crate::aether::LaunchSelection {
+        task: "Mejorar el menú".into(),
+        facts: crate::aether::LaunchFacts {
+            place: "C:/proyectos/app".into(), also: vec!["comparte con el agente 1 imagen de este chat".into()], queued: (1..=4).map(queued).collect(),
+            ..Default::default()
+        },
+        ..tabbed_view()
+    };
+    let p = Picker::for_launch(view);
+    let mut launched = Vec::new();
+    for h in 8..=40 {
+        let (rows, _, area) = drawn(80, h, &p);
+        assert_only_inside(&rows, area);
+        let text = rows.join("\n");
+        let said = ["Para qué: Mejorar el menú", "Dónde: C:/proyectos/app", "Además: comparte", "«tarea1»", "«tarea2»", "«tarea3»", "«tarea4»"];
+        let all = said.iter().all(|part| text.contains(part));
+        assert_eq!(p.launch_accepts().is_some(), all, "{h}\n{text}");
+        assert_eq!((text.contains("Enter lanza · Esc cancela"), text.contains("Enter sigue · Esc cancela")), (all, !all), "{h}\n{text}");
+        launched.push(all);
+    }
+    assert!(!launched[0] && *launched.last().unwrap(), "{launched:?}");
+    assert!(launched.windows(2).all(|pair| pair[0] <= pair[1]), "a taller screen says at least as much: {launched:?}");
+}
+
+/// What goes with the agent is several things in one text: none of them falls behind the «…» of a narrow screen.
+#[test]
+fn everything_that_goes_with_the_agent_is_said_whole_on_a_narrow_screen() {
+    let also = ["comparte con el agente 12 imágenes de este chat", "recuerdo esta carpeta para no volver a preguntar por ella", "el encargo incluye el historial de este chat"];
+    let facts = crate::aether::LaunchFacts { also: also.map(str::to_owned).to_vec(), ..Default::default() };
+    let p = Picker::for_launch(crate::aether::LaunchSelection { facts, ..tabbed_view() });
+    let (rows, _, area) = drawn(80, 30, &p);
+    assert_only_inside(&rows, area);
+    assert!(words(&rows).contains(&format!("Además: {}", also.join(" · "))), "{}", rows.join("\n"));
 }
 
 #[test]

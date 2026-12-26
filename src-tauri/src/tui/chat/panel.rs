@@ -541,11 +541,12 @@ struct Finished {
     chosen: Option<(aether::ChosenLaunch, Picked)>,
 }
 
-/// A launch chosen on its screen and not started yet: its id and the risks that screen said.
+/// A launch chosen on its screen and not started yet: its id and the risks that screen said; `None` when it had no room for
+/// everything that launching settles.
 #[derive(Debug)]
 struct Picked {
     id: String,
-    accepted: Vec<String>,
+    accepted: Option<Vec<String>>,
 }
 
 /// The view before the first draw tells the real one.
@@ -1913,14 +1914,15 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// The choice made in the launch picker: the model alone or, with `rest`, the effort and the profile chosen beside
     /// it (a Gentle Shell launch; an empty one is "none"). `program`: the agent of the tab it was made on, when the
-    /// choice has agent tabs. `accepted`: the risks of the task the picker showed. The choice is the whole confirmation:
-    /// once it is prepared, `sync_launch_approval` starts the agent.
-    pub(in crate::tui) fn choose_launch(&mut self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>, accepted: &[String]) {
+    /// choice has agent tabs. `accepted`: the risks of the task the picker showed, `None` when it could not say everything
+    /// that launching settles (`Picker::launch_accepts`). The choice is the whole confirmation: once it is prepared,
+    /// `sync_launch_approval` starts the agent, or asks for what the picker left unsaid.
+    pub(in crate::tui) fn choose_launch(&mut self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>, accepted: Option<&[String]>) {
         if self.turn.is_some() || self.picked.is_some() { return; }
         let Some(engine) = self.engine.clone() else { return };
         let (id, program, model) = (id.to_owned(), program.map(str::to_owned), model.to_owned());
         let rest = rest.map(|(effort, profile)| (effort.to_owned(), profile.to_owned()));
-        let accepted = accepted.to_vec();
+        let accepted = accepted.map(<[String]>::to_vec);
         let started = self.start(engine, STATE_HEARD, move |engine| {
             let chosen = engine.choose_launch_for(&id, program.as_deref(), &model, rest.as_ref().map(|(e, p)| (e.as_str(), p.as_str())));
             // The choice is shown in the conversation as its «Elección de inicio» card; a refusal stays a note.
@@ -2815,10 +2817,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if let Some(approval) = approval {
             // Nothing starts and no card is published until the choice worker has joined and the picker can close.
             if self.busy() || self.scoped_approval.as_ref() == Some(&approval.id) { return false; }
-            if let Some(picked) = self.picked.take().filter(|picked| approval.settled_by(&picked.id, &picked.accepted)) {
+            let settled = self.picked.take().and_then(|picked| Some((picked.id, picked.accepted?)));
+            if let Some((id, accepted)) = settled.filter(|(id, accepted)| approval.settled_by(id, accepted)) {
                 let Some(engine) = self.engine.clone() else { return false };
                 let session = self.selected.clone();
-                return self.start(engine, STATE_COMMAND, move |engine| engine.launch_chosen(&picked.id, &picked.accepted, session.as_deref()).map(|()| Finished::default()));
+                return self.start(engine, STATE_COMMAND, move |engine| engine.launch_chosen(&id, &accepted, session.as_deref()).map(|()| Finished::default()));
             }
             if let AetherEvent::Confirm { danger, expires_at, .. } = &approval.card {
                 self.scoped_approval = Some(approval.id);

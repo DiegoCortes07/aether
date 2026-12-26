@@ -179,11 +179,11 @@ fn chat_live() {
                     let base = format!(" de {};", cwd.display());
                     assert!(facts.place.starts_with("rama y carpeta propias (") && facts.place.contains(&base), "not a worktree of the test repository: {}", facts.place);
                     let mut picker = crate::tui::provider::Picker::for_launch(view);
-                    let chosen = (0..6).find_map(|_| picker.launch_enter()).expect("the picker chose nothing");
+                    let chosen = (0..6).find_map(|_| { picker.show(w, h); picker.launch_enter() }).expect("the picker chose nothing");
                     let taken = Some(wanted.trim()).filter(|m| !m.is_empty()).unwrap_or(&chosen.model).to_owned();
                     assert_eq!((chosen.program.as_deref().unwrap_or(&own), taken.as_str()), ("opencode", model.as_str()), "not OpenCode with the configured model");
                     let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
-                    panel.choose_launch(&id, chosen.program.as_deref(), &taken, rest, picker.launch_danger());
+                    panel.choose_launch(&id, chosen.program.as_deref(), &taken, rest, picker.launch_accepts());
                     note = format!("picker: {:?} {taken:?}", chosen.program);
                 }
                 None => note = "no picker is open".into(),
