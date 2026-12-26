@@ -288,14 +288,8 @@ pub(super) fn same_launch(old: &Call, new: &Call, moved: bool) -> bool {
     least == 0 || before.intersection(&after).count() * 10 >= least * 6
 }
 
-/// Whether a step the model wrote is about the target of `call`.
-pub(super) fn is_about(step: &str, call: &Call) -> bool {
-    let step = spaced(step);
-    targets(call).iter().any(|target| !target.place.is_empty() && speaks_of(&step, &target.place))
-}
-
 /// The last part of a path, or a mission's own name; nothing for an id, which says nothing to anyone.
-fn place(target: &str) -> String {
+pub(super) fn place(target: &str) -> String {
     let last = target.trim().trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or("");
     let id = last.starts_with("t-") || (last.len() >= 16 && last.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
     if id { String::new() } else { clean(last, 40) }

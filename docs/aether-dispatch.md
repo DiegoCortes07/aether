@@ -1,12 +1,12 @@
 # Despachar agentes y administrar misiones
 
-Desde AETHER puedes proponer un agente para una tarea o iniciar una misión aislada en un worktree Git. La propuesta, modelo, esfuerzo, perfil, carpeta, rama y texto que recibirá el agente aparecen antes de iniciar: revisa y confirma cada tarjeta. Un agente lanzado no equivale a un resultado terminado; supervisa la sesión y examina el estado del worktree antes de integrar o descartar.
+Desde AETHER puedes proponer un agente para una tarea o iniciar una misión aislada en un worktree Git. En la [pantalla de inicio](launch-picker.md) eliges agente, modelo, esfuerzo y perfil, y ves la tarea, la carpeta y la rama: su **Enter** final lanza el agente, sin otra pregunta en el chat. Un agente lanzado no equivale a un resultado terminado; supervisa la sesión y examina el estado del worktree antes de integrar o descartar.
 
 ## Flujo recomendado
 
 1. Escribe la tarea con el resultado esperado, las condiciones y las restricciones importantes. Ejemplo: «Implementa exportar a CSV en el listado de informes; conserva el filtro actual, añade pruebas y no cambies la API».
-2. Revisa la propuesta: agente, modelo/esfuerzo/perfil si aplica, tarea, handoff, carpeta, rama/base y avisos. Si la tarjeta ya muestra lo que pediste, no necesitas pasar por el selector. Escribe **cambiar modelo** si prefieres elegir otra opción antes de confirmar.
-3. Confirma la tarjeta de inicio. La misión empieza en la revisión confirmada del repositorio; los cambios sin commit de tu checkout no se trasladan al worktree.
+2. Revisa la pantalla de inicio: para qué es el agente, dónde trabaja, qué lo acompaña y los riesgos si los hay. Elige agente, modelo y esfuerzo, o deja lo marcado.
+3. Pulsa **Enter** en el último paso. La misión empieza en la revisión que mostró la pantalla; los cambios sin commit de tu checkout no se trasladan al worktree. **Esc** cancela sin iniciar nada.
 4. Observa la sesión y `/missions`. Tras terminar, revisa el estado, commits, cambios y criterios. El estado «terminó sin error» no prueba que cumplió la tarea.
 5. Para integrar, solicita `/merge <misión>` y revisa la confirmación de integración; para eliminar el trabajo usa `/discard <misión>` con su confirmación aparte. El lanzamiento y el merge descritos aquí no hacen push; publicar ramas es una operación distinta que requiere su propio flujo explícito.
 
@@ -16,7 +16,7 @@ El router clasifica el texto por palabras clave (interfaz, backend, refactorizac
 
 La recomendación no es una garantía de capacidad: comprueba que el host tiene la CLI, sesión y permisos que necesitas. Un programa que no aparece como disponible no se instala ni se autentica por AETHER.
 
-En el chat de terminal, una propuesta ordinaria con una selección válida pasa directamente a la tarjeta. **Nada se inicia al mostrarla**. Confirma una vez o cancela. Si escribes **cambiar modelo**, se descarta la aprobación anterior y se vuelve a mostrar la tarjeta completa con tu nueva elección. Si falta una decisión, por ejemplo el perfil de Gentle Shell, se mantiene el selector. Las autorizaciones de peligro no se sustituyen por un «sí».
+En el chat de terminal, elegir en la pantalla de inicio es la confirmación. AETHER no convierte una recomendación en una elección silenciosa: **nada se inicia hasta tu Enter**. Si eliges escribiendo en el chat, o queda algo que la pantalla no pudo decir, aparece la tarjeta con su «sí» o su `AUTORIZO PELIGRO`; ahí, **cambiar modelo** vuelve a la pantalla. Las autorizaciones de peligro no se sustituyen por un «sí».
 
 El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de esfuerzo puede requerir otra elección. Los catálogos y opciones de modelo dependen de la CLI/proveedor. OpenCode no tiene catálogo de AETHER: el modelo elegido debe existir en la configuración de OpenCode. Una sugerencia puede indicar alternativa porque la primera opción no está disponible; puedes revisar o rechazarla.
 
@@ -34,7 +34,7 @@ El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de e
 | Entrada | Para qué sirve |
 |---|---|
 | Solicitud en lenguaje natural | Describe objetivo, repo y restricciones; el asistente prepara una propuesta con handoff. |
-| `/mission <repo> <tarea>` | Propone una misión Git para ese repositorio y tarea; la tarjeta todavía debe aprobarse. |
+| `/mission <repo> <tarea>` | Propone una misión Git para ese repositorio y tarea; todavía debes elegir en la pantalla de inicio o aprobar la tarjeta. |
 | `/new <programa> [carpeta] [tarea]` | Abre el flujo de lanzamiento de terminal. `@ruta` puede nombrar la carpeta antes de la tarea; no es una misión aislada salvo que la tarjeta indique worktree. |
 | `/compare <repo> <modelo-A> <modelo-B> <tarea>` | Prepara dos candidatas para una tarea compartida; permite separar la tarea de los criterios de aceptación con una barra vertical. |
 | `/profile [nombre]` | Lista o selecciona un perfil de Gentle Shell; afecta futuros lanzamientos. |
@@ -43,12 +43,13 @@ El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de e
 
 ### Pedir varios agentes en un mensaje
 
-Pide todos en la misma frase, por ejemplo «deja agentes en los 3 proyectos» o «lanza un agente en web, otro en móvil y otro en datos»; también como pregunta: «¿puedes lanzar uno en web y otro en móvil?». AETHER los prepara todos, sin que tengas que pedir los que faltan. La tarjeta del primero lista también los demás, cada uno con su modelo y su tarea, bajo «Con este mismo «sí» también lanzo». Solo entran en esa lista las misiones en su propia rama. Un agente en una carpeta directa, o uno que necesita `AUTORIZO PELIGRO`, se pregunta aparte. Di cuántos son o nombra los proyectos: si la frase no lo deja claro, AETHER entiende un solo agente.
+Pide todos en la misma frase, por ejemplo «deja agentes en los 3 proyectos» o «lanza un agente en web, otro en móvil y otro en datos»; también como pregunta: «¿puedes lanzar uno en web y otro en móvil?». AETHER los prepara todos, sin que tengas que pedir los que faltan. La pantalla del primero lista también los demás, cada uno con su modelo y su tarea, bajo «También lanza»; si confirmas en la tarjeta, bajo «Con este mismo «sí» también lanzo». Solo entran en esa lista las misiones en su propia rama. Un agente en una carpeta directa, o uno con una tarea de riesgo, tiene su propia pantalla. Di cuántos son o nombra los proyectos: si la frase no lo deja claro, AETHER entiende un solo agente.
 
 | Si respondes | Qué pasa |
 |---|---|
-| Sí | Inicia ese agente y los que lista la tarjeta; después pregunta por los que quedan aparte. |
-| No | Salta solo ese agente y pregunta por el siguiente. |
+| Enter en la pantalla, o «sí» en la tarjeta | Inicia ese agente y los que lista; después sigue con los que quedan aparte. |
+| «No» en la tarjeta | Salta solo ese agente y sigue con el siguiente. |
+| Esc en la pantalla | Cancela ese agente y los que esperaban detrás. |
 | Otra cosa, por ejemplo «con otro modelo» | Cierra la pregunta y no ejecuta nada de lo que esperaba. Cuando AETHER vuelve a proponer ese agente, sigue también con los que faltaban. |
 | «Solo ese» u «olvida los otros» | Descarta los que faltaban. |
 | «Parar todo», **Ctrl+X** o modo plan | Detiene el resto. |
@@ -65,7 +66,9 @@ Si la guarda de seguridad bloquea uno de los agentes, o su lanzamiento falla, lo
 
 ### Cuándo hace falta la frase larga
 
-Lanzar un agente en su propia rama se confirma con «sí», aunque la tarea lleve enlaces o hable de publicar o desplegar: el agente trabaja aislado y nada sale del equipo por lanzarlo. `AUTORIZO PELIGRO` queda para tareas que piden subir cambios, publicar, borrar, usar credenciales o permisos de administrador. El chat dice el motivo cuando la pide. Un agente que trabaja directamente en tu carpeta conserva la regla anterior.
+En la pantalla de inicio no hace falta: muestra el riesgo de la tarea y su Enter, «Enter autoriza y lanza», lo autoriza.
+
+Al confirmar escribiendo en el chat, lanzar un agente en su propia rama se confirma con «sí», aunque la tarea lleve enlaces o hable de publicar o desplegar: el agente trabaja aislado y nada sale del equipo por lanzarlo. `AUTORIZO PELIGRO` queda para tareas que piden subir cambios, publicar, borrar, usar credenciales o permisos de administrador. El chat dice el motivo cuando la pide. Un agente que trabaja directamente en tu carpeta conserva la regla anterior.
 
 ### Enviar un mensaje a un agente abierto
 
@@ -76,6 +79,8 @@ Con Codex, que el texto aparezca en el cuadro de entrada no prueba que se haya e
 ### Qué te cuenta el chat de una misión
 
 - La tarjeta de la misión muestra la entrega de la tarea y el modelo. El chat solo habla de eso si algo falla o el modelo no es el que aprobaste.
+- Mientras el agente trabaja, una fila de la tarjeta dice **qué hace ahora** y desde cuándo: `Ejecuta cargo test --lib  12 s` o `Su subagente Explore busca en el código: menu  4 s`. Entre dos acciones muestra la última: `Editó menu.rs · hace 8 s`. Si necesita que le autorices algo, lo dice en vez de darlo por empezado: `Pide tu permiso en su terminal`.
+- Esa fila sale de lo que su programa comparte con AETHER. Con la captura de texto apagada, dice la acción sin el archivo ni el comando. Codex y OpenCode no avisan de que piden permiso: AETHER lo lee en su pantalla. Antigravity no comparte sus acciones: su fila se queda en `Le escribí la tarea en su terminal`. Nunca muestra lo que el agente piensa ni lo que le respondió una herramienta.
 - Una pausa no es un final. Si el agente calla, AETHER sigue vigilando hasta 24 horas y avisa cuando cierra su turno, termina su terminal o lleva mucho rato en silencio: 10 minutos si su trabajo ya está en commits, 30 si no. Si dejó algo en marcha en segundo plano, espera hasta dos horas.
 - El aviso final cabe en dos líneas: «Lista para integrar en main: 2 commits, 5 archivos» y qué falta. Los archivos, los hashes y el consumo están en `/diff <misión>` y en la tarjeta.
 - Si después el agente sigue trabajando y cambia el resultado, recibes otro aviso. Si no cambia nada, no.
@@ -86,9 +91,9 @@ Algunos programas preguntan algo antes de empezar. Por ejemplo, Codex pide revis
 
 ### Cambiar, cancelar y reintentar
 
-Si el modelo no consigue proponer un lanzamiento, el chat muestra el motivo del último rechazo pendiente. Si corrige la propuesta, verás la tarjeta de confirmación en lugar del error anterior. Con `/edits on`, `/tools` muestra cada intento registrado de `dispatch_mission` y la categoría del rechazo, sin copiar la tarea ni las rutas del error.
+Si el modelo no consigue proponer un lanzamiento, el chat muestra el motivo del último rechazo pendiente. Si corrige la propuesta, verás la pantalla de inicio o la tarjeta de confirmación en lugar del error anterior. Con `/edits on`, `/tools` muestra cada intento registrado de `dispatch_mission` y la categoría del rechazo, sin copiar la tarea ni las rutas del error.
 
-Antes de confirmar, ajusta la selección en el selector o rechaza la tarjeta y formula una propuesta corregida. Una vez iniciada, usa `/interrupt <agente>` o `/stop <agente>` para pedir detenerla; el efecto depende de que el host entregue el evento de parada. `/restart <agente>` vuelve a iniciar en la carpeta de la sesión y `/deliver <misión>` reintenta escribir solo la tarea previamente aprobada que no llegó a entregarse. `/resolve <misión>` delega resolución de conflictos, no integra. Revisa alertas y el estado actual antes de repetir una operación.
+Antes de lanzar, ajusta la selección en la pantalla de inicio, o cancela con **Esc** y formula una propuesta corregida. Una vez iniciada, usa `/interrupt <agente>` o `/stop <agente>` para pedir detenerla; el efecto depende de que el host entregue el evento de parada. `/restart <agente>` vuelve a iniciar en la carpeta de la sesión y `/deliver <misión>` reintenta escribir solo la tarea previamente aprobada que no llegó a entregarse. `/resolve <misión>` delega resolución de conflictos, no integra. Revisa alertas y el estado actual antes de repetir una operación.
 
 | Control | Uso |
 |---|---|

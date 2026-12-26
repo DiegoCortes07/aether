@@ -297,6 +297,7 @@ impl Aether {
         if let Some(checkpoint) = op.checkpoint.as_ref().filter(|_| !op.keep) {
             checkpoint.restore(&*self.runner, &op.mission.plan.repo)?;
         }
+        self.stage(super::stages::Stage::Brief);
         op.store.write(&op.mission.plan.repo, &op.mission.id, &op.handoff)?;
         self.run_dispatch(&op.mission)
     }

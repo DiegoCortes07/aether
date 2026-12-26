@@ -99,7 +99,19 @@ fn new_branches_are_pushed_without_force_with_upstream_and_get_one_pr_each_in_on
     }
     assert!(remote_tip(&bare, "feat/a").is_none(), "nothing leaves before the yes");
 
-    let report = run(&*h, &p).unwrap();
+    // Each part is told right before it is done: with how many pushes and PRs there were by then.
+    let mut parts = Vec::new();
+    let report = run_telling(&*h, &p, &mut |part| {
+        let calls = h.calls();
+        let made = |start: &str| calls.iter().filter(|c| c.starts_with(start)).count();
+        parts.push((part.to_owned(), made("git push"), made("gh pr create")));
+    }).unwrap();
+    let told: Vec<_> = parts.iter().map(|(part, pushes, prs)| (part.as_str(), *pushes, *prs)).collect();
+    assert_eq!(told, [
+        ("Revisando los commits que salen", 0, 0),
+        ("Subiendo feat/a · 1/2", 0, 0), ("Abriendo la PR de feat/a · 1/2", 1, 0),
+        ("Subiendo feat/b · 2/2", 1, 1), ("Abriendo la PR de feat/b · 2/2", 2, 1),
+    ]);
     assert!(report.contains("feat/a: subida (1 commit(s) nuevo(s))") && report.contains("feat/b: subida (2 commit(s) nuevo(s))"), "{report}");
     assert!(report.contains(&format!("feat/a: PR abierta a main: {PR_URL}")) && report.contains(&format!("feat/b: PR abierta a main: {PR_URL}")), "{report}");
     for name in ["feat/a", "feat/b"] {

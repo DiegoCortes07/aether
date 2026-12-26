@@ -42,7 +42,7 @@ impl Panel {
             return Some((steps.iter().filter(|step| matches!(step.stage, Stage::Done | Stage::Partial | Stage::Failed | Stage::Skipped)).count(), steps.len()));
         }
         if !(self.busy() || self.asking()) { return None; }
-        self.log.progress_plan().map(|plan| plan.gone()).filter(|(_, all)| *all > 1)
+        self.log.progress_plan().filter(|plan| plan.shown()).map(|plan| plan.gone())
     }
 
     /// The terminal of the mission whose question is said at the row `row` and the cell `x` of the conversation.

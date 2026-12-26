@@ -2099,16 +2099,17 @@ fn right_click_paste(state: &mut State, panel: Option<&mut Panel>) -> Action {
 /// trailing Tab still completes. Releases are looked past. Windows Terminal types a long paste a line at a time, the
 /// queue empty for a moment after each line's Enter (measured: at most 1 ms, over a 10.8 KB paste that took 1.5 s): from
 /// the paste's second key on, an empty queue is waited on for `PASTE_GRACE` before it ends the paste, so that moment
-/// neither splits it nor sends its line. A key typed alone is never waited on. Returns the paste, or `None` when `first`
-/// stood alone; every event read that is not part of the paste goes back to the front of `ahead`, in order, for the loop.
-fn keystroke_paste(first: crossterm::event::KeyEvent, next_event: &mut impl FnMut(Duration) -> io::Result<Option<Event>>, ahead: &mut VecDeque<Event>) -> io::Result<Option<String>> {
+/// neither splits it nor sends its line. A key typed alone is never waited on, unless `wait_first` says that `first` may
+/// be the empty line a paste begins with. Returns the paste, or `None` when `first` stood alone; every event read that is
+/// not part of the paste goes back to the front of `ahead`, in order, for the loop.
+fn keystroke_paste(first: crossterm::event::KeyEvent, wait_first: bool, next_event: &mut impl FnMut(Duration) -> io::Result<Option<Event>>, ahead: &mut VecDeque<Event>) -> io::Result<Option<String>> {
     let mut text = String::new();
     // Keys taken into `text`, and the line breaks (with their events, read from the queue) not yet followed by text.
     let mut taken = 0;
     let mut pending = String::new();
     let mut held: Vec<Event> = Vec::new();
-    // The paste's keys read so far, `first` included.
-    let mut seen = 1;
+    // The paste's keys read so far, `first` included, which counts as two when it is waited on.
+    let mut seen = 1 + usize::from(wait_first);
     match keys::paste_key(first) {
         Some(keys::PasteKey::Text(c)) => {
             text.push(c);
@@ -2572,7 +2573,7 @@ where
         let event = match event {
             // Typed into the editor of «Cambios», they are one paste too, the line breaks it ended with included.
             Some(Event::Key(key)) if board.changes.is_open() => match keys::paste_key(key).filter(|_| board.changes.takes_text()) {
-                Some(_) => match keystroke_paste(key, &mut next_event, &mut ahead)? {
+                Some(_) => match keystroke_paste(key, false, &mut next_event, &mut ahead)? {
                     Some(mut text) => {
                         while let Some(Some(keys::PasteKey::Break(c))) = ahead.front().map(|event| if let Event::Key(key) = event { keys::paste_key(*key) } else { None }) {
                             text.push(c);
@@ -2584,7 +2585,7 @@ where
                 },
                 None => Some(Event::Key(key)),
             },
-            Some(Event::Key(key)) if !terminal_keys && state.takes_paste_keys() && keys::paste_key(key).is_some() => match keystroke_paste(key, &mut next_event, &mut ahead)? {
+            Some(Event::Key(key)) if !terminal_keys && state.takes_paste_keys() && keys::paste_key(key).is_some() => match keystroke_paste(key, false, &mut next_event, &mut ahead)? {
                 Some(text) => {
                     // Its trailing line breaks were put back first in `ahead`, in order.
                     burst_breaks = ahead.iter().take_while(|event| is_break(event)).count();
@@ -2592,11 +2593,31 @@ where
                 }
                 None => Some(Event::Key(key)),
             },
+            // A launch choice opens by itself and its Enter starts the agent, so a text pasted for the chat must not answer
+            // it with its line breaks: a run of keys that holds one, wherever it is, is dropped whole, as a paste is under
+            // any window. A run without any is the keys it was, one by one (`ahead` then has the rest, already seen).
+            Some(Event::Key(key)) if ahead.is_empty() && state.modal == Some(Modal::Provider) && picker.launch_id().is_some() && keys::paste_key(key).is_some() => match keystroke_paste(key, is_break(&Event::Key(key)), &mut next_event, &mut ahead)? {
+                Some(text) => {
+                    let breaks = ahead.iter().take_while(|event| is_break(event)).count();
+                    if breaks > 0 || text.contains(['\n', '\t']) {
+                        ahead.drain(..breaks);
+                        // Whoever pasted it is still busy with the chat.
+                        picker.takes_key(true, std::time::Instant::now());
+                        Some(Event::Paste(text))
+                    } else {
+                        for c in text.chars().skip(1).collect::<Vec<_>>().into_iter().rev() {
+                            ahead.push_front(Event::Key(event::KeyEvent::new(KeyCode::Char(c), event::KeyModifiers::NONE)));
+                        }
+                        Some(Event::Key(key))
+                    }
+                }
+                None => Some(Event::Key(key)),
+            },
             // Typed into an attached pane (S9), they reach its child in one write: one key at a time a long paste
             // overflowed the pane's queue, and each Enter of a multi-line one reached a hosted agent as the user's. A
             // `Ctrl+B` command, the history mode and its search keep their keys.
             Some(Event::Key(key)) if terminal_keys && attached.as_ref().is_some_and(terminal_view::Attached::takes_paste_keys) && keys::paste_key(key).is_some() => {
-                if let Some(mut text) = keystroke_paste(key, &mut next_event, &mut ahead)? {
+                if let Some(mut text) = keystroke_paste(key, false, &mut next_event, &mut ahead)? {
                     // A paste of more than one line is pasted whole, as a terminal pastes it: the line breaks it ended
                     // with go inside it, never as Enters of their own.
                     if text.contains('\n') {
@@ -2945,6 +2966,11 @@ where
                 selection = None;
                 Action::Redraw
             }
+            // A launch choice that just opened by itself: what the user was typing was for the chat, and its Enter launches
+            // nothing (`Picker::takes_key`).
+            Some(Event::Key(key)) if key.kind != KeyEventKind::Release && state.modal == Some(Modal::Provider) && picker.launch_id().is_some()
+                && !key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
+                && !picker.takes_key(matches!(key.code, KeyCode::Char(_)), std::time::Instant::now()) => Action::None,
             // A key for the attached terminal (S9): its bytes go to the child, Ctrl+C included; Ctrl+] detaches.
             Some(Event::Key(key)) if terminal_keys => {
                 let unselected = key.kind != KeyEventKind::Release && selection.take().is_some_and(|s| !s.is_empty());
@@ -3646,7 +3672,7 @@ where
 #[path = "tui/launch_model/tests.rs"]
 mod launch_model_tests;
 #[cfg(test)]
-pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_gentle_launch_handoff, test_launch_handoff, test_launch_picker_before_confirmation, test_launch_picker_outlives_deadline};
+pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_gentle_launch_handoff, test_launch_from_a_short_screen, test_launch_from_the_picker, test_launch_handoff, test_launch_picker_outlives_deadline};
 
 fn terminal_keys_allowed(state: &State, attached_focused: bool, global_key: bool) -> bool {
     attached_focused && state.modal.is_none() && !global_key
@@ -3657,11 +3683,12 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
     let id = id.as_str();
     match action {
         // Enter chooses on the last step: the model at once, or for Gentle Shell after its profile and its model (nothing
-        // is chosen until the effort). A family or a provider is only a filter of the rows, never a step.
+        // is chosen until the effort). A family or a provider is only a filter of the rows, never a step. That Enter is the
+        // whole confirmation of what the picker said: the agent starts, with those risks authorized by it.
         Action::ModalChoose => {
             if let Some(chosen) = picker.launch_enter() {
                 let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
-                panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest);
+                panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest, picker.launch_accepts());
             }
         }
         Action::ModalClose => {
@@ -3674,11 +3701,12 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
 
 fn sync_launch_picker(state: &mut State, picker: &mut Picker, panel: &Panel, room: bool) -> bool {
     // An open picker keeps its request alive: the 60 s deadline is for a question nobody sees, not for a chooser on screen.
-if let Some(open) = picker.launch_id() { panel.hold_launch_selection(open); }
+    if let Some(open) = picker.launch_id() { panel.hold_launch_selection(open); }
     let selection = panel.launch_selection();
     if let Some(open) = picker.launch_id() {
-        // The worker can store the approval before it finishes; keep Esc with the picker until join.
-        if panel.busy() { return false; }
+        // The worker can store the choice before it finishes: Esc stays with the picker until it has. Once the launch
+        // itself starts, the picker goes and the chat shows it.
+        if panel.choosing_launch() { return false; }
         if selection.as_ref().is_none_or(|s| s.id != open) {
             state.close_modal();
             *picker = Picker::default();
@@ -3690,6 +3718,7 @@ if let Some(open) = picker.launch_id() { panel.hold_launch_selection(open); }
     } else if room && state.modal.is_none() && state.secret.is_none() && !panel.busy() {
         if let Some(selection) = selection {
             *picker = Picker::for_launch(selection);
+            picker.settle(std::time::Instant::now());
             state.modal = Some(Modal::Provider);
             return true;
         }

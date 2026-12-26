@@ -3815,6 +3815,40 @@ fn publish_branches_asks_once_and_the_yes_answers_with_every_push_and_pr() {
     assert!(!h.calls().iter().any(|c| c.starts_with("git push") && c.contains(":refs/heads/main")), "a yes is not the phrase");
 }
 
+/// The chat shows what a publication is at while it runs, and only its report once it ended.
+#[test]
+fn a_publication_in_the_background_shows_each_part_and_leaves_only_its_report() {
+    use crate::aether::git_tools::publish::tests::{branch, published_under, Hybrid};
+    let (repo, _bare) = published_under(&std::env::current_dir().unwrap().join(".tmp"));
+    branch(&repo.repo, "feat/a", 1);
+    let h = Hybrid::new();
+    h.github();
+    let call = one_call("publish_branches", serde_json::json!({ "folder": repo.repo.to_string_lossy(), "branches": ["feat/a"] }));
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([call])), prompts: Mutex::new(vec![]) });
+    let r = rig_events_runner_in(seq.clone() as Arc<dyn Provider>, seq, none(), h, repo.repo.clone(), |_, _| {});
+    // As the app does: without it what ends in the background is told by voice only.
+    r.aether.attach();
+    r.aether.say("sube feat/a y abre su PR").unwrap();
+    let console = r.aether.console_events();
+    assert!(r.aether.say("sí").unwrap().reply.contains("en segundo plano"));
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    let mut parts = Vec::new();
+    let said = loop {
+        match console.try_recv() {
+            Ok(ConsoleMessage::Merge(u)) => {
+                assert!(u.project.starts_with("publish:"), "not the row of the repository's integrations: {}", u.project);
+                parts.push((u.title, u.detail, u.phase == merge_activity::Phase::Done));
+            }
+            Ok(ConsoleMessage::BackgroundSay(text)) => break text,
+            _ => std::thread::sleep(Duration::from_millis(5)),
+        }
+        assert!(std::time::Instant::now() < end, "the publish says how it ended: {parts:?}");
+    };
+    let part = |detail: &str| ("Publicación en GitHub".to_owned(), detail.to_owned(), false);
+    assert_eq!(parts, [part("Revisando los commits que salen"), part("Subiendo feat/a"), part("Abriendo la PR de feat/a"), (String::new(), String::new(), true)]);
+    assert!(said.starts_with("Terminó la publicación desde ") && said.contains("Hecho. feat/a: subida"), "{said}");
+}
+
 /// odd/tasks/aether-self-sufficient.md S1-S2: the git tools read a repository the project guard accepts, without the
 /// investigate switch and in plan mode, and refuse folders it does not accept and commands that are not read-only.
 #[test]
@@ -5933,10 +5967,12 @@ fn every_model_tool_call_is_announced_before_it_runs_with_its_target_and_never_i
     let starts: Vec<(String, String)> = r.events.lock().unwrap().iter().filter_map(|e| if let AetherEvent::ToolStart { tool, summary } = e { Some((tool.clone(), summary.clone())) } else { None }).collect();
     assert_eq!(starts, [("message_agent".to_owned(), "t-gs1".to_owned())]);
     assert!(event_at(&r, |e| matches!(e, AetherEvent::Confirm { .. })).is_some_and(|confirm| confirm > event_at(&r, |e| matches!(e, AetherEvent::ToolStart { .. })).unwrap()));
-    // A call with nothing to name says nothing, and a long one is cut and masked.
+    // A call with nothing to name says nothing, and a long one is cut and masked: a path keeps its end, where its name is.
     let call = |args: serde_json::Value| Call { tool: "x".into(), args };
     assert_eq!(call_hint(&call(serde_json::json!({"text": "secreto", "task": "algo"}))), "");
     let long = call_hint(&call(serde_json::json!({"path": format!("C:/{}/token=sk-ABCDEFGHIJKLMNOPQRSTUV", "a".repeat(80))})));
+    assert!(long.chars().count() <= 60 && long.starts_with("…/token=") && !long.contains("sk-"), "{long}");
+    let long = call_hint(&call(serde_json::json!({"query": "palabra ".repeat(20)})));
     assert!(long.chars().count() <= 60 && long.ends_with('…'), "{long}");
     assert!(!call_hint(&call(serde_json::json!({"query": "api_key=sk-live-1234567890abcdef1234567890"}))).contains("sk-live"), "masked");
 }

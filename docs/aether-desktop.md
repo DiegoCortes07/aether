@@ -11,6 +11,25 @@ Pídelo con tus palabras («abre Spotify y pon mi lista de favoritos») y confí
 2. Pide algo en el chat, como se lo dirías a una persona: «abre el bloc de notas y escribe la lista de la compra», «usa mi computador para buscar un vuelo a Lima», «mándale un mensaje a Ana por WhatsApp».
 3. Aparece una tarjeta con lo que va a hacer. Responde «okey», «sí» o «dale» con el teclado y empieza; «no» lo descarta. Si la frase era para el chat, envíala otra vez y le llega a él.
 
+### Qué ves mientras trabaja
+
+La **barra de Aether** sobre el escritorio dice la acción de cada momento. El chat muestra las últimas y en qué está:
+
+```text
+✓ Abrí spotify
+✓ Hice clic en Spotify · 2 veces
+✓ Escribí 21 caracteres en Spotify
+● Mirando tu pantalla y dando el siguiente paso
+```
+
+- **✓** se hizo y **✕** no se pudo. Dice en qué programa, nunca qué texto escribió ni el título de la ventana.
+- **◆** significa que espera: tu respuesta, que sueltes el ratón o que le digas «sigue».
+- Al terminar queda una línea, `12 acciones en tu computador · 34,2 s`, y debajo su respuesta. Si cierras el control a medias, queda solo la línea. Con el control aún abierto, `/computer` muestra las últimas acciones.
+
+Estas filas cambian cuando el modelo vuelve a mirar la pantalla, no durante cada acción. Tampoco tienen animación ni segundos: si la terminal está a la vista, Aether tomaría ese movimiento por un efecto de lo que hizo.
+
+### Corregirlo y pedirle más
+
 Mientras trabaja, lo que escribas es para él: corrígelo sin más («no, el segundo»). Cuando termina, el chat vuelve a ser el de siempre. Durante dos minutos, una orden que solo puede ser para el computador («abre Spotify», «haz clic en…») sigue sin preguntar; cualquier otra, como «abre el navegador», muestra su tarjeta. Después el control se cierra.
 
 | Quiero | Escribe |

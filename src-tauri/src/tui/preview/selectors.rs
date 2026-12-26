@@ -7,7 +7,7 @@
 //! AETHER_TUI_SELECTORS=<file.html> cargo test --lib tui::preview::selectors -- --ignored
 //! ```
 use super::*;
-use crate::aether::{GentleLaunchChoice, LaunchSelection};
+use crate::aether::{GentleLaunchChoice, LaunchFacts, LaunchSelection, QueuedLaunch};
 use crate::assistant::engine::EngineCapability;
 use crate::terminal::gentle_profiles::ProfileInfo;
 use crate::tui::commands::choices::{self, Data};
@@ -163,7 +163,20 @@ fn launch_choice() -> LaunchSelection {
     };
     let codex = launch_of("codex");
     let task = "Mejorar el aspecto de todas las selecciones del chat y de la elección de agente y modelo antes de lanzar, con un estilo coherente y cuidado.";
-    LaunchSelection { tabs: vec![claude.clone(), gentle, codex], task: task.into(), ..claude }
+    let facts = LaunchFacts {
+        place: "rama y carpeta propias (aether/selecciones-chat-1a2b3c) desde dc986e9a de C:/work/agent-radar; tus cambios sin commitear no entran".into(),
+        also: vec!["comparte con el agente 1 imagen de este chat".into()],
+        ..Default::default()
+    };
+    LaunchSelection { tabs: vec![claude.clone(), gentle, codex], task: task.into(), facts, ..claude }
+}
+
+/// The same choice for a task with a risk, which starts another agent too.
+fn risky_launch() -> Picker {
+    let mut view = launch_choice();
+    view.facts.danger = vec!["envía o descarga cosas por la red".into()];
+    view.facts.queued = vec![QueuedLaunch { text: "«busqueda-sin-tildes» · Claude Code con lo que elijas aquí · en work/voybus: que la búsqueda ignore tildes".into(), follows: Some("claude".into()) }];
+    Picker::for_launch(view)
 }
 
 /// The launch choice with the tab moved `tabs` times and Enter pressed `enters` times.
@@ -229,6 +242,7 @@ fn write_the_selectors_page() {
         ("lanzar · Gentle Shell · modelo", modal(w, h, Modal::Provider, &launching(1, 1))),
         ("lanzar · Gentle Shell · esfuerzo", modal(w, h, Modal::Provider, &launching(1, 2))),
         ("lanzar · Codex", modal(w, h, Modal::Provider, &launching(2, 0))),
+        ("lanzar · con riesgo y otro agente", modal(w, h, Modal::Provider, &risky_launch())),
         ("n · programa", new_terminal(w, h, false)),
         ("n · carpeta", new_terminal(w, h, true)),
         ("sugerencias /", typed(w, h, "/", 2)),

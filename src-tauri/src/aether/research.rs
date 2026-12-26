@@ -451,6 +451,9 @@ impl Aether {
             web_research::fallback::capability()
         });
         let label = target.label;
+        let asked = clean(&request.query, 60);
+        let _acting = ActingOn::new(&asked);
+        self.stage(stages::Stage::Web { query: asked, provider: label.into() });
         // Use the existing fail-closed audit path, not a fabricated user approval.
         let result = self.run_op(&Op::WebSearch { query: request.query, target }, false);
         self.emit(AetherEvent::Tool {
@@ -466,7 +469,8 @@ impl Aether {
         self.emit(AetherEvent::ToolStart {
             tool: TOOL.into(), summary: format!("Consulta pública con {}", target.label),
         });
-        let result = target.execute(query, &self.stop);
+        let found = |count| self.stage(stages::Stage::Results { provider: target.label.into(), count });
+        let result = target.execute_telling(query, &self.stop, &found);
         if !web_research::active(&self.stop) || self.plan_mode() { return Err(CANCELLED.into()); }
         // Provider errors can contain raw HTTP/CLI diagnostics. Never echo them,
         // retry another engine or send the answer through the local tool loop.

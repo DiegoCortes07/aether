@@ -25,7 +25,7 @@ Ejemplo esquemático de campos (no es un perfil listo para usar; los modelos deb
 ## Elegir y comprobar un perfil
 
 1. En el chat, escribe `/profile` para ver perfiles disponibles; `/profile <nombre>` selecciona uno y muestra el cambio que AETHER puede observar. El perfil seleccionado afecta las futuras sesiones de Gentle Shell, no cambia las sesiones ya iniciadas.
-2. Al preparar una tarea, revisa el perfil y modelo que enseña la tarjeta de confirmación. No asumas que el perfil sugerido ya está activo.
+2. Al preparar una tarea, revisa el perfil y el modelo marcados en la [pantalla de inicio](launch-picker.md): su Enter final lanza el agente. No asumas que el perfil sugerido ya está activo.
 3. Después del inicio, compara el modelo/esfuerzo reportado por la sesión con lo que esperabas. La tarjeta confirma la configuración solicitada; el evento observado confirma lo que reportó el agente.
 4. Si el perfil desaparece o falla su lectura, comprueba ruta, sintaxis JSON, clave `profiles`, nombre exacto y que el perfil tenga `orchestrator.model`. AETHER presenta el motivo de rechazo; vuelve al selector tras corregir el archivo.
 

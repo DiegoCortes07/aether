@@ -275,7 +275,7 @@ fn quoted(name: &str) -> String {
 }
 
 /// The application as people call it.
-fn application(process: &str) -> String {
+pub fn application(process: &str) -> String {
     let family = family(process);
     match family.as_str() {
         "whatsapp" => "WhatsApp",
