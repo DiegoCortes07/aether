@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Órbita · Cuotas por suscripción — Aether</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0e0f19; --panel: #121420; --line: #292c40; --ink: #edf0fc;
+    --muted: #a1a6be; --accent: #c0acff; --warn: #ffc276;
+    font: 14px/1.55 "Cascadia Mono", Consolas, "Liberation Mono", monospace;
+    font-variant-numeric: tabular-nums;
+    background: var(--bg); color: var(--ink);
+  }
+  * { box-sizing: border-box }
+  body, p, h1, h2, h3 { margin: 0 }
+  body { min-height: 100dvh; display: flex; flex-direction: column }
+  button {
+    font: inherit; color: inherit; cursor: pointer; background: none;
+    padding: 0; border: none; border-radius: 5px; text-align: left;
+    transition: background .15s, color .15s, border-color .15s;
+  }
+  button:hover { background: #ffffff0b; color: white }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+  svg { width: 16px; height: 16px; flex: none; fill: currentColor; vertical-align: middle }
+  small, time, footer, kbd, .meta, .switch, .head > * { font-size: 12px; color: var(--muted) }
+  h1, h2 { font-size: 18px; letter-spacing: -.02em }
+  h3 { font-size: 14px }
+  .row, header, footer { display: flex; gap: 8px; align-items: center }
+  .end { margin-left: auto }
+  .accent { color: var(--accent) }
+  .eyebrow { font-size: 12px; text-transform: uppercase; letter-spacing: .12em; color: var(--muted) }
+  header, footer { padding: 0 24px; background: var(--panel); gap: 20px }
+  header { border-bottom: 1px solid var(--line); min-height: 64px }
+  .brand { color: var(--accent); width: 124px; height: 20px }
+  .screen { padding-left: 20px; border-left: 1px solid #393b50 }
+  .outline { padding: 6px 12px; border: 1px solid #41435a }
+  .outline:hover, .command:hover { border-color: var(--accent); color: var(--accent) }
+  main { flex: 1; display: grid; grid-template-columns: clamp(208px, 18%, 300px) 1fr clamp(380px, 32%, 540px) }
+  aside, .rail { background: var(--panel); padding: 24px }
+  aside { border-right: 1px solid var(--line) }
+  .agent { display: grid; grid-template-columns: 32px 1fr; column-gap: 12px; margin-top: 24px }
+  .agent svg { width: 32px; height: 32px; grid-row: span 2; align-self: center }
+  .agent small { margin-top: 4px }
+  .peach { color: #ffa682 }
+  .mint { color: #77dbce }
+  .blue { color: #89b4ff }
+  .finished { margin-top: 32px; border-top: 1px solid var(--line); padding-top: 20px }
+  .chat { display: flex; flex-direction: column; padding: 24px clamp(24px, 3vw, 56px); gap: 24px }
+  .path { gap: 12px }
+  .message { margin-left: auto; max-width: 88%; background: #211f35; border-radius: 8px 8px 0 8px; padding: 12px 16px }
+  .answer { max-width: 66ch; line-height: 1.7; color: #d7d9e9 }
+  .answer b { color: var(--ink) }
+  .answer p { margin: 8px 0 0 24px }
+  .answer button { color: var(--accent); margin: 12px 0 0 24px }
+  .command { margin-top: auto; border: 1px solid #484363; padding: 12px 16px; gap: 12px }
+  kbd { font-family: inherit; background: #202232; border: 1px solid #37394e; border-radius: 4px; padding: 0 5px }
+  .rail { border-left: 1px solid var(--line); padding-top: 8px; padding-bottom: 8px }
+  canvas { display: block; width: 100%; height: clamp(124px, 21vh, 224px); object-fit: contain; image-rendering: pixelated }
+  .switch { background: var(--bg); padding: 3px; border-radius: 7px; gap: 0 }
+  .switch button { padding: 4px 12px }
+  .switch [aria-pressed="true"] { color: #e3d9ff; background: #393157 }
+  .line { display: grid; grid-template-columns: 6ch 1fr 5ch 10ch; gap: 8px; align-items: center }
+  .head { margin: 16px 0 4px }
+  .head button { justify-self: end; grid-column: 4; color: var(--accent); white-space: nowrap }
+  .head span:nth-child(2) { grid-column: 2 / 4; text-align: right }
+  .account { display: block; width: 100%; border-top: 1px solid var(--line); padding: 12px 0; border-radius: 0 }
+  .account:hover, .account:focus { background: #1d1f30; box-shadow: 8px 0 #1d1f30, -8px 0 #1d1f30 }
+  .account .line { margin-top: 6px; color: var(--muted) }
+  .account time { text-align: right; color: #c2c6db; white-space: nowrap }
+  .account strong { text-align: right; color: var(--ink) }
+  .account:hover .arrow { color: var(--accent) }
+  .arrow { color: var(--muted); font-size: 18px; line-height: 1 }
+  .bar {
+    height: 10px; background: linear-gradient(to right, var(--accent) var(--left), #34364b var(--left));
+    mask: repeating-linear-gradient(to right, black 0 calc(5% - 2px), transparent calc(5% - 2px) 5%);
+  }
+  .low { --accent: var(--warn) }
+  .low strong { color: var(--warn) }
+  .cost { padding: 16px 0 8px; border-top: 1px solid var(--line) }
+  footer { border-top: 1px solid var(--line); min-height: 40px }
+  .dot { display: inline-block; background: currentColor; border-radius: 50%; width: 7px; height: 7px }
+  dialog {
+    color: var(--ink); background: var(--panel); padding: 24px; width: min(540px, 94vw);
+    border: 1px solid #494563; border-radius: 12px; box-shadow: 0 20px 64px #06061199;
+  }
+  dialog::backdrop { background: #060711c9 }
+  dialog .close { padding: 4px 8px; font-size: 18px }
+  dialog p { margin-top: 16px; color: #c8cbdd }
+  dialog h3 { margin-top: 20px }
+  dialog h3 + p { margin-top: 4px }
+  .window { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line) }
+  .window .bar { flex: 1; margin: 12px 0; height: 14px }
+  .window .row { flex-wrap: wrap }
+  @media (max-height: 820px), (max-width: 1250px) {
+    header { min-height: 52px }
+    .account { padding: 9px 0 }
+    .account .line { margin-top: 4px }
+    .head { margin-top: 8px }
+    .chat { gap: 16px; padding: 20px 24px }
+    aside { padding: 20px 16px }
+    .rail { padding: 4px 20px }
+    canvas { height: clamp(96px, 18vh, 164px) }
+  }
+  @media (max-width: 1060px) {
+    main { grid-template-columns: 1fr 380px }
+    aside { display: none }
+  }
+  @media (max-height: 670px) and (min-width: 791px) {
+    header { min-height: 48px }
+    footer { min-height: 32px }
+    .chat { padding-block: 16px; gap: 12px }
+    .account { padding: 7px 0 }
+    .account .line { margin-top: 2px }
+    .cost { padding: 8px 0 4px }
+    canvas { height: 96px }
+  }
+  @media (max-width: 790px) {
+    main { display: flex; flex-direction: column }
+    .rail { order: -1; border: none; border-bottom: 1px solid var(--line); padding: 4px 16px 12px }
+    .line { gap: 4px; grid-template-columns: 6ch 1fr 4ch 9ch }
+    header, footer { padding: 8px 16px; gap: 12px; flex-wrap: wrap }
+    header .meta, footer .keys, .screen svg { display: none }
+    .screen { padding-left: 12px; display: grid; gap: 0 }
+    .screen::after { content: "Ejemplo"; font-size: 12px; color: var(--muted) }
+    .brand { width: 96px }
+    .outline { margin-left: auto; font-size: 12px; padding: 4px 8px }
+    .chat { padding: 20px 16px }
+    .switch button { padding: 4px 8px }
+    dialog { padding: 16px }
+  }
+</style>
+
+<header>
+  <svg class="brand" viewBox="0 0 37 6" role="img" aria-label="Aether">
+    <path fill-rule="evenodd" d="M0 6V1H1V0H4V1H5V6H3.5V4H1.5V6ZM1.5 1.5V3H3.5V1.5Z
+      M6.5 0H11.5V1.3H8V2.4H11V3.6H8V4.7H11.5V6H6.5Z M12.5 0H18V1.5H16V6H14.5V1.5H12.5Z
+      M19 0H20.5V2.3H22.5V0H24V6H22.5V3.7H20.5V6H19Z M25.5 0H30.5V1.3H27V2.4H30V3.6H27V4.7H30.5V6H25.5Z
+      M32 6V0H36V1H37V3H36V4H37V6H35.5V4.5H34.5V3.6H33.5V6ZM33.5 1.3V2.5H35.5V1.3Z"/>
+  </svg>
+  <span class="screen row">
+    <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="5"/>
+      <ellipse cx="10" cy="10" rx="10" ry="3.5" transform="rotate(-32 10 10)" fill="none" stroke="currentColor"/></svg>
+    Órbita
+  </span>
+  <span class="end meta">Prototipo · Datos de ejemplo</span>
+  <button class="row outline" id="proposal">Propuesta <span class="accent">↗</span></button>
+</header>
+<main>
+  <aside aria-label="Agentes de Atlas">
+    <h3 class="eyebrow">En curso · 2</h3>
+    <div class="agent">
+      <svg class="mint" viewBox="0 0 16 16" aria-hidden="true">
+        <path fill-rule="evenodd" d="M3 2H5V4H11V2H13V4H11V5H14V7H16V12H14V10H13V13H11V15H9V13H7V15H5V13H3V10H2V12H0V7H2V5H5V4H3ZM4 7V10H6V7ZM10 7V10H12V7Z"/>
+      </svg>
+      <b>Acceso web</b><small>Codex · 08:24</small>
+    </div>
+    <div class="agent">
+      <svg class="blue" viewBox="0 0 16 16" aria-hidden="true">
+        <path fill-rule="evenodd" d="M7 1H9V4H13V6H15V12H13V14H3V12H1V6H3V4H7ZM3 7V11H13V7Z M5 8H7V10H5ZM9 8H11V10H9Z"/>
+      </svg>
+      <b>API de pagos</b><small>Antigravity · 04:12</small>
+    </div>
+    <h3 class="eyebrow finished">Terminados · 1</h3>
+    <div class="agent">
+      <svg class="peach" viewBox="0 0 16 16" aria-hidden="true">
+        <path fill-rule="evenodd" d="M2 4H14V7H16V11H14V14H12V11H11V14H9V11H7V14H5V11H4V14H2V11H0V7H2ZM4 6V9H6V6ZM10 6V9H12V6Z"/>
+      </svg>
+      <b>Menú móvil</b><small>Claude · 14:26</small>
+    </div>
+  </aside>
+  <section class="chat" aria-label="Conversación de ejemplo">
+    <div class="row path">
+      <svg class="accent" viewBox="0 0 16 16" aria-hidden="true"><path d="M1 3H6L8 5H15V13H1Z" fill="none" stroke="currentColor"/></svg>
+      <b>atlas</b><span class="meta">/</span><span class="meta">main</span>
+    </div>
+    <p class="message">¿Cómo va la revisión de Atlas?</p>
+    <div class="answer">
+      <h3 class="row accent">✦ Aether <time>14:27</time></h3>
+      <p>El menú móvil ya está listo. Codex está revisando el acceso y Antigravity sigue con la API de pagos.</p>
+    </div>
+    <p class="message">¿Nos queda cuota en Codex Pro para otra revisión larga?</p>
+    <div class="answer">
+      <h3 class="row accent">✦ Aether <time>14:30</time></h3>
+      <p>Te queda un <b>82 %</b> de la cuota de 5 horas, pero solo un <strong style="color:var(--warn)">12 %</strong> de la semanal. Esta última se renueva el viernes a las 09:00.</p>
+      <p>Con Claude Max tienes más margen para la semana: un <b>54 %</b>.</p>
+      <button id="inspect">Ver Codex Pro ↗</button>
+    </div>
+    <button id="jump" class="row command"><b class="accent">❯</b> Explorar suscripciones <kbd class="end">Q</kbd></button>
+  </section>
+  <section class="rail" aria-label="Cuotas restantes por suscripción">
+    <canvas width="240" height="112" aria-hidden="true"></canvas>
+    <div class="row">
+      <h1>Cuotas</h1>
+      <div class="row end switch" role="group" aria-label="Ventanas visibles">
+        <button id="summary" aria-pressed="false">Resumen</button>
+        <button id="detail" aria-pressed="true">Detalle</button>
+      </div>
+    </div>
+    <div class="line head">
+      <span>Ventana</span><span>Disponible</span>
+      <button id="reset" title="Alternar hora local y tiempo restante">Reinicio ⇄</button>
+    </div>
+    <div id="accounts"></div>
+    <div class="cost row">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path fill-rule="evenodd" d="M1 1H15V15H1ZM4 4V12H12V4Z"/></svg>
+      <b>OpenCode</b><small>Gasto local</small><b class="end">USD 1,28</b>
+    </div>
+  </section>
+</main>
+<footer>
+  <span class="row keys"><kbd>↑ ↓</kbd> Suscripción</span>
+  <span class="row keys"><kbd>Enter</kbd> Abrir</span>
+  <span class="row keys"><kbd>Esc</kbd> Volver</span>
+  <span class="row end"><i class="dot accent"></i> Ejemplo · lun 14 dic · 14:30</span>
+</footer>
+<dialog aria-labelledby="title">
+  <div class="row">
+    <h2 class="row" id="title"></h2>
+    <button class="end close" aria-label="Cerrar" autofocus>×</button>
+  </div>
+  <div id="content"></div>
+</dialog>
+<template id="idea">
+  <p>Conservaría el chat y el planeta de Órbita. Cambiaría qué se ve debajo: una fila por ventana, agrupada por cuenta, como en Riel.</p>
+  <h3>Detalle por defecto</h3>
+  <p>Las barras siempre indican lo que queda. Así se ve por qué el 82 % de Codex Pro no cuenta toda la historia: esta semana queda un 12 %.</p>
+  <h3>Resumen para ganar espacio</h3>
+  <p>Muestra solo la ventana con menor porcentaje disponible de cada cuenta. Abre una cuenta para verlas todas o pulsa «Reinicio» para ver cuánto falta.</p>
+  <h3>Solo lo que se conoce</h3>
+  <p>En este ejemplo Codex Plus solo informa la semana y Antigravity solo las 5 horas. Si falta una ventana no se dibuja al 0 %. El gasto de OpenCode va aparte.</p>
+  <p class="meta">Las cuentas, los planes y el reloj son ficticios. La conversación es una muestra estática.</p>
+</template>
+<script>
+  const $ = id => document.getElementById(id);
+  const logos = {
+    claude: '<path class="peach" d="M8 0V16M0 8H16M4 1L12 15M1 4L15 12M1 12L15 4M4 15L12 1" stroke="currentColor" stroke-width="2"/>',
+    codex: '<path class="mint" d="M5 3L1 8L5 13M11 3L15 8L11 13M10 1L6 15" fill="none" stroke="currentColor" stroke-width="1.8"/>',
+    gravity: '<path class="blue" d="M0 14Q5 11 6 3Q8 0 10 3Q11 11 16 14H12Q9 12 8 7Q7 12 4 14Z"/>'
+  };
+  // Local time is frozen at Monday 14:30. Each reset is minutes from that instant.
+  const accounts = [
+    { logo: 'claude', plan: 'Claude Max', alias: 'Personal', windows: [
+      { label: '5 h', left: 42, reset: 100 }, { label: 'Semana', left: 54, reset: 4170 }
+    ] },
+    { logo: 'codex', plan: 'Codex Pro', alias: 'Trabajo', windows: [
+      { label: '5 h', left: 82, reset: 190 }, { label: 'Semana', left: 12, reset: 5430 }
+    ] },
+    { logo: 'codex', plan: 'Codex Plus', alias: 'Personal', windows: [
+      { label: 'Semana', left: 47, reset: 1410 }
+    ] },
+    { logo: 'gravity', plan: 'Antigravity', alias: 'Estudio', windows: [
+      { label: '5 h', left: 36, reset: 50 }
+    ] }
+  ];
+  const days = ['lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado', 'domingo'];
+  const pad = n => String(n).padStart(2, '0');
+  function renewal(minutes) {
+    const total = 14 * 60 + 30 + minutes;
+    const day = Math.floor(total / 1440);
+    const clock = pad(Math.floor(total / 60) % 24) + ':' + pad(total % 60);
+    const date = days[day % 7];
+    const parts = [Math.floor(minutes / 1440), Math.floor(minutes / 60) % 24, minutes % 60]
+      .map((n, i) => n ? n + [' d', ' h', ' min'][i] : '').filter(Boolean);
+    return {
+      short: (day ? date.slice(0, 3) + ' ' : '') + clock,
+      full: date + ' ' + (14 + day) + ' dic, ' + clock,
+      remaining: parts.length > 2 ? '≈' + parts.slice(0, 2).join(' ') : parts.join(' '),
+      duration: parts.join(' ')
+    };
+  }
+  function nameOf(account) {
+    return `<svg viewBox="0 0 16 16" aria-hidden="true">${logos[account.logo]}</svg><b>${account.plan}</b>`;
+  }
+  const bar = w => `<span class="bar" aria-hidden="true" style="--left:${w.left}%"></span>`;
+  const tone = w => w.left <= 20 ? 'low' : '';
+  let detailed = true, countdown = false;
+  function drawRail() {
+    $('detail').setAttribute('aria-pressed', detailed);
+    $('summary').setAttribute('aria-pressed', !detailed);
+    $('reset').textContent = countdown ? 'Falta ⇄' : 'Reinicio ⇄';
+    $('accounts').innerHTML = accounts.map((a, i) => {
+      const windows = detailed ? a.windows : [a.windows.reduce((x, y) => x.left <= y.left ? x : y)];
+      const lines = windows.map(w => {
+        const t = renewal(w.reset);
+        return `<span class="line ${tone(w)}">
+          <span>${w.label}</span>${bar(w)}<strong>${w.left}%</strong>
+          <time aria-label="Reinicio: ${t.full}">${countdown ? t.remaining : t.short}</time>
+        </span>`;
+      });
+      return `<button class="account" aria-haspopup="dialog" data-index="${i}">
+        <span class="row">${nameOf(a)}<small>· ${a.alias}</small><span class="arrow end" aria-hidden="true">›</span></span>
+        ${lines.join('')}</button>`;
+    }).join('');
+  }
+  const dialog = document.querySelector('dialog');
+  function openSheet(title, content) {
+    $('title').innerHTML = title;
+    $('content').innerHTML = content;
+    dialog.showModal();
+  }
+  function inspect(a) {
+    const windows = a.windows.map(w => {
+      const t = renewal(w.reset);
+      return `<section class="window ${tone(w)}">
+        <div class="row"><b>${w.label === '5 h' ? 'Ventana de 5 horas' : 'Semana'}</b>
+          <strong class="end">${w.left} % disponible</strong></div>
+        <div class="row">${bar(w)}<small>${100 - w.left} % usado</small></div>
+        <div class="row">Reinicio: ${t.full} <small class="end">en ${t.duration}</small></div>
+      </section>`;
+    });
+    openSheet(nameOf(a), `<small>${a.alias} · Hora local · Datos de ejemplo</small>${windows.join('')}`);
+  }
+  $('summary').onclick = () => { detailed = false; drawRail() };
+  $('detail').onclick = () => { detailed = true; drawRail() };
+  $('reset').onclick = () => { countdown = !countdown; drawRail() };
+  $('proposal').onclick = () => openSheet('Cuotas en Órbita', $('idea').innerHTML);
+  $('inspect').onclick = () => inspect(accounts[1]);
+  $('accounts').onclick = event => {
+    const button = event.target.closest('.account');
+    if (button) inspect(accounts[button.dataset.index]);
+  };
+  dialog.querySelector('.close').onclick = () => dialog.close();
+  $('jump').onclick = () => $('accounts').firstElementChild.focus();
+  document.addEventListener('keydown', e => {
+    if (dialog.open || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key.toLowerCase() === 'q') $('jump').click();
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    const buttons = [...$('accounts').children];
+    const current = buttons.indexOf(document.activeElement);
+    const next = current + (e.key === 'ArrowDown' ? 1 : -1);
+    e.preventDefault();
+    buttons[current < 0 ? 0 : (next + buttons.length) % buttons.length].focus();
+  });
+  // Static pixel art: a shaded gas giant between the two halves of its orbit.
+  function drawPlanet() {
+    const ctx = document.querySelector('canvas').getContext('2d');
+    function pixel(x, y, color, size = 1) {
+      ctx.fillStyle = color;
+      ctx.fillRect(120 + Math.round(x), 56 + Math.round(y), size, size);
+    }
+    function ring(front) {
+      for (let i = 0; i < 360; i++) {
+        const a = (i / 360 + (front ? 0 : 1)) * Math.PI;
+        const x = Math.cos(a) * 98;
+        const y = Math.sin(a) * 19 - x * .29;
+        pixel(x, y, front ? '#9282db' : '#544d8b');
+        if (i % 4 === 0) pixel(x * 1.08, y * 1.08, '#524d84');
+      }
+    }
+    ring(false);
+    const palette = ['#252453','#363477','#4d4599','#6554b9','#866ed6','#a48beb','#c2a6fb','#decbff','#eee5ff'];
+    for (let y = -38; y <= 38; y++) {
+      for (let x = -38; x <= 38; x++) {
+        const r = Math.hypot(x, y) / 38;
+        if (r > 1) continue;
+        const z = Math.sqrt(1 - r * r);
+        const band = y + x * .29 - 8 * z + 1.3 * Math.sin(x / 5 + y / 3);
+        const clouds = Math.sin(band * .43) + .55 * Math.sin(band * 1.24);
+        const light = 2.6 + 1.7 * z - .076 * (x + y) + clouds;
+        const dither = (x + y) % 2 ? -.4 : .4;
+        const shade = r > .975 ? 6 - (x + y) / 22 : light + dither;
+        pixel(x, y, palette[Math.min(8, Math.max(0, Math.floor(shade)))]);
+      }
+    }
+    ring(true);
+    for (const [x, y, color] of [[-77, 34, '#77dbce'], [69, -34, '#89b4ff']]) {
+      pixel(x - 2, y - 3, color, 5);
+      pixel(x - 3, y - 2, color, 5);
+      pixel(x - 1, y - 1, color, 4);
+      pixel(x - 1, y - 2, '#f3f6ff', 2);
+    }
+  }
+  drawPlanet();
+  drawRail();
+</script>
+</html>
