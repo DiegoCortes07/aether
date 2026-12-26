@@ -340,6 +340,8 @@ mod schema_tests {
         assert_eq!(of("session_read")["properties"]["view"]["enum"], json!(["index", "text"]));
         assert_eq!(of("session_read")["properties"]["kinds"]["items"]["enum"], json!(crate::session_timeline::KINDS));
         assert_eq!(of("read_file")["properties"]["startLine"]["type"], "integer", "an argument only the prose of RULES names");
+        assert_eq!(of("list_projects")["properties"]["query"]["type"], "string");
+        assert!(of("list_projects").get("required").is_none(), "unfiltered inventory remains valid");
         assert_eq!(of("worktrees_integrate_apply")["properties"]["verify"]["enum"], json!(["full", "quick", "none"]));
         assert_eq!(of("create_project")["properties"]["git"]["type"], "boolean");
         assert_eq!(of("dispatch_mission")["properties"]["handoff"]["required"], json!(["objective"]));

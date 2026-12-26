@@ -98,6 +98,90 @@ fn current_repository_reference_uses_only_one_active_saved_project_and_never_ove
 }
 
 #[test]
+fn a_game_title_does_not_have_to_name_its_folder_or_move_the_thread() {
+    let t = Topic::new();
+    let game = t.parent.join("cloud9-event-game");
+    let research = t.parent.join("Cloud9Hackathon");
+    for (dir, title) in [(&game, "Same Call"), (&research, "Event research")] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("README.md"), format!("# {title}\n")).unwrap();
+        save_root(&t.r, dir);
+    }
+    std::fs::write(game.join("package.json"), r#"{"name":"same-call","scripts":{"dev":"start-the-game"}}"#).unwrap();
+    let (_, p) = t.turn("el proyecto literalmente se llama same call, no lo puedes ver bien?", vec![
+        u1_read(&research, "README.md"), u1_read(&game, "README.md"), u1_read(&game, "package.json"),
+    ]);
+    let focus = u3_target(&p[0]);
+    assert_eq!(focus["target"]["label"], "Aether");
+    let others = focus["otherProjects"].as_array().unwrap();
+    assert!(others.iter().any(|p| p["label"] == "cloud9-event-game" && p["path"] == projects::display_path(&settled(&game))));
+    assert!(others.iter().any(|p| p["label"] == "Cloud9Hackathon"));
+    assert!(!others.iter().any(|p| p["label"] == "Aether"));
+    assert!(!p[0].contains("start-the-game"), "no speculative file reads");
+    assert!(p[1].contains("Event research") && p[1].contains("Same Call") && p[1].contains("start-the-game"));
+    assert!(offered(&t.r).is_empty());
+    assert_eq!(t.kept(), "Aether");
+    u1_passive(&t.r);
+}
+
+#[test]
+fn conflicting_actors_do_not_hide_the_held_project_outside_their_worktrees() {
+    let (r, _w) = u3_rig();
+    let tree = ScratchTree::new();
+    let aether = tree.project("Aether");
+    std::fs::write(aether.join("quota.md"), "QUOTA_EVIDENCE").unwrap();
+    save_root(&r, &aether);
+    u3_turn(&r, "Hablemos de Aether", None, vec![]);
+    for i in 0..10 { save_root(&r, &tree.project(&format!("00-other-{i}"))); }
+    let (_, p) = u3_turn(&r, "¿Qué hace claude con las cuotas?", None, vec![u1_read(&aether, "quota.md")]);
+    let focus = u3_target(&p[0]);
+    assert_eq!(focus["reason"], "multiple_actors");
+    assert_eq!(u3_labels(&focus), ["main-repo", "second-tree"]);
+    let others = focus["otherProjects"].as_array().unwrap();
+    assert!(others.len() <= 8 && focus["otherProjectsTruncated"] == true);
+    assert_eq!(others[0]["label"], "Aether");
+    assert!(p[1].contains("QUOTA_EVIDENCE"));
+    let held = u3_destination(&r).unwrap();
+    assert_eq!(held.label, "Aether");
+    assert!(held.actor.is_none());
+    u1_passive(&r);
+}
+
+#[test]
+fn a_project_clue_filters_before_the_inventory_limit_without_reading_unrequested_files() {
+    let tree = ScratchTree::new();
+    let game = tree.project("cloud9-event-game");
+    std::fs::write(game.join("README.md"), "# Same Call\nUNRELATED_BODY\n").unwrap();
+    let r = project_folder_rig(|store, _| {
+        for i in 0..66 {
+            let mut event = AgentEvent::new(Agent::Claude, format!("clue-{i}"), crate::collector::now_ms(), Kind::Prompt);
+            event.project = Some(tree.0.join(format!("aaa-{i}")).to_string_lossy().into_owned());
+            store.push(event);
+        }
+    });
+    save_root(&r, &game);
+    let list = |args| evidence(&r, "list_projects", args);
+    let all = list(serde_json::json!({}));
+    assert_eq!(all["truncated"], true);
+    assert!(!all.to_string().contains("cloud9-event-game"));
+    let by_name = list(serde_json::json!({"query":"Cloud9 event"}));
+    assert_eq!(by_name["projects"], serde_json::json!([game]));
+    assert_eq!(by_name["truncated"], false);
+    let by_title = || list(serde_json::json!({"query":"same call"}));
+    assert_eq!(by_title()["projects"], serde_json::json!([]), "a cold inventory does not scan READMEs");
+    assert_eq!(evidence(&r, "project_card", serde_json::json!({"path":game}))["state"], "available");
+    assert_eq!(by_title()["projects"], by_name["projects"], "an observed title is a clue, not a new root");
+    assert_eq!(list(serde_json::json!({"query":"unrelated body"}))["projects"], serde_json::json!([]));
+    assert_eq!(list(serde_json::json!({})), all, "an unfiltered inventory is unchanged");
+    for args in [serde_json::json!({"query":true}), serde_json::json!({"query":"  "}), serde_json::json!({"query":"game","path":game})] {
+        assert_eq!(list(args)["state"], "refused");
+    }
+    r.memory.aether_remove_root(&game.to_string_lossy(), 2).unwrap();
+    assert_eq!(by_title()["projects"], serde_json::json!([]), "a cached title cannot restore a removed project");
+    u1_passive(&r);
+}
+
+#[test]
 fn another_authorized_folder_named_the_way_people_say_it_is_read_in_the_same_chat() {
     let t = Topic::new();
     let list = serde_json::json!({"tool":"list_dir","args":{"folder":t.dsm,"path":""}});

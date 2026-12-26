@@ -177,7 +177,9 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         "project_card" => ("Reads a project's stack, commands, documents and state.", &["path"], vec![
             ("path", text("Absolute path of a project under a working root or seen in sessions")),
         ]),
-        "list_projects" => ("Lists the projects AETHER knows, from the working roots and the sessions.", &[], vec![]),
+        "list_projects" => ("Lists known projects without scanning disk. Verify likely matches with project_card or the files.", &[], vec![
+            ("query", text("Optional name clue (1–80 characters) to filter folder names and cached README headings before truncation. No match is not proof of absence.")),
+        ]),
         "scan_projects" => ("Looks for projects inside a folder.", &["base"], vec![("base", text("Absolute path of the folder to scan, under a working root"))]),
         "git_status" => ("Reads the state of a repository.", &["folder"], vec![
             ("folder", text(REPOSITORY)),

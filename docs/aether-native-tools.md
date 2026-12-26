@@ -13,6 +13,8 @@ El proyecto del hilo orienta las preguntas de seguimiento; **no delimita las lec
 
 AETHER puede listar, buscar y leer en varios proyectos reconocidos en el mismo turno. Si hay varias sesiones o carpetas posibles, primero contrasta las fuentes y distingue a qué proyecto pertenece cada hallazgo. Si todavía no puede distinguirlos, puede pedirte una pista. Leer otro proyecto no selecciona a su agente ni autoriza cambios.
 
+Por ejemplo, una pista como «Cloud9» sirve para encontrar `cloud9-event-game` aunque el primer inventario esté recortado. `list_projects` admite una pista opcional (`query`, de 1 a 80 caracteres) y filtra **antes** de recortar la lista. Compara nombres de carpeta y títulos de README que ya estén en la caché de fichas. No abre archivos ni recorre el disco. Una coincidencia no confirma la identidad y una lista vacía no descarta el proyecto: AETHER puede comprobar el título y los comandos en la ficha, el README y el manifiesto de cada candidato.
+
 Se conservan los filtros de credenciales y rutas, el enmascaramiento y la auditoría. La lectura por rango o cursor sigue limitada a proyectos reconocidos. Las lecturas locales ordinarias fuera de proyecto mantienen su política y su aviso propios. Las acciones, los escaneos y las confirmaciones conservan sus permisos independientes.
 
 ## Catálogo base
