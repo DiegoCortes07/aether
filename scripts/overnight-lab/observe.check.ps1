@@ -37,6 +37,18 @@ try {
     $identity = Read-LabEvents $watch $fake -Until { param($e) $e.type -eq 'thread.started' } -Last ([ref]$event)
     Assert-Observed ($event.thread_id -ceq 'synthetic-private' -and $identity.signals.identity) 'Wrong ID'
     Assert-Observed (!$identity.signals.first) 'Receipt counted as delivery'
+    # A second, valid process must not be allowed to finish the first one's turn.
+    $alternate = [Diagnostics.Process]::Start($start)
+    try {
+        $alternate.StandardInput.WriteLine($line)
+        $alternate.StandardInput.Close()
+        $rejected = $false
+        try { $null = Read-LabEvents $watch $alternate }
+        catch { $rejected = $_.Exception.Message -eq 'El proceso no corresponde al canal activo.' }
+        Assert-Observed $rejected 'Agent substitution accepted'
+        Assert-Observed ($alternate.WaitForExit(5000)) 'Synthetic process did not exit'
+        Assert-Observed ($alternate.StandardOutput.ReadLine() -match 'thread.started') 'Wrong stream consumed'
+    } finally { $alternate.Dispose() }
     $final = Read-LabEvents $watch $fake
     Assert-Observed ($final.received -eq 4 -and $final.signals.first) 'Lost terminal'
     Assert-Observed ($final.exits -eq 1 -and !$final.open -and !$final.abnormal) 'Missing exit'
@@ -56,5 +68,39 @@ try {
     Assert-Observed ((Stop-LabObserver $watch) -eq 2) 'Lost contact treated as clean'
 } finally {
     if (!$watch.Closed) { $null = Stop-LabObserver $watch }
+}
+# Substitute only the observer program inside a fresh external test directory.
+# It ignores EOF. The unrelated synthetic process must remain under operator control.
+$dir = [IO.Directory]::CreateTempSubdirectory('aether-watch-').FullName
+try {
+    Copy-Item -LiteralPath "$PSScriptRoot/observe.ps1" -Destination $dir
+    Set-Content -LiteralPath "$dir/observe.mjs" -Value 'setTimeout(() => process.exit(3), 15000);' -Encoding utf8NoBOM
+    & {
+        . "$dir/observe.ps1"
+        $stalled = Start-LabObserver exec
+        $external = [Diagnostics.Process]::GetProcessById($stalled.Process.Id)
+        $null = $external.Handle
+        $agent = [Diagnostics.Process]::Start($start)
+        try {
+            $notOwned = $false
+            try { $null = Stop-LabObserver ([pscustomobject]@{Process=$agent;Closed=$false}) }
+            catch { $notOwned = $_.Exception.Message -eq 'Observador ajeno' }
+            Assert-Observed $notOwned 'Allowed disposal of an unowned process'
+            $timedOut = $false
+            try { $null = Stop-LabObserver $stalled }
+            catch { $timedOut = $_.Exception.Message -like 'El observador no terminó*' }
+            Assert-Observed $timedOut 'Stalled observer not reported'
+            Assert-Observed ($external.WaitForExit(1000)) 'Observer survived cleanup'
+            Assert-Observed (!$agent.HasExited) 'Unrelated process terminated'
+        } finally {
+            $agent.StandardInput.Close()
+            $null = $agent.WaitForExit(5000)
+            $agent.Dispose()
+            $external.Dispose()
+        }
+    }
+} finally {
+    Remove-Item -LiteralPath "$dir/observe.ps1","$dir/observe.mjs" -ErrorAction SilentlyContinue
+    [IO.Directory]::Delete($dir)
 }
 'OK: synthetic observation only'
