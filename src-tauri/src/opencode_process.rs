@@ -47,6 +47,15 @@ impl ManagedContainment {
     fn terminate(&self, _code: u32) -> std::io::Result<()> { Err(std::io::Error::new(std::io::ErrorKind::Other, "unsupported")) }
 }
 
+/// Return the pipes intact to synchronous runners with stricter output rules.
+#[cfg(any(windows, unix))]
+pub(crate) fn spawn_owned(command: &mut Command) -> Result<(crate::terminal::sys::Job, std::process::Child), Failure> {
+    #[cfg(windows)]
+    return windows::managed_spawn(command);
+    #[cfg(unix)]
+    return unix::managed_spawn(command);
+}
+
 impl ManagedChild {
     pub(crate) fn spawn(command: Command) -> Result<Self, Failure> {
         #[cfg(any(windows, unix))]
@@ -57,10 +66,7 @@ impl ManagedChild {
 
     #[cfg(any(windows, unix))]
     fn spawn_supported(mut command: Command) -> Result<Self, Failure> {
-        #[cfg(windows)]
-        let (containment, mut child) = windows::managed_spawn(&mut command)?;
-        #[cfg(unix)]
-        let (containment, mut child) = unix::managed_spawn(&mut command)?;
+        let (containment, mut child) = spawn_owned(&mut command)?;
 
         let tail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let Some(stdout) = child.stdout.take() else { stop_managed(&containment, &mut child); return Err(Failure::Io) };

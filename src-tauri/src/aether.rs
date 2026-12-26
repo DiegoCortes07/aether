@@ -591,6 +591,7 @@ mod backlog;
 mod several;
 mod unlaunched;
 mod background;
+mod processes;
 mod consequences;
 mod resolve;
 #[cfg(test)]
@@ -776,6 +777,7 @@ pub struct Aether {
     workbenches: workbench::State,
     /// Confirmed long operations running on their own thread (chat-libre-segundo-plano S1).
     background: background::Jobs,
+    processes: processes::Registry,
     integrators: resolve::Integrators,
     /// The saved Gentle Shell profiles (read-only), so a profile that does not exist is refused before the user is asked.
     profile_source: Mutex<Arc<dyn Fn() -> Vec<crate::terminal::gentle_profiles::ProfileInfo> + Send + Sync>>,
@@ -2331,7 +2333,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), #[cfg(test)] test_web_fallback: Mutex::default(), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), #[cfg(test)] test_web_fallback: Mutex::default(), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), processes: processes::Registry::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
@@ -2875,6 +2877,10 @@ impl Aether {
     /// this turn only; the turn's text, the one the model reads and the conversation keeps, names every file under the
     /// words and says why one was refused. With no image it is exactly `say_scoped_with_origin`.
     pub(crate) fn say_with_images(&self, text: &str, paths: &[String], voice: bool, session_id: Option<&str>, prompt_save: Option<&std::sync::OnceLock<bool>>) -> Result<TurnOutcome, AssistantError> {
+        // Control never goes to the model, consumes a pending confirmation, or waits on a busy turn.
+        if !voice && paths.is_empty() {
+            if let Some(reply) = self.process_control(text) { return Ok(TurnOutcome { reply }); }
+        }
         let Ok(_turn) = self.turn.try_lock() else { return Err(AssistantError::new("busy", "Sigo con lo anterior")) };
         if text.trim().is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
         let _latency = self.latency.start();
@@ -6019,7 +6025,18 @@ impl Aether {
             Op::Publish(p) => format!("la publicación desde {}", clean(&p.folder.to_string_lossy(), 200)),
             _ => clean(&summary, 200),
         };
-        let said = label.clone();
+        let publication = if matches!(&op, Op::Publish(_)) {
+            match self.processes.register(processes::Kind::Git, label.clone(), None) {
+                Ok(task) => Some(task),
+                Err(why) => {
+                    let _ = memory.audit_update_status(&id, "failed");
+                    *ran = false;
+                    return format!("No pude hacerlo: {why}");
+                }
+            }
+        } else { None };
+        let controls = publication.as_ref().map(|task| format!(" {}", task.controls())).unwrap_or_default();
+        let said = publication.as_ref().map(|task| format!("{label} ({})", task.id())).unwrap_or_else(|| label.clone());
         let feed = match &op {
             Op::IntegrateWorktrees(w) => Some(self.merge_feed(&w.repo)),
             _ => None,
@@ -6028,7 +6045,13 @@ impl Aether {
         let spawned = std::thread::Builder::new().name("aether-background".into()).spawn(move || {
             let result = match &op {
                 Op::IntegrateWorktrees(w) => worktree_tools::run_integrate_with(w, &mut |step| ticket.step(step), feed.as_ref()),
-                Op::Publish(p) => git_tools::publish::run(&*runner, p),
+                Op::Publish(p) => {
+                    let task = publication.as_ref().expect("registered before starting publication");
+                    let result = crate::tool_time::supervised(&task.stop, || git_tools::publish::run(&*runner, p));
+                    if task.stopping() {
+                        Err("Cancelaste la publicación. Lo que ya llegó al remoto no se deshace; comprueba su estado antes de repetirla.".into())
+                    } else { result }
+                }
                 _ => Err("esta operación no corre en segundo plano".to_owned()),
             };
             let _ = memory.audit_update_status(&id, if result.is_ok() { "ok" } else { "failed" });
@@ -6050,7 +6073,7 @@ impl Aether {
             *ran = false;
             return "No pude hacerlo: no se pudo abrir el hilo para trabajar en segundo plano; no se hizo nada".to_owned();
         }
-        format!("Empecé {label} en segundo plano. Puede tardar varios minutos; mientras, puedes seguir hablándome y preguntarme lo que quieras. Te aviso aquí cuando termine.")
+        format!("Empecé {label} en segundo plano.{controls} Puede tardar varios minutos; mientras, puedes seguir hablándome y preguntarme lo que quieras. Te aviso aquí cuando termine.")
     }
 
     /// The gates of an operation and its audit row, which goes in before anything runs: with no audit log nothing runs.

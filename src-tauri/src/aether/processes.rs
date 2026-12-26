@@ -1,0 +1,189 @@
+//! Processes owned by this chat backend. Only the user-facing control path may request
+//! termination. A displayed PID is metadata, never an argument to a system kill command.
+use super::{background, clean, Aether};
+use crate::opencode_process::ManagedChild;
+use std::{
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, Weak},
+    time::{Duration, Instant},
+};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind { Server, Build, Git }
+
+impl Kind {
+    fn label(self) -> &'static str {
+        match self { Self::Server => "servidor", Self::Build => "compilación", Self::Git => "Git" }
+    }
+}
+
+#[derive(Default)]
+struct Index {
+    next: u64,
+    closed: bool,
+    // The worker owns the strong reference, so a finished or panicked job cannot stay listed.
+    rows: Vec<Weak<Running>>,
+}
+
+#[derive(Default)]
+pub(super) struct Registry(Mutex<Index>);
+
+pub(super) struct Running {
+    id: String,
+    kind: Kind,
+    title: String,
+    since: Instant,
+    pub(super) stop: Arc<AtomicBool>,
+    child: Mutex<Option<ManagedChild>>,
+}
+
+impl Running {
+    pub(super) fn id(&self) -> &str { &self.id }
+
+    pub(super) fn controls(&self) -> String {
+        format!("Proceso {} · /processes · /kill {}.", self.id, self.id)
+    }
+
+    pub(super) fn stopping(&self) -> bool { self.stop.load(Ordering::SeqCst) }
+
+    fn row(&self) -> String {
+        let pid = self.child.lock().unwrap().as_ref()
+            .map(|child| format!(" · PID {}", child.id())).unwrap_or_default();
+        let elapsed = background::elapsed(self.since.elapsed().as_millis() as u64);
+        let phase = if self.stopping() { "deteniendo" } else { self.kind.label() };
+        format!("{} · {phase} · {}{pid} · {elapsed} · /kill {}", self.id, self.title, self.id)
+    }
+
+    // Only used by local /processes detail. No tail enters a tool result, audit or model prompt.
+    fn detail(&self) -> String {
+        let row = self.row();
+        let raw = self.child.lock().unwrap().as_ref().map(ManagedChild::tail).unwrap_or_default();
+        let mut lines = crate::assistant::redact(&raw).lines().rev().take(12)
+            .map(|line| clean(line, 240)).collect::<Vec<_>>();
+        lines.reverse();
+        if lines.is_empty() { row } else { format!("{row}\n{}", lines.join("\n")) }
+    }
+
+    fn terminate(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(child) = self.child.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            let _ = child.terminate();
+        }
+    }
+
+    /// Owned by a worker, not the chat turn. Chat cancellation must not silently
+    /// stop a server when its launch turn or a later unrelated turn ends.
+    fn wait(&self) -> Result<String, String> {
+        loop {
+            {
+                let mut slot = self.child.lock().unwrap();
+                let child = slot.as_mut().ok_or("sin proceso asociado")?;
+                if self.stopping() {
+                    child.terminate().map_err(|_| "no pude confirmar el cierre de todo el proceso")?;
+                    return Err("cancelado por el usuario".into());
+                }
+                if let Some(status) = child.try_wait().map_err(|_| "no pude leer el estado del proceso")? {
+                    if status.success() { return Ok("terminó correctamente".into()); }
+                    return Err(status.code().map(|code| format!("terminó con código {code}"))
+                        .unwrap_or_else(|| "se interrumpió".into()));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+}
+
+impl Registry {
+    pub(super) fn register(&self, kind: Kind, title: String, child: Option<ManagedChild>) -> Result<Arc<Running>, String> {
+        let mut index = self.0.lock().unwrap();
+        if index.closed { return Err("el chat se está cerrando".into()); }
+        index.rows.retain(|row| row.strong_count() > 0);
+        index.next += 1;
+        let task = Arc::new(Running {
+            id: format!("p{}", index.next), kind, title: clean(&title, 240), since: Instant::now(),
+            stop: Arc::new(AtomicBool::new(false)), child: Mutex::new(child),
+        });
+        index.rows.push(Arc::downgrade(&task));
+        Ok(task)
+    }
+
+    fn live(&self) -> Vec<Arc<Running>> {
+        self.0.lock().unwrap().rows.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    fn shutdown(&self) {
+        let live = {
+            let mut index = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            index.closed = true;
+            index.rows.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
+        };
+        for task in live { task.terminate(); }
+    }
+
+    fn list(&self) -> String {
+        let rows = self.live().into_iter().map(|job| job.row()).collect::<Vec<_>>();
+        if rows.is_empty() { return "No hay procesos del chat en ejecución.".into(); }
+        format!("Procesos del chat:\n{}", rows.join("\n"))
+    }
+
+    fn control(&self, text: &str) -> Option<String> {
+        let text = text.trim();
+        if text.contains(['\r', '\n']) { return None; }
+        let folded = super::investigation_intent::fold(text);
+        let request = folded.trim_matches(['¿', '?', '¡', '!', '.', ' ']);
+        let request = request.strip_prefix("por favor, ").or_else(|| request.strip_prefix("por favor ")).unwrap_or(request);
+        let request = request.strip_suffix(", por favor").or_else(|| request.strip_suffix(" por favor")).unwrap_or(request);
+        let mut words = request.split_whitespace();
+        let (verb, subject) = (words.next()?, words.collect::<Vec<_>>().join(" "));
+        let subject = subject.as_str();
+        let inspect = matches!(verb, "/processes" | "/procesos");
+        if inspect && subject.is_empty() || matches!(request,
+            "procesos" | "lista los procesos" | "lista procesos" | "que procesos estan activos" |
+            "que procesos hay" | "muestra los procesos" | "procesos activos" | "list processes") {
+            return Some(self.list());
+        }
+        let stop = matches!(verb, "mata" | "deten" | "para" | "apaga" | "cancela" | "kill" | "stop" | "cancel");
+        if !inspect && verb != "/kill" && !stop { return None; }
+        let server = stop && matches!(subject, "servidor" | "el servidor" | "server" | "the server");
+        let id = ["el proceso ", "proceso ", "the process ", "process "].iter()
+            .find_map(|p| subject.strip_prefix(p)).unwrap_or(subject);
+        if !server && !id.strip_prefix('p').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            return (inspect || verb == "/kill").then(|| "Usa /processes para ver los identificadores, /processes p1 para ver la salida o /kill p1 para detenerlo.".into());
+        }
+        let targets = self.live().into_iter()
+            .filter(|job| if server { job.kind == Kind::Server } else { job.id == id }).collect::<Vec<_>>();
+        Some(match targets.as_slice() {
+            [] if server => "No hay servidores del chat en ejecución.".into(),
+            [] => format!("No hay un proceso activo con el identificador {id}. Usa /processes."),
+            [job] if inspect => job.detail(),
+            [job] => {
+                job.stop.store(true, Ordering::SeqCst);
+                let note = if job.kind == Kind::Git { " Los cambios ya aplicados no se deshacen." } else { "" };
+                format!("Deteniendo {} · {}.{note}", job.id, job.title)
+            }
+            _ => format!("Hay varios servidores. Elige cuál detener:\n{}", targets.iter()
+                .map(|job| job.row()).collect::<Vec<_>>().join("\n")),
+        })
+    }
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) { self.shutdown(); }
+}
+
+impl Aether {
+    /// Direct user input only. This deliberately is not a model-callable kill tool.
+    pub(crate) fn process_control(&self, text: &str) -> Option<String> { self.processes.control(text) }
+
+    pub(crate) fn process_indicator(&self) -> Option<String> {
+        let live = self.processes.live();
+        let first = live.first()?;
+        Some(if live.len() == 1 {
+            format!("{} {} · /processes", first.id, if first.stopping() { "deteniendo" } else { first.kind.label() })
+        } else { format!("{} procesos · /processes", live.len()) })
+    }
+
+    pub(crate) fn shutdown_processes(&self) { self.processes.shutdown(); }
+}

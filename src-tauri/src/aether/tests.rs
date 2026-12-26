@@ -21,6 +21,7 @@ mod direct_investigation;
 mod grounded_followup;
 mod status_brief;
 mod web_research_tests;
+mod process_tests;
 mod web_research_intent_tests;
 mod web_research_answer_tests;
 mod web_research_chat_tests;
