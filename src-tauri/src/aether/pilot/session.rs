@@ -25,6 +25,8 @@ const HANDS_OFF: Duration = Duration::from_secs(20);
 /// How often the session checks its clock and the health of the hands.
 const BEAT: Duration = Duration::from_secs(1);
 const LAST: usize = 8;
+/// Different acts in a row of a task that the chat shows at once.
+const STEPS: usize = 3;
 /// Requests of before the model is reminded of, and how much of each.
 const BEFORE: usize = 4;
 const BEFORE_CHARS: usize = 300;
@@ -71,9 +73,63 @@ impl Bell {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Busy { Task { goal: String }, Agent(String) }
 
+/// Acts of a task that came one after the other and were the same, as the hands said them (`grammar::describe`: never a text
+/// that was typed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Step {
+    pub(crate) what: String,
+    /// The program they landed on, as people call it. Empty when it is not known.
+    pub(crate) app: String,
+    pub(crate) done: bool,
+    pub(crate) times: u32,
+}
+
+/// What a task did: how many acts, how many of them were not done, and the newest ones, oldest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Trail {
+    pub(crate) acts: u32,
+    pub(crate) undone: u32,
+    pub(crate) steps: VecDeque<Step>,
+}
+
+impl Trail {
+    /// `window` is where it landed, «program · title»: of it only the program is kept, as in the audit.
+    fn add(&mut self, what: &str, window: &str, done: bool) {
+        let process = window.split(" · ").next().unwrap_or_default();
+        let app = if process.is_empty() { String::new() } else { aether_desktop::risk::application(process) };
+        self.acts += 1;
+        self.undone += u32::from(!done);
+        if let Some(same) = self.steps.back_mut().filter(|step| step.what == what && step.app == app && step.done == done) {
+            same.times += 1;
+            return;
+        }
+        self.steps.push_back(Step { what: what.to_owned(), app, done, times: 1 });
+        if self.steps.len() > STEPS { self.steps.pop_front(); }
+    }
+}
+
+/// What the chat shows of the user's task while it lasts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Progress {
+    pub(crate) state: Mark,
+    /// Held because the user asked it to wait, and not by their hand on the mouse.
+    pub(crate) paused: bool,
+    pub(crate) trail: Trail,
+}
+
+/// A task that ended, for the line it leaves in the chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Over { pub(crate) trail: Trail, pub(crate) took: Duration }
+
 struct View {
     busy: Option<Busy>,
-    doing: String,
+    /// What the task under way did so far, and when it began.
+    trail: Trail,
+    began: Instant,
+    /// The same, as it was when the model was last asked for the next step (`Session::progress`).
+    told: Trail,
+    /// The tasks that ended and the chat did not say yet.
+    over: Vec<Over>,
     /// Waiting for the user: a question, or their key for something delicate.
     asking: bool,
     /// What it waits for is whether another agent may come in.
@@ -81,7 +137,6 @@ struct View {
     /// Another agent was let in, and how many stops there had been by then: one more and it is out.
     guest: Option<u64>,
     held: bool,
-    acts: u32,
     used: Instant,
     last: VecDeque<String>,
     /// What was asked before in this session and how it ended, so that «ahora el otro» means something.
@@ -117,7 +172,7 @@ pub(crate) struct Session {
 impl Session {
     pub(super) fn new(bell: Arc<Bell>, body: Box<dyn Body>, brain: Option<Arc<dyn Brain>>, life: Duration, direct: bool, notify: Notify, ledger: Option<mpsc::Sender<AuditEntry>>) -> Arc<Self> {
         let now = Instant::now();
-        let view = View { busy: None, doing: String::new(), asking: false, entering: false, guest: None, held: false, acts: 0, used: now, last: VecDeque::new(), before: VecDeque::new(), first_line: Vec::new(), voice: false, speech: Vec::new() };
+        let view = View { busy: None, trail: Trail::default(), began: now, told: Trail::default(), over: Vec::new(), asking: false, entering: false, guest: None, held: false, used: now, last: VecDeque::new(), before: VecDeque::new(), first_line: Vec::new(), voice: false, speech: Vec::new() };
         let session = Arc::new(Self { bell, body, brain, until: Mutex::new(now + life), direct: AtomicBool::new(direct), aloud: AtomicBool::new(false), view: Mutex::new(view), notify, ledger, me: OnceLock::new() });
         let _ = session.me.set(Arc::downgrade(&session));
         session.body.hud(&Hud::Idle);
@@ -136,10 +191,21 @@ impl Session {
     pub(super) fn take_talk(&self) -> bool { self.bell.talk.swap(false, Ordering::SeqCst) }
     pub(super) fn take_speech(&self) -> Vec<String> { std::mem::take(&mut self.view().speech) }
 
-    pub(super) fn mark(&self) -> Mark {
-        let v = self.view();
+    pub(super) fn mark(&self) -> Mark { self.mark_of(&self.view()) }
+    fn mark_of(&self, v: &View) -> Mark {
         if v.asking { Mark::Asking } else if v.held || self.control().paused() { Mark::Held } else if v.busy.is_some() { Mark::Acting } else { Mark::Ready }
     }
+
+    /// What the chat shows of the user's task. Its acts are the ones there were when the model was last asked for the next
+    /// step: Aether's own terminal may be on the screen the hands look at, and a row that changed there while an act runs
+    /// would pass for what that act did. What another agent does with the hands is for that agent to tell.
+    pub(super) fn progress(&self) -> Option<Progress> {
+        let v = self.view();
+        matches!(v.busy, Some(Busy::Task { .. })).then(|| Progress { state: self.mark_of(&v), paused: self.control().paused(), trail: v.told.clone() })
+    }
+
+    /// The tasks that did something and ended since the last time it was asked.
+    pub(super) fn take_over(&self) -> Vec<Over> { std::mem::take(&mut self.view().over) }
 
     pub(super) fn working(&self) -> bool { self.view().busy.is_some() }
     /// Whether what the user says now is for the desktop.
@@ -268,8 +334,7 @@ impl Session {
         self.control().begin();
         self.body.arm();
         v.busy = Some(Busy::Task { goal: goal.to_owned() });
-        v.doing.clear();
-        v.acts = 0;
+        (v.trail, v.told, v.began) = (Trail::default(), Trail::default(), Instant::now());
     }
 
     fn work(&self, mut goal: String) {
@@ -282,6 +347,10 @@ impl Session {
                 if v.before.len() > BEFORE { v.before.pop_front(); }
                 (v.asking, v.held) = (false, false);
                 v.used = Instant::now();
+                if v.trail.acts > 0 {
+                    let over = Over { trail: std::mem::take(&mut v.trail), took: v.began.elapsed() };
+                    v.over.push(over);
+                }
                 let words = self.control().take_words();
                 if words.is_empty() || self.control().stopped().is_some() { v.busy = None; None } else {
                     let words = words.join("\n");
@@ -347,11 +416,15 @@ impl Session {
             let mut v = self.view();
             v.used = Instant::now();
             match event {
-                Event::Thinking => (v.asking, v.held) = (false, false),
-                Event::Acting { what } => { v.doing = what.clone(); (v.asking, v.held) = (false, false); }
+                Event::Thinking => {
+                    (v.asking, v.held) = (false, false);
+                    v.told = v.trail.clone();
+                }
+                Event::Acting { .. } => (v.asking, v.held) = (false, false),
                 Event::Acted { what, window, status, .. } => {
-                    v.acts += 1;
-                    v.last.push_front(format!("{}{}", super::short(what, 60), if *status == Status::Done { "" } else { " (no se hizo)" }));
+                    let done = *status == Status::Done;
+                    v.trail.add(what, window, done);
+                    v.last.push_front(format!("{}{}", super::short(what, 60), if done { "" } else { " (no se hizo)" }));
                     v.last.truncate(LAST);
                     self.audit(what, window, status);
                 }

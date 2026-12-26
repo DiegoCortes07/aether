@@ -755,6 +755,8 @@ pub(in crate::tui) struct Panel {
     waiting: Option<Waiting>,
     /// Last visible counters, not part of the conversation's layout cache.
     pub(in crate::tui) computer_tick: Cell<Option<aether::computer::Indicator>>,
+    /// The user's task on the desktop, as of the last `poll`: its rows are drawn again when it changes and not before.
+    desktop: Option<aether::pilot::Progress>,
     scoped_approval: Option<String>,
     /// The launch the user just chose on its screen, from the end of its choice to its start (`sync_launch_approval`).
     picked: Option<Picked>,
@@ -901,7 +903,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -2073,7 +2075,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -2234,6 +2236,29 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// was answered, cancelled or expired.
     pub(in crate::tui) fn waiting(&self) -> Option<Waiting> {
         self.waiting.filter(|_| self.asking && self.turn.is_none())
+    }
+
+    /// The user's task on the desktop while it lasts (`aether::pilot`), whether or not a turn runs.
+    pub(in crate::tui) fn desktop(&self) -> Option<&aether::pilot::Progress> {
+        self.desktop.as_ref()
+    }
+
+    /// The same, for the preview scenes (a real panel reads it in `poll`).
+    #[cfg(test)]
+    pub(in crate::tui) fn with_desktop(mut self, task: aether::pilot::Progress) -> Self {
+        self.desktop = Some(task);
+        self
+    }
+
+    /// Reads that task and, for each one that ended, puts its line in the log. Whether the log changed and whether only
+    /// what is drawn around it did.
+    fn poll_desktop(&mut self) -> (bool, bool) {
+        let Some(backend) = &self._backend else { return (false, false) };
+        let (task, over) = (backend.aether.pilot_progress(), backend.aether.pilot_take_over());
+        for task in &over { self.log.push_background(Entry::Notice(super::process::desktop_over(task))); }
+        let moved = self.desktop != task;
+        self.desktop = task;
+        (!over.is_empty(), moved)
     }
 
     /// The newest tool the running turn uses and what it acts on (S14), as the engine announced them; `None` at rest and
@@ -2917,8 +2942,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let rows = (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len());
         // What the voice heard goes in first: it may start the turn whose events this tick then drains.
         let (voice_log, voice_header) = self.poll_voice();
+        // Before the events: what a task on the desktop did goes over what it answers, which is told right after it ends.
+        let (desktop_log, desktop_header) = self.poll_desktop();
         let (changed, header) = self.poll_events();
-        let (mut changed, mut header) = (changed | voice_log, header | voice_header);
+        let (mut changed, mut header) = (changed | voice_log | desktop_log, header | voice_header | desktop_header);
         let progress = self.engine.as_ref().and_then(|engine| engine.agent_integration_progress());
         if self.integration_progress != progress {
             self.integration_progress = progress;

@@ -172,6 +172,16 @@ fn followed() -> Panel {
     panel.with_memory_state("available")
 }
 
+/// The chat while AETHER does something on the user's desktop.
+fn on_the_desktop() -> Panel {
+    use crate::aether::pilot::{Mark, Progress, Step, Trail};
+    let (_, rx) = channel();
+    let step = |what: &str, app: &str, times| Step { what: what.into(), app: app.into(), done: true, times };
+    let steps = [step("clic", "Spotify", 2), step("escribe 21 caracteres", "Spotify", 1), step("pulsa enter", "Spotify", 1)];
+    let trail = Trail { acts: 7, undone: 0, steps: steps.into() };
+    Panel::new(Arc::new(Sample), rx).seeded(&turns()[..2]).with_desktop(Progress { state: Mark::Acting, paused: false, trail }).with_memory_state("available")
+}
+
 fn session(agent: Agent, source: Option<&str>, id: &str, kind: Kind, age_ms: u64, project: &str) -> AgentEvent {
     let mut e = AgentEvent::new(agent, id, NOW - age_ms, kind);
     e.source = source.map(str::to_owned);
@@ -880,6 +890,8 @@ fn write_the_preview_page() {
         ("80×24 · AETHER lanzando el agente elegido", scene_with(80, 24, &typing, true, starting())),
         ("140×44 · AETHER con dos agentes trabajando", scene_with(140, 44, &typing, true, followed())),
         ("80×24 · AETHER con dos agentes trabajando", scene_with(80, 24, &typing, true, followed())),
+        ("140×44 · AETHER usando tu computador", scene_with(140, 44, &typing, true, on_the_desktop())),
+        ("80×24 · AETHER usando tu computador", scene_with(80, 24, &typing, true, on_the_desktop())),
         // The detail windows: the overview, a window open, the sheet of a sub-agent, the message, the one-row layout.
         ("140×44 · detalle · resumen (subagentes dentro de la sesión, uno fallido)", detail_scene(140, 44, &State::default(), "c", &[])),
         ("140×44 · detalle · Subagentes (sesiones hijas)", detail_scene(140, 44, &State::default(), "g", &[Win::Open(Pane::Subagents)])),

@@ -34,6 +34,67 @@ fn every_tool_the_engine_offers_is_said_in_words_and_never_by_its_name() {
 }
 
 #[test]
+fn every_act_of_the_hands_is_said_in_words_once_it_ended() {
+    use aether_desktop::{Act, Button, Chord, Key, Point};
+    let at = Point { x: 1, y: 1 };
+    let click = |button, count| Act::Click { at, button, count };
+    let press = |times| Act::Press { chord: Chord { ctrl: false, alt: false, shift: false, win: false, key: Key::Enter }, times };
+    let scroll = |down, right| Act::Scroll { at: None, down, right };
+    for (act, done, undone) in [
+        (click(Button::Left, 1), "Hice clic en Edge", "No pude hacer clic en Edge"),
+        (click(Button::Right, 1), "Hice clic derecho en Edge", "No pude hacer clic derecho en Edge"),
+        (click(Button::Left, 2), "Hice doble clic en Edge", "No pude hacer doble clic en Edge"),
+        (click(Button::Left, 3), "Hice triple clic en Edge", "No pude hacer triple clic en Edge"),
+        (Act::Move { at }, "Moví el puntero en Edge", "No pude mover el puntero en Edge"),
+        (Act::Drag { path: vec![at, at] }, "Arrastré con el ratón en Edge", "No pude arrastrar con el ratón en Edge"),
+        (scroll(3, 0), "Me desplacé hacia abajo en Edge", "No pude desplazarme hacia abajo en Edge"),
+        (scroll(-3, 0), "Me desplacé hacia arriba en Edge", "No pude desplazarme hacia arriba en Edge"),
+        (scroll(0, -1), "Me desplacé a la izquierda en Edge", "No pude desplazarme a la izquierda en Edge"),
+        (scroll(0, 1), "Me desplacé a la derecha en Edge", "No pude desplazarme a la derecha en Edge"),
+        (Act::Type { text: "clave".into() }, "Escribí 5 caracteres en Edge", "No pude escribir 5 caracteres en Edge"),
+        (press(1), "Pulsé enter en Edge", "No pude pulsar enter en Edge"),
+        (press(3), "Pulsé enter 3 veces en Edge", "No pude pulsar enter 3 veces en Edge"),
+        // Where they land is what they name.
+        (Act::Open { app: "spotify".into() }, "Abrí spotify", "No pude abrir spotify"),
+        (Act::Focus { window: "Correo".into() }, "Pasé a Correo", "No pude pasar a Correo"),
+    ] {
+        let said = |done| gesture(&Step { what: aether_desktop::grammar::describe(&act), app: "Edge".into(), done, times: 1 });
+        assert_eq!((said(true).as_str(), said(false).as_str()), (done, undone));
+    }
+}
+
+#[test]
+fn a_task_on_the_desktop_shows_its_newest_acts_still_and_leaves_one_line() {
+    use crate::aether::pilot::Trail;
+    let step = |what: &str, app: &str, done, times| Step { what: what.into(), app: app.into(), done, times };
+    let trail = Trail { acts: 5, undone: 1, steps: [step("clic", "Edge", true, 3), step("escribe 12 caracteres", "", false, 1), step("abre spotify", "", true, 1)].into() };
+    let said = |state, paused, trail: &Trail| desktop(&Progress { state, paused, trail: trail.clone() }, 90).into_iter().map(text).collect::<Vec<_>>();
+    let rows = said(Mark::Acting, false, &trail);
+    assert_eq!(rows, [" ✓ Hice clic en Edge · 3 veces", " ✕ No pude escribir 12 caracteres", " ✓ Abrí spotify", " ● Mirando tu pantalla y dando el siguiente paso"]);
+    // Before its first act there is only what it is at; the ones that no longer have a row are counted.
+    assert_eq!(said(Mark::Acting, false, &Trail::default()), rows[3..]);
+    assert_eq!(said(Mark::Acting, false, &Trail { acts: 12, ..trail.clone() })[..2], [" · 12 acciones en tu computador", rows[0].as_str()]);
+    for (state, paused, last) in [
+        (Mark::Asking, false, " ◆ Esperando tu respuesta para seguir en tu computador"),
+        (Mark::Held, false, " ◆ Tienes tú el ratón o el teclado: sigo cuando los sueltes"),
+        (Mark::Held, true, " ◆ En pausa: escribe «sigue» y continúo"),
+    ] {
+        assert_eq!(said(state, paused, &trail).last().map(String::as_str), Some(last));
+    }
+    for width in [20, 34, 60] {
+        let rows = desktop(&Progress { state: Mark::Held, paused: false, trail: Trail { acts: 12, ..trail.clone() } }, width);
+        assert!(rows.iter().all(|row| row.width() <= width), "{width}: {rows:?}");
+    }
+
+    let line = |acts, undone, steps: &[Step], ms| desktop_over(&Over { trail: Trail { acts, undone, steps: steps.to_vec().into() }, took: Duration::from_millis(ms) });
+    assert_eq!(line(1, 0, &[step("abre spotify", "", true, 1)], 420), "Abrí spotify · 420 ms");
+    assert_eq!(line(1, 1, &[step("abre spotify", "", false, 1)], 420), "No pude abrir spotify · 420 ms");
+    assert_eq!(line(12, 0, &[step("clic", "Edge", true, 1)], 34_200), "12 acciones en tu computador · 34,2 s");
+    assert_eq!(line(12, 1, &[step("clic", "Edge", true, 1)], 34_200), "12 acciones en tu computador · 1 no se hizo · 34,2 s");
+    assert_eq!(line(12, 2, &[step("clic", "Edge", true, 1)], 65_000), "12 acciones en tu computador · 2 no se hicieron · 1 min 05 s");
+}
+
+#[test]
 fn a_call_names_what_it_acted_on_as_a_person_would() {
     for (tool, argument, said) in [
         ("read_file", "src/tui/chat.rs", " ✓ Leí chat.rs"),

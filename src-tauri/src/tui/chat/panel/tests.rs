@@ -2406,6 +2406,40 @@ fn computer_badge_opens_status_without_toggling_plan_or_revoking_access() {
 }
 
 #[test]
+fn a_task_on_the_desktop_shows_its_acts_while_it_lasts_and_leaves_one_line_over_its_answer() {
+    let (_dir, _db, mut panel) = real_panel();
+    let aether = panel._backend.as_ref().unwrap().aether.clone();
+    panel.poll();
+    assert!(panel.desktop().is_none());
+    aether::pilot::at_work(&aether, "escribe la clave-secreta en el bloc", &["click 500 500\nclick 500 500\ntype clave-secreta\n"]);
+    assert!(panel.poll(), "what it did is worth a frame");
+    let shown = all_text(100, 24, &panel);
+    for row in ["✓ Hice clic en Notepad · 2 veces", "✓ Escribí 13 caracteres en Notepad", "● Mirando tu pantalla y dando el siguiente paso"] {
+        assert!(shown.contains(row), "{row}: {shown}");
+    }
+    assert!(!shown.contains("secreto.txt") && !shown.contains("clave-secreta"), "{shown}");
+    assert!(!panel.moving(), "nothing on this screen moves while the hands look at it");
+    // Ctrl+X, as with a turn. Its rows give way to one line, and what it answers comes after it.
+    assert!(panel.escape());
+    let start = Instant::now();
+    let wait = || {
+        assert!(start.elapsed() < Duration::from_secs(10), "it never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    while aether.pilot_working() { wait(); }
+    panel.poll();
+    while !all_text(100, 24, &panel).contains("Detenido.") {
+        wait();
+        panel.poll();
+    }
+    let shown = all_text(100, 24, &panel);
+    let (line, answer) = (shown.find("· 3 acciones en tu computador · "), shown.find("Detenido."));
+    assert!(line.is_some() && line < answer && !shown.contains("Mirando tu pantalla"), "{shown}");
+    assert_eq!(shown.matches("acciones en tu computador").count(), 1, "{shown}");
+    aether.pilot_command("off");
+}
+
+#[test]
 fn computer_access_is_visible_in_both_interfaces_even_without_a_status_note() {
     use crate::tui::interface::{self, Interface};
     interface::set(Interface::Rail);
@@ -5546,7 +5580,7 @@ fn engine_feedback_distinguishes_tool_time_waiting_for_results_and_writing() {
     tx.send(ConsoleMessage::ToolReturned { tool: "git_status".into(), hint: "C:/demo".into(), ok: true, at: Instant::now() }).unwrap();
     panel.poll();
     let shown = all_text(120, 22, &panel);
-    assert!(shown.contains("✓ Revisé el estado de git") && shown.contains("Pensando…") && shown.contains("◓ Esperando al modelo") && !shown.contains("PRIVATE_OUTPUT"), "{shown}");
+    assert!(shown.contains("✓ Revisé el estado de git") && shown.contains("Pensando…") && shown.contains(" Esperando al modelo") && !shown.contains("PRIVATE_OUTPUT"), "{shown}");
     tx.send(ConsoleMessage::Writing).unwrap();
     panel.poll();
     let shown = all_text(96, 22, &panel);

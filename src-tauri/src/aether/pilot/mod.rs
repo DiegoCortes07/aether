@@ -21,12 +21,16 @@ pub(crate) mod shim;
 mod live;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use session::Trail;
+#[cfg(test)]
+pub(crate) use tests::at_work;
 
 use super::*;
 use aether_desktop::control::Stop;
 use serde_json::{json, Value};
 use session::{Bell, Body, Session};
-pub(crate) use session::Mark;
+pub(crate) use session::{Mark, Over, Progress, Step};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -382,6 +386,11 @@ impl Aether {
         let session = self.pilot.live()?;
         Some((session.mark(), session.left().as_millis().div_ceil(1000) as u64))
     }
+
+    /// The user's task on the desktop, for the rows the chat shows while it lasts.
+    pub(crate) fn pilot_progress(&self) -> Option<Progress> { self.pilot.live()?.progress() }
+    /// The tasks that ended since the last time, for the line each one leaves in the chat.
+    pub(crate) fn pilot_take_over(&self) -> Vec<Over> { self.pilot.live().map(|s| s.take_over()).unwrap_or_default() }
 
     /// The tool of the chat's model, only while it can work: a model that sees is ready, the user is not in plan mode, and the
     /// desktop is not already busy.

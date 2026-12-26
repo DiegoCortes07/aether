@@ -4,8 +4,11 @@
 //! (`aether::stages`), and between two calls the row says whom the turn waits for. It never shows the name of a tool of
 //! AETHER's, a whole path, what a call returned nor what the model thinks. When the answer arrives the rows fold into the
 //! one line of the turn (`Run`), and Ctrl+O opens the trail with the names and the details.
+//!
+//! A task on the user's desktop is not a turn and goes on after the one that started it: its rows are apart (`desktop`).
 use super::panel::Wait;
 use super::{acted_on, base, cells, elapsed, margin, spent, spinner, theme, tool_cell_clip, tool_line, tool_ui_text, Activity, Panel, ARGUMENT, HINT_MIN, INDENT, MARGIN, MUTED, TEXT, TRAIL_END, TRAIL_ON};
+use crate::aether::pilot::{Mark, Over, Progress, Step};
 use crate::aether::stages::Stage;
 use crate::aether::turn_progress::{IDLE_TIMEOUT, TOOL_TIMEOUT};
 use crate::assistant::actions::launch;
@@ -429,6 +432,78 @@ pub(super) fn now(panel: &Panel, activity: &Activity, width: usize) -> Vec<Line<
         let guide = if i + 1 < calls.len() { TRAIL_ON } else { TRAIL_END };
         tool_line(&call.tool, &call.hint, guide, activity.frame, width, activity.step.map(|_| call.secs()))
     }).collect()
+}
+
+/// How the hands say an act on the desktop (`aether_desktop::grammar::describe`), by its first words: what it is once done,
+/// what it is after «No pude», and whether the program it landed on says something more.
+const GESTURES: [(&str, &str, &str, bool); 12] = [
+    ("clic", "Hice clic", "hacer clic", true),
+    ("doble clic", "Hice doble clic", "hacer doble clic", true),
+    ("triple clic", "Hice triple clic", "hacer triple clic", true),
+    ("mueve", "Moví", "mover", true),
+    ("arrastra", "Arrastré con el ratón", "arrastrar con el ratón", true),
+    ("baja", "Me desplacé hacia abajo", "desplazarme hacia abajo", true),
+    ("sube", "Me desplacé hacia arriba", "desplazarme hacia arriba", true),
+    ("desplaza", "Me desplacé", "desplazarme", true),
+    ("escribe", "Escribí", "escribir", true),
+    ("pulsa", "Pulsé", "pulsar", true),
+    ("abre", "Abrí", "abrir", false),
+    ("pasa", "Pasé", "pasar", false),
+];
+
+/// Acts of a task on the desktop that were the same: «Hice clic en Spotify · 3 veces».
+fn gesture(step: &Step) -> String {
+    let said = GESTURES.iter().find_map(|(now, done, undone, lands)| {
+        let rest = step.what.strip_prefix(now).filter(|rest| rest.is_empty() || rest.starts_with(' '))?;
+        Some((if step.done { format!("{done}{rest}") } else { format!("No pude {undone}{rest}") }, *lands))
+    });
+    // One this does not know is said as the hands do.
+    let (words, lands) = said.unwrap_or_else(|| (step.what.clone(), true));
+    let at = if lands && !step.app.is_empty() { format!(" en {}", step.app) } else { String::new() };
+    let times = if step.times > 1 { format!(" · {} veces", step.times) } else { String::new() };
+    format!("{words}{at}{times}")
+}
+
+fn gestures(acts: u32) -> String {
+    format!("{acts} acciones en tu computador")
+}
+
+/// The user's task on the desktop while it lasts: its newest acts and what it is at. Nothing in it moves by itself: this
+/// terminal may be on the screen the hands look at, and a spinner or a clock there would pass for something an act did
+/// (`aether::pilot`). The act of the moment is on the bar the hands keep over the desktop.
+pub(super) fn desktop(task: &Progress, width: usize) -> Vec<Line<'static>> {
+    let room = width.saturating_sub(2 * MARGIN + INDENT);
+    let trail = &task.trail;
+    let shown: u32 = trail.steps.iter().map(|step| step.times).sum();
+    let mut rows = Vec::new();
+    if trail.acts > shown {
+        rows.push(row(Span::styled("· ", base().fg(MUTED)), &gestures(trail.acts), base().fg(MUTED), "", "", room));
+    }
+    rows.extend(trail.steps.iter().map(|step| over(step.done, &tool_ui_text(&gesture(step), 200), "", None, room)));
+    let (glyph, colour, words) = match task.state {
+        Mark::Asking => ("◆ ", theme::AMBER, "Esperando tu respuesta para seguir en tu computador"),
+        Mark::Held if task.paused => ("◆ ", theme::AMBER, "En pausa: escribe «sigue» y continúo"),
+        Mark::Held => ("◆ ", theme::AMBER, "Tienes tú el ratón o el teclado: sigo cuando los sueltes"),
+        Mark::Ready | Mark::Acting => ("● ", theme::CYAN, "Mirando tu pantalla y dando el siguiente paso"),
+    };
+    rows.push(row(Span::styled(glyph, base().fg(colour)), words, base().fg(TEXT), "", "", room));
+    rows
+}
+
+/// The one line a task on the desktop leaves once it ended: the act it was, or how many, and how long it took.
+pub(super) fn desktop_over(task: &Over) -> String {
+    let (acts, undone) = (task.trail.acts, task.trail.undone);
+    let what = match task.trail.steps.back() {
+        Some(step) if acts == 1 => gesture(step),
+        _ => gestures(acts),
+    };
+    let missed = match undone {
+        0 => String::new(),
+        _ if acts == 1 => String::new(),
+        1 => " · 1 no se hizo".to_owned(),
+        undone => format!(" · {undone} no se hicieron"),
+    };
+    format!("{what}{missed} · {}", spent(task.took.as_millis()))
 }
 
 #[cfg(test)]

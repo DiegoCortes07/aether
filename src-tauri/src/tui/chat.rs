@@ -3745,17 +3745,20 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         .or_else(|| panel.waiting().filter(|_| room_for_live).map(|waiting| waiting_line(&waiting, panel.waiting_step(), width)));
     // A running `!` line (S14) has a live row of its own, above AETHER's, whether or not a turn runs.
     let shell = panel.shell_activity().filter(|_| room_for_live).map(|(line, frame, elapsed)| shell_line(line, frame, elapsed.as_secs(), width));
+    // And so does the user's task on the desktop: it goes on by itself once the turn that started it is over.
+    let mut desktop = panel.desktop().filter(|_| room_for_live).map(|task| process::desktop(task, width)).unwrap_or_default();
     let queued = panel.queued();
     let mut queue = queue_lines(&queued, panel.queue_paused(), width);
-    // A short body keeps the live row first, then the `!` row, then the tool, then as much of the queue as fits.
+    // A short body keeps the live row first, then the `!` row, the desktop and the tool, then as much of the queue as fits.
     let live: Vec<Line<'static>> = live.into_iter().take(height).collect();
     let shell: Vec<Line<'static>> = shell.into_iter().take(height - live.len()).collect();
     // Of several rows, the newest: what is in course.
-    tool.drain(..tool.len().saturating_sub(height - live.len() - shell.len()));
-    let free = height - live.len() - shell.len() - tool.len();
+    desktop.drain(..desktop.len().saturating_sub(height - live.len() - shell.len()));
+    tool.drain(..tool.len().saturating_sub(height - live.len() - shell.len() - desktop.len()));
+    let free = height - live.len() - shell.len() - desktop.len() - tool.len();
     let merges = panel.merges.lines(width, free.min((height / 2).clamp(1, 7)));
     queue.truncate(free - merges.len());
-    let rows = tool.len() + shell.len() + live.len() + queue.len() + merges.len();
+    let rows = tool.len() + shell.len() + desktop.len() + live.len() + queue.len() + merges.len();
     // The tool in use hangs under the calls of its activity. Before the first one ends there is none yet: a blank row
     // sets it apart from what came before, as it will set the row it leaves.
     let apart = !tool.is_empty() && !trail_open && !panel.log().ends_in_tool() && panel.scroll_offset() == 0 && height >= rows + 4;
@@ -3798,7 +3801,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         let end = (first + block.rows).min(lines.len());
         arrival.paint(&mut lines[first..end], at);
     }
-    let tail: Vec<Line<'static>> = shell.into_iter().chain(tool).chain(live).chain(queue).chain(merges).collect();
+    let tail: Vec<Line<'static>> = shell.into_iter().chain(desktop).chain(tool).chain(live).chain(queue).chain(merges).collect();
     // The matches of the chat search on the rows in view (S14, Ctrl+F): these rows end `scroll_offset` rows above the
     // newest drawn row, so row `i` here is row `start + i` of the whole drawn conversation the matches were found in.
     if let Some((hits, current)) = panel.find_view() {
