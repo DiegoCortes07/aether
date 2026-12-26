@@ -207,12 +207,18 @@ impl TerminalClient {
         parse(self.inner.request("spawn", fields, SPAWN_TIMEOUT)?)
     }
 
-    /// Read-only preflight check before creating a worktree or asking for launch confirmation: detects when an
-    /// already-running terminal host from another build or older protocol has live terminals and would reject this launch.
+    /// Read-only preflight check before creating a worktree or asking for launch confirmation: detects incompatible hosts
+    /// with live terminals without asking them to shut down.
     /// Never starts a new host, never asks the running host to shut down, and never leaks a background connection/thread.
     pub fn preflight_launch(&self, program: &str, options: &protocol::LaunchOptions) -> Result<(), TermError> {
         let needs_current_build = program == protocol::PROGRAM_OPENCODE
-            || (program == protocol::PROGRAM_GENTLE_SHELL && (options.model.is_some() || options.profile.is_some()));
+            || (program == protocol::PROGRAM_GENTLE_SHELL && options.permissions.is_some());
+        let needs_supported_v2 = program == protocol::PROGRAM_GENTLE_SHELL
+            && (options.model.is_some() || options.effort.is_some() || options.profile.is_some());
+        let compatible = |build: Option<&str>| {
+            if needs_current_build { build == Some(super::HOST_BUILD_ID) }
+            else { !needs_supported_v2 || supports_gentle_choices(build) }
+        };
         let stale = || if program == protocol::PROGRAM_OPENCODE { TermError::host_build_mismatch() } else { TermError::host_stale() };
         if let Some(conn) = self.inner.conn.lock().unwrap().as_ref().filter(|c| !c.dead.load(Ordering::SeqCst)).cloned() {
             if conn.version != PROTOCOL_VERSION {
@@ -222,7 +228,7 @@ impl TerminalClient {
                 }
                 return Ok(());
             }
-            if needs_current_build && conn.build.as_deref() != Some(super::HOST_BUILD_ID) && live_terminals(&conn) != Some(0) {
+            if !compatible(conn.build.as_deref()) && live_terminals(&conn) != Some(0) {
                 return Err(stale());
             }
             return Ok(());
@@ -251,10 +257,8 @@ impl TerminalClient {
                             if live != Some(0) {
                                 Err(TermError::host_protocol_mismatch(remote_version, PROTOCOL_VERSION, live))
                             } else { Ok(()) }
-                        } else if needs_current_build && build != Some(super::HOST_BUILD_ID) {
-                            if count_active_terminals(&mut writer, &mut reader) != Some(0) {
-                                Err(stale())
-                            } else { Ok(()) }
+                        } else if !compatible(build) && count_active_terminals(&mut writer, &mut reader) != Some(0) {
+                            Err(stale())
                         } else { Ok(()) }
                     } else { Ok(()) }
                 } else { Ok(()) }
@@ -264,8 +268,8 @@ impl TerminalClient {
         result
     }
 
-    /// Like `spawn_resume`, with the model and effort in `options`. A separate operation makes an older host reject rather than
-    /// ignore the choice, and that rejection is reported as an outdated host.
+    /// Like `spawn_resume`, with the model, effort and profile in `options`. Gentle Shell choices require an authenticated,
+    /// versioned v2 host with a nonempty build identity, and are sent on that same connection.
     pub fn spawn_launch(&self, program: &str, cwd: &str, title: Option<&str>, resume: Option<&str>, options: &protocol::LaunchOptions, cols: u16, rows: u16) -> Result<Spawned, TermError> {
         if options.is_empty() && !options.shared_cargo_target {
             return self.spawn_resume(program, cwd, title, resume, cols, rows);
@@ -274,11 +278,30 @@ impl TerminalClient {
         if program == protocol::PROGRAM_OPENCODE {
             return parse(self.inner.request_opencode_launch("spawn_launch", fields).map_err(outdated_host)?);
         }
-        // Gentle Shell takes a chosen profile or model through the host's own extension and handoff: only a host of this
-        // build applies them. Remaining programs may use a busy older build.
+        if program == protocol::PROGRAM_GENTLE_SHELL {
+            // A tagged v2 host knows the Gentle Shell handoff. Other, newer fields still
+            // need an exact build. A shared-Cargo refusal is retried by with_shared_cargo.
+            let exact = options.shared_cargo_target || options.permissions.is_some();
+            let compatible = |conn: &Conn| conn.version == PROTOCOL_VERSION
+                && if exact { conn.build.as_deref() == Some(super::HOST_BUILD_ID) }
+                    else { supports_gentle_choices(conn.build.as_deref()) };
+            let mut conn = self.inner.connection()?;
+            if !compatible(&conn) {
+                if conn.version == PROTOCOL_VERSION && live_terminals(&conn) != Some(0) {
+                    return Err(TermError::host_stale());
+                }
+                conn = self.inner.ensure_current_host(true)?;
+                if !compatible(&conn) { return Err(TermError::host_stale()); }
+            }
+            // Never let request() reconnect and deliver the launch to an unchecked host.
+            return match conn.call("spawn_launch", fields, SPAWN_TIMEOUT) {
+                Ok(value) => parse(value),
+                Err(CallError::Failed(err)) => Err(outdated_host(err)),
+                Err(CallError::NotSent) => Err(TermError::disconnected()),
+            };
+        }
         // An older host would ignore the permission mode and resume with the user's default one, which may be wider.
-        let required = options.shared_cargo_target || options.permissions.is_some()
-            || (program == protocol::PROGRAM_GENTLE_SHELL && (options.model.is_some() || options.profile.is_some()));
+        let required = options.shared_cargo_target || options.permissions.is_some();
         self.inner.ensure_current_host(required)?;
         parse(self.inner.request("spawn_launch", fields, SPAWN_TIMEOUT).map_err(outdated_host)?)
     }
@@ -373,6 +396,12 @@ impl TerminalClient {
             conn.mark_dead();
         }
     }
+}
+
+/// Call only after the protocol check. Both v2 and build-tag reporting shipped
+/// with the extension that restores the selected orchestrator (24d78111).
+fn supports_gentle_choices(build: Option<&str>) -> bool {
+    build.is_some_and(|id| !id.trim().is_empty())
 }
 
 impl Drop for TerminalClient {
@@ -997,6 +1026,7 @@ mod tests {
     struct FakeHost {
         dir: PathBuf,
         ops: Arc<Mutex<Vec<String>>>,
+        requests: Arc<Mutex<Vec<Value>>>,
     }
 
     impl FakeHost {
@@ -1005,14 +1035,23 @@ mod tests {
         }
 
         fn start_with_replacement(build: Option<&str>, busy: bool, replace: bool) -> Self {
+            Self::start_config(build, busy, replace, PROTOCOL_VERSION)
+        }
+
+        fn start_with_protocol(build: Option<&str>, busy: bool, version: u32) -> Self {
+            Self::start_config(build, busy, false, version)
+        }
+
+        fn start_config(build: Option<&str>, busy: bool, replace: bool, version: u32) -> Self {
             let dir = std::env::temp_dir().join(format!("radar-term-fake-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
-            let info = HostInfo { pid: 4242, port, token: "ab".repeat(32), version: PROTOCOL_VERSION };
+            let info = HostInfo { pid: 4242, port, token: "ab".repeat(32), version };
             protocol::write_host_info(&super::super::host_file(&dir), &info).unwrap();
             let ops = Arc::new(Mutex::new(Vec::new()));
-            let (seen, build) = (ops.clone(), build.map(str::to_owned));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let (seen, seen_requests, build) = (ops.clone(), requests.clone(), build.map(str::to_owned));
             let replacement = replace.then(|| std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap());
             let replacement_info = replacement.as_ref().map(|next| HostInfo { port: next.local_addr().unwrap().port(), ..info });
             let host_file = super::super::host_file(&dir);
@@ -1025,8 +1064,9 @@ mod tests {
                             let request: Value = serde_json::from_slice(&frame).unwrap();
                             let op = request["op"].as_str().unwrap_or_default().to_owned();
                             seen.lock().unwrap().push(op.clone());
+                            seen_requests.lock().unwrap().push(request.clone());
                             let reply = match op.as_str() {
-                                "hello" => json!({"ok": true, "result": {"pid": 4242, "version": PROTOCOL_VERSION, "build": build}}),
+                                "hello" => json!({"ok": true, "result": {"pid": 4242, "version": version, "build": build}}),
                                 "list" if busy => json!({"ok": true, "result": one_live_terminal()}),
                                 "list" => json!({"ok": true, "result": []}),
                                 "shutdown" if busy => json!({"ok": false, "error": TermError::busy()}),
@@ -1047,7 +1087,7 @@ mod tests {
                 serve(listener, build.as_deref(), busy, replacement_info);
                 if let Some(next) = replacement { serve(next, Some(super::super::HOST_BUILD_ID), false, None); }
             });
-            FakeHost { dir, ops }
+            FakeHost { dir, ops, requests }
         }
 
         fn client(&self) -> TerminalClient {
@@ -1056,6 +1096,7 @@ mod tests {
         }
 
         fn ops(&self) -> Vec<String> { self.ops.lock().unwrap().clone() }
+        fn requests(&self) -> Vec<Value> { self.requests.lock().unwrap().clone() }
     }
 
     impl Drop for FakeHost {
@@ -1070,7 +1111,7 @@ mod tests {
     fn opencode_refuses_busy_same_protocol_stale_host_before_preflight_or_spawn_can_use_it() {
         let program = protocol::PROGRAM_OPENCODE;
         let path = "C:\\w";
-        let host = FakeHost::start(Some("another-build"), true);
+        let host = FakeHost::start(None, true);
         let client = host.client();
         for options in [chosen(None, None), chosen(Some("opencode/beam-free"), None)] {
             let err = client.preflight_launch(program, &options).unwrap_err();
@@ -1102,13 +1143,17 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_host_of_another_build_refuses_a_gentle_shell_launch_with_a_profile_or_a_model_and_never_starts_it() {
-        for (build, options) in [(Some("another-build"), chosen(Some("antigravity/gemini-4-neon"), None)),
-            (None, chosen(None, Some("solo-gemini"))), (Some("another-build"), chosen(Some("antigravity/gemini-4-neon"), Some("solo-gemini")))] {
-            let host = FakeHost::start(build, true);
-            let err = host.client().spawn_launch(protocol::PROGRAM_GENTLE_SHELL, "C:\\w", None, None, &options, 80, 24).unwrap_err();
-            assert_eq!(err, TermError::host_stale(), "{build:?} {options:?}");
-            assert_eq!(host.ops(), ["hello", "shutdown"], "asked to step down, never asked to start Gentle Shell");
+    fn a_busy_untagged_or_older_protocol_host_refuses_gentle_shell_choices_without_starting_or_stopping_it() {
+        for (build, version, options) in [(None, PROTOCOL_VERSION, chosen(Some("antigravity/gemini-4-neon"), None)),
+            (Some(""), PROTOCOL_VERSION, chosen(None, Some("solo-gemini"))),
+            (Some("pre-v2-build"), 1, chosen(Some("antigravity/gemini-4-neon"), Some("solo-gemini")))] {
+            let host = FakeHost::start_with_protocol(build, true, version);
+            let client = host.client();
+            let preflight = client.preflight_launch(protocol::PROGRAM_GENTLE_SHELL, &options).unwrap_err();
+            assert!(matches!(preflight.code.as_str(), "host_stale" | "host_outdated"), "{build:?} {version} {options:?}: {preflight:?}");
+            let err = client.spawn_launch(protocol::PROGRAM_GENTLE_SHELL, "C:\\w", None, None, &options, 80, 24).unwrap_err();
+            assert!(matches!(err.code.as_str(), "host_stale" | "host_outdated"), "{build:?} {version} {options:?}: {err:?}");
+            assert!(!host.ops().iter().any(|op| op == "spawn_launch" || op == "shutdown"), "ops: {:?}", host.ops());
         }
     }
 
@@ -1133,12 +1178,13 @@ mod tests {
 
     #[test]
     fn preflight_launch_detects_busy_stale_host_before_creating_worktrees_without_sending_shutdown() {
-        let host = FakeHost::start(Some("another-build"), true);
+        let host = FakeHost::start(None, true);
         let gs_profile = chosen(None, Some("codex-only"));
         let err = host.client().preflight_launch(protocol::PROGRAM_GENTLE_SHELL, &gs_profile).unwrap_err();
         assert_eq!(err, TermError::host_stale());
         // Read-only check: must never send shutdown or spawn_launch.
-        assert!(!host.ops().iter().any(|op| op == "shutdown" || op == "spawn_launch"), "ops: {:?}", host.ops());
+        assert!(!host.ops().iter().any(|op| op == "shutdown"), "ops: {:?}", host.ops());
+        assert!(!host.ops().iter().any(|op| op == "spawn_launch"), "ops: {:?}", host.ops());
         // Programs that take model on argv (like claude/codex) or plain Gentle Shell without profile/model pass preflight.
         assert!(host.client().preflight_launch("claude", &chosen(Some("claude-opus-5-5"), None)).is_ok());
         assert!(host.client().preflight_launch(protocol::PROGRAM_GENTLE_SHELL, &protocol::LaunchOptions::default()).is_ok());
@@ -1146,6 +1192,65 @@ mod tests {
         for _ in 0..8 {
             assert_eq!(host.client().preflight_launch(protocol::PROGRAM_GENTLE_SHELL, &gs_profile).unwrap_err(), TermError::host_stale());
         }
+    }
+
+    #[test]
+    fn busy_prechange_v2_host_uses_live_connection_and_receives_exact_model_effort_and_profile() {
+        for options in [protocol::LaunchOptions { profile: Some("solo-gemini".into()), ..Default::default() },
+            protocol::LaunchOptions { effort: Some("high".into()), ..Default::default() },
+            protocol::LaunchOptions { model: Some("antigravity/gemini-4-neon".into()), effort: Some("high".into()), ..Default::default() },
+            protocol::LaunchOptions { model: Some("antigravity/gemini-4-neon".into()), effort: Some("medium".into()), profile: Some("solo-gemini".into()), ..Default::default() }] {
+            let host = FakeHost::start(Some("pre-change-v2-build"), true);
+            let client = host.client();
+            client.list().unwrap(); // Keep the live host connection through preflight and the launch.
+            assert!(client.preflight_launch(protocol::PROGRAM_GENTLE_SHELL, &options).is_ok());
+            let started = client.spawn_launch(protocol::PROGRAM_GENTLE_SHELL, "C:\\w", None, None, &options, 80, 24).unwrap();
+            assert_eq!(started.id, "fake-1");
+            assert!(!host.ops().iter().any(|op| op == "shutdown"), "the compatible busy host remains untouched");
+            assert_eq!(host.ops(), ["hello", "list", "spawn_launch"], "the launch uses the connection retained through preflight");
+            let launch = host.requests().into_iter().find(|r| r["op"] == "spawn_launch").unwrap();
+            assert_eq!(launch["program"], protocol::PROGRAM_GENTLE_SHELL);
+            assert_eq!(launch["cwd"], "C:\\w");
+            assert_eq!(launch.get("model").and_then(Value::as_str), options.model.as_deref());
+            assert_eq!(launch.get("effort").and_then(Value::as_str), options.effort.as_deref());
+            assert_eq!(launch.get("profile").and_then(Value::as_str), options.profile.as_deref());
+        }
+    }
+
+    #[test]
+    fn shared_cargo_retry_sends_one_gentle_launch_without_losing_choices_or_live_sessions() {
+        use crate::assistant::actions::{launch, Terminals};
+        struct Link(TerminalClient);
+        impl Terminals for Link {
+            fn list(&self) -> Result<Vec<SessionInfo>, TermError> { self.0.list() }
+            fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { unreachable!() }
+            fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { unreachable!() }
+            fn kill(&self, _: &str) -> Result<(), TermError> { unreachable!() }
+            fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { unreachable!() }
+            fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { panic!("lost launch options") }
+            fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &protocol::LaunchOptions) -> Result<String, TermError> {
+                self.0.spawn_launch(program, cwd, Some(title), None, options, 120, 30).map(|s| s.id)
+            }
+        }
+        let host = FakeHost::start(Some("pre-change-v2-build"), true);
+        let link = Link(host.client());
+        let mut options = chosen(Some("antigravity/gemini-4-neon"), Some("solo-gemini"));
+        options.effort = Some("high".into());
+        options.shared_cargo_target = true;
+        let program = protocol::PROGRAM_GENTLE_SHELL;
+        link.0.preflight_launch(program, &options).unwrap();
+        let previous = link.list().unwrap();
+        let (id, without_shared_cargo) = launch::start_noted(&link, program, "C:\\w", "test", &options).unwrap();
+        assert!(without_shared_cargo && id == "fake-1");
+        assert!(link.list().unwrap().iter().any(|s| s.alive && s.id == previous[0].id));
+        let requests = host.requests();
+        let launches: Vec<_> = requests.iter().filter(|r| r["op"] == "spawn_launch").collect();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0]["profile"], "solo-gemini");
+        assert_eq!(launches[0]["model"], "antigravity/gemini-4-neon");
+        assert_eq!(launches[0]["effort"], "high");
+        assert!(launches[0].get("sharedCargoTarget").is_none());
+        assert!(!host.ops().iter().any(|op| op == "shutdown" || op == "kill"));
     }
 
     #[test]

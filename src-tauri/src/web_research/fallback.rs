@@ -152,8 +152,12 @@ fn tavily(value: &Value, key: &str) -> Result<(String, Vec<(String, String)>), S
     if value.get("error").is_some() { return Err(FAILURE.into()); }
     let found = rows(value.get("results").ok_or(FAILURE)?, key);
     let sources = found.iter().map(|(title, url, _)| (title.clone(), url.clone())).collect();
-    let summary = value.get("answer").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
-        .map(str::to_owned).unwrap_or_else(|| summary_from_rows(&found));
+    // The service's overview is not a substitute for independent passages from the sources.
+    let passages = summary_from_rows(&found);
+    let summary = match value.get("answer").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        Some(overview) => format!("{overview}\n{passages}"),
+        None => passages,
+    };
     if summary.contains(key) { return Err(FAILURE.into()); }
     Ok((summary, sources))
 }
@@ -237,7 +241,7 @@ mod tests {
             assert_eq!(query, "tema público"); assert_eq!(key, Some("synthetic-key"));
             Ok((200, payload.to_string().into_bytes()))
         }).unwrap();
-        assert_eq!(answer.summary, "Dato verificado.");
+        assert!(answer.summary.contains("Dato verificado.") && answer.summary.contains("Detalle relevante."));
         assert_eq!(answer.sources.len(), 1);
         assert_eq!(answer.sources[0].url, "https://example.org/report");
     }

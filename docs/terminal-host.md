@@ -97,6 +97,10 @@ Una terminal externa puede aparecer en la observación de [adaptadores](adapters
 
 ## Ciclo de vida y recuperación
 
+**Gentle Shell conserva el perfil, el modelo y el esfuerzo elegidos** aunque haya terminales abiertas en otra compilación. Aether comprueba que el host autenticado use el protocolo v2 e informe su compilación. Envía las opciones por esa misma conexión, sin reiniciar el host ni reenviar el inicio si se desconecta. Si el host está ocupado y no acredita compatibilidad, no inicia la sesión ni cierra las existentes.
+
+OpenCode y los modos de permisos siguen exigiendo la compilación actual. Si no se puede compartir el directorio de Cargo, Aether puede reintentar sin compartirlo, con las mismas opciones de Gentle Shell.
+
 El host publica información de conexión local bajo el directorio de datos de terminales, negocia `PROTOCOL_VERSION` y conserva la lista de sesiones. El cliente normal crea o conecta al host; un cliente de solo vista (`existing`) nunca inicia un reemplazo. Al desconectarse un cliente, el host y las sesiones siguen activos. Cuando no quedan procesos vivos ni clientes conectados, el host termina después de su intervalo de inactividad.
 
 Si un cliente nuevo encuentra un host de protocolo distinto:

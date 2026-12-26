@@ -13,7 +13,7 @@ fn aether_confirmation_token_has_no_deadline_but_regular_tokens_keep_the_ttl() {
     let mem = memory();
     let ctx = AutoContext { settings: AutonomySettings::default(), memory: Some(&mem), only_sessions: None, waiting: &[], roots: &[], launch_folders: &[], confirm_only: true };
     let reg = Registry::new();
-    let Issued::Pending(asked) = reg.issue_with_no_deadline(&raw("term_write", "t-launch-1", "hola"), &w, &[], &ctx, NOW).unwrap() else { panic!("expected confirmation") };
+    let Issued::Pending(asked) = reg.issue_in_context(&raw("term_write", "t-launch-1", "hola"), &w, &[], &ctx, NOW, Some(&|_| true)).unwrap() else { panic!("expected confirmation") };
     assert_eq!(asked.expires_at, NO_DEADLINE);
     assert!(reg.execute(&asked.token, &asked.proposal, &w, Some(&mem), NOW + TOKEN_TTL_MS + 1).is_ok());
 }
@@ -513,6 +513,29 @@ fn only_the_terminals_the_context_listed_can_be_targeted() {
     let reg = Registry::new();
     assert!(reg.issue(&raw("term_write", "t-s11", "hola"), &w, &[], NOW).is_ok());
     assert_eq!(reg.issue(&raw("term_write", "t-s12", "hola"), &w, &[], NOW).unwrap_err().code, "action_invalid", "listed 12, so the 13th is not offered");
+}
+
+#[test]
+fn chat_can_confirm_a_message_to_a_live_agent_beyond_the_desktop_window() {
+    let w = Fake::default();
+    *w.sessions.lock().unwrap() = (0..14).map(|i| session(&format!("s{i}"), "gentle-shell", Some(&format!("owner-{i}")), i, true)).collect();
+    let reg = Registry::new();
+    let mem = memory();
+    let ctx = switches_on(&mem, &[], false);
+    let visible = |s: &SessionInfo| s.id != "s12";
+    let propose = |action, target| reg.issue_in_context(&raw(action, target, "pasa los tests"), &w, &[], &ctx, NOW, Some(&visible));
+    assert!(propose(ACTION_WRITE, "t-s12").is_err(), "internal recipient");
+    assert!(propose(ACTION_KILL, "t-s13").is_err(), "no expansion of kill scope");
+    let Issued::Pending(ask) = propose(ACTION_WRITE, "t-s13").unwrap() else { panic!("must ask even with auto_message") };
+    assert!(w.log().is_empty());
+    w.sessions.lock().unwrap()[0].alive = false;
+    assert!(propose(ACTION_WRITE, "t-s0").is_err(), "closed in this turn");
+    let result = reg.execute(&ask.token, &ask.proposal, &w, Some(&mem), NOW + 1).unwrap();
+    assert_eq!(result.status, "ok");
+    assert_eq!(w.log(), [r#"write s13 "pasa los tests" owner-13/None"#, r#"write s13 "\r" owner-13/None"#]);
+    let audit = mem.audit_list(10);
+    assert_eq!(audit.len(), 1);
+    assert!(audit[0].approved_by_user && audit[0].execution_status == "ok");
 }
 
 #[test]
