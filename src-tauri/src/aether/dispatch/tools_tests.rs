@@ -276,7 +276,7 @@ fn launch_selection_requires_choice_and_then_a_separate_approval() {
 }
 
 #[test]
-fn a_safe_explicit_mission_model_is_one_tui_confirmation_and_can_still_be_changed() {
+fn a_safe_explicit_mission_model_opens_the_picker_before_its_tui_confirmation() {
     let (tx, rx) = std::sync::mpsc::channel();
     let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });
     r.aether.enable_launch_selection();
@@ -288,7 +288,7 @@ fn a_safe_explicit_mission_model_is_one_tui_confirmation_and_can_still_be_change
         "repo": r.repo(), "program": "opencode", "model": model, "slug": "sensors", "instruction": {"objective": task},
     })), DONE.into()]);
     let request = format!("Lanza un agente de OpenCode con el modelo {model} en este repositorio, en una rama aislada, para que {task}. Solo lectura: no cambies archivos.");
-    crate::tui::test_safe_launch_preview(r.aether.clone(), rx, &request, task, model);
+    crate::tui::test_launch_picker_before_confirmation(r.aether.clone(), rx, &request, task, model);
     assert!(r.host.spawned.lock().unwrap().is_empty(), "the preview cannot spawn an agent");
     assert!(!r.t.root.join("proj-worktrees").exists(), "the preview cannot create an isolated worktree");
     assert!(r.host.launches.lock().unwrap().is_empty(), "no launch before the one confirmation");

@@ -3609,7 +3609,7 @@ where
 #[path = "tui/launch_model/tests.rs"]
 mod launch_model_tests;
 #[cfg(test)]
-pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_gentle_launch_handoff, test_launch_handoff, test_launch_picker_outlives_deadline, test_safe_launch_preview};
+pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_gentle_launch_handoff, test_launch_handoff, test_launch_picker_before_confirmation, test_launch_picker_outlives_deadline};
 
 fn terminal_keys_allowed(state: &State, attached_focused: bool, global_key: bool) -> bool {
     attached_focused && state.modal.is_none() && !global_key
@@ -3652,7 +3652,6 @@ if let Some(open) = picker.launch_id() { panel.hold_launch_selection(open); }
         }
     } else if room && state.modal.is_none() && state.secret.is_none() && !panel.busy() {
         if let Some(selection) = selection {
-            if panel.preview_preselected_launch(&selection.id) { return true; }
             *picker = Picker::for_launch(selection);
             state.modal = Some(Modal::Provider);
             return true;

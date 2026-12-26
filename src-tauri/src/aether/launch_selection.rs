@@ -79,7 +79,7 @@ pub(crate) struct Approval {
 }
 
 impl Approval {
-    /// The exact TUI picker prompt superseded by an automatic preview, if it was an ordinary safe launch.
+    /// The selection the user can revisit from a TUI confirmation.
     pub(crate) fn superseded_choice(&self) -> Option<&'static str> {
         let selection = self.selection.as_deref()?;
         (selection.danger.is_empty() && selection.view.note.is_none()).then(|| selection.view.choose_text())
@@ -196,7 +196,6 @@ pub(super) struct Selection {
     request: Request,
     pub danger: Vec<String>,
     pub expires_at: u64,
-    manual: bool,
 }
 
 impl View {
@@ -287,7 +286,7 @@ impl Aether {
             // A refusal, so the answer names the launch that did not happen (`unrun_note`).
             return ToolOutcome::Result(format!("refused: {STALE}"));
         }
-        let old = slot.replace(Pending::Selection(Box::new(Selection { backlog_id: id.clone(), view, catalog, catalogs, request, danger, expires_at: crate::assistant::actions::NO_DEADLINE, manual: false })));
+        let old = slot.replace(Pending::Selection(Box::new(Selection { backlog_id: id.clone(), view, catalog, catalogs, request, danger, expires_at: crate::assistant::actions::NO_DEADLINE })));
         drop(slot);
         if let Some(token) = old.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
         if let Some(old) = &old {
@@ -421,18 +420,6 @@ impl Aether {
         }
     }
 
-    /// Form the existing full confirmation card for a safe, idle TUI launch; never executes it.
-    pub(crate) fn preview_preselected_launch(&self, id: &str) -> bool {
-        if self.accepting_batch.load(Ordering::SeqCst) || self.plan_mode() { return false; }
-        let _turn = match self.turn.try_lock() { Ok(turn) => turn, Err(_) => return false };
-        let safe = match self.pending.lock().unwrap().as_ref() {
-            Some(Pending::Selection(s)) => s.view.id == id && !s.manual && s.danger.is_empty() && s.view.gentle.is_none()
-                && s.view.note.is_none() && (s.view.preferred.is_some() || s.view.recommended.is_some() || s.view.program == PROGRAM_OPENCODE),
-            _ => false,
-        };
-        safe && self.choose_preselected_for_preview().is_some()
-    }
-
     /// Restore the exact validated picker behind an unapproved preview card.
     pub(crate) fn reopen_launch_selection(&self, id: &str) -> bool {
         if self.accepting_batch.load(Ordering::SeqCst) || self.plan_mode() { return false; }
@@ -443,7 +430,6 @@ impl Aether {
         let Some(mut selection) = approval.selection.as_ref().map(|s| (**s).clone()) else { return false; };
         let token = pending.action_token().map(str::to_owned);
         selection.view.id = uuid::Uuid::new_v4().to_string();
-        selection.manual = true;
         *slot = Some(Pending::Selection(Box::new(selection)));
         drop(slot);
         if let Some(token) = token { self.assistant.reject_action(&token); }
@@ -471,14 +457,6 @@ impl Aether {
     /// task; OpenCode goes on without a model. It is only the choice: the launch still waits for the yes to its card.
     /// `None`: nothing is marked, or it is no longer on offer, so the user chooses.
     pub(super) fn choose_preselected(&self) -> Option<Chosen> {
-        self.choose_preselected_with_selection(false)
-    }
-
-    fn choose_preselected_for_preview(&self) -> Option<Chosen> {
-        self.choose_preselected_with_selection(true)
-    }
-
-    fn choose_preselected_with_selection(&self, retain_selection: bool) -> Option<Chosen> {
         let view = match self.pending.lock().unwrap().as_ref()? { Pending::Selection(s) => s.view.clone(), _ => return None };
         let nothing = launch::Recommended::default();
         let advised = view.gentle.as_ref().map_or(&nothing, |g| &g.recommended);
@@ -492,7 +470,7 @@ impl Aether {
         let asked = view.gentle.as_ref().map(|g| &g.asked);
         let effort = asked.and_then(|a| a.effort.clone()).or_else(|| advised.effort.clone());
         let profile = asked.and_then(|a| a.profile.clone()).or_else(|| advised.profile.clone());
-        self.choose_launch_held_with_selection(&view.id, None, &model, effort.as_deref(), profile.as_deref(), retain_selection).ok()
+        self.choose_launch_held(&view.id, None, &model, effort.as_deref(), profile.as_deref()).ok()
     }
 
     /// The model alone: the effort and the profile stay the request's own.
@@ -512,7 +490,7 @@ impl Aether {
     /// its model is validated against that agent's catalog, and what the request chose for the first one is dropped.
     pub(crate) fn choose_launch_for(&self, id: &str, program: Option<&str>, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<Chosen, String> {
         let _turn = self.turn.try_lock().map_err(|_| "AETHER sigue ocupado. Inténtalo de nuevo.".to_owned())?;
-        self.choose_launch_held(id, program, model, effort, profile)
+        self.choose_launch_held_with_selection(id, program, model, effort, profile, true)
     }
 
     /// `choose_launch_for`, for a caller that already holds the turn.

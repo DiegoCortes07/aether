@@ -805,9 +805,8 @@ impl Picker {
             let place = view.places.iter().find(|(model, _)| *model == id).map(|(_, place)| *place);
             ModelRow { place, ..ModelRow::launched(engine, brand, &id, recommended == Some(id.as_str())) }
         }).collect();
-        // OpenCode only highlights a model when requested; other agents still start on the recommendation or first row.
-        let fallback = if opencode { None } else { recommended };
-        let cursor = [view.preferred.as_deref(), fallback].into_iter().flatten().find_map(|p| rows.iter().position(|r| r.name == p)).unwrap_or(0);
+        // Keep "Sin elegir modelo" available, but start on a valid recommendation when one exists.
+        let cursor = [view.preferred.as_deref(), recommended].into_iter().flatten().find_map(|p| rows.iter().position(|r| r.name == p)).unwrap_or(0);
         let notice = if !view.catalog_available {
             Some("Catálogo no disponible para este agente.")
         } else if !has_models {
