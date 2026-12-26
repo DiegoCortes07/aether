@@ -52,6 +52,40 @@ fn selector_words(lower: &str) -> (Vec<&str>, Vec<bool>) {
     (words, excluded)
 }
 
+/// A negative selector must not fall through to automatic sharing. Use the same scope
+/// for negation as explicit recall (including intervening words and wrapped lines).
+/// "Sin dorado" changes the design, whereas "sin adjuntar el historial" limits the handoff.
+fn excludes_sharing(lower: &str) -> bool {
+    // An implicit exchange is all-or-nothing: we cannot omit individual details from it.
+    // Apply the same limits to the original brief, its approval and subsequent refinements.
+    if ["no incluy", "sin historial", "no uses", "no compart", "don't include", "without history"]
+        .iter().any(|phrase| lower.contains(phrase)) { return true; }
+    let (words, excluded) = selector_words(lower);
+    words.iter().enumerate().any(|(i, &word)| {
+        if !excluded[i] { return false; }
+        let before = &words[i.saturating_sub(3)..i];
+        match word {
+            "omite" | "ignora" | "excluye" | "omit" | "ignore" | "exclude" => true,
+            "historial" | "conversación" | "conversacion" | "contexto" | "anterior" | "anteriores"
+            | "mensaje" | "mensajes" | "hablado" | "hablamos" | "history" | "conversation" | "context"
+            | "message" | "messages" | "discussed" => true,
+            // "Sin tus dos últimas respuestas" is a limit, "no solo ... en sus respuestas" isn't.
+            "respuesta" | "respuestas" | "propuesta" | "propuestas" | "reply" | "replies" | "answers"
+            | "proposals" => before.iter().any(|w| matches!(*w,
+                "tu" | "tus" | "última" | "últimas" | "ultima" | "ultimas" | "your" | "previous" | "last"
+            )),
+            "adjuntes" | "envíes" | "envies" | "reenvíes" | "reenvies" | "pases" | "incluyas" | "copies"
+            | "mandes" | "compartas" | "transmitas" | "reveles" => true,
+            // Infinitives also label controls: "menos bordes, botones para copiar y enviar".
+            "adjuntar" | "enviar" | "reenviar" | "pasarle" | "pasar" | "incluir" | "copiar" | "mandar"
+            | "compartir" | "transmitir" | "revelar" | "include" | "attach" | "attaching" | "share"
+            | "sharing" | "forward" | "forwarding" | "send" | "sending" | "disclose" | "disclosing" =>
+                matches!(before.last().copied(), Some("sin" | "no" | "nunca" | "without" | "not" | "never" | "t")),
+            _ => false,
+        }
+    })
+}
+
 impl Range {
     pub(in crate::aether) fn parse(user: &str) -> Option<Self> {
         let lower = user.to_lowercase().replace('ú', "u");
@@ -157,14 +191,13 @@ impl Range {
         };
         // A plain "sí" may instead be answering a live confirmation. Never reinterpret it.
         if !continuation(&lower) && !(accepts(&lower) && lower.split_whitespace().count() > 3) { return None; }
-        if ["no incluy", "sin historial", "no uses", "omite ", "ignora ", "no compart", "don't include", "without history"]
-            .iter().any(|phrase| lower.contains(phrase)) { return None; }
+        if excludes_sharing(&lower) { return None; }
 
         let mut answers = 0;
         let mut reply = lower;
         let mut selected = None;
         // Only a contiguous series of refinements. Stop at a new task or a rejection.
-        for turn in recent.iter().rev().take(16) {
+        for (index, turn) in recent.iter().enumerate().rev().take(16) {
             match turn.role.as_str() {
                 "user" => {
                     reply = turn.text.trim().to_lowercase();
@@ -176,7 +209,7 @@ impl Range {
                         || turn.text.contains("┌─") || turn.text.contains("╭─")
                         || turn.text.lines().any(|line| line.starts_with("## "));
                     if accepts(&reply) && proposal {
-                        selected = Some(Self::ApprovedExchange(answers));
+                        selected = Some((index, answers));
                     } else if selected.is_some() {
                         break;
                     }
@@ -185,7 +218,14 @@ impl Range {
                 _ => return None,
             }
         }
-        selected
+        let (proposal, count) = selected?;
+        // ApprovedExchange may include the brief immediately before the proposal. A limit
+        // there or in a later user correction still applies even when the latest turn is short.
+        let exchange = &recent[proposal.saturating_sub(1)..];
+        if exchange.iter().any(|turn| turn.role == "user" && excludes_sharing(&turn.text.to_lowercase())) {
+            return None;
+        }
+        Some(Self::ApprovedExchange(count))
     }
 
     fn count(self) -> Option<usize> {
@@ -441,6 +481,44 @@ mod tests {
         for history in [vec![proposal()], vec![proposal(), row("user", "No")],
             vec![proposal(), row("user", "Sí"), row("user", "Otra tarea")]] {
             assert!(Range::approved_followup("no solo texto!", &history).is_none());
+        }
+    }
+
+    #[test]
+    fn refinements_respect_limits_on_sharing_the_request_or_its_approval() {
+        let row = |role: &str, text: &str| crate::persistence::AetherTurn {
+            id: 1, ts: 1, role: role.into(), text: text.into(),
+        };
+        let exchange = |brief: &str, approval: &str| [
+            row("user", brief), row("aether", "Propuesta: una estrella lavanda."),
+            row("user", approval), row("aether", "Entendido."),
+        ];
+        let accepted = exchange("Rediseña el chat.", "Sí");
+        for request in [
+            "Añade una estrella, pero no adjuntes el historial.",
+            "Mantén los colores, sin enviar al agente mis mensajes.",
+            "Añade la tabla. No reenvíes\nlo anterior.",
+            "Mantén el diseño sin tus dos últimas respuestas.",
+            "Mantén el diseño, pero no todo lo que hablamos.",
+            "Add the chart, but don't share the conversation.",
+            "Keep the mockup without attaching earlier messages.",
+        ] {
+            assert!(Range::parse(request).is_none(), "{request}");
+            assert!(Range::approved_followup(request, &accepted).is_none(), "{request}");
+        }
+        for restricted in [
+            exchange("Rediseña el chat. No compartas este mensaje.", "Sí"),
+            exchange("Rediseña el chat.", "Sí, pero sin adjuntar la conversación."),
+            exchange("Fondo #0D0F14, Aether #B4A0FF.", "Sí, pero omite los colores al delegar."),
+        ] {
+            assert!(Range::approved_followup("Añade una estrella.", &restricted).is_none());
+        }
+        for request in [
+            "no solo texto!", "Añade una estrella sin dorado.", "Mantén la negrita, no la pelota.",
+            "Añade menos bordes, botones para copiar y enviar.",
+            "No solo texto, también botones para copiar y enviar.",
+        ] {
+            assert!(matches!(Range::approved_followup(request, &accepted), Some(Range::ApprovedExchange(2))), "{request}");
         }
     }
 

@@ -2473,13 +2473,16 @@ fn universal_history_exclusions_do_not_attach_the_chat_to_a_mission() {
         "No adjuntes nada de mis últimos dos mensajes. Crea una misión para revisar README.md.",
         "Crea una misión para revisar README.md. No le pases\nmis últimos dos mensajes.",
         "Crea una misión para revisar README.md con todo el historial excepto mi mensaje anterior.",
+        "Añade la revisión de README.md, pero no adjuntes el historial.",
+        "Añade la revisión de README.md. No le pases\nmis últimos dos mensajes.",
     ] {
         let r = rig();
         r.aether.bind_conversation("exclude");
         *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
         for (i, (role, text)) in [
-            ("user", "BORRADOR-ANTERIOR"), ("aether", "RESPUESTA-ANTERIOR"),
-            ("user", "CORRECCION-ANTERIOR"), ("aether", "RESPUESTA-FINAL"),
+            // Even when the conversation would qualify for an implicit approved exchange.
+            ("user", "BORRADOR-ANTERIOR"), ("aether", "Propuesta: RESPUESTA-ANTERIOR"),
+            ("user", "Sí, CORRECCION-ANTERIOR"), ("aether", "RESPUESTA-FINAL"),
         ].iter().enumerate() {
             r.memory.conversation_add_turn("exclude", role, text, 1 + i as u64).unwrap();
         }
