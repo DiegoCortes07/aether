@@ -2886,7 +2886,9 @@ fn a_new_project_is_created_after_the_users_yes_and_left_in_the_log() {
 fn with_that_switch_on_a_project_inside_a_root_is_created_alone_and_the_model_hears_it() {
     let on = AutonomySettings { enabled: true, auto_create: true, ..Default::default() };
     let b = build(vec![call("create_project", r#"{"name":"blog"}"#), DONE.into()], on);
-    assert_eq!(b.aether.say("crea blog").unwrap().reply, "Listo.");
+    // Created alone, and the reply ends with the offer to prepare the new project for Cloud.
+    let reply = b.aether.say("crea blog").unwrap().reply;
+    assert!(reply.starts_with("Listo.\n\nFalta .aether/cloud.json en ") && reply.ends_with("No se activará Cloud."), "{reply}");
     assert!(b.root.join("blog/README.md").exists());
     assert!(b.seq.prompts.lock().unwrap()[1].contains("create_project -> done: Creé el proyecto en "));
     assert!(b.memory.audit_list(10).iter().any(|e| e.action_kind == "aether_create_project" && e.execution_status == "auto_ok" && !e.approved_by_user));

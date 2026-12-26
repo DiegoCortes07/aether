@@ -81,7 +81,9 @@ fn a_project_override_decides_whether_a_project_is_created_alone() {
     // Master switch on, global auto_create off, dev override for the root: created alone.
     let b = build(vec![create("blog"), DONE.into()], AutonomySettings { enabled: true, ..none() });
     set_project(&b.memory, &b.root.to_string_lossy(), Preset::Dev.flags());
-    assert_eq!(b.aether.say("crea blog").unwrap().reply, "Listo.");
+    // Created alone, and the reply ends with the offer to prepare the new project for Cloud.
+    let reply = b.aether.say("crea blog").unwrap().reply;
+    assert!(reply.starts_with("Listo.\n\nFalta .aether/cloud.json en ") && reply.ends_with("No se activará Cloud."), "{reply}");
     assert!(b.root.join("blog/README.md").exists());
 }
 
