@@ -237,7 +237,7 @@ fn each_provider_wears_its_icon_and_its_name_in_the_colour_of_its_brand() {
         ("claude", Color::Rgb(244, 140, 95)),
         ("openai", Color::Rgb(66, 214, 166)),
         ("deepseek", Color::Rgb(77, 107, 254)),
-        ("agy", Color::Rgb(188, 150, 255)),
+        ("agy", Color::Rgb(187, 150, 255)),
     ];
     for (i, (label, color)) in brand.into_iter().enumerate() {
         let y = area.y + 2 + i as u16;

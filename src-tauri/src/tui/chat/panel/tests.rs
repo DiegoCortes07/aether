@@ -2000,14 +2000,14 @@ fn theme_alone_lists_the_themes_marking_the_one_in_use_and_a_name_applies_it() {
     let (fake, _, mut panel) = fixture(vec![], false);
     assert_eq!(theme::active_theme(), "constelación");
     panel.run_command("theme");
-    assert_eq!(panel.note(), Some("Temas: constelación (actual), alto-contraste, claro. Cambia con /theme <nombre>."));
+    assert_eq!(panel.note(), Some("Temas: constelación (actual), alto-contraste, claro, nebulosa, medianoche, eclipse, aurora, marte, cobalto, selene, alba. Cambia con /theme <nombre>."));
     // Written however: case, accents and blanks do not matter (`theme::set_theme`). The tests have no settings folder,
     // so the choice applies to this session only, and the note says so.
     panel.run_command("theme Alto Contraste");
     assert_eq!(theme::active_theme(), "alto-contraste");
     assert_eq!(panel.note(), Some(theme::Applied { name: "alto-contraste", saved: false }.sentence().as_str()));
     panel.run_command("theme");
-    assert_eq!(panel.note(), Some("Temas: constelación, alto-contraste (actual), claro. Cambia con /theme <nombre>."));
+    assert_eq!(panel.note(), Some("Temas: constelación, alto-contraste (actual), claro, nebulosa, medianoche, eclipse, aurora, marte, cobalto, selene, alba. Cambia con /theme <nombre>."));
     assert!(fake.said.lock().unwrap().is_empty(), "nothing reaches the model");
 }
 
@@ -2042,7 +2042,7 @@ fn theme_with_a_name_no_theme_has_changes_nothing_and_lists_the_valid_ones() {
     let (_, _, mut panel) = fixture(vec![], false);
     panel.run_command("theme claro");
     panel.run_command("theme rosa");
-    assert_eq!(panel.note(), Some("No hay ningún tema «rosa». Temas: constelación, alto-contraste, claro."));
+    assert_eq!(panel.note(), Some("No hay ningún tema «rosa». Temas: constelación, alto-contraste, claro, nebulosa, medianoche, eclipse, aurora, marte, cobalto, selene, alba."));
     assert_eq!(theme::active_theme(), "claro", "the theme in use stays");
 }
 
@@ -5431,4 +5431,33 @@ fn live_dispatch_long_wait_progress_starts_at_fifteen_seconds_and_names_engine_a
     assert_eq!(super::long_wait_progress(Duration::from_secs(14), Some("OpenCode · DeepSeek"), None), None);
     assert_eq!(super::long_wait_progress(Duration::from_secs(15), Some("OpenCode · DeepSeek"), Some("dispatch_mission")), Some("OpenCode · DeepSeek · dispatch_mission".into()));
     assert_eq!(super::long_wait_progress(Duration::from_secs(16), None, None), Some("Aether · esperando respuesta".into()));
+}
+
+/// Another design lays the same conversation out again: the kept rows are for the one they were laid out for.
+#[test]
+fn the_kept_rows_of_the_conversation_follow_the_design() {
+    use crate::tui::interface::{self, Interface};
+    let mut panel = Panel::no_session();
+    panel.log.push(Entry::User("hola".into()));
+    let rows = |design: Interface| {
+        interface::set(design);
+        let rows: Vec<String> = panel.rendered_rows().iter().map(|line| line.to_string()).collect();
+        interface::set(Interface::Classic);
+        rows
+    };
+    let orbit = rows(Interface::Orbit);
+    let horizon = rows(Interface::Horizon);
+    assert_ne!(orbit, horizon);
+    assert!(horizon.iter().any(|row| row.starts_with(" ❯ hola")), "{horizon:#?}");
+    assert_eq!(rows(Interface::Orbit), orbit);
+}
+
+/// What the light of Horizonte follows: nothing at rest, and the steps behind of the plan in course.
+#[test]
+fn the_steps_of_the_plan_are_told_only_while_it_runs() {
+    let mut panel = Panel::no_session();
+    assert_eq!(panel.plan_steps(), None);
+    panel.integration_progress = Some(Vec::new());
+    assert_eq!(panel.plan_steps(), None, "no steps, no plan");
+    assert!(panel.mission_stages().is_empty());
 }

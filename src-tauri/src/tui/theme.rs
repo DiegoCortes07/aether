@@ -31,8 +31,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::{Block, BorderType};
 
+mod palettes;
 #[cfg(test)]
 mod tests;
+
+use palettes::{Palette, BRANDS, LIGHT, PALETTES};
+pub(super) use palettes::Tones;
 
 /// Mascot and brand colour of one agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,34 +88,40 @@ const GENTLE_SHELL: &str = "gentle-shell";
 /// The identity of an agent or provider key; anything unknown is the cyan diamond.
 pub(super) fn identity(key: &str) -> Identity {
     let (icon, color) = match key {
-        GENTLE_SHELL => ("❀", Color::Rgb(255, 46, 136)),
-        "claude" => ("✻", Color::Rgb(244, 140, 95)),
-        "agy" | "gemini" => ("✦", Color::Rgb(188, 150, 255)),
-        "codex" | "openai" => ("⬡", Color::Rgb(66, 214, 166)),
-        "deepseek" => ("◈", Color::Rgb(77, 107, 254)),
-        "opencode" | "opencode-go" => ("ϟ", Color::Rgb(122, 166, 255)),
+        "claude" => ("✻", BRANDS[0]),
+        "codex" | "openai" => ("⬡", BRANDS[1]),
+        GENTLE_SHELL => ("❀", BRANDS[2]),
+        "agy" | "gemini" => ("✦", BRANDS[AGY]),
+        "opencode" | "opencode-go" => ("ϟ", BRANDS[4]),
+        "deepseek" => ("◈", BRANDS[5]),
         _ => ("◇", Color::Cyan),
     };
     Identity { icon, color }
 }
+
+/// Where Antigravity is in `BRANDS`. Its violet is one step away from `FOCUS`, so a palette can tell the agent from the
+/// halo; the ones that keep the brands draw both alike, as always.
+const AGY: usize = 3;
 
 fn is_gentle_shell(source: Option<&str>) -> bool {
     source == Some(GENTLE_SHELL)
 }
 
 /// The colour of `key` for what is said in it (a name, a title, a button): the one of its `identity`, or on a light theme
-/// a deep one of the same hue, since the bright ones do not read on near-white. Antigravity's is in the palette already.
+/// a deep one of the same hue, since the bright ones do not read on near-white. Antigravity's is in the palette already,
+/// and a palette that dresses the agents (`dressed_brand`) has colours for them that read as words.
 pub(super) fn identity_ink(key: &str) -> Color {
     let own = identity(key).color;
-    if PALETTES[active()].name != LIGHT { return own; }
-    match key {
-        GENTLE_SHELL => Color::Rgb(186, 16, 92),
-        "claude" => Color::Rgb(168, 66, 20),
-        "codex" | "openai" => Color::Rgb(0, 104, 76),
-        "deepseek" => Color::Rgb(52, 78, 214),
-        "opencode" | "opencode-go" => Color::Rgb(30, 86, 190),
-        _ => own,
-    }
+    let palette = &PALETTES[active()];
+    if palette.name != LIGHT { return own; }
+    BRANDS.iter().position(|brand| *brand == own).filter(|at| *at != AGY).map_or(own, |at| palette.tones.agents[at])
+}
+
+/// The colour of `key` in the theme in use, final: what a scene (`tones`) paints an agent with.
+pub(super) fn agent_tone(key: &str) -> Color {
+    let own = identity(key).color;
+    let tones = tones();
+    BRANDS.iter().position(|brand| *brand == own).map_or(tones.accent, |at| tones.agents[at])
 }
 
 /// The identity of a session: its source when that is Gentle Shell, else its agent.
@@ -245,9 +255,14 @@ pub(super) fn divider() -> Span<'static> {
 // by the loop's `draw`). A colour of `SOURCE` becomes the palette's colour at the same index. A colour drawn as a mix of
 // two of them (`tint` under every pill, `mix` in the chat, the picker's shadow, the quota bars) becomes the same mix of
 // their colours in the palette (`derived`), so a pill on the light theme is a light tint, not a dark one. Any other colour
-// is kept: the agents' brand colours, the figure's sprites, and, inside an attached terminal's pane, the program's own
-// colours (there only the table's exact colours change, which are the pane's defaults). The default palette changes
-// nothing and costs nothing.
+// is kept: the figure's sprites and, inside an attached terminal's pane, the program's own colours (there only the table's
+// exact colours change, which are the pane's defaults). The agents' brand colours are kept by the terminal's own three
+// themes and have a colour of their own in the others (`dressed_brand`). The default palette changes nothing and costs
+// nothing.
+//
+// The scenes of the designs (`tui::scene`) are the exception: they are painted with the final colours of the theme
+// (`tones`), which no table could tell from the default palette's. Each cell they paint is noted (`keep`), and `repaint`
+// leaves alone what is still there of them; words, windows and marks drawn over a scene are recoloured as always.
 
 /// Every colour the screen is drawn with on purpose, once each, named where it is drawn: the constants of this module,
 /// the chat's own (`chat.rs`: its code background, code text, chips, strong text, inline code, code strings and numbers
@@ -265,62 +280,42 @@ const SOURCE: [Color; 35] = {
     ]
 };
 
-/// One theme: its name, as `/theme` takes it, and the colour of each entry of `SOURCE`.
-struct Palette {
-    name: &'static str,
-    colours: [Color; 35],
-}
-
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color::Rgb(r, g, b)
-}
-
-/// The theme with a light background.
-const LIGHT: &str = "claro";
-
-/// The palettes, the default first. Contrast is pinned for each by `theme/tests.rs` with the thresholds of the default.
-const PALETTES: [Palette; 3] = [
-    Palette { name: "constelación", colours: SOURCE },
-    // Black backgrounds, white text, brighter accents and borders.
-    Palette {
-        name: "alto-contraste",
-        colours: [
-            rgb(0, 0, 0), rgb(14, 14, 18), rgb(150, 150, 170), rgb(215, 185, 255), rgb(0, 230, 255), rgb(0, 240, 160), rgb(255, 214, 0), rgb(255, 110, 110),
-            rgb(220, 195, 255), rgb(255, 255, 255), rgb(190, 190, 200), rgb(110, 110, 125), rgb(30, 40, 90), rgb(34, 42, 96), rgb(40, 40, 52), rgb(45, 45, 55),
-            rgb(0, 0, 0), rgb(225, 225, 235), rgb(160, 140, 220),
-            rgb(10, 10, 12), rgb(205, 232, 255), rgb(36, 36, 72), rgb(255, 228, 160), rgb(150, 232, 255), rgb(175, 245, 195), rgb(255, 210, 150), rgb(215, 200, 250),
-            rgb(175, 220, 235), rgb(240, 210, 185),
-            rgb(0, 0, 0), rgb(95, 155, 195), rgb(205, 125, 175), rgb(255, 255, 255), rgb(255, 175, 225),
-            rgb(255, 224, 130),
-        ],
-    },
-    // A light background: near-white canvas and bars, dark text, deep accents.
-    Palette {
-        name: LIGHT,
-        colours: [
-            rgb(250, 250, 252), rgb(242, 243, 248), rgb(176, 180, 198), rgb(88, 40, 180), rgb(0, 76, 116), rgb(0, 88, 58), rgb(112, 60, 0), rgb(160, 16, 34),
-            rgb(84, 40, 172), rgb(18, 20, 32), rgb(84, 90, 110), rgb(204, 208, 220), rgb(230, 235, 250), rgb(221, 228, 247), rgb(232, 235, 244), rgb(225, 228, 236),
-            rgb(196, 200, 210), rgb(48, 52, 72), rgb(150, 135, 200),
-            rgb(238, 240, 246), rgb(25, 60, 120), rgb(225, 229, 245), rgb(120, 70, 0), rgb(0, 85, 130), rgb(20, 105, 50), rgb(150, 70, 0), rgb(90, 70, 150),
-            rgb(30, 95, 120), rgb(130, 80, 40),
-            rgb(247, 248, 252), rgb(100, 150, 180), rgb(190, 120, 160), rgb(90, 80, 160), rgb(200, 60, 140),
-            rgb(116, 80, 0),
-        ],
-    },
-];
-
 /// The names `/theme` takes, the default first.
-pub(crate) fn theme_names() -> [&'static str; 3] {
-    PALETTES.map(|palette| palette.name)
+pub(crate) fn theme_names() -> [&'static str; 11] {
+    std::array::from_fn(|at| PALETTES[at].name)
 }
 
-// The palette in use: per test thread under `cfg(test)` (tests run in parallel), for the process otherwise.
+/// What the scenes of the designs are painted with, in the theme in use. Final colours: a cell painted with them is noted
+/// with `keep`.
+pub(super) fn tones() -> &'static Tones {
+    &PALETTES[active()].tones
+}
+
+// The palette in use and whether the user chose it: per test thread under `cfg(test)` (tests run in parallel), for the
+// process otherwise.
 #[cfg(test)]
 thread_local! {
     static ACTIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CHOSEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 #[cfg(not(test))]
 static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(not(test))]
+static CHOSEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn chosen() -> bool {
+    #[cfg(test)]
+    return CHOSEN.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    return CHOSEN.load(std::sync::atomic::Ordering::Relaxed);
+}
+
+fn choose(own: bool) {
+    #[cfg(test)]
+    CHOSEN.with(|chosen| chosen.set(own));
+    #[cfg(not(test))]
+    CHOSEN.store(own, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn active() -> usize {
     #[cfg(test)]
@@ -374,6 +369,7 @@ pub(crate) fn set_theme(name: &str) -> Result<Applied, String> {
         return Err(format!("No hay ningún tema «{}». Temas: {}.", name.trim(), theme_names().join(", ")));
     };
     activate(index);
+    choose(true);
     let saved = super::settings::save_theme(PALETTES[index].name).is_ok();
     Ok(Applied { name: PALETTES[index].name, saved })
 }
@@ -386,7 +382,16 @@ pub(crate) fn preview_theme(name: &str) -> bool {
 
 /// At start: the theme the settings file names, or the default when there is none or it names no palette.
 pub(super) fn load_saved() {
-    activate(super::settings::saved_theme().as_deref().and_then(find).unwrap_or(0));
+    let saved = super::settings::saved_theme().as_deref().and_then(find);
+    choose(saved.is_some());
+    activate(saved.unwrap_or(0));
+}
+
+/// An interface brings the palette it was drawn with (`Interface::palette`): it is worn while the user has not chosen a
+/// theme, and saved nowhere. Whether it is the one on screen now.
+pub(super) fn wear(name: &str) -> bool {
+    if chosen() { return false; }
+    preview_theme(name)
 }
 
 /// Most a channel may be off a mix of two table colours for `derived` to take it as that mix (rounding, a mix of a mix).
@@ -402,6 +407,7 @@ fn channels(colour: Color) -> Option<[f32; 3]> {
 /// canvas sit so close together that a dark mix may be found between another dark pair than the one it was made from;
 /// those pairs are dark neighbours in every palette too, so the colour it gets is of the same kind (light on «claro»).
 fn derived(palette: &Palette, colour: Color) -> Option<Color> {
+    if let Some(agent) = dressed_brand(palette, colour) { return Some(agent); }
     // Tints are semantic palette blends. Resolve them from their exact source pair
     // before the approximate pair search, where nearby colors can otherwise win.
     for (base, accent, amount) in [
@@ -458,6 +464,27 @@ fn derived(palette: &Palette, colour: Color) -> Option<Color> {
     best.map(|(_, i, j, t)| mix(palette.colours[i], palette.colours[j], t))
 }
 
+/// An agent's brand colour, or a tint of it over the canvas (a pill's ground, a moon's trail), as `palette` draws that
+/// agent. A palette that keeps the brands has nothing to say but for Antigravity's, which is its `FOCUS`. The tints of
+/// Antigravity's are the tints of `FOCUS`: they cannot be told apart.
+fn dressed_brand(palette: &Palette, colour: Color) -> Option<Color> {
+    if let Some(at) = BRANDS.iter().position(|brand| *brand == colour) {
+        let halo = palette.colours[SOURCE.iter().position(|source| *source == FOCUS)?];
+        return if palette.dresses_agents { Some(palette.tones.agents[at]) } else { (at == AGY).then_some(halo) };
+    }
+    if !palette.dresses_agents { return None; }
+    let (c, base) = (channels(colour)?, channels(CANVAS)?);
+    BRANDS.iter().enumerate().filter(|(at, _)| *at != AGY).find_map(|(at, brand)| {
+        let brand = channels(*brand)?;
+        // Along the channel the brand is farthest from the canvas in, which says best how much of it there is.
+        let widest = (0..3).max_by(|a, b| (brand[*a] - base[*a]).abs().total_cmp(&(brand[*b] - base[*b]).abs()))?;
+        let t = (c[widest] - base[widest]) / (brand[widest] - base[widest]);
+        // Under a tenth everything is canvas, and any reading of it is as good.
+        let on_it = (0.1..1.0).contains(&t) && (0..3).all(|k| (base[k] + (brand[k] - base[k]) * t - c[k]).abs() <= 1.0);
+        on_it.then(|| mix(palette.colours[0], palette.tones.agents[at], t))
+    })
+}
+
 /// The contrast of `text` on `on` as the theme called `name` draws them, for the tests of a block that picks its colours.
 #[cfg(test)]
 pub(super) fn contrast_under(name: &str, text: Color, on: Color) -> f64 {
@@ -512,7 +539,11 @@ fn remap_with(cache: &mut std::collections::HashMap<(usize, Color), Color>, inde
     derived_in(cache, index, colour)
 }
 
-#[cfg(test)]
+/// `colour`, one the screen is drawn with, as the theme in use shows it: for what is mixed into a cell that is final.
+pub(super) fn drawn(colour: Color) -> Color {
+    remap_in(active(), colour, false)
+}
+
 fn remap_in(index: usize, colour: Color, exact_only: bool) -> Color {
     if index == 0 || colour == Color::Reset {
         return colour;
@@ -527,10 +558,55 @@ fn remap_in(index: usize, colour: Color, exact_only: bool) -> Color {
     derived_in(&mut cache, index, colour)
 }
 
+/// What the scenes painted in this frame, cell by cell: the ink and the ground that are final already.
+#[derive(Default)]
+struct Kept {
+    area: ratatui::layout::Rect,
+    cells: Vec<(Option<Color>, Option<Color>)>,
+}
+
+impl Kept {
+    fn at(&mut self, x: u16, y: u16) -> Option<&mut (Option<Color>, Option<Color>)> {
+        if !self.area.contains(ratatui::layout::Position::new(x, y)) { return None; }
+        let index = usize::from(y - self.area.y) * usize::from(self.area.width) + usize::from(x - self.area.x);
+        self.cells.get_mut(index)
+    }
+}
+
+thread_local! {
+    static KEPT: std::cell::RefCell<Kept> = std::cell::RefCell::default();
+}
+
+/// A new frame of `area`: nothing of it is final yet.
+pub(super) fn begin_frame(area: ratatui::layout::Rect) {
+    KEPT.with_borrow_mut(|kept| {
+        kept.area = area;
+        kept.cells.clear();
+    });
+}
+
+/// The cell at `x`, `y` was painted with colours of `tones`: `repaint` leaves alone the ones given that are still there
+/// when the frame is done.
+pub(super) fn keep(x: u16, y: u16, ink: Option<Color>, ground: Option<Color>) {
+    KEPT.with_borrow_mut(|kept| {
+        // A frame with no scene costs nothing.
+        if kept.cells.is_empty() { kept.cells.resize(kept.area.area() as usize, (None, None)); }
+        if let Some(cell) = kept.at(x, y) { *cell = (ink.or(cell.0), ground.or(cell.1)); }
+    });
+}
+
+/// The colours of the cell at `x`, `y` that are final, of the ones it has now.
+pub(super) fn kept(x: u16, y: u16, cell: &ratatui::buffer::Cell) -> (bool, bool) {
+    KEPT.with_borrow_mut(|kept| kept.at(x, y).map_or((false, false), |(ink, ground)| (*ink == Some(cell.fg), *ground == Some(cell.bg))))
+}
+
 /// Every cell of a drawn frame in the active palette (see above); inside `raw` (an attached terminal's pane, or nothing)
 /// only the table's own colours change. The default palette leaves the frame as it is.
 pub(super) fn repaint(buf: &mut ratatui::buffer::Buffer, raw: ratatui::layout::Rect) {
     let index = active();
+    let kept = KEPT.with_borrow_mut(std::mem::take);
+    // Only a scene of this very frame counts.
+    let kept = Some(kept).filter(|kept| kept.area == buf.area && kept.cells.len() == buf.content.len());
     if index == 0 {
         return;
     }
@@ -546,7 +622,8 @@ pub(super) fn repaint(buf: &mut ratatui::buffer::Buffer, raw: ratatui::layout::R
             let at = ratatui::layout::Position::new(area.x + (i % width) as u16, area.y + (i / width) as u16);
             raw.contains(at)
         };
-        if cell.fg != Color::Reset {
+        let (ink, ground) = kept.as_ref().map_or((None, None), |kept| kept.cells[i]);
+        if cell.fg != Color::Reset && ink != Some(cell.fg) {
             if cell.fg == last_fg.0 && exact_only == last_fg.1 {
                 cell.fg = last_fg.2;
             } else {
@@ -555,7 +632,7 @@ pub(super) fn repaint(buf: &mut ratatui::buffer::Buffer, raw: ratatui::layout::R
                 cell.fg = mapped;
             }
         }
-        if cell.bg != Color::Reset {
+        if cell.bg != Color::Reset && ground != Some(cell.bg) {
             if cell.bg == last_bg.0 && exact_only == last_bg.1 {
                 cell.bg = last_bg.2;
             } else {

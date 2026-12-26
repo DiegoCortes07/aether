@@ -69,6 +69,25 @@ fn rendered_plan_is_sanitized_and_cell_clipped() {
     for width in 1..20 { assert!(plan.lines(width).iter().all(|line| line.width() <= width)); }
 }
 
+/// The designs list the steps alone: the one in course stands out, and only what a mark cannot say has a word.
+#[test]
+fn the_bare_plan_is_its_steps_with_the_one_in_course_in_bold() {
+    let mut plan = Plan::default();
+    plan.update(&AetherEvent::Tasks { tasks: vec!["Leer archivo".into(), "Probar cambio".into(), "Revisar salida".into()] });
+    plan.update(&AetherEvent::ToolStart { tool: "read_file".into(), summary: "Leer archivo".into() });
+    plan.update(&AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: "Leer archivo".into() });
+    plan.update(&AetherEvent::ToolStart { tool: "test".into(), summary: "Probar cambio".into() });
+    let rows = plan.bare_lines(60);
+    let said = text(&rows);
+    assert_eq!(rows.len(), 3, "no heading: {said:#?}");
+    assert!(said[0].starts_with("✓ ") && said[1].starts_with("◉ ") && said[2].starts_with("○ "), "{said:#?}");
+    assert!(said.iter().all(|row| !row.contains("hecho") && !row.contains("en curso") && !row.contains("pendiente")), "{said:#?}");
+    let bold = |line: &Line| line.spans.iter().any(|span| span.style.add_modifier.contains(Modifier::BOLD));
+    assert_eq!(rows.iter().map(bold).collect::<Vec<_>>(), [false, true, false]);
+    assert_eq!(plan.gone(), (1, 3));
+    for width in 1..20 { assert!(plan.bare_lines(width).iter().all(|line| line.width() <= width.max(2)), "{width}"); }
+}
+
 #[test]
 fn progress_focuses_the_active_step_and_translates_tools_without_claiming_attended_work() {
     let mut plan = Plan::default();

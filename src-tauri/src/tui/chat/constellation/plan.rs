@@ -102,6 +102,10 @@ pub(in crate::tui::chat) fn display_task(label: &str) -> String {
 
 impl Plan {
     pub(in crate::tui::chat) fn steps_len(&self) -> usize { self.steps.len() }
+    /// The steps that are behind, however they ended, of all of them.
+    pub(in crate::tui::chat) fn gone(&self) -> (usize, usize) {
+        (self.steps.iter().filter(|step| matches!(step.status, Status::Done | Status::Attended | Status::Failed)).count(), self.steps.len())
+    }
     /// Merge remaining-step snapshots without dropping history or interpreting omission as success.
     pub(in crate::tui::chat) fn update(&mut self, event: &AetherEvent) {
         match event {
@@ -168,6 +172,31 @@ impl Plan {
             ]));
         }
         lines
+    }
+
+    /// The steps alone, as the designs list them: a mark and its words, with the word of the state only where the mark
+    /// does not say it. The one in course is the one that stands out.
+    pub(in crate::tui::chat) fn bare_lines(&self, width: usize) -> Vec<Line<'static>> {
+        if self.steps.len() < 2 || width == 0 { return Vec::new(); }
+        let ink = |color| Style::new().fg(color).bg(NIGHT);
+        self.steps.iter().map(|step| {
+            let words = match step.status {
+                Status::Running => ink(theme::TEXT).add_modifier(Modifier::BOLD),
+                Status::Done | Status::Attended => ink(theme::MUTED),
+                Status::Pending => ink(theme::NEUTRAL),
+                Status::Waiting | Status::Failed => ink(theme::TEXT),
+            };
+            let said = match step.status {
+                Status::Waiting | Status::Failed => format!("  {}", step.status.label()),
+                _ => String::new(),
+            };
+            let label = tool_cell_clip(&display_task(&tool_ui_text(&step.label, 240)), width.saturating_sub(2 + cells(&said)));
+            Line::from(vec![
+                Span::styled(format!("{} ", step.status.glyph()), ink(step.status.color())),
+                Span::styled(label, words),
+                Span::styled(said, ink(step.status.color())),
+            ])
+        }).collect()
     }
 
     /// The latest snapshot selects remaining steps, but only a tool result can

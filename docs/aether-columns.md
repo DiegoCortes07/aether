@@ -1,6 +1,6 @@
 # Distribución de columnas en Riel
 
-Riel · Órbita distribuye el terminal entre la navegación, la conversación y el inspector. Cambiar una disposición altera la vista, no la conversación ni las sesiones.
+Riel · Órbita distribuye el terminal entre la navegación, la conversación y el inspector. El diseño [Órbita](aether-designs.md) usa las mismas columnas; Horizonte y Colonia no tienen columnas, y de estos atajos solo la concentración (**Alt+2** o **F7**) cambia su pantalla. Cambiar una disposición altera la vista, no la conversación ni las sesiones.
 
 ## Presets y atajos
 

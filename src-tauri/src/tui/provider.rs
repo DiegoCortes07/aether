@@ -1671,12 +1671,16 @@ fn labelled(line: &str, label: &'static str, ink: Style, rest: Style) -> Line<'s
 /// floating window is the one bright thing on screen.
 pub(super) fn dim_backdrop(buf: &mut Buffer, body: Rect) {
     let body = body.intersection(buf.area);
+    // A scene is in the theme's final colours already: it goes towards the final ones of the backdrop, and stays final.
+    let (canvas, shadow) = (theme::drawn(theme::CANVAS), theme::drawn(theme::SHADOW));
     for y in body.y..body.y + body.height {
         for x in body.x..body.x + body.width {
             let cell = &mut buf[(x, y)];
-            cell.fg = theme::mix(cell.fg, theme::CANVAS, 0.62);
-            cell.bg = theme::mix(cell.bg, theme::SHADOW, 0.5);
+            let (ink, ground) = theme::kept(x, y, cell);
+            cell.fg = theme::mix(cell.fg, if ink { canvas } else { theme::CANVAS }, 0.62);
+            cell.bg = theme::mix(cell.bg, if ground { shadow } else { theme::SHADOW }, 0.5);
             cell.modifier.remove(Modifier::BOLD);
+            if ink || ground { theme::keep(x, y, ink.then_some(cell.fg), ground.then_some(cell.bg)); }
         }
     }
 }
@@ -1692,8 +1696,10 @@ pub(super) fn cast_shadow(buf: &mut Buffer, body: Rect, area: Rect) {
         for y in part.y..part.y + part.height {
             for x in part.x..part.x + part.width {
                 let cell = &mut buf[(x, y)];
-                cell.fg = theme::mix(cell.fg, theme::SHADOW, 0.7);
+                let ink = theme::kept(x, y, cell).0;
+                cell.fg = theme::mix(cell.fg, if ink { theme::drawn(theme::SHADOW) } else { theme::SHADOW }, 0.7);
                 cell.bg = theme::SHADOW;
+                if ink { theme::keep(x, y, Some(cell.fg), None); }
             }
         }
     }

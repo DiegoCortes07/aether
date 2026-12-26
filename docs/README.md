@@ -20,7 +20,7 @@ Los ejemplos que empiezan por `aether` o `aether-tui` se ejecutan en la terminal
 
 - [Instalar, actualizar o retirar Aether](installation.md): npm, ejecutables de GitHub, Windows, Linux, WSL y código fuente.
 - [Primera configuración](aether-setup.md): asistente, sesiones de CLI, raíces, permisos, eventos de Claude Code y cuotas de AGY.
-- [Navegación y atajos](aether-tui.md): foco, radar, teclado y salida. [Columnas de Riel](aether-columns.md) e [inspector Órbita](aether-orbit.md).
+- [Navegación y atajos](aether-tui.md): foco, radar, teclado y salida. [Diseños Órbita, Horizonte y Colonia y sus temas](aether-designs.md), [columnas de Riel](aether-columns.md) e [inspector Órbita](aether-orbit.md).
 - [Referencia de comandos](aether-tui-commands.md): incluye [plantillas y comandos propios](aether-tui-commands.md#plantillas-y-comandos-propios) y [presupuestos](aether-tui-commands.md#presupuestos-y-avisos).
 - [Leer, buscar y citar mensajes](chat-reading.md), [inspeccionar código](aether-code-reader.md) y [usar voz en Windows](aether-voz.md).
 

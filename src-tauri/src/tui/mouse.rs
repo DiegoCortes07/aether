@@ -114,14 +114,15 @@ pub(super) fn act_with(view: &View, screen: Screen, event: MouseEvent) -> Action
             };
         }
     }
+    let over = layout::floats(&p) && p.radar.contains(at);
     match wheel {
         Some(dir) if sheet && p.detail.contains(at) => Action::Window(Win::Wheel(dir)),
         None if sheet && p.detail.contains(at) => view.content.and_then(|c| detail_click(c, p.detail, at)).map_or(Action::None, Action::Window),
-        Some(dir) if super::chat_pane(&p).contains(at) => chat_wheel(dir),
+        Some(dir) if super::chat_pane(&p).contains(at) && !over => chat_wheel(dir),
         Some(dir) if p.radar.contains(at) => Action::Move(dir),
         Some(dir) if p.detail.contains(at) && view.content.is_some_and(Content::window_open) => Action::Window(Win::Wheel(dir)),
         Some(_) => Action::None,
-        None if p.input.contains(at) || super::chat_pane(&p).contains(at) => Action::FocusInput,
+        None if !over && (p.input.contains(at) || super::chat_pane(&p).contains(at)) => Action::FocusInput,
         None if p.radar.contains(at) => view.content.and_then(|c| radar_click(c, p.radar, at, layout::is_rail(&p))).unwrap_or(Action::None),
         None if p.detail.contains(at) => view.content.and_then(|c| detail_click(c, p.detail, at)).map_or(Action::None, Action::Window),
         None => Action::None,

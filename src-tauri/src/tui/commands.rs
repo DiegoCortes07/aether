@@ -138,7 +138,7 @@ pub(crate) const COMMANDS: [Command; 81] = [
     Command { name: "planet", usage: "/planet [corazón|nombre]", about: "enciende o apaga el corazón o el nombre del planeta (se guarda)", takes_args: true },
     Command { name: "prs", usage: "/prs", about: "PRs abiertos del proyecto con semáforo de CI: verde, rojo o pendiente (solo lectura)", takes_args: false },
     Command { name: "integrations", usage: "/integrations [show <ruta>|refresh <ruta>|cancel <ruta>]", about: "panel local de integraciones; refresh y cancel piden confirmación", takes_args: true },
-    Command { name: "interfaz", usage: "/interfaz [riel|clásica]", about: "cambia entre la interfaz clásica y Riel · Órbita (se guarda)", takes_args: true },
+    Command { name: "interfaz", usage: "/interfaz [riel|órbita|horizonte|colonia|clásica]", about: "cambia el diseño de la pantalla (se guarda)", takes_args: true },
     Command { name: "cuotas", usage: "/cuotas [agregar|quitar <nombre>]", about: "elige qué cuotas se muestran en pantalla (se guarda)", takes_args: true },
     Command { name: "integrador", usage: "/integrador", about: "muestra la fase y la salida enmascarada del integrador", takes_args: false },
     Command { name: "stop-integrator", usage: "/stop-integrator <misión|id>", about: "detiene el integrador (pide confirmación)", takes_args: true },
@@ -315,8 +315,8 @@ impl Preview {
             }
             "interfaz" => {
                 let current = super::interface::current();
-                for (word, which) in [("riel", super::interface::Interface::Rail), ("clásica", super::interface::Interface::Classic)] {
-                    add(word.to_owned(), if which == current { "en uso" } else { "cambia a esta" }.to_owned());
+                for which in super::interface::Interface::ALL {
+                    add(which.name().to_owned(), if which == current { "en uso" } else { "cambia a esta" }.to_owned());
                 }
             }
             "cuotas" => {

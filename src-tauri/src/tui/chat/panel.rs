@@ -656,7 +656,8 @@ pub(in crate::tui) struct Panel {
     pub(in crate::tui) live_test: super::super::live_test_view::Viewer,
     /// The whole conversation as drawn at one width (`rendered_rows`), and where the buttons of its open selector
     /// (`buttons`) and its newest entries (`newest`) are in it; laid out again only when the log or the width changed.
-    rendered: RefCell<Option<(usize, Rc<Vec<Line<'static>>>, super::Noted)>>,
+    /// The rows of the conversation, for the width and the design they were laid out for.
+    rendered: RefCell<Option<((usize, Option<crate::tui::interface::Interface>), Rc<Vec<Line<'static>>>, super::Noted)>>,
     selection_held: Cell<bool>,
     host: Option<assistant::HostObservation>,
     live_hidden: Option<crate::persistence::Hidden>,
@@ -2247,12 +2248,14 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Shared bounded layout for logical selection; no layout work on unchanged redraws.
     pub(in crate::tui) fn rendered_rows(&self) -> Rc<Vec<Line<'static>>> {
         let width = self.view.get().0;
+        // Another design dresses the same conversation in other rows.
+        let of = (width, crate::tui::interface::design());
         let mut cache = self.rendered.borrow_mut();
-        if cache.as_ref().is_none_or(|(w, ..)| *w != width) {
+        if cache.as_ref().is_none_or(|(drawn, ..)| *drawn != of) {
             #[cfg(test)]
             super::super::perf::layout_panel_miss(cache.is_some());
             let (rows, noted) = super::laid_out(&self.log, width);
-            *cache = Some((width, Rc::new(rows), noted));
+            *cache = Some((of, Rc::new(rows), noted));
         }
         Rc::clone(&cache.as_ref().unwrap().1)
     }

@@ -179,8 +179,9 @@ pub(crate) fn layout_with(area: Rect, chat: bool, input_rows: u16, fit: Fit) -> 
         return Screen::TooSmall(area);
     }
     // «Riel · Órbita» (bandeja-riel-orbita S8, S14), when it is the interface in use and the screen is wide enough.
+    // The designs (`designs`) have a layout of their own where the screen has room for one, and this one under it.
     if super::interface::rail() {
-        if let Some(panels) = rail(area, input_rows) {
+        if let Some(panels) = super::designs::panels(area, chat, input_rows).or_else(|| rail(area, input_rows)) {
             return Screen::Panels(panels);
         }
     }
@@ -263,6 +264,12 @@ const RAIL_TOP: u16 = 5;
 /// Full-screen terminal and live panes have no visible conversation.
 pub(crate) fn is_rail(p: &Panels) -> bool {
     p.hud.height == 0 && !p.aether.is_empty()
+}
+
+/// Whether the list of agents floats over the chat, as it does in the designs with no column for it: then it takes the
+/// clicks and the wheel before what is under it.
+pub(crate) fn floats(p: &Panels) -> bool {
+    !p.radar.is_empty() && p.radar.intersects(p.aether)
 }
 
 /// The rail has fixed panel heights independent of the classic layout's measured `Fit`.

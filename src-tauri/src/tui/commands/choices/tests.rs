@@ -66,7 +66,11 @@ fn every_row_runs_a_line_of_its_own_command() {
 #[test]
 fn the_theme_rows_are_the_palettes_with_the_one_in_use_marked() {
     let items = choices("theme", &Data::default()).unwrap();
-    assert_eq!(lines(&items), ["theme constelación", "theme alto-contraste", "theme claro"]);
+    assert_eq!(lines(&items), [
+        "theme constelación", "theme alto-contraste", "theme claro", "theme nebulosa", "theme medianoche", "theme eclipse",
+        "theme aurora", "theme marte", "theme cobalto", "theme selene", "theme alba",
+    ]);
+    assert!(items.iter().all(|c| c.about != "tema"), "each says what it looks like");
     assert_eq!(items.iter().filter(|c| c.current).count(), 1);
     assert!(items[0].current && items[0].said().ends_with("(actual)"), "{}", items[0].said());
     assert!(items.iter().all(|c| c.then == Then::Run));

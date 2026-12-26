@@ -266,6 +266,8 @@ impl Spend {
 pub(super) struct Battery {
     pub(super) label: String,
     reading: Reading,
+    /// How much of the window is still ahead, in hundredths; `None` when the provider did not say how long it lasts.
+    ahead: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -559,7 +561,9 @@ impl Battery {
             let reset = w.resets_at.and_then(|at| ResetClock::new(at, now_ms));
             Reading::Used { used: js_round(used) as u8, level, reset }
         };
-        Self { label: window_label(w), reading }
+        let ahead = w.resets_at.zip(w.window_mins).filter(|(at, mins)| *at > now_ms && *mins > 0)
+            .map(|(at, mins)| ((at - now_ms) as f64 / (mins as f64 * 60_000.0) * 100.0).min(100.0).round() as u8);
+        Self { label: window_label(w), reading, ahead }
     }
 
     pub(super) fn level(&self) -> Level {
@@ -712,7 +716,11 @@ impl Entry {
     /// The identity this entry wears. A direct API key wears the brand of who it pays (Anthropic's is Claude's, OpenAI's
     /// is Codex's) here only: the engine itself keeps its own look everywhere else (`theme::identity`).
     fn brand(&self) -> theme::Identity {
-        theme::identity(registry::get(self.id).map_or(self.id, |engine| engine.spend_brand))
+        theme::identity(self.brand_key())
+    }
+
+    fn brand_key(&self) -> &'static str {
+        registry::get(self.id).map_or(self.id, |engine| engine.spend_brand)
     }
 
     /// The mark of the brand alone, for a row several providers share.
@@ -1297,6 +1305,73 @@ impl Quota {
             spans.extend(said);
         }
         spans
+    }
+}
+
+/// One provider as the designs show it (`designs`): a single reading, never a list of windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Gauge {
+    /// The key of the brand it wears (`theme::identity`, `theme::agent_tone`).
+    pub(super) brand: &'static str,
+    pub(super) name: &'static str,
+    pub(super) said: Said,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Said {
+    /// What is left of its tightest window, which one that is and when it resets.
+    Left { left: u8, short: Short, label: String, reset: Option<String> },
+    /// Money, which has no bar.
+    Money(String),
+    /// Nobody could read it.
+    Nothing,
+}
+
+/// Whether what is left will last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Short {
+    Enough,
+    /// Under `RAIL_LOW`, or spent much faster than the window goes by.
+    Low,
+    /// Under `RAIL_CRITICAL`.
+    Critical,
+}
+
+impl Battery {
+    /// A window is short when little of it is left, or when what is left is under three fifths of the time it has to
+    /// last for.
+    fn short(&self, left: u8) -> Short {
+        let behind = self.ahead.is_some_and(|ahead| u16::from(left) * 10 < u16::from(ahead) * 6);
+        match left {
+            _ if left < RAIL_CRITICAL => Short::Critical,
+            _ if left < RAIL_LOW || behind => Short::Low,
+            _ => Short::Enough,
+        }
+    }
+}
+
+impl Quota {
+    /// Every provider in one reading each: first the ones with windows, in the panel's order, then the ones that are
+    /// money, then the ones nobody could read. Of several windows only the one with the least left counts: it is the
+    /// one that will stop the work.
+    pub(super) fn gauges(&self) -> Vec<Gauge> {
+        let mut out: Vec<Gauge> = self.entries.iter().map(|entry| {
+            let said = match &entry.body {
+                Body::Windows(windows) => windows.iter().filter_map(|battery| battery.left().map(|left| (left, battery))).min_by_key(|(left, _)| *left)
+                    .map_or(Said::Nothing, |(left, battery)| Said::Left {
+                        left,
+                        short: battery.short(left),
+                        label: battery.label.clone(),
+                        reset: battery.reset(Reset::Day).map(|time| time.trim_start_matches("↻ ").to_owned()),
+                    }),
+                Body::Balance(balance) => Said::Money(balance.text().to_owned()),
+                Body::Spend(spend) => Said::Money(spend.sums(false).iter().map(|span| span.content.as_ref()).collect()),
+                Body::Missing { .. } => Said::Nothing,
+            };
+            Gauge { brand: entry.brand_key(), name: entry.name, said }
+        }).collect();
+        out.sort_by_key(|gauge| match gauge.said { Said::Left { .. } => 0, Said::Money(_) => 1, Said::Nothing => 2 });
+        out
     }
 }
 

@@ -38,22 +38,7 @@ pub(super) fn user(sent: &Sent, inner: usize, expanded: bool) -> User {
     let max_width = (inner.saturating_mul(4) / 5).min(room).max(1);
     // Too narrow for the air too: the words go to the edges.
     let pad = if max_width >= 4 * PAD { PAD } else { 0 };
-    let mut body = Vec::new();
-    for logical in sent.text.split('\n') {
-        let (text, quoted) = logical.strip_prefix("> ").map_or((logical, false), |text| (text, true));
-        let quote = if quoted { QUOTE } else { "" };
-        body.extend(super::super::layout::wrap_editable(
-            &Line::from(Span::raw(text.to_owned())),
-            max_width.saturating_sub(2 * pad + cells(quote)).max(1),
-        ).into_iter().map(|(_, row)| (row, quoted)));
-    }
-    if body.is_empty() { body.push((Line::default(), false)); }
-    let hidden = Some(body.len().saturating_sub(VISIBLE_USER_ROWS)).filter(|rows| *rows > 1).unwrap_or(0);
-    if hidden > 0 && !expanded { body.truncate(VISIBLE_USER_ROWS); }
-    let label = (hidden > 0).then(|| {
-        let words = if expanded { "▾ Mostrar menos".to_owned() } else { format!("▸ Mostrar {hidden} líneas más") };
-        super::tool_cell_clip(&words, max_width.saturating_sub(2 * pad))
-    });
+    let (body, label) = body(sent, max_width.saturating_sub(2 * pad), expanded);
 
     let words = body.iter().map(|(line, quoted)| line.width() + if *quoted { cells(QUOTE) } else { 0 }).chain(label.as_deref().map(cells)).max().unwrap_or(0);
     let width = (words + 2 * pad).clamp(1, max_width);
@@ -96,3 +81,66 @@ pub(super) fn user(sent: &Sent, inner: usize, expanded: bool) -> User {
 
 /// What heads a line the user quoted.
 const QUOTE: &str = "│ ";
+
+/// The words of a message in rows of `width` cells, each with whether it is quoted, and the label that folds or opens
+/// the ones past `VISIBLE_USER_ROWS`.
+fn body(sent: &Sent, width: usize, expanded: bool) -> (Vec<(Line<'static>, bool)>, Option<String>) {
+    let mut body = Vec::new();
+    for logical in sent.text.split('\n') {
+        let (text, quoted) = logical.strip_prefix("> ").map_or((logical, false), |text| (text, true));
+        let quote = if quoted { QUOTE } else { "" };
+        body.extend(super::super::layout::wrap_editable(
+            &Line::from(Span::raw(text.to_owned())),
+            width.saturating_sub(cells(quote)).max(1),
+        ).into_iter().map(|(_, row)| (row, quoted)));
+    }
+    if body.is_empty() { body.push((Line::default(), false)); }
+    let hidden = Some(body.len().saturating_sub(VISIBLE_USER_ROWS)).filter(|rows| *rows > 1).unwrap_or(0);
+    if hidden > 0 && !expanded { body.truncate(VISIBLE_USER_ROWS); }
+    let label = (hidden > 0).then(|| {
+        let words = if expanded { "▾ Mostrar menos".to_owned() } else { format!("▸ Mostrar {hidden} líneas más") };
+        super::tool_cell_clip(&words, width)
+    });
+    (body, label)
+}
+
+/// Cells before the words of a message headed by the prompt: the margin and the prompt itself, so they start where the
+/// words of an answer do.
+const PROMPTED: usize = super::MARGIN + super::INDENT;
+
+/// A user's message as it was written, from the left and headed by the prompt, with its time at the right edge: on a
+/// band as wide as the conversation (Colonia) or, with no `band`, on the bare night in the accent (Horizonte). It folds
+/// as `user` does.
+pub(super) fn prompted(sent: &Sent, inner: usize, expanded: bool, band: bool) -> User {
+    let timed = sent.at.filter(|_| inner >= TIMED_FROM);
+    // The band goes from the margin to a cell short of the edge, where the scroll's thumb is.
+    let width = inner + super::MARGIN;
+    let right = if timed.is_some() { SENT_AT } else { 0 } + usize::from(band);
+    let (body, label) = body(sent, width.saturating_sub(PROMPTED + right).max(1), expanded);
+    let ground = if band { Style::new().fg(TEXT).bg(USER_BG) } else { super::base().fg(theme::CYAN) };
+    let accent = ground.fg(theme::CYAN).add_modifier(ratatui::style::Modifier::BOLD);
+    let row = |first: bool, spans: Vec<Span<'static>>| {
+        let mut all = vec![Span::styled(" ".repeat(super::MARGIN), ground), Span::styled(if first { "❯ " } else { "  " }, accent)];
+        all.extend(spans);
+        let time = timed.filter(|_| first).map(|(hour, minute)| format!("{hour:02}:{minute:02}")).unwrap_or_default();
+        let used = all.iter().map(Span::width).sum::<usize>() + cells(&time) + usize::from(band);
+        all.push(Span::styled(" ".repeat(width.saturating_sub(used)), ground));
+        all.push(Span::styled(time, ground.fg(theme::MUTED)));
+        if band { all.push(Span::styled(" ", ground)); }
+        Line::from(all)
+    };
+    let mut rows = Vec::new();
+    for (line, quoted) in body {
+        let mut spans = Vec::new();
+        if quoted { spans.push(Span::styled(QUOTE, ground.fg(theme::LAVENDER))); }
+        let ink = if quoted { ground.fg(theme::NEUTRAL) } else { ground };
+        spans.extend(line.spans.into_iter().map(|span| Span::styled(span.content.into_owned(), ink)));
+        rows.push(row(rows.is_empty(), spans));
+    }
+    let fold = label.map(|label| {
+        let width = cells(&label);
+        rows.push(row(false, vec![Span::styled(label, ground.fg(theme::NEUTRAL))]));
+        FoldLabel { row: rows.len() - 1, x: PROMPTED, width }
+    });
+    User { rows, fold }
+}
