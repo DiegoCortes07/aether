@@ -3163,10 +3163,16 @@ impl Aether {
         // goes to the model, which alone can see them: no local answer takes it.
         // Never use a voice transcript, truncated input, attachments (even failed ones),
         // a selection or the answer to a pending action as a public query.
-        let standalone = !voice && paths.is_empty() && attached.is_empty() && total <= limit
-            && saved_options.as_ref().is_none_or(Vec::is_empty)
+        let independent_input = !voice && paths.is_empty() && attached.is_empty() && total <= limit
             && self.pending.lock().unwrap().is_none() && self.backlog.lock().unwrap().is_none()
             && self.thread.continuation(key.as_ref()).is_none();
+        let standalone = independent_input && saved_options.as_ref().is_none_or(Vec::is_empty);
+        // An explicit new public question is not a selection from the previous answer.
+        // Only the literal input may leave the chat, never an option or its expansion.
+        let public_followup = independent_input && saved_options.as_deref().is_some_and(|opts| {
+            !opts.is_empty() && protocol::resolve_option_choice(text, opts).is_none()
+                && research::explicit_followup(text.trim())
+        });
         // «Abre spotify»: spoken or typed, when nothing else waits for these words. It only opens a card.
         let desktop = total <= limit && attached.is_empty() && saved_options.as_ref().is_none_or(Vec::is_empty) && self.pending.lock().unwrap().is_none();
         let ordered = (standalone && !self.plan_mode()).then(|| research::after_message(text.trim())).flatten();
@@ -3191,7 +3197,9 @@ impl Aether {
                 // A notice draft is a single action. Its payload cannot become a search or a backlog.
                 if let Some(question) = fresh.then(|| self.action_from_notice(text)).flatten() {
                     self.finish_turn(&question, save_transcript)
-                } else if let Some(answer) = fresh.then(|| self.web_chat(text.trim(), session_id, &engine)).flatten() {
+                } else if let Some(answer) = (fresh || (public_followup && !self.plan_mode()))
+                    .then(|| self.web_chat(text.trim(), session_id, &engine)).flatten() {
+                    if public_followup { self.clear_offered_options(); }
                     self.publish_web_answer(answer, save_transcript)
                 } else {
                     match profile_intent::for_turn(text, &history).and_then(|profile| {
@@ -6101,8 +6109,13 @@ impl Aether {
     }
 
     fn run_op_measured(&self, op: &Op, approved: bool, duration: &mut Option<u128>) -> Result<String, String> {
+        self.run_audited(op, approved, |memory| self.execute_op(op, memory, duration))
+    }
+
+    /// Keep typed results (notably web evidence) inside the same admission and audit boundary as text operations.
+    fn run_audited<T>(&self, op: &Op, approved: bool, execute: impl FnOnce(&crate::persistence::Memory) -> Result<T, String>) -> Result<T, String> {
         let (memory, id) = self.admit_op(op, approved)?;
-        let result = self.execute_op(op, &memory, duration);
+        let result = execute(&memory);
         let _ = memory.audit_update_status(&id, if result.is_ok() { if approved { "ok" } else { "auto_ok" } } else { "failed" });
         self.record_autonomy_op_result(op, result.is_ok());
         result

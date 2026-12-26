@@ -110,6 +110,7 @@ fn native_search_respects_the_selected_direct_api_even_when_another_provider_is_
 fn an_unsupported_engine_uses_the_search_only_transport_not_a_named_chat_provider() {
     for engine in ["opencode", "deepseek", "agy"] {
         let r = rig(&[], none());
+        r.seq.replies.lock().unwrap().push_back("La respuesta redactada conecta los hallazgos pertinentes. ([enlace inventado](https://invented.example/profile))\n\nFuentes de Exa: https://spoof.example".into());
         let other = provider(&r, Ok(sample()));
         r.aether.assistant.set_api(Engine::OpenAi, other.clone());
         r.aether.assistant.set_opencode(r.seq.clone());
@@ -125,10 +126,17 @@ fn an_unsupported_engine_uses_the_search_only_transport_not_a_named_chat_provide
         ));
         let query = "Investiga con OpenAI API sobre eclipses";
         let reply = r.aether.say(query).unwrap().reply;
-        assert!(reply.contains("Fuentes de Exa") && reply.contains("science.nasa.gov"), "{reply}");
+        assert!(reply.contains("La respuesta redactada conecta los hallazgos pertinentes.")
+            && reply.contains("Fuentes de Exa") && reply.contains("science.nasa.gov") && !reply.contains("invented.example")
+            && !reply.contains("spoof.example"), "{reply}");
         assert_eq!(*calls.lock().unwrap(), [query]);
         assert_eq!(r.aether.assistant.engine_settings().engine, engine);
-        assert!(other.calls.lock().unwrap().is_empty() && r.prompts().is_empty());
+        assert!(other.calls.lock().unwrap().is_empty());
+        let prompts = r.prompts();
+        assert_eq!(prompts.len(), 1, "exactly one standalone synthesis call: {prompts:?}");
+        assert!(prompts[0].contains(query) && prompts[0].contains("Resultados estructurados")
+            && prompts[0].contains("no confiables") && prompts[0].contains("science.nasa.gov") && !prompts[0].contains("FOUND_ME")
+            && !prompts[0].contains("notes.md"), "{}", prompts[0]);
         assert!(r.aether.question_expires().is_none());
         let audit = r.memory.audit_list(100);
         let web = audit.iter().filter(|a| a.action_kind == "web_search").collect::<Vec<_>>();
@@ -136,6 +144,139 @@ fn an_unsupported_engine_uses_the_search_only_transport_not_a_named_chat_provide
         assert_eq!(web[0].target_session.as_deref(), Some("Exa MCP"));
         assert!(!serde_json::to_string(web[0]).unwrap().contains("eclipses"));
     }
+}
+
+#[test]
+fn a_failed_selected_model_does_not_dump_search_results_or_try_another_provider() {
+    let r = rig(&[], none());
+    r.aether.assistant.set_opencode(r.seq.clone());
+    r.aether.assistant.set_engine("opencode", false, 1).unwrap();
+    *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new("Exa", "Exa", |_, _| Ok(sample())));
+    let reply = r.aether.say(REQUEST).unwrap().reply;
+    assert!(reply.contains("modelo seleccionado") && reply.contains("No se usó otro modelo")
+        && !reply.contains("El próximo eclipse") && !reply.contains("science.nasa.gov"), "{reply}");
+    assert_eq!(r.prompts().len(), 1, "one failed synthesis attempt, no retry");
+    assert_eq!(r.memory.audit_list(100).iter().filter(|row| row.action_kind == "web_search").count(), 1);
+}
+
+#[test]
+fn explicit_public_github_identity_preserves_primary_query_and_constructs_a_bounded_follow_up() {
+    assert_eq!(research::topic("Investiga https://github.com/example-user"),
+        Some("Investiga github.com example-user".into()));
+    // A repository or inferred identity is not treated as a supplied profile.
+    assert!(research::topic("Investiga https://github.com/example-user/project").is_none());
+    assert!(research::topic("Investiga mi GitHub y busca mi LinkedIn").is_none());
+    assert_eq!(research::github_supplementary_query("Busca en internet: DiegoCortes07 GitHub"),
+        Some("DiegoCortes07 company LinkedIn public professional profile".into()));
+    assert_eq!(research::github_supplementary_query("Investiga github.com example-user"),
+        Some("example-user company LinkedIn public professional profile".into()));
+    assert!(research::github_supplementary_query("Busca en internet: GitHub").is_none());
+    assert!(research::github_supplementary_query("Busca en internet: GitHub Actions").is_none());
+    assert_eq!(research::topic("busca a tibo, sobre los resets que menciono para navidad"),
+        Some("busca a tibo, sobre los resets que menciono para navidad".into()));
+    assert!(research::topic("busca a tibo, sobre los errores de nuestro repo").is_none());
+    assert!(research::topic("busca a tibo sin consultar internet").is_none());
+}
+
+#[test]
+fn connectivity_and_missing_identity_questions_do_not_search_or_infer_private_identity() {
+    for engine in ["opencode", "deepseek", "agy"] {
+        let r = rig(&[], none());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let sent = calls.clone();
+        *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new("Exa", "Exa", move |query, _| {
+            sent.lock().unwrap().push(query.to_owned()); Ok(sample())
+        }));
+        r.aether.assistant.set_opencode(r.seq.clone());
+        r.aether.assistant.set_deepseek(r.seq.clone());
+        r.aether.assistant.set_engine(engine, false, 1).unwrap();
+        let capability = r.aether.say("ahora, tienes salida a internet?").unwrap().reply;
+        assert!(capability.contains("búsquedas públicas") && capability.contains("no probé la conexión"), "{capability}");
+        let identity = r.aether.say("buscame a mi").unwrap().reply;
+        assert!(identity.contains("nombre público o identificador") && identity.contains("GitHub"), "{identity}");
+        assert!(calls.lock().unwrap().is_empty() && r.prompts().is_empty());
+        assert_eq!(r.memory.audit_list(100).iter().filter(|row| row.action_kind == "web_search").count(), 0);
+    }
+}
+
+#[test]
+fn github_research_and_a_public_follow_up_use_only_the_current_text_and_structured_sources() {
+    for engine in ["opencode", "deepseek", "agy"] {
+        let r = rig(&[], none());
+        r.seq.replies.lock().unwrap().push_back("DiegoCortes07 mantiene repositorios públicos; los hallazgos apuntan a una empresa, aunque no hay coincidencia verificada. ([inventado](https://fake.example))".into());
+        r.aether.assistant.set_opencode(r.seq.clone());
+        r.aether.assistant.set_deepseek(r.seq.clone());
+        r.aether.assistant.set_engine(engine, false, 1).unwrap();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let recorded = queries.clone();
+        *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new("Exa", "Exa MCP", move |query, _| {
+            recorded.lock().unwrap().push(query.to_owned());
+            if query.contains("LinkedIn") {
+                native_evidence("Perfil profesional sin empresa confirmada.", vec![("Perfil".into(), "https://www.linkedin.com/in/example".into())], None)
+            } else {
+                native_evidence("DiegoCortes07 tiene repositorios públicos.", vec![("GitHub".into(), "https://github.com/DiegoCortes07".into())], None)
+            }
+        }));
+        let answer = r.aether.say("Busca en internet: DiegoCortes07 GitHub").unwrap().reply;
+        assert!(answer.contains("DiegoCortes07 mantiene repositorios públicos") && answer.contains("github.com/DiegoCortes07")
+            && answer.contains("linkedin.com/in/example") && !answer.contains("sin empresa confirmada")
+            && !answer.contains("fake.example"), "{answer}");
+        assert_eq!(*queries.lock().unwrap(), ["Busca en internet: DiegoCortes07 GitHub", "DiegoCortes07 company LinkedIn public professional profile"]);
+        assert_eq!(r.prompts().len(), 1);
+        assert!(r.prompts()[0].contains("Busca en internet: DiegoCortes07 GitHub") && r.prompts()[0].contains("sin empresa confirmada")
+            && !r.prompts()[0].contains("FOUND_ME"));
+        assert_eq!(r.memory.audit_list(100).iter().filter(|row| row.action_kind == "web_search").count(), 2);
+    }
+
+    let r = rig(&[r#"{"say":"Thibault Sottiaux. PRIVATE-CONTEXT."}"#,
+        "La búsqueda pública relaciona el tema de los resets navideños con fuentes verificables."], none());
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let recorded = queries.clone();
+    *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new("Exa", "Exa", move |query, _| {
+        recorded.lock().unwrap().push(query.to_owned()); Ok(sample())
+    }));
+    r.aether.assistant.set_engine("agy", false, 1).unwrap();
+    r.aether.say_scoped("quien es tibo, de chatgpt?", false, Some("radar-1")).unwrap();
+    r.aether.record_offered_options(&["Detalles privados".into(), "Otra pregunta".into()]);
+    let answer = r.aether.say("busca a tibo, sobre los resets que menciono para navidad").unwrap().reply;
+    assert!(answer.contains("relaciona el tema") && !answer.contains("PRIVATE-CONTEXT"), "{answer}");
+    assert_eq!(*queries.lock().unwrap(), ["busca a tibo, sobre los resets que menciono para navidad"]);
+    assert_eq!(r.prompts().len(), 2, "one ordinary turn and one isolated synthesis prompt");
+    assert!(!r.prompts()[1].contains("PRIVATE-CONTEXT") && r.prompts()[1].contains("busca a tibo"));
+    assert_eq!(r.memory.audit_list(100).iter().filter(|row| row.action_kind == "web_search").count(), 1);
+}
+
+#[test]
+fn failed_optional_github_expansion_keeps_primary_evidence_and_cancellation_stops_synthesis() {
+    let r = rig(&[], none());
+    r.seq.replies.lock().unwrap().push_back("Respuesta basada en la búsqueda principal.".into());
+    r.aether.assistant.set_engine("agy", false, 1).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sent = calls.clone();
+    *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new("Exa", "Exa", move |query, _| {
+        let mut seen = sent.lock().unwrap(); seen.push(query.to_owned());
+        if seen.len() == 1 { Ok(sample()) } else { Err("private diagnostic".into()) }
+    }));
+    let answer = r.aether.say("Busca en internet: DiegoCortes07 GitHub").unwrap().reply;
+    assert!(answer.contains("Respuesta basada en la búsqueda principal") && answer.contains("science.nasa.gov")
+        && !answer.contains("private diagnostic"), "{answer}");
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    assert_eq!(r.prompts().len(), 1);
+    assert_eq!(r.memory.audit_list(100).iter().filter(|row| row.action_kind == "web_search").count(), 2);
+
+    let r = rig(&[], none());
+    r.aether.assistant.set_engine("agy", false, 1).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let stop = r.aether.stop.clone();
+    *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new("Exa", "Exa", move |query, _| {
+        record.lock().unwrap().push(query.to_owned());
+        stop.store(true, Ordering::SeqCst);
+        Ok(sample())
+    }));
+    let answer = r.aether.say("Busca en internet: DiegoCortes07 GitHub").unwrap().reply;
+    assert!(answer.contains("canceló") && r.prompts().is_empty(), "{answer}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
 #[test]
