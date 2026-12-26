@@ -2439,6 +2439,23 @@ fn a_task_on_the_desktop_shows_its_acts_while_it_lasts_and_leaves_one_line_over_
     aether.pilot_command("off");
 }
 
+/// What a task on the desktop needs to go on is asked in the conversation, also when it is about an act that needs a yes.
+#[test]
+fn the_acts_of_a_task_on_the_desktop_never_push_its_question_out_of_a_low_terminal() {
+    let (_dir, _db, mut panel) = real_panel();
+    let aether = panel._backend.as_ref().unwrap().aether.clone();
+    panel.poll();
+    aether::pilot::at_work(&aether, "ordena mis notas", &["click 500 500\ntype uno\nclick 500 500\ntype dos\n"]);
+    panel.poll();
+    panel.log.push_background_say("¿Cuál de las dos notas borro?");
+    for (width, height) in [(80, 24), (80, 30), (100, 24), (120, 40)] {
+        let shown = all_text(width, height, &panel);
+        assert!(shown.contains("¿Cuál de las dos notas borro?") && shown.contains("● Mirando tu pantalla"), "{width}x{height}: {shown}");
+    }
+    assert!(all_text(120, 40, &panel).contains("· 4 acciones en tu computador"));
+    aether.pilot_command("off");
+}
+
 #[test]
 fn computer_access_is_visible_in_both_interfaces_even_without_a_status_note() {
     use crate::tui::interface::{self, Interface};

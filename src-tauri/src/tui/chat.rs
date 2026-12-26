@@ -3752,9 +3752,11 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // A short body keeps the live row first, then the `!` row, the desktop and the tool, then as much of the queue as fits.
     let live: Vec<Line<'static>> = live.into_iter().take(height).collect();
     let shell: Vec<Line<'static>> = shell.into_iter().take(height - live.len()).collect();
-    // Of several rows, the newest: what is in course.
-    desktop.drain(..desktop.len().saturating_sub(height - live.len() - shell.len()));
-    tool.drain(..tool.len().saturating_sub(height - live.len() - shell.len() - desktop.len()));
+    // Of several rows, the newest: what is in course. Between both they leave half of a short body to the conversation, where
+    // a task on the desktop asks what it needs to go on; the acts that are over give way first.
+    let most = height.div_ceil(2).min(height - live.len() - shell.len());
+    desktop.drain(..desktop.len().saturating_sub(most.saturating_sub(tool.len()).max(1).min(most)));
+    tool.drain(..tool.len().saturating_sub(most - desktop.len()));
     let free = height - live.len() - shell.len() - desktop.len() - tool.len();
     let merges = panel.merges.lines(width, free.min((height / 2).clamp(1, 7)));
     queue.truncate(free - merges.len());
