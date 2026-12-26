@@ -378,3 +378,13 @@ pub(crate) fn independent(
     }
     Ok(())
 }
+
+/// The audit decision must be durable before cleanup. A later unselected tip
+/// (e.g. accepting an intermediate pass) must never be implicitly discarded.
+pub(super) fn cleanup_integrated(repo: &Path, branch: &str, a: &Attempt) -> Result<(), String> {
+    let head = a.head.as_deref().ok_or("sin SHA")?;
+    oid(head)?;
+    let base = tip(repo, branch)?;
+    git(repo, &["merge-base", "--is-ancestor", head, &base]).map_err(|_| "SHA no integrado")?;
+    discard(repo, a)
+}
