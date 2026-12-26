@@ -51,11 +51,12 @@ AETHER resuelve primero el motor efectivo, incluido `auto`. Si dispone de una b�
 |---|---|
 | `Investiga con Claude Code sobre el telescopio Webb` | Sesión restringida de la CLI con el modelo elegido. Solo una llamada a `WebSearch`, sin servidores MCP, personalizaciones ni persistencia de esa sesión. |
 | `Investiga con OpenAI API sobre el telescopio Webb` | Responses con `web_search`, límite de una llamada y `store: false`. No es Chat Completions ni Codex CLI. |
+| Con Codex CLI seleccionado: `Investiga sobre el telescopio Webb` | Turno `codex exec` efímero y aislado con `web_search="live"`; las demás herramientas quedan desactivadas. Las fuentes se toman solo de los resultados estructurados del buscador nativo. |
 | `Investiga con Anthropic API sobre el telescopio Webb` | Messages con `web_search_20250305`, un uso y sin ejecución de código. |
 | `Investiga con Exa sobre el telescopio Webb` | Búsqueda pública sin clave. AETHER lee primero los pasajes que coinciden con la consulta y después el texto de la página. |
 | `Investiga con Tavily el calendario de eclipses` | Una búsqueda básica (un crédito) en `https://api.tavily.com/search`, con el texto de cada página. AETHER explica después lo que dicen. |
 
-**Codex CLI, AGY, OpenCode, DeepSeek, local y las demás API compatibles** también pueden investigar: AETHER busca con Exa o Tavily y el modelo elegido resume los extractos. El modelo no necesita herramientas web propias. Incluso con un modelo local, confirmar la tarjeta envía el tema al buscador indicado. Para cambiar el destino, responde **no** y pídelo por nombre. La [búsqueda que hace un agente delegado](aether-agent-web-search.md) es un flujo diferente.
+**AGY, OpenCode, DeepSeek, local y las demás API compatibles** también pueden investigar: AETHER busca con Exa o Tavily y el modelo elegido resume los extractos. El modelo no necesita herramientas web propias. Incluso con un modelo local, confirmar la tarjeta envía el tema al buscador indicado. Para cambiar el destino, responde **no** y pídelo por nombre. La [búsqueda que hace un agente delegado](aether-agent-web-search.md) es un flujo diferente.
 
 ## Configurar Tavily y diagnosticar fallos
 
