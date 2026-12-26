@@ -1,0 +1,55 @@
+{
+  "provider": "github-actions",
+  "repository": "DiegoCortes07/aether",
+  "control": "main",
+  "target": "develop",
+  "localPolicy": "git-only",
+  "main": "manual",
+  "fixer": "Dots",
+  "reviewer": "Duet",
+  "retries": 3,
+  "platforms": [
+    {
+      "id": "windows",
+      "runner": "windows-latest",
+      "setup": [
+        ["npm", "ci"]
+      ],
+      "test": [
+        ["node", "scripts/verify.mjs", "full"]
+      ],
+      "build": [
+        ["node", "scripts/verify.mjs", "release"]
+      ],
+      "artifacts": [
+        "src-tauri/target/release/aether-tui.exe",
+        "src-tauri/target/release/aether-observer.exe",
+        "src-tauri/target/release/agent-radar-history.exe",
+        "src-tauri/target/release/aether-agy-statusline.exe",
+        "crates/aether-worktrees/target/release/aether-worktrees.exe"
+      ]
+    },
+    {
+      "id": "linux",
+      "runner": "ubuntu-22.04",
+      "setup": [
+        ["sudo", "apt-get", "update"],
+        ["sudo", "apt-get", "install", "-y", "zsh"],
+        ["npm", "ci"]
+      ],
+      "test": [
+        ["node", "scripts/verify.mjs", "full"]
+      ],
+      "build": [
+        ["node", "scripts/verify.mjs", "release"]
+      ],
+      "artifacts": [
+        "src-tauri/target/release/aether-tui",
+        "src-tauri/target/release/aether-observer",
+        "src-tauri/target/release/agent-radar-history",
+        "src-tauri/target/release/aether-agy-statusline",
+        "crates/aether-worktrees/target/release/aether-worktrees"
+      ]
+    }
+  ]
+}

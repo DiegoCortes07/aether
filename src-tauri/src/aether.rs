@@ -34,6 +34,7 @@ pub(crate) mod agent_integration;
 pub(crate) mod merge_activity;
 mod live_test_tools;
 mod github_ci;
+pub(crate) mod cloud;
 mod resume;
 mod mcp_tools;
 pub use mcp_tools::{McpOverview, McpServerView};
