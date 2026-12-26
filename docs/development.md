@@ -4,6 +4,8 @@ Para ejecutar la aplicación consulta [los requisitos e instrucciones de compila
 
 ## Validación en otra máquina
 
+Para coordinar varias ramas con GitHub Actions, consulta el [piloto de Aether Cloud Integration](cloud-integration.md). Preparar el perfil no activa el proyecto ni autoriza publicar código.
+
 **En el PC de trabajo se edita y se revisa el diff. Las pruebas y la compilación se hacen en otra máquina.** Esta es la [regla para los agentes del repositorio](../AGENTS.md), no un bloqueo de los comandos. También se aplica a las pruebas filtradas y a `quick`, que puede compilar dependencias. No inicies una integración local que ejecute esos pasos.
 
 1. **Prepara la entrega.** Revisa `git status --short --branch` y `git diff --check`. Identifica cada rama y su commit completo con `git rev-parse HEAD` en su copia. Los cambios sin commit no están en ese identificador.
