@@ -4,6 +4,10 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use std::sync::Mutex;
 
+/// How long a test waits for something that must arrive. Longer than the client's own `REQUEST_TIMEOUT`: on a slow
+/// machine the client's error is what the test reports, never this wait. A passing test does not spend it.
+const ARRIVES: Duration = Duration::from_secs(20);
+
 fn mouse(kind: crossterm::event::MouseEventKind, modifiers: KeyModifiers) -> Event {
     Event::Mouse(crossterm::event::MouseEvent { kind, column: 9, row: 4, modifiers })
 }
@@ -224,7 +228,7 @@ fn existing_id_streams_input_detaches_reopens_snapshot_and_observes_exit_without
         let stopped = stop.clone();
         let handle = std::thread::spawn(move || worker(client, "exact-host-id".into(), (80,24), command_rx, tx, overflow, stopped));
         let mut view = NativeView::default();
-        match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+        match rx.recv_timeout(ARRIVES).unwrap() {
             Update::Event(TermEvent::Output { data, snapshot: true, .. }) => {
                 let bytes = base64::decode(&data).unwrap();
                 assert_eq!(bytes, if round == 0 { INITIAL.to_vec() } else { [INITIAL, FORWARDED].concat() });
@@ -232,6 +236,7 @@ fn existing_id_streams_input_detaches_reopens_snapshot_and_observes_exit_without
                 view.output(&mut rendered, &bytes, true).unwrap();
                 assert_eq!(rendered, bytes);
             },
+            Update::Status(why) => panic!("expected full snapshot, not: {why}"),
             _ => panic!("expected full snapshot"),
         }
         if round == 0 {
@@ -242,12 +247,12 @@ fn existing_id_streams_input_detaches_reopens_snapshot_and_observes_exit_without
                 .into_iter().flat_map(|event| view.input(event).unwrap()).collect();
             assert_eq!(forwarded, FORWARDED);
             commands.send(Command::Input(forwarded)).unwrap();
-            match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            match rx.recv_timeout(ARRIVES).unwrap() {
                 Update::Event(TermEvent::Output { data, snapshot: false, .. }) => assert_eq!(base64::decode(&data).unwrap(), FORWARDED),
                 _ => panic!("expected live output"),
             }
         } else {
-            assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), Update::Event(TermEvent::Exit { code: Some(7), .. })));
+            assert!(matches!(rx.recv_timeout(ARRIVES).unwrap(), Update::Event(TermEvent::Exit { code: Some(7), .. })));
         }
         assert_eq!(view.input(Event::Key(crossterm::event::KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL))), None);
         stop.store(true, Ordering::SeqCst);
