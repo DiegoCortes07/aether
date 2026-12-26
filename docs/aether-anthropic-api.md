@@ -15,7 +15,7 @@ El chat va a `https://api.anthropic.com/v1/messages`. El cliente puede marcar el
 
 Si la conexión se corta antes de recibir texto, AETHER reintenta **la misma petición** hasta dos veces, con esperas breves y crecientes. Si ya ejecutó una herramienta, reutiliza el resultado sin repetir la acción. No reintenta después de mostrar texto ni ante errores de autenticación o límites de generación. Puedes cancelar durante la espera.
 
-Comprueba el modelo de [visión](aether-images.md) antes de adjuntar imágenes. Para buscar fuentes, el flujo de [investigación web](aether-web-research.md) requiere su propia petición y autorización; no es una herramienta web abierta en cada turno.
+Comprueba el modelo de [visión](aether-images.md) antes de adjuntar imágenes. Las [preguntas públicas](aether-web-research.md) usan la búsqueda nativa de Messages en un turno aislado, sin otra confirmación ni acceso a las herramientas locales.
 
 El texto se puede guardar localmente en un [chat identificado](portable-conversation.md). No hay un hilo de Claude Code que puedas reabrir a partir de la clave. Si el motor que responde no coincide con la selección, revisa las [reglas de alternativa](aether-providers.md).
 

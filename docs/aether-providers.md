@@ -46,7 +46,7 @@ La alternativa está habilitada por defecto. En un error recuperable puede haber
 | Claude, Codex u OpenCode elegidos expresamente; API directa o compatible con clave | DeepSeek listo; si no, AGY |
 | `local` | Ninguna |
 
-Una revisión de archivos con `auto` puede consultar primero al revisor configurado. Los datos procedentes de una ventana no se reenvían a otro proveedor para reintentar. La [lectura de imágenes](aether-images.md) y la [investigación web](aether-web-research.md) tienen sus propios destinatarios: revisa los avisos antes de enviar información privada.
+Una revisión de archivos con `auto` puede consultar primero al revisor configurado. Los datos procedentes de una ventana no se reenvían a otro proveedor para reintentar. La [lectura de imágenes](aether-images.md) puede tener otro destinatario. La [búsqueda web](aether-web-research.md) usa solo la herramienta nativa del proveedor efectivo del chat, sin tarjeta ni cambio automático de motor. No escribas información privada en una consulta pública.
 
 ## Cuota, gasto y continuidad
 

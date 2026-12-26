@@ -12,7 +12,7 @@ Usa `openai-api` para facturar las llamadas a tu cuenta de API. Si lo que tienes
 ## Qué petición se hace
 
 - **Chat:** Chat Completions en `https://api.openai.com/v1/chat/completions`. El modelo no puede sustituir la dirección. No se crea una sesión de Codex.
-- **Investigación:** una petición pública explícita con confirmación usa [una ruta de búsqueda independiente](aether-web-research.md) sobre Responses. La autorización no se extiende al chat normal.
+- **Investigación:** la [búsqueda nativa](aether-web-research.md) usa Responses en un turno aislado, sin una confirmación adicional ni acceso a las herramientas locales.
 - **Imágenes:** comprueba el modelo y el destinatario que muestra [`/vision`](aether-images.md). Una clave válida no garantiza acceso a todos los modelos ni a todas sus funciones.
 
 Si el modelo se rechaza, vuelve a `/model` y comprueba el acceso de esa cuenta. Si cambia el destino del turno, revisa las [alternativas del motor](aether-providers.md). El texto se puede conservar en un [chat identificado de la TUI](portable-conversation.md); no se reanuda mediante un identificador de sesión del proveedor.

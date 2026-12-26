@@ -10,7 +10,7 @@ La indicación se deriva de la petición original del usuario cuando existe; no 
 
 ## Si el agente no puede buscar
 
-No le pidas que eluda permisos o ejecute una herramienta distinta para saltar la restricción. Pídele que indique qué fuentes necesita o realiza tú una búsqueda autorizada. En el chat de AETHER puedes solicitar: **«Investiga con Claude Code el calendario de eclipses»** o **«Investiga con Tavily el calendario de eclipses»**; ese es otro flujo, descrito en [investigación web en el chat](aether-web-research.md). Revisa el proveedor y la consulta antes de confirmar. Los enlaces del chat no se reenvían automáticamente al agente; comparte únicamente los que selecciones.
+No le pidas que eluda permisos ni que ejecute otra herramienta para saltar la restricción. Pídele que indique qué fuentes necesita. También puedes escribir **«Investiga el calendario de eclipses»** en el [chat de AETHER](aether-web-research.md): el proveedor seleccionado realiza la búsqueda nativa sin una segunda confirmación. Los enlaces del chat no se reenvían automáticamente al agente; comparte únicamente los que selecciones.
 
 `AETHER_OFFLINE=1` omite la indicación de búsqueda web en el handoff. No convierte una CLI independiente en una sandbox de red: respeta el modo sin conexión y no solicites trabajo online en esa sesión.
 

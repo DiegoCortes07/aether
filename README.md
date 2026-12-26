@@ -66,7 +66,7 @@ Consulta [configuración y permisos iniciales](docs/aether-setup.md) y el [recor
 
 ### Privacidad y cierre
 
-El radar funciona en tu equipo. **El chat no es necesariamente local**: el motor elegido puede recibir la pregunta, fragmentos de archivos y resultados. Revisa el destinatario de una búsqueda, una imagen o una captura antes de enviarla. Introduce las claves con `/key`, no en un mensaje. `AETHER_OFFLINE=1` desactiva rutas de red de Aether; no aísla los procesos externos que tú inicies.
+El radar funciona en tu equipo. **El chat no es necesariamente local**: el motor elegido puede recibir la pregunta, fragmentos de archivos y resultados. Las [búsquedas públicas](docs/aether-web-research.md) usan el proveedor del chat sin otra confirmación. Revisa el destinatario antes de escribir la pregunta o de enviar imágenes y capturas. Introduce las claves con `/key`, no en un mensaje. `AETHER_OFFLINE=1` desactiva rutas de red de Aether; no aísla los procesos externos que tú inicies.
 
 Salir de la TUI con **q** desde el radar no equivale a cerrar todas las terminales ni a detener el observador. Para detener el observador compartido usa `aether stop` o `aether-tui --observer-stop`. Para los trabajos que siguen en marcha, consulta el [ciclo de vida de las terminales](docs/terminal-host.md).
 
