@@ -1995,7 +1995,7 @@ mod visual {
         assert_bold(&heading, "heading");
         assert_fg(&cells(&buf, p.detail, "•"), theme::LAVENDER, "a bullet wears the colour of its depth");
         let strong = cells(&buf, p.detail, "tres");
-        assert_fg(&strong, Color::Rgb(255, 214, 140), "bold is gold");
+        assert_fg(&strong, chat::STRONG, "bold is white");
         assert_bold(&strong, "what the agent stressed");
         let chip = cells(&buf, p.detail, "cargo test");
         assert!(chip.iter().all(|c| c.fg == Color::Rgb(137, 221, 255) && c.bg == Color::Rgb(28, 33, 62)), "inline code is a cyan chip");
@@ -2031,7 +2031,7 @@ mod visual {
         };
         let rest = (theme::BORDER, theme::NEUTRAL);
         let cyan = (theme::CYAN, theme::CYAN);
-        let lavender = (theme::FOCUS, theme::FOCUS);
+        let lavender = (chat::ink(theme::FOCUS), chat::ink(theme::FOCUS));
         for (state, radar, aether) in [(State::default(), cyan, rest), (typing, rest, lavender)] {
             // While typing, the chat layout is on screen (T20c): AETHER is the tall column.
             let p = match layout::layout_for(Rect::new(0, 0, 120, 40), chatting(&state)) {
@@ -7628,7 +7628,9 @@ fn concentration_draws_the_conversation_and_its_composer_and_nothing_else() {
     for hidden in ["AGENTES", "CUOTAS", "✦ Aether", "Enter  envía"] {
         assert!(!typing.contains(hidden), "{hidden} is hidden: {typing}");
     }
-    assert!(!typing.lines().take(30).any(|row| row.contains('│') || row.contains('─')), "no line but the composer's: {typing}");
+    // The welcome's little constellation is sky, not a line of the screen.
+    let bare = typing.replace("✧──╱✦", "");
+    assert!(!bare.lines().take(30).any(|row| row.contains('│') || row.contains('─')), "no line but the composer's: {typing}");
     assert!(typing.contains(" F7  columnas"), "{typing}");
     let top = typing.lines().find(|row| row.contains('╭')).unwrap();
     let (left, right) = (top.chars().take_while(|c| *c != '╭').count(), top.chars().skip_while(|c| *c != '╮').skip(1).count());

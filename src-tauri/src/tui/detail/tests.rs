@@ -961,7 +961,7 @@ fn the_message_window_has_the_agents_mark_and_the_age_and_is_pinned_to_the_end_a
     assert!(all_fg(&mark, theme::identity("claude").color) && mark.iter().all(|c| c.modifier.contains(Modifier::BOLD)), "the agent's mark in its brand colour");
     // Pinned to its end, with the format of the chat: the last paragraph is on the last row, the heading is far above.
     assert_eq!(text[panel.height as usize - 1], "párrafo 40 con énfasis");
-    assert!(all_fg(&cells(&buf, panel, "énfasis"), Color::Rgb(255, 214, 140)) && !text.join("\n").contains("Informe") && !text.join("\n").contains("**"));
+    assert!(all_fg(&cells(&buf, panel, "énfasis"), crate::tui::chat::STRONG) && !text.join("\n").contains("Informe") && !text.join("\n").contains("**"));
     // It does not fit, so the right margin shows where the view is: the thumb sits at the bottom.
     let margin = |buf: &Buffer| -> String { (panel.y + 2..panel.y + panel.height).map(|y| buf[(panel.x + panel.width - 1, y)].symbol().to_owned()).collect() };
     assert!(margin(&buf).ends_with('┃') && margin(&buf).starts_with('│'), "{}", margin(&buf));

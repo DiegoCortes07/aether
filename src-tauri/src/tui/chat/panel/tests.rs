@@ -733,7 +733,7 @@ fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80
                 }
                 let bg = buf[(x, y)].bg;
                 // One sheet of night: besides it, only the user block, the state pill and the key caps have a background.
-                let chips = [universe::NIGHT, crate::tui::chat::USER_BG, crate::tui::theme::PILL_BG, crate::tui::theme::tint(crate::tui::theme::NEUTRAL)];
+                let chips = [universe::NIGHT, crate::tui::chat::USER_BG, crate::tui::theme::PILL_BG, crate::tui::theme::tint(crate::tui::theme::NEUTRAL)].map(crate::tui::chat::ink);
                 assert!(chips.contains(&bg), "{w}x{h} ({x},{y}) {bg:?}");
             }
         }
@@ -955,9 +955,10 @@ fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
         tx.send(AetherEvent::State { state }).unwrap();
         panel.poll();
         let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-        let mark = if state == "hablando" { "✦" } else { "✦ Aether ▁▂▄▆▄▂▁" };
+        // The longer phases leave no room for the wave at this width: the name stays and the hint is never dropped.
+        let mark = match state { "hablando" => "✦", "investigando" | "actuando" => "✦ Aether ·", _ => "✦ Aether ▁▂▄▆▄▂▁" };
         assert!(all.contains(&format!(" {mark} {words}")) && all.contains("Ctrl+X para cancelar"), "{state}\n{all}");
-        assert_eq!(all.contains("▁▂▄▆▄▂▁"), state != "hablando");
+        assert_eq!(all.contains("▁▂▄▆▄▂▁"), state == "pensando");
     }
     // The row is the last one above the footer, a blank row under the conversation.
     let (rows, _) = screen(120, 40, &panel);
@@ -969,13 +970,13 @@ fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
     // The phase is in its own colour (cells are one column each here, so a char offset is a column), with no weight: what
     // moves on the row is the star.
     let at = text[last].chars().collect::<Vec<_>>().windows(11).position(|w| w.iter().collect::<String>() == "Escribiendo").expect("the phase");
-    assert!(rows[last][at..at + 11].iter().all(|c| !c.modifier.contains(Modifier::BOLD) && c.fg == crate::tui::theme::LAVENDER), "{:?}", &rows[last][at..at + 11]);
+    assert!(rows[last][at..at + 11].iter().all(|c| !c.modifier.contains(Modifier::BOLD) && c.fg == crate::tui::chat::ink(crate::tui::theme::LAVENDER)), "{:?}", &rows[last][at..at + 11]);
     // Its clock is the panel's own: a frame is a tenth of a second (`motion::FRAME`), the star breathes with it and the
     // seconds follow.
     assert!(text[last].contains("  0 s  ·  Ctrl+X para cancelar"), "{text:#?}");
     let star = |panel: &Panel| screen(120, 40, panel).0[last].iter().find(|c| c.symbol() == "✦").expect("the star of the live row").fg;
     let breath: Vec<_> = [0, 4, 8, 12, 16].map(|frame| { panel.set_frame(frame); star(&panel) }).into();
-    assert_eq!((breath[0], breath[1], breath[2]), (crate::tui::theme::LAVENDER, breath[3], crate::tui::theme::CALM), "down and back: {breath:?}");
+    assert_eq!((breath[0], breath[1], breath[2]), (crate::tui::chat::ink(crate::tui::theme::LAVENDER), breath[3], crate::tui::theme::CALM), "down and back: {breath:?}");
     assert!(breath[4] == breath[0] && breath[1] != breath[0] && breath[1] != breath[2], "{breath:?}");
     panel.set_frame(653);
     let later = all_text(120, 40, &panel);
@@ -1307,7 +1308,7 @@ fn only_the_error_of_the_last_message_offers_to_send_it_again() {
 /// The figure's half blocks, excluding the two edges painted in the user bubble colour.
 fn figure_cells(rows: &[Row]) -> Vec<(usize, usize)> {
     rows.iter().enumerate().flat_map(|(y, row)| row.iter().enumerate().filter(|(_, c)| {
-        matches!(c.symbol(), "▀" | "▄") && c.fg != crate::tui::chat::USER_BG
+        matches!(c.symbol(), "▀" | "▄") && c.fg != crate::tui::chat::ink(crate::tui::chat::USER_BG)
     }).map(move |(x, _)| (x, y))).collect()
 }
 
@@ -1330,6 +1331,7 @@ fn the_figure_stays_the_large_one_once_there_is_a_message_and_the_conversation_s
         let mut sky = ratatui::buffer::Buffer::empty(inner);
         sky.set_style(inner, Style::new().fg(crate::tui::theme::TEXT));
         universe::paint_sky(&mut sky, inner);
+        crate::tui::chat::finish_chat(&mut sky, inner, None);
         for y in parts.head.y..parts.head.bottom() {
             for x in parts.head.x..parts.head.right() {
                 assert_eq!(rows[usize::from(y - inner.y)][usize::from(x - inner.x)], sky[(x, y)], "{w}x{h}: idle header at ({x}, {y})");
@@ -3607,7 +3609,7 @@ fn the_matches_in_view_are_lit_and_the_current_one_apart() {
         text
     };
     assert_eq!(lit(theme::CYAN), "hola", "the current match (the newest)");
-    assert_eq!(lit(theme::AMBER), "hola", "the other one");
+    assert_eq!(lit(crate::tui::chat::ink(theme::AMBER)), "hola", "the other one");
 }
 
 // ---------- terminal-manager S14: `/prompt` and the user's own commands ----------
@@ -4435,7 +4437,7 @@ fn calls_of_the_same_tool_in_a_row_are_one_row_that_counts_them_and_a_failure_ke
 fn activity_marks(panel: &Panel) -> Vec<(usize, String, bool)> {
     screen(80, 40, panel).0.iter().enumerate().filter_map(|(at, row)| {
         let mark = row.iter().find(|cell| ["▸", "▾"].contains(&cell.symbol()))?;
-        Some((at, text_of(row).trim_matches(['│', '┃', '●', '•', ' ']).to_owned(), mark.fg == crate::tui::theme::LAVENDER))
+        Some((at, text_of(row).trim_matches(['│', '┃', '●', '•', ' ']).to_owned(), mark.fg == crate::tui::chat::ink(crate::tui::theme::LAVENDER)))
     }).collect()
 }
 
@@ -5179,7 +5181,7 @@ fn a_chosen_message_shows_its_rail_and_its_actions_in_the_loop_and_its_keys_act_
     script.extend(click(answer));
     let chosen = run(&script);
     find(&chosen, " ⧉ Copiar  ❝ Citar  ↻ Regenerar");
-    let rail = chosen.backend().buffer().content().iter().filter(|c| c.symbol() == "▎" && c.fg == super::super::LAVENDER).count();
+    let rail = chosen.backend().buffer().content().iter().filter(|c| c.symbol() == "▎" && c.fg == crate::tui::chat::ink(super::super::LAVENDER)).count();
     assert_eq!(rail, 1, "one row of answer, one cell of rail");
     assert_eq!(reversed(&chosen), 0, "nothing is selected");
     // Its keys act on the whole message.
@@ -5194,7 +5196,7 @@ fn a_chosen_message_shows_its_rail_and_its_actions_in_the_loop_and_its_keys_act_
     assert!(crate::tui::clipboard::get().unwrap().unwrap().starts_with("Va bien.\n"), "the message, not its rows");
     // So does a click on one of them.
     let mut clicked = script.clone();
-    clicked.extend(click(find(&chosen, "▸ Detalles").0));
+    clicked.extend(click(find(&chosen, "▸ Fuentes y detalles").0));
     assert!(!shows(&chosen, "Git   1   estado") && shows(&run(&clicked), "Git   1   estado"));
     // Esc lets go of it and does nothing else; typing does too, and types.
     let mut left = script.clone();

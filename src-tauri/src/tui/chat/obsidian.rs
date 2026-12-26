@@ -1,7 +1,7 @@
 //! Translate only the right pane. Other themes still get their normal repaint.
 use super::{theme, Buffer, Color, Rect, NIGHT};
 
-fn ink(colour: Color) -> Color {
+pub(in crate::tui) fn ink(colour: Color) -> Color {
     match colour {
         NIGHT => Color::Rgb(0x0d, 0x0f, 0x14),
         theme::SURFACE | theme::USER_BG | theme::PILL_BG => Color::Rgb(0x15, 0x18, 0x20),

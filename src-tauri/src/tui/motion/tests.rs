@@ -144,7 +144,7 @@ fn between_two_phases_only_the_animated_glyphs_are_redrawn() {
     assert_eq!(turned.count(), 2, "only the radar spinners turn");
     let &(x, y, star) = written.iter().find(|(_, _, cell)| cell.symbol() == "✦").expect("the live star");
     assert_eq!(before[(x, y)].symbol(), "✦");
-    assert_eq!(before[(x, y)].fg, theme::LAVENDER);
+    assert_eq!(before[(x, y)].fg, crate::tui::chat::ink(theme::LAVENDER));
     assert_ne!(star.fg, before[(x, y)].fg, "the star changes colour in place");
     panel.shutdown(Duration::from_secs(2));
 }

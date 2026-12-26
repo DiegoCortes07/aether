@@ -127,6 +127,8 @@ mod table;
 mod welcome;
 mod obsidian;
 pub(super) use obsidian::finish_chat;
+#[cfg(test)]
+pub(super) use obsidian::ink;
 
 /// A slow pass over the welcome stars, sampled on ordinary idle ticks.
 pub(super) fn sky_phase() -> usize {
