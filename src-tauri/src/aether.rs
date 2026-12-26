@@ -1788,7 +1788,7 @@ const EDIT_NAMES: &str = "{\"tool\":\"edit_file\",\"args\":{}}\n{\"tool\":\"run_
 const PLAIN_NOTE: &str = "\n[Only what the user needs: not how you looked, gaps, a clean tree, other projects nor AETHER:TASK_DONE.]\n";
 /// The same for an everyday question, which also has a length.
 const BRIEF_NOTE: &str = "\n[Choose tools as needed. Greetings or thanks: one short line, no tools. Otherwise 1–2 sentences, no extras or AETHER:TASK_DONE.]\n";
-const PROJECT_NOTE: &str = "\n[Simple purpose or role question, not an audit. Pick the most relevant tools; batch independent reads in the first step. Follow references or pages if needed. Answer in one short sentence, usually under 35 words. If the implementation differs from the docs, briefly distinguish them. No walkthrough.]\n";
+const PROJECT_NOTE: &str = "\n[Quick purpose or role, not a code audit. Choose authoritative sources. In a resolved folder, avoid a discovery-only round: request likely docs (e.g. read_file README.md) and any search or listing you need in parallel, not list_dir first. Follow other files/pages if needed. If docs suffice, attribute the stated purpose, not verified implementation. Answer only the question in 1–2 short sentences.]\n";
 const SESSION_NOTE: &str = "\n[Use session evidence: agent_status, captured activity and event times. Batch missing reads; don't retry unavailable sources. Attribute reports. Only credit edits backed by a recorded write by that agent: a workspace diff NEVER proves authorship. Tool 'ok' is NOT a passing test: require exit code 0 or explicit passing output. ID suffixes are not titles. Keep simple answers under 45 words, expand when asked.]\n";
 
 /// Words of a request whose answer needs room.

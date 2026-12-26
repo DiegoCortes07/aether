@@ -43,6 +43,8 @@ fn the_model_can_choose_a_deep_project_read_before_answering_a_natural_question(
         let prompts = r.prompts();
         assert_catalog(&prompts[0]);
         assert!(prompts[0].contains(question));
+        assert!(prompts[0].contains("discovery-only") && prompts[0].contains("parallel"),
+            "the model should be invited to avoid serial discovery, not handed a fixed excerpt");
         assert!(!prompts[0].contains("Brief introduction") && !prompts[0].contains("texto intermedio"), "no automatic excerpts");
         assert_eq!(prompts.len(), 2, "{question}: {reply}");
         assert!(prompts[1].contains("[1.1] read_file ->") && prompts[1].contains("Inés Lagos valida los sensores de Bruma."));

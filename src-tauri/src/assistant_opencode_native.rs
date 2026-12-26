@@ -487,9 +487,15 @@ impl OpenCodeNativeRunner {
 
     #[allow(clippy::too_many_arguments)]
     fn converse(&self, acp: &mut Acp<'_>, req: &NativeRequest<'_>, model: &str, servers: &Value, on_text: &(dyn Fn(&str) + Sync), chat: Option<&NativeSession>, opened: &mut Option<String>) -> Result<NativeAnswer, AssistantError> {
+        // The isolated live harness measures setup and tool cadence without recording
+        // session identifiers, arguments, responses or configuration.
+        #[cfg(test)]
+        let probe = std::env::var_os("AETHER_CHAT_OUT").map(|_| Instant::now());
         let quiet: OnUpdate<'_> = &mut |_| Ok(false);
         let hello = acp.request("initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}), quiet)?;
         if !hello["result"].is_object() { return Err(provider("OpenCode no confirmó el inicio del turno")); }
+        #[cfg(test)]
+        if let Some(start) = probe { eprintln!("chat_live: acp initialized {}ms", start.elapsed().as_millis()); }
         let cwd = self.workspace.to_string_lossy();
 
         // A saved conversation goes on only when OpenCode still has it; `replayed` is its proof of what it remembers.
@@ -524,6 +530,8 @@ impl OpenCodeNativeRunner {
                 id.to_owned()
             }
         };
+        #[cfg(test)]
+        if let Some(start) = probe { eprintln!("chat_live: acp session {}ms", start.elapsed().as_millis()); }
         *opened = Some(session.clone());
         acp.choose(&session, "mode", AGENT_NAME)?;
         acp.choose(&session, "model", model)?;
@@ -538,7 +546,13 @@ impl OpenCodeNativeRunner {
             else { vec![json!({"type": "text", "text": images::with_unseen_note(prompt, req.images.len())})] };
         let mut turn = Turn::new(&session, (req.max_turns as usize).saturating_mul(CALLS_PER_TURN as usize).max(1));
         let mut prose = crate::aether::protocol::SayStreamExtractor::plain();
+        #[cfg(test)]
+        if let Some(start) = probe { eprintln!("chat_live: acp ready {}ms", start.elapsed().as_millis()); }
         let answer = acp.request("session/prompt", json!({"sessionId": session, "prompt": blocks}), &mut |params| {
+            #[cfg(test)]
+            if let Some(start) = probe.filter(|_| params["update"]["sessionUpdate"] == "tool_call") {
+                eprintln!("chat_live: acp tool {}ms", start.elapsed().as_millis());
+            }
             let progress = params["sessionId"] == session && match params["update"]["sessionUpdate"].as_str() {
                 Some("tool_call") | Some("tool_call_update") => true,
                 Some("agent_message_chunk" | "agent_thought_chunk") => params["update"]["content"]["type"] == "text"
