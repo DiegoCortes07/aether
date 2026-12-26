@@ -725,10 +725,17 @@ impl HandoffStore {
         let base = &self.0;
         let parent = base.parent().filter(|p| p.is_absolute()).ok_or("base de handoff inválida")?;
         let name = base.file_name().ok_or("base de handoff inválida")?;
-        // A new Linux account has no `~/.local/state` yet. Never made inside the project, which is refused below.
-        if !parent.exists() && !parent.starts_with(project) { fs::create_dir_all(parent).map_err(problem)?; }
-        let mut dir = fs::canonicalize(parent).map_err(problem)?.join(name);
         let project = fs::canonicalize(project).map_err(problem)?;
+        // A new Linux account has no `~/.local/state` yet. What exists of the path is resolved before anything is made,
+        // so a link never leads the new folders into the project.
+        if !parent.exists() {
+            let existing = parent.ancestors().find(|p| p.exists()).ok_or("base de handoff inválida")?;
+            if fs::canonicalize(existing).map_err(problem)?.starts_with(&project) {
+                return Err("el handoff debe quedar fuera del proyecto".into());
+            }
+            fs::create_dir_all(parent).map_err(problem)?;
+        }
+        let mut dir = fs::canonicalize(parent).map_err(problem)?.join(name);
         // Decided here, where the folder is known: a project with no Git (no worktree, no branch) is a folder mission.
         let handoff = &if crate::aether::dispatch::worktree::git_ancestor(&project).is_none() { handoff.for_folder() } else { handoff.clone() };
         let norm = |p: &Path| crate::assistant::norm(&p.to_string_lossy());
