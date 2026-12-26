@@ -11,7 +11,7 @@
 //! In columns when they fit in the width, measured in cells of what is drawn (`**bold**` and `` `code` `` lose their
 //! marks). Long values wrap within their columns; if the grid itself is too narrow, show one record per row.
 use super::{inline, pairs_of, Marks, Paper, LAVENDER, STRONG};
-use crate::tui::{last, layout, theme};
+use crate::tui::{last, theme};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -105,6 +105,25 @@ fn width(spans: &[Span]) -> usize {
     spans.iter().map(Span::width).sum()
 }
 
+/// The spans of a cell in rows of `room` cells, broken as every other text of the chat (`last::wrap`): the blank at a
+/// break is on neither row, and only a word wider than the column is cut.
+fn wrapped(spans: &[Span], room: usize) -> Vec<Vec<Span<'static>>> {
+    let words: String = spans.iter().map(|span| span.content.as_ref()).collect();
+    let mut inks = spans.iter().flat_map(|span| span.content.chars().map(|c| (c, span.style)));
+    last::wrap(&words, room).iter().map(|row| {
+        let mut out: Vec<Span<'static>> = Vec::new();
+        for c in row.chars() {
+            // What the wrap left out (the blank of a break) is passed over.
+            let Some((_, style)) = inks.find(|(was, _)| *was == c) else { break };
+            match out.last_mut().filter(|span| span.style == style) {
+                Some(span) => span.content.to_mut().push(c),
+                None => out.push(Span::styled(c.to_string(), style)),
+            }
+        }
+        out
+    }).collect()
+}
+
 impl Table {
     /// The table in `room` cells after the lead of `paper`.
     pub(super) fn rows(&self, room: usize, paper: Paper) -> Vec<Line<'static>> {
@@ -147,10 +166,8 @@ impl Table {
         // Wrap rendered spans, not raw Markdown: a break must not cut a delimiter or lose a style.
         let row = |cells: Vec<Vec<Span<'static>>>| {
             if !compact { return vec![line(cells)]; }
-            let mut columns: Vec<_> = cells.into_iter().zip(&widths).map(|(spans, &w)| {
-                layout::wrap_editable(&Line::from(spans), w).into_iter().map(|(_, part)| part.spans)
-            }).collect();
-            let height = columns.iter().map(|column| column.len()).max().unwrap_or(1);
+            let mut columns: Vec<_> = cells.into_iter().zip(&widths).map(|(spans, &w)| wrapped(&spans, w).into_iter()).collect();
+            let height = columns.iter().map(|column| column.len()).max().unwrap_or(0).max(1);
             (0..height).map(|_| line(columns.iter_mut().map(|column| column.next().unwrap_or_default()).collect())).collect()
         };
         let rule = widths.iter().map(|w| vec![Span::styled("─".repeat(*w), paper.base().fg(theme::FAINT))]).collect();
@@ -311,5 +328,20 @@ mod tests {
         }
         assert!(rows.iter().all(|line| line.width() <= 32));
         assert!(rows.len() < 8, "compact columns should avoid one label/value record per field: {text:?}");
+    }
+
+    /// Two words as wide as their column: neither is cut, and no row starts with the blank between them.
+    #[test]
+    fn a_word_that_fills_its_column_is_neither_cut_nor_pushed_off_its_edge() {
+        let (table, _) = read(&[
+            "| Nombre | Detalle |",
+            "| --- | --- |",
+            "| exactamentecat **otramedidaigua** | algo mucho más largo que la columna |",
+            "| | |",
+        ]).unwrap();
+        let rows = table.rows(31, Paper::flush(theme::CANVAS));
+        let text: Vec<String> = rows.iter().map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect()).collect();
+        assert_eq!(text[2..], ["exactamentecat   algo mucho más", "otramedidaigua   largo que la", "                 columna", ""], "{text:#?}");
+        assert!(rows[3].spans.iter().any(|s| s.content == "otramedidaigua" && s.style.fg == Some(STRONG)));
     }
 }
