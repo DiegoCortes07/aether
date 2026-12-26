@@ -57,26 +57,62 @@ fn valid_progress(old: &Attempt, a: &Attempt) -> bool {
         }
 }
 
-// A final snapshot admits only explicit decisions on the last reviewed candidates.
+// The only terminal mutations are an explicit decision on an already
+// reviewed SHA or rejection of an entire track. Evidence remains immutable.
 fn decision(before: &Workbench, w: &Workbench, n: &Night) -> Result<(), String> {
     let mut expected = before.clone();
     let old = expected.night.as_mut().ok_or(INVALID)?;
     let mut changed = false;
-    for (c, next) in old.candidates.iter_mut().zip(&n.candidates) {
-        if c.stage == next.stage {
+    for (t, next) in old.tracks.iter_mut().zip(&n.tracks) {
+        if matches!(t.status.as_str(), "accepted" | "rejected") {
             continue;
         }
-        if c.stage != "reviewed"
-            || !matches!(next.stage.as_str(), "accepted" | "rejected")
-            || !old
-                .tracks
-                .iter()
-                .any(|t| t.id == c.track && t.last.as_ref() == Some(&c.id))
+        let mut chosen = None;
+        let discard = next.status == "rejected";
+        for (c, new) in old
+            .candidates
+            .iter_mut()
+            .zip(&n.candidates)
+            .filter(|(c, _)| c.track == t.id)
         {
-            return Err(INVALID.into());
+            if discard {
+                if c.stage == "accepted" {
+                    return Err(INVALID.into());
+                }
+                c.stage = "rejected".into();
+            } else if new.stage != c.stage {
+                if c.stage != "reviewed"
+                    || !matches!(new.stage.as_str(), "accepted" | "rejected")
+                    || chosen.is_some()
+                {
+                    return Err(INVALID.into());
+                }
+                // A candidate-only decision is supported on the current tip.
+                if next.status != "accepted" && t.last.as_ref() != Some(&c.id) {
+                    return Err(INVALID.into());
+                }
+                chosen = Some(c.id.clone());
+                c.stage = new.stage.clone();
+                changed = true;
+            }
         }
-        c.stage = next.stage.clone();
-        changed = true;
+        if discard || next.status == "accepted" {
+            if !discard
+                && (chosen.is_none()
+                    || n.grant.cloud
+                    || n.base_moved
+                    || !n
+                        .candidates
+                        .iter()
+                        .any(|c| Some(&c.id) == chosen.as_ref() && c.stage == "accepted"))
+            {
+                return Err(INVALID.into());
+            }
+            t.status = next.status.clone();
+            t.reason = next.reason.clone();
+            t.last = chosen;
+            changed = true;
+        }
     }
     if !changed || expected != *w {
         return Err(INVALID.into());

@@ -192,3 +192,48 @@ fn grant_and_history_cannot_be_overwritten() {
     }
     assert_eq!(m.workbench_load("w").unwrap(), Some(w));
 }
+
+#[test]
+fn final_decision_commits_track_and_candidate_as_one_snapshot() {
+    let (m, mut w) = run(false);
+    reserve(&mut w, "F1");
+    m.night_save(&mut w, 3).unwrap();
+    let n = w.night.as_mut().unwrap();
+    n.attempts[0].state = "ok".into();
+    n.candidates.push(Candidate {
+        id: "c".into(),
+        track: "F1".into(),
+        attempt: "A1".into(),
+        sha: "a".repeat(40),
+        stage: "reviewed".into(),
+        ..Default::default()
+    });
+    n.tracks[0].last = Some("c".into());
+    n.tracks[0].status = "ready".into();
+    w.status = Status::Finished;
+    m.night_save(&mut w, 4).unwrap();
+    let mut bad = w.clone();
+    bad.night.as_mut().unwrap().tracks[1].status = "accepted".into();
+    refused(&m, bad);
+    let n = w.night.as_mut().unwrap();
+    n.tracks[0].status = "rejected".into();
+    n.tracks[0].reason = "Descartado".into();
+    n.tracks[0].last = None;
+    n.candidates[0].stage = "rejected".into();
+    m.night_save(&mut w, 5).unwrap();
+    assert_eq!(m.workbench_load("w").unwrap(), Some(w));
+}
+
+#[test]
+fn cancelling_a_running_attempt_records_uncertainty_before_returning() {
+    let (m, mut w) = run(false);
+    reserve(&mut w, "F1");
+    m.night_save(&mut w, 3).unwrap();
+    w.cancel().unwrap();
+    m.night_save(&mut w, 4).unwrap();
+    let back = m.workbench_load("w").unwrap().unwrap();
+    assert_eq!(back.status, Status::Cancelled);
+    assert_eq!(back.night.unwrap().attempts[0].state, "uncertain");
+    m.night_recover(5).unwrap();
+    assert_eq!(m.workbench_load("w").unwrap(), Some(w));
+}

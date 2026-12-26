@@ -504,6 +504,19 @@ impl Workbench {
 
     pub fn cancel(&mut self) -> Result<(), String> {
         if self.status.is_final() { return Err("el encargo ya terminó".to_owned()); }
+        if let Some(n)=&mut self.night {
+            for a in n.attempts.iter_mut().filter(|a|matches!(a.state.as_str(),"launching"|"running")){
+                a.state="uncertain".into();
+                a.ended_ms=crate::collector::now_ms();
+                a.detail="Cancelado; no se acredita ni se relanza el intento".into();
+                a.delivery="failed".into();
+            }
+            for t in n.tracks.iter_mut().filter(|t|matches!(t.status.as_str(),"active"|"pending")){
+                t.status="partial".into();
+                t.ended_ms=crate::collector::now_ms();
+                t.reason="Cancelado por el usuario".into();
+            }
+        }
         self.status = Status::Cancelled;
         self.needs_decision = false;
         self.pause_reason = None;
