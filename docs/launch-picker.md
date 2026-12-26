@@ -23,7 +23,7 @@ Como no hay otra confirmación, la pantalla dice todo lo que decide ese Enter:
 - **También lanza**: los demás agentes del mismo mensaje que empiezan con esta elección. Uno que no nombra su modelo usa el que elijas, y solo si es para el mismo agente.
 - **Riesgo**: por qué la tarea es peligrosa. Enter la autoriza y el pie lo dice.
 
-Los textos largos se abrevian y terminan en «…»: la tarea, a diez líneas; la carpeta y cada agente que también se lanza, a dos. Los riesgos y lo que va con el encargo salen siempre enteros.
+Los textos largos se abrevian y terminan en «…»: la tarea, a diez líneas; la carpeta y cada agente que también se lanza, a dos; la nota sobre otros agentes, a 300 caracteres. Los riesgos y lo demás que va con el encargo salen siempre enteros.
 
 No cabe aquí el documento completo que recibe el agente. Una vez lanzado, léelo con **h** en el radar.
 
