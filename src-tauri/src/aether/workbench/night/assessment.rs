@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashSet, path::Path};
 
+pub(super) mod context;
 mod critique;
 #[cfg(test)]
 mod tests;

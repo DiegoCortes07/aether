@@ -249,11 +249,11 @@ fn discovery_falls_back_on_quota_and_a_real_benchmark_can_veto_the_delivery() {
         if e.program=="codex"{return Err("rate limit 429".into())}
         assert_eq!(e.program,"claude");
         if brief.starts_with("Aether · discover"){
-            assert!(ro);
+            assert!(ro && brief.contains("README.md:1") && brief.contains("# proj"),"missing observed project context");
             return Ok(json!({"proposals":[{"category":"performance","title":"Lectura rápida","criteria":["baja la latencia"],"impact":"menos espera","measure":"benchmark local","citation":"README.md:1","quality":"useful"}]}).to_string())
         }
         if brief.starts_with("Aether · specify"){
-            assert!(ro);
+            assert!(ro && brief.contains("README.md:1") && brief.contains("# proj"));
             return Ok(json!({"architecture":"lectura","invariants":["mismo texto"],"criteria":["baja la latencia"],"citation":"README.md:1","demo":{"action":"leer un fichero","expected":"tiempo menor"}}).to_string())
         }
         assert!(!ro && brief.starts_with("Aether · implement"),"{brief}");
