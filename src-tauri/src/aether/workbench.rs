@@ -353,6 +353,9 @@ pub struct PlanItem {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Workbench {
+    /// Missing on legacy single-mission workbenches; never infer a grant on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub night: Option<night::Night>,
     pub id: String,
     /// The conversation the encargo belongs to; its notices and wakes go there.
     pub conversation: Option<String>,
@@ -417,7 +420,7 @@ impl Workbench {
         if plan.len() > MAX_PLAN_ITEMS { return Err(format!("el plan admite hasta {MAX_PLAN_ITEMS} pasos")); }
         let plan = plan.iter().filter_map(|t| clean_field(t, MAX_PLAN_ITEM_CHARS)).map(|text| PlanItem { text, done: false }).collect();
         Ok(Workbench {
-            id: id.to_owned(), conversation, repo: repo.trim().to_owned(), base_branch: base_branch.trim().to_owned(), objective, kind, limits,
+            night: None, id: id.to_owned(), conversation, repo: repo.trim().to_owned(), base_branch: base_branch.trim().to_owned(), objective, kind, limits,
             status: Status::PendingApproval, pause_reason: None, created_ms: now_ms, started_ms: None, iterations: 0, in_flight: None,
             needs_decision: false, wakes: 0, plan, quota_start: BTreeMap::new(), quota_last: BTreeMap::new(), quota_spent: BTreeMap::new(), last_mission: None, summary: None,
         })
@@ -628,6 +631,7 @@ pub fn render_report(w: &Workbench, entries: &[Entry]) -> String {
     out
 }
 
+pub(crate) mod night;
 mod coordinator;
 mod tools;
 pub(in crate::aether) use coordinator::State;

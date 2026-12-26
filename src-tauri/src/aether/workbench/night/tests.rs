@@ -1,0 +1,104 @@
+use super::*;
+use serde_json::json;
+
+fn build(kind: &str, mode: &str, n: u32) -> Result<Night, String> {
+    let args = json!({"kind":kind, "mode":mode, "objective":"literal\ncon segunda línea",
+        "plan":["mapa", "gráfica"],"count":n,
+        "executors":[{"program":"codex"},{"program":"gentle-shell","profile":"revisor"}],
+        "checks":[["cargo","test"]]});
+    Night::new(
+        &args,
+        &"a".repeat(40),
+        &super::super::Limits::default(),
+        1000,
+        false,
+    )
+}
+
+#[test]
+fn older_workbenches_roundtrip_without_an_implicit_grant() {
+    use super::super::{Kind, Limits, Workbench};
+    let w = Workbench::new(
+        "w1",
+        None,
+        "C:/repo",
+        "main",
+        "texto",
+        Kind::Goal,
+        Limits::default(),
+        &[],
+        10,
+    )
+    .unwrap();
+    let json = serde_json::to_value(&w).unwrap();
+    assert!(json.get("night").is_none());
+    assert_eq!(serde_json::from_value::<Workbench>(json).unwrap(), w);
+}
+
+#[test]
+fn four_contracts_pin_prompt_and_topology() {
+    let goal = build("objetivo", "encadenado", 1).unwrap();
+    assert_eq!(goal.tracks.len(), 1);
+    assert_eq!(goal.tracks[0].criteria, ["mapa", "gráfica"]);
+    assert_eq!(goal.grant.original, "literal\ncon segunda línea");
+    assert_eq!(goal.grant.deadline, 1000 + 36_000_000);
+    let chain = build("mejora", "encadenado", 3).unwrap();
+    assert_eq!(chain.tracks[0].budget, 3);
+    let variants = build("mejora", "variantes", 3).unwrap();
+    assert_eq!(variants.tracks.len(), 3);
+    assert!(variants
+        .tracks
+        .iter()
+        .all(|t| t.budget == 1 && t.last.is_none()));
+    assert_eq!(
+        build("pistas", "independiente", 2).unwrap().tracks[1].id,
+        "F2"
+    );
+    assert!(build("descubrimiento", "independiente", 2)
+        .unwrap()
+        .tracks
+        .is_empty());
+    assert!(build("objetivo", "variantes", 3).is_err());
+    assert!(build("mejora", "variantes", 6).is_err());
+}
+
+#[test]
+fn grant_is_explicit_bounded_and_not_a_shell_escape() {
+    let mut args = json!({"kind":"objetivo","objective":"hola","checks":[["cargo","test"]],"executors":[{"program":"claude"}]});
+    let make = |v: &serde_json::Value, local_only| {
+        Night::new(
+            v,
+            &"b".repeat(40),
+            &super::super::Limits::default(),
+            1000,
+            local_only,
+        )
+    };
+    assert!(make(&args, true).is_err());
+    let night = make(&args, false).unwrap();
+    let card = night.card();
+    for key in [
+        "cargo",
+        "test",
+        "claude",
+        "hola",
+        "bbbbbbbb",
+        "UTC",
+        "sin promoción",
+    ] {
+        assert!(card.contains(key), "{key}: {card}");
+    }
+    for (k, v) in [
+        ("executors", json!([{"program":"bash"}])),
+        ("checks", json!([])),
+        ("attempt_timeout", json!(0)),
+        ("max_fixes", json!(3)),
+        ("cloud", json!("yes")),
+    ] {
+        let mut bad = args.clone();
+        bad[k] = v;
+        assert!(make(&bad, false).is_err(), "{k}");
+    }
+    args["checks"] = json!([["cargo", "build"]]);
+    assert_ne!(make(&args, false).unwrap().card(), card);
+}
