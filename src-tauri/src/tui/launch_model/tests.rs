@@ -280,8 +280,8 @@ pub(crate) fn test_gentle_launch_handoff(aether: Arc<Aether>, events: Receiver<A
     let all = |picker: &Picker| (0..picker.len()).map(|i| picker.row_text(i)).collect::<Vec<_>>();
     assert_eq!(picker.group_on(), Some(0), "the providers are a filter with «todos» on, not a step");
     let steps = [
-        ("opus-sonnet-deepseek · claude-bridge/claude-opus-5-5 · medium  ★ para backend", "  sin perfil"),
-        ("antigravity/gemini-4-neon (solicitado)", "  claude-bridge/claude-opus-5-5  ★ recomendado"),
+        ("opus-sonnet-deepseek · claude-bridge/claude-opus-5-6 · medium  ★ para backend", "  sin perfil"),
+        ("antigravity/gemini-4-neon (solicitado)", "  claude-bridge/claude-opus-5-6  ★ recomendado"),
         ("medium  ★ recomendado", "  por defecto · el del perfil: medium"),
     ];
     for (n, (preselected, also)) in steps.into_iter().enumerate() {

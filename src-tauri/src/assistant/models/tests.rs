@@ -440,11 +440,11 @@ mod discovered {
     #[test]
     fn a_discovered_claude_model_uses_the_efforts_and_default_its_catalog_states() {
         let _guard = discovery::inject(Source::Claude, vec![
-            Found { efforts: Some(vec!["low".into(), "medium".into(), "high".into(), "persistent".into()]), default_effort: Some("medium".into()), ..found("claude-opus-5-5", None) },
+            Found { efforts: Some(vec!["low".into(), "medium".into(), "high".into(), "persistent".into()]), default_effort: Some("medium".into()), ..found("claude-opus-5-6", None) },
             Found { efforts: Some(vec![]), default_effort: None, ..found("claude-haiku-5-5", None) },
         ]);
-        assert_eq!(efforts_for("claude", "claude-opus-5-5"), ["low", "medium", "high", "persistent"]);
-        assert_eq!(default_effort("claude", "claude-opus-5-5"), Some("medium"));
+        assert_eq!(efforts_for("claude", "claude-opus-5-6"), ["low", "medium", "high", "persistent"]);
+        assert_eq!(default_effort("claude", "claude-opus-5-6"), Some("medium"));
         assert_eq!(with_effort("claude", "opus", "persistent"), Some("opus"));
         assert!(efforts_for("claude", "claude-haiku-5-5").is_empty(), "thinking none overrides the seed efforts");
         assert_eq!(default_effort("claude", "claude-haiku-5-5"), None);

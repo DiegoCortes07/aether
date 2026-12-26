@@ -155,7 +155,7 @@ pub(crate) const COMMANDS: [Command; 83] = [
     // Last of their letters: `/a` and `/v` keep the completions they had.
     Command { name: ATTACH, usage: "/adjuntar [ruta]", about: "adjunta imágenes al mensaje: elige los archivos, o di la ruta de uno", takes_args: true },
     Command { name: "vision", usage: "/vision [auto|texto|off|<motor> [modelo]]", about: "quién lee las imágenes cuando el modelo no las ve (se guarda)", takes_args: true },
-    Command { name: "processes", usage: "/processes [id]", about: "procesos del chat y su salida; /procesos es equivalente", takes_args: true },
+    Command { name: "processes", usage: "/processes [id]", about: "procesos y salida; /procesos o «mata el servidor»", takes_args: true },
     Command { name: "kill", usage: "/kill <id>", about: "detiene el proceso y sus hijos (/processes para ver sus ids)", takes_args: true },
     Command { name: "clear", usage: "/clear", about: "limpia el chat y oculta el radar", takes_args: false },
 ];

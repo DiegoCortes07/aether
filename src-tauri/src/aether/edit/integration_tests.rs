@@ -630,7 +630,7 @@ fn a_delegation_launch_choice_ranks_its_agent_tabs_by_the_delegated_task_not_by_
     let tabs: Vec<&str> = view.tabs.iter().map(|t| t.program.as_str()).collect();
     assert_eq!(tabs, ["claude", "opencode"]);
     // Ranked by the review, not by «Lee primero el handoff: …» (which reads as general work).
-    assert!(view.tabs[0].reason.contains(": el encargo es revisar un diff; Claude Opus 5.5, "), "{}", view.tabs[0].reason);
+    assert!(view.tabs[0].reason.contains(": el encargo es revisar un diff; Claude Opus 5.6, "), "{}", view.tabs[0].reason);
     assert!(view.tabs[1].reason.contains(": opción 2 para este encargo; usa el modelo que tenga configurado"), "{}", view.tabs[1].reason);
     assert!(view.star && view.program == "claude");
     // What the agent is for is the delegated objective, not the pointer the agent is typed (2026-12-01, «PARA QUÉ»).

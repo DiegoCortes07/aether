@@ -551,7 +551,7 @@ fn launch_handoff_through_tui_keys_and_mock_spawn() {
         r.aether.enable_launch_selection();
         r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "claude", "model": "opus", "no_task": true}))]);
         crate::tui::test_launch_handoff(r.aether.clone(), rx, cancel);
-        let expected = format!("claude {} Some(\"claude-opus-5-5\")/None/None", r.repo());
+        let expected = format!("claude {} Some(\"claude-opus-5-6\")/None/None", r.repo());
         if cancel {
             assert!(r.host.launches.lock().unwrap().is_empty());
             assert!(r.aether.launch_approval().is_none());
@@ -3949,7 +3949,10 @@ fn a_codex_mission_launches_with_a_discovered_effort_outside_the_old_fixed_list(
 fn gentle_shell_launch_through_the_three_steps_of_the_tui_picker() {
     let (tx, rx) = std::sync::mpsc::channel();
     let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });
-    two_profiles(&r);
+    r.aether.set_profile_source(Arc::new(|| vec![
+        saved_profile("deepseek-only", "deepseek/deepseek-v4-pro", "high"),
+        saved_profile("opus-sonnet-deepseek", "claude-bridge/claude-opus-5-6", "medium"),
+    ]));
     r.aether.enable_launch_selection();
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "gentle-shell", "model": "antigravity/gemini-4-neon", "slug": "parser", "task": PARSER_TASK}))]);
     crate::tui::test_gentle_launch_handoff(r.aether.clone(), rx, PARSER_TASK);
