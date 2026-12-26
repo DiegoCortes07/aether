@@ -120,6 +120,7 @@ pub struct Finding {
 
 pub(crate) mod assessment;
 pub(crate) mod drivers;
+mod schedule;
 pub(crate) mod trees;
 pub(crate) mod verify;
 
