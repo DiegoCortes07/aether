@@ -2357,6 +2357,33 @@ fn dependable_quoted_instruction_and_later_launch_keep_the_inline_route() {
 }
 
 #[test]
+fn delegation_preserves_approved_visuals_when_the_last_turn_only_refines_the_proposal() {
+    let r = rig();
+    r.aether.bind_conversation("design");
+    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
+    let proposal = "Propuesta: Obsidian 90 % + Nebula 10 %. Fondo #0D0F14, Aether #B4A0FF.\n✦ Aether ▁▂▄▆▄▂▁ Revisando los cambios…\n┌─────────────────────────────────┐\n│ Codex · Refactorización · Activo │\n└─────────────────────────────────┘\nAl pasar el cursor: copiar, repetir, ampliar y consultar fuentes.";
+    let correction = "Mantén la estrella de cuatro puntas, negrita blanca sin dorado.";
+    for (i, (role, text)) in [
+        ("user", "TAREA-ANTERIOR"), ("aether", proposal), ("user", "Sí"),
+        ("aether", "Entendido."), ("user", correction), ("aether", "Anotado."),
+    ].into_iter().enumerate() {
+        r.memory.conversation_add_turn("design", role, text, i as u64 + 1).unwrap();
+    }
+    let current = "no solo eso, si no en sus respuestas del dia a dia, que intente siempre buscar la mejor manera de desplegar la informacion, no solo texto!";
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "Rediseñar el chat", "slug": "redesign"}))]);
+    let reply = r.aether.say(current).unwrap().reply;
+    let events = r.events.lock().unwrap();
+    let document = events.iter().find_map(|event| match event {
+        AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| &p.text),
+        _ => None,
+    }).unwrap_or_else(|| panic!("expected the handoff preview: {reply}"));
+    assert!(document.contains(proposal) && document.contains(correction), "{document}");
+    assert!(document.split_once("## user_request").unwrap().1.contains(current));
+    assert!(!document.contains("TAREA-ANTERIOR"));
+    assert!(r.host.spawned.lock().unwrap().is_empty() && r.memory.mission_briefs().is_empty());
+}
+
+#[test]
 fn universal_history_delegation_keeps_both_complete_proposals_and_later_corrections_before_approval() {
     let request = "Implementa todo lo que me mencionaste en tus dos respuestas anteriores";
     let first = format!("Propuesta A: {}\nRequisito final: navegación por teclado.", "Detalle del diseño. ".repeat(130));

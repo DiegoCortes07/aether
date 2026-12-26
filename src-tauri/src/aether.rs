@@ -2929,6 +2929,12 @@ impl Aether {
         let request = if range.is_none() { recall::Request::parse(&user) } else { None };
         let load = if key.is_none() && (request.is_some() || range.is_some()) { 500 } else { MAX_HISTORY_TURNS };
         let recent = memory.as_ref().map(|m| recent_turns(m, key.as_ref(), load)).unwrap_or_default();
+        // Use the same frozen selection, privacy checks and isolated mission preview as an
+        // explicit recall. Never reconstruct a private or unnamed conversation from another chat.
+        let range = range.or_else(|| {
+            if key.is_none() || !save_transcript || request.is_some() { return None; }
+            recall::Range::approved_followup(text, &recent)
+        });
         // A stored image belongs to its original user message. Load at most
         // one bounded suffix, after reserving all of this turn's selections.
         let mut replay = std::mem::take(&mut attached.images);
