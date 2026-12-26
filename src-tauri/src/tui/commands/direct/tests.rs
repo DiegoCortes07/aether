@@ -653,7 +653,10 @@ fn hidden_lists_what_was_hidden_or_deleted_and_how_to_show_it_again() {
     let answer = json!({ "state": "hidden_agents", "rows": [{ "sessionId": "s-new", "hiddenAt": 9, "deleted": false }, { "sessionId": "s-old", "hiddenAt": 3, "deleted": true }], "total": 2, "truncated": false }).to_string();
     let (title, body) = ok("hidden").present(&answer).unwrap();
     assert_eq!(title, "Agentes ocultos (2)");
-    assert_eq!(body, "s-new · oculto\ns-old · borrado\n/unhide <agente> vuelve a mostrar uno; lo que Radar guardó de uno borrado no se recupera.");
+    assert_eq!(body, "oculto · s-new\nborrado · s-old\n/unhide abre la lista para volver a mostrar uno; lo que Radar guardó de uno borrado no se recupera.");
+    let named = json!({ "rows": [{ "sessionId": "s-1", "deleted": false, "agent": "codex", "project": "C:/work/radar", "terminal": "t-a1", "alive": true }, { "sessionId": "s-2", "deleted": false, "agent": "claude" }], "total": 2 }).to_string();
+    let (_, body) = ok("hidden").present(&named).unwrap();
+    assert!(body.starts_with("Codex · radar · oculto, sigue activo · t-a1\nClaude Code · oculto · s-2\n"), "{body}");
     let none = json!({ "state": "hidden_agents", "rows": [], "total": 0, "truncated": false }).to_string();
     assert_eq!(ok("hidden").present(&none).unwrap(), ("Agentes ocultos".to_owned(), "No hay ningún agente oculto. d en el radar o /hide <agente> oculta uno.".to_owned()));
     let cut = json!({ "rows": [{ "sessionId": "s", "deleted": false }], "total": 40, "truncated": true }).to_string();

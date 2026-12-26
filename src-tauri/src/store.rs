@@ -3,7 +3,7 @@
 use crate::model::AgentEvent;
 use crate::persistence::Hidden;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 /// Maximum number of event records returned in one page (not a byte limit).
@@ -52,6 +52,15 @@ impl State {
     fn cursor(&self, sequence: u64) -> EventCursor {
         EventCursor { epoch: self.epoch.clone(), sequence }
     }
+}
+
+/// Who a session is (`EventStore::identities`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Identity {
+    pub(crate) agent: crate::model::Agent,
+    pub(crate) source: Option<String>,
+    pub(crate) project: Option<String>,
+    pub(crate) last_ts: u64,
 }
 
 pub struct EventStore {
@@ -120,6 +129,22 @@ impl EventStore {
     pub fn snapshot(&self) -> Vec<AgentEvent> {
         let state = self.state.lock().unwrap();
         self.hidden.snapshot_visible(&state.events)
+    }
+
+    /// Who each session of `ids` is, hidden ones included: what its newest event says, for the lists that name what the
+    /// user hid. No message, tool or path of its work: only the agent, its source, its project and when.
+    pub(crate) fn identities(&self, ids: &HashSet<&str>) -> HashMap<String, Identity> {
+        let state = self.state.lock().unwrap();
+        let mut found = HashMap::new();
+        for event in state.events.iter().rev() {
+            if found.len() == ids.len() { break; }
+            if ids.contains(event.session_id.as_str()) && !found.contains_key(&event.session_id) {
+                found.insert(event.session_id.clone(), Identity {
+                    agent: event.agent, source: event.source.clone(), project: event.project.clone(), last_ts: event.ts,
+                });
+            }
+        }
+        found
     }
 
     pub(crate) fn recent_visible_projects(&self, limit: usize) -> std::collections::BTreeSet<String> {

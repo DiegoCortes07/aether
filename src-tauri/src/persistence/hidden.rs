@@ -21,6 +21,17 @@ fn hides_session(set: &HashMap<String, bool>, id: &str) -> bool {
         || (set.keys().any(|k| k.starts_with(INTERNAL_SESSION)) && set.contains_key(&format!("{INTERNAL_SESSION}{id}")))
 }
 
+/// Every id a hide may have flagged for a terminal of the host: its own, its `t-` ref (a terminal not linked to a
+/// session yet) and the session it is linked to or its last agent runs.
+pub(crate) fn terminal_keys(s: &crate::terminal::protocol::SessionInfo) -> Vec<String> {
+    let run = s.agents.iter().rev().find(|a| a.running()).or_else(|| s.agents.last()).and_then(|a| a.session_id.clone());
+    let mut keys = vec![s.id.clone(), format!("t-{}", s.id)];
+    for id in s.linked_session_id.clone().into_iter().chain(run) {
+        if !id.is_empty() && !keys.contains(&id) { keys.push(id); }
+    }
+    keys
+}
+
 fn folder_key(raw: &str) -> String { crate::assistant::norm(raw.trim_start_matches(r"\\?\")) }
 
 fn contains_folder(set: &HashMap<String, bool>, raw: &str) -> bool {
@@ -80,6 +91,19 @@ impl Hidden {
 
     pub(crate) fn internal_terminal(&self, session: &crate::terminal::protocol::SessionInfo) -> bool {
         self.internal_folder(&session.cwd) || session.agents.iter().any(|a| self.internal_folder(&a.cwd))
+    }
+
+    /// Whether the user hid (or deleted) the agent of this terminal of the host.
+    pub(crate) fn flags_terminal(&self, session: &crate::terminal::protocol::SessionInfo) -> bool {
+        let set = self.read();
+        !set.is_empty() && terminal_keys(session).iter().any(|key| set.contains_key(key))
+    }
+
+    /// `flags_terminal`, for one the user only hid: it can be shown again as it was.
+    pub(crate) fn hid_terminal(&self, session: &crate::terminal::protocol::SessionInfo) -> bool {
+        let set = self.read();
+        let flags: Vec<bool> = terminal_keys(session).iter().filter_map(|key| set.get(key).copied()).collect();
+        !flags.is_empty() && !flags.contains(&true)
     }
 
     pub(crate) fn suppress_integrator(&self, path: &str) { self.set(&format!("{INTERNAL_FOLDER}{}", folder_key(path)), false); }
@@ -222,6 +246,13 @@ impl Memory {
         stmt.query_map([], |r| Ok(HiddenAgent { session_id: r.get(0)?, hidden_at: r.get::<_, i64>(1)? as u64, deleted: r.get::<_, i64>(2)? != 0 }))
             .map(|rows| rows.flatten().filter(|h| !internal_key(&h.session_id)).collect())
             .unwrap_or_default()
+    }
+
+    /// The agent, the source and the project recorded for `session_id`, when a record of it was kept.
+    pub(crate) fn recorded_agent(&self, session_id: &str) -> Option<(String, String, Option<String>)> {
+        self.conn.lock().unwrap()
+            .query_row("SELECT agent, source, project FROM session_records WHERE session_id = ?1", [session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .ok()
     }
 
     pub fn is_agent_hidden(&self, session_id: &str) -> bool { self.hidden.lock().unwrap().contains(session_id) }

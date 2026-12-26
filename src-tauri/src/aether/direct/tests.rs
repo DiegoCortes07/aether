@@ -926,7 +926,7 @@ fn hide_and_unhide_run_at_once_from_a_command_audited_without_a_question_or_a_wr
     let list: serde_json::Value = serde_json::from_str(&list).unwrap();
     assert_eq!((list["total"].as_u64(), list["rows"][0]["sessionId"].as_str(), list["rows"][0]["deleted"].as_bool()), (Some(1), Some("s-ext"), Some(false)));
     let Direct::Answer(back) = r.direct("unhide_agent", serde_json::json!({ "session": "s-ext" })) else { panic!("unhide answers") };
-    assert!(back.starts_with("Volví a mostrar a «s-ext»"), "{back}");
+    assert!(back.starts_with("Volví a mostrar a «claude · C:/work/ajeno»; no tiene actividad reciente"), "{back}");
     assert!(!r.store.hidden().contains("s-ext") && r.store.snapshot().len() == 1);
     // A name nobody has is refused; nothing was asked, written to the host or sent to the model.
     assert!(matches!(r.direct("hide_agent", serde_json::json!({ "session": "nadie" })), Direct::Refused(why) if why.contains("no encuentro ningún agente «nadie»")));
