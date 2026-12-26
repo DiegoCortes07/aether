@@ -27,6 +27,9 @@ pub struct Grant {
     pub visual: Option<Vec<String>>,
     pub noise_pct: f64,
     pub cloud: bool,
+    /// Pinned by the backend, never deserialized from tool arguments.
+    #[serde(default)]
+    pub scope: Value,
     pub count: u32,
     pub max_iterations: u32,
     pub deadline: u64,
@@ -306,6 +309,7 @@ impl Night {
             visual,
             noise_pct,
             cloud,
+            scope: Value::Null,
             count,
             max_iterations: cap,
             deadline,
@@ -324,7 +328,7 @@ impl Night {
         let g = &self.grant;
         let payload = serde_json::to_string_pretty(g).expect("finite grant");
         let extra = if g.cloud {
-            "Cloud: publicar sólo ramas aether-cloud/ temporales, despachar, consultar y reintentar."
+            "Cloud: publicar la fuente temporal aether/night-… y despachar, consultar y reintentar el lote aether-cloud/<batch>. Nunca publicar en la base."
         } else {
             "Sin publicación."
         };

@@ -25,10 +25,111 @@ const CHANGED: &str = "Cloud: cambió la base, el control o el alcance autorizad
 const STOP: &str =
     "Cloud: campaña detenida o plazo agotado; no se infiere éxito ni cancelación remota.";
 
+// A grant is pinned to the previously activated project, destination, trusted
+// recipe and control commit. A chat parameter cannot designate a build host.
+fn scope(
+    p: &super::Project,
+    branch: &str,
+    base: &str,
+    enrolled: Option<&str>,
+) -> Result<Value, String> {
+    let remote = p.remote.as_ref().ok_or(CHANGED)?;
+    let external = p.profile.local_policy == LocalPolicy::GitOnly;
+    if !p.enabled
+        || p.pending.is_some()
+        || p.active()
+        || !p.waiting.is_empty()
+        || !p.queue.is_empty()
+        || p.profile.target != branch
+        || remote.base != base
+        || !oid(&remote.control)
+        || remote.node.is_empty()
+        || remote.login.is_empty()
+        || (external && enrolled != Some(p.profile.repository.as_str()))
+    {
+        return Err(CHANGED.into());
+    }
+    Ok(
+        json!({"repository":p.profile.repository,"target":branch,"base":base,"external":external,
+        "login":remote.login,"node":remote.node,"control":remote.control,
+        "profile_sha":crate::aether::workbench::night::digest(&serde_json::to_vec(&p.profile).map_err(|_|CHANGED)?)}),
+    )
+}
+
+// Machine administrator enrollment, absent by default. Never read a flag
+// from the worktree, model, user home or process environment for this.
+#[cfg(windows)]
+fn enrollment() -> Option<String> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            key: isize,
+            subkey: *const u16,
+            name: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut u8,
+            bytes: *mut u32,
+        ) -> i32;
+    }
+    let key: Vec<u16> = "SOFTWARE\\Aether\0".encode_utf16().collect();
+    let name: Vec<u16> = "ExternalBuildRepository\0".encode_utf16().collect();
+    let mut buf = [0u16; 512];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    // SAFETY: HKLM pseudo-handle; NUL-terminated inputs; byte capacity and
+    // storage live until this synchronous REG_SZ-only query returns.
+    let result = unsafe {
+        RegGetValueW(
+            -2147483646isize,
+            key.as_ptr(),
+            name.as_ptr(),
+            2,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if result != 0 {
+        return None;
+    }
+    String::from_utf16(&buf[..buf.iter().position(|b| *b == 0)?]).ok()
+}
+
+#[cfg(unix)]
+fn enrollment() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let path = std::path::Path::new("/etc/aether/external-build-repository");
+    for p in [path.parent()?, path] {
+        let meta = p.symlink_metadata().ok()?;
+        if meta.uid() != 0 || meta.mode() & 0o022 != 0 || meta.is_symlink() {
+            return None;
+        }
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+}
+
+impl Aether {
+    pub(crate) fn night_scope(
+        &self,
+        repo: &std::path::Path,
+        base: &str,
+        sha: &str,
+    ) -> Result<Value, String> {
+        let root = workspace::real_path(repo)?;
+        let p = self.cloud_project(&root)?.ok_or(CHANGED)?;
+        if p.root != root || Profile::read(&root)? != p.profile {
+            return Err(CHANGED.into());
+        }
+        scope(&p, base, sha, enrollment().as_deref())
+    }
+}
+
 fn delivery(g: &Grant, p: &Profile, base: &str, a: &Attempt) -> Result<Delivery, String> {
     let key = &a.key;
     if !g.cloud
-        || p.local_policy == LocalPolicy::GitOnly
+        || (p.local_policy == LocalPolicy::GitOnly && g.scope["external"] != true)
         || base != p.target
         || !oid(&g.base_sha)
         || key.len() != 32
@@ -110,7 +211,9 @@ fn refresh(
         Stage::Running => Ok(None),
         Stage::Review => {
             let checked = b.candidate.as_deref().ok_or(CHANGED)?;
-            equivalent(client, source, checked)?;
+            if checked != source {
+                return Err("Cloud: el SHA comprobado no es el candidato entregado.".into());
+            }
             Ok(Some(
                 json!({"sha":source,"checked_sha":checked,"base":b.base,
                 "control":b.control,"repository":client.profile.repository,
@@ -174,7 +277,14 @@ impl Aether {
             || !project.enabled
             || project.pending.is_some()
             || project.active()
-            || cloud_policy::git_only(Some(&db), &root)
+            || !project.waiting.is_empty()
+            || scope(
+                &project,
+                &w.base_branch,
+                &n.grant.base_sha,
+                enrollment().as_deref(),
+            )? != n.grant.scope
+            || (cloud_policy::git_only(Some(&db), &root) && n.grant.scope["external"] != true)
             || Profile::read(&root)? != project.profile
         {
             return Err(CHANGED.into());
@@ -194,7 +304,10 @@ impl Aether {
                 let origin = profile.origin(client.runner, &root)?;
                 let first = client.snapshot(None)?;
                 same_account(project.remote.as_ref(), &first)?;
-                if first.base != n.grant.base_sha {
+                if first.base != n.grant.base_sha
+                    || n.grant.scope["control"] != first.control
+                    || n.grant.scope["node"] != first.node
+                {
                     return Err(CHANGED.into());
                 }
                 client.trusted_recipe(&first.control)?;

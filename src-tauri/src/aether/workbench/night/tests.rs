@@ -99,6 +99,16 @@ fn grant_is_explicit_bounded_and_not_a_shell_escape() {
         bad[k] = v;
         assert!(make(&bad, false).is_err(), "{k}");
     }
+    let mut cloud = args.clone();
+    cloud["cloud"] = json!(true);
+    let grant = make(&cloud, false).unwrap().card();
+    assert!(grant.contains("aether/night-") && grant.contains("aether-cloud/<batch>"));
     args["checks"] = json!([["cargo", "build"]]);
     assert_ne!(make(&args, false).unwrap().card(), card);
+}
+
+#[test]
+fn explicit_benchmark_is_mandatory_even_without_discovery() {
+    let n=super::Night::new(&serde_json::json!({"kind":"objetivo","objective":"bajar la latencia","checks":[["cargo","test"]],"benchmark":["node","bench.js"],"executors":[{"program":"codex"}]}),&"a".repeat(40),&Default::default(),1,false).unwrap();
+    assert_eq!(n.tracks[0].category, "performance");
 }

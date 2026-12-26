@@ -63,7 +63,7 @@ impl Runner for Github {
 }
 
 #[test]
-fn receipt_requires_bound_run_complete_platforms_and_equal_tree() {
+fn receipt_requires_bound_run_complete_platforms_and_exact_sha() {
     let p = profile();
     let remote = Remote {
         base: "b".repeat(40),
@@ -102,7 +102,13 @@ fn receipt_requires_bound_run_complete_platforms_and_equal_tree() {
     assert_eq!(retry.fixes, 1);
     assert_eq!(retry.run, None);
     assert!(retry.platforms.is_empty());
-    for case in ["wrong run", "missing platform", "different tree", "success"] {
+    for case in [
+        "wrong run",
+        "missing platform",
+        "different tree",
+        "same tree different SHA",
+        "success",
+    ] {
         let api = Github {
             title: if case == "wrong run" {
                 "wrong".into()
@@ -113,16 +119,46 @@ fn receipt_requires_bound_run_complete_platforms_and_equal_tree() {
             divergent: case == "different tree",
         };
         let client = Client::new(&api, Path::new("."), &p);
-        let result = refresh(&client, &mut b.clone(), &remote, 2);
+        let mut candidate = b.clone();
+        if case == "success" {
+            candidate.deliveries[0].sha = "c".repeat(40);
+        }
+        let result = refresh(&client, &mut candidate, &remote, 2);
         if case == "success" {
             let Some(value) = result.unwrap() else {
                 panic!()
             };
-            assert_eq!(value["sha"], "a".repeat(40));
+            assert_eq!(value["sha"], value["checked_sha"]);
             assert_eq!(value["checked_sha"], "c".repeat(40));
             assert_eq!(value["platforms"][0]["test"], "success");
         } else {
             assert!(result.is_err(), "{case}");
         }
     }
+}
+
+#[test]
+fn cloud_scope_requires_a_known_remote_no_manual_wait_and_enrolled_external_host() {
+    let mut p = super::super::Project::new(Path::new("build").into(), profile());
+    let base = "b".repeat(40);
+    assert!(scope(&p, "develop", &base, None).is_err());
+    p.remote = Some(Remote {
+        base: base.clone(),
+        control: "d".repeat(40),
+        temporary: None,
+        login: "owner".into(),
+        node: "repo".into(),
+    });
+    let normal = scope(&p, "develop", &base, None).unwrap();
+    p.waiting.push("manual".into());
+    assert!(scope(&p, "develop", &base, None).is_err());
+    p.waiting.clear();
+    p.remote.as_mut().unwrap().control = "a".repeat(40);
+    assert_ne!(normal, scope(&p, "develop", &base, None).unwrap());
+    p.profile.local_policy = LocalPolicy::GitOnly;
+    assert!(scope(&p, "develop", &base, None).is_err());
+    assert!(scope(&p, "develop", &base, Some("different")).is_err());
+    let trusted = scope(&p, "develop", &base, Some(&p.profile.repository)).unwrap();
+    assert_eq!(trusted["external"], true);
+    assert!(scope(&p, "main", &base, Some(&p.profile.repository)).is_err());
 }
