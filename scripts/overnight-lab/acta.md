@@ -23,6 +23,7 @@ Duplica este bloque por variante, caso y apertura. Distingue el ID de la solicit
 - Solo Gentle: superposición A/B, catálogo antes/después y auditoría de escrituras; identidad y configuración de cada hijo, eventos de actividad y aislamiento entre sesiones:
 - Solo AGY: continuidad de cuenta, solicitud de acceso o desconocido:
 - Evidencia mínima (tiempo relativo → tipo de evento → alias de sesión/turno → observación externa):
+- Si se usó el observador, contadores y señales finales, código de cierre o pérdida de contacto (sin mensajes):
 - Resultado y limitación que impide avanzar:
 
 ## 3 · Verificación y crítica

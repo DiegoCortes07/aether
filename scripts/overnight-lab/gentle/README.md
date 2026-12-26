@@ -70,6 +70,10 @@ habilitada sobre el archivo y reemplazos: hash y fecha solos no descartan un
 cambio transitorio. Sin auditoría, el aislamiento queda sin demostrar; ante escritura, detén
 ambos sin intentar restaurar. Nunca uses `default`, borradores ni guardado.
 
+## Elegir cómo observar las sesiones
+
+Si el launcher admite tuberías nativas, sigue [Uso supervisado en Windows](../OBSERVAR.md) con un observador por sesión. `node gentle/line.mjs A1 get_state` genera una línea aislada con ID explícito; no inicia procesos ni responde diálogos. Mantén todas las comprobaciones del protocolo que siguen. Si eliges la vía manual, usa las cuatro consolas siguientes. No mezcles los dos métodos en una misma sesión.
+
 ## Abrir cuatro consolas adicionales
 
 - Generadores A y B: `node C:\Lab\overnight-lab\gentle\input.mjs A` y lo mismo con

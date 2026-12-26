@@ -32,6 +32,8 @@ $PID
 
 Si Codex exige repositorio, solo en ese fixture nuevo: `git init` sin remotos. Conserva fuera del alcance del agente, en memoria del supervisor, la palabra de control, ruta, PID de controladora e ID de sesión exacto cuando exista. No guardes la palabra en archivos ni la pases de nuevo. No uses un ID inferido por fecha, directorio o última sesión.
 
+Puedes conectar un [observador de eventos](../OBSERVAR.md) al proceso que abras a continuación. Sus indicadores no sustituyen la revisión de la identidad, los archivos y el árbol de procesos. Elige un único método de lectura por canal: nunca combines dos lectores sobre la misma salida.
+
 ## Abrir un canal manual sin PTY
 
 Elige **una** fila por apertura. Define `$Exe` con la ruta absoluta verificada del ejecutable nativo correspondiente (`claude.exe`, `codex.exe` o `agy.exe`); si solo hay un shim `.cmd`/`.ps1`, marca no cubierto. Define `$A` como indica la tabla. Para Claude genera `$Sid = [guid]::NewGuid().ToString()` solo al inicio del caso.

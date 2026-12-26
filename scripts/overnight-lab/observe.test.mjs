@@ -6,6 +6,21 @@ import { frame } from './drivers/frame.mjs';
 
 const cli = fileURLToPath(new URL('./observe.mjs', import.meta.url));
 const invalid = 'Registro inválido o fuera de los límites del laboratorio.\n';
+
+test('single Gentle lines keep lane and operator action separate from the protocol stream', () => {
+  const line = fileURLToPath(new URL('./gentle/line.mjs', import.meta.url));
+  const emit = (...args) => spawnSync(process.execPath, [line, ...args], { encoding: 'utf8' });
+  const ok = emit('A1', 'get_state');
+  assert.equal(ok.status, 0);
+  assert.equal(ok.stdout, '{"id":"A1","type":"get_state"}\n');
+  assert.equal(ok.stderr, '');
+  for (const args of [['A1', 'apply_profile lab-b'], ['C1', 'first'], ['B1', 'extension_ui_response']]) {
+    const failure = emit(...args);
+    assert.equal(failure.status, 1);
+    assert.equal(failure.stdout, '');
+    assert.equal(failure.stderr, 'Usa node line.mjs <A1|B1|…> "orden del generador". Consulta gentle/README.md.\n');
+  }
+});
 const incomplete = 'Captura incompleta o con incidencias. No reenvíes la operación.\n';
 function run(driver, input, status, stderr) {
   const result = spawnSync(process.execPath, [cli, driver], { input, encoding: 'utf8' });

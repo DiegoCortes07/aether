@@ -23,9 +23,17 @@ Este kit corresponde a los tres experimentos del §10.1 de `docs/iteracion-auton
 
 ```powershell
 $Lab = 'C:\Lab\overnight-lab'
-node --test "$Lab/fixture.test.mjs" "$Lab/gentle/input.test.mjs" "$Lab/drivers/frame.test.mjs"
+$tests = @(
+  "$Lab/fixture.test.mjs", "$Lab/gentle/input.test.mjs", "$Lab/drivers/frame.test.mjs",
+  "$Lab/gentle/witness.test.mjs", "$Lab/drivers/witness.test.mjs", "$Lab/observe.test.mjs"
+)
+node --test @tests
 if ($LASTEXITCODE) { throw 'No abrir sesiones: falló una prueba del kit' }
+pwsh -NoProfile -File "$Lab/observe.check.ps1"
+if ($LASTEXITCODE) { throw 'No abrir sesiones: falló el canal sintético' }
 ```
+
+La última comprobación usa Node como emisor sintético por tuberías. En los experimentos 1 y 2 puedes usar el [observador de eventos](OBSERVAR.md) para correlacionar los mensajes reales sin conservar el contenido.
 
 Estas pruebas no necesitan dependencias del proyecto. No comprueban los CLI, Playwright ni GitHub. Sigue después cada guía por separado. 3A requiere su propia autorización de acceso al proyecto real y a GitHub; 3B requiere Playwright en un entorno distinto. Ningún script del kit publica ramas, envía mensajes a proveedores ni aprueba operaciones.
 
