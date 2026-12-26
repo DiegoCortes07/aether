@@ -5,6 +5,8 @@ mod delivery;
 mod github;
 mod evidence;
 mod review;
+mod plan;
+pub(crate) use plan::{Action, Plan, Request};
 pub(crate) use profile::{LocalPolicy, Profile};
 pub(crate) use state::{Approval, Batch, Delivery, PlatformResult, Project, Remote, Stage};
 
