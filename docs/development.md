@@ -2,6 +2,42 @@
 
 Para ejecutar la aplicación consulta [los requisitos e instrucciones de compilación](installation.md#desde-el-repositorio). Esta página describe **qué validar, qué puede modificar cada comando y cómo se prepara la distribución**. Los ejemplos sin otro directorio parten de la raíz de la copia de Aether.
 
+## Validación en otra máquina
+
+**En el PC de trabajo se edita y se revisa el diff. Las pruebas y la compilación se hacen en otra máquina.** Esta es la [regla para los agentes del repositorio](../AGENTS.md), no un bloqueo de los comandos. También se aplica a las pruebas filtradas y a `quick`, que puede compilar dependencias. No inicies una integración local que ejecute esos pasos.
+
+1. **Prepara la entrega.** Revisa `git status --short --branch` y `git diff --check`. Identifica cada rama y su commit completo con `git rev-parse HEAD` en su copia. Los cambios sin commit no están en ese identificador.
+2. **Entrega el código exacto.** Elige qué ramas incluir y facilita los commits al agente externo por un medio autorizado. Una rama local no aparece en otra máquina por compartir su nombre. Si intervienen varios agentes, asigna uno solo para actualizar `develop`.
+3. **Recibe el resultado.** Comprueba que el commit final coincide con el probado y compilado. Si falta una plataforma, hay fallos o no se pudo actualizar la rama, la entrega sigue pendiente. No se publica una versión ni se modifica `main`.
+
+### Encargo para copiar al agente externo
+
+Sustituye los campos entre corchetes. Si no autorizas una actualización remota, pide el resultado en la copia externa sin hacer push.
+
+```text
+Trabaja en tu máquina externa, no en mi PC. Repositorio: [copia autorizada].
+Incluye [ramas y SHA completos]. Destino: develop. Permisos: [operaciones autorizadas].
+Comprueba que tienes esos commits. Si falta alguno, detente e identifícalo.
+Prepara un candidato aislado que conserve el historial de develop si ya existe.
+Si no existe, parte de la base acordada [SHA base] e incluye los cambios pedidos.
+
+En un entorno limpio, instala las dependencias con npm ci. Desde la raíz ejecuta:
+  node scripts/verify.mjs full
+  node scripts/verify.mjs release
+Valida Windows x64 y Linux x64 en los entornos disponibles. Si falta alguno, indícalo.
+Corrige los fallos, añade las pruebas de regresión necesarias y haz commit de los arreglos.
+Si cambiaste el código, repite ambos pasos sobre el mismo commit final.
+No omitas pruebas para obtener un resultado verde ni uses cuentas reales sin permiso.
+
+Solo si todo pasa, deja develop en ese commit, sin sobrescribir trabajo ajeno.
+Si develop avanzó, incorpora los cambios y valida de nuevo. No toques main.
+No hagas push sin autorización expresa, ni publiques paquetes o versiones.
+Devuelve el SHA final, resultados por plataforma, fallos y correcciones, pruebas omitidas,
+ubicación de los binarios y estado real de develop (local en tu máquina o publicada).
+```
+
+El paso `full` ejecuta las pruebas de Rust del paquete principal, `aether-worktrees`, `aether-desktop` y las pruebas de scripts. `release` compila los cinco ejecutables optimizados sin publicarlos. Los comandos de las secciones siguientes sirven de referencia para el entorno de validación, no de lista de tareas para el PC local.
+
 ## Mapa de trabajo
 
 | Área | Punto de entrada |
@@ -18,27 +54,26 @@ Los módulos internos, procesos y almacenes se describen en [arquitectura](ARCHI
 
 ## Seleccionar una comprobación
 
-**Si no debes compilar**, no uses el nivel `quick` de este repositorio. Puedes revisar el diff y ejecutar únicamente las pruebas de scripts:
+**En el PC local**, limita la revisión a Git. No ejecutes pruebas de scripts ni el nivel `quick`:
 
 ```sh
 git diff --check
-npm test
 ```
 
-`npm test` ejecuta el grupo de siete archivos de pruebas de Node definido por el paquete raíz: extensión de perfiles, verificador, comparación, captura de fixtures, navegador de pruebas, lanzador npm y selección de pruebas. No significa «todas las pruebas Rust» ni «cada archivo `*.test.*` del repositorio». Para una comprobación aún más concreta puedes ejecutar, por ejemplo, `node --test scripts/npm-wrapper.test.mjs`.
+En la máquina externa, `npm test` ejecuta el grupo de siete archivos de pruebas de Node definido por el paquete raíz: extensión de perfiles, verificador, comparación, captura de fixtures, navegador de pruebas, lanzador npm y selección de pruebas. No significa «todas las pruebas Rust» ni «cada archivo `*.test.*` del repositorio». Para una comprobación aún más concreta puedes ejecutar, por ejemplo, `node --test scripts/npm-wrapper.test.mjs`.
 
-Si puedes compilar, elige **una** de las dos entradas de cada fila. No hay que ejecutar ambas. El gestor `aether-worktrees` debe corresponder al esquema de la copia. Si solo tienes el paquete npm, el prefijo equivalente es `aether worktrees`.
+En la máquina de validación, elige **una** de las dos entradas de cada fila. No hay que ejecutar ambas. El gestor `aether-worktrees` debe corresponder al esquema de la copia. Si solo tienes el paquete npm, el prefijo equivalente es `aether worktrees`.
 
 | Propósito | A través del gestor | Paso configurado en este proyecto |
 |---|---|---|
 | Iterar | `aether-worktrees verify --quick` | `node scripts/verify.mjs quick` |
-| Probar los dos crates y los scripts | `aether-worktrees verify --full` | `node scripts/verify.mjs full` |
+| Probar los tres paquetes Rust y los scripts | `aether-worktrees verify --full` | `node scripts/verify.mjs full` |
 | Generar los binarios optimizados | `aether-worktrees build` | `node scripts/verify.mjs release` |
 | Generar binarios de desarrollo | — | `node scripts/verify.mjs build` |
 
 - **Antes de ejecutar**: `aether-worktrees verify --list` y `aether-worktrees build --list` muestran pasos sin correrlos. Comprueba siempre la configuración de un repositorio nuevo: sus comandos ejecutan código local.
 - **Rápida**: `cargo check --lib --tests` desde `src-tauri/`, `cargo check --manifest-path crates/aether-worktrees/Cargo.toml --all-targets` desde la raíz y el grupo de pruebas Node. Cargo puede compilar dependencias y ejecutar scripts de construcción.
-- **Completa**: pruebas Rust del paquete principal desde `src-tauri/`, pruebas del crate de worktrees y `npm test`. El ejecutor puede detenerse en el primer paso fallido: no cuentes los restantes como aprobados. Las pruebas ignoradas, incluida la evaluación que consume cuentas reales, no se activan por defecto.
+- **Completa**: pruebas Rust del paquete principal desde `src-tauri/`, pruebas de `aether-worktrees` y `aether-desktop` y `npm test`. El ejecutor puede detenerse en el primer paso fallido: no cuentes los restantes como aprobados. Las pruebas ignoradas, incluida la evaluación que consume cuentas reales, no se activan por defecto.
 - **Compilación**: `release` genera los cinco ejecutables optimizados y es lo que hace «recompila» desde el chat; `build` compila ambos paquetes en perfil de desarrollo. Ninguna publica, crea los paquetes npm ni sustituye las pruebas.
 - **Con Aether abierto** (Windows no deja sobrescribir un `.exe` en uso): `release` aparta el que esté corriendo como `….exe.old-…`, deja una copia en su sitio y compila encima. La sesión abierta sigue con la versión anterior: ciérrala y vuelve a abrirla para usar la nueva. La siguiente compilación borra lo apartado que ya no se use.
 

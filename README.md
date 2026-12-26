@@ -72,6 +72,8 @@ Salir de la TUI con **q** desde el radar no equivale a cerrar todas las terminal
 
 ## Desarrollo desde el código fuente
 
+**Si trabajas con agentes en este repositorio**, edita localmente y [encarga las pruebas y la compilación a otra máquina](docs/development.md#validación-en-otra-máquina). El resultado validado queda en `develop`. Los comandos siguientes son para quien prepare un entorno de desarrollo o validación.
+
 Necesitas Git, Rust estable con Cargo, las herramientas nativas de tu sistema y Node.js con npm para los scripts. [Requisitos de Windows y Linux y compilación de los cinco binarios](docs/installation.md#desde-el-repositorio).
 
 ```sh
@@ -90,7 +92,7 @@ Desde la **raíz** del repositorio:
 |---|---|
 | Solo pruebas de scripts, sin compilar Rust | `npm test` |
 | Revisión rápida de Rust y scripts; puede compilar dependencias | `node scripts/verify.mjs quick` |
-| Pruebas de ambos crates y scripts | `node scripts/verify.mjs full` |
+| Pruebas de los tres paquetes Rust y scripts | `node scripts/verify.mjs full` |
 
 [Guía de desarrollo, pruebas y empaquetado](docs/development.md) · [Configuración de verificación](.aether/project.json) · [Índice de toda la documentación](docs/README.md)
 
