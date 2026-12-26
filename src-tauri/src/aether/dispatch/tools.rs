@@ -508,6 +508,23 @@ pub(in crate::aether) fn host_waiting(term: &dyn crate::assistant::actions::Term
         }
 }
 
+/// When the session `linked` asked for the user's permission, while whoever asked for it did nothing after that: the
+/// sub-agents of a session go on meanwhile.
+fn asked_ms(events: &[crate::model::AgentEvent], linked: &str) -> Option<u64> {
+    let own: Vec<_> = events.iter().filter(|e| e.session_id == linked).collect();
+    let asked = own.iter().filter(|e| e.kind == crate::model::Kind::PermissionRequest).max_by_key(|e| e.ts)?;
+    (!own.iter().any(|e| e.actor_id == asked.actor_id && e.ts > asked.ts)).then_some(asked.ts)
+}
+
+/// Whether the terminal of a program that never tells that it asks (`pty_wait`) draws a request for the user's permission.
+/// Its screen must be still.
+fn draws_permission(term: &dyn crate::assistant::actions::Terminals, host: &SessionInfo) -> bool {
+    use crate::pty_wait::{agent_of, detect, Observation};
+    agent_of(&host.program).is_some() && term.screen(&host.id).is_ok_and(|screen| {
+        detect(&Observation { program: &host.program, screen: &screen, unchanged_ms: 1, since_event_ms: 1 }, 1).is_some()
+    })
+}
+
 /// A receipt describes a verification run, not acceptance of the user's requirements.
 fn completion_evidence(plan: &worktree::Plan, git: Option<&diff::MissionDiff>, waiting: bool) -> serde_json::Value {
     use serde_json::json;
@@ -1069,6 +1086,8 @@ impl Aether {
             let mut told: Option<(_, crate::aether::mission_card::MissionCard)> = None;
             // When its last result was read (0: never). What the agent did until then is part of that result.
             let mut settled_ms = 0;
+            // The call that needed the user's permission, and until when it was seen to.
+            let mut held: Option<(u64, u64)> = None;
             loop {
             let mut asks_at_close = false;
             let verdict = loop {
@@ -1134,10 +1153,14 @@ impl Aether {
                                 card.observe(&activity, settled_ms);
                                 // A call that needs the user's permission did not begin, long before the silence that makes a
                                 // question of it. Not every program says when it was given, but its screen moves again.
-                                let asked = events.iter().filter(|e| e.session_id == linked).max_by_key(|e| e.ts)
-                                    .filter(|e| e.kind == crate::model::Kind::PermissionRequest).map(|e| e.ts);
                                 let still = session.idle_ms.is_none_or(|ms| ms >= 1_000);
-                                if asked.is_some_and(|at| still || now_ms().saturating_sub(at) < 2_000) { card.doing = Some(Doing::Asks); }
+                                let tells = asked_ms(&events, linked).is_some_and(|at| still || now_ms().saturating_sub(at) < 2_000);
+                                // Codex and OpenCode never tell that they ask: with a call open, what they draw says it.
+                                if tells || (still && card.mid_call() && draws_permission(term.as_ref(), session)) {
+                                    held = card.asks().map(|call| (call, now_ms()));
+                                } else if let Some((call, until)) = held {
+                                    card.allowed(call, until);
+                                }
                             }
                         }
                     }

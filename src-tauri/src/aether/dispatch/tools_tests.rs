@@ -5802,12 +5802,45 @@ fn a_card_never_says_that_a_call_without_the_users_permission_runs() {
     session_event(&r, Kind::Prompt, |e| e.ts -= 6_000);
     asks("cargo publish", 5_000);
     assert!(card(&|(now, waiting)| *now == Some(Doing::Asks) && !waiting), "{last:?}");
-    // The user gives it: the program says nothing, and its screen moves.
+    // A sub-agent of the same session goes on meanwhile.
+    session_event(&r, Kind::ToolStart, |e| { e.ts -= 4_000; (e.actor_id, e.tool, e.call_id) = (Some("sub".into()), Some("Read".into()), Some("s1".into())); });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(card(&|(now, _)| *now == Some(Doing::Asks)), "{last:?}");
+    // The user gives it: the program says nothing, and its screen moves. It runs since then, not since it asked.
     r.host.idle.store(0, Ordering::SeqCst);
-    assert!(card(&|(now, _)| matches!(now, Some(Doing::Call(call)) if !call.over && call.on.as_deref() == Some("cargo publish"))), "{last:?}");
+    assert!(card(&|(now, _)| matches!(now, Some(Doing::Call(call)) if !call.over && call.on.as_deref() == Some("cargo publish")
+        && call.ts + 4_000 > crate::collector::now_ms())), "{last:?}");
     // Asked just now: that same screen still draws the question.
     asks("git push", 0);
     assert!(card(&|(now, _)| *now == Some(Doing::Asks)), "{last:?}");
+}
+
+/// Codex and OpenCode start a call and never tell that it needs the user's permission: what they draw does.
+#[test]
+fn a_card_reads_on_the_screen_that_a_program_asks_for_the_users_permission() {
+    use crate::aether::{mission_card::Doing, ConsoleMessage};
+    use crate::model::Kind;
+    let r = rig();
+    r.aether.attach();
+    let shown = r.aether.console_events();
+    assert!(dispatch(&r, "pantalla").starts_with("Hecho."));
+    let last = std::cell::RefCell::new(None);
+    let doing = |wanted: &dyn Fn(&Option<Doing>) -> bool| wait_for(|| {
+        for message in shown.try_iter() { if let ConsoleMessage::MissionCard { card, .. } = message { *last.borrow_mut() = Some(card.doing); } }
+        last.borrow().as_ref().is_some_and(wanted)
+    });
+    assert!(doing(&|now| *now == Some(Doing::Given)), "{last:?}");
+    *r.host.listed_program.lock().unwrap() = Some("codex");
+    r.host.idle.store(0, Ordering::SeqCst);
+    session_event(&r, Kind::Prompt, |_| {});
+    session_event(&r, Kind::ToolStart, |e| (e.tool, e.detail, e.call_id) = (Some("shell".into()), Some("rm -rf target".into()), Some("c1".into())));
+    let runs = |now: &Option<Doing>| matches!(now, Some(Doing::Call(call)) if !call.over);
+    assert!(doing(&runs), "{last:?}");
+    *r.host.screen.lock().unwrap() = Some(include_str!("../../../tests/fixtures/pty_wait/codex-approval.txt").lines().map(str::to_owned).collect());
+    r.host.idle.store(5_000, Ordering::SeqCst);
+    assert!(doing(&|now| *now == Some(Doing::Asks)), "{last:?}");
+    r.host.idle.store(0, Ordering::SeqCst);
+    assert!(doing(&runs), "{last:?}");
 }
 
 /// What its agent does is followed after its result was told too: however that ends, the card does not go on saying it.

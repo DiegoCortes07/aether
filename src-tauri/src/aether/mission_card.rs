@@ -99,6 +99,26 @@ impl MissionCard {
         }
     }
 
+    /// Whether it says a call that goes on.
+    pub(super) fn mid_call(&self) -> bool { matches!(&self.doing, Some(Doing::Call(call)) if !call.over) }
+
+    /// Its open call needs the user's permission: it did not begin, nor did the check it may be. Which call that is, by its
+    /// time, for `allowed`.
+    pub(super) fn asks(&mut self) -> Option<u64> {
+        if self.phase == Phase::Verifying { self.phase = Phase::Working; }
+        match self.doing.replace(Doing::Asks) {
+            Some(Doing::Call(call)) if !call.over => Some(call.ts),
+            _ => None,
+        }
+    }
+
+    /// The call from `call` was still asking for permission at `until`: it began then, and not when it was asked for.
+    pub(super) fn allowed(&mut self, call: u64, until: u64) {
+        if let Some(Doing::Call(now)) = &mut self.doing {
+            if !now.over && now.ts == call { now.ts = until; }
+        }
+    }
+
     /// Reads what its agent is at. A call from before `after` is part of a result that was already told.
     pub(super) fn observe(&mut self, activity: &Observed, after: u64) {
         // Whether it still asks is for whoever looks at its terminal to say again.
@@ -206,6 +226,16 @@ mod tests {
         card.observe(&seen(None, vec![]), 61);
         assert_eq!(card.doing, None);
         card.observe(&seen(Some(call("Read", "d.rs", 70, None)), vec![]), 61);
+        // While it asks for one its call did not begin, and neither did the check that call would be.
+        card.phase = Phase::Verifying;
+        assert!(card.mid_call());
+        assert_eq!((card.asks(), card.phase, card.doing.clone()), (Some(70), Phase::Working, Some(Doing::Asks)));
+        assert!(!card.mid_call());
+        for (ts, began) in [(70, 95), (80, 80)] {
+            card.observe(&seen(Some(call("Read", "d.rs", ts, None)), vec![]), 61);
+            card.allowed(70, 95);
+            assert_eq!(card.call_ms(), Some(began));
+        }
         // It waits for the user: its clock has nothing to say.
         card.waiting = true;
         assert_eq!(card.call_ms(), None);
