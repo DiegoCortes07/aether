@@ -1,0 +1,134 @@
+//! Bind the user's approval to the actual project, executable and script.
+use super::{command::Recipe, Kind, TOOL};
+use crate::aether::{background, clean, cloud_policy, record_turn, Aether, AetherEvent, Call, ConfirmPart, Op, ToolOutcome};
+use crate::opencode_process::ManagedChild;
+use std::{path::PathBuf, sync::atomic::Ordering};
+
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::aether) struct Plan {
+    pub(in crate::aether) project: PathBuf,
+    folder: PathBuf,
+    conversation: String,
+    recipe: Recipe,
+    executable: PathBuf,
+    fingerprint: Vec<u8>,
+}
+
+impl Plan {
+    fn prepare(chat: &Aether, folder: &str, recipe: Recipe) -> Result<Self, String> {
+        let conversation = chat.conversation_key().ok_or("Abre una conversación para iniciar un proceso.")?;
+        let folder = chat.git_folder_allowed(folder)?;
+        let (code, top) = chat.runner.run_readonly_git(&["rev-parse".into(), "--show-toplevel".into()], &folder)?;
+        if code != 0 || top.trim().is_empty() { return Err("Necesito la carpeta de un proyecto Git.".into()); }
+        let project = chat.git_folder_allowed(top.trim())?;
+        if !project.join(".git").exists() || !folder.starts_with(&project) {
+            return Err("El directorio no pertenece al proyecto autorizado.".into());
+        }
+        if let Some(why) = cloud_policy::local_execution_refusal(chat, &project, "ejecutar un proceso del proyecto") {
+            return Err(why);
+        }
+        let executable = recipe.resolve(&project)?;
+        let fingerprint = recipe.fingerprint(&folder)?;
+        Ok(Self { project, folder, conversation, recipe, executable, fingerprint })
+    }
+
+    pub(in crate::aether) fn check(&self, chat: &Aether, approved: bool) -> Result<(), String> {
+        if !approved || chat.stop.load(Ordering::SeqCst) || chat.plan_mode()
+            || !chat.turn_edits_frozen() || !chat.edits_enabled()
+            || chat.conversation_key().as_ref() != Some(&self.conversation) {
+            return Err("Necesito tu confirmación escrita en el mismo chat, con ediciones habilitadas y fuera del modo plan.".into());
+        }
+        let fresh = Self::prepare(chat, &self.folder.to_string_lossy(), self.recipe.clone())?;
+        if fresh != *self { return Err("El proyecto o el comando cambió desde la confirmación. Pídemelo de nuevo.".into()); }
+        Ok(())
+    }
+
+    pub(in crate::aether) fn target(&self) -> String {
+        format!("{} · {}", self.recipe.display(), self.folder.display())
+    }
+
+    pub(in crate::aether) fn summary(&self) -> String {
+        format!("iniciar «{}» en {} en segundo plano", self.recipe.display(), clean(&self.folder.to_string_lossy(), 1024))
+    }
+
+    pub(in crate::aether) fn parts(&self) -> Vec<ConfirmPart> {
+        vec![
+            ConfirmPart::action(format!("Iniciar {} en este PC", self.recipe.kind.label())),
+            ConfirmPart::data("Comando", self.recipe.display()),
+            ConfirmPart::data("Carpeta", clean(&self.folder.to_string_lossy(), 1024)),
+            ConfirmPart::data("Programa", clean(&self.executable.to_string_lossy(), 1024)),
+        ]
+    }
+
+    pub(in crate::aether) fn consequences(&self) -> Vec<&'static str> {
+        let mut notes = vec!["Ejecuta código del proyecto con tu usuario. Puede escribir archivos o usar la red. Detenerlo no deshace sus cambios."];
+        if self.recipe.kind == Kind::Server {
+            notes.push("El servidor puede exponer archivos o puertos según su configuración. Usa /processes para verlo y /kill para detenerlo.");
+        }
+        notes
+    }
+}
+
+impl Aether {
+    pub(in crate::aether) fn project_process_tool(&self, call: &Call) -> ToolOutcome {
+        if self.plan_mode() || self.stop.load(Ordering::SeqCst) {
+            return self.refuse(TOOL, "No puedo iniciar procesos en modo plan ni después de cancelar.");
+        }
+        if !self.turn_edits_frozen() { return self.ask_edits_on(TOOL); }
+        let ready = (|| -> Result<Plan, String> {
+            let fields = call.args.as_object().ok_or("Faltan folder y command.")?;
+            if fields.keys().any(|k| !matches!(k.as_str(), "folder" | "command")) {
+                return Err("Solo se admiten folder y command.".into());
+            }
+            let recipe = Recipe::parse(call.args["command"].as_str().ok_or("Falta command.")?)?;
+            Plan::prepare(self, &call.text("folder"), recipe)
+        })();
+        match ready {
+            Ok(plan) => self.ask_op(Op::Process(Box::new(plan)), Vec::new()),
+            Err(why) => self.refuse(TOOL, &why),
+        }
+    }
+
+    pub(in crate::aether) fn start_project_process(&self, op: &Op, plan: &Plan) -> Result<String, String> {
+        let ticket = self.background.start(op.kind(), &plan.project.to_string_lossy(), &plan.summary(), crate::collector::now_ms())?;
+        let (memory, audit) = self.admit_op(op, true)?;
+        let result = self.launch_project_process(plan, ticket, memory.clone(), audit.clone());
+        if result.is_err() { let _ = memory.audit_update_status(&audit, "failed"); }
+        result
+    }
+
+    fn launch_project_process(
+        &self, plan: &Plan, ticket: background::Ticket,
+        memory: std::sync::Arc<crate::persistence::Memory>, audit: String,
+    ) -> Result<String, String> {
+        let command = plan.recipe.command(&plan.executable, &plan.folder, &plan.project)?;
+        let task = self.processes.register(plan.recipe.kind, plan.target(), None)?;
+        let pid = {
+            let mut child = task.child.lock().unwrap();
+            if task.stopping() || self.stop.load(Ordering::SeqCst) || self.plan_mode() || !self.edits_enabled() {
+                return Err("El inicio del proceso se canceló.".into());
+            }
+            let process = ManagedChild::spawn(command).map_err(|_| "No pude iniciar y contener el proceso en este equipo.")?;
+            let pid = process.id();
+            *child = Some(process);
+            pid
+        };
+        let started = format!("Inicié {} · PID {pid} · {}. {}", task.kind.label(), task.title, task.controls());
+        ticket.step(&format!("{} · PID {pid}", task.id()));
+        self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: started.clone() });
+        let engine = self.me.get().cloned().unwrap_or_default();
+        let sink = self.sink.clone();
+        let owner = plan.conversation.clone();
+        std::thread::Builder::new().name(format!("aether-{}", task.id())).spawn(move || {
+            let result = task.wait();
+            let _ = memory.audit_update_status(&audit, if result.is_ok() { "ok" } else { "failed" });
+            let reason = result.unwrap_or_else(|why| why);
+            let text = format!("{} · {}: {reason}.", task.id(), task.title);
+            drop(task);
+            drop(ticket);
+            let _ = record_turn(&memory, Some(&owner), "aether", &text, crate::collector::now_ms());
+            Aether::emit_background_notice(&engine, &sink, Some(&owner), text);
+        }).map_err(|_| format!("Detuve el proceso recién creado (PID {pid}): no pude supervisarlo."))?;
+        Ok(started)
+    }
+}

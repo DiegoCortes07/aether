@@ -10,7 +10,12 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+mod command;
+mod launch;
+pub(super) use launch::Plan;
+pub(super) const TOOL: &str = "project_process";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind { Server, Build, Git }
 
 impl Kind {

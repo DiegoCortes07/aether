@@ -453,6 +453,7 @@ enum Op {
     Edit(Box<EditOp>),
     /// Bounded verification command (`run_command`).
     Run(Box<RunOp>),
+    Process(Box<processes::Plan>),
     /// One approved, bounded plan for an isolated TUI or loopback web target.
     LiveTest(Box<crate::live_test::Plan>),
     /// A mission pipeline (C4): start, resume or cancel. Always asked, never routine.
@@ -499,6 +500,7 @@ impl Op {
             Op::MissionQuestion(_) => mission_question::ASK,
             Op::Edit(_) => "aether_edit",
             Op::Run(_) => "aether_run",
+            Op::Process(_) => "aether_project_process",
             Op::LiveTest(_) => live_test_tools::AUDIT,
             Op::Pipeline(p) => p.kind(),
             Op::Workbench(b) => b.kind(),
@@ -536,6 +538,7 @@ impl Op {
             Op::MissionQuestion(q) => q.target(),
             Op::Edit(e) => e.rel_path.to_string_lossy().into_owned(),
             Op::Run(r) => clean(&r.shown(), 200),
+            Op::Process(plan) => plan.target(),
             Op::LiveTest(_) => "local live test".into(),
             Op::Pipeline(p) => p.target(),
             Op::Workbench(b) => b.target(),
@@ -547,10 +550,10 @@ impl Op {
         }
     }
     /// The ops only a command the user typed proposes (or that must never be confirmed by voice).
-    fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::EditsOn | Op::WorktreeRead { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_) | Op::Cloud(_)) }
+    fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::EditsOn | Op::WorktreeRead { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_) | Op::Process(_) | Op::Cloud(_)) }
     /// The confirmed operations that can take minutes and so run on a thread of their own (chat-libre-segundo-plano S1):
     /// a worktree integration (its verification may take most of an hour) and a publish (pushes and pull requests).
-    fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::AgentIntegration(_) | Op::Publish(_) | Op::ResolveMission(_)) }
+    fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::AgentIntegration(_) | Op::Publish(_) | Op::Process(_) | Op::ResolveMission(_)) }
 }
 
 /// Explicit provenance carried only by code entry points, never tool JSON or telemetry.
@@ -1337,6 +1340,7 @@ Tools:
 {\"tool\":\"create_project\",\"args\":{\"name\":\"my-app\",\"description\":\"optional\",\"root\":\"optional\",\"git\":false}}   (folder + README + git in a root; git:false skips git)
 {\"tool\":\"create_github_repo\",\"args\":{\"folder\":\"absolute path of a local project\",\"visibility\":\"private|public\",\"description\":\"optional\"}}   (creates the repo on the user's GitHub and links it; pushes nothing)
 {\"tool\":\"push_initial\",\"args\":{\"folder\":\"absolute path\"}}   (first push to GitHub; only when asked)
+{\"tool\":\"project_process\",\"args\":{\"folder\":\"absolute working directory inside the Git project\",\"command\":\"npm run dev\"}}   (propose a supervised local server or build in this chat; typed confirmation required, no shell or agent)
 {\"tool\":\"publish_branches\",\"args\":{\"folder\":\"absolute path of the repository\",\"branches\":[\"local branch\"],\"pr\":true,\"base\":\"optional, default branch\",\"title\":\"optional, one branch only\",\"body\":\"optional\"}}   (pushes the listed local branches to origin, never forced, and opens one PR per branch into base; Radar asks the user once and its answer reports every push and PR URL; it never commits uncommitted files)
 {\"tool\":\"worktrees_status\",\"args\":{\"folder\":\"absolute repo path\",\"base\":\"optional base branch\"}} (read-only: every worktree and local branch vs base: merged, ahead, diverged, uncommitted count, notes)
 {\"tool\":\"worktrees_integrate_plan\",\"args\":{\"folder\":\"absolute repo path\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"only\":[\"optional branch list\"],\"all_branches\":false,\"keep\":false,\"discard_ignored\":false,\"rebuild\":false}} (read-only dry-run: safe integration, cleanup and optional build steps; no Git writes)
@@ -1351,6 +1355,7 @@ Tools:
 {\"tool\":\"list_scheduled_integrations\",\"args\":{}}   (read-only: status, branches, mode and who each one waits for)
 {\"tool\":\"cancel_scheduled_integration\",\"args\":{\"id\":\"schedule id\",\"repo\":\"or absolute path of the repository\"}}   (cancels waiting ones without touching git; pass exactly one of id or repo)
 - \"Integra las 5 ramas cuando terminen y recompila\" is ONE schedule_worktree_integration call: every branch meant, also those already finished or whose agent was stopped, rebuild true, mode preauthorized (the order is the authorization). Use confirm_when_ready only if the user wants to decide at the end. Publishing still needs publish_branches with its own Radar confirmation.
+- Use project_process directly when the user asks to run a server or build. Inspect the project and scripts first; use one supported command, never shell syntax. Examples: npm run dev, pnpm run build, node server.js, cargo run, cargo build --release, go build, dotnet build, python -m http.server 8000. Keep project verification in run_command. Never substitute another agent for a missing permission or an unsupported command.
 {\"tool\":\"add_root\",\"args\":{\"path\":\"absolute path\"}}   (a new working root)
 {\"tool\":\"list_workspaces\",\"args\":{}}
 {\"tool\":\"list_dir\",\"args\":{\"folder\":\"...\",\"path\":\"relative or empty\"}}   (a folder with more entries than one result holds names the \"skip\" to pass for the next ones)
@@ -2102,6 +2107,7 @@ fn op_summary(op: &Op) -> String {
         Op::GlobalAgents(g) => g.summary(),
         Op::Cloud(p) => p.summary(),
         Op::Run(r) => run_summary(r),
+        Op::Process(plan) => plan.summary(),
     }
 }
 
@@ -2175,6 +2181,7 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         Op::ResolveMission(r) => r.parts(),
         Op::ScheduleIntegration(s) => s.confirm_parts(),
         Op::LiveTest(plan) => live_test_tools::approval_parts(plan),
+        Op::Process(plan) => plan.parts(),
         Op::McpCall(c) => c.parts(),
         Op::ComputerUse(c) => c.parts(),
         Op::Pilot(p) => p.parts(),
@@ -2591,7 +2598,7 @@ impl Aether {
         m.set_settings(&s, crate::collector::now_ms())?;
         if !on {
             let mut slot = self.pending.lock().unwrap();
-            let cleared = if matches!(&*slot, Some(Pending::Op { op: Op::Edit(_) | Op::Run(_), .. })) {
+            let cleared = if matches!(&*slot, Some(Pending::Op { op: Op::Edit(_) | Op::Run(_) | Op::Process(_), .. })) {
                 *slot = None;
                 true
             } else {
@@ -3218,7 +3225,7 @@ impl Aether {
                 // The question stays open for a typed answer.
                 let dangerous = !pending.danger().is_empty();
                 let save = matches!(&pending, Pending::Op { op: Op::MemorySave { .. }, .. });
-                let autonomy_op = matches!(&pending, Pending::Op { op: Op::Edit(_) | Op::Run(_) | Op::EditsOn, .. });
+                let autonomy_op = matches!(&pending, Pending::Op { op: Op::Edit(_) | Op::Run(_) | Op::Process(_) | Op::EditsOn, .. });
                 let delivery = matches!(&pending, Pending::Op { op: Op::DeliverMission(_), .. });
                 let mission_question = matches!(&pending, Pending::Op { op: Op::MissionQuestion(_), .. });
                 let live_test = matches!(&pending, Pending::Op { op: Op::LiveTest(_), .. });
@@ -4973,6 +4980,7 @@ impl Aether {
         match name {
             "edit_file" => Some("edit_file"),
             "run_command" => Some("run_command"),
+            processes::TOOL => Some(processes::TOOL),
             live_test_tools::PLAN_TOOL => Some(live_test_tools::PLAN_TOOL),
             _ => RULES.lines().filter_map(|line| line.strip_prefix("{\"tool\":\"")?.split_once('"').map(|(tool, _)| tool)).find(|tool| *tool == name),
         }
@@ -5122,12 +5130,13 @@ impl Aether {
             pilot::TOOL => self.pilot_tool(call),
             "edit_file" => self.edit_file_tool(call),
             "run_command" => self.run_command_tool(call, original),
+            processes::TOOL => self.project_process_tool(call),
             other => ToolOutcome::Result(format!("refused: unknown tool {}", clean(other, 40))),
         };
         if self.turn_edits_frozen() && !matches!(call.tool.as_str(), "read_file" | "list_dir" | "search") {
             // Local lookups record validated path metadata themselves. An edit/check that asks for
             // confirmation is recorded by its execution path, not a second time as a proposal.
-            let awaits_autonomy_approval = matches!(call.tool.as_str(), "edit_file" | "run_command") && matches!(&outcome, ToolOutcome::Ask(_));
+            let awaits_autonomy_approval = matches!(call.tool.as_str(), "edit_file" | "run_command" | processes::TOOL) && matches!(&outcome, ToolOutcome::Ask(_));
             let name = (!awaits_autonomy_approval).then(|| Self::catalog_tool(&call.tool)).flatten();
             if let Some(name) = name {
                 let ok = observed_ok.unwrap_or_else(|| outcome.dispatch_succeeded());
@@ -5986,6 +5995,12 @@ impl Aether {
     fn start_background(&self, op: Op, ran: &mut bool) -> String {
         // Set again only once its thread is running.
         *ran = false;
+        if let Op::Process(plan) = &op {
+            return match self.start_project_process(&op, plan) {
+                Ok(started) => { *ran = true; started }
+                Err(why) => format!("No pude hacerlo: {why}"),
+            };
+        }
         if let Op::ResolveMission(r) = op { return self.start_integrator(*r, ran); }
         if matches!(op, Op::AgentIntegration(_)) { return self.start_agent_integration(op, ran); }
         let summary = op_summary(&op);
@@ -6155,6 +6170,7 @@ impl Aether {
             return Err("integrar worktrees o lanzar resolución de conflictos requiere tu confirmación explícita; no hice nada".into());
         }
         if let Op::ComputerUse(c) = op { c.check(self, approved)?; }
+        if let Op::Process(plan) = op { plan.check(self, approved)?; }
         if let Op::Pilot(p) = op { self.pilot_check(p, approved)?; }
         if let Op::McpCall(c) = op {
             if !approved && !c.allowlisted() {
@@ -6294,6 +6310,7 @@ impl Aether {
                 result
             }
             Op::Run(r) => self.run_command_op(r, duration),
+            Op::Process(_) => Err("Un proceso de proyecto solo puede iniciarse bajo supervisión.".into()),
             Op::LiveTest(plan) => self.start_live_test(plan),
             Op::Pipeline(p) => self.run_pipeline_op(p, memory),
             Op::Workbench(b) => self.run_workbench_op(b, memory),

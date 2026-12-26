@@ -325,6 +325,10 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
                 ("new", text("Text that replaces it")),
             ], "One replacement"), "Replacements in that file, at most 20 changed lines in all")),
         ]),
+        "project_process" => ("Proposes a supervised server or build in this chat, without another agent. Requires typed confirmation.", &["folder", "command"], vec![
+            ("folder", text("Absolute working directory in the allowed Git project; use the folder containing the script or manifest")),
+            ("command", text("One supported command, e.g. npm run dev, npm run build, node server.js, cargo build --release or python -m http.server 8000. No shell expressions.")),
+        ]),
         "run_command" => ("Proposes a check in a project; the user confirms it.", &["folder", "command"], vec![
             ("folder", text(REPOSITORY)),
             ("command", text("verify.quick, verify.full or an allowed check such as cargo test. Only for an explicit one-time local build in a git-only project: build (the project's .aether/project.json build.steps).")),

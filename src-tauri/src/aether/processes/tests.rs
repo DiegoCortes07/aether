@@ -1,4 +1,43 @@
 use super::*;
+use super::command::Recipe;
+
+#[test]
+fn server_and_build_recipes_are_argv_not_shell_strings() {
+    for input in ["npm run dev", "pnpm dev", "npm start", "node server.js", "dotnet run",
+                  "cargo run --release", "go run .", "python -m http.server 8080"] {
+        assert_eq!(Recipe::parse(input).unwrap().kind, Kind::Server, "{input}");
+    }
+    for input in ["npm run build", "pnpm build", "cargo build --release", "dotnet build", "go build ./..."] {
+        assert_eq!(Recipe::parse(input).unwrap().kind, Kind::Build, "{input}");
+    }
+    assert_eq!(Recipe::parse("npm run dev -- --port 5173").unwrap().args,
+        ["run", "dev", "--", "--port", "5173"]);
+    let http = Recipe::parse("python -m http.server 8080").unwrap();
+    assert_eq!(http.args, ["-I", "-m", "http.server", "8080", "--bind", "127.0.0.1"]);
+    for bad in ["", "sh -c whoami", "npm run dev; rm foo", "npm run dev\nwhoami", "npm exec dev",
+                "npm run dev -- --host 0.0.0.0", "npm run dev -- --port 99999", "npm run preinstall",
+                "node -e alert()", "node ../server.js", "cargo build --config /etc/x", "python -c pass",
+                "python -m http.server 0", "git push --force", "git reset --hard", "git -C ../x pull"] {
+        assert!(Recipe::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn npm_approval_is_bound_to_a_local_manifest_and_the_actual_script() {
+    let root = std::env::temp_dir().join(format!("aether-recipe-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let manifest = root.join("package.json");
+    let recipe = Recipe::parse("npm run dev").unwrap();
+    assert!(recipe.fingerprint(&root).is_err());
+    std::fs::write(&manifest, r#"{"scripts":{"start":"node server.js"}}"#).unwrap();
+    assert!(recipe.fingerprint(&root).is_err());
+    std::fs::write(&manifest, r#"{"scripts":{"dev":"vite"}}"#).unwrap();
+    let first = recipe.fingerprint(&root).unwrap();
+    std::fs::write(&manifest, r#"{"scripts":{"dev":"vite --port 3000"}}"#).unwrap();
+    assert_ne!(first, recipe.fingerprint(&root).unwrap());
+    std::fs::remove_file(manifest).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
 
 fn running(registry: &Registry, kind: Kind, label: &str) -> Arc<Running> {
     registry.register(kind, label.to_owned(), None).unwrap()
