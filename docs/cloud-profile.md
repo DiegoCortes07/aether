@@ -9,7 +9,7 @@ Review the file before confirming activation. Leave credentials out of both file
 | --- | --- |
 | `provider`, `repository` | `github-actions`, then the GitHub `owner/repo` matching the push destination of `origin`. |
 | `control`, `target`, `main` | Trusted default branch holding the workflow; existing integration branch, case preserved; literal `manual`. Do not use the default branch, main, master or the temporary namespace as a target. |
-| `localPolicy` | `git-only` keeps verification, builds and integration off Aether's local execution paths. `standard` leaves those paths available. Neither grants permission to run a command. |
+| `localPolicy` | `git-only` blocks local integration, builds and checks by default. A [one-time explicit request](cloud-local-policy.md) plus written confirmation can allow one local build or check, never integration. `standard` keeps the existing project behavior. |
 | `fixer`, `reviewer`, `retries` | Distinct display names for external briefs (not identities or API grants); 0–10 correction attempts after the initial run. |
 | `platforms` | 1–12 distinct IDs (lowercase letters, digits, hyphens). Use GitHub-hosted Ubuntu, Windows or macOS labels. Each platform has optional `setup`, required nonempty `test` and `build` lists of argument vectors. Optional `artifacts` are explicit relative file paths, not globs. |
 

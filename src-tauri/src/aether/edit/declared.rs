@@ -1,6 +1,6 @@
-//! The verification a project declares for itself in `.aether/project.json` (`verify.quick`, `verify.full`), for
-//! `run_command`. The model only chooses which of the two runs: the programs, their arguments, folders, variables and
-//! time limit come from the repository's file, which `edit_file` may not touch (`paths::is_escalated_category`). The user
+//! The verification a project declares in `.aether/project.json` and its separately gated local build.
+//! Programs, arguments, folders, variables and the time limit come from the repository's
+//! file, which `edit_file` may not touch (`paths::is_escalated_category`). The user
 //! reads every step before confirming, and only those exact steps run (`unchanged`).
 use super::run::{self, CommandRun, RunOutcome};
 use crate::assistant::policy::{self, Danger};
@@ -13,6 +13,7 @@ use std::time::Duration;
 
 /// The two names `run_command` takes as a command.
 pub(crate) const NAMES: [&str; 2] = ["verify.quick", "verify.full"];
+pub(crate) const BUILD: &str = "build";
 
 /// A card shows the steps whole or they are not offered: nobody approves what was cut.
 const MAX_SHOWN_CHARS: usize = 2_000;
@@ -34,7 +35,7 @@ pub(crate) struct Declared {
 }
 
 impl Declared {
-    /// `verify.quick` or `verify.full`: the only part the model chose.
+    /// The fixed plan name, never a program or a model-generated shell string.
     pub(crate) fn name(&self) -> &'static str { name_of(self.plan.level) }
 
     /// Every step as it will run, one per line, with its folder when it is not the root, then the variables.
@@ -73,7 +74,21 @@ fn shown(step: &Step) -> String {
     if step.cwd.is_empty() { step.command_line() } else { format!("{} (en {})", step.command_line(), step.cwd) }
 }
 
-fn name_of(level: Level) -> &'static str { if level == Level::Full { NAMES[1] } else { NAMES[0] } }
+fn name_of(level: Level) -> &'static str {
+    match level { Level::Quick => NAMES[0], Level::Full => NAMES[1], Level::Build => BUILD }
+}
+
+/// This is deliberately NOT a third option in asked() or available(): automatic
+/// post-edit verification cannot discover or request the one-off PC build.
+pub(crate) fn local_build(project: &Path, command: &str) -> Result<Declared, String> {
+    let recipe = load(project, Level::Build)?;
+    let exact = config::split_command(command).is_ok_and(|argv| {
+        matches!(recipe.plan.steps.as_slice(), [only] if only.argv == argv)
+    });
+    if matches!(command.trim(), BUILD | "build.steps") || exact { Ok(recipe) } else {
+        Err(format!("Solo puedes pedir «build» para los pasos de compilación declarados en {CONFIG_FILE}."))
+    }
+}
 
 fn level_of(command: &str) -> Option<Level> {
     match command.trim() {

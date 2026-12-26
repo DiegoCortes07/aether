@@ -1445,6 +1445,7 @@ impl Aether {
         // The tool lines of these sections become the tool list; the prose stays in the message.
         let image_guide = self.image_prompt(t.engine, native.id, &native.model);
         let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), self.workbench_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.resume_prompt(t.user).to_owned(), self.mcp_prompt(),
+            super::cloud_guide::prompt_for(t.user).to_owned(), self.local_checks.guide(t.original).to_owned(),
             image_guide.to_owned()];
         // AETHER's own edits and checks join the list the same way, only in a turn that has them on.
         let catalogs = sections.concat() + &native_tools::only_catalog_lines(&autonomy);

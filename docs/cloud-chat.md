@@ -22,4 +22,4 @@ Local `status` and `brief` snapshots do not contact an account or mutate state. 
 
 Natural-language examples: “Activa la validación externa para este proyecto”, “Cuando terminen todos los agentes, envía sus ramas a integración”, “Que Dots corrija los errores y Duet revise los cambios”, “Avísame cuando DEVELOP esté listo”, and “Integra DEVELOP en main”. English equivalents include “enable external validation”, “queue the agents' branches”, “have Dots fix and Duet review”, “notify me when DEVELOP is ready”, and “integrate DEVELOP into main”. These are intent examples, not standing authorization.
 
-The adapter does not execute commands locally as a substitute for hosted CI. Availability and results depend on the configured project profile and the cloud operation's own gates. This chat guide does not claim that a run passed: rely on recorded evidence and pending-check summaries.
+The adapter does not execute commands locally as a substitute for hosted CI. For a separate, [one-time local build or check](cloud-local-policy.md), type «quiero recompilar en local» or «verifica en local» and inspect the written confirmation. This does not change the batch status.

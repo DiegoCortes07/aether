@@ -35,6 +35,7 @@ pub(super) fn of_op(op: &Op) -> Vec<&'static str> {
         Op::DeliverMission(_) => vec![AS_YOU],
         Op::EditsOn => vec!["Te sigo pidiendo un «sí» por cada cambio y cada comprobación, salvo lo que ya hayas autorizado en /autonomy."],
         Op::Edit(_) => vec!["Se escribe en tu carpeta de trabajo, sin commit.", "/undo lo devuelve mientras el archivo no cambie después."],
+        Op::Run(r) if r.local.is_some() => vec!["Corre en este PC solo esta vez. La política git-only no cambia.", "/undo no deshace lo que escriban estos pasos."],
         Op::Run(r) if r.declared.is_some() => vec!["Corre el código del proyecto en tu equipo con tu usuario; puedes cortarlo mientras corre.", "/undo no deshace lo que los pasos escriban."],
         Op::Run(_) => vec!["Corre en tu equipo con tu usuario, 10 minutos como mucho.", "/undo no deshace lo que el comando escriba."],
         Op::McpCall(_) => vec!["Lo que haga ese programa queda fuera de AETHER: no puedo deshacerlo."],

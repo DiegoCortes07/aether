@@ -387,6 +387,8 @@ struct EditOp {
 #[derive(Clone)]
 struct RunOp {
     project: PathBuf,
+    /// Only a fresh written request can put a one-off exception on this card.
+    local: Option<cloud_policy::LocalCheck>,
     /// The allowed command, or the name of the declared verification.
     command: String,
     /// The steps of the project's own verification, as the user reads and confirms them; `None` for an allowed command.
@@ -397,10 +399,11 @@ struct RunOp {
 impl RunOp {
     /// What runs, for the sentence of the card and the audit rows.
     fn shown(&self) -> String {
-        match &self.declared {
+        let command = match &self.declared {
             Some(declared) => format!("{}: {}", self.command, declared.line()),
             None => self.command.clone(),
-        }
+        };
+        if self.local.is_some() { format!("git-only · local once · {command}") } else { command }
     }
 }
 
@@ -692,6 +695,7 @@ pub struct Aether {
     /// The images this turn's message carried, already checked (`images::attach`), with their 0-based positions in it:
     /// what `message_agent`, `start_agent` and `dispatch_mission` share with an agent by path (`shared_images`). Empty outside a turn that has them.
     turn_images: Mutex<Vec<(usize, images::ImageInput)>>,
+    local_checks: cloud_policy::Requests,
     /// Most recent accepted images of the active chat (keyed by conversation key), retained across turns so a follow-up
     /// `dispatch_mission`, `start_agent`, or `message_agent` can still forward them from history by path.
     chat_images: Mutex<Option<(Option<String>, Vec<(usize, images::ImageInput)>)>>,
@@ -2101,6 +2105,10 @@ fn op_summary(op: &Op) -> String {
 
 fn run_summary(r: &RunOp) -> String {
     let project = clean(&r.project.to_string_lossy(), 200);
+    if r.local.is_some() {
+        let action = if r.command == edit::declared::BUILD { "recompilar" } else { "verificar" };
+        return format!("{action} en este PC una sola vez · {} · {project}", clean(&r.command, 300));
+    }
     match &r.declared {
         Some(declared) => format!("ejecutar la verificación «{}» que declara el proyecto en {project}", declared.name()),
         None => format!("ejecutar «{}» en {project}", clean(&r.command, 200)),
@@ -2123,10 +2131,12 @@ fn op_details(op: &Op) -> String {
         Op::Cloud(p) => format!(":\n{}", p.details()),
         Op::Run(r) => {
             let project = clean(&r.project.to_string_lossy(), 200);
-            match &r.declared {
+            let mut details = match &r.declared {
                 Some(declared) => format!("\n{}:\n{}\nCarpeta: {project}", declared_label(declared), declared.steps()),
                 None => format!("\nComando: {}\nCarpeta: {project}", clean(&r.command, 200)),
-            }
+            };
+            if r.local.is_some() { details.push_str(&format!("\n{}", cloud_policy::LOCAL_NOTE)); }
+            details
         }
         _ => String::new(),
     }
@@ -2185,6 +2195,10 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         ],
         Op::Run(r) => {
             let mut parts = vec![ConfirmPart::action(run_summary(r))];
+            if r.local.is_some() {
+                parts.push(ConfirmPart::data("Solo esta ejecución", cloud_policy::LOCAL_NOTE));
+                parts.push(ConfirmPart::data("Carpeta local", clean(&r.project.to_string_lossy(), 1024)));
+            }
             if let Some(declared) = &r.declared { parts.push(ConfirmPart::data(declared_label(declared), declared.steps())); }
             parts
         }
@@ -2321,7 +2335,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), research_sessions: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), research_sessions: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
@@ -2877,6 +2891,7 @@ impl Aether {
     /// `say_with_images` once it holds the turn.
     fn say_locked(&self, text: &str, paths: &[String], voice: bool, session_id: Option<&str>, prompt_save: Option<&std::sync::OnceLock<bool>>) -> Result<TurnOutcome, AssistantError> {
         let user = text.trim();
+        let _local_request = self.local_checks.enter(user, voice);
         let mut attached = images::attach(paths);
         // Held for `message_agent`, `start_agent` and `dispatch_mission` while this turn runs, and gone when it ends.
         let turn_attached: Vec<(usize, images::ImageInput)> = attached.ordinals.iter().copied().zip(attached.images.iter().cloned()).collect();
@@ -3864,6 +3879,7 @@ impl Aether {
             // Same for PRs and CI: the schema of pr_status / ci_failure_log only on a turn that speaks of them.
             let github = github_ci::prompt_for(user);
             let cloud = cloud_guide::prompt_for(user);
+            let local = self.local_checks.guide(original);
             let resume = self.resume_prompt(user);
             // Only when a server is enabled: its name and what it is for, and the three tools.
             let mut mcp = self.mcp_prompt();
@@ -3891,7 +3907,7 @@ impl Aether {
             // covered by the call itself (`EngineSnapshot::run_with_images`).
             let seen = if engine.blind(id, &model) { format!("\n{}\n", engine.image_text(id)) } else { String::new() };
             let close = if activity.closing.is_some() { turn_progress::CLOSE } else { "" };
-            let sections = format!("{live_test}{pipelines}{workbench}{github}{cloud}{resume}{mcp}");
+            let sections = format!("{live_test}{pipelines}{workbench}{github}{cloud}{local}{resume}{mcp}");
             let read_only = !plan.is_empty() || gate.is_read_only_only();
             let mut names = if last { Vec::new() } else { native_tools::names_for(read_only, &sections) };
             if !last && !read_only {
@@ -5185,7 +5201,7 @@ impl Aether {
             "computer_observe" | "computer_act" => return self.computer_tool(call, budget),
             pilot::TOOL => self.pilot_tool(call),
             "edit_file" => self.edit_file_tool(call),
-            "run_command" => self.run_command_tool(call),
+            "run_command" => self.run_command_tool(call, original),
             other => ToolOutcome::Result(format!("refused: unknown tool {}", clean(other, 40))),
         };
         if self.turn_edits_frozen() && !matches!(call.tool.as_str(), "read_file" | "list_dir" | "search") {
@@ -6396,7 +6412,9 @@ impl Aether {
     }
 
     fn run_command_op(&self, op: &RunOp, duration: &mut Option<u128>) -> Result<String, String> {
-        if op.declared.is_some() || cloud_policy::blocks_command(&op.command) {
+        if let Some(local) = &op.local {
+            local.consume(self, &op.project, &op.command)?;
+        } else if op.declared.is_some() || cloud_policy::blocks_command(&op.command) {
             if let Some(why) = cloud_policy::local_execution_refusal(self, &op.project, "ejecutar comprobaciones locales") {
                 return Err(why);
             }
@@ -6493,7 +6511,11 @@ impl Aether {
                 } else {
                     format!("{base_header} · {bounded_summary}")
                 };
-                let footer = format!("verificado: {}", run.command);
+                let footer = match (op.local.is_some(), op.command.as_str()) {
+                    (true, edit::declared::BUILD) => format!("compilación local completada: {} · sin validación externa", run.command),
+                    (true, _) => format!("verificado en este PC: {} · sin validación externa", run.command),
+                    (false, _) => format!("verificado: {}", run.command),
+                };
                 Ok(format_bounded(&header, &raw_output, &footer))
             }
             edit::run::RunOutcome::Failed { detail, .. } => {
@@ -6618,10 +6640,13 @@ impl Aether {
                         _ => "none".to_owned(),
                     };
                     // Only the fixed names: what they run is text of the repository, and the user reads it on the card.
-                    let checks = match edit::declared::available(&project).as_slice() {
+                    let mut checks = match edit::declared::available(&project).as_slice() {
                         [] => "none declared by the project; only allowed test runners".to_owned(),
                         own => own.join(", "),
                     };
+                    if self.cloud_git_only(&project) {
+                        checks.push_str(". Git-only overrides post-edit checks: no automatic local execution or integration. Use external validation unless this user turn explicitly requests a one-time check or build on this PC");
+                    }
                     if !live.is_empty() {
                         format!("Autonomy: delegate required (live_agent); pending AETHER changes: {pending}.\nProject checks for run_command: {checks}.\n")
                     } else {
@@ -6776,7 +6801,7 @@ impl Aether {
         self.ask_op(Op::EditsOn, vec![])
     }
 
-    fn run_command_tool(&self, call: &Call) -> ToolOutcome {
+    fn run_command_tool(&self, call: &Call, original: Option<&str>) -> ToolOutcome {
         if !self.turn_edits_frozen() { return self.ask_edits_on("run_command"); }
 
         let folder = call.text("folder");
@@ -6870,25 +6895,39 @@ impl Aether {
             }
         };
 
-        // An allowed command stays an allowed command; only what the list refuses may be the project's own verification.
+        // An exception belongs to this user's current chat request, not to model
+        // arguments or to a future turn. The two existing execution paths still
+        // validate the command and require a written confirmation.
+        let git_only = self.cloud_git_only(&project);
+        let requested = self.local_checks.requested(original);
+        let blocked = |why: &str| {
+            self.record_autonomy_decision_with_command("read_only", &[], 0, edit::Reason::Category, Some(&command), None);
+            self.refuse("run_command", why)
+        };
+        if git_only && requested.is_none() && cloud_policy::blocks_command(&command) {
+            return blocked(cloud_policy::CLOUD_ALTERNATIVE);
+        }
+        let exception = |name: &str| {
+            if !git_only { return Ok(None); }
+            let action = if name == edit::declared::BUILD { cloud_policy::Intent::Build } else { cloud_policy::Intent::Verify };
+            if requested != Some(action) { return Err(cloud_policy::CLOUD_ALTERNATIVE.to_owned()); }
+            cloud_policy::LocalCheck::propose(self, &project, action, name).map(Some)
+        };
         let allowed = crate::verify::allowlist::check_aether(&command);
-        let declared = if allowed.is_err() { edit::declared::asked(&project, &command) } else { None };
+        let declared = if git_only && requested == Some(cloud_policy::Intent::Build) {
+            Some(edit::declared::local_build(&project, &command))
+        } else if allowed.is_err() {
+            edit::declared::asked(&project, &command)
+        } else { None };
         if let Some(declared) = declared {
-            if let Some(why) = cloud_policy::local_execution_refusal(self, &project, "ejecutar la verificación declarada") {
-                self.record_autonomy_decision_with_command("read_only", &[], 0, edit::Reason::Category, Some(&command), None);
-                return self.refuse("run_command", &why);
-            }
-            let ready = declared.and_then(|d| d.danger().map(|danger| (d, danger)));
-            return match ready {
-                Ok((declared, danger)) => self.ask_op(
-                    Op::Run(Box::new(RunOp { project, command: declared.name().to_owned(), declared: Some(declared), conversation })),
-                    danger,
-                ),
-                Err(why) => {
-                    self.record_autonomy_decision_with_command("read_only", &[], 0, edit::Reason::Category, Some(&command), None);
-                    self.refuse("run_command", &clean(&why, 300))
-                }
+            let ready = declared.and_then(|d| Ok((d.danger()?, exception(d.name())?, d)));
+            let (danger, local, declared) = match ready {
+                Ok(ready) => ready,
+                Err(why) => return blocked(&clean(&why, 300)),
             };
+            return self.ask_op(Op::Run(Box::new(RunOp {
+                project, local, command: declared.name().to_owned(), declared: Some(declared), conversation,
+            })), danger);
         }
         let checked = match allowed {
             Ok(c) => c,
@@ -6912,17 +6951,19 @@ impl Aether {
             }
         };
 
-        if cloud_policy::blocks_command(&checked.display()) {
-            if let Some(why) = cloud_policy::local_execution_refusal(self, &project, "ejecutar comprobaciones locales") {
-                self.record_autonomy_decision_with_command("read_only", &[], 0, edit::Reason::Category, Some(&command), None);
-                return self.refuse("run_command", &why);
+        let command = checked.display();
+        let local = if cloud_policy::blocks_command(&command) {
+            match exception(&command) {
+                Ok(local) => local,
+                Err(why) => return blocked(&why),
             }
-        }
+        } else { None };
 
         self.ask_op(
             Op::Run(Box::new(RunOp {
                 project,
-                command: checked.display(),
+                local,
+                command,
                 declared: None,
                 conversation,
             })),

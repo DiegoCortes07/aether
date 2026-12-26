@@ -66,12 +66,13 @@ Es un aviso, no un permiso: cada `edit_file` y cada `run_command` vuelven a pasa
 
 Tras cada edición, AETHER propone comprobarla con `run_command`. Es otra operación, con su propia confirmación: autorizar un reemplazo de texto no da permiso para ejecutar cualquier programa. Comprueba la carpeta, la orden concreta y el coste de ejecutarla. Si no hay una comprobación que haya pasado, el cambio sigue **sin verificar**.
 
-`run_command` admite dos clases de orden:
+`run_command` admite estas órdenes. Si el proyecto usa [Cloud Integration con `git-only`](cloud-local-policy.md), no se ejecutan automáticamente después de editar: una petición explícita como «quiero recompilar en local» o «verifica en local» permite proponer **una sola ejecución**. Siempre requiere confirmación escrita, no integra ramas y no sustituye las comprobaciones externas.
 
 | Orden | Qué ejecuta | Límite de tiempo |
 |---|---|---|
 | `verify.quick`, `verify.full` | Los pasos que el proyecto declara en [`.aether/project.json`](aether-worktrees.md), en orden y hasta el primer fallo. | `timeoutSecs` del archivo, por paso (30 minutos si no lo indica). |
 | Un ejecutor de pruebas de la lista | Esa orden. | 10 minutos. |
+| `build` (solo para una petición local explícita en `git-only`) | Los pasos de `build.steps` del proyecto, sin ejecutar la configuración de la nube. | `build.timeoutSecs` por paso, o el límite predeterminado. |
 
 Para la verificación declarada por el proyecto:
 

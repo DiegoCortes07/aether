@@ -325,7 +325,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         ]),
         "run_command" => ("Proposes a check in a project; the user confirms it.", &["folder", "command"], vec![
             ("folder", text(REPOSITORY)),
-            ("command", text("verify.quick or verify.full for the checks the project declares in .aether/project.json, or an allowed test command such as cargo test")),
+            ("command", text("verify.quick, verify.full or an allowed check such as cargo test. Only for an explicit one-time local build in a git-only project: build (the project's .aether/project.json build.steps).")),
         ]),
         _ => return None,
     };

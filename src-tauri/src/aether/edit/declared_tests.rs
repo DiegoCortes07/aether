@@ -41,6 +41,26 @@ impl Project {
 fn node(script: &str) -> serde_json::Value { json!({ "run": ["node", "-e", script] }) }
 
 #[test]
+fn the_local_build_is_not_a_general_command_or_an_alias_for_verification() {
+    let project = Project::new();
+    project.declare(include_str!("../../../../.aether/project.json"));
+    let recipe = super::declared::local_build(&project.root, "build").unwrap();
+    assert_eq!(recipe.name(), "build");
+    assert_eq!(recipe.line(), "node scripts/verify.mjs release");
+    assert!(recipe.unchanged(&project.root));
+    assert_eq!(super::declared::local_build(&project.root, &recipe.line()).unwrap(), recipe);
+    for command in ["verify.quick", "node scripts/verify.mjs full", "node scripts/verify.mjs release --extra", "git merge develop"] {
+        assert!(super::declared::local_build(&project.root, command).is_err());
+    }
+    assert!(asked(&project.root, "build").is_none());
+    assert_eq!(available(&project.root), ["verify.quick", "verify.full"]);
+    project.declare(r#"{"build":{"steps":[{"run":"node changed.mjs"}]}}"#);
+    assert!(!recipe.unchanged(&project.root));
+    project.declare("{}");
+    assert!(super::declared::local_build(&project.root, "build").is_err());
+}
+
+#[test]
 fn only_a_declared_name_or_the_exact_declared_command_asks_for_the_projects_verification() {
     let p = Project::with(json!({ "quick": [{ "run": "node scripts/verify.mjs quick" }], "timeoutSecs": 2700 }));
     let quick = p.quick();

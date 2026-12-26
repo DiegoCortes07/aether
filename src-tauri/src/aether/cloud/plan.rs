@@ -167,7 +167,7 @@ impl Aether {
         self.assistant.memory().ok_or("Cloud Integration requires local memory.")?.cloud_projects()
     }
 
-    pub(super) fn cloud_project(&self, root: &Path) -> Result<Option<Project>, String> {
+    pub(in crate::aether) fn cloud_project(&self, root: &Path) -> Result<Option<Project>, String> {
         let key = norm(&root.to_string_lossy());
         Ok(self.cloud_projects()?.into_iter().find(|p| norm(&p.root.to_string_lossy()) == key))
     }
