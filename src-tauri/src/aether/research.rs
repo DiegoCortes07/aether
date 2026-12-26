@@ -11,7 +11,6 @@ pub(super) const INTENT: &str = "web_research_intent";
 pub(super) const OFFLINE: &str = "Modo sin conexión: no se envió la consulta web.";
 const INVALID_QUERY: &str = "Envía un tema público breve o un enlace HTTPS público sencillo en un mensaje separado, sin datos locales ni credenciales.";
 pub(super) const CANCELLED: &str = "La búsqueda web se canceló o el modo plan está activo.";
-const UNAVAILABLE: &str = "El proveedor seleccionado no ofrece búsqueda web nativa en AETHER. Puedes cambiarlo con /provider. No consulté otro servicio.";
 
 /// The only deferred case is a user-written public question following a message
 /// to an agent. A different engine or model must not inherit that question.
@@ -441,7 +440,16 @@ impl Aether {
         if id != request.engine || request.model != provider.as_ref().map(|p| p.model()) {
             return "El proveedor o modelo cambió. No envié la consulta web. Pídemela de nuevo.".into();
         }
-        let Some(target) = provider.and_then(|p| p.native_search()) else { return UNAVAILABLE.into() };
+        // Keep the selected engine's first-party capability first. The public
+        // search-only transport is considered only when that engine has none.
+        let Some(provider) = provider else {
+            return "El proveedor del chat no está configurado. No envié la consulta web.".into();
+        };
+        let target = web_research::fallback::select(provider.native_search(), || {
+            #[cfg(test)]
+            if let Some(mock) = self.test_web_fallback.lock().unwrap().clone() { return mock; }
+            web_research::fallback::capability()
+        });
         let label = target.label;
         // Use the existing fail-closed audit path, not a fabricated user approval.
         let result = self.run_op(&Op::WebSearch { query: request.query, target }, false);
@@ -455,6 +463,9 @@ impl Aether {
     pub(super) fn execute_web_search(&self, query: &str, target: &NativeSearch) -> Result<String, String> {
         self.state("investigando");
         if !web_research::active(&self.stop) || self.plan_mode() { return Err(CANCELLED.into()); }
+        self.emit(AetherEvent::ToolStart {
+            tool: TOOL.into(), summary: format!("Consulta pública con {}", target.label),
+        });
         let result = target.execute(query, &self.stop);
         if !web_research::active(&self.stop) || self.plan_mode() { return Err(CANCELLED.into()); }
         // Provider errors can contain raw HTTP/CLI diagnostics. Never echo them,

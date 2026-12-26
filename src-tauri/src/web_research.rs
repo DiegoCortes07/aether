@@ -1,5 +1,5 @@
-//! Shared safety checks for model-hosted web search. No independent HTTP
-//! search client, credential source, query planner or fallback service.
+//! Public web search: isolated native provider tools first, then a search-only
+//! transport for engines without that capability. Both share the same boundary.
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,6 +15,7 @@ when the evidence is thin, never padded. " };
 pub(crate) use answer_style;
 
 pub(crate) mod direct;
+pub(crate) mod fallback;
 pub(crate) mod prose;
 
 const UNSAFE_QUERY: &str = "Use a short, single-line public topic without secrets or local context.";

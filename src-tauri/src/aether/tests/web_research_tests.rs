@@ -86,16 +86,35 @@ fn native_search_respects_the_selected_direct_api_even_when_another_provider_is_
 }
 
 #[test]
-fn an_unsupported_engine_never_uses_a_different_provider_or_simulates_a_search() {
-    let r = rig(&[], none());
-    let other = provider(&r, Ok(sample()));
-    r.aether.assistant.set_api(Engine::OpenAi, other.clone());
-    r.aether.assistant.set_engine("agy", true, 1).unwrap();
-    let reply = r.aether.say("Investiga con OpenAI API sobre eclipses").unwrap().reply;
-    assert!(reply.contains("/provider") && reply.contains("búsqueda web nativa"), "{reply}");
-    assert!(other.calls.lock().unwrap().is_empty() && r.prompts().is_empty());
-    assert!(r.aether.question_expires().is_none());
-    assert!(!r.memory.audit_list(100).iter().any(|row| row.action_kind == "web_search"));
+fn an_unsupported_engine_uses_the_search_only_transport_not_a_named_chat_provider() {
+    for engine in ["opencode", "deepseek", "agy"] {
+        let r = rig(&[], none());
+        let other = provider(&r, Ok(sample()));
+        r.aether.assistant.set_api(Engine::OpenAi, other.clone());
+        r.aether.assistant.set_opencode(r.seq.clone());
+        r.aether.assistant.set_deepseek(r.seq.clone());
+        r.aether.assistant.set_engine(engine, false, 1).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let sent = calls.clone();
+        *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new(
+            "Exa", "Exa MCP", move |query, _| {
+                sent.lock().unwrap().push(query.to_owned());
+                Ok(sample())
+            },
+        ));
+        let query = "Investiga con OpenAI API sobre eclipses";
+        let reply = r.aether.say(query).unwrap().reply;
+        assert!(reply.contains("Fuentes de Exa") && reply.contains("science.nasa.gov"), "{reply}");
+        assert_eq!(*calls.lock().unwrap(), [query]);
+        assert_eq!(r.aether.assistant.engine_settings().engine, engine);
+        assert!(other.calls.lock().unwrap().is_empty() && r.prompts().is_empty());
+        assert!(r.aether.question_expires().is_none());
+        let audit = r.memory.audit_list(100);
+        let web = audit.iter().filter(|a| a.action_kind == "web_search").collect::<Vec<_>>();
+        assert_eq!(web.len(), 1);
+        assert_eq!(web[0].target_session.as_deref(), Some("Exa MCP"));
+        assert!(!serde_json::to_string(web[0]).unwrap().contains("eclipses"));
+    }
 }
 
 #[test]
