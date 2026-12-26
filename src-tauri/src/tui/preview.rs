@@ -118,6 +118,29 @@ fn working(state: &'static str) -> Panel {
     panel.with_memory_state("available")
 }
 
+/// The chat right after the launch screen: what the user chose there is starting, a row for each part of it.
+fn starting() -> Panel {
+    use crate::aether::{console_queue, stages::Stage, ConsoleEvent, ConsoleMessage};
+    let (open, gate) = channel();
+    let (_, rx) = channel();
+    let (tx, events) = console_queue::channel();
+    let mut panel = Panel::new(Arc::new(Held { gate: Mutex::new(gate), open }), rx).seeded(&turns()[..2]);
+    panel.set_console_events(events);
+    panel.submit("deja un agente con el menú");
+    let began = std::time::Instant::now() - std::time::Duration::from_secs(4);
+    tx.send(ConsoleMessage::Event(ConsoleEvent { event: AetherEvent::State { state: "actuando" }, emitted_at: began, argument: None, call: None, duration_ms: None })).unwrap();
+    for (stage, after_ms) in [
+        (Stage::Action { tool: "aether_dispatch_mission".into(), acts_on: String::new() }, 0),
+        (Stage::Brief, 0), (Stage::Worktree("menu-accesible".into()), 20), (Stage::Terminal("Claude Code".into()), 1_260),
+    ] {
+        tx.send(ConsoleMessage::Stage { stage, at: began + std::time::Duration::from_millis(after_ms) }).unwrap();
+    }
+    panel.poll();
+    panel.set_frame(41);
+    std::mem::forget(tx);
+    panel.with_memory_state("available")
+}
+
 fn session(agent: Agent, source: Option<&str>, id: &str, kind: Kind, age_ms: u64, project: &str) -> AgentEvent {
     let mut e = AgentEvent::new(agent, id, NOW - age_ms, kind);
     e.source = source.map(str::to_owned);
@@ -822,6 +845,8 @@ fn write_the_preview_page() {
         ("140×44 · respuestas de un modelo que no marca nada", scene_with(140, 44, &typing, true, unmarked())),
         ("140×44 · AETHER esperando el resultado de una herramienta", scene_with(140, 44, &typing, true, working("investigando"))),
         ("100×32 · AETHER pensando", scene_with(100, 32, &State::default(), true, working("pensando"))),
+        ("140×44 · AETHER lanzando el agente elegido", scene_with(140, 44, &typing, true, starting())),
+        ("80×24 · AETHER lanzando el agente elegido", scene_with(80, 24, &typing, true, starting())),
         // The detail windows: the overview, a window open, the sheet of a sub-agent, the message, the one-row layout.
         ("140×44 · detalle · resumen (subagentes dentro de la sesión, uno fallido)", detail_scene(140, 44, &State::default(), "c", &[])),
         ("140×44 · detalle · Subagentes (sesiones hijas)", detail_scene(140, 44, &State::default(), "g", &[Win::Open(Pane::Subagents)])),

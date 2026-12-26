@@ -97,6 +97,7 @@ mod pick;
 mod mcp;
 mod pipelines;
 mod prompt;
+mod running;
 mod voice;
 #[cfg(test)]
 mod autonomy_tests;
@@ -580,8 +581,8 @@ pub(in crate::tui) struct Activity {
     pub(in crate::tui) progress: Option<String>,
 }
 
-fn long_wait_progress(elapsed: Duration, engine: Option<&str>, step: Option<&str>) -> Option<String> {
-    (elapsed >= Duration::from_secs(15)).then(|| format!("{} · {}", engine.unwrap_or("Aether"), step.unwrap_or("esperando respuesta")))
+fn long_wait_progress(elapsed: Duration, engine: Option<&str>) -> Option<String> {
+    (elapsed >= Duration::from_secs(15)).then(|| format!("{} · esperando respuesta", engine.unwrap_or("Aether")))
 }
 
 /// A message Enter queued while a turn ran (S14): the text as it will be sent and the radar row it was typed under.
@@ -678,7 +679,6 @@ pub(in crate::tui) struct Panel {
     live_hidden: Option<crate::persistence::Hidden>,
     engine: Option<Arc<dyn Engine>>,
     events: Option<ReadEvent>,
-    tool_started: Option<(String, Instant)>,
     turn: Option<Turn>,
     state: &'static str,
     memory_state: &'static str,
@@ -742,8 +742,8 @@ pub(in crate::tui) struct Panel {
     scoped_approval: Option<String>,
     /// The launch the user just chose on its screen, from the end of its choice to its start (`sync_launch_approval`).
     picked: Option<Picked>,
-    /// The tool the running turn uses now and what it acts on (`AetherEvent::ToolStart`, S14), until its `Tool` arrives.
-    using: Option<(String, String)>,
+    /// What the running turn is at: its calls until their results arrive (S14) and the parts of a long action.
+    running: running::Running,
     /// Plan mode (S14), as this panel told the engine: for this run only, never saved.
     plan: bool,
     edits: bool,
@@ -885,7 +885,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, picked: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1511,7 +1511,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.note = None;
         self.state = state;
         self.origins.reset_turn();
-        (self.frame, self.cancelling, self.using, self.tool_started) = (0, false, None, None);
+        (self.frame, self.cancelling, self.running) = (0, false, Default::default());
         // A new turn: the options the last answer left no longer wait (chat-decision-selector S2d). A message that
         // chose one lights its button right after (`send_now`).
         self.log.close_options(None);
@@ -2056,7 +2056,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, picked: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -2179,24 +2179,23 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let secs = (self.frame as u64).saturating_mul(FRAME.as_millis() as u64) / 1000;
         let state = if turn.step.is_none() { self.state }
             else if self.asking { "esperando" }
-            else if self.using.is_some() {
-                if self.tool_secs() >= 2 { "resultado" } else { "herramienta" }
+            else if let Some(call) = self.running.calls.last() {
+                if call.secs() >= 2 { "resultado" } else { "herramienta" }
             } else { turn.phase };
         // The running turn's own engine; the header's (the next turn's) only for a turn started with none known.
         let engine = turn.engine_label.as_deref().or(self.view_cache.label.as_deref());
-        let progress = if self.cancelling || matches!(state, "hablando" | "esperando" | "peligro") { None }
+        // With something in course its own row says what it is.
+        let progress = if self.cancelling || !self.running.is_empty() || matches!(state, "hablando" | "esperando" | "peligro") { None }
         else if turn.step.is_some() && turn.started.elapsed() >= Duration::from_secs(15) {
             Some(engine.unwrap_or("Aether").to_owned())
         } else {
-            long_wait_progress(turn.started.elapsed(), engine,
-                self.using.as_ref().map(|(tool, _)| tool.as_str()))
+            long_wait_progress(turn.started.elapsed(), engine)
         };
         Some(Activity { step: turn.step, state, frame: self.frame, secs, cancelling: self.cancelling, progress })
     }
 
-    pub(super) fn tool_secs(&self) -> u64 {
-        self.tool_started.as_ref().map_or(0, |(_, at)| at.elapsed().as_secs())
-    }
+    /// What the running turn is at; `None` at rest.
+    pub(super) fn running(&self) -> Option<&running::Running> { self.turn.as_ref().map(|_| &self.running) }
 
     pub(super) fn waiting_step(&self) -> Option<aether::EngineStep> {
         self.question?.step
@@ -2208,11 +2207,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.waiting.filter(|_| self.asking && self.turn.is_none())
     }
 
-    /// The tool the running turn uses now and what it acts on (S14), as the engine announced them; `None` at rest and
+    /// The newest tool the running turn uses and what it acts on (S14), as the engine announced them; `None` at rest and
     /// between tools.
+    #[cfg(test)]
     pub(in crate::tui) fn using(&self) -> Option<(&str, &str)> {
-        self.turn.as_ref()?;
-        self.using.as_ref().map(|(tool, summary)| (tool.as_str(), summary.as_str()))
+        self.running()?.calls.last().map(|call| (call.tool.as_str(), call.hint.as_str()))
     }
 
     pub(super) fn dispatch_refusal(&self) -> Option<&'static str> {
@@ -2964,14 +2963,14 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     break;
                 }
                 let Some(events) = &self.events else { break };
-                let (event, at, argument, measured) = match events() {
-                    Ok(PanelEvent::Plain(event)) => (event, None, None, None),
+                let (event, at, argument, call, measured) = match events() {
+                    Ok(PanelEvent::Plain(event)) => (event, None, None, None, None),
                     Ok(PanelEvent::Omitted(omitted)) => {
                         self.log.push(Entry::Notice(format!("se omitieron {omitted} eventos")));
                         changed = true;
                         continue;
                     }
-                    Ok(PanelEvent::Console(aether::ConsoleMessage::Event(e))) => (e.event, Some(e.emitted_at), e.argument, e.duration_ms),
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::Event(e))) => (e.event, Some(e.emitted_at), e.argument, e.call, e.duration_ms),
                     Ok(PanelEvent::Console(aether::ConsoleMessage::LaunchEcho { id, text })) => {
                         self.log.expect_launch_echo(&id, text);
                         continue;
@@ -2995,10 +2994,17 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     Ok(PanelEvent::Console(aether::ConsoleMessage::ToolReturned { tool, hint, ok, at })) => {
                         // An explicit result or question already removed the live row.
                         // Only complete an unmatched start, never count a call twice.
-                        if self.turn.is_none() || !self.using.as_ref().is_some_and(|(name, acts_on)| *name == tool && *acts_on == hint) { continue; }
-                        (AetherEvent::Tool { tool, ok, summary: String::new() }, Some(at), Some(hint).filter(|hint| !hint.is_empty()), None)
+                        if self.turn.is_none() || !self.running.has(&tool, &hint) { continue; }
+                        let argument = Some(hint.clone()).filter(|hint| !hint.is_empty());
+                        (AetherEvent::Tool { tool, ok, summary: String::new() }, Some(at), argument, Some(hint), None)
                     }
-                    Ok(PanelEvent::Console(aether::ConsoleMessage::Stage { .. })) => continue,
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::Stage { stage, at })) => {
+                        if self.turn.is_some() {
+                            self.running.begin(stage, at);
+                            header = true;
+                        }
+                        continue;
+                    }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::EngineStep(step))) => {
                         if let Some(turn) = &mut self.turn {
                             header |= turn.step.replace(step) != Some(step) || turn.phase != "pensando";
@@ -3084,27 +3090,23 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         // A new step («pensando») or the answer («hablando») means the last tool is done, also for the
                         // tools that send no `Tool` of their own (`list_projects`, `memory_status`, …). A tool's own
                         // «investigando» keeps its row.
-                        if matches!(state, "pensando" | "hablando") {
-                            header |= self.using.take().is_some();
-                            self.tool_started = None;
-                        }
+                        if matches!(state, "pensando" | "hablando") { header |= self.running.clear(); }
                     }
                     // The tool in use (S14): a live row while the turn runs, not an entry of the log.
                     AetherEvent::ToolStart { tool, summary } => {
-                        self.tool_started = at.map(|at| (tool.clone(), at));
-                        self.using = Some((tool, summary));
+                        self.running.start(tool, summary, at);
                         header = true;
                     }
                     event => {
                         self.speak_event(&event);
-                        // A tool's result, the question it asked or the final answer: no tool is in use any more.
                         // A call that stopped at a question keeps what its live row said it acts on.
-                        let acted_on = match (&event, &self.using) {
-                            (AetherEvent::ToolWaiting { tool, .. }, Some((using, hint))) if using == tool && !hint.is_empty() => Some(hint.clone()),
+                        let acted_on = match &event {
+                            AetherEvent::ToolWaiting { tool, .. } => self.running.calls.iter().rfind(|call| call.tool == *tool && !call.hint.is_empty()).map(|call| call.hint.clone()),
                             _ => None,
                         };
-                        if matches!(event, AetherEvent::Tool { .. } | AetherEvent::ToolWaiting { .. } | AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
-                            header |= self.using.take().is_some();
+                        // A question, or the final answer: nothing is in course any more.
+                        if matches!(event, AetherEvent::ToolWaiting { .. } | AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
+                            header |= self.running.clear();
                         }
                         if let AetherEvent::Confirm { danger, expires_at, .. } = &event {
                             self.scoped_approval = None;
@@ -3119,9 +3121,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                             self.question = None;
                         }
                         if let AetherEvent::Tool { tool, ok, summary } = &event {
-                            let duration = self.tool_started.take().zip(at)
-                                .filter(|((name, _), _)| name == tool)
-                                .and_then(|((_, start), end)| end.checked_duration_since(start))
+                            let duration = self.running.end(tool, call.as_deref()).zip(at)
+                                .and_then(|(start, end)| end.checked_duration_since(start))
                                 .map(|elapsed| elapsed.as_millis());
                             let refusal = self.log.tool_result(tool, *ok, summary, argument.as_deref(), measured.or(duration));
                             if tool == "dispatch_mission" {
@@ -3130,13 +3131,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                             changed = true;
                         } else if let AetherEvent::ToolWaiting { tool, summary } = &event {
                             // Not over, so no duration: the call waits for the user, it did not fail.
-                            self.tool_started = None;
                             self.log.wait_tool(tool, summary, argument.as_deref().or(acted_on.as_deref()));
                             changed = true;
                         } else {
-                            if matches!(event, AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
-                                self.tool_started = None;
-                            }
                             // Do not collapse text someone is already reading in a long live draft.
                             let reading = matches!(event, AetherEvent::Say { is_final: true, .. })
                                 && self.log.draft.is_some()
@@ -3191,7 +3188,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.note = None;
         self.note_expires = None;
         self.cancelling = false;
-        self.using = None;
+        self.running.clear();
         self.log.follow_turn(false);
         if spoken { self.voice_turn_ended(call); }
         self.refresh_engine_view();

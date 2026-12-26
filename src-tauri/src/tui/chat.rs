@@ -50,7 +50,7 @@
 //! says the phase (2026-12-09: one voice); the state pill of the header says it only where that row has no room. Nothing here is asked of the model: no state, no row. Once
 //! the turn ended in a question, that row says how long it still waits (`waiting_line`). While one of the model's tools runs
 //! (`AetherEvent::ToolStart`, terminal-manager S14), the row under the calls already made says what it is doing, on what
-//! and for how long (`process::running`: `◓ Leyendo chat.rs  4 s`); with the activity open it is the last row of the
+//! and for how long (`process::now`: `◓ Leyendo chat.rs  4 s`); with the activity open it is the last row of the
 //! trail instead (`tool_line`), where its finished row will stay. Its spinner turns with the same clock.
 //!
 //! Scroll. The view is an offset in rows above the newest one (`Panel::scroll_by`, `Panel::scroll`); 0 is pinned to the
@@ -3452,14 +3452,14 @@ fn waiting_line(waiting: &Waiting, step: Option<crate::aether::EngineStep>, widt
 
 /// The row of the tool the running turn uses now (S14) while its activity is open: the last row of the trail, as its
 /// finished row will be (`Call`), with a spinner for its state that turns with the live row's clock. What it acts on is
-/// cleaned like every text of the log. (With the activity closed it is said in words: `process::running`.)
-fn tool_line(tool: &str, summary: &str, frame: usize, width: usize, seconds: Option<u64>) -> Line<'static> {
+/// cleaned like every text of the log. (With the activity closed it is said in words: `process::now`.)
+fn tool_line(tool: &str, summary: &str, guide: &str, frame: usize, width: usize, seconds: Option<u64>) -> Line<'static> {
     let glyph = format!("{} ", spinner(frame + 1));
     let limit = crate::aether::turn_progress::TOOL_TIMEOUT.as_secs();
     let time = seconds.map_or_else(String::new, |s| format!("{s} s / {limit} s"));
     let (name, hint) = (tool_ui_text(tool, 40), tool_ui_text(summary, 80));
     Call { glyph: &glyph, colour: theme::CYAN, name: &name, hint: &hint, said: "", time: &time }
-        .row(TRAIL_END, width.saturating_sub(2 * MARGIN + INDENT))
+        .row(guide, width.saturating_sub(2 * MARGIN + INDENT))
 }
 
 /// The live row of a running `!` line (S14): a spinner, «ejecutando `!<línea>`», then, while they fit, its seconds and
@@ -3704,15 +3704,17 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // blank row above them when there is room, so what AETHER is doing and what waits stay in view wherever the
     // conversation is scrolled. Every one of those rows is out of the conversation's view (`set_view`).
     let activity = panel.activity().filter(|_| room_for_live);
-    // The tool in use, right above the live row (S14): the last row of an open trail, or the row that says in words what
-    // the turn is at, under those of the calls it already made.
+    // What the turn is at, right above the live row (S14): the last rows of an open trail, or the ones that say it in words
+    // under those of the calls it already made.
     let trail_open = panel.log().trail_open();
-    let tool = activity.as_ref().and_then(|activity| panel.using().map(|(tool, summary)| {
-        if trail_open { tool_line(tool, summary, activity.frame, width, activity.step.map(|_| panel.tool_secs())) }
-        else { process::running(tool, summary, activity.frame, panel.tool_secs(), width.saturating_sub(2 * MARGIN + INDENT)) }
-    }).or_else(|| panel.dispatch_refusal().map(|reason| Line::from(vec![
-        margin(), Span::styled(format!("Despacho rechazado: {reason}."), note),
-    ]))));
+    let mut tool = activity.as_ref().map(|activity| process::now(panel, activity, width)).unwrap_or_default();
+    // The calls in course go on with the trail; the parts of an action are under it.
+    let in_trail = trail_open && panel.running().is_some_and(|running| running.stages.is_empty() && !running.calls.is_empty());
+    if tool.is_empty() {
+        tool.extend(activity.as_ref().and_then(|_| panel.dispatch_refusal()).map(|reason| Line::from(vec![
+            margin(), Span::styled(format!("Despacho rechazado: {reason}."), note),
+        ])));
+    }
     let live = activity.as_ref().map(|activity| {
         let mut line = activity_line(activity, width);
         // Never displace the cancellation key or time. Once text arrives the answer owns the signature.
@@ -3733,7 +3735,8 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // A short body keeps the live row first, then the `!` row, then the tool, then as much of the queue as fits.
     let live: Vec<Line<'static>> = live.into_iter().take(height).collect();
     let shell: Vec<Line<'static>> = shell.into_iter().take(height - live.len()).collect();
-    let tool: Vec<Line<'static>> = tool.into_iter().take(height - live.len() - shell.len()).collect();
+    // Of several rows, the newest: what is in course.
+    tool.drain(..tool.len().saturating_sub(height - live.len() - shell.len()));
     let free = height - live.len() - shell.len() - tool.len();
     let merges = panel.merges.lines(width, free.min((height / 2).clamp(1, 7)));
     queue.truncate(free - merges.len());
@@ -3753,7 +3756,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // With the newest row in view the tool in course closes the trail, right under it and over the blank row: the place
     // where its finished row will stay (chat-design-proposals, proposal 6). Scrolled up, it is with the live rows.
     let (trail, tool) = if reserved > rows && panel.scroll_offset() == 0 { (tool, Vec::new()) } else { (Vec::new(), tool) };
-    if !trail.is_empty() && trail_open { extend_trail(&mut lines); }
+    if !trail.is_empty() && in_trail { extend_trail(&mut lines); }
     // What is painted over the rows of this frame alone. They end `scroll_offset` rows above the newest one.
     let (shown, below) = (lines.len(), panel.scroll_offset());
     let seen = |up: usize| (below + shown).checked_sub(up + 1).filter(|row| *row < shown);

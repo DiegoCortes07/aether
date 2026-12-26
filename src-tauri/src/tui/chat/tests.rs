@@ -2344,6 +2344,9 @@ fn every_word_of_the_chat_is_readable_in_the_three_themes_and_no_mark_has_an_emo
     }
     check("the calls of a running turn", &rows(&running, 100, usize::MAX));
     check("the call it is at", &[process::running("git_status", "C:/work/aether", 0, 20, 90)]);
+    let now = std::time::Instant::now();
+    let launch = [crate::aether::stages::Stage::Worktree("parser".into()), crate::aether::stages::Stage::Terminal("Codex".into())];
+    check("the parts of an action", &process::parts(&launch.map(|stage| (stage, now)), 0, 90));
     let mut layers = Log::default();
     layers.apply(&say(&format!("{}Listo.\n## Qué hizo\nGuardó la lista\n## Qué falta\nRevisar la lista", "- punto\n".repeat(details::ANSWER_ROWS)), true));
     check("folded sections", &rows(&layers, 18, usize::MAX));

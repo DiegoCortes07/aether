@@ -1,15 +1,19 @@
 //! The process of a running turn, in words: what AETHER already did for this message and what it is at now, one row per
 //! call. A row says only what the engine announced: the tool that ran (`AetherEvent::ToolStart`, `Tool`), what it acted
-//! on (its hint, already short and masked) and how long it took. It never shows the name of a tool of AETHER's, a whole
-//! path, what a call returned nor what the model thinks. When the answer arrives the rows fold into the one line of the
-//! turn (`Run`), and Ctrl+O opens the trail with the names and the details.
-use super::{acted_on, base, cells, elapsed, margin, spent, spinner, theme, tool_cell_clip, tool_ui_text, ARGUMENT, HINT_MIN, MUTED, TEXT};
+//! on (its hint, already short and masked) and how long it took. A long action also says its parts, as each one begins
+//! (`aether::stages`). It never shows the name of a tool of AETHER's, a whole path, what a call returned nor what the
+//! model thinks. When the answer arrives the rows fold into the one line of the turn (`Run`), and Ctrl+O opens the trail
+//! with the names and the details.
+use super::{acted_on, base, cells, elapsed, margin, spent, spinner, theme, tool_cell_clip, tool_line, tool_ui_text, Activity, Panel, ARGUMENT, HINT_MIN, INDENT, MARGIN, MUTED, TEXT, TRAIL_END, TRAIL_ON};
+use crate::aether::stages::Stage;
 use crate::aether::turn_progress::TOOL_TIMEOUT;
 use crate::assistant::actions::launch;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use std::time::Instant;
 
-/// The newest calls of the running turn that have a row of their own; the line over them counts the ones before.
+/// The newest calls of the running turn that have a row of their own, of the ones that ended and of the ones that run at
+/// the same time; the line over them counts the ones before.
 pub(super) const ROWS: usize = 5;
 /// Seconds a call runs before its row also says how long it may take.
 const LONG_CALL: u64 = 15;
@@ -26,6 +30,7 @@ const CONSULT: Verb = ["Consultando", "Consulté", "consultar"];
 const FIND: Verb = ["Buscando", "Busqué", "buscar"];
 const PREPARE: Verb = ["Preparando", "Preparé", "preparar"];
 const LAUNCH: Verb = ["Lanzando", "Lancé", "lanzar"];
+const OPEN: Verb = ["Abriendo", "Abrí", "abrir"];
 const START: Verb = ["Iniciando", "Inicié", "iniciar"];
 const RESUME: Verb = ["Retomando", "Retomé", "retomar"];
 const STOP: Verb = ["Deteniendo", "Detuve", "detener"];
@@ -143,7 +148,7 @@ fn words(tool: &str) -> Option<Said> {
         "compare_missions" => plain(PREPARE, "la comparación de dos agentes"),
         "aether_compare_missions" => plain(LAUNCH, "los dos agentes de la comparación"),
         "mission_comparison" => plain(CHECK, "la comparación de los dos agentes"),
-        "term_spawn" => plain(["Abriendo", "Abrí", "abrir"], "el agente en su terminal"),
+        "term_spawn" => said(OPEN, "el agente en su terminal", "{} en su terminal", "", Words),
         "resume_agent" => plain(FIND, "la sesión que vas a retomar"),
         "term_resume" => plain(RESUME, "la sesión del agente"),
         "restart_agent" => plain(PREPARE, "el reinicio de un agente"),
@@ -217,7 +222,7 @@ fn words(tool: &str) -> Option<Said> {
         "cloud_integration" => plain(PREPARE, "la integración en la nube"),
         "aether_cloud_integration" => plain(START, "la integración en la nube"),
         // The web, the desktop, live tests and tools of other servers.
-        "web_search" => plain(FIND, "en la web"),
+        "web_search" => said(FIND, "en la web", "«{}» en la web", "", Words),
         "web_research_intent" => plain(PREPARE, "una búsqueda en la web"),
         "computer_task" => plain(PREPARE, "la tarea en tu escritorio"),
         "computer_live" => plain(START, "la tarea en tu escritorio"),
@@ -332,22 +337,72 @@ pub(super) fn ended(tool: &str, ok: bool, detail: &str, times: u32, ms: Option<u
     // Not one for each call: some of them named nothing, or one has the mark of the list inside. Then none is said.
     if hints.len() != times as usize { hints.clear(); }
     let (words, names) = sentence(tool, if ok { Tense::Done } else { Tense::Failed }, &hints, times);
-    let (glyph, colour) = if ok { ("✓ ", theme::EMERALD) } else { ("✕ ", theme::NEUTRAL) };
-    let time = ms.filter(|ms| *ms >= AT_ONCE).map(spent).unwrap_or_default();
-    row(Span::styled(glyph, base().fg(colour)), &words, base().fg(theme::NEUTRAL), &names, &time, width)
+    over(ok, &words, &names, ms, width)
 }
 
-/// The row of the call the turn is at, `secs` after it started, with a spinner that turns with the live row's clock. Its
-/// words are cleaned like every text of the log.
+fn over(ok: bool, words: &str, names: &str, ms: Option<u128>, width: usize) -> Line<'static> {
+    let (glyph, colour) = if ok { ("✓ ", theme::EMERALD) } else { ("✕ ", theme::NEUTRAL) };
+    let time = ms.filter(|ms| *ms >= AT_ONCE).map(spent).unwrap_or_default();
+    row(Span::styled(glyph, base().fg(colour)), words, base().fg(theme::NEUTRAL), names, &time, width)
+}
+
+/// The row of the call the turn is at, `secs` after it started. Its words are cleaned like every text of the log.
 pub(super) fn running(tool: &str, hint: &str, frame: usize, secs: u64, width: usize) -> Line<'static> {
     let (tool, hint) = (tool_ui_text(tool, 40), tool_ui_text(hint, 80));
     let (words, _) = sentence(&tool, Tense::Now, &[hint.as_str()], 1);
-    let time = match secs {
-        0 => String::new(),
-        secs if secs < LONG_CALL => elapsed(secs),
-        secs => format!("{} · límite {} s", elapsed(secs), TOOL_TIMEOUT.as_secs()),
-    };
-    row(Span::styled(format!("{} ", spinner(frame + 1)), base().fg(theme::CYAN)), &words, base().fg(TEXT), "", &time, width)
+    let limit = if secs < LONG_CALL { String::new() } else { format!(" · límite {} s", TOOL_TIMEOUT.as_secs()) };
+    in_course(&words, secs, &limit, frame, width)
+}
+
+/// What goes on now, with a spinner that turns with the live row's clock.
+fn in_course(words: &str, secs: u64, limit: &str, frame: usize, width: usize) -> Line<'static> {
+    let time = if secs == 0 { String::new() } else { format!("{}{limit}", elapsed(secs)) };
+    row(Span::styled(format!("{} ", spinner(frame + 1)), base().fg(theme::CYAN)), words, base().fg(TEXT), "", &time, width)
+}
+
+/// A part of a long action, in words.
+fn part(stage: &Stage, tense: Tense) -> String {
+    let now = matches!(tense, Tense::Now);
+    match stage {
+        Stage::Action { tool, acts_on } => sentence(tool, tense, &[acts_on.as_str()], 1).0,
+        Stage::Brief => format!("{} el encargo del agente", tense.of(WRITE)),
+        Stage::Worktree(name) => format!("{} el worktree «{name}»", tense.of(CREATE)),
+        Stage::Terminal(program) => format!("{} {program} en su terminal", tense.of(OPEN)),
+        Stage::Agent { label, stops, nth, of } => format!("{} a {label} · {nth} de {of}", tense.of(if *stops { STOP } else { WRITE })),
+        // These are the work of another model: it is the one that is said to do it.
+        Stage::Review { mission, engine } => format!("{engine} {} los cambios de «{mission}»", if now { "revisa" } else { "revisó" }),
+        Stage::Web { query, provider } => format!("{} «{query}» en la web con {provider}", tense.of(FIND)),
+        Stage::Results { provider, count } => {
+            format!("{provider} {} {count} {}", if now { "resume" } else { "resumió" }, if *count == 1 { "resultado" } else { "resultados" })
+        }
+    }
+}
+
+/// The parts of a long action so far, one row each: the ones that are over, with their time, and the one in course. The
+/// action itself has a row only until its first part does: from then on they say it better.
+pub(super) fn parts(stages: &[(Stage, Instant)], frame: usize, width: usize) -> Vec<Line<'static>> {
+    let words = |stage, tense| tool_ui_text(&part(stage, tense), 200);
+    stages.iter().enumerate().filter_map(|(i, (stage, began))| match stages.get(i + 1) {
+        Some(_) if matches!(stage, Stage::Action { .. }) => None,
+        // The next one began when this one was over.
+        Some((_, next)) => Some(over(true, &words(stage, Tense::Done), "", next.checked_duration_since(*began).map(|took| took.as_millis()), width)),
+        None => Some(in_course(&words(stage, Tense::Now), began.elapsed().as_secs(), "", frame, width)),
+    }).collect()
+}
+
+/// What the running turn is at, for the rows right above its live one: the parts of a long action or, without them, the
+/// calls that have not ended. With the trail open the calls are its last rows, by the names it gives them.
+pub(super) fn now(panel: &Panel, activity: &Activity, width: usize) -> Vec<Line<'static>> {
+    let Some(running) = panel.running() else { return Vec::new() };
+    let room = width.saturating_sub(2 * MARGIN + INDENT);
+    if !running.stages.is_empty() { return parts(&running.stages, activity.frame, room); }
+    let calls = &running.calls[running.calls.len().saturating_sub(ROWS)..];
+    let open = panel.log().trail_open();
+    calls.iter().enumerate().map(|(i, call)| {
+        if !open { return self::running(&call.tool, &call.hint, activity.frame, call.secs(), room); }
+        let guide = if i + 1 < calls.len() { TRAIL_ON } else { TRAIL_END };
+        tool_line(&call.tool, &call.hint, guide, activity.frame, width, activity.step.map(|_| call.secs()))
+    }).collect()
 }
 
 #[cfg(test)]

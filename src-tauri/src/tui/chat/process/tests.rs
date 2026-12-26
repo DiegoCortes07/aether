@@ -59,7 +59,9 @@ fn a_call_names_what_it_acted_on_as_a_person_would() {
         // What was only proposed was prepared; the action the user approved says that it was done.
         ("dispatch_mission", "C:/work/aether", " ✓ Preparé el lanzamiento de un agente en aether"),
         ("aether_dispatch_mission", "", " ✓ Lancé el agente"),
+        ("term_spawn", "Claude Code", " ✓ Abrí Claude Code en su terminal"),
         ("aether_run", "cargo check", " ✓ Ejecuté cargo check"),
+        ("web_search", "calendario de eclipses", " ✓ Busqué «calendario de eclipses» en la web"),
     ] {
         assert_eq!(done(tool, true, argument), said, "{tool} {argument}");
     }
@@ -96,6 +98,43 @@ fn a_time_is_said_once_it_is_worth_reading_and_a_long_call_also_says_its_limit()
     assert_eq!(at(20), " ◓ Revisando el estado de git en aether  20 s · límite 75 s");
     // It turns with the live row's clock, and its words are cleaned like every text of the log.
     assert_eq!(text(running("read_file", "notas\u{1b}[31m.md", 1, 0, 80)), " ◑ Leyendo notas.md");
+}
+
+#[test]
+fn each_part_of_a_long_action_is_said_while_it_goes_on_and_once_it_is_over() {
+    let agent = |stops| Stage::Agent { label: "Codex en web".into(), stops, nth: 2, of: 5 };
+    let results = |count| Stage::Results { provider: "Claude Code".into(), count };
+    for (stage, now, done) in [
+        (Stage::Action { tool: "aether_dispatch_mission".into(), acts_on: String::new() }, "Lanzando el agente", "Lancé el agente"),
+        (Stage::Action { tool: "aether_run".into(), acts_on: "cargo check".into() }, "Ejecutando cargo check", "Ejecuté cargo check"),
+        (Stage::Brief, "Escribiendo el encargo del agente", "Escribí el encargo del agente"),
+        (Stage::Worktree("parser".into()), "Creando el worktree «parser»", "Creé el worktree «parser»"),
+        (Stage::Terminal("Claude Code".into()), "Abriendo Claude Code en su terminal", "Abrí Claude Code en su terminal"),
+        (agent(false), "Escribiendo a Codex en web · 2 de 5", "Escribí a Codex en web · 2 de 5"),
+        (agent(true), "Deteniendo a Codex en web · 2 de 5", "Detuve a Codex en web · 2 de 5"),
+        (Stage::Review { mission: "parser".into(), engine: "Claude".into() }, "Claude revisa los cambios de «parser»", "Claude revisó los cambios de «parser»"),
+        (Stage::Web { query: "eclipses 2027".into(), provider: "Claude Code".into() }, "Buscando «eclipses 2027» en la web con Claude Code", "Busqué «eclipses 2027» en la web con Claude Code"),
+        (results(1), "Claude Code resume 1 resultado", "Claude Code resumió 1 resultado"),
+        (results(7), "Claude Code resume 7 resultados", "Claude Code resumió 7 resultados"),
+    ] {
+        assert_eq!((part(&stage, Tense::Now).as_str(), part(&stage, Tense::Done).as_str()), (now, done));
+    }
+}
+
+#[test]
+fn the_parts_that_are_over_say_how_long_they_took_and_the_action_leaves_its_row_to_them() {
+    let began = Instant::now() - std::time::Duration::from_millis(4_500);
+    let at = |stage, ms| (stage, began + std::time::Duration::from_millis(ms));
+    let action = || at(Stage::Action { tool: "aether_dispatch_mission".into(), acts_on: String::new() }, 0);
+    let rows = |stages: &[(Stage, Instant)]| parts(stages, 0, 90).into_iter().map(text).collect::<Vec<_>>();
+    assert_eq!(rows(&[action()]), [" ◓ Lanzando el agente  4 s"]);
+    // One that was over at once says no time, as a call.
+    let stages = [action(), at(Stage::Brief, 20), at(Stage::Worktree("par\u{1b}[31mser".into()), 60), at(Stage::Terminal("Codex".into()), 1_260)];
+    assert_eq!(rows(&stages), [
+        " ✓ Escribí el encargo del agente",
+        " ✓ Creé el worktree «parser»  1,2 s",
+        " ◓ Abriendo Codex en su terminal  3 s",
+    ]);
 }
 
 #[test]

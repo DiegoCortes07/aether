@@ -34,7 +34,20 @@ Mientras Aether trabaja, encima de la estrella aparece **lo que ya hizo y lo que
 - **✓** terminó, **✕** no se pudo y **◓** sigue en curso. El tiempo es el de esa acción, no el del turno. Si pasa de 15 segundos, la fila añade su límite: `20 s · límite 75 s`.
 - Cada fila corresponde a una llamada real. Si no se sabe sobre qué actuó, lo dice en general: «Leí un archivo».
 - Quedan a la vista las cinco más recientes. Si hubo más, una línea las cuenta todas: `▸ 9 llamadas · archivos, git y más`.
+- Si varias lecturas van a la vez, cada una tiene su fila.
 - Al llegar la respuesta, todo se pliega en esa línea.
+
+Una acción larga muestra además **sus partes**, cada una cuando empieza. Al lanzar un agente:
+
+```text
+✓ Escribí el encargo del agente
+✓ Creé el worktree «menu-accesible»  1,2 s
+◓ Abriendo Claude Code en su terminal  3 s
+```
+
+- Una búsqueda en la web dice qué busca y con quién. Si el proveedor lo informa, también cuántos resultados llegaron: `Claude Code resume 8 resultados`.
+- Un mensaje a varios agentes, o su cierre, dice a cuál le toca: `Escribiendo a Codex en web · 2 de 5`. El resultado de cada uno está en la respuesta.
+- Antes de integrar una misión, dice qué motor revisa sus cambios: `Claude revisa los cambios de «parser»`.
 
 **Ctrl+O** abre o cierra el detalle, con el nombre de cada herramienta. El símbolo **◆** marca una pregunta pendiente de tu respuesta.
 
