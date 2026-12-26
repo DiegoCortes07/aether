@@ -381,12 +381,6 @@ impl Assistant {
             }
         };
         let direct_api = api::Engine::from_id(&settings.engine).map(|e| (e, self.api_provider(e).map(|p| configured(e.id(), p))));
-        // Search-only named choices are frozen from already-wired providers. This does not
-        // participate in chat order and deliberately does not call readiness or resolve keys.
-        let search_apis = [api::Engine::OpenAi, api::Engine::Anthropic].map(|e| {
-            if settings.engine == e.id() { return None; }
-            self.api_provider(e).map(|p| (e.id(), configured(e.id(), p)))
-        });
         let need_deepseek = always_probe_deepseek
             || matches!(settings.engine.as_str(), "auto" | "deepseek")
             || (settings.fallback && direct_api.as_ref().is_none_or(|(e, _)| e.keyed()));
@@ -413,7 +407,7 @@ impl Assistant {
         // `local` never falls back: a prompt meant to stay on this machine must not reach a cloud engine (D4).
         let api_fallback = (direct_api.as_ref().is_some_and(|(e, _)| e.keyed()) && settings.fallback).then_some(if deepseek_ready { "deepseek" } else { "agy" });
         let auto_cli = if settings.engine == "auto" && !deepseek_ready { auto_chain(&availability::Host::current(), claude.is_some(), openai.is_some()) } else { vec![] };
-        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, opencode, direct_api, search_apis, api_fallback, auto_cli, review_first, primary, limits: self.limits.clone(), images: Arc::from([]), image_text: None, #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
+        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, opencode, direct_api, api_fallback, auto_cli, review_first, primary, limits: self.limits.clone(), images: Arc::from([]), image_text: None, #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
     }
 
     /// Changes the engine, model and effort a file review asks first (default [`Reviewer::default`]); the live eval uses it
@@ -448,7 +442,6 @@ pub(crate) struct EngineSnapshot {
     openai: Option<Arc<dyn Provider>>,
     opencode: Option<Arc<dyn Provider>>,
     direct_api: Option<(api::Engine, Option<Arc<dyn Provider>>)>,
-    search_apis: [Option<(&'static str, Arc<dyn Provider>)>; 2],
     api_fallback: Option<&'static str>,
     /// The CLI engines `auto` answers with, in order, when neither DeepSeek nor AGY can (`auto_chain`); empty otherwise.
     auto_cli: Vec<&'static str>,
@@ -540,12 +533,6 @@ impl EngineSnapshot {
             "opencode" => self.opencode.clone(),
             _ => self.direct_api.as_ref().filter(|(api, _)| api.id() == engine).and_then(|(_, p)| p.clone()),
         }
-    }
-
-    /// Named research may use another already-configured direct API provider without altering chat routing.
-    pub(crate) fn search_provider_for(&self, engine: &str) -> Option<Arc<dyn Provider>> {
-        self.provider_for(engine).or_else(|| self.search_apis.iter().flatten()
-            .find(|(id, _)| *id == engine).map(|(_, provider)| provider.clone()))
     }
 
     pub(crate) fn limits_for(&self, engine: &str) -> Limits {

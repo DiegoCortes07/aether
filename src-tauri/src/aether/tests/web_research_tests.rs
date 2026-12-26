@@ -82,11 +82,12 @@ fn native_search_respects_the_selected_direct_api_even_when_another_provider_is_
 #[test]
 fn an_unsupported_engine_never_uses_a_different_provider_or_simulates_a_search() {
     let r = rig(&[], none());
-    let other = fake(&r, Ok(EVIDENCE));
+    let other = provider(&r, Ok(EVIDENCE));
+    r.aether.assistant.set_api(Engine::OpenAi, other.clone());
     r.aether.assistant.set_engine("agy", true, 1).unwrap();
-    let reply = r.aether.say(REQUEST).unwrap().reply;
+    let reply = r.aether.say("Investiga con OpenAI API sobre eclipses").unwrap().reply;
     assert!(reply.contains("/provider") && reply.contains("búsqueda web nativa"), "{reply}");
-    assert!(other.lock().unwrap().is_empty() && r.prompts().is_empty());
+    assert!(other.calls.lock().unwrap().is_empty() && r.prompts().is_empty());
     assert!(r.aether.question_expires().is_none());
     assert!(!r.memory.audit_list(100).iter().any(|row| row.action_kind == "web_search"));
 }
