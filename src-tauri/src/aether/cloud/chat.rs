@@ -107,10 +107,27 @@ impl Aether {
             return self.refuse(TOOL, "Invalid cloud request. Specify an action and only its supported parameters.");
         };
         let action = req.action;
+        if !self.plan_mode() && !req.folder.is_empty() && req.branches.is_empty() && req.platform.is_none()
+            && matches!(action, Action::Enable | Action::Draft)
+        {
+            if let Some(outcome) = self.profile_onboarding(&req.folder, action == Action::Draft) {
+                return outcome;
+            }
+        }
+        if action == Action::Draft {
+            return self.refuse(TOOL, if self.plan_mode() { PLAN_REFUSAL } else { "Draft requires only the project folder." });
+        }
         if matches!(action, Action::Status | Action::Brief) {
-            let data = match self.cloud_read(req) {
+            let data = match self.cloud_read(req.clone()) {
                 Ok(data) => data,
-                Err(why) => return self.refuse(TOOL, &why),
+                Err(why) => {
+                    if action == Action::Status && !self.plan_mode() && !req.folder.is_empty()
+                        && req.branches.is_empty() && req.platform.is_none()
+                    {
+                        if let Some(outcome) = self.profile_onboarding(&req.folder, false) { return outcome; }
+                    }
+                    return self.refuse(TOOL, &why);
+                }
             };
             if action == Action::Brief && block(&data.to_string(), "tool_results").len() > budget {
                 return self.refuse(TOOL, "This draft is too large to present intact. Do not send a partial brief.");

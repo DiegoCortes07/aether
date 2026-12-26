@@ -9,6 +9,8 @@ mod plan;
 mod operations;
 mod monitor;
 mod chat;
+mod onboarding;
+pub(super) use onboarding::Offers;
 pub(crate) use plan::{Action, Plan, Request};
 pub(crate) use profile::{LocalPolicy, Profile};
 pub(crate) use state::{Approval, Batch, Delivery, PlatformResult, Project, Remote, Stage};

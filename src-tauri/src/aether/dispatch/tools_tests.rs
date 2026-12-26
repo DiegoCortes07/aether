@@ -1427,6 +1427,22 @@ fn recommend_agent_suggests_among_the_programs_the_host_can_start() {
 }
 
 #[test]
+fn a_cloud_profile_draft_uses_an_isolated_branch_and_never_activates_the_project() {
+    let r = rig();
+    let call = Call { tool: "cloud_integration".into(), args: serde_json::json!({"action":"draft","folder":r.repo()}) };
+    let ToolOutcome::Ask(q) = r.aether.cloud_tool(&call, 8000) else { panic!("draft proposal") };
+    assert!(q.contains("aether/cloud-profile-") && q.contains(".aether/cloud.json"), "{q}");
+    let worktree = r.t.root.join("proj-worktrees").join("cloud-profile");
+    assert!(!worktree.exists() && r.host.spawned.lock().unwrap().is_empty());
+    r.aether.say(if q.contains("AUTORIZO PELIGRO") { "AUTORIZO PELIGRO" } else { "sí" }).unwrap();
+    assert!(worktree.join("README.md").is_file());
+    assert!(git(&worktree, &["branch", "--show-current"]).starts_with("aether/cloud-profile-"));
+    assert!(wait_for(|| r.host.log.lock().unwrap().iter().any(|s| s.contains("Draft .aether/cloud.json"))));
+    assert!(!r.t.repo.join(".aether/cloud.json").exists());
+    assert!(r.memory.cloud_projects().unwrap().is_empty());
+}
+
+#[test]
 fn a_mission_asks_once_then_works_in_its_own_worktree_and_reports_its_diff() {
     let r = rig();
     std::fs::write(r.t.repo.join("README.md"), "# proj\nuser work in progress\n").unwrap();

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Action {
-    Status, Brief, Enable, Disable, Queue, Wait, Remove, Publish, Refresh, Dispatch, Retry,
+    Status, Brief, Draft, Enable, Disable, Queue, Wait, Remove, Publish, Refresh, Dispatch, Retry,
     Review, Promote, Cancel, Notify, Unwatch, Download, MainPr, Recover,
 }
 
@@ -68,6 +68,7 @@ impl Action {
         match self {
             Self::Status => "Show local status",
             Self::Brief => "Prepare an external brief",
+            Self::Draft => "Propose an agent to draft .aether/cloud.json",
             Self::Enable => "Activate this cloud profile locally",
             Self::Disable => "Deactivate the local cloud policy",
             Self::Queue => "Queue exact local deliveries",
@@ -190,7 +191,7 @@ impl Aether {
         let mut download = None;
         let mut platform = req.platform;
         match req.action {
-            Status | Brief => return Err("Read-only requests do not create approval cards.".into()),
+            Status | Brief | Draft => return Err("This request does not create a cloud operation.".into()),
             Enable | Disable if p.active() || !p.waiting.is_empty() => return Err("Cancel or finish the batch and wait before changing its policy.".into()),
             Enable => {
                 let profile = Profile::read(&root)?;

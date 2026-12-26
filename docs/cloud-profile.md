@@ -5,6 +5,17 @@ It is separate from the strict, local [worktree recipe](../.aether/project.json)
 a checkout, an agent branch and a chat suggestion cannot opt your machine in.
 Review the file before confirming activation. Leave credentials out of both files.
 
+## Ask an agent to draft it
+
+After creating a project, or when inspecting a saved project card without the file, Aether offers to have an agent prepare it. Asking to activate a project with no profile opens the same offer. Reply **sí** to see the launch proposal or **no** to leave the project alone. To ask again later, say “Que un agente prepare `.aether/cloud.json` para este proyecto”.
+
+1. Choose the agent if prompted and **confirm the launch in writing**. Even automatic project creation and agent autonomy do not grant this approval. Declining starts nothing.
+2. In Git the agent works on its own branch from the current commit. A repository with no commits needs an initial commit first. In a saved folder outside Git the card warns that the agent will work directly in the folder. The assignment is to create only the missing file, using local manifests and asking you about unknown commands, branches or repository details. No build, test, credentials or publication is part of the task.
+3. Inspect the draft and its recipes. For Git, bring the reviewed file into the primary checkout through the normal authorized delivery process. Aether will not start a draft over an existing, malformed or linked profile. A launch guard is not a sandbox for an independent agent.
+4. Once the Git project, origin and hosted workflow are ready, explicitly ask to enable Cloud. Confirming activation is separate from creating the file.
+
+## Profile fields
+
 | Field | Meaning |
 | --- | --- |
 | `provider`, `repository` | `github-actions`, then the GitHub `owner/repo` matching the push destination of `origin`. |

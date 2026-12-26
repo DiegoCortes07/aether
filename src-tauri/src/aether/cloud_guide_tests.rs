@@ -49,7 +49,9 @@ fn native_catalog_adds_the_typed_cloud_schema_only_for_relevant_turns() {
     let cloud = contextual.iter().find(|tool| tool["name"] == "cloud_integration").expect("dynamic Cloud tool");
     assert_eq!(cloud["inputSchema"]["required"], serde_json::json!(["action"]));
     let actions = cloud["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
-    assert_eq!(actions.len(), 19);
+    assert_eq!(actions.len(), 20);
+    assert!(actions.iter().any(|value| value == "draft"));
+    assert!(cloud_guide::prompt_for("Crea .aether/cloud.json").contains("draft"));
     assert!(actions.iter().any(|value| value == "main_pr"));
     assert_eq!(cloud["inputSchema"]["properties"]["branches"]["items"]["type"], Value::String("string".into()));
 }

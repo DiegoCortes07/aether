@@ -696,6 +696,7 @@ pub struct Aether {
     /// what `message_agent`, `start_agent` and `dispatch_mission` share with an agent by path (`shared_images`). Empty outside a turn that has them.
     turn_images: Mutex<Vec<(usize, images::ImageInput)>>,
     local_checks: cloud_policy::Requests,
+    cloud_offers: Mutex<cloud::Offers>,
     /// Most recent accepted images of the active chat (keyed by conversation key), retained across turns so a follow-up
     /// `dispatch_mission`, `start_agent`, or `message_agent` can still forward them from history by path.
     chat_images: Mutex<Option<(Option<String>, Vec<(usize, images::ImageInput)>)>>,
@@ -2335,7 +2336,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), research_sessions: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), research_sessions: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
@@ -2892,6 +2893,7 @@ impl Aether {
     fn say_locked(&self, text: &str, paths: &[String], voice: bool, session_id: Option<&str>, prompt_save: Option<&std::sync::OnceLock<bool>>) -> Result<TurnOutcome, AssistantError> {
         let user = text.trim();
         let _local_request = self.local_checks.enter(user, voice);
+        let profile_offer = self.take_profile_offer();
         let mut attached = images::attach(paths);
         // Held for `message_agent`, `start_agent` and `dispatch_mission` while this turn runs, and gone when it ends.
         let turn_attached: Vec<(usize, images::ImageInput)> = attached.ordinals.iter().copied().zip(attached.images.iter().cloned()).collect();
@@ -3088,13 +3090,17 @@ impl Aether {
         // «Abre spotify»: spoken or typed, when nothing else waits for these words. It only opens a card.
         let desktop = total <= limit && attached.is_empty() && saved_options.as_ref().is_none_or(Vec::is_empty) && self.pending.lock().unwrap().is_none();
         let ordered = (standalone && !self.plan_mode()).then(|| research::after_message(text.trim())).flatten();
-        let answered = if let Some((message, query)) = ordered {
+        let draft = profile_offer.as_deref().filter(|_| standalone)
+            .and_then(|root| self.answer_profile_offer(root, text));
+        let answered = if let Some(reply) = draft {
+            Some(self.finish_turn(&reply, save_transcript))
+        } else if let Some((message, query)) = ordered {
             Some(self.message_then_search(message, &query, limit, &history, session_id, &engine, save_transcript)?)
         } else {
             self.answer_pending(&user, text, voice, save_transcript, limit, &history, session_id, &engine)
                 .or_else(|| desktop.then(|| self.pilot_chat(text, voice)).flatten().map(|reply| { self.drop_backlog(); self.finish_turn(&reply, save_transcript) }))
         };
-        let reply = match answered {
+        let mut reply = match answered {
             Some(r) => r,
             None => {
                 // A bare "who is…" can refer to a teammate. Let the model investigate
@@ -3164,6 +3170,15 @@ impl Aether {
                 }
             }
         };
+        if !self.stop.load(Ordering::SeqCst) && self.question_expires().is_none()
+            && self.backlog.lock().unwrap().is_none() && !self.plan_mode()
+        {
+            if let Some(offer) = self.queued_profile_offer() {
+                self.speak_turn(&offer, true, save_transcript);
+                reply.push_str("\n\n");
+                reply.push_str(&offer);
+            }
+        }
         if (!self.stop.load(Ordering::SeqCst) || self.thread.portable.progress_saved()) && self.question_expires().is_none() {
             let turn_id = *self.current_turn_id.lock().unwrap();
             portable.complete(memory.as_deref(), turn_id);
@@ -6245,7 +6260,10 @@ impl Aether {
         if matches!(op, Op::DeliverMission(_)) && !approved {
             return Err("reenviar una tarea de misión requiere un comando escrito y tu confirmación; no hice nada".into());
         }
-        if matches!(op, Op::Cloud(_)) && (!approved || self.stop.load(Ordering::SeqCst) || self.plan_mode()) {
+        let cloud_draft = matches!(op, Op::Dispatch(m) if m.cloud_draft());
+        if (matches!(op, Op::Cloud(_)) || cloud_draft)
+            && (!approved || self.stop.load(Ordering::SeqCst) || self.plan_mode())
+        {
             return Err("Cloud Integration requiere tu confirmación escrita vigente y no puede ejecutarse en modo plan ni después de detener AETHER; no hice nada".into());
         }
         if op.typed_only() && !approved {
@@ -6253,6 +6271,7 @@ impl Aether {
         }
         let memory = self.assistant.memory().ok_or_else(|| "no hay registro de auditoría; no se ejecuta nada sin dejar constancia".to_owned())?;
         match op {
+            Op::Dispatch(m) => m.check_cloud_draft(&m.plan.repo)?,
             Op::Delegate(m) => self.delegation_ready(m, approved)?,
             Op::Compare(pair) => {
                 for candidate in &pair.candidates { self.delegation_ready(candidate, approved)?; }
@@ -6319,6 +6338,7 @@ impl Aether {
             }),
             Op::RemoveRoot { path } => memory.aether_remove_root(path, crate::collector::now_ms()).map(|()| format!("Quité {path} de las raíces de trabajo.")),
             Op::CreateProject { root, name, description, git } => workspace::create_project_with(&*self.runner, root, name, description, *git).map(|c| {
+                self.queue_profile_offer(&c.path.to_string_lossy(), true);
                 format!("Creé el proyecto en {}{}.", c.path.to_string_lossy(), if !c.git { " sin Git (no se ejecutó git init)" } else if c.committed { " con su primer commit" } else { " (sin primer commit: falta configurar tu identidad de git)" })
             }),
             Op::CreateRepo { folder, name, public, description } => self.inside_roots(folder)

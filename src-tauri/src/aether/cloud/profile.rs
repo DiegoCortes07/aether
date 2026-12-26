@@ -118,6 +118,18 @@ impl Profile {
         branch(name) && !self.protected(name) && !name.eq_ignore_ascii_case(&self.target)
     }
 
+    /// Only a definite absence is an invitation to create. Never follow a dangling
+    /// link, replace a malformed profile, or treat access denied as not found.
+    pub(super) fn missing(root: &Path) -> bool {
+        if !root.is_dir() || !workspace::real_path(root).is_ok_and(|p| p == root) { return false; }
+        let parent = root.join(".aether");
+        match fs::symlink_metadata(&parent) {
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            Ok(meta) => meta.is_dir() && workspace::real_path(&parent).is_ok_and(|p| p == parent)
+                && fs::symlink_metadata(root.join(FILE)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        }
+    }
+
     pub(super) fn read(root: &Path) -> Result<Self, String> {
         let path = root.join(FILE);
         if !fs::symlink_metadata(root.join(".aether")).is_ok_and(|m| m.is_dir())

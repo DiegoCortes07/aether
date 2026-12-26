@@ -128,7 +128,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("offset", whole("With id: the character to continue the turn from")),
         ]),
         "cloud_integration" => ("Local status/brief snapshots do not require approval; every other Cloud action, including remote reads, requires typed user confirmation. Status alone may omit folder.", &["action"], vec![
-            ("action", one_of(&["status", "brief", "enable", "disable", "queue", "wait", "remove", "publish", "refresh", "dispatch", "retry", "review", "promote", "cancel", "notify", "unwatch", "download", "main_pr", "recover"], "Cloud operation; all except status require folder")),
+            ("action", one_of(&["status", "brief", "draft", "enable", "disable", "queue", "wait", "remove", "publish", "refresh", "dispatch", "retry", "review", "promote", "cancel", "notify", "unwatch", "download", "main_pr", "recover"], "Cloud operation; all except status require folder")),
             ("folder", text("Absolute primary-repository folder; optional only for all-enabled-project status")),
             ("branches", list(text("Topic branch name"), "Optional selected topic branches")),
             ("platform", text("Optional configured platform ID")),

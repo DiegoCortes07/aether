@@ -8,13 +8,16 @@ Ask in chat or open [the panel](cloud-panel.md) with `/integrations`. These are 
 
 ```json
 {"action":"status"}
+{"action":"draft","folder":"C:\\src\\NewProject"}
 {"action":"brief","folder":"C:\\src\\Aether"}
 {"action":"queue","folder":"C:\\src\\Aether","branches":["feature/example"]}
 {"action":"dispatch","folder":"C:\\src\\Aether","branches":["feature/example"]}
 {"action":"download","folder":"C:\\src\\Aether","platform":"windows"}
 ```
 
-`status` can list all enabled projects and needs no folder. `brief` and every other action require an absolute primary-repository folder. `branches` selects topic branches; `platform` names a configured platform. The action names are `status`, `brief`, `enable`, `disable`, `queue`, `wait`, `remove`, `publish`, `refresh`, `dispatch`, `retry`, `review`, `promote`, `cancel`, `notify`, `unwatch`, `download`, `main_pr`, and `recover`.
+`status` can list all enabled projects and needs no folder. `brief` and every other action require an absolute primary-repository folder. `branches` selects topic branches; `platform` names a configured platform. The action names are `status`, `brief`, `draft`, `enable`, `disable`, `queue`, `wait`, `remove`, `publish`, `refresh`, `dispatch`, `retry`, `review`, `promote`, `cancel`, `notify`, `unwatch`, `download`, `main_pr`, and `recover`.
+
+Ask “Que un agente prepare `.aether/cloud.json` para este proyecto” to request a [draft](cloud-profile.md#ask-an-agent-to-draft-it). `draft` also accepts a saved project folder without Git. It is not an external correction `brief` and never enables Cloud.
 
 ## Safety and limits
 
