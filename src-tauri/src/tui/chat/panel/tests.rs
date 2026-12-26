@@ -2943,8 +2943,8 @@ fn quote_selection_previews_removes_and_only_sends_with_a_question() {
         let cleared = selection_script(removed, seed().2, w, h);
         assert!(!cleared.backend().buffer().content().iter().any(|c| c.symbol() == "«"));
 
+        // The turn is still running on the last frame: closing the panel is what ends it.
         let (fake, _, panel) = seed();
-        fake.release.send(Ok(())).unwrap();
         script.extend(typed("¿Qué significa?"));
         script.push_back(press(KeyCode::Enter));
         // In the stacked layout the live status occupies the bottom of the
