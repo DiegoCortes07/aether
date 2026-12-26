@@ -2111,7 +2111,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if !(self.busy() || self.asking) { return 0; }
         // The figure already shows a live constellation for untouched tasks,
         // including queued follow-ups. Replace it only once there is activity.
-        self.log.progress_plan().filter(|plan| !figure || !plan.unstarted())
+        self.log.progress_plan().filter(|plan| plan.shown() && (!figure || !plan.unstarted()))
             .map_or(0, |plan| plan.steps_len().min(3).saturating_add(1))
     }
 
@@ -2622,7 +2622,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Queued messages and work running alongside a Git job remain independent.
     pub(in crate::tui) fn header_tasks(&self, pinned: bool) -> Vec<String> {
         let queue = self.queue.iter().map(|q| q.text.clone());
-        if pinned && self.integration_progress.is_none() { return queue.collect(); }
+        // While AETHER is at them, a step or two are no plan: its live rows say what it does. Behind a question they are
+        // what comes after the answer.
+        let at_them = self.busy() && self.pending_tasks.len() < super::constellation::plan::MIN_STEPS;
+        if at_them || (pinned && self.integration_progress.is_none()) { return queue.collect(); }
         self.pending_tasks.iter().map(|s| super::constellation::plan::display_task(s)).chain(queue).collect()
     }
 

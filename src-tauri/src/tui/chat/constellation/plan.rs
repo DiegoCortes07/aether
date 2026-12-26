@@ -57,6 +57,9 @@ struct Step {
     status: Status,
 }
 
+/// Fewer steps than these are no plan: the live rows say what AETHER is at, and the pending list what comes after an answer.
+pub(in crate::tui::chat) const MIN_STEPS: usize = 3;
+
 /// The in-place transcript plan. Task snapshots describe only remaining work; disappearance never proves completion.
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
 pub(in crate::tui) struct Plan {
@@ -102,6 +105,10 @@ pub(in crate::tui::chat) fn display_task(label: &str) -> String {
 
 impl Plan {
     pub(in crate::tui::chat) fn steps_len(&self) -> usize { self.steps.len() }
+
+    /// Whether there is a plan to show, and not just a step or two.
+    pub(in crate::tui::chat) fn shown(&self) -> bool { self.steps.len() >= MIN_STEPS }
+
     /// Merge remaining-step snapshots without dropping history or interpreting omission as success.
     pub(in crate::tui::chat) fn update(&mut self, event: &AetherEvent) {
         match event {
@@ -113,6 +120,7 @@ impl Plan {
                         if present < wanted { self.steps.push(Step { label: label.clone(), status: Status::Pending }); }
                     }
                 }
+                self.drop_withdrawn(tasks);
             }
             AetherEvent::ToolStart { tool, summary } => {
                 if let Some(index) = self.correlated_index(tool, summary) {
@@ -140,6 +148,20 @@ impl Plan {
         }
     }
 
+    /// Forget the steps that never began and that the engine no longer lists: each one became the question on screen, went
+    /// with an agent or was withdrawn. None is pending any more, and nothing says that it was done.
+    fn drop_withdrawn(&mut self, tasks: &[String]) {
+        let mut index = 0;
+        while index < self.steps.len() {
+            let step = &self.steps[index];
+            let listed = tasks.iter().filter(|label| **label == step.label).count();
+            let pending = self.steps.iter().filter(|other| other.status == Status::Pending && other.label == step.label).count();
+            if step.status != Status::Pending || pending <= listed { index += 1; continue; }
+            self.steps.remove(index);
+            for (_, at) in self.active.iter_mut().filter(|(_, at)| *at > index) { *at -= 1; }
+        }
+    }
+
     /// Record engine consumption of a natural-language step, not successful execution or verification.
     pub(in crate::tui::chat) fn attended(&mut self, label: &str) {
         if let Some(step) = self.unique_step_mut(label) {
@@ -153,8 +175,7 @@ impl Plan {
 
     /// Render every known step in order, clipped by terminal cells and sanitized as a single line.
     pub(in crate::tui::chat) fn lines(&self, width: usize) -> Vec<Line<'static>> {
-        // One step is no plan: the row of the activity and the pending ones already say it.
-        if self.steps.len() < 2 || width == 0 { return Vec::new(); }
+        if !self.shown() || width == 0 { return Vec::new(); }
         let heading = tool_cell_clip(&format!("✦ Plan · {}", self.steps.len()), width);
         let mut lines = vec![Line::styled(heading, Style::new().fg(theme::LAVENDER).bg(NIGHT).add_modifier(Modifier::BOLD))];
         for step in &self.steps {

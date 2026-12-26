@@ -1296,23 +1296,22 @@ impl Log {
     fn update_plan(&mut self, event: &AetherEvent) -> bool {
         if !matches!(event, AetherEvent::Tasks { .. } | AetherEvent::ToolStart { .. }
             | AetherEvent::Tool { .. } | AetherEvent::ToolWaiting { .. }) { return false; }
-        // A retracted queue with no observed activity is not a completed plan.
-        if matches!(event, AetherEvent::Tasks { tasks } if tasks.is_empty())
-            && self.active_plan().is_some_and(|p| p.unstarted())
-        {
-            if let Some(i) = self.entries.iter().rposition(|e| matches!(e, Entry::Plan(_))) {
-                self.details.entry_shift(i, false);
-                self.entries.remove(i);
-            }
-            self.plan_open = false;
-            return true;
-        }
         if let Some(plan) = self.active_plan() {
             let previous = plan.clone();
             plan.update(event);
-            return *plan != previous;
+            if *plan == previous { return false; }
+            // A retracted queue with no observed activity is not a completed plan.
+            if plan.steps_len() == 0 {
+                if let Some(i) = self.entries.iter().rposition(|e| matches!(e, Entry::Plan(_))) {
+                    self.details.entry_shift(i, false);
+                    self.entries.remove(i);
+                }
+                self.plan_open = false;
+            }
+            return true;
         }
-        if !matches!(event, AetherEvent::Tasks { tasks } if tasks.iter().any(|t| !t.trim().is_empty())) { return false; }
+        let AetherEvent::Tasks { tasks } = event else { return false };
+        if tasks.iter().filter(|t| !t.trim().is_empty()).count() < constellation::plan::MIN_STEPS { return false; }
         let mut plan = constellation::plan::Plan::default();
         plan.update(event);
         self.push_background(Entry::Plan(plan));

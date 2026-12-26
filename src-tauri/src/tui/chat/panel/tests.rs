@@ -800,13 +800,13 @@ fn the_panel_draws_the_heart_and_the_name_each_only_when_its_ornament_is_on() {
 fn live_step_plan_keeps_one_receipt_per_request_and_leaves_the_queue_out() {
     let (fake, tx, mut panel) = fixture(vec![], false);
     assert_eq!(panel.submit("Prepara el cambio"), Submit::Sent);
-    tx.send(AetherEvent::Tasks { tasks: vec!["read_file: notas".into(), "Probar".into()] }).unwrap();
+    tx.send(AetherEvent::Tasks { tasks: vec!["read_file: notas".into(), "Probar".into(), "Publicar".into()] }).unwrap();
     tx.send(AetherEvent::ToolStart { tool: "read_file".into(), summary: "notas".into() }).unwrap();
     assert!(panel.poll());
     let text = |panel: &Panel| panel.rendered_rows().iter().map(|row| row.to_string()).collect::<Vec<_>>().join("\n");
     assert!(text(&panel).contains("en curso · Leer notas"), "{}", text(&panel));
     tx.send(AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: "leído".into() }).unwrap();
-    tx.send(AetherEvent::Tasks { tasks: vec!["Probar".into()] }).unwrap();
+    tx.send(AetherEvent::Tasks { tasks: vec!["Probar".into(), "Publicar".into()] }).unwrap();
     assert!(panel.poll());
     let shown = text(&panel);
     assert_eq!(shown.matches("✦ Plan ·").count(), 1, "{shown}");
@@ -814,10 +814,11 @@ fn live_step_plan_keeps_one_receipt_per_request_and_leaves_the_queue_out() {
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     assert_eq!(panel.submit("Otra petición"), Submit::Sent);
-    tx.send(AetherEvent::Tasks { tasks: vec!["Otro paso".into()] }).unwrap();
-    assert!(panel.poll());
-    assert_eq!(text(&panel).matches("✦ Plan ·").count(), 1, "one step is no plan");
     tx.send(AetherEvent::Tasks { tasks: vec!["Otro paso".into(), "Y otro".into()] }).unwrap();
+    assert!(panel.poll());
+    assert_eq!(text(&panel).matches("✦ Plan ·").count(), 1, "two steps are no plan");
+    assert!(panel.header_tasks(false).is_empty() && panel.progress_rows(false) == 0, "nor are they listed anywhere else while the turn is at them");
+    tx.send(AetherEvent::Tasks { tasks: vec!["Otro paso".into(), "Y otro".into(), "El último".into()] }).unwrap();
     assert!(panel.poll());
     assert_eq!(text(&panel).matches("✦ Plan ·").count(), 2);
     fake.release.send(Ok(())).unwrap();
@@ -872,11 +873,11 @@ fn the_pending_header_keeps_follow_ups_when_engine_tasks_clear_and_disappears_wh
     let queued = head(&screen(120, 60, &panel).0);
     assert!(queued.contains("Pendientes · 1") && queued.contains("mensaje siguiente") && !queued.contains("en cola"), "{queued}");
 
-    tx.send(AetherEvent::Tasks { tasks: vec!["mergea esto".into()] }).unwrap();
+    tx.send(AetherEvent::Tasks { tasks: vec!["mergea esto".into(), "publica la rama".into(), "cierra la tarea".into()] }).unwrap();
     assert!(panel.poll());
     let (rows, _) = screen(120, 60, &panel);
     let both = head(&rows);
-    assert!(both.contains("Pendientes · 2") && both.contains("mergea esto") && both.contains("mensaje siguiente"), "{both}");
+    assert!(both.contains("Pendientes · 4") && both.contains("mergea esto") && both.contains("mensaje siguiente"), "{both}");
     assert!(rows[head_rows..].iter().any(|row| text_of(row).contains("en cola (1) · ↑ edita el último")), "the existing S14 queue remains in the body");
 
     tx.send(AetherEvent::Tasks { tasks: vec![] }).unwrap();
@@ -896,12 +897,12 @@ fn the_pending_tasks_are_a_constellation_whose_first_star_twinkles_only_while_a_
         let parts = universe::layout(inner);
         rows[..usize::from(parts.head.height)].iter().map(|row| text_of(&row[..usize::from(parts.head.width)])).collect::<Vec<_>>().join("\n")
     };
-    let tasks = || AetherEvent::Tasks { tasks: vec!["mergea esto".into(), "crea un agente en x".into()] };
+    let tasks = || AetherEvent::Tasks { tasks: vec!["mergea esto".into(), "crea un agente en x".into(), "cierra la tarea".into()] };
     // At rest: the stars joined by their line, the first one bright, and no frame moves anything.
     tx.send(tasks()).unwrap();
     assert!(panel.poll());
     let rest = head(&panel);
-    assert!(rest.contains("✦ Pendientes · 2") && rest.contains("✦─ mergea esto") && rest.contains("·─ crea un agente en x"), "{rest}");
+    assert!(rest.contains("✦ Pendientes · 3") && rest.contains("✦─ mergea esto") && rest.contains("·─ crea un agente en x"), "{rest}");
     let (first, line, second) = (rest.find("✦─ mergea esto").unwrap(), rest.find('│').expect(&rest), rest.find("·─ crea un agente en x").unwrap());
     assert!(first < line && line < second, "a line joins one star to the next:\n{rest}");
     panel.set_frame(10);
@@ -916,12 +917,12 @@ fn the_pending_tasks_are_a_constellation_whose_first_star_twinkles_only_while_a_
     assert!(bright.contains("✦─ mergea esto"), "{bright}");
     panel.set_frame(10);
     let small = head(&panel);
-    assert!(small.contains("⋆─ mergea esto") && small.contains("✦ Pendientes · 2") && small.contains("·─ crea un agente en x"), "{small}");
+    assert!(small.contains("⋆─ mergea esto") && small.contains("✦ Pendientes · 3") && small.contains("·─ crea un agente en x"), "{small}");
     assert_eq!(small.replacen("⋆─", "✦─", 1), bright, "one cell is all a frame changes");
     // A message queued behind the turn is a hollow star at the end of a dotted line.
     assert_eq!(panel.submit("mensaje siguiente"), Submit::Queued);
     let queued = head(&panel);
-    assert!(queued.contains("✦ Pendientes · 3") && queued.contains('┊') && queued.contains("◌  mensaje siguiente"), "{queued}");
+    assert!(queued.contains("✦ Pendientes · 4") && queued.contains('┊') && queued.contains("◌  mensaje siguiente"), "{queued}");
     assert_eq!(panel.unqueue_last().as_deref(), Some("mensaje siguiente"));
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
@@ -1094,14 +1095,14 @@ fn without_the_figure_the_phase_is_said_once_by_the_live_row_and_the_header_keep
     let (fake, tx, mut panel) = fixture(vec![], false);
     panel.submit("hola");
     tx.send(AetherEvent::State { state: "pensando" }).unwrap();
-    tx.send(AetherEvent::Tasks { tasks: vec!["leer el módulo".into(), "escribir las pruebas".into()] }).unwrap();
+    tx.send(AetherEvent::Tasks { tasks: vec!["leer el módulo".into(), "escribir las pruebas".into(), "publicar la rama".into()] }).unwrap();
     panel.poll();
     let (rows, _) = rail_rows(100, 30, &panel);
     let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
     let all = text.join("\n");
     assert_eq!(all.to_lowercase().matches("pensando…").count(), 1, "{all}");
-    assert!(all.contains(" ✦ Aether ▁▂▄▆▄▂▁ Pensando…") && text[0].trim_start().starts_with("✦ Pendientes · 2"), "{all}");
-    assert_eq!(all.matches("Pendientes · 2").count(), 1, "do not duplicate the pinned plan: {all}");
+    assert!(all.contains(" ✦ Aether ▁▂▄▆▄▂▁ Pensando…") && text[0].trim_start().starts_with("✦ Pendientes · 3"), "{all}");
+    assert_eq!(all.matches("Pendientes · 3").count(), 1, "do not duplicate the pinned plan: {all}");
     // No room for a conversation, so no live row: the header says it, or nobody would.
     let (rows, _) = rail_rows(60, 1, &panel);
     assert!(text_of(&rows[0]).contains("pensando…"), "{:?}", text_of(&rows[0]));

@@ -34,6 +34,18 @@ Tras 15 segundos, si hay espacio, verás el motor y el límite de **90 s de inac
 
 Si el turno se corta, **al final del avance** verás la causa y el último contador disponible. Por ejemplo: `Se detuvo: conexión interrumpida · Paso 3/64`. La nota solo aparece en el chat. Si el motor se recupera y responde, no se marca el turno como interrumpido.
 
+### El plan de una petición
+
+Cuando a Aether le quedan **tres trabajos o más**, el chat los dibuja como un plan y marca cada uno según avanza. Con uno o dos no hay plan: si esperan detrás de una pregunta, aparecen como pendientes.
+
+Un paso es trabajo que Aether todavía tiene que hacer. Por eso el plan no incluye:
+
+- la acción que ya está en marcha o que te está preguntando, ni su confirmación;
+- esperar, vigilar o avisarte cuando algo termine;
+- lo que hará el agente que acabas de lanzar, que ya va en su encargo.
+
+Por ejemplo, «deja un agente con el menú» no dibuja ningún plan. Si añades «y después actualiza el README, corre las pruebas y publica la rama», el plan tiene esos tres pasos y ninguno es «lanzar el agente».
+
 ## Proveedor y modelo
 
 | Comando | Uso | Efecto y límites |
