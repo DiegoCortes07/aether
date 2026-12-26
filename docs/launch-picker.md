@@ -25,6 +25,8 @@ Como no hay otra confirmación, la pantalla dice todo lo que decide ese Enter:
 
 Los textos largos se abrevian y terminan en «…»: la tarea, a diez líneas; la carpeta y cada agente que también se lanza, a dos. Los riesgos y lo que va con el encargo salen siempre enteros.
 
+No cabe aquí el documento completo que recibe el agente. Una vez lanzado, léelo con **h** en el radar.
+
 El modelo que pediste, o el recomendado, aparece marcado. Aether valida modelo, esfuerzo y perfil contra el catálogo antes de lanzar; si algo no existe, lo dice sobre la lista.
 
 ## Cuándo sigue preguntando el chat

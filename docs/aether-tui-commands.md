@@ -141,7 +141,7 @@ Por ejemplo, «deja un agente con el menú» no dibuja ningún plan. Si añades 
 | `/stop-integrator` | `/stop-integrator <misión o id>` | Detiene un integrador; pide confirmación. |
 | `/integrator-prompt` | `/integrator-prompt <id>` | Abre el aviso de un integrador que espera respuesta. |
 
-La autorización de una operación siempre se confirma en su tarjeta; la mera escritura de un comando no salta esa confirmación. Consulta [despacho](aether-dispatch.md), [worktrees](aether-worktrees.md) y [host de terminales](terminal-host.md) para sus límites.
+La autorización de una operación se confirma en su tarjeta o, si es un inicio que abre la [pantalla de inicio](launch-picker.md), eligiendo en ella; la mera escritura de un comando no salta esa confirmación. Consulta [despacho](aether-dispatch.md), [worktrees](aether-worktrees.md) y [host de terminales](terminal-host.md) para sus límites.
 
 ## Conversaciones y contenido
 
