@@ -5,7 +5,8 @@ use std::{path::{Path, PathBuf}, process::{Command, Stdio}};
 const INVALID: &str = "Usa `git switch <rama-local>` o `git pull`; no se admiten otras operaciones Git aquí.";
 const DIRTY: &str = "La carpeta de trabajo no está limpia; no cambiaré ramas ni traeré cambios.";
 const DETACHED: &str = "Necesito una rama local activa. No pude verificarla (posible HEAD separado).";
-const OFFLINE: &str = "Modo sin conexión: no se puede traer cambios de origin.";
+const OFFLINE: &str = "Modo sin conexión: no se pueden traer cambios de origin.";
+const FILTERS: &str = "No puedo cambiar de rama ni traer cambios con filtros ejecutables de Git activos en el repositorio, tu usuario o el sistema.";
 const GITHUB: &str = "Para traer cambios necesito un único `origin` HTTPS de github.com, igual en lectura y subida.";
 const REWRITE: &str = "Git tiene reglas de reescritura de URL; no puedo asegurar el destino de origin.";
 
@@ -67,6 +68,19 @@ fn check_config(result: Result<(i32, String), String>, reason: &str) -> Result<(
     }
 }
 
+/// Approval for a Git operation is not approval to run filter programs. The read-only runner
+/// hides global/system settings, whereas checkout uses them. Inspect both views before even
+/// asking Git for status, on initial preparation and again when the user approves.
+fn guard_filters(runner: &dyn Runner, root: &Path) -> Result<(), String> {
+    // GIT_CONFIG can replace the config command's source without changing switch/pull.
+    if std::env::var_os("GIT_CONFIG").is_some() || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some() {
+        return Err("No puedo verificar la configuración de Git con parámetros externos activos.".into());
+    }
+    let args = ["config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process|smudge)$"].map(str::to_owned);
+    check_config(runner.run_readonly_git(&args, root), FILTERS)?;
+    check_config(runner.run("git", &args, root), FILTERS)
+}
+
 /// Local-only preflight. `origin_url` reads configuration; it never contacts GitHub.
 pub(super) fn inspect(runner: &dyn Runner, root: &Path, action: &Action) -> Result<Snapshot, String> {
     workspace::is_repo_root(runner, root)?;
@@ -76,9 +90,7 @@ pub(super) fn inspect(runner: &dyn Runner, root: &Path, action: &Action) -> Resu
     branch_name(runner, root, &branch)?;
     let head = git(runner, root, &["rev-parse", "--verify", "HEAD"])?;
     if !oid(&head) { return Err("No pude confirmar el commit actual.".into()); }
-    // A status read can otherwise execute a repository-configured clean/process filter before consent.
-    let filters = ["config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process)$"].map(str::to_owned);
-    check_config(runner.run_readonly_git(&filters, root), "No puedo comprobar el árbol con filtros de Git del repositorio.")?;
+    guard_filters(runner, root)?;
     let status = git(runner, root, &["status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"])?;
     if !status.is_empty() { return Err(DIRTY.into()); }
     let (target_oid, origin) = match action {
@@ -90,6 +102,10 @@ pub(super) fn inspect(runner: &dyn Runner, root: &Path, action: &Action) -> Resu
             (Some(tip), None)
         }
         Action::Pull => {
+            // A remote credential may come from the user's configured Git session, not
+            // a helper command chosen by a repository. Never request the configured values.
+            let helpers = ["config", "--name-only", "--get-regexp", r"^credential(\..*)?\.helper$"].map(str::to_owned);
+            check_config(runner.run_readonly_git(&helpers, root), "No puedo usar un asistente de credenciales definido por el repositorio.")?;
             // Inspect the effective config too: URL rewrites can be outside the repository.
             let rules = ["config", "--name-only", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$"].map(str::to_owned);
             check_config(runner.run("git", &rules, root), REWRITE)?;

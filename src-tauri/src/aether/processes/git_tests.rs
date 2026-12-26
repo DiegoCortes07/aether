@@ -6,7 +6,8 @@ const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TARGET: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const ORIGIN: &str = "https://github.com/acme/project.git";
 const REWRITES: &str = r"config --name-only --get-regexp ^url\..*\.(insteadof|pushinsteadof)$";
-const FILTERS: &str = r"config --name-only --get-regexp ^filter\..*\.(clean|process)$";
+const FILTERS: &str = r"config --name-only --get-regexp ^filter\..*\.(clean|process|smudge)$";
+const CREDENTIAL_HELPERS: &str = r"config --name-only --get-regexp ^credential(\..*)?\.helper$";
 const STATUS: &str = "status --porcelain=v2 -z --untracked-files=all --no-renames --ignore-submodules=all";
 
 #[derive(Default)]
@@ -30,6 +31,7 @@ impl Fake {
     fn github(root: &Path) -> Self {
         let mut runner = Self::repo(root);
         runner.answer(REWRITES, 1, "");
+        runner.answer(CREDENTIAL_HELPERS, 1, "");
         runner.answer("remote get-url --push origin", 0, ORIGIN);
         runner.answer("remote get-url --push --all origin", 0, ORIGIN);
         runner.answer("remote get-url --all origin", 0, ORIGIN);
@@ -103,7 +105,10 @@ fn unsafe_state_or_an_ambiguous_destination_refuses_without_contacting_a_remote(
         (STATUS, 0, "1 .M N... 100644 100644 100644 a b file\0"),
         ("symbolic-ref --quiet --short HEAD", 1, ""),
         (FILTERS, 0, "filter.custom.clean"),
+        (FILTERS, 0, "filter.probe.smudge"),
+        (FILTERS, 0, "filter.probe.process"),
         (REWRITES, 0, "url.other.insteadof"),
+        (CREDENTIAL_HELPERS, 0, "credential.helper"),
         ("remote get-url --push origin", 0, "https://github.com@evil.example/acme/project.git"),
         ("remote get-url --all origin", 0, "https://github.com/other/project.git"),
         ("remote get-url --push --all origin", 0, "https://github.com/acme/project.git\nhttps://github.com/other/project.git"),

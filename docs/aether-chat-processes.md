@@ -40,7 +40,9 @@ Pide «cambia a la rama `feature/ui`» (`git switch feature/ui`) o «trae los ca
 - **Traer cambios:** exige un árbol limpio, una rama adjunta y que `origin` use la misma URL HTTPS de `github.com` para fetch y push, sin reglas Git de reescritura de URL. La confirmación muestra la URL aprobada, la rama y el `HEAD`. Git recibe `--ff-only`; los conflictos o una historia divergente no se integran.
 - La confirmación autoriza el uso de la configuración HTTPS local de Git para esa URL. AETHER no lee ni muestra credenciales y desactiva los prompts interactivos. Si no hay autenticación disponible, el proceso falla sin pedirla.
 
-Un cambio de rama, `HEAD`, árbol de trabajo o destino invalida la confirmación. No se hace `stash` ni se actualizan submódulos. Si el repositorio incluye filtros locales que podrían ejecutar código al comprobar el estado, AETHER se detiene antes de hacer esa comprobación. En `/processes` puedes ver el estado de la operación, pero no la salida de autenticación de Git.
+Un cambio de rama, `HEAD`, árbol de trabajo o destino invalida la confirmación. No se hace `stash` ni se actualizan submódulos. En `/processes` puedes ver el estado de la operación, pero no la salida de autenticación de Git.
+
+**Si Git usa filtros ejecutables** (`clean`, `smudge` o `process`, incluidos los de Git LFS), AETHER no propone ni inicia el cambio de rama o la actualización. Comprueba la configuración del repositorio, del usuario y del sistema, tanto al preparar la operación como al confirmarla. Para traer cambios también rechaza asistentes de credenciales definidos por el propio repositorio. La aprobación de una operación de Git no autoriza a ejecutar esos programas.
 
 ## Publicar ramas
 

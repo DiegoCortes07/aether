@@ -16,16 +16,92 @@ fn process_controls_remain_available_while_chat_is_busy_and_do_not_consult_a_mod
 }
 
 fn project_chat(command: &str) -> (Rig, TempRepo) {
+    project_chat_with(command, |_| Arc::new(workspace::SystemRunner))
+}
+
+fn project_chat_with(command: &str, runner: impl FnOnce(&TempRepo) -> Arc<dyn workspace::Runner>) -> (Rig, TempRepo) {
     let repo = temp_repo();
     let call = serde_json::json!({"calls":[{"tool":"project_process","args":{
         "folder": repo.repo, "command":command
     }}]}).to_string();
     let seq = Arc::new(Seq { replies: Mutex::new([call].into_iter().collect()), prompts: Mutex::new(vec![]) });
     let r = rig_events_runner(seq.clone(), seq, AutonomySettings { enabled: true, edits: true, ..none() },
-        Arc::new(workspace::SystemRunner), |_, _| {});
+        runner(&repo), |_, _| {});
     save_root(&r, &repo.root);
     r.aether.bind_conversation("tui");
     (r, repo)
+}
+
+// Real local Git with a private HOME and a synthetic global config. Keep the same distinction
+// as SystemRunner between local-only reads and the effective config of a confirmed Git command.
+struct FilterFixture(std::path::PathBuf);
+
+impl FilterFixture {
+    fn read(&self, args: &[String], cwd: &std::path::Path, global: bool) -> Result<(i32, String), String> {
+        if !matches!(args.first().map(String::as_str),
+            Some("config" | "rev-parse" | "symbolic-ref" | "check-ref-format" | "status" | "remote")) {
+            return Err("not a local fixture read".into());
+        }
+        let mut cmd = fixture_command(cwd);
+        if global { cmd.env("GIT_CONFIG_GLOBAL", &self.0); }
+        let result = cmd.env("GIT_ALLOW_PROTOCOL", "").args(args).output().unwrap();
+        Ok((result.status.code().unwrap_or(-1), String::from_utf8(result.stdout).unwrap()))
+    }
+}
+
+impl workspace::Runner for FilterFixture {
+    fn run(&self, program: &str, args: &[String], cwd: &std::path::Path) -> Result<(i32, String), String> {
+        if program != "git" { return Err("only local Git is available".into()); }
+        self.read(args, cwd, true)
+    }
+    fn run_readonly_git(&self, args: &[String], cwd: &std::path::Path) -> Result<(i32, String), String> {
+        self.read(args, cwd, false)
+    }
+}
+
+fn filter_project() -> (Rig, TempRepo) {
+    let (r, repo) = project_chat_with("git switch target", |repo| {
+        let config = repo.root.join("fixture.gitconfig");
+        std::fs::write(&config, "").unwrap();
+        Arc::new(FilterFixture(config))
+    });
+    fixture_git(&repo.repo, &["switch", "-c", "target"]);
+    std::fs::write(repo.repo.join(".gitattributes"), "protected.txt filter=probe\n").unwrap();
+    std::fs::write(repo.repo.join("protected.txt"), "fixture\n").unwrap();
+    fixture_git(&repo.repo, &["add", ".gitattributes", "protected.txt"]);
+    fixture_git(&repo.repo, &["commit", "-m", "add filtered target"]);
+    fixture_git(&repo.repo, &["switch", "main"]);
+    (r, repo)
+}
+
+#[test]
+fn a_smudge_filter_on_the_target_prevents_even_the_switch_proposal() {
+    let (r, repo) = filter_project();
+    fixture_git(&repo.repo, &["config", "filter.probe.smudge", "echo probe > FILTER_EXECUTED"]);
+    r.seq.replies.lock().unwrap().push_back(r#"{"say":"No se inició el cambio."}"#.into());
+    r.aether.say("Cambia a la rama target").unwrap();
+    assert!(r.events().iter().any(|event| matches!(event,
+        AetherEvent::Tool { tool, ok: false, summary } if tool == "project_process" && summary.contains("filtros"))));
+    assert!(r.aether.question_expires().is_none());
+    assert_eq!(fixture_git(&repo.repo, &["branch", "--show-current"]), "main");
+    assert!(!repo.repo.join("FILTER_EXECUTED").exists());
+}
+
+#[test]
+fn newly_configured_effective_filters_invalidate_a_pending_switch_before_spawn() {
+    for name in ["clean", "process", "smudge"] {
+        let (r, repo) = filter_project();
+        let question = r.aether.say("Cambia a la rama target").unwrap().reply;
+        assert!(r.aether.question_expires().is_some() && question.contains("git switch target"), "{question}");
+        std::fs::write(repo.root.join("fixture.gitconfig"),
+            format!("[filter \"probe\"]\n\t{name} = echo probe > FILTER_EXECUTED\n")).unwrap();
+        let reply = r.aether.say("sí").unwrap().reply;
+        assert!(reply.contains("filtros"), "{name}: {reply}");
+        assert!(r.aether.process_indicator().is_none());
+        assert_eq!(fixture_git(&repo.repo, &["branch", "--show-current"]), "main");
+        assert!(!repo.repo.join("FILTER_EXECUTED").exists());
+        assert!(!r.memory.audit_list(100).iter().any(|row| row.action_kind == "aether_project_process"));
+    }
 }
 
 #[test]
