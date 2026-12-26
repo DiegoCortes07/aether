@@ -168,7 +168,9 @@ fn what_is_hidden_is_named_by_its_terminal_its_events_or_its_record_and_what_run
     let said: Vec<_> = rows.iter().map(|h| (h.session.as_str(), h.terminal.as_deref(), h.agent.as_str(), h.project.as_deref(), h.hidden_at, h.deleted, h.alive)).collect();
     assert_eq!(said.len(), 6, "one row per agent, whatever flags it: {said:?}");
     assert_eq!((said[0].1, said[0].2, said[0].3, said[0].4, said[0].6), (Some("h1"), "claude", Some("C:\\work\\proj"), 11, true));
-    assert_eq!(said[1], ("s-old", None, "codex", Some("c:/work/viejo"), 40, false, false), "only its record knows it");
+    // A record keeps its folder normalised: in lower case on Windows, as written elsewhere.
+    let old = crate::assistant::norm("C:/work/viejo");
+    assert_eq!(said[1], ("s-old", None, "codex", Some(old.as_str()), 40, false, false), "only its record knows it");
     assert_eq!(said[2], ("s-seen", None, "claude", Some("C:/work/visto"), 30, false, false));
     assert_eq!((said[3].1, said[3].6), (Some("h2"), false));
     assert_eq!(said[4], ("s-nobody", None, "", None, 50, false, false), "nothing names it: it is still listed");

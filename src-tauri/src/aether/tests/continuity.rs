@@ -141,10 +141,11 @@ fn agent_progress_follows_the_last_mention_instead_of_the_newest_session_or_curs
         f.turn("Háblame de propuestas-visuales.", Some(VISUAL), "Está diseñando el panel.", None);
         f.turn(question, None, answer, Some(VISUAL));
         f.aether.set_prefetch(true);
-        let prompts = f.turn("¿Y cómo va?", None, "Respuesta de prueba.", Some(VISUAL));
-        let evidence = super::section(&prompts[0], "tool_results");
+        let prompts = f.turn("¿Y cómo va?", Some(RESEARCHER), "Respuesta de prueba.", Some(VISUAL));
+        assert!(!prompts[0].contains("already read"), "an ordinary question chooses its own reads: {}", prompts[0]);
+        let evidence = super::section(&prompts[1], "tool_results");
         assert!(evidence.contains(DOCUMENT), "missing the requested agent's task: {evidence}");
-        assert!(!evidence.contains("Propón diseños"), "unrelated agent was prefetched: {evidence}");
+        assert!(!evidence.contains("Propón diseños"), "the unrelated agent was read: {evidence}");
         let reference = world(&prompts[0]).split_once("## Agent status reference").unwrap().1.lines().nth(1).unwrap();
         assert_eq!(serde_json::from_str::<serde_json::Value>(reference).unwrap(), json!({"source":"pi", "sessionId":RESEARCHER}));
     }

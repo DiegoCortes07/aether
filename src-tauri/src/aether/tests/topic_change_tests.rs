@@ -198,9 +198,10 @@ fn a_direct_request_that_points_to_another_folder_is_left_to_the_model() {
     assert_eq!(p.len(), 2, "the model chose what to read");
     assert!(p[1].contains("DSM_NOTES_MARKER") && !p[1].contains(REFUSED), "{}", p[1]);
     assert_eq!(t.kept(), "Ayudantias - DSM");
-    // With no other folder named it stays the direct, tool-free answer it was.
+    // With no other folder named, the file of the kept project is read before the model's first step.
     let (reply, p) = t.turn("resume notes.md", vec![]);
-    assert!(p.len() <= 1 && reply.contains("notes.md"), "{} steps: {reply}", p.len());
+    assert!(p[0].contains("DSM_NOTES_MARKER"), "{}", p[0]);
+    assert!(reply.contains("notes.md"), "{reply}");
     u1_passive(&t.r);
 }
 

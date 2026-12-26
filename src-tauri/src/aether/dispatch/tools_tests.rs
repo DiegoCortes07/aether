@@ -580,7 +580,8 @@ fn launch_selection_mission_preserves_task_and_never_creates_worktree_before_app
     assert!(matches!(r.aether.launch_approval().unwrap().card, AetherEvent::Confirm { what, .. } if what.contains(task) && what.contains("gpt-6.2-astra")));
     // chat-prompts-y-estado S1a: the plan and the task are also said apart, the task under who receives it.
     let AetherEvent::Confirm { parts, .. } = r.aether.launch_approval().unwrap().card else { unreachable!() };
-    let [plan, sent, after] = parts.as_slice() else { panic!("{parts:?}") };
+    let [plan, sent, after, change] = parts.as_slice() else { panic!("{parts:?}") };
+    assert!(change.kind == crate::aether::PartKind::Data && change.label == "Cambiar modelo" && change.text.contains("«cambiar modelo»"), "{change:?}");
     assert!(after.kind == crate::aether::PartKind::Consequence && after.text.contains("una carpeta y una rama nuevas") && after.text.contains("/discard"), "{after:?}");
     assert!(plan.kind == crate::aether::PartKind::Action && plan.text.starts_with("Crear un worktree aislado y lanzar Codex") && plan.text.contains("\nCarpeta: ") && plan.text.contains("\nRama: aether/picker-") && plan.text.contains("gpt-6.2-astra") && !plan.text.contains(task), "{plan:?}");
     assert!(sent.kind == crate::aether::PartKind::Prompt && sent.text == task && sent.label.starts_with("Tarea para "), "{sent:?}");
@@ -3658,7 +3659,7 @@ fn a_gentle_shell_agent_start_chooses_the_three_too_and_the_other_programs_only_
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
     assert_eq!(*r.host.launches.lock().unwrap(), [format!("gentle-shell {} Some(\"deepseek/deepseek-v4-pro\")/Some(\"high\")/Some(\"deepseek-only\")", r.repo())]);
     r.aether.stop_all();
-    // Claude Code: no profile; the model and then its effort, and a card that says only what was chosen.
+    // Claude Code: no profile; the model and then its effort, and a card that says only what was chosen and how to change it.
     let r = rig();
     two_profiles(&r);
     r.aether.enable_launch_selection();
@@ -3667,7 +3668,7 @@ fn a_gentle_shell_agent_start_chooses_the_three_too_and_the_other_programs_only_
     let view = r.aether.launch_selection().unwrap();
     assert!(view.gentle.is_none() && view.chooses_effort(), "{view:?}");
     r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
-    assert_eq!(card_text(&r), format!("iniciar claude con modelo claude-opus-5-5 en {} {}", r.repo(), crate::aether::NO_TASK));
+    assert_eq!(card_text(&r), format!("iniciar claude con modelo claude-opus-5-5 en {} {}\nPuedes responder «cambiar modelo» para volver a la elección antes de confirmar.", r.repo(), crate::aether::NO_TASK));
 }
 
 /// The efforts each program's launch choice offers beside each model are the ones `recommend_agent` gives as

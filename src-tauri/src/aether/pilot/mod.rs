@@ -402,7 +402,8 @@ impl Aether {
 
     /// An ordinary message that asks for the desktop: the card at once, without waiting for a model. `None` leaves it to the chat.
     pub(super) fn pilot_chat(&self, text: &str, voice: bool) -> Option<String> {
-        if !cfg!(windows) { return None; }
+        // The hands exist only on Windows; a test brings its own, so the rest of this runs on every platform.
+        if !cfg!(any(windows, test)) { return None; }
         let wish = intent::of(text, &installed)?;
         let text = text.trim();
         // Not for the desktop: the user already said so.
