@@ -42,7 +42,7 @@ Siete herramientas condicionales gobiernan los [encargos](aether-workbench.md): 
 | `workbench_status` | Solo lectura: los encargos recientes, sus límites, su estado y las últimas entradas del registro. | No. |
 | `workbench_report` | Solo lectura: el informe (trabajo hecho y propuestas) y la ruta del archivo. | No. |
 
-`workbench_status` y `workbench_report` están en la lista de solo lectura del modo plan; las demás se retiran en modo plan. Iniciar, reanudar y cambiar los límites solo se autorizan con el teclado (por voz solo puedes decir «no»). Un encargo nunca hace push ni merge.
+`workbench_status` y `workbench_report` están en la lista de solo lectura del modo plan; las demás se retiran en modo plan. Iniciar, reanudar y cambiar los límites solo se autorizan con el teclado (por voz solo puedes decir «no»). Un encargo no integra cambios automáticamente. El [contrato nocturno](aether-workbench.md#qué-estás-autorizando) de `workbench_start` exige ejecutores y recetas explícitos; admite `objetivo`, `mejora`, `pistas` y `descubrimiento`. No acepta `workbench_limits` una vez creado. Pausa y cancelación interrumpen el intento estructurado; las misiones interactivas de la tabla siguen en curso. Solo `cloud: true` con concesión validada permite publicar ramas temporales. `/diff`, `/merge` y `/discard` aceptan `encargo:pista` y las decisiones finales son del usuario.
 
 ## Transporte y aprobación
 
