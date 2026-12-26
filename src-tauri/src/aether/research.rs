@@ -11,7 +11,7 @@ pub(super) const INTENT: &str = "web_research_intent";
 pub(super) const INTENT_CATALOGUE: &str = "\n{\"tool\":\"web_research_intent\",\"args\":{}} — sole call whenever the user asks to search or look up any public topic on the internet/web (including colloquial requests like «búscame a X», «puedes buscarme en LinkedIn», «quiero salir a internet y ver…», «averigua…»); Radar confirms the typed topic. Never use for local data or ask for a URL.\n";
 pub(super) const OFFLINE: &str = "Modo sin conexión: no se envió la consulta web.";
 pub(super) const APPROVAL_REQUIRED: &str = "La consulta web requiere confirmación escrita vigente, fuera del modo plan.";
-const INVALID_QUERY: &str = "Envía un tema público breve en un mensaje separado, sin URL, datos locales ni credenciales.";
+const INVALID_QUERY: &str = "Envía un tema público breve o un enlace HTTPS público sencillo en un mensaje separado, sin datos locales ni credenciales.";
 const PROVIDER_FAILURE: &str = "No pude consultar Tavily. Comprueba que TAVILY_API_KEY_FILE esté configurada o inténtalo de nuevo.";
 
 /// Keep the exact selected runner, not a dispatcher that can silently fall back.
@@ -127,7 +127,12 @@ pub(super) type Fake = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>
 /// or selected session contributes bytes to it. A request that names none («búscalo») is `reference`'s.
 pub(super) fn topic(user: &str) -> Option<String> {
     if user.chars().any(char::is_control) || user.contains(['\u{2028}', '\u{2029}']) { return None; }
-    direct_topic(user).or_else(|| colloquial_web_search(user))
+    explicit_public_topic(user).or_else(|| direct_topic(user)).or_else(|| colloquial_web_search(user))
+}
+
+/// Unlike an explicit web search, a name alone can refer to a local contributor.
+pub(super) fn person_question(user: &str) -> bool {
+    strip_lead_ins(user).is_some_and(|text| after_phrase(text, &["quien es", "quienes son", "who is"]).is_some())
 }
 
 /// Strong public lookup cues can go straight to the preview even on engines that
@@ -168,6 +173,134 @@ pub(super) fn public_lookup(user: &str) -> Option<String> {
     }
     validate_query(query).ok()?;
     Some(query.to_owned())
+}
+
+/// Natural public lookups may name a topic and a public link, but the transport only receives
+/// a short search topic. This intentionally parses a tiny URL subset and never fetches a link.
+fn explicit_public_topic(user: &str) -> Option<String> {
+    const CHECK: &[&str] = &["revisa si existe", "revisa si hay", "revisa si existen",
+        "revisar si existe", "revisar si hay", "verifica si existe", "comprueba si hay"];
+    let text = strip_lead_ins(user)?;
+    let Some(link_at) = text.find("https://") else {
+        let tail = after_phrase(text, CHECK)?;
+        if !public_subject(tail) { return None; }
+        let subject = trim_public_article(tail.trim().trim_end_matches(['.', '?', '!']));
+        validate_query(subject).ok()?;
+        return Some(subject.to_owned());
+    };
+
+    let raw_link = &text[link_at..];
+    if raw_link.chars().any(char::is_whitespace) { return None; }
+    let link = raw_link.trim_end_matches(['.', '?', '!', ',']);
+    let (host, slug) = safe_public_link(link)?;
+    // A single punctuation mark immediately before the final link is a separator,
+    // never a license to drop a clause or to relax the ordinary mixed-request check.
+    let prefix = text[..link_at].trim_end();
+    let prefix = prefix.strip_suffix([':', ',']).unwrap_or(prefix).trim_end();
+    if !public_subject(prefix) { return None; }
+    let cue = fold_ascii(prefix);
+    let subject = if matches!(cue.as_str(), "" | "investiga" | "investiga sobre" | "investiga este enlace"
+        | "investiga en este enlace" | "revisa" | "revisa este enlace" | "revisa este link"
+        | "busca en internet" | "busca en la web" | "research" | "research about") {
+        ""
+    } else {
+        let rest = after_phrase(prefix, CHECK).or_else(|| after_phrase(prefix, &[
+            "investiga sobre", "investiga si existe", "investiga si hay", "investiga",
+            "busca en internet", "busca en la web", "hay", "existe", "research about",
+        ]))?;
+        let rest = [" en este enlace", " en este link", " aqui", " en", " at"]
+            .iter().find_map(|s| strip_trailing_folded(rest, s)).unwrap_or(rest);
+        trim_public_article(rest)
+    };
+    let terms = [subject, &host, slug.as_deref().unwrap_or_default()];
+    let query = terms.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    validate_query(&query).ok()?;
+    Some(query)
+}
+
+/// "Check whether ... exists" can be about a local function just as easily as a public event.
+/// Check the original words, before removing articles or treating a link as public evidence.
+fn public_subject(text: &str) -> bool {
+    let folded = fold_ascii(text);
+    !local_or_mixed(text) && !declines_lookup(&folded)
+        // A bare lowerCamelCase symbol can be the only clue that "does X exist?"
+        // is about code. Inspect the original casing, even when there is also a link.
+        && !text.split(|c: char| !c.is_alphanumeric()).any(|word| {
+            word.chars().take_while(|c| c.is_lowercase()).count() >= 2 && word.chars().any(char::is_uppercase)
+        })
+        && !folded.split_whitespace().filter_map(|word| word.trim_end_matches(['.', ',', '?', '!']).rsplit_once('.'))
+            .any(|(_, ext)| matches!(ext, "c" | "h" | "cc" | "cpp" | "hpp" | "kt" | "swift" | "rb" | "php"
+                | "sh" | "bash" | "ps1" | "bat" | "cmd" | "html" | "css" | "vue" | "svelte" | "dart"))
+        && !folded.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w,
+            "codigo" | "codigos" | "repo" | "repositorio" | "proyecto" | "git" | "rama" | "commit"
+            | "archivo" | "archivos" | "carpeta" | "carpetas" | "directorio" | "ruta" | "readme"
+            | "local" | "locales" | "worktree" | "workspace" | "log" | "logs" | "src" | "diff"
+            | "funcion" | "funciones" | "metodo" | "clase" | "variable" | "modulo" | "dependencia" | "config" | "configuracion" | "env"
+            | "agente" | "sesion" | "chat" | "mensaje" | "enviale" | "envia" | "mandale" | "dile"
+            | "clave" | "credenciales" | "password" | "token" | "contrasena" | "contraseña" | "secreto" | "privado"
+            | "file" | "files" | "code" | "directory" | "project" | "repository" | "folder" | "function"))
+}
+
+/// The sole exception to standalone routing is *two* independent user decisions:
+/// an explicit message to an agent, then a complete public-link request. Never pass
+/// the head or history to the search parser, or let a model manufacture a boundary.
+pub(super) fn after_message(user: &str) -> Option<(&str, String)> {
+    if user.len() > 900 || !user.contains("https://") || user.chars().any(char::is_control)
+        || user.contains(['\u{2028}', '\u{2029}', '"', '\'', '«', '»', '“', '”', '`', ';']) { return None; }
+    // Work on character boundaries: folding accents changes offsets in Spanish.
+    let (index, tail) = user.match_indices(' ').find_map(|(i, _)| {
+        let rest = user[i..].trim_start();
+        after_phrase(rest, &["luego de eso", "despues de eso", "luego", "despues"])
+            .map(|tail| (i, tail.trim_start_matches(',').trim_start()))
+    })?;
+    let head = user[..index].trim_end_matches([',', ' ']);
+    let head = strip_trailing_folded(head, " y").unwrap_or(head);
+    if !head.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | ',')) { return None; }
+    let folded = fold_ascii(head);
+    let (lead, order) = folded.rsplit_once(',').unwrap_or(("", &folded));
+    let recipient = after_phrase(order.trim(), &["enviale el mensaje a", "envia el mensaje a",
+        "mandale el mensaje a", "manda el mensaje a"])?;
+    if !matches!(recipient.split_whitespace().next()?, "codex" | "claude" | "opencode" | "gemini")
+        || !public_subject(lead) || !public_subject(recipient)
+        || folded.split_whitespace().any(|w| matches!(w, "no" | "sin" | "nunca" | "ni" | "y"))
+        || !tail.contains("https://") || after_phrase(tail, &["investiga", "revisa", "busca en internet", "busca en la web"]).is_none()
+    { return None; }
+    Some((head, explicit_public_topic(tail)?))
+}
+
+fn trim_public_article(subject: &str) -> &str {
+    ["una ", "un ", "el ", "la ", "los ", "las "]
+        .iter().find_map(|article| strip_prefix_folded(subject, article))
+        .unwrap_or(subject).trim()
+}
+
+/// The only accepted link shape is HTTPS + a public DNS name + no path or one short slug.
+/// Reject rather than normalize credentials, IPs, ports, query strings, fragments, or embeds.
+fn safe_public_link(link: &str) -> Option<(String, Option<String>)> {
+    let rest = link.strip_prefix("https://")?;
+    if rest.is_empty() || !rest.is_ascii() || rest.contains(['?', '#', '@', '%', '\\', ':']) { return None; }
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if host.is_empty() || host.len() > 253 || host.parse::<std::net::IpAddr>().is_ok() { return None; }
+    let labels: Vec<_> = host.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|label| {
+        label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) { return None; }
+    let tld = labels.last()?;
+    if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic())
+        || matches!(tld.to_ascii_lowercase().as_str(), "localhost" | "local" | "internal" | "test" | "invalid"
+            | "example" | "lan" | "home" | "corp" | "intranet" | "onion" | "arpa")
+    { return None; }
+    let slug = if path.is_empty() {
+        None
+    } else {
+        let slug = path.strip_suffix('/').unwrap_or(path);
+        if slug.is_empty() || slug.len() > 48 || slug.contains('/')
+            || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || slug.starts_with('-') || slug.ends_with('-') { return None; }
+        Some(slug.to_ascii_lowercase())
+    };
+    Some((host.to_ascii_lowercase(), slug))
 }
 
 // Check for a negated search across intervening words ("sin consultar internet",
@@ -1009,6 +1142,25 @@ impl Aether {
                 Some(self.propose_web_search_with(&query, choice, engine, true, None))
             }
         }
+    }
+
+    /// Run just the first instruction, with no desktop or search tools. The action token
+    /// owns the remaining topic; a model cannot add, edit, or approve a search.
+    pub(super) fn message_then_search(
+        &self, message: &str, query: &str, limit: usize, history: &[(String, String)],
+        selected: Option<&str>, engine: &EngineSnapshot, save: bool,
+    ) -> Result<String, AssistantError> {
+        if self.assistant.terminals().and_then(|host| host.list().ok())
+            .is_some_and(|terms| !terms.iter().any(|t| t.alive && !self.assistant.internal_terminal(t)))
+        {
+            let notice = "No hay un agente activo al que enviarle el mensaje. No lo envié. Esta confirmación es solo para la búsqueda web.";
+            let (choice, query) = search_choice(query);
+            let card = self.propose_web_search_with(query, choice, engine, false, Some(notice));
+            return Ok(self.finish_turn(&card, save));
+        }
+        let step = backlog::PlanStep::new(message).into_iter().collect();
+        self.think_with_origin(message, limit, history, selected, engine, None, Vec::new(), step, MAX_STEPS,
+            false, None, None, Some(message), backlog::ToolGate::MessageThenSearch(query))
     }
 
     pub(super) fn propose_web_search(&self, query: &str, engine: &EngineSnapshot) -> String {

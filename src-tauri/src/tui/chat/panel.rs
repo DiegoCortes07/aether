@@ -263,6 +263,8 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// When the open question expires (ms), if one is open (`/status`). Reads one slot.
     fn question_expires(&self) -> Option<u64> { None }
     fn launch_selection(&self) -> Option<aether::LaunchSelection> { None }
+    fn preview_preselected_launch(&self, _id: &str) -> bool { false }
+    fn reopen_launch_selection(&self, _id: &str) -> bool { false }
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { None }
     fn choose_launch_model(&self, _id: &str, _model: &str) -> Result<aether::ChosenLaunch, String> { Err(NO_DIRECT.into()) }
     /// The profile, the model and the effort chosen together (a Gentle Shell launch): `None` keeps the request's own value, `Some("")` is none.
@@ -388,6 +390,8 @@ impl Engine for aether::Aether {
         aether::Aether::question_expires(self)
     }
     fn launch_selection(&self) -> Option<aether::LaunchSelection> { aether::Aether::launch_selection(self) }
+    fn preview_preselected_launch(&self, id: &str) -> bool { aether::Aether::preview_preselected_launch(self, id) }
+    fn reopen_launch_selection(&self, id: &str) -> bool { aether::Aether::reopen_launch_selection(self, id) }
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { aether::Aether::launch_approval(self) }
     fn choose_launch_model(&self, id: &str, model: &str) -> Result<aether::ChosenLaunch, String> { aether::Aether::choose_launch_model(self, id, model) }
     fn choose_launch_for(&self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>) -> Result<aether::ChosenLaunch, String> {
@@ -1830,6 +1834,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if let Some(engine) = &self.engine { engine.hold_launch_selection(id); }
     }
 
+    pub(in crate::tui) fn preview_preselected_launch(&self, id: &str) -> bool {
+        self.engine.as_ref().is_some_and(|engine| engine.preview_preselected_launch(id))
+    }
+
     /// The choice made in the launch picker: the model alone or, with `rest`, the effort and the profile chosen beside
     /// it (a Gentle Shell launch; an empty one is "none"). `program`: the agent of the tab it was made on, when the
     /// choice has agent tabs.
@@ -2382,6 +2390,17 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             self.answer_autonomy(text);
             return Submit::Sent;
         }
+        if !voice && images.is_empty() && text.eq_ignore_ascii_case("cambiar modelo") {
+            if let (Some(engine), Some(id)) = (self.engine.as_ref(), self.scoped_approval.as_deref()) {
+                if self.asking && engine.reopen_launch_selection(id) {
+                    self.asking = false;
+                    self.question = None;
+                    self.scoped_approval = None;
+                    self.note = Some("Elegiré el modelo antes de volver a mostrar la confirmación completa.".into());
+                    return Submit::Sent;
+                }
+            }
+        }
         // While the desktop is open, what the user says is for it, at once and also in the middle of a turn. An image and the
         // answer to a question of the chat are still the chat's.
         if images.is_empty() && !self.question_waits() && self._backend.as_ref().is_some_and(|b| b.aether.pilot_hears(text, voice)) {
@@ -2664,6 +2683,14 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             // Publish a new card only once the choice worker has joined and the picker can close.
             if self.busy() || self.scoped_approval.as_ref() == Some(&approval.id) { return false; }
             if let AetherEvent::Confirm { danger, expires_at, .. } = &approval.card {
+                if let Some(choice) = approval.superseded_choice() {
+                    if matches!(self.log.entries.back(), Some(Entry::Aether { text, is_final: true }) if text.trim() == choice) {
+                        self.log.details.entry_shift(self.log.entries.len().saturating_sub(1), false);
+                        self.log.entries.pop_back();
+                        self.log.details.replies.pop_back();
+                        self.log.details.focus = None;
+                    }
+                }
                 self.scoped_approval = Some(approval.id);
                 self.asking = true;
                 self.question = Some(Asked { step: None, danger: !danger.is_empty(), asked_at: crate::collector::now_ms(), expires_at: *expires_at });

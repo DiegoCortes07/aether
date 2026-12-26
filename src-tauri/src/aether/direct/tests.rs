@@ -71,6 +71,13 @@ impl Terminals for Host {
     }
     fn write_guarded(&self, id: &str, bytes: &[u8], _: &ExpectedOwner) -> Result<(), TermError> {
         self.log.lock().unwrap().push(format!("{id}:{}", String::from_utf8_lossy(bytes)));
+        // A successful Codex submission moves the typed line above a new empty composer.
+        if let Some(rows) = self.drawn.lock().unwrap().as_mut() {
+            if bytes == b"\r" { rows.push("›".into()); }
+            else if rows.last().is_some_and(|line| line == "›") {
+                *rows.last_mut().unwrap() = format!("› {}", String::from_utf8_lossy(bytes));
+            }
+        }
         // An agent's input shows what is typed into it.
         if bytes != b"\r" {
             self.tail.lock().unwrap().push(format!("> {}", String::from_utf8_lossy(bytes)));
@@ -513,6 +520,7 @@ fn a_message_card_says_what_it_does_and_the_text_it_sends_apart_and_carries_its_
 #[test]
 fn send_asks_writes_nothing_before_the_yes_then_writes_once_audited_and_never_calls_the_model() {
     let r = rig();
+    *r.host.drawn.lock().unwrap() = Some(vec!["›".into()]);
     let asked = r.direct("message_agent", serde_json::json!({"target": "t-a1", "text": "corre los tests"}));
     let Direct::Asked(question) = asked else { panic!("{asked:?}") };
     assert!(question.starts_with("Para esto necesito tu OK: voy a escribir en ") && question.contains("corre los tests"), "{question}");
@@ -551,6 +559,7 @@ fn observed_local_rig() -> Rig {
 #[test]
 fn authorized_local_instruction_runs_once_without_a_second_confirmation() {
     let r = observed_local_rig();
+    *r.host.drawn.lock().unwrap() = Some(vec!["›".into()]);
     let text = "Modifica el README dentro del proyecto y corre los tests";
     assert_eq!(r.direct("message_agent", serde_json::json!({"target": "a1", "text": text})),
         Direct::Answer("done: Mensaje enviado.".into()));

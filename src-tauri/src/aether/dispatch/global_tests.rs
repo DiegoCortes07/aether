@@ -66,8 +66,12 @@ impl Terminals for GlobalHost {
             return Err(err);
         }
         self.log.lock().unwrap().push(format!("{id}:{}", String::from_utf8_lossy(bytes)));
+        if let Some(rows) = self.screens.lock().unwrap().get_mut(id) {
+            // Only Enter moves the echo into history and opens a fresh composer.
+            if bytes == b"\r" { rows.push("›".into()); }
+            else { rows.push(format!("› {}", String::from_utf8_lossy(bytes))); }
+        }
         if bytes != b"\r" {
-            if let Some(rows) = self.screens.lock().unwrap().get_mut(id) { rows.push(format!("> {}", String::from_utf8_lossy(bytes))); }
             self.tails.lock().unwrap().entry(id.to_owned()).or_default().push(format!("> {}", String::from_utf8_lossy(bytes)));
         }
         Ok(())
@@ -120,7 +124,8 @@ fn rig(sessions: Vec<SessionInfo>) -> Rig {
     let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
     let store = Arc::new(EventStore::new(100));
     let assistant = Arc::new(Assistant::new(store.clone(), script.clone() as Arc<dyn Provider>, None, Limits::default()));
-    let host = Arc::new(GlobalHost { sessions: Mutex::new(sessions), ..Default::default() });
+    let screens = sessions.iter().filter(|s| s.program == "codex").map(|s| (s.id.clone(), Vec::new())).collect();
+    let host = Arc::new(GlobalHost { sessions: Mutex::new(sessions), screens: Mutex::new(screens), ..Default::default() });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();

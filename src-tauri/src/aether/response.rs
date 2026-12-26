@@ -14,7 +14,7 @@ impl Sources {
         for row in other.rows { self.push(row); }
         self.clipped |= other.clipped;
     }
-    fn push(&mut self, row: String) {
+    pub(super) fn push(&mut self, row: String) {
         if self.rows.len() < super::MAX_STEPS * 3 && !self.rows.contains(&row) { self.rows.push(row); }
     }
     /// `ok` is the existing read gate's result, NOT a string found in the file or terminal.

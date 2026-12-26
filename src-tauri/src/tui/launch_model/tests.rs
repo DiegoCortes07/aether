@@ -43,13 +43,66 @@ fn enter_the_model(state: &mut State, picker: &mut Picker, panel: &mut Panel, ae
     assert!(under.contains("por defecto"), "the effort starts on the model's default: {under}");
 }
 
-pub(crate) fn test_busy_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEvent>, entered: Receiver<()>, release: Sender<()>) {
+/// Legacy picker regression scenarios explicitly reopen the validated picker if the ordinary launch arrived as a preview.
+fn ensure_manual_picker(state: &mut State, picker: &mut Picker, panel: &mut Panel, aether: &Aether) {
+    panel.poll();
+    if picker.launch_id().is_some() { return; }
+    assert!(aether.launch_approval().is_some(), "either the picker or its preview card must be present");
+    assert_eq!(panel.submit("cambiar modelo"), crate::tui::Submit::Sent);
+    panel.poll();
+    assert!(sync_launch_picker(state, picker, panel, true), "the explicit change request reopens the validated picker");
+}
+
+/// One ordinary launch reaches a full, editable confirmation without making the user pick the already requested/default model first.
+pub(crate) fn test_safe_launch_preview(aether: Arc<Aether>, events: Receiver<AetherEvent>, request: &str, task: &str, model: &str) {
+    let mut panel = Panel::new(aether.clone(), events);
+    panel.submit(request);
+    let mut state = State::default();
+    let mut picker = Picker::default();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        panel.poll();
+        if !panel.busy() { sync_launch_picker(&mut state, &mut picker, &panel, true); }
+        if !panel.busy() && aether.launch_approval().is_some() { break; }
+        assert!(std::time::Instant::now() < deadline,
+            "launch preview timed out: busy={}, selection={:?}, approval={}, note={:?}, modal={:?}",
+            panel.busy(), panel.launch_selection(), aether.launch_approval().is_some(), panel.note(), state.modal);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    sync_launch_picker(&mut state, &mut picker, &panel, true);
+    panel.poll();
+
+    assert!(state.modal.is_none(), "the default/requested model should not open a redundant picker");
+    assert!(aether.launch_selection().is_none(), "the model choice is resolved into the visible card");
+    let approval = aether.launch_approval().expect("the full launch card waits for a separate yes");
+    let crate::aether::AetherEvent::Confirm { what, parts, danger, .. } = approval.card else { panic!("launch confirmation") };
+    assert!(danger.is_empty(), "test requires an ordinary safe launch");
+    assert!(what.contains(model) && what.contains(task), "{what}");
+    assert!(parts.iter().any(|part| part.text.contains(model)), "{parts:?}");
+    assert!(panel.asking(), "the full card is the only pending approval");
+    assert!(what.contains("cambiar modelo"), "the card exposes a way back to the validated picker");
+    let id = approval.id;
+    assert_eq!(panel.submit("cambiar modelo"), crate::tui::Submit::Sent);
+    panel.poll();
+    assert!(sync_launch_picker(&mut state, &mut picker, &panel, true), "the explicit request reopens the existing picker");
+    let reopened_id = picker.launch_id().expect("the reopened picker has its own scope").to_owned();
+    assert_ne!(reopened_id, id, "a stale approval id cannot name the reopened choice");
+    assert!(!aether.cancel_launch_selection(&id), "the stale approval scope cannot cancel the new choice");
+    panel.choose_launch(&reopened_id, None, model, None);
+    until(|| { panel.poll(); !panel.busy() });
+    assert!(aether.launch_approval().is_some(), "rechoosing a validated model returns to a full approval card");
+    assert!(!panel.asking() || panel.launch_selection().is_none());
+}
+
+pub(crate) fn test_busy_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEvent>, entered: Receiver<()>, release: Sender<()>, arm_wait: Arc<std::sync::atomic::AtomicBool>) {
     let mut panel = Panel::new(aether.clone(), events);
     panel.submit("Crea una misión con Claude sin tarea");
     until(|| { panel.poll(); !panel.busy() });
     let mut state = State::default();
     let mut picker = Picker::default();
     assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
+    ensure_manual_picker(&mut state, &mut picker, &mut panel, &aether);
+    arm_wait.store(true, std::sync::atomic::Ordering::SeqCst);
     let key = |code| event::KeyEvent::new(code, event::KeyModifiers::NONE);
     // No family has to be chosen first: Enter keeps the model under the cursor and opens its effort, and the second
     // Enter chooses both.
@@ -89,6 +142,7 @@ pub(crate) fn test_launch_picker_outlives_deadline(aether: Arc<Aether>, events: 
     let mut state = State::default();
     let mut picker = Picker::default();
     assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
+    ensure_manual_picker(&mut state, &mut picker, &mut panel, &aether);
     let id = picker.launch_id().map(str::to_owned).expect("the picker is open");
     age();
     for _ in 0..8 {
@@ -106,6 +160,7 @@ pub(crate) fn test_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEv
     let mut state = State::default();
     let mut picker = Picker::default();
     assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
+    ensure_manual_picker(&mut state, &mut picker, &mut panel, &aether);
     // The choice opens on the recommended model with every model listed: no family has to be chosen first. Its
     // families are a filter: Tab turns one on and Shift+Tab back to «todas», and neither is a choice.
     assert_eq!((picker.launch_model(), picker.group_on()), (Some("claude-opus-5-5"), Some(0)));

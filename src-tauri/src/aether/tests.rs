@@ -1491,6 +1491,12 @@ fn first_request_keeps_actor_source_permission_and_later_end_distinct() {
     assert_eq!(find("claude", "actor-ended")["latestStateEvidence"]["kind"], "SessionEnd");
     assert_eq!(find("claude", "actor-resumed")["latestStateEvidence"]["kind"], "ToolStart");
     assert_eq!(find("claude", "actor-ended")["objectiveStatus"], "sin encargo observado");
+    // A permission prompt isn't an operation; another source or actor cannot fill the gap.
+    for actor in ["actor-child", "actor-ended"] {
+        assert!(find("claude", actor)["toolEvidence"].as_str().is_some_and(|s| s.contains("No tool events captured")));
+    }
+    assert!(find("codex", "actor-child").get("toolEvidence").is_none());
+    assert!(find("claude", "actor-resumed").get("toolEvidence").is_none());
     assert!(value["agentTree"]["orchestrators"].as_array().unwrap().is_empty(), "ambiguous source ids must not be merged");
 }
 
@@ -2248,6 +2254,65 @@ fn the_model_can_investigate_with_tools_and_sees_the_results_in_the_next_step() 
     assert!(r.says().contains(&"Déjame mirar.".to_string()), "the status line is shown while it works");
     let tools: Vec<bool> = r.events.lock().unwrap().iter().filter_map(|e| if let AetherEvent::Tool { ok, .. } = e { Some(*ok) } else { None }).collect();
     assert_eq!(tools, vec![true, false]);
+}
+
+#[test]
+fn latest_project_report_keeps_the_full_catalog_and_allows_the_model_to_choose_its_sources() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"El agente informó que revisó el umbral."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let r = rig_events(seq.clone(), seq, none(), |store, cwd| {
+        let now = crate::collector::now_ms();
+        store.push(ev(Agent::Claude, "radar-1", Kind::Prompt, now, Some(cwd), Some("Revisa la documentación de Bruma.")));
+        store.push(ev(Agent::Claude, "radar-1", Kind::Message, now + 1, Some(cwd), Some("Revisé el umbral. Queda pendiente validar la lluvia negativa.")));
+        store.push(ev(Agent::Claude, "radar-1", Kind::SessionEnd, now + 2, Some(cwd), None));
+        store.push(ev(Agent::Claude, "other", Kind::Message, now + 3, Some("other"), Some("OTHER_PRIVATE_REPORT")));
+    });
+    r.memory.aether_add_root(&r.folder.to_string_lossy(), 1).unwrap();
+    r.aether.set_prefetch(true);
+    let out = r.aether.say("¿Qué hizo el último agente de este proyecto?").unwrap();
+    assert_eq!(out.reply, "El agente informó que revisó el umbral.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    for tool in ["session_list", "session_read", "agent_status", "agent_tree", "git", "read_file"] {
+        assert!(prompts[0].contains(&format!(r#""tool":"{tool}""#)), "missing {tool}");
+    }
+    assert!(!prompts[0].contains("[0.1] already read"), "the agent report is not predetermined");
+    assert!(prompts[0].contains("¿Qué hizo el último agente de este proyecto?"));
+    assert!(prompts[0].contains("goal, not a result"), "an assignment is not a recorded accomplishment");
+    assert!(prompts[0].contains("A matching diff does not establish authorship"),
+        "a prompt and a final report do not show the agent edited files");
+    assert!(prompts[0].contains("recorded write"), "a workspace diff cannot establish who made it");
+    assert!(prompts[0].contains("authorship unknown") && prompts[0].contains("changed nothing"),
+        "missing edit events cannot prove the agent made no changes either");
+    assert!(r.host.log.lock().unwrap().is_empty() && r.aether.question_expires().is_none());
+}
+
+#[test]
+fn ordered_handoff_addenda_are_one_authorized_message_not_another_delivery() {
+    let request = "cuentale esto mismo al agente de codex en aether, que incluso en un caso real (estabamos utilziando aether) y mandale exactamente el mensaje que te envie, y luego dile que utilizaste el computer user";
+    let facts = "Explica que se usó computer use para abrir https://fly.io/hackmas/";
+    let again = msg_call("Vuelve a informar que se usó el escritorio para abrir la página.");
+    let r = rig(&[&msg_call(facts), &again], none());
+    let card = r.aether.say(request).unwrap().reply;
+    assert!(card.contains("AUTORIZO PELIGRO"), "{card}");
+    assert!(r.host.log.lock().unwrap().is_empty());
+    let result = r.aether.say("AUTORIZO PELIGRO").unwrap().reply;
+    assert_eq!(r.prompts().len(), 1, "must not replan a second version: {result}");
+    assert_eq!(*r.host.log.lock().unwrap(), [format!("gs1:Objetivo: {facts}"), "gs1:\r".to_owned()]);
+    assert!(r.aether.question_expires().is_none(), "{result}");
+    assert_eq!(r.events().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count(), 1);
+}
+
+#[test]
+fn ordered_handoff_preserves_explicitly_separate_messages_and_approvals() {
+    let r = rig(&[&msg_call("Informa del cierre"), &msg_call("Recuerda la revisión")], none());
+    let first = r.aether.say("Cuéntale esto mismo al agente y luego dile que haga la revisión en otro mensaje").unwrap().reply;
+    assert!(first.contains("Informa del cierre"), "{first}");
+    let second = r.aether.say("sí").unwrap().reply;
+    assert!(second.contains("Recuerda la revisión"), "{second}");
+    assert_eq!(*r.host.log.lock().unwrap(), ["gs1:Objetivo: Informa del cierre", "gs1:\r"]);
+    r.aether.say("no").unwrap();
+    assert_eq!(r.host.log.lock().unwrap().len(), 2);
+    assert!(r.aether.question_expires().is_none());
 }
 
 #[test]
@@ -6924,7 +6989,7 @@ fn u3_named_project_disambiguates_bare_harness_topic_without_weakening_conflicts
     // code question mentioning «agy» resolves to the unique recognized folder instead of refusing all code reads.
     let only = vec![r.folder.clone()];
     let agy_no_tree = Bound { focus: thread::Focus { source: "agy".into(), session_id: "agy-self".into(), actor: None }, trees: Vec::new() };
-    let target = resolve_code_target("¿Cómo invoca AETHER al motor agy internamente?", &only, &[], &[agy_no_tree], None, None);
+    let target = resolve_code_target("¿Cómo invoca AETHER al motor agy internamente?", &only, &[], &[agy_no_tree], None, None, &[]);
     assert!(matches!(target, CodeTarget::Resolved { target: ref p, via: Via::Unique, actor: None } if p == &r.folder), "{target:?}");
 }
 
@@ -7081,12 +7146,12 @@ fn resolve_code_target_matches_natural_language_worktree_slug_and_allows_fleet_o
     let rail = PathBuf::from(r"C:\Users\diego\Aether-worktrees\riel-izquierdo-cristalino");
     let recognized = vec![main.clone(), visual.clone(), rail.clone()];
     // Natural-language phrase «pruebas visuales» resolves uniquely to «pruebas-visuales-live».
-    let got = resolve_code_target("el documento de pruebas visuales, que dice?", &recognized, &[], &[], None, None);
+    let got = resolve_code_target("el documento de pruebas visuales, que dice?", &recognized, &[], &[], None, None, &[]);
     assert_eq!(got, CodeTarget::Resolved { target: visual.clone(), via: Via::User, actor: None });
     // Fleet overview («resúmeme qué hicieron todos los agentes») overrides a prior single-worktree thread anchor (`kept`)
     // and allows read_file across recognized worktrees.
     let prior = thread::Destination { worktree: rail.clone(), label: "riel-izquierdo-cristalino".into(), actor: None };
-    let fleet = resolve_code_target("resumeme, que hicieron todos los agentes?", &recognized, &[], &[], None, Some(&prior));
+    let fleet = resolve_code_target("resumeme, que hicieron todos los agentes?", &recognized, &[], &[], None, Some(&prior), &[]);
     assert!(matches!(fleet, CodeTarget::Ambiguous { reason: "fleet_overview", .. }), "{fleet:?}");
     let turn = TurnTarget { target: fleet, recognized: recognized.clone(), roots: vec![], pointed: Default::default(), said: String::new() };
     let call = Call { tool: "read_file".into(), args: serde_json::json!({"folder": visual.to_string_lossy(), "path": "docs/aether-live-visual-proposals.md"}) };
@@ -7300,22 +7365,35 @@ fn the_reads_a_question_names_run_before_the_first_step_and_the_answer_lists_the
     assert!(!r.prompts()[0].contains("[0.1]"));
 }
 
-/// S6: a question about an agent's state whose session the turn read before its first step is answered on that step:
-/// the seeds are every source such an answer uses. A request to act on the agent keeps its steps.
 #[test]
-fn a_question_about_an_agent_s_state_with_its_session_seeded_answers_on_its_first_step() {
+fn a_detailed_agent_question_asks_for_activity_evidence_not_an_implementation_tour() {
+    let r = rig(&[r#"{"say":"Solo consta el inicio."}"#], none());
+    let question = "¿Qué hizo en detalle el último agente de Bruma, qué archivo modificó, qué probó y cuánto tardó?";
+    assert_eq!(r.aether.say(question).unwrap().reply, "Solo consta el inicio.");
+    let prompts = r.prompts();
+    assert!(prompts[0].contains(question) && prompts[0].contains(r#""tool":"session_read""#));
+    assert!(prompts[0].contains("event times") && prompts[0].contains("exit code"));
+    assert!(!prompts[0].contains(DEPTH_NOTE), "an agent's activity is not a code walkthrough");
+    assert!(r.host.log.lock().unwrap().is_empty() && r.aether.question_expires().is_none());
+}
+
+#[test]
+fn a_question_about_an_active_agent_lets_the_model_investigate_instead_of_closing_after_seeds() {
     let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([
-        r#"{"say":"Lee su sesión.","calls":[{"tool":"list_workspaces","args":{}}]}"#.to_owned(), r#"{"say":"no debe llegar"}"#.to_owned()])), prompts: Mutex::new(vec![]) });
+        r#"{"calls":[{"tool":"agent_tree","args":{"limit":6}}]}"#.to_owned(),
+        r#"{"say":"El agente tiene una auditoría asignada."}"#.to_owned()])), prompts: Mutex::new(vec![]) });
     let r = rig_events(seq.clone(), seq, none(), |store, cwd| {
         store.push(ev(Agent::Claude, "live-1", Kind::Prompt, crate::collector::now_ms(), Some(cwd), Some("Audita el módulo")));
     });
     r.aether.set_prefetch(true);
     let reply = r.aether.say("¿Qué está haciendo ahora mismo el agente activo?").unwrap().reply;
     let prompts = r.prompts();
-    assert_eq!(prompts.len(), 1, "one model call");
-    assert!(prompts[0].contains("These are all the tool steps you get"), "{}", prompts[0]);
-    assert!(prompts[0].contains("already read (the index of the agent's session)") && prompts[0].contains("already read (the latest text of the agent's session)") && prompts[0].contains("already read (the agent tree)"), "the seeds it answers from");
-    assert!(reply.starts_with("Lee su sesión."), "{reply}");
+    assert!(prompts[0].contains(r#""tool":"session_read""#) && !prompts[0].contains("These are all the tool steps you get"));
+    assert!(!prompts[0].contains("[0.1] already read"));
+    assert!(prompts[0].contains("exit code 0 or explicit passing output"), "tool success is not a passing test result");
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("[1.1] agent_tree ->"));
+    assert!(reply.starts_with("El agente tiene una auditoría asignada."), "{reply}");
 }
 
 /// S6: a broken envelope or a line of placeholders is not an answer: the step is asked once more; a second broken

@@ -26,25 +26,42 @@ fn roster() -> Rig {
 }
 
 #[test]
-fn the_model_writes_the_inventory_from_one_compact_request_without_reads() {
+fn a_status_question_can_use_the_same_guarded_read_tools_as_a_project_question() {
+    let r = roster();
+    *r.seq.replies.lock().unwrap() = [
+        r#"{"calls":[{"tool":"agent_tree","args":{"limit":6}}]}"#.to_owned(),
+        r#"{"say":"El agente de Luna espera permiso."}"#.to_owned(),
+    ].into();
+    let reply = r.aether.say("¿Qué agentes están activos y en qué proyectos?").unwrap().reply;
+    assert!(reply.starts_with("El agente de Luna espera permiso."), "{reply}");
+    let prompts = r.prompts();
+    assert!(prompts[0].contains(r#""tool":"session_read""#));
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("[1.1] agent_tree ->"));
+    assert!(r.host.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_model_can_answer_from_scoped_observations_without_extra_reads() {
     let r = roster();
     r.aether.set_prefetch(true);
-    r.aether.set_force_envelope(false);
-    r.aether.set_native_runner_for(Arc::new(|_: &str| panic!("a text-only answer needs no native tools")));
     let question = "¿Qué agentes están activos y en qué proyectos?";
     let answer = r.aether.say(question).unwrap().reply;
     assert_eq!(answer, "Mi síntesis: Luna necesita permiso.");
     let prompts = r.prompts();
     assert_eq!(prompts.len(), 1);
     let prompt = &prompts[0];
-    assert!(prompt.len() < 2_500 && prompt.contains("steps=1"), "{prompt}");
+    assert!(prompt.contains(r#""tool":"session_read""#) && prompt.contains(r#""tool":"agent_tree""#));
+    let observation = prompt.split_once("<input>").unwrap().1.split_once("</input>").unwrap().0;
+    assert!(observation.len() < 2_500);
     for fact in [question, "OpenCode", "Luna", "waiting-permission", "Codex", "Atlas", "Edit", "seconds_ago", "Claude Code"] {
         assert!(prompt.contains(fact), "{fact}: {prompt}");
     }
     assert!(prompt.contains(r#""project":null"#) && prompt.contains("not a duration"), "{prompt}");
-    for excluded in ["Ancient", "Future", "Over", "Hidden", "Child", "PRIVATE_", "C:/demo", "session_read", "agent_tree", r#""omitted":0"#] {
-        assert!(!prompt.contains(excluded), "{prompt}");
+    for excluded in ["Ancient", "Future", "Over", "Hidden", "Child", "PRIVATE_", "C:/demo", r#""omitted":0"#] {
+        assert!(!observation.contains(excluded), "{observation}");
     }
+    assert!(!prompt.contains("PRIVATE_") && !prompt.contains("C:/demo"));
     assert_eq!(r.says(), [answer.clone()]);
     assert_eq!(r.aether.history().last().unwrap().text, answer);
     let timing = r.aether.latency().unwrap();
@@ -142,7 +159,7 @@ fn only_a_fresh_host_snapshot_is_sufficient_for_compact_terminal_synthesis() {
     assert_eq!(r.aether.say(question).unwrap().reply, "El modelo ve una terminal.");
     let prompt = &r.prompts()[0];
     assert!(prompt.contains("t-gs1") && prompt.contains("gentle-shell") && prompt.contains("Aether"), "{prompt}");
-    assert!(!prompt.contains("t-hidden") && prompt.len() < 2_500 && r.host.tail_calls().is_empty());
+    assert!(!prompt.contains("t-hidden") && prompt.contains(r#""tool":"terminal_agents""#) && r.host.tail_calls().is_empty());
     data.host_failed = true;
     r.aether.snapshot.set_for_test(data.clone());
     assert_eq!(r.aether.say(question).unwrap().reply, "full turn");
@@ -190,12 +207,10 @@ fn missing_evidence_modifiers_actions_and_scoped_questions_keep_the_full_turn() 
 
 #[test]
 fn an_inventory_never_dispatches_a_model_action_or_substitutes_a_local_answer() {
-    let r = rig(&[r#"{"say":"Done","calls":[{"tool":"session_read","args":{}}]}"#, r#"{"say":""}"#], none());
+    let r = rig(&[r#"{"say":"Done","calls":[{"tool":"stop_agent","args":{"target":"t-gs1"}}]}"#], none());
     let before = serde_json::to_value(r.memory.settings()).unwrap();
-    for _ in 0..2 {
-        assert!(r.aether.say("que agentes estan activos y en que proyectos").is_err());
-    }
-    assert_eq!(r.prompts().len(), 2);
+    assert!(r.aether.say("que agentes estan activos y en que proyectos").is_err());
+    assert_eq!(r.prompts().len(), 1);
     assert_eq!(before, serde_json::to_value(r.memory.settings()).unwrap());
     assert!(r.host.log.lock().unwrap().is_empty());
     assert!(r.says().is_empty() && r.host.tail_calls().is_empty());

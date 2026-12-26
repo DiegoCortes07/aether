@@ -534,7 +534,11 @@ impl mcp_rpc::ToolHost for TurnTools {
         self.listed_plan.store(plan, Ordering::SeqCst);
         let window = self.window.as_ref().filter(|_| self.delegation_only.is_none());
         let desktop = if self.delegation_only.is_none() { self.aether.pilot_tools() } else { Vec::new() };
-        Self::catalog(plan, &self.extra_catalogs, window, self.research.is_some(), desktop)
+        let mut tools = Self::catalog(plan, &self.extra_catalogs, window, self.research.is_some(), desktop);
+        if matches!(self.gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) {
+            tools.retain(|tool| tool["name"].as_str().is_some_and(|name| self.gate.advertises(name)));
+        }
+        tools
     }
 
     fn take_list_changed(&self) -> bool {
@@ -617,6 +621,9 @@ impl TurnTools {
     }
 
     fn dispatch(&self, name: &str, args: Value, before: usize) -> (String, bool) {
+        if matches!(self.gate, backlog::OwnedToolGate::LocalSources(_)) && !self.gate.advertises(name) {
+            return ("refused: Solo se permiten lecturas de las fuentes solicitadas.".into(), true);
+        }
         match name {
             research::INTENT => return self.research_intent(before == 0),
             OFFER_OPTIONS => return self.offer_options(&args),
@@ -788,7 +795,8 @@ impl Aether {
         let host = Arc::new(TurnTools {
             draft: input.draft.clone(),
             idle: idle_timeout.into(),
-            window: self.computer_access(input.engine, input.model.unwrap_or_default()),
+            window: if matches!(input.gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) { None }
+                else { self.computer_access(input.engine, input.model.unwrap_or_default()) },
             ticket: binding.as_ref().map(|chat| chat.lease.ticket.clone()),
             aether: engine,
             user: input.user.to_owned(),
@@ -979,7 +987,9 @@ impl Aether {
                 let remaining = plan.after_ask_declared(&asked.call, &later, &declared);
                 let unrun = std::mem::take(&mut *host.unrun.lock().unwrap_or_else(|e| e.into_inner()));
                 let is_pair_gate = matches!(input.gate, backlog::OwnedToolGate::PairRecover(_) | backlog::OwnedToolGate::PairNoMoreLaunches);
-                self.keep_backlog(if missing_agent.is_some() {
+                self.keep_backlog(if let backlog::OwnedToolGate::MessageThenSearch(query) = &input.gate {
+                    backlog::Backlog::after_message(&asked.call, query)
+                } else if missing_agent.is_some() {
                     None
                 } else {
                     backlog::Backlog::behind(input.user, input.profile, &asked.call, &later, &unrun, &remaining, true).map(|b| {
@@ -1454,6 +1464,7 @@ impl Aether {
         let (mut omitted, mut shortened) = (t.omitted, t.shortened);
         let mut remaining_steps = t.remaining_steps.to_vec();
         let mut continuing = t.continuing;
+        let scoped = matches!(t.gate, backlog::ToolGate::Observations(_) | backlog::ToolGate::LocalSources(_));
         let mut gate = t.gate.to_owned();
         let mut sources = std::mem::take(t.sources);
         let mut prior_committed: Vec<String> = Vec::new();
@@ -1475,7 +1486,8 @@ impl Aether {
             // The images in words for a model that does not see them: inside the budget, like everything else it reads.
             let seen = if sees || attached.is_empty() { String::new() } else { format!("\n{}\n", t.engine.image_text(native.id)) };
             let max_turns = if attempt > 0 { backlog::CONTINUE_STEPS as u32 } else { (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS) };
-            let window = self.computer_access(native.id, &native.model);
+            let window = if matches!(gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) { None }
+                else { self.computer_access(native.id, &native.model) };
             let read_only = gate.is_read_only_only() || self.plan.load(Ordering::SeqCst);
             let catalog = TurnTools::catalog(read_only, &catalogs, window.as_ref(), attempt == 0 && research.is_some(), self.pilot_tools());
             let has_image_guide = !image_guide.is_empty();
@@ -1486,7 +1498,7 @@ impl Aether {
             let header = context::turn_header(native.id, &native.model, limit, IDLE_TIMEOUT, max_turns as usize, 1);
             let recovery = if reduced_history.is_some() { context::RECOVERY } else { "" };
             let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}{recovery}{header}{active}", t.cut);
-            let mut binding = if window.is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }
+            let mut binding = if scoped || window.is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }
                 else { self.chat_binding(native.id, &native.model, t.profile) };
             let local = reduced_history.as_deref().unwrap_or(t.history);
             let attached = if reduced_history.is_some() {
@@ -1495,7 +1507,7 @@ impl Aether {
             let history = binding.as_ref().map_or(std::borrow::Cow::Borrowed(local), |chat| chat.history_with_delta(local));
             let history = history.as_ref();
             let mut typed = None;
-            if reduced_history.is_none() && binding.is_none() && native.runner.accepts_history(native.effort.as_deref()) {
+            if !scoped && reduced_history.is_none() && binding.is_none() && native.runner.accepts_history(native.effort.as_deref()) {
                 if let Some(mut projection) = self.thread.portable.api_history(history, budget, t.user_limit, t.guests, if sees { attached } else { &[] }) {
                     // A failed fit must not mutate the normal fallback's tool results.
                     let (mut trial, mut om, mut sh) = (results.clone(), omitted, shortened);

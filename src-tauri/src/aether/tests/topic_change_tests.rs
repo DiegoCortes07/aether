@@ -33,7 +33,69 @@ impl Topic {
 
 fn resolve(user: &str, recognized: &[PathBuf], kept: Option<&Path>) -> CodeTarget {
     let kept = kept.map(|p| thread::Destination { worktree: p.to_path_buf(), label: label(p), actor: None });
-    resolve_code_target(user, recognized, &[], &[], None, kept.as_ref())
+    resolve_code_target(user, recognized, &[], &[], None, kept.as_ref(), &[])
+}
+
+fn resolve_with_active_root(user: &str, recognized: &[PathBuf], active: &[PathBuf], bounds: &[Bound], kept: Option<&Path>) -> CodeTarget {
+    let kept = kept.map(|p| thread::Destination { worktree: p.to_path_buf(), label: label(p), actor: None });
+    resolve_code_target(user, recognized, &[], bounds, None, kept.as_ref(), active)
+}
+
+fn resolve_with_aliases(user: &str, recognized: &[PathBuf], aliases: &[(String, PathBuf)], active: &[PathBuf]) -> CodeTarget {
+    resolve_code_target(user, recognized, aliases, &[], None, None, active)
+}
+
+#[test]
+fn homonymous_projects_prefer_the_kept_destination_then_one_saved_active_root() {
+    let active = PathBuf::from("projects/activo/Bruma");
+    let observed = PathBuf::from("projects/archivo/Bruma");
+    let recognized = [active.clone(), observed.clone()];
+    let selected = |target: &PathBuf| CodeTarget::Resolved { target: target.clone(), via: Via::User, actor: None };
+
+    assert_eq!(resolve_with_active_root("¿Qué hace Bruma?", &recognized, std::slice::from_ref(&active), &[], None), selected(&active));
+    assert_eq!(resolve_with_active_root("¿Qué hace Bruma?", &recognized, std::slice::from_ref(&active), &[], Some(&observed)), selected(&observed));
+    assert!(matches!(resolve_with_active_root("¿Qué hace Bruma?", &recognized, &[], &[], None),
+        CodeTarget::Ambiguous { reason: "multiple_matches", .. }), "without a verified preference, ask: {:?}", resolve_with_active_root("¿Qué hace Bruma?", &recognized, &[], &[], None));
+    assert!(matches!(resolve_with_active_root("¿Qué hace Bruma?", &recognized, &recognized, &[], None),
+        CodeTarget::Ambiguous { reason: "multiple_matches", .. }), "multiple active roots are not a preference");
+    assert_eq!(resolve_with_active_root("¿Qué hace Bruma?", &recognized, &[active.clone(), active.clone()], &[], None), selected(&active),
+        "duplicate spellings of the same saved root are one candidate");
+}
+
+#[test]
+fn current_repository_reference_uses_only_one_active_saved_project_and_never_overrides_explicit_target_or_actor() {
+    let active = PathBuf::from("projects/activo/Bruma");
+    let observed = PathBuf::from("projects/archivo/Bruma");
+    let other = PathBuf::from("projects/otro/Aether");
+    let recognized = [active.clone(), observed.clone(), other.clone()];
+    let selected = |target: &PathBuf| CodeTarget::Resolved { target: target.clone(), via: Via::User, actor: None };
+
+    assert_eq!(resolve_with_active_root("¿Qué hace este repositorio?", &recognized, std::slice::from_ref(&active), &[], None), selected(&active));
+    assert!(matches!(resolve_with_active_root("¿Qué hace este reporte?", &recognized, std::slice::from_ref(&active), &[], None),
+        CodeTarget::Ambiguous { reason: "missing_target", .. }), "a loose substring is not a deictic reference");
+    assert!(matches!(resolve_with_active_root("¿Qué hace este repositorio?", &recognized, &[], &[], None),
+        CodeTarget::Ambiguous { reason: "missing_target", .. }), "no active project means no inferred target");
+    assert!(matches!(resolve_with_active_root("¿Qué hace este repositorio?", &recognized, &[active.clone(), other.clone()], &[], None),
+        CodeTarget::Ambiguous { reason: "missing_target", .. }), "multiple active projects stay ambiguous");
+
+    let explicit_path = format!("¿Qué hace {}?", observed.display());
+    assert_eq!(resolve_with_active_root(&explicit_path, &recognized, std::slice::from_ref(&active), &[], None), selected(&observed));
+    assert!(matches!(resolve_with_active_root("¿Qué hace Bruma y Aether?", &recognized, std::slice::from_ref(&active), &[], None),
+        CodeTarget::Ambiguous { reason: "multiple_matches", .. }), "different explicit names stay a real conflict");
+    assert!(matches!(resolve_with_active_root("Compara las dos carpetas Bruma", &recognized, std::slice::from_ref(&active), &[], None),
+        CodeTarget::Ambiguous { reason: "multiple_matches", .. }), "a request to compare both homonyms stays multi-target");
+    assert!(matches!(resolve_with_aliases("¿Qué hace Bruma, en la tarea archivo-verificado?", &recognized,
+        &[("archivo-verificado".into(), active.clone())], std::slice::from_ref(&active)),
+        CodeTarget::Ambiguous { reason: "multiple_matches", .. }), "an explicit alias is not hidden by the active-root preference");
+
+    let actor = Bound {
+        focus: thread::Focus { source: "opencode".into(), session_id: "opencode-session-8".into(), actor: None },
+        trees: vec![observed.clone()],
+    };
+    assert_eq!(resolve_with_active_root("¿Qué está haciendo OpenCode en Bruma?", &recognized, std::slice::from_ref(&active), &[actor], None),
+        CodeTarget::Resolved { target: observed, via: Via::Actor,
+            actor: Some(thread::Focus { source: "opencode".into(), session_id: "opencode-session-8".into(), actor: None }) },
+        "a named actor is stronger than an active-root preference");
 }
 
 #[test]

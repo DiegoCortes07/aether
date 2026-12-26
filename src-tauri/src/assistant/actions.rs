@@ -681,7 +681,7 @@ impl Registry {
                     let result = run(&plan, term, auto.waiting, echo::Pace::of_run());
                     let ok = result.is_ok();
                     let _ = memory.audit_update_status(&record.id, if ok { "auto_ok" } else { "auto_failed" });
-                    let (message, spawned) = match result { Ok(d) => (d.message, d.spawned), Err(m) => (m, None) };
+                    let (message, spawned) = match result { Ok(d) => (d.message, d.spawned), Err(message) => (message, None) };
                     return Ok(Issued::Auto(AutoAction { proposal, target_label, status: if ok { "ok" } else { "failed" }, message, at: now, spawned }));
                 }
             }
@@ -845,12 +845,12 @@ impl Registry {
         };
         let audit = entry(&stored.proposal, &stored.audit_target, now, true, "pending");
         memory.audit_insert(&audit).map_err(|_| AssistantError::new("audit_unavailable", "No se pudo escribir el registro de auditoría; no se ejecutó nada."))?;
-        let result = run(&stored.plan, term, waiting, echo::Pace::of_run());
+        let result = run_detailed(&stored.plan, term, waiting, echo::Pace::of_run());
         let status = match &result { Ok(_) => "ok", Err(_) => "failed" };
         let _ = memory.audit_update_status(&audit.id, status);
         match result {
             Ok(d) => Ok(ActionOutcome { status: "ok", message: d.message, spawned: d.spawned }),
-            Err(why) => Err(AssistantError::new("action_failed", why)),
+            Err(why) => Err(AssistantError::new(why.code, why.message)),
         }
     }
 
@@ -891,12 +891,12 @@ impl Registry {
         let audit_target = format!("{} | {} | host={} owner={}", proposal.target_session, target_label, target.hosted_id, owner.session_id);
         let audit = entry(&proposal, &audit_target, now, true, "pending");
         memory.audit_insert(&audit).map_err(|_| AssistantError::new("audit_unavailable", "No se pudo escribir el registro de auditoría; no se ejecutó nada."))?;
-        let result = run(&plan, term, waiting, echo::Pace::of_run());
+        let result = run_detailed(&plan, term, waiting, echo::Pace::of_run());
         let status = match &result { Ok(_) => "ok", Err(_) => "failed" };
         let _ = memory.audit_update_status(&audit.id, status);
         match result {
             Ok(d) => Ok(ActionOutcome { status: "ok", message: d.message, spawned: d.spawned }),
-            Err(why) => Err(AssistantError::new("action_failed", why)),
+            Err(why) => Err(AssistantError::new(why.code, why.message)),
         }
     }
 
@@ -967,13 +967,73 @@ fn release_shared(hosted_id: &str) {
 /// What a run produced: the words for the user and, for a start, the new terminal.
 struct Done { message: String, spawned: Option<String> }
 
+struct RunError { code: &'static str, message: String }
+
+impl From<String> for RunError {
+    fn from(message: String) -> Self { Self { code: "action_failed", message } }
+}
+
+impl From<&str> for RunError {
+    fn from(message: &str) -> Self { Self { code: "action_failed", message: message.to_owned() } }
+}
+
+impl RunError {
+    fn delivery_unconfirmed(message: &str) -> Self { Self { code: "delivery_unconfirmed", message: message.to_owned() } }
+}
+
 /// `launch` for a start in `cwd`: the shared Cargo directory is only for a worktree that has one.
 fn for_folder(launch: &LaunchOptions, cwd: &str) -> LaunchOptions {
     let shared = launch.shared_cargo_target && crate::terminal::worktree_target::for_checkout(std::path::Path::new(cwd)).is_some();
     LaunchOptions { shared_cargo_target: shared, ..launch.clone() }
 }
 
+/// A Codex prompt is confirmed only when new transcript rows carry the text above the last composer, and that composer
+/// has returned to its exact pre-type placeholder or is empty. The same text still under `›` is only an echo.
+fn codex_receipt(term: &dyn Terminals, hosted: &str, before: &[String], text: &str, poll: std::time::Duration) -> bool {
+    let placeholders: Vec<&str> = before.iter().map(|row| row.trim()).filter(|row| {
+        row.starts_with("\u{203a}") && (row.contains("type, or / for commands") || row.contains("Ask Codex to do anything"))
+    }).collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        if let Ok(rows) = term.screen(hosted) {
+            let composer = rows.iter().enumerate().rev().find_map(|(i, row)| {
+                let line = row.trim().trim_matches('│').trim();
+                let has_footer = rows[i + 1..].iter().take(4).any(|tail| tail.trim().starts_with("? for shortcuts"));
+                (line == "\u{203a}" || (line.starts_with("\u{203a} ") && has_footer)).then_some(i)
+            });
+            if let Some(composer) = composer {
+                let line = rows[composer].trim().trim_matches('│').trim();
+                let placeholder_restored = placeholders.contains(&line);
+                let empty_composer = line == "\u{203a}";
+                let transcript = &rows[..composer];
+                let new_text_above = echo::task_rows(before, transcript, text).into_iter().any(|is_task| is_task);
+                let task_stays_in_composer = echo::screen_shows(before, &rows[composer..], text);
+                if (placeholder_restored || empty_composer) && new_text_above && !task_stays_in_composer { return true; }
+            }
+        }
+        if std::time::Instant::now() >= deadline { return false; }
+        std::thread::sleep(poll);
+    }
+}
+
+/// Codex's input can be visible only in the rendered screen while its transcript tail is stale or unreadable.
+fn codex_settled(term: &dyn Terminals, hosted: &str, before: &[String], drawn_before: Option<&[String]>, text: &str, pace: echo::Pace) -> bool {
+    let typed = std::time::Instant::now();
+    let mut shown = false;
+    while !shown && typed.elapsed() < pace.echo {
+        std::thread::sleep(pace.poll);
+        shown = term.tail(hosted, crate::terminal::protocol::MAX_TAIL_LINES).is_ok_and(|now| echo::echoed(before, &now, text))
+            || drawn_before.is_some_and(|old| term.screen(hosted).is_ok_and(|rows| echo::screen_shows(old, &rows, text)));
+    }
+    std::thread::sleep(pace.settle);
+    shown
+}
+
 fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: echo::Pace) -> Result<Done, String> {
+    run_detailed(plan, term, waiting, pace).map_err(|e| e.message)
+}
+
+fn run_detailed(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: echo::Pace) -> Result<Done, RunError> {
     let said = |m: &str| Done { message: m.to_owned(), spawned: None };
     match plan {
         Plan::Write { hosted_id, owner, text } => {
@@ -982,6 +1042,8 @@ fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: echo::Pace) 
             if current.as_ref().and_then(|t| t.owner.as_ref()) != Some(owner) {
                 return Err("La terminal ya no pertenece a ese agente o terminó; no se envió nada".into());
             }
+            let codex = current.as_ref().is_some_and(|t| t.program == "codex");
+            let codex_before = codex.then(|| term.screen(hosted_id).ok()).flatten();
             let before = echo::screen(term, hosted_id);
             term.write_guarded(hosted_id, text.as_bytes(), owner).map_err(|e| match e.code.as_str() {
                 // Nothing was typed: the Gentle Shell profile this terminal was launched with is not confirmed.
@@ -989,9 +1051,16 @@ fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: echo::Pace) 
                 _ => "El agente ya no acepta el mensaje; no se envió".to_owned(),
             })?;
             // Enter in the same burst as the text is read as a line of a paste and sends nothing: it waits for the
-            // input to show the text. It follows either way, as it always did.
-            echo::settled(term, hosted_id, &before, text, pace);
+            // input to show the text. Codex also needs its input echo before its one Enter.
+            let echoed = if codex { codex_settled(term, hosted_id, &before, codex_before.as_deref(), text, pace) }
+                else { echo::settled(term, hosted_id, &before, text, pace) };
+            if codex && !echoed {
+                return Err(RunError::delivery_unconfirmed("No pude confirmar el envío a Codex; el texto pudo quedar en el compositor y no lo reenviaré."));
+            }
             term.write_guarded(hosted_id, b"\r", owner).map_err(|_| "El mensaje se escribió pero no se pudo enviar con Enter".to_owned())?;
+            if codex && !codex_before.as_ref().is_some_and(|old| codex_receipt(term, hosted_id, old, text, pace.poll)) {
+                return Err(RunError::delivery_unconfirmed("Envié Enter a Codex una sola vez, pero no pude confirmar que recibiera el mensaje; no lo reenviaré."));
+            }
             Ok(said("Mensaje enviado."))
         }
         Plan::Kill { hosted_id, owner } => {
@@ -1018,7 +1087,7 @@ fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: echo::Pace) 
             if !std::path::Path::new(cwd).is_dir() { return Err("La carpeta de la sesión ya no está disponible; no se reanudó nada".into()); }
             // It may have been opened elsewhere since the question was asked.
             let list = term.list().map_err(|_| "No se pudo consultar las terminales de Radar; no se reanudó nada".to_owned())?;
-            if let Some(why) = resume_refusal(&list, session, lock) { return Err(why); }
+            if let Some(why) = resume_refusal(&list, session, lock) { return Err(why.into()); }
             let (id, degraded) = launch::start_saved(term, program, cwd, title, &for_folder(launch, cwd), session)?;
             let message = format!("Sesión reanudada en la terminal t-{id}, con su conversación.");
             Ok(Done { message: if degraded { format!("{message} {}", launch::WITHOUT_SHARED_CARGO) } else { message }, spawned: Some(id) })

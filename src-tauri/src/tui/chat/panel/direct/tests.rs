@@ -48,6 +48,16 @@ impl Terminals for Host {
     }
     fn kill(&self, id: &str) -> Result<(), TermError> { self.log.lock().unwrap().push(format!("kill {id}")); Ok(()) }
     fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(vec!["compilando".into(), "listo".into()]) }
+    fn screen(&self, id: &str) -> Result<Vec<String>, TermError> {
+        // Render the targeted Codex input. Only a submitted message is above the composer.
+        let mut rows = vec!["›".to_owned()];
+        let prefix = format!("{id}:");
+        for input in self.log.lock().unwrap().iter().filter_map(|line| line.strip_prefix(&prefix)) {
+            if input == "\r" { rows.push("›".into()); }
+            else { rows.last_mut().unwrap().push_str(&format!(" {input}")); }
+        }
+        Ok(rows)
+    }
     fn spawn(&self, program: &str, cwd: &str, _: &str) -> Result<String, TermError> {
         self.log.lock().unwrap().push(format!("spawn {program} {cwd}"));
         Ok("n1".into())

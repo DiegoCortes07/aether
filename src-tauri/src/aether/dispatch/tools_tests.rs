@@ -275,6 +275,32 @@ fn launch_selection_requires_choice_and_then_a_separate_approval() {
     assert!(r.host.log.lock().unwrap().is_empty());
 }
 
+#[test]
+fn a_safe_explicit_mission_model_is_one_tui_confirmation_and_can_still_be_changed() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });
+    r.aether.enable_launch_selection();
+    *r.host.listed_program.lock().unwrap() = Some("opencode");
+    let model = "opencode-go/deepseek-v4.1-flash";
+    *r.aether.launch_fixture.lock().unwrap() = Some(vec![crate::terminal::launch_models::Choice { id: model.into(), efforts: None }]);
+    let task = "Lee el README y dime en una frase quién valida los sensores";
+    r.model(&[call("dispatch_mission", serde_json::json!({
+        "repo": r.repo(), "program": "opencode", "model": model, "slug": "sensors", "instruction": {"objective": task},
+    })), DONE.into()]);
+    let request = format!("Lanza un agente de OpenCode con el modelo {model} en este repositorio, en una rama aislada, para que {task}. Solo lectura: no cambies archivos.");
+    crate::tui::test_safe_launch_preview(r.aether.clone(), rx, &request, task, model);
+    assert!(r.host.spawned.lock().unwrap().is_empty(), "the preview cannot spawn an agent");
+    assert!(!r.t.root.join("proj-worktrees").exists(), "the preview cannot create an isolated worktree");
+    assert!(r.host.launches.lock().unwrap().is_empty(), "no launch before the one confirmation");
+
+    // The task itself, model and consequences are shown on the card before this is the only approval.
+    r.model(&[DONE.into()]);
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert!(r.t.root.join("proj-worktrees").exists());
+    assert_eq!(r.host.launches.lock().unwrap().len(), 1);
+    assert!(r.host.launches.lock().unwrap()[0].ends_with(&format!("Some(\"{model}\")/None/None")));
+}
+
 // Live test of 2026-12-25: «sí» to the choice of model was answered with the same sentence, for ever, wherever the chooser is
 // not on screen. A typed yes takes what it has marked and goes on to the card, which still asks; a spoken one never does.
 #[test]
@@ -402,16 +428,18 @@ fn launch_handoff_esc_after_poll_while_choose_worker_is_busy() {
     let (entered_tx, entered) = std::sync::mpsc::channel();
     let (release, release_rx) = std::sync::mpsc::channel();
     let release_rx = Mutex::new(release_rx);
+    let arm_wait = Arc::new(AtomicBool::new(false));
+    let sink_armed = arm_wait.clone();
     let r = rig_with_sink(false, move |event| {
         let _ = tx.send(event.clone());
-        if matches!(event, AetherEvent::State { state: "esperando" }) {
+        if sink_armed.load(Ordering::SeqCst) && matches!(event, AetherEvent::State { state: "esperando" }) {
             entered_tx.send(()).unwrap();
             let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
         }
     });
     r.aether.enable_launch_selection();
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "model": "opus", "no_task": true})), DONE.into()]);
-    crate::tui::test_busy_launch_handoff(r.aether.clone(), rx, entered, release);
+    crate::tui::test_busy_launch_handoff(r.aether.clone(), rx, entered, release, arm_wait);
     // The «sí» was queued before any question was on screen: it is discarded (S5), so it neither approves the launch
     // nor reaches the model as a loose message, whose scripted next reply is still unread.
     assert_eq!(r.says().last().map(String::as_str), Some("Elige el modelo y el esfuerzo del agente antes de confirmar su inicio."));
@@ -2068,6 +2096,12 @@ fn hosted_agent_without_telemetry_is_addressable_but_cannot_bypass_owner_guard()
 #[test]
 fn native_host_owned_agent_receives_chat_message_without_feed_after_confirmation() {
     let r = rig();
+    *r.host.screen.lock().unwrap() = Some(vec!["›".into()]);
+    *r.host.on_write.lock().unwrap() = Some(Box::new(|host, bytes| {
+        let mut screen = host.screen.lock().unwrap();
+        if bytes == b"\r" { screen.as_mut().unwrap().push("›".into()); }
+        else { *screen = Some(vec![format!("› {}", String::from_utf8_lossy(bytes))]); }
+    }));
     let session = SessionInfo { id: "native".into(), program: "codex".into(), title: "task".into(),
         cwd: r.repo(), linked_session_id: None, started_ms: 1, alive: true, exit_code: None,
         idle_ms: None, agents: vec![crate::terminal::protocol::native_launch_run("native", "codex", &r.repo(), 1).unwrap()] };

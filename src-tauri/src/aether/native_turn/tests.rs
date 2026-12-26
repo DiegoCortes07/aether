@@ -673,6 +673,62 @@ fn engine_feedback_call_based_runners_show_the_effective_bound_even_on_a_continu
 }
 
 #[test]
+fn native_natural_chat_keeps_the_same_tool_choices_for_greetings_and_project_reads() {
+    let (r, _) = saved_chat();
+    r.aether.set_prefetch(true);
+    let folder = r.folder();
+    std::fs::write(r.folder.join("README.md"), format!("# Bruma\n{}FOUND_BEYOND_FIRST_24\n", "detail\n".repeat(60))).unwrap();
+    let names = Arc::new(Mutex::new(vec![]));
+    let listed = names.clone();
+    let social = Arc::new(Fake::new(move |mcp, _, _| {
+        *listed.lock().unwrap() = mcp.names();
+        answer("Hola desde el modelo.")
+    }));
+    r.aether.set_native_runner_for(every_id(&social));
+    assert_eq!(r.aether.say("hola").unwrap().reply, "Hola desde el modelo.");
+    assert!(social.seen().prompt.contains("hola"));
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::ToolStart { .. })));
+
+    let reader = Arc::new(Fake::new(move |mcp, _, _| {
+        let tools = mcp.names();
+        for name in ["list_projects", "agent_tree", "agent_status", "terminal_agents", "git_status", "git", "session_list", "session_read", "search", "read_file", "message_agent"] {
+            assert!(tools.iter().any(|t| t == name) && names.lock().unwrap().iter().any(|t| t == name), "missing {name}");
+        }
+        let (body, error) = mcp.call("read_file", json!({"folder":folder,"path":"README.md"}));
+        assert!(!error && body.contains("FOUND_BEYOND_FIRST_24"), "{body}");
+        answer("Encontré el dato en la documentación.")
+    }));
+    r.aether.set_native_runner_for(every_id(&reader));
+    let text = r.aether.say("¿Qué hace este repositorio?").unwrap().reply;
+    assert!(text.starts_with("Encontré el dato") && text.contains("Lectura de archivos"), "{text}");
+    assert!(!reader.seen().prompt.contains("FOUND_BEYOND_FIRST_24"));
+    assert_eq!(r.events().iter().filter(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "read_file")).count(), 1);
+}
+
+#[test]
+fn explicit_source_pages_keep_the_same_scope_in_the_native_catalog_and_dispatch() {
+    let (r, _) = saved_chat();
+    let folder = r.folder();
+    std::fs::write(r.folder.join("notes.md"), format!("{}VERIFIED_LATE\n", "EARLY_PAGE\n".repeat(220))).unwrap();
+    std::fs::write(r.folder.join("other.md"), "UNREQUESTED_SOURCE").unwrap();
+    let reader = Arc::new(Fake::new(move |mcp, _, _| {
+        assert_eq!(mcp.names(), ["read_file"]);
+        let range = |path| json!({"folder":folder, "path":path, "startLine":221, "endLine":221});
+        let (page, error) = mcp.call("read_file", range("notes.md"));
+        assert!(!error && page.contains("VERIFIED_LATE"), "{page}");
+        let (other, error) = mcp.call("read_file", json!({"folder":folder, "path":"other.md", "startLine":1, "endLine":1}));
+        assert!(error && !other.contains("UNREQUESTED_SOURCE"));
+        assert!(mcp.call("start_agent", json!({"folder":folder, "program":"claude", "task":"other"})).1);
+        answer("Leí el acuerdo.")
+    }));
+    r.aether.set_native_runner_for(every_id(&reader));
+    let reply = r.aether.say("¿Qué contiene el archivo notes.md después de la línea 220?").unwrap().reply;
+    assert!(reply.starts_with("Leí el acuerdo.") && reply.contains("Lectura de archivos"), "{reply}");
+    assert!(!reader.seen().prompt.contains("EARLY_PAGE"));
+    assert_eq!(cards(&r), 0);
+}
+
+#[test]
 fn a_native_turn_reads_through_the_bridge_and_answers_with_the_sources_footer() {
     let r = rig(true);
     let folder = r.folder();
