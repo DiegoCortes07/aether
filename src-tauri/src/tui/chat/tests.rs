@@ -1735,7 +1735,7 @@ fn chosen(effort: Option<&str>, profile: Option<&str>, task: &str) -> crate::aet
 }
 
 #[test]
-fn the_launch_choice_is_a_card_with_a_row_per_fact_the_model_lit_and_the_confirmation_still_to_come() {
+fn the_launch_choice_is_a_card_with_a_row_per_fact_the_model_lit_and_nothing_asked() {
     let mut log = Log::default();
     log.push(Entry::Choice(chosen(Some("high"), Some("solo-gemini"), "rediseñar el popup de recomendación")));
     for width in [60, 100, 160] {
@@ -1747,7 +1747,8 @@ fn the_launch_choice_is_a_card_with_a_row_per_fact_the_model_lit_and_the_confirm
         assert!(at("Agente   Gentle Shell") < at("Modelo   antigravity/gemini-4-neon · alto"), "{text}");
         assert!(at("Modelo   ") < at("Perfil   solo-gemini") && at("Perfil   ") < at("Para qué «rediseñar el popup de recomendación»"), "{text}");
         assert!(!text.contains("Tarea"), "a task that is its purpose is said once: {text}");
-        assert!(rows[at("╰ Falta confirmar el inicio ")].trim_end().ends_with('╯'), "{text}");
+        // Choosing was the confirmation: the card closes with a plain edge and asks for nothing.
+        assert!(rows[at("╰─")].trim_end().ends_with("─╯") && !text.contains("confirmar"), "{text}");
         // A frame: every row of the card is as wide as its edges.
         let card: Vec<&String> = rows.iter().skip(at("╭")).take(6).collect();
         let widths: Vec<usize> = card.iter().map(|r| r.trim_end().chars().count()).collect();
@@ -2538,8 +2539,8 @@ fn a_launch_card_folds_what_it_hands_the_agent_into_one_row_and_opens_it_whole()
     assert_eq!(plain(&rows(&log, 90, 200)), folded, "and it closes again");
 }
 
-/// chat-mejoras S7: the box of a start chosen in the picker is not drawn beside the card that confirms that start, which
-/// says the same; alone, or beside any other card, it is.
+/// chat-mejoras S7: the box of a start chosen in the picker is not drawn over the card that confirms that start, which
+/// says the same; alone, after a card or beside any other one, it is.
 #[test]
 fn the_choice_of_a_start_is_not_drawn_beside_the_card_that_confirms_it() {
     let mut log = Log::default();
@@ -2551,11 +2552,12 @@ fn the_choice_of_a_start_is_not_drawn_beside_the_card_that_confirms_it() {
     let all = both.join("\n");
     assert!(!all.contains("Elección de inicio") && !all.contains("Falta confirmar") && !all.contains('╭'), "{all}");
     assert!(both[0].contains("◆ Lanzar un agente"), "no blank row is left where the box was: {all}");
-    // The card first and the choice after it: the same.
+    // Chosen again after a card («cambiar modelo»), it starts with no other card: the box says what was chosen last.
     let mut log = Log::default();
     log.apply(&launch_card(&[]));
     log.push(Entry::Choice(chosen(Some("high"), None, "mejorar el chat")));
-    assert_eq!(plain(&rows(&log, 100, 200)), both);
+    let again = plain(&rows(&log, 100, 200)).join("\n");
+    assert!(again.find("◆ Lanzar un agente").unwrap() < again.find("╭ Elección de inicio ").unwrap(), "{again}");
     // A card that starts nothing does not say what the choice says.
     let mut log = Log::default();
     log.push(Entry::Choice(chosen(Some("high"), None, "mejorar el chat")));

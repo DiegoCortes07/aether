@@ -8,10 +8,10 @@
 //!   cargo test --lib chat_live -- --ignored --nocapture
 //! ```
 //!
-//! - `AETHER_CHAT_SCRIPT`: a JSON array of what the user types, one line each. `!wait 60` waits that many seconds, `!enter`
-//!   takes what the launch picker has marked (`!enter <model>`, that model), `!open` opens the last activity (Ctrl+O), and
-//!   a line that starts with `/` is a command. `!approve-launch` types «sí» only for a single, safe OpenCode worktree
-//!   card with the configured model in the test repository. It fails the test rather than answering a different prompt.
+//! - `AETHER_CHAT_SCRIPT`: a JSON array of what the user types, one line each. `!wait 60` waits that many seconds, `!open`
+//!   opens the last activity (Ctrl+O), and a line that starts with `/` is a command. `!enter` takes what the launch picker
+//!   has marked (`!enter <model>`, that model) and so launches it: only a single, safe OpenCode worktree with the
+//!   configured model in the test repository. It fails the test rather than launching anything else.
 //! - `AETHER_CHAT_OUT`: where `NN.txt` (the whole chat after line NN), `NN-<agent>.txt` (the screen of each agent then)
 //!   `NN-trace.json` (selected engine, observed model sequence, timings and tool names, no arguments) and `turns.json` go.
 //! - `AETHER_CHAT_ENGINE`: `opencode` (default), `codex` or `claude`, via the selected CLI only. No provider fallback.
@@ -168,44 +168,33 @@ fn chat_live() {
         let mut note = String::new();
         if let Some(secs) = line.strip_prefix("!wait ") {
             follow(&mut panel, Duration::from_secs(secs.trim().parse().unwrap()), false);
-        } else if let Some(model) = line.strip_prefix("!enter") {
-            // The picker is a window of its own over the chat: Enter through its steps, as the loop does.
+        } else if let Some(wanted) = line.strip_prefix("!enter") {
+            // The picker is a window of its own over the chat: Enter through its steps, as the loop does. The last one starts
+            // a real agent, so what it settles is checked first.
             match aether.launch_selection() {
                 Some(view) => {
-                    let id = view.id.clone();
+                    assert_eq!(engine, "opencode", "automatic launches are restricted to OpenCode");
+                    let (id, own, facts) = (view.id.clone(), view.program.clone(), view.facts.clone());
+                    assert!(facts.danger.is_empty() && facts.queued.is_empty() && !facts.asks, "not a single safe launch: {facts:?}");
+                    let base = format!(" de {};", cwd.display());
+                    assert!(facts.place.starts_with("rama y carpeta propias (") && facts.place.contains(&base), "not a worktree of the test repository: {}", facts.place);
                     let mut picker = crate::tui::provider::Picker::for_launch(view);
-                    let chosen = (0..6).find_map(|_| picker.launch_enter());
-                    match chosen {
-                        Some(chosen) => {
-                            let model = Some(model.trim()).filter(|m| !m.is_empty()).unwrap_or(&chosen.model).to_owned();
-                            note = format!("picker: {:?} {model:?}", chosen.program);
-                            let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
-                            panel.choose_launch(&id, chosen.program.as_deref(), &model, rest);
-                        }
-                        None => note = "the picker chose nothing".into(),
-                    }
+                    let chosen = (0..6).find_map(|_| picker.launch_enter()).expect("the picker chose nothing");
+                    let taken = Some(wanted.trim()).filter(|m| !m.is_empty()).unwrap_or(&chosen.model).to_owned();
+                    assert_eq!((chosen.program.as_deref().unwrap_or(&own), taken.as_str()), ("opencode", model.as_str()), "not OpenCode with the configured model");
+                    let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
+                    panel.choose_launch(&id, chosen.program.as_deref(), &taken, rest, picker.launch_danger());
+                    note = format!("picker: {:?} {taken:?}", chosen.program);
                 }
                 None => note = "no picker is open".into(),
             }
-            follow(&mut panel, Duration::from_secs(20), true);
+            if !follow(&mut panel, Duration::from_secs(300), true) { note.push_str(" · the launch did not end in 300 s"); }
+            if panel.asking() { note.push_str(" · the launch still asks"); }
             follow(&mut panel, Duration::from_millis(600), false);
         } else if line == "!open" {
             screen(&panel, w, h);
             panel.toggle_activity();
         } else {
-            let line = if line == "!approve-launch" {
-                assert_eq!(engine, "opencode", "automatic launch checks are restricted to OpenCode");
-                let approval = aether.launch_approval().expect("no launch card to confirm");
-                let AetherEvent::Confirm { danger, parts, .. } = approval.card else { panic!("not a confirmation") };
-                assert!(panel.asking() && danger.is_empty() && !parts.iter().any(|p| p.label.contains("también lanzo")));
-                let action = &parts[0];
-                assert_eq!(action.kind, crate::aether::PartKind::Action);
-                assert_eq!(action.text.lines().next(), Some("Crear un worktree aislado y lanzar OpenCode"));
-                assert!(action.text.lines().any(|s| s.strip_prefix("Modelo: ") == Some(model.as_str())));
-                let base = format!(" de {};", cwd.display());
-                assert!(action.text.lines().any(|s| s.starts_with("Base: commit ") && s.contains(&base)));
-                "sí"
-            } else { line.as_str() };
             match line.strip_prefix('/') {
                 Some(command) => panel.run_command(command),
                 None => note = format!("{:?}", panel.submit_input(line, None)),

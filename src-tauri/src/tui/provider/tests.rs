@@ -128,7 +128,7 @@ fn launch_picker_renders_the_request_without_a_provider_save_action() {
                 assert!(text.contains(if catalog_available { "No hay modelos disponibles" } else { "Catálogo no disponible" }));
                 assert_eq!(p.launch_model(), None);
             } else {
-                assert!(rows[row_of(&rows, "b/second")].contains("✓ solicitado") && text.contains("Enter elige"));
+                assert!(rows[row_of(&rows, "b/second")].contains("✓ solicitado") && text.contains("Enter lanza"));
                 // Models no catalogue lists name no family: they are listed as every catalogue is, without buttons to
                 // filter them by, and nothing is said about families.
                 assert!(!text.contains("Familia") && !text.contains("familias") && !text.contains("Tab filtra"), "{text}");
@@ -981,7 +981,7 @@ fn a_gentle_shell_launch_choice_walks_profile_model_and_effort_marking_the_recom
         assert!(area.x >= body.x && area.y >= body.y && area.right() <= body.right() && area.bottom() <= body.bottom());
         assert_only_inside(&rows, area);
         let text = rows.join("\n");
-        assert!(text.contains("Perfil de inicio · Gentle Shell (1/3)") && text.contains("Enter sigue · Esc cancela · Tab filtra") && !text.contains("Enter elige"), "{text}");
+        assert!(text.contains("Perfil de inicio · Gentle Shell (1/3)") && text.contains("Enter sigue · Esc cancela · Tab filtra") && !text.contains("Enter lanza"), "{text}");
         // The steps, then the providers as buttons («todos» on, ★ on each one that holds the recommended profile), then the rows.
         assert!(row_of(&rows, "● Perfil › ○ Modelo › ○ Esfuerzo") < row_of(&rows, "Proveedor   todos   ★ Claude   ★ DeepSeek"), "{text}");
         assert!(row_of(&rows, "Proveedor   todos ") < row_of(&rows, "deepseek-only"), "the buttons are above the rows\n{text}");
@@ -1006,7 +1006,7 @@ fn a_gentle_shell_launch_choice_walks_profile_model_and_effort_marking_the_recom
         let (rows, _, area) = drawn(w, h, &p);
         assert_only_inside(&rows, area);
         let text = rows.join("\n");
-        assert!(text.contains("Esfuerzo de inicio · Gentle Shell (3/3)") && text.contains("Enter elige · Esc cancela") && !text.contains("Enter sigue"), "{text}");
+        assert!(text.contains("Esfuerzo de inicio · Gentle Shell (3/3)") && text.contains("Enter lanza · Esc cancela") && !text.contains("Enter sigue"), "{text}");
         assert!(text.contains("✓ opus-sonnet-deepseek › ✓ antigravity/gemini-4-neon › ● Esfuerzo"), "{text}");
         // Enter through the three launches the preselection; asking again (a refused choice) gives the same.
         assert_eq!(p.launch_enter(), chosen("antigravity/gemini-4-neon", "medium", "opus-sonnet-deepseek"));
@@ -1234,7 +1234,7 @@ fn claude_codex_and_antigravity_list_their_catalogue_under_the_buttons_of_its_fa
         let text = rows.join("\n");
         // One step, titled by what it chooses; the family is not a step and nothing says one must be chosen.
         assert!(text.contains("Modelo de inicio · Claude Code") && !text.contains("Familia de inicio") && !text.contains("(1/2)"), "{text}");
-        assert!(text.contains("Enter elige · Esc cancela · Tab filtra") && !text.contains("Enter sigue"), "{text}");
+        assert!(text.contains("Enter lanza · Esc cancela · Tab filtra") && !text.contains("Enter sigue"), "{text}");
         assert!(text.contains("Familia   todas   sonnet   opus   fable   haiku") && lit(&claude, "todas"), "«todas» first and on, then each family\n{text}");
         assert!(row_of(&rows, "Familia   todas ") < row_of(&rows, "claude-sonnet-5-5"), "the buttons are above the rows\n{text}");
         assert!(text.contains("claude-opus-5-5") && text.contains("claude-haiku-5-5") && !text.contains("no trae familias"), "{text}");
@@ -1263,7 +1263,7 @@ fn a_family_button_leaves_only_its_models_and_every_model_of_the_catalogue_is_un
                 assert_eq!(family_of(program, id), Some(family.as_str()), "{program}: {id} is listed under {family}");
             }
             let text = drawn(120, 80, &p).0.join("\n");
-            assert!(lit(&p, family) && !lit(&p, "todas") && text.contains("Enter elige · Esc cancela"), "{text}");
+            assert!(lit(&p, family) && !lit(&p, "todas") && text.contains("Enter lanza · Esc cancela"), "{text}");
             assert!(text.contains(&format!("Modelo de inicio · {}", crate::assistant::actions::launch::label(program))) && !text.contains("(2/2)"), "a filter is not a step\n{text}");
             // Enter under a filter launches the model under the cursor, one of that family.
             let launched = p.clone().launch_enter().expect("Enter under a filter launches").model;
@@ -1341,7 +1341,7 @@ fn why_the_request_s_choice_was_dropped_is_drawn_above_the_rows_of_a_launch_choi
     assert_eq!(launch_rows(&p), ["  claude-sonnet-5-5".to_owned(), format!("{CURSOR}claude-opus-5-5 (solicitado)")]);
     let (rows, _, area) = drawn(100, 30, &p);
     assert_only_inside(&rows, area);
-    assert!(rows.join("\n").contains("Modelo de inicio · Claude Code") && rows.join("\n").contains("Enter elige · Esc cancela"), "{}", rows.join("\n"));
+    assert!(rows.join("\n").contains("Modelo de inicio · Claude Code") && rows.join("\n").contains("Enter lanza · Esc cancela"), "{}", rows.join("\n"));
     assert!(row_of(&rows, "El modelo «nope» no existe") < row_of(&rows, "Familia   todas "), "{}", rows.join("\n"));
     assert!(row_of(&rows, "Familia   todas ") < row_of(&rows, "claude-sonnet-5-5"), "{}", rows.join("\n"));
     assert_eq!(p.launch_model(), Some("claude-opus-5-5"));
@@ -1435,7 +1435,7 @@ fn a_launch_choice_shows_a_tab_per_recommended_agent_and_its_filter_under_them()
         assert_eq!(cell_of(&p, w, h, "Claude Code ★", "Gentle Shell").bg, theme::SURFACE);
         assert_eq!(rows[strip + 1].matches('━').count(), " ✻ Claude Code ★ ".chars().count(), "{text}");
         assert_eq!(cell_of(&p, w, h, "━", "━").fg, theme::identity("claude").color);
-        assert!(text.contains("←/→ agente · Enter elige · Esc cancela · Tab filtra"), "{text}");
+        assert!(text.contains("←/→ agente · Enter lanza · Esc cancela · Tab filtra"), "{text}");
     }
     assert_eq!(launch_rows(&p), [format!("{CURSOR}claude-sonnet-5-5"), "  claude-opus-5-5".to_owned()]);
 }
@@ -1497,6 +1497,161 @@ fn a_long_purpose_is_drawn_whole_when_it_fits_and_ends_in_an_ellipsis_when_it_is
         assert!(!text.contains(last), "{text}");
         assert!(text.contains("claude-sonnet-5-5"), "the rows keep their room\n{text}");
     }
+}
+
+// ---------- what one Enter settles: where the agent works, what goes with it and the risks it authorizes ----------
+
+const RISKS: [&str; 2] = ["envía o descarga cosas por la red", "borra archivos"];
+
+/// `tabbed_view` for a mission with something of everything that launching settles, and these risks.
+fn settled_view(danger: &[&str]) -> crate::aether::LaunchSelection {
+    let queued = |text: &str, follows: Option<&str>| crate::aether::QueuedLaunch { text: text.into(), follows: follows.map(str::to_owned) };
+    crate::aether::LaunchSelection {
+        task: "Mejorar el menú".into(),
+        facts: crate::aether::LaunchFacts {
+            place: "rama y carpeta propias (aether/menu-1a2b3c) desde dc986e9 de C:/proyectos/app; tus cambios sin commitear no entran".into(),
+            also: vec!["comparte con el agente 1 imagen de este chat".into(), "recuerdo esta carpeta para no volver a preguntar por ella".into()],
+            queued: vec![
+                queued("«buscador» · Codex con modelo gpt-6.2-astra · en proyectos/app: mejora el buscador", None),
+                queued("«iconos» · Claude Code con lo que elijas aquí · en proyectos/app: ordena los iconos", Some("claude")),
+            ],
+            danger: danger.iter().map(|risk| (*risk).to_owned()).collect(),
+            asks: false,
+        },
+        ..tabbed_view()
+    }
+}
+
+/// What the rows of a frame say, whatever line each word is on.
+fn words(rows: &[String]) -> String {
+    rows.join(" ").replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 2026-12-26: the screen is the whole confirmation of a launch, so it says what the card of the chat used to say.
+#[test]
+fn a_launch_choice_says_above_its_tabs_everything_its_enter_settles() {
+    for (w, h) in [(100, 30), (180, 50)] {
+        let mut p = Picker::for_launch(settled_view(&[]));
+        let (rows, _, area) = drawn(w, h, &p);
+        assert_only_inside(&rows, area);
+        let text = rows.join("\n");
+        let said = ["Para qué: Mejorar el menú", "Dónde: rama y carpeta propias (aether/menu-1a2b3c) desde dc986e9",
+            "Además: comparte con el agente 1 imagen de este chat · recuerdo", "También lanza: «buscador» · Codex con modelo gpt-6.2-astra",
+            "También lanza: «iconos» · Claude Code con lo que elijas aquí", "Claude Code ★", "Familia   todas "].map(|line| row_of(&rows, line));
+        assert!(said.windows(2).all(|pair| pair[0] < pair[1]), "{said:?}\n{text}");
+        assert!(!text.contains("Riesgo:"), "{text}");
+        assert_eq!(model_rows(&p, &rows, area).len(), 2, "a click still lands on the rows under all of it\n{text}");
+        assert_eq!(cell_of(&p, w, h, "Dónde: ", "Dónde").fg, theme::MUTED, "what the agent is for is read first");
+        // A queued launch with no model of its own starts with what is chosen here, so only on the tab of its agent.
+        for (agent, starts) in [("gentle-shell", false), ("codex", false), ("claude", true)] {
+            assert!(p.switch_tab(true));
+            assert_eq!(p.launch_program(), Some(agent));
+            let text = drawn(w, h, &p).0.join("\n");
+            assert!(text.contains("Dónde: ") && text.contains("Además: ") && text.contains("«buscador»"), "{agent}\n{text}");
+            assert_eq!(text.contains("«iconos»"), starts, "{agent}\n{text}");
+        }
+    }
+    // Without tabs it is said for the only agent there is.
+    for (program, starts) in [("claude", true), ("opencode", false)] {
+        let p = Picker::for_launch(crate::aether::LaunchSelection { program: program.into(), tabs: Vec::new(), ..settled_view(&[]) });
+        let text = drawn(100, 30, &p).0.join("\n");
+        assert!(text.contains("«buscador»") && text.contains("«iconos»") == starts, "{program}\n{text}");
+    }
+}
+
+#[test]
+fn the_risks_of_a_task_are_said_whole_on_every_step_and_tab_and_enter_says_that_it_authorizes_them() {
+    for (w, h) in [(80, 24), (180, 50)] {
+        let mut p = Picker::for_launch(settled_view(&RISKS));
+        assert!(p.launch_danger().is_empty(), "nothing is authorized before it was on the screen");
+        for _ in 0..3 {
+            loop {
+                let (rows, _, area) = drawn(w, h, &p);
+                assert_only_inside(&rows, area);
+                let text = rows.join("\n");
+                assert!(words(&rows).contains("Riesgo: el encargo envía o descarga cosas por la red; borra archivos"), "{text}");
+                assert_eq!(p.launch_danger(), RISKS, "{text}");
+                let risk = cell_of(&p, w, h, "Riesgo:", "Riesgo");
+                assert!(risk.fg == theme::RUBY && risk.modifier.contains(Modifier::BOLD), "{risk:?}");
+                let last = p.clone().launch_enter().is_some();
+                assert_eq!(text.contains("Enter autoriza y lanza · Esc cancela"), last, "{text}");
+                assert_eq!(text.contains("Enter sigue · Esc cancela"), !last, "{text}");
+                if last { break; }
+                p.launch_enter();
+            }
+            assert!(p.switch_tab(true));
+        }
+    }
+}
+
+#[test]
+fn a_short_screen_gives_up_everything_else_before_a_risk_and_authorizes_none_it_could_not_say() {
+    let p = Picker::for_launch(settled_view(&RISKS));
+    for h in [13, 11, 9] {
+        let (rows, _, area) = drawn(80, h, &p);
+        assert_only_inside(&rows, area);
+        assert!(words(&rows).contains("Riesgo: el encargo envía o descarga cosas por la red; borra archivos"), "{}", rows.join("\n"));
+        assert_eq!(p.launch_danger(), RISKS);
+        assert!(model_rows(&p, &rows, area).iter().any(|r| r.starts_with(CURSOR)), "the row under the cursor stays\n{}", rows.join("\n"));
+    }
+    // More risks than the screen has lines: what could not be read is not authorized, and the chat asks for it.
+    let many: Vec<String> = (1..=12).map(|n| format!("hace algo peligroso número {n}")).collect();
+    let p = Picker::for_launch(settled_view(&many.iter().map(String::as_str).collect::<Vec<_>>()));
+    let (rows, _, area) = drawn(80, 9, &p);
+    assert_only_inside(&rows, area);
+    let text = rows.join("\n");
+    assert!(p.launch_danger().is_empty() && text.contains("Enter sigue · Esc cancela") && !text.contains("autoriza"), "{text}");
+    assert!(model_rows(&p, &rows, area).iter().any(|r| r.starts_with(CURSOR)), "{text}");
+    // The same choice on a taller screen says them all.
+    let text = drawn(80, 40, &p).0.join("\n");
+    assert!(p.launch_danger() == many && text.contains("Enter autoriza y lanza · Esc cancela"), "{text}");
+}
+
+#[test]
+fn enter_says_that_it_launches_only_where_it_does() {
+    // Claude Code with efforts: Enter on a model opens them, and on a model without any it launches.
+    let mut view = effort_view("claude", None);
+    view.efforts[1].clear();
+    let hint = |p: &Picker| {
+        let text = drawn(120, 40, p).0.join("\n");
+        ["Enter sigue", "Enter lanza", "Enter autoriza y lanza"].into_iter().filter(|hint| text.contains(&format!("{hint} · Esc cancela"))).collect::<Vec<_>>()
+    };
+    for (risks, last) in [(Vec::new(), "Enter lanza"), (RISKS.to_vec(), "Enter autoriza y lanza")] {
+        let view = crate::aether::LaunchSelection { facts: settled_view(&risks).facts, ..view.clone() };
+        let mut p = Picker::for_launch(view.clone());
+        assert!(p.pick(1));
+        assert_eq!(hint(&p), [last]);
+        assert!(p.clone().launch_enter().is_some());
+        assert!(p.pick(0));
+        assert_eq!(hint(&p), ["Enter sigue"]);
+        assert_eq!(p.launch_enter(), None);
+        assert_eq!(hint(&p), [last], "the effort is the last step");
+        // One that leaves a decision for the chat never says that it launches.
+        let asks = crate::aether::LaunchFacts { asks: true, ..view.facts.clone() };
+        let mut p = Picker::for_launch(crate::aether::LaunchSelection { facts: asks, ..view });
+        assert!(p.pick(1));
+        assert_eq!(hint(&p), ["Enter sigue"]);
+    }
+}
+
+/// The choice opens when the model asks for it, whatever the user is doing: one who is writing the next message must not
+/// move it, close it or launch with the keys that were for the chat.
+#[test]
+fn a_launch_choice_that_opens_while_the_user_types_takes_no_key_until_they_stop() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut p = Picker::for_launch(tabbed_view());
+    assert!(p.takes_key(true, start) && p.takes_key(false, start), "one that did not open by itself takes every key");
+    p.settle(start);
+    // In the middle of a message: each letter counts the time again, and the Enter that sends it launches nothing.
+    for ms in [100, 500, 900, 1300] { assert!(!p.takes_key(true, at(ms)), "{ms}"); }
+    assert!(!p.takes_key(false, at(1700)) && !p.takes_key(false, at(1799)));
+    // They stopped: from then on every key is the choice's, letters included.
+    assert!(p.takes_key(false, at(1800)) && p.takes_key(true, at(1801)) && p.takes_key(false, at(1802)));
+    // Nobody was typing: half a second after it opened. Another tab is still the same choice.
+    let mut p = Picker::for_launch(tabbed_view());
+    p.settle(start);
+    assert!(!p.takes_key(false, at(499)) && p.switch_tab(true) && !p.takes_key(false, at(499)) && p.takes_key(false, at(500)));
 }
 
 #[test]

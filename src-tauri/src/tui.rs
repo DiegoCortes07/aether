@@ -2934,6 +2934,11 @@ where
                 selection = None;
                 Action::Redraw
             }
+            // A launch choice that just opened by itself: what the user was typing was for the chat, and its Enter launches
+            // nothing (`Picker::takes_key`).
+            Some(Event::Key(key)) if key.kind != KeyEventKind::Release && state.modal == Some(Modal::Provider) && picker.launch_id().is_some()
+                && !key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
+                && !picker.takes_key(matches!(key.code, KeyCode::Char(_)), std::time::Instant::now()) => Action::None,
             // A key for the attached terminal (S9): its bytes go to the child, Ctrl+C included; Ctrl+] detaches.
             Some(Event::Key(key)) if terminal_keys => {
                 let unselected = key.kind != KeyEventKind::Release && selection.take().is_some_and(|s| !s.is_empty());
@@ -3630,7 +3635,7 @@ where
 #[path = "tui/launch_model/tests.rs"]
 mod launch_model_tests;
 #[cfg(test)]
-pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_gentle_launch_handoff, test_launch_handoff, test_launch_picker_before_confirmation, test_launch_picker_outlives_deadline};
+pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_gentle_launch_handoff, test_launch_from_the_picker, test_launch_handoff, test_launch_picker_outlives_deadline, test_risky_launch_from_the_picker};
 
 fn terminal_keys_allowed(state: &State, attached_focused: bool, global_key: bool) -> bool {
     attached_focused && state.modal.is_none() && !global_key
@@ -3641,11 +3646,12 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
     let id = id.as_str();
     match action {
         // Enter chooses on the last step: the model at once, or for Gentle Shell after its profile and its model (nothing
-        // is chosen until the effort). A family or a provider is only a filter of the rows, never a step.
+        // is chosen until the effort). A family or a provider is only a filter of the rows, never a step. That Enter is the
+        // whole confirmation: the agent starts, with the risks the picker said authorized by it.
         Action::ModalChoose => {
             if let Some(chosen) = picker.launch_enter() {
                 let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
-                panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest);
+                panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest, picker.launch_danger());
             }
         }
         Action::ModalClose => {
@@ -3658,11 +3664,12 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
 
 fn sync_launch_picker(state: &mut State, picker: &mut Picker, panel: &Panel, room: bool) -> bool {
     // An open picker keeps its request alive: the 60 s deadline is for a question nobody sees, not for a chooser on screen.
-if let Some(open) = picker.launch_id() { panel.hold_launch_selection(open); }
+    if let Some(open) = picker.launch_id() { panel.hold_launch_selection(open); }
     let selection = panel.launch_selection();
     if let Some(open) = picker.launch_id() {
-        // The worker can store the approval before it finishes; keep Esc with the picker until join.
-        if panel.busy() { return false; }
+        // The worker can store the choice before it finishes: Esc stays with the picker until it has. Once the launch
+        // itself starts, the picker goes and the chat shows it.
+        if panel.choosing_launch() { return false; }
         if selection.as_ref().is_none_or(|s| s.id != open) {
             state.close_modal();
             *picker = Picker::default();
@@ -3674,6 +3681,7 @@ if let Some(open) = picker.launch_id() { panel.hold_launch_selection(open); }
     } else if room && state.modal.is_none() && state.secret.is_none() && !panel.busy() {
         if let Some(selection) = selection {
             *picker = Picker::for_launch(selection);
+            picker.settle(std::time::Instant::now());
             state.modal = Some(Modal::Provider);
             return true;
         }

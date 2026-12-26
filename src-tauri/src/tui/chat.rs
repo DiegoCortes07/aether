@@ -2352,9 +2352,8 @@ fn done_lines(who: &str, project: &str, unchanged: Option<&str>, inner: usize) -
     barred(rows, Span::styled("▌ ", on.fg(accent)), on, inner).collect()
 }
 
-/// What the card of a launch choice is called on its upper edge, and what its lower edge says is still to do.
+/// What the card of a launch choice is called on its upper edge.
 pub(super) const CHOICE_TITLE: &str = "Elección de inicio";
-pub(super) const CHOICE_PENDING: &str = "Falta confirmar el inicio";
 /// The cells of the label column of the choice card («Agente», «Modelo», «Perfil», «Tarea» and the gap after them).
 const CHOICE_LABEL: usize = 9;
 
@@ -2374,9 +2373,9 @@ pub(super) fn effort_words(level: &str) -> &str {
 }
 
 /// The «Elección de inicio» card: a lavender frame with one row per fact (agent, model with its effort, profile when
-/// there is one, task), the model lit, and on its lower edge that the start still waits for its confirmation. Long
-/// values wrap under their own column. As wide as the panel. Not drawn beside the confirmation card of that start, which
-/// says the same (`lay`, chat-mejoras S7).
+/// there is one, task) and the model lit. It asks for nothing: choosing was the confirmation, and what the launch does
+/// comes under it. Long values wrap under their own column. As wide as the panel. Not drawn beside the confirmation card
+/// of a start that still asks for one, which says the same (`lay`, chat-mejoras S7).
 fn choice_lines(c: &crate::aether::ChosenLaunch, inner: usize) -> Vec<Line<'static>> {
     let frame = base().fg(LAVENDER);
     let width = inner.saturating_sub(INDENT).max(CHOICE_LABEL + 8);
@@ -2391,13 +2390,12 @@ fn choice_lines(c: &crate::aether::ChosenLaunch, inner: usize) -> Vec<Line<'stat
     facts.push(("Para qué", quoted(purpose), false));
     if !c.task.is_empty() && c.task != *purpose { facts.push(("Tarea", quoted(&c.task), false)); }
     let lead = || vec![margin(), Span::styled(" ".repeat(INDENT), base())];
-    let edge = |left: &str, text: &str, right: &str, style: Style| {
-        let rule = width.saturating_sub(2 + cells(text) + 2);
-        let mut spans = lead();
-        spans.extend([Span::styled(format!("{left} "), frame), Span::styled(text.to_owned(), style), Span::styled(format!(" {}{right}", "─".repeat(rule)), frame)]);
-        Line::from(spans)
-    };
-    let mut lines = vec![edge("╭", CHOICE_TITLE, "╮", frame.add_modifier(Modifier::BOLD))];
+    let mut top = lead();
+    top.extend([
+        Span::styled("╭ ", frame), Span::styled(CHOICE_TITLE, frame.add_modifier(Modifier::BOLD)),
+        Span::styled(format!(" {}╮", "─".repeat(width.saturating_sub(2 + cells(CHOICE_TITLE) + 2))), frame),
+    ]);
+    let mut lines = vec![Line::from(top)];
     for (label, value, lit) in facts {
         let value_style = if lit { base().fg(LAVENDER).add_modifier(Modifier::BOLD) } else { base().fg(TEXT) };
         for (i, chunk) in last::wrap(&value, room).into_iter().enumerate() {
@@ -2411,7 +2409,9 @@ fn choice_lines(c: &crate::aether::ChosenLaunch, inner: usize) -> Vec<Line<'stat
             lines.push(Line::from(spans));
         }
     }
-    lines.push(edge("╰", CHOICE_PENDING, "╯", base().fg(theme::AMBER)));
+    let mut bottom = lead();
+    bottom.push(Span::styled(format!("╰{}╯", "─".repeat(width.saturating_sub(2))), frame));
+    lines.push(Line::from(bottom));
     lines
 }
 
@@ -3074,9 +3074,10 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
         if answer { reply = reply.saturating_sub(1); }
         let meta = log.details.answer_meta.get(&index);
         let mut view = details::View { reply, state: &log.details, titles: Vec::new(), sources: None };
-        // A start chosen in the picker whose confirmation is beside it: the card says the same agent, model, effort and
-        // task and takes the decision, so the box of the choice is not drawn a second time (chat-mejoras S7).
-        let merged = matches!(entry, Entry::Choice(_)) && [index.checked_sub(1), Some(index + 1), Some(index + 2)].into_iter().flatten()
+        // A start chosen in the picker whose confirmation follows it: the card says the same agent, model, effort and
+        // task and takes the decision, so the box of the choice is not drawn a second time (chat-mejoras S7). After a card,
+        // it is a choice made again («cambiar modelo»): what starts is what it says, not what the card said.
+        let merged = matches!(entry, Entry::Choice(_)) && [index + 1, index + 2].into_iter()
             .any(|at| matches!(log.entries.get(at), Some(Entry::Confirm { parts, .. }) if launch_parts(parts)));
         let (mut lines, user_fold) = if fold == Fold::Hidden || carded || aside || merged {
             (Vec::new(), None)

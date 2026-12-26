@@ -275,8 +275,10 @@ fn launch_selection_requires_choice_and_then_a_separate_approval() {
     assert!(r.host.log.lock().unwrap().is_empty());
 }
 
+/// 2026-12-26: «no quiero que luego en el chat me pregunte si "autorizo", quiero que solo sea la pantalla de seleccion del
+/// agente, luego se envie automaticamente el agente, con la tarea, a trabajar».
 #[test]
-fn a_safe_explicit_mission_model_opens_the_picker_before_its_tui_confirmation() {
+fn the_picker_is_the_whole_confirmation_its_enter_starts_the_agent_with_its_task() {
     let (tx, rx) = std::sync::mpsc::channel();
     let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });
     // Its own folder: never the state folder of whoever runs the tests.
@@ -290,18 +292,28 @@ fn a_safe_explicit_mission_model_opens_the_picker_before_its_tui_confirmation() 
         "repo": r.repo(), "program": "opencode", "model": model, "slug": "sensors", "instruction": {"objective": task},
     })), DONE.into()]);
     let request = format!("Lanza un agente de OpenCode con el modelo {model} en este repositorio, en una rama aislada, para que {task}. Solo lectura: no cambies archivos.");
-    crate::tui::test_launch_picker_before_confirmation(r.aether.clone(), rx, &request, task, model);
-    assert!(r.host.spawned.lock().unwrap().is_empty(), "the preview cannot spawn an agent");
-    assert!(!r.t.root.join("proj-worktrees").exists(), "the preview cannot create an isolated worktree");
-    assert!(r.host.launches.lock().unwrap().is_empty(), "no launch before the one confirmation");
-
-    // The task itself, model and consequences are shown on the card before this is the only approval.
-    r.model(&[DONE.into()]);
-    let done = r.aether.say("sí").unwrap().reply;
-    assert!(done.starts_with("Hecho."), "{done}");
+    let host = r.host.clone();
+    crate::tui::test_launch_from_the_picker(r.aether.clone(), rx, &request, task, model, move || host.launches.lock().unwrap().len());
     assert!(r.t.root.join("proj-worktrees").exists());
-    assert_eq!(r.host.launches.lock().unwrap().len(), 1);
     assert!(r.host.launches.lock().unwrap()[0].ends_with(&format!("Some(\"{model}\")/None/None")));
+    assert_eq!(confirmation_count(&r), 0, "the chat was never asked");
+    let typed = wait_for_delivered_task(&r);
+    assert!(typed.contains(task) || typed.contains("Lee primero el handoff: "), "the agent goes to work on its task: {typed}");
+    r.aether.stop_all();
+}
+
+/// The Enter of the screen approves what the screen said, and only that.
+#[test]
+fn a_risk_the_picker_did_not_show_still_asks_and_the_one_it_showed_does_not() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });
+    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
+    r.aether.enable_launch_selection();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "model": "opus", "slug": "sube", "task": "haz git push de la rama"}))]);
+    let host = r.host.clone();
+    crate::tui::test_risky_launch_from_the_picker(r.aether.clone(), rx, move || host.launches.lock().unwrap().len());
+    assert_eq!(approved_missions(&r), 1);
+    r.aether.stop_all();
 }
 
 /// How many missions ran with the user's approval, by the audit.

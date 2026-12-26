@@ -136,6 +136,8 @@ pub(in crate::tui) const QUIT_WAIT: Duration = Duration::from_secs(2);
 const BUSY_NOTE: &str = "AETHER sigue con el turno anterior: espera o pulsa Ctrl+X para cancelarlo";
 const CANCELLING_NOTE: &str = "cancelando…";
 const QUESTION_CANCELLED_NOTE: &str = "confirmación cancelada";
+/// Esc on the launch screen, also while its choice was being prepared.
+const LAUNCH_CANCELLED: &str = "Inicio cancelado. No hice nada.";
 /// The one note of the first run (aether-install-setup S4): no engine is ready yet.
 const FIRST_RUN_SETUP: &str = "Aún no hay ningún proveedor listo. Escribe /setup para ver cómo configurarlo, o ejecuta `aether setup` en una terminal.";
 const LOGIN_USAGE: &str = "Uso: /login openai (te dice cómo iniciar sesión en Codex)";
@@ -284,6 +286,9 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
             None => self.choose_launch_model(id, model),
         }
     }
+    /// Starts the launch `id` the user just chose on its screen, which said the risks `accepted`: that choice was the
+    /// confirmation. One whole turn; `session` as in `say`.
+    fn launch_chosen(&self, _id: &str, _accepted: &[String], _session: Option<&str>) -> Result<(), String> { Err(NO_DIRECT.into()) }
     fn cancel_launch_selection(&self, _id: &str) -> bool { false }
     /// The picker of selection `id` is on screen: keeps the request waiting for the user's choice.
     fn hold_launch_selection(&self, _id: &str) {}
@@ -411,6 +416,9 @@ impl Engine for aether::Aether {
         aether::Aether::choose_launch_for(self, id, program, model, effort, profile)
     }
     fn choose_launch(&self, id: &str, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<aether::ChosenLaunch, String> { aether::Aether::choose_launch(self, id, model, effort, profile) }
+    fn launch_chosen(&self, id: &str, accepted: &[String], session: Option<&str>) -> Result<(), String> {
+        aether::Aether::launch_chosen(self, id, accepted, session).map(drop).map_err(|e| e.message)
+    }
     fn cancel_launch_selection(&self, id: &str) -> bool { aether::Aether::cancel_launch_selection(self, id) }
     fn hold_launch_selection(&self, id: &str) { aether::Aether::hold_launch_selection(self, id) }
     fn set_plan_mode(&self, on: bool) {
@@ -527,8 +535,16 @@ struct Finished {
     request: Option<Request>,
     note: Option<String>,
     effect: Option<Effect>,
-    /// What the user just chose in the launch picker, shown in the conversation as its «Elección de inicio» card.
-    chosen: Option<aether::ChosenLaunch>,
+    /// What the user just chose in the launch picker, shown in the conversation as its «Elección de inicio» card, and the
+    /// launch it is of, which then starts by itself.
+    chosen: Option<(aether::ChosenLaunch, Picked)>,
+}
+
+/// A launch chosen on its screen and not started yet: its id and the risks that screen said.
+#[derive(Debug)]
+struct Picked {
+    id: String,
+    accepted: Vec<String>,
 }
 
 /// The view before the first draw tells the real one.
@@ -630,6 +646,8 @@ struct Turn {
     stop_reason: Option<aether::TurnStopReason>,
     /// It sends a message `/retry` would send again: not a command's job nor the answer to a question.
     resendable: bool,
+    /// It only prepares the launch chosen on its screen, which stays open until it ends (`choosing_launch`).
+    choosing: bool,
     handle: JoinHandle<()>,
     /// When Enter started it: the clock of the live row.
     started: Instant,
@@ -724,6 +742,8 @@ pub(in crate::tui) struct Panel {
     /// Last visible counters, not part of the conversation's layout cache.
     pub(in crate::tui) computer_tick: Cell<Option<aether::computer::Indicator>>,
     scoped_approval: Option<String>,
+    /// The launch the user just chose on its screen, from the end of its choice to its start (`sync_launch_approval`).
+    picked: Option<Picked>,
     /// The tool the running turn uses now and what it acts on (`AetherEvent::ToolStart`, S14), until its `Tool` arrives.
     using: Option<(String, String)>,
     /// Plan mode (S14), as this panel told the engine: for this run only, never saved.
@@ -867,7 +887,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, picked: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1503,7 +1523,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.scroll.set(0);
         self.turn = Some(Turn {
             log_start: self.log.pushed(), step: None, phase: "pensando", dispatch_refusal: None, stop_reason: None,
-            resendable: false, handle, started: Instant::now(), engine_label: self.view_cache.label.clone(), done, result: None,
+            resendable: false, choosing: false, handle, started: Instant::now(), engine_label: self.view_cache.label.clone(), done, result: None,
             voice: false, call: RefCell::new(None),
         });
         true
@@ -1875,26 +1895,61 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// The choice made in the launch picker: the model alone or, with `rest`, the effort and the profile chosen beside
     /// it (a Gentle Shell launch; an empty one is "none"). `program`: the agent of the tab it was made on, when the
-    /// choice has agent tabs.
-    pub(in crate::tui) fn choose_launch(&mut self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>) {
-        if self.turn.is_some() { return; }
+    /// choice has agent tabs. `accepted`: the risks of the task the picker showed. The choice is the whole confirmation:
+    /// once it is prepared, `sync_launch_approval` starts the agent.
+    pub(in crate::tui) fn choose_launch(&mut self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>, accepted: &[String]) {
+        if self.turn.is_some() || self.picked.is_some() { return; }
         let Some(engine) = self.engine.clone() else { return };
         let (id, program, model) = (id.to_owned(), program.map(str::to_owned), model.to_owned());
         let rest = rest.map(|(effort, profile)| (effort.to_owned(), profile.to_owned()));
-        self.start(engine, STATE_HEARD, move |engine| {
+        let accepted = accepted.to_vec();
+        let started = self.start(engine, STATE_HEARD, move |engine| {
             let chosen = engine.choose_launch_for(&id, program.as_deref(), &model, rest.as_ref().map(|(e, p)| (e.as_str(), p.as_str())));
             // The choice is shown in the conversation as its «Elección de inicio» card; a refusal stays a note.
             Ok(match chosen {
-                Ok(chosen) => Finished { chosen: Some(chosen), ..Finished::default() },
+                Ok(chosen) => Finished { chosen: Some((chosen, Picked { id, accepted })), ..Finished::default() },
                 Err(why) => Finished { note: Some(why), ..Finished::default() },
             })
         });
+        if let Some(turn) = self.turn.as_mut().filter(|_| started) { turn.choosing = true; }
     }
+
+    /// The launch chosen in the picker is being prepared: until it is, the picker keeps its place and its Esc.
+    pub(in crate::tui) fn choosing_launch(&self) -> bool { self.picked.is_some() || self.turn.as_ref().is_some_and(|turn| turn.choosing) }
 
     pub(in crate::tui) fn cancel_launch_selection(&mut self, id: &str) {
         if self.engine.as_ref().is_some_and(|e| e.cancel_launch_selection(id)) {
-            self.tell("Inicio cancelado. No hice nada.".into());
+            self.picked = None;
+            self.tell(LAUNCH_CANCELLED.into());
         }
+    }
+
+    /// The choice was prepared: it goes in the conversation, and its turn's end starts it. Withdrawn with Esc meanwhile,
+    /// there is no launch left to show, and the note says so.
+    fn launch_was_chosen(&mut self, chosen: aether::ChosenLaunch, picked: Picked) -> Option<String> {
+        let approval = self.engine.as_ref().and_then(|e| e.launch_approval()).filter(|approval| approval.id == picked.id);
+        let Some(approval) = approval else { return Some(LAUNCH_CANCELLED.to_owned()) };
+        if let Some(asked) = approval.superseded_choice() { self.drop_answered_choice(asked); }
+        self.log.push(Entry::Choice(chosen));
+        self.picked = Some(picked);
+        None
+    }
+
+    /// Takes off the conversation the words that only asked for the choice just made: the last answer, or its end when it
+    /// says something else first. What only introduced them («Siguiente encargo (2 de 3), «menú»:») goes too.
+    fn drop_answered_choice(&mut self, asked: &str) {
+        let last = self.log.entries.len().saturating_sub(1);
+        let Some(Entry::Aether { text, is_final: true }) = self.log.entries.back_mut() else { return };
+        let Some(rest) = text.trim_end().strip_suffix(asked.trim()).map(str::trim_end) else { return };
+        let rest = if rest.ends_with(':') { rest.rfind("\n\n").map_or("", |at| rest[..at].trim_end()) } else { rest }.to_owned();
+        if !rest.is_empty() {
+            *text = rest;
+            return;
+        }
+        self.log.details.entry_shift(last, false);
+        self.log.entries.pop_back();
+        self.log.details.replies.pop_back();
+        self.log.details.focus = None;
     }
 
     /// Whether a key can be saved here: there is a chat with its database (for the audit row) and a store.
@@ -2002,7 +2057,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, picked: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -2421,7 +2476,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     self.asking = false;
                     self.question = None;
                     self.scoped_approval = None;
-                    self.note = Some("Elegiré el modelo antes de volver a mostrar la confirmación completa.".into());
+                    self.note = Some("Elige otra vez en la pantalla de inicio.".into());
                     return Submit::Sent;
                 }
             }
@@ -2702,25 +2757,28 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         choices.into_iter().enumerate().map(|(button, choice)| shown.iter().any(|(seen, _)| *seen == button).then_some(choice)).collect()
     }
 
+    /// What follows a launch whose agent, model and effort are settled. Chosen on the launch screen, it starts now, with no
+    /// question in the chat: that choice was the confirmation (`Engine::launch_chosen`). Anything the screen did not settle
+    /// (`Approval::settled_by`), or a choice typed in the chat, is asked with its card.
     fn sync_launch_approval(&mut self) -> bool {
         let approval = self.engine.as_ref().and_then(|e| e.launch_approval());
         if let Some(approval) = approval {
-            // Publish a new card only once the choice worker has joined and the picker can close.
+            // Nothing starts and no card is published until the choice worker has joined and the picker can close.
             if self.busy() || self.scoped_approval.as_ref() == Some(&approval.id) { return false; }
+            if let Some(picked) = self.picked.take().filter(|picked| approval.settled_by(&picked.id, &picked.accepted)) {
+                let Some(engine) = self.engine.clone() else { return false };
+                let session = self.selected.clone();
+                return self.start(engine, STATE_COMMAND, move |engine| engine.launch_chosen(&picked.id, &picked.accepted, session.as_deref()).map(|()| Finished::default()));
+            }
             if let AetherEvent::Confirm { danger, expires_at, .. } = &approval.card {
-                if let Some(choice) = approval.superseded_choice() {
-                    if matches!(self.log.entries.back(), Some(Entry::Aether { text, is_final: true }) if text.trim() == choice) {
-                        self.log.details.entry_shift(self.log.entries.len().saturating_sub(1), false);
-                        self.log.entries.pop_back();
-                        self.log.details.replies.pop_back();
-                        self.log.details.focus = None;
-                    }
-                }
                 self.scoped_approval = Some(approval.id);
                 self.asking = true;
                 self.question = Some(Asked { step: None, danger: !danger.is_empty(), asked_at: crate::collector::now_ms(), expires_at: *expires_at });
                 return self.log.apply(&approval.card);
             }
+        } else if self.picked.take().is_some() {
+            // It ran out or was withdrawn before it could start: there is nothing left to start or to ask.
+            return false;
         } else if self.scoped_approval.take().is_some() {
             let expired = self.question.is_some_and(|q| crate::collector::now_ms() > q.expires_at);
             let cleared_tasks = expired && !self.pending_tasks.is_empty();
@@ -3143,11 +3201,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 if let Some(output) = output {
                     self.log.push(Entry::Output { title: output.0, body: output.1 });
                 }
-                if let Some(chosen) = chosen {
-                    self.log.push(Entry::Choice(chosen));
-                }
+                let withdrawn = chosen.and_then(|(chosen, picked)| self.launch_was_chosen(chosen, picked));
                 self.requests.extend(request);
-                self.note = note;
+                self.note = note.or(withdrawn);
                 match effect {
                     Some(Effect::Alternative(text, model)) => {
                         self.log.push(Entry::Notice("↻ Alternativa · solo texto · no se guardó en el historial".into()));
@@ -3194,6 +3250,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             log.push(Entry::Notice(format!("Descarté tu «{answer}» en cola: las respuestas a una pregunta se envían cuando la pregunta está en pantalla.")));
             false
         });
+        // The launch just chosen starts in this same step: nothing typed, spoken or queued goes in between.
+        if self.picked.is_some() { self.sync_launch_approval(); }
         true
     }
 

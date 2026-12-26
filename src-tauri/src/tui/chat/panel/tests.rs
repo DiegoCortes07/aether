@@ -523,6 +523,26 @@ fn cancelling_an_open_question_closes_its_card() {
     assert!(!all_text(120, 40, &panel).contains(" 1  Sí"));
 }
 
+/// Choosing on the launch screen answers the words that asked for it: they go, with what only introduced them, and what
+/// was said before them stays.
+#[test]
+fn the_words_that_asked_for_a_launch_choice_go_once_it_is_made() {
+    const ASKED: &str = "Elige el modelo y el esfuerzo del agente para lanzarlo.";
+    for (said, left) in [
+        (ASKED.to_owned(), None),
+        (format!("Revisé el menú.\n\n{ASKED}"), Some("Revisé el menú.")),
+        (format!("Hecho. Creé el worktree «uno».\n\nSiguiente encargo (2 de 3), «dos»: {ASKED}"), Some("Hecho. Creé el worktree «uno».")),
+        (format!("Siguiente encargo (2 de 3), «dos»: {ASKED}"), None),
+        ("Otra respuesta.".to_owned(), Some("Otra respuesta.")),
+    ] {
+        let (_fake, _tx, mut panel) = fixture(vec![], false);
+        panel.log.push(Entry::Aether { text: said.clone(), is_final: true });
+        panel.drop_answered_choice(ASKED);
+        let last = panel.log.entries.iter().rev().find_map(|entry| match entry { Entry::Aether { text, .. } => Some(text.as_str()), _ => None });
+        assert_eq!(last, left, "{said}");
+    }
+}
+
 #[test]
 fn blank_input_is_not_sent() {
     let (fake, _, mut panel) = fixture(vec![], false);
