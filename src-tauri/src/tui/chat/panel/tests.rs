@@ -5324,7 +5324,7 @@ fn engine_feedback_distinguishes_tool_time_waiting_for_results_and_writing() {
         }
     }
     tx.send(console_event(AetherEvent::Tool { tool: "git_status".into(), ok: true, summary: "PRIVATE_OUTPUT".into() })).unwrap();
-    tx.send(ConsoleMessage::ToolReturned { tool: "git_status".into(), ok: true, at: Instant::now() }).unwrap();
+    tx.send(ConsoleMessage::ToolReturned { tool: "git_status".into(), hint: "C:/demo".into(), ok: true, at: Instant::now() }).unwrap();
     panel.poll();
     let shown = all_text(120, 22, &panel);
     assert!(shown.contains("Pensando…") && shown.contains("90 s de inactividad") && !shown.contains("PRIVATE_OUTPUT"), "{shown}");
@@ -5384,7 +5384,7 @@ fn engine_feedback_closes_silent_tools_once_and_keeps_the_visible_draft() {
     tx.send(ConsoleMessage::EngineStep(EngineStep::Calls(1, 63))).unwrap();
     tx.send(console_event(AetherEvent::SayDelta { text: "Avance".into() })).unwrap();
     tx.send(console_event(AetherEvent::ToolStart { tool: "list_projects".into(), summary: String::new() })).unwrap();
-    tx.send(ConsoleMessage::ToolReturned { tool: "list_projects".into(), ok: true, at: Instant::now() }).unwrap();
+    tx.send(ConsoleMessage::ToolReturned { tool: "list_projects".into(), hint: String::new(), ok: true, at: Instant::now() }).unwrap();
     tx.send(console_event(AetherEvent::SayDelta { text: " visible".into() })).unwrap();
     panel.poll();
     let shown = all_text(96, 24, &panel);

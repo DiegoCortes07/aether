@@ -339,8 +339,8 @@ pub(crate) enum ConsoleMessage {
     TurnStopped(TurnStopReason),
     /// An API answer has begun. Provisional text is not a publishable reply.
     Writing,
-    /// Closes a start if the tool did not emit its own result. Never contains output.
-    ToolReturned { tool: String, ok: bool, at: std::time::Instant },
+    /// Closes a start if the tool did not emit its own result. `hint` is its start's; never contains output.
+    ToolReturned { tool: String, hint: String, ok: bool, at: std::time::Instant },
     Merge(merge_activity::Update),
     Context(history_window::Window),
     /// Ephemeral display receipt. Not persisted, parsed from prose or shared with a provider.
@@ -358,6 +358,7 @@ pub(crate) enum ConsoleMessage {
 pub(crate) struct ConsoleEvent {
     pub event: AetherEvent,
     pub emitted_at: std::time::Instant,
+    /// What the call of a result, or of the question it stopped at, acts on: short and masked.
     pub argument: Option<String>,
     pub duration_ms: Option<u128>,
 }
@@ -561,6 +562,20 @@ thread_local! {
     // Scoped to planning a paired chat mission. The normal mission planner still validates the repository;
     // this suppresses only the saved-folder shortcut into unattended execution.
     static PAIRED_MISSION_CONFIRMATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // What the call this thread runs acts on (`ActingOn`).
+    static ACTS_ON: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// The call a thread runs, while it runs: what it reports says what it acts on (`Aether::emit_console`). The first reads
+/// of a turn run in parallel, each on a thread of its own, so the name of a tool does not tell which call ended.
+struct ActingOn(String);
+
+impl ActingOn {
+    fn new(hint: &str) -> Self { Self(ACTS_ON.replace(hint.to_owned())) }
+}
+
+impl Drop for ActingOn {
+    fn drop(&mut self) { ACTS_ON.set(std::mem::take(&mut self.0)); }
 }
 
 fn with_paired_mission_confirmation<T>(plan: impl FnOnce() -> T) -> T {
@@ -2207,8 +2222,21 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
 /// what it says (a message's text, a task, a summary to save) or reads.
 const HINT_ARGS: [&str; 12] = ["target", "mission", "session", "sessionId", "path", "folder", "repo", "base", "project", "pattern", "query", "program"];
 
+/// A path short enough for a row, masked: a longer one keeps its end, where its name is («…/tui/chat.rs»).
+fn short_path(path: &str) -> String {
+    let path = clean(path, 1_024);
+    let chars = path.chars().count();
+    if chars <= 60 { return path; }
+    let end: String = path.chars().skip(chars - 59).collect();
+    match end.find(['/', '\\']).filter(|at| at + 1 < end.len()) {
+        Some(at) => format!("…{}", &end[at..]),
+        None => clean(crate::assistant::base_name(&path), 60),
+    }
+}
+
 /// What a running tool acts on, for the live row of the screen (S14): the first of `HINT_ARGS` the call carries, masked
-/// (`clean` redacts credentials) and short; empty when it has none.
+/// (`clean` redacts credentials) and short; empty when it has none. A search says the text it looks for and git what it
+/// is asked, each with the name of its folder: «PlanTracker» en aether, log en aether.
 fn call_hint(call: &Call) -> String {
     if call.tool.starts_with("computer_") { return String::new(); }
     if matches!(call.tool.as_str(), "mission_handoff" | research::TOOL | research::INTENT) { return String::new(); }
@@ -2216,7 +2244,22 @@ fn call_hint(call: &Call) -> String {
     if let Some(arr) = call.args.get("targets").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
         return format!("{} agentes", arr.len());
     }
-    HINT_ARGS.iter().map(|key| call.text(key)).find(|value| !value.is_empty()).map(|value| clean(&value, 60)).unwrap_or_default()
+    let asked = match call.tool.as_str() {
+        "search" => Some(clean(&call.text("pattern"), 36)).filter(|text| !text.is_empty()).map(|text| format!("«{text}»")),
+        "git" => call.args["args"][0].as_str().filter(|word| word.len() <= 20 && word.starts_with(|c: char| c.is_ascii_lowercase()) && word.chars().all(|c| c.is_ascii_lowercase() || c == '-')).map(str::to_owned),
+        _ => None,
+    };
+    if let Some(asked) = asked {
+        let folder = call.text("folder");
+        let place = match crate::assistant::base_name(&folder) { "" => String::new(), name => format!(" en {name}") };
+        return clean(&format!("{asked}{place}"), 60);
+    }
+    // A folder of its own («.») is said by the project it is in.
+    match HINT_ARGS.iter().map(|key| (*key, call.text(key))).find(|(_, value)| !value.is_empty() && value != ".") {
+        Some(("path" | "folder" | "repo" | "base" | "project", path)) => short_path(&path),
+        Some((_, value)) => clean(&value, 60),
+        None => String::new(),
+    }
 }
 
 /// How a `session_read` or `session_list` reads, never what it holds (T17, S16): the live row and the eval trace keep it.
@@ -2410,6 +2453,8 @@ impl Aether {
         }
         let console = self.console_events.lock().unwrap();
         if let Some(console) = console.as_ref() {
+            let of_a_call = matches!(&e, AetherEvent::Tool { .. } | AetherEvent::ToolWaiting { .. });
+            let argument = argument.or_else(|| of_a_call.then(|| ACTS_ON.with_borrow(String::clone)).filter(|hint| !hint.is_empty()));
             let _ = console.send(ConsoleMessage::Event(ConsoleEvent { event: e, emitted_at: std::time::Instant::now(), argument, duration_ms }));
         } else {
             drop(console);
@@ -4456,7 +4501,9 @@ impl Aether {
         let bound = profile.map_or(Ok(()), |name| profile_intent::bind(&mut call, name));
         match bound.and_then(|()| mediation::prepare(&mut call, user)) {
             Ok(()) => {
-                self.emit(AetherEvent::ToolStart { tool: clean(&call.tool, 40), summary: call_hint(&call) });
+                let hint = call_hint(&call);
+                self.emit(AetherEvent::ToolStart { tool: clean(&call.tool, 40), summary: hint.clone() });
+                let _acting = ActingOn::new(&hint);
                 *self.call_in_flight.lock().unwrap() = Some(clean(&call.tool, 40));
                 // Both scopes of a tracked pair require separate approval even under auto-spawn.
                 let require_start_confirmation = call.tool == "start_agent" && backlog::paired_start_requires_confirmation(confirmation_input);
@@ -4469,7 +4516,7 @@ impl Aether {
                 if matches!(outcome, ToolOutcome::Ask(_)) { self.waiting_row(WAITING_ANSWER); }
                 if let ToolOutcome::Result(text) = &outcome {
                     self.emit_console_block(|| ConsoleMessage::ToolReturned {
-                        tool: clean(&call.tool, 40), at: std::time::Instant::now(), ok: outcome.dispatch_succeeded(),
+                        tool: clean(&call.tool, 40), hint, at: std::time::Instant::now(), ok: outcome.dispatch_succeeded(),
                     });
                     self.thread.portable.read(&call, text);
                 }

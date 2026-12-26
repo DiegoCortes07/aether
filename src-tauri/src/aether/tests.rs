@@ -5928,10 +5928,12 @@ fn every_model_tool_call_is_announced_before_it_runs_with_its_target_and_never_i
     let starts: Vec<(String, String)> = r.events.lock().unwrap().iter().filter_map(|e| if let AetherEvent::ToolStart { tool, summary } = e { Some((tool.clone(), summary.clone())) } else { None }).collect();
     assert_eq!(starts, [("message_agent".to_owned(), "t-gs1".to_owned())]);
     assert!(event_at(&r, |e| matches!(e, AetherEvent::Confirm { .. })).is_some_and(|confirm| confirm > event_at(&r, |e| matches!(e, AetherEvent::ToolStart { .. })).unwrap()));
-    // A call with nothing to name says nothing, and a long one is cut and masked.
+    // A call with nothing to name says nothing, and a long one is cut and masked: a path keeps its end, where its name is.
     let call = |args: serde_json::Value| Call { tool: "x".into(), args };
     assert_eq!(call_hint(&call(serde_json::json!({"text": "secreto", "task": "algo"}))), "");
     let long = call_hint(&call(serde_json::json!({"path": format!("C:/{}/token=sk-ABCDEFGHIJKLMNOPQRSTUV", "a".repeat(80))})));
+    assert!(long.chars().count() <= 60 && long.starts_with("…/token=") && !long.contains("sk-"), "{long}");
+    let long = call_hint(&call(serde_json::json!({"query": "palabra ".repeat(20)})));
     assert!(long.chars().count() <= 60 && long.ends_with('…'), "{long}");
     assert!(!call_hint(&call(serde_json::json!({"query": "api_key=sk-live-1234567890abcdef1234567890"}))).contains("sk-live"), "masked");
 }

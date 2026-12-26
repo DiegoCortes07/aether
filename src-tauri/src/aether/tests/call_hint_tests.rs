@@ -50,8 +50,75 @@ fn every_other_tool_keeps_its_hint() {
     assert_eq!(hint("message_agent", json!({"target": "t-gs1", "text": "corre los tests"})), "t-gs1");
     assert_eq!(hint("read_file", json!({"folder": "C:/work", "path": "notes.md"})), "notes.md");
     assert_eq!(hint("search", json!({"query": "TODO", "folder": "C:/work"})), "C:/work");
+    assert_eq!(hint("scan_projects", json!({"base": "C:/work", "pattern": "TODO"})), "C:/work");
     assert_eq!(hint("agent_status", json!({"sessionId": ID, "limit": 5})), "[redacted]");
     assert_eq!(hint("x", json!({"text": "secreto"})), "");
+}
+
+#[test]
+fn a_search_names_the_text_it_looks_for_masked_and_short_and_only_the_name_of_its_folder() {
+    assert_eq!(hint("search", json!({"folder": "C:/Users/ana/work/aether/", "pattern": "PlanTracker"})), "«PlanTracker» en aether");
+    assert_eq!(hint("search", json!({"pattern": "PlanTracker"})), "«PlanTracker»");
+    let h = hint("search", json!({"folder": "C:/work/aether", "pattern": "api_key=sk-live-1234567890abcdef1234567890"}));
+    assert!(!h.contains("sk-live"), "{h}");
+    let h = hint("search", json!({"folder": "C:/work/aether", "pattern": "palabra ".repeat(20)}));
+    assert!(h.chars().count() <= 60 && h.ends_with("…» en aether"), "{h}");
+}
+
+#[test]
+fn git_says_what_it_is_asked_and_never_the_rest_of_its_command() {
+    assert_eq!(hint("git", json!({"folder": "C:/Users/ana/work/aether", "args": ["log", "--oneline", "--author=ana"]})), "log en aether");
+    assert_eq!(hint("git", json!({"folder": "C:/work/aether", "args": ["ls-files"]})), "ls-files en aether");
+    // What is no operation of git's is not said.
+    for args in [json!(["--exec-path=C:/secreto"]), json!(["token=sk-ABCDEFGHIJKLMNOPQRSTUV"]), json!([]), json!("log")] {
+        assert_eq!(hint("git", json!({"folder": "C:/work/aether", "args": args})), "C:/work/aether");
+    }
+}
+
+#[test]
+fn a_long_path_keeps_its_end_and_this_same_folder_is_said_by_its_project() {
+    let deep = format!("C:/Users/ana/{}/src-tauri/src/tui/chat.rs", "carpeta-larga/".repeat(6));
+    let h = hint("read_file", json!({"path": deep}));
+    assert!(h.chars().count() <= 60 && h.starts_with("…/") && h.ends_with("/src-tauri/src/tui/chat.rs"), "{h}");
+    let h = hint("list_dir", json!({"path": format!("C:\\work\\{}\\docs\\", "a".repeat(70))}));
+    assert_eq!(h, "…\\docs\\");
+    // A name longer than the row is said from its start.
+    let h = hint("read_file", json!({"path": format!("C:/work/informe-{}", "a".repeat(80))}));
+    assert!(h.chars().count() <= 60 && h.starts_with("informe-") && h.ends_with('…'), "{h}");
+    assert_eq!(hint("read_file", json!({"path": "C:/work/aether/src/tui/chat.rs"})), "C:/work/aether/src/tui/chat.rs");
+    assert_eq!(hint("list_dir", json!({"folder": "C:/work/aether", "path": "."})), "C:/work/aether");
+}
+
+#[test]
+fn the_result_of_a_call_says_what_it_acted_on_as_its_start_did() {
+    let r = rig(&[r#"{"say":"","calls":[{"tool":"terminal_agents","args":{"target":"t-gs1","lines":5}}]}"#, r#"{"say":"Listo."}"#], none());
+    let events = r.aether.console_events();
+    r.aether.say("¿qué hace el agente?").unwrap();
+    let (mut ended, mut returned) = (Vec::new(), Vec::new());
+    for message in events.try_iter() {
+        match message {
+            ConsoleMessage::Event(ConsoleEvent { event: AetherEvent::Tool { tool, .. }, argument, .. }) => ended.push((tool, argument)),
+            ConsoleMessage::Event(ConsoleEvent { event, argument, .. }) => assert_eq!(argument, None, "only a call acts on something: {event:?}"),
+            ConsoleMessage::ToolReturned { tool, hint, .. } => returned.push((tool, hint)),
+            _ => {}
+        }
+    }
+    assert!(ended.contains(&("terminal_agents".to_owned(), Some("t-gs1".to_owned()))), "{ended:?}");
+    assert!(returned.contains(&("terminal_agents".to_owned(), "t-gs1".to_owned())), "{returned:?}");
+}
+
+#[test]
+fn what_a_call_acts_on_is_only_of_its_thread_and_ends_with_the_call() {
+    let now = || ACTS_ON.with_borrow(String::clone);
+    let outer = ActingOn::new("a.rs");
+    std::thread::scope(|scope| { scope.spawn(|| assert_eq!(now(), "", "a call that runs at the same time")); });
+    {
+        let _inner = ActingOn::new("b.rs");
+        assert_eq!(now(), "b.rs");
+    }
+    assert_eq!(now(), "a.rs");
+    drop(outer);
+    assert_eq!(now(), "");
 }
 
 #[test]
