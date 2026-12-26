@@ -3065,28 +3065,34 @@ struct Beside {
     after: bool,
 }
 
-/// Whether `entry` is the call that launched a mission, done well and closed: the plate of the mission says all of it.
-fn launched(entry: &Entry) -> bool {
-    matches!(entry, Entry::Tool { tool, ok: true, waiting: None, expanded: false, .. }
-        if matches!(tool.strip_prefix("aether_").unwrap_or(tool), "start_agent" | "dispatch_mission" | "resume_agent"))
+/// Whether the entry at `at` is only a part of launching a mission, closed and done well: the call that asked for it, the
+/// approved launch or, right before its card, the terminal that opened. The plate of the mission says all of it.
+fn launched(entries: &VecDeque<Entry>, at: usize) -> bool {
+    let Some(Entry::Tool { tool, ok: true, expanded: false, times, .. }) = entries.get(at) else { return false };
+    match tool.strip_prefix("aether_").unwrap_or(tool) {
+        "start_agent" | "dispatch_mission" | "resume_agent" => true,
+        // Any other terminal is of an agent with no card.
+        "term_spawn" => *times == 1 && matches!(entries.get(at + 1), Some(Entry::MissionCard(_))),
+        _ => false,
+    }
 }
 
 impl Beside {
     /// Whether the entry at `index` is only the call of a launch, between two missions: it has no row there, or each
     /// plate would stand on its own.
     fn hides(entries: &VecDeque<Entry>, index: usize) -> bool {
-        let mission = |entry: &Entry| matches!(entry, Entry::MissionCard(_));
-        entries.get(index).is_some_and(launched)
-            && entries.iter().take(index).rev().find(|entry| !launched(entry)).is_some_and(mission)
-            && entries.iter().skip(index + 1).find(|entry| !launched(entry)).is_some_and(mission)
+        let mission = |at: usize| matches!(entries.get(at), Some(Entry::MissionCard(_)));
+        launched(entries, index)
+            && (0..index).rev().find(|at| !launched(entries, *at)).is_some_and(mission)
+            && (index + 1..entries.len()).find(|at| !launched(entries, *at)).is_some_and(mission)
     }
 
     /// Of the mission at `index`, in `room` cells. The calls that launched them do not part two missions (`hides`).
     fn of(entries: &VecDeque<Entry>, index: usize, room: usize) -> Self {
-        let together = |entry: &&Entry| matches!(entry, Entry::MissionCard(_)) || launched(entry);
-        let mission = |entry: &&Entry| matches!(entry, Entry::MissionCard(_));
-        let before = entries.iter().take(index).rev().take_while(together).filter(mission).count();
-        let after = entries.iter().skip(index + 1).take_while(together).filter(mission).count();
+        let mission = |at: &usize| matches!(entries.get(*at), Some(Entry::MissionCard(_)));
+        let together = |at: &usize| mission(at) || launched(entries, *at);
+        let before = (0..index).rev().take_while(together).filter(mission).count();
+        let after = (index + 1..entries.len()).take_while(together).filter(mission).count();
         let row = (before + 1 + after).min(mission_card::fit(room)).max(1);
         Self { row, before: before % row != 0, after: after > 0 && (before + 1) % row != 0 }
     }
@@ -3134,6 +3140,12 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
     let mut newer: Option<&Entry> = None;
     // Only the newest card can still be open (one question at a time, S14); the ones before it were answered or replaced.
     let open_card = log.entries.iter().rposition(|e| matches!(e, Entry::Confirm { .. }));
+    // A launch is answered on its screen, with no message of the user's: by its choice, unless a card still asks after it,
+    // and by the start of the mission for the ones that start with another's choice.
+    let newest_choice = log.entries.iter().rposition(|e| matches!(e, Entry::Choice(_))).filter(|choice| open_card.is_none_or(|card| card < *choice));
+    let newest_mission = log.entries.iter().rposition(|e| matches!(e, Entry::MissionCard(_)));
+    let started = |at: usize| newest_choice.max(newest_mission).is_some_and(|start| start > at)
+        && matches!(&log.entries[at], Entry::Tool { tool, .. } if matches!(tool.as_str(), "start_agent" | "dispatch_mission" | "resume_agent"));
     let newest_error = log.entries.iter().rposition(|e| matches!(e, Entry::Error(_)));
     let newest_answer = log.entries.iter().rposition(|e| matches!(e, Entry::Aether { is_final: true, .. }));
     let newest_done = log.entries.iter().rposition(|e| matches!(e, Entry::Done { unchanged: None, .. }));
@@ -3160,7 +3172,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
     for (index, entry) in log.entries.iter().enumerate().rev() {
         let answer = matches!(entry, Entry::Aether { is_final: true, .. });
         // Still a question: nothing of the user's came after it, and the card it opened (if one did) still waits.
-        let waits = |at: usize| !answered && open_card.is_none_or(|card| card < at || matches!(log.card, Card::Ask | Card::Keys));
+        let waits = |at: usize| !answered && !started(at) && open_card.is_none_or(|card| card < at || matches!(log.card, Card::Ask | Card::Keys));
         if answer { work = log.work_before(index, waits); }
         // Whether this entry is part of that work, and then whether the work is open.
         let inside = work.filter(|work| (work.first..work.answer).contains(&index)).map(|work| work.open);

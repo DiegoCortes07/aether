@@ -403,6 +403,34 @@ mod tests {
         assert!(!heads(Interface::Rail, "dispatch_mission", true));
     }
 
+    /// What two launches of one message really leave between their cards: how the first went, the call of the second, which
+    /// was never asked, and the terminal it opened. The terminal of an agent with no card keeps its row.
+    #[test]
+    fn missions_started_with_one_choice_stand_side_by_side() {
+        use crate::tui::interface::{self, Interface};
+        let mission = |n: usize| MissionCard { id: format!("m-{n}"), hosted: format!("terminal-{n}"), name: format!("tarea {n}"), ..at_work(Doing::Given) };
+        let drawn = |alone: bool| {
+            let mut log = super::super::Log::default();
+            log.complete_tool("term_spawn", true, Some("Codex"), None);
+            assert!(log.apply_mission_card(mission(1), true));
+            log.complete_tool("aether_dispatch_mission", true, None, None);
+            if alone { log.complete_tool("term_spawn", true, Some("Codex"), None); }
+            log.wait_tool("dispatch_mission", "esperando tu elección", Some("proj"));
+            log.complete_tool("term_spawn", true, Some("Codex"), None);
+            assert!(log.apply_mission_card(mission(2), true));
+            log.complete_tool("aether_dispatch_mission", true, None, None);
+            interface::set(Interface::Horizon);
+            let lines = super::super::laid_out(&log, 160).0;
+            interface::set(Interface::Classic);
+            lines.iter().map(|line| line.to_string()).collect::<Vec<_>>()
+        };
+        let rows = drawn(false);
+        assert!(rows.iter().any(|row| row.contains("tarea 1") && row.contains("tarea 2")), "{rows:#?}");
+        assert!(!rows.join("\n").contains("Esperando tu elección"), "{rows:#?}");
+        let rows = drawn(true);
+        assert!(!rows.iter().any(|row| row.contains("tarea 1") && row.contains("tarea 2")), "{rows:#?}");
+    }
+
     /// A card whose agent has worked for a minute, and is at `doing` since 4 s.
     fn at_work(doing: Doing) -> MissionCard {
         MissionCard { id: "m-9".into(), hosted: "terminal-9".into(), branch: None, clean: None, name: "menu".into(), program: "Claude Code".into(), chosen_model: None, chosen_effort: None, observed_model: Some("claude-opus-5-5".into()), observed_effort: None, phase: Phase::Working, started_ms: 1_000, age_at_ms: 65_000, files: None, waiting: false, subagents: Some(1), commits: None, warning: None, doing: Some(doing) }

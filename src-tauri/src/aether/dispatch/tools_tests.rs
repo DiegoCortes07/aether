@@ -4768,6 +4768,18 @@ fn one_yes_starts_every_launch_listed_on_the_card_and_nothing_else() {
     r.aether.stop_all();
 }
 
+#[test]
+fn launches_that_start_with_one_choice_leave_no_question_in_the_chat() {
+    let r = rig();
+    let names = ["uno", "dos", "tres"];
+    let calls: Vec<_> = names.iter().zip(["mejora el menú", "mejora el buscador", "ordena los iconos"]).map(|(slug, task)| claude_mission(&r, slug, task)).collect();
+    r.aether.enable_launch_selection();
+    r.model(&[batch(&calls), DONE.into()]);
+    crate::tui::test_launches_started_with_one_choice(r.aether.clone(), "lanza las tres misiones", "claude-opus-5-5", &names);
+    assert_eq!(r.host.launches.lock().unwrap().len(), 3);
+    r.aether.stop_all();
+}
+
 /// The screen of the first launch says what else its choice starts, so that one Enter is enough for the message.
 #[test]
 fn the_launch_screen_lists_what_its_choice_also_starts_and_nothing_else() {
