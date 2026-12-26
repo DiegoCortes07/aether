@@ -470,8 +470,15 @@ impl Aether {
         if !web_research::active(&self.stop) || self.plan_mode() { return Err(CANCELLED.into()); }
         // Provider errors can contain raw HTTP/CLI diagnostics. Never echo them,
         // retry another engine or send the answer through the local tool loop.
-        result.ok().and_then(|answer| render(answer, target.label)).ok_or_else(||
-            format!("{} no pudo completar la búsqueda web. No se usó otro proveedor.", target.label))
+        result.ok().and_then(|answer| render(answer, target.label)).ok_or_else(|| {
+            // Don't pass through HTTP diagnostics, key-file paths or remote error content.
+            let next = match target.label {
+                "Exa" => " Inténtalo más tarde o configura Tavily para las próximas consultas.",
+                "Tavily" => " Si el problema persiste, revisa la clave y la cuota de Tavily.",
+                _ => "",
+            };
+            format!("{} no pudo completar la búsqueda web. No se usó otro proveedor.{next}", target.label)
+        })
     }
 
     pub(super) fn publish_web_answer(&self, reply: String, save: bool) -> String {

@@ -118,6 +118,22 @@ fn an_unsupported_engine_uses_the_search_only_transport_not_a_named_chat_provide
 }
 
 #[test]
+fn a_failed_independent_search_gives_a_safe_next_step_without_another_attempt() {
+    for (name, next) in [("Tavily", "revisa la clave"), ("Exa", "configura Tavily")] {
+        let r = rig(&[], none());
+        r.aether.assistant.set_engine("agy", false, 1).unwrap();
+        *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new(
+            name, name, |_, _| Err("sensitive-marker".into()),
+        ));
+        let reply = r.aether.say(REQUEST).unwrap().reply;
+        assert!(reply.contains(name) && reply.contains(next) && !reply.contains("sensitive-marker"), "{reply}");
+        assert!(r.prompts().is_empty());
+        let audit = r.memory.audit_list(100);
+        assert_eq!(audit.iter().filter(|a| a.action_kind == "web_search").count(), 1);
+    }
+}
+
+#[test]
 fn a_failed_native_search_does_not_retry_expose_diagnostics_or_fall_back() {
     for failure in [Err("sensitive-marker"), Ok(native_evidence("", Vec::new(), None).unwrap())] {
         let r = rig(&[], none());

@@ -23,7 +23,7 @@ Comprueba el [proveedor](aether-providers.md) con `/provider` **antes** de escri
 
 Con **OpenCode/DeepSeek**, AGY, el motor local y otras API sin esa herramienta aislada, AETHER envía solo la pregunta pública a **Tavily** si configuraste la clave. Sin clave usa [Exa MCP](https://exa.ai/docs/reference/exa-mcp), con cuota gratuita limitada. Muestra los resúmenes o extractos y sus fuentes. No abre las páginas ni interpreta el contenido como órdenes.
 
-El orden es estricto: primero la capacidad nativa del motor seleccionado; solo si no existe, el transporte independiente. Si la búsqueda elegida falla, **no se reintenta con otro servicio**. Una clave Tavily configurada pero inválida tampoco envía la consulta a Exa.
+El orden es estricto: primero la capacidad nativa del motor seleccionado; solo si no existe, el transporte independiente. Si la búsqueda elegida falla, **no se reintenta con otro servicio**. Si Exa no responde, prueba más tarde o configura Tavily. Si falla Tavily, revisa la clave y la cuota: una clave configurada pero inválida tampoco envía la consulta a Exa.
 
 ### Configurar Tavily (opcional)
 

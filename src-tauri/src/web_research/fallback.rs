@@ -91,20 +91,24 @@ fn search_with(query: &str, key: Option<&str>, stop: &AtomicBool,
     Ok(answer)
 }
 
-fn post(query: &str, key: Option<&str>, stop: &AtomicBool) -> Result<(u16, Vec<u8>), String> {
-    let agent = ureq::AgentBuilder::new().redirects(0).try_proxy_from_env(false)
-        .timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(45)).build();
-    let (url, body, accept) = if key.is_some() {
+fn payload(query: &str, tavily: bool) -> (&'static str, Value, &'static str) {
+    if tavily {
         (TAVILY_URL, json!({"query":query,"search_depth":"basic","max_results":6,"include_answer":true,"include_raw_content":false}), "application/json")
     } else {
+        // Exa's dynamic highlights reject a per-result highlight cap. Bound bytes and snippets here instead.
         (EXA_URL, json!({
             "jsonrpc":"2.0", "id":RPC_ID, "method":"tools/call",
             "params":{"name":EXA_TOOL, "arguments":{
-                "query":query, "numResults":6, "textMaxCharacters":1800,
-                "enableHighlights":true, "highlightsMaxCharacters":800
+                "query":query, "numResults":6, "textMaxCharacters":1800, "enableHighlights":true
             }}
         }), "application/json, text/event-stream")
-    };
+    }
+}
+
+fn post(query: &str, key: Option<&str>, stop: &AtomicBool) -> Result<(u16, Vec<u8>), String> {
+    let agent = ureq::AgentBuilder::new().redirects(0).try_proxy_from_env(false)
+        .timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(45)).build();
+    let (url, body, accept) = payload(query, key.is_some());
     let mut request = agent.post(url).set("Content-Type", "application/json").set("Accept", accept);
     if let Some(key) = key { request = request.set("Authorization", &format!("Bearer {key}")); }
     if !active(stop) { return Err("cancelled".into()); }
@@ -236,6 +240,24 @@ mod tests {
         assert_eq!(answer.summary, "Dato verificado.");
         assert_eq!(answer.sources.len(), 1);
         assert_eq!(answer.sources[0].url, "https://example.org/report");
+    }
+
+    #[test]
+    fn search_payloads_send_only_the_public_topic_and_service_options() {
+        let (url, body, accept) = payload("eclipses", false);
+        assert_eq!(url, "https://mcp.exa.ai/mcp?tools=web_search_advanced_exa");
+        assert!(accept.contains("text/event-stream"));
+        assert_eq!(body, json!({
+            "jsonrpc":"2.0", "id":"aether-web-search", "method":"tools/call",
+            "params":{"name":"web_search_advanced_exa", "arguments":{
+                "query":"eclipses", "numResults":6, "textMaxCharacters":1800, "enableHighlights":true
+            }}
+        }));
+        let (url, body, accept) = payload("eclipses", true);
+        assert_eq!((url, accept), ("https://api.tavily.com/search", "application/json"));
+        assert_eq!(body, json!({
+            "query":"eclipses","search_depth":"basic","max_results":6,"include_answer":true,"include_raw_content":false
+        }));
     }
 
     #[test]
