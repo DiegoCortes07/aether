@@ -93,6 +93,33 @@ fn a_list_written_with_the_call_that_asks_keeps_only_the_rest() {
     assert_eq!(r.aether.pending_tasks(), ["Escribir el README"]);
 }
 
+/// Written before the call, the list already leaves it out, and the call used to take the first of its steps. An engine that
+/// says nothing of its messages is no different.
+#[test]
+fn a_list_that_leaves_its_call_out_loses_no_step_to_it() {
+    let list = ["Escribir el README", "Configurar el linter", "Hacer el primer commit"];
+    for reports in [true, false] {
+        let r = rig(true);
+        add_root(&r);
+        let args = new_project(&r, "tienda");
+        let runner = Streaming(move |message: &MessageCalls, mcp: &mut Mcp, cancel: &AtomicBool| {
+            if reports {
+                message.began();
+                message.called();
+                message.called();
+                message.ended();
+            }
+            let (text, is_error) = mcp.call("propose_tasks", json!({"tasks": list}));
+            assert!(!is_error && text.contains("(3)"), "{text}");
+            mcp.call("create_project", args.clone());
+            Err(wait_for_cancel(cancel))
+        });
+        let request = "crea el proyecto tienda, escribe su README, configura el linter y haz el primer commit";
+        assert_eq!(r.aether.native_turn(&input(request, ""), &runner).unwrap(), card_question(&r));
+        assert_eq!(r.aether.pending_tasks(), list, "reports={reports}");
+    }
+}
+
 #[test]
 fn the_users_stop_wins_while_a_call_waits_for_its_message() {
     let r = rig(true);

@@ -455,9 +455,10 @@ pub(super) fn explicit_chain_launches(request: &str) -> usize {
     count_explicit_launches(&split_chained_request(request))
 }
 
-/// The steps a model lists as left, without the ones that are nobody's work (`plan_steps`).
+/// The steps a model lists as left, one for each order and without the ones that are nobody's work (`plan_steps`).
 pub(super) fn clean_steps(items: impl IntoIterator<Item = String>) -> Vec<String> {
-    items.into_iter().map(|item| step_label(&item)).filter(|label| !label.is_empty() && !plan_steps::is_no_work(label)).take(MAX_STEPS_QUEUED).collect()
+    items.into_iter().flat_map(|item| plan_steps::orders_of(&item)).map(|order| step_label(&order))
+        .filter(|label| !label.is_empty() && !plan_steps::is_no_work(label)).take(MAX_STEPS_QUEUED).collect()
 }
 
 fn step_label(item: &str) -> String { clean(item, TASK_CHARS).trim().to_owned() }
@@ -483,6 +484,21 @@ pub(super) struct PlanStep {
     was: Option<Errand>,
     /// Left by an earlier message: no part of the plan until one of these is asked for again.
     waits: Option<Arc<Waits>>,
+    /// The model wrote it in its own list of what is left, and it was not read in the user's words.
+    listed: Option<Listed>,
+}
+
+/// When the model listed a step. Its list leaves out what it is calling, so coming next does not make a step the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Listed {
+    /// In the message still under way.
+    Now,
+    /// Just before, in an engine that does not say where a message ends: its next action may be the one left out.
+    Fresh,
+    /// Earlier in this turn.
+    ThisTurn,
+    /// In an earlier turn, so it is about what is called now.
+    Before,
 }
 
 /// What wakes the steps of a closed question, and whether it already did.
@@ -504,7 +520,7 @@ impl PartialEq for Waits { fn eq(&self, other: &Self) -> bool { std::ptr::eq(sel
 impl Eq for Waits {}
 
 impl PlanStep {
-    fn of(text: String, kind: StepKind, agents: Option<Asked>) -> Self { Self { text, kind, agents, latent: false, was: None, waits: None } }
+    fn of(text: String, kind: StepKind, agents: Option<Asked>) -> Self { Self { text, kind, agents, latent: false, was: None, waits: None, listed: None } }
 
     /// A call that was never answered, for the model to make again.
     fn again(call: &Call) -> Self {
@@ -556,10 +572,12 @@ impl PlanStep {
     fn may(&self, call: &Call) -> bool {
         if let Some(was) = &self.was { return was.is(call); }
         let family = Family::of(&call.tool);
-        match &self.agents {
-            Some(Asked::Several(several)) => several.takes(call),
-            Some(asked) => family.map_or(!self.latent, |family| asked.fits(family)),
-            None => true,
+        match (&self.agents, self.listed) {
+            // «Lanzar los otros 2 agentes»: none of the ones called in the turn of the list is one of these.
+            (Some(Asked::Several(several)), listed) => several.takes(call) && (matches!(listed, None | Some(Listed::Before)) || !plan_steps::asks_more(&self.text)),
+            (_, Some(listed)) => plan_steps::may_be(&self.text, call, matches!(listed, Listed::Now | Listed::Fresh)),
+            (Some(asked), None) => family.map_or(!self.latent, |family| asked.fits(family)),
+            (None, None) => true,
         }
     }
 
@@ -971,8 +989,8 @@ pub(super) struct PlanTracker {
     steps: Vec<PlanStep>,
     /// What a closed question left, until the same is asked again (`wake`).
     asleep: Vec<PlanStep>,
-    /// The steps are the model's own list, and not what was read in the user's words.
-    listed: bool,
+    /// The message of this turn that holds the model's list, when its engine says which one it is.
+    message: Option<usize>,
 }
 
 impl PlanTracker {
@@ -994,9 +1012,10 @@ impl PlanTracker {
         let (mut steps, mut asleep): (Vec<PlanStep>, Vec<PlanStep>) = steps.into_iter().partition(|s| s.waits.is_none());
         for list in [&mut steps, &mut asleep] {
             list.truncate(MAX_STEPS_QUEUED);
+            list.iter_mut().for_each(|s| s.listed = s.listed.map(|_| Listed::Before));
             list.iter_mut().filter_map(PlanStep::several_mut).for_each(Several::new_turn);
         }
-        Self { steps, asleep, listed: false }
+        Self { steps, asleep, message: None }
     }
 
     /// `call` asks again for what a closed question was about: what was left behind it goes on with this turn's plan.
@@ -1020,13 +1039,27 @@ impl PlanTracker {
     }
 
     pub(super) fn replace(&mut self, steps: &[String]) {
-        let declared: Vec<PlanStep> = steps.iter().filter_map(|s| PlanStep::new(s)).take(MAX_STEPS_QUEUED).collect();
+        let declared: Vec<PlanStep> = steps.iter().filter_map(|s| PlanStep::new(s)).take(MAX_STEPS_QUEUED).map(|s| PlanStep { listed: Some(Listed::ThisTurn), ..s }).collect();
         // The user's own count stands when the model lists less than what is left of it.
         let left: usize = self.steps.iter().map(PlanStep::left).sum();
         let short = declared.len() < left && !declared.iter().any(|s| s.several().is_some());
         if short && self.steps.iter().any(|s| s.several().is_some()) { return; }
         self.steps = declared;
-        self.listed = true;
+    }
+
+    /// The list came in `message` of the turn, or nobody knows in which one when the engine does not say.
+    pub(super) fn written_in(&mut self, message: Option<usize>) {
+        self.message = message;
+        self.relist(Listed::ThisTurn, if message.is_some() { Listed::Now } else { Listed::Fresh });
+    }
+
+    /// The model calls something in `message`: the list of an earlier one was about what comes after it.
+    pub(super) fn reached(&mut self, message: Option<usize>) {
+        if self.message != message { self.relist(Listed::Now, Listed::ThisTurn); }
+    }
+
+    fn relist(&mut self, from: Listed, to: Listed) {
+        self.steps.iter_mut().filter(|s| s.listed == Some(from)).for_each(|s| s.listed = Some(to));
     }
 
     fn shown(&self) -> impl Iterator<Item = &PlanStep> { self.steps.iter().filter(|s| s.shown()) }
@@ -1053,41 +1086,45 @@ impl PlanTracker {
     }
 
     /// Attends the step of `call`. What a launched agent takes with it is no step any more either: in the model's list, what
-    /// the launch prepares by itself; in the user's own words, a whole passage that its brief already repeats.
+    /// the launch prepares by itself and the work it gives; in the user's own words, a whole passage that its brief already
+    /// repeats, unless it is an order of its own («y luego actualiza la guía…»).
     pub(super) fn attend_call(&mut self, call: &Call) -> Option<String> {
         let attended = self.attend_step(call);
-        let listed = self.listed;
-        let taken = |s: &PlanStep| if listed { plan_steps::is_part_of(&s.text, call) } else {
-            s.kind == StepKind::Action && s.agents.is_none() && s.was.is_none() && plan_steps::is_given_to(&s.text, call)
+        let taken = |s: &PlanStep| if s.listed.is_some() { plan_steps::is_part_of(&s.text, call) } else {
+            s.kind == StepKind::Action && s.agents.is_none() && s.was.is_none() && !is_explicit_action_clause(&s.text) && plan_steps::is_given_to(&s.text, call)
         };
         self.steps.retain(|s| !taken(s));
+        if !READ_ONLY_TOOLS.contains(&call.tool.as_str()) { self.relist(Listed::Fresh, Listed::ThisTurn); }
         attended
     }
 
     /// The matching step for `call`: read-only calls attend a leading Read step;
     /// verification commands (`run_command`) may also attend a leading or remaining Read step («verifica»);
-    /// action calls attend the step that says that very act, or else the first Action step (never silently deleting an
-    /// unanswered Reply step).
+    /// action calls attend the first Action step that they can be (never silently deleting an unanswered Reply step). What
+    /// the model calls beside its own list is not in it (`Listed`).
     fn attend_step(&mut self, call: &Call) -> Option<String> {
+        let first = self.steps.first().filter(|s| s.listed != Some(Listed::Now));
         if READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
-            if self.steps.first().is_some_and(|s| s.kind == StepKind::Read) {
+            if first.is_some_and(|s| s.kind == StepKind::Read) {
                 return Some(self.steps.remove(0).label());
             }
             return None;
         }
-        if call.tool == "run_command" && self.steps.first().is_some_and(|s| s.kind == StepKind::Read) {
+        let checks = |s: &PlanStep| if s.listed.is_some() { plan_steps::runs_something(&s.text) } else { s.kind == StepKind::Read };
+        if call.tool == "run_command" && first.is_some_and(checks) {
             return Some(self.steps.remove(0).label());
         }
         self.wake(call);
         let action = |s: &PlanStep| s.kind == StepKind::Action;
         let Some(pos) = self.steps.iter().position(|s| s.was.as_ref().is_some_and(|was| was.exactly(call)))
             .or_else(|| self.steps.iter().position(|s| s.was.is_some() && s.may(call)))
-            .or_else(|| self.steps.iter().position(|s| s.several().is_none() && s.is_free_for(call) && plan_steps::is_the_call(&s.text, call)))
             .or_else(|| self.place_of(call))
             .or_else(|| self.steps.iter().position(|s| action(s) && s.may(call)))
-            .or_else(|| self.steps.iter().position(|s| action(s) && !s.latent && s.several().is_none() && s.was.is_none()))
+            .or_else(|| self.same_act(call))
+            .or_else(|| self.steps.iter().position(|s| action(s) && !s.latent && s.several().is_none() && s.was.is_none() && s.listed.is_none()))
         else {
-            let read = (call.tool == "run_command").then(|| self.steps.iter().position(|s| s.kind == StepKind::Read)).flatten()?;
+            let read = |s: &PlanStep| s.kind == StepKind::Read && (s.listed.is_none() || s.may(call));
+            let read = (call.tool == "run_command").then(|| self.steps.iter().position(read)).flatten()?;
             return Some(self.steps.remove(read).label());
         };
         let shown = !self.steps[pos].latent;
@@ -1105,11 +1142,13 @@ impl PlanTracker {
         shown.then_some(label)
     }
 
-    /// The action step `call` is for. One that names no agent can be done by an agent too («arregla el login y lanza un agente
-    /// para los tests»): the words they share tell, and in doubt it is the step that asks for agents.
+    /// The action step `call` is for: in the model's list, the one that names its file before the one that comes first. One
+    /// that names no agent can be done by an agent too («arregla el login y lanza un agente para los tests»): the words they
+    /// share tell, and in doubt it is the step that asks for agents.
     fn place_of(&self, call: &Call) -> Option<usize> {
         let free: Vec<usize> = (0..self.steps.len()).filter(|&i| self.steps[i].is_free_for(call)).collect();
-        let first = *free.first()?;
+        let named = |i: usize| self.steps[i].listed.is_some() && plan_steps::names_its_file(&self.steps[i].text, call);
+        let first = *free.iter().find(|&&i| named(i)).or(free.first())?;
         let agents = free.into_iter().find(|&i| self.steps[i].agents.is_some());
         let Some(agents) = agents.filter(|&i| i != first && Family::of(&call.tool).is_some()) else { return Some(first) };
         let said = super::context::work_state::fold(&call.args.to_string());
@@ -1120,8 +1159,16 @@ impl PlanTracker {
         Some(if shared(first) > shared(agents) { first } else { agents })
     }
 
+    /// The step of an earlier turn's list that says the act of `call` in other words, when it is the only one that says it.
+    fn same_act(&self, call: &Call) -> Option<usize> {
+        let mut same = (0..self.steps.len()).filter(|&i| self.steps[i].listed == Some(Listed::Before) && plan_steps::is_same_act(&self.steps[i].text, call));
+        same.next().filter(|_| same.next().is_none())
+    }
+
     /// What is left once `asking` put its question and `later`, the calls of the same reply, wait behind it.
     pub(super) fn after_ask_steps(mut self, asking: &Call, later: &[Call]) -> Vec<PlanStep> {
+        // The ones that wait behind it were called together with it.
+        self.relist(Listed::Fresh, Listed::Now);
         self.wake(asking);
         let prepares = PREPARES.contains(&asking.tool.as_str());
         if prepares { self.steps.iter_mut().for_each(|s| s.latent = false); }
@@ -1140,6 +1187,13 @@ impl PlanTracker {
         let mut left = Self { steps: self.after_ask_steps(asking, later), ..Self::default() };
         if !declared.is_empty() { left.replace(declared); }
         left.steps
+    }
+
+    /// The step that the question of `asking` takes out of the plan, `left` being what stays in it. A launch has a screen of its
+    /// own, and is no step while it waits there.
+    pub(super) fn asked_step(mut self, asking: &Call, left: &[PlanStep]) -> Option<String> {
+        if LAUNCH_TOOLS.contains(&asking.tool.as_str()) { return None; }
+        self.attend_call(asking).filter(|label| !left.iter().any(|s| s.label() == *label))
     }
 
     /// The calls that came with `asking` and wait behind it, without the ones for a target that already had its own.
@@ -1280,25 +1334,25 @@ fn bounded_labels(items: impl IntoIterator<Item = String>, limit: usize) -> Vec<
 pub(super) fn steps_seed(steps: &[PlanStep]) -> String {
     let texts: Vec<String> = steps.iter().filter(|s| s.shown()).map(PlanStep::full).collect();
     let each = if steps.iter().any(|s| s.several().is_some()) { SEVERAL_SEED } else { "" };
-    format!("[AETHER] Quedan tareas pendientes de la petición del usuario: {}. Continúa ahora con la siguiente en orden.\n{each}", texts.join("; "))
+    // In doubt a step stays in the model's list, so what just ended may be one of them.
+    let done = if steps.iter().any(|s| s.listed.is_some()) { " Si alguna ya quedó hecha con lo anterior, sáltala." } else { "" };
+    format!("[AETHER] Quedan tareas pendientes de la petición del usuario: {}. Continúa ahora con la siguiente en orden.{done}\n{each}", texts.join("; "))
 }
 
-/// The model's own list of what is left, without what `calls` already are: the step of each one, what a launch prepares by
-/// itself, and «lanzar los 3 agentes» once there are three. `by_place`: the list was written after them, so a step that only
-/// names the place of a call is that call too.
-pub(super) fn not_called<'a>(mut declared: Vec<String>, calls: impl IntoIterator<Item = &'a Call>, by_place: bool) -> Vec<String> {
+/// The model's own list of what is left, without what `calls` already are: the step of each one, what goes with a launch, and
+/// «lanzar los 3 agentes» once there are three.
+pub(super) fn not_called<'a>(mut declared: Vec<String>, calls: impl IntoIterator<Item = &'a Call>) -> Vec<String> {
     let calls: Vec<&Call> = calls.into_iter().collect();
     declared.retain(|step| !calls.iter().any(|call| plan_steps::is_part_of(step, call)) && !is_all_of(step, &calls));
     for call in calls {
-        let step = declared.iter().position(|step| plan_steps::is_the_call(step, call))
-            .or_else(|| declared.iter().position(|step| by_place && several::is_about(step, call)));
-        if let Some(i) = step { declared.remove(i); }
+        if let Some(i) = declared.iter().position(|step| plan_steps::is_the_call(step, call)) { declared.remove(i); }
     }
     declared
 }
 
-/// Whether a step asks for several agents and each of them had its call.
+/// Whether a step asks for several agents, and for nothing else, and each of them had its call.
 fn is_all_of(step: &str, calls: &[&Call]) -> bool {
+    if plan_steps::asks_more(step) { return false; }
     let Some(mut step) = PlanStep::new(step) else { return false };
     let Some(several) = step.several_mut() else { return false };
     for call in calls { if several.takes(call) { several.attend(call); } }

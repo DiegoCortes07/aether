@@ -1062,6 +1062,27 @@ fn a_list_written_before_its_call_keeps_only_what_is_left_after_it() {
     assert_eq!(r.aether.pending_tasks(), ["Escribir el README"]);
 }
 
+/// A plan of three lost the step that asked, and with two it was no plan any more.
+#[test]
+fn the_chat_hears_which_step_asks_before_what_is_left() {
+    use super::super::ConsoleMessage;
+    let r = rig(true);
+    add_root(&r);
+    let events = r.aether.console_events();
+    let args = new_project(&r, "tienda");
+    let steps = ["Crear el proyecto tienda", "Escribir el README", "Configurar el linter"];
+    let fake = Fake::new(move |mcp, cancel, _| {
+        mcp.call("propose_tasks", json!({"tasks": steps}));
+        mcp.call("create_project", args.clone());
+        Err(wait_for_cancel(cancel))
+    });
+    r.aether.native_turn(&input("crea el proyecto tienda, escribe su README y configura el linter", ""), &fake).unwrap();
+    let events: Vec<_> = events.try_iter().collect();
+    let listed = |left: &[&str]| events.iter().position(|m| matches!(m, ConsoleMessage::Event(e) if matches!(&e.event, AetherEvent::Tasks { tasks } if tasks == left)));
+    let asked = events.iter().position(|m| matches!(m, ConsoleMessage::StepAttended(label) if label == steps[0]));
+    assert!(listed(&steps).is_some() && listed(&steps) < asked && asked < listed(&steps[1..]), "{:?} {asked:?} {:?}", listed(&steps), listed(&steps[1..]));
+}
+
 #[test]
 fn native_idle_budget_renews_for_text_and_bridge_progress() {
     let r = rig(true);

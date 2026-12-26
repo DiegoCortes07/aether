@@ -67,17 +67,19 @@ fn a_list_of_what_is_left_holds_none_of_the_calls_made() {
     let menu = launch("start_agent", "claude", "C:/repos/app-web", "mejora el menú");
     let login = launch("start_agent", "codex", "C:/repos/tienda", "arregla el inicio de sesión");
 
-    assert!(not_called(list(&["Lanzar el agente", "Avisar cuando termine"]), [&menu], false).is_empty());
-    assert_eq!(not_called(list(&["Preparar el encargo", "Lanzar el agente", "Actualizar el CHANGELOG"]), [&menu], false), ["Actualizar el CHANGELOG"]);
+    assert!(not_called(list(&["Lanzar el agente", "Avisar cuando termine"]), [&menu]).is_empty());
+    assert_eq!(not_called(list(&["Preparar el encargo", "Lanzar el agente", "Actualizar el CHANGELOG"]), [&menu]), ["Actualizar el CHANGELOG"]);
     // One call is one agent, and the step for several is done when each of them had its own.
     let two = ["Lanzar un agente para el menú", "Lanzar un agente para la pasarela de pagos"];
-    assert_eq!(not_called(list(&two), [&menu], false), [two[1]]);
-    assert!(not_called(list(&["Lanzar los 2 agentes"]), [&menu, &login], false).is_empty());
-    assert_eq!(not_called(list(&["Lanzar los 3 agentes"]), [&menu, &login], false), ["Lanzar los 3 agentes"]);
-    // Only a list written after the calls says with the place alone that it means one of them.
-    let places = ["El menú de app-web", "Revisar la tienda"];
-    assert_eq!(not_called(list(&places), [&menu], true), [places[1]]);
-    assert_eq!(not_called(list(&places), [&menu], false), places);
+    assert_eq!(not_called(list(&two), [&menu]), [two[1]]);
+    assert!(not_called(list(&["Lanzar los 2 agentes"]), [&menu, &login]).is_empty());
+    assert_eq!(not_called(list(&["Lanzar los 3 agentes"]), [&menu, &login]), ["Lanzar los 3 agentes"]);
+    // What comes after them is a step of its own, and other agents are not these.
+    assert_eq!(not_called(list(&["Lanzar los 2 agentes y revisar lo que hicieron"]), [&menu, &login]), ["Revisar lo que hicieron"]);
+    assert_eq!(not_called(list(&["Lanzar los otros 2 agentes"]), [&menu, &login]), ["Lanzar los otros 2 agentes"]);
+    // The work of the call is the call, and any other work in the same place is still to be done.
+    let places = ["El menú de app-web", "Actualizar el CHANGELOG de app-web", "Revisar la tienda"];
+    assert_eq!(not_called(list(&places), [&menu]), places[1..]);
 
     // A list written before the launch loses what the launch does by itself as well.
     let mut plan = PlanTracker::default();
@@ -88,6 +90,87 @@ fn a_list_of_what_is_left_holds_none_of_the_calls_made() {
     plan.replace(&list(&["Actualizar el CHANGELOG", "Publicar la rama"]));
     assert_eq!(plan.attend_call(&call("publish_branches", "")).as_deref(), Some("Publicar la rama"));
     assert_eq!(plan.labels(), ["Actualizar el CHANGELOG"]);
+}
+
+/// The model writes its list next to a call that the list leaves out, and that call used to take the first step of it.
+#[test]
+fn a_call_made_beside_the_list_takes_no_step_of_it() {
+    use super::backlog::{clean_steps, PlanTracker};
+    let list = ["Actualizar el README", "Correr las pruebas", "Publicar la rama"];
+    let listed = |message: Option<usize>| {
+        let mut plan = PlanTracker::default();
+        plan.replace(&clean_steps(list.map(str::to_owned)));
+        plan.written_in(message);
+        plan.reached(message);
+        plan
+    };
+    let edit = |path: &str| Call { tool: "edit_file".into(), args: json!({"folder": "C:/repos/app-web", "path": path}) };
+    // The same message, in an engine that says which one it is and in one that does not.
+    for message in [Some(2), None] {
+        for beside in [edit("src/menu.rs"), call("start_agent", "mejora el menú")] {
+            let mut plan = listed(message);
+            assert_eq!(plan.attend_call(&beside), None, "{message:?} {}", beside.tool);
+            assert_eq!(plan.labels(), list);
+        }
+        assert_eq!(listed(message).attend_call(&edit("README.md")).as_deref(), Some(list[0]), "the step names that very file");
+    }
+    // What a later message calls is what the list says, each call with a step that it can be.
+    let mut plan = listed(Some(2));
+    plan.reached(Some(3));
+    assert_eq!(plan.attend_call(&Call { tool: "run_command".into(), args: json!({"command": "cargo test"}) }).as_deref(), Some(list[1]));
+    assert_eq!(plan.attend_call(&edit("docs/guia.md")).as_deref(), Some(list[0]));
+    assert_eq!(plan.labels(), [list[2]]);
+}
+
+/// In a later turn the model goes on with its list, so the only step that asks for an agent is the launch, in whatever words.
+#[test]
+fn a_launch_of_a_later_turn_is_the_only_step_that_asks_for_one() {
+    use super::backlog::{clean_steps, PlanTracker};
+    let listed = |list: &[&str]| {
+        let mut plan = PlanTracker::default();
+        plan.replace(&clean_steps(list.iter().map(|step| step.to_string())));
+        plan
+    };
+    let search = call("start_agent", "Arregla la búsqueda de productos");
+    let one = ["Lanzar un agente para el buscador", "Actualizar el CHANGELOG"];
+    let mut plan = listed(&one);
+    assert_eq!(plan.attend_call(&search), None, "in the turn of the list it may be one that the list leaves out");
+    let mut plan = PlanTracker::from_steps(plan.steps().to_vec());
+    assert_eq!(plan.attend_call(&search).as_deref(), Some(one[0]));
+    assert_eq!(plan.labels(), [one[1]]);
+    // Two of them ask for one: which of them it is, the model knows.
+    let two = ["Lanzar un agente para el buscador", "Lanzar un agente para los pagos"];
+    let mut plan = PlanTracker::from_steps(listed(&two).steps().to_vec());
+    assert_eq!(plan.attend_call(&search), None);
+    assert_eq!(plan.labels(), two);
+}
+
+/// A plan that was on screen advances instead of losing the step that asks. A launch has a screen of its own.
+#[test]
+fn the_step_that_asks_is_told_unless_it_is_a_launch() {
+    use super::backlog::{clean_steps, PlanStep, PlanTracker};
+    let labels = |steps: &[PlanStep]| steps.iter().map(PlanStep::label).collect::<Vec<_>>();
+    let steps = ["Crear el proyecto tienda", "Escribir el README", "Lanzar un agente para el menú"];
+    let mut plan = PlanTracker::default();
+    plan.replace(&clean_steps(steps.map(str::to_owned)));
+    let project = Call { tool: "create_project".into(), args: json!({"name": "tienda"}) };
+    let left = plan.clone().after_ask_declared(&project, &[], &[]);
+    assert_eq!(labels(&left), steps[1..]);
+    assert_eq!(plan.clone().asked_step(&project, &left).as_deref(), Some(steps[0]));
+    let menu = call("start_agent", "mejora el menú");
+    let left = plan.clone().after_ask_declared(&menu, &[], &[]);
+    assert_eq!(labels(&left), steps[..2]);
+    assert_eq!(plan.asked_step(&menu, &left), None);
+}
+
+/// The brief of the first one speaks of tests too, and it used to take the place of the second one.
+#[test]
+fn the_first_of_two_launches_is_the_first_one_that_was_asked_for() {
+    use super::backlog::PlanTracker;
+    let mut plan = PlanTracker::from_request("lanza un agente que arregle el login, y luego lanza un agente para las pruebas");
+    let attended = plan.attend_call(&call("start_agent", "Corrige el login de la tienda y agrega pruebas de regresión"));
+    assert!(attended.as_deref().is_some_and(|step| step.contains("login")), "{attended:?}");
+    assert!(matches!(&plan.labels()[..], [step] if step.contains("pruebas")), "{:?}", plan.labels());
 }
 
 /// The second paragraph of that same request stayed as work of AETHER although the agent had it whole in its brief.
@@ -108,6 +191,10 @@ fn what_the_brief_of_a_launched_agent_repeats_is_no_step_of_aether() {
         plan.attend_call(&Call { tool: "dispatch_mission".into(), args: json!({"program": "claude", "repo": "C:/repos/aether", "task": task}) });
         assert_eq!(plan.labels().len(), left, "{task}: {:?}", plan.labels());
     }
+    // An order of its own is still to do, however much of it the brief says too.
+    let mut plan = PlanTracker::from_request("lanza un agente que corrija el buscador de cupones, y luego actualiza la guía de la tienda con la forma nueva de buscar cupones por categoría, marca, fecha y descuento");
+    plan.attend_call(&call("start_agent", "Corrige el buscador de cupones de la tienda: se busca por categoría, marca, fecha y descuento. La guía de la tienda explica la forma nueva de buscar cupones."));
+    assert!(matches!(&plan.labels()[..], [step] if step.starts_with("actualiza la guía")), "{:?}", plan.labels());
 }
 
 /// They are often typed without their accent, and a message may start with one.

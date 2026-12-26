@@ -413,7 +413,7 @@ impl TurnTools {
             }),
             json!({
                 "name": PROPOSE_TASKS,
-                "description": "Anota, en orden, lo que TÚ todavía tienes que hacer de la petición después de lo que llamas ahora; el usuario lo ve como un plan cuando son tres pasos o más. Cada paso es trabajo concreto, con su verbo y su objeto («Actualizar las pruebas del selector»). No es un paso la acción que estás llamando ni su confirmación, lo que ya está hecho, esperar, vigilar o avisar, ni lo que hará el agente que lanzas. Si no queda nada más, no la uses. No ejecuta nada y no da permiso para nada: cada paso que actúe sigue pidiendo su confirmación.",
+                "description": "Anota, en orden, lo que TÚ todavía tienes que hacer de la petición después de lo que llamas ahora; el usuario lo ve como un plan cuando son tres pasos o más. Cada paso es una sola acción concreta, con su verbo y su objeto («Actualizar las pruebas del selector»). No es un paso la acción que estás llamando ni su confirmación, lo que ya está hecho, esperar, vigilar o avisar, ni lo que hará el agente que lanzas. Si no queda nada más, no la uses. No ejecuta nada y no da permiso para nada: cada paso que actúe sigue pidiendo su confirmación.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {"tasks": {"type": "array", "items": {"type": "string"}, "description": "Los pasos que quedan, en orden"}},
@@ -470,8 +470,11 @@ impl TurnTools {
         if self.delegation_only.is_none() {
             let labels = {
                 let mut guards = self.guards.lock().unwrap_or_else(|e| e.into_inner());
-                tasks = backlog::not_called(tasks, &guards.made, false);
-                if !tasks.is_empty() { guards.plan.replace(&tasks); }
+                tasks = backlog::not_called(tasks, &guards.made);
+                if !tasks.is_empty() {
+                    guards.plan.replace(&tasks);
+                    guards.plan.written_in(self.idle.message.current());
+                }
                 guards.plan.labels()
             };
             // A list of nothing left to do changes nothing.
@@ -613,6 +616,7 @@ impl TurnTools {
         if let Some(why) = self.gate.block_reason(&call) {
             return (format!("refused: {why}"), true);
         }
+        self.guards.lock().unwrap_or_else(|e| e.into_inner()).plan.reached(self.idle.message.current());
         let read_only = super::READ_ONLY_TOOLS.contains(&call.tool.as_str());
         if read_only {
             self.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -962,9 +966,10 @@ impl Aether {
                 (std::mem::take(&mut guards.plan), std::mem::take(&mut guards.made))
             };
             let later = plan.without_repeats(&asked.call, &asked.later);
-            // Written after the call that asked and the ones behind it, so there the place alone tells which step each one is.
-            let declared = backlog::not_called(backlog::not_called(asked.declared, &made, false), std::iter::once(&asked.call).chain(&later), true);
-            let remaining = plan.after_ask_declared(&asked.call, &later, &declared);
+            let declared = backlog::not_called(asked.declared, made.iter().chain([&asked.call]).chain(&later));
+            let remaining = plan.clone().after_ask_declared(&asked.call, &later, &declared);
+            // The plan on screen keeps the step it asks about: a plan advances, it does not shrink.
+            if let Some(label) = plan.asked_step(&asked.call, &remaining) { self.emit_console_block(|| super::ConsoleMessage::StepAttended(label)); }
             let unrun = std::mem::take(&mut *host.unrun.lock().unwrap_or_else(|e| e.into_inner()));
             let is_pair_gate = matches!(input.gate, backlog::OwnedToolGate::PairRecover(_) | backlog::OwnedToolGate::PairNoMoreLaunches);
             self.keep_backlog(if let backlog::OwnedToolGate::MessageThenSearch(query) = &input.gate {

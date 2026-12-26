@@ -68,11 +68,13 @@ Si el turno se corta, **al final del avance** verás la causa y el último conta
 
 Cuando a Aether le quedan **tres trabajos o más**, el chat los dibuja como un plan y marca cada uno según avanza. Con uno o dos no hay plan: si esperan detrás de una pregunta, aparecen como pendientes.
 
-Un paso es trabajo que Aether todavía tiene que hacer. Por eso el plan no incluye:
+Un paso es trabajo que Aether todavía tiene que hacer. Por eso no propone como pasos:
 
 - la acción que ya está en marcha o que te está preguntando, ni su confirmación;
 - esperar, vigilar o avisarte cuando algo termine;
 - lo que hará el agente que acabas de lanzar, que ya va en su encargo.
+
+Si un paso del plan te pide confirmación, sigue en su lugar como **atendido** y los demás siguen pendientes. Lanzar un agente tiene su propia pantalla, así que ese paso sale del plan.
 
 Por ejemplo, «deja un agente con el menú» no dibuja ningún plan. Si añades «y después actualiza el README, corre las pruebas y publica la rama», el plan tiene esos tres pasos y ninguno es «lanzar el agente».
 

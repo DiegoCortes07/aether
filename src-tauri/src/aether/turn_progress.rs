@@ -75,6 +75,8 @@ pub(crate) struct MessageCalls {
 
 #[derive(Debug, Default)]
 struct MessageState {
+    /// Which message of the turn it is.
+    serial: usize,
     open: bool,
     /// AETHER's calls in this message, and how many of them the bridge already got.
     written: usize,
@@ -94,15 +96,20 @@ impl MessageCalls {
         self.changed.notify_all();
     }
 
-    pub(crate) fn began(&self) { self.update(|s| *s = MessageState { open: true, ..Default::default() }); }
+    pub(crate) fn began(&self) { self.update(|s| *s = MessageState { serial: s.serial + 1, open: true, ..Default::default() }); }
     pub(crate) fn called(&self) { self.update(|s| s.written += 1); }
     pub(crate) fn heard(&self) { self.update(|_| {}); }
     pub(crate) fn ended(&self) { self.update(|s| s.open = false); }
     /// A provider that reads the whole message before it runs any of its calls.
-    pub(crate) fn complete(&self, calls: usize) { self.update(|s| *s = MessageState { written: calls, ..Default::default() }); }
+    pub(crate) fn complete(&self, calls: usize) { self.update(|s| *s = MessageState { serial: s.serial + 1, written: calls, ..Default::default() }); }
     pub(crate) fn received(&self) { self.update(|s| s.received += 1); }
     /// Whether the provider says which calls each message holds.
-    pub(crate) fn reported(&self) -> bool { self.state.lock().unwrap_or_else(|e| e.into_inner()).written > 0 }
+    pub(crate) fn reported(&self) -> bool { self.current().is_some() }
+    /// The message that the calls arriving now belong to, when the provider says so.
+    pub(crate) fn current(&self) -> Option<usize> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.written > 0).then_some(state.serial)
+    }
 
     /// Holds an acting call until the model ended its message, so the question it raises finds the other calls written
     /// before the user can answer it. `stopped` ends the wait at once.
@@ -302,6 +309,22 @@ impl Progress {
 #[cfg(test)]
 mod clock_tests {
     use super::*;
+
+    #[test]
+    fn each_message_that_calls_something_has_its_own_number() {
+        let message = MessageCalls::default();
+        assert_eq!(message.current(), None, "the provider says nothing");
+        message.began();
+        assert_eq!(message.current(), None, "nothing was called yet");
+        message.called();
+        message.ended();
+        assert_eq!(message.current(), Some(1));
+        message.began();
+        message.called();
+        assert_eq!(message.current(), Some(2));
+        message.complete(2);
+        assert_eq!((message.current(), message.reported()), (Some(3), true));
+    }
 
     #[test]
     fn a_step_of_aether_renews_the_clock_and_only_the_model_gives_signs() {
