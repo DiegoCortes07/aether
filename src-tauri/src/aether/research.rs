@@ -8,7 +8,6 @@ pub(super) use reference::FromChat;
 
 pub(super) const TOOL: &str = "web_search";
 pub(super) const INTENT: &str = "web_research_intent";
-pub(super) const INTENT_CATALOGUE: &str = "\n{\"tool\":\"web_research_intent\",\"args\":{}} — sole call whenever the user asks to search or look up any public topic on the internet/web (including colloquial requests like «búscame a X», «puedes buscarme en LinkedIn», «quiero salir a internet y ver…», «averigua…»); Radar confirms the typed topic. Never use for local data or ask for a URL.\n";
 pub(super) const OFFLINE: &str = "Modo sin conexión: no se envió la consulta web.";
 pub(super) const APPROVAL_REQUIRED: &str = "La consulta web requiere confirmación escrita vigente, fuera del modo plan.";
 const INVALID_QUERY: &str = "Envía un tema público breve o un enlace HTTPS público sencillo en un mensaje separado, sin datos locales ni credenciales.";
@@ -526,10 +525,6 @@ fn search_choice(text: &str) -> (Choice, &str) {
         }
     }
     (Choice::Selected, text)
-}
-
-pub(super) fn is_intent(call: &Call) -> bool {
-    call.tool == INTENT && call.args.as_object().is_some_and(serde_json::Map::is_empty)
 }
 
 pub(super) fn intent_topic(request: &str) -> String {
@@ -1160,7 +1155,7 @@ impl Aether {
         }
         let step = backlog::PlanStep::new(message).into_iter().collect();
         self.think_with_origin(message, limit, history, selected, engine, None, Vec::new(), step, MAX_STEPS,
-            false, None, None, Some(message), backlog::ToolGate::MessageThenSearch(query))
+            false, None, Some(message), backlog::ToolGate::MessageThenSearch(query))
     }
 
     pub(super) fn propose_web_search(&self, query: &str, engine: &EngineSnapshot) -> String {

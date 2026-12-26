@@ -1598,7 +1598,8 @@ impl Backlog {
         if asking.tool == "message_agent" && handoff_addenda(request) && later.iter().all(|c|
             READ_ONLY_TOOLS.contains(&c.tool.as_str()) || (c.tool == asking.tool && c.text("target") == asking.text("target")))
         { return None; }
-        let mut actions = later.iter().filter(|call| !READ_ONLY_TOOLS.contains(&call.tool.as_str())).cloned();
+        let mut actions = later.iter().filter(|call| !READ_ONLY_TOOLS.contains(&call.tool.as_str())
+            && !matches!(call.tool.as_str(), super::research::TOOL | super::research::INTENT)).cloned();
         let calls: VecDeque<Call> = actions.by_ref().take(MAX_QUEUED).collect();
         let overflow: Vec<Call> = actions.collect();
         let refused = unrun.iter().filter(|(_, why)| !why.starts_with("Bloqueado por seguridad")).cloned().collect();
@@ -2175,7 +2176,7 @@ impl Aether {
         };
         let limit = CONTINUE_STEPS;
         let left: Vec<String> = remaining_steps.iter().map(PlanStep::label).collect();
-        match self.think_with_origin(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, remaining_steps, limit, false, None, None, backlog.original.as_deref(), gate) {
+        match self.think_with_origin(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, remaining_steps, limit, false, None, backlog.original.as_deref(), gate) {
             Ok(continued) if !continued.is_empty() => {
                 let shown = evidence.filter(|_| super::carry_on::stopped_short(&continued) && !stopped())
                     .map(|result| format!("\n\n{}", self.finish_turn(&result, save_transcript))).unwrap_or_default();

@@ -1,7 +1,5 @@
 use super::*;
 
-const ASK: &str = "¿Puedes averiguar qué cambió en Node.js?";
-const QUERY: &str = "qué cambió en Node.js";
 const INTENT: &str = r#"{"calls":[{"tool":"web_research_intent","args":{}}]}"#;
 const SEND_THEN_SEARCH: &str = "igualmente, con lo que vimos de la busqueda de internet, enviale el mensaje a codex sobre lo situacion que ocurrio sobre la busqueda de internet, luego de eso, INVESTIGA sobre la hackaton en este enlace: https://fly.io/hackmas/";
 
@@ -116,7 +114,7 @@ fn web_research_no_browsing_requests_stay_in_chat_even_if_the_model_suggests_sea
         "¿Quién es Jane Goodall sin consultar internet?",
     ] {
         for script in [r#"{"say":"Seguimos en el chat."}"#, INTENT] {
-            let r = rig(&[script], none());
+            let r = rig(&[script, r#"{"say":"Seguimos en el chat."}"#], none());
             let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
             let before = r.memory.audit_list(100).len();
             let reply = r.aether.say(request).unwrap().reply;
@@ -126,23 +124,6 @@ fn web_research_no_browsing_requests_stay_in_chat_even_if_the_model_suggests_sea
             assert_eq!(r.memory.audit_list(100).len(), before);
         }
     }
-}
-
-#[test]
-fn web_research_intent_from_ordinary_chat_uses_only_current_text_and_renders_technical_prose() {
-    let r = rig(&[INTENT, r#"{"say":"Node.js 24.2.1 es la versión citada."}"#], none());
-    let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
-    let proposed = r.aether.say(ASK).unwrap().reply;
-    assert!(proposed.contains(QUERY) && proposed.contains("https://mcp.exa.ai/mcp"), "{proposed}");
-    let prompts = r.prompts();
-    assert_eq!(prompts.len(), 1);
-    assert!(prompts[0].contains(research::INTENT_CATALOGUE));
-    assert!(calls.lock().unwrap().is_empty());
-    let reply = r.aether.say("sí").unwrap().reply;
-    assert!(reply.starts_with("Busqué «qué cambió en Node.js» con Exa y leí extractos de 1 fuente.\n\nNode.js 24.2.1 es la versión citada."), "{reply}");
-    assert!(reply.contains("publicación: 2026-12-01; consulta: 2027-01-02"), "{reply}");
-    assert!(reply.contains("https://nodejs.org/en/blog/release/"), "{reply}");
-    assert_eq!(calls.lock().unwrap().as_slice(), [QUERY]);
 }
 
 #[test]
@@ -156,7 +137,7 @@ fn web_research_local_and_mixed_requests_never_open_an_egress_proposal() {
         "¿Puedes averiguar por qué fallan tus pruebas?",
     ] {
         for script in [r#"{"say":"Seguimos en el chat local."}"#, INTENT] {
-            let r = rig(&[script], none());
+            let r = rig(&[script, r#"{"say":"Seguimos en el chat local."}"#], none());
             let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
             let before = r.memory.audit_list(100).len();
             let reply = r.aether.say(request).unwrap().reply;
@@ -171,84 +152,39 @@ fn web_research_local_and_mixed_requests_never_open_an_egress_proposal() {
 }
 
 #[test]
-fn web_research_intent_for_a_clean_topic_can_be_denied_without_transport() {
-    let r = rig(&[INTENT], none());
-    let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
-    let before = r.memory.audit_list(100).len();
-    assert!(r.aether.say(ASK).unwrap().reply.contains("«qué cambió en Node.js»"));
-    assert_eq!(r.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
-    assert!(r.aether.question_expires().is_none());
-    assert!(calls.lock().unwrap().is_empty());
-    assert_eq!(r.memory.audit_list(100).len(), before);
-}
-
-#[test]
-fn web_research_intent_cannot_carry_data_or_turn_voice_into_a_proposal() {
-    let invalid = r#"{"calls":[{"tool":"web_research_intent","args":{"query":"model-only-marker"}}]}"#;
-    for (intent, voice) in [(invalid, false), (INTENT, true)] {
-        let r = rig(&[intent, r#"{"say":"No se consultó."}"#], none());
-        let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
-        let before = r.memory.audit_list(100).len();
-        let reply = r.aether.say_with(ASK, voice).unwrap().reply;
+fn a_model_cannot_request_research_in_the_envelope_or_supply_a_query() {
+    for script in [
+        INTENT,
+        r#"{"calls":[{"tool":"web_research_intent","args":{"query":"model-only-marker"}}]}"#,
+        r#"{"calls":[{"tool":"web_search","args":{"query":"model-only-marker"}}]}"#,
+    ] {
+        let r = rig(&[script, r#"{"say":"No se consultó."}"#], none());
+        let reply = r.aether.say("Hola").unwrap().reply;
         assert!(reply.contains("No se consultó."), "{reply}");
-        assert!(!reply.contains("model-only-marker"));
         assert!(r.aether.question_expires().is_none());
-        assert!(calls.lock().unwrap().is_empty());
-        assert_eq!(r.memory.audit_list(100).len(), before);
         let prompts = r.prompts();
+        assert!(!prompts[0].contains("web_research_intent"));
         assert!(prompts.iter().all(|p| !p.contains("model-only-marker")));
-        assert_eq!(prompts[0].contains(research::INTENT_CATALOGUE), !voice);
-        assert!(prompts[1..].iter().all(|p| !p.contains(research::INTENT_CATALOGUE)));
+        assert!(!r.memory.audit_list(100).iter().any(|row| row.action_kind == "web_search"));
+        assert!(!r.events().iter().any(|event| matches!(event, AetherEvent::Confirm { .. })));
     }
 }
 
 #[test]
-fn web_research_intent_has_nothing_to_resolve_without_a_conversation_and_never_promotes_local_results() {
-    for (request, script) in [
-        ("¿Puedes averiguar más sobre esto?", vec![INTENT]),
-        (ASK, vec![r#"{"calls":[{"tool":"read_file","args":{"path":"notes.md"}}]}"#, INTENT, r#"{"say":"No se consultó."}"#]),
-    ] {
-        let r = rig(&script, none());
-        let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
-        let before = r.memory.audit_list(100).len();
-        let reply = r.aether.say(request).unwrap().reply;
-        if script.len() == 1 { assert!(reply.contains("tema público"), "{reply}"); }
-        else { assert!(reply.contains("No se consultó."), "{reply}"); }
-        assert!(r.aether.question_expires().is_none());
-        assert!(calls.lock().unwrap().is_empty());
-        assert_eq!(r.memory.audit_list(100).iter().filter(|a| a.action_kind == "web_search").count(), 0);
-        assert!(r.memory.audit_list(100).len() >= before);
+fn a_pending_action_cannot_carry_a_model_search_into_the_next_turn() {
+    let mut reply: serde_json::Value = serde_json::from_str(&msg_call("pasa los tests")).unwrap();
+    for tool in ["web_search", "web_research_intent"] {
+        reply["calls"].as_array_mut().unwrap().push(serde_json::json!({
+            "tool":tool, "args":{"query":"model-only-marker"}
+        }));
     }
-}
-
-#[test]
-fn web_research_intent_handles_colloquial_requests_without_rigid_wrappers() {
-    for (request, expected_query) in [
-        ("búscame a Diego Cortés", "Diego Cortés"),
-        ("me puedes buscar a Diego Cortés y su trayectoria en UCN Prime", "Diego Cortés y su trayectoria en UCN Prime"),
-        ("échale un ojo afuera a ver qué hace UCN Prime", "qué hace UCN Prime"),
-    ] {
-        let r = rig(&[INTENT, r#"{"say":"Resumen."}"#], none());
-        let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
-        let proposed = r.aether.say(request).unwrap().reply;
-        assert!(proposed.contains(&format!("«{expected_query}»")), "{request} => {proposed}");
-        assert!(r.aether.question_expires().is_some(), "{request}");
-        assert!(calls.lock().unwrap().is_empty());
-        r.aether.say("no").unwrap();
-    }
-
-    // S1-3: negated requests, greetings, bare platforms, and unrecognized non-question text must never produce a topic.
-    for rejected in [
-        "oye, no busques en internet a Diego Cortés",
-        "Mejor no salgas a internet",
-        "revisa el repo",
-        "Hola",
-        "Me llamo Juan Pérez y trabajo en Acme Corp",
-        "búscame en LinkedIn",
-        "quiero salir a internet y ver",
-    ] {
-        assert_eq!(research::intent_topic(rejected), "", "should reject: {rejected}");
-    }
+    let r = rig(&[&reply.to_string()], none());
+    let card = r.aether.say("Dile al agente que pase los tests").unwrap().reply;
+    assert!(r.aether.question_expires().is_some() && !card.contains("model-only-marker"), "{card}");
+    assert!(r.aether.backlog.lock().unwrap().as_ref().is_none_or(|b| !b.has_calls()));
+    r.aether.say("no").unwrap();
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(r.memory.audit_list(100).iter().all(|row| row.action_kind != "web_search"));
 }
 
 #[test]
@@ -259,7 +195,7 @@ fn web_research_does_not_send_a_public_question_with_a_local_attachment() {
         &["missing-test-image.png".into()], false, None, None).unwrap().reply;
     assert!(reply.contains("Sin búsqueda."), "{reply}");
     assert!(r.aether.question_expires().is_none() && calls.lock().unwrap().is_empty());
-    assert!(!r.prompts()[0].contains(research::INTENT_CATALOGUE));
+    assert!(!r.prompts()[0].contains("web_research_intent"));
 }
 
 #[test]
@@ -321,7 +257,7 @@ fn web_research_does_not_extract_a_public_tail_from_a_mixed_local_or_message_req
         "Investiga sobre una hackaton en https://fly.io/hackmas/details/",
         "Investiga sobre una hackaton en https://fly.io/%2Fhackmas/",
     ] {
-        let r = rig(&[INTENT], none());
+        let r = rig(&[INTENT, r#"{"say":"Sin búsqueda."}"#], none());
         let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
         let reply = r.aether.say(request).unwrap().reply;
         assert!(!reply.contains("mcp.exa.ai"), "{request}: {reply}");

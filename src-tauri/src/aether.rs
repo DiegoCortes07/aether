@@ -3124,10 +3124,9 @@ impl Aether {
                                 // Only the scoped observations enter this read-only turn. The model
                                 // can inspect more via the same guarded tools as in ordinary chat.
                                 self.think_with_origin(&user, limit, &[], session_id, &engine, None, Vec::new(), Vec::new(),
-                                    MAX_STEPS, false, None, None, None, backlog::ToolGate::Observations(&observations))?
+                                    MAX_STEPS, false, None, None, backlog::ToolGate::Observations(&observations))?
                             } else {
-                                let lookup = (typed_lookup && !project_person).then_some(text.trim());
-                                self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), lookup, text)?
+                                self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), text)?
                             }
                         }
                         Err(why) => self.finish_turn(&why, save_transcript),
@@ -3368,7 +3367,7 @@ impl Aether {
                         None => (user, None, 2),
                     };
                     if let Ok(continued) = self.think_with_origin(
-                        request, user_limit, history, session_id, engine, profile, seeds, remaining, steps, true, None, None,
+                        request, user_limit, history, session_id, engine, profile, seeds, remaining, steps, true, None,
                         backlog.as_ref().and_then(|b| b.original.as_deref()), backlog::ToolGate::Normal,
                     ) {
                         already_spoken = true;
@@ -3386,7 +3385,7 @@ impl Aether {
                         "The second verification failed. Propose dispatch_mission with a handoff for this repository, or stop.",
                         user_limit, history, session_id, engine, None,
                         vec![format!("tool: run_command -> verification_failed; repository: {}\n", project.display())],
-                        Vec::new(), 2, false, Some(&project), None,
+                        Vec::new(), 2, false, Some(&project),
                     ).unwrap_or_default();
                     let text = if question.is_empty() { initial_reply } else { format!("{initial_reply}\n\n{question}") };
                     self.publish_turn_say(text.clone(), true, save_transcript);
@@ -3521,9 +3520,9 @@ impl Aether {
 
     /// `user_limit`: the characters of the user's message and of its user turns every step carries (`user_chars` of the
     /// engine the turn started with).
-    fn think(&self, user: &str, user_limit: usize, history: &[(String, String)], session_id: Option<&str>, engine: &crate::assistant::engine::EngineSnapshot, profile: Option<&str>, typed_research: Option<&str>, original: &str) -> Result<String, AssistantError> {
+    fn think(&self, user: &str, user_limit: usize, history: &[(String, String)], session_id: Option<&str>, engine: &crate::assistant::engine::EngineSnapshot, profile: Option<&str>, original: &str) -> Result<String, AssistantError> {
         let steps = self.plan_for(user);
-        self.think_with_origin(user, user_limit, history, session_id, engine, profile, Vec::new(), steps, MAX_STEPS, false, None, typed_research, Some(original), backlog::ToolGate::Normal)
+        self.think_with_origin(user, user_limit, history, session_id, engine, profile, Vec::new(), steps, MAX_STEPS, false, None, Some(original), backlog::ToolGate::Normal)
     }
 
     fn think_with_seed(
@@ -3535,11 +3534,11 @@ impl Aether {
         engine: &crate::assistant::engine::EngineSnapshot,
         profile: Option<&str>,
         initial_results: Vec<String>, remaining_steps: Vec<String>, max_steps: usize,
-        append_unverified_if_plain_say: bool, delegation_only: Option<&Path>, typed_research: Option<&str>,
+        append_unverified_if_plain_say: bool, delegation_only: Option<&Path>,
     ) -> Result<String, AssistantError> {
         let steps = backlog::PlanTracker::from_strings(remaining_steps).into_steps();
         self.think_with_origin(user, user_limit, history, session_id, engine, profile, initial_results, steps,
-            max_steps, append_unverified_if_plain_say, delegation_only, typed_research, None, backlog::ToolGate::Normal)
+            max_steps, append_unverified_if_plain_say, delegation_only, None, backlog::ToolGate::Normal)
     }
 
     fn think_with_origin(
@@ -3549,7 +3548,6 @@ impl Aether {
         max_steps: usize,
         append_unverified_if_plain_say: bool,
         delegation_only: Option<&Path>,
-        typed_research: Option<&str>,
         original: Option<&str>,
         gate: backlog::ToolGate<'_>,
     ) -> Result<String, AssistantError> {
@@ -3675,9 +3673,9 @@ impl Aether {
             }
             None => None,
         };
-        let (gate, observations, typed_research) = match &prepared {
-            Some((scope, context)) => (backlog::ToolGate::LocalSources(scope), Some(context.as_str()), None),
-            None => (gate, observations, typed_research),
+        let (gate, observations) = match &prepared {
+            Some((scope, context)) => (backlog::ToolGate::LocalSources(scope), Some(context.as_str())),
+            None => (gate, observations),
         };
         let projected = observations.is_none().then(|| self.thread.portable.project_with(chat_db.as_deref(), destination, history,
             session_budget, current_turn, user.len() + stable_prompt_prefix().len(),
@@ -3852,8 +3850,6 @@ impl Aether {
             let resume = self.resume_prompt(user);
             // Only when a server is enabled: its name and what it is for, and the three tools.
             let mut mcp = self.mcp_prompt();
-            let research_request = typed_research.filter(|_| step == 1 && !seeded && results.is_empty() && !last && plan.is_empty());
-            let research_tool = if research_request.is_some() { research::INTENT_CATALOGUE } else { "" };
             let id = sticky.unwrap_or_else(|| engine.effective_engine());
             let model = engine.provider_for(id).map(|p| p.model()).unwrap_or_default();
             let mut budget = context::Budget::for_model(limit, id, &model, 0)
@@ -3861,7 +3857,7 @@ impl Aether {
             // The envelope can hop engines inside a single step. Reserve room
             // for the trusted route header appended to each actual request.
             let limit = limit.saturating_sub(context::HEADER_BYTES);
-            budget.limit = limit.saturating_sub(research_tool.len());
+            budget.limit = limit;
             // No relay or pixel path in the envelope. Do not include window data
             // in a request eligible for cross-provider fallback.
             let handoff = matches!(gate, backlog::ToolGate::MessageThenSearch(_));
@@ -3880,7 +3876,6 @@ impl Aether {
             let read_only = !plan.is_empty() || gate.is_read_only_only();
             let mut names = if last { Vec::new() } else { native_tools::names_for(read_only, &sections) };
             if !last && !read_only {
-                if research_request.is_some() { names.push(research::INTENT.to_owned()); }
                 names.extend(window_tools.iter().filter_map(|t| t["name"].as_str().map(str::to_owned)));
             }
             let active = if !last && !read_only && !gate.is_pair() && !handoff {
@@ -3898,9 +3893,6 @@ impl Aether {
                 budget, &suffix, &digest, &guests,
             );
             self.show_history_window(window, kept, &prompt);
-            // Reserve the exact bytes above; insert at the trusted boundary, not after the user.
-            if !research_tool.is_empty() { prompt.insert_str(stable_prompt_prefix().len(), research_tool); }
-            let base = base + research_tool.len();
             // A lone result still over the turn's budget is cut by the prompt builder itself.
             if results.len() == 1 && results[0].len() > context::results_budget(budget.results_limit) { sources.clipped(); }
             let per_result = limit.saturating_sub(base).saturating_sub(256) / BUDGETED_CALLS_PER_STEP;
@@ -3913,9 +3905,8 @@ impl Aether {
             {
                 if let Some(short) = context::recovery_history(history) {
                     let retry_suffix = format!("{suffix}{}", context::RECOVERY);
-                    let (mut smaller, _, kept) = fit_prompt(&world, &short, user, &mut results, &mut omitted,
+                    let (smaller, _, kept) = fit_prompt(&world, &short, user, &mut results, &mut omitted,
                         &mut shortened, last, user_limit, budget, &retry_suffix, &digest, &guests);
-                    if !research_tool.is_empty() { smaller.insert_str(stable_prompt_prefix().len(), research_tool); }
                     if smaller.len() < prompt.len() {
                         self.show_history_window(&short, kept, &prompt);
                         prompt = smaller;
@@ -4039,17 +4030,6 @@ impl Aether {
                     }
                 }
             } else { reply };
-            // Only a fresh, standalone intent before any tool result can open the research card.
-            // The model supplies no query, and continuations have no current typed research input.
-            if !self.stop.load(Ordering::SeqCst) {
-                if let (Some(request), [call]) = (research_request, reply.calls.as_slice()) {
-                    if research::is_intent(call) && reply.tasks.is_empty() {
-                        let topic = research::intent_topic(request);
-                        let question = self.propose_web_search(&topic, engine);
-                        return Ok(finish(&question));
-                    }
-                }
-            }
             // Never publish a claimed action in a scoped answer or turn it into a proposal.
             if matches!(gate, backlog::ToolGate::LocalSources(_)) && (!reply.tasks.is_empty()
                 || reply.calls.iter().any(|call| call.tool != "read_file") || announces_launch(&reply.say)) {
@@ -5071,7 +5051,7 @@ impl Aether {
             }
             chat_history::TOOL => self.chat_history(call, budget),
             "list_dir" | "read_file" | "search" => self.local_lookup(call, budget, sources.as_deref_mut()),
-            research::TOOL | research::INTENT => self.refuse(&call.tool, "la búsqueda solo se propone desde una petición escrita de investigación pública, sin argumentos del modelo"),
+            research::TOOL | research::INTENT => self.refuse(&call.tool, "esta herramienta no existe en el chat; no simules una búsqueda web"),
             "terminal_tail" | "memory" | "audit" => {
                 self.state("investigando");
                 let lookup = RawLookup {

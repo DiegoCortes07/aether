@@ -1763,9 +1763,8 @@ fn supported_engine_answers_natively_by_default_and_the_envelope_provider_is_not
 fn every_condition_that_keeps_the_envelope_does_and_the_runner_is_never_called() {
     type Case = (&'static str, Box<dyn Fn(&Rig) -> Result<String, AssistantError>>);
     let cases: Vec<Case> = vec![
-        ("delegation_only", Box::new(|r| r.aether.think_with_seed(QUESTION, 1000, &[], None, &r.aether.assistant.engine_snapshot(), None, Vec::new(), Vec::new(), MAX_STEPS, false, Some(r.folder.as_path()), None))),
-        ("append_unverified", Box::new(|r| r.aether.think_with_seed(QUESTION, 1000, &[], None, &r.aether.assistant.engine_snapshot(), None, vec!["[1] edit_file -> done\n".to_owned()], Vec::new(), MAX_STEPS, true, None, None))),
-        ("typed_research", Box::new(|r| r.aether.think_with_seed(QUESTION, 1000, &[], None, &r.aether.assistant.engine_snapshot(), None, Vec::new(), Vec::new(), MAX_STEPS, false, None, Some("busca en la web el clima de Roma")))),
+        ("delegation_only", Box::new(|r| r.aether.think_with_seed(QUESTION, 1000, &[], None, &r.aether.assistant.engine_snapshot(), None, Vec::new(), Vec::new(), MAX_STEPS, false, Some(r.folder.as_path())))),
+        ("append_unverified", Box::new(|r| r.aether.think_with_seed(QUESTION, 1000, &[], None, &r.aether.assistant.engine_snapshot(), None, vec!["[1] edit_file -> done\n".to_owned()], Vec::new(), MAX_STEPS, true, None))),
     ];
     for (name, run) in cases {
         let fake = unused();
