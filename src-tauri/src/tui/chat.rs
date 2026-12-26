@@ -983,26 +983,36 @@ impl Log {
 
     /// A delayed watch update must not resurrect a card after /clear or a conversation switch.
     pub(super) fn apply_mission_card(&mut self, card: crate::aether::mission_card::MissionCard, launch: bool) -> bool {
-        let card = sanitize_mission_card(card);
-        if let Some(slot) = self.entries.iter_mut().find(|e| matches!(e, Entry::MissionCard(current) if current.id == card.id)) {
-            if matches!(slot, Entry::MissionCard(current) if current == &card) { return false; }
-            *slot = Entry::MissionCard(card);
-            true
-        } else {
-            if !launch { return false; }
-            self.push_background(Entry::MissionCard(card));
-            true
+        let mut card = sanitize_mission_card(card);
+        let mine = self.entries.iter_mut().find_map(|e| match e {
+            Entry::MissionCard(current) if current.id == card.id => Some(current),
+            _ => None,
+        });
+        if let Some(current) = mine {
+            // The clock is this log's (`refresh_mission_age`): the watch that sends the card does not keep it.
+            card.age_at_ms = card.age_at_ms.max(current.age_at_ms);
+            if *current == card { return false; }
+            *current = card;
+            return true;
         }
+        if !launch { return false; }
+        self.push_background(Entry::MissionCard(card));
+        true
     }
 
-    /// Refreshes the coarse age once a second so the normal laid-row cache remains useful between ticks.
+    /// Refreshes the coarse ages, at most once a second, so the normal laid-row cache remains useful between ticks: the
+    /// agent's, and that of the call it is at.
     pub(super) fn refresh_mission_age(&mut self, now_ms: u64) -> bool {
+        // When a clock that began at `since` last said something new: it counts seconds, then minutes, then hours.
+        let ticked = |since: u64| {
+            let age = now_ms.saturating_sub(since);
+            let unit = if age < 60_000 { 1_000 } else if age < 3_600_000 { 60_000 } else { 3_600_000 };
+            since + age / unit * unit
+        };
         let mut changed = false;
         for entry in &mut self.entries {
             if let Entry::MissionCard(card) = entry {
-                let age = now_ms.saturating_sub(card.started_ms);
-                let unit = if age < 60_000 { 1_000 } else if age < 3_600_000 { 60_000 } else { 3_600_000 };
-                let at = card.started_ms + age / unit * unit;
+                let at = card.call_ms().map_or(0, ticked).max(ticked(card.started_ms));
                 if card.age_at_ms != at { card.age_at_ms = at; changed = true; }
             }
         }
@@ -1362,6 +1372,11 @@ fn sanitize_mission_card(mut card: crate::aether::mission_card::MissionCard) -> 
     card.observed_model = card.observed_model.map(|s| tool_ui_text(&s, 80));
     card.observed_effort = card.observed_effort.map(|s| tool_ui_text(&s, 40));
     card.warning = card.warning.map(|s| tool_ui_text(&s, 180));
+    if let Some(crate::aether::mission_card::Doing::Call(call)) = &mut card.doing {
+        call.tool = tool_ui_text(&call.tool, 60);
+        call.on = call.on.take().map(|s| tool_ui_text(&s, 160));
+        call.by = call.by.take().map(|s| tool_ui_text(&s, 40));
+    }
     card
 }
 

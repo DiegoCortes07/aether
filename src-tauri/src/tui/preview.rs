@@ -145,6 +145,33 @@ fn starting() -> Panel {
     panel.with_memory_state("available")
 }
 
+/// The chat with two agents at work: the card of each one says what it is at.
+fn followed() -> Panel {
+    use crate::aether::mission_card::{AgentCall, Doing, MissionCard, Phase};
+    use crate::aether::{console_queue, ConsoleMessage};
+    let (_, rx) = channel();
+    let (tx, events) = console_queue::channel();
+    let mut panel = Panel::new(Arc::new(Sample), rx).seeded(&turns()[..2]);
+    panel.set_console_events(events);
+    let now = crate::collector::now_ms();
+    for (name, program, model, minutes, subagents, by, tool, on, secs, over) in [
+        ("menu-accesible", "Claude Code", "claude-opus-5-5", 6, 2, Some("Explore"), "Grep", "launch_selection", 7, false),
+        ("rendimiento-del-chat", "Codex", "gpt-6.3-astra", 21, 0, None, "exec_command", "cargo test --lib tui::chat", 34, true),
+    ] {
+        let call = AgentCall { by: by.map(str::to_owned), tool: tool.into(), on: Some(on.into()), ts: now - secs * 1_000, over, failed: over };
+        let card = MissionCard {
+            id: name.into(), hosted: format!("t-{name}"), branch: Some(format!("aether/{name}")), clean: None, name: name.into(), program: program.into(),
+            chosen_model: None, chosen_effort: None, observed_model: Some(model.into()), observed_effort: Some("high".into()), phase: Phase::Working,
+            started_ms: now - minutes * MIN, age_at_ms: now, subagents: Some(subagents), commits: Some(1), files: Some(4), waiting: false, warning: None,
+            doing: Some(Doing::Call(call)),
+        };
+        tx.send(ConsoleMessage::MissionCard { card, launch: true }).unwrap();
+    }
+    panel.poll();
+    std::mem::forget(tx);
+    panel.with_memory_state("available")
+}
+
 fn session(agent: Agent, source: Option<&str>, id: &str, kind: Kind, age_ms: u64, project: &str) -> AgentEvent {
     let mut e = AgentEvent::new(agent, id, NOW - age_ms, kind);
     e.source = source.map(str::to_owned);
@@ -851,6 +878,8 @@ fn write_the_preview_page() {
         ("100×32 · AETHER pensando", scene_with(100, 32, &State::default(), true, working("pensando"))),
         ("140×44 · AETHER lanzando el agente elegido", scene_with(140, 44, &typing, true, starting())),
         ("80×24 · AETHER lanzando el agente elegido", scene_with(80, 24, &typing, true, starting())),
+        ("140×44 · AETHER con dos agentes trabajando", scene_with(140, 44, &typing, true, followed())),
+        ("80×24 · AETHER con dos agentes trabajando", scene_with(80, 24, &typing, true, followed())),
         // The detail windows: the overview, a window open, the sheet of a sub-agent, the message, the one-row layout.
         ("140×44 · detalle · resumen (subagentes dentro de la sesión, uno fallido)", detail_scene(140, 44, &State::default(), "c", &[])),
         ("140×44 · detalle · Subagentes (sesiones hijas)", detail_scene(140, 44, &State::default(), "g", &[Win::Open(Pane::Subagents)])),

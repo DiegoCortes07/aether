@@ -992,7 +992,7 @@ impl Aether {
     /// Polls the mission's terminal on its own thread until the mission settles, then says the diff. Only "parar
     /// todo" (`mission_epoch`, bumped by `stop_all` alone) ends it early: cancelling an unrelated turn does not.
     fn spawn_mission_watch(&self, m: MissionRequest, hosted: String, delivery: Option<Arc<crate::aether::direct::deliver::Track>>, started_ms: u64) {
-        use crate::aether::mission_card::Phase;
+        use crate::aether::mission_card::{Doing, Phase};
         let assistant = self.assistant.clone();
         let sink = self.sink.clone();
         let console = self.console_events.lock().unwrap().clone();
@@ -1010,6 +1010,7 @@ impl Aether {
             chosen_model: approved.model.clone(), chosen_effort: approved.effort.clone(),
             observed_model: None, observed_effort: None, phase: crate::aether::mission_card::Phase::Launched,
             started_ms, age_at_ms: started_ms, subagents: None, commits: None, files: None, waiting: false, warning: None,
+            doing: delivery.is_some().then_some(Doing::Opening),
         };
         self.emit_console_block(|| ConsoleMessage::MissionCard { card: card.clone(), launch: true });
         let engine = self.me.get().cloned().unwrap_or_default();
@@ -1066,6 +1067,8 @@ impl Aether {
             // When a long silence last read the tree, and the result the user was last told, with the card that said it.
             let mut calm_read_ms = 0;
             let mut told: Option<(_, crate::aether::mission_card::MissionCard)> = None;
+            // When its last result was read (0: never). What the agent did until then is part of that result.
+            let mut settled_ms = 0;
             loop {
             let mut asks_at_close = false;
             let verdict = loop {
@@ -1075,6 +1078,7 @@ impl Aether {
                 if epoch.load(Ordering::SeqCst) != born {
                     let why = watch::HALTED;
                     card.warning = Some(why.into());
+                    card.doing = None;
                     publish_card(&card, &mut last_card);
                     settle_as(why.into(), true, None);
                     tick();
@@ -1085,6 +1089,7 @@ impl Aether {
                 let Some(term) = assistant.terminals() else {
                     let why = watch::LOST;
                     card.warning = Some(why.into());
+                    card.doing = None;
                     publish_card(&card, &mut last_card);
                     settle_as(why.into(), true, None);
                     tick();
@@ -1114,13 +1119,14 @@ impl Aether {
                     card.waiting = false;
                 }
                 if console.is_some() {
+                    if settled_ms == 0 { card.delivered(delivery.as_ref().map(|d| d.phase())); }
                     if let Some(session) = seen.as_ref().filter(|s| s.alive) {
                         card.phase = card.phase.max(Phase::Started);
                         if let Some(linked) = session.linked_session_id.as_deref() {
                             let events = assistant.events();
                             let rows = crate::assistant::session_rows(&events);
                             if let Some(activity) = agents::observed(&events, &rows, linked, now_ms()) {
-                                card.observe(&activity);
+                                card.observe(&activity, settled_ms);
                             }
                         }
                     }
@@ -1178,6 +1184,8 @@ impl Aether {
                     told_waiting = Some(asked);
                 }
             };
+            settled_ms = now_ms();
+            card.doing = None;
             // Told once already: only a result that is not the one the user knows is worth saying.
             let quiet = matches!(verdict, watch::Settled::TurnOver | watch::Settled::Idle);
             if let Some((mark, shown)) = &told {

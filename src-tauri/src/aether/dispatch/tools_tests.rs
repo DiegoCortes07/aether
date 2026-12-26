@@ -5744,6 +5744,40 @@ fn with_the_missions_card_on_screen_the_chat_does_not_repeat_what_the_card_shows
     drop(shown);
 }
 
+/// 2026-12-26: «quiero que […] el agente vaya mostrando un poco su proceso»: also what an agent that was sent off does.
+#[test]
+fn the_missions_card_follows_its_agent_from_its_launch_to_its_result() {
+    use crate::aether::{mission_card::Doing, ConsoleMessage};
+    use crate::model::{Kind, Status};
+    let r = rig();
+    r.aether.attach();
+    let shown = r.aether.console_events();
+    assert!(dispatch(&r, "sigue").starts_with("Hecho."));
+    let cards = std::cell::RefCell::new(Vec::new());
+    let doing = |wanted: &dyn Fn(&Option<Doing>) -> bool| wait_for(|| {
+        cards.borrow_mut().extend(shown.try_iter().filter_map(|m| if let ConsoleMessage::MissionCard { card, .. } = m { Some(card.doing) } else { None }));
+        cards.borrow().last().is_some_and(wanted)
+    });
+    assert!(doing(&|now| *now == Some(Doing::Given)), "{:?}", cards.borrow());
+    assert_eq!(cards.borrow()[0], Some(Doing::Opening), "the card comes with its launch");
+    // Its screen moves while it works.
+    r.host.idle.store(0, Ordering::SeqCst);
+    session_event(&r, Kind::Prompt, |_| {});
+    session_event(&r, Kind::ToolStart, |e| (e.tool, e.detail, e.call_id) = (Some("Bash".into()), Some("cargo test".into()), Some("c1".into())));
+    let runs = |over: bool| move |now: &Option<Doing>| matches!(now, Some(Doing::Call(call))
+        if call.by.is_none() && call.tool == "Bash" && call.on.as_deref() == Some("cargo test") && (call.over, call.failed) == (over, over));
+    assert!(doing(&runs(false)), "{:?}", cards.borrow());
+    session_event(&r, Kind::ToolEnd, |e| (e.tool, e.status, e.call_id) = (Some("Bash".into()), Some(Status::Error), Some("c1".into())));
+    assert!(doing(&runs(true)), "{:?}", cards.borrow());
+    // Once its result is told the card says that result, and what it did before does not come back.
+    std::thread::sleep(Duration::from_millis(5));
+    session_event(&r, Kind::TurnEnd, |_| {});
+    r.host.idle.store(5_000, Ordering::SeqCst);
+    assert!(doing(&|now| now.is_none()), "{:?}", cards.borrow());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(doing(&|now| now.is_none()), "{:?}", cards.borrow());
+}
+
 #[test]
 fn a_mission_integrated_from_the_chat_is_not_told_again_when_its_terminal_closes() {
     for keep_worktree in [false, true] {

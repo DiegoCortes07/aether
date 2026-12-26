@@ -99,6 +99,8 @@ struct Act {
     files: Vec<String>,
     activity: Vec<Activity>,
     messages: Vec<Message>,
+    /// The call it is at: the newest one open or, with none, the last one that ended, with what it was about.
+    at: Option<Activity>,
 }
 
 fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
@@ -107,20 +109,20 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
     h.len() >= n && h.windows(n).any(|w| w.iter().zip(needle_lower).all(|(&a, &b)| a.to_ascii_lowercase() == b))
 }
 
-pub(super) fn is_shell(tool: &str) -> bool {
+pub(crate) fn is_shell(tool: &str) -> bool {
     contains_ascii_ci(tool, b"bash")
         || ["shell", "exec", "exec_command", "shell_command", "local_shell", "run_command", "powershell", "terminal", "execute_command", "run_terminal_cmd"]
             .iter()
             .any(|k| tool.eq_ignore_ascii_case(k))
 }
 
-pub(super) fn is_edit(tool: &str) -> bool {
+pub(crate) fn is_edit(tool: &str) -> bool {
     ["edit", "write", "multiedit", "notebookedit", "apply_patch", "str_replace", "str_replace_editor", "write_file", "edit_file", "create"]
         .iter()
         .any(|k| tool.eq_ignore_ascii_case(k))
 }
 
-fn launches_subagent(tool: &str) -> bool {
+pub(crate) fn launches_subagent(tool: &str) -> bool {
     tool.eq_ignore_ascii_case("task") || tool.eq_ignore_ascii_case("agent") || contains_ascii_ci(tool, b"subagent")
 }
 
@@ -153,6 +155,8 @@ fn act(events: &[&AgentEvent]) -> Act {
     let mut messages: VecDeque<&AgentEvent> = VecDeque::with_capacity(KEPT_MESSAGES + 1);
     // The tool starts not ended yet, oldest first.
     let mut open: Vec<&AgentEvent> = Vec::new();
+    // The newest call that ended, by its two events: the last one does not say what the call was about.
+    let mut over: Option<(&AgentEvent, &AgentEvent)> = None;
     // The files of the edits as the events name them, each once, in the order they first appear.
     let (mut edited, mut edited_once): (Vec<&str>, HashSet<&str>) = (Vec::new(), HashSet::new());
     // Borrowed shell commands during the pass; only the newest `SEEN_COMMANDS` are materialized below.
@@ -210,10 +214,11 @@ fn act(events: &[&AgentEvent]) -> Act {
                 }
             }
             Kind::ToolEnd => {
-                match e.call_id.as_ref().and_then(|c| open.iter().rposition(|o| o.call_id.as_ref() == Some(c))) {
-                    Some(i) => { open.remove(i); }
-                    None => { open.pop(); }
-                }
+                let started = match e.call_id.as_ref().and_then(|c| open.iter().rposition(|o| o.call_id.as_ref() == Some(c))) {
+                    Some(i) => Some(open.remove(i)),
+                    None => open.pop(),
+                };
+                if let Some(started) = started { over = Some((started, *e)); }
                 if let Some(at) = e.call_id.as_deref().and_then(|id| cmd_of.get(id)) { cmds[*at].2 = e.status; }
             }
             Kind::TurnEnd => open.clear(),
@@ -222,6 +227,12 @@ fn act(events: &[&AgentEvent]) -> Act {
         }
     }
     a.model = model.cloned();
+    let call = |e: &AgentEvent, ts: u64, ended: bool, ok: Option<bool>| Activity { ts, tool: tool_of(e), detail: activity_detail(e), ended, ok };
+    a.at = match (open.last().copied(), over) {
+        (Some(started), _) => Some(call(started, started.ts, false, None)),
+        (None, Some((started, ended))) => Some(call(started, ended.ts, true, verdict(ended.status))),
+        (None, None) => None,
+    };
     let keep_from = cmds.len().saturating_sub(SEEN_COMMANDS);
     a.cmds = cmds[keep_from..]
         .iter()
@@ -711,6 +722,8 @@ pub(crate) struct SubAgent {
     pub(crate) state: &'static str,
     /// The tool it is executing now; `None` when it is not working or has none open.
     pub(crate) open: Option<Tool>,
+    /// The call it is at while it works: the open one or, with none, the last one that ended.
+    pub(crate) at: Option<Activity>,
     /// What its parent asked of it, when capture kept the text.
     pub(crate) task: Option<String>,
     /// Epoch ms; `None` when never seen.
@@ -732,6 +745,8 @@ pub(crate) struct SubAgent {
 pub(crate) struct Observed {
     /// The tools the session itself has open, oldest first.
     pub(crate) open: Vec<Tool>,
+    /// The call the session itself is at: the newest one open or, with none, the last one that ended.
+    pub(crate) at: Option<Activity>,
     /// Its newest shell commands, oldest first.
     pub(crate) commands: Vec<Command>,
     pub(crate) subagents: Vec<SubAgent>,
@@ -831,6 +846,7 @@ fn seen(id: String, a: &Act, model: Option<&str>, task: Option<String>, now: u64
         model: model.map(|m| clean(m, 40)),
         state: st,
         open: executing(a, st).map(Open::tool),
+        at: a.at.clone().filter(|_| st == "working"),
         task,
         started_ms: Some(started).filter(|ms| *ms != 0),
         ended_ms: ended.filter(|ms| *ms != 0),
@@ -851,7 +867,7 @@ impl Ctx<'_> {
         let a = act(&own_events(is_child, evs));
         let mut subagents = if is_child { Vec::new() } else { self.actors_seen(evs) };
         subagents.extend(self.children.get(id).into_iter().flatten().map(|child| self.child_seen(child, 1)));
-        Observed { open: a.open.iter().map(Open::tool).collect(), commands: seen_commands(&a), subagents }
+        Observed { open: a.open.iter().map(Open::tool).collect(), commands: seen_commands(&a), subagents, at: a.at }
     }
 
     /// `child_view`, typed.

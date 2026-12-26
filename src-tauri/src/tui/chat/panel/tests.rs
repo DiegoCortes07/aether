@@ -5266,6 +5266,7 @@ fn late_background_notice_preserves_streaming_draft_and_launch_echo_in_visible_c
         subagents: None,
         commits: None,
         warning: None,
+        doing: None,
     };
     let echo = "Hecho. Creé el worktree y arranqué el agente.";
     tx.send(aether::ConsoleMessage::MissionCard { card, launch: true }).unwrap();
