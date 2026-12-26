@@ -2925,7 +2925,7 @@ fn layered_answers_click_and_keyboard_share_the_same_title_in_the_loop() {
 #[test]
 fn quote_selection_previews_removes_and_only_sends_with_a_question() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-    let seed = || fixture(vec![turn("aether", "Puedes reanudarlo aquí.")], false);
+    let seed = || fixture(vec![turn("aether", "Puedes reanudarlo aquí.")], true);
     let quote = || Event::Key(KeyEvent::new_with_kind(KeyCode::Char('c'), KeyModifiers::ALT, KeyEventKind::Press));
     for (w, h) in [(80, 24), (120, 30)] {
         let mut script = VecDeque::from([press(KeyCode::Char('i'))]);
