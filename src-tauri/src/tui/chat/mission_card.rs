@@ -390,6 +390,8 @@ mod tests {
         assert!(log.apply_mission_card(at_work(Doing::Call(AgentCall { ts: 181_500, ..call(None, "Read", Some("src/lib.rs")) })), false));
         assert_eq!(shown(&log).0, at);
         assert!(shown(&log).1.ends_with("hace 3 min") && shown(&log).2.ends_with("Lee lib.rs"), "{:?}", shown(&log));
+    }
+
     /// The card of the designs: four rows on a plate, with a bar of its stages and nothing about what it does not know.
     #[test]
     fn the_plate_says_the_stage_of_the_mission_and_leaves_out_what_is_unknown() {
@@ -411,6 +413,17 @@ mod tests {
         assert_eq!(question_row(&waiting.plate(100, 1)), Some(3));
         let ready = MissionCard { waiting: false, phase: Phase::Ready, ..waiting };
         assert!(said(&ready.plate(100, 1))[0].trim_end().ends_with("lista"));
+    }
+
+    #[test]
+    fn the_design_plate_includes_observed_call_and_preserves_question_priority() {
+        let card = at_work(Doing::Call(call(None, "Bash", Some("cargo test"))));
+        let rows = card.plate(100, 1);
+        assert!(rows.iter().any(|row| row.to_string().contains("Ejecuta cargo test")));
+        let waiting = MissionCard { waiting: true, ..card };
+        let rows = waiting.plate(100, 1);
+        assert!(!rows.iter().any(|row| row.to_string().contains("cargo test")));
+        assert_eq!(question_row(&rows), Some(3));
     }
 
     /// Missions launched one after another share the width of the conversation in a design, as many to a row as fit, and

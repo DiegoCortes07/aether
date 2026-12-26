@@ -117,6 +117,13 @@ fn rendered_plan_is_sanitized_and_cell_clipped() {
     for width in 1..20 { assert!(plan.lines(width).iter().all(|line| line.width() <= width)); }
 }
 
+#[test]
+fn the_bare_plan_is_hidden_until_three_steps_exist() {
+    let mut plan = Plan::default();
+    plan.update(&tasks(&["Leer", "Probar"]));
+    assert!(plan.bare_lines(60).is_empty());
+}
+
 /// The designs list the steps alone: the one in course stands out, and only what a mark cannot say has a word.
 #[test]
 fn the_bare_plan_is_its_steps_with_the_one_in_course_in_bold() {
