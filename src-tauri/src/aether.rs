@@ -4318,7 +4318,8 @@ impl Aether {
                         if text.starts_with("refused: ") { plan_tracker.refuse(call); } else {
                             step_ran = true;
                             if !read_only {
-                                made.push(call.clone());
+                                // One that did not work is still to be done.
+                                if !text.starts_with("failed: ") { made.push(call.clone()); }
                                 if let Some(attended) = plan_tracker.attend_call(call) {
                                     self.emit_console_block(|| ConsoleMessage::StepAttended(attended));
                                 }

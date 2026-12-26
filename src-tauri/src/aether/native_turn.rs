@@ -318,7 +318,8 @@ impl Guardrails {
     /// What a dispatched call returned, remembered the way the envelope loop remembers it.
     fn record(&mut self, call: &Call, text: &str) -> Option<String> {
         let refused = text.starts_with("refused: ");
-        if !refused && !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) { self.made.push(call.clone()); }
+        // One that did not work is still to be done.
+        if !refused && !text.starts_with("failed: ") && !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) { self.made.push(call.clone()); }
         let attended = if refused { self.plan.refuse(call); None } else { self.plan.attend_call(call) };
         self.reads.record(call, text);
         self.failed_git.record(call, text);

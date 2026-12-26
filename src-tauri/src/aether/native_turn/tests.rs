@@ -649,9 +649,19 @@ fn engine_feedback_observes_api_prose_without_relaying_it_and_closes_silent_tool
 }
 
 #[test]
+fn an_action_that_did_not_work_stays_among_what_is_left() {
+    let mut guards = super::Guardrails::default();
+    let launch = Call { tool: "start_agent".into(), args: json!({"program": "claude", "folder": "C:/repos/app", "task": "Mejora el menú"}) };
+    for (text, made) in [("refused: no se pudo", 0), ("failed: no pude abrir la terminal", 0), ("done: Claude Code · app", 1)] {
+        guards.record(&launch, text);
+        assert_eq!(guards.made.len(), made, "{text}");
+    }
+}
+
+#[test]
 fn the_chat_hears_that_the_model_gives_signs_and_not_the_steps_of_aether() {
     use super::super::ConsoleMessage;
-    const SIGNS: usize = 16;
+    const SIGNS: usize = 40;
     struct Thinking;
     impl NativeRunner for Thinking {
         fn run_native(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
