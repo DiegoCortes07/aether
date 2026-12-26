@@ -252,7 +252,7 @@ fn session_tree(events: &[AgentEvent], now: u64) -> String {
     roots.sort_by_key(|n| !n.any_live()); // stable: newest first inside each group
     let total: usize = roots.iter().map(Node::count).sum();
     let live_count = rows.iter().filter(|r| live_at(r.last_ts, r.ended)).count();
-    let mut out = format!("Session tree ({live_count} live of {total} seen; tags are ID suffixes, NOT names; use full [id: …] for session_read)\n");
+    let mut out = format!("Session tree ({live_count} live of {total} seen; tags are ID suffixes, NOT names; use full [id: …] as sessionId for session_read)\n");
     let budget = TREE_CHARS.saturating_sub(out.chars().count() + 100);
     let render = |n: &Node, level: &Level| { let mut s = String::new(); n.render(&mut s, 0, level, n.any_live()); s };
     for level in &LEVELS {
