@@ -1,6 +1,6 @@
 # Cómo se recomienda un agente
 
-AETHER propone las **tres mejores opciones** para cada tarea: un agente con un modelo concreto o, en Gentle Shell, un perfil. Es una **recomendación**, no un lanzamiento automático ni un compromiso de disponibilidad. Antes de aceptar, comprueba agente, destino, modelo y perfil que aparecen en la tarjeta; la sesión no comienza hasta la confirmación correspondiente.
+AETHER propone las **tres mejores opciones** para cada tarea: un agente con un modelo concreto o, en Gentle Shell, un perfil. Es una **recomendación**, no un lanzamiento automático ni un compromiso de disponibilidad. Antes de aceptar, comprueba agente, destino, modelo y perfil en la [pantalla de inicio](launch-picker.md); la sesión no comienza hasta tu Enter.
 
 Las ves en `/recommend <tarea>`, en el chat y en el selector de lanzamiento: la estrella marca lo recomendado de cada agente y «1.º», «2.º» o «3.º», su puesto entre todos.
 
@@ -73,7 +73,7 @@ Los selectores de Codex, Claude Code y Antigravity siguen el orden de su propio 
 
 La elección del programa y el modelo son decisiones diferentes. Una selección del modelo debe estar dentro del catálogo expuesto por el programa, excepto OpenCode, cuyo catálogo depende de su propia configuración. El texto de modelo se valida antes de enviarlo al host. Los nombres no válidos o las opciones de esfuerzo no admitidas impiden el lanzamiento; usa el selector y los valores que muestra el proveedor.
 
-Cuando la propuesta incluye varias alternativas, revisa cada pestaña del selector, la tarea común y los modelos concretos; modificar una elección retira la confirmación anterior y exige revisar la nueva propuesta. Una elección explícita del usuario tiene prioridad sobre la sugerencia del router, pero no omite los controles ni la tarjeta final. El aviso de la tarjeta distingue modelo seleccionado de modelo realmente observado después de iniciar.
+Cuando la propuesta incluye varias alternativas, revisa cada pestaña del selector, la tarea común y los modelos concretos; modificar una elección retira la confirmación anterior y exige revisar la nueva propuesta. Una elección explícita del usuario tiene prioridad sobre la sugerencia del router, pero no omite los controles ni la pantalla de inicio. La tarjeta de la misión distingue después el modelo elegido del que se observa en marcha.
 
 ## Gentle Shell y perfiles
 

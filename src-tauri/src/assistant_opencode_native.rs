@@ -396,7 +396,9 @@ impl<'a> Acp<'a> {
             // The turn's rules never ask, and AETHER offers OpenCode no file, terminal or form: any request is out of them.
             Some(method) if !message["id"].is_null() => Err(tool_use(message["params"]["toolCall"]["name"].as_str().unwrap_or(method), "request")),
             Some("session/update") => on_update(&message["params"]).map(|progress| {
-                if progress { self.idle.pulse(); }
+                // The update of a call says how it went, not that the model goes on.
+                if progress && message["params"]["update"]["sessionUpdate"] == "tool_call_update" { self.idle.renew(); }
+                else if progress { self.idle.pulse(); }
                 None
             }),
             Some(_) => Ok(None),
@@ -407,7 +409,7 @@ impl<'a> Acp<'a> {
         let id = self.send(method, params)?;
         loop {
             if let Some(answer) = self.next(on_update)?.filter(|answer| answer["id"].as_u64() == Some(id)) {
-                self.idle.pulse();
+                self.idle.renew();
                 return Ok(answer);
             }
         }

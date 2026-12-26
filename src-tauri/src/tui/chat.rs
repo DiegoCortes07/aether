@@ -27,9 +27,10 @@
 //! Every model gets them: the marks AETHER's voice asks for and one left out (the conclusion, the labels, the names of
 //! code, the room between the parts) are added when its words are drawn, and only then (`dress`).
 //!
-//! Activity (2026-12-09: «rediseñar el árbol de herramientas del turno»). The calls a turn makes one after another are
+//! Activity (2026-12-09: «rediseñar el árbol de herramientas del turno»). The calls a turn made one after another are
 //! one row in the conversation, in the user's words: `▸ 14 pasos · agentes, sesiones, git y más`, and « · 1 falló» when
-//! one did. No names of tools: an ordinary turn is the question and the answer. Once the turn is answered, all its work
+//! one did. While the turn runs its newest calls have a row each instead (`Fold::Live`, `process`), and that row only
+//! counts them when there are more. No names of tools: an ordinary turn is the question and the answer. Once the turn is answered, all its work
 //! (the calls, what was said on the way, the sources of the answer and how long it took) is one line under the signature
 //! (`Run::line`), which opens whole; too narrow, it drops what is worth least and never a failure. Ctrl+O opens the line
 //! in focus (`Panel::toggle_activity`) and it becomes `▾ 14 pasos · 1 falló · 6,2 s` over the trail of its calls
@@ -48,9 +49,9 @@
 //! (`Panel::animate`, ten frames a second: `motion::FRAME`). Ctrl+X turns the row into «Cancelando…». The live row alone
 //! says the phase (2026-12-09: one voice); the state pill of the header says it only where that row has no room. Nothing here is asked of the model: no state, no row. Once
 //! the turn ended in a question, that row says how long it still waits (`waiting_line`). While one of the model's tools runs
-//! (`AetherEvent::ToolStart`, terminal-manager S14), the row under the activity says what it is about and what it acts
-//! on (`step_line`: `◓ sesiones · s2`); with the activity open it is the last row of the trail instead (`tool_line`),
-//! where its finished row will stay. Its spinner turns with the same clock.
+//! (`AetherEvent::ToolStart`, terminal-manager S14), the row under the calls already made says what it is doing, on what
+//! and for how long (`process::now`: `◓ Leyendo chat.rs  4 s`); with the activity open it is the last row of the
+//! trail instead (`tool_line`), where its finished row will stay. Its spinner turns with the same clock.
 //!
 //! Scroll. The view is an offset in rows above the newest one (`Panel::scroll_by`, `Panel::scroll`); 0 is pinned to the
 //! bottom, where new content follows. Scrolled up, the view holds still as content arrives and the footer says `↓ N nuevos`.
@@ -92,6 +93,7 @@
 //! escape sequences or control characters reach the terminal. Validated memory-save approvals and their exact next
 //! question use the same cleaner with a larger bounded budget, so their snapshots stay complete when scrolling.
 //! The log keeps the last `MAX_ENTRIES` entries.
+use super::interface::{self, Interface};
 use super::last;
 use super::theme;
 use super::universe::{self, NIGHT};
@@ -118,6 +120,7 @@ mod speakers;
 mod merge;
 mod context_window;
 mod mission_card;
+mod process;
 mod constellation;
 mod memory_confirmation;
 mod selector;
@@ -375,6 +378,8 @@ pub(super) struct Log {
     plan_open: bool,
     /// Entries ever pushed (not reduced when the oldest are dropped): the panel counts what is new with it.
     pushed: usize,
+    /// `pushed` when the running turn started; nothing at rest. Its newest calls have a row of their own (`Fold::Live`).
+    live_from: Option<usize>,
     /// The terminal text filter for a `SayDelta` draft awaiting `Say`.
     draft: Option<last::ReplyText>,
     /// How the newest `Confirm` entry is answered (S14); a new card starts at `Card::Ask`.
@@ -440,10 +445,14 @@ struct Place {
     /// Entry position for presentation-only folds and annotations.
     index: usize,
     user_expanded: bool,
+    /// The design the entry is dressed for, `None` with the interfaces that are not one of them.
+    look: Option<Interface>,
+    /// The missions that share a row with this one, itself included, in a design; 0 for anything else.
+    beside: usize,
 }
 
-/// How a tool call is drawn inside its activity. A call of an activity that is closed, and waits for nothing, has no
-/// rows at all: the summary of the activity counts it (`Run`).
+/// How a tool call is drawn inside its activity. A call of an activity that is closed, waits for nothing and is not one
+/// of the newest of a running turn has no rows at all: the summary of the activity counts it (`Run`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Fold {
     /// The activity is open: a row of its trail.
@@ -451,6 +460,8 @@ enum Fold {
     Open,
     /// It stopped at a question the user has not answered: a row of its own, whatever the activity.
     Pending,
+    /// One of the newest calls of the turn that runs, closed: a row that says it in words (`process`).
+    Live,
     /// The activity is closed: no row, its summary counts it.
     Hidden,
 }
@@ -741,6 +752,19 @@ impl Log {
         self.pushed
     }
 
+    /// A turn starts here, or the one that ran ended.
+    pub(super) fn follow_turn(&mut self, running: bool) {
+        self.live_from = running.then_some(self.pushed);
+    }
+
+    /// The first entry that can be work of the running turn, after the message it answers; the end of the log at rest.
+    fn live_start(&self) -> usize {
+        let Some(from) = self.live_from else { return self.entries.len() };
+        let own = self.entries.len().saturating_sub(self.pushed.saturating_sub(from));
+        let asked = self.entries.iter().rposition(|entry| matches!(entry, Entry::User(_))).map_or(0, |at| at + 1);
+        own.max(asked)
+    }
+
     /// How the newest card is answered now (S14). True when that changed what it draws.
     pub(super) fn set_card(&mut self, card: Card) -> bool {
         // Open (again, when the engine kept the question): whatever an earlier answer lit was not its answer.
@@ -964,26 +988,36 @@ impl Log {
 
     /// A delayed watch update must not resurrect a card after /clear or a conversation switch.
     pub(super) fn apply_mission_card(&mut self, card: crate::aether::mission_card::MissionCard, launch: bool) -> bool {
-        let card = sanitize_mission_card(card);
-        if let Some(slot) = self.entries.iter_mut().find(|e| matches!(e, Entry::MissionCard(current) if current.id == card.id)) {
-            if matches!(slot, Entry::MissionCard(current) if current == &card) { return false; }
-            *slot = Entry::MissionCard(card);
-            true
-        } else {
-            if !launch { return false; }
-            self.push_background(Entry::MissionCard(card));
-            true
+        let mut card = sanitize_mission_card(card);
+        let mine = self.entries.iter_mut().find_map(|e| match e {
+            Entry::MissionCard(current) if current.id == card.id => Some(current),
+            _ => None,
+        });
+        if let Some(current) = mine {
+            // The clock is this log's (`refresh_mission_age`): the watch that sends the card does not keep it.
+            card.age_at_ms = card.age_at_ms.max(current.age_at_ms);
+            if *current == card { return false; }
+            *current = card;
+            return true;
         }
+        if !launch { return false; }
+        self.push_background(Entry::MissionCard(card));
+        true
     }
 
-    /// Refreshes the coarse age once a second so the normal laid-row cache remains useful between ticks.
+    /// Refreshes the coarse ages, at most once a second, so the normal laid-row cache remains useful between ticks: the
+    /// agent's, and that of the call it is at.
     pub(super) fn refresh_mission_age(&mut self, now_ms: u64) -> bool {
+        // When a clock that began at `since` last said something new: it counts seconds, then minutes, then hours.
+        let ticked = |since: u64| {
+            let age = now_ms.saturating_sub(since);
+            let unit = if age < 60_000 { 1_000 } else if age < 3_600_000 { 60_000 } else { 3_600_000 };
+            since + age / unit * unit
+        };
         let mut changed = false;
         for entry in &mut self.entries {
             if let Entry::MissionCard(card) = entry {
-                let age = now_ms.saturating_sub(card.started_ms);
-                let unit = if age < 60_000 { 1_000 } else if age < 3_600_000 { 60_000 } else { 3_600_000 };
-                let at = card.started_ms + age / unit * unit;
+                let at = card.call_ms().map_or(0, ticked).max(ticked(card.started_ms));
                 if card.age_at_ms != at { card.age_at_ms = at; changed = true; }
             }
         }
@@ -1296,23 +1330,22 @@ impl Log {
     fn update_plan(&mut self, event: &AetherEvent) -> bool {
         if !matches!(event, AetherEvent::Tasks { .. } | AetherEvent::ToolStart { .. }
             | AetherEvent::Tool { .. } | AetherEvent::ToolWaiting { .. }) { return false; }
-        // A retracted queue with no observed activity is not a completed plan.
-        if matches!(event, AetherEvent::Tasks { tasks } if tasks.is_empty())
-            && self.active_plan().is_some_and(|p| p.unstarted())
-        {
-            if let Some(i) = self.entries.iter().rposition(|e| matches!(e, Entry::Plan(_))) {
-                self.details.entry_shift(i, false);
-                self.entries.remove(i);
-            }
-            self.plan_open = false;
-            return true;
-        }
         if let Some(plan) = self.active_plan() {
             let previous = plan.clone();
             plan.update(event);
-            return *plan != previous;
+            if *plan == previous { return false; }
+            // A retracted queue with no observed activity is not a completed plan.
+            if plan.steps_len() == 0 {
+                if let Some(i) = self.entries.iter().rposition(|e| matches!(e, Entry::Plan(_))) {
+                    self.details.entry_shift(i, false);
+                    self.entries.remove(i);
+                }
+                self.plan_open = false;
+            }
+            return true;
         }
-        if !matches!(event, AetherEvent::Tasks { tasks } if tasks.iter().any(|t| !t.trim().is_empty())) { return false; }
+        let AetherEvent::Tasks { tasks } = event else { return false };
+        if tasks.iter().filter(|t| !t.trim().is_empty()).count() < constellation::plan::MIN_STEPS { return false; }
         let mut plan = constellation::plan::Plan::default();
         plan.update(event);
         self.push_background(Entry::Plan(plan));
@@ -1344,6 +1377,11 @@ fn sanitize_mission_card(mut card: crate::aether::mission_card::MissionCard) -> 
     card.observed_model = card.observed_model.map(|s| tool_ui_text(&s, 80));
     card.observed_effort = card.observed_effort.map(|s| tool_ui_text(&s, 40));
     card.warning = card.warning.map(|s| tool_ui_text(&s, 180));
+    if let Some(crate::aether::mission_card::Doing::Call(call)) = &mut card.doing {
+        call.tool = tool_ui_text(&call.tool, 60);
+        call.on = call.on.take().map(|s| tool_ui_text(&s, 160));
+        call.by = call.by.take().map(|s| tool_ui_text(&s, 40));
+    }
     card
 }
 
@@ -2352,9 +2390,8 @@ fn done_lines(who: &str, project: &str, unchanged: Option<&str>, inner: usize) -
     barred(rows, Span::styled("▌ ", on.fg(accent)), on, inner).collect()
 }
 
-/// What the card of a launch choice is called on its upper edge, and what its lower edge says is still to do.
+/// What the card of a launch choice is called on its upper edge.
 pub(super) const CHOICE_TITLE: &str = "Elección de inicio";
-pub(super) const CHOICE_PENDING: &str = "Falta confirmar el inicio";
 /// The cells of the label column of the choice card («Agente», «Modelo», «Perfil», «Tarea» and the gap after them).
 const CHOICE_LABEL: usize = 9;
 
@@ -2374,9 +2411,9 @@ pub(super) fn effort_words(level: &str) -> &str {
 }
 
 /// The «Elección de inicio» card: a lavender frame with one row per fact (agent, model with its effort, profile when
-/// there is one, task), the model lit, and on its lower edge that the start still waits for its confirmation. Long
-/// values wrap under their own column. As wide as the panel. Not drawn beside the confirmation card of that start, which
-/// says the same (`lay`, chat-mejoras S7).
+/// there is one, task) and the model lit. It asks for nothing: choosing was the confirmation, and what the launch does
+/// comes under it. Long values wrap under their own column. As wide as the panel. Not drawn beside the confirmation card
+/// of a start that still asks for one, which says the same (`lay`, chat-mejoras S7).
 fn choice_lines(c: &crate::aether::ChosenLaunch, inner: usize) -> Vec<Line<'static>> {
     let frame = base().fg(LAVENDER);
     let width = inner.saturating_sub(INDENT).max(CHOICE_LABEL + 8);
@@ -2391,13 +2428,12 @@ fn choice_lines(c: &crate::aether::ChosenLaunch, inner: usize) -> Vec<Line<'stat
     facts.push(("Para qué", quoted(purpose), false));
     if !c.task.is_empty() && c.task != *purpose { facts.push(("Tarea", quoted(&c.task), false)); }
     let lead = || vec![margin(), Span::styled(" ".repeat(INDENT), base())];
-    let edge = |left: &str, text: &str, right: &str, style: Style| {
-        let rule = width.saturating_sub(2 + cells(text) + 2);
-        let mut spans = lead();
-        spans.extend([Span::styled(format!("{left} "), frame), Span::styled(text.to_owned(), style), Span::styled(format!(" {}{right}", "─".repeat(rule)), frame)]);
-        Line::from(spans)
-    };
-    let mut lines = vec![edge("╭", CHOICE_TITLE, "╮", frame.add_modifier(Modifier::BOLD))];
+    let mut top = lead();
+    top.extend([
+        Span::styled("╭ ", frame), Span::styled(CHOICE_TITLE, frame.add_modifier(Modifier::BOLD)),
+        Span::styled(format!(" {}╮", "─".repeat(width.saturating_sub(2 + cells(CHOICE_TITLE) + 2))), frame),
+    ]);
+    let mut lines = vec![Line::from(top)];
     for (label, value, lit) in facts {
         let value_style = if lit { base().fg(LAVENDER).add_modifier(Modifier::BOLD) } else { base().fg(TEXT) };
         for (i, chunk) in last::wrap(&value, room).into_iter().enumerate() {
@@ -2411,7 +2447,9 @@ fn choice_lines(c: &crate::aether::ChosenLaunch, inner: usize) -> Vec<Line<'stat
             lines.push(Line::from(spans));
         }
     }
-    lines.push(edge("╰", CHOICE_PENDING, "╯", base().fg(theme::AMBER)));
+    let mut bottom = lead();
+    bottom.push(Span::styled(format!("╰{}╯", "─".repeat(width.saturating_sub(2))), frame));
+    lines.push(Line::from(bottom));
     lines
 }
 
@@ -2564,21 +2602,23 @@ impl Call<'_> {
 fn topic(tool: &str) -> Option<&'static str> {
     Some(match tool {
         "agent_tree" | "agent_status" | "terminal_agents" | "hidden_agents" | "recommend_agent" | "start_agent" | "resume_agent" | "stop_agent"
-        | "message_agent" | "delete_agent" | "hide_agent" | "unhide_agent" => "agentes",
+        | "message_agent" | "delete_agent" | "hide_agent" | "unhide_agent" | "aether_dispatch_mission" => "agentes",
         "session_list" | "session_read" | "source_coverage" => "sesiones",
-        "read_file" | "list_dir" | "search" | "edit_file" => "archivos",
+        "read_file" | "list_dir" | "search" | "edit_file" | "aether_edit" | "aether_undo" => "archivos",
         "git" | "git_status" | "publish_branches" | "create_github_repo" => "git",
         "mission_status" | "mission_handoff" | "dispatch_mission" | "dispatch_pipeline" => "misiones",
         "verification_status" => "verificación",
-        "terminal_tail" | "run_command" => "terminales",
-        "computer_task" | "computer_observe" | "computer_act" => "escritorio",
+        "terminal_tail" | "run_command" | "aether_run" => "terminales",
         "project_card" | "list_projects" | "scan_projects" | "create_project" | "add_root" | "list_workspaces" => "proyectos",
         "audit" => "auditoría",
         "memory" => "memoria",
         _ if tool.starts_with("memory_") => "memoria",
         _ if tool.starts_with("mcp_") => "MCP",
         _ if tool.starts_with("pipeline_") => "misiones",
-        _ if tool.starts_with("web_research") => "web",
+        _ if tool.starts_with("web_") => "web",
+        _ if tool.starts_with("computer_") => "escritorio",
+        // What was done to an agent's terminal once the user approved it (`Op::kind`).
+        _ if tool.starts_with("term_") => "agentes",
         _ if tool.contains("worktree") || tool.contains("integration") => "worktrees",
         _ => return None,
     })
@@ -2592,6 +2632,8 @@ struct Run {
     /// The newest of its entries.
     last: usize,
     open: bool,
+    /// Some of its calls have no row on the screen, so its line has something to count.
+    folded: bool,
     steps: u32,
     failed: u32,
     spent: Option<u128>,
@@ -2686,8 +2728,9 @@ fn speaks(entry: &Entry) -> bool {
 
 /// The summary of the activity Ctrl+O acts on: its mark in AETHER's colour, its count brighter and, while it fits, the
 /// key. Only on the rows of a frame, never on the kept ones: the focus follows the scroll, and a copy never takes it.
+/// The key also opens an activity with no summary, whose calls all have a row (`Fold::Live`): those rows stay as they are.
 fn focus_activity(line: &mut Line<'static>, width: usize) {
-    if line.spans.len() < 3 { return; }
+    if line.spans.len() < 3 || ![ACTIVITY_CLOSED, ACTIVITY_OPEN].contains(&line.spans[1].content.as_ref()) { return; }
     line.spans[1].style = base().fg(LAVENDER).add_modifier(Modifier::BOLD);
     line.spans[2].style = base().fg(theme::NEUTRAL);
     let key = format!("  ·  {ACTIVITY_KEY}");
@@ -2758,11 +2801,19 @@ fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Li
     let aether = base().fg(LAVENDER);
     match entry {
         Entry::User(sent) => {
-            let user = speakers::user(sent, inner, place.user_expanded);
+            let user = match place.look {
+                Some(Interface::Horizon) => speakers::prompted(sent, inner, place.user_expanded, false),
+                Some(Interface::Colony) => speakers::prompted(sent, inner, place.user_expanded, true),
+                _ => speakers::user(sent, inner, place.user_expanded),
+            };
             *user_fold = user.fold;
             user.rows
         }
         Entry::Context(divider) => divider.lines(inner),
+        Entry::Plan(plan) if place.look.is_some() => plan.bare_lines(inner.saturating_sub(INDENT)).into_iter().map(|mut line| {
+            line.spans.splice(0..0, [margin(), Span::styled(" ".repeat(INDENT), base())]);
+            line
+        }).collect(),
         Entry::Plan(plan) => plan.lines(inner).into_iter().map(|mut line| {
             line.spans.insert(0, margin());
             line
@@ -2787,7 +2838,8 @@ fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Li
         Entry::Options { labels, pick } => {
             // Under the answer they belong to: indented like its words and as wide as they are.
             let shown: Vec<String> = labels.iter().map(|label| super::commands::clip(label, crate::aether::protocol::OPTION_CHARS)).collect();
-            let drawn = selector::draw(&shown, *pick, inner.saturating_sub(INDENT).max(1), NIGHT);
+            let room = inner.saturating_sub(INDENT).max(1);
+            let drawn = if place.look.is_some() { selector::draw_caps(&shown, *pick, room, NIGHT) } else { selector::draw(&shown, *pick, room, NIGHT) };
             if *pick == Pick::Open {
                 hits.extend(drawn.hits.iter().map(|hit| selector::Hit { x: hit.x + MARGIN + INDENT, ..*hit }));
             }
@@ -2812,6 +2864,7 @@ fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Li
             if let (Fold::Pending, Some(words)) = (place.fold, waiting) {
                 return vec![pending_line(words, tool, summary, width)];
             }
+            if place.fold == Fold::Live { return vec![process::ended(tool, *ok, detail, *times, *duration_ms, width)]; }
             let tool = &if *times > 1 { format!("{tool} ×{times}") } else { tool.clone() };
             let (glyph, colour, said) = match (waiting, ok) {
                 (Some(words), _) => ("◆ ", theme::AMBER, words.as_str()),
@@ -2852,6 +2905,7 @@ fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Li
             }
             rows.into_iter().map(|(text, color)| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(text, base().fg(color))])).collect()
         }
+        Entry::MissionCard(card) if place.look.is_some() => card.plate(inner, place.beside),
         Entry::MissionCard(card) => card.lines(inner),
         Entry::Check { header, body, truncated } => {
             let mut lines: Vec<_> = last::wrap(header, inner).into_iter().map(|text| Line::from(vec![margin(), Span::styled(text, aether)])).collect();
@@ -2972,8 +3026,8 @@ pub(super) struct CodeSpot {
 /// What a walk over the whole log notes besides its rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Noted {
-    /// Visible question links as (rows above bottom, stable entry index).
-    mission_links: Vec<(usize, usize)>,
+    /// The questions that missions wait on, where their cards say so.
+    mission_links: Vec<Link>,
     /// Final reply bounds for quoting, excluding the separator below each reply.
     answers: Vec<Block>,
     /// The rows of each message of the user's, the newest first.
@@ -2991,6 +3045,65 @@ struct Noted {
     user_folds: Vec<UserFold>,
     /// The headers of the blocks of code that offer «Copiar», the newest answer's first.
     codes: Vec<CodeSpot>,
+}
+
+/// The question a mission waits on: its row, counted from the newest one, the cells of its card (every one, but where
+/// several share the row) and the entry of the mission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Link {
+    up: usize,
+    cells: std::ops::Range<usize>,
+    index: usize,
+}
+
+/// How the plate of a mission stands with the ones launched with it: how many share a row, and whether the one before
+/// it and the one after it are in its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Beside {
+    row: usize,
+    before: bool,
+    after: bool,
+}
+
+/// Whether the entry at `at` is only a part of launching a mission, closed and done well: the call that asked for it, the
+/// approved launch or, right before its card, the terminal that opened. The plate of the mission says all of it.
+fn launched(entries: &VecDeque<Entry>, at: usize) -> bool {
+    let Some(Entry::Tool { tool, ok: true, expanded: false, times, .. }) = entries.get(at) else { return false };
+    match tool.strip_prefix("aether_").unwrap_or(tool) {
+        "start_agent" | "dispatch_mission" | "resume_agent" => true,
+        // Any other terminal is of an agent with no card.
+        "term_spawn" => *times == 1 && matches!(entries.get(at + 1), Some(Entry::MissionCard(_))),
+        _ => false,
+    }
+}
+
+impl Beside {
+    /// Whether the entry at `index` is only the call of a launch, between two missions: it has no row there, or each
+    /// plate would stand on its own.
+    fn hides(entries: &VecDeque<Entry>, index: usize) -> bool {
+        let mission = |at: usize| matches!(entries.get(at), Some(Entry::MissionCard(_)));
+        launched(entries, index)
+            && (0..index).rev().find(|at| !launched(entries, *at)).is_some_and(mission)
+            && (index + 1..entries.len()).find(|at| !launched(entries, *at)).is_some_and(mission)
+    }
+
+    /// Of the mission at `index`, in `room` cells. The calls that launched them do not part two missions (`hides`).
+    fn of(entries: &VecDeque<Entry>, index: usize, room: usize) -> Self {
+        let mission = |at: &usize| matches!(entries.get(*at), Some(Entry::MissionCard(_)));
+        let together = |at: &usize| mission(at) || launched(entries, *at);
+        let before = (0..index).rev().take_while(together).filter(mission).count();
+        let after = (index + 1..entries.len()).take_while(together).filter(mission).count();
+        let row = (before + 1 + after).min(mission_card::fit(room)).max(1);
+        Self { row, before: before % row != 0, after: after > 0 && (before + 1) % row != 0 }
+    }
+}
+
+/// The row of plates the walk of `lay` is in: its chunk, its rows without the blank one under them, and the first of
+/// its links.
+struct Plates {
+    chunk: usize,
+    rows: usize,
+    links: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3019,11 +3132,20 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
     #[cfg(test)]
     let _full_layout = (height == usize::MAX).then(super::perf::FullLayout::start).flatten();
     let need = height.saturating_add(offset);
+    let look = interface::design();
+    // Where the user's words stand out at the left, what is not theirs is AETHER's: only the other looks sign it.
+    let signs = !matches!(look, Some(Interface::Horizon | Interface::Colony));
     let mut chunks: Vec<Vec<Line<'static>>> = Vec::new();
     let mut total_rows = 0usize;
     let mut newer: Option<&Entry> = None;
     // Only the newest card can still be open (one question at a time, S14); the ones before it were answered or replaced.
     let open_card = log.entries.iter().rposition(|e| matches!(e, Entry::Confirm { .. }));
+    // A launch is answered on its screen, with no message of the user's: by its choice, unless a card still asks after it,
+    // and by the start of the mission for the ones that start with another's choice.
+    let newest_choice = log.entries.iter().rposition(|e| matches!(e, Entry::Choice(_))).filter(|choice| open_card.is_none_or(|card| card < *choice));
+    let newest_mission = log.entries.iter().rposition(|e| matches!(e, Entry::MissionCard(_)));
+    let started = |at: usize| newest_choice.max(newest_mission).is_some_and(|start| start > at)
+        && matches!(&log.entries[at], Entry::Tool { tool, .. } if matches!(tool.as_str(), "start_agent" | "dispatch_mission" | "resume_agent"));
     let newest_error = log.entries.iter().rposition(|e| matches!(e, Entry::Error(_)));
     let newest_answer = log.entries.iter().rposition(|e| matches!(e, Entry::Aether { is_final: true, .. }));
     let newest_done = log.entries.iter().rposition(|e| matches!(e, Entry::Done { unchanged: None, .. }));
@@ -3042,11 +3164,15 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
     let (mut words, mut model, mut newest) = (false, None::<String>, false);
     // Whether the turn of the entry the walk is at ended in an error.
     let mut broke = false;
+    // The running turn's own entries, and how many of its calls can still have a row of their own.
+    let (live_start, mut live) = (log.live_start(), process::ROWS);
     let mut reply = log.details.replies.len();
+    // In a design: the row of plates in course, and whether a plate of it is still to come.
+    let (mut plates, mut owed) = (None::<Plates>, false);
     for (index, entry) in log.entries.iter().enumerate().rev() {
         let answer = matches!(entry, Entry::Aether { is_final: true, .. });
         // Still a question: nothing of the user's came after it, and the card it opened (if one did) still waits.
-        let waits = |at: usize| !answered && open_card.is_none_or(|card| card < at || matches!(log.card, Card::Ask | Card::Keys));
+        let waits = |at: usize| !answered && !started(at) && open_card.is_none_or(|card| card < at || matches!(log.card, Card::Ask | Card::Keys));
         if answer { work = log.work_before(index, waits); }
         // Whether this entry is part of that work, and then whether the work is open.
         let inside = work.filter(|work| (work.first..work.answer).contains(&index)).map(|work| work.open);
@@ -3054,11 +3180,16 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
             Entry::Tool { .. } if inside == Some(true) => Fold::Open,
             Entry::Tool { expanded: true, .. } => Fold::Open,
             Entry::Tool { waiting: Some(_), .. } if waits(index) => Fold::Pending,
+            Entry::Tool { waiting: None, .. } if index >= live_start && inside.is_none() && live > 0 => { live -= 1; Fold::Live }
             Entry::Tool { .. } => Fold::Hidden,
             _ => Fold::Open,
         };
         // A step said on the way is folded with the work it was part of; a search still finds what it says.
         let aside = inside == Some(false) && !log.details.searching && matches!(entry, Entry::Aether { .. });
+        let beside = if look.is_some() && matches!(entry, Entry::MissionCard(_)) {
+            Beside::of(&log.entries, index, width.saturating_sub(2 * MARGIN + INDENT))
+        } else { Beside::default() };
+        let hidden = look.is_some() && Beside::hides(&log.entries, index);
         let place = Place {
             resend: log.resend && Some(index) == newest_error,
             joined: fold == Fold::Open && matches!((entry, newer), (Entry::Tool { .. }, Some(Entry::Tool { .. }))),
@@ -3067,6 +3198,8 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
             fold,
             index,
             user_expanded: log.details.user_expanded.contains(&index),
+            look,
+            beside: beside.row,
         };
         let mut hits = Vec::new();
         // A call that waits says so on its row, unless its question is an open card below it: then the card says it.
@@ -3074,9 +3207,10 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
         if answer { reply = reply.saturating_sub(1); }
         let meta = log.details.answer_meta.get(&index);
         let mut view = details::View { reply, state: &log.details, titles: Vec::new(), sources: None };
-        // A start chosen in the picker whose confirmation is beside it: the card says the same agent, model, effort and
-        // task and takes the decision, so the box of the choice is not drawn a second time (chat-mejoras S7).
-        let merged = matches!(entry, Entry::Choice(_)) && [index.checked_sub(1), Some(index + 1), Some(index + 2)].into_iter().flatten()
+        // A start chosen in the picker whose confirmation follows it: the card says the same agent, model, effort and
+        // task and takes the decision, so the box of the choice is not drawn a second time (chat-mejoras S7). After a card,
+        // it is a choice made again («cambiar modelo»): what starts is what it says, not what the card said.
+        let merged = matches!(entry, Entry::Choice(_)) && [index + 1, index + 2].into_iter()
             .any(|at| matches!(log.entries.get(at), Some(Entry::Confirm { parts, .. }) if launch_parts(parts)));
         let (mut lines, user_fold) = if fold == Fold::Hidden || carded || aside || merged {
             (Vec::new(), None)
@@ -3118,17 +3252,18 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
         // between the parts of one turn does not. Above the question, so the rows of every other entry stay its own.
         let lead = usize::from(matches!(entry, Entry::User(_)) && index > 0 && !lines.is_empty());
         if lead > 0 { lines.insert(0, Line::default()); }
-        let unseen = merged || (carded && !matches!(previous, Some(Entry::Tool { .. }))) || matches!(entry, Entry::Suggestions { open: false, .. }) || (inside.is_some() && lines.is_empty());
+        let unseen = merged || hidden || (carded && !matches!(previous, Some(Entry::Tool { .. }))) || matches!(entry, Entry::Suggestions { open: false, .. }) || (inside.is_some() && lines.is_empty());
         if !unseen && newer.is_some_and(|n| !matches!((entry, n), (Entry::Tool { .. }, Entry::Tool { .. }) | (_, Entry::Options { .. } | Entry::Suggestions { open: true, .. }))) {
             lines.push(Line::default());
         }
-        if let Entry::Tool { tool, ok, duration_ms, expanded, times, .. } = entry {
+        if let Some(Entry::Tool { tool, ok, duration_ms, expanded, times, .. }) = (!hidden).then_some(entry) {
             let run = run.get_or_insert_with(|| Run { last: index, open: *expanded, broke, ..Run::default() });
             // A call that still waits for the user says so on its own row: the summary is of what was done.
             if fold != Fold::Pending {
                 run.spent = if run.steps == 0 { *duration_ms } else {
                     run.spent.zip(*duration_ms).map(|(a, b)| a.saturating_add(b))
                 };
+                run.folded |= fold == Fold::Hidden;
                 run.steps += *times;
                 run.failed += u32::from(!*ok);
                 run.topics.push(topic(tool));
@@ -3144,9 +3279,12 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
             if let Some(run) = run.take().filter(|run| run.steps > 0 || run.sources.is_some()) {
                 // Over a finished turn that is closed there is nothing else of it but the answer: a blank row parts them.
                 let closed = (work.is_some() || answer) && !run.open;
-                let line = run.line(width.saturating_sub(2 * MARGIN).max(1).saturating_sub(INDENT), live_engine && !answered);
-                lines.splice(0..0, std::iter::once(line).chain(closed.then(Line::default)));
-                head += 1 + usize::from(closed);
+                // While each call of a running turn has its row there is nothing left to count over them.
+                if run.folded || run.open || closed {
+                    let line = run.line(width.saturating_sub(2 * MARGIN).max(1).saturating_sub(INDENT), live_engine && !answered);
+                    lines.splice(0..0, std::iter::once(line).chain(closed.then(Line::default)));
+                    head += 1 + usize::from(closed);
+                }
                 summary = Some(Shown { up: 0, first: index, last: run.last, open: run.open, sources: run.sources.map(|(id, _)| id) });
             }
             work = None;
@@ -3161,7 +3299,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
             }
             // An answer ends what it was the answer of: what AETHER says after it is signed again.
             if !previous.is_some_and(|previous| speaks(previous) && !matches!(previous, Entry::Aether { is_final: true, .. })) {
-                if std::mem::take(&mut words) && width >= 2 * MARGIN + cells(SIGNATURE) {
+                if std::mem::take(&mut words) && signs && width >= 2 * MARGIN + cells(SIGNATURE) {
                     // Its line is about the answer, as the name is: they stand together.
                     signed = 1 + usize::from(summary.is_none());
                     lines.splice(0..0, std::iter::once(signature(model.as_deref(), width)).chain(summary.is_none().then(Line::default)));
@@ -3169,6 +3307,41 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
                 }
                 model = None;
             }
+        }
+        // Missions launched together stand side by side: this one goes before the ones after it, in their rows.
+        if beside.after && head == 0 {
+            if let Some(row) = plates.take().filter(|row| chunks[row.chunk + 1..].iter().all(Vec::is_empty)) {
+                lines.truncate(content_rows);
+                let question = mission_card::question_row(&lines);
+                let cells = lines.first().map_or(0, Line::width);
+                let mut right = std::mem::take(&mut chunks[row.chunk]);
+                let under = right.split_off(row.rows);
+                let mut all = mission_card::beside(lines, right);
+                let (rows, grown) = (all.len(), all.len() - row.rows);
+                all.extend(under);
+                chunks[row.chunk] = all;
+                total_rows += grown;
+                if let Some(noted) = noted.as_deref_mut() {
+                    for link in &mut noted.mission_links[row.links..] {
+                        let moved = cells + mission_card::PLATE_GAP - (MARGIN + INDENT);
+                        link.up += grown;
+                        link.cells = link.cells.start.max(MARGIN + INDENT) + moved..link.cells.end.saturating_add(moved);
+                    }
+                    if let Some(question) = question.filter(|_| matches!(entry, Entry::MissionCard(card) if card.waiting)) {
+                        noted.mission_links.push(Link { up: total_rows - question - 1, cells: 0..cells, index });
+                    }
+                }
+                plates = Some(Plates { rows, ..row });
+                owed = beside.before;
+                newer = Some(entry);
+                continue;
+            }
+        }
+        if beside.row > 1 && head == 0 {
+            plates = Some(Plates { chunk: chunks.len(), rows: content_rows, links: noted.as_deref().map_or(0, |noted| noted.mission_links.len()) });
+            owed = beside.before;
+        } else if !lines.is_empty() {
+            (plates, owed) = (None, false);
         }
         let pending = matches!(entry, Entry::Tool { waiting: Some(_), .. }) && waits(index);
         answered |= matches!(entry, Entry::User(_));
@@ -3181,7 +3354,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
             }
             if matches!(entry, Entry::MissionCard(card) if card.waiting) {
                 if let Some(row) = mission_card::question_row(&lines) {
-                    noted.mission_links.push((below - row - 1, index));
+                    noted.mission_links.push(Link { up: below - row - 1, cells: 0..usize::MAX, index });
                 }
             }
             if place.draft { noted.draft_rows = lines.len(); }
@@ -3231,7 +3404,8 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
         chunks.push(lines);
         // A choice that is not drawn is no neighbour: the entry over it gets no blank row for it.
         if !merged { newer = Some(entry); }
-        if total_rows >= need {
+        // A row of plates is finished before the walk stops at what fits.
+        if total_rows >= need && !owed {
             whole = index == 0;
             break;
         }
@@ -3418,35 +3592,16 @@ fn waiting_line(waiting: &Waiting, step: Option<crate::aether::EngineStep>, widt
     Line::from(spans)
 }
 
-/// The row of the tool the running turn uses now (S14): the last row of the trail, as its finished row will be (`Call`),
-/// with a spinner for its state that turns with the live row's clock. What it acts on is
-/// cleaned like every text of the log.
-fn tool_line(tool: &str, summary: &str, frame: usize, width: usize, open: bool, seconds: Option<u64>) -> Line<'static> {
+/// The row of the tool the running turn uses now (S14) while its activity is open: the last row of the trail, as its
+/// finished row will be (`Call`), with a spinner for its state that turns with the live row's clock. What it acts on is
+/// cleaned like every text of the log. (With the activity closed it is said in words: `process::now`.)
+fn tool_line(tool: &str, summary: &str, guide: &'static str, frame: usize, width: usize, seconds: Option<u64>) -> Line<'static> {
     let glyph = format!("{} ", spinner(frame + 1));
     let limit = crate::aether::turn_progress::TOOL_TIMEOUT.as_secs();
     let time = seconds.map_or_else(String::new, |s| format!("{s} s / {limit} s"));
     let (name, hint) = (tool_ui_text(tool, 40), tool_ui_text(summary, 80));
     Call { glyph: &glyph, colour: theme::CYAN, name: &name, hint: &hint, said: "", time: &time }
-        .row(if open { TRAIL_END } else { "" }, width.saturating_sub(2 * MARGIN + INDENT))
-}
-
-/// The row of the tool the running turn uses now while its activity is closed: under the summary, a spinner, what the
-/// tool is about in the user's words (`topic`; its name when it has none there) and what it acts on. One row that
-/// changes in place, so a turn of many calls reads as progress and not as a list.
-fn step_line(tool: &str, summary: &str, frame: usize, width: usize) -> Line<'static> {
-    let one_line = |text: &str| last::sanitize(text).replace('\n', " ").trim().to_owned();
-    let (name, hint) = (one_line(tool), one_line(summary));
-    let room = width.saturating_sub(2 * MARGIN + INDENT + 2);
-    let about = tool_cell_clip(topic(&name).unwrap_or(&name), room);
-    let left = room.saturating_sub(cells(&about) + 3);
-    let mut spans = vec![
-        margin(), Span::styled(" ".repeat(INDENT), base()),
-        Span::styled(format!("{} ", spinner(frame + 1)), base().fg(theme::CYAN)), Span::styled(about, base().fg(theme::NEUTRAL)),
-    ];
-    if !hint.is_empty() && left >= HINT_MIN.min(cells(&hint)) {
-        spans.extend([Span::styled(" · ", base().fg(theme::FAINT)), Span::styled(tool_cell_clip(&hint, left), base().fg(MUTED))]);
-    }
-    Line::from(spans)
+        .row(guide, width.saturating_sub(2 * MARGIN + INDENT))
 }
 
 /// The live row of a running `!` line (S14): a spinner, «ejecutando `!<línea>`», then, while they fit, its seconds and
@@ -3557,6 +3712,8 @@ fn scroll_thumb(buf: &mut Buffer, body: Rect, panel: &Panel) {
 /// The message chosen to act on (`panel::pick`): a thin rail down the rows `ys` of it in view, in the margin of an
 /// answer and on the edge of the surface of a message of the user's. Only on a frame, never on the kept rows.
 fn picked_rail(buf: &mut Buffer, area: Rect, ys: std::ops::Range<u16>, user: bool) {
+    // Horizonte gives the user's words no surface: their rail is in the margin too.
+    let user = user && interface::design() != Some(Interface::Horizon);
     for y in ys {
         let x = if user { (area.x..area.right()).find(|x| buf[(*x, y)].bg == USER_BG) } else { Some(area.x) };
         if let Some(cell) = x.and_then(|x| buf.cell_mut((x, y))) { cell.set_symbol("▎").set_fg(LAVENDER); }
@@ -3691,16 +3848,17 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // blank row above them when there is room, so what AETHER is doing and what waits stay in view wherever the
     // conversation is scrolled. Every one of those rows is out of the conversation's view (`set_view`).
     let activity = panel.activity().filter(|_| room_for_live);
-    // The tool in use, right above the live row (S14): the last row of an open trail, or one quiet row that says what
-    // the turn is at.
+    // What the turn is at, right above the live row (S14): the last rows of an open trail, or the ones that say it in words
+    // under those of the calls it already made.
     let trail_open = panel.log().trail_open();
-    let tool = activity.as_ref().and_then(|activity| panel.using().map(|(tool, summary)| {
-        if trail_open || activity.step.is_some() {
-            tool_line(tool, summary, activity.frame, width, trail_open, activity.step.map(|_| panel.tool_secs()))
-        } else { step_line(tool, summary, activity.frame, width) }
-    }).or_else(|| panel.dispatch_refusal().map(|reason| Line::from(vec![
-        margin(), Span::styled(format!("Despacho rechazado: {reason}."), note),
-    ]))));
+    let mut tool = activity.as_ref().map(|activity| process::now(panel, activity, width)).unwrap_or_default();
+    // The calls in course go on with the trail; the parts of an action are under it.
+    let in_trail = trail_open && panel.running().is_some_and(|running| running.stages.is_empty() && !running.calls.is_empty());
+    // Until the next call, why the last launch was turned down stays over whom the turn waits for.
+    let at_rest = activity.is_some() && panel.running().is_some_and(|running| running.is_empty());
+    if let Some(reason) = panel.dispatch_refusal().filter(|_| at_rest) {
+        tool.insert(0, Line::from(vec![margin(), Span::styled(format!("Despacho rechazado: {reason}."), note)]));
+    }
     let live = activity.as_ref().map(|activity| {
         let mut line = activity_line(activity, width);
         // Never displace the cancellation key or time. Once text arrives the answer owns the signature.
@@ -3716,18 +3874,24 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         .or_else(|| panel.waiting().filter(|_| room_for_live).map(|waiting| waiting_line(&waiting, panel.waiting_step(), width)));
     // A running `!` line (S14) has a live row of its own, above AETHER's, whether or not a turn runs.
     let shell = panel.shell_activity().filter(|_| room_for_live).map(|(line, frame, elapsed)| shell_line(line, frame, elapsed.as_secs(), width));
+    // And so does the user's task on the desktop: it goes on by itself once the turn that started it is over.
+    let mut desktop = panel.desktop().filter(|_| room_for_live).map(|task| process::desktop(task, width)).unwrap_or_default();
     let queued = panel.queued();
     let mut queue = queue_lines(&queued, panel.queue_paused(), width);
-    // A short body keeps the live row first, then the `!` row, then the tool, then as much of the queue as fits.
+    // A short body keeps the live row first, then the `!` row, the desktop and the tool, then as much of the queue as fits.
     let live: Vec<Line<'static>> = live.into_iter().take(height).collect();
     let shell: Vec<Line<'static>> = shell.into_iter().take(height - live.len()).collect();
-    let tool: Vec<Line<'static>> = tool.into_iter().take(height - live.len() - shell.len()).collect();
-    let free = height - live.len() - shell.len() - tool.len();
+    // Of several rows, the newest: what is in course. Between both they leave half of a short body to the conversation, where
+    // a task on the desktop asks what it needs to go on; the acts that are over give way first.
+    let most = height.div_ceil(2).min(height - live.len() - shell.len());
+    desktop.drain(..desktop.len().saturating_sub(most.saturating_sub(tool.len()).max(1).min(most)));
+    tool.drain(..tool.len().saturating_sub(most - desktop.len()));
+    let free = height - live.len() - shell.len() - desktop.len() - tool.len();
     let merges = panel.merges.lines(width, free.min((height / 2).clamp(1, 7)));
     queue.truncate(free - merges.len());
-    let rows = tool.len() + shell.len() + live.len() + queue.len() + merges.len();
-    // The tool in use hangs under the summary of its activity. Before the first call of one ends there is no summary
-    // yet: a blank row sets it apart from what came before, where that summary will be.
+    let rows = tool.len() + shell.len() + desktop.len() + live.len() + queue.len() + merges.len();
+    // The tool in use hangs under the calls of its activity. Before the first one ends there is none yet: a blank row
+    // sets it apart from what came before, as it will set the row it leaves.
     let apart = !tool.is_empty() && !trail_open && !panel.log().ends_in_tool() && panel.scroll_offset() == 0 && height >= rows + 4;
     let reserved = match rows {
         0 => 0,
@@ -3741,7 +3905,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // With the newest row in view the tool in course closes the trail, right under it and over the blank row: the place
     // where its finished row will stay (chat-design-proposals, proposal 6). Scrolled up, it is with the live rows.
     let (trail, tool) = if reserved > rows && panel.scroll_offset() == 0 { (tool, Vec::new()) } else { (Vec::new(), tool) };
-    if !trail.is_empty() && trail_open { extend_trail(&mut lines); }
+    if !trail.is_empty() && in_trail { extend_trail(&mut lines); }
     // What is painted over the rows of this frame alone. They end `scroll_offset` rows above the newest one.
     let (shown, below) = (lines.len(), panel.scroll_offset());
     let seen = |up: usize| (below + shown).checked_sub(up + 1).filter(|row| *row < shown);
@@ -3752,13 +3916,12 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     }
     let newest = panel.newest();
     // Reuse the spacer above the live row rather than moving the transcript,
-    // selection or card when a wait becomes long or the user scrolls.
-    let context = if panel.waiting().is_some() && panel.waiting_step().is_some() {
-        newest.pending.filter(|block| seen(block.up).is_none()).and_then(|block| {
-            let Entry::Tool { tool, waiting: Some(words), .. } = panel.log().entries.get(block.index)? else { return None };
-            Some(pending_line(words, tool, "", width.saturating_sub(2 * MARGIN + INDENT)))
-        })
-    } else { activity.as_ref().and_then(|a| engine_feedback::recent(panel, a, width)) };
+    // selection or card when the user scrolls.
+    let asks = panel.waiting().is_some() && panel.waiting_step().is_some();
+    let context = newest.pending.filter(|block| asks && seen(block.up).is_none()).and_then(|block| {
+        let Entry::Tool { tool, waiting: Some(words), .. } = panel.log().entries.get(block.index)? else { return None };
+        Some(pending_line(words, tool, "", width.saturating_sub(2 * MARGIN + INDENT)))
+    });
     for spot in panel.code_spots() {
         if let Some(row) = seen(spot.up) { offer_copy(&mut lines[row], panel.log().details.copied == Some((spot.index, spot.block))); }
     }
@@ -3769,7 +3932,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         let end = (first + block.rows).min(lines.len());
         arrival.paint(&mut lines[first..end], at);
     }
-    let tail: Vec<Line<'static>> = shell.into_iter().chain(tool).chain(live).chain(queue).chain(merges).collect();
+    let tail: Vec<Line<'static>> = shell.into_iter().chain(desktop).chain(tool).chain(live).chain(queue).chain(merges).collect();
     // The matches of the chat search on the rows in view (S14, Ctrl+F): these rows end `scroll_offset` rows above the
     // newest drawn row, so row `i` here is row `start + i` of the whole drawn conversation the matches were found in.
     if let Some((hits, current)) = panel.find_view() {

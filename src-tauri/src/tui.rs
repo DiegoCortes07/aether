@@ -15,6 +15,7 @@
 //! text, model.rs) is what every other line carries.
 
 mod assistant;
+pub(crate) use assistant::night_worker;
 mod away;
 mod balance;
 mod changes;
@@ -25,6 +26,7 @@ mod composer_controls;
 mod inspector;
 mod clipboard;
 mod commands;
+mod designs;
 mod detail;
 mod coordinator;
 mod finished;
@@ -58,6 +60,7 @@ mod radar;
 mod shell;
 mod search;
 mod roster;
+mod scene;
 mod sprite;
 mod theme;
 mod terminal_view;
@@ -348,6 +351,8 @@ struct Content {
     detail: Vec<String>,
     /// What the render layer styles (S19, S20): the radar tree lines (same order as `radar`).
     tree: Vec<tree::TreeLine>,
+    /// How far the mission of each session with one has come, by the id of its row.
+    stages: Vec<(String, roster::Stage)>,
     /// What the detail panel shows of the selected session (detail windows): its header, its sub-agents, its activity,
     /// its files and the last thing it said (S22); `None` while a project header is selected, or nothing is.
     session: Option<detail::Model>,
@@ -406,6 +411,7 @@ impl Content {
             && self.session == other.session
             && self.nav == other.nav
             && self.stats == other.stats
+            && self.stages == other.stages
             && identity(self) == identity(other)
     }
 }
@@ -430,6 +436,8 @@ struct Board {
     mission_groups: Vec<(String, String)>,
     mission_briefs: Vec<crate::persistence::MissionBrief>,
     mission_comparisons: Vec<crate::persistence::missions::MissionComparison>,
+    /// How far the missions of the conversation have come, by the terminal each runs in (`Panel::mission_stages`).
+    stages: Vec<(String, roster::Stage)>,
     hosted: Vec<crate::terminal::protocol::SessionInfo>,
     host_current: bool,
     host_known: bool,
@@ -551,7 +559,9 @@ impl Board {
         let groups = panel.map_or_else(Vec::new, Panel::mission_project_groups);
         let briefs = panel.map_or_else(Vec::new, Panel::mission_briefs);
         let comparisons = panel.map_or_else(Vec::new, Panel::mission_comparisons);
-        if self.mission_groups == groups && self.mission_briefs == briefs && self.mission_comparisons == comparisons { return hosted; }
+        let stages = panel.map_or_else(Vec::new, Panel::mission_stages);
+        if self.mission_groups == groups && self.mission_briefs == briefs && self.mission_comparisons == comparisons && self.stages == stages { return hosted; }
+        self.stages = stages;
         self.nicks.retain(|_, nick| !nick.awaiting_brief.as_ref().is_some_and(|id| briefs.iter().any(|b| b.id == *id)));
         self.mission_briefs = briefs;
         self.mission_comparisons = comparisons;
@@ -1117,7 +1127,8 @@ impl Board {
         self.travel.note(travellers.iter().map(|(id, going)| (id.as_str(), *going)), self.motion.phase());
         let moving = roster::moving(&tree) || (interface::rail() && travellers.iter().any(|(_, going)| *going));
         let selected_host = self.selected_terminal().filter(|_| self.host_current).map(|terminal| terminal.id.clone());
-        let content = Content { selected_host, header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, observed: true, moving, travel: self.travel.clone(), phase: self.phase };
+        let stages = self.stages.iter().filter_map(|(hosted, stage)| self.hosted.iter().find(|s| s.id == *hosted).map(|s| (radar::host_row_id(s), *stage))).collect();
+        let content = Content { selected_host, header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, stages, filter, observed: true, moving, travel: self.travel.clone(), phase: self.phase };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
@@ -2088,16 +2099,17 @@ fn right_click_paste(state: &mut State, panel: Option<&mut Panel>) -> Action {
 /// trailing Tab still completes. Releases are looked past. Windows Terminal types a long paste a line at a time, the
 /// queue empty for a moment after each line's Enter (measured: at most 1 ms, over a 10.8 KB paste that took 1.5 s): from
 /// the paste's second key on, an empty queue is waited on for `PASTE_GRACE` before it ends the paste, so that moment
-/// neither splits it nor sends its line. A key typed alone is never waited on. Returns the paste, or `None` when `first`
-/// stood alone; every event read that is not part of the paste goes back to the front of `ahead`, in order, for the loop.
-fn keystroke_paste(first: crossterm::event::KeyEvent, next_event: &mut impl FnMut(Duration) -> io::Result<Option<Event>>, ahead: &mut VecDeque<Event>) -> io::Result<Option<String>> {
+/// neither splits it nor sends its line. A key typed alone is never waited on, unless `wait_first` says that `first` may
+/// be the empty line a paste begins with. Returns the paste, or `None` when `first` stood alone; every event read that is
+/// not part of the paste goes back to the front of `ahead`, in order, for the loop.
+fn keystroke_paste(first: crossterm::event::KeyEvent, wait_first: bool, next_event: &mut impl FnMut(Duration) -> io::Result<Option<Event>>, ahead: &mut VecDeque<Event>) -> io::Result<Option<String>> {
     let mut text = String::new();
     // Keys taken into `text`, and the line breaks (with their events, read from the queue) not yet followed by text.
     let mut taken = 0;
     let mut pending = String::new();
     let mut held: Vec<Event> = Vec::new();
-    // The paste's keys read so far, `first` included.
-    let mut seen = 1;
+    // The paste's keys read so far, `first` included, which counts as two when it is waited on.
+    let mut seen = 1 + usize::from(wait_first);
     match keys::paste_key(first) {
         Some(keys::PasteKey::Text(c)) => {
             text.push(c);
@@ -2561,7 +2573,7 @@ where
         let event = match event {
             // Typed into the editor of «Cambios», they are one paste too, the line breaks it ended with included.
             Some(Event::Key(key)) if board.changes.is_open() => match keys::paste_key(key).filter(|_| board.changes.takes_text()) {
-                Some(_) => match keystroke_paste(key, &mut next_event, &mut ahead)? {
+                Some(_) => match keystroke_paste(key, false, &mut next_event, &mut ahead)? {
                     Some(mut text) => {
                         while let Some(Some(keys::PasteKey::Break(c))) = ahead.front().map(|event| if let Event::Key(key) = event { keys::paste_key(*key) } else { None }) {
                             text.push(c);
@@ -2573,7 +2585,7 @@ where
                 },
                 None => Some(Event::Key(key)),
             },
-            Some(Event::Key(key)) if !terminal_keys && state.takes_paste_keys() && keys::paste_key(key).is_some() => match keystroke_paste(key, &mut next_event, &mut ahead)? {
+            Some(Event::Key(key)) if !terminal_keys && state.takes_paste_keys() && keys::paste_key(key).is_some() => match keystroke_paste(key, false, &mut next_event, &mut ahead)? {
                 Some(text) => {
                     // Its trailing line breaks were put back first in `ahead`, in order.
                     burst_breaks = ahead.iter().take_while(|event| is_break(event)).count();
@@ -2581,11 +2593,31 @@ where
                 }
                 None => Some(Event::Key(key)),
             },
+            // A launch choice opens by itself and its Enter starts the agent, so a text pasted for the chat must not answer
+            // it with its line breaks: a run of keys that holds one, wherever it is, is dropped whole, as a paste is under
+            // any window. A run without any is the keys it was, one by one (`ahead` then has the rest, already seen).
+            Some(Event::Key(key)) if ahead.is_empty() && state.modal == Some(Modal::Provider) && picker.launch_id().is_some() && keys::paste_key(key).is_some() => match keystroke_paste(key, is_break(&Event::Key(key)), &mut next_event, &mut ahead)? {
+                Some(text) => {
+                    let breaks = ahead.iter().take_while(|event| is_break(event)).count();
+                    if breaks > 0 || text.contains(['\n', '\t']) {
+                        ahead.drain(..breaks);
+                        // Whoever pasted it is still busy with the chat.
+                        picker.takes_key(true, std::time::Instant::now());
+                        Some(Event::Paste(text))
+                    } else {
+                        for c in text.chars().skip(1).collect::<Vec<_>>().into_iter().rev() {
+                            ahead.push_front(Event::Key(event::KeyEvent::new(KeyCode::Char(c), event::KeyModifiers::NONE)));
+                        }
+                        Some(Event::Key(key))
+                    }
+                }
+                None => Some(Event::Key(key)),
+            },
             // Typed into an attached pane (S9), they reach its child in one write: one key at a time a long paste
             // overflowed the pane's queue, and each Enter of a multi-line one reached a hosted agent as the user's. A
             // `Ctrl+B` command, the history mode and its search keep their keys.
             Some(Event::Key(key)) if terminal_keys && attached.as_ref().is_some_and(terminal_view::Attached::takes_paste_keys) && keys::paste_key(key).is_some() => {
-                if let Some(mut text) = keystroke_paste(key, &mut next_event, &mut ahead)? {
+                if let Some(mut text) = keystroke_paste(key, false, &mut next_event, &mut ahead)? {
                     // A paste of more than one line is pasted whole, as a terminal pastes it: the line breaks it ended
                     // with go inside it, never as Enters of their own.
                     if text.contains('\n') {
@@ -2934,6 +2966,11 @@ where
                 selection = None;
                 Action::Redraw
             }
+            // A launch choice that just opened by itself: what the user was typing was for the chat, and its Enter launches
+            // nothing (`Picker::takes_key`).
+            Some(Event::Key(key)) if key.kind != KeyEventKind::Release && state.modal == Some(Modal::Provider) && picker.launch_id().is_some()
+                && !key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
+                && !picker.takes_key(matches!(key.code, KeyCode::Char(_)), std::time::Instant::now()) => Action::None,
             // A key for the attached terminal (S9): its bytes go to the child, Ctrl+C included; Ctrl+] detaches.
             Some(Event::Key(key)) if terminal_keys => {
                 let unselected = key.kind != KeyEventKind::Release && selection.take().is_some_and(|s| !s.is_empty());
@@ -3146,6 +3183,8 @@ where
                 let screen = live_screen(screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom)), panel.as_ref());
                 let transcript = if state.modal.is_none() {
                     match (screen, panel.as_ref()) {
+                        // Under the list of agents that floats over it the conversation takes nothing.
+                        (Screen::Panels(p), Some(_)) if layout::floats(&p) && p.radar.contains(Position::new(event.column, event.row)) => None,
                         (Screen::Panels(p), Some(panel)) => panel.transcript_area(theme::block(AETHER_TITLE).inner(chat_pane(&p))),
                         _ => None,
                     }
@@ -3162,29 +3201,28 @@ where
                             && !selection.as_ref().is_some_and(|s| s.held() || !s.is_empty()))
                             .map(|area| panel.transcript_top() + usize::from(at.y - area.y));
                         dropped = panel.hover_answer(row);
-                    } else if event.kind != MouseEventKind::Moved && !over_bar {
+                    } else if !matches!(event.kind, MouseEventKind::Moved | MouseEventKind::Down(MouseButton::Left)) || !over_bar {
                         dropped = panel.hover_answer(None);
                     }
                 }
+                let mut reply_action = false;
                 let control = if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
                     && state.modal.is_none() && state.secret.is_none() && !board.window_open() {
                     let at = Position::new(event.column, event.row);
                     if let (Screen::Panels(p), Some(panel)) = (screen, panel.as_mut()) {
-                        let mut passage = selection.as_mut().filter(|s| !s.held() && !s.is_empty());
-                        let offered = answer_actions::offered(passage.as_deref_mut(), panel);
+                        let passage = selection.as_mut().filter(|s| !s.held() && !s.is_empty());
                         let bar = transcript.and_then(|area| panel.hover_bar(area)).unwrap_or_else(|| answer_actions::row(&p));
-                        let clicked = answer_actions::hit(bar, &offered, at).is_some_and(|choice| {
-                            if passage.is_none() { panel.choose_hovered(); }
-                            answer_actions::apply(choice, passage, panel, &mut state)
-                        });
-                        dropped |= !clicked && !transcript.is_some_and(|area| area.contains(at)) && panel.unpick();
-                        let satellite = board.content().filter(|_| !clicked && state.inspector == inspector::View::General
-                            && p.quota.height > 1 && p.quota.contains(at))
-                            .and_then(|c| orbit_hit_map(p.quota, &c.tree, c.selected, &c.travel, c.phase)
+                        reply_action = transcript.is_some() && !board.inbox.is_open()
+                            && answer_actions::click(bar, at, passage, panel, &mut state);
+                        dropped |= !reply_action && !transcript.is_some_and(|area| area.contains(at)) && panel.unpick();
+                        // What floats over the design takes the click before the agent drawn under it.
+                        let satellite = board.content().filter(|c| !reply_action && state.inspector == inspector::View::General
+                            && !(c.sheet_open() && p.detail.contains(at)))
+                            .and_then(|c| agents_drawn(Rect::new(0, 0, size.width, size.height), &p, c)
                                 .into_iter().find(|(rect, _)| rect.contains(at)).map(|(_, id)| id));
-                        let question = transcript.filter(|area| area.contains(at) && !clicked
+                        let question = transcript.filter(|area| area.contains(at) && !reply_action
                             && state.inspector == inspector::View::General && attached.is_none())
-                            .and_then(|area| panel.question_host_at(panel.transcript_top() + usize::from(at.y - area.y)));
+                            .and_then(|area| panel.question_host_at(panel.transcript_top() + usize::from(at.y - area.y), usize::from(at.x - area.x)));
                         if let Some(hosted) = question {
                             let items = inbox_items(&board, Some(panel), shown.as_ref());
                             if board.host_current && board.inbox.open_question_for(&items, &hosted) {
@@ -3199,7 +3237,7 @@ where
                             let area = Rect::new(0, 0, size.width, size.height);
                             board.window(keys::Win::Open(keys::Pane::Session), detail_size_with(area, chatting(&state), input_rows(&state, area, None), state.fit));
                             Some(Action::Redraw)
-                        } else if clicked { Some(Action::Redraw) }
+                        } else if reply_action { Some(Action::Redraw) }
                         else if let Some(action) = attached_rows(&state, p.input).and_then(|rows| attachments::click(rows, at, &mut state)) { Some(action) }
                         else if layout::is_rail(&p) && !panel.live_test.is_open() {
                             composer_controls::click(layout::input_box(p.input), at, panel, &mut state)
@@ -3207,7 +3245,11 @@ where
                     } else { None }
                 } else { None };
                 let mut unselected = dropped;
-                if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+                if reply_action {
+                    // Opening a source or section may put a different message under the button.
+                    // The corresponding release must not select that message or finish a drag.
+                    selection = None;
+                } else if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
                     let at = Position::new(event.column, event.row);
                     let (chat, input) = match screen {
                         Screen::Panels(p) if state.modal.is_none() => (chat_pane(&p), p.input),
@@ -3630,7 +3672,7 @@ where
 #[path = "tui/launch_model/tests.rs"]
 mod launch_model_tests;
 #[cfg(test)]
-pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_gentle_launch_handoff, test_launch_handoff, test_launch_picker_before_confirmation, test_launch_picker_outlives_deadline};
+pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_gentle_launch_handoff, test_launch_from_a_short_screen, test_launch_from_the_picker, test_launch_handoff, test_launch_picker_outlives_deadline, test_launches_started_with_one_choice};
 
 fn terminal_keys_allowed(state: &State, attached_focused: bool, global_key: bool) -> bool {
     attached_focused && state.modal.is_none() && !global_key
@@ -3641,11 +3683,12 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
     let id = id.as_str();
     match action {
         // Enter chooses on the last step: the model at once, or for Gentle Shell after its profile and its model (nothing
-        // is chosen until the effort). A family or a provider is only a filter of the rows, never a step.
+        // is chosen until the effort). A family or a provider is only a filter of the rows, never a step. That Enter is the
+        // whole confirmation of what the picker said: the agent starts, with those risks authorized by it.
         Action::ModalChoose => {
             if let Some(chosen) = picker.launch_enter() {
                 let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
-                panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest);
+                panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest, picker.launch_accepts());
             }
         }
         Action::ModalClose => {
@@ -3658,11 +3701,12 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
 
 fn sync_launch_picker(state: &mut State, picker: &mut Picker, panel: &Panel, room: bool) -> bool {
     // An open picker keeps its request alive: the 60 s deadline is for a question nobody sees, not for a chooser on screen.
-if let Some(open) = picker.launch_id() { panel.hold_launch_selection(open); }
+    if let Some(open) = picker.launch_id() { panel.hold_launch_selection(open); }
     let selection = panel.launch_selection();
     if let Some(open) = picker.launch_id() {
-        // The worker can store the approval before it finishes; keep Esc with the picker until join.
-        if panel.busy() { return false; }
+        // The worker can store the choice before it finishes: Esc stays with the picker until it has. Once the launch
+        // itself starts, the picker goes and the chat shows it.
+        if panel.choosing_launch() { return false; }
         if selection.as_ref().is_none_or(|s| s.id != open) {
             state.close_modal();
             *picker = Picker::default();
@@ -3674,6 +3718,7 @@ if let Some(open) = picker.launch_id() { panel.hold_launch_selection(open); }
     } else if room && state.modal.is_none() && state.secret.is_none() && !panel.busy() {
         if let Some(selection) = selection {
             *picker = Picker::for_launch(selection);
+            picker.settle(std::time::Instant::now());
             state.modal = Some(Modal::Provider);
             return true;
         }
@@ -3968,6 +4013,10 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
                         render_input_box(frame, p.input, state.focus == Focus::Input && state.modal.is_none());
                         render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), panel.and_then(Panel::ghost), universe::NIGHT);
                     }
+                    None if designs::drawn(area).is_some() => {
+                        designs::render(frame, &designs::View { area, p: &p, state, content, panel, quota, bar });
+                        render_sheet(frame, area, p.detail, content);
+                    }
                     None => {
                         render_rail(frame, &p, state, content, panel, quota, label.as_deref(), bar);
                         render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), panel.and_then(Panel::ghost), universe::NIGHT);
@@ -4103,12 +4152,59 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &C
     if !alone {
         render_constellation(frame.buffer_mut(), p, lit);
     }
-    let used = if p.radar.is_empty() { 0 } else {
-        render_radar(frame, p.radar, content, theme::Halo::Idle, false)
-    };
-    // Standing on a session of the rail shows what one needs to know of it, under the rows (S9).
+    render_agents(frame, p, state, content, panel);
+    // Over the chat and its rule: the engine at the left and, at the right, the mode in force. Nothing else: AETHER's name
+    // is over the rail and signs each answer, and the model and its effort are the composer's, where they are changed.
+    let top = Rect::new(chat_area.x, p.aether.y.saturating_sub(1), chat_area.width, 1);
+    if let Some(engine) = label.filter(|_| !alone).and_then(|label| label.split(" · ").next()).filter(|name| !name.is_empty()) {
+        frame.render_widget(Paragraph::new(format!(" {engine}")).style(quiet), top);
+    }
+    render_modes(frame, top, panel);
+    if let Some(panel) = panel {
+        chat::render(frame, chat_area, panel);
+    }
+    let input_box = render_input_box(frame, p.input, focus);
+    // The key hints under it, as every other key bar says them: each key in its cap, its word quiet (chat-mejoras S1).
+    let hints_y = input_box.y + input_box.height;
+    if hints_y < frame.area().y + frame.area().height {
+        let bar = if alone && bar == shortcuts::BAR_ENTRADA { shortcuts::BAR_CONCENTRACION } else { bar };
+        render_key_hints(frame, Rect::new(input_box.x + 2, hints_y, input_box.width.saturating_sub(2), 1), panel, bar);
+    }
+    render_right(frame, p.quota, quota, content, panel);
+}
+
+/// The mode in force at the right of the row `area`: PLAN or EDITA and the autonomy's profile; nothing in any other.
+fn render_modes(frame: &mut Frame, area: Rect, panel: Option<&Panel>) {
+    let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode), auto: panel.and_then(Panel::autonomy_badge).map(str::to_owned) };
+    let mut modes = Vec::new();
+    for pill in hud::modes(&chat, panel.is_some_and(Panel::edits_mode)) {
+        if !modes.is_empty() {
+            modes.push(Span::raw(" "));
+        }
+        modes.push(pill);
+    }
+    if !modes.is_empty() {
+        frame.render_widget(Paragraph::new(Line::from(modes).right_aligned()), area);
+    }
+}
+
+/// The key hints of `bar` in the row `area`, after the key that stops the use of the computer while it is in use.
+fn render_key_hints(frame: &mut Frame, area: Rect, panel: Option<&Panel>, bar: &'static [shortcuts::Hint]) {
+    let mut hints = if panel.and_then(Panel::computer_indicator).is_some() {
+        composer_controls::stop_hint(area.width)
+    } else { Vec::new() };
+    let used: usize = hints.iter().map(Span::width).sum();
+    hints.extend(keybar::spans(bar, usize::from(area.width).saturating_sub(used)));
+    frame.render_widget(Paragraph::new(Line::from(hints)), area);
+}
+
+/// The list of agents of `p.radar` without its box and, under its rows, the live run in course (S13) and what one needs
+/// to know of the session the cursor stands on (S9), as far as there is room for each.
+fn render_agents(frame: &mut Frame, p: &layout::Panels, state: &State, content: &Content, panel: Option<&Panel>) {
+    if p.radar.is_empty() { return; }
+    let list = theme::block("Radar").inner(p.radar);
+    let used = render_radar(frame, p.radar, content, theme::Halo::Idle, false);
     let mut top = list.y + u16::try_from(used).unwrap_or(u16::MAX).saturating_add(1);
-    // The live run in course, a row under the agents (S13), when there is room for it.
     if let Some(progress) = panel.and_then(|panel| panel.live_test.progress()) {
         if top < list.y + list.height {
             frame.render_widget(Paragraph::new(live_row(progress, usize::from(list.width), content.phase.filter(|_| content.moving))), Rect::new(list.x, top, list.width, 1));
@@ -4120,40 +4216,6 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &C
             render_peek(frame, Rect::new(list.x, top, list.width, list.y + list.height - top), session);
         }
     }
-    // Over the chat and its rule: the engine at the left and, at the right, the mode in force. Nothing else: AETHER's name
-    // is over the rail and signs each answer, and the model and its effort are the composer's, where they are changed.
-    let top = Rect::new(chat_area.x, p.aether.y.saturating_sub(1), chat_area.width, 1);
-    if let Some(engine) = label.filter(|_| !alone).and_then(|label| label.split(" · ").next()).filter(|name| !name.is_empty()) {
-        frame.render_widget(Paragraph::new(format!(" {engine}")).style(quiet), top);
-    }
-    let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode), auto: panel.and_then(Panel::autonomy_badge).map(str::to_owned) };
-    let mut modes = Vec::new();
-    for pill in hud::modes(&chat, panel.is_some_and(Panel::edits_mode)) {
-        if !modes.is_empty() {
-            modes.push(Span::raw(" "));
-        }
-        modes.push(pill);
-    }
-    if !modes.is_empty() {
-        frame.render_widget(Paragraph::new(Line::from(modes).right_aligned()), top);
-    }
-    if let Some(panel) = panel {
-        chat::render(frame, chat_area, panel);
-    }
-    let input_box = render_input_box(frame, p.input, focus);
-    // The key hints under it, as every other key bar says them: each key in its cap, its word quiet (chat-mejoras S1).
-    let hints_y = input_box.y + input_box.height;
-    if hints_y < frame.area().y + frame.area().height {
-        let bar = if alone && bar == shortcuts::BAR_ENTRADA { shortcuts::BAR_CONCENTRACION } else { bar };
-        let room = input_box.width.saturating_sub(2);
-        let mut hints = if panel.and_then(Panel::computer_indicator).is_some() {
-            composer_controls::stop_hint(room)
-        } else { Vec::new() };
-        let used: usize = hints.iter().map(Span::width).sum();
-        hints.extend(keybar::spans(bar, usize::from(room).saturating_sub(used)));
-        frame.render_widget(Paragraph::new(Line::from(hints)), Rect::new(input_box.x + 2, hints_y, room, 1));
-    }
-    render_right(frame, p.quota, quota, content, panel);
 }
 
 /// Which zone of «Riel · Órbita» the keys are in: the lines beside it wear its colour.
@@ -4306,15 +4368,18 @@ fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content,
         let quota_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
         frame.render_widget(Paragraph::new(lines), Rect::new(area.x + RIGHT_INSET, area.y + RIGHT_QUOTAS_AT, width, area.height - RIGHT_QUOTAS_AT));
         // Leave the orbit and quota bars intact, and only occupy unused rows.
-        let spare = area.height.saturating_sub(RIGHT_QUOTAS_AT).saturating_sub(quota_rows);
-        if area.width >= 22 && spare >= 6 {
-            let snapshot = coordinator::latest();
-            if snapshot.active {
-                let height = spare.min(10);
-                let monitor = Rect::new(area.x, area.bottom().saturating_sub(height), area.width, height);
-                detail::coordinator::render(frame, monitor, &snapshot);
-            }
-        }
+        render_monitor(frame, area, area.height.saturating_sub(RIGHT_QUOTAS_AT).saturating_sub(quota_rows));
+    }
+}
+
+/// The coordinator's monitor on the last rows of the column `area`, of which `spare` are free, while it is at work.
+fn render_monitor(frame: &mut Frame, area: Rect, spare: u16) {
+    if area.width < 22 || spare < 6 { return; }
+    let snapshot = coordinator::latest();
+    if snapshot.active {
+        let height = spare.min(10);
+        let monitor = Rect::new(area.x, area.bottom().saturating_sub(height), area.width, height);
+        detail::coordinator::render(frame, monitor, &snapshot);
     }
 }
 
@@ -4370,6 +4435,14 @@ fn selected_project(content: &Content) -> Option<String> {
         tree::TreeLine::Section { .. } => None,
         tree::TreeLine::Session { row, .. } => row.project.as_deref().map(crate::assistant::base_name).map(str::to_owned),
     }
+}
+
+/// Where the screen shows an agent outside its list, with the id of its row: the moons of the orbit, or what stands for
+/// each agent in the design drawn. A click there opens its session.
+fn agents_drawn(area: Rect, p: &layout::Panels, content: &Content) -> Vec<(Rect, String)> {
+    if layout::is_rail(p) && designs::drawn(area).is_some() { return designs::agents_at(area, p, content); }
+    if p.quota.height <= 1 { return Vec::new(); }
+    orbit_hit_map(p.quota, &content.tree, content.selected, &content.travel, content.phase)
 }
 
 /// Only mouse input needs owned IDs. Drawing reuses the moons it just painted and the rows they came from.
@@ -4647,7 +4720,8 @@ fn render_sheet(frame: &mut Frame, area: Rect, sheet: Rect, content: &Content) {
 /// the AETHER panel's title, not said twice).
 fn render_hud(frame: &mut Frame, hud: Option<&HudModel>, content: &Content, panel: Option<&Panel>, area: Rect) {
     let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode), auto: panel.and_then(Panel::autonomy_badge).map(str::to_owned) };
-    let bar = hud::status_bar_with_edits(hud, content.stats, panel.map(Panel::memory_state), &chat, panel.is_some_and(Panel::edits_mode), usize::from(area.width));
+    let process = panel.and_then(Panel::process_indicator);
+    let bar = hud::status_bar_with_edits(hud, content.stats, panel.map(Panel::memory_state), &chat, panel.is_some_and(Panel::edits_mode), process.as_deref(), usize::from(area.width));
     frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
 }
 
@@ -4804,6 +4878,7 @@ fn no_terminal() -> String {
 /// Only the two base colours change. Keep symbols and modifiers intact, including on embedded boards.
 fn paint_canvas(frame: &mut Frame, area: Rect) {
     let buf = frame.buffer_mut();
+    theme::begin_frame(buf.area);
     if area == buf.area {
         for cell in &mut buf.content {
             cell.fg = theme::TEXT;
@@ -5059,7 +5134,15 @@ struct RadarView {
 fn radar_view(content: &Content, width: usize, height: usize, rail: bool) -> RadarView {
     let header_rows = usize::from(content.header.is_some());
     let room = height.saturating_sub(header_rows);
-    let list = if rail { roster::rail(&content.tree, content.selected, width) } else { roster::roster(&content.tree, content.selected, width) };
+    let list = match (rail, interface::designed()) {
+        (false, _) => roster::roster(&content.tree, content.selected, width),
+        (true, false) => roster::rail(&content.tree, content.selected, width),
+        // With more sessions than rows they give up the air between them before the list scrolls.
+        (true, true) => {
+            let brief = |airy| roster::brief(&content.tree, content.selected, &content.stages, width, airy);
+            Some(brief(true)).filter(|list| list.height <= room).unwrap_or_else(|| brief(false))
+        }
+    };
     let scroll = roster::scroll(&list, room);
     RadarView { header_rows, list, scroll, room }
 }

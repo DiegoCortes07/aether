@@ -20,11 +20,12 @@ fn gentle_shell_catalog_includes_antigravity_bridge_gemini_and_hybrid_provider_m
         "antigravity/gemini-4-argon",
         "antigravity/gemini-4-hydrogen",
         "antigravity/gemini-3-8-flash",
-        "claude-bridge/claude-opus-5-5",
+        "claude-bridge/claude-opus-5-6",
         "claude-bridge/claude-sonnet-5-5",
         "openai-codex/gpt-6-astra",
         "openai-codex/gpt-6.2-sol",
         "deepseek/deepseek-flash",
+        "opencode-go/deepseek-v4.1-flash",
     ] {
         assert!(ids.contains(&expected), "missing {expected} in {ids:?}");
     }

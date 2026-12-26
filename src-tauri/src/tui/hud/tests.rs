@@ -30,6 +30,15 @@ fn the_status_row_is_the_unfitted_observer_word() {
 }
 
 #[test]
+fn a_live_process_keeps_a_compact_indicator_on_narrow_hud_rows() {
+    let narrow = status_bar_with_edits(None, Stats::default(), None, &Chat::default(), false, Some("p1 servidor · /processes"), 28);
+    let visible: String = text(&narrow).chars().take(28).collect();
+    assert!(visible.contains("● proc"), "{narrow:?}");
+    let wide = status_bar_with_edits(None, Stats::default(), None, &Chat::default(), false, Some("p1 servidor · /processes"), 120);
+    assert!(text(&wide).contains("p1 servidor · /processes"), "{wide:?}");
+}
+
+#[test]
 fn the_model_carries_the_quota_panel_data_and_changes_only_when_what_it_shows_changes() {
     let a = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, Some(125 * MIN)), window("Weekly", Some(10_080), 12.0, None)])];
     let same_text = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.2, Some(125 * MIN + 1)), window("Weekly", Some(10_080), 12.0, None)])];

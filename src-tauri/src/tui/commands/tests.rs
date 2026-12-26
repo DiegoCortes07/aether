@@ -18,7 +18,7 @@ fn the_table_is_well_formed() {
         [
             "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "resolve", "discard", "recommend",
             "approve", "deny", "deliver", "interrupt", "restart", "forget", "folders", "roots", "setup", "watch", "alerts", "alias", "worktrees", "project", "memory", "profile",
-            "reset", "resume", "rename", "undo", "compact", "compare", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "synthesis", "autonomy", "budget", "benchmarks", "computer", "mcp", "pipelines", "planet", "prs", "integrations", "interfaz", "cuotas", "integrador", "stop-integrator", "integrator-prompt", "live", "theme", "keys", "changes", "voz", "tree", "fork", "clone", "adjuntar", "vision", "clear",
+            "reset", "resume", "rename", "undo", "compact", "compare", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "synthesis", "autonomy", "budget", "benchmarks", "computer", "mcp", "pipelines", "planet", "prs", "integrations", "interfaz", "cuotas", "integrador", "stop-integrator", "integrator-prompt", "live", "theme", "keys", "changes", "voz", "tree", "fork", "clone", "adjuntar", "vision", "processes", "kill", "clear",
         ],
         "the commands that exist today, `clear` last"
     );
@@ -34,6 +34,18 @@ fn mission_review_and_continuous_memory_are_discoverable_without_new_commands() 
     let compact = find("compact").unwrap();
     assert_eq!((compact.usage, compact.takes_args), ("/compact", false));
     assert!(compact.about.contains("hechos fijados"), "{}", compact.about);
+}
+
+#[test]
+fn supervised_process_controls_are_discoverable_and_have_argument_completion() {
+    let processes = find("processes").unwrap();
+    assert_eq!((processes.usage, processes.takes_args), ("/processes [id]", true));
+    assert!(processes.about.contains("/procesos"));
+    assert!(processes.about.contains("mata el servidor"));
+    let kill = find("kill").unwrap();
+    assert_eq!((kill.usage, kill.takes_args), ("/kill <id>", true));
+    assert!(kill.about.contains("/processes"));
+    assert_eq!(matching("kil").iter().map(|c| c.name).collect::<Vec<_>>(), ["kill"]);
 }
 
 #[test]
@@ -56,7 +68,7 @@ fn find_and_matching_ignore_case_and_match_by_prefix() {
     assert_eq!(find("PROVIDER").map(|c| c.name), Some("provider"));
     assert!(find("pro").is_none() && find("").is_none());
     assert_eq!(matching("").len(), COMMANDS.len());
-    assert_eq!(matching("P").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider", "project", "profile", "plan", "prompt", "pipelines", "planet", "prs"], "every match, in table order");
+    assert_eq!(matching("P").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider", "project", "profile", "plan", "prompt", "pipelines", "planet", "prs", "processes"], "every match, in table order");
     assert_eq!(matching("PROV").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider"]);
     assert!(matching("zzz").is_empty());
     assert_eq!(matching("l").iter().map(|c| c.name).collect::<Vec<_>>(), ["login", "live"]);

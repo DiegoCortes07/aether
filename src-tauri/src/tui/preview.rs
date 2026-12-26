@@ -98,23 +98,88 @@ fn working(state: &'static str) -> Panel {
     panel.set_console_events(events);
     panel.submit("¿Qué cambió en este proyecto?");
     tx.send(ConsoleMessage::EngineStep(EngineStep::Model(3, 64))).unwrap();
-    let emitted_at = std::time::Instant::now() - std::time::Duration::from_secs(4);
-    for event in [
-        AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: String::new() },
-        AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: String::new() },
-        AetherEvent::Tool { tool: "search".into(), ok: false, summary: String::new() },
-        AetherEvent::State { state },
+    let send = |event, emitted_at, argument: Option<&str>| {
+        let argument = argument.map(str::to_owned);
+        tx.send(ConsoleMessage::Event(ConsoleEvent { event, emitted_at, call: argument.clone(), argument, duration_ms: None })).unwrap();
+    };
+    let mut at = std::time::Instant::now() - std::time::Duration::from_secs(4);
+    for (tool, acts_on, ok, ms) in [
+        ("list_projects", "", true, 6), ("worktrees_status", "C:/work/aether", true, 1_240), ("read_file", "src/tui/chat.rs", true, 12), ("read_file", "src/tui/theme.rs", true, 9),
+        ("search", "«PlanTracker» en aether", false, 320), ("session_read", "claude #a1b2c3 index", true, 140), ("mission_status", "mejorar-chat", true, 9),
     ] {
-        tx.send(ConsoleMessage::Event(ConsoleEvent { event, emitted_at, argument: None, duration_ms: None })).unwrap();
+        send(AetherEvent::ToolStart { tool: tool.into(), summary: acts_on.into() }, at, None);
+        at += std::time::Duration::from_millis(ms);
+        send(AetherEvent::Tool { tool: tool.into(), ok, summary: String::new() }, at, Some(acts_on).filter(|acts_on| !acts_on.is_empty()));
     }
+    send(AetherEvent::State { state }, at, None);
     if state == "investigando" {
-        let event = AetherEvent::ToolStart { tool: "git_status".into(), summary: "C:/demo".into() };
-        tx.send(ConsoleMessage::Event(ConsoleEvent { event, emitted_at, argument: None, duration_ms: None })).unwrap();
+        send(AetherEvent::ToolStart { tool: "git".into(), summary: "log en aether".into() }, at, None);
     }
+    if state == "pensando" { tx.send(ConsoleMessage::Heard(std::time::Instant::now())).unwrap(); }
     panel.poll();
     panel.set_frame(121);
     std::mem::forget(tx);
+    panel.with_memory_state("available").with_model("Claude Opus 5.5")
+}
+
+/// The chat right after the launch screen: what the user chose there is starting, a row for each part of it.
+fn starting() -> Panel {
+    use crate::aether::{console_queue, stages::Stage, ConsoleEvent, ConsoleMessage};
+    let (open, gate) = channel();
+    let (_, rx) = channel();
+    let (tx, events) = console_queue::channel();
+    let mut panel = Panel::new(Arc::new(Held { gate: Mutex::new(gate), open }), rx).seeded(&turns()[..2]);
+    panel.set_console_events(events);
+    panel.submit("deja un agente con el menú");
+    let began = std::time::Instant::now() - std::time::Duration::from_secs(4);
+    tx.send(ConsoleMessage::Event(ConsoleEvent { event: AetherEvent::State { state: "actuando" }, emitted_at: began, argument: None, call: None, duration_ms: None })).unwrap();
+    for (stage, after_ms) in [
+        (Stage::Action { tool: "aether_dispatch_mission".into(), acts_on: String::new() }, 0),
+        (Stage::Brief, 0), (Stage::Worktree("menu-accesible".into()), 20), (Stage::Terminal("Claude Code".into()), 1_260),
+    ] {
+        tx.send(ConsoleMessage::Stage { stage, at: began + std::time::Duration::from_millis(after_ms) }).unwrap();
+    }
+    panel.poll();
+    panel.set_frame(41);
+    std::mem::forget(tx);
     panel.with_memory_state("available")
+}
+
+/// The chat with two agents at work: the card of each one says what it is at.
+fn followed() -> Panel {
+    use crate::aether::mission_card::{AgentCall, Doing, MissionCard, Phase};
+    use crate::aether::{console_queue, ConsoleMessage};
+    let (_, rx) = channel();
+    let (tx, events) = console_queue::channel();
+    let mut panel = Panel::new(Arc::new(Sample), rx).seeded(&turns()[..2]);
+    panel.set_console_events(events);
+    let now = crate::collector::now_ms();
+    for (name, program, model, minutes, subagents, by, tool, on, secs, over) in [
+        ("menu-accesible", "Claude Code", "claude-opus-5-5", 6, 2, Some("Explore"), "Grep", "launch_selection", 7, false),
+        ("rendimiento-del-chat", "Codex", "gpt-6.3-astra", 21, 0, None, "exec_command", "cargo test --lib tui::chat", 34, true),
+    ] {
+        let call = AgentCall { by: by.map(str::to_owned), tool: tool.into(), on: Some(on.into()), ts: now - secs * 1_000, over, failed: over };
+        let card = MissionCard {
+            id: name.into(), hosted: format!("t-{name}"), branch: Some(format!("aether/{name}")), clean: None, name: name.into(), program: program.into(),
+            chosen_model: None, chosen_effort: None, observed_model: Some(model.into()), observed_effort: Some("high".into()), phase: Phase::Working,
+            started_ms: now - minutes * MIN, age_at_ms: now, subagents: Some(subagents), commits: Some(1), files: Some(4), waiting: false, warning: None,
+            doing: Some(Doing::Call(call)),
+        };
+        tx.send(ConsoleMessage::MissionCard { card, launch: true }).unwrap();
+    }
+    panel.poll();
+    std::mem::forget(tx);
+    panel.with_memory_state("available")
+}
+
+/// The chat while AETHER does something on the user's desktop.
+fn on_the_desktop() -> Panel {
+    use crate::aether::pilot::{Mark, Progress, Step, Trail};
+    let (_, rx) = channel();
+    let step = |what: &str, app: &str, times| Step { what: what.into(), app: app.into(), done: true, times };
+    let steps = [step("clic", "Spotify", 2), step("escribe 21 caracteres", "Spotify", 1), step("pulsa enter", "Spotify", 1)];
+    let trail = Trail { acts: 7, undone: 0, steps: steps.into() };
+    Panel::new(Arc::new(Sample), rx).seeded(&turns()[..2]).with_desktop(Progress { state: Mark::Acting, paused: false, trail }).with_memory_state("available")
 }
 
 fn session(agent: Agent, source: Option<&str>, id: &str, kind: Kind, age_ms: u64, project: &str) -> AgentEvent {
@@ -256,7 +321,7 @@ fn tool_detail() -> Panel {
         (AetherEvent::ToolStart { tool: "read_file".into(), summary: String::new() }, start, None),
         (AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: String::new() }, start + std::time::Duration::from_millis(37), Some("src/tui/chat.rs".into())),
     ] {
-        tx.send(crate::aether::ConsoleMessage::Event(crate::aether::ConsoleEvent { event, emitted_at, argument, duration_ms: None })).unwrap();
+        tx.send(crate::aether::ConsoleMessage::Event(crate::aether::ConsoleEvent { event, emitted_at, argument, call: None, duration_ms: None })).unwrap();
     }
     tx.send(crate::aether::ConsoleMessage::Diff("@@ -8,2 +8,2 @@\n contexto\n-anterior\n+nuevo".into())).unwrap();
     tx.send(crate::aether::ConsoleMessage::Check { header: "cargo check · cwd: C:/demo · salida: 0 · 82 ms".into(), body: "Finished dev profile".into(), truncated: false }).unwrap();
@@ -276,7 +341,7 @@ fn activity(asks: bool) -> Panel {
     let mut at = std::time::Instant::now();
     let mut send = |event: AetherEvent, after_ms: u64, argument: Option<&str>| {
         at += std::time::Duration::from_millis(after_ms);
-        tx.send(crate::aether::ConsoleMessage::Event(crate::aether::ConsoleEvent { event, emitted_at: at, argument: argument.map(str::to_owned), duration_ms: None })).unwrap();
+        tx.send(crate::aether::ConsoleMessage::Event(crate::aether::ConsoleEvent { event, emitted_at: at, argument: argument.map(str::to_owned), call: None, duration_ms: None })).unwrap();
     };
     let calls: &[(&str, bool, u64, Option<&str>)] = if asks {
         &[("list_projects", true, 6, None), ("recommend_agent", true, 31, Some("arregla el test que falla"))]
@@ -375,7 +440,11 @@ fn scene_of(w: u16, h: u16, state: &State, with_data: bool, panel: &Panel, prepa
     }
     prepare(&mut board);
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-    terminal.draw(|f| render_board_chat(f, state, hud.as_ref(), board.content(), &Picker::default(), with_data.then_some(panel))).unwrap();
+    terminal.draw(|f| {
+        render_board_chat(f, state, hud.as_ref(), board.content(), &Picker::default(), with_data.then_some(panel));
+        // As the loop does once the frame is drawn; with the default theme it changes nothing.
+        super::theme::repaint(f.buffer_mut(), Rect::default());
+    }).unwrap();
     html(terminal.backend().buffer())
 }
 
@@ -439,7 +508,7 @@ fn conversation() -> Panel {
     let mut at = std::time::Instant::now();
     let mut send = |event: AetherEvent, after_ms: u64, argument: Option<&str>| {
         at += std::time::Duration::from_millis(after_ms);
-        tx.send(crate::aether::ConsoleMessage::Event(crate::aether::ConsoleEvent { event, emitted_at: at, argument: argument.map(str::to_owned), duration_ms: None })).unwrap();
+        tx.send(crate::aether::ConsoleMessage::Event(crate::aether::ConsoleEvent { event, emitted_at: at, argument: argument.map(str::to_owned), call: None, duration_ms: None })).unwrap();
     };
     for (tool, took, argument) in [("agent_tree", 12, None), ("session_read", 140, Some("s1")), ("git_status", 900, Some("C:/work/hackamine2026"))] {
         send(AetherEvent::ToolStart { tool: tool.into(), summary: String::new() }, 0, None);
@@ -744,6 +813,17 @@ fn rail(scene: impl FnOnce() -> String) -> String {
     page
 }
 
+/// A scene drawn with a design of the prototype in the theme `dress`, the classic interface and the default theme back
+/// afterwards.
+fn design(interface: super::interface::Interface, dress: &str, scene: impl FnOnce() -> String) -> String {
+    super::interface::set(interface);
+    assert!(super::theme::wear(dress), "{dress}");
+    let page = scene();
+    super::theme::wear("constelación");
+    super::interface::set(super::interface::Interface::Classic);
+    page
+}
+
 /// Drive the same wrapping and folding path as the live transcript. The preview never opens a provider.
 fn quoted_preview(view: super::inspector::View, expanded: bool) -> String {
     let mut state = State::default();
@@ -794,6 +874,7 @@ fn page(scenes: &[(String, String)]) -> String {
 #[test]
 #[ignore = "design preview: writes an HTML page when AETHER_TUI_PREVIEW names a file"]
 fn write_the_preview_page() {
+    use super::interface::Interface::{Colony, Horizon, Orbit};
     let Some(path) = std::env::var_os("AETHER_TUI_PREVIEW") else { return };
     let state = |focus: Focus, input: &str, command: bool, modal: bool| {
         let mut state = State::default();
@@ -821,6 +902,12 @@ fn write_the_preview_page() {
         ("140×44 · respuestas de un modelo que no marca nada", scene_with(140, 44, &typing, true, unmarked())),
         ("140×44 · AETHER esperando el resultado de una herramienta", scene_with(140, 44, &typing, true, working("investigando"))),
         ("100×32 · AETHER pensando", scene_with(100, 32, &State::default(), true, working("pensando"))),
+        ("140×44 · AETHER lanzando el agente elegido", scene_with(140, 44, &typing, true, starting())),
+        ("80×24 · AETHER lanzando el agente elegido", scene_with(80, 24, &typing, true, starting())),
+        ("140×44 · AETHER con dos agentes trabajando", scene_with(140, 44, &typing, true, followed())),
+        ("80×24 · AETHER con dos agentes trabajando", scene_with(80, 24, &typing, true, followed())),
+        ("140×44 · AETHER usando tu computador", scene_with(140, 44, &typing, true, on_the_desktop())),
+        ("80×24 · AETHER usando tu computador", scene_with(80, 24, &typing, true, on_the_desktop())),
         // The detail windows: the overview, a window open, the sheet of a sub-agent, the message, the one-row layout.
         ("140×44 · detalle · resumen (subagentes dentro de la sesión, uno fallido)", detail_scene(140, 44, &State::default(), "c", &[])),
         ("140×44 · detalle · Subagentes (sesiones hijas)", detail_scene(140, 44, &State::default(), "g", &[Win::Open(Pane::Subagents)])),
@@ -879,6 +966,19 @@ fn write_the_preview_page() {
         ("168×52 · Riel · agente (F4)", quoted_preview(super::inspector::View::Agent, false)),
         ("168×52 · Riel · memoria (F4)", quoted_preview(super::inspector::View::Memory, false)),
         ("96×24 · código · numeración y pantalla completa (F6, F2, F11)", reader_preview()),
+        // The three designs of the prototype, each in its own theme, then with the list open, at work and in another one.
+        ("160×50 · Órbita · nebulosa", design(Orbit, "nebulosa", || scene(160, 50, &typing, true))),
+        ("160×50 · Órbita · en los agentes", design(Orbit, "nebulosa", || scene(160, 50, &State::default(), true))),
+        ("110×40 · Órbita · sin columna derecha", design(Orbit, "nebulosa", || scene(110, 40, &typing, true))),
+        ("160×50 · Horizonte · medianoche", design(Horizon, "medianoche", || scene(160, 50, &typing, true))),
+        ("160×50 · Horizonte · la lista de agentes sobre el chat (Esc)", design(Horizon, "medianoche", || scene(160, 50, &State::default(), true))),
+        ("160×50 · Horizonte · trabajando", design(Horizon, "medianoche", || scene_with(160, 50, &typing, true, working("investigando")))),
+        ("160×50 · Colonia · marte", design(Colony, "marte", || scene(160, 50, &typing, true))),
+        ("160×50 · Colonia · la lista de agentes sobre el chat (Esc)", design(Colony, "marte", || scene(160, 50, &State::default(), true))),
+        ("210×60 · Colonia · pantalla ancha", design(Colony, "marte", || scene(210, 60, &typing, true))),
+        ("160×50 · Órbita · alba, el tema claro", design(Orbit, "alba", || scene(160, 50, &typing, true))),
+        ("160×50 · Horizonte · aurora", design(Horizon, "aurora", || scene(160, 50, &typing, true))),
+        ("160×50 · Colonia · selene", design(Colony, "selene", || scene(160, 50, &typing, true))),
     ];
     std::fs::write(path, page(&scenes.map(|(title, body)| (title.to_owned(), body)))).unwrap();
 }

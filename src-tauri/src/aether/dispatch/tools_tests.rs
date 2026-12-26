@@ -257,7 +257,7 @@ fn launch_selection_requires_choice_and_then_a_separate_approval() {
     r.aether.enable_launch_selection();
     r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "claude", "no_task": true}))]);
     let reply = r.aether.say("Crea un agente Claude sin tarea").unwrap().reply;
-    assert_eq!(reply, "Elige el modelo y el esfuerzo del agente antes de confirmar su inicio.");
+    assert_eq!(reply, "Elige el modelo y el esfuerzo del agente para lanzarlo.");
     assert!(r.host.spawned.lock().unwrap().is_empty());
     let view = r.aether.launch_selection().unwrap();
     assert!(view.models.iter().any(|m| m == "claude-opus-5-5"));
@@ -275,8 +275,10 @@ fn launch_selection_requires_choice_and_then_a_separate_approval() {
     assert!(r.host.log.lock().unwrap().is_empty());
 }
 
+/// 2026-12-26: «no quiero que luego en el chat me pregunte si "autorizo", quiero que solo sea la pantalla de seleccion del
+/// agente, luego se envie automaticamente el agente, con la tarea, a trabajar».
 #[test]
-fn a_safe_explicit_mission_model_opens_the_picker_before_its_tui_confirmation() {
+fn the_picker_is_the_whole_confirmation_its_enter_starts_the_agent_with_its_task() {
     let (tx, rx) = std::sync::mpsc::channel();
     let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });
     // Its own folder: never the state folder of whoever runs the tests.
@@ -290,18 +292,165 @@ fn a_safe_explicit_mission_model_opens_the_picker_before_its_tui_confirmation() 
         "repo": r.repo(), "program": "opencode", "model": model, "slug": "sensors", "instruction": {"objective": task},
     })), DONE.into()]);
     let request = format!("Lanza un agente de OpenCode con el modelo {model} en este repositorio, en una rama aislada, para que {task}. Solo lectura: no cambies archivos.");
-    crate::tui::test_launch_picker_before_confirmation(r.aether.clone(), rx, &request, task, model);
-    assert!(r.host.spawned.lock().unwrap().is_empty(), "the preview cannot spawn an agent");
-    assert!(!r.t.root.join("proj-worktrees").exists(), "the preview cannot create an isolated worktree");
-    assert!(r.host.launches.lock().unwrap().is_empty(), "no launch before the one confirmation");
-
-    // The task itself, model and consequences are shown on the card before this is the only approval.
-    r.model(&[DONE.into()]);
-    let done = r.aether.say("sí").unwrap().reply;
-    assert!(done.starts_with("Hecho."), "{done}");
+    let host = r.host.clone();
+    crate::tui::test_launch_from_the_picker(r.aether.clone(), rx, &request, task, model, move || host.launches.lock().unwrap().len());
     assert!(r.t.root.join("proj-worktrees").exists());
-    assert_eq!(r.host.launches.lock().unwrap().len(), 1);
     assert!(r.host.launches.lock().unwrap()[0].ends_with(&format!("Some(\"{model}\")/None/None")));
+    assert_eq!(confirmation_count(&r), 0, "the chat was never asked");
+    let typed = wait_for_delivered_task(&r);
+    assert!(typed.contains(task) || typed.contains("Lee primero el handoff: "), "the agent goes to work on its task: {typed}");
+    r.aether.stop_all();
+}
+
+/// The Enter of the screen approves what the screen said, and only that.
+#[test]
+fn what_the_picker_did_not_show_still_asks_and_what_it_showed_does_not() {
+    for (task, risky) in [("haz git push de la rama", true), ("mejora el menú", false)] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });
+        *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
+        r.aether.enable_launch_selection();
+        r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "model": "opus", "slug": "sube", "task": task}))]);
+        let host = r.host.clone();
+        crate::tui::test_launch_from_a_short_screen(r.aether.clone(), rx, risky, move || host.launches.lock().unwrap().len());
+        assert_eq!(approved_missions(&r), 1, "{task}");
+        r.aether.stop_all();
+    }
+}
+
+/// How many missions ran with the user's approval, by the audit.
+fn approved_missions(r: &Rig) -> usize {
+    r.memory.audit_list(80).iter().filter(|row| row.action_kind == "aether_dispatch_mission" && row.approved_by_user && row.execution_status == "ok").count()
+}
+
+/// A mission for Claude Code that stopped at its launch screen, in a conversation that is saved.
+fn mission_on_its_screen(r: &Rig, task: &str) -> crate::aether::LaunchSelection {
+    r.aether.bind_conversation("tui");
+    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
+    r.aether.enable_launch_selection();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "task": task, "slug": "parser"}))]);
+    r.aether.say("lanza una misión").unwrap();
+    r.aether.launch_selection().expect("the launch screen is open")
+}
+
+#[test]
+fn a_launch_chosen_on_its_screen_starts_with_no_message_nor_model_call_and_with_the_audit_of_a_confirmed_one() {
+    let r = rig();
+    let view = mission_on_its_screen(&r, PARSER_TASK);
+    assert_eq!(view.facts, crate::aether::LaunchFacts { place: view.facts.place.clone(), ..Default::default() }, "nothing else goes with it");
+    assert!(view.facts.place.starts_with("rama y carpeta propias (aether/parser") && view.facts.place.ends_with("; tus cambios sin commitear no entran"), "{}", view.facts.place);
+    r.aether.choose_launch(&view.id, "claude-opus-5-5", Some("high"), Some("")).unwrap();
+    assert!(r.host.spawned.lock().unwrap().is_empty(), "preparing the choice starts nothing by itself");
+    let done = r.aether.launch_chosen(&view.id, &[], None).unwrap().reply;
+    assert!(done.starts_with("Hecho. Creé el worktree «parser» y lancé Claude Code con modelo claude-opus-5-5"), "{done}");
+    assert!(matches!(r.host.launches.lock().unwrap().as_slice(), [one] if one.ends_with("Some(\"claude-opus-5-5\")/Some(\"high\")/None")));
+    assert_eq!((approved_missions(&r), confirmation_count(&r), r.script.prompts.lock().unwrap().len()), (1, 0, 1), "approved, never asked, and the model was called only for the request");
+    assert!(r.aether.question_expires().is_none() && r.aether.pending.lock().unwrap().is_none());
+    // The user chose on a screen: the conversation keeps what was asked for and what was done, and no message nobody wrote.
+    let turns: Vec<(String, String)> = r.memory.conversation_turns("tui", 20).into_iter().map(|t| (t.role, t.text)).collect();
+    let users: Vec<&str> = turns.iter().filter(|(role, _)| role == "user").map(|(_, text)| text.as_str()).collect();
+    assert_eq!(users, ["lanza una misión"], "{turns:?}");
+    assert!(turns.iter().any(|(role, text)| role == "aether" && text.starts_with("Hecho.")), "{turns:?}");
+    // The model of the next turn knows how it started.
+    let told = r.aether.open_question_text(crate::collector::now_ms());
+    assert!(told.contains("el usuario lo eligió y lo lanzó desde la pantalla de inicio: "), "{told}");
+    // And it only starts once.
+    assert_eq!(r.aether.launch_chosen(&view.id, &[], None).unwrap_err().code, "stale");
+    assert_eq!(r.host.launches.lock().unwrap().len(), 1);
+    r.aether.stop_all();
+}
+
+/// What the chat shows of a launch while it goes on. Each part is told by the code that does it, right before.
+#[test]
+fn a_launch_tells_its_parts_as_each_one_begins_and_one_that_goes_on_in_the_background_tells_none() {
+    use crate::aether::stages::Stage;
+    use crate::aether::{ConsoleEvent, ConsoleMessage};
+    let r = rig();
+    let view = mission_on_its_screen(&r, PARSER_TASK);
+    r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    let console = r.aether.console_events();
+    assert!(r.aether.launch_chosen(&view.id, &[], None).unwrap().reply.starts_with("Hecho."));
+    let (mut told, mut ended) = (Vec::new(), Vec::new());
+    for message in console.try_iter() {
+        match message {
+            ConsoleMessage::Stage { stage, .. } => told.push(stage),
+            ConsoleMessage::Event(ConsoleEvent { event: AetherEvent::Tool { tool, ok, .. }, argument, .. }) => ended.push((tool, ok, argument)),
+            _ => {}
+        }
+    }
+    let action = Stage::Action { tool: "aether_dispatch_mission".into(), acts_on: String::new() };
+    assert_eq!(told, [action, Stage::Worktree("parser".into()), Stage::Terminal("Claude Code".into())]);
+    assert_eq!(ended, [("term_spawn".to_owned(), true, Some("Claude Code".to_owned())), ("aether_dispatch_mission".to_owned(), true, None)]);
+    // A chain of missions launches its agents through the same code, from a thread that runs neither a call nor what the user
+    // just approved: it is no part of what is on the screen.
+    let request = r.aether.missions.lock().unwrap()[0].request.clone();
+    let _ = r.aether.launch_mission_in_worktree(&request, false);
+    assert!(!console.try_iter().any(|message| matches!(message, ConsoleMessage::Stage { .. })));
+    r.aether.stop_all();
+}
+
+/// Everything the screen did not settle stays closed: another launch, a risk it did not say, plan mode, a question that ran
+/// out. Nothing runs, and what was open stays open for its own answer.
+#[test]
+fn a_choice_covers_only_the_launch_it_is_of_and_the_risks_its_screen_said() {
+    let r = rig();
+    let view = mission_on_its_screen(&r, "haz git push de la rama");
+    assert!(!view.facts.danger.is_empty(), "{:?}", view.facts);
+    let says = r.says().last().cloned().unwrap_or_default();
+    assert!(says.contains(&format!("Ojo: el encargo {}. ", view.facts.danger.join("; "))) && !says.contains("AUTORIZO"), "the chat says it with the choice: {says}");
+    // Not chosen yet: there is nothing to start.
+    assert_eq!(r.aether.launch_chosen(&view.id, &view.facts.danger, None).unwrap_err().code, "stale");
+    assert!(r.aether.launch_selection().is_some());
+    r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    for (id, accepted) in [(view.id.as_str(), Vec::new()), (view.id.as_str(), vec!["otra cosa".to_owned()]), ("another-launch", view.facts.danger.clone())] {
+        assert_eq!(r.aether.launch_chosen(id, &accepted, None).unwrap_err().message, "La solicitud de inicio ya no está pendiente.", "{id} {accepted:?}");
+        assert!(r.aether.launch_approval().is_some(), "its question stays open: {id} {accepted:?}");
+    }
+    // The card behind it asks for the phrase as always.
+    assert!(r.aether.say("sí").unwrap().reply.contains("escribe exactamente AUTORIZO PELIGRO"));
+    assert!(r.host.launches.lock().unwrap().is_empty() && approved_missions(&r) == 0);
+    // With the risks on its screen, the same choice starts it.
+    let id = r.aether.launch_approval().unwrap().id;
+    assert!(r.aether.launch_chosen(&id, &view.facts.danger, None).unwrap().reply.starts_with("Hecho."));
+    assert_eq!((r.host.launches.lock().unwrap().len(), approved_missions(&r)), (1, 1));
+    r.aether.stop_all();
+
+    let r = rig();
+    let view = mission_on_its_screen(&r, PARSER_TASK);
+    r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    if let Some(crate::aether::Pending::LaunchApproval(_, inner)) = r.aether.pending.lock().unwrap().as_mut() {
+        if let crate::aether::Pending::Op { expires_at, .. } = inner.as_mut() { *expires_at = 1; }
+    }
+    assert_eq!(r.aether.launch_chosen(&view.id, &[], None).unwrap_err().code, "stale", "it ran out");
+
+    let r = rig();
+    let view = mission_on_its_screen(&r, PARSER_TASK);
+    r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    r.aether.set_plan_mode(true);
+    assert_eq!(r.aether.launch_chosen(&view.id, &[], None).unwrap_err().code, "stale", "plan mode starts nothing");
+    r.aether.set_plan_mode(false);
+    assert_eq!(r.aether.launch_chosen(&view.id, &[], None).unwrap_err().code, "stale", "and it does not come back after it");
+    assert!(r.host.spawned.lock().unwrap().is_empty() && !r.t.root.join("proj-worktrees").exists());
+}
+
+/// A start in a folder as it is says so, and that choosing also saves a folder the user does not work in yet: a card said it.
+#[test]
+fn the_screen_of_a_start_says_the_folder_it_works_in_and_that_it_will_be_remembered() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    let outside = temp_repo();
+    for (folder, saved) in [(r.repo(), false), (outside.repo.to_string_lossy().into_owned(), true)] {
+        r.model(&[call("start_agent", serde_json::json!({"folder": folder, "program": "claude", "task": PARSER_TASK}))]);
+        r.aether.say(PARSER_TASK).unwrap();
+        let view = r.aether.launch_selection().unwrap();
+        assert_eq!(view.facts.place, format!("directo en {folder}, sin rama aparte"));
+        assert_eq!(view.facts.also, if saved { vec!["recuerdo esta carpeta para no volver a preguntar por ella".to_owned()] } else { vec![] });
+        r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+        assert!(card_text(&r).contains("recordar esta carpeta") == saved, "{}", card_text(&r));
+        assert!(r.aether.launch_chosen(&view.id, &[], None).unwrap().reply.starts_with("Hecho."));
+    }
+    assert_eq!(r.host.launches.lock().unwrap().len(), 2);
+    r.aether.stop_all();
 }
 
 // Live test of 2026-12-25: «sí» to the choice of model was answered with the same sentence, for ever, wherever the chooser is
@@ -336,7 +485,7 @@ fn opencode_can_continue_without_a_model_but_still_needs_approval() {
     *r.aether.launch_fixture.lock().unwrap() = Some(vec![crate::terminal::launch_models::Choice { id: model.into(), efforts: None }]);
     r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "opencode", "no_task": true}))]);
     assert_eq!(r.aether.say("Crea un agente OpenCode sin tarea").unwrap().reply,
-        "Elige un modelo de OpenCode o continúa sin elegirlo antes de confirmar su inicio.");
+        "Elige un modelo de OpenCode, o continúa sin elegirlo, para lanzar el agente.");
     let view = r.aether.launch_selection().unwrap();
     assert_eq!(view.preferred, None);
     assert_eq!(r.aether.choose_launch_model(&view.id, "missing/model").unwrap_err(), "El modelo no está disponible para este agente.");
@@ -402,7 +551,7 @@ fn launch_handoff_through_tui_keys_and_mock_spawn() {
         r.aether.enable_launch_selection();
         r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "claude", "model": "opus", "no_task": true}))]);
         crate::tui::test_launch_handoff(r.aether.clone(), rx, cancel);
-        let expected = format!("claude {} Some(\"claude-opus-5-5\")/None/None", r.repo());
+        let expected = format!("claude {} Some(\"claude-opus-5-6\")/None/None", r.repo());
         if cancel {
             assert!(r.host.launches.lock().unwrap().is_empty());
             assert!(r.aether.launch_approval().is_none());
@@ -445,7 +594,7 @@ fn launch_handoff_esc_after_poll_while_choose_worker_is_busy() {
     crate::tui::test_busy_launch_handoff(r.aether.clone(), rx, entered, release, arm_wait);
     // The «sí» was queued before any question was on screen: it is discarded (S5), so it neither approves the launch
     // nor reaches the model as a loose message, whose scripted next reply is still unread.
-    assert_eq!(r.says().last().map(String::as_str), Some("Elige el modelo y el esfuerzo del agente antes de confirmar su inicio."));
+    assert_eq!(r.says().last().map(String::as_str), Some("Elige el modelo y el esfuerzo del agente para lanzarlo."));
     assert_eq!(r.script.replies.lock().unwrap().iter().map(String::as_str).collect::<Vec<_>>(), [DONE], "the queued sí never reached the model");
     assert!(r.host.spawned.lock().unwrap().is_empty());
     assert!(!r.t.root.join("proj-worktrees").exists());
@@ -1420,11 +1569,11 @@ fn recommend_agent_suggests_among_the_programs_the_host_can_start() {
     // The three best answers, the first one being the program and the model of the recommendation.
     let top = ui["top"].as_array().unwrap();
     assert_eq!(top.iter().map(|p| (p["rank"].as_u64().unwrap(), p["program"].as_str().unwrap(), p["model"].as_str().unwrap())).collect::<Vec<_>>(),
-        [(1, "claude", "claude-opus-5-5"), (2, "codex", "gpt-6.2-astra"), (3, "claude", "claude-sonnet-5-5")], "{ui}");
+        [(1, "claude", "claude-opus-5-6"), (2, "codex", "gpt-6.2-astra"), (3, "claude", "claude-sonnet-5-5")], "{ui}");
     assert_eq!((&top[0]["model"], &top[0]["effort"]), (&ui["model"], &ui["effort"]));
     assert_eq!((top[1]["why"].as_str(), ui["sources"].as_str()), (Some("2.º en Arena WebDev y 2.º en Arena Agent"), Some("Arena, 2026-12-15")));
     // A review starts with Gentle Shell when a saved profile suits it: its orchestrator says which model it would use.
-    r.aether.set_profile_source(Arc::new(|| vec![saved_profile("gemini-anthropic-mix", "claude-bridge/claude-opus-5-5", "medium")]));
+    r.aether.set_profile_source(Arc::new(|| vec![saved_profile("gemini-anthropic-mix", "claude-bridge/claude-opus-5-6", "medium")]));
     let review: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": "revisa el diff de esta rama"}) }, 4_000))).unwrap();
     assert_eq!((review["program"].as_str(), review["kind"].as_str()), (Some("gentle-shell"), Some("review")), "{review}");
     assert!(result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({}) }, 4_000)).starts_with("refused:"));
@@ -1738,11 +1887,11 @@ fn start_agent_asks_naming_the_model_effort_and_starts_through_spawn_launch() {
     // A folder where a terminal of the host already runs is startable.
     r.host.spawned.lock().unwrap().push(("seed".into(), r.repo()));
     let q = ask(&r, "start_agent", folder_args(&r, serde_json::json!({"program": "claude", "model": "opus", "effort": "high"})));
-    assert!(q.starts_with("Para esto necesito tu OK: voy a iniciar claude con modelo claude-opus-5-5, esfuerzo high en "), "{q}");
+    assert!(q.starts_with("Para esto necesito tu OK: voy a iniciar claude con modelo claude-opus-5-6, esfuerzo high en "), "{q}");
     assert!(r.host.launches.lock().unwrap().is_empty() && r.host.log.lock().unwrap().is_empty(), "asking starts nothing");
     let done = r.aether.say("sí").unwrap().reply;
     assert!(done.starts_with("Hecho."), "{done}");
-    assert_eq!(*r.host.launches.lock().unwrap(), vec![format!("claude {} Some(\"claude-opus-5-5\")/Some(\"high\")/None", r.repo())]);
+    assert_eq!(*r.host.launches.lock().unwrap(), vec![format!("claude {} Some(\"claude-opus-5-6\")/Some(\"high\")/None", r.repo())]);
     assert!(r.host.log.lock().unwrap().is_empty(), "a choice never goes through plain spawn");
 }
 
@@ -1934,10 +2083,10 @@ fn a_mission_with_a_model_choice_on_a_host_of_another_build_keeps_the_choice_wit
     let q = ask(&r, "dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla", "program": "claude", "model": "opus", "slug": "elegido"}));
     assert!(q.starts_with("Para esto necesito tu OK"), "{q}");
     let done = r.aether.say("sí").unwrap().reply;
-    assert!(done.starts_with("Hecho.") && done.contains(NO_SHARED_CARGO) && done.contains("claude-opus-5-5"), "{done}");
+    assert!(done.starts_with("Hecho.") && done.contains(NO_SHARED_CARGO) && done.contains("claude-opus-5-6"), "{done}");
     assert!(r.t.root.join("proj-worktrees").join("elegido").exists());
     assert_eq!(r.host.launches.lock().unwrap().len(), 1, "{:?}", r.host.launches.lock().unwrap());
-    assert!(r.host.launches.lock().unwrap()[0].contains("claude-opus-5-5"));
+    assert!(r.host.launches.lock().unwrap()[0].contains("claude-opus-5-6"));
 }
 
 #[test]
@@ -1954,21 +2103,21 @@ fn recommend_agent_also_recommends_a_model_from_the_catalog_and_real_profiles() 
         serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": task, "program": program}) }, 8_000))).unwrap()
     };
     let ui = rec("arregla el CSS del menú", "");
-    assert_eq!((ui["program"].as_str(), ui["model"].as_str()), (Some("claude"), Some("claude-opus-5-5")), "{ui}");
-    assert!(ui["modelReason"].as_str().unwrap().contains("Claude Opus 5.5"));
-    assert!(ui["validModels"].as_array().unwrap().iter().any(|m| m == "claude-opus-5-5"), "the model can list what it may choose from");
+    assert_eq!((ui["program"].as_str(), ui["model"].as_str()), (Some("claude"), Some("claude-opus-5-6")), "{ui}");
+    assert!(ui["modelReason"].as_str().unwrap().contains("Claude Opus 5.6"));
+    assert!(ui["validModels"].as_array().unwrap().iter().any(|m| m == "claude-opus-5-6"), "the model can list what it may choose from");
     assert!(!ui["efforts"].as_array().unwrap().is_empty());
     let design = rec("diseña la arquitectura del módulo", "claude");
-    assert_eq!(design["model"], "claude-opus-5-5");
+    assert_eq!(design["model"], "claude-opus-5-6");
     assert_eq!(rec("implementa el parser con TDD", "codex")["model"], "gpt-6.2-astra", "the user's program is kept");
     // Gentle Shell: a profile the machine really has, never an invented one.
     let none = rec("implementa el parser con TDD", "gentle-shell");
     assert_eq!(none["profile"], serde_json::Value::Null);
     assert!(none["modelReason"].as_str().unwrap().contains("no hay perfiles"));
-    r.aether.set_profile_source(Arc::new(|| vec![crate::terminal::gentle_profiles::ProfileInfo { name: "opus-sonnet-deepseek".into(), orchestrator_model: Some("claude-bridge/claude-opus-5-5".into()), orchestrator_thinking: Some("medium".into()), worker_model: None, active: true }]));
+    r.aether.set_profile_source(Arc::new(|| vec![crate::terminal::gentle_profiles::ProfileInfo { name: "opus-sonnet-deepseek".into(), orchestrator_model: Some("claude-bridge/claude-opus-5-6".into()), orchestrator_thinking: Some("medium".into()), worker_model: None, active: true }]));
     let gs = rec("implementa el parser con TDD", "gentle-shell");
     assert_eq!(gs["profile"], "opus-sonnet-deepseek");
-    assert_eq!(gs["profiles"][0]["orchestrator"], "claude-bridge/claude-opus-5-5");
+    assert_eq!(gs["profiles"][0]["orchestrator"], "claude-bridge/claude-opus-5-6");
 }
 
 #[test]
@@ -2391,10 +2540,20 @@ fn dependable_quoted_instruction_and_later_launch_keep_the_inline_route() {
 
 #[test]
 fn delegation_preserves_approved_visuals_when_the_last_turn_only_refines_the_proposal() {
-    let r = rig();
+    let r = rig_with_temp_handoffs();
     r.aether.bind_conversation("design");
-    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
-    let design = "Diseño: Obsidian 90 % + Nebula 10 %. Fondo #0D0F14, Aether #B4A0FF.\n✦ Aether ▁▂▄▆▄▂▁ Revisando los cambios…\n┌─────────────────────────────────┐\n│ Codex · Refactorización · Activo │\n└─────────────────────────────────┘\nAl pasar el cursor: copiar, repetir, ampliar y consultar fuentes.";
+    let design = concat!(
+        "Diseño: Obsidian 90 % sobrio + Nebula 10 % espacial.\n",
+        "Fondo #0D0F14, superficies #151820, texto #E6E8EF, secundario #858B9C, ",
+        "Aether #B4A0FF, éxito #75C9A3, aviso #E5B567, error #F08080.\n",
+        "✦ Aether ▁▂▄▆▄▂▁ Revisando los cambios…\n",
+        "┌────────────────────────────────────┐\n",
+        "│ Codex    Refactorización    Activo │\n",
+        "│ Claude   Diseño             Espera │\n",
+        "│ Gemini   Pruebas            Activo │\n",
+        "└────────────────────────────────────┘\n",
+        "Al pasar el cursor: copiar, repetir, ampliar y consultar fuentes."
+    );
     let proposal = "Propuesta: aplicar ese diseño con marcas laterales para saltar entre preguntas.";
     let correction = "Mantén la estrella de cuatro puntas, negrita blanca sin dorado.";
     for (i, (role, text)) in [
@@ -2408,15 +2567,30 @@ fn delegation_preserves_approved_visuals_when_the_last_turn_only_refines_the_pro
     let current = "no solo eso, si no en sus respuestas del dia a dia, que intente siempre buscar la mejor manera de desplegar la informacion, no solo texto!";
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "Rediseñar el chat", "slug": "redesign"}))]);
     let reply = r.aether.say(current).unwrap().reply;
-    let events = r.events.lock().unwrap();
-    let document = events.iter().find_map(|event| match event {
-        AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| &p.text),
-        _ => None,
-    }).unwrap_or_else(|| panic!("expected the handoff preview: {reply}"));
-    assert!(document.contains(design) && document.contains(proposal) && document.contains(correction), "{document}");
-    assert!(document.split_once("## user_request").unwrap().1.contains(current));
-    assert!(!document.contains("TAREA-ANTERIOR") && !document.contains("OTRO-CHAT"));
+    let assert_design = |document: &str| {
+        let context = document.split_once("## context\n").unwrap().1.split_once("## constraints\n").unwrap().0;
+        assert!(context.contains(design) && context.contains(proposal) && context.contains(correction), "{document}");
+        assert!(context.find(proposal).unwrap() < context.find(correction).unwrap());
+        assert!(document.split_once("## user_request").unwrap().1.contains(current));
+        assert!(!document.contains("TAREA-ANTERIOR") && !document.contains("OTRO-CHAT"));
+    };
+    {
+        let events = r.events.lock().unwrap();
+        let preview = events.iter().find_map(|event| match event {
+            AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| &p.text),
+            _ => None,
+        }).unwrap_or_else(|| panic!("expected the handoff preview: {reply}"));
+        assert_design(preview);
+    }
     assert!(r.host.spawned.lock().unwrap().is_empty() && r.memory.mission_briefs().is_empty());
+    assert!(!r.t.root.join(".handoffs").exists());
+
+    // Approving the design is not launch consent. Inspect the file sent to the mock agent
+    // only after a separate confirmation, not just the preview shown in the chat.
+    let approved = r.aether.say("sí").unwrap().reply;
+    assert!(approved.starts_with("Hecho."), "{approved}");
+    assert_design(&read_delivered_handoff(&r));
+    assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -2502,13 +2676,16 @@ fn universal_history_exclusions_do_not_attach_the_chat_to_a_mission() {
         "No adjuntes nada de mis últimos dos mensajes. Crea una misión para revisar README.md.",
         "Crea una misión para revisar README.md. No le pases\nmis últimos dos mensajes.",
         "Crea una misión para revisar README.md con todo el historial excepto mi mensaje anterior.",
+        "Añade la revisión de README.md, pero no adjuntes el historial.",
+        "Añade la revisión de README.md. No le pases\nmis últimos dos mensajes.",
     ] {
         let r = rig();
         r.aether.bind_conversation("exclude");
         *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
         for (i, (role, text)) in [
-            ("user", "BORRADOR-ANTERIOR"), ("aether", "RESPUESTA-ANTERIOR"),
-            ("user", "CORRECCION-ANTERIOR"), ("aether", "RESPUESTA-FINAL"),
+            // Even when the conversation would qualify for an implicit approved exchange.
+            ("user", "BORRADOR-ANTERIOR"), ("aether", "Propuesta: RESPUESTA-ANTERIOR"),
+            ("user", "Sí, CORRECCION-ANTERIOR"), ("aether", "RESPUESTA-FINAL"),
         ].iter().enumerate() {
             r.memory.conversation_add_turn("exclude", role, text, 1 + i as u64).unwrap();
         }
@@ -3178,7 +3355,7 @@ fn a_profile_newly_saved_in_gentle_shell_is_listed_and_kept_as_last_known_when_i
 fn gentle_shell_profiles_are_remembered_in_memory_and_recommended_by_remaining_quota() {
     let r = rig();
     r.memory.seed_gentle_profiles().unwrap();
-    assert_eq!(r.aether.profiles().len(), 4);
+    assert_eq!(r.aether.profiles().len(), 5);
     // Backend work that names a migration is high risk, so it gets the claude-gemini family (not the default profile).
     let rec = |task: &str| -> serde_json::Value {
         serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": task, "program": "gentle-shell"}) }, 8_000))).unwrap()
@@ -3443,7 +3620,7 @@ fn a_launch_that_stops_at_the_choice_of_model_is_a_waiting_row_too() {
     let r = rig();
     r.aether.enable_launch_selection();
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "codex", "task": "arregla el CSS", "slug": "pick"}))]);
-    assert_eq!(r.aether.say("lanza una misión").unwrap().reply, "Elige el modelo y el esfuerzo del agente antes de confirmar su inicio.");
+    assert_eq!(r.aether.say("lanza una misión").unwrap().reply, "Elige el modelo y el esfuerzo del agente para lanzarlo.");
     assert_eq!(waiting_rows(&r), vec![("dispatch_mission".to_owned(), "esperando tu elección".to_owned())]);
     assert_eq!(failed_rows(&r), Vec::<String>::new());
 }
@@ -3465,7 +3642,7 @@ fn a_model_effort_or_profile_that_cannot_be_used_as_asked_opens_the_choice_and_s
         r.model(&[call("dispatch_mission", args)]);
         let reply = r.aether.say("lanza una misión").unwrap().reply;
         // Gentle Shell chooses its profile and effort too, Claude Code and Codex their effort, and the sentence says so.
-        let choose = if program == "gentle-shell" { "Elige el perfil, el modelo y el esfuerzo del agente antes de confirmar su inicio." } else { "Elige el modelo y el esfuerzo del agente antes de confirmar su inicio." };
+        let choose = if program == "gentle-shell" { "Elige el perfil, el modelo y el esfuerzo del agente para lanzarlo." } else { "Elige el modelo y el esfuerzo del agente para lanzarlo." };
         assert!(reply.contains(why) && reply.ends_with(choose), "{program}: {reply}");
         let view = r.aether.launch_selection().expect("the choice is open");
         assert_eq!((view.program.as_str(), view.preferred.as_deref()), (program, None));
@@ -3487,7 +3664,7 @@ fn a_gentle_shell_model_named_without_its_program_is_a_gentle_shell_launch() {
     let r = rig();
     r.aether.enable_launch_selection();
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "model": "antigravity/gemini-4-neon", "task": "arregla el CSS", "slug": "neon"}))]);
-    assert_eq!(r.aether.say("lanza una misión").unwrap().reply, "Elige el perfil, el modelo y el esfuerzo del agente antes de confirmar su inicio.");
+    assert_eq!(r.aether.say("lanza una misión").unwrap().reply, "Elige el perfil, el modelo y el esfuerzo del agente para lanzarlo.");
     let view = r.aether.launch_selection().unwrap();
     assert_eq!((view.program.as_str(), view.preferred.as_deref(), view.note), ("gentle-shell", Some("antigravity/gemini-4-neon"), None));
     assert_eq!(failed_rows(&r), Vec::<String>::new());
@@ -3545,7 +3722,7 @@ fn gentle_mission_choice(r: &Rig) -> crate::aether::LaunchSelection {
     two_profiles(r);
     r.aether.enable_launch_selection();
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "gentle-shell", "model": "antigravity/gemini-4-neon", "slug": "parser", "task": PARSER_TASK}))]);
-    assert_eq!(r.aether.say(PARSER_TASK).unwrap().reply, "Elige el perfil, el modelo y el esfuerzo del agente antes de confirmar su inicio.");
+    assert_eq!(r.aether.say(PARSER_TASK).unwrap().reply, "Elige el perfil, el modelo y el esfuerzo del agente para lanzarlo.");
     assert!(r.aether.world().contains("lanzar una misión con gentle-shell (falta elegir perfil, modelo y esfuerzo)"), "{}", r.aether.world());
     r.aether.launch_selection().expect("the launch choice is open")
 }
@@ -3591,9 +3768,9 @@ fn what_the_user_chooses_for_a_gentle_shell_mission_is_what_the_card_says_and_wh
             "con modelo claude-bridge/claude-sonnet-5-5 (recomendado: claude-bridge/claude-opus-5-5), esfuerzo high (recomendado: medium), perfil deepseek-only (recomendado: opus-sonnet-deepseek)",
             "Some(\"claude-bridge/claude-sonnet-5-5\")/Some(\"high\")/Some(\"deepseek-only\")"),
         // The recommended model with no effort and no profile: an empty choice is "none", not the request's or the profile's.
-        ("claude-bridge/claude-opus-5-5", Some(""), Some(""),
-            "con modelo claude-bridge/claude-opus-5-5 (recomendado), esfuerzo por defecto (recomendado: medium), sin perfil (recomendado: opus-sonnet-deepseek)",
-            "Some(\"claude-bridge/claude-opus-5-5\")/None/None"),
+        ("claude-bridge/claude-opus-5-6", Some(""), Some(""),
+            "con modelo claude-bridge/claude-opus-5-6 (recomendado: claude-bridge/claude-opus-5-5), esfuerzo por defecto (recomendado: medium), sin perfil (recomendado: opus-sonnet-deepseek)",
+            "Some(\"claude-bridge/claude-opus-5-6\")/None/None"),
         // The model alone, as `choose_launch_model` does: the effort and the profile stay as the request left them.
         ("deepseek/deepseek-flash", None, None,
             "con modelo deepseek/deepseek-flash (recomendado: claude-bridge/claude-opus-5-5), esfuerzo por defecto (recomendado: medium), sin perfil (recomendado: opus-sonnet-deepseek)",
@@ -3696,7 +3873,7 @@ fn a_gentle_shell_agent_start_chooses_the_three_too_and_the_other_programs_only_
     two_profiles(&r);
     r.aether.enable_launch_selection();
     r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "claude", "no_task": true}))]);
-    assert_eq!(r.aether.say("Crea un agente Claude sin tarea").unwrap().reply, "Elige el modelo y el esfuerzo del agente antes de confirmar su inicio.");
+    assert_eq!(r.aether.say("Crea un agente Claude sin tarea").unwrap().reply, "Elige el modelo y el esfuerzo del agente para lanzarlo.");
     let view = r.aether.launch_selection().unwrap();
     assert!(view.gentle.is_none() && view.chooses_effort(), "{view:?}");
     r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
@@ -3733,7 +3910,7 @@ fn a_codex_mission_launches_with_the_effort_chosen_in_the_launch_choice() {
     let r = rig();
     r.aether.enable_launch_selection();
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "codex", "task": PARSER_TASK, "slug": "parser"}))]);
-    assert_eq!(r.aether.say(PARSER_TASK).unwrap().reply, "Elige el modelo y el esfuerzo del agente antes de confirmar su inicio.");
+    assert_eq!(r.aether.say(PARSER_TASK).unwrap().reply, "Elige el modelo y el esfuerzo del agente para lanzarlo.");
     let view = r.aether.launch_selection().unwrap();
     assert_eq!(r.aether.choose_launch(&view.id, "gpt-6.2-astra", Some("no-such-level"), Some("")).unwrap_err(), "El catálogo no confirma que ese modelo admita el esfuerzo solicitado.");
     let chosen = r.aether.choose_launch(&view.id, "gpt-6.2-astra", Some("high"), Some("")).unwrap();
@@ -3758,7 +3935,7 @@ fn a_codex_mission_launches_with_a_discovered_effort_outside_the_old_fixed_list(
     assert_eq!(rec["modelEfforts"]["gpt-6.3-astra"].as_array().unwrap().last().map(|e| e.as_str()), Some(Some("persistent")), "{rec}");
     r.aether.enable_launch_selection();
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "codex", "task": PARSER_TASK, "slug": "parser"}))]);
-    assert_eq!(r.aether.say(PARSER_TASK).unwrap().reply, "Elige el modelo y el esfuerzo del agente antes de confirmar su inicio.");
+    assert_eq!(r.aether.say(PARSER_TASK).unwrap().reply, "Elige el modelo y el esfuerzo del agente para lanzarlo.");
     let view = r.aether.launch_selection().unwrap();
     let at = view.models.iter().position(|m| m == "gpt-6.3-astra").expect("the discovered model is offered at launch");
     assert!(view.efforts[at].iter().any(|e| e == "persistent"), "{:?}", view.efforts[at]);
@@ -3772,7 +3949,10 @@ fn a_codex_mission_launches_with_a_discovered_effort_outside_the_old_fixed_list(
 fn gentle_shell_launch_through_the_three_steps_of_the_tui_picker() {
     let (tx, rx) = std::sync::mpsc::channel();
     let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });
-    two_profiles(&r);
+    r.aether.set_profile_source(Arc::new(|| vec![
+        saved_profile("deepseek-only", "deepseek/deepseek-v4-pro", "high"),
+        saved_profile("opus-sonnet-deepseek", "claude-bridge/claude-opus-5-6", "medium"),
+    ]));
     r.aether.enable_launch_selection();
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "gentle-shell", "model": "antigravity/gemini-4-neon", "slug": "parser", "task": PARSER_TASK}))]);
     crate::tui::test_gentle_launch_handoff(r.aether.clone(), rx, PARSER_TASK);
@@ -3888,15 +4068,15 @@ fn a_mission_launch_choice_explains_its_recommendation_and_choosing_says_the_mod
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "task": "arregla el CSS del menú"}))]);
     r.aether.say("Que Claude arregle el CSS del menú").unwrap();
     let view = r.aether.launch_selection().unwrap();
-    assert!(view.reason.ends_with(": el encargo es de interfaz (UI, TUI o frontend); Claude Opus 5.5, 1.º en Arena WebDev y 1.º en Arena Agent"), "{}", view.reason);
+    assert!(view.reason.ends_with(": el encargo es de interfaz (UI, TUI o frontend); Claude Opus 5.6, aún sin resultados públicos: se estima por Claude Opus 5.5"), "{}", view.reason);
     // What the recommended model is for, in a few words and without naming it: what its row says in the choice. Its place
     // among the best answers goes first, and the other ones of this agent are marked with theirs.
     assert_eq!(view.brief, "1.º para interfaz");
-    assert_eq!(view.places, [("claude-opus-5-5".to_owned(), 1), ("claude-sonnet-5-5".to_owned(), 3)]);
+    assert_eq!(view.places, [("claude-opus-5-6".to_owned(), 1), ("claude-sonnet-5-5".to_owned(), 3)]);
     assert!(view.recommended.as_ref().is_none_or(|m| view.models.contains(m)), "{:?}", view.recommended);
-    let chosen = r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
-    assert_eq!(chosen, crate::aether::ChosenLaunch { agent: "Claude Code".into(), model: "claude-opus-5-5".into(), effort: None, profile: None, task: "arregla el CSS del menú".into(), purpose: "arregla el CSS del menú".into() });
-    assert_eq!(chosen.text(), "Escogiste el modelo claude-opus-5-5 para la tarea «arregla el CSS del menú». Falta confirmar el inicio de Claude Code.");
+    let chosen = r.aether.choose_launch_model(&view.id, "claude-opus-5-6").unwrap();
+    assert_eq!(chosen, crate::aether::ChosenLaunch { agent: "Claude Code".into(), model: "claude-opus-5-6".into(), effort: None, profile: None, task: "arregla el CSS del menú".into(), purpose: "arregla el CSS del menú".into() });
+    assert_eq!(chosen.text(), "Escogiste el modelo claude-opus-5-6 para la tarea «arregla el CSS del menú». Falta confirmar el inicio de Claude Code.");
     assert!(r.host.spawned.lock().unwrap().is_empty(), "choosing is not launching");
 }
 
@@ -4078,6 +4258,43 @@ fn no_cancels_the_first_action_but_still_runs_the_model_declared_next_task() {
     r.aether.stop_all();
 }
 
+/// 2026-12-26: asked for one agent, AETHER showed a plan of two steps, and the first was the very launch it was asking about.
+#[test]
+fn the_models_list_never_holds_the_launch_that_asks_nor_its_answer_nor_its_notice() {
+    for (tasks, left) in [
+        (vec!["Lanzar el agente", "Avisar cuando termine"], vec![]),
+        (vec!["1. Lanzar el agente Claude", "Confirmar el lanzamiento", "Actualizar el CHANGELOG", "Avisarte cuando termine"], vec!["Actualizar el CHANGELOG"]),
+    ] {
+        let r = rig();
+        r.model(&[serde_json::json!({
+            "calls": [{"tool": "start_agent", "args": {"program": "claude", "folder": r.repo(), "task": "revisa el README"}}], "tasks": tasks,
+        }).to_string(), DONE.into()]);
+        let reply = r.aether.say("crea un agente Claude que revise el README").unwrap().reply;
+        assert!(reply.contains("iniciar claude en ") && reply.contains("revisa el README"), "{reply}");
+        assert_eq!(r.aether.pending_tasks(), left, "{tasks:?}");
+        assert!(task_updates(&r).iter().all(|update| *update == task_update(&left)), "never shown, not even for a moment: {:?}", task_updates(&r));
+        if left.is_empty() {
+            assert_eq!(r.aether.say("sí").unwrap().reply, STARTED);
+            assert_eq!(r.script.prompts.lock().unwrap().len(), 1, "nothing was left to go on with");
+        }
+        r.aether.stop_all();
+    }
+}
+
+#[test]
+fn a_step_for_every_agent_of_the_reply_is_not_listed_next_to_their_own_calls() {
+    let r = rig();
+    let mut reply: serde_json::Value = serde_json::from_str(&two_agents(&r)).unwrap();
+    reply["tasks"] = serde_json::json!(["Lanzar los 2 agentes", "Esperar a que terminen"]);
+    r.model(&[reply.to_string(), DONE.into()]);
+    r.aether.say(TWO_AGENTS).unwrap();
+    assert_eq!(r.aether.pending_tasks().len(), 1, "only the call that waits: {:?}", r.aether.pending_tasks());
+    assert!(r.aether.say("sí").unwrap().reply.contains("Siguiente encargo (2 de 2)"));
+    assert_eq!(r.aether.say("sí").unwrap().reply, STARTED);
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 1);
+    r.aether.stop_all();
+}
+
 #[test]
 fn stopping_after_an_action_without_a_confirmation_nudges_the_model_once() {
     let r = rig();
@@ -4214,12 +4431,12 @@ fn the_queue_follows_a_launch_from_its_model_choice_to_its_approval() {
         { "tool": "start_agent", "args": { "program": "claude", "folder": r.repo(), "no_task": true } },
         { "tool": "start_agent", "args": { "program": "codex", "folder": r.repo(), "no_task": true } },
     ] }).to_string(), DONE.into()]);
-    assert_eq!(r.aether.say("Crea un agente Claude y otro Codex, sin tarea").unwrap().reply, "Elige el modelo y el esfuerzo del agente antes de confirmar su inicio.");
+    assert_eq!(r.aether.say("Crea un agente Claude y otro Codex, sin tarea").unwrap().reply, "Elige el modelo y el esfuerzo del agente para lanzarlo.");
     let first = r.aether.launch_selection().unwrap();
     assert_eq!(first.program, "claude");
     r.aether.choose_launch_model(&first.id, "claude-opus-5-5").unwrap();
     let reply = r.aether.say("sí").unwrap().reply;
-    assert!(reply.starts_with("Hecho.") && reply.ends_with("\n\nSiguiente encargo (2 de 2): Elige el modelo y el esfuerzo del agente antes de confirmar su inicio."), "{reply}");
+    assert!(reply.starts_with("Hecho.") && reply.ends_with("\n\nSiguiente encargo (2 de 2): Elige el modelo y el esfuerzo del agente para lanzarlo."), "{reply}");
     assert_eq!(*r.host.launches.lock().unwrap(), [format!("claude {} Some(\"claude-opus-5-5\")/None/None", r.repo())]);
     let second = r.aether.launch_selection().expect("the second launch opens its own choice");
     assert_eq!(second.program, "codex");
@@ -4573,12 +4790,67 @@ fn one_yes_starts_every_launch_listed_on_the_card_and_nothing_else() {
     assert!(r.host.launches.lock().unwrap().iter().all(|l| l.contains("claude-opus-5-5")), "with the model the card showed");
     assert!(reply.contains("dispatch_mission «tres» — Bloqueado por seguridad"), "the blocked one is named: {reply}");
     // The one with a push keeps its own picker, says why, and its own exact phrase.
-    assert!(reply.contains("«cuatro»: Elige el modelo") && reply.contains("AUTORIZO PELIGRO porque el encargo envía o descarga cosas por la red"), "{reply}");
+    assert!(reply.contains("«cuatro»: Elige el modelo") && reply.contains("Ojo: el encargo envía o descarga cosas por la red o publica cambios. Elegir en la pantalla de inicio también autoriza ese riesgo."), "{reply}");
     chosen_card(&r);
     assert!(r.aether.say("sí").unwrap().reply.contains("escribe exactamente AUTORIZO PELIGRO"));
     assert_eq!(r.host.launches.lock().unwrap().len(), 3);
     let approved = r.memory.audit_list(80).iter().filter(|e| e.action_kind == "aether_dispatch_mission" && e.approved_by_user && e.execution_status == "ok").count();
     assert_eq!(approved, 3, "each launch has its own audit row");
+    r.aether.stop_all();
+}
+
+#[test]
+fn launches_that_start_with_one_choice_leave_no_question_in_the_chat() {
+    let r = rig();
+    let names = ["uno", "dos", "tres"];
+    let calls: Vec<_> = names.iter().zip(["mejora el menú", "mejora el buscador", "ordena los iconos"]).map(|(slug, task)| claude_mission(&r, slug, task)).collect();
+    r.aether.enable_launch_selection();
+    r.model(&[batch(&calls), DONE.into()]);
+    crate::tui::test_launches_started_with_one_choice(r.aether.clone(), "lanza las tres misiones", "claude-opus-5-5", &names);
+    assert_eq!(r.host.launches.lock().unwrap().len(), 3);
+    r.aether.stop_all();
+}
+
+/// The screen of the first launch says what else its choice starts, so that one Enter is enough for the message.
+#[test]
+fn the_launch_screen_lists_what_its_choice_also_starts_and_nothing_else() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    let mut own_model = claude_mission(&r, "dos", "mejora el buscador");
+    own_model["args"]["model"] = "claude-sonnet-5-5".into();
+    r.model(&[batch(&[claude_mission(&r, "uno", "mejora el menú"), own_model, claude_mission(&r, "tres", "ordena los iconos"),
+        claude_mission(&r, "cuatro", "haz git push de la rama"), mission(&r, "cinco", "revisa los textos")]), DONE.into()]);
+    r.aether.say("lanza las cinco misiones").unwrap();
+    let view = r.aether.launch_selection().expect("the screen of the first one");
+    let listed: Vec<(&str, Option<&str>)> = view.facts.queued.iter().map(|q| (q.text.as_str(), q.follows.as_deref())).collect();
+    // The risky one is not: it is chosen on a screen of its own.
+    let expected = [
+        ("«dos» · Claude Code con modelo claude-sonnet-5-5 · en ", "/proj: mejora el buscador", None),
+        ("«tres» · Claude Code con lo que elijas aquí · en ", "/proj: ordena los iconos", Some("claude")),
+        ("«cinco» · Codex con lo que elijas aquí · en ", "/proj: revisa los textos", Some("codex")),
+    ];
+    assert!(listed.len() == expected.len() && listed.iter().zip(expected).all(|((text, follows), (start, end, agent))| {
+        text.starts_with(start) && text.ends_with(end) && *follows == agent
+    }), "{listed:?}");
+    assert!(view.tabs.iter().all(|tab| tab.facts == crate::aether::LaunchFacts::default()), "what is approved is said once, whatever the tab");
+
+    r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    let reply = r.aether.launch_chosen(&view.id, &[], None).unwrap().reply;
+    let launched = || r.aether.missions.lock().unwrap().iter().map(|m| m.request.plan.slug.clone()).collect::<Vec<_>>();
+    assert_eq!(launched(), ["uno", "dos", "tres"], "{reply}");
+    let models: Vec<bool> = r.host.launches.lock().unwrap().iter().map(|l| l.contains("claude-opus-5-5")).collect();
+    assert_eq!(models, [true, false, true], "each with the model the screen said");
+    assert!(reply.contains("«cuatro»: Elige el modelo"), "{reply}");
+    // The next screen says its own risk, and lists what waits behind it.
+    let next = r.aether.launch_selection().expect("the risky one has its own screen");
+    assert!(!next.facts.danger.is_empty(), "{:?}", next.facts);
+    assert!(matches!(next.facts.queued.as_slice(), [one] if one.text.starts_with("«cinco» · Codex")), "{:?}", next.facts);
+    r.aether.choose_launch_model(&next.id, "claude-opus-5-5").unwrap();
+    assert_eq!(r.aether.launch_chosen(&next.id, &view.facts.danger, None).unwrap_err().code, "stale", "the risks of another launch do not cover it");
+    let reply = r.aether.launch_chosen(&next.id, &next.facts.danger, None).unwrap().reply;
+    assert_eq!(launched(), ["uno", "dos", "tres", "cuatro"], "{reply}");
+    assert!(reply.contains("«cinco»: Elige el modelo"), "another agent with no model of its own is chosen on its own: {reply}");
+    assert_eq!(confirmation_count(&r), 0);
     r.aether.stop_all();
 }
 
@@ -5515,6 +5787,144 @@ fn with_the_missions_card_on_screen_the_chat_does_not_repeat_what_the_card_shows
         assert!(!r.says().iter().chain(&said).any(|s| s.contains(repeated)), "{repeated}: {:?} {said:?}", r.says());
     }
     drop(shown);
+}
+
+/// 2026-12-26: «quiero que […] el agente vaya mostrando un poco su proceso»: also what an agent that was sent off does.
+#[test]
+fn the_missions_card_follows_its_agent_from_its_launch_to_its_result() {
+    use crate::aether::{mission_card::Doing, ConsoleMessage};
+    use crate::model::{Kind, Status};
+    let r = rig();
+    r.aether.attach();
+    let shown = r.aether.console_events();
+    assert!(dispatch(&r, "sigue").starts_with("Hecho."));
+    let cards = std::cell::RefCell::new(Vec::new());
+    let doing = |wanted: &dyn Fn(&Option<Doing>) -> bool| wait_for(|| {
+        cards.borrow_mut().extend(shown.try_iter().filter_map(|m| if let ConsoleMessage::MissionCard { card, .. } = m { Some(card.doing) } else { None }));
+        cards.borrow().last().is_some_and(wanted)
+    });
+    assert!(doing(&|now| *now == Some(Doing::Given)), "{:?}", cards.borrow());
+    assert_eq!(cards.borrow()[0], Some(Doing::Opening), "the card comes with its launch");
+    // Its screen moves while it works.
+    r.host.idle.store(0, Ordering::SeqCst);
+    session_event(&r, Kind::Prompt, |_| {});
+    session_event(&r, Kind::ToolStart, |e| (e.tool, e.detail, e.call_id) = (Some("Bash".into()), Some("cargo test".into()), Some("c1".into())));
+    let runs = |over: bool| move |now: &Option<Doing>| matches!(now, Some(Doing::Call(call))
+        if call.by.is_none() && call.tool == "Bash" && call.on.as_deref() == Some("cargo test") && (call.over, call.failed) == (over, over));
+    assert!(doing(&runs(false)), "{:?}", cards.borrow());
+    session_event(&r, Kind::ToolEnd, |e| (e.tool, e.status, e.call_id) = (Some("Bash".into()), Some(Status::Error), Some("c1".into())));
+    assert!(doing(&runs(true)), "{:?}", cards.borrow());
+    // Once its result is told the card says that result, and what it did before does not come back.
+    std::thread::sleep(Duration::from_millis(5));
+    session_event(&r, Kind::TurnEnd, |_| {});
+    r.host.idle.store(5_000, Ordering::SeqCst);
+    assert!(doing(&|now| now.is_none()), "{:?}", cards.borrow());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(doing(&|now| now.is_none()), "{:?}", cards.borrow());
+}
+
+/// A call that needs the user's permission did not begin: the card says what it waits for and, once it was given, the call.
+#[test]
+fn a_card_never_says_that_a_call_without_the_users_permission_runs() {
+    use crate::aether::{mission_card::Doing, ConsoleMessage};
+    use crate::model::Kind;
+    let r = rig();
+    r.aether.attach();
+    let shown = r.aether.console_events();
+    assert!(dispatch(&r, "permiso").starts_with("Hecho."));
+    let last = std::cell::RefCell::new(None);
+    let card = |wanted: &dyn Fn(&(Option<Doing>, bool)) -> bool| wait_for(|| {
+        for message in shown.try_iter() { if let ConsoleMessage::MissionCard { card, .. } = message { *last.borrow_mut() = Some((card.doing, card.waiting)); } }
+        last.borrow().as_ref().is_some_and(wanted)
+    });
+    let asks = |command: &str, ago: u64| for kind in [Kind::ToolStart, Kind::PermissionRequest] {
+        session_event(&r, kind, |e| { e.ts -= ago; (e.tool, e.detail, e.call_id) = (Some("Bash".into()), Some(command.into()), Some(command.into())); });
+    };
+    assert!(card(&|(now, _)| *now == Some(Doing::Given)), "{last:?}");
+    // Its question stands on a screen that does not move.
+    session_event(&r, Kind::Prompt, |e| e.ts -= 6_000);
+    asks("cargo publish", 5_000);
+    assert!(card(&|(now, waiting)| *now == Some(Doing::Asks) && !waiting), "{last:?}");
+    // A sub-agent of the same session goes on meanwhile.
+    session_event(&r, Kind::ToolStart, |e| { e.ts -= 4_000; (e.actor_id, e.tool, e.call_id) = (Some("sub".into()), Some("Read".into()), Some("s1".into())); });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(card(&|(now, _)| *now == Some(Doing::Asks)), "{last:?}");
+    // The user gives it: the program says nothing, and its screen moves. It runs since then, not since it asked.
+    r.host.idle.store(0, Ordering::SeqCst);
+    assert!(card(&|(now, _)| matches!(now, Some(Doing::Call(call)) if !call.over && call.on.as_deref() == Some("cargo publish")
+        && call.ts + 4_000 > crate::collector::now_ms())), "{last:?}");
+    // Asked just now: that same screen still draws the question.
+    asks("git push", 0);
+    assert!(card(&|(now, _)| *now == Some(Doing::Asks)), "{last:?}");
+}
+
+/// Codex and OpenCode start a call and never tell that it needs the user's permission: what they draw does.
+#[test]
+fn a_card_reads_on_the_screen_that_a_program_asks_for_the_users_permission() {
+    use crate::aether::{mission_card::Doing, ConsoleMessage};
+    use crate::model::Kind;
+    let r = rig();
+    r.aether.attach();
+    let shown = r.aether.console_events();
+    assert!(dispatch(&r, "pantalla").starts_with("Hecho."));
+    let last = std::cell::RefCell::new(None);
+    let doing = |wanted: &dyn Fn(&Option<Doing>) -> bool| wait_for(|| {
+        for message in shown.try_iter() { if let ConsoleMessage::MissionCard { card, .. } = message { *last.borrow_mut() = Some(card.doing); } }
+        last.borrow().as_ref().is_some_and(wanted)
+    });
+    assert!(doing(&|now| *now == Some(Doing::Given)), "{last:?}");
+    *r.host.listed_program.lock().unwrap() = Some("codex");
+    r.host.idle.store(0, Ordering::SeqCst);
+    session_event(&r, Kind::Prompt, |_| {});
+    session_event(&r, Kind::ToolStart, |e| (e.tool, e.detail, e.call_id) = (Some("shell".into()), Some("rm -rf target".into()), Some("c1".into())));
+    let runs = |now: &Option<Doing>| matches!(now, Some(Doing::Call(call)) if !call.over);
+    assert!(doing(&runs), "{last:?}");
+    *r.host.screen.lock().unwrap() = Some(include_str!("../../../tests/fixtures/pty_wait/codex-approval.txt").lines().map(str::to_owned).collect());
+    r.host.idle.store(5_000, Ordering::SeqCst);
+    assert!(doing(&|now| *now == Some(Doing::Asks)), "{last:?}");
+    r.host.idle.store(0, Ordering::SeqCst);
+    assert!(doing(&runs), "{last:?}");
+}
+
+/// What its agent does is followed after its result was told too: however that ends, the card does not go on saying it.
+#[test]
+fn a_card_whose_result_was_told_never_keeps_the_last_thing_its_agent_did() {
+    use crate::aether::{mission_card::Doing, ConsoleMessage};
+    use crate::model::{Kind, Status};
+    for ending in ["closed", "stopped", "integrated"] {
+        let r = rig();
+        r.aether.attach();
+        let shown = r.aether.console_events();
+        assert!(dispatch(&r, "sigue").starts_with("Hecho."));
+        let last = std::cell::RefCell::new(None);
+        let doing = |wanted: &dyn Fn(&Option<Doing>) -> bool| wait_for(|| {
+            for message in shown.try_iter() { if let ConsoleMessage::MissionCard { card, .. } = message { *last.borrow_mut() = Some(card.doing); } }
+            last.borrow().as_ref().is_some_and(wanted)
+        });
+        let works_on = |command: &str| {
+            r.host.idle.store(0, Ordering::SeqCst);
+            session_event(&r, Kind::Prompt, |_| {});
+            session_event(&r, Kind::ToolStart, |e| (e.tool, e.detail, e.call_id) = (Some("Bash".into()), Some(command.into()), Some(command.into())));
+            assert!(doing(&|now| matches!(now, Some(Doing::Call(call)) if call.on.as_deref() == Some(command))), "{ending}: {last:?}");
+        };
+        assert!(doing(&|now| *now == Some(Doing::Given)), "{ending}: {last:?}");
+        works_on("cargo test");
+        session_event(&r, Kind::ToolEnd, |e| (e.tool, e.status, e.call_id) = (Some("Bash".into()), Some(Status::Ok), Some("cargo test".into())));
+        std::thread::sleep(Duration::from_millis(5));
+        session_event(&r, Kind::TurnEnd, |_| {});
+        // Its screen moves for a few more looks: a silence with no work seen before it is no end.
+        std::thread::sleep(Duration::from_millis(150));
+        r.host.idle.store(5_000, Ordering::SeqCst);
+        assert!(doing(&|now| now.is_none()), "its result: {ending}: {last:?}");
+        // The user gives it more work in the same terminal, and it never gets to finish it.
+        works_on("git status");
+        if ending == "integrated" {
+            std::fs::write(r.t.root.join("proj-worktrees").join("sigue").join("menu.css"), "nav{}\n").unwrap();
+            r.aether.missions.lock().unwrap()[0].merged = Some("main".into());
+        }
+        if ending == "stopped" { r.aether.stop_all(); } else { r.host.alive.store(false, Ordering::SeqCst); }
+        assert!(doing(&|now| now.is_none()), "{ending}: {last:?}");
+    }
 }
 
 #[test]

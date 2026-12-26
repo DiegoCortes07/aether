@@ -1,0 +1,206 @@
+use super::*;
+use crate::model::Agent as Program;
+use crate::usage::{PlanUsage, UsageWindow};
+use ratatui::backend::TestBackend;
+
+const NOW: u64 = 10_000_000;
+const MIN: u64 = 60_000;
+const DESIGNS: [Interface; 3] = [Interface::Orbit, Interface::Horizon, Interface::Colony];
+
+fn row(id: &str, agent: &str, state: &'static str, name: &str) -> radar::RadarRow {
+    radar::RadarRow { id: id.into(), depth: 0, agent: agent.into(), source: None, project: Some("aether".into()), model: None, state, word: radar::state_word(state), age_ms: 4 * MIN, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: Some(name.into()) }
+}
+
+/// One agent on a mission, one that waits for the user, one that finished and one that rests. To be called with the
+/// design in use: the order of the tree is the rail's.
+fn content() -> Content {
+    let mut end = row("end", "deepseek", "idle", "sprites");
+    end.done = true;
+    let rows = [row("busy", "claude", "working", "paleta"), row("ask", "codex", "waiting-permission", "auditoria"), end, row("calm", "agy", "idle", "limpieza")];
+    let mut content = Content {
+        tree: tree::tree(&rows, &HashSet::new()),
+        stages: vec![("busy".into(), roster::Stage { reached: 3, all: 5 })],
+        observed: true,
+        phase: Some(7),
+        ..Content::default()
+    };
+    content.travel.note([("busy", true), ("ask", false)], Some(0));
+    content
+}
+
+/// Claude with 62% of its window left and Codex with 10% of its own.
+fn quotas() -> Quota {
+    let plan = |agent, label: &str, mins: u64, used: f64| PlanUsage {
+        agent,
+        plan: None,
+        windows: vec![UsageWindow { label: label.into(), used_percent: used, window_mins: Some(mins), resets_at: Some(NOW + 30 * MIN) }],
+        updated_ms: NOW,
+        source: "test".into(),
+    };
+    quota::quota_model(&[plan(Program::Claude, "5 hours", 300, 38.0), plan(Program::Codex, "Weekly", 10_080, 90.0)], None, NOW)
+}
+
+fn paint(area: Rect, state: &State, content: &Content, input_rows: u16) -> Terminal<TestBackend> {
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    let p = panels(area, chatting(state), input_rows).unwrap();
+    let quota = quotas();
+    terminal.draw(|frame| {
+        paint_canvas(frame, area);
+        render(frame, &View { area, p: &p, state, content, panel: None, quota: &quota, bar: shortcuts::BAR_ENTRADA });
+    }).unwrap();
+    terminal
+}
+
+fn cells(terminal: &Terminal<TestBackend>, area: Rect) -> String {
+    let buf = terminal.backend().buffer();
+    (area.y..area.bottom()).map(|y| (area.x..area.right()).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n")
+}
+
+fn writing() -> State {
+    let mut state = State::default();
+    state.focus = Focus::Input;
+    state
+}
+
+#[test]
+fn a_design_needs_room_and_without_it_the_board_draws_an_interface_that_fits() {
+    for (design, width, height) in [(Interface::Orbit, 100, 16), (Interface::Horizon, 100, HORIZON_ROWS), (Interface::Colony, 100, COLONY_ROWS)] {
+        interface::set(design);
+        assert_eq!(drawn(Rect::new(0, 0, width, height)), Some(design));
+        for small in [Rect::new(0, 0, width - 1, height), Rect::new(0, 0, width, height - 1)] {
+            assert_eq!(drawn(small), None, "{design:?} {small:?}");
+            assert_eq!(panels(small, true, 1), None);
+            assert!(matches!(layout::layout_with(small, true, 1, layout::Fit::default()), Screen::Panels(_)), "{design:?} {small:?}");
+        }
+    }
+    for other in [Interface::Rail, Interface::Classic] {
+        interface::set(other);
+        assert_eq!(drawn(Rect::new(0, 0, 200, 60)), None);
+    }
+}
+
+#[test]
+fn the_panels_of_a_design_are_on_the_screen_and_only_the_list_goes_over_the_chat() {
+    for design in DESIGNS {
+        interface::set(design);
+        for (width, height) in [(100, 30), (120, 40), (160, 50), (240, 70)] {
+            for (chat, rows) in [true, false].into_iter().flat_map(|chat| (1..=layout::INPUT_MAX_ROWS).map(move |rows| (chat, rows))) {
+                let area = Rect::new(0, 0, width, height);
+                let p = panels(area, chat, rows).unwrap();
+                let case = format!("{design:?} {width}x{height} chat {chat} rows {rows}: {p:?}");
+                assert!(layout::is_rail(&p), "{case}");
+                let input_box = layout::input_box(p.input);
+                for rect in [p.radar, p.quota, p.aether, input_box] {
+                    assert!(rect.is_empty() || area.union(rect) == area, "{rect:?} is off the screen in {case}");
+                }
+                assert!(!p.aether.intersects(input_box), "{case}");
+                assert!(p.aether.height >= 5, "{case}");
+                assert_eq!(layout::floats(&p), !chat && design != Interface::Orbit, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_design_says_who_works_and_what_is_left_in_every_theme() {
+    let area = Rect::new(0, 0, 160, 50);
+    for design in DESIGNS {
+        interface::set(design);
+        let content = content();
+        for theme in theme::theme_names() {
+            assert!(theme::wear(theme));
+            let screen = cells(&paint(area, &writing(), &content, 1), area);
+            for word in ["paleta", "auditoria", "62%", "10%", "❯"] { assert!(screen.contains(word), "{design:?} {theme}: no {word} in\n{screen}"); }
+        }
+    }
+}
+
+/// From the smallest screen of each to a very wide one, with a long draft and with the list open: nothing is painted out
+/// of its place, which would panic.
+#[test]
+fn every_design_is_drawn_at_every_size_it_takes() {
+    for design in DESIGNS {
+        interface::set(design);
+        let mut content = content();
+        for (width, height) in [(100, 30), (101, 31), (133, 37), (191, 46), (300, 90)] {
+            let area = Rect::new(0, 0, width, height);
+            for selected in [None, Some(1), Some(content.tree.len() - 1)] {
+                content.selected = selected;
+                for state in [State::default(), writing()] {
+                    for rows in [1, layout::INPUT_MAX_ROWS] { paint(area, &state, &content, rows); }
+                }
+            }
+        }
+        paint(Rect::new(0, 0, 160, 50), &writing(), &Content::default(), 1);
+    }
+}
+
+#[test]
+fn a_click_finds_each_agent_where_the_design_drew_it() {
+    let area = Rect::new(0, 0, 160, 50);
+    for design in DESIGNS {
+        interface::set(design);
+        let content = content();
+        let terminal = paint(area, &writing(), &content, 1);
+        let p = panels(area, true, 1).unwrap();
+        let hits = agents_at(area, &p, &content);
+        for (id, name, moon) in [("busy", "paleta", "●"), ("ask", "auditoria", "◆")] {
+            let (rect, _) = hits.iter().find(|(_, of)| of == id).unwrap_or_else(|| panic!("{design:?}: no {id} in {hits:?}"));
+            assert_eq!(area.union(*rect), area);
+            let shown = cells(&terminal, *rect);
+            assert!(shown.contains(if design == Interface::Orbit { moon } else { name }), "{design:?} {id}: {shown:?}");
+        }
+        assert_eq!(hits.iter().any(|(_, id)| id == "calm"), design == Interface::Colony, "only a colony has a hut for who rests");
+    }
+}
+
+#[test]
+fn the_list_over_the_chat_takes_the_click_and_the_wheel_before_what_is_under_it() {
+    let area = Rect::new(0, 0, 160, 50);
+    let picker = Picker::default();
+    for design in [Interface::Horizon, Interface::Colony] {
+        interface::set(design);
+        let content = content();
+        let view = mouse::View { area, content: Some(&content), modal: false, help: false, chat: false, picker: &picker, preview: None, input_rows: 1, typing: false };
+        let act = |kind, column, row| mouse::act(&view, event::MouseEvent { kind, column, row, modifiers: event::KeyModifiers::NONE });
+        let click = MouseEventKind::Down(MouseButton::Left);
+        let p = panels(area, false, 1).unwrap();
+        // The row of the project's name is the first one; the first agent is under it.
+        let (x, y) = (p.radar.x + 4, p.radar.y + 2);
+        assert!(matches!(act(MouseEventKind::ScrollDown, x, y), Action::Move(_)), "{design:?}");
+        assert!(!matches!(act(click, x, y), Action::None | Action::FocusInput), "{design:?}");
+        let (x, y) = (p.aether.x + 2, p.aether.y + 2);
+        assert!(matches!(act(MouseEventKind::ScrollDown, x, y), Action::ChatWheel(_)), "{design:?}");
+        assert_eq!(act(click, x, y), Action::FocusInput, "{design:?}");
+    }
+}
+
+/// The lights of Horizonte go over the edge of its world, which a long draft covers.
+#[test]
+fn the_agents_at_work_are_never_drawn_over_the_chat_nor_over_what_the_user_writes() {
+    let mut state = writing();
+    state.input = "m".repeat(4000);
+    for design in DESIGNS {
+        interface::set(design);
+        for (width, height) in [(100, 24), (100, 30), (133, 37), (191, 46), (300, 90)] {
+            let area = Rect::new(0, 0, width, height);
+            for draft in 1..=layout::INPUT_MAX_ROWS {
+                let Some(p) = panels(area, true, draft) else { continue };
+                for phase in [0, 7, 90, 900] {
+                    let screen = |agent: &'static str| {
+                        let mut content = content();
+                        let rows: Vec<_> = (0..6).map(|n| row(&format!("one{n}"), "claude", agent, "paleta")).collect();
+                        content.tree = tree::tree(&rows, &HashSet::new());
+                        content.phase = Some(phase);
+                        paint(area, &state, &content, draft)
+                    };
+                    let (busy, calm) = (screen("working"), screen("idle"));
+                    for rect in [chat_inside(&p), layout::input_box(p.input)] {
+                        assert_eq!(cells(&busy, rect), cells(&calm, rect), "{design:?} {width}x{height}, {draft} rows, phase {phase}, {rect:?}");
+                    }
+                    assert!(cells(&busy, p.input).contains("mmmm"));
+                }
+            }
+        }
+    }
+}

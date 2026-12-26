@@ -511,6 +511,40 @@ fn a_session_lists_its_own_open_tools_and_its_commands_with_what_the_tool_report
 }
 
 #[test]
+fn a_stream_says_the_call_it_is_at_and_once_it_ended_what_it_was_about() {
+    let c = Agent::Claude;
+    let at = |events: &[AgentEvent]| seen(events, "orch", NOW).at.map(|call| (call.tool, call.detail, call.ts - T0, call.ended, call.ok));
+    let mut events = vec![prompt(c, "orch", 1_000, None)];
+    assert_eq!(at(&events), None, "it made no call yet");
+    events.push(tool_start(c, "orch", 2_000, "Bash", Some("cargo test token=ghp_abcdefghijklmnopqrstuvwxyz0123456789"), None, "c1"));
+    let (tool, detail, since, ended, ok) = at(&events).unwrap();
+    assert_eq!((tool.as_str(), since, ended, ok), ("Bash", 2_000, false, None));
+    assert!(detail.is_some_and(|d| d.starts_with("cargo test") && !d.contains("ghp_")), "masked like everything else");
+    // Of two at once it is the newest; when that one ends, the other is what still runs.
+    events.push(tool_start(c, "orch", 2_500, "Read", Some("src/lib.rs"), None, "c2"));
+    assert_eq!(at(&events), Some(("Read".into(), Some("src/lib.rs".into()), 2_500, false, None)));
+    events.push(tool_end(c, "orch", 2_600, "Read", "c2", Status::Ok, None));
+    assert_eq!(at(&events).map(|call| (call.0, call.2)), Some(("Bash".into(), 2_000)));
+    events.push(tool_end(c, "orch", 9_000, "Bash", "c1", Status::Error, None));
+    let (tool, detail, since, ended, ok) = at(&events).unwrap();
+    assert_eq!((tool.as_str(), since, ended, ok), ("Bash", 9_000, true, Some(false)));
+    assert!(detail.is_some_and(|d| d.starts_with("cargo test")), "the end does not say it: its start did");
+    // A program that stamps its calls with when their message was asked for says apart when each one ran.
+    let o = Agent::Opencode;
+    let ran = |mut e: AgentEvent, at: u64| { e.call_ts = Some(T0 + at); e };
+    let mut events = vec![prompt(o, "orch", 1_000, None), ran(tool_start(o, "orch", 1_500, "bash", None, Some("cargo test"), "c1"), 61_000)];
+    assert_eq!(at(&events).map(|call| (call.2, call.3)), Some((61_000, false)));
+    events.push(ran(tool_end(o, "orch", 1_500, "bash", "c1", Status::Ok, None), 90_000));
+    assert_eq!(at(&events).map(|call| (call.2, call.3)), Some((90_000, true)));
+    // What a sub-agent does is its own, and only while it works.
+    let o = seen(&claude_events(true), "orch", NOW);
+    let of = |id: &str| o.subagents.iter().find(|s| s.id == id).unwrap().at.clone();
+    assert_eq!(o.at.as_ref().map(|call| call.tool.as_str()), Some("Task"));
+    assert_eq!(of("ag2").map(|call| (call.tool, call.detail, call.ended)), Some(("Edit".into(), Some("src/lib.rs".into()), false)));
+    assert_eq!(of("ag1"), None);
+}
+
+#[test]
 fn detailed_observation_is_bounded_redacted_and_keeps_parallel_streams_separate() {
     for agent in [Agent::Claude, Agent::Codex] {
         for child in [false, true] {

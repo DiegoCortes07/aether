@@ -9,6 +9,8 @@ use dispatch::worktree_tests::{git, temp_repo, TempRepo};
 use serde_json::json;
 use std::path::PathBuf;
 
+mod night_flow;
+
 type Replies = Arc<Mutex<VecDeque<Result<String, String>>>>;
 
 struct World { r: Rig, repo: TempRepo, replies: Replies, prompts: Arc<Mutex<Vec<String>>>, reports: PathBuf }

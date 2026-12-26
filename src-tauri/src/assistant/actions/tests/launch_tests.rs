@@ -7,7 +7,7 @@ fn refused(program: &str, model: &str, effort: &str, profile: &str) -> String { 
 #[test]
 fn a_choice_is_mapped_to_each_programs_catalog_and_spelled_as_the_catalog_does() {
     let o = ok("claude", "opus", "HIGH", "");
-    assert_eq!((o.model.as_deref(), o.effort.as_deref(), o.profile), (Some("claude-opus-5-5"), Some("high"), None), "an alias becomes the full name");
+    assert_eq!((o.model.as_deref(), o.effort.as_deref(), o.profile), (Some("claude-opus-5-6"), Some("high"), None), "an alias becomes the full name");
     assert_eq!(ok("claude", "Claude-Sonnet-5-5", "", "").model.as_deref(), Some("claude-sonnet-5-5"));
     assert_eq!(ok("codex", "gpt-6-astra", "ultra", "").effort.as_deref(), Some("ultra"));
     assert_eq!(ok("codex", "gpt-6.2-astra", "ultra", "").model.as_deref(), Some("gpt-6.2-astra"), "Astra 6.2 takes the exact Codex id and ultra");
@@ -16,8 +16,8 @@ fn a_choice_is_mapped_to_each_programs_catalog_and_spelled_as_the_catalog_does()
     assert_eq!(ok("codex", "default", "", ""), LaunchOptions::default(), "Codex's own default is no -m at all");
     assert_eq!(ok("agy", "gemini-4-hydrogen-high", "", "").model.as_deref(), Some("gemini-4-hydrogen-high"));
     assert_eq!(ok("opencode", "anthropic/claude-opus-5-5", "", "").model.as_deref(), Some("anthropic/claude-opus-5-5"), "no catalog: any safe name");
-    let g = ok("gentle-shell", "claude-bridge/claude-opus-5-5", "medium", "work");
-    assert_eq!((g.model.as_deref(), g.effort.as_deref(), g.profile.as_deref()), (Some("claude-bridge/claude-opus-5-5"), Some("medium"), Some("work")));
+    let g = ok("gentle-shell", "claude-bridge/claude-opus-5-6", "medium", "work");
+    assert_eq!((g.model.as_deref(), g.effort.as_deref(), g.profile.as_deref()), (Some("claude-bridge/claude-opus-5-6"), Some("medium"), Some("work")));
     assert_eq!(ok("claude", "", "", ""), LaunchOptions::default(), "no choice, no options");
 }
 
@@ -71,12 +71,12 @@ fn a_choice_the_program_cannot_take_is_refused_naming_the_valid_ones() {
 
 #[test]
 fn a_chosen_model_picks_its_program_when_none_was_named() {
-    assert_eq!(launch::program_for_model("opus").unwrap(), ("claude", "claude-opus-5-5"));
+    assert_eq!(launch::program_for_model("opus").unwrap(), ("claude", "claude-opus-5-6"));
     assert_eq!(launch::program_for_model("gpt-6-astra").unwrap(), ("codex", "gpt-6-astra"));
     assert_eq!(launch::program_for_model("gpt-6.2-astra").unwrap(), ("codex", "gpt-6.2-astra"));
     assert_eq!(launch::program_for_model("gpt-6.2-sol").unwrap(), ("codex", "gpt-6.2-sol"));
     assert_eq!(launch::program_for_model("gemini-4-hydrogen-high").unwrap(), ("agy", "gemini-4-hydrogen-high"));
-    assert!(launch::program_for_model("zzz").unwrap_err().contains("claude-opus-5-5"));
+    assert!(launch::program_for_model("zzz").unwrap_err().contains("claude-opus-5-6"));
 }
 
 #[test]
@@ -88,10 +88,10 @@ fn a_spawn_with_a_choice_goes_through_spawn_launch_and_the_card_carries_it() {
     w.sessions.lock().unwrap().push(session_in("spawned-before", &project));
     let chosen = RawProposal { launch: LaunchOptions { model: Some("opus".into()), effort: Some("high".into()), profile: None, ..Default::default() }, ..raw("term_spawn", &project, "claude") };
     let issued = reg.issue(&chosen, &w, &[project.clone()], NOW).unwrap();
-    assert_eq!(issued.proposal.launch.model.as_deref(), Some("claude-opus-5-5"), "validated and canonical in what the user sees");
+    assert_eq!(issued.proposal.launch.model.as_deref(), Some("claude-opus-5-6"), "validated and canonical in what the user sees");
     assert!(reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).is_ok());
-    assert_eq!(w.log(), vec![format!("spawn_launch claude {project} Asistente Some(\"claude-opus-5-5\")/Some(\"high\")/None")]);
-    assert!(mem.audit_list(5)[0].payload.contains("claude-opus-5-5"), "the audit row says which model");
+    assert_eq!(w.log(), vec![format!("spawn_launch claude {project} Asistente Some(\"claude-opus-5-6\")/Some(\"high\")/None")]);
+    assert!(mem.audit_list(5)[0].payload.contains("claude-opus-5-6"), "the audit row says which model");
     // A bad choice is refused at the proposal, before any token exists.
     let bad = RawProposal { launch: LaunchOptions { model: Some("zzz".into()), ..Default::default() }, ..raw("term_spawn", &project, "claude") };
     assert_eq!(reg.issue(&bad, &w, &[project.clone()], NOW).unwrap_err().code, "action_invalid");

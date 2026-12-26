@@ -191,7 +191,21 @@ impl SystemRunner {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let mut child = cmd.spawn().map_err(|_| format!("no se pudo ejecutar {program}: ¿está instalado?"))?;
+        let failure = || format!("no se pudo ejecutar {program}: ¿está instalado?");
+        let (job, mut child) = if crate::tool_time::owns_tree() {
+            let (job, child) = crate::opencode_process::spawn_owned(&mut cmd).map_err(|_| failure())?;
+            (Some(job), child)
+        } else {
+            (None, cmd.spawn().map_err(|_| failure())?)
+        };
+        let stop = |child: &mut std::process::Child| {
+            if let Some(job) = &job {
+                let _ = job.terminate(1);
+                let _ = child.kill();
+            } else {
+                kill_tree(child);
+            }
+        };
         // Read both pipes while the program runs, or a chatty one would stall on a full pipe.
         let collected = Arc::new(Mutex::new((Vec::<u8>::new(), false)));
         let pipes_done = Arc::new((Mutex::new(0usize), Condvar::new()));
@@ -234,7 +248,7 @@ impl SystemRunner {
                 Ok(None) => {
                     let remaining = crate::tool_time::remaining(TIME_LIMIT.saturating_sub(started.elapsed()));
                     if remaining.is_zero() || crate::tool_time::cancelled() {
-                        kill_tree(&mut child);
+                        stop(&mut child);
                         let _ = child.wait();
                         for r in readers { let _ = r.join(); }
                         if crate::tool_time::cancelled() { return Err("llamada cancelada".to_owned()); }
@@ -250,9 +264,10 @@ impl SystemRunner {
                         post_eof_wait = (post_eof_wait * 2).min(std::time::Duration::from_millis(20));
                     }
                 }
-                Err(_) => { kill_tree(&mut child); return Err(format!("no se pudo esperar a {program}")); }
+                Err(_) => { stop(&mut child); let _ = child.wait(); return Err(format!("no se pudo esperar a {program}")); }
             }
         };
+        drop(job); // Close the whole owned tree before joining inherited stdout/stderr.
         for r in readers { if r.join().is_err() { return Err("no se pudo leer la salida completa".into()); } }
         let data = collected.lock().unwrap();
         if data.1 { return Err("la salida excedió el límite o no se pudo leer".into()); }

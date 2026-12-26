@@ -523,7 +523,7 @@ impl NativeRunner for ApiNativeRunner {
         let model = req.model.map(|m| models::canonical(wire.engine(), m)).filter(|m| valid_model(m)).unwrap_or(&self.model);
         let effort = req.effort.and_then(|e| models::find_effort(wire.engine(), model, e)).or(self.effort.as_deref());
         let mut bridge = Bridge::open(&req.mcp_config, idle.remaining())?;
-        idle.pulse();
+        idle.renew();
         let mut messages = Vec::new();
         let (mut total, mut reported, mut tool_turns) = (Usage::default(), None, 0u32);
         let mut preserved_text = String::new();
@@ -535,7 +535,7 @@ impl NativeRunner for ApiNativeRunner {
             if !text_only && tool_turns < req.max_turns { (req.on_step)(tool_turns + 1); }
             // Listed again for every request: a plan-mode toggle changes what the model may see (S2).
             let listed = bridge.tools()?;
-            idle.pulse();
+            idle.renew();
             let (tools, names) = self.convert(&listed);
             check()?;
             if messages.is_empty() {
@@ -585,12 +585,12 @@ impl NativeRunner for ApiNativeRunner {
             for ToolCall { id, name, args } in reply.calls {
                 // A call that asked the user (S3) or the user's stop sets `cancel`: the calls queued behind it are not made.
                 check()?;
-                idle.pulse();
+                idle.renew();
                 let result = match args {
                     Some(args) => bridge.call(&name, args, allow_images),
                     None => Ok(ToolResult { text: BAD_ARGUMENTS.to_owned(), is_error: true, images: Vec::new() }),
                 };
-                idle.pulse();
+                idle.renew();
                 results.push((id, result?));
             }
             check()?;

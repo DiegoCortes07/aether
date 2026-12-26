@@ -575,6 +575,10 @@ fn a_submitted_line_starting_with_slash_is_a_command_not_a_chat_message() {
     assert_eq!(s.focus, Focus::Input, "focus is kept");
     type_str(&mut s, "/model x");
     assert_eq!(s.handle(key(K::Enter)), Action::Command("model x".into()));
+    for command in ["processes", "procesos", "processes p2", "kill p2"] {
+        type_str(&mut s, &format!("/{command}"));
+        assert_eq!(s.handle(key(K::Enter)), Action::Command(command.into()));
+    }
 }
 
 #[test]
@@ -935,13 +939,13 @@ fn a_bare_slash_lists_every_command_in_a_plain_line_in_command_mode_and_with_the
 #[test]
 fn the_list_filters_by_the_prefix_of_the_first_word_ignoring_case() {
     // Every command whose name starts with the word, in the table's order.
-    assert_eq!(listed(&slashing("/pr")), ["provider", "project", "profile", "prompt", "prs"]);
-    assert_eq!(listed(&slashing("/PR")), ["provider", "project", "profile", "prompt", "prs"]);
+    assert_eq!(listed(&slashing("/pr")), ["provider", "project", "profile", "prompt", "prs", "processes"]);
+    assert_eq!(listed(&slashing("/PR")), ["provider", "project", "profile", "prompt", "prs", "processes"]);
     assert_eq!(listed(&slashing("/prov")), ["provider"]);
     assert_eq!(listed(&slashing("/mo")), ["model"]);
     let mut s = commanding();
     type_str(&mut s, "pr");
-    assert_eq!(listed(&s), ["provider", "project", "profile", "prompt", "prs"]);
+    assert_eq!(listed(&s), ["provider", "project", "profile", "prompt", "prs", "processes"]);
 }
 
 #[test]
@@ -1108,7 +1112,7 @@ fn the_shortcut_letters_stay_text_while_the_popup_is_open() {
 fn a_paste_opens_the_popup_like_typing() {
     let mut s = typing();
     s.paste("/pr");
-    assert_eq!(listed(&s), ["provider", "project", "profile", "prompt", "prs"]);
+    assert_eq!(listed(&s), ["provider", "project", "profile", "prompt", "prs", "processes"]);
     assert_eq!(listed(&s), listed(&slashing("/pr")), "the same list as typing it");
 }
 
@@ -1123,7 +1127,7 @@ fn the_popup_is_hidden_during_secret_entry_and_while_the_modal_is_open() {
     s.modal = Some(Modal::Provider);
     assert!(s.preview().is_none());
     s.close_modal();
-    assert_eq!(listed(&s), ["provider", "project", "profile", "prompt", "prs"], "back after the modal");
+    assert_eq!(listed(&s), ["provider", "project", "profile", "prompt", "prs", "processes"], "back after the modal");
 }
 
 #[test]

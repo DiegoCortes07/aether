@@ -306,7 +306,9 @@ fn normalize(mut value: Preference, changed: Side) -> Preference {
 
 /// Finds a visible column divider from the stable panel rectangles.
 pub(crate) fn divider_at(panels: &Panels, x: u16) -> Option<Side> {
-    if panels.radar.width > 0 && x == panels.aether.x.saturating_sub(1) {
+    if super::floats(panels) {
+        None
+    } else if panels.radar.width > 0 && x == panels.aether.x.saturating_sub(1) {
         Some(Side::Left)
     } else if panels.quota.height > 1 && x == panels.aether.right() {
         Some(Side::Right)

@@ -19,8 +19,8 @@ fn every_agent_key_has_its_exact_icon_and_brand_colour() {
     let table: [(&str, &str, Color); 11] = [
         ("gentle-shell", "❀", Color::Rgb(255, 46, 136)),
         ("claude", "✻", Color::Rgb(244, 140, 95)),
-        ("agy", "✦", Color::Rgb(188, 150, 255)),
-        ("gemini", "✦", Color::Rgb(188, 150, 255)),
+        ("agy", "✦", Color::Rgb(187, 150, 255)),
+        ("gemini", "✦", Color::Rgb(187, 150, 255)),
         ("codex", "⬡", Color::Rgb(66, 214, 166)),
         ("openai", "⬡", Color::Rgb(66, 214, 166)),
         ("deepseek", "◈", Color::Rgb(77, 107, 254)),
@@ -164,7 +164,7 @@ fn the_provider_tag_is_the_real_model_in_the_providers_brand() {
     let table = [
         ("claude", Some("claude-opus-5-5"), "✻", Color::Rgb(244, 140, 95), "claude-opus-5-5"),
         ("codex", Some("gpt-5.5"), "⬡", Color::Rgb(66, 214, 166), "gpt-5.5"),
-        ("agy", Some("gemini-3-pro"), "✦", Color::Rgb(188, 150, 255), "gemini-3-pro"),
+        ("agy", Some("gemini-3-pro"), "✦", Color::Rgb(187, 150, 255), "gemini-3-pro"),
         ("deepseek", Some("deepseek-v4"), "◈", Color::Rgb(77, 107, 254), "deepseek-v4"),
     ];
     for (agent, model, icon, color, label) in table {
@@ -229,9 +229,13 @@ pub(super) fn under(name: &str, colour: Color) -> Color {
     remap_in(find(name).unwrap(), colour, false)
 }
 
+/// The palettes of the visual prototype.
+const DRESSED: [&str; 8] = ["nebulosa", "medianoche", "eclipse", "aurora", "marte", "cobalto", "selene", "alba"];
+
 #[test]
-fn there_are_three_themes_and_the_default_one_is_the_palette_as_it_was() {
-    assert_eq!(theme_names(), ["constelación", "alto-contraste", "claro"]);
+fn the_terminals_three_themes_come_first_and_the_default_one_is_the_palette_as_it_was() {
+    assert_eq!(theme_names()[..3], ["constelación", "alto-contraste", "claro"]);
+    assert_eq!(theme_names()[3..], DRESSED);
     assert_eq!(PALETTES[0].colours, SOURCE, "«constelación» changes nothing");
     assert_eq!(active_theme(), "constelación");
     // The table holds every distinct colour once; the night sky intentionally shares the canvas background.
@@ -251,21 +255,27 @@ fn there_are_three_themes_and_the_default_one_is_the_palette_as_it_was() {
 }
 
 /// The contrast rules of the default palette (the tests above), checked for `name` on the colours as they are drawn there.
+/// The palettes of the prototype keep its very colours: their words are AAA as everywhere, and their accents, a single
+/// one among them that says «here», AA at least on every ground they are read on.
 fn contrast_holds(name: &str) {
+    const AAA: f64 = 7.0;
+    let accents = if DRESSED.contains(&name) { AA } else { AAA };
+    let neutral = if DRESSED.contains(&name) { 6.0 } else { AAA };
     let p = |c: Color| under(name, c);
     for text in [TEXT, NEUTRAL] {
         for on in [CANVAS, SURFACE, SELECTED_BG, USER_BG, PILL_BG, NIGHT] {
-            assert!(contrast(p(text), p(on)) >= AAA, "{name}: {text:?} on {on:?}: {:.2}", contrast(p(text), p(on)));
+            let minimum = if text == NEUTRAL { neutral } else { AAA };
+            assert!(contrast(p(text), p(on)) >= minimum, "{name}: {text:?} on {on:?}: {:.2}", contrast(p(text), p(on)));
         }
     }
     for accent in [EMERALD, AMBER, CYAN, LAVENDER] {
         for on in [CANVAS, SURFACE, SELECTED_BG, NIGHT] {
-            let minimum = if accent == LAVENDER { AA } else { AAA };
+            let minimum = if accent == LAVENDER { AA } else { accents };
             assert!(contrast(p(accent), p(on)) >= minimum, "{name}: {accent:?} on {on:?}: {:.2}", contrast(p(accent), p(on)));
         }
     }
-    assert!(contrast(p(FOCUS), p(CANVAS)) >= AAA && contrast(p(FOCUS), p(SURFACE)) >= AAA, "{name}: the halo");
-    assert!(contrast(p(RUBY), p(CANVAS)) >= AAA, "{name}: ruby on the canvas");
+    assert!(contrast(p(FOCUS), p(CANVAS)) >= accents && contrast(p(FOCUS), p(SURFACE)) >= accents, "{name}: the halo");
+    assert!(contrast(p(RUBY), p(CANVAS)) >= accents, "{name}: ruby on the canvas");
     for on in [SURFACE, SELECTED_BG, NIGHT] {
         assert!(contrast(p(RUBY), p(on)) >= AA, "{name}: ruby on {on:?}: {:.2}", contrast(p(RUBY), p(on)));
     }
@@ -278,9 +288,104 @@ fn contrast_holds(name: &str) {
         assert!(ratio >= AA, "{name}: pill {accent:?}: {ratio:.2}");
     }
     for accent in [CYAN, LAVENDER, AMBER, FOCUS] {
-        assert!(contrast(p(CANVAS), p(accent)) >= AAA, "{name}: badge {accent:?}: {:.2}", contrast(p(CANVAS), p(accent)));
+        assert!(contrast(p(CANVAS), p(accent)) >= accents, "{name}: badge {accent:?}: {:.2}", contrast(p(CANVAS), p(accent)));
     }
-    assert!(contrast(p(CYAN), p(PILL_BG)) >= AAA && contrast(p(NEUTRAL), p(PILL_BG)) >= AAA, "{name}: a key cap and a chip label");
+    assert!(contrast(p(CYAN), p(PILL_BG)) >= accents && contrast(p(NEUTRAL), p(PILL_BG)) >= neutral, "{name}: a key cap and a chip label");
+}
+
+/// What the scenes are painted with is readable where the designs write with it, in every theme.
+#[test]
+fn the_tones_of_every_theme_are_readable_on_its_grounds() {
+    for palette in PALETTES.iter() {
+        let (name, t) = (palette.name, &palette.tones);
+        for ground in [t.bg, t.plate, t.sunk] {
+            for (what, ink, minimum) in [("text", t.text, AAA), ("soft", t.soft, 6.0), ("mute", t.mute, AA), ("accent", t.accent, AA), ("ok", t.ok, AA), ("warn", t.warn, AA)] {
+                assert!(contrast(ink, ground) >= minimum, "{name}: {what} on {ground:?}: {:.2}", contrast(ink, ground));
+            }
+        }
+        assert_eq!(luminance(t.bg) > 0.5, t.light, "{name}");
+        assert_eq!(t.sky[0], t.bg, "{name}: the sky starts at the background");
+        assert_eq!(under(name, CANVAS), t.bg, "{name}: and the background is the canvas as the theme draws it");
+    }
+}
+
+/// A palette of the prototype dresses the agents: their names, and the tints of their brands, wear its own colours.
+#[test]
+fn the_palettes_of_the_prototype_have_a_colour_of_their_own_for_each_agent() {
+    let keys = ["claude", "codex", "gentle-shell", "agy", "opencode", "deepseek"];
+    assert_eq!(keys.map(|key| identity(key).color), BRANDS);
+    for name in DRESSED {
+        let palette = &PALETTES[find(name).unwrap()];
+        for (at, key) in keys.into_iter().enumerate() {
+            let ink = under(name, identity(key).color);
+            assert_eq!(ink, palette.tones.agents[at], "{name}: {key}");
+            for on in [CANVAS, SURFACE] {
+                assert!(contrast(ink, under(name, on)) >= AA, "{name}: {key} on {on:?}: {:.2}", contrast(ink, under(name, on)));
+            }
+            if key == "agy" { continue; }
+            let trail = under(name, mix(CANVAS, identity(key).color, 0.6));
+            assert!(contrast(trail, mix(palette.tones.bg, palette.tones.agents[at], 0.6)) < 1.05, "{name}: a tint of {key}: {trail:?}");
+        }
+        // The halo and Antigravity share a hue only where the palette says so.
+        assert_eq!(under(name, FOCUS), palette.tones.accent, "{name}");
+    }
+    activate(find("marte").unwrap());
+    assert_eq!((agent_tone("codex"), agent_tone("openai"), agent_tone("nobody")), (tones().agents[1], tones().agents[1], tones().accent));
+    assert_eq!(identity_ink("claude"), identity("claude").color, "the frame is recoloured later, as everywhere");
+    activate(0);
+}
+
+/// A scene is painted with final colours: what is left of it at the end of the frame stays, and whatever was drawn over
+/// it is recoloured as always. The note lasts one frame.
+#[test]
+fn a_scene_keeps_its_own_colours_and_what_is_drawn_over_it_does_not() {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    activate(find("marte").unwrap());
+    let area = Rect::new(0, 0, 4, 1);
+    let mut buf = Buffer::empty(area);
+    // By chance the final colours of this scene are ones of the table.
+    let paint = |buf: &mut Buffer| for x in 0..4 {
+        buf[(x, 0)].fg = AMBER;
+        buf[(x, 0)].bg = CYAN;
+        keep(x, 0, Some(AMBER), Some(CYAN));
+    };
+    begin_frame(area);
+    paint(&mut buf);
+    buf[(1, 0)].fg = TEXT;
+    buf[(2, 0)].fg = TEXT;
+    buf[(2, 0)].bg = CANVAS;
+    assert_eq!([0, 1, 2].map(|x| kept(x, 0, &buf[(x, 0)])), [(true, true), (false, true), (false, false)]);
+    repaint(&mut buf, Rect::default());
+    assert_eq!((buf[(0, 0)].fg, buf[(0, 0)].bg), (AMBER, CYAN), "the scene");
+    assert_eq!((buf[(1, 0)].fg, buf[(1, 0)].bg), (tones().text, CYAN), "a word over it");
+    assert_eq!((buf[(2, 0)].fg, buf[(2, 0)].bg), (tones().text, tones().bg), "a window over it");
+    // The next frame knows nothing of it.
+    let mut next = Buffer::empty(area);
+    next[(0, 0)].fg = AMBER;
+    begin_frame(area);
+    repaint(&mut next, Rect::default());
+    assert_eq!(next[(0, 0)].fg, tones().warn);
+    activate(0);
+}
+
+/// An interface's own palette is worn only while the user has chosen none, and it is no choice.
+#[test]
+fn an_interface_brings_its_palette_until_the_user_chooses_a_theme() {
+    let dir = settings_root();
+    load_saved();
+    assert!(wear("nebulosa"));
+    assert_eq!(active_theme(), "nebulosa");
+    assert_eq!(super::super::settings::saved_theme(), None, "nothing is saved");
+    assert!(wear("marte"));
+    set_theme("alba").unwrap();
+    assert!(!wear("nebulosa"));
+    assert_eq!(active_theme(), "alba");
+    load_saved();
+    assert!(!wear("nebulosa") && active_theme() == "alba", "the next start keeps it too");
+    activate(0);
+    choose(false);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -399,7 +504,7 @@ fn set_theme_takes_a_name_however_it_is_written_applies_it_and_saves_it() {
     }
     // An unknown name changes nothing, on screen or in the file, and says which there are.
     set_theme("claro").unwrap();
-    assert_eq!(set_theme("rosa"), Err("No hay ningún tema «rosa». Temas: constelación, alto-contraste, claro.".to_owned()));
+    assert_eq!(set_theme("rosa"), Err("No hay ningún tema «rosa». Temas: constelación, alto-contraste, claro, nebulosa, medianoche, eclipse, aurora, marte, cobalto, selene, alba.".to_owned()));
     assert_eq!(active_theme(), "claro");
     assert_eq!(super::super::settings::saved_theme().as_deref(), Some("claro"));
     // The next start reads it back.

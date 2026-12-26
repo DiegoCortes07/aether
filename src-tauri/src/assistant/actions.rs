@@ -534,6 +534,16 @@ impl super::Assistant {
         check_spawn(raw, &*term, &self.known_projects(), &self.roots(), &self.launch_folders()).map(|(proposal, _, _)| proposal)
     }
 
+    /// The folder `raw` would start in and, when the user's yes would also save it (`folder_to_remember`), how it is
+    /// saved: the same guard as `check_launch`, with no token. `None` when the start would be refused.
+    pub(crate) fn launch_place(&self, raw: &RawProposal) -> Option<(String, Option<String>)> {
+        let term = self.terminals()?;
+        let roots = self.roots();
+        let (proposal, _, elsewhere) = check_spawn(raw, &*term, &self.known_projects(), &roots, &self.launch_folders()).ok()?;
+        let saved = elsewhere.then(|| folders::rememberable(&proposal.target_session, &roots).ok()).flatten();
+        Some((proposal.target_session, saved))
+    }
+
     /// An unpublished token is not a user rejection and must not add an audit row.
     pub(crate) fn withdraw_unshown_action(&self, token: &str) {
         self.actions.reject(token, None, crate::collector::now_ms());

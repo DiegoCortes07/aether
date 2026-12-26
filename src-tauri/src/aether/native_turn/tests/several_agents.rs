@@ -101,12 +101,27 @@ impl Drop for Case { fn drop(&mut self) { self.rig.aether().stop_all(); } }
 fn ordered_handoff_only_keeps_the_users_search_not_a_second_model_action() {
     for native in [false, true] {
         let c = Case::new(native, AutonomySettings::default());
+        let searches = Arc::new(Mutex::new(Vec::new()));
+        let observed = searches.clone();
+        *c.rig.aether().test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new(
+            "Exa", "Exa MCP", move |query, _| {
+                observed.lock().unwrap().push(query.to_owned());
+                Ok(crate::web_research::NativeAnswer {
+                    summary: "Información sintética del evento".into(),
+                    sources: vec![crate::web_research::Citation { title: "Fly Hackmas".into(), url: "https://fly.io/hackmas/".into() }],
+                    retrieved: "fixture".into(),
+                })
+            },
+        ));
         let message = |objective| ("message_agent", json!({"target":"t-gs1", "instruction":{"objective":objective}}));
         c.calls(vec![message("Explica el problema con la búsqueda"), message("Comunica otra vez el problema")]);
         let ask = c.say("Envíale el mensaje a Codex, luego investiga sobre https://fly.io/hackmas/");
         assert!(ask.contains("escribir en"), "{ask}");
         let reply = c.say("sí");
-        assert!(reply.contains("/provider") && !reply.contains("Comunica otra vez"), "{reply}");
+        assert!(reply.contains("Información sintética del evento") && !reply.contains("Comunica otra vez"), "{reply}");
+        assert_eq!(searches.lock().unwrap().len(), 1, "only the user-authorized search");
+        let query = &searches.lock().unwrap()[0];
+        assert!(query.contains("fly.io") && query.contains("hackmas") && !query.contains("Envíale el mensaje"), "{query}");
         assert_eq!(c.rig.host_log().len(), 2, "one guarded message and Enter");
         c.over();
     }

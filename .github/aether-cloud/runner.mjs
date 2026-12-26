@@ -144,6 +144,11 @@ function isAncestor(ancestor, descendant) {
 // Start from a correction if supplied: trying the original conflicting merge first
 // would reject every correction, even a descendant of all the requested commits.
 export function compose(input, contains, merge) {
+  // A workbench receipt belongs to the exact source SHA. Only fast-forward
+  // a single fresh reservation which already contains the whole pinned base.
+  const [source] = input.sources;
+  if (!input.revision && input.sources.length === 1 && /^aether\/night-[0-9a-f]{32}-[0-9a-f]{6}$/.test(source.branch)
+      && contains(input.base, source.sha)) return { head: source.sha };
   let head = input.revision || input.base;
   const parents = [{ branch: input.target, sha: input.base }, ...input.sources];
   for (const parent of parents) {

@@ -649,6 +649,44 @@ fn engine_feedback_observes_api_prose_without_relaying_it_and_closes_silent_tool
 }
 
 #[test]
+fn an_action_that_did_not_work_stays_among_what_is_left() {
+    let mut guards = super::Guardrails::default();
+    let launch = Call { tool: "start_agent".into(), args: json!({"program": "claude", "folder": "C:/repos/app", "task": "Mejora el menú"}) };
+    for (text, made) in [("refused: no se pudo", 0), ("failed: no pude abrir la terminal", 0), ("done: Claude Code · app", 1)] {
+        guards.record(&launch, text);
+        assert_eq!(guards.made.len(), made, "{text}");
+    }
+}
+
+#[test]
+fn the_chat_hears_that_the_model_gives_signs_and_not_the_steps_of_aether() {
+    use super::super::ConsoleMessage;
+    const SIGNS: usize = 40;
+    struct Thinking;
+    impl NativeRunner for Thinking {
+        fn run_native(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            let mut mcp = Mcp::open(&req.mcp_config);
+            mcp.names();
+            mcp.call("list_workspaces", json!({}));
+            std::thread::sleep(super::WATCH_EVERY * 4);
+            for _ in 0..SIGNS {
+                req.idle.pulse();
+                std::thread::sleep(super::WATCH_EVERY);
+            }
+            answer("Listo.")
+        }
+    }
+    let r = rig(true);
+    let events = r.aether.console_events();
+    r.aether.native_turn(&input("Mira mis espacios", ""), &Thinking).unwrap();
+    let events: Vec<_> = events.try_iter().collect();
+    let heard: Vec<usize> = events.iter().enumerate().filter(|(_, m)| matches!(m, ConsoleMessage::Heard(_))).map(|(i, _)| i).collect();
+    assert!((2..SIGNS).contains(&heard.len()), "now and then, not each one: {}", heard.len());
+    let answered = events.iter().position(|m| matches!(m, ConsoleMessage::ToolReturned { .. })).unwrap();
+    assert!(heard[0] > answered, "the list of tools and the answer to a call are not the model's");
+}
+
+#[test]
 fn engine_feedback_call_based_runners_show_the_effective_bound_even_on_a_continuation() {
     use super::super::{ConsoleMessage, EngineStep};
     for (max, limit) in [(NATIVE_MAX_TURNS, super::MAX_STEPS - 1), (2, 6)] {
@@ -993,6 +1031,56 @@ fn propose_tasks_publishes_the_clean_steps_and_the_answer_clears_them() {
     r.aether.native_turn(&input("haz dos cosas", ""), &fake).unwrap();
     assert!(r.aether.pending_tasks().is_empty());
     assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Tasks { tasks } if tasks == &["Leer las notas", "Resumirlas"])));
+}
+
+/// 2026-12-26: with one agent to launch the list was «Lanzar el agente» and «Avisar cuando termine», and nobody has to do either.
+#[test]
+fn a_list_of_nothing_left_to_do_is_no_plan_and_no_error() {
+    let r = rig(true);
+    let fake = Fake::new(|mcp, _, _| {
+        let (text, is_error) = mcp.call("propose_tasks", json!({"tasks": ["Esperar tu confirmación", "Avisarte cuando termine"]}));
+        assert!(!is_error && text.contains("nada que anotar"), "{text}");
+        answer("Hecho.")
+    });
+    r.aether.native_turn(&input("haz dos cosas", ""), &fake).unwrap();
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Tasks { .. })), "nothing was shown as work to do");
+}
+
+/// Written before the call, the list held the call itself, and it stayed as work to do until the end of the request.
+#[test]
+fn a_list_written_before_its_call_keeps_only_what_is_left_after_it() {
+    let r = rig(true);
+    add_root(&r);
+    let args = new_project(&r, "tienda");
+    let fake = Fake::new(move |mcp, cancel, _| {
+        let (text, is_error) = mcp.call("propose_tasks", json!({"tasks": ["Crear el proyecto tienda", "Esperar tu confirmación", "Escribir el README"]}));
+        assert!(!is_error && text.contains("(2)"), "{text}");
+        mcp.call("create_project", args.clone());
+        Err(wait_for_cancel(cancel))
+    });
+    assert_eq!(r.aether.native_turn(&input("crea el proyecto tienda y escribe su README", ""), &fake).unwrap(), card_question(&r));
+    assert_eq!(r.aether.pending_tasks(), ["Escribir el README"]);
+}
+
+/// A plan of three lost the step that asked, and with two it was no plan any more.
+#[test]
+fn the_chat_hears_which_step_asks_before_what_is_left() {
+    use super::super::ConsoleMessage;
+    let r = rig(true);
+    add_root(&r);
+    let events = r.aether.console_events();
+    let args = new_project(&r, "tienda");
+    let steps = ["Crear el proyecto tienda", "Escribir el README", "Configurar el linter"];
+    let fake = Fake::new(move |mcp, cancel, _| {
+        mcp.call("propose_tasks", json!({"tasks": steps}));
+        mcp.call("create_project", args.clone());
+        Err(wait_for_cancel(cancel))
+    });
+    r.aether.native_turn(&input("crea el proyecto tienda, escribe su README y configura el linter", ""), &fake).unwrap();
+    let events: Vec<_> = events.try_iter().collect();
+    let listed = |left: &[&str]| events.iter().position(|m| matches!(m, ConsoleMessage::Event(e) if matches!(&e.event, AetherEvent::Tasks { tasks } if tasks == left)));
+    let asked = events.iter().position(|m| matches!(m, ConsoleMessage::StepAttended(label) if label == steps[0]));
+    assert!(listed(&steps).is_some() && listed(&steps) < asked && asked < listed(&steps[1..]), "{:?} {asked:?} {:?}", listed(&steps), listed(&steps[1..]));
 }
 
 #[test]

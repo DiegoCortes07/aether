@@ -33,8 +33,8 @@ fn only_models_the_catalog_lists_are_ever_recommended() {
 #[test]
 fn each_program_gets_its_model_with_the_best_public_results_for_that_work() {
     let name = |p: &str, r: Role| advise(p, r, &[]).model.unwrap();
-    assert_eq!(name("claude", Role::Design), "claude-opus-5-5");
-    assert_eq!(name("claude", Role::Code(Kind::Frontend)), "claude-opus-5-5");
+    assert_eq!(name("claude", Role::Design), "claude-opus-5-6");
+    assert_eq!(name("claude", Role::Code(Kind::Frontend)), "claude-opus-5-6");
     assert_eq!(name("claude", Role::Explore), "claude-haiku-5-5", "the cheapest one that does it");
     assert_eq!(name("codex", Role::Code(Kind::Backend)), "gpt-6.2-astra");
     assert_eq!(name("codex", Role::Explore), "gpt-6-luna");
@@ -216,7 +216,7 @@ fn agy_gets_the_level_that_suits_the_work_and_stays_with_gemini() {
 fn every_suggestion_carries_a_short_reason_of_its_own() {
     use super::models::advise_with_quota;
     use crate::aether::quota::QuotaRemaining;
-    assert_eq!(advise("claude", Role::Design, &[]).why, "1.º en Epoch AI y 1.º en Arena Expert");
+    assert_eq!(advise("claude", Role::Design, &[]).why, "aún sin resultados públicos: se estima por Claude Opus 5.5");
     assert_eq!(advise("codex", Role::Explore, &[]).why, "8.º en Arena Agent, 0,05 US$ por tarea", "what a task costs is said where it decides");
     let pick = advise("gentle-shell", Role::Code(Kind::Backend), &[profile("opus-sonnet-deepseek")]);
     assert_eq!(pick.why, "trabajo normal: Opus diseña, Sonnet, Terra o DeepSeek programan");
@@ -355,7 +355,7 @@ fn the_advice_says_the_model_its_results_and_where_they_come_from() {
         model: Some(model.into()), profile: None, reason: format!("modelo {shown} ({model}): {why} ({sources}, 2026-12-15)"), why: why.into(), brief: brief.into(),
     };
     assert_eq!(advise("claude", Role::Design, &[]),
-        expected("claude-opus-5-5", "Claude Opus 5.5", "1.º en Epoch AI y 1.º en Arena Expert", "Arena y Epoch AI", "para diseño y arquitectura"));
+        expected("claude-opus-5-6", "Claude Opus 5.6", "aún sin resultados públicos: se estima por Claude Opus 5.5", "Arena y Epoch AI", "para diseño y arquitectura"));
     assert_eq!(advise("codex", Role::Code(Kind::Backend), &[]),
         expected("gpt-6.2-astra", "GPT-6.2-Astra", "2.º en Arena Agent y 2.º en Epoch AI", "Arena y Epoch AI", "para backend"));
     assert_eq!(advise("agy", Role::Docs, &[]),

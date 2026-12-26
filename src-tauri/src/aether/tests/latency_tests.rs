@@ -89,6 +89,30 @@ fn latency_stream_distinguishes_chunks_and_visible_events_with_reentrant_reads()
 }
 
 #[test]
+fn a_streamed_answer_gives_signs_and_an_empty_piece_is_none() {
+    struct Pieces;
+    impl Provider for Pieces {
+        fn name(&self) -> &'static str { "agy" }
+        fn model(&self) -> String { "fixture".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> { unreachable!() }
+        fn run_streaming(&self, prompt: &str, _: &AtomicBool, _: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+            delta("");
+            // The pieces of one moment say the same.
+            if prompt.contains("in pieces") { for piece in [r#"{"say":"#, r#""visible reply""#, "}"] { delta(piece); } }
+            Ok(ProviderReply { response: r#"{"say":"visible reply"}"#.into(), model: "fixture".into(), usage: None })
+        }
+    }
+    for (question, signs) in [("stream in pieces", 1), ("stream", 0)] {
+        let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+        let r = rig_with(Arc::new(Pieces), seq, none());
+        let events = r.aether.console_events();
+        r.aether.say(question).unwrap();
+        assert_eq!(events.try_iter().filter(|m| matches!(m, ConsoleMessage::Heard(_))).count(), signs, "{question}");
+    }
+}
+
+#[test]
 fn latency_fallback_labels_the_whole_chain_without_fabricating_chunks() {
     let p = Flaky::new(1, "network");
     let (r, _) = with_deepseek(&p, &[r#"{"say":"fallback answer"}"#], "deepseek");

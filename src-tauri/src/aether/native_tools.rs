@@ -158,7 +158,7 @@ fn rules_with(intro: &str) -> String {
             in_envelope = true;
             out.push_str(intro);
             out.push_str("- Every model turn costs time: call every read you already know you need in the same turn, in parallel, never one call per turn. When you have what you need, answer the user directly in the AETHER voice (no JSON).\n");
-            out.push_str("- Complete EVERY part of the user's request: a tool call, confirmation, or launch notice never finishes a request that still has pending questions, explanations, or authorized actions. Respect explicit order: when the user asks for an explanation or answer BEFORE an action or agent launch (for example «dime X, y luego crea un agente...»), write the complete answer to X before calling the action tool so the user sees it before any confirmation card. When an action comes first and more steps or questions remain, list them with propose_tasks and continue once the action resolves. Several agents («en los 3 proyectos»): one launch call each, all in the same reply. Launching an agent never finishes other questions or steps.\n");
+            out.push_str("- Complete EVERY part of the user's request: a tool call, confirmation, or launch notice never finishes a request that still has pending questions, explanations, or authorized actions. Respect explicit order: when the user asks for an explanation or answer BEFORE an action or agent launch (for example «dime X, y luego crea un agente...»), write the complete answer to X before calling the action tool so the user sees it before any confirmation card. When an action comes first and other parts of the request are left, list only those parts with propose_tasks and go on with them once the action resolves. Each step there is real work YOU still have to do, concrete (verb and object). It is never the call you are making, its confirmation or what is already done, nor waiting, watching or reporting back, nor what the agent you launch will do: that is its brief. With nothing else left, list nothing. Several agents («en los 3 proyectos»): one launch call each, all in the same reply. Launching an agent never finishes other questions or steps.\n");
             continue;
         }
         if in_envelope {
@@ -335,6 +335,9 @@ mod schema_tests {
         let tools = tools_for(false, "");
         let of = |name: &str| &tool(&tools, name)["inputSchema"];
         assert_eq!(of("git")["required"], json!(["folder", "args"]));
+        assert_eq!(of("project_process")["required"], json!(["folder", "command"]));
+        assert_eq!(tool(&tools, "project_process")["annotations"]["readOnlyHint"], false);
+        assert!(!tools_for(true, "").iter().any(|t| t["name"] == "project_process"));
         assert_eq!(of("git")["properties"]["args"]["items"]["type"], "string");
         assert_eq!(of("session_read")["required"], json!(["sessionId"]));
         assert_eq!(of("session_read")["properties"]["view"]["enum"], json!(["index", "text"]));

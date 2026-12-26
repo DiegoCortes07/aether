@@ -6,6 +6,17 @@ import os from "node:os";
 import path from "node:path";
 import { assertCandidate, compose, matrixEnvironment, parseDispatch, validateProfile, validateRefName } from "./runner.mjs";
 
+test("a single night delivery builds the actual source commit, not a new merge with an identical tree", () => {
+  const base = "a".repeat(40), head = "b".repeat(40);
+  const sources = [{ branch: `aether/night-${"1".repeat(32)}-111111`, sha: head }];
+  const input = { base, target: "develop", sources };
+  const contains = (ancestor, tip) => ancestor === base && tip === head;
+  const merge = () => ({ head: "synthetic" });
+  assert.deepEqual(compose(input, contains, merge), { head });
+  assert.deepEqual(compose(input, () => false, merge), { head: "synthetic" });
+  assert.deepEqual(compose({ ...input, sources: [{ branch: "ordinary", sha: head }] }, contains, merge), { head: "synthetic" });
+});
+
 const profile = {
   provider: "github-actions", repository: "DiegoCortes07/aether", control: "main",
   target: "develop", localPolicy: "git-only", main: "manual", fixer: "Dots",

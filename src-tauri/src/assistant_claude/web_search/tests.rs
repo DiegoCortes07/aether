@@ -68,6 +68,14 @@ fn web_research_claude_only_uses_structured_search_sources() {
 }
 
 #[test]
+fn web_research_claude_says_once_how_many_results_came_in() {
+    let (provider, _dir) = scripted(&events(), "");
+    let told = std::cell::RefCell::new(Vec::new());
+    provider.native_search().unwrap().execute_telling("clima de Marte", &AtomicBool::new(false), &|count| told.borrow_mut().push(count)).unwrap();
+    assert_eq!(told.into_inner(), [1]);
+}
+
+#[test]
 fn web_research_claude_keeps_the_verified_sources_when_prose_contains_a_link() {
     let mut stream = events();
     stream[4]["result"] = json!("https://invented.example");

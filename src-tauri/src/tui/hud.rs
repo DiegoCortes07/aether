@@ -310,7 +310,7 @@ pub(super) fn bar(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, 
 /// ruby under `CRITICAL_SHARE`; a DeepSeek balance is named only once it is spent. What does not fit goes in this order:
 /// the version, Engram's address, the quotas, the sentence, «en línea».
 pub(super) fn status_bar(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, chat: &Chat, width: usize) -> Line<'static> {
-    status_bar_with_edits(model, stats, memory, chat, false, width)
+    status_bar_with_edits(model, stats, memory, chat, false, None, width)
 }
 
 /// The pills of the modes in force, in the bar's order: PLAN or EDITA (plan mode wins), then the autonomy's profile.
@@ -362,8 +362,8 @@ fn named(model: Option<&HudModel>, memory: Option<&str>, chat: &Chat, edits: boo
     (named, observer_well, engram)
 }
 
-pub(super) fn status_bar_with_edits(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, chat: &Chat, edits: bool, width: usize) -> Line<'static> {
-    let (named, observer_well, engram) = named(model, memory, chat, edits);
+pub(super) fn status_bar_with_edits(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, chat: &Chat, edits: bool, process: Option<&str>, width: usize) -> Line<'static> {
+    let (mut named, observer_well, engram) = named(model, memory, chat, edits);
     let muted = Style::new().fg(theme::MUTED);
     let mut sentence = Vec::new();
     if stats.sessions > 0 {
@@ -394,6 +394,22 @@ pub(super) fn status_bar_with_edits(model: Option<&HudModel>, stats: Stats, memo
     .flatten()
     .collect();
     let online = observer_well && engram.is_none();
+    if let Some(process) = process {
+        let badge = Span::styled(format!("● {process}"), Style::new().fg(theme::AMBER));
+        let divider = theme::divider();
+        if named.iter().map(Span::width).sum::<usize>() + divider.width() + badge.width() <= width {
+            named.extend([divider, badge]);
+        } else {
+            // The final fitting rung may still overflow on narrow screens with warnings.
+            // Keep the live indicator in the visible part rather than beyond the right edge.
+            let compact = Span::styled("● proc", Style::new().fg(theme::AMBER));
+            if named[0].width() + divider.width() + compact.width() <= width {
+                named.splice(1..1, [divider, compact]);
+            } else {
+                named.insert(0, compact);
+            }
+        }
+    }
     // The row for one set of optional parts: what goes at the left and what is pushed to the right edge.
     let row = |version: bool, address: bool, shares: bool, counts: bool, reading: bool| {
         let mut left = named.clone();

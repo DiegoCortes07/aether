@@ -64,7 +64,7 @@ pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | ag
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. El chat guarda el historial localmente al cambiar de proveedor. /prompt guardar no guarda mensajes de API directa. local: un servidor en tu propio PC (Ollama), sin clave ni cobro; solo si lo eliges, nunca entra en auto ni en el respaldo. Elige su modelo con /model <nombre>. openrouter: API compatible con OpenAI, facturación en tu cuenta de OpenRouter (AETHER no estima el gasto); guarda tu clave con /key openrouter y elige el modelo con /model <proveedor/modelo>; solo si lo eliges, nunca entra en auto. groq, kimi, zai y gemini funcionan igual: /key groq, /key kimi (o moonshot), /key zai o /key gemini, y /model <nombre>.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 81] = [
+pub(crate) const COMMANDS: [Command; 83] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek|anthropic|openai|opencode-go", about: "guarda una API key con entrada oculta; sin motor, elige el proveedor en una lista", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -80,10 +80,10 @@ pub(crate) const COMMANDS: [Command; 81] = [
     Command { name: "open", usage: "/open <agente>", about: "abre la terminal de un agente", takes_args: true },
     Command { name: "mission", usage: "/mission <repo> <tarea>", about: "despacha una misión en un worktree aislado (pide confirmación)", takes_args: true },
     Command { name: "missions", usage: "/missions", about: "lista misiones, envíos y verificaciones", takes_args: false },
-    Command { name: "diff", usage: "/diff <misión>", about: "cambios, verificación o registro histórico", takes_args: true },
-    Command { name: "merge", usage: "/merge <misión>", about: "muestra una revisión independiente y pide confirmación para integrar, sin push", takes_args: true },
+    Command { name: "diff", usage: "/diff <misión>", about: "cambios, verificación o historial; admite encargo:F1@SHA", takes_args: true },
+    Command { name: "merge", usage: "/merge <misión>", about: "muestra la revisión y pide confirmación para integrar sin push; admite encargo:F1,F3", takes_args: true },
     Command { name: "resolve", usage: "/resolve <misión>", about: "resuelve conflictos en segundo plano (pide confirmación)", takes_args: true },
-    Command { name: "discard", usage: "/discard <misión>", about: "borra el worktree y la rama de una misión (pide confirmación)", takes_args: true },
+    Command { name: "discard", usage: "/discard <misión>", about: "borra el worktree y la rama de una misión (pide confirmación); admite encargo:F2", takes_args: true },
     Command { name: "recommend", usage: "/recommend <tarea>", about: "recomienda agente, modelo, esfuerzo y perfil para una tarea", takes_args: true },
     Command { name: "approve", usage: "/approve <agente>", about: "aprueba el permiso que pide un agente: pulsa Enter (pide confirmación)", takes_args: true },
     Command { name: "deny", usage: "/deny <agente>", about: "rechaza el permiso que pide un agente: pulsa Esc (pide confirmación)", takes_args: true },
@@ -138,7 +138,7 @@ pub(crate) const COMMANDS: [Command; 81] = [
     Command { name: "planet", usage: "/planet [corazón|nombre]", about: "enciende o apaga el corazón o el nombre del planeta (se guarda)", takes_args: true },
     Command { name: "prs", usage: "/prs", about: "PRs abiertos del proyecto con semáforo de CI: verde, rojo o pendiente (solo lectura)", takes_args: false },
     Command { name: "integrations", usage: "/integrations [show <ruta>|refresh <ruta>|cancel <ruta>]", about: "panel local de integraciones; refresh y cancel piden confirmación", takes_args: true },
-    Command { name: "interfaz", usage: "/interfaz [riel|clásica]", about: "cambia entre la interfaz clásica y Riel · Órbita (se guarda)", takes_args: true },
+    Command { name: "interfaz", usage: "/interfaz [riel|órbita|horizonte|colonia|clásica]", about: "cambia el diseño de la pantalla (se guarda)", takes_args: true },
     Command { name: "cuotas", usage: "/cuotas [agregar|quitar <nombre>]", about: "elige qué cuotas se muestran en pantalla (se guarda)", takes_args: true },
     Command { name: "integrador", usage: "/integrador", about: "muestra la fase y la salida enmascarada del integrador", takes_args: false },
     Command { name: "stop-integrator", usage: "/stop-integrator <misión|id>", about: "detiene el integrador (pide confirmación)", takes_args: true },
@@ -155,6 +155,8 @@ pub(crate) const COMMANDS: [Command; 81] = [
     // Last of their letters: `/a` and `/v` keep the completions they had.
     Command { name: ATTACH, usage: "/adjuntar [ruta]", about: "adjunta imágenes al mensaje: elige los archivos, o di la ruta de uno", takes_args: true },
     Command { name: "vision", usage: "/vision [auto|texto|off|<motor> [modelo]]", about: "quién lee las imágenes cuando el modelo no las ve (se guarda)", takes_args: true },
+    Command { name: "processes", usage: "/processes [id]", about: "procesos y salida; /procesos o «mata el servidor»", takes_args: true },
+    Command { name: "kill", usage: "/kill <id>", about: "detiene el proceso y sus hijos (/processes para ver sus ids)", takes_args: true },
     Command { name: "clear", usage: "/clear", about: "limpia el chat y oculta el radar", takes_args: false },
 ];
 
@@ -315,8 +317,8 @@ impl Preview {
             }
             "interfaz" => {
                 let current = super::interface::current();
-                for (word, which) in [("riel", super::interface::Interface::Rail), ("clásica", super::interface::Interface::Classic)] {
-                    add(word.to_owned(), if which == current { "en uso" } else { "cambia a esta" }.to_owned());
+                for which in super::interface::Interface::ALL {
+                    add(which.name().to_owned(), if which == current { "en uso" } else { "cambia a esta" }.to_owned());
                 }
             }
             "cuotas" => {

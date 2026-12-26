@@ -1,6 +1,6 @@
 # Handoff de misión: lo que recibe el agente
 
-El handoff es el documento que recibe la misión mediante `Lee primero el handoff: <path>`. Resume qué se busca y por qué, reúne contexto útil y conserva las condiciones del usuario. Léelo en la tarjeta antes de confirmar: ni el handoff ni el cierre genérico amplían permisos.
+El handoff es el documento que recibe la misión mediante `Lee primero el handoff: <path>`. Resume qué se busca y por qué, reúne contexto útil y conserva las condiciones del usuario. La [pantalla de inicio](launch-picker.md) dice para qué es el agente; el documento completo se lee con **h** en el radar una vez lanzado, o en la tarjeta cuando aparece una. Ni el handoff ni el cierre genérico amplían permisos.
 
 Código: [construcción del handoff](../src-tauri/src/aether/edit/handoff.rs) y [relaciones de agentes](../src-tauri/src/aether/dispatch/related.rs). Para iniciar y revisar misiones, consulta [despacho](aether-dispatch.md); para delegación desde edición, [autonomía](aether-autonomy.md).
 
@@ -8,7 +8,7 @@ Código: [construcción del handoff](../src-tauri/src/aether/edit/handoff.rs) y 
 
 1. Describe el resultado y el motivo; proporciona contexto que ayude al agente a encontrar decisiones o archivos pertinentes.
 2. Expresa límites del usuario en `constraints`. Añade un `format`, `plan` o `acceptance` únicamente si el usuario indicó formato, pasos o criterios.
-3. Revisa misión, carpeta, rama/base, tarea y handoff en la tarjeta antes de iniciar. La confirmación no da permisos que el usuario no otorgó.
+3. Revisa tarea, carpeta, rama/base y riesgos en la pantalla de inicio antes de pulsar Enter. Elegir ahí no da permisos que el usuario no otorgó.
 4. Cuando el agente termine, contrasta el resultado con la petición y los criterios. Un plan o una declaración del agente no equivale a verificación.
 
 ## Campos del documento
@@ -35,7 +35,7 @@ Los campos vacíos se omiten; `objective` es el único requerido. El handoff abr
 
 AETHER detecta pasos en la petición original (listas numeradas o frases como «paso a paso», «en este orden», «primero … luego … por último» y equivalentes en inglés). Si los encuentra, el handoff indica que el plan refleja esos pasos leídos; no convierte una idea del modelo en instrucción del usuario. La detección se basa en palabras y puede equivocarse: lee `user_request` para resolver ambigüedad.
 
-Cuando se nombra otro agente, solo `related_agents` se contrasta con los registros y se enseña en la tarjeta. AETHER comprueba que puede identificarlo, no valida la afirmación de solapamiento. Una misión de comparación mantiene las tareas independientes: el handoff compartido describe la base común, no revela la carpeta o rama privada de la candidata hermana.
+Cuando se nombra otro agente, solo `related_agents` se contrasta con los registros y se enseña en la pantalla de inicio, o en la tarjeta si aparece. AETHER comprueba que puede identificarlo, no valida la afirmación de solapamiento. Una misión de comparación mantiene las tareas independientes: el handoff compartido describe la base común, no revela la carpeta o rama privada de la candidata hermana.
 
 ## Ejemplos de handoff
 
@@ -200,14 +200,14 @@ añade exportar a CSV en el listado de informes; ojo que informes-filtros está 
 
 ## Instrucciones que recibe el modelo
 
-La instrucción de despacho pide que el handoff diga qué resultado se busca, por qué y qué contexto ayuda, sin inventar métodos. Solo agrega `constraints`, `format`, `plan` o `acceptance` cuando el usuario los solicitó. Si el usuario menciona un agente relacionado, colócalo en `related_agents` con una relación concreta; un ejemplo o supuesto no es requisito. La tarjeta muestra tarea, resumen, agentes relacionados y documento antes de autorizar.
+La instrucción de despacho pide que el handoff diga qué resultado se busca, por qué y qué contexto ayuda, sin inventar métodos. Solo agrega `constraints`, `format`, `plan` o `acceptance` cuando el usuario los solicitó. Si el usuario menciona un agente relacionado, colócalo en `related_agents` con una relación concreta; un ejemplo o supuesto no es requisito. La pantalla de inicio muestra la tarea y los agentes relacionados; la tarjeta, cuando aparece, también el documento.
 
 El handoff incluye la ruta como texto para que la misión lo lea al comenzar. El contenido enviado a `dispatch_mission` debe incluir el objeto `handoff` con `objective`; `context` y `related_agents` son opcionales. Si falta `objective` y no hay tarea directa, AETHER lo rechaza y explica qué completar. Una estructura desconocida también se rechaza: vuelve a enviar campos con los nombres admitidos en lugar de insistir con otro formato.
 
 ## Límites y recuperación
 
 - Los seis campos históricos aún se pueden enviar, pero no necesitas rellenarlos por sistema. Los nombres que AETHER no reconoce se ignoran; una forma irreconocible del objeto no se interpreta como instrucciones.
-- AETHER comprueba si puede identificar al agente relacionado, no si el solapamiento descrito es cierto. Confirma nombres y motivo en la tarjeta.
+- AETHER comprueba si puede identificar al agente relacionado, no si el solapamiento descrito es cierto. Confirma nombres y motivo en la pantalla de inicio.
 - `project` utiliza los datos que ya posee la misión; no ejecuta Git ni abre el repositorio para probar lo que se afirma en `context`.
 - El detector de pasos interpreta marcadores conocidos, no la intención. Puede pasar por alto pasos unidos de otra forma o tomar una narración con «luego» por secuencia; contrasta siempre `user_request`.
 - Si falta `acceptance`, la revisión de integración usa el objetivo de la misión como criterio base. Si existe, revisa que refleje criterios del usuario.

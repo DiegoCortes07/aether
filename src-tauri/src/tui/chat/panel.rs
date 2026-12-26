@@ -97,6 +97,7 @@ mod pick;
 mod mcp;
 mod pipelines;
 mod prompt;
+mod running;
 mod voice;
 #[cfg(test)]
 mod autonomy_tests;
@@ -136,6 +137,8 @@ pub(in crate::tui) const QUIT_WAIT: Duration = Duration::from_secs(2);
 const BUSY_NOTE: &str = "AETHER sigue con el turno anterior: espera o pulsa Ctrl+X para cancelarlo";
 const CANCELLING_NOTE: &str = "cancelando…";
 const QUESTION_CANCELLED_NOTE: &str = "confirmación cancelada";
+/// Esc on the launch screen, also while its choice was being prepared.
+const LAUNCH_CANCELLED: &str = "Inicio cancelado. No hice nada.";
 /// The one note of the first run (aether-install-setup S4): no engine is ready yet.
 const FIRST_RUN_SETUP: &str = "Aún no hay ningún proveedor listo. Escribe /setup para ver cómo configurarlo, o ejecuta `aether setup` en una terminal.";
 const LOGIN_USAGE: &str = "Uso: /login openai (te dice cómo iniciar sesión en Codex)";
@@ -240,6 +243,12 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
         self.say_with_origin(text, session, prompt_save)
     }
     fn cancel(&self);
+    /// A directly typed, local process-control request. `None` means ordinary chat should continue.
+    fn process_control(&self, _text: &str) -> Option<String> { None }
+    /// A compact local-only status for supervised processes that are still alive.
+    fn process_indicator(&self) -> Option<String> { None }
+    /// Explicit application shutdown; ordinary conversation changes must not stop these processes.
+    fn shutdown_processes(&self) {}
     fn live_memory(&self) -> Option<Arc<crate::persistence::Memory>> { None }
     fn live_roots(&self) -> Vec<String> { Vec::new() }
     /// Trusted run-local worktree/source pairs; empty for engines without mission metadata.
@@ -284,6 +293,9 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
             None => self.choose_launch_model(id, model),
         }
     }
+    /// Starts the launch `id` the user just chose on its screen, which said the risks `accepted`: that choice was the
+    /// confirmation. One whole turn; `session` as in `say`.
+    fn launch_chosen(&self, _id: &str, _accepted: &[String], _session: Option<&str>) -> Result<(), String> { Err(NO_DIRECT.into()) }
     fn cancel_launch_selection(&self, _id: &str) -> bool { false }
     /// The picker of selection `id` is on screen: keeps the request waiting for the user's choice.
     fn hold_launch_selection(&self, _id: &str) {}
@@ -374,6 +386,9 @@ impl Engine for aether::Aether {
     fn cancel(&self) {
         let _ = self.cancel_turn();
     }
+    fn process_control(&self, text: &str) -> Option<String> { aether::Aether::process_control(self, text) }
+    fn process_indicator(&self) -> Option<String> { aether::Aether::process_indicator(self) }
+    fn shutdown_processes(&self) { aether::Aether::shutdown_processes(self); }
     fn mission_project_groups(&self) -> Vec<(String, String)> {
         aether::Aether::mission_project_groups(self)
     }
@@ -411,6 +426,9 @@ impl Engine for aether::Aether {
         aether::Aether::choose_launch_for(self, id, program, model, effort, profile)
     }
     fn choose_launch(&self, id: &str, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<aether::ChosenLaunch, String> { aether::Aether::choose_launch(self, id, model, effort, profile) }
+    fn launch_chosen(&self, id: &str, accepted: &[String], session: Option<&str>) -> Result<(), String> {
+        aether::Aether::launch_chosen(self, id, accepted, session).map(drop).map_err(|e| e.message)
+    }
     fn cancel_launch_selection(&self, id: &str) -> bool { aether::Aether::cancel_launch_selection(self, id) }
     fn hold_launch_selection(&self, id: &str) { aether::Aether::hold_launch_selection(self, id) }
     fn set_plan_mode(&self, on: bool) {
@@ -527,8 +545,17 @@ struct Finished {
     request: Option<Request>,
     note: Option<String>,
     effect: Option<Effect>,
-    /// What the user just chose in the launch picker, shown in the conversation as its «Elección de inicio» card.
-    chosen: Option<aether::ChosenLaunch>,
+    /// What the user just chose in the launch picker, shown in the conversation as its «Elección de inicio» card, and the
+    /// launch it is of, which then starts by itself.
+    chosen: Option<(aether::ChosenLaunch, Picked)>,
+}
+
+/// A launch chosen on its screen and not started yet: its id and the risks that screen said; `None` when it had no room for
+/// everything that launching settles.
+#[derive(Debug)]
+struct Picked {
+    id: String,
+    accepted: Option<Vec<String>>,
 }
 
 /// The view before the first draw tells the real one.
@@ -560,12 +587,21 @@ pub(in crate::tui) struct Activity {
     pub(in crate::tui) secs: u64,
     /// Cancellation was requested and the turn has not ended yet.
     pub(in crate::tui) cancelling: bool,
-    /// What is happening during a long wait, never the provider's internal reasoning.
+    /// Who works during a long wait of a turn that says nothing of its steps, never the provider's internal reasoning.
     pub(in crate::tui) progress: Option<String>,
 }
 
-fn long_wait_progress(elapsed: Duration, engine: Option<&str>, step: Option<&str>) -> Option<String> {
-    (elapsed >= Duration::from_secs(15)).then(|| format!("{} · {}", engine.unwrap_or("Aether"), step.unwrap_or("esperando respuesta")))
+/// The wait of a running turn for its model: who it is, how long ago it was asked and, once it gave a sign of working on
+/// it, how long ago the last one was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Wait {
+    pub(super) model: Option<String>,
+    pub(super) asked: Duration,
+    pub(super) heard: Option<Duration>,
+}
+
+fn long_wait_progress(elapsed: Duration, engine: Option<&str>) -> Option<String> {
+    (elapsed >= Duration::from_secs(15)).then(|| format!("{} · esperando respuesta", engine.unwrap_or("Aether")))
 }
 
 /// A message Enter queued while a turn ran (S14): the text as it will be sent and the radar row it was typed under.
@@ -618,8 +654,6 @@ impl Waiting {
 }
 
 struct Turn {
-    /// Entries predating this worker are not part of its live tool trail.
-    log_start: usize,
     step: Option<aether::EngineStep>,
     /// Display only: the provider's stream or an actual tool result may
     /// arrive without a new global state event.
@@ -630,6 +664,8 @@ struct Turn {
     stop_reason: Option<aether::TurnStopReason>,
     /// It sends a message `/retry` would send again: not a command's job nor the answer to a question.
     resendable: bool,
+    /// It only prepares the launch chosen on its screen, which stays open until it ends (`choosing_launch`).
+    choosing: bool,
     handle: JoinHandle<()>,
     /// When Enter started it: the clock of the live row.
     started: Instant,
@@ -637,6 +673,13 @@ struct Turn {
     /// provider picked meanwhile is for the next turn and never relabels this one. A fallback hop puts the engine that
     /// answered here.
     engine_label: Option<String>,
+    /// Its model, as a person knows it.
+    model: Option<String>,
+    /// Since when the turn waits for that model: its first step, or the last result it was given. `None` before, and once
+    /// AETHER has the answer.
+    asked: Option<Instant>,
+    /// The last sign the model gave (`ConsoleMessage::Heard`).
+    heard: Option<Instant>,
     done: Receiver<Result<Finished, String>>,
     /// The result once read (`Some(None)`: the thread died without one); read before the events are drained.
     result: Option<Option<Result<Finished, String>>>,
@@ -656,13 +699,13 @@ pub(in crate::tui) struct Panel {
     pub(in crate::tui) live_test: super::super::live_test_view::Viewer,
     /// The whole conversation as drawn at one width (`rendered_rows`), and where the buttons of its open selector
     /// (`buttons`) and its newest entries (`newest`) are in it; laid out again only when the log or the width changed.
-    rendered: RefCell<Option<(usize, Rc<Vec<Line<'static>>>, super::Noted)>>,
+    /// The rows of the conversation, for the width and the design they were laid out for.
+    rendered: RefCell<Option<((usize, Option<crate::tui::interface::Interface>), Rc<Vec<Line<'static>>>, super::Noted)>>,
     selection_held: Cell<bool>,
     host: Option<assistant::HostObservation>,
     live_hidden: Option<crate::persistence::Hidden>,
     engine: Option<Arc<dyn Engine>>,
     events: Option<ReadEvent>,
-    tool_started: Option<(String, Instant)>,
     turn: Option<Turn>,
     state: &'static str,
     memory_state: &'static str,
@@ -723,9 +766,13 @@ pub(in crate::tui) struct Panel {
     waiting: Option<Waiting>,
     /// Last visible counters, not part of the conversation's layout cache.
     pub(in crate::tui) computer_tick: Cell<Option<aether::computer::Indicator>>,
+    /// The user's task on the desktop, as of the last `poll`: its rows are drawn again when it changes and not before.
+    desktop: Option<aether::pilot::Progress>,
     scoped_approval: Option<String>,
-    /// The tool the running turn uses now and what it acts on (`AetherEvent::ToolStart`, S14), until its `Tool` arrives.
-    using: Option<(String, String)>,
+    /// The launch the user just chose on its screen, from the end of its choice to its start (`sync_launch_approval`).
+    picked: Option<Picked>,
+    /// What the running turn is at: its calls until their results arrive (S14) and the parts of a long action.
+    running: running::Running,
     /// Plan mode (S14), as this panel told the engine: for this run only, never saved.
     plan: bool,
     edits: bool,
@@ -867,7 +914,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -931,6 +978,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn run_command_scoped(&mut self, text: &str, session: Option<&str>) {
         let text = text.trim();
         let (word, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        if matches!(word.to_ascii_lowercase().as_str(), "processes" | "procesos" | "kill") {
+            if !self.control_process(&format!("/{text}")) { self.tell(NO_SESSION.into()); }
+            return;
+        }
         // Another command withdraws a preset that waits for its «sí»; `/autonomy` itself decides what to do with it.
         if word != "autonomy" { self.autonomy_pending = None; }
         match word {
@@ -1284,6 +1335,18 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.scroll.set(0);
     }
 
+    /// Local command output is scrollable and is not a user/assistant message, even during another turn.
+    fn control_process(&mut self, text: &str) -> bool {
+        let Some(result) = self.engine.as_ref().and_then(|engine| engine.process_control(text)) else { return false };
+        if result.contains('\n') || result.chars().count() > 42 {
+            let body = result.strip_prefix("Procesos del chat:\n").unwrap_or(&result);
+            self.print(("Procesos del chat".into(), body.to_owned()));
+        } else {
+            self.tell(result);
+        }
+        true
+    }
+
     /// Puts a structured cosmic usage card at the bottom of the log, and the view with it.
     fn print_usage(&mut self, card: super::UsageCard) {
         self.log.push(Entry::Usage(card));
@@ -1493,17 +1556,19 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.note = None;
         self.state = state;
         self.origins.reset_turn();
-        (self.frame, self.cancelling, self.using, self.tool_started) = (0, false, None, None);
+        (self.frame, self.cancelling, self.running) = (0, false, Default::default());
         // A new turn: the options the last answer left no longer wait (chat-decision-selector S2d). A message that
         // chose one lights its button right after (`send_now`).
         self.log.close_options(None);
         // ...nor do the replies it suggested (chat-suggested-replies): the user already said something.
         self.log.close_suggestions();
+        self.log.follow_turn(true);
         self.rendered.take();
         self.scroll.set(0);
         self.turn = Some(Turn {
-            log_start: self.log.pushed(), step: None, phase: "pensando", dispatch_refusal: None, stop_reason: None,
-            resendable: false, handle, started: Instant::now(), engine_label: self.view_cache.label.clone(), done, result: None,
+            step: None, phase: "pensando", dispatch_refusal: None, stop_reason: None,
+            resendable: false, choosing: false, handle, started: Instant::now(), engine_label: self.view_cache.label.clone(), done, result: None,
+            model: self.view_cache.eyes.as_ref().map(|eyes| eyes.model.clone()), asked: None, heard: None,
             voice: false, call: RefCell::new(None),
         });
         true
@@ -1875,26 +1940,62 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// The choice made in the launch picker: the model alone or, with `rest`, the effort and the profile chosen beside
     /// it (a Gentle Shell launch; an empty one is "none"). `program`: the agent of the tab it was made on, when the
-    /// choice has agent tabs.
-    pub(in crate::tui) fn choose_launch(&mut self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>) {
-        if self.turn.is_some() { return; }
+    /// choice has agent tabs. `accepted`: the risks of the task the picker showed, `None` when it could not say everything
+    /// that launching settles (`Picker::launch_accepts`). The choice is the whole confirmation: once it is prepared,
+    /// `sync_launch_approval` starts the agent, or asks for what the picker left unsaid.
+    pub(in crate::tui) fn choose_launch(&mut self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>, accepted: Option<&[String]>) {
+        if self.turn.is_some() || self.picked.is_some() { return; }
         let Some(engine) = self.engine.clone() else { return };
         let (id, program, model) = (id.to_owned(), program.map(str::to_owned), model.to_owned());
         let rest = rest.map(|(effort, profile)| (effort.to_owned(), profile.to_owned()));
-        self.start(engine, STATE_HEARD, move |engine| {
+        let accepted = accepted.map(<[String]>::to_vec);
+        let started = self.start(engine, STATE_HEARD, move |engine| {
             let chosen = engine.choose_launch_for(&id, program.as_deref(), &model, rest.as_ref().map(|(e, p)| (e.as_str(), p.as_str())));
             // The choice is shown in the conversation as its «Elección de inicio» card; a refusal stays a note.
             Ok(match chosen {
-                Ok(chosen) => Finished { chosen: Some(chosen), ..Finished::default() },
+                Ok(chosen) => Finished { chosen: Some((chosen, Picked { id, accepted })), ..Finished::default() },
                 Err(why) => Finished { note: Some(why), ..Finished::default() },
             })
         });
+        if let Some(turn) = self.turn.as_mut().filter(|_| started) { turn.choosing = true; }
     }
+
+    /// The launch chosen in the picker is being prepared: until it is, the picker keeps its place and its Esc.
+    pub(in crate::tui) fn choosing_launch(&self) -> bool { self.picked.is_some() || self.turn.as_ref().is_some_and(|turn| turn.choosing) }
 
     pub(in crate::tui) fn cancel_launch_selection(&mut self, id: &str) {
         if self.engine.as_ref().is_some_and(|e| e.cancel_launch_selection(id)) {
-            self.tell("Inicio cancelado. No hice nada.".into());
+            self.picked = None;
+            self.tell(LAUNCH_CANCELLED.into());
         }
+    }
+
+    /// The choice was prepared: it goes in the conversation, and its turn's end starts it. Withdrawn with Esc meanwhile,
+    /// there is no launch left to show, and the note says so.
+    fn launch_was_chosen(&mut self, chosen: aether::ChosenLaunch, picked: Picked) -> Option<String> {
+        let approval = self.engine.as_ref().and_then(|e| e.launch_approval()).filter(|approval| approval.id == picked.id);
+        let Some(approval) = approval else { return Some(LAUNCH_CANCELLED.to_owned()) };
+        if let Some(asked) = approval.superseded_choice() { self.drop_answered_choice(asked); }
+        self.log.push(Entry::Choice(chosen));
+        self.picked = Some(picked);
+        None
+    }
+
+    /// Takes off the conversation the words that only asked for the choice just made: the last answer, or its end when it
+    /// says something else first. What only introduced them («Siguiente encargo (2 de 3), «menú»:») goes too.
+    fn drop_answered_choice(&mut self, asked: &str) {
+        let last = self.log.entries.len().saturating_sub(1);
+        let Some(Entry::Aether { text, is_final: true }) = self.log.entries.back_mut() else { return };
+        let Some(rest) = text.trim_end().strip_suffix(asked.trim()).map(str::trim_end) else { return };
+        let rest = if rest.ends_with(':') { rest.rfind("\n\n").map_or("", |at| rest[..at].trim_end()) } else { rest }.to_owned();
+        if !rest.is_empty() {
+            *text = rest;
+            return;
+        }
+        self.log.details.entry_shift(last, false);
+        self.log.entries.pop_back();
+        self.log.details.replies.pop_back();
+        self.log.details.focus = None;
     }
 
     /// Whether a key can be saved here: there is a chat with its database (for the audit row) and a store.
@@ -2002,7 +2103,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -2056,7 +2157,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if !(self.busy() || self.asking) { return 0; }
         // The figure already shows a live constellation for untouched tasks,
         // including queued follow-ups. Replace it only once there is activity.
-        self.log.progress_plan().filter(|plan| !figure || !plan.unstarted())
+        self.log.progress_plan().filter(|plan| plan.shown() && (!figure || !plan.unstarted()))
             .map_or(0, |plan| plan.steps_len().min(3).saturating_add(1))
     }
 
@@ -2125,28 +2226,34 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let secs = (self.frame as u64).saturating_mul(FRAME.as_millis() as u64) / 1000;
         let state = if turn.step.is_none() { self.state }
             else if self.asking { "esperando" }
-            else if self.using.is_some() {
-                if self.tool_secs() >= 2 { "resultado" } else { "herramienta" }
+            else if let Some(call) = self.running.calls.last() {
+                if call.secs() >= 2 { "resultado" } else { "herramienta" }
             } else { turn.phase };
         // The running turn's own engine; the header's (the next turn's) only for a turn started with none known.
         let engine = turn.engine_label.as_deref().or(self.view_cache.label.as_deref());
-        let progress = if self.cancelling || matches!(state, "hablando" | "esperando" | "peligro") { None }
-        else if turn.step.is_some() && turn.started.elapsed() >= Duration::from_secs(15) {
-            Some(engine.unwrap_or("Aether").to_owned())
-        } else {
-            long_wait_progress(turn.started.elapsed(), engine,
-                self.using.as_ref().map(|(tool, _)| tool.as_str()))
-        };
+        // Once the turn says its steps, a row of its own says what is in course or whom it waits for (`process::now`).
+        let said = turn.step.is_some() || !self.running.is_empty();
+        let progress = if said || self.cancelling || matches!(state, "hablando" | "esperando" | "peligro") { None }
+        else { long_wait_progress(turn.started.elapsed(), engine) };
         Some(Activity { step: turn.step, state, frame: self.frame, secs, cancelling: self.cancelling, progress })
     }
 
-    pub(super) fn live_entries(&self) -> impl Iterator<Item = &Entry> {
-        let count = self.turn.as_ref().map_or(0, |turn| self.log.pushed().saturating_sub(turn.log_start));
-        self.log.entries.iter().rev().take(count).take_while(|e| !matches!(e, Entry::User(_)))
+    /// What the running turn is at; `None` at rest.
+    pub(super) fn running(&self) -> Option<&running::Running> { self.turn.as_ref().map(|_| &self.running) }
+
+    /// How the wait for the model goes; `None` while the turn is at anything else.
+    pub(super) fn wait(&self) -> Option<Wait> {
+        let turn = self.turn.as_ref().filter(|turn| turn.step.is_some() && matches!(turn.phase, "pensando" | "hablando"))?;
+        let asked = turn.asked.filter(|_| self.running.is_empty() && !self.asking && !self.cancelling)?;
+        // What it said before it was asked again is of another wait.
+        let heard = turn.heard.filter(|at| *at >= asked).map(|at| at.elapsed());
+        Some(Wait { model: turn.model.clone(), asked: asked.elapsed(), heard })
     }
 
-    pub(super) fn tool_secs(&self) -> u64 {
-        self.tool_started.as_ref().map_or(0, |(_, at)| at.elapsed().as_secs())
+    #[cfg(test)]
+    pub(in crate::tui) fn with_model(mut self, model: &str) -> Self {
+        if let Some(turn) = &mut self.turn { turn.model = Some(model.to_owned()); }
+        self
     }
 
     pub(super) fn waiting_step(&self) -> Option<aether::EngineStep> {
@@ -2159,11 +2266,34 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.waiting.filter(|_| self.asking && self.turn.is_none())
     }
 
-    /// The tool the running turn uses now and what it acts on (S14), as the engine announced them; `None` at rest and
+    /// The user's task on the desktop while it lasts (`aether::pilot`), whether or not a turn runs.
+    pub(in crate::tui) fn desktop(&self) -> Option<&aether::pilot::Progress> {
+        self.desktop.as_ref()
+    }
+
+    /// The same, for the preview scenes (a real panel reads it in `poll`).
+    #[cfg(test)]
+    pub(in crate::tui) fn with_desktop(mut self, task: aether::pilot::Progress) -> Self {
+        self.desktop = Some(task);
+        self
+    }
+
+    /// Reads that task and, for each one that ended, puts its line in the log. Whether the log changed and whether only
+    /// what is drawn around it did.
+    fn poll_desktop(&mut self) -> (bool, bool) {
+        let Some(backend) = &self._backend else { return (false, false) };
+        let (task, over) = (backend.aether.pilot_progress(), backend.aether.pilot_take_over());
+        for task in &over { self.log.push_background(Entry::Notice(super::process::desktop_over(task))); }
+        let moved = self.desktop != task;
+        self.desktop = task;
+        (!over.is_empty(), moved)
+    }
+
+    /// The newest tool the running turn uses and what it acts on (S14), as the engine announced them; `None` at rest and
     /// between tools.
+    #[cfg(test)]
     pub(in crate::tui) fn using(&self) -> Option<(&str, &str)> {
-        self.turn.as_ref()?;
-        self.using.as_ref().map(|(tool, summary)| (tool.as_str(), summary.as_str()))
+        self.running()?.calls.last().map(|call| (call.tool.as_str(), call.hint.as_str()))
     }
 
     pub(super) fn dispatch_refusal(&self) -> Option<&'static str> {
@@ -2247,12 +2377,14 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Shared bounded layout for logical selection; no layout work on unchanged redraws.
     pub(in crate::tui) fn rendered_rows(&self) -> Rc<Vec<Line<'static>>> {
         let width = self.view.get().0;
+        // Another design dresses the same conversation in other rows.
+        let of = (width, crate::tui::interface::design());
         let mut cache = self.rendered.borrow_mut();
-        if cache.as_ref().is_none_or(|(w, ..)| *w != width) {
+        if cache.as_ref().is_none_or(|(drawn, ..)| *drawn != of) {
             #[cfg(test)]
             super::super::perf::layout_panel_miss(cache.is_some());
             let (rows, noted) = super::laid_out(&self.log, width);
-            *cache = Some((width, Rc::new(rows), noted));
+            *cache = Some((of, Rc::new(rows), noted));
         }
         Rc::clone(&cache.as_ref().unwrap().1)
     }
@@ -2405,6 +2537,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if text.is_empty() {
             return Submit::Empty;
         }
+        // Only a direct keyboard line controls processes: do this before question handling and queueing,
+        // but never reinterpret an attachment or spoken message as a command.
+        if !voice && images.is_empty() && self.control_process(text) {
+            if let Some(origin) = prompt_save { let _ = origin.set(false); }
+            return Submit::Sent;
+        }
         // The line that answers a `/autonomy preset` confirmation is never a message: it applies or cancels, and ends there.
         if self.autonomy_pending.is_some() {
             // A spoken line never answers it: the preset changes what AETHER may do alone, so it is the keyboard's.
@@ -2421,7 +2559,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     self.asking = false;
                     self.question = None;
                     self.scoped_approval = None;
-                    self.note = Some("Elegiré el modelo antes de volver a mostrar la confirmación completa.".into());
+                    self.note = Some("Elige otra vez en la pantalla de inicio.".into());
                     return Submit::Sent;
                 }
             }
@@ -2567,13 +2705,20 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Queued messages and work running alongside a Git job remain independent.
     pub(in crate::tui) fn header_tasks(&self, pinned: bool) -> Vec<String> {
         let queue = self.queue.iter().map(|q| q.text.clone());
-        if pinned && self.integration_progress.is_none() { return queue.collect(); }
+        // While AETHER is at them, a step or two are no plan: its live rows say what it does. Behind a question they are
+        // what comes after the answer.
+        let at_them = self.busy() && self.pending_tasks.len() < super::constellation::plan::MIN_STEPS;
+        if at_them || (pinned && self.integration_progress.is_none()) { return queue.collect(); }
         self.pending_tasks.iter().map(|s| super::constellation::plan::display_task(s)).chain(queue).collect()
     }
 
     /// How many messages wait in the queue (S14).
     pub(in crate::tui) fn queue_len(&self) -> usize {
         self.queue.len()
+    }
+
+    pub(in crate::tui) fn process_indicator(&self) -> Option<String> {
+        self.engine.as_ref().and_then(|engine| engine.process_indicator())
     }
 
     /// A root session declared its task done (`finished`): a card of its own at the bottom of the conversation, and the view
@@ -2702,25 +2847,29 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         choices.into_iter().enumerate().map(|(button, choice)| shown.iter().any(|(seen, _)| *seen == button).then_some(choice)).collect()
     }
 
+    /// What follows a launch whose agent, model and effort are settled. Chosen on the launch screen, it starts now, with no
+    /// question in the chat: that choice was the confirmation (`Engine::launch_chosen`). Anything the screen did not settle
+    /// (`Approval::settled_by`), or a choice typed in the chat, is asked with its card.
     fn sync_launch_approval(&mut self) -> bool {
         let approval = self.engine.as_ref().and_then(|e| e.launch_approval());
         if let Some(approval) = approval {
-            // Publish a new card only once the choice worker has joined and the picker can close.
+            // Nothing starts and no card is published until the choice worker has joined and the picker can close.
             if self.busy() || self.scoped_approval.as_ref() == Some(&approval.id) { return false; }
+            let settled = self.picked.take().and_then(|picked| Some((picked.id, picked.accepted?)));
+            if let Some((id, accepted)) = settled.filter(|(id, accepted)| approval.settled_by(id, accepted)) {
+                let Some(engine) = self.engine.clone() else { return false };
+                let session = self.selected.clone();
+                return self.start(engine, STATE_COMMAND, move |engine| engine.launch_chosen(&id, &accepted, session.as_deref()).map(|()| Finished::default()));
+            }
             if let AetherEvent::Confirm { danger, expires_at, .. } = &approval.card {
-                if let Some(choice) = approval.superseded_choice() {
-                    if matches!(self.log.entries.back(), Some(Entry::Aether { text, is_final: true }) if text.trim() == choice) {
-                        self.log.details.entry_shift(self.log.entries.len().saturating_sub(1), false);
-                        self.log.entries.pop_back();
-                        self.log.details.replies.pop_back();
-                        self.log.details.focus = None;
-                    }
-                }
                 self.scoped_approval = Some(approval.id);
                 self.asking = true;
                 self.question = Some(Asked { step: None, danger: !danger.is_empty(), asked_at: crate::collector::now_ms(), expires_at: *expires_at });
                 return self.log.apply(&approval.card);
             }
+        } else if self.picked.take().is_some() {
+            // It ran out or was withdrawn before it could start: there is nothing left to start or to ask.
+            return false;
         } else if self.scoped_approval.take().is_some() {
             let expired = self.question.is_some_and(|q| crate::collector::now_ms() > q.expires_at);
             let cleared_tasks = expired && !self.pending_tasks.is_empty();
@@ -2834,8 +2983,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let rows = (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len());
         // What the voice heard goes in first: it may start the turn whose events this tick then drains.
         let (voice_log, voice_header) = self.poll_voice();
+        // Before the events: what a task on the desktop did goes over what it answers, which is told right after it ends.
+        let (desktop_log, desktop_header) = self.poll_desktop();
         let (changed, header) = self.poll_events();
-        let (mut changed, mut header) = (changed | voice_log, header | voice_header);
+        let (mut changed, mut header) = (changed | voice_log | desktop_log, header | voice_header | desktop_header);
         let progress = self.engine.as_ref().and_then(|engine| engine.agent_integration_progress());
         if self.integration_progress != progress {
             self.integration_progress = progress;
@@ -2909,14 +3060,14 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     break;
                 }
                 let Some(events) = &self.events else { break };
-                let (event, at, argument, measured) = match events() {
-                    Ok(PanelEvent::Plain(event)) => (event, None, None, None),
+                let (event, at, argument, call, measured) = match events() {
+                    Ok(PanelEvent::Plain(event)) => (event, None, None, None, None),
                     Ok(PanelEvent::Omitted(omitted)) => {
                         self.log.push(Entry::Notice(format!("se omitieron {omitted} eventos")));
                         changed = true;
                         continue;
                     }
-                    Ok(PanelEvent::Console(aether::ConsoleMessage::Event(e))) => (e.event, Some(e.emitted_at), e.argument, e.duration_ms),
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::Event(e))) => (e.event, Some(e.emitted_at), e.argument, e.call, e.duration_ms),
                     Ok(PanelEvent::Console(aether::ConsoleMessage::LaunchEcho { id, text })) => {
                         self.log.expect_launch_echo(&id, text);
                         continue;
@@ -2937,14 +3088,28 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         }
                         continue;
                     }
-                    Ok(PanelEvent::Console(aether::ConsoleMessage::ToolReturned { tool, ok, at })) => {
+                    // Its row changes with the next frame of the turn's clock.
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::Heard(at))) => {
+                        if let Some(turn) = &mut self.turn { turn.heard = Some(at); }
+                        continue;
+                    }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::ToolReturned { tool, hint, ok, at })) => {
                         // An explicit result or question already removed the live row.
                         // Only complete an unmatched start, never count a call twice.
-                        if self.turn.is_none() || !self.using.as_ref().is_some_and(|(name, _)| *name == tool) { continue; }
-                        (AetherEvent::Tool { tool, ok, summary: String::new() }, Some(at), None, None)
+                        if self.turn.is_none() || !self.running.returned(&tool, &hint) { continue; }
+                        let argument = Some(hint.clone()).filter(|hint| !hint.is_empty());
+                        (AetherEvent::Tool { tool, ok, summary: String::new() }, Some(at), argument, Some(hint), None)
+                    }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::Stage { stage, at })) => {
+                        if self.turn.is_some() {
+                            self.running.begin(stage, at);
+                            header = true;
+                        }
+                        continue;
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::EngineStep(step))) => {
                         if let Some(turn) = &mut self.turn {
+                            if turn.step.is_none() || turn.asked.is_none() { turn.asked = Some(Instant::now()); }
                             header |= turn.step.replace(step) != Some(step) || turn.phase != "pensando";
                             turn.phase = "pensando";
                         }
@@ -3007,11 +3172,20 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 }
                 if let Some(turn) = &mut self.turn {
                     match &event {
-                        AetherEvent::State { state } => turn.phase = state,
+                        AetherEvent::State { state } => {
+                            turn.phase = state;
+                            if *state == "hablando" { turn.asked = None; }
+                        }
                         AetherEvent::SayDelta { text } if !text.trim().is_empty() => turn.phase = "hablando",
-                        AetherEvent::Tool { .. } => turn.phase = "pensando",
+                        AetherEvent::Tool { .. } => {
+                            turn.phase = "pensando";
+                            if call.is_some() { turn.asked = at; }
+                        }
                         AetherEvent::ToolWaiting { .. } => turn.phase = "esperando",
-                        AetherEvent::Engine { engine, fell_back_from: Some(_), .. } => turn.engine_label = Some((*engine).to_owned()),
+                        AetherEvent::Engine { engine, fell_back_from: Some(_), .. } => {
+                            turn.engine_label = Some((*engine).to_owned());
+                            turn.model = Some(crate::assistant::registry::get(engine).map_or(*engine, |row| row.label).to_owned());
+                        }
                         _ => {}
                     }
                 }
@@ -3028,27 +3202,23 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         // A new step («pensando») or the answer («hablando») means the last tool is done, also for the
                         // tools that send no `Tool` of their own (`list_projects`, `memory_status`, …). A tool's own
                         // «investigando» keeps its row.
-                        if matches!(state, "pensando" | "hablando") {
-                            header |= self.using.take().is_some();
-                            self.tool_started = None;
-                        }
+                        if matches!(state, "pensando" | "hablando") { header |= self.running.clear(); }
                     }
                     // The tool in use (S14): a live row while the turn runs, not an entry of the log.
                     AetherEvent::ToolStart { tool, summary } => {
-                        self.tool_started = at.map(|at| (tool.clone(), at));
-                        self.using = Some((tool, summary));
+                        self.running.start(tool, summary, at);
                         header = true;
                     }
                     event => {
                         self.speak_event(&event);
-                        // A tool's result, the question it asked or the final answer: no tool is in use any more.
                         // A call that stopped at a question keeps what its live row said it acts on.
-                        let acted_on = match (&event, &self.using) {
-                            (AetherEvent::ToolWaiting { tool, .. }, Some((using, hint))) if using == tool && !hint.is_empty() => Some(hint.clone()),
+                        let acted_on = match &event {
+                            AetherEvent::ToolWaiting { tool, .. } => self.running.calls.iter().rfind(|call| call.tool == *tool && !call.hint.is_empty()).map(|call| call.hint.clone()),
                             _ => None,
                         };
-                        if matches!(event, AetherEvent::Tool { .. } | AetherEvent::ToolWaiting { .. } | AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
-                            header |= self.using.take().is_some();
+                        // A question, or the final answer: nothing is in course any more.
+                        if matches!(event, AetherEvent::ToolWaiting { .. } | AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
+                            header |= self.running.clear();
                         }
                         if let AetherEvent::Confirm { danger, expires_at, .. } = &event {
                             self.scoped_approval = None;
@@ -3063,9 +3233,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                             self.question = None;
                         }
                         if let AetherEvent::Tool { tool, ok, summary } = &event {
-                            let duration = self.tool_started.take().zip(at)
-                                .filter(|((name, _), _)| name == tool)
-                                .and_then(|((_, start), end)| end.checked_duration_since(start))
+                            let duration = self.running.end(tool, call.as_deref()).zip(at)
+                                .and_then(|(start, end)| end.checked_duration_since(start))
                                 .map(|elapsed| elapsed.as_millis());
                             let refusal = self.log.tool_result(tool, *ok, summary, argument.as_deref(), measured.or(duration));
                             if tool == "dispatch_mission" {
@@ -3074,13 +3243,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                             changed = true;
                         } else if let AetherEvent::ToolWaiting { tool, summary } = &event {
                             // Not over, so no duration: the call waits for the user, it did not fail.
-                            self.tool_started = None;
                             self.log.wait_tool(tool, summary, argument.as_deref().or(acted_on.as_deref()));
                             changed = true;
                         } else {
-                            if matches!(event, AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
-                                self.tool_started = None;
-                            }
                             // Do not collapse text someone is already reading in a long live draft.
                             let reading = matches!(event, AetherEvent::Say { is_final: true, .. })
                                 && self.log.draft.is_some()
@@ -3135,7 +3300,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.note = None;
         self.note_expires = None;
         self.cancelling = false;
-        self.using = None;
+        self.running.clear();
+        self.log.follow_turn(false);
         if spoken { self.voice_turn_ended(call); }
         self.refresh_engine_view();
         match result {
@@ -3143,11 +3309,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 if let Some(output) = output {
                     self.log.push(Entry::Output { title: output.0, body: output.1 });
                 }
-                if let Some(chosen) = chosen {
-                    self.log.push(Entry::Choice(chosen));
-                }
+                let withdrawn = chosen.and_then(|(chosen, picked)| self.launch_was_chosen(chosen, picked));
                 self.requests.extend(request);
-                self.note = note;
+                self.note = note.or(withdrawn);
                 match effect {
                     Some(Effect::Alternative(text, model)) => {
                         self.log.push(Entry::Notice("↻ Alternativa · solo texto · no se guardó en el historial".into()));
@@ -3194,6 +3358,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             log.push(Entry::Notice(format!("Descarté tu «{answer}» en cola: las respuestas a una pregunta se envían cuando la pregunta está en pantalla.")));
             false
         });
+        // The launch just chosen starts in this same step: nothing typed, spoken or queued goes in between.
+        if self.picked.is_some() { self.sync_launch_approval(); }
         true
     }
 
@@ -3203,7 +3369,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn shutdown(&mut self, wait: Duration) -> bool {
         self.stop_shell(wait);
         // MCP servers are children of this process: they end here, whatever else still holds the engine (C6 S7).
-        if let Some(engine) = &self.engine { engine.mcp_shutdown(); }
+        if let Some(engine) = &self.engine {
+            engine.mcp_shutdown();
+            engine.shutdown_processes();
+        }
         let Some(turn) = self.turn.take() else { return true };
         if let Some(engine) = &self.engine {
             engine.cancel();

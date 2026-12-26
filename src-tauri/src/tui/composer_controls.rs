@@ -17,6 +17,12 @@ fn gap() -> Span<'static> {
     Span::styled(" ", Style::new().bg(universe::NIGHT))
 }
 
+/// In the designs (`designs`) the controls are bare words: the model and the effort stand out, and the rest is there
+/// when it is looked for. The cells of each are its whole run too, so they are clicked the same way.
+fn word(text: &str, ink: ratatui::style::Color) -> Vec<Span<'static>> {
+    vec![gap(), Span::styled(text.to_owned(), Style::new().fg(ink).bg(universe::NIGHT)), gap()]
+}
+
 /// Quiet words on the neutral pill colour: a state the user sets here.
 fn quiet_pill(text: &str) -> Span<'static> {
     Span::styled(format!(" {text} "), Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG))
@@ -89,19 +95,23 @@ fn controls(area: Rect, panel: &Panel, active: Option<Indicator>) -> Vec<(Rect, 
     let (x, y) = (area.x.saturating_add(2), area.bottom().saturating_sub(1));
     let end = area.right().saturating_sub(2);
     if area.height < 3 || end.saturating_sub(x) < 8 { return Vec::new(); }
-    let send = send(area.width >= 28);
+    let bare = interface::designed();
+    let send = if bare { word("↵", theme::MUTED) } else { send(area.width >= 28) };
     // What each control leaves free, in the order they are worth having: one that does not fit is left out.
     let mut free = end - x - wide(&send);
     let badge_room = free;
     let mut fits = |look: &[Span<'static>]| { let fits = wide(look) <= free; if fits { free -= wide(look); } fits };
 
     let show_name = area.width >= if active.is_some() { 90 } else { 58 };
-    let mut left = vec![(Control::Attach, attach(show_name))];
-    if panel.queue_len() > 0 { left.push((Control::Queue, vec![gap(), theme::pill(format!("Cola {}", panel.queue_len()), theme::AMBER), gap()])); }
+    let mut left = vec![(Control::Attach, if bare { word(if show_name { "+ Adjuntar" } else { "+" }, theme::MUTED) } else { attach(show_name) })];
+    if panel.queue_len() > 0 {
+        let queue = format!("Cola {}", panel.queue_len());
+        left.push((Control::Queue, if bare { word(&queue, theme::AMBER) } else { vec![gap(), theme::pill(queue, theme::AMBER), gap()] }));
+    }
     if let Some(indicator) = active {
         left.insert(0, (Control::Computer, badge(indicator, badge_room)));
     } else {
-        left.push((Control::Mode, mode(panel.plan_mode())));
+        left.push((Control::Mode, if bare && !panel.plan_mode() { word("Ejecución", theme::MUTED) } else { mode(panel.plan_mode()) }));
     }
     left.retain(|(_, look)| fits(look));
 
@@ -111,16 +121,21 @@ fn controls(area: Rect, panel: &Panel, active: Option<Indicator>) -> Vec<(Rect, 
     let label = panel.engine_label().unwrap_or_default();
     let mut fields = label.split(" · ").skip(1);
     let model = fields.next().filter(|name| !name.is_empty()).unwrap_or("Modelo");
-    let model = vec![gap(), quiet_pill(&format!("{} ▾", commands::clip(model, usize::from(area.width.saturating_sub(55)).clamp(6, 26))))];
+    let model = commands::clip(model, usize::from(area.width.saturating_sub(55)).clamp(6, 26));
+    let model = if bare { word(&model, theme::NEUTRAL) } else { vec![gap(), quiet_pill(&format!("{model} ▾"))] };
     if fits(&model) {
         if !panel.effort_choices().is_empty() {
             let effort = fields.next().filter(|e| *e != "solo este chat").map_or("Esfuerzo", chat::effort_words);
-            let effort = vec![theme::pill(format!("{effort} ▾"), theme::LAVENDER)];
+            let effort = if bare {
+                vec![Span::styled(format!("{effort} "), Style::new().fg(theme::CYAN).bg(universe::NIGHT).add_modifier(Modifier::BOLD))]
+            } else {
+                vec![theme::pill(format!("{effort} ▾"), theme::LAVENDER)]
+            };
             if fits(&effort) { right.push((Control::Effort, effort)); }
         }
         right.push((Control::Model, model));
     }
-    let context = vec![gap(), quiet_pill("Contexto"), gap()];
+    let context = if bare { word("Contexto", theme::MUTED) } else { vec![gap(), quiet_pill("Contexto"), gap()] };
     if fits(&context) { left.push((Control::Context, context)); }
 
     let mut result = Vec::new();
@@ -178,6 +193,26 @@ pub(super) fn click(area: Rect, at: Position, panel: &mut Panel, state: &mut Sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In the designs every control is still there, in words with nothing round them.
+    #[test]
+    fn the_designs_keep_every_control_and_draw_it_as_a_word() {
+        let panel = Panel::no_session();
+        let kinds = |items: &[(Rect, Control, Vec<Span<'static>>)]| items.iter().map(|(_, kind, _)| *kind).collect::<Vec<_>>();
+        // Where the pills all fit: words take less room, so on a narrower row more of them are left.
+        for width in [120, 160] {
+            let area = Rect::new(0, 0, width, 3);
+            let pills = controls(area, &panel, None);
+            interface::set(interface::Interface::Orbit);
+            let words = controls(area, &panel, None);
+            interface::set(interface::Interface::Classic);
+            assert_eq!(kinds(&words), kinds(&pills), "{width}");
+            assert!(words.iter().flat_map(|(_, _, look)| look).all(|span| span.style.bg == Some(universe::NIGHT)), "{width}");
+            for (n, (rect, _, _)) in words.iter().enumerate() {
+                assert!(words[n + 1..].iter().all(|(other, _, _)| !rect.intersects(*other)), "{width}: {words:?}");
+            }
+        }
+    }
 
     /// What answers is beside what sends: from 50 cells on the model is drawn, and nothing ever overlaps.
     #[test]

@@ -2,7 +2,7 @@ use super::session::{Bell, Body, Session};
 use super::*;
 use crate::aether::tests::{build, Build2};
 use crate::persistence::AutonomySettings;
-use aether_desktop::driver::{Brain, Reply, Trouble, Turn};
+use aether_desktop::driver::{Brain, Event, Reply, Trouble, Turn};
 use aether_desktop::{Act, Desk, Fault, Frame, Grid, Hud, Look, Monitor, Outcome, Point, Rect, Signal, Status, View, Window};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -76,7 +76,7 @@ type Said = Arc<Mutex<Vec<String>>>;
 fn session(fake: Fake, brain: Option<Arc<dyn Brain>>, ledger: Option<mpsc::Sender<crate::persistence::AuditEntry>>) -> (Arc<Session>, Said) {
     let said = Said::default();
     let sink = said.clone();
-    (Session::new(Arc::new(Bell::default()), Box::new(fake), brain, Duration::from_secs(60), true, Box::new(move |t: &str| lock(&sink).push(t.into())), ledger), said)
+    (Session::new(Arc::new(Bell::default()), Box::new(fake), brain, Duration::from_secs(60), true, Box::new(move |t: &str| lock(&sink).push(t.into())), ledger, Arc::default()), said)
 }
 
 pub(super) fn open_fake(fake: Fake) -> (Arc<Session>, Said) { session(fake, None, None) }
@@ -159,6 +159,80 @@ fn a_stop_ends_the_task_and_not_the_session_and_a_kill_ends_both() {
     assert_eq!(session.keep(), None, "the user ended it: nothing to explain");
     session.close();
     assert!(!session.live() && fake.0.ended.load(Ordering::SeqCst) == 1);
+}
+
+#[test]
+fn the_chat_sees_what_a_task_did_when_the_model_is_asked_again_and_never_while_an_act_runs() {
+    let script = Script::new(&[]);
+    let (session, _said) = session(Fake::default(), Some(script.clone()), None);
+    {
+        let _lent = session.lend("codex").ok().unwrap();
+        assert_eq!(session.progress(), None, "what an agent does is for that agent to tell");
+    }
+    assert_eq!(session.progress(), None, "nothing at rest");
+    session.hear("busca los correos de ayer", false);
+    until("the model is asked", || !lock(&script.asked).is_empty());
+    let shown = || session.progress().unwrap();
+    assert_eq!(shown(), Progress { state: Mark::Acting, paused: false, trail: Trail::default() });
+
+    let acted = |what: &str, window: &str, status| session.note(&Event::Acted { what: what.into(), window: window.into(), status, ms: 1 });
+    session.note(&Event::Acting { what: "clic".into() });
+    acted("clic", "msedge.exe · Banco de Ana", Status::Done);
+    acted("clic", "msedge.exe · Banco de Ana", Status::Done);
+    acted("escribe 13 caracteres", "notepad.exe · secreto.txt", Status::Failed("no pudo".into()));
+    acted("abre spotify", "", Status::Done);
+    assert_eq!(shown().trail, Trail::default(), "a row that changed now would pass for what the act did");
+    session.note(&Event::Thinking);
+    let step = |what: &str, app: &str, done, times| Step { what: what.into(), app: app.into(), done, times };
+    let trail = shown().trail;
+    assert_eq!((trail.acts, trail.undone), (4, 1));
+    // The program and never the title of its window.
+    assert_eq!(trail.steps, [step("clic", "Edge", true, 2), step("escribe 13 caracteres", "Notepad", false, 1), step("abre spotify", "", true, 1)]);
+    acted("baja", "msedge.exe · Banco de Ana", Status::Done);
+    session.note(&Event::Thinking);
+    assert_eq!((shown().trail.acts, shown().trail.steps.len(), shown().trail.steps[0].app.as_str()), (5, 3, "Notepad"), "the newest ones, and all of them counted");
+
+    session.note(&Event::Held);
+    assert_eq!((shown().state, shown().paused), (Mark::Held, false));
+    session.note(&Event::Freed);
+    session.pause();
+    assert_eq!((shown().state, shown().paused), (Mark::Held, true));
+    session.resume();
+    until("the model is asked again", || lock(&script.asked).len() == 2);
+    session.note(&Event::Ask("¿Cuál de las dos?".into()));
+    assert_eq!(shown().state, Mark::Asking);
+
+    assert!(session.halt());
+    until("the task ends", || !session.working());
+    assert_eq!(session.progress(), None);
+    let over = session.take_over();
+    assert_eq!((over.len(), over[0].trail.acts, over[0].trail.undone), (1, 5, 1));
+    assert!(session.take_over().is_empty(), "each one is told once");
+}
+
+/// docs/aether-desktop.md: «Dice en qué programa, nunca qué texto escribió ni el título de la ventana».
+#[test]
+fn what_a_task_did_never_says_the_title_of_the_window_it_went_to() {
+    let script = Script::new(&[]);
+    let (session, _said) = session(Fake::default(), Some(script.clone()), None);
+    session.hear("busca los correos de ayer", false);
+    until("the model is asked", || !lock(&script.asked).is_empty());
+    let kept = |what: &str, window: &str, done: bool| {
+        let status = if done { Status::Done } else { Status::Failed("no pudo".into()) };
+        session.note(&Event::Acted { what: what.into(), window: window.into(), status, ms: 1 });
+        session.note(&Event::Thinking);
+        session.progress().unwrap().trail.steps.back().unwrap().what.clone()
+    };
+    for (what, window, done, said) in [
+        ("pasa a Banco de Ana", "msedge.exe · Banco de Ana", true, "pasa a Edge"),
+        ("pasa a Fotos de Ana", "explorer.exe · Fotos de Ana", true, "pasa al Explorador de archivos"),
+        ("pasa a secreto.txt", "", false, "pasa a otra ventana"),
+        ("abre C:\\Users\\ana\\secreto.txt", "", false, "abre un programa"),
+        ("abre https://banco.example/ana", "", false, "abre un programa"),
+        ("abre Google Chrome", "chrome.exe · Banco de Ana", true, "abre Google Chrome"),
+    ] {
+        assert_eq!(kept(what, window, done), said);
+    }
 }
 
 #[test]
@@ -264,6 +338,27 @@ fn ready(fake: &Fake, script: &Arc<Script>) -> Build2 {
     b
 }
 fn cards(b: &Build2) -> usize { b.sent().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count() }
+
+/// A task under way, for the tests of the chat: hands that only remember and a model that gives `replies` and then thinks.
+pub(crate) fn at_work(aether: &Aether, goal: &str, replies: &[&'static str]) {
+    let script = Script::new(replies);
+    *lock(&aether.pilot.start) = Some(Arc::new(|_| Ok(Box::new(Fake::default()) as Box<dyn Body>)));
+    *lock(&aether.pilot.brain) = Some(script.clone());
+    assert_eq!(aether.pilot_command(goal).as_deref(), Some(OPENING));
+    until("the model thinks", || lock(&script.asked).len() > replies.len());
+}
+
+#[test]
+fn a_task_cut_because_the_control_closed_still_leaves_what_it_did() {
+    let b = build(vec![], AutonomySettings::default());
+    at_work(b.aether(), "escribe la clave-secreta en el bloc", &["click 500 500\n"]);
+    assert!(b.aether().pilot_take_over().is_empty(), "it goes on");
+    assert!(b.aether().pilot_command("off").is_some() && !b.aether().pilot_live());
+    let over = Mutex::new(Vec::new());
+    until("it is told", || { lock(&over).extend(b.aether().pilot_take_over()); !lock(&over).is_empty() });
+    let over = over.into_inner().unwrap();
+    assert_eq!((over.len(), over[0].trail.acts), (1, 1));
+}
 
 #[test]
 fn asked_in_ones_own_words_it_shows_a_card_and_an_okey_starts_it() {

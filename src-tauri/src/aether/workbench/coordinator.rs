@@ -54,10 +54,18 @@ const CONTRACT: &str = "\nResponde SOLO con un objeto JSON, sin herramientas ni 
 \"next\":{\"action\":\"launch\",\"program\":\"claude|codex|agy|opencode\",\"objective\":\"qué debe hacer el agente\",\"area\":\"una de las áreas\",\"constraints\":[\"...\"],\"worktree\":\"continue|fresh\"}} \
 o \"next\":{\"action\":\"finish\",\"summary\":\"resumen para el usuario\"}. «continue» sigue en la rama de la misión anterior; «fresh» parte de la rama base.";
 
+// The Codex CLI can still use its internal read tools. Never select it for
+// a legacy JSON-only coordinator, including automatic fallback routes.
+fn coordinator_route(direct_api:bool, order:&[&str])->bool {
+    direct_api || !order.contains(&"openai")
+}
+
 pub(in crate::aether) struct State {
     /// One writer at a time: a tick, a wake applying its decision, a tool and «parar todo» never interleave a
     /// load-modify-save. Held for quick reads, stores and launches, never while the model is called.
     tick_lock: Mutex<()>,
+    // The model may propose a plan, never replace the user's actual words.
+    original: Mutex<Option<String>>,
     /// The encargos with a wake thread alive: at most one wake per encargo.
     waking: Mutex<BTreeSet<String>>,
     /// `None`: the model call.
@@ -70,13 +78,30 @@ pub(in crate::aether) struct State {
 impl Default for State {
     fn default() -> Self {
         State {
-            tick_lock: Mutex::new(()), waking: Mutex::new(BTreeSet::new()), decide: Mutex::new(None), report_root: Mutex::new(None),
+            original: Mutex::new(None), tick_lock: Mutex::new(()), waking: Mutex::new(BTreeSet::new()), decide: Mutex::new(None), report_root: Mutex::new(None),
             retry_wait: Mutex::new(if cfg!(test) { Duration::ZERO } else { Duration::from_secs(20) }),
         }
     }
 }
 
+pub(in crate::aether) struct Source<'a>(&'a State);
+
+impl Drop for Source<'_> {
+    fn drop(&mut self) {
+        self.0.original.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+}
+
 impl State {
+    pub(in crate::aether) fn bind_original(&self, text: &str) -> Source<'_> {
+        *self.original.lock().unwrap_or_else(PoisonError::into_inner) = Some(text.to_owned());
+        Source(self)
+    }
+
+    pub(super) fn original(&self) -> Option<String> {
+        self.original.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     pub(in crate::aether) fn hold(&self) -> MutexGuard<'_, ()> { self.tick_lock.lock().unwrap_or_else(PoisonError::into_inner) }
     fn waking(&self) -> MutexGuard<'_, BTreeSet<String>> { self.waking.lock().unwrap_or_else(PoisonError::into_inner) }
     /// The folder of the morning reports: the one set, else `<local state>/aether/encargos`; none while testing.
@@ -211,7 +236,7 @@ impl Aether {
         let _guard = self.workbenches.hold();
         let Ok(active) = memory.workbenches_active() else { return };
         let missions = self.missions.lock().unwrap().clone();
-        for mut w in active.into_iter().filter(|w| matches!(w.status, Status::Running | Status::Paused)) {
+        for mut w in active.into_iter().filter(|w| w.night.is_none() && matches!(w.status, Status::Running | Status::Paused)) {
             if let Some(id) = w.in_flight.clone() {
                 // A mission this run does not know (AETHER restarted) is not read: the encargo is paused until the user looks.
                 let Some(mission) = missions.iter().find(|m| m.request.id == id).filter(|m| m.settled.is_some()) else { continue };
@@ -231,8 +256,26 @@ impl Aether {
     /// The caller holds `State::hold`.
     pub(in crate::aether) fn pause_workbenches_for_stop(&self) {
         let Some(memory) = self.assistant.memory() else { return };
-        let Ok(active) = memory.workbenches_active() else { return };
-        for mut w in active.into_iter().filter(|w| w.status == Status::Running) {
+        let warn = |text: String| {
+            let weak = self.me.get().cloned().unwrap_or_default();
+            Aether::emit_background_notice(&weak, &self.sink, None, text);
+        };
+        let now = crate::collector::now_ms();
+        match memory.night_pause_running(now) {
+            Ok(paused) => for w in paused {
+                let reason = w.pause_reason.as_deref().unwrap_or("detenido por «parar todo»");
+                if let Err(why) = memory.workbench_add_entry(&w.id, EntryKind::Pause, None, None, reason, now) {
+                    warn(format!("Encargo {} en pausa, pero no pude anotarlo en el diario: {why}", w.id));
+                }
+                self.write_report(&memory, &w);
+            },
+            Err(why) => warn(format!("No pude confirmar la pausa de los encargos nocturnos: {why}. Pueden seguir ejecutándose.")),
+        }
+        let active = match memory.workbenches_active() {
+            Ok(active) => active,
+            Err(why) => return warn(format!("No pude consultar los encargos para pausarlos: {why}")),
+        };
+        for mut w in active.into_iter().filter(|w| w.night.is_none() && w.status == Status::Running) {
             if w.pause("detenido por «parar todo»").is_ok() && self.store(&memory, &w) {
                 self.entry(&memory, &w.id, EntryKind::Pause, None, None, "detenido por «parar todo»");
                 self.store(&memory, &w);
@@ -246,7 +289,7 @@ impl Aether {
         let Some(memory) = self.assistant.memory() else { return };
         let now = crate::collector::now_ms();
         let Ok(active) = memory.workbenches_recover_after_restart(ORIGIN, now) else { return };
-        for mut w in active {
+        for mut w in active.into_iter().filter(|w| w.night.is_none()) {
             if w.status == Status::Running && w.pause("AETHER se reinició mientras decidía el siguiente paso; reanuda el encargo").is_ok() { self.store(&memory, &w); }
             let Some(reason) = w.pause_reason.clone().filter(|_| w.status == Status::Paused && w.pause_reason.as_deref().is_some_and(|r| r.starts_with("AETHER se reinició"))) else { continue };
             let last = memory.workbench_entries_tail(&w.id, 1).unwrap_or_default();
@@ -328,6 +371,9 @@ impl Aether {
         let injected = self.workbenches.decide.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if let Some(decide) = injected { return decide(prompt); }
         let engine = self.assistant.chat_snapshot(false, self.thread.chat_models(conversation));
+        if !coordinator_route(engine.is_direct_api(), &engine.order(None)) {
+            return Err("Codex CLI puede trabajar en una pista, pero no coordinar el encargo. Usa el flujo nocturno estructurado.".into());
+        }
         if prompt.len() > engine.input_limit(None) { return Err("el contexto del encargo no cabe en una llamada del modelo".to_owned()); }
         // Its own stop flag: «parar todo» is honored by the epoch, and a chat turn's cancel never reaches this call.
         let stop = AtomicBool::new(false);
@@ -549,7 +595,11 @@ impl Aether {
 
     /// Saves the encargo and rewrites its report. `false`: the store refused the change.
     pub(in crate::aether) fn store(&self, memory: &Memory, w: &Workbench) -> bool {
-        let stored = memory.workbench_update(w, ORIGIN, crate::collector::now_ms()).is_ok();
+        let stored = if w.night.is_some() {
+            memory.night_save(&mut w.clone(), crate::collector::now_ms()).is_ok()
+        } else {
+            memory.workbench_update(w, ORIGIN, crate::collector::now_ms()).is_ok()
+        };
         if stored { self.write_report(memory, w); }
         stored
     }
@@ -561,7 +611,10 @@ impl Aether {
         let Some(path) = self.report_path(&w.id) else { return };
         let Ok(entries) = memory.workbench_entries(&w.id) else { return };
         if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
-        let _ = std::fs::write(path, crate::assistant::redact(&wb::render_report(w, &entries)));
+        let report = wb::render_report(w, &entries);
+        // Preserve only object IDs observed by Git, never arbitrary long tokens.
+        let safe = match &w.night {Some(n)=>n.redact_evidence(&report),None=>crate::assistant::redact(&report)};
+        let _ = std::fs::write(path, safe);
     }
 
     pub(in crate::aether) fn report_line(&self, id: &str) -> String {
@@ -595,6 +648,14 @@ impl Aether {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_cli_cannot_be_the_coordinator_even_as_a_fallback() {
+        assert!(!coordinator_route(false,&["openai"]));
+        assert!(!coordinator_route(false,&["deepseek","openai"]));
+        assert!(coordinator_route(true,&["openai"]));
+        assert!(coordinator_route(false,&["claude","deepseek"]));
+    }
 
     fn launch_json(extra: &str) -> String {
         format!(r#"{{"say":"ok","notes":[{{"kind":"propuesta","area":"seguridad","text":"validar rutas"}}],"plan_done":[1],"next":{{"action":"launch","program":"codex","objective":"mejora el caché","area":"rendimiento"{extra}}}}}"#)

@@ -318,6 +318,14 @@ fn theme_about(name: &str) -> &'static str {
         "constelación" => "oscuro, el predeterminado",
         "alto-contraste" => "máximo contraste para leer mejor",
         "claro" => "fondo claro",
+        "nebulosa" => "berenjena y lavanda, el de órbita",
+        "medianoche" => "azul de noche y luz cálida, el de horizonte",
+        "eclipse" => "casi negro y oro",
+        "aurora" => "verde polar sobre agua profunda",
+        "marte" => "tierra roja y luz azul, el de colonia",
+        "cobalto" => "azul pleno y amarillo",
+        "selene" => "claro, gris frío y ultramar",
+        "alba" => "claro y cálido, rosa y ciruela",
         _ => "tema",
     }
 }
@@ -368,9 +376,9 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
             .collect(),
         ("interfaz", []) => {
             let current = super::super::interface::current();
-            [("riel", super::super::interface::Interface::Rail, "Riel · Órbita"), ("clásica", super::super::interface::Interface::Classic, "la interfaz clásica")]
+            super::super::interface::Interface::ALL
                 .into_iter()
-                .map(|(word, which, about)| Choice::run(format!("interfaz {word}"), word, about).current(which == current))
+                .map(|which| Choice::run(format!("interfaz {}", which.name()), which.name(), which.about()).current(which == current))
                 .collect()
         }
         ("planet", []) => {

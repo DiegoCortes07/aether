@@ -30,66 +30,130 @@ fn until(mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// The words of the conversation as it is drawn, without its frames nor its line breaks.
+fn conversation(panel: &Panel) -> String {
+    let drawn = panel.rendered_rows().iter().flat_map(|line| line.spans.iter().map(|span| span.content.to_string()).chain([" ".to_owned()])).collect::<String>();
+    drawn.replace(['│', '▌'], " ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The picker opens by itself for the request the panel just sent; nothing is chosen, asked nor started yet.
+fn open_the_picker(state: &mut State, picker: &mut Picker, panel: &mut Panel, aether: &Aether) {
+    until(|| { panel.poll(); !panel.busy() });
+    assert!(sync_launch_picker(state, picker, panel, true));
+    ensure_picker_open(state, picker, panel, aether);
+}
+
+/// Enter in the picker, as its key reaches it.
+fn press_enter(state: &mut State, picker: &mut Picker, panel: &mut Panel) {
+    let action = state.handle(event::KeyEvent::new(KeyCode::Enter, event::KeyModifiers::NONE));
+    assert_eq!(action, Action::ModalChoose);
+    act_launch_picker(&action, picker, panel);
+}
+
+/// The launch just chosen runs whole, with no question in between nor after it, and the picker closes. What the chat
+/// shows then.
+fn launched_with_no_question(state: &mut State, picker: &mut Picker, panel: &mut Panel, aether: &Aether) -> String {
+    until(|| {
+        panel.poll();
+        assert!(!panel.asking(), "the choice on the screen is the confirmation: {}", conversation(panel));
+        !panel.busy()
+    });
+    assert!(sync_launch_picker(state, picker, panel, true) && state.modal.is_none() && picker.launch_id().is_none(), "the picker closes");
+    assert_eq!(panel.question_keys(), keys::Question::None);
+    assert!(aether.launch_selection().is_none() && aether.launch_approval().is_none() && aether.question_expires().is_none());
+    conversation(panel)
+}
+
+/// What the chat says of the choice, which is left alone: neither the sentence that asked for it nor a card stays.
+fn only_the_choice(text: &str) -> &str {
+    for asked in ["Elige ", "«sí»", "Falta confirmar", "cambiar modelo"] { assert!(!text.contains(asked), "«{asked}» is still there: {text}"); }
+    text.split(super::chat::CHOICE_TITLE).nth(1).unwrap_or_else(|| panic!("the choice is not shown: {text}"))
+}
+
 /// Enter on the model of a Claude Code launch choice: the model is kept and its effort step (2/2) opens, its cursor on
 /// the model's own default; nothing is chosen yet and the request is still waiting.
 fn enter_the_model(state: &mut State, picker: &mut Picker, panel: &mut Panel, aether: &Aether) {
     let model = picker.launch_model().map(str::to_owned);
-    let action = state.handle(event::KeyEvent::new(KeyCode::Enter, event::KeyModifiers::NONE));
-    assert_eq!(action, Action::ModalChoose);
-    act_launch_picker(&action, picker, panel);
+    press_enter(state, picker, panel);
     assert!(aether.launch_approval().is_none() && picker.launch_id().is_some(), "the model alone is not the choice");
     assert_eq!(picker.launch_model().map(str::to_owned), model, "the effort step is of the model chosen");
     let under = (0..picker.len()).map(|i| picker.row_text(i)).find(|row| row.starts_with(tree::CURSOR)).unwrap_or_default();
     assert!(under.contains("por defecto"), "the effort starts on the model's default: {under}");
 }
 
-/// The recommended/requested model is highlighted in the automatically opened picker; confirmation stays separate.
-pub(crate) fn test_launch_picker_before_confirmation(aether: Arc<Aether>, events: Receiver<AetherEvent>, request: &str, task: &str, model: &str) {
+/// The picker opens by itself on the requested model and starts nothing; its Enter is the whole confirmation: the agent
+/// starts at once and the chat asks nothing. `launches`: how many the host has started.
+pub(crate) fn test_launch_from_the_picker(aether: Arc<Aether>, events: Receiver<AetherEvent>, request: &str, task: &str, model: &str, launches: impl Fn() -> usize) {
     let mut panel = Panel::new(aether.clone(), events);
     panel.submit(request);
-    let mut state = State::default();
-    let mut picker = Picker::default();
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        panel.poll();
-        if !panel.busy() { sync_launch_picker(&mut state, &mut picker, &panel, true); }
-        if !panel.busy() && picker.launch_id().is_some() { break; }
-        assert!(std::time::Instant::now() < deadline,
-            "launch picker timed out: busy={}, selection={:?}, approval={}, note={:?}, modal={:?}",
-            panel.busy(), panel.launch_selection(), aether.launch_approval().is_some(), panel.note(), state.modal);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(state.modal, Some(Modal::Provider), "the launch picker opens before confirmation");
-    assert!(aether.launch_approval().is_none(), "recommended model is not silently accepted");
-    assert!(picker.launch_id().is_some());
-    assert_eq!(picker.launch_model(), Some(model), "the requested/recommended model remains preselected");
-    assert!(aether.launch_selection().is_some(), "selection stays pending until Enter");
+    let (mut state, mut picker) = (State::default(), Picker::default());
+    open_the_picker(&mut state, &mut picker, &mut panel, &aether);
+    assert_eq!(picker.launch_model(), Some(model), "the requested model is preselected");
+    assert!(conversation(&panel).contains("Elige un modelo de OpenCode, o continúa sin elegirlo, para lanzar el agente."), "{}", conversation(&panel));
+    assert_eq!(launches(), 0, "opening the picker starts nothing");
 
-    let action = state.handle(event::KeyEvent::new(KeyCode::Enter, event::KeyModifiers::NONE));
-    assert_eq!(action, Action::ModalChoose);
-    act_launch_picker(&action, &mut picker, &mut panel);
-    until(|| { panel.poll(); !panel.busy() && aether.launch_approval().is_some() });
-    sync_launch_picker(&mut state, &mut picker, &panel, true);
-    let approval = aether.launch_approval().expect("Enter advances to the full launch card");
-    assert!(state.modal.is_none(), "choosing closes the picker");
-    assert!(aether.launch_selection().is_none(), "the choice is resolved into the visible card");
-    let crate::aether::AetherEvent::Confirm { what, parts, danger, .. } = approval.card else { panic!("launch confirmation") };
-    assert!(danger.is_empty(), "test requires an ordinary safe launch");
-    assert!(what.contains(model) && what.contains(task), "{what}");
-    assert!(parts.iter().any(|part| part.text.contains(model)), "{parts:?}");
-    assert!(what.contains("cambiar modelo"), "the card preserves the route back to the picker");
-    assert!(panel.asking(), "the full card remains the only pending approval");
-    let id = approval.id;
+    picker.show(120, 50);
+    press_enter(&mut state, &mut picker, &mut panel);
+    let text = launched_with_no_question(&mut state, &mut picker, &mut panel, &aether);
+    assert_eq!(launches(), 1, "{text}");
+    let choice = only_the_choice(&text);
+    assert!(choice.contains(model) && choice.contains(task), "{text}");
+}
+
+/// Several launches that start with one choice: with all of them started nothing waits for the user, and no row says so. A
+/// message of the user's is not what ends the wait, because there is none.
+pub(crate) fn test_launches_started_with_one_choice(aether: Arc<Aether>, request: &str, model: &str, names: &[&str]) {
+    let mut panel = Panel::new(aether.clone(), std::sync::mpsc::channel().1);
+    panel.set_console_events(aether.console_events());
+    panel.submit(request);
+    let (mut state, mut picker) = (State::default(), Picker::default());
+    open_the_picker(&mut state, &mut picker, &mut panel, &aether);
+    const WAITS: &str = "Esperando tu elección";
+    assert_eq!(conversation(&panel).matches(WAITS).count(), 1, "{}", conversation(&panel));
+    picker.show(120, 50);
+    let id = picker.launch_id().expect("the picker is open").to_owned();
+    panel.choose_launch(&id, None, model, None, picker.launch_accepts());
+    let text = launched_with_no_question(&mut state, &mut picker, &mut panel, &aether);
+    for name in names { assert!(text.contains(&format!("✦ {name} ")), "no card of {name}: {text}"); }
+    assert!(!text.contains(WAITS), "{text}");
+}
+
+/// What the screen had no room to say is never settled by its Enter, be it a risk (`risky`) or not: the card asks, and
+/// «cambiar modelo» opens the picker again under an id of its own. Chosen with all of it on screen, the agent starts with no
+/// question.
+pub(crate) fn test_launch_from_a_short_screen(aether: Arc<Aether>, events: Receiver<AetherEvent>, risky: bool, launches: impl Fn() -> usize) {
+    let mut panel = Panel::new(aether.clone(), events);
+    panel.submit("lanza una misión");
+    let (mut state, mut picker) = (State::default(), Picker::default());
+    open_the_picker(&mut state, &mut picker, &mut panel, &aether);
+    let danger = panel.launch_selection().expect("the choice is open").facts.danger;
+    assert_eq!(!danger.is_empty(), risky);
+    assert!(!risky || conversation(&panel).contains("Ojo: el encargo"), "{}", conversation(&panel));
+    // Four lines inside its frame: the rows of the list take three.
+    picker.show(80, 6);
+    assert_eq!(picker.launch_accepts(), None);
+    let model = picker.launch_model().expect("a model is preselected").to_owned();
+    enter_the_model(&mut state, &mut picker, &mut panel, &aether);
+    press_enter(&mut state, &mut picker, &mut panel);
+    until(|| { panel.poll(); !panel.busy() });
+    let asked = aether.launch_approval().expect("the launch still asks").id;
+    assert!(sync_launch_picker(&mut state, &mut picker, &panel, true) && state.modal.is_none());
+    panel.poll();
+    assert!(panel.asking() && panel.question_keys() == if risky { keys::Question::Danger } else { keys::Question::Plain });
+    assert_eq!(launches(), 0);
+
     assert_eq!(panel.submit("cambiar modelo"), crate::tui::Submit::Sent);
     panel.poll();
-    assert!(sync_launch_picker(&mut state, &mut picker, &panel, true), "the explicit request reopens the existing picker");
-    let reopened_id = picker.launch_id().expect("the reopened picker has its own scope").to_owned();
-    assert_ne!(reopened_id, id, "a stale approval id cannot name the reopened choice");
-    assert!(!aether.cancel_launch_selection(&id), "the stale approval scope cannot cancel the new choice");
-    panel.choose_launch(&reopened_id, None, model, None);
-    until(|| { panel.poll(); !panel.busy() });
-    assert!(aether.launch_approval().is_some(), "rechoosing a validated model returns to a full approval card");
-    assert!(!panel.asking() || panel.launch_selection().is_none());
+    assert!(sync_launch_picker(&mut state, &mut picker, &panel, true), "the explicit request reopens the picker");
+    let reopened = picker.launch_id().expect("the reopened picker has its own scope").to_owned();
+    assert_ne!(reopened, asked);
+    assert!(!aether.cancel_launch_selection(&asked), "the stale approval cannot cancel the new choice");
+
+    // The same choice, with all of it on the screen.
+    panel.choose_launch(&reopened, None, &model, None, Some(&danger));
+    let text = launched_with_no_question(&mut state, &mut picker, &mut panel, &aether);
+    assert_eq!(launches(), 1, "{text}");
+    assert!(text.contains(super::chat::CHOICE_TITLE), "what starts is the choice made again, not the card before it: {text}");
 }
 
 fn ensure_picker_open(state: &State, picker: &Picker, panel: &Panel, aether: &Aether) {
@@ -101,20 +165,16 @@ fn ensure_picker_open(state: &State, picker: &Picker, panel: &Panel, aether: &Ae
 pub(crate) fn test_busy_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEvent>, entered: Receiver<()>, release: Sender<()>, arm_wait: Arc<std::sync::atomic::AtomicBool>) {
     let mut panel = Panel::new(aether.clone(), events);
     panel.submit("Crea una misión con Claude sin tarea");
-    until(|| { panel.poll(); !panel.busy() });
     let mut state = State::default();
     let mut picker = Picker::default();
-    assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
-    ensure_picker_open(&state, &picker, &panel, &aether);
+    open_the_picker(&mut state, &mut picker, &mut panel, &aether);
     arm_wait.store(true, std::sync::atomic::Ordering::SeqCst);
     let key = |code| event::KeyEvent::new(code, event::KeyModifiers::NONE);
     // No family has to be chosen first: Enter keeps the model under the cursor and opens its effort, and the second
     // Enter chooses both.
     assert!(aether.launch_approval().is_none() && !panel.busy() && picker.launch_id().is_some());
     enter_the_model(&mut state, &mut picker, &mut panel, &aether);
-    let action = state.handle(key(KeyCode::Enter));
-    assert_eq!(action, Action::ModalChoose);
-    act_launch_picker(&action, &mut picker, &mut panel);
+    press_enter(&mut state, &mut picker, &mut panel);
     entered.recv_timeout(Duration::from_secs(4)).expect("choose worker reached the post-approval gate");
     assert!(aether.launch_approval().is_some());
     panel.poll();
@@ -134,6 +194,8 @@ pub(crate) fn test_busy_launch_handoff(aether: Arc<Aether>, events: Receiver<Aet
     assert_eq!(panel.question_keys(), keys::Question::None);
     assert!(!panel.asking());
     assert!(aether.question_expires().is_none());
+    // Withdrawn while it was being prepared: the chat never says it was chosen.
+    assert!(!conversation(&panel).contains(super::chat::CHOICE_TITLE), "{}", conversation(&panel));
 }
 
 /// The picker is on screen, so the selection behind it must not run out under the user's hands: `age` leaves it a few
@@ -142,11 +204,9 @@ pub(crate) fn test_busy_launch_handoff(aether: Arc<Aether>, events: Receiver<Aet
 pub(crate) fn test_launch_picker_outlives_deadline(aether: Arc<Aether>, events: Receiver<AetherEvent>, age: impl Fn()) {
     let mut panel = Panel::new(aether.clone(), events);
     panel.submit("Crea un agente Claude sin tarea");
-    until(|| { panel.poll(); !panel.busy() });
     let mut state = State::default();
     let mut picker = Picker::default();
-    assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
-    ensure_picker_open(&state, &picker, &panel, &aether);
+    open_the_picker(&mut state, &mut picker, &mut panel, &aether);
     let id = picker.launch_id().map(str::to_owned).expect("the picker is open");
     age();
     for _ in 0..8 {
@@ -160,14 +220,12 @@ pub(crate) fn test_launch_picker_outlives_deadline(aether: Arc<Aether>, events: 
 pub(crate) fn test_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEvent>, cancel: bool) {
     let mut panel = Panel::new(aether.clone(), events);
     panel.submit("Crea un agente Claude sin tarea");
-    until(|| { panel.poll(); !panel.busy() });
     let mut state = State::default();
     let mut picker = Picker::default();
-    assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
-    ensure_picker_open(&state, &picker, &panel, &aether);
+    open_the_picker(&mut state, &mut picker, &mut panel, &aether);
     // The choice opens on the recommended model with every model listed: no family has to be chosen first. Its
     // families are a filter: Tab turns one on and Shift+Tab back to «todas», and neither is a choice.
-    assert_eq!((picker.launch_model(), picker.group_on()), (Some("claude-opus-5-5"), Some(0)));
+    assert_eq!((picker.launch_model(), picker.group_on()), (Some("claude-opus-5-6"), Some(0)));
     let tab = state.handle(event::KeyEvent::new(KeyCode::Tab, event::KeyModifiers::NONE));
     assert_eq!(tab, Action::ModalGroup(true));
     assert!(picker.cycle_group(true) && picker.group_on() == Some(1));
@@ -175,7 +233,7 @@ pub(crate) fn test_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEv
     assert_eq!(state.handle(event::KeyEvent::new(KeyCode::BackTab, event::KeyModifiers::SHIFT)), Action::ModalGroup(false));
     assert!(picker.cycle_group(false) && picker.group_on() == Some(0));
     assert!(picker.pick(1));
-    assert_eq!(picker.launch_model(), Some("claude-opus-5-5"));
+    assert_eq!(picker.launch_model(), Some("claude-opus-5-6"));
     // A click outside the picker is not a choice nor a cancel: the request stays pending and the picker stays open.
     let stray = event::MouseEvent { kind: event::MouseEventKind::Down(event::MouseButton::Left), column: 0, row: 29, modifiers: event::KeyModifiers::NONE };
     let view = mouse::View { area: Rect::new(0, 0, 120, 30), content: None, modal: true, help: false, chat: true, picker: &picker, preview: None, input_rows: 1, typing: false };
@@ -187,15 +245,13 @@ pub(crate) fn test_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEv
     assert!(picker.launch_id().is_some() && state.modal.is_some(), "the picker stays drawn");
     assert!(!terminal_keys_allowed(&state, true, false), "an attached terminal cannot receive picker keys");
     assert_eq!(panel.question_keys(), keys::Question::None);
-    let key = |code| event::KeyEvent::new(code, event::KeyModifiers::NONE);
+    picker.show(120, 50);
     enter_the_model(&mut state, &mut picker, &mut panel, &aether);
-    let action = state.handle(key(KeyCode::Enter));
-    assert_eq!(action, Action::ModalChoose);
-    act_launch_picker(&action, &mut picker, &mut panel);
+    press_enter(&mut state, &mut picker, &mut panel);
     // Wait for the real backend to derive the approval, but leave the chooser on screen.
     until(|| aether.launch_approval().is_some());
     if cancel {
-        let action = state.handle(key(KeyCode::Esc));
+        let action = state.handle(event::KeyEvent::new(KeyCode::Esc, event::KeyModifiers::NONE));
         assert_eq!(action, Action::ModalClose);
         act_launch_picker(&action, &mut picker, &mut panel);
         until(|| { panel.poll(); !panel.busy() });
@@ -205,59 +261,38 @@ pub(crate) fn test_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEv
         assert!(aether.question_expires().is_none());
         return;
     }
-    until(|| { panel.poll(); !panel.busy() });
-    assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
-    assert!(state.modal.is_none());
+    let text = launched_with_no_question(&mut state, &mut picker, &mut panel, &aether);
+    assert!(only_the_choice(&text).contains("claude-opus-5-6"), "{text}");
     assert!(terminal_keys_allowed(&state, true, false), "modal dismissal restores attached routing when focused");
-    state.question = panel.question_keys();
-    assert_eq!(state.question, keys::Question::Plain);
-    let Action::Submit(answer) = state.handle(key(KeyCode::Char('y'))) else { panic!("expected a separate confirmation") };
-    assert_eq!(answer, "sí");
-    panel.submit(&answer);
-    until(|| { panel.poll(); !panel.busy() });
 }
 
 /// A Gentle Shell mission through the picker's three steps (profile, model, effort) with the keys alone: Enter on each
-/// keeps what is preselected, no provider has to be chosen first, nothing is chosen before the last one, and one
-/// confirmation card follows that says the profile, the model and the effort. The request named
-/// `antigravity/gemini-4-neon` and nothing else; `opus-sonnet-deepseek` (Opus, medium) is what is recommended for `task`.
+/// keeps what is preselected, no provider has to be chosen first, nothing is chosen before the last one, and that one
+/// starts the agent with the profile, the model and the effort. The request named `antigravity/gemini-4-neon` and nothing
+/// else; `opus-sonnet-deepseek` (Opus, medium) is what is recommended for `task`.
 pub(crate) fn test_gentle_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEvent>, task: &str) {
     let mut panel = Panel::new(aether.clone(), events);
     panel.submit(task);
-    until(|| { panel.poll(); !panel.busy() });
     let mut state = State::default();
     let mut picker = Picker::default();
-    assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
-    let key = |code| event::KeyEvent::new(code, event::KeyModifiers::NONE);
+    open_the_picker(&mut state, &mut picker, &mut panel, &aether);
     let under_cursor = |picker: &Picker| (0..picker.len()).map(|i| picker.row_text(i)).find(|row| row.starts_with(tree::CURSOR)).unwrap_or_default();
     let all = |picker: &Picker| (0..picker.len()).map(|i| picker.row_text(i)).collect::<Vec<_>>();
     assert_eq!(picker.group_on(), Some(0), "the providers are a filter with «todos» on, not a step");
     let steps = [
-        ("opus-sonnet-deepseek · claude-bridge/claude-opus-5-5 · medium  ★ 1.º para backend", "  sin perfil"),
-        ("antigravity/gemini-4-neon (solicitado)", "  claude-bridge/claude-opus-5-5  ★ recomendado"),
+        ("opus-sonnet-deepseek · claude-bridge/claude-opus-5-6 · medium  ★ 1.º para backend", "  sin perfil"),
+        ("antigravity/gemini-4-neon (solicitado)", "  claude-bridge/claude-opus-5-6  ★ recomendado"),
         ("medium  ★ recomendado", "  por defecto · el del perfil: medium"),
     ];
     for (n, (preselected, also)) in steps.into_iter().enumerate() {
         assert_eq!(under_cursor(&picker), format!("{}{preselected}", tree::CURSOR), "step {}: {:?}", n + 1, all(&picker));
         assert!(all(&picker).iter().any(|row| row == also), "step {}: {:?}", n + 1, all(&picker));
         assert!(aether.launch_approval().is_none() && !panel.busy(), "step {}: nothing is chosen before the last Enter", n + 1);
-        let action = state.handle(key(KeyCode::Enter));
-        assert_eq!(action, Action::ModalChoose);
-        act_launch_picker(&action, &mut picker, &mut panel);
+        picker.show(120, 50);
+        press_enter(&mut state, &mut picker, &mut panel);
         assert!(state.modal.is_some() && picker.launch_id().is_some(), "the picker stays on screen");
     }
-    until(|| aether.launch_approval().is_some());
-    until(|| { panel.poll(); !panel.busy() });
-    assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
-    assert!(state.modal.is_none(), "one card follows the three steps");
-    let AetherEvent::Confirm { what, .. } = aether.launch_approval().expect("the card").card else { panic!("not a card") };
-    assert!(
-        what.contains("con modelo antigravity/gemini-4-neon (recomendado: claude-bridge/claude-opus-5-5), esfuerzo medium (recomendado), perfil opus-sonnet-deepseek (recomendado)"),
-        "{what}"
-    );
-    state.question = panel.question_keys();
-    assert_eq!(state.question, keys::Question::Plain);
-    let Action::Submit(answer) = state.handle(key(KeyCode::Char('y'))) else { panic!("expected a separate confirmation") };
-    panel.submit(&answer);
-    until(|| { panel.poll(); !panel.busy() });
+    let text = launched_with_no_question(&mut state, &mut picker, &mut panel, &aether);
+    let choice = only_the_choice(&text);
+    for chosen in ["Gentle Shell", "antigravity/gemini-4-neon", "opus-sonnet-deepseek"] { assert!(choice.contains(chosen), "{text}"); }
 }

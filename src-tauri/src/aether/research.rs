@@ -11,7 +11,6 @@ pub(super) const INTENT: &str = "web_research_intent";
 pub(super) const OFFLINE: &str = "Modo sin conexión: no se envió la consulta web.";
 const INVALID_QUERY: &str = "Envía un tema público breve o un enlace HTTPS público sencillo en un mensaje separado, sin datos locales ni credenciales.";
 pub(super) const CANCELLED: &str = "La búsqueda web se canceló o el modo plan está activo.";
-const UNAVAILABLE: &str = "El proveedor seleccionado no ofrece búsqueda web nativa en AETHER. Puedes cambiarlo con /provider. No consulté otro servicio.";
 
 /// The only deferred case is a user-written public question following a message
 /// to an agent. A different engine or model must not inherit that question.
@@ -441,8 +440,20 @@ impl Aether {
         if id != request.engine || request.model != provider.as_ref().map(|p| p.model()) {
             return "El proveedor o modelo cambió. No envié la consulta web. Pídemela de nuevo.".into();
         }
-        let Some(target) = provider.and_then(|p| p.native_search()) else { return UNAVAILABLE.into() };
+        // Keep the selected engine's first-party capability first. The public
+        // search-only transport is considered only when that engine has none.
+        let Some(provider) = provider else {
+            return "El proveedor del chat no está configurado. No envié la consulta web.".into();
+        };
+        let target = web_research::fallback::select(provider.native_search(), || {
+            #[cfg(test)]
+            if let Some(mock) = self.test_web_fallback.lock().unwrap().clone() { return mock; }
+            web_research::fallback::capability()
+        });
         let label = target.label;
+        let asked = clean(&request.query, 60);
+        let _acting = ActingOn::new(&asked);
+        self.stage(stages::Stage::Web { query: asked, provider: label.into() });
         // Use the existing fail-closed audit path, not a fabricated user approval.
         let result = self.run_op(&Op::WebSearch { query: request.query, target }, false);
         self.emit(AetherEvent::Tool {
@@ -455,12 +466,23 @@ impl Aether {
     pub(super) fn execute_web_search(&self, query: &str, target: &NativeSearch) -> Result<String, String> {
         self.state("investigando");
         if !web_research::active(&self.stop) || self.plan_mode() { return Err(CANCELLED.into()); }
-        let result = target.execute(query, &self.stop);
+        self.emit(AetherEvent::ToolStart {
+            tool: TOOL.into(), summary: format!("Consulta pública con {}", target.label),
+        });
+        let found = |count| self.stage(stages::Stage::Results { provider: target.label.into(), count });
+        let result = target.execute_telling(query, &self.stop, &found);
         if !web_research::active(&self.stop) || self.plan_mode() { return Err(CANCELLED.into()); }
         // Provider errors can contain raw HTTP/CLI diagnostics. Never echo them,
         // retry another engine or send the answer through the local tool loop.
-        result.ok().and_then(|answer| render(answer, target.label)).ok_or_else(||
-            format!("{} no pudo completar la búsqueda web. No se usó otro proveedor.", target.label))
+        result.ok().and_then(|answer| render(answer, target.label)).ok_or_else(|| {
+            // Don't pass through HTTP diagnostics, key-file paths or remote error content.
+            let next = match target.label {
+                "Exa" => " Inténtalo más tarde o configura Tavily para las próximas consultas.",
+                "Tavily" => " Si el problema persiste, revisa la clave y la cuota de Tavily.",
+                _ => "",
+            };
+            format!("{} no pudo completar la búsqueda web. No se usó otro proveedor.{next}", target.label)
+        })
     }
 
     pub(super) fn publish_web_answer(&self, reply: String, save: bool) -> String {

@@ -4,7 +4,7 @@ use crate::persistence::AetherTurn;
 #[test]
 fn engine_feedback_compacts_the_phase_before_losing_the_counter_clock_or_cancel_key() {
     let activity = Activity { step: Some(crate::aether::EngineStep::Model(12, 64)),
-        state: "resultado", frame: 7, secs: 125, cancelling: false, progress: Some("Motor · modelo".into()) };
+        state: "resultado", frame: 7, secs: 125, cancelling: false, progress: None };
     for width in 4..=120 {
         let row = activity_line(&activity, width);
         assert!(row.width() <= width, "overflow at {width}: {row:?}");
@@ -287,6 +287,47 @@ fn reliability_user_history_retains_multiline_indentation_and_wraps_long_words()
     assert!(lines.iter().skip(1).flat_map(|l| &l.spans).any(|span| span.content.contains("check") && span.style.fg == Some(TEXT) && span.style.bg == Some(USER_BG)));
 }
 
+/// The conversation as a design dresses it, 60 cells wide, and what is where in it.
+fn dressed(log: &Log, design: Interface) -> (Vec<Line<'static>>, Noted) {
+    interface::set(design);
+    let out = laid_out(log, 60);
+    interface::set(Interface::Classic);
+    out
+}
+
+/// Horizonte and Colonia head the user's words with the prompt, from the left; then nothing of AETHER's needs a name.
+#[test]
+fn horizonte_and_colonia_head_the_users_words_with_the_prompt_and_sign_no_answer() {
+    let mut log = Log::default();
+    log.push(Entry::User(Sent { text: "une las ramas de esta tarde".into(), at: Some((9, 42)) }));
+    log.apply(&say("Listo, quedaron unidas.", true));
+    for design in [Interface::Horizon, Interface::Colony] {
+        let (lines, _) = dressed(&log, design);
+        let rows = plain(&lines);
+        assert!(rows[0].starts_with(" ❯ une las ramas de esta tarde") && rows[0].trim_end().ends_with("09:42"), "{rows:#?}");
+        assert!(lines.iter().all(|line| line.width() <= 60), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("quedaron unidas")) && !rows.iter().any(|row| row.contains(SIGNATURE)), "{rows:#?}");
+        let band = lines[0].spans.iter().all(|span| span.style.bg == Some(USER_BG));
+        assert_eq!(band, design == Interface::Colony, "only Colonia gives them a band");
+    }
+    let rows = plain(&dressed(&log, Interface::Orbit).0);
+    assert!(rows.iter().any(|row| row.contains(SIGNATURE)), "{rows:#?}");
+}
+
+#[test]
+fn a_long_message_folds_where_its_label_is_in_every_design() {
+    let mut log = Log::default();
+    log.push(Entry::User(Sent { text: "línea\n".repeat(speakers::VISIBLE_USER_ROWS + 6), at: Some((21, 15)) }));
+    for design in [Interface::Orbit, Interface::Horizon, Interface::Colony] {
+        let (lines, noted) = dressed(&log, design);
+        let rows = plain(&lines);
+        let fold = &noted.user_folds[0];
+        let label: String = rows[rows.len() - 1 - fold.up].chars().skip(fold.x).take(fold.width).collect();
+        assert!(label.starts_with("▸ Mostrar") && label.ends_with("más"), "{design:?}: {label:?} in {rows:#?}");
+    }
+}
+
+
 #[test]
 fn user_turns_are_right_aligned_surfaces_with_a_reversible_long_message_fold() {
     let mut log = Log::default();
@@ -414,6 +455,28 @@ fn an_answer_is_read_whole_until_its_cap_and_only_the_sections_past_it_fold_sayi
     let narrow = shown(&long, 20);
     assert!(narrow.contains("▸ Dos") && !narrow.contains("mostrar"), "{narrow}");
     for width in 8..60 { assert!(shown(&long, width).lines().all(|line| cells(line) <= width), "{width}"); }
+}
+
+/// While a turn runs its newest calls have a row each, in words; the ones before it are counted, and its end folds all.
+#[test]
+fn only_the_calls_of_the_turn_that_runs_have_a_row_of_their_own() {
+    let mut log = Log::default();
+    log.push(Entry::User("lanza un agente en aether".into()));
+    log.complete_tool("list_projects", true, None, Some(10));
+    let shown = |log: &Log| plain(&rows(log, 80, 40)).split_off(4);
+    // A turn that starts with nothing typed: the launch chosen on its screen.
+    log.follow_turn(true);
+    assert_eq!(shown(&log), [" ▸ 1 paso · proyectos · 10 ms"]);
+    log.complete_tool("term_spawn", true, None, Some(2_000));
+    assert_eq!(shown(&log), [" ▸ 2 pasos · proyectos y agentes · 2,0 s", " ✓ Abrí el agente en su terminal  2,0 s"]);
+    log.apply(&say("Ya está abierto.", false));
+    log.complete_tool("mission_status", false, Some("mejorar-chat"), Some(5));
+    assert_eq!(shown(&log), [
+        " ✦ Aether", " ▸ 2 pasos · proyectos y agentes · 2,0 s", " ✓ Abrí el agente en su terminal  2,0 s", "",
+        "   Ya está abierto.", "", " ✕ No pude revisar la misión mejorar-chat",
+    ]);
+    log.follow_turn(false);
+    assert_eq!(shown(&log), [" ✦ Aether", " ▸ 2 pasos · proyectos y agentes · 2,0 s", "", "   Ya está abierto.", "", " ▸ 1 paso · misiones · 5 ms"]);
 }
 
 /// S5: the calls of a turn, what AETHER said on the way and the sources of its answer are one line, opened whole.
@@ -1735,7 +1798,7 @@ fn chosen(effort: Option<&str>, profile: Option<&str>, task: &str) -> crate::aet
 }
 
 #[test]
-fn the_launch_choice_is_a_card_with_a_row_per_fact_the_model_lit_and_the_confirmation_still_to_come() {
+fn the_launch_choice_is_a_card_with_a_row_per_fact_the_model_lit_and_nothing_asked() {
     let mut log = Log::default();
     log.push(Entry::Choice(chosen(Some("high"), Some("solo-gemini"), "rediseñar el popup de recomendación")));
     for width in [60, 100, 160] {
@@ -1747,7 +1810,8 @@ fn the_launch_choice_is_a_card_with_a_row_per_fact_the_model_lit_and_the_confirm
         assert!(at("Agente   Gentle Shell") < at("Modelo   antigravity/gemini-4-neon · alto"), "{text}");
         assert!(at("Modelo   ") < at("Perfil   solo-gemini") && at("Perfil   ") < at("Para qué «rediseñar el popup de recomendación»"), "{text}");
         assert!(!text.contains("Tarea"), "a task that is its purpose is said once: {text}");
-        assert!(rows[at("╰ Falta confirmar el inicio ")].trim_end().ends_with('╯'), "{text}");
+        // Choosing was the confirmation: the card closes with a plain edge and asks for nothing.
+        assert!(rows[at("╰─")].trim_end().ends_with("─╯") && !text.contains("confirmar"), "{text}");
         // A frame: every row of the card is as wide as its edges.
         let card: Vec<&String> = rows.iter().skip(at("╭")).take(6).collect();
         let widths: Vec<usize> = card.iter().map(|r| r.trim_end().chars().count()).collect();
@@ -1836,6 +1900,7 @@ fn the_rows_kept_between_frames_are_the_rows_a_first_layout_draws() {
     let tool = |ok| AetherEvent::Tool { tool: "read_file".into(), ok, summary: "src/tui/chat.rs".into() };
     let steps: Vec<Box<dyn Fn(&mut Log)>> = vec![
         Box::new(|log| log.push(Entry::User("¿qué hizo el agente?".into()))),
+        Box::new(|log| log.follow_turn(true)),
         Box::new(|log| { log.apply(&AetherEvent::SayDelta { text: "Está **ejecutando** ".into() }); }),
         Box::new(|log| { log.apply(&AetherEvent::SayDelta { text: "los tests con `cargo test`".into() }); }),
         Box::new(move |log| { log.apply(&tool(true)); }),
@@ -1849,6 +1914,7 @@ fn the_rows_kept_between_frames_are_the_rows_a_first_layout_draws() {
         Box::new(|log| { log.set_card(Card::Expired); }),
         Box::new(|log| { log.set_card(Card::Closed); }),
         Box::new(move |log| { log.apply(&tool(false)); }),
+        Box::new(|log| log.follow_turn(false)),
         Box::new(|log| log.push(Entry::Notice("una nota".into()))),
         Box::new(|log| { log.apply(&AetherEvent::Cleared); }),
         Box::new(|log| log.push(Entry::User("otra conversación".into()))),
@@ -2312,6 +2378,16 @@ fn every_word_of_the_chat_is_readable_in_the_three_themes_and_no_mark_has_an_emo
         }
     };
     check("the conversation", &rows(&log, 100, usize::MAX));
+    let mut running = Log::default();
+    running.follow_turn(true);
+    for (tool, ok, acts_on, ms) in [("read_file", true, "src/a.rs", 1_200), ("read_file", true, "src/b.rs", 5), ("search", false, "«x» en aether", 5)] {
+        running.complete_tool(tool, ok, Some(acts_on), Some(ms));
+    }
+    check("the calls of a running turn", &rows(&running, 100, usize::MAX));
+    check("the call it is at", &[process::running("git_status", "C:/work/aether", 0, 20, 90)]);
+    let now = std::time::Instant::now();
+    let launch = [crate::aether::stages::Stage::Worktree("parser".into()), crate::aether::stages::Stage::Terminal("Codex".into())];
+    check("the parts of an action", &process::parts(&launch.map(|stage| (stage, now)), 0, 90));
     let mut layers = Log::default();
     layers.apply(&say(&format!("{}Listo.\n## Qué hizo\nGuardó la lista\n## Qué falta\nRevisar la lista", "- punto\n".repeat(details::ANSWER_ROWS)), true));
     check("folded sections", &rows(&layers, 18, usize::MAX));
@@ -2538,8 +2614,8 @@ fn a_launch_card_folds_what_it_hands_the_agent_into_one_row_and_opens_it_whole()
     assert_eq!(plain(&rows(&log, 90, 200)), folded, "and it closes again");
 }
 
-/// chat-mejoras S7: the box of a start chosen in the picker is not drawn beside the card that confirms that start, which
-/// says the same; alone, or beside any other card, it is.
+/// chat-mejoras S7: the box of a start chosen in the picker is not drawn over the card that confirms that start, which
+/// says the same; alone, after a card or beside any other one, it is.
 #[test]
 fn the_choice_of_a_start_is_not_drawn_beside_the_card_that_confirms_it() {
     let mut log = Log::default();
@@ -2551,11 +2627,12 @@ fn the_choice_of_a_start_is_not_drawn_beside_the_card_that_confirms_it() {
     let all = both.join("\n");
     assert!(!all.contains("Elección de inicio") && !all.contains("Falta confirmar") && !all.contains('╭'), "{all}");
     assert!(both[0].contains("◆ Lanzar un agente"), "no blank row is left where the box was: {all}");
-    // The card first and the choice after it: the same.
+    // Chosen again after a card («cambiar modelo»), it starts with no other card: the box says what was chosen last.
     let mut log = Log::default();
     log.apply(&launch_card(&[]));
     log.push(Entry::Choice(chosen(Some("high"), None, "mejorar el chat")));
-    assert_eq!(plain(&rows(&log, 100, 200)), both);
+    let again = plain(&rows(&log, 100, 200)).join("\n");
+    assert!(again.find("◆ Lanzar un agente").unwrap() < again.find("╭ Elección de inicio ").unwrap(), "{again}");
     // A card that starts nothing does not say what the choice says.
     let mut log = Log::default();
     log.push(Entry::Choice(chosen(Some("high"), None, "mejorar el chat")));

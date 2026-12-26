@@ -1708,7 +1708,7 @@ mod forget_tests {
             assert!(m.remembered_gentle_profiles().is_empty());
             let seeded = m.seed_gentle_profiles().unwrap();
             let names: Vec<&str> = seeded.iter().map(|p| p.name.as_str()).collect();
-            assert_eq!(names, ["gemini-anthropic-mix", "gemini-deepseek-mix", "gemini-only", "gemini-openai-mix"]);
+            assert_eq!(names, ["gemini-anthropic-mix", "gemini-deepseek-mix", "gemini-only", "gemini-openai-mix", "opencode-go-deepseek-flash"]);
             m.set_selected_gentle_profile(Some("claude+gemini")).unwrap();
             assert_eq!(m.selected_gentle_profile().as_deref(), Some("gemini-anthropic-mix"));
         }
@@ -1716,7 +1716,7 @@ mod forget_tests {
             let reopened = Memory::open(&db).unwrap();
             let remembered = reopened.remembered_gentle_profiles();
             let names: Vec<&str> = remembered.iter().map(|p| p.name.as_str()).collect();
-            assert_eq!(names, ["gemini-anthropic-mix", "gemini-deepseek-mix", "gemini-only", "gemini-openai-mix"]);
+            assert_eq!(names, ["gemini-anthropic-mix", "gemini-deepseek-mix", "gemini-only", "gemini-openai-mix", "opencode-go-deepseek-flash"]);
             assert_eq!(reopened.selected_gentle_profile().as_deref(), Some("gemini-anthropic-mix"));
         }
         let _ = std::fs::remove_dir_all(dir);

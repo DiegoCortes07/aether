@@ -2,8 +2,8 @@ use super::*;
 
 /// Every Claude model the docs list as effort-capable and not limited-availability: the current family first (the default
 /// first), then the previous generations.
-const CLAUDE_ALL: [&str; 13] = [
-    "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2", "claude-haiku-5-5",
+const CLAUDE_ALL: [&str; 14] = [
+    "claude-sonnet-5-5", "claude-opus-5-6", "claude-opus-5-5", "claude-fable-5-2", "claude-haiku-5-5",
     "claude-fable-5-1", "claude-fable-5", "claude-opus-5", "claude-sonnet-5",
     "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-5-20251101",
 ];
@@ -74,7 +74,7 @@ fn the_old_claude_aliases_stay_accepted_but_are_not_listed() {
 
 #[test]
 fn an_alias_maps_to_its_full_name_for_display_and_a_full_name_maps_to_itself() {
-    for (alias, full) in [("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-5"), ("fable", "claude-fable-5-2")] {
+    for (alias, full) in [("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-6"), ("fable", "claude-fable-5-2")] {
         assert_eq!(canonical("claude", alias), full);
         assert_eq!(canonical("claude", full), full);
     }
@@ -175,20 +175,20 @@ fn openai_efforts_follow_codex_debug_models_per_model() {
 
 #[test]
 fn claude_efforts_follow_the_anthropic_effort_page() {
-    for id in ["claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-sonnet-5", "claude-haiku-5-5", "claude-opus-4-8", "claude-opus-4-7"] {
+    for id in ["claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-sonnet-5", "claude-haiku-5-5", "claude-opus-4-8", "claude-opus-4-7"] {
         assert_eq!(efforts_for("claude", id), FIVE, "{id}");
     }
     for id in ["claude-opus-4-6", "claude-sonnet-4-6"] {
         assert_eq!(efforts_for("claude", id), ["low", "medium", "high", "max"], "{id}: no xhigh");
     }
     assert_eq!(efforts_for("claude", "claude-opus-4-5-20251101"), ["low", "medium", "high"]);
-    for id in ["claude-opus-5-5", "claude-haiku-5-5"] {
+    for id in ["claude-opus-5-6", "claude-opus-5-5", "claude-haiku-5-5"] {
         assert_eq!(default_effort("claude", id), Some("medium"), "{id}");
     }
     for id in ["claude-fable-5-2", "claude-sonnet-5-5", "claude-opus-4-6"] {
         assert_eq!(default_effort("claude", id), Some("high"), "{id}");
     }
-    assert_eq!(efforts_for("claude", "opus"), efforts_for("claude", "claude-opus-5-5"), "an alias has its model's efforts");
+    assert_eq!(efforts_for("claude", "opus"), efforts_for("claude", "claude-opus-5-6"), "an alias has its model's efforts");
 }
 
 #[test]
@@ -440,11 +440,11 @@ mod discovered {
     #[test]
     fn a_discovered_claude_model_uses_the_efforts_and_default_its_catalog_states() {
         let _guard = discovery::inject(Source::Claude, vec![
-            Found { efforts: Some(vec!["low".into(), "medium".into(), "high".into(), "persistent".into()]), default_effort: Some("medium".into()), ..found("claude-opus-5-5", None) },
+            Found { efforts: Some(vec!["low".into(), "medium".into(), "high".into(), "persistent".into()]), default_effort: Some("medium".into()), ..found("claude-opus-5-6", None) },
             Found { efforts: Some(vec![]), default_effort: None, ..found("claude-haiku-5-5", None) },
         ]);
-        assert_eq!(efforts_for("claude", "claude-opus-5-5"), ["low", "medium", "high", "persistent"]);
-        assert_eq!(default_effort("claude", "claude-opus-5-5"), Some("medium"));
+        assert_eq!(efforts_for("claude", "claude-opus-5-6"), ["low", "medium", "high", "persistent"]);
+        assert_eq!(default_effort("claude", "claude-opus-5-6"), Some("medium"));
         assert_eq!(with_effort("claude", "opus", "persistent"), Some("opus"));
         assert!(efforts_for("claude", "claude-haiku-5-5").is_empty(), "thinking none overrides the seed efforts");
         assert_eq!(default_effort("claude", "claude-haiku-5-5"), None);

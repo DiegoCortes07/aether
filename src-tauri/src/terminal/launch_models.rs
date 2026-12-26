@@ -26,7 +26,7 @@ const GENTLE_SHELL_MODELS: &[&str] = &[
     "antigravity/gemini-3-8-flash",
     "antigravity/gemini-pro-orchestrator-neon",
     "antigravity/gemini-pro-orchestrator-g1-pro",
-    "claude-bridge/claude-opus-5-5",
+    "claude-bridge/claude-opus-5-6",
     "claude-bridge/claude-sonnet-5-5",
     "claude-bridge/claude-haiku-5-5",
     "openai-codex/gpt-6.2-astra",
@@ -36,6 +36,7 @@ const GENTLE_SHELL_MODELS: &[&str] = &[
     "openai-codex/gpt-6-luna",
     "deepseek/deepseek-flash",
     "deepseek/deepseek-v4-pro",
+    "opencode-go/deepseek-v4.1-flash",
 ];
 
 /// What Gentle Shell offers now: the model ids and, for each, the thinking levels it accepts.

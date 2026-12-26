@@ -15,8 +15,8 @@ fn names(engine: &str) -> Vec<&'static str> {
 #[test]
 fn the_catalogue_of_every_engine_is_what_it_was() {
     let claude = names("claude");
-    assert_eq!(claude.len(), 13);
-    assert_eq!((claude[0], claude[1], claude[12]), ("claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-4-5-20251101"));
+    assert_eq!(claude.len(), 14);
+    assert_eq!((claude[0], claude[1], claude[2], claude[13]), ("claude-sonnet-5-5", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-4-5-20251101"));
     assert_eq!(names("anthropic-api"), claude);
     let openai = names("openai");
     assert_eq!(openai.len(), 11);
@@ -67,7 +67,7 @@ fn a_model_joins_its_family_by_the_engine_it_is_listed_on() {
 fn claude_aliases_stay_accepted_on_both_claude_engines_and_nowhere_else() {
     for engine in ["claude", "anthropic-api"] {
         assert_eq!(models::canonical(engine, "sonnet"), "claude-sonnet-5-5", "{engine}");
-        assert_eq!(models::canonical(engine, "opus"), "claude-opus-5-5", "{engine}");
+        assert_eq!(models::canonical(engine, "opus"), "claude-opus-5-6", "{engine}");
         assert_eq!(models::canonical(engine, "fable"), "claude-fable-5-2", "{engine}");
         assert_eq!(models::canonical(engine, "Sonnet"), "Sonnet", "{engine}");
         assert_eq!(models::find(engine, "SONNET"), Some("sonnet"), "{engine}");

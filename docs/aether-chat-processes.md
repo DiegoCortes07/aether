@@ -1,0 +1,51 @@
+# Ver y detener procesos del chat
+
+Usa **`/processes`** o escribe «qué procesos están activos». Cada operación en curso tiene un identificador como `p1`, una descripción y el tiempo transcurrido. El identificador pertenece a esta instancia de AETHER, no al sistema operativo.
+
+| Quiero… | Escribo… |
+|---|---|
+| Ver la lista mientras el chat trabaja | `/processes` |
+| Consultar la salida reciente de un proceso local | `/processes p1` |
+| Detener exactamente ese trabajo | `/kill p1` o «cancela el proceso p1» |
+| Detener un servidor sin recordar su identificador | «mata el servidor»; si hay varios, elige uno de los identificadores que muestra el chat. |
+
+Estos controles no inician una conversación con el modelo, no responden a una confirmación pendiente y no aceptan un PID externo. No uses `/stop`: ese comando es para agentes.
+
+## Probar un proyecto sin abrir otro agente
+
+El chat usa el motor que ya elegiste. Para leer un archivo o revisar un repositorio, pide la lectura directamente; no necesitas habilitar ediciones ni abrir una terminal. Las lecturas conservan sus límites de acceso. Para desarrollo complejo o si pides expresamente otro agente, sigue disponible la delegación.
+
+1. Escribe «Levanta el servidor de mi tienda con npm run dev» o «Compila el proyecto con cargo build --release». Si hay varios proyectos, indica el nombre o la carpeta.
+2. Revisa el **comando**, la **carpeta** y el **programa** en la confirmación. Solo una aprobación escrita en el mismo chat lo inicia. El proyecto debe estar autorizado, fuera del modo plan y permitir ediciones y ejecución local.
+3. AETHER anuncia el identificador y el PID. Que el proceso haya arrancado no significa que el puerto ya responda: mira `/processes p1` para ver la salida. Al terminar, el chat informa del resultado.
+
+| Proyecto | Servidor | Compilación |
+|---|---|---|
+| npm, pnpm, Yarn o Bun | Scripts `dev`, `start`, `serve` y `preview`. Ejemplo: `npm run dev -- --port 5173`. | Script `build` |
+| Node.js | `node server.js`, `node server.mjs`, `node app.js`, `node index.js` | — |
+| Rust | `cargo run` o `cargo run --release` | `cargo build`, `--release` o `--workspace` |
+| Go | `go run .` | `go build`, `go build .`, `go build ./...` |
+| .NET | `dotnet run` | `dotnet build`, con `-c Debug` o `-c Release` opcional |
+| Archivos estáticos | `python -m http.server 8000` (solo 127.0.0.1) | — |
+
+No se aceptan cadenas de shell, redirecciones ni rutas arbitrarias de ejecutables. Los scripts del proyecto **sí ejecutan código con tus permisos** y deciden qué puertos abrir. Usa solo proyectos de confianza. El servidor estático comparte el contenido de la carpeta: elige una carpeta pública sin secretos.
+
+Solo hay una operación de fondo por repositorio a la vez. El proceso sigue vivo aunque termine el turno. Cerrar AETHER detiene los procesos locales del chat. No guarda un registro completo de su salida ni la envía automáticamente al modelo.
+
+## Cambiar de rama o traer cambios
+
+Pide «cambia a la rama `feature/ui`» (`git switch feature/ui`) o «trae los cambios de origin» (`git pull`). Son los dos comandos de Git que acepta esta herramienta; para publicar se usa la operación separada de abajo.
+
+- **Cambiar rama:** debe existir ya como rama local. No se crea una rama ni se sigue una coincidencia remota; se exige un árbol limpio y se confirma el repositorio, la rama y el commit de destino.
+- **Traer cambios:** exige un árbol limpio, una rama adjunta y que `origin` use la misma URL HTTPS de `github.com` para fetch y push, sin reglas Git de reescritura de URL. La confirmación muestra la URL aprobada, la rama y el `HEAD`. Git recibe `--ff-only`; los conflictos o una historia divergente no se integran.
+- La confirmación autoriza el uso de la configuración HTTPS local de Git para esa URL. AETHER no lee ni muestra credenciales y desactiva los prompts interactivos. Si no hay autenticación disponible, el proceso falla sin pedirla.
+
+Un cambio de rama, `HEAD`, árbol de trabajo o destino invalida la confirmación. No se hace `stash` ni se actualizan submódulos. En `/processes` puedes ver el estado de la operación, pero no la salida de autenticación de Git.
+
+**Si Git usa filtros ejecutables** (`clean`, `smudge` o `process`, incluidos los de Git LFS), AETHER no propone ni inicia el cambio de rama o la actualización. Comprueba la configuración del repositorio, del usuario y del sistema, tanto al preparar la operación como al confirmarla. Para traer cambios también rechaza asistentes de credenciales definidos por el propio repositorio. La aprobación de una operación de Git no autoriza a ejecutar esos programas.
+
+## Publicar ramas
+
+Pide «sube la rama mejoras a origin, sin PR». La publicación sigue revisando el destino, los commits salientes, las rutas sensibles y tu confirmación. Una vez autorizada, el chat te da el identificador de la operación. Puedes detenerla durante los pasos de Git; no se muestran las salidas de autenticación.
+
+**Cancelar no equivale a deshacer.** Si Git ya envió cambios o creó una PR, detener el proceso no los retira. Comprueba el estado del remoto antes de repetir la operación.

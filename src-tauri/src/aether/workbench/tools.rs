@@ -30,16 +30,18 @@ const ORIGIN: &str = "aether";
 const GUIDE: &str = "
 WORKBENCH (encargos: AETHER keeps launching agent missions one at a time after this turn ends, reviews each result, notes proposals and tests, and stops only when the encargo is met or at the limits the user chose):
 {\"tool\":\"workbench_start\",\"args\":{\"repo\":\"absolute path of a git repository under a working root\",\"base_branch\":\"existing local branch\",\"objective\":\"required\",\"kind\":\"mejora (open improvement: keep reviewing, improving, adding and testing)|objetivo (a concrete goal, e.g. a copy of a program)\",\"limits\":\"the user's OWN words about independence, e.g. 10 iteraciones, solo rendimiento y documentación, no gastes el 20% de las cuotas, sin pasarte del 70% de uso, durante 8 horas, modo YOLO; omit for the defaults (5 iteraciones, 80% de uso)\",\"plan\":[\"optional steps\"]}}   (Radar shows one card with the independence AETHER gets and how to change it; ALWAYS tell the user those limits and that they can choose them; during the encargo AETHER never asks again; it never pushes or merges)
+{\"tool\":\"workbench_start\",\"args\":{\"kind\":\"objetivo|mejora|pistas|descubrimiento\",\"mode\":\"encadenado|variantes|independiente\",\"objective\":\"verbatim user request\",\"plan\":[\"criteria for objetivo/mejora, one original idea per independent pista\"],\"repo\":\"absolute\",\"base_branch\":\"local\",\"limits\":\"user limits\",\"count\":3,\"executors\":[{\"program\":\"codex\",\"model\":\"optional\"},{\"program\":\"gentle-shell\",\"profile\":\"session name\"}],\"checks\":[[\"cargo\",\"test\"]]}}   (USE THIS structured form for overnight, batches, chained passes, visual variants, autonomous discovery and independent features. Only approved argv from project or user: cargo test/build/check/bench, node --test or node relative.js, git status --porcelain or git diff --check. No inline scripts. Optional benchmark and visual argv, noise_pct, deadline_ms UTC, reserve_seconds, attempt_timeout seconds, max_fixes 0..2; cloud:true only when requested for temporary branches. No promotion. Never invent a passing check. No local git-only.)
 {\"tool\":\"workbench_limits\",\"args\":{\"id\":\"…\",\"limits\":\"the user's new words, e.g. no gastes el 20% de las cuotas\"}}   (changes the limits of an encargo; a running one asks first)
 {\"tool\":\"workbench_resume\",\"args\":{\"id\":\"…\"}}   (asks; resumes a paused encargo)
-{\"tool\":\"workbench_pause\",\"args\":{\"id\":\"optional\"}}   (pauses at once; a running mission keeps going)
-{\"tool\":\"workbench_cancel\",\"args\":{\"id\":\"optional\"}}   (ends the encargo at once; a running mission keeps going: stop_agent stops it)
+{\"tool\":\"workbench_pause\",\"args\":{\"id\":\"optional\"}}   (pauses at once; stops the structured turn, legacy missions keep going)
+{\"tool\":\"workbench_cancel\",\"args\":{\"id\":\"optional\"}}   (ends the encargo and stops a structured attempt; use stop_agent for a legacy running mission)
 {\"tool\":\"workbench_status\",\"args\":{\"id\":\"optional\"}}   (read-only)
 {\"tool\":\"workbench_report\",\"args\":{\"id\":\"optional\"}}   (read-only: the report with the work done and the improvement proposals)
 ";
 
 /// Words that say the user wants agents left working on their own.
-const WORDS: [&str; 17] = [
+const WORDS: [&str; 24] = [
+    "cada una en su worktree", "itera ", "propuestas visuales", "variantes", "pistas", "descubrimiento", "piensa ",
     "encargo", "toda la noche", "mientras duermo", "deja agentes", "dejar agentes", "deja trabajando", "dejar trabajando", "agentes trabajando",
     "yolo", "mesa de trabajo", "workbench", "iterar", "iteraciones", "no gastes el", "sin pasarte", "durante la noche", "overnight",
 ];
@@ -49,19 +51,43 @@ const WORDS: [&str; 17] = [
 pub(in crate::aether) enum WorkbenchOp {
     /// `card`: what the user reads (limits included) when the encargo is asked.
     Start { id: String, card: String },
+    Night { id: String, card: String, revision: u64 },
+    Decide(wb::night::manual::Selection),
     Limits { id: String, limits: Limits, card: String },
     Resume { id: String, card: String },
 }
 
 impl WorkbenchOp {
     pub(in crate::aether) fn kind(&self) -> &'static str {
-        match self { Self::Start { .. } => "aether_workbench", Self::Limits { .. } => "aether_workbench_limits", Self::Resume { .. } => "aether_workbench_resume" }
+        match self {
+            Self::Decide(s) => {
+                if s.merge && s.cloud {
+                    "aether_night_cloud_review"
+                } else if s.merge {
+                    "aether_night_merge"
+                } else {
+                    "aether_night_discard"
+                }
+            }
+            Self::Night { .. } => "aether_night",
+            Self::Start { .. } => "aether_workbench",
+            Self::Limits { .. } => "aether_workbench_limits",
+            Self::Resume { .. } => "aether_workbench_resume",
+        }
     }
     pub(in crate::aether) fn target(&self) -> String {
-        match self { Self::Start { id, .. } | Self::Limits { id, .. } | Self::Resume { id, .. } => id.clone() }
+        match self {
+            Self::Decide(s) => s.id.clone(),
+            Self::Night { id, .. }
+            | Self::Start { id, .. }
+            | Self::Limits { id, .. }
+            | Self::Resume { id, .. } => id.clone(),
+        }
     }
     pub(in crate::aether) fn summary(&self) -> String {
         match self {
+            Self::Decide(s)=>format!("{} pistas {} del encargo {}",if s.merge && s.cloud {"pasar a revisión Cloud"}else if s.merge{"integrar"}else{"eliminar"},s.tracks.join(", "),s.id),
+            Self::Night { id, .. } => format!("autorizar el encargo autónomo {id} según el contrato completo, sin promover"),
             Self::Start { id, card } => format!("iniciar el encargo {id}: AETHER trabajará solo, sin volver a preguntarte, hasta cumplirlo o llegar a sus límites; {NO_PUSH}. {}", independence(card)),
             Self::Limits { id, limits, .. } => format!("cambiar los límites del encargo {id} a: {}", wb::describe(limits)),
             Self::Resume { id, .. } => format!("reanudar el encargo {id}: seguirá lanzando misiones sin volver a preguntarte; {NO_PUSH}"),
@@ -69,7 +95,13 @@ impl WorkbenchOp {
     }
     /// Under the sentence of the card: the whole encargo with its limits and how to change them.
     pub(in crate::aether) fn details(&self) -> String {
-        match self { Self::Start { card, .. } | Self::Limits { card, .. } | Self::Resume { card, .. } => format!("\n{card}") }
+        match self {
+            Self::Decide(s) => format!("\n{}", s.card),
+            Self::Night { card, .. }
+            | Self::Start { card, .. }
+            | Self::Limits { card, .. }
+            | Self::Resume { card, .. } => format!("\n{card}"),
+        }
     }
 }
 
@@ -94,11 +126,22 @@ impl Aether {
         if !matches!(self.runner.run("git", &["rev-parse".into(), "--verify".into(), "--quiet".into(), reference], repo_path), Ok((0, _))) {
             return self.refuse(TOOL, &format!("la rama base «{}» no existe como rama local en ese repositorio", clean(&base, 60)));
         }
-        let kind = match call.text("kind") { k if k.is_empty() => Kind::Improve, k => match Kind::parse(&k) { Some(kind) => kind, None => return self.refuse(TOOL, &format!("«kind» debe ser {}", Kind::words())) } };
         let limits = match call.text("limits") {
             text if text.is_empty() => Limits::default(),
             text => match wb::parse_limits(&text, &Limits::default()) { Ok(l) => l, Err(why) => return self.refuse(TOOL, &why) },
         };
+        if matches!(call.text("kind").as_str(), "pistas" | "descubrimiento") ||
+           ["mode","executors","checks","benchmark","visual","cloud","count","noise_pct","deadline_ms","attempt_timeout","reserve_seconds","max_fixes"].iter().any(|k|call.args.get(k).is_some()) {
+            return self.night_start(&memory,call,repo_path,&base,limits).unwrap_or_else(|why|self.refuse(TOOL,&why));
+        }
+        let words = self.workbenches.original().unwrap_or_default().to_lowercase();
+        let limits_text = call.text("limits").to_lowercase();
+        if ["toda la noche", "durante la noche", "overnight", "all night", "mientras duermo",
+            "cada una en su worktree", "variantes visuales", "iteración nocturna"]
+            .iter().any(|s| words.contains(s) || limits_text.contains(s)) {
+            return self.refuse(TOOL, "el encargo nocturno exige ejecutores y checks explícitos; no se usará una misión interactiva");
+        }
+        let kind = match call.text("kind") { k if k.is_empty() => Kind::Improve, k => match Kind::parse(&k) { Some(kind) => kind, None => return self.refuse(TOOL, &format!("«kind» debe ser {}", Kind::words())) } };
         let plan: Vec<String> = call.args.get("plan").and_then(Value::as_array).map(|l| l.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
         let Some(term) = self.assistant.terminals() else { return self.refuse(TOOL, "no hay conexión con las terminales de Radar: abre Radar (o reinícialo) e inténtalo de nuevo") };
         if let Some(why) = term.spawn_refusal() { return self.refuse(TOOL, &format!("{why}: reinicia aether-tui e inténtalo de nuevo")); }
@@ -123,6 +166,7 @@ impl Aether {
     pub(in crate::aether) fn workbench_limits_tool(&self, call: &Call) -> ToolOutcome {
         const TOOL: &str = "workbench_limits";
         let (memory, mut w) = match self.stored_workbench(call) { Ok(found) => found, Err(why) => return self.refuse(TOOL, &why) };
+        if w.night.is_some() { return self.refuse(TOOL, "el contrato nocturno es inmutable; cancela y autoriza uno nuevo"); }
         if w.status.is_final() { return self.refuse(TOOL, &format!("el encargo {} ya terminó", w.id)); }
         let words = call.text("limits");
         if words.is_empty() { return self.refuse(TOOL, &format!("di los nuevos límites con las palabras del usuario; {}", wb::HOW_TO_CHOOSE)); }
@@ -146,6 +190,13 @@ impl Aether {
         const TOOL: &str = "workbench_resume";
         let (memory, w) = match self.stored_workbench(call) { Ok(found) => found, Err(why) => return self.refuse(TOOL, &why) };
         if w.status != Status::Paused { return self.refuse(TOOL, &format!("el encargo {} no está en pausa ({})", w.id, wb::render_status(&w))); }
+        if let Some(n) = &w.night {
+            if n.attempts.iter().any(|a| matches!(a.state.as_str(), "launching" | "running")) {
+                return self.refuse(TOOL, "el intento anterior aún no se ha detenido; espera la reconciliación");
+            }
+            let op = WorkbenchOp::Night { id: w.id.clone(), card: wb::night::entry::card(&w), revision: n.revision };
+            return self.ask_op(Op::Workbench(Box::new(op)), vec![]);
+        }
         let lost = w.in_flight.as_deref().filter(|id| !self.missions.lock().unwrap().iter().any(|m| m.request.id == *id)).map(|id| {
             format!("\nLa misión {id} estaba en curso cuando AETHER se reinició: no sé cómo terminó; seguiré sin su resultado y revisaré el estado del repositorio.")
         }).unwrap_or_default();
@@ -203,7 +254,7 @@ impl Aether {
             if json!({ "encargos": shown }).to_string().len() > limit && shown.len() > 1 { shown.pop(); cut = true; break; }
         }
         cut |= found.len() > shown.len();
-        ToolOutcome::Result(json!({ "encargos": shown, "truncated": cut, "note": "datos de solo lectura; el encargo nunca hace push ni merge" }).to_string())
+        ToolOutcome::Result(json!({ "encargos": shown, "truncated": cut, "note": "datos de solo lectura; sin integración automática" }).to_string())
     }
 
     /// `workbench_report` (read-only): the report of the encargo named, or of the newest one.
@@ -214,7 +265,8 @@ impl Aether {
         let w = if id.is_empty() { memory.workbenches_recent(1).map(|mut l| l.pop()) } else { memory.workbench_load(&id) };
         let w = match w { Ok(Some(w)) => w, Ok(None) => return self.refuse(TOOL, crate::persistence::workbenches::NOT_FOUND), Err(why) => return self.refuse(TOOL, &why) };
         let entries = memory.workbench_entries(&w.id).unwrap_or_default();
-        let report = crate::assistant::redact(&wb::render_report(&w, &entries));
+        let raw=wb::render_report(&w,&entries);
+        let report = match &w.night { Some(n)=>n.redact_evidence(&raw), None=>crate::assistant::redact(&raw) };
         let limit = budget.min(REPORT_BYTES);
         let shown: String = if report.len() <= limit { report } else { format!("{}\n…(informe recortado)", report.chars().take(limit.saturating_sub(40)).collect::<String>()) };
         let file = self.report_path(&w.id).map(|p| format!("\nArchivo del informe: {}", p.display())).unwrap_or_default();
@@ -239,6 +291,8 @@ impl Aether {
     pub(in crate::aether) fn run_workbench_op(&self, op: &WorkbenchOp, memory: &Memory) -> Result<String, String> {
         let now = crate::collector::now_ms();
         match op {
+            WorkbenchOp::Decide(selection) => self.night_apply(memory, selection),
+            WorkbenchOp::Night { id, card, revision } => self.night_confirm(memory, id, card, *revision),
             WorkbenchOp::Start { id, .. } => {
                 let held = self.workbenches.hold();
                 let mut w = memory.workbench_load(id)?.ok_or_else(|| crate::persistence::workbenches::NOT_FOUND.to_owned())?;
@@ -304,7 +358,7 @@ fn call_id(call: &Call, memory: &Memory) -> String {
 fn status_json(w: &Workbench, tail: &[wb::Entry], report: Option<String>) -> Value {
     let recent: Vec<Value> = tail.iter().map(|e| json!({ "seq": e.seq, "kind": e.kind.as_str(), "area": e.area.map(Area::as_str), "mission": e.mission_id, "text": clean(&e.text, 300) })).collect();
     json!({
-        "id": w.id, "status": w.status.as_str(), "kind": w.kind.as_str(), "objective": clean(&w.objective, 300), "repo": clean(&w.repo, 160), "baseBranch": w.base_branch,
+        "id": w.id, "status": w.status.as_str(), "kind": w.night.as_ref().map_or(w.kind.as_str(),|n| &n.grant.kind), "tracks": w.night.as_ref().map(|n|n.tracks.iter().map(|t|json!({"id":t.id,"status":t.status,"last":t.last})).collect::<Vec<_>>()), "objective": clean(&w.objective, 300), "repo": clean(&w.repo, 160), "baseBranch": w.base_branch,
         "iterations": w.iterations, "limits": wb::describe(&w.limits), "inFlight": w.in_flight, "pauseReason": w.pause_reason.as_deref().map(|r| clean(r, 200)),
         "summary": w.summary.as_deref().map(|s| clean(s, 600)),
         "plan": w.plan.iter().map(|p| json!({ "text": p.text, "done": p.done })).collect::<Vec<_>>(), "recent": recent, "report": report,
