@@ -5,7 +5,7 @@
 //! made-up afternoon is here.
 //!
 //! - `orbit`: three columns with no boxes. The agents at the left, the chat, and at the right a planet with a moon for
-//!   each agent at work over one line of quota per provider.
+//!   each agent at work over the subscription plan and every reported quota window.
 //! - `horizon`: the chat as wide as the screen, one line over it with the agents and the quotas, and under it the edge
 //!   of a world whose sun rises with the plan in course.
 //! - `colony`: a strip of ground over the chat, where each agent is a dome with its mascot and each quota a tank.

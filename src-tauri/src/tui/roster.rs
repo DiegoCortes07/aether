@@ -955,6 +955,20 @@ pub(super) fn brief(tree: &[TreeLine], selected: Option<usize>, stages: &[(Strin
     out
 }
 
+/// Órbita's little portraits: ten by eight dots fit in the five cells at the start of each
+/// of the two existing rows. A single ink leaves the eyes and the selection pane transparent.
+fn orbit_portrait(row: &RadarRow) -> Option<[&'static str; 2]> {
+    if super::interface::current() != super::interface::Interface::Orbit { return None; }
+    match theme::display_name(&row.agent, row.source.as_deref()) {
+        "codex" | "openai" => Some(["⢀⣵⣶⣮⡀", "⠏⣧⠿⣼⠹"]),
+        "agy" | "gemini" => Some(["⢀⣤⣿⣤⡀", "⠻⣴⣤⣦⠟"]),
+        "claude" => Some(["⢰⡶⣶⢶⡆", "⢻⢷⠿⡾⡟"]),
+        "deepseek" => Some(["⢀⣼⣶⣄⢠", "⠻⣷⠿⠛⠉"]),
+        "opencode" | "opencode-go" => Some(["⣾⢛⠛⡛⣷", "⠻⡖⠒⢲⠟"]),
+        _ => None,
+    }
+}
+
 /// The two rows of a session of `brief` that is not resting.
 fn brief_card(family: &Family, telling: &Telling, picked: bool, width: usize) -> [Vec<Span<'static>>; 2] {
     let who = theme::identity_of(&family.row.agent, family.row.source.as_deref());
@@ -964,13 +978,25 @@ fn brief_card(family: &Family, telling: &Telling, picked: bool, width: usize) ->
         let rows: Vec<&RadarRow> = family.kids.iter().map(|(_, kid, _)| *kid).collect();
         marks.extend([Span::raw(" "), kids(&rows, picked)]);
     }
-    let room = width.saturating_sub(2 + cells(&marks) + END);
-    let ink = if picked { theme::CYAN } else { theme::TEXT };
-    let mut first = vec![Span::styled(who.icon, Style::new().fg(who.color)), blank(1), Span::styled(cut(&called(family.row), room), Style::new().fg(ink).add_modifier(Modifier::BOLD))];
-    first.extend(marks);
     let age = vec![Span::styled(family.age.clone(), quiet(picked)), blank(END)];
-    let room = width.saturating_sub(2 + GAP + cells(&age));
-    let mut second = vec![blank(2)];
+    // Give the space back to the status before cutting an alert or hiding a child's mark.
+    let portrait = orbit_portrait(family.row).filter(|[head, _]| {
+        let status = match telling {
+            Telling::Alert(label, _) | Telling::Done(label) => wide(label),
+            Telling::Mission(_) => STAGE_BAR,
+            _ => wide(word(family.row.state)),
+        };
+        width >= wide(head) + 1 + (status + GAP + cells(&age)).max(NAME_MIN + cells(&marks) + END)
+    });
+    let [head, feet] = portrait.unwrap_or([who.icon, " "]);
+    let indent = wide(head) + 1;
+    let room = width.saturating_sub(indent + cells(&marks) + END);
+    let ink = if picked { theme::CYAN } else { theme::TEXT };
+    let brand = Style::new().fg(who.color);
+    let mut first = vec![Span::styled(head, brand), blank(1), Span::styled(cut(&called(family.row), room), Style::new().fg(ink).add_modifier(Modifier::BOLD))];
+    first.extend(marks);
+    let room = width.saturating_sub(indent + GAP + cells(&age));
+    let mut second = if portrait.is_some() { vec![Span::styled(feet, brand), blank(1)] } else { vec![blank(2)] };
     match telling {
         Telling::Alert(word, colour) => second.push(Span::styled(cut(word, room), Style::new().fg(*colour).add_modifier(Modifier::BOLD))),
         Telling::Done(word) => second.push(Span::styled(cut(word, room), Style::new().fg(theme::EMERALD))),

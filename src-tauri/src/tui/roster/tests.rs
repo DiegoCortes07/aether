@@ -640,6 +640,38 @@ fn the_designs_list_gives_two_rows_to_who_is_at_something_and_an_icon_to_who_res
 }
 
 #[test]
+fn orbit_draws_the_agent_across_both_clickable_rows_without_displacing_the_status() {
+    use crate::tui::interface::{self, Interface};
+
+    for (agent, head, feet) in [
+        ("codex", "⢀⣵⣶⣮⡀", "⠏⣧⠿⣼⠹"),
+        ("agy", "⢀⣤⣿⣤⡀", "⠻⣴⣤⣦⠟"),
+        ("claude", "⢰⡶⣶⢶⡆", "⢻⢷⠿⡾⡟"),
+    ] {
+        let fleet = [nicked(row("a", 0, agent, "atlas", "working", 2), Some("acceso"), None)];
+        let lines = tree(&fleet, &HashSet::new());
+        let at = line_id(&lines, "a");
+        for (design, width) in [(Interface::Orbit, 24), (Interface::Orbit, 16), (Interface::Horizon, 24), (Interface::Colony, 24)] {
+            interface::set(design);
+            let list = brief(&lines, Some(at), &[], width, false);
+            let rows: Vec<_> = list.marks.iter().filter(|m| m.line == Some(at)).collect();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(list.selected, Some(rows[0].y..rows[0].y + 2));
+            assert!(rows.iter().all(|m| m.width() <= width));
+            let (first, second) = (text(rows[0]), text(rows[1]));
+            assert!(first.contains("acceso") && second.contains("2m"), "{first}\n{second}");
+            if design == Interface::Orbit && width == 24 {
+                assert!(first.starts_with(head) && second.starts_with(feet), "{first}\n{second}");
+                assert!(second.contains("trabajando"));
+                assert_eq!(rows[0].spans[0].style.fg, Some(theme::identity(agent).color));
+            } else {
+                assert!(first.starts_with(theme::identity(agent).icon), "{first}");
+            }
+        }
+    }
+}
+
+#[test]
 fn every_line_of_the_designs_list_is_on_it_once_and_nothing_overlaps_at_any_width() {
     let lines = rail_lines();
     let stages = [("c".to_owned(), Stage { reached: 2, all: 5 })];

@@ -21,7 +21,7 @@ Los temas de los diseños son `nebulosa`, `medianoche`, `eclipse`, `aurora`, `ma
 | | Órbita | Horizonte | Colonia |
 |---|---|---|---|
 | Chat | En el centro, entre dos columnas | A todo el ancho | A todo el ancho, bajo una franja de suelo |
-| Agentes | Lista a la izquierda y lunas alrededor del planeta | Una línea sobre el chat y luces sobre el horizonte | Una cúpula con su mascota por agente; los que descansan son cúpulas pequeñas |
+| Agentes | Lista con mascotas a la izquierda y lunas alrededor del planeta | Una línea sobre el chat y luces sobre el horizonte | Una cúpula con su mascota por agente; los que descansan son cúpulas pequeñas |
 | Cuotas | Bajo el planeta, con barra y hora de reinicio | A la derecha de la línea de arriba | Depósitos: lo que se ve dentro es lo que queda |
 | Tamaño mínimo | 100 × 16 | 100 × 24 | 100 × 30 |
 
@@ -29,9 +29,11 @@ Con menos espacio, la pantalla se dibuja con Riel y, por debajo de 100 columnas,
 
 ### Qué significa cada cosa
 
+- **Mascotas en Órbita.** El dibujo del agente ocupa las dos filas de su sesión. Si no hay espacio para el estado, se sustituye por el icono del proveedor. Los agentes en reposo conservan su fila de iconos.
 - **Barra o «3 de 5» de un agente.** Las etapas de su misión: lanzada, arrancó, trabajando, verificando y lista. Solo aparece si una misión de esta conversación está enlazada a esa terminal; si no, se dice su estado con palabras.
 - **«Listo para unir».** La misión llegó a su última etapa y el agente ya no trabaja. No une nada: la integración la pides tú.
-- **Cuota de cada proveedor.** La ventana a la que menos le queda. Cambia de color si queda menos de una cuarta parte o si se gasta mucho más deprisa de lo que avanza su plazo, y a rojo por debajo del 10 %. Lo que no se pudo leer se dice o se omite; nunca se dibuja una barra inventada.
+- **Cuotas en Órbita.** Bajo el planeta se ve el plan, si se conoce, y una fila por ventana informada: por ejemplo, `5h` y `Sem` (semana). Cada barra indica cuánto queda y muestra el reinicio cuando se conoce. Por debajo del 25 % pasa a ámbar y por debajo del 10 %, a rojo. Si faltan filas, `/usage` abre el informe completo.
+- **Cuotas en Horizonte y Colonia.** Cada proveedor muestra la ventana con menos saldo. El color también avisa si el consumo va demasiado rápido. Una lectura ausente nunca se representa como una cuota agotada.
 - **La luz de Horizonte.** Más fuerte mientras Aether trabaja; el sol avanza con los pasos terminados del plan en curso. Si Aether espera tu respuesta, baja.
 - **Movimiento.** Las escenas solo se mueven mientras hay algo trabajando; con todo en reposo, la pantalla queda quieta.
 

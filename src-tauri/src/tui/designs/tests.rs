@@ -41,12 +41,15 @@ fn quotas() -> Quota {
 }
 
 fn paint(area: Rect, state: &State, content: &Content, input_rows: u16) -> Terminal<TestBackend> {
+    paint_with_quota(area, state, content, &quotas(), input_rows)
+}
+
+fn paint_with_quota(area: Rect, state: &State, content: &Content, quota: &Quota, input_rows: u16) -> Terminal<TestBackend> {
     let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
     let p = panels(area, chatting(state), input_rows).unwrap();
-    let quota = quotas();
     terminal.draw(|frame| {
         paint_canvas(frame, area);
-        render(frame, &View { area, p: &p, state, content, panel: None, quota: &quota, bar: shortcuts::BAR_ENTRADA });
+        render(frame, &View { area, p: &p, state, content, panel: None, quota, bar: shortcuts::BAR_ENTRADA });
     }).unwrap();
     terminal
 }
@@ -113,6 +116,36 @@ fn every_design_says_who_works_and_what_is_left_in_every_theme() {
             for word in ["paleta", "auditoria", "62%", "10%", "❯"] { assert!(screen.contains(word), "{design:?} {theme}: no {word} in\n{screen}"); }
         }
     }
+}
+
+/// Órbita reports every known window, not only the one with the least remaining quota.
+#[test]
+fn orbit_quota_details_show_each_window_and_explain_overflow() {
+    interface::set(Interface::Orbit);
+    let content = content();
+    let plan = |agent, name: Option<&str>, windows| PlanUsage {
+        agent, plan: name.map(str::to_owned), windows, updated_ms: NOW, source: "test".into(),
+    };
+    let window = |label: &str, mins, used| UsageWindow {
+        label: label.into(), used_percent: used, window_mins: Some(mins), resets_at: Some(NOW + 30 * MIN),
+    };
+    let usage = [
+        plan(Program::Claude, None, vec![window("5 hours", 300, 38.0), window("Weekly", 10_080, 45.0)]),
+        plan(Program::Codex, Some("Pro"), vec![
+            window("5 hours", 300, 18.0), window("Weekly", 10_080, 88.0), window("Monthly", 43_200, 30.0),
+        ]),
+        plan(Program::Agy, None, vec![window("Gem Sem", 300, 38.0), window("Weekly", 10_080, 45.0)]),
+    ];
+    let quota = quota::quota_model(&usage, None, NOW);
+    let area = Rect::new(0, 0, 160, 50);
+    let screen = cells(&paint_with_quota(area, &writing(), &content, &quota, 1), area);
+    assert!(screen.lines().any(|line| line.contains("Codex") && line.contains("Pro")), "subscription plan missing:\n{screen}");
+    assert!(screen.lines().any(|line| line.contains("5h") && line.contains("82%")), "first window missing:\n{screen}");
+    assert!(screen.lines().any(|line| line.contains("Sem") && line.contains("12%")), "second window missing:\n{screen}");
+    assert!(!screen.contains("Resumen"), "summary mode must not be offered:\n{screen}");
+    let short = Rect::new(0, 0, 160, 28);
+    let screen = cells(&paint_with_quota(short, &writing(), &content, &quota, 1), short);
+    assert!(screen.contains("líneas") && screen.contains("/usage"), "overflow needs guidance:\n{screen}");
 }
 
 /// From the smallest screen of each to a very wide one, with a long draft and with the list open: nothing is painted out

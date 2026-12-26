@@ -1,7 +1,6 @@
 //! Órbita: three columns with two seams between them and no box but the composer's. The rail's own geometry
 //! (`layout::rail`), so its columns are resized and folded the same way, with the chat from the second row.
 use super::*;
-use crate::tui::quota::Said;
 use crate::tui::scene::planet::{self, Orbit};
 
 /// Rows the list of agents starts lower than the rail's, on a screen tall enough to give them.
@@ -142,45 +141,28 @@ fn render_column(frame: &mut Frame, view: &View) {
     render_monitor(frame, column, u16::try_from(i32::from(column.height) - used - 1).unwrap_or(0));
 }
 
-/// One reading per provider from the row `from` of the column: its tightest window over a bar, or its money. Returns
-/// the first row under them.
+/// Every quota window from `from`, using the shared rail layout. If the column cannot show them all, the last visible
+/// row says how many remain and where to inspect them.
 fn render_quotas(frame: &mut Frame, view: &View, from: i32) -> i32 {
-    let tones = theme::tones();
-    let gauges = view.quota.gauges();
-    let mut sheet = Sheet::new(frame.buffer_mut(), view.p.quota);
-    let (right, bottom) = (sheet.width() - INSET, sheet.height());
-    let bars = gauges.iter().filter(|gauge| matches!(gauge.said, Said::Left { .. })).count() as i32;
-    let others = gauges.len() as i32 - bars;
-    // A blank row between two providers where the column has them all to give.
-    let step = if from + 3 * bars + others <= bottom { 3 } else { 2 };
-    let mut y = from;
-    for (n, gauge) in gauges.iter().enumerate() {
-        let rows = if matches!(gauge.said, Said::Left { .. }) { 2 } else { 1 };
-        let rest = gauges.len() - n;
-        if y + rows > bottom || (y + rows == bottom && rest > 1) {
-            if y < bottom { sheet.text(INSET, y, &format!("{rest} más con /usage"), tones.mute, false, usize::MAX); }
-            return y + 1;
-        }
-        sheet.mark(INSET, y, theme::identity(gauge.brand).icon, theme::agent_tone(gauge.brand), false);
-        let (value, ink) = match &gauge.said {
-            Said::Left { left, short, .. } => (format!("{left}%"), left_ink(*short, tones.text)),
-            Said::Money(sum) => (sum.clone(), tones.text),
-            Said::Nothing => (SIN_LECTURA.to_owned(), tones.mute),
-        };
-        let start = sheet.right(right, y, &value, ink, gauge.said != Said::Nothing);
-        sheet.text(INSET + 2, y, gauge.name, tones.text, false, (start - INSET - 3).max(0) as usize);
-        if let Said::Left { left, short, label, reset } = &gauge.said {
-            let window = match reset {
-                Some(reset) => format!("{label}, {reset}"),
-                None => label.clone(),
-            };
-            let start = sheet.right(right, y + 1, &window, tones.mute, false);
-            let bar = (start - INSET - 2).min(sheet.width() - 19);
-            if bar > 2 { sheet.bar(INSET, y + 1, bar, f64::from(*left) / 100.0, left_ink(*short, tones.accent), tones.line); }
-            y += step;
-        } else {
-            y += 1;
+    let column = view.p.quota;
+    let inset = (INSET as u16).min(column.width / 2);
+    let body = Rect::new(column.x + inset, column.y, column.width.saturating_sub(inset * 2), column.height);
+    let mut rows = view.quota.orbit_lines(usize::from(body.width));
+    let available = (i32::from(body.height) - from).max(0) as usize;
+    if rows.len() > available { rows.retain(|line| line.width() > 0); }
+    let visible = if rows.len() > available { available.saturating_sub(1) } else { rows.len() };
+    let overflow = rows.len().saturating_sub(visible);
+    for (offset, line) in rows.into_iter().take(visible).enumerate() {
+        if let Some(row) = cells_of(body, 0, from + offset as i32, i32::from(body.width), 1) {
+            frame.render_widget(Paragraph::new(line), row);
         }
     }
-    y
+    if overflow > 0 {
+        let guidance = format!("+{overflow} {} · /usage", if overflow == 1 { "línea" } else { "líneas" });
+        let y = (from + visible as i32).min(i32::from(body.height) - 1);
+        if let Some(row) = cells_of(body, 0, y, i32::from(body.width), 1) {
+            frame.render_widget(Paragraph::new(Line::styled(guidance, Style::new().fg(theme::MUTED))), row);
+        }
+    }
+    from + visible as i32 + i32::from(overflow > 0)
 }

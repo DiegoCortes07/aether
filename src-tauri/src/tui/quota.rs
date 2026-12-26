@@ -1221,14 +1221,25 @@ impl Quota {
     /// today / this month); a provider with no reading says «sin lectura» there. Nothing is invented: what has no
     /// number draws no bar.
     pub(super) fn rail_lines(&self, width: usize) -> Vec<Line<'static>> {
+        self.column_lines(width, |entry| {
+            let who = theme::identity(entry.id);
+            vec![Span::styled(format!("{} ", who.icon), Style::new().fg(who.color)), Span::styled(entry.name, Style::new().fg(theme::NEUTRAL))]
+        })
+    }
+
+    /// Órbita keeps Riel's window labels and reset columns but includes the subscription plan in the heading.
+    pub(super) fn orbit_lines(&self, width: usize) -> Vec<Line<'static>> {
+        self.column_lines(width, Entry::title)
+    }
+
+    fn column_lines(&self, width: usize, heading: fn(&Entry) -> Vec<Span<'static>>) -> Vec<Line<'static>> {
         let clock = self.rail_clock(width);
         let mut out = Vec::new();
         for entry in &self.entries {
             if !out.is_empty() {
                 out.push(Line::raw(""));
             }
-            let who = theme::identity(entry.id);
-            let name = vec![Span::styled(format!("{} ", who.icon), Style::new().fg(who.color)), Span::styled(entry.name, Style::new().fg(theme::NEUTRAL))];
+            let name = heading(entry);
             match &entry.body {
                 Body::Windows(windows) => {
                     match &entry.age {
