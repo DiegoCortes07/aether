@@ -3232,13 +3232,6 @@ where
                 let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), help: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state, Rect::new(0, 0, size.width, size.height), None), typing: state.focus == Focus::Input };
                 let now = crate::collector::now_ms();
                 let action = match control.or_else(|| document_click(&state, screen, event)).unwrap_or_else(|| mouse::act_choosing(&view, screen, event, &buttons)) {
-                    // A mark of the turn rail, in the column of the scroll track right of the conversation.
-                    Action::FocusInput if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) && transcript.is_some_and(|area| event.column == area.x + area.width
-                        && (area.y..area.y + area.height).contains(&event.row)
-                        && panel.as_mut().is_some_and(|p| p.click_turn(usize::from(event.row - area.y)))) => {
-                        selection = None;
-                        Action::Redraw
-                    }
                     Action::FocusInput if transcript.is_some_and(|area| area.contains(Position::new(event.column, event.row))
                         && panel.as_mut().is_some_and(|p| {
                             let row = p.transcript_top() + usize::from(event.row - area.y);
@@ -3980,14 +3973,14 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
                             composer_controls::draw(frame, layout::input_box(p.input), panel);
                         }
                         let pane = p.aether.union(layout::input_box(p.input));
-                        chat::finish_chat(frame.buffer_mut(), pane, panel.and_then(Panel::activity).map(|a| a.frame));
+                        chat::finish_chat(frame.buffer_mut(), pane);
                         render_sheet(frame, area, p.detail, content);
                     }
                 }
             } else {
                 render_hud(frame, hud, content, panel, p.hud);
                 render_panels(frame, &p, state, content, panel, quota, label.as_deref(), window);
-                if !window { chat::finish_chat(frame.buffer_mut(), p.aether, panel.and_then(Panel::activity).map(|a| a.frame)); }
+                if !window { chat::finish_chat(frame.buffer_mut(), p.aether); }
                 render_input(frame, state, p.input, bar, panel.and_then(Panel::find_status), panel.and_then(Panel::ghost), theme::SURFACE);
             }
             if let Some(panel) = panel.filter(|_| state.inspector != inspector::View::General && !content.window_open()) {

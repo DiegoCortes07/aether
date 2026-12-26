@@ -43,9 +43,9 @@
 //! the audit and the export read.
 //!
 //! A running turn. The user sees that AETHER heard and what it is doing: the last row of the conversation is a live row,
-//! `✦ Buscando información…  12 s  ·  Ctrl+X para cancelar`, from Enter until the turn ends. Its words are the engine's
-//! state (`phase`: escuchando, pensando, investigando, actuando, hablando), its star, which breathes (`breathing_star`), and its seconds are the panel's own
-//! clock (`Panel::animate`, ten frames a second: `motion::FRAME`), and explicit Ctrl+X turns it into «Cancelando…». The live row alone
+//! `✦ Aether ▁▂▄▆▄▂▁ Buscando información…  12 s  ·  Ctrl+X para cancelar`, from Enter until the turn ends. Its words
+//! are the engine's state (`phase`). The star, the bars when they fit, and the seconds share the panel's clock
+//! (`Panel::animate`, ten frames a second: `motion::FRAME`). Ctrl+X turns the row into «Cancelando…». The live row alone
 //! says the phase (2026-12-09: one voice); the state pill of the header says it only where that row has no room. Nothing here is asked of the model: no state, no row. Once
 //! the turn ended in a question, that row says how long it still waits (`waiting_line`). While one of the model's tools runs
 //! (`AetherEvent::ToolStart`, terminal-manager S14), the row under the activity says what it is about and what it acts
@@ -54,9 +54,7 @@
 //!
 //! Scroll. The view is an offset in rows above the newest one (`Panel::scroll_by`, `Panel::scroll`); 0 is pinned to the
 //! bottom, where new content follows. Scrolled up, the view holds still as content arrives and the footer says `↓ N nuevos`.
-//! The scroll track is a turn rail too (chat-mejoras S4): a mark where each message of the user's starts, brighter for
-//! the turns in view, and the footer says which turn is read and the keys that jump between them; a click on a mark
-//! brings that message to the top of the view.
+//! The scroll thumb shows the viewport. The footer says which turn is being read and how to jump between turns.
 //! The provider's `{"say":…}` envelope never shows: `say_text` takes the text out of it.
 //!
 //! Answering a confirmation. AETHER asks and the turn ends; the answer is the user's NEXT message, read by Rust before
@@ -3325,16 +3323,30 @@ fn elapsed(secs: u64) -> String {
     if secs < 60 { format!("{secs} s") } else { format!("{} min {:02} s", secs / 60, secs % 60) }
 }
 
-/// Frames the star of a working AETHER takes to dim and come back (`motion::FRAME` each): slow enough to be a breath
-/// and not a blink.
+/// One breath of the live star and bars, in ticks of the running turn's clock.
 const BREATH: usize = 16;
 
-/// AETHER's star while it works, at `frame`: it goes from lavender to the dim violet of the sky and back. It is the only
-/// thing of its row that moves, and it never changes its shape, so it costs one cell a frame.
-fn breathing_star(frame: usize) -> Span<'static> {
+fn breath_depth(frame: usize) -> usize {
     let at = frame % BREATH;
-    let part = at.min(BREATH - at) as f32 / (BREATH / 2) as f32;
+    at.min(BREATH - at)
+}
+
+/// The star dims from lavender to the violet of the sky without changing shape.
+fn breathing_star(frame: usize) -> Span<'static> {
+    let part = breath_depth(frame) as f32 / (BREATH / 2) as f32;
     Span::styled(AETHER_MARK.trim_end(), base().fg(theme::mix(LAVENDER, theme::CALM, part)).add_modifier(Modifier::BOLD))
+}
+
+/// As the star dims, lower one bar or a mirrored pair at a time. Every shape takes seven cells.
+fn breathing_mark(frame: usize) -> &'static str {
+    const STEPS: [&str; 5] = [
+        " Aether ▁▂▄▆▄▂▁",
+        " Aether ▁▂▄▅▄▂▁",
+        " Aether ▁▂▃▅▃▂▁",
+        " Aether ▁▁▃▅▃▁▁",
+        " Aether ▁▁▃▄▃▁▁",
+    ];
+    STEPS[breath_depth(frame) * (STEPS.len() - 1) / (BREATH / 2)]
 }
 
 /// The live row of a running turn, where its answer will land: AETHER's star, breathing (`breathing_star`), and the phase
@@ -3501,28 +3513,7 @@ fn state_pill(panel: &Panel) -> Option<Span<'static>> {
     })
 }
 
-/// A mark of the turn rail (chat-mejoras S4): the row of a scroll track where a message of the user's starts, how many
-/// rows above the newest one that message starts, and whether any of its turn is in view.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct TurnMark {
-    pub(super) row: usize,
-    pub(super) up: usize,
-    pub(super) seen: bool,
-}
-
-/// The marks of a track of `height` rows over a conversation of `total` rows seen from `scroll` rows above its end.
-/// `questions`: the first row of each message of the user's, counted from the newest row, the newest message first
-/// (`Noted::questions`). A turn runs from its message to the row before the next one. One message alone needs no rail.
-pub(super) fn turn_marks(questions: &[usize], total: usize, height: usize, scroll: usize) -> Vec<TurnMark> {
-    if questions.len() < 2 || total == 0 || height == 0 { return Vec::new(); }
-    questions.iter().enumerate().filter(|(_, up)| **up < total).map(|(n, &up)| {
-        let ends = if n == 0 { 0 } else { questions[n - 1] + 1 };
-        TurnMark { row: ((total - 1 - up) * height / total).min(height - 1), up, seen: up >= scroll && ends < scroll + height }
-    }).collect()
-}
-
-/// Which turn the top row of the view is in and how many there are, the oldest being the first: the message Alt+K or a
-/// click on a mark brought to the top is the one read. `None` with fewer than two, when there is nothing to tell apart.
+/// Which turn the top row is in and how many there are, oldest first. `None` with fewer than two.
 fn turn_now(questions: &[usize], height: usize, scroll: usize) -> Option<(usize, usize)> {
     let of = questions.len();
     (of > 1).then(|| (questions.iter().filter(|up| **up + 1 >= scroll + height).count().max(1), of))
@@ -3544,9 +3535,7 @@ fn scrolled_footer(turn: Option<(usize, usize)>, room: usize) -> Vec<Span<'stati
     if fits(&short) { short } else { vec![said] }
 }
 
-/// The scroll thumb in the last column of `body`: where the view is in the whole conversation, and over it the turn
-/// rail: a mark where each message of the user's starts, brighter for the turns in view. Nothing is drawn while
-/// everything fits.
+/// Show the viewport in the last column of `body` only when the conversation overflows.
 fn scroll_thumb(buf: &mut Buffer, body: Rect, panel: &Panel) {
     let (height, hidden) = (usize::from(body.height), panel.max_scroll());
     if hidden == 0 || height < 3 || body.width < 4 {
@@ -3561,14 +3550,6 @@ fn scroll_thumb(buf: &mut Buffer, body: Rect, panel: &Panel) {
         let style = Style::new().fg(if lit { theme::mix(NIGHT, LAVENDER, 0.6) } else { theme::mix(NIGHT, LAVENDER, 0.12) }).bg(NIGHT);
         if let Some(cell) = buf.cell_mut((x, body.y + row as u16)) {
             cell.set_symbol(if lit { "┃" } else { "│" }).set_style(style);
-        }
-    }
-    // The turns in view last: where two marks share a row, that row says the one being read.
-    let mut marks = turn_marks(&panel.turns(), panel.rendered_rows().len(), height, panel.scroll_offset());
-    marks.sort_by_key(|mark| mark.seen);
-    for mark in marks {
-        if let Some(cell) = buf.cell_mut((x, body.y + mark.row as u16)) {
-            cell.set_symbol(if mark.seen { "●" } else { "•" }).set_style(Style::new().fg(if mark.seen { LAVENDER } else { MUTED }).bg(NIGHT));
         }
     }
 }
@@ -3724,7 +3705,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         // Never displace the cancellation key or time. Once text arrives the answer owns the signature.
         if panel.log().draft.is_none() && activity.state != "hablando" && !activity.cancelling {
             let extra = width.saturating_sub(line.width() + MARGIN);
-            let mark = [" Aether ▁▂▄▆▄▂▁", " Aether ·"].into_iter().find(|mark| cells(mark) <= extra);
+            let mark = [breathing_mark(activity.frame), " Aether ·"].into_iter().find(|mark| cells(mark) <= extra);
             if let Some(mark) = mark {
                 line.spans.insert(2, Span::styled(mark, base().fg(LAVENDER)));
             }
