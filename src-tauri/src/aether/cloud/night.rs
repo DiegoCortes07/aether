@@ -201,6 +201,12 @@ fn receipt(p: &Profile, b: &Batch) -> Value {
         "run":b.run,"platforms":b.platforms,"review_batch":b})
 }
 
+// Persist the publication/dispatch identity independently of any verdict.
+// A failed check must never be usable as a review receipt.
+fn cleanup_receipt(p: &Profile, b: &Batch) -> Value {
+    json!({"repository":p.repository,"cleanup_batch":b})
+}
+
 fn refresh(
     client: &Client<'_>,
     b: &mut Batch,
@@ -250,6 +256,7 @@ impl Aether {
         a: &Attempt,
         deadline: u64,
         stop: &dyn Fn() -> bool,
+        mut checkpoint: impl FnMut(Value) -> Result<(), String>,
     ) -> Result<Value, String> {
         let n = w.night.as_ref().ok_or(CHANGED)?;
         if !n.grant.cloud || n.base_moved || !n.attempts.contains(a) {
@@ -325,6 +332,7 @@ impl Aether {
                 gate()?;
                 client.publish(&batch.deliveries, &origin)?;
                 batch.deliveries[0].published = true;
+                checkpoint(cleanup_receipt(&profile, &batch))?;
                 loop {
                     gate()?;
                     let remote = client.snapshot(Some(&batch))?;
@@ -339,6 +347,11 @@ impl Aether {
                         client.trusted_recipe(&first.control)?;
                         client.published(&batch.deliveries)?;
                         gate()?;
+                        // An unconfirmed dispatch cannot authorize even source-only deletion.
+                        let mut cleanup = cleanup_receipt(&profile, &batch);
+                        cleanup["dispatch_unknown"] = json!(true);
+                        checkpoint(cleanup)?;
+                        gate()?;
                         batch.run = Some(client.dispatch(&batch).map_err(|_| {
                             format!(
                                 "Cloud: envío sin confirmar; inspecciona el lote {}.",
@@ -346,6 +359,7 @@ impl Aether {
                             )
                         })?);
                         batch.stage = Stage::Running;
+                        checkpoint(cleanup_receipt(&profile, &batch))?;
                     } else if let Some(value) = refresh(&client, &mut batch, &remote, limit)? {
                         gate()?;
                         return Ok(value);

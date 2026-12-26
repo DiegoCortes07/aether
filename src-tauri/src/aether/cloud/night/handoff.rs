@@ -5,24 +5,53 @@ const UNSAFE: &str =
     "Cloud: recibo incompleto o cambiado; conserva las ramas para inspección manual.";
 
 pub(super) fn bound(g: &Grant, p: &Profile, a: &Attempt, value: &Value) -> Result<Batch, String> {
+    let b = identity(g, p, a, &value["review_batch"])?;
+    if b.stage != Stage::Review
+        || b.candidate != a.head
+        || b.run.is_none()
+        || &receipt(p, &b) != value
+    {
+        return Err(UNSAFE.into());
+    }
+    Ok(b)
+}
+
+pub(super) fn cleanup_bound(
+    g: &Grant,
+    p: &Profile,
+    a: &Attempt,
+    value: &Value,
+) -> Result<Batch, String> {
+    let b = identity(g, p, a, &value["cleanup_batch"])?;
+    if !matches!(
+        (b.stage, b.run),
+        (Stage::Running, Some(_)) | (Stage::Submitting, None)
+    ) || (b.run.is_none() && b.attempt != 0)
+        || b.candidate.is_some()
+        || !b.platforms.is_empty()
+        || &cleanup_receipt(p, &b) != value
+    {
+        return Err(UNSAFE.into());
+    }
+    Ok(b)
+}
+
+fn identity(g: &Grant, p: &Profile, a: &Attempt, value: &Value) -> Result<Batch, String> {
     let mut row = delivery(g, p, &p.target, a)?;
     row.published = true;
-    let b: Batch = serde_json::from_value(value["review_batch"].clone()).map_err(|_| UNSAFE)?;
+    let b: Batch = serde_json::from_value(value.clone()).map_err(|_| UNSAFE)?;
     if b.id != a.key
         || b.base != g.base_sha
         || g.scope["control"] != b.control
-        || b.stage != Stage::Review
         || b.approval.is_some()
         || b.pr.is_some()
         || b.error.is_some()
-        || b.candidate != a.head
         || b.deliveries != [row]
-        || !b.run.is_some_and(|id| id != 0)
+        || b.run == Some(0)
         || b.fixes > p.retries.min(g.max_fixes.min(2) as u8)
         || b.attempt != u32::from(b.fixes)
         || (b.fixes == 0) != b.revision.is_none()
         || b.revision.as_deref().is_some_and(|s| !oid(s))
-        || &receipt(p, &b) != value
     {
         return Err(UNSAFE.into());
     }
@@ -46,7 +75,8 @@ pub(super) fn leases(batches: &[Batch]) -> Vec<String> {
     let mut deletes = vec![];
     for b in batches {
         let row = &b.deliveries[0];
-        for name in [row.branch.clone(), b.temporary()] {
+        let temporary = b.candidate.as_ref().map(|_| b.temporary());
+        for name in std::iter::once(row.branch.clone()).chain(temporary) {
             args.push(format!("--force-with-lease=refs/heads/{name}:{}", row.sha));
             deletes.push(format!(":refs/heads/{name}"));
         }
@@ -56,18 +86,69 @@ pub(super) fn leases(batches: &[Batch]) -> Vec<String> {
     args
 }
 
-fn revalidate(client: &Client<'_>, prior: Option<&Remote>, b: &Batch) -> Result<Remote, String> {
+pub(super) fn confirm_cleanup(
+    client: &Client<'_>,
+    b: &mut Batch,
+    remote: &Remote,
+) -> Result<(), String> {
+    if remote
+        .temporary
+        .as_ref()
+        .is_some_and(|sha| sha != &b.deliveries[0].sha)
+    {
+        return Err(UNSAFE.into());
+    }
+    if b.run.is_none() {
+        return remote
+            .temporary
+            .is_none()
+            .then_some(())
+            .ok_or_else(|| UNSAFE.into());
+    }
+    let mut observed = b.clone();
+    client.observe(&mut observed, remote)?;
+    if !matches!(
+        observed.stage,
+        Stage::Fix | Stage::Escalated | Stage::Review
+    ) || observed.candidate != remote.temporary
+    {
+        return Err(UNSAFE.into());
+    }
+    // Failed runs can infer a candidate from the remote tip. Require the jobs
+    // themselves to attest it before leasing a workflow-owned head.
+    if observed.stage != Stage::Review && remote.temporary.is_some() {
+        let mut proof = b.clone();
+        let mut without_tip = remote.clone();
+        without_tip.temporary = None;
+        client.observe(&mut proof, &without_tip)?;
+        if proof != observed {
+            return Err(UNSAFE.into());
+        }
+    }
+    *b = observed;
+    Ok(())
+}
+
+fn revalidate(
+    client: &Client<'_>,
+    prior: Option<&Remote>,
+    b: &mut Batch,
+) -> Result<Remote, String> {
     let remote = client.snapshot(Some(b))?;
     same_account(prior, &remote)?;
-    if remote.base != b.base || remote.control != b.control || remote.temporary != b.candidate {
+    if remote.base != b.base || remote.control != b.control {
         return Err(CHANGED.into());
     }
     client.trusted_recipe(&b.control)?;
     client.published(&b.deliveries)?;
-    let mut observed = b.clone();
-    client.observe(&mut observed, &remote)?;
-    if &observed != b {
-        return Err(UNSAFE.into());
+    if b.stage == Stage::Review {
+        let mut observed = b.clone();
+        client.observe(&mut observed, &remote)?;
+        if observed != *b || remote.temporary != b.candidate {
+            return Err(UNSAFE.into());
+        }
+    } else {
+        confirm_cleanup(client, b, &remote)?;
     }
     let (owner, _) = client.profile.repository.split_once('/').ok_or(CHANGED)?;
     for head in [b.temporary(), b.deliveries[0].branch.clone()] {
@@ -148,8 +229,6 @@ impl Aether {
                 || c.track != a.track
                 || Some(&c.sha) != a.head.as_ref()
                 || a.state != "ok"
-                || c.checks["local"]["sha"] != c.sha
-                || c.checks["local"]["base"] != g.base_sha
                 || (review && (c.stage != "reviewed" || c.review.is_null()))
                 || batches
                     .iter()
@@ -159,7 +238,14 @@ impl Aether {
             {
                 return Err(UNSAFE.into());
             }
-            batches.push(bound(g, &profile, a, &c.checks["cloud"])?);
+            if !review && c.checks["cloud"].is_null() {
+                batches.push(cleanup_bound(g, &profile, a, &c.checks["cloud_cleanup"])?);
+            } else {
+                if c.checks["local"]["sha"] != c.sha || c.checks["local"]["base"] != g.base_sha {
+                    return Err(UNSAFE.into());
+                }
+                batches.push(bound(g, &profile, a, &c.checks["cloud"])?);
+            }
         }
         if batches.is_empty() {
             return Err(UNSAFE.into());
@@ -170,7 +256,7 @@ impl Aether {
         db.cloud_store(&mut project)?;
         let result = crate::tool_time::bounded(Duration::from_secs(600), &self.stop, || {
             let mut remote = None;
-            for b in &batches {
+            for b in &mut batches {
                 remote = Some(revalidate(&client, project.remote.as_ref(), b)?);
             }
             if self.stop.load(Ordering::SeqCst)

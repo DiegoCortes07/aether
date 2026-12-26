@@ -319,7 +319,12 @@ impl Aether {
                             .rev()
                             .find(|c| c.track == step.track)
                         {
-                            c.checks = json!({"sha":c.sha,"commands":g.checks,"error":reason});
+                            let mut failure =
+                                json!({"sha":c.sha,"commands":g.checks,"error":reason});
+                            if let Some(receipt) = c.checks.get("cloud_cleanup") {
+                                failure["cloud_cleanup"] = receipt.clone();
+                            }
+                            c.checks = failure;
                         }
                         n.reject(index.unwrap(), &reason, at);
                     } else if !blocked

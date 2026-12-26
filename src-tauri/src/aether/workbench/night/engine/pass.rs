@@ -106,7 +106,7 @@ impl Aether {
             return Err("detenido antes de ejecutar".into());
         }
         if role == "verify" {
-            return self.night_measure(w, a, index.unwrap(), dir, until, stop);
+            return self.night_measure(m, w, a, index.unwrap(), dir, until, stop);
         }
         let idx = w.night.as_ref().unwrap().attempts.len() - 1;
         let mut identity = |version: &str, session: &str| {
@@ -231,6 +231,7 @@ impl Aether {
     #[allow(clippy::too_many_arguments)]
     fn night_measure(
         &self,
+        m: &Memory,
         w: &mut Workbench,
         a: &Attempt,
         i: usize,
@@ -246,7 +247,9 @@ impl Aether {
             .find(|c| c.track == a.track)
             .ok_or("sin entrega")?
             .clone();
-        let repo = Path::new(&w.repo);
+        let snapshot = w.clone();
+        let n = snapshot.night.as_ref().unwrap();
+        let repo = Path::new(&snapshot.repo);
         let g = &n.grant;
         let source = n
             .attempts
@@ -259,7 +262,20 @@ impl Aether {
         trees::inspect(repo, source, Some(&c.sha), true)?;
         let category = &n.tracks[i].category;
         let cloud = if g.cloud {
-            Some(self.night_cloud(w, source, until, stop)?)
+            Some(self.night_cloud(&snapshot, source, until, stop, |cleanup| {
+                // Save ownership before dispatch and after the actual run ID.
+                // Never conflate cleanup authority with successful verification.
+                let row = w
+                    .night
+                    .as_mut()
+                    .unwrap()
+                    .candidates
+                    .iter_mut()
+                    .find(|row| row.id == c.id)
+                    .ok_or("falta el candidato Cloud")?;
+                row.checks = json!({"cloud_cleanup":cleanup});
+                m.night_save(w, now_ms())
+            })?)
         } else {
             None
         };
