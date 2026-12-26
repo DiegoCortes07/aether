@@ -5,6 +5,9 @@ Esta página reúne los **79 comandos** que aparecen en el registro del composit
 ## Cómo usar la lista
 
 - **↑/↓** elige una sugerencia; **Tab** o **Enter** sobre un prefijo la completa. Completar un comando que espera argumentos deja un espacio. Enter en una orden ya completa la ejecuta. Un prefijo desconocido no se envía como mensaje de chat.
+- Un comando que pide elegir algo abre su lista al escribirlo solo: agentes, misiones, conversaciones, carpetas o modos. **↑/↓** mueve, **/** busca, **Enter** elige y **Esc** cierra. **›** abre otra lista y **…** deja la línea en el compositor para que la termines. Con el argumento escrito, el comando se ejecuta sin abrir nada.
+- Cada agente aparece con su nombre, proyecto, estado y referencia corta. Tras un espacio (`/open `), las sugerencias muestran las mismas filas y las encuentran por nombre, proyecto o referencia. **Tab** completa la primera; **Enter** ejecuta lo que escribiste, salvo que hayas bajado a una fila.
+- Si no hay nada que elegir, Aether dice por qué y qué puedes hacer.
 - `/key` es especial: el secreto se introduce en el cuadro oculto, no como texto visible del comando. No pegues claves en capturas ni en mensajes.
 - Las órdenes que muestran **confirmación** solo realizan la acción tras la aceptación. Lee el destino, el alcance y las consecuencias de la tarjeta antes de confirmar. Una consulta o una lista no cambia nada.
 - Las sugerencias por prefijo no son necesariamente alias. El código conserva intencionadamente ciertas prioridades de autocompletado para prefijos cortos.
@@ -67,7 +70,7 @@ Si el turno se corta, **al final del avance** verás la causa y el último conta
 | `/send` | `/send <agente> <texto>` | Escribe en la terminal del agente; pide confirmación. Comprueba el agente y el texto antes de enviar. |
 | `/stop` | `/stop <agente>` | Detiene un agente; pide confirmación. |
 | `/new` | `/new <programa> [carpeta] [tarea]` | Inicia un agente con tarea opcional; pide confirmación. El programa debe estar disponible en el host. La carpeta se puede indicar como `@ruta` antes de la tarea. |
-| `/open` | `/open <agente>` | Abre la terminal alojada de una sesión existente. |
+| `/open` | `/open <agente>` | Abre la terminal de un agente. Solo, lista también los que ocultaste (por ejemplo, con `/clear`): elegir uno lo devuelve al radar y abre su terminal. **más ocultos** lleva a los que no tienen terminal. |
 | `/mission` | `/mission <repo> <tarea>` | Despacha una misión aislada en un worktree; pide confirmación. Usa un repositorio permitido y revisa la tarea propuesta. |
 | `/missions` | `/missions` | Lista las misiones de esta sesión. |
 | `/diff` | `/diff <misión>` | Muestra el diff disponible para la misión. |
@@ -87,10 +90,10 @@ Si el turno se corta, **al final del avance** verás la causa y el último conta
 | `/alerts` | `/alerts` | Lista sesiones que necesitan atención por permisos o errores. |
 | `/alias` | `/alias <agente> [nombre]` | Renombra una terminal en este equipo; sin nombre, quita el alias. |
 | `/worktrees` | `/worktrees [repo]` | Lista worktrees de misiones y del repositorio opcional. |
-| `/compare` | `/compare <misión>` o `/compare <repo> <A> <B> <tarea>` | En la primera forma, muestra comparación de una misión; en la segunda, lanza una comparación A/B de modelos sobre la misma tarea y pide confirmación. |
+| `/compare` | `/compare <misión>` o `/compare <repo> <A> <B> <tarea>` | Solo, lista las comparaciones registradas. En la primera forma, muestra comparación de una misión; en la segunda, lanza una comparación A/B de modelos sobre la misma tarea y pide confirmación. |
 | `/hide` | `/hide <agente>` | Oculta un agente del radar sin borrar sesión ni salida. |
-| `/unhide` | `/unhide <agente>` | Devuelve al radar un agente oculto. |
-| `/hidden` | `/hidden` | Lista agentes ocultos. |
+| `/unhide` | `/unhide <agente>` | Devuelve al radar un agente oculto. Solo, los lista con su proyecto y cuándo los ocultaste; primero, los que siguen activos. |
+| `/hidden` | `/hidden` | Lista los agentes ocultos con su nombre, proyecto y estado. |
 | `/profile` | `/profile [perfil]` | Lista o elige un perfil de Gentle Shell y el de `/new gentle-shell` en esta sesión. |
 | `/integrador` | `/integrador` | Muestra fase y salida enmascarada del integrador. |
 | `/stop-integrator` | `/stop-integrator <misión o id>` | Detiene un integrador; pide confirmación. |
@@ -113,7 +116,7 @@ La autorización de una operación siempre se confirma en su tarjeta; la mera es
 | `/plan` | `/plan [on o off]` | Activa o desactiva el modo plan: AETHER solo lee y propone un plan. Sin argumento alterna el modo; también **Shift+Tab**. |
 | `/prompt` | `/prompt [nombre]` o `/prompt guardar <nombre>` | Lista prompts, pone uno en el compositor o guarda el último mensaje como prompt. Los mensajes de API directa no se guardan por esta vía. |
 | `/tree` | `/tree [id]` | Muestra conversaciones relacionadas; `/tree <id>` señala una conversación guardada. Vuelve con `/resume <id>`. |
-| `/fork` | `/fork` o `/fork <número de mensaje>` | Lista mensajes numerados o crea una rama que contiene el prefijo hasta ese mensaje. La numeración es del historial guardado, no de las líneas visibles. |
+| `/fork` | `/fork` o `/fork <número de mensaje>` | Abre la lista de mensajes, el más reciente primero, o crea una rama que contiene el prefijo hasta ese mensaje. La numeración es del historial guardado, no de las líneas visibles. |
 | `/clone` | `/clone` | Crea una nueva conversación con la conversación completa. |
 
 Historial, ramificación y comportamiento de mensajes se explican en [lectura del chat](chat-reading.md) y [ramas](chat-branches.md).
@@ -130,7 +133,7 @@ Historial, ramificación y comportamiento de mensajes se explican en [lectura de
 | `/adjuntar` | `/adjuntar [ruta]` | Sin ruta abre el selector de imágenes; con ruta adjunta un archivo a la composición. Solo se admiten formatos, cantidades y tamaños compatibles; véase [imágenes](aether-images.md). |
 | `/vision` | `/vision [auto o texto o off o <motor> [modelo]]` | Elige quién lee imágenes que el modelo de chat no puede ver; la preferencia se guarda. Véase [imágenes](aether-images.md). |
 | `/live` | `/live [open o close o note o history o show o terminal]` | Controla el panel de pruebas y su historial/notas/terminal observada. El panel no implica por sí solo autorización para iniciar una prueba; véase [pruebas en vivo](aether-live-test.md). |
-| `/clear` | `/clear` | Limpia el chat y oculta el radar; no es un borrado de conversaciones guardadas. |
+| `/clear` | `/clear` | Limpia el chat y oculta el radar; no es un borrado de conversaciones guardadas ni detiene agentes. `/open` y `/unhide` los devuelven al radar. |
 | `/voz` | `/voz [economico o avanzado o nube o off o silencio]` | Cambia el modo de voz, detiene/silencia o consulta estado según el argumento. La voz inicia con micrófono cerrado. Véase [voz](aether-voz.md). |
 | `/edits` | `/edits on` o `/edits off` | Habilita o deshabilita [ediciones pequeñas](aether-autonomy.md#ediciones-pequeñas-del-asistente) en un archivo seguido por Git, hasta 20 líneas cambiadas. `on` activa también el interruptor maestro; `off` no lo apaga. |
 | `/synthesis` | `/synthesis [on o off]` | Consulta el estado de síntesis con IA de la memoria, la activa o la desactiva. `on` consume cuota. |
