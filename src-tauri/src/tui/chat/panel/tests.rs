@@ -5113,6 +5113,53 @@ fn hovering_an_answer_offers_actions_without_choosing_or_running_them() {
 }
 
 #[test]
+fn a_hover_action_targets_just_that_answer_and_leaves_the_next_one_available() {
+    use crate::tui::answer_actions::{self, Choice};
+    use ratatui::layout::Position;
+
+    let mut panel = choosable();
+    panel.set_view(80, 40);
+    let mut state = State::default();
+    let row = |panel: &Panel, words: &str| panel.rendered_rows().iter()
+        .position(|line| line.to_string().contains(words)).unwrap();
+    let transcript = Rect::new(5, 3, 79, panel.rendered_rows().len() as u16);
+    let at = row(&panel, "Va bien.");
+    assert!(panel.hover_answer(Some(at)));
+    let bar = panel.hover_bar(transcript).expect("the blank row above the hovered answer");
+    let offered = answer_actions::offered(None, &panel);
+    let button = (bar.x..bar.right()).map(|x| Position::new(x, bar.y))
+        .find(|&at| answer_actions::hit(bar, &offered, at) == Some(Choice::Details)).unwrap();
+    assert!(answer_actions::click(bar, button, None, &mut panel, &mut state));
+    assert!(panel.rendered_rows().iter().any(|line| line.to_string().contains("Git   1   estado")));
+    assert!(panel.picked().is_none(), "a hover control is not an Alt+M selection");
+
+    let code = row(&panel, "fn f() {}");
+    assert!(panel.hover_answer(Some(code)));
+    assert!(answer_actions::offered(None, &panel).contains(&Choice::Code));
+    assert!(!answer_actions::offered(None, &panel).contains(&Choice::Details));
+
+    // A deliberate click on the message still keeps it selected after toggling its sources.
+    let at = row(&panel, "Va bien.");
+    assert!(panel.pick(at));
+    assert!(answer_actions::click(bar, button, None, &mut panel, &mut state));
+    assert!(panel.picked().unwrap().text.starts_with("Va bien."));
+    assert!(!panel.rendered_rows().iter().any(|line| line.to_string().contains("Git   1   estado")));
+}
+
+#[test]
+fn scrolling_away_from_a_hover_does_not_leave_an_invisible_action_target() {
+    let mut panel = choosable();
+    panel.set_view(80, 3);
+    let last = panel.rendered_rows().iter().position(|line| line.to_string().contains("fn f() {}")).unwrap();
+    panel.scroll_by(panel.rendered_rows().len().saturating_sub(last + 1) as isize);
+    assert!(panel.hover_answer(Some(last)));
+    assert!(panel.action_target().is_some());
+    panel.scroll_by(isize::MAX);
+    assert!(panel.action_target().is_none());
+    assert!(panel.picked().is_none());
+}
+
+#[test]
 fn a_click_chooses_the_message_under_it_and_offers_only_what_it_can_do() {
     use crate::tui::answer_actions::Choice;
     let mut panel = choosable();

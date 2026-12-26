@@ -3160,27 +3160,25 @@ where
                             && !selection.as_ref().is_some_and(|s| s.held() || !s.is_empty()))
                             .map(|area| panel.transcript_top() + usize::from(at.y - area.y));
                         dropped = panel.hover_answer(row);
-                    } else if event.kind != MouseEventKind::Moved && !over_bar {
+                    } else if !matches!(event.kind, MouseEventKind::Moved | MouseEventKind::Down(MouseButton::Left)) || !over_bar {
                         dropped = panel.hover_answer(None);
                     }
                 }
+                let mut reply_action = false;
                 let control = if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
                     && state.modal.is_none() && state.secret.is_none() && !board.window_open() {
                     let at = Position::new(event.column, event.row);
                     if let (Screen::Panels(p), Some(panel)) = (screen, panel.as_mut()) {
-                        let mut passage = selection.as_mut().filter(|s| !s.held() && !s.is_empty());
-                        let offered = answer_actions::offered(passage.as_deref_mut(), panel);
+                        let passage = selection.as_mut().filter(|s| !s.held() && !s.is_empty());
                         let bar = transcript.and_then(|area| panel.hover_bar(area)).unwrap_or_else(|| answer_actions::row(&p));
-                        let clicked = answer_actions::hit(bar, &offered, at).is_some_and(|choice| {
-                            if passage.is_none() { panel.choose_hovered(); }
-                            answer_actions::apply(choice, passage, panel, &mut state)
-                        });
-                        dropped |= !clicked && !transcript.is_some_and(|area| area.contains(at)) && panel.unpick();
-                        let satellite = board.content().filter(|_| !clicked && state.inspector == inspector::View::General
+                        reply_action = transcript.is_some() && !board.inbox.is_open()
+                            && answer_actions::click(bar, at, passage, panel, &mut state);
+                        dropped |= !reply_action && !transcript.is_some_and(|area| area.contains(at)) && panel.unpick();
+                        let satellite = board.content().filter(|_| !reply_action && state.inspector == inspector::View::General
                             && p.quota.height > 1 && p.quota.contains(at))
                             .and_then(|c| orbit_hit_map(p.quota, &c.tree, c.selected, &c.travel, c.phase)
                                 .into_iter().find(|(rect, _)| rect.contains(at)).map(|(_, id)| id));
-                        let question = transcript.filter(|area| area.contains(at) && !clicked
+                        let question = transcript.filter(|area| area.contains(at) && !reply_action
                             && state.inspector == inspector::View::General && attached.is_none())
                             .and_then(|area| panel.question_host_at(panel.transcript_top() + usize::from(at.y - area.y)));
                         if let Some(hosted) = question {
@@ -3197,7 +3195,7 @@ where
                             let area = Rect::new(0, 0, size.width, size.height);
                             board.window(keys::Win::Open(keys::Pane::Session), detail_size_with(area, chatting(&state), input_rows(&state, area, None), state.fit));
                             Some(Action::Redraw)
-                        } else if clicked { Some(Action::Redraw) }
+                        } else if reply_action { Some(Action::Redraw) }
                         else if let Some(action) = attached_rows(&state, p.input).and_then(|rows| attachments::click(rows, at, &mut state)) { Some(action) }
                         else if layout::is_rail(&p) && !panel.live_test.is_open() {
                             composer_controls::click(layout::input_box(p.input), at, panel, &mut state)
@@ -3205,7 +3203,11 @@ where
                     } else { None }
                 } else { None };
                 let mut unselected = dropped;
-                if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+                if reply_action {
+                    // Opening a source or section may put a different message under the button.
+                    // The corresponding release must not select that message or finish a drag.
+                    selection = None;
+                } else if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
                     let at = Position::new(event.column, event.row);
                     let (chat, input) = match screen {
                         Screen::Panels(p) if state.modal.is_none() => (chat_pane(&p), p.input),

@@ -45,7 +45,7 @@ impl Panel {
     }
 
     pub(in crate::tui) fn action_target(&self) -> Option<Picked> {
-        self.message_at(self.log.details.picked.or(self.log.details.hovered)?)
+        self.message_at(self.log.details.picked.or_else(|| self.hovered_block().map(|block| block.index))?)
     }
 
     fn message_at(&self, index: usize) -> Option<Picked> {
@@ -103,29 +103,46 @@ impl Panel {
         });
     }
 
-    pub(in crate::tui) fn hover_answer(&mut self, row: Option<usize>) -> bool {
-        let next = row.filter(|_| self.log.details.picked.is_none()).and_then(|row| {
-            let up = self.rendered_rows().len().checked_sub(row + 1)?;
-            let cache = self.rendered.borrow();
-            cache.as_ref()?.2.answers.iter().find(|b| b.up >= up && b.up - up < b.rows).map(|b| b.index)
-        });
-        std::mem::replace(&mut self.log.details.hovered, next) != next
+    fn answer_at_offset(&self, offset: usize) -> Option<super::super::Block> {
+        if offset >= self.view.get().1 { return None; }
+        let up = self.scroll.get() + offset;
+        self.rendered_rows();
+        let cache = self.rendered.borrow();
+        cache.as_ref()?.2.answers.iter().find(|b| b.up >= up && b.up - up < b.rows).copied()
     }
 
-    /// Called only after a left press on a rendered action.
-    pub(in crate::tui) fn choose_hovered(&mut self) {
-        if let Some(index) = self.log.details.hovered.take() { self.log.details.picked = Some(index); }
+    /// A redraw, resize or keyboard scroll can move another answer under a stationary pointer.
+    /// Neither the old nor the new one is a click target until the pointer moves again.
+    fn hovered_block(&self) -> Option<super::super::Block> {
+        let (index, offset) = self.log.details.hovered?;
+        self.answer_at_offset(offset).filter(|block| block.index == index)
+    }
+
+    pub(in crate::tui) fn hover_answer(&mut self, row: Option<usize>) -> bool {
+        let previous = self.hovered_block().map(|block| block.index);
+        let next = row.filter(|_| self.log.details.picked.is_none()).and_then(|row| {
+            let up = self.rendered_rows().len().checked_sub(row + 1)?;
+            let offset = up.checked_sub(self.scroll.get())?;
+            Some((self.answer_at_offset(offset)?.index, offset))
+        });
+        self.log.details.hovered = next;
+        previous != next.map(|(index, _)| index)
+    }
+
+    /// Borrow the explicit action path for one pointer click only.
+    pub(in crate::tui) fn choose_hovered(&mut self) -> bool {
+        let Some(block) = self.hovered_block() else { return false };
+        self.log.details.hovered = None;
+        self.log.details.picked = Some(block.index);
+        true
     }
 
     /// Put a hovered answer's controls in its blank leading row when that row is visible.
     pub(in crate::tui) fn hover_bar(&self, area: ratatui::layout::Rect) -> Option<ratatui::layout::Rect> {
-        let index = self.log.details.hovered?;
+        let block = self.hovered_block()?;
         let rows = self.rendered_rows();
-        let cache = self.rendered.borrow();
-        let block = cache.as_ref()?.2.answers.iter().find(|b| b.index == index)?;
         let row = rows.len().checked_sub(block.up + 2)?;
         if !rows.get(row)?.to_string().trim().is_empty() { return None; }
-        drop(cache);
         let offset = row.checked_sub(self.transcript_top())?;
         (offset < usize::from(area.height)).then(|| ratatui::layout::Rect::new(area.x + 1, area.y + offset as u16, area.width.saturating_sub(1), 1))
     }
