@@ -129,6 +129,7 @@ mod engine;
 pub(in crate::aether) mod entry;
 pub(in crate::aether) mod manual;
 mod morning;
+mod policy;
 mod schedule;
 pub(crate) mod trees;
 pub(crate) mod verify;
@@ -242,14 +243,14 @@ impl Night {
             || checks.len() > 16
             || !(0.0..100.0).contains(&noise_pct)
             || checks.iter().chain(&benchmark).chain(&visual).any(|a| {
-                a.is_empty()
+                !policy::allowed(a)
                     || a.len() > 64
                     || a.iter()
                         .any(|v| v.is_empty() || v.len() > 1024 || v.chars().any(char::is_control))
             })
         {
             return Err(
-                "se requiere una receta de verificación explícita y acotada (listas de argumentos)"
+                "se requiere una receta de verificación explícita y acotada (Git de lectura, Cargo o Node sin código en línea)"
                     .into(),
             );
         }

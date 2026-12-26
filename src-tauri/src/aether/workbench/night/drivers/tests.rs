@@ -245,6 +245,23 @@ require('readline').createInterface({input:process.stdin}).on('line',line=>{
 }
 
 #[test]
+fn worker_cannot_inherit_host_injections_or_git_transports() {
+    let cwd = std::env::current_dir().unwrap();
+    let mut cmd = std::process::Command::new("node");
+    cmd.env("AETHER_TEST_PRIVATE_VALUE", "sentinel")
+        .env("GIT_DIR", "unrelated")
+        .env("NODE_OPTIONS", "--invalid-option");
+    worker_environment(&mut cmd, &cwd);
+    let out=cmd.args(["-e",r#"const e=process.env; console.log(JSON.stringify([e.AETHER_TEST_PRIVATE_VALUE,e.GIT_DIR,e.NODE_OPTIONS,e.GIT_TERMINAL_PROMPT,e.GIT_CONFIG_VALUE_2]))"#]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty(), "{:?}", out.stderr);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().replace("\r\n", "\n"),
+        "[null,null,null,\"0\",\"never\"]\n"
+    );
+}
+
+#[test]
 fn a_permission_question_is_reported_as_data_not_answered() {
     let (err, sent) = fixture(
         "claude",

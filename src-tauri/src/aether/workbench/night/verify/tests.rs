@@ -38,6 +38,18 @@ fn linked_checkouts_and_real_recipes() {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
     git(&["init", "-q"]);
+    for (name, script) in [
+        ("bench.cjs", "console.log(JSON.stringify({value:100}))"),
+        ("fail.cjs", "process.exit(3)"),
+        ("wait.cjs", "setTimeout(()=>{},30000)"),
+        (
+            "render.cjs",
+            r#"require('fs').writeFileSync(process.env.AETHER_VISUAL_OUTPUT, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'))"#,
+        ),
+    ] {
+        fs::write(base.join(name), script).unwrap();
+    }
+    git(&["add", "."]);
     let tree = git(&["write-tree"]);
     let sha = git(&[
         "-c",
@@ -56,11 +68,7 @@ fn linked_checkouts_and_real_recipes() {
         timeout_ms: 10000,
         noise_pct: 5.,
         checks: vec![argv(&["git", "rev-parse", "HEAD"])],
-        benchmark: Some(argv(&[
-            "node",
-            "-e",
-            r#"console.log(JSON.stringify({value:100}))"#,
-        ])),
+        benchmark: Some(argv(&["node", "bench.cjs"])),
         ..Default::default()
     };
     let run = |g: &Grant, category: &str, id: &str| {
@@ -79,17 +87,13 @@ fn linked_checkouts_and_real_recipes() {
     assert!(run(&g, "performance", &sha).unwrap().no_gain);
     assert!(run(&g, "visual", &sha).unwrap().visual_pending);
     let mut render = g.clone();
-    render.visual = Some(argv(&[
-        "node",
-        "-e",
-        r#"require('fs').writeFileSync(process.env.AETHER_VISUAL_OUTPUT, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'))"#,
-    ]));
+    render.visual = Some(argv(&["node", "render.cjs"]));
     let result = run(&render, "visual", &sha).unwrap();
     assert!(!result.visual_pending);
     assert_ne!(result.before["path"], result.after["path"]);
     assert_eq!(result.before["sha256"], result.after["sha256"]);
     let mut fail = g.clone();
-    fail.checks.push(argv(&["node", "-e", "process.exit(3)"]));
+    fail.checks.push(argv(&["node", "fail.cjs"]));
     assert!(run(&fail, "feature", &sha)
         .unwrap_err()
         .contains("Exited(3)"));
@@ -106,7 +110,7 @@ fn linked_checkouts_and_real_recipes() {
     .is_err());
     let mut slow = g.clone();
     slow.timeout_ms = 2000;
-    slow.checks = vec![argv(&["node", "-e", "setTimeout(()=>{},30000)"])];
+    slow.checks = vec![argv(&["node", "wait.cjs"])];
     assert!(run(&slow, "feature", &sha)
         .unwrap_err()
         .contains("TimedOut"));

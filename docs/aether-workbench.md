@@ -41,10 +41,10 @@ La forma estructurada de `workbench_start` contiene `executors` y `checks`. Aqu�
 ```
 
 - `count` fija el máximo de propuestas, pasadas o variantes. En `pistas` cuenta la lista de ideas. Cada implementación o corrección consume una iteración.
-- `deadline_ms` es la hora límite absoluta en milisegundos desde la época Unix. Sin horas declaradas son 10 h. Al entrar en la reserva solo se completan verificaciones y críticas. Un fallo admite hasta dos correcciones, siempre en otro árbol.
+- `deadline_ms` es la hora límite absoluta en milisegundos desde la época Unix. Sin horas declaradas son 10 h. Al entrar en la reserva solo se completan verificaciones y críticas. Un fallo admite hasta dos correcciones, siempre en otro árbol. Si continúa el mismo ejecutor sobre su propia entrega, reanuda su sesión. Nunca se reutiliza una sesión para otra pista, una variante independiente ni la crítica.
 - `benchmark` es una lista de argumentos como `["node","bench.mjs"]`. Ejecuta la misma receta en la base y en el candidato. El programa hace el calentamiento, las repeticiones y la agregación; debe imprimir solo JSON, por ejemplo `{"value":100,"metrics":{"rss":10}}`. Menos es mejor. Si la reducción no supera `noise_pct` (5 por defecto) o empeora una métrica secundaria, el resultado es **Experimento sin mejora**.
 - `visual` es otra lista de argumentos. El renderizador del proyecto debe escribir un PNG en `AETHER_VISUAL_OUTPUT` con el mismo escenario, tamaño y datos en las dos revisiones. El crítico recibe las dos imágenes, el diff, los criterios y la petición literal. Sin capturas no hay aprobación visual. El [laboratorio](../scripts/overnight-lab/README.md) incluye una prueba web reproducible.
-- Declara rendimiento e interfaz en encargos separados. Los comandos se ejecutan sin intérprete implícito; en Windows usa ejecutables, por ejemplo `node` y no un archivo `.cmd`.
+- Declara rendimiento e interfaz en encargos separados. Las recetas aceptan `git status --porcelain`, `git diff --check`, `git rev-parse HEAD`, `cargo build|check|test|bench` con opciones de compilación acotadas, `node --test` o `node [--test] ruta/al/script.cjs` (también `.js` y `.mjs`). No admiten intérpretes de comandos, código en línea ni acciones de publicación. Los procesos locales reciben un entorno limitado, sin tokens heredados ni transporte Git. Esto no aísla el sistema de archivos ni la red: ejecuta solo código de confianza, en un host dedicado si necesitas aislamiento.
 
 ### Seguimiento y decisiones
 

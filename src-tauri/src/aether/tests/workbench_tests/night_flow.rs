@@ -232,11 +232,14 @@ fn discovery_falls_back_on_quota_and_a_real_benchmark_can_veto_the_delivery() {
     let mut input = args(&w);
     input["kind"] = json!("descubrimiento");
     input["count"] = json!(1);
-    input["benchmark"] = json!([
-        "node",
-        "-e",
-        "console.log(JSON.stringify({value:100,metrics:{rss:9}}))"
-    ]);
+    std::fs::write(
+        w.repo.repo.join("bench.cjs"),
+        "console.log(JSON.stringify({value:100,metrics:{rss:9}}))",
+    )
+    .unwrap();
+    git(&w.repo.repo, &["add", "bench.cjs"]);
+    git(&w.repo.repo, &["commit", "-m", "benchmark fixture"]);
+    input["benchmark"] = json!(["node", "bench.cjs"]);
     asked(tool(&w, "workbench_start", input));
     let id = only(&w).id;
     yes(&w);

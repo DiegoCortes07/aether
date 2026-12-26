@@ -255,6 +255,14 @@ pub(crate) fn measure(
     deadline: u64,
     stop: &dyn Fn() -> bool,
 ) -> Result<Measurement, String> {
+    if g.checks
+        .iter()
+        .chain(&g.benchmark)
+        .chain(&g.visual)
+        .any(|v| !super::policy::allowed(v))
+    {
+        return Err("Receta no autorizada para ejecución nocturna".into());
+    }
     if (!g.cloud && g.checks.is_empty()) || g.timeout_ms == 0 || !(0.0..100.).contains(&g.noise_pct)
     {
         return Err("Receta de verificación incompleta".into());
@@ -291,8 +299,14 @@ pub(crate) fn measure(
         timeout: Duration::from_millis(g.timeout_ms),
         forbidden: vec![base.clone(), head.clone()],
     };
+    let mut env = exec::build_env(&spec);
+    env.extend(
+        super::policy::GIT_ENV
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string())),
+    );
     let runner = Runner {
-        env: exec::build_env(&spec),
+        env,
         spec,
         deadline,
         stop,

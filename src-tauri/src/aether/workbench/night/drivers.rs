@@ -194,6 +194,39 @@ fn review_args(
     Ok(flags)
 }
 
+fn worker_environment(cmd: &mut Command, cwd: &Path) {
+    use crate::verify::exec;
+    // Only platform/runtime locations, never inherited provider tokens,
+    // credential sockets, Git redirects, shell initializers or NODE_OPTIONS.
+    cmd.env_clear();
+    for &name in exec::ENV_ALLOW.iter().chain(
+        [
+            "HOME",
+            "LANG",
+            "LC_ALL",
+            "TMP",
+            "TEMP",
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+        ]
+        .iter(),
+    ) {
+        if let Some(value) = std::env::var_os(name) {
+            if exec::same_name(name, "PATH") {
+                let paths = std::env::split_paths(&value)
+                    .filter(|p| p.is_absolute() && !p.starts_with(cwd));
+                cmd.env(name, std::env::join_paths(paths).unwrap_or_default());
+            } else {
+                cmd.env(name, value);
+            }
+        }
+    }
+    cmd.envs(super::policy::GIT_ENV.iter().copied())
+        .env("NoDefaultCurrentDirectoryInExePath", "1");
+}
+
 /// `on_identity(version, session_id)` must persist synchronously. No fallback to a
 /// fresh session when a provider refuses continuation.
 #[allow(clippy::too_many_arguments)]
@@ -223,6 +256,7 @@ pub(crate) fn run(
     let command = || -> Result<Command, String> {
         let mut cmd = Command::new(&resolved.argv[0]);
         cmd.args(&resolved.argv[1..prefix]).current_dir(cwd);
+        worker_environment(&mut cmd, cwd);
         if p == "gentle-shell" {
             let home = std::env::var_os("GENTLE_SHELL_HOME")
                 .map(std::path::PathBuf::from)

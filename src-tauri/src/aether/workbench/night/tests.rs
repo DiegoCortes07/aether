@@ -16,6 +16,31 @@ fn build(kind: &str, mode: &str, n: u32) -> Result<Night, String> {
 }
 
 #[test]
+fn grant_refuses_direct_publication_integration_and_inline_shells() {
+    for cmd in [
+        json!(["git", "push", "origin", "main"]),
+        json!(["git", "merge", "other"]),
+        json!(["git", "-c", "alias.foo=push", "foo"]),
+        json!(["cmd", "/c", "echo"]),
+        json!(["node", "-e", "process.exit()"]),
+        json!(["cargo", "publish"]),
+    ] {
+        for field in ["checks", "benchmark", "visual"] {
+            let mut args = json!({"kind":"objetivo","objective":"mejorar notas","executors":[{"program":"codex"}],"checks":[["cargo","test"]]});
+            args[field] = if field == "checks" {
+                json!([cmd])
+            } else {
+                cmd.clone()
+            };
+            assert!(
+                Night::new(&args, &"a".repeat(40), &Default::default(), 1000, false).is_err(),
+                "{args}"
+            );
+        }
+    }
+}
+
+#[test]
 fn older_workbenches_roundtrip_without_an_implicit_grant() {
     use super::super::{Kind, Limits, Workbench};
     let w = Workbench::new(
