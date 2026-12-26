@@ -368,7 +368,7 @@ fn evidence_from(sources: impl Iterator<Item = Source>, key: &str, today: &str) 
 
 /// Citations are displayed, not fetched. Accept a conservative subset of HTTP(S) URLs:
 /// DNS names only, with no credentials, explicit ports, IP literals, or local names.
-fn citation_url(url: &str, key: &str) -> bool {
+pub(crate) fn citation_url(url: &str, key: &str) -> bool {
     if url.len() > MAX_URL_BYTES || url.contains(key) || !url.bytes().all(|b| {
         b.is_ascii_alphanumeric() || b"-._~:/?#@!$&'*+,;=%".contains(&b)
     }) {

@@ -361,16 +361,17 @@ fn ambiguous_compound_and_continuation_turns_keep_the_regular_route() {
 }
 
 #[test]
-fn pending_typed_approval_takes_precedence_over_a_standalone_followup() {
+fn a_question_in_place_of_an_action_approval_is_not_a_standalone_lookup() {
     let (r, _) = fixture();
-    let calls = web_research_tests::fake(&r, Ok(r#"{"evidence":[]}"#));
-    r.aether.say("Investiga el calendario de eclipses").unwrap();
+    let calls = web_research_tests::fake(&r, Ok(web_research_tests::EVIDENCE));
+    r.seq.replies.lock().unwrap().push_front(msg_call("pasa los tests"));
+    r.aether.say("Pide al agente que pase los tests").unwrap();
     assert!(r.aether.question_expires().is_some());
-    let reply = r.aether.say_scoped("¿En qué anda el agente?", false, Some("radar-1")).unwrap().reply;
-    assert_eq!(reply, "Confirma la consulta web con el teclado: escribe «sí» o «no».");
-    assert!(r.aether.question_expires().is_some());
-    assert!(calls.lock().unwrap().is_empty());
-    assert!(r.prompts().is_empty());
+    let reply = r.aether.say_scoped(web_research_tests::REQUEST, false, Some("radar-1")).unwrap().reply;
+    assert_eq!(reply, ANSWER);
+    assert!(r.aether.question_expires().is_none());
+    assert!(calls.lock().unwrap().is_empty() && r.host.log.lock().unwrap().is_empty());
+    assert_eq!(r.prompts().len(), 2);
 }
 
 #[test]

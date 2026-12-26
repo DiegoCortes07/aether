@@ -79,7 +79,7 @@ fn finds_decision_records_and_reads_local_documentation_before_answering() {
 }
 
 #[test]
-fn english_local_research_does_not_open_the_web_confirmation() {
+fn english_local_research_never_uses_public_search() {
     let r = rig(&[ANSWER], none());
     std::fs::write(r.folder.join("guide.md"), "Nimbus retries once.\n").unwrap();
     let web = web_research_tests::fake(&r, Ok(r#"{"evidence":[]}"#));

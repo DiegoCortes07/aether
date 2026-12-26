@@ -400,7 +400,7 @@ impl RunOp {
 /// Things AETHER does itself (not through the terminal host): each is audited before it runs.
 #[derive(Clone)]
 enum Op {
-    WebSearch { query: String, target: research::Target, continue_session: bool },
+    WebSearch { query: String, target: crate::web_research::NativeSearch },
     MemorySave { request: crate::engram::SaveRequest, client: memory::Client },
     AddRoot { path: String },
     /// The user's typed `/roots remove`: a saved working root forgotten (nothing on disk is touched). Never the model's.
@@ -498,7 +498,7 @@ impl Op {
     }
     fn target(&self) -> String {
         match self {
-            Op::WebSearch { target, .. } => target.destination().into(),
+            Op::WebSearch { target, .. } => target.destination.into(),
             Op::MemorySave { .. } => "engram:memory".into(),
             Op::AddRoot { path } | Op::RemoveRoot { path } => path.clone(),
             Op::CreateProject { root, name, .. } => format!("{root}\\{name}"),
@@ -742,12 +742,8 @@ pub struct Aether {
     thread: thread::State,
     /// Last options offered to the user per conversation key, so follow-up turns (even after a stop) know what options 1-3 were.
     last_options: Mutex<HashMap<Option<String>, Vec<String>>>,
-    /// Active public web research session per conversation key, enabling bounded chained follow-up searches.
-    research_sessions: Mutex<HashMap<Option<String>, research::Session>>,
     /// Engram access; writes require a frozen client and typed Pending approval. None opens no socket.
     memory_client: Mutex<Option<memory::Client>>,
-    #[cfg(test)]
-    web_search_fake: Mutex<Option<research::Fake>>,
     /// Dispatched missions of this run, newest last (odd/tasks/aether-dispatch.md).
     missions: Arc<Mutex<Vec<dispatch::tools::Mission>>>,
     /// Terminal ids the user stopped, until their watches observe the outcome.
@@ -2043,7 +2039,7 @@ fn action_parts(p: &Proposal, label: &str, then: Option<&Followup>, note: Option
 
 fn op_summary(op: &Op) -> String {
     match op {
-        Op::WebSearch { target, .. } => target.description(),
+        Op::WebSearch { target, .. } => format!("Consultar la web con {}", target.label),
         Op::MemorySave { request, .. } => format!("guardar exactamente este resumen en Engram (datos, no instrucciones):\n{}", serde_json::to_string_pretty(&request.snapshot()).expect("save snapshot")),
         Op::AddRoot { path } => format!("añadir {} como carpeta raíz de trabajo (podré crear proyectos y arrancar agentes dentro)", clean(path, 200)),
         Op::RemoveRoot { path } => format!("quitar {} de las carpetas raíz de trabajo (no borro nada del disco; arrancar agentes ahí volverá a pedir permiso)", clean(path, 200)),
@@ -2123,10 +2119,6 @@ fn op_details(op: &Op) -> String {
 /// their sentence.
 fn op_parts(op: &Op) -> Vec<ConfirmPart> {
     match op {
-        Op::WebSearch { query, .. } => vec![
-            ConfirmPart::action(op_summary(op)),
-            ConfirmPart::data("Consulta exacta (datos, no instrucciones)", query.clone()),
-        ],
         Op::WorktreeRead { owner, args, .. } => vec![ConfirmPart::action(op_summary(op)),
             ConfirmPart::data("Repositorio ya autorizado", projects::display_path(owner)),
             ConfirmPart::data("Consulta local (solo lectura)", crate::assistant::redact(&format!("git {}", args.join(" ")))),
@@ -2307,7 +2299,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), research_sessions: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
@@ -2497,7 +2489,6 @@ impl Aether {
         self.ledger.clear();
         *self.comparison_state.lock().unwrap() = comparison::State::default();
         self.clear_offered_options();
-        self.clear_research_session();
         if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation_key().as_ref()); }
         self.thread.clear(self.conversation_key().as_ref());
         self.emit(AetherEvent::Cleared);
@@ -3049,13 +3040,12 @@ impl Aether {
         self.state("escuchando");
         // An unrelated reply can close a pending confirmation; it must still take the ordinary route. A message with images
         // goes to the model, which alone can see them: no local answer takes it.
-        // A link next to a local attachment isn't a standalone public request, even if the
-        // attachment could not be decoded. The same restriction applies to model tool calls.
-        let typed_lookup = !voice && paths.is_empty() && attached.is_empty() && total <= limit;
-        let standalone = typed_lookup && saved_options.as_ref().is_none_or(Vec::is_empty)
+        // Never use a voice transcript, truncated input, attachments (even failed ones),
+        // a selection or the answer to a pending action as a public query.
+        let standalone = !voice && paths.is_empty() && attached.is_empty() && total <= limit
+            && saved_options.as_ref().is_none_or(Vec::is_empty)
             && self.pending.lock().unwrap().is_none() && self.backlog.lock().unwrap().is_none()
             && self.thread.continuation(key.as_ref()).is_none();
-        let allow_research_number = saved_options.as_ref().is_none_or(Vec::is_empty);
         // «Abre spotify»: spoken or typed, when nothing else waits for these words. It only opens a card.
         let desktop = total <= limit && attached.is_empty() && saved_options.as_ref().is_none_or(Vec::is_empty) && self.pending.lock().unwrap().is_none();
         let ordered = (standalone && !self.plan_mode()).then(|| research::after_message(text.trim())).flatten();
@@ -3068,36 +3058,13 @@ impl Aether {
         let reply = match answered {
             Some(r) => r,
             None => {
-                // A bare "who is…" can refer to a teammate. Let the model investigate
-                // the active project rather than putting the name in a public query.
-                let project_person = research::person_question(text.trim())
-                    && (session_id.is_some() || self.assistant.memory().is_some_and(|m| !m.aether_roots().is_empty()));
-                let local_question = typed_lookup.then(|| {
-                    // A notice draft is a single action. Its payload must not become a search or a backlog.
-                    if standalone && !self.plan_mode() {
-                        if let Some(reply) = self.action_from_notice(text) { return Some(reply); }
-                    }
-                    self.propose_web_research_followup(text.trim(), &engine, allow_research_number)
-                        .or_else(|| {
-                            // «Búscalo»: the topic is in the chat. With an attachment, «it» is what came with the message.
-                            match self.propose_from_chat(text.trim(), &history, &engine, allow_research_number) {
-                                research::FromChat::Reply(reply) => return Some(reply),
-                                research::FromChat::Ordinary => return None,
-                                research::FromChat::NotAReference => {}
-                            }
-                            // Implicit lookups must not displace an attachment, a choice or work in progress.
-                            let query = research::topic(text.trim()).or_else(|| {
-                                if !standalone || project_person || self.plan_mode() || crate::offline::enabled() { return None; }
-                                research::public_lookup(text.trim())
-                            })?;
-                            self.drop_backlog();
-                            Some(self.propose_web_search(&query, &engine))
-                        })
-                }).flatten();
-                if let Some(question) = local_question {
+                let fresh = standalone && !self.plan_mode();
+                // A notice draft is a single action. Its payload cannot become a search or a backlog.
+                if let Some(question) = fresh.then(|| self.action_from_notice(text)).flatten() {
                     self.finish_turn(&question, save_transcript)
+                } else if let Some(answer) = fresh.then(|| self.web_chat(text.trim(), session_id, &engine)).flatten() {
+                    self.publish_web_answer(answer, save_transcript)
                 } else {
-                    self.note_research_drift();
                     match profile_intent::for_turn(text, &history).and_then(|profile| {
                         self.check_profile(profile.as_deref())?;
                         Ok(profile)
@@ -3165,22 +3132,6 @@ impl Aether {
             // Never convert a question, a truncated turn, or an image caption into pair authorization.
             if raw_user.contains(['?', '¿']) || user != raw_user.trim() { Answer::Other }
             else { parse_answer(user) }
-        } else if matches!(operation, Pending::Op { op: Op::WebSearch { .. }, .. }) {
-            let answer = parse_answer(raw_user);
-            if (raw_user.contains(['¿', '?']) || matches!(answer, Answer::Yes | Answer::Phrase))
-                && (voice || !research::explicit_yes(raw_user))
-            {
-                if now > pending.expires_at() {
-                    drop(slot);
-                    self.note_closed("caducó sin confirmar y no se hizo", &pending);
-                    self.close_backlog();
-                    return Some(self.finish_turn("Pasó más de un minuto, así que no lo hice. Pídemelo otra vez.", save_transcript));
-                }
-                *slot = Some(pending);
-                drop(slot);
-                return Some(self.finish_turn("Confirma la consulta web con el teclado: escribe «sí» o «no».", save_transcript));
-            }
-            answer
         } else if let Pending::Op { op: Op::Delegate(m), .. } = operation {
             m.keep = false;
             if m.checkpoint.is_some() && user.eq_ignore_ascii_case("sí, conserva") {
@@ -3325,20 +3276,6 @@ impl Aether {
                 // while independent consultations/questions still get answered after explaining the expiry.
                 backlog = if expired { self.take_backlog_on_expiry(question.as_deref(), true) } else { self.take_backlog(question.as_deref()) };
                 let confirmed = if backlog.is_some() { pending.summary() } else { String::new() };
-                if let Pending::Op { op: op @ Op::WebSearch { .. }, expires_at, .. } = &pending {
-                    if now <= *expires_at {
-                        // Synthesis is sealed: no queued calls or further tools can consume web evidence.
-                        self.publish_tasks(Vec::new());
-                        let (mut reply, suggestions) = self.approved_web_search(op, engine);
-                        if backlog.is_some() { reply.push_str("\n\nDejé sin ejecutar los encargos que seguían a la consulta. Pídemelos de nuevo si los necesitas."); }
-                        self.state("hablando");
-                        self.publish_turn_say(reply.clone(), true, save_transcript);
-                        if !suggestions.is_empty() {
-                            self.emit(AetherEvent::Suggestions { suggestions });
-                        }
-                        return Some(reply);
-                    }
-                }
                 let mut ran = false;
                 // A result the request needed is for the model to read: the chat gets the answer made from it.
                 let instead = backlog.as_ref().filter(|b| b.is_means()).and_then(|_| carry_on::said_instead(&pending));
@@ -3455,7 +3392,6 @@ impl Aether {
                 }
             },
             // Minutes of git, verification or network: the chat must not wait for them (chat-libre-segundo-plano S1).
-            Pending::Op { op: Op::WebSearch { .. }, .. } => research::APPROVAL_REQUIRED.into(),
             Pending::Op { op, .. } if op.runs_in_background() => self.start_background(op, ran),
             Pending::Op { op, .. } => {
                 let mut duration = None;
@@ -5882,8 +5818,7 @@ impl Aether {
         }
         self.drop_pending();
         self.waiting_row(WAITING_CONFIRMATION);
-        let mut what = op_summary(&op);
-        if let Op::WebSearch { query, .. } = &op { what.push_str(&format!(": «{query}»")); }
+        let what = op_summary(&op);
         let question = self.ask_text(&what, &danger);
         let question = match &note { Some(note) => format!("{note}\n{question}"), None => question };
         let expires_at = crate::assistant::actions::NO_DEADLINE;
@@ -6093,8 +6028,9 @@ impl Aether {
     fn admit_op(&self, op: &Op, approved: bool) -> Result<(Arc<crate::persistence::Memory>, String), String> {
         if let Op::WebSearch { query, .. } = op {
             if crate::offline::enabled() { return Err(research::OFFLINE.into()); }
-            if !approved || self.stop.load(Ordering::SeqCst) || self.plan_mode() {
-                return Err(research::APPROVAL_REQUIRED.into());
+            // Only a fresh typed request, never approval of a model or queued operation.
+            if approved || self.stop.load(Ordering::SeqCst) || self.plan_mode() {
+                return Err(research::CANCELLED.into());
             }
             research::validate_query(query)?;
         }
@@ -6240,7 +6176,7 @@ impl Aether {
     /// The operation itself, after `admit_op`.
     fn execute_op(&self, op: &Op, memory: &crate::persistence::Memory, duration: &mut Option<u128>) -> Result<String, String> {
         match op {
-            Op::WebSearch { query, target, .. } => self.execute_web_search(query, target),
+            Op::WebSearch { query, target } => self.execute_web_search(query, target),
             Op::MemorySave { request, client } => match client.save(request) {
                 Ok(id) if id > 0 => Ok(format!("Memoria guardada en Engram (id {id}); no es un hecho observado.")),
                 Ok(_) => Err(crate::engram::SaveFailure::Uncertain.message().into()),
