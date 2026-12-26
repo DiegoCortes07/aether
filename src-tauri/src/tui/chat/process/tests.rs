@@ -202,7 +202,7 @@ fn the_parts_that_are_over_say_how_long_they_took_and_the_action_leaves_its_row_
 fn the_wait_for_the_model_is_said_by_the_signs_it_gave() {
     let row = |model: Option<&str>, asked, heard: Option<u64>, writes| {
         let wait = Wait { model: model.map(str::to_owned), asked: Duration::from_secs(asked), heard: heard.map(Duration::from_secs) };
-        waiting(&wait, writes, 0, 90).map(text)
+        waiting(&wait, writes, false, 0, 90).map(text)
     };
     let said = |row: Option<String>, words: &str| assert_eq!(row.as_deref(), Some(words));
     said(row(Some("Claude Opus 5.5"), 0, None, false), " ◓ Esperando a Claude Opus 5.5");
@@ -218,6 +218,9 @@ fn the_wait_for_the_model_is_said_by_the_signs_it_gave() {
     // Nobody said which model it is.
     said(row(None, 3, None, false), " ◓ Esperando al modelo  3 s");
     said(row(None, 3, Some(0), false), " ◓ El modelo prepara el siguiente paso  3 s");
+    // A refused launch ends the turn sooner, and nobody told this row when.
+    let wait = Wait { model: None, asked: Duration::from_secs(22), heard: None };
+    said(waiting(&wait, false, true, 0, 90).map(text), " ◓ Esperando al modelo  22 s");
 }
 
 #[test]

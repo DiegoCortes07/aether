@@ -399,9 +399,10 @@ pub(super) fn parts(stages: &[(Stage, Instant)], frame: usize, width: usize) -> 
 }
 
 /// The row of the wait for the model: who it is, whether it gave a sign since it was asked and, once it is quiet for
-/// long, when the turn would end. What it thinks is never said. While it writes its words are on the screen, so only a
-/// silence has a row.
-fn waiting(wait: &Wait, writes: bool, frame: usize, width: usize) -> Option<Line<'static>> {
+/// long, when the turn would end. After a refused launch (`refused`) that is another time, which only its words put off
+/// (`turn_progress::DispatchWait`) and this row does not know. What it thinks is never said. While it writes its words are
+/// on the screen, so only a silence has a row.
+fn waiting(wait: &Wait, writes: bool, refused: bool, frame: usize, width: usize) -> Option<Line<'static>> {
     let quiet = wait.heard.unwrap_or(wait.asked).as_secs();
     // Some names end with a level, which is not who it is: «Gemini 4 Neon (High)».
     let model = wait.model.as_deref().map(|name| tool_ui_text(name.split(" (").next().unwrap_or(name), 40));
@@ -412,7 +413,8 @@ fn waiting(wait: &Wait, writes: bool, frame: usize, width: usize) -> Option<Line
         Some(_) => (format!("{who} prepara el siguiente paso"), wait.asked.as_secs()),
         None => (model.as_deref().map_or_else(|| "Esperando al modelo".to_owned(), |model| format!("Esperando a {model}")), quiet),
     };
-    Some(in_course(&words, secs, &limit(quiet, IDLE_TIMEOUT), frame, width))
+    let limit = if refused { String::new() } else { limit(quiet, IDLE_TIMEOUT) };
+    Some(in_course(&words, secs, &limit, frame, width))
 }
 
 /// What the running turn is at, for the rows right above its live one: the parts of a long action or, without them, the
@@ -423,7 +425,7 @@ pub(super) fn now(panel: &Panel, activity: &Activity, width: usize) -> Vec<Line<
     let room = width.saturating_sub(2 * MARGIN + INDENT);
     if !running.stages.is_empty() { return parts(&running.stages, activity.frame, room); }
     if running.calls.is_empty() {
-        return panel.wait().and_then(|wait| waiting(&wait, activity.state == "hablando", activity.frame, room)).into_iter().collect();
+        return panel.wait().and_then(|wait| waiting(&wait, activity.state == "hablando", panel.dispatch_refusal().is_some(), activity.frame, room)).into_iter().collect();
     }
     let calls = &running.calls[running.calls.len().saturating_sub(ROWS)..];
     let open = panel.log().trail_open();
