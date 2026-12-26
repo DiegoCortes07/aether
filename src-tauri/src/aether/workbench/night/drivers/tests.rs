@@ -163,3 +163,103 @@ fn visual_review_sends_both_verified_images_to_a_read_only_executor() {
     assert_eq!(flags.last().unwrap(), "-");
     assert!(review_args(&e, false, None, ID, Some(&pair)).is_err());
 }
+
+#[test]
+fn four_structured_transports_start_resume_and_fail_closed_on_real_pipes() {
+    // Local Node fixtures speak the wire protocols. No accounts, PTY or network.
+    let script = r#"
+const [provider,sessionId,mode]=process.argv.slice(1)
+const emit=v=>console.log(JSON.stringify(v))
+require('readline').createInterface({input:process.stdin}).on('line',line=>{
+    const blocked=mode==='blocked'
+    if(provider==='codex'){
+        emit({type:'thread.started',thread_id:sessionId})
+        if(blocked) return emit({type:'approval.requested'})
+        emit({type:'item.completed',item:{type:'agent_message',text:line}})
+        return emit({type:'turn.completed'})
+    }
+    const x=JSON.parse(line)
+    if(provider==='claude'){
+        if(blocked) return emit({type:'control_request'})
+        return emit({type:'result',subtype:'success',is_error:false,session_id:sessionId,result:x.message.content[0].text,permission_denials:[]})
+    }
+    if(provider==='agy'){
+        const result=data=>emit({id:x.id,result:data})
+        if(x.method==='initialize') return result({protocolVersion:1,agentCapabilities:{loadSession:true}})
+        if(x.method==='session/new' && mode!=='resume') return result({sessionId})
+        if(x.method==='session/load' && mode==='resume' && x.params.sessionId===sessionId) return result({})
+        if(x.method!=='session/prompt') return process.exit(4)
+        if(blocked) return emit({method:'session/request_permission',id:42})
+        emit({method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:x.params.prompt[0].text}}}})
+        return result({stopReason:'end_turn'})
+    }
+    const reply=data=>emit({type:'response',id:x.id,command:x.type,success:true,data})
+    if(x.type==='get_state') return reply({sessionId,messageCount:mode==='resume'?2:0})
+    if(x.type!=='prompt') return process.exit(5)
+    reply({})
+    if(blocked) return emit({type:'extension_ui_request',method:'confirm'})
+    emit({type:'agent_start'})
+    emit({type:'agent_end',willRetry:false,messages:[{role:'assistant',stopReason:'stop',content:[{type:'text',text:x.message.split('\n').pop()}]}]})
+    emit({type:'agent_settled',aborted:false})
+})
+"#;
+    for program in ["codex", "claude", "agy", "gentle-shell"] {
+        for mode in ["start", "resume", "blocked"] {
+            let exec = Executor {
+                program: program.to_owned(),
+                profile: None,
+                model: None,
+            };
+            let mut cmd = Command::new("node");
+            cmd.args(["-e", script, program, ID, mode]);
+            let until = crate::collector::now_ms() + 15_000;
+            let mut io = process::Session::start(
+                &mut cmd,
+                until,
+                &|| false,
+                matches!(program, "codex" | "claude"),
+            )
+            .unwrap();
+            let mut ids = vec![];
+            let result = turn(
+                &mut io,
+                &exec,
+                Path::new("."),
+                "texto",
+                (mode == "resume").then_some(ID),
+                ID,
+                &mut |id| {
+                    ids.push(id.to_owned());
+                    Ok(())
+                },
+            );
+            assert_eq!(ids, [ID], "{program}: {mode}");
+            if mode == "blocked" {
+                assert!(result.is_err(), "{program}");
+            } else {
+                assert_eq!(result.unwrap(), "texto", "{program}: {mode}");
+                io.finish().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_permission_question_is_reported_as_data_not_answered() {
+    let (err, sent) = fixture(
+        "claude",
+        vec![
+            json!({"type":"control_request","request":{"question":"¿Permites instalar herramientas?"}}),
+        ],
+    );
+    assert!(err
+        .unwrap_err()
+        .contains("¿Permites instalar herramientas?"));
+    assert_eq!(sent.len(), 1, "only the initial request");
+    let (err, sent) = fixture(
+        "codex",
+        vec![json!({"type":"ui_prompt_start","question":"¿Elegir plan B?"})],
+    );
+    assert!(err.unwrap_err().contains("¿Elegir plan B?"));
+    assert_eq!(sent, ["texto"]);
+}

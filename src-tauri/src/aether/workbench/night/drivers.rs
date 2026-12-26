@@ -24,6 +24,42 @@ fn safe(s: &str) -> bool {
         && !s.contains("..")
 }
 fn failure(v: &Value) -> String {
+    // A permission request takes priority over incidental references to quota.
+    // Preserve just its question, never a full provider/tool payload.
+    if let Some(q) = [
+        "/question",
+        "/request/question",
+        "/params/question",
+        "/params/toolCall/title",
+        "/title",
+    ]
+    .iter()
+    .find_map(|p| v.pointer(p)?.as_str())
+    .filter(|q| !q.trim().is_empty())
+    {
+        let question = crate::assistant::redact(q)
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(512)
+            .collect::<String>();
+        return format!("{BLOCK}. Pregunta: {question}");
+    }
+    let kind = v["type"]
+        .as_str()
+        .or_else(|| v["method"].as_str())
+        .unwrap_or_default();
+    if matches!(
+        kind,
+        "control_request"
+            | "PermissionRequest"
+            | "ui_prompt_start"
+            | "approval.requested"
+            | "request_permission"
+            | "session/request_permission"
+            | "extension_ui_request"
+    ) {
+        return BLOCK.into();
+    }
     let msg = v.to_string().to_ascii_lowercase();
     if [
         "quota",
@@ -240,7 +276,9 @@ fn turn(
                     return Err(INVALID.into());
                 }
                 match v["type"].as_str() {
-                    Some("control_request" | "error") => return Err(failure(&v)),
+                    Some("control_request" | "PermissionRequest" | "ui_prompt_start" | "error") => {
+                        return Err(failure(&v))
+                    }
                     Some("result") => {
                         if v["session_id"] != id
                             || v["subtype"] != "success"
@@ -278,7 +316,10 @@ fn turn(
                 identity(s)?;
                 thread = Some(s.to_owned())
             }
-            Some("error" | "turn.failed" | "approval.requested") => return Err(failure(&v)),
+            Some(
+                "error" | "turn.failed" | "approval.requested" | "ui_prompt_start"
+                | "request_permission",
+            ) => return Err(failure(&v)),
             Some("item.started" | "item.completed") => {
                 if thread.is_none() {
                     return Err(INVALID.into());

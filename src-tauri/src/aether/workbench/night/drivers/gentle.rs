@@ -9,7 +9,7 @@ impl Tasks {
             let v = w.recv()?;
             match v["type"].as_str() {
                 Some("extension_ui_request") => match v["method"].as_str() {
-                    Some("select" | "confirm" | "editor" | "input") => return Err(BLOCK.into()),
+                    Some("select" | "confirm" | "editor" | "input") => return Err(failure(&v)),
                     Some("setWidget")
                         if matches!(
                             v["widgetKey"].as_str(),
@@ -48,7 +48,7 @@ impl Tasks {
                     _ => {}
                 },
                 Some("response") if v["success"] != true => return Err(failure(&v)),
-                Some("auto_retry_start" | "error") => return Err(failure(&v)),
+                Some("auto_retry_start" | "ui_prompt_start" | "error") => return Err(failure(&v)),
                 Some("message_end") if v["message"]["stopReason"] == "error" => {
                     return Err(failure(&v))
                 }
