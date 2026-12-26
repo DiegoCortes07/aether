@@ -3468,7 +3468,7 @@ fn waiting_line(waiting: &Waiting, step: Option<crate::aether::EngineStep>, widt
 /// The row of the tool the running turn uses now (S14) while its activity is open: the last row of the trail, as its
 /// finished row will be (`Call`), with a spinner for its state that turns with the live row's clock. What it acts on is
 /// cleaned like every text of the log. (With the activity closed it is said in words: `process::now`.)
-fn tool_line(tool: &str, summary: &str, guide: &str, frame: usize, width: usize, seconds: Option<u64>) -> Line<'static> {
+fn tool_line(tool: &str, summary: &str, guide: &'static str, frame: usize, width: usize, seconds: Option<u64>) -> Line<'static> {
     let glyph = format!("{} ", spinner(frame + 1));
     let limit = crate::aether::turn_progress::TOOL_TIMEOUT.as_secs();
     let time = seconds.map_or_else(String::new, |s| format!("{s} s / {limit} s"));
