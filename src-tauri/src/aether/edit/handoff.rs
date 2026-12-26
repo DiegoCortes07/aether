@@ -22,11 +22,11 @@ const MAX_PROJECT: usize = 1024;
 const MAX_CLAIMS: usize = 20;
 /// Characters kept of one thing said of another agent: its name, a line of its record, what it was asked.
 const FACT_CHARS: usize = 300;
-/// How every mission must leave its work, in AETHER's own fixed words (the model writes none of it): committed, verified
-/// and said in one line, so its branch can be integrated with `aether-worktrees integrate` without guessing.
+/// AETHER's fixed Git mission closing: commit the work, report checks and state readiness.
+/// Full verification is not a default requirement for each agent working in parallel.
 pub(crate) const FINISH: &str = "Deja la rama lista para integrar antes de dar la tarea por terminada:\n\
 - Haz commit de todo tu trabajo en esta rama, en commits pequeños con mensajes Conventional Commits. No dejes cambios sin commitear.\n\
-- Ejecuta la verificación del proyecto y déjala en verde. Sigue los pasos configurados en `.aether/project.json`: usa `aether-worktrees verify --quick` al iterar y `aether-worktrees verify --full` al cerrar. Si el repositorio ofrece `node scripts/verify.mjs quick` y `node scripts/verify.mjs full`, son una alternativa solo si ejecutan los mismos pasos configurados; no los dupliques. Si no hay pasos de verificación, ejecuta las pruebas del proyecto; usa su ejecutor con filtro cuando corresponda. Comunica qué ejecutaste y el resultado.\n\
+- Salvo que el encargo pida una verificación completa, bastan las comprobaciones específicas del cambio. Indica qué comprobaste, con qué resultado y qué quedó pendiente.\n\
 - Si alguna prueba falla, nunca cierres con `RAMA LISTA PARA INTEGRAR: sí` ni la descartes como ajena en silencio: corrígela si viene de tus cambios o cierra con `RAMA LISTA PARA INTEGRAR: no` nombrando los tests fallidos exactos y por qué parecen preexistentes.\n\
 - No integres la rama ni publiques nada: de eso se encarga el usuario.\n\
 - Cierra tu respuesta con una sola línea: `RAMA LISTA PARA INTEGRAR: sí`, o `RAMA LISTA PARA INTEGRAR: no` seguida de qué falta, o `SIN CAMBIOS` seguida del motivo si no cambiaste nada.";
@@ -72,9 +72,9 @@ pub(in crate::aether) fn with_task_done_instruction(task: String) -> String {
 
 /// The closing words of a mission that works directly on a folder with no Git: nothing to commit or integrate.
 pub(crate) const FOLDER_FINISH: &str = "Trabajas directamente sobre la carpeta, sin Git: no ejecutes git init ni hagas commits ni crees ramas. Al terminar, resume qué archivos cambiaste (creados, modificados o movidos) y qué no pudiste hacer.";
-/// The same, short enough to follow a task typed straight into the agent (a mission with no handoff file).
-pub(crate) const SHORT_FINISH_LINE: &str = "Haz commit y deja en verde `aether-worktrees verify --quick` al iterar y `aether-worktrees verify --full` al cerrar (o las pruebas del proyecto si no hay pasos). Cierra con RAMA LISTA PARA INTEGRAR: sí o no y qué falta, o SIN CAMBIOS y el motivo.";
-pub(crate) const FINISH_LINE: &str = "Al terminar: haz commit de tu trabajo en esta rama y deja la verificación en verde. Usa `aether-worktrees verify --quick` al iterar y `aether-worktrees verify --full` al cerrar. Si el repositorio ofrece `node scripts/verify.mjs quick` y `node scripts/verify.mjs full`, son una alternativa solo si ejecutan los mismos pasos configurados; no los dupliques. Si no hay pasos de verificación, ejecuta las pruebas del proyecto; usa su ejecutor con filtro cuando corresponda. Cierra con RAMA LISTA PARA INTEGRAR: sí o no y qué falta, o SIN CAMBIOS y el motivo.";
+/// Single-line Git mission closings for direct tasks without a handoff file.
+pub(crate) const SHORT_FINISH_LINE: &str = "Haz commit. Por defecto bastan las pruebas del cambio. Informa el resultado. Cierra con RAMA LISTA PARA INTEGRAR: sí o no y qué falta, o SIN CAMBIOS y el motivo.";
+pub(crate) const FINISH_LINE: &str = "Al terminar: haz commit de tu trabajo en esta rama. Salvo que el encargo pida una verificación completa, bastan las comprobaciones específicas del cambio. Indica qué comprobaste, con qué resultado y qué quedó pendiente. Cierra con RAMA LISTA PARA INTEGRAR: sí o no y qué falta, o SIN CAMBIOS y el motivo.";
 
 /// The fields the model writes, in the order of the handoff; `files_read` and `partial_diff` are Rust's.
 const FIELDS: [&str; 6] = ["objective", "context", "constraints", "format", "plan", "acceptance"];

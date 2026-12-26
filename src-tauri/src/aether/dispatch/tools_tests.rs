@@ -3693,11 +3693,9 @@ fn a_mission_is_typed_with_how_to_leave_its_branch_ready_and_its_report_says_whe
     // The closing line is part of the task the card shows: what is approved is what is typed.
     let closing = crate::aether::edit::handoff::FINISH_LINE;
     assert!(q.contains(&format!("«arregla el CSS del menú {closing}»")), "{q}");
-    assert!(q.contains("aether-worktrees verify --quick"), "{q}");
-    assert!(q.contains("aether-worktrees verify --full"), "{q}");
-    assert!(q.contains("con filtro cuando corresponda"), "{q}");
-    assert!(q.contains("deja la verificación en verde"), "{q}");
-    assert!(q.contains("ejecuta las pruebas del proyecto"), "{q}");
+    assert!(q.contains("bastan las comprobaciones específicas del cambio"), "{q}");
+    assert!(!q.contains("aether-worktrees verify") && !q.contains("scripts/verify.mjs"), "{q}");
+    assert!(!q.contains("ejecuta las pruebas del proyecto"), "{q}");
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho. Creé el worktree "));
     assert!(wait_for(|| r.host.log.lock().unwrap().iter().any(|l| l == &format!("n1:arregla el CSS del menú {closing}"))), "{:?}", r.host.log.lock().unwrap());
     let worktree = r.t.root.join("proj-worktrees").join("lista");
@@ -3772,11 +3770,15 @@ fn a_task_too_long_for_the_closing_line_is_typed_as_it_is_and_a_mission_with_no_
     assert_eq!(super::tools::with_finish(long.clone()), long);
     assert_eq!(super::tools::with_finish(String::new()), "");
     let once = super::tools::with_finish("arregla el menú".into());
-    assert!(once.contains("node scripts/verify.mjs quick"));
-    assert!(once.contains("node scripts/verify.mjs full"));
     let short = crate::aether::edit::handoff::SHORT_FINISH_LINE;
     let boundary = "a".repeat(crate::aether::FIRST_TASK_CHARS - short.chars().count() - 1);
-    assert_eq!(super::tools::with_finish(boundary.clone()), format!("{boundary} {short}"));
+    let compact = super::tools::with_finish(boundary.clone());
+    assert_eq!(compact, format!("{boundary} {short}"));
+    for task in [&once, &compact] {
+        assert!(!task.contains("aether-worktrees verify") && !task.contains("scripts/verify.mjs"), "{task}");
+        assert!(task.contains("del cambio"), "{task}");
+        assert!(task.contains("commit") && task.contains("RAMA LISTA PARA INTEGRAR") && task.contains("SIN CAMBIOS"), "{task}");
+    }
     assert_eq!(super::tools::with_finish(once.clone()), once, "never added twice");
 }
 

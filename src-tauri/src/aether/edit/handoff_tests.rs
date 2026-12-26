@@ -189,8 +189,9 @@ fn every_handoff_tells_the_agent_how_to_leave_its_branch_ready_to_integrate() {
     assert!(before.contains("## acceptance\n") && rest.contains("## files_read\n"), "{md}");
     let finish = rest.split_once("\n\n## ").unwrap().0;
     assert_eq!(finish, FINISH);
-    for part in ["Haz commit de todo tu trabajo en esta rama", "Conventional Commits", "Ejecuta la verificación del proyecto y déjala en verde",
-        "`.aether/project.json`", "No integres la rama ni publiques nada", "RAMA LISTA PARA INTEGRAR: sí", "SIN CAMBIOS",
+    assert!(!finish.contains("aether-worktrees verify") && !finish.contains("scripts/verify.mjs"), "{finish}");
+    for part in ["Haz commit de todo tu trabajo en esta rama", "Conventional Commits", "bastan las comprobaciones específicas del cambio",
+        "qué comprobaste", "No integres la rama ni publiques nada", "RAMA LISTA PARA INTEGRAR: sí", "SIN CAMBIOS",
         "nunca cierres con `RAMA LISTA PARA INTEGRAR: sí`", "nombrando los tests fallidos exactos"] {
         assert!(finish.contains(part), "{part} missing from: {finish}");
     }

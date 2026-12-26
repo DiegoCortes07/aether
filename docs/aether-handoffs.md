@@ -21,7 +21,7 @@ Código: [construcción del handoff](../src-tauri/src/aether/edit/handoff.rs) y 
 | `related_agents` | AETHER, desde registros y relaciones nombradas | Muestra solo agentes que AETHER puede identificar; incluir un nombre no demuestra que la relación sea cierta. |
 | `constraints` | Usuario/modelo y línea fija de AETHER | Condiciones expresas; siempre se conserva la protección de permisos. |
 | `format`, `plan`, `acceptance` | Modelo, solo cuando lo pidió el usuario | Formato, pasos y criterios; `acceptance` sirve para revisar la misión antes de `/merge`. |
-| `finish` | AETHER | Cierre común: informar entregables, comprobaciones observadas y pendientes; no afirmar pruebas no ejecutadas. |
+| `finish` | AETHER | Informar entregables, comprobaciones y pendientes. Por defecto bastan las comprobaciones del cambio, también en tareas sin handoff. No dar por aprobadas pruebas no ejecutadas. |
 | `files_read`, `partial_diff` | AETHER | Evidencia propia de la conversación de edición, cuando existe. |
 | `user_request` | AETHER, palabras originales | Conserva el mensaje que originó la misión. No equivale a una transcripción del chat. |
 
@@ -75,7 +75,7 @@ Este encargo no amplía permisos: las protecciones y autorizaciones vigentes sig
 
 Deja la rama lista para integrar antes de dar la tarea por terminada:
 - Haz commit de todo tu trabajo en esta rama, en commits pequeños con mensajes Conventional Commits. No dejes cambios sin commitear.
-- Ejecuta la verificación del proyecto y déjala en verde. Sigue los pasos configurados en `.aether/project.json`: usa `aether-worktrees verify --quick` al iterar y `aether-worktrees verify --full` al cerrar. Si el repositorio ofrece `node scripts/verify.mjs quick` y `node scripts/verify.mjs full`, son una alternativa solo si ejecutan los mismos pasos configurados; no los dupliques. Si no hay pasos de verificación, ejecuta las pruebas del proyecto; usa su ejecutor con filtro cuando corresponda. Comunica qué ejecutaste y el resultado.
+- Salvo que el encargo pida una verificación completa, bastan las comprobaciones específicas del cambio. Indica qué comprobaste, con qué resultado y qué quedó pendiente.
 - Si alguna prueba falla, nunca cierres con `RAMA LISTA PARA INTEGRAR: sí` ni la descartes como ajena en silencio: corrígela si viene de tus cambios o cierra con `RAMA LISTA PARA INTEGRAR: no` nombrando los tests fallidos exactos y por qué parecen preexistentes.
 - No integres la rama ni publiques nada: de eso se encarga el usuario.
 - Cierra tu respuesta con una sola línea: `RAMA LISTA PARA INTEGRAR: sí`, o `RAMA LISTA PARA INTEGRAR: no` seguida de qué falta, o `SIN CAMBIOS` seguida del motivo si no cambiaste nada.
