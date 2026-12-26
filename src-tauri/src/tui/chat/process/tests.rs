@@ -1,0 +1,113 @@
+use super::*;
+
+fn text(line: Line<'static>) -> String { line.to_string() }
+
+/// A single call that ended, as `Log::push_tool` keeps it, in a wide row.
+fn done(tool: &str, ok: bool, argument: &str) -> String {
+    let detail = if argument.is_empty() { String::new() } else { format!("{ARGUMENT}{argument}") };
+    text(ended(tool, ok, &detail, 1, None, 90))
+}
+
+#[test]
+fn every_tool_the_engine_offers_is_said_in_words_and_never_by_its_name() {
+    let offered: Vec<String> = crate::aether::native_tools::tools_for(false, "").iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect();
+    assert!(offered.len() > 40, "{offered:?}");
+    // Those a section of the turn adds, the answers the engine gives by itself and the names an approved action reports.
+    let others = [
+        "edit_file", "run_command", "resume_agent", "restart_agent", "dispatch_pipeline", "pipeline_create", "pipeline_resume", "pipeline_cancel",
+        "workbench_start", "workbench_resume", "workbench_pause", "workbench_cancel", "workbench_limits", "live_test_plan", "live_test_note", "mcp_call",
+        "computer_task", "computer_observe", "computer_act", "cloud_integration", "web_search", "web_research_intent", "resolve_mission",
+        "work_alerts", "work_worktrees", "forget_launch_folder", "term_spawn", "term_write", "term_kill", "term_key", "term_restart", "term_resume",
+        "term_forget", "aether_edit", "aether_run", "aether_dispatch_mission", "aether_compare_missions", "aether_merge_mission", "aether_deliver_mission",
+        "aether_worktrees_integrate", "aether_agent_integration", "aether_git_publish", "aether_memory_save", "computer_live", "computer_use",
+    ];
+    for tool in offered.iter().map(String::as_str).chain(others) {
+        assert!(words(tool).is_some(), "{tool} has no words");
+        for tense in [Tense::Now, Tense::Done, Tense::Failed] {
+            let (said, _) = sentence(tool, tense, &[], 1);
+            assert!(!said.contains('_') && !said.contains('{') && said.chars().next().is_some_and(char::is_uppercase), "{tool}: {said}");
+        }
+    }
+    // One of another server, or a new one, is said by the only thing known of it.
+    assert_eq!(done("herramienta_nueva", true, ""), " ✓ Usé herramienta_nueva");
+    assert_eq!(done("herramienta_nueva", false, ""), " ✕ No pude usar herramienta_nueva");
+}
+
+#[test]
+fn a_call_names_what_it_acted_on_as_a_person_would() {
+    for (tool, argument, said) in [
+        ("read_file", "src/tui/chat.rs", " ✓ Leí chat.rs"),
+        ("read_file", "", " ✓ Leí un archivo"),
+        ("list_dir", "C:\\work\\aether\\docs\\", " ✓ Miré la carpeta docs"),
+        ("list_dir", ".", " ✓ Miré una carpeta"),
+        ("search", "«PlanTracker» en aether", " ✓ Busqué «PlanTracker» en aether"),
+        ("git_status", "C:/work/aether", " ✓ Revisé el estado de git en aether"),
+        ("git", "log en aether", " ✓ Consulté git log en aether"),
+        ("terminal_agents", "t-gs1", " ✓ Miré la terminal t-gs1"),
+        ("term_write", "t-gs1", " ✓ Escribí a t-gs1"),
+        ("mission_status", "mejorar-chat", " ✓ Revisé la misión mejorar-chat"),
+        // How a session was read says nothing to a person; whose it is does.
+        ("session_read", "claude #a1b2c3 index kinds=user", " ✓ Leí una conversación de Claude Code"),
+        ("session_read", "? tail", " ✓ Leí la conversación de un agente"),
+        ("session_list", "pi skip=40 limit=20", " ✓ Miré las conversaciones de Gentle Shell"),
+        // An id the engine masked names nothing, and a program is no place.
+        ("agent_status", "[redacted]", " ✓ Revisé qué hacen tus agentes"),
+        ("mission_status", "[redacted]", " ✓ Revisé tus misiones"),
+        ("read_file", "C:/[redacted]/notas.md", " ✓ Leí notas.md"),
+        ("start_agent", "claude", " ✓ Preparé el lanzamiento de un agente"),
+        ("message_agent", "all", " ✓ Preparé un mensaje para todos tus agentes"),
+        // What was only proposed was prepared; the action the user approved says that it was done.
+        ("dispatch_mission", "C:/work/aether", " ✓ Preparé el lanzamiento de un agente en aether"),
+        ("aether_dispatch_mission", "", " ✓ Lancé el agente"),
+        ("aether_run", "cargo check", " ✓ Ejecuté cargo check"),
+    ] {
+        assert_eq!(done(tool, true, argument), said, "{tool} {argument}");
+    }
+    assert_eq!(done("read_file", false, "docs/plan.md"), " ✕ No pude leer plan.md");
+    assert_eq!(done("web_search", false, ""), " ✕ No pude buscar en la web");
+}
+
+#[test]
+fn several_calls_are_one_sentence_that_counts_the_different_things() {
+    let many = |tool: &str, detail: &str, times: u32| text(ended(tool, true, &format!("{ARGUMENT}{detail}"), times, None, 90));
+    assert_eq!(many("read_file", "src/a.rs (10 ms) · src/b.rs (20 ms) · docs/c.md (30 ms)", 3), " ✓ Leí 3 archivos · a.rs · b.rs · c.md");
+    assert_eq!(many("read_file", "chat/mod.rs (10 ms) · panel/mod.rs (20 ms)", 2), " ✓ Leí 2 archivos · chat/mod.rs · panel/mod.rs", "the same name twice says its folder");
+    // The pages of one file are one file.
+    assert_eq!(many("read_file", "src/a.rs (10 ms) · src/a.rs (20 ms)", 2), " ✓ Leí 2 veces a.rs");
+    assert_eq!(many("session_read", "claude #a1b2c3 index (1 ms) · claude #a1b2c3 text (2 ms)", 2), " ✓ Leí 2 veces una conversación de Claude Code");
+    assert_eq!(many("session_read", "claude #a1b2c3 index (1 ms) · codex #d4e5f6 index (2 ms)", 2), " ✓ Leí 2 conversaciones de tus agentes · Claude Code · Codex");
+    assert_eq!(many("git", "log en aether (22 ms) · diff en aether (19 ms)", 2), " ✓ Consulté 2 veces git · log en aether · diff en aether");
+    assert_eq!(text(ended("agent_tree", true, "", 3, None, 90)), " ✓ Revisé 3 veces qué hacen tus agentes");
+    // Two calls and one name, a masked id among them or a text that holds the mark between two: none is named.
+    assert_eq!(many("terminal_agents", "t-gs1 (20 ms)", 2), " ✓ Miré 2 veces las terminales de tus agentes");
+    assert_eq!(many("mission_status", "[redacted] (1 ms) · mejorar-chat (2 ms)", 2), " ✓ Revisé 2 veces tus misiones");
+    assert_eq!(many("search", "«a · b» en src (10 ms) · «c» en src (20 ms)", 2), " ✓ Busqué 2 veces en los archivos");
+}
+
+#[test]
+fn a_time_is_said_once_it_is_worth_reading_and_a_long_call_also_says_its_limit() {
+    let took = |ms| text(ended("git_status", true, "", 1, Some(ms), 60));
+    assert_eq!(took(99), " ✓ Revisé el estado de git");
+    assert_eq!(took(312), " ✓ Revisé el estado de git  312 ms");
+    assert_eq!(took(2_340), " ✓ Revisé el estado de git  2,3 s");
+    let at = |secs| text(running("git_status", "C:/work/aether", 0, secs, 80));
+    assert_eq!(at(0), " ◓ Revisando el estado de git en aether");
+    assert_eq!(at(4), " ◓ Revisando el estado de git en aether  4 s");
+    assert_eq!(at(20), " ◓ Revisando el estado de git en aether  20 s · límite 75 s");
+    // It turns with the live row's clock, and its words are cleaned like every text of the log.
+    assert_eq!(text(running("read_file", "notas\u{1b}[31m.md", 1, 0, 80)), " ◑ Leyendo notas.md");
+}
+
+#[test]
+fn a_narrow_row_gives_up_the_names_then_the_time_and_last_the_end_of_its_words() {
+    let detail = format!("{ARGUMENT}uno.rs (10 ms) · dos.rs (20 ms) · tres.rs (30 ms)");
+    let at = |width| text(ended("read_file", true, &detail, 3, Some(1_100), width));
+    assert_eq!(at(60), " ✓ Leí 3 archivos · uno.rs · dos.rs · tres.rs  1,1 s");
+    assert_eq!(at(32), " ✓ Leí 3 archivos · uno.rs…  1,1 s");
+    assert_eq!(at(21), " ✓ Leí 3 archivos  1,1 s");
+    assert_eq!(at(16), " ✓ Leí 3 archivos");
+    assert_eq!(at(8), " ✓ Leí 3 a…");
+    for width in 0..70 {
+        assert!(cells(&at(width)) <= 3 + width, "{width}: {}", at(width));
+    }
+}

@@ -98,18 +98,19 @@ fn working(state: &'static str) -> Panel {
     panel.set_console_events(events);
     panel.submit("¿Qué cambió en este proyecto?");
     tx.send(ConsoleMessage::EngineStep(EngineStep::Model(3, 64))).unwrap();
-    let emitted_at = std::time::Instant::now() - std::time::Duration::from_secs(4);
-    for event in [
-        AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: String::new() },
-        AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: String::new() },
-        AetherEvent::Tool { tool: "search".into(), ok: false, summary: String::new() },
-        AetherEvent::State { state },
+    let send = |event, emitted_at, argument: Option<&str>| tx.send(ConsoleMessage::Event(ConsoleEvent { event, emitted_at, argument: argument.map(str::to_owned), duration_ms: None })).unwrap();
+    let mut at = std::time::Instant::now() - std::time::Duration::from_secs(4);
+    for (tool, acts_on, ok, ms) in [
+        ("list_projects", "", true, 6), ("worktrees_status", "C:/work/aether", true, 1_240), ("read_file", "src/tui/chat.rs", true, 12), ("read_file", "src/tui/theme.rs", true, 9),
+        ("search", "«PlanTracker» en aether", false, 320), ("session_read", "claude #a1b2c3 index", true, 140), ("mission_status", "mejorar-chat", true, 9),
     ] {
-        tx.send(ConsoleMessage::Event(ConsoleEvent { event, emitted_at, argument: None, duration_ms: None })).unwrap();
+        send(AetherEvent::ToolStart { tool: tool.into(), summary: acts_on.into() }, at, None);
+        at += std::time::Duration::from_millis(ms);
+        send(AetherEvent::Tool { tool: tool.into(), ok, summary: String::new() }, at, Some(acts_on).filter(|acts_on| !acts_on.is_empty()));
     }
+    send(AetherEvent::State { state }, at, None);
     if state == "investigando" {
-        let event = AetherEvent::ToolStart { tool: "git_status".into(), summary: "C:/demo".into() };
-        tx.send(ConsoleMessage::Event(ConsoleEvent { event, emitted_at, argument: None, duration_ms: None })).unwrap();
+        send(AetherEvent::ToolStart { tool: "git".into(), summary: "log en aether".into() }, at, None);
     }
     panel.poll();
     panel.set_frame(121);

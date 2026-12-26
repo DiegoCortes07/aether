@@ -18,17 +18,25 @@ Esta página reúne los **79 comandos** que aparecen en el registro del composit
 
 Si el motor solo informa de llamadas (Codex, OpenCode o AGY), verás **Llamadas 2/63** o **Llam. 2/63** con el límite efectivo, no un número de pasos inventado. Una continuación puede tener un presupuesto menor.
 
-La estrella indica si el motor está pensando, ejecutando una herramienta o escribiendo. Si la herramienta sigue activa tras dos segundos, verás **Esperando resultado**. Su reloj es independiente: `4 s / 75 s` indica cuánto lleva la llamada y su límite, no la duración del turno. **Esperando tu respuesta** significa que te toca decidir en la tarjeta; no es un fallo.
+La estrella indica si el motor está pensando, ejecutando una herramienta o escribiendo. Si la herramienta sigue activa tras dos segundos, verás **Esperando resultado**. **Esperando tu respuesta** significa que te toca decidir en la tarjeta; no es un fallo.
 
-Cuando hay espacio, encima de la estrella aparecen hasta tres resultados recientes. **Ctrl+O** abre o cierra la actividad completa. Por ejemplo:
+Mientras Aether trabaja, encima de la estrella aparece **lo que ya hizo y lo que está haciendo**, una fila por acción y sin nombres técnicos. Por ejemplo:
 
 ```text
-✓ read_file ×2   ✕ search
-◓ git_status   C:/demo                    4 s / 75 s
+✓ Revisé las ramas y worktrees de aether  1,2 s
+✓ Leí 2 archivos · chat.rs · theme.rs
+✕ No pude buscar «PlanTracker» en aether
+◓ Consultando git log en aether  4 s
+
 ✦ Esperando resultado…  Paso 3/64  12 s  Ctrl+X
 ```
 
-En este caso, dos lecturas salieron bien, la búsqueda falló y `git_status` sigue en curso. El símbolo **◆** marca una pregunta pendiente de tu respuesta.
+- **✓** terminó, **✕** no se pudo y **◓** sigue en curso. El tiempo es el de esa acción, no el del turno. Si pasa de 15 segundos, la fila añade su límite: `20 s · límite 75 s`.
+- Cada fila corresponde a una llamada real. Si no se sabe sobre qué actuó, lo dice en general: «Leí un archivo».
+- Quedan a la vista las cinco más recientes. Si hubo más, una línea las cuenta todas: `▸ 9 llamadas · archivos, git y más`.
+- Al llegar la respuesta, todo se pliega en esa línea.
+
+**Ctrl+O** abre o cierra el detalle, con el nombre de cada herramienta. El símbolo **◆** marca una pregunta pendiente de tu respuesta.
 
 Tras 15 segundos, si hay espacio, verás el motor y el límite de **90 s de inactividad**. Es tiempo sin actividad del motor, no una cuenta atrás desde que enviaste el mensaje. **Ctrl+X** cancela el turno.
 

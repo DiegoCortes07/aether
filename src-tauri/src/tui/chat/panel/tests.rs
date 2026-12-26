@@ -3315,38 +3315,38 @@ fn the_tool_in_use_is_one_quiet_row_under_its_activity_that_says_what_the_turn_i
     let (rows, _) = screen(120, 40, &panel);
     let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
     let live = text.iter().position(|r| r.contains("Buscando información…")).expect("the live row");
-    // What the tool is about and what it acts on, never its name; apart from the message above it, where the summary of
-    // the activity will be, and a blank row over the live one.
-    assert!(text[live - 2].contains("   ◓ agentes · t-gs1") && text[live - 1].trim().is_empty() && text[live - 3].trim_matches(['│', ' ']).is_empty(), "{text:#?}");
+    // What it is doing and with what, never the tool's name; apart from the message above it, as the row it leaves will
+    // be, and a blank row over the live one.
+    assert!(text[live - 2].contains(" ◓ Mirando la terminal t-gs1") && text[live - 1].trim().is_empty() && text[live - 3].trim_matches(['│', ' ']).is_empty(), "{text:#?}");
     assert!(text[live - 4].trim().starts_with('▀') && text[live - 5].contains("¿qué hace el agente?")
         && !text.iter().any(|row| row.contains("terminal_agents")), "{text:#?}");
     assert!(!texts(&panel).iter().any(|t| t.contains("t-gs1")), "a live row, not an entry of the log");
     // It turns with the tick of the live row.
     panel.set_frame(1);
-    assert!(all_text(120, 40, &panel).contains("◑ agentes"));
+    assert!(all_text(120, 40, &panel).contains("◑ Mirando la terminal"));
     // What it acts on is cleaned like every text of the log.
     tx.send(AetherEvent::ToolStart { tool: "read_file".into(), summary: "notas\u{1b}[31m.md".into() }).unwrap();
     panel.poll();
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("◑ archivos · notas.md") && !all.contains('\u{1b}'), "the escape sequence is dropped: {all}");
-    // Its result ends it: the activity counts it, and says that it failed without a row for it.
+    assert!(all.contains("◑ Leyendo notas.md") && !all.contains('\u{1b}'), "the escape sequence is dropped: {all}");
+    // Its result ends it: the row says it is over, quietly when it failed, and there is nothing to count yet.
     tx.send(AetherEvent::Tool { tool: "read_file".into(), ok: false, summary: "sin acceso".into() }).unwrap();
     panel.poll();
     assert_eq!(panel.using(), None);
     let all = all_text(120, 60, &panel);
-    assert!(all.contains("▸ 1 paso · archivos") && !all.contains("falló") && !all.contains("read_file") && !all.contains("sin acceso") && !all.contains('◑'), "{all}");
-    // The next tool hangs right under that summary.
+    assert!(all.contains(" ✕ No pude leer un archivo") && !all.contains("1 paso") && !all.contains("falló") && !all.contains("read_file") && !all.contains("sin acceso") && !all.contains('◑'), "{all}");
+    // The next tool hangs right under that row.
     tx.send(AetherEvent::ToolStart { tool: "terminal_agents".into(), summary: String::new() }).unwrap();
     panel.poll();
     let text: Vec<String> = all_text(120, 60, &panel).lines().map(str::to_owned).collect();
-    let summary = text.iter().position(|row| row.contains("▸ 1 paso")).expect("the summary");
-    assert!(text[summary + 1].contains("   ◑ agentes") && !text[summary + 1].contains('·'), "nothing to name: just what it is about: {text:#?}");
-    // The turn's end takes it away too.
+    let ended = text.iter().position(|row| row.contains("✕ No pude leer un archivo")).expect("the row of the call that ended");
+    assert!(text[ended + 1].contains(" ◑ Mirando las terminales de tus agentes"), "nothing to name: just what it is about: {text:#?}");
+    // The turn's end takes it away too, and folds what was done into one line.
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     assert_eq!(panel.using(), None);
     let all = all_text(120, 60, &panel);
-    assert!(!all.contains("agentes") && all.contains("▸ 1 paso · archivos") && !all.contains("falló"), "{all}");
+    assert!(!all.contains("agentes") && all.contains("▸ 1 paso · archivos") && !all.contains("falló") && !all.contains("No pude"), "{all}");
 }
 
 #[test]
@@ -3397,7 +3397,7 @@ fn a_short_panel_keeps_the_live_row_before_the_tool_and_the_queue() {
         let mut terminal = Terminal::new(TestBackend::new(60, h)).unwrap();
         terminal.draw(|f| crate::tui::chat::render(f, f.area(), &panel)).unwrap();
         let all: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
-        let (live, tool, queue) = (all.contains("Escuchando…"), all.contains(" agentes · t-gs1"), all.contains("en cola (1)"));
+        let (live, tool, queue) = (all.contains("Escuchando…"), all.contains(" Mirando la terminal t-gs1"), all.contains("en cola (1)"));
         assert!((!tool || live) && (!queue || live) && (!queue || tool), "{h}: the live row first, then the tool, then the queue");
         full |= live && tool && queue && all.contains("› dos");
     }
@@ -3451,14 +3451,111 @@ fn a_new_step_or_the_answer_ends_the_tool_in_use_even_for_a_tool_that_sends_no_r
     tx.send(AetherEvent::State { state: "investigando" }).unwrap();
     panel.poll();
     assert_eq!(panel.using(), Some(("list_projects", "")), "a tool's own «investigando» keeps its row");
+    assert!(all_text(120, 40, &panel).contains(" ◓ Revisando tus proyectos"));
     tx.send(AetherEvent::State { state: "pensando" }).unwrap();
     panel.poll();
     assert_eq!(panel.using(), None, "the next step: the tool is done");
-    assert!(!all_text(120, 40, &panel).contains("list_projects"));
+    assert!(!all_text(120, 40, &panel).contains("Revisando tus proyectos"));
     tx.send(AetherEvent::ToolStart { tool: "memory_status".into(), summary: String::new() }).unwrap();
     tx.send(AetherEvent::State { state: "hablando" }).unwrap();
     panel.poll();
     assert_eq!(panel.using(), None, "the answer: the tool is done");
+}
+
+/// A call of the running turn as the engine reports it: its start, what it acts on and, `ms` later, how it ended.
+fn called(tx: &aether::console_queue::Sender, tool: &str, acts_on: &str, ok: bool, ms: u64) {
+    let start = Instant::now();
+    let send = |event, emitted_at, argument| tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event, emitted_at, argument, duration_ms: None })).unwrap();
+    send(AetherEvent::ToolStart { tool: tool.into(), summary: acts_on.into() }, start, None);
+    let argument = Some(acts_on.to_owned()).filter(|acts_on| !acts_on.is_empty());
+    send(AetherEvent::Tool { tool: tool.into(), ok, summary: String::new() }, start + Duration::from_millis(ms), argument);
+}
+
+/// The rows of the chat alone, as they read.
+fn chat_rows(panel: &Panel) -> Vec<String> {
+    rail_rows(100, 24, panel).0.iter().map(|row| text_of(row).trim_end().to_owned()).collect()
+}
+
+#[test]
+fn a_running_turn_says_in_words_each_call_it_made_and_its_end_folds_them_into_one_line() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    panel.submit("¿cómo van mis ramas?");
+    called(&tx, "read_file", "src/tui/chat.rs", true, 20);
+    called(&tx, "read_file", "src/tui/theme.rs", true, 30);
+    called(&tx, "worktrees_status", "C:/work/aether", true, 1_200);
+    called(&tx, "search", "«PlanTracker» en aether", false, 40);
+    tx.send(console_event(AetherEvent::ToolStart { tool: "git".into(), summary: "log en aether".into() })).unwrap();
+    panel.poll();
+    let rows = chat_rows(&panel);
+    let at = rows.iter().position(|row| row.contains("Leí 2 archivos")).unwrap_or_else(|| panic!("{rows:#?}"));
+    assert_eq!(rows[at - 1..=at + 4], [
+        "",
+        " ✓ Leí 2 archivos · chat.rs · theme.rs",
+        " ✓ Revisé las ramas y worktrees de aether  1,2 s",
+        " ✕ No pude buscar «PlanTracker» en aether",
+        " ◓ Consultando git log en aether",
+        "",
+    ], "{rows:#?}");
+    assert!(rows[at + 5].starts_with(" ✦ Aether"), "{rows:#?}");
+    tx.send(console_event(AetherEvent::Say { text: "Dos ramas listas.".into(), is_final: true })).unwrap();
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    let rows = chat_rows(&panel);
+    assert!(rows.iter().any(|row| row.starts_with(" ▸ 4 pasos · archivos y worktrees")), "{rows:#?}");
+    assert!(!rows.iter().any(|row| row.contains("Leí 2") || row.contains("No pude") || row.contains("Consultando")), "{rows:#?}");
+}
+
+#[test]
+fn only_the_newest_calls_of_a_turn_have_a_row_and_the_line_over_them_counts_them_all() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    panel.submit("revisa todo");
+    for (tool, acts_on) in [("list_projects", ""), ("memory", "C:/work/aether"), ("agent_tree", ""), ("worktrees_status", "C:/work/aether"), ("git_status", "C:/work/aether"), ("mcp_list", ""), ("mission_status", "")] {
+        called(&tx, tool, acts_on, true, 10);
+    }
+    panel.poll();
+    let rows = chat_rows(&panel);
+    let at = rows.iter().position(|row| row.starts_with(" ▸ 7 pasos")).unwrap_or_else(|| panic!("{rows:#?}"));
+    assert_eq!(rows[at + 1..=at + 6], [
+        " ✓ Revisé qué hacen tus agentes",
+        " ✓ Revisé las ramas y worktrees de aether",
+        " ✓ Revisé el estado de git en aether",
+        " ✓ Revisé tus herramientas conectadas",
+        " ✓ Revisé tus misiones",
+        "",
+    ], "{rows:#?}");
+    // Ctrl+O opens the trail with the names of all of them, and closes it on the same rows.
+    panel.toggle_activity();
+    let open = chat_rows(&panel);
+    assert!(open.iter().any(|row| row.contains("├ ✓  list_projects")) && !open.iter().any(|row| row.contains("Revisé")), "{open:#?}");
+    panel.toggle_activity();
+    let ended = |rows: &[String]| rows.iter().filter(|row| row.starts_with(" ✓ ")).cloned().collect::<Vec<_>>();
+    assert_eq!(ended(&chat_rows(&panel)), ended(&rows));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+}
+
+#[test]
+fn a_call_that_ends_without_a_result_of_its_own_is_told_from_another_of_the_same_tool() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    panel.submit("compara los proyectos");
+    tx.send(console_event(AetherEvent::ToolStart { tool: "project_card".into(), summary: "C:/work/uno".into() })).unwrap();
+    let returned = |hint: &str| aether::ConsoleMessage::ToolReturned { tool: "project_card".into(), hint: hint.into(), ok: true, at: Instant::now() };
+    tx.send(returned("C:/work/dos")).unwrap();
+    panel.poll();
+    assert_eq!(panel.using(), Some(("project_card", "C:/work/uno")), "the end of another one is not its end");
+    tx.send(returned("C:/work/uno")).unwrap();
+    panel.poll();
+    assert_eq!(panel.using(), None);
+    let rows = chat_rows(&panel);
+    assert!(rows.iter().any(|row| row.starts_with(" ✓ Revisé el proyecto uno")) && !rows.iter().any(|row| row.contains("proyecto dos")), "{rows:#?}");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
 }
 
 #[test]
@@ -4887,6 +4984,7 @@ fn live_dispatch_panel_reports_the_refusal_not_the_call_argument_before_the_answ
     for (width, height) in [(80, 24), (120, 40)] {
         let shown = all_text(width, height, &panel);
         assert_eq!(shown.matches("Despacho rechazado: Falta la ruta completa del repositorio").count(), 1, "{shown}");
+        assert!(shown.contains(" ✕ No pude preparar el lanzamiento de un agente"), "{shown}");
         assert!(!shown.contains("PRIVATE_"), "{shown}");
     }
     assert!(panel.log().entries().any(|e| matches!(e, Entry::Aether { text, is_final: false } if text == "Avance parcial")));
@@ -5274,28 +5372,28 @@ fn engine_feedback_keeps_recent_outcomes_in_view_without_replaying_output_or_pre
     }
     panel.poll();
     let text = all_text(120, 42, &panel);
-    let row = text.lines().find(|row| row.contains("✕ search")).unwrap_or_else(|| panic!("{text}"));
-    assert!(row.contains("✓ read_file ×2") && row.contains("✓ git_status"), "{row}");
-    assert!(!row.contains("list_projects") && !text.contains("PRIVATE_RESULT"), "{text}");
-    assert!(text.contains("Ctrl+O") && text.contains("Paso 2/64"));
-    assert!(text.contains("5 llamadas") && !text.contains("5 pasos"), "{text}");
-    // An expanded trail already shows every outcome, so it replaces the preview.
+    let outcomes = ["✓ Revisé tus proyectos", "✓ Leí 2 veces un archivo", "✕ No pude buscar en los archivos", "✓ Revisé el estado de git"];
+    let at = text.lines().position(|row| row.contains(outcomes[0])).unwrap_or_else(|| panic!("{text}"));
+    for (row, outcome) in text.lines().skip(at).zip(outcomes) { assert!(row.contains(outcome), "{outcome}: {text}"); }
+    assert!(!text.contains("PRIVATE_RESULT") && !text.contains("read_file") && text.contains("Paso 2/64"), "{text}");
+    assert!(!text.contains("5 llamadas") && !text.contains("5 pasos"), "every call has its row: nothing to count: {text}");
+    // Ctrl+O opens the trail with the names over them, which replaces those rows.
     panel.toggle_activity();
     let open = all_text(120, 42, &panel);
     assert!(open.contains("list_projects") && open.matches("git_status").count() == 1, "{open}");
-    assert!(open.contains("5 llamadas") && open.contains("1 falló"), "{open}");
+    assert!(open.contains("5 llamadas") && open.contains("1 falló") && !open.contains("Revisé tus proyectos"), "{open}");
     panel.toggle_activity();
     tx.send(console_event(AetherEvent::ToolStart { tool: "list_dir".into(), summary: "src".into() })).unwrap();
     panel.poll();
     let active = all_text(120, 42, &panel);
-    assert!(active.find("✕ search").unwrap() < active.find("list_dir").unwrap(), "{active}");
+    assert!(active.find("✓ Revisé el estado de git").unwrap() < active.find("Mirando la carpeta src").unwrap(), "{active}");
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     panel.submit("Otro asunto");
     tx.send(ConsoleMessage::EngineStep(EngineStep::Model(1, 64))).unwrap();
     panel.poll();
     let next = all_text(120, 42, &panel);
-    assert!(!next.contains("✕ search") && !next.contains("✓ git_status") && !next.contains("list_dir"), "{next}");
+    assert!(outcomes.iter().all(|outcome| !next.contains(outcome)) && !next.contains("carpeta src"), "{next}");
     assert!(next.contains("5 pasos") && !next.contains("5 llamadas"), "{next}");
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
@@ -5313,13 +5411,13 @@ fn engine_feedback_distinguishes_tool_time_waiting_for_results_and_writing() {
     tx.send(console_event(AetherEvent::State { state: "investigando" })).unwrap();
     panel.poll();
     let shown = all_text(96, 24, &panel);
-    assert!(shown.contains("Ejecutando herramienta…") && shown.contains("git_status") && shown.contains("C:/demo"), "{shown}");
+    assert!(shown.contains("Ejecutando herramienta…") && shown.contains("◓ Revisando el estado de git en demo") && !shown.contains("git_status") && !shown.contains("C:/demo"), "{shown}");
     panel.turn.as_mut().unwrap().started = Instant::now() - Duration::from_secs(22);
     panel.tool_started.as_mut().unwrap().1 = Instant::now() - Duration::from_secs(4);
     panel.animate();
     for width in [64, 110] {
         let shown = all_text(width, 22, &panel);
-        for label in ["Esperando resultado…", "4 s / 75 s", "3/64", "22 s", "Ctrl+X"] {
+        for label in ["Esperando resultado…", "Revisando el estado de git en demo  4 s", "3/64", "22 s", "Ctrl+X"] {
             assert!(shown.contains(label), "{label}: {shown}");
         }
     }
@@ -5327,7 +5425,7 @@ fn engine_feedback_distinguishes_tool_time_waiting_for_results_and_writing() {
     tx.send(ConsoleMessage::ToolReturned { tool: "git_status".into(), hint: "C:/demo".into(), ok: true, at: Instant::now() }).unwrap();
     panel.poll();
     let shown = all_text(120, 22, &panel);
-    assert!(shown.contains("Pensando…") && shown.contains("90 s de inactividad") && !shown.contains("PRIVATE_OUTPUT"), "{shown}");
+    assert!(shown.contains("✓ Revisé el estado de git") && shown.contains("Pensando…") && shown.contains("90 s de inactividad") && !shown.contains("PRIVATE_OUTPUT"), "{shown}");
     tx.send(ConsoleMessage::Writing).unwrap();
     panel.poll();
     let shown = all_text(96, 22, &panel);
@@ -5388,7 +5486,7 @@ fn engine_feedback_closes_silent_tools_once_and_keeps_the_visible_draft() {
     tx.send(console_event(AetherEvent::SayDelta { text: " visible".into() })).unwrap();
     panel.poll();
     let shown = all_text(96, 24, &panel);
-    assert!(panel.using().is_none() && shown.contains("Avance visible") && shown.contains("Escribiendo la respuesta…"), "{shown}");
+    assert!(panel.using().is_none() && shown.contains("Avance visible") && shown.contains("✓ Revisé tus proyectos") && shown.contains("Escribiendo la respuesta…"), "{shown}");
     assert!(panel.log().entries().any(|e| matches!(e, Entry::Tool { tool, ok: true, times: 1, .. } if tool == "list_projects")));
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);

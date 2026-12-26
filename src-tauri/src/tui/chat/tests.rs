@@ -416,6 +416,28 @@ fn an_answer_is_read_whole_until_its_cap_and_only_the_sections_past_it_fold_sayi
     for width in 8..60 { assert!(shown(&long, width).lines().all(|line| cells(line) <= width), "{width}"); }
 }
 
+/// While a turn runs its newest calls have a row each, in words; the ones before it are counted, and its end folds all.
+#[test]
+fn only_the_calls_of_the_turn_that_runs_have_a_row_of_their_own() {
+    let mut log = Log::default();
+    log.push(Entry::User("lanza un agente en aether".into()));
+    log.complete_tool("list_projects", true, None, Some(10));
+    let shown = |log: &Log| plain(&rows(log, 80, 40)).split_off(4);
+    // A turn that starts with nothing typed: the launch chosen on its screen.
+    log.follow_turn(true);
+    assert_eq!(shown(&log), [" ▸ 1 paso · proyectos · 10 ms"]);
+    log.complete_tool("term_spawn", true, None, Some(2_000));
+    assert_eq!(shown(&log), [" ▸ 2 pasos · proyectos y agentes · 2,0 s", " ✓ Abrí el agente en su terminal  2,0 s"]);
+    log.apply(&say("Ya está abierto.", false));
+    log.complete_tool("mission_status", false, Some("mejorar-chat"), Some(5));
+    assert_eq!(shown(&log), [
+        " ✦ Aether", " ▸ 2 pasos · proyectos y agentes · 2,0 s", " ✓ Abrí el agente en su terminal  2,0 s", "",
+        "   Ya está abierto.", "", " ✕ No pude revisar la misión mejorar-chat",
+    ]);
+    log.follow_turn(false);
+    assert_eq!(shown(&log), [" ✦ Aether", " ▸ 2 pasos · proyectos y agentes · 2,0 s", "", "   Ya está abierto.", "", " ▸ 1 paso · misiones · 5 ms"]);
+}
+
 /// S5: the calls of a turn, what AETHER said on the way and the sources of its answer are one line, opened whole.
 #[test]
 fn a_finished_turn_is_its_signature_one_line_and_its_answer() {
@@ -1837,6 +1859,7 @@ fn the_rows_kept_between_frames_are_the_rows_a_first_layout_draws() {
     let tool = |ok| AetherEvent::Tool { tool: "read_file".into(), ok, summary: "src/tui/chat.rs".into() };
     let steps: Vec<Box<dyn Fn(&mut Log)>> = vec![
         Box::new(|log| log.push(Entry::User("¿qué hizo el agente?".into()))),
+        Box::new(|log| log.follow_turn(true)),
         Box::new(|log| { log.apply(&AetherEvent::SayDelta { text: "Está **ejecutando** ".into() }); }),
         Box::new(|log| { log.apply(&AetherEvent::SayDelta { text: "los tests con `cargo test`".into() }); }),
         Box::new(move |log| { log.apply(&tool(true)); }),
@@ -1850,6 +1873,7 @@ fn the_rows_kept_between_frames_are_the_rows_a_first_layout_draws() {
         Box::new(|log| { log.set_card(Card::Expired); }),
         Box::new(|log| { log.set_card(Card::Closed); }),
         Box::new(move |log| { log.apply(&tool(false)); }),
+        Box::new(|log| log.follow_turn(false)),
         Box::new(|log| log.push(Entry::Notice("una nota".into()))),
         Box::new(|log| { log.apply(&AetherEvent::Cleared); }),
         Box::new(|log| log.push(Entry::User("otra conversación".into()))),
@@ -2313,6 +2337,13 @@ fn every_word_of_the_chat_is_readable_in_the_three_themes_and_no_mark_has_an_emo
         }
     };
     check("the conversation", &rows(&log, 100, usize::MAX));
+    let mut running = Log::default();
+    running.follow_turn(true);
+    for (tool, ok, acts_on, ms) in [("read_file", true, "src/a.rs", 1_200), ("read_file", true, "src/b.rs", 5), ("search", false, "«x» en aether", 5)] {
+        running.complete_tool(tool, ok, Some(acts_on), Some(ms));
+    }
+    check("the calls of a running turn", &rows(&running, 100, usize::MAX));
+    check("the call it is at", &[process::running("git_status", "C:/work/aether", 0, 20, 90)]);
     let mut layers = Log::default();
     layers.apply(&say(&format!("{}Listo.\n## Qué hizo\nGuardó la lista\n## Qué falta\nRevisar la lista", "- punto\n".repeat(details::ANSWER_ROWS)), true));
     check("folded sections", &rows(&layers, 18, usize::MAX));

@@ -48,7 +48,7 @@ Para preguntar por un pasaje: selecciona texto en una respuesta completada, puls
 ## Secciones y detalles del turno
 
 - **Alt+S** recorre encabezados de secciones; **Alt+O** pliega/despliega la sección señalada.
-- **Ctrl+O** (o clic en la línea de actividad) abre/cierra el detalle de la ejecución cuando está disponible.
+- **Ctrl+O** (o clic en la línea de actividad) abre/cierra el detalle de la ejecución cuando está disponible, también mientras Aether trabaja.
 - **Ctrl+F** despliega temporalmente el texto coincidente; cerrar la búsqueda devuelve la vista anterior.
 
 El plegado cambia solo la presentación. `/copy`, `/export` y el historial no usan el texto visualmente recortado. Las respuestas que no contienen secciones aptas para plegar permanecen completas.

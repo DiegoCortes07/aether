@@ -1,8 +1,8 @@
 //! Live engine feedback is a projection of the current turn, not another
 //! transcript. It never reads the provider, arguments or tool output.
 use super::{
-    base, breathing_star, cells, doing, elapsed, margin, theme, tool_cell_clip, tool_ui_text,
-    Activity, Entry, Line, Panel, Span, MARGIN, MUTED,
+    base, breathing_star, cells, doing, elapsed, margin, theme, tool_cell_clip,
+    Activity, Line, Panel, Span, MARGIN, MUTED,
 };
 use crate::aether::{turn_progress, EngineStep};
 
@@ -66,38 +66,10 @@ pub(super) fn line(activity: &Activity, step: EngineStep, width: usize) -> Line<
     Line::from(spans)
 }
 
-/// Reuse the grouped results of the real activity. Take the newest first
-/// when space is scarce, then draw them in chronological order.
-pub(super) fn recent(panel: &Panel, activity: &Activity, width: usize) -> Option<Line<'static>> {
-    if activity.step.is_none() || activity.cancelling || panel.asking() { return None; }
-    let quiet = base().fg(MUTED);
-    let idle = activity.state == "pensando" && activity.progress.is_some() && panel.dispatch_refusal().is_none();
-    let limit = idle.then(|| format!("Límite: {} s de inactividad", turn_progress::IDLE_TIMEOUT.as_secs()));
-    let available = width.saturating_sub(2 * MARGIN);
-    let mut room = available.saturating_sub(limit.as_ref().map_or(0, |s| cells(s) + 3));
-    let mut tags = Vec::new();
-    for entry in panel.live_entries() {
-        let Entry::Tool { tool, ok, waiting: None, times, expanded, .. } = entry else { continue };
-        if *expanded && panel.scroll_offset() == 0 { break; }
-        let mut name = tool_ui_text(tool, 40);
-        if *times > 1 { name.push_str(&format!(" ×{times}")); }
-        let size = cells(&name) + 2;
-        if size > room && (!tags.is_empty() || room < 8) { break; }
-        let (mark, color) = if *ok { ("✓ ", theme::EMERALD) } else { ("✕ ", theme::RUBY) };
-        let name = tool_cell_clip(&name, room.saturating_sub(2));
-        tags.push([Span::styled(mark, base().fg(color)), Span::styled(name, quiet)]);
-        room = room.saturating_sub(size + 3);
-        if tags.len() == 3 { break; }
-    }
-    if tags.is_empty() && limit.is_none() { return None; }
-    let mut spans = vec![margin()];
-    for tag in tags.into_iter().rev() {
-        if spans.len() > 1 { spans.push(Span::styled("   ", quiet)); }
-        spans.extend(tag);
-    }
-    if let Some(limit) = limit {
-        if spans.len() > 1 { spans.push(Span::styled("   ", quiet)); }
-        spans.push(Span::styled(tool_cell_clip(&limit, available), quiet));
-    }
-    Some(Line::from(spans))
+/// How long the engine may stay silent, said once a wait is long and nothing else on the screen explains it.
+pub(super) fn idle_limit(panel: &Panel, activity: &Activity, width: usize) -> Option<Line<'static>> {
+    let waits = activity.step.is_some() && activity.state == "pensando" && activity.progress.is_some();
+    if !waits || activity.cancelling || panel.asking() || panel.dispatch_refusal().is_some() { return None; }
+    let limit = format!("Límite: {} s de inactividad", turn_progress::IDLE_TIMEOUT.as_secs());
+    Some(Line::from(vec![margin(), Span::styled(tool_cell_clip(&limit, width.saturating_sub(2 * MARGIN)), base().fg(MUTED))]))
 }
