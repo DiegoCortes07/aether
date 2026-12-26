@@ -20,7 +20,6 @@ when the evidence is thin, never padded. " };
 pub(crate) use answer_style;
 
 pub(crate) mod direct;
-pub(crate) mod exa;
 pub(crate) mod prose;
 
 pub(crate) const ENDPOINT: &str = "https://api.tavily.com/search";
