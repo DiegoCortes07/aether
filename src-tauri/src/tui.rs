@@ -2581,6 +2581,26 @@ where
                 }
                 None => Some(Event::Key(key)),
             },
+            // A launch choice opens by itself and its Enter starts the agent, so a text pasted for the chat must not answer
+            // it with its line breaks: a run of keys that holds one, inside or at its end, is dropped whole, as a paste is
+            // under any window. A run without any is the keys it was, one by one (`ahead` then has the rest, already seen).
+            Some(Event::Key(key)) if ahead.is_empty() && state.modal == Some(Modal::Provider) && picker.launch_id().is_some() && keys::paste_key(key).is_some() => match keystroke_paste(key, &mut next_event, &mut ahead)? {
+                Some(text) => {
+                    let breaks = ahead.iter().take_while(|event| is_break(event)).count();
+                    if breaks > 0 || text.contains(['\n', '\t']) {
+                        ahead.drain(..breaks);
+                        // Whoever pasted it is still busy with the chat.
+                        picker.takes_key(true, std::time::Instant::now());
+                        Some(Event::Paste(text))
+                    } else {
+                        for c in text.chars().skip(1).collect::<Vec<_>>().into_iter().rev() {
+                            ahead.push_front(Event::Key(event::KeyEvent::new(KeyCode::Char(c), event::KeyModifiers::NONE)));
+                        }
+                        Some(Event::Key(key))
+                    }
+                }
+                None => Some(Event::Key(key)),
+            },
             // Typed into an attached pane (S9), they reach its child in one write: one key at a time a long paste
             // overflowed the pane's queue, and each Enter of a multi-line one reached a hosted agent as the user's. A
             // `Ctrl+B` command, the history mode and its search keep their keys.
