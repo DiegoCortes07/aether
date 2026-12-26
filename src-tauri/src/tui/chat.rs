@@ -43,9 +43,9 @@
 //! the audit and the export read.
 //!
 //! A running turn. The user sees that AETHER heard and what it is doing: the last row of the conversation is a live row,
-//! `✦ Buscando información…  12 s  ·  Ctrl+X para cancelar`, from Enter until the turn ends. Its words are the engine's
-//! state (`phase`: escuchando, pensando, investigando, actuando, hablando), its star, which breathes (`breathing_star`), and its seconds are the panel's own
-//! clock (`Panel::animate`, ten frames a second: `motion::FRAME`), and explicit Ctrl+X turns it into «Cancelando…». The live row alone
+//! `✦ Aether ▁▂▄▆▄▂▁ Buscando información…  12 s  ·  Ctrl+X para cancelar`, from Enter until the turn ends. Its words
+//! are the engine's state (`phase`). The star, the bars when they fit, and the seconds share the panel's clock
+//! (`Panel::animate`, ten frames a second: `motion::FRAME`). Ctrl+X turns the row into «Cancelando…». The live row alone
 //! says the phase (2026-12-09: one voice); the state pill of the header says it only where that row has no room. Nothing here is asked of the model: no state, no row. Once
 //! the turn ended in a question, that row says how long it still waits (`waiting_line`). While one of the model's tools runs
 //! (`AetherEvent::ToolStart`, terminal-manager S14), the row under the activity says what it is about and what it acts
@@ -3322,16 +3322,30 @@ fn elapsed(secs: u64) -> String {
     if secs < 60 { format!("{secs} s") } else { format!("{} min {:02} s", secs / 60, secs % 60) }
 }
 
-/// Frames the star of a working AETHER takes to dim and come back (`motion::FRAME` each): slow enough to be a breath
-/// and not a blink.
+/// One breath of the live star and bars, in ticks of the running turn's clock.
 const BREATH: usize = 16;
 
-/// AETHER's star while it works, at `frame`: it goes from lavender to the dim violet of the sky and back. It is the only
-/// thing of its row that moves, and it never changes its shape, so it costs one cell a frame.
-fn breathing_star(frame: usize) -> Span<'static> {
+fn breath_depth(frame: usize) -> usize {
     let at = frame % BREATH;
-    let part = at.min(BREATH - at) as f32 / (BREATH / 2) as f32;
+    at.min(BREATH - at)
+}
+
+/// The star dims from lavender to the violet of the sky without changing shape.
+fn breathing_star(frame: usize) -> Span<'static> {
+    let part = breath_depth(frame) as f32 / (BREATH / 2) as f32;
     Span::styled(AETHER_MARK.trim_end(), base().fg(theme::mix(LAVENDER, theme::CALM, part)).add_modifier(Modifier::BOLD))
+}
+
+/// As the star dims, lower one bar or a mirrored pair at a time. Every shape takes seven cells.
+fn breathing_mark(frame: usize) -> &'static str {
+    const STEPS: [&str; 5] = [
+        " Aether ▁▂▄▆▄▂▁",
+        " Aether ▁▂▄▅▄▂▁",
+        " Aether ▁▂▃▅▃▂▁",
+        " Aether ▁▁▃▅▃▁▁",
+        " Aether ▁▁▃▄▃▁▁",
+    ];
+    STEPS[breath_depth(frame) * (STEPS.len() - 1) / (BREATH / 2)]
 }
 
 /// The live row of a running turn, where its answer will land: AETHER's star, breathing (`breathing_star`), and the phase
@@ -3690,7 +3704,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         // Never displace the cancellation key or time. Once text arrives the answer owns the signature.
         if panel.log().draft.is_none() && activity.state != "hablando" && !activity.cancelling {
             let extra = width.saturating_sub(line.width() + MARGIN);
-            let mark = [" Aether ▁▂▄▆▄▂▁", " Aether ·"].into_iter().find(|mark| cells(mark) <= extra);
+            let mark = [breathing_mark(activity.frame), " Aether ·"].into_iter().find(|mark| cells(mark) <= extra);
             if let Some(mark) = mark {
                 line.spans.insert(2, Span::styled(mark, base().fg(LAVENDER)));
             }

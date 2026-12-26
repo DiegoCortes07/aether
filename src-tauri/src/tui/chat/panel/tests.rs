@@ -946,6 +946,40 @@ fn a_busy_panel_shows_the_state_and_the_queued_message() {
 }
 
 #[test]
+fn the_live_bars_breathe_in_place_and_leave_with_the_turn() {
+    use aether::{ConsoleMessage, EngineStep};
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    panel.submit("hola");
+    tx.send(console_event(AetherEvent::State { state: "pensando" })).unwrap();
+    tx.send(ConsoleMessage::EngineStep(EngineStep::Calls(0, 63))).unwrap();
+    panel.poll();
+
+    let live = |panel: &Panel, width| {
+        rail_rows(width, 18, panel).0.iter().map(|row| text_of(row))
+            .find(|row| row.contains("Llamadas 0/63")).expect("live engine row")
+    };
+    let wave: Vec<_> = (0..=16).map(|frame| {
+        panel.set_frame(frame);
+        let row = live(&panel, 100);
+        let (bars, rest) = row.trim_end().strip_prefix(" ✦ Aether ").unwrap().split_once(' ').unwrap();
+        assert_eq!(super::super::cells(bars), 7, "{row}");
+        assert_eq!(rest, format!("Pensando…  Llamadas 0/63  {} s  ·  Ctrl+X para cancelar", frame / 10));
+        assert_eq!(live(&panel, 70).trim_end(), format!(" ✦ Aether · {rest}"));
+        bars.to_owned()
+    }).collect();
+    assert_eq!(wave[0], "▁▂▄▆▄▂▁");
+    assert_ne!(wave[0], wave[8]);
+    assert!(wave.iter().eq(wave.iter().rev()), "the bars return with the star: {wave:?}");
+
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    let (rows, _) = rail_rows(100, 18, &panel);
+    assert!(rows.iter().all(|row| !text_of(row).contains("✦ Aether ")));
+}
+
+#[test]
 fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
     let (fake, tx, mut panel) = fixture(vec![], false);
     panel.submit("¿qué hacen mis agentes?");
