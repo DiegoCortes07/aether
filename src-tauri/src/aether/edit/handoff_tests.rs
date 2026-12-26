@@ -139,6 +139,22 @@ fn autonomy_slice_store_refuses_invalid_ids_in_tree_and_overwrites() {
     assert_eq!(fs::read_to_string(path).unwrap(), handoff.markdown());
 }
 
+/// 2026-12-26: on a Linux account with no `~/.local/state` yet, every mission failed with «no se pudo guardar el handoff».
+#[test]
+fn the_store_makes_the_missing_state_folder_but_never_inside_the_project() {
+    let root = fixture();
+    let project = root.join("repo");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    let (m, id) = memory();
+    let handoff = Handoff::build(brief("goal"), &m, id, &project, None).unwrap();
+    let base = root.join(".local/state/agent-radar");
+    let path = HandoffStore::new(base.clone()).write(&project, "abc123", &handoff).unwrap();
+    assert_eq!(path, base.join("aether/handoffs/abc123.md"));
+    assert_eq!(fs::read_to_string(path).unwrap(), handoff.markdown());
+    assert!(HandoffStore::new(project.join("state/agent-radar")).write(&project, "abc123", &handoff).is_err());
+    assert!(!project.join("state").exists());
+}
+
 #[test]
 fn autonomy_slice_store_preserves_every_long_brief_section() {
     let root = fixture();

@@ -279,6 +279,8 @@ fn launch_selection_requires_choice_and_then_a_separate_approval() {
 fn a_safe_explicit_mission_model_opens_the_picker_before_its_tui_confirmation() {
     let (tx, rx) = std::sync::mpsc::channel();
     let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });
+    // Its own folder: never the state folder of whoever runs the tests.
+    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
     r.aether.enable_launch_selection();
     *r.host.listed_program.lock().unwrap() = Some("opencode");
     let model = "opencode-go/deepseek-v4.1-flash";
@@ -295,7 +297,8 @@ fn a_safe_explicit_mission_model_opens_the_picker_before_its_tui_confirmation() 
 
     // The task itself, model and consequences are shown on the card before this is the only approval.
     r.model(&[DONE.into()]);
-    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    let done = r.aether.say("sí").unwrap().reply;
+    assert!(done.starts_with("Hecho."), "{done}");
     assert!(r.t.root.join("proj-worktrees").exists());
     assert_eq!(r.host.launches.lock().unwrap().len(), 1);
     assert!(r.host.launches.lock().unwrap()[0].ends_with(&format!("Some(\"{model}\")/None/None")));

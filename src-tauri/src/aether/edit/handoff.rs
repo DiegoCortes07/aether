@@ -725,6 +725,8 @@ impl HandoffStore {
         let base = &self.0;
         let parent = base.parent().filter(|p| p.is_absolute()).ok_or("base de handoff inválida")?;
         let name = base.file_name().ok_or("base de handoff inválida")?;
+        // A new Linux account has no `~/.local/state` yet. Never made inside the project, which is refused below.
+        if !parent.exists() && !parent.starts_with(project) { fs::create_dir_all(parent).map_err(problem)?; }
         let mut dir = fs::canonicalize(parent).map_err(problem)?.join(name);
         let project = fs::canonicalize(project).map_err(problem)?;
         // Decided here, where the folder is known: a project with no Git (no worktree, no branch) is a folder mission.
