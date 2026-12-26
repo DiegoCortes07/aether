@@ -3190,7 +3190,9 @@ where
                             answer_actions::apply(choice, passage, panel, &mut state)
                         });
                         dropped |= !clicked && !transcript.is_some_and(|area| area.contains(at)) && panel.unpick();
-                        let satellite = board.content().filter(|_| !clicked && state.inspector == inspector::View::General)
+                        // What floats over the design takes the click before the agent drawn under it.
+                        let satellite = board.content().filter(|c| !clicked && state.inspector == inspector::View::General
+                            && !(c.sheet_open() && p.detail.contains(at)))
                             .and_then(|c| agents_drawn(Rect::new(0, 0, size.width, size.height), &p, c)
                                 .into_iter().find(|(rect, _)| rect.contains(at)).map(|(_, id)| id));
                         let question = transcript.filter(|area| area.contains(at) && !clicked

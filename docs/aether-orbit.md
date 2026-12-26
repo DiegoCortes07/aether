@@ -1,6 +1,6 @@
 # Inspector Órbita
 
-En Riel · Órbita, el inspector ocupa la columna derecha y cambia según la selección actual. **F4** recorre **General → Agente → Memoria → General**. El panel refleja observaciones disponibles: la ausencia de un dato significa «no observado», no un resultado vacío ni una inferencia.
+En Riel · Órbita y en el diseño [Órbita](aether-designs.md), el inspector ocupa la columna derecha y cambia según la selección actual. En Horizonte y Colonia, que no tienen esa columna, se abre sobre el chat. **F4** recorre **General → Agente → Memoria → General**. El panel refleja observaciones disponibles: la ausencia de un dato significa «no observado», no un resultado vacío ni una inferencia.
 
 ## Vistas
 

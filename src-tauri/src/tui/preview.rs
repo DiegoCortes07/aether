@@ -375,7 +375,11 @@ fn scene_of(w: u16, h: u16, state: &State, with_data: bool, panel: &Panel, prepa
     }
     prepare(&mut board);
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-    terminal.draw(|f| render_board_chat(f, state, hud.as_ref(), board.content(), &Picker::default(), with_data.then_some(panel))).unwrap();
+    terminal.draw(|f| {
+        render_board_chat(f, state, hud.as_ref(), board.content(), &Picker::default(), with_data.then_some(panel));
+        // As the loop does once the frame is drawn; with the default theme it changes nothing.
+        super::theme::repaint(f.buffer_mut(), Rect::default());
+    }).unwrap();
     html(terminal.backend().buffer())
 }
 
@@ -744,6 +748,17 @@ fn rail(scene: impl FnOnce() -> String) -> String {
     page
 }
 
+/// A scene drawn with a design of the prototype in the theme `dress`, the classic interface and the default theme back
+/// afterwards.
+fn design(interface: super::interface::Interface, dress: &str, scene: impl FnOnce() -> String) -> String {
+    super::interface::set(interface);
+    assert!(super::theme::wear(dress), "{dress}");
+    let page = scene();
+    super::theme::wear("constelación");
+    super::interface::set(super::interface::Interface::Classic);
+    page
+}
+
 /// Drive the same wrapping and folding path as the live transcript. The preview never opens a provider.
 fn quoted_preview(view: super::inspector::View, expanded: bool) -> String {
     let mut state = State::default();
@@ -794,6 +809,7 @@ fn page(scenes: &[(String, String)]) -> String {
 #[test]
 #[ignore = "design preview: writes an HTML page when AETHER_TUI_PREVIEW names a file"]
 fn write_the_preview_page() {
+    use super::interface::Interface::{Colony, Horizon, Orbit};
     let Some(path) = std::env::var_os("AETHER_TUI_PREVIEW") else { return };
     let state = |focus: Focus, input: &str, command: bool, modal: bool| {
         let mut state = State::default();
@@ -879,6 +895,19 @@ fn write_the_preview_page() {
         ("168×52 · Riel · agente (F4)", quoted_preview(super::inspector::View::Agent, false)),
         ("168×52 · Riel · memoria (F4)", quoted_preview(super::inspector::View::Memory, false)),
         ("96×24 · código · numeración y pantalla completa (F6, F2, F11)", reader_preview()),
+        // The three designs of the prototype, each in its own theme, then with the list open, at work and in another one.
+        ("160×50 · Órbita · nebulosa", design(Orbit, "nebulosa", || scene(160, 50, &typing, true))),
+        ("160×50 · Órbita · en los agentes", design(Orbit, "nebulosa", || scene(160, 50, &State::default(), true))),
+        ("110×40 · Órbita · sin columna derecha", design(Orbit, "nebulosa", || scene(110, 40, &typing, true))),
+        ("160×50 · Horizonte · medianoche", design(Horizon, "medianoche", || scene(160, 50, &typing, true))),
+        ("160×50 · Horizonte · la lista de agentes sobre el chat (Esc)", design(Horizon, "medianoche", || scene(160, 50, &State::default(), true))),
+        ("160×50 · Horizonte · trabajando", design(Horizon, "medianoche", || scene_with(160, 50, &typing, true, working("investigando")))),
+        ("160×50 · Colonia · marte", design(Colony, "marte", || scene(160, 50, &typing, true))),
+        ("160×50 · Colonia · la lista de agentes sobre el chat (Esc)", design(Colony, "marte", || scene(160, 50, &State::default(), true))),
+        ("210×60 · Colonia · pantalla ancha", design(Colony, "marte", || scene(210, 60, &typing, true))),
+        ("160×50 · Órbita · alba, el tema claro", design(Orbit, "alba", || scene(160, 50, &typing, true))),
+        ("160×50 · Horizonte · aurora", design(Horizon, "aurora", || scene(160, 50, &typing, true))),
+        ("160×50 · Colonia · selene", design(Colony, "selene", || scene(160, 50, &typing, true))),
     ];
     std::fs::write(path, page(&scenes.map(|(title, body)| (title.to_owned(), body)))).unwrap();
 }

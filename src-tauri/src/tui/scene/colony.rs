@@ -108,7 +108,7 @@ pub(in crate::tui) fn flag(sheet: &mut Sheet, cx: i32, ground: i32, colour: Colo
     let (_, tones) = dress();
     let top = ground - DOME - 1;
     // Under a low sky the pole is shorter, so the flag is still on the screen.
-    let tall = 9.min(top + 1).max(3);
+    let tall = (top + 1).clamp(3, 9);
     for y in 0..tall { sheet.px(cx, top - y, metal(tones), 1.0); }
     for (x, y) in (0..6).flat_map(|x| (0..3).map(move |y| (x, y))) { sheet.px(cx + 1 + x, top - tall + 1 + y, colour, 1.0); }
 }
