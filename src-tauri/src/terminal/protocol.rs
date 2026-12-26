@@ -50,7 +50,7 @@ impl TermError {
     pub fn bad_resume() -> Self { Self::new("bad_resume", "El id de la sesión a continuar no es válido") }
     pub fn resume_unsupported() -> Self { Self::new("resume_unsupported", "Ese programa no permite continuar sesiones") }
     pub fn host_outdated() -> Self { Self::new("host_outdated", "El host de terminales es de una versión anterior y no admite elegir modelo: ciérralo para que AETHER inicie uno nuevo") }
-    pub fn host_stale() -> Self { Self::new("host_stale", "El host de terminales es de otra compilación de AETHER y todavía tiene terminales abiertas: iniciaría Gentle Shell sin el perfil ni el modelo elegidos. Cierra esas terminales para que AETHER inicie uno nuevo") }
+    pub fn host_stale() -> Self { Self::new("host_stale", "El host de terminales no confirma compatibilidad con las opciones elegidas. Se conservaron las terminales activas.") }
     pub fn host_build_mismatch() -> Self { Self::new("host_build_mismatch", "Este inicio requiere un host de terminales de la misma compilación de AETHER. Cierra las terminales abiertas del host anterior, si las hay, y vuelve a intentarlo.") }
     pub fn host_protocol_mismatch(host_version: u32, expected_version: u32, active_terminals: Option<usize>) -> Self {
         let message = match active_terminals {

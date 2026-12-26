@@ -422,7 +422,7 @@ impl Aether {
             let probe = LaunchOptions { profile: Some("probe".into()), ..LaunchOptions::default() };
             if let Some(err) = self.assistant.terminals().and_then(|t| t.preflight_launch(program, &probe).err()) {
                 if matches!(err.code.as_str(), "host_stale" | "host_outdated") {
-                    note = Some("El host de terminales es de otra compilación y tiene terminales abiertas: Gentle Shell con perfil o modelo requerirá cerrar esas terminales antes, o puedes elegir Claude Code u otro agente.".into());
+                    note = Some("El host de terminales no confirma compatibilidad con las opciones elegidas para Gentle Shell. No se inició otra terminal ni se cerraron las que ya estaban activas; puedes elegir otro agente.".into());
                 }
             }
         }
