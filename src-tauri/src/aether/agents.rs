@@ -227,8 +227,7 @@ fn act(events: &[&AgentEvent]) -> Act {
         }
     }
     a.model = model.cloned();
-    // OpenCode stamps every call of a message with when that message was asked for: here the time is the call's own.
-    let when = |e: &AgentEvent| e.measured.as_deref().and_then(|m| m.at).unwrap_or(e.ts);
+    let when = |e: &AgentEvent| e.call_ts.unwrap_or(e.ts);
     let call = |e: &AgentEvent, ts: u64, ended: bool, ok: Option<bool>| Activity { ts, tool: tool_of(e), detail: activity_detail(e), ended, ok };
     a.at = match (open.last().copied(), over) {
         (Some(started), _) => Some(call(started, when(started), false, None)),

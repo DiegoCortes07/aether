@@ -183,6 +183,7 @@ fn permission_event(session_id: &str, project: &str) -> AgentEvent {
         parent_session_id: None,
         project: Some(project.into()),
         ts: 100,
+        call_ts: None,
         kind: Kind::PermissionRequest,
         model: None,
         effort: None,

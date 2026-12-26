@@ -77,6 +77,10 @@ pub struct AgentEvent {
     pub project: Option<String>,
     /// Epoch milliseconds.
     pub ts: u64,
+    /// When a call itself began or ended, from a program that dates it with the message it came in (OpenCode): `ts` is
+    /// then the message's. Absent on every other event, so old wire shapes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_ts: Option<u64>,
     pub kind: Kind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -272,6 +276,7 @@ impl AgentEvent {
             parent_session_id: None,
             project: None,
             ts,
+            call_ts: None,
             kind,
             model: None,
             effort: None,
