@@ -27,6 +27,119 @@ pub fn run(command: Command, stop: &AtomicBool, timeout: Duration, cap: usize) -
     #[cfg(not(any(windows, unix)))] { let _ = (command, timeout, cap); Err(Failure::Unsupported) }
 }
 
+/// A contained long-lived child with a small, local-only output tail.
+/// Output is always drained, even when the caller never asks for the tail.
+pub(crate) struct ManagedChild {
+    child: std::process::Child,
+    status: Option<std::process::ExitStatus>,
+    containment: ManagedContainment,
+    tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
+}
+
+#[cfg(any(windows, unix))]
+type ManagedContainment = crate::terminal::sys::Job;
+
+#[cfg(not(any(windows, unix)))]
+struct ManagedContainment;
+
+#[cfg(not(any(windows, unix)))]
+impl ManagedContainment {
+    fn terminate(&self, _code: u32) -> std::io::Result<()> { Err(std::io::Error::new(std::io::ErrorKind::Other, "unsupported")) }
+}
+
+impl ManagedChild {
+    pub(crate) fn spawn(command: Command) -> Result<Self, Failure> {
+        #[cfg(any(windows, unix))]
+        { Self::spawn_supported(command) }
+        #[cfg(not(any(windows, unix)))]
+        { let _ = command; Err(Failure::Unsupported) }
+    }
+
+    #[cfg(any(windows, unix))]
+    fn spawn_supported(mut command: Command) -> Result<Self, Failure> {
+        #[cfg(windows)]
+        let (containment, mut child) = windows::managed_spawn(&mut command)?;
+        #[cfg(unix)]
+        let (containment, mut child) = unix::managed_spawn(&mut command)?;
+
+        let tail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let Some(stdout) = child.stdout.take() else { stop_managed(&containment, &mut child); return Err(Failure::Io) };
+        let Some(stderr) = child.stderr.take() else { stop_managed(&containment, &mut child); return Err(Failure::Io) };
+        if drain_managed(stdout, tail.clone(), "managed-child-stdout").is_err()
+            || drain_managed(stderr, tail.clone(), "managed-child-stderr").is_err() {
+            stop_managed(&containment, &mut child);
+            return Err(Failure::Io);
+        }
+        Ok(Self { child, status: None, containment, tail })
+    }
+
+    pub(crate) fn id(&self) -> u32 { self.child.id() }
+
+    pub(crate) fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>, Failure> {
+        if self.status.is_some() { return Ok(self.status); }
+        self.status = self.child.try_wait().map_err(|_| Failure::Io)?;
+        if self.status.is_some() {
+            // The project launcher may have exited with a server still in its job.
+            let _ = self.containment.terminate(1);
+        }
+        Ok(self.status)
+    }
+
+    pub(crate) fn terminate(&mut self) -> Result<(), Failure> {
+        if self.status.is_some() { return Ok(()); }
+        let result = self.containment.terminate(1).map_err(|_| Failure::Io);
+        if self.child.kill().is_err() && result.is_err() {
+            self.status = self.child.try_wait().map_err(|_| Failure::Io)?;
+            return Err(Failure::Io);
+        }
+        self.status = Some(self.child.wait().map_err(|_| Failure::Io)?);
+        result
+    }
+
+    /// A bounded snapshot for the owning local UI only. Never log or publish this value.
+    pub(crate) fn tail(&self) -> String {
+        let bytes: Vec<_> = self.tail.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) { let _ = self.terminate(); }
+}
+
+fn stop_managed(job: &ManagedContainment, child: &mut std::process::Child) {
+    let _ = job.terminate(1);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn drain_managed<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+    tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
+    name: &str,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        const LIMIT: usize = 8 * 1024;
+        let mut bytes = [0u8; 4096];
+        loop {
+            let n = match pipe.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let mut current = tail.lock().unwrap_or_else(|e| e.into_inner());
+            let excess = (current.len() + n).saturating_sub(LIMIT);
+            current.drain(..excess);
+            current.extend(&bytes[..n]);
+        }
+    })
+}
+
+#[cfg(test)]
+#[path = "opencode_process/managed_tests.rs"]
+mod managed_tests;
+
 /// Runs the command feeding it `input` on stdin. The input is written by a short-lived thread so a
 /// child that replies before it finishes reading (or never reads) cannot block the output drain;
 /// the job kill on timeout/stop/return closes the pipe and ends that thread.
@@ -138,6 +251,24 @@ mod windows {
     }
     impl Drop for Job {
         fn drop(&mut self) { if !self.0.is_null() { unsafe { TerminateJobObject(self.0, 1); CloseHandle(self.0); } } }
+    }
+    pub(super) fn managed_spawn(command: &mut Command) -> Result<(crate::terminal::sys::Job, std::process::Child), Failure> {
+        use crate::terminal::sys::child_ref;
+        let job = crate::terminal::sys::Job::new().map_err(|_| Failure::Io)?;
+        command.env_remove("TAVILY_API_KEY").env_remove("TAVILY_API_KEY_FILE")
+            .creation_flags(0x00000004 | 0x08000000)
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = spawn_cli(command)?;
+        if job.assign(child_ref(&child)).is_err() {
+            let _ = child.kill(); let _ = child.wait();
+            return Err(Failure::Io);
+        }
+        // SAFETY: we own this suspended process and have already assigned it to the job.
+        if unsafe { NtResumeProcess(child.as_raw_handle()) } < 0 {
+            super::stop_managed(&job, &mut child);
+            return Err(Failure::Io);
+        }
+        Ok((job, child))
     }
     // One synchronous owner, no reader thread. Peek guarantees this read cannot wait
     // for more bytes, including when a descendant inherits the write end of the pipe.
@@ -277,6 +408,13 @@ mod unix {
             return Err(Failure::Io);
         }
         Ok(child)
+    }
+    pub(super) fn managed_spawn(command: &mut Command) -> Result<(Job, std::process::Child), Failure> {
+        let job = Job::new().map_err(|_| Failure::Io)?;
+        command.env_remove("TAVILY_API_KEY").env_remove("TAVILY_API_KEY_FILE")
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = start(command, &job)?;
+        Ok((job, child))
     }
     /// Kills the job and the child itself (in case it left the group) and reaps it: no zombie is left.
     fn finish(job: Job, child: &mut std::process::Child) {
