@@ -38,8 +38,9 @@ const fn openai(input: f64, cache_read: f64, output: f64, long: [f64; 3]) -> Pri
 
 /// Anthropic's model prices as listed on 2026-11-03 (https://platform.claude.com/docs/en/about-claude/pricing); a
 /// cache read is 0.1 times the input price where the page lists no other figure.
-const ANTHROPIC: [(&str, Price); 13] = [
+const ANTHROPIC: [(&str, Price); 14] = [
     ("claude-sonnet-5-5", anthropic(2.0, 0.10, 10.0)),
+    ("claude-opus-5-6", anthropic(4.0, 0.20, 20.0)),
     ("claude-opus-5-5", anthropic(4.0, 0.20, 20.0)),
     ("claude-fable-5-2", anthropic(8.0, 0.20, 40.0)),
     // Up to 100K prompt tokens; beyond that the whole request is billed at the higher prices.

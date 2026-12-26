@@ -40,6 +40,7 @@ pub fn canonical_name(name: &str) -> &str {
         "openai+gemini" | "openai-gemini" | "codex+gemini" | "codex-gemini" | "gemini+openai" | "gemini-openai" | "gemini-openai-mix" => "gemini-openai-mix",
         "deepseek+gemini" | "deepseek-gemini" | "gemini+deepseek" | "gemini-deepseek" | "gemini-deepseek-mix" => "gemini-deepseek-mix",
         "solo gemini" | "solo-gemini" | "gemini-only" | "solo_gemini" => "gemini-only",
+        "opencode-go" | "opencode-go-deepseek" | "opencode-go-deepseek-flash" | "deepseek-flash-opencode" => "opencode-go-deepseek-flash",
         _ => trimmed,
     }
 }
@@ -71,7 +72,7 @@ pub fn canonical_model(raw: &str) -> String {
     normalize_bridge_model(raw, None).0
 }
 
-fn preset_profile_table() -> [(&'static str, &'static str, &'static str, &'static str, Value); 4] {
+fn preset_profile_table() -> [(&'static str, &'static str, &'static str, &'static str, Value); 5] {
     use serde_json::json;
     [
         (
@@ -84,7 +85,7 @@ fn preset_profile_table() -> [(&'static str, &'static str, &'static str, &'stati
                 "gentle-ai-explore": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
                 "gentle-ai-worker": { "model": "claude-bridge/claude-sonnet-5-5", "thinking": "medium" },
                 "gentle-ai-verify": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
-                "review-risk": { "model": "claude-bridge/claude-opus-5-5", "thinking": "medium" },
+                "review-risk": { "model": "claude-bridge/claude-opus-5-6", "thinking": "medium" },
                 "review-resilience": { "model": "antigravity/gemini-4-argon", "thinking": "medium" },
                 "review-readability": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
                 "review-reliability": { "model": "claude-bridge/claude-sonnet-5-5", "thinking": "medium" },
@@ -92,7 +93,7 @@ fn preset_profile_table() -> [(&'static str, &'static str, &'static str, &'stati
                 "review-validator": { "model": "claude-bridge/claude-sonnet-5-5", "thinking": "medium" },
                 "jd-judge-a": { "model": "antigravity/gemini-4-argon", "thinking": "medium" },
                 "jd-fix-agent": { "model": "claude-bridge/claude-sonnet-5-5", "thinking": "medium" },
-                "jd-judge-b": { "model": "claude-bridge/claude-opus-5-5", "thinking": "high" }
+                "jd-judge-b": { "model": "claude-bridge/claude-opus-5-6", "thinking": "high" }
             }),
         ),
         (
@@ -158,11 +159,32 @@ fn preset_profile_table() -> [(&'static str, &'static str, &'static str, &'stati
                 "jd-judge-b": { "model": "antigravity/gemini-4-neon", "thinking": "high" }
             }),
         ),
+        (
+            "opencode-go-deepseek-flash",
+            "opencode-go/deepseek-v4.1-flash",
+            "high",
+            "opencode-go/deepseek-v4.1-flash",
+            json!({
+                "orchestrator": { "model": "opencode-go/deepseek-v4.1-flash", "thinking": "high" },
+                "gentle-ai-explore": { "model": "opencode-go/deepseek-v4.1-flash", "thinking": "low" },
+                "gentle-ai-worker": { "model": "opencode-go/deepseek-v4.1-flash", "thinking": "high" },
+                "gentle-ai-verify": { "model": "opencode-go/deepseek-v4.1-flash", "thinking": "max" },
+                "review-risk": { "model": "opencode-go/deepseek-v4.1-flash", "thinking": "max" },
+                "review-resilience": { "model": "opencode-go/deepseek-v4.1-flash", "thinking": "high" },
+                "review-readability": { "model": "opencode-go/deepseek-v4.1-flash", "thinking": "low" },
+                "review-reliability": { "model": "opencode-go/deepseek-v4.1-flash", "thinking": "high" },
+                "review-refuter": { "model": "opencode-go/deepseek-v4.1-flash", "thinking": "max" },
+                "review-validator": { "model": "opencode-go/deepseek-v4.1-flash", "thinking": "high" },
+                "jd-judge-a": { "model": "opencode-go/deepseek-v4.1-flash", "thinking": "high" },
+                "jd-fix-agent": { "model": "opencode-go/deepseek-v4.1-flash", "thinking": "high" },
+                "jd-judge-b": { "model": "opencode-go/deepseek-v4.1-flash", "thinking": "max" }
+            }),
+        ),
     ]
 }
 
-/// Built-in multi-provider Gemini profiles aligned with Gentle Shell (`gemini-anthropic-mix`, `gemini-openai-mix`,
-/// `gemini-deepseek-mix`, `gemini-only`).
+/// Built-in profiles aligned with Gentle Shell (`gemini-anthropic-mix`, `gemini-openai-mix`,
+/// `gemini-deepseek-mix`, `gemini-only`, `opencode-go-deepseek-flash`).
 pub fn preset_profiles() -> Vec<ProfileInfo> {
     preset_profile_table()
         .into_iter()
@@ -417,13 +439,13 @@ mod tests {
         // A built-in profile that is not saved says the models of every one of its roles.
         assert!(of("gemini-deepseek-mix").contains(&"deepseek/deepseek-flash".to_owned()) && of("gemini-deepseek-mix")[0] == "antigravity/gemini-4-neon");
         let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["bare", "gemini-anthropic-mix", "gemini-deepseek-mix", "gemini-only", "gemini-openai-mix", "mixed"]);
+        assert_eq!(names, ["bare", "gemini-anthropic-mix", "gemini-deepseek-mix", "gemini-only", "gemini-openai-mix", "mixed", "opencode-go-deepseek-flash"]);
         std::fs::remove_dir_all(&dir).unwrap();
         // Without a file (or with a broken one) only the built-in profiles are known.
         for contents in [None, Some("not json")] {
             let (dir, env) = with_profiles(contents);
             let names: Vec<String> = role_models(&env).into_iter().map(|(n, _)| n).collect();
-            assert_eq!(names, ["gemini-anthropic-mix", "gemini-deepseek-mix", "gemini-only", "gemini-openai-mix"]);
+            assert_eq!(names, ["gemini-anthropic-mix", "gemini-deepseek-mix", "gemini-only", "gemini-openai-mix", "opencode-go-deepseek-flash"]);
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
@@ -542,6 +564,7 @@ mod tests {
             ("deepseek+gemini", "gemini-deepseek-mix", "antigravity/gemini-4-neon", "antigravity/gemini-4-hydrogen"),
             ("solo gemini", "gemini-only", "antigravity/gemini-4-neon", "antigravity/gemini-4-hydrogen"),
             ("solo-gemini", "gemini-only", "antigravity/gemini-4-neon", "antigravity/gemini-4-hydrogen"),
+            ("opencode-go", "opencode-go-deepseek-flash", "opencode-go/deepseek-v4.1-flash", "opencode-go/deepseek-v4.1-flash"),
         ] {
             assert_eq!(canonical_name(alias), canonical);
             let (orch, thinking) = orchestrator(&|_: &str| None, alias).unwrap();
@@ -553,7 +576,7 @@ mod tests {
         }
         let presets = list_with_presets(&|_: &str| None);
         let names: Vec<&str> = presets.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, ["gemini-anthropic-mix", "gemini-deepseek-mix", "gemini-only", "gemini-openai-mix"]);
+        assert_eq!(names, ["gemini-anthropic-mix", "gemini-deepseek-mix", "gemini-only", "gemini-openai-mix", "opencode-go-deepseek-flash"]);
         assert_eq!(
             normalize_bridge_model("antigravity-bridge/gemini-4-neon-high", None),
             ("antigravity/gemini-4-neon".to_string(), Some("high".to_string()))

@@ -117,7 +117,7 @@ Solo estos:
 | Motor | Modelo | Notas |
 |---|---|---|
 | `deepseek` (DeepSeek API directo) | `deepseek-flash` (DeepSeek V4.1 Flash) | `deepseek-v4-pro` no está incluido |
-| `anthropic-api` (Anthropic API) | Modelos `claude-*` válidos del catálogo: `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2`, `claude-haiku-5-5`, etc. | Anthropic API directa, no Claude Code CLI |
+| `anthropic-api` (Anthropic API) | Modelos `claude-*` válidos del catálogo: `claude-sonnet-5-5`, `claude-opus-5-6`, `claude-opus-5-5`, `claude-fable-5-2`, `claude-haiku-5-5`, etc. | Anthropic API directa, no Claude Code CLI |
 
 La regla está en [`screenshot_route`](../src-tauri/src/aether/mcp_rpc.rs). Para mostrar recomendaciones, `seeded_screenshot` usa el catálogo local sin consultar credenciales. Al autorizar y entregar capturas, `supports_screenshot` comprueba el modelo con el catálogo válido del proveedor.
 
@@ -309,7 +309,7 @@ En su lugar se extiende el **arnés de pruebas en vivo** (`/live`, `docs/aether-
 
 ### Flujo propuesto para el ejemplo
 
-1. El usuario escribe un comando local con los modelos exactos aprobados. Para motores por API: `/computer session models=deepseek-flash,anthropic-api/claude-opus-5-5 time=30m spend=$5 steps=80 domains=localhost:5173 windows="Aether de pruebas" max_actions=20`. Para CLIs/suscripciones: `/computer session models=codex/...,claude-code/...,agy/... time=30m turns=20 steps=80 quota=10% domains=... windows=...`. La autorización puede listar varios modelos, pero cada ejecución tiene un solo modelo activo y su propia bitácora; para comparar se lanzan ejecuciones separadas.
+1. El usuario escribe un comando local con los modelos exactos aprobados. Para motores por API: `/computer session models=deepseek-flash,anthropic-api/claude-opus-5-6 time=30m spend=$5 steps=80 domains=localhost:5173 windows="Aether de pruebas" max_actions=20`. Para CLIs/suscripciones: `/computer session models=codex/...,claude-code/...,agy/... time=30m turns=20 steps=80 quota=10% domains=... windows=...`. La autorización puede listar varios modelos, pero cada ejecución tiene un solo modelo activo y su propia bitácora; para comparar se lanzan ejecuciones separadas.
 2. Aether muestra una tarjeta con alcance, modelos, clases de acción, dominios y ventanas en lista blanca, y los topes aplicables al motor (no un “gasto máximo” donde no hay facturación en dólares). El usuario confirma.
 3. El usuario escribe: “Prueba Aether con datos reales, usa mis cuotas y anota los errores”.
 4. El asistente trabaja en bucle: observa → clasifica la acción → actúa → anota. Leer, navegar y hacer scroll dentro de la lista blanca no piden confirmación; enviar, pagar, borrar o publicar se detienen hasta confirmación escrita. Cada paso queda auditado con modelo y resultado. Se puede ver en directo y cortar con `Ctrl+Alt+Shift+Backspace` o `/computer off`.

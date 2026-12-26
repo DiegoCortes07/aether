@@ -14,7 +14,7 @@ struct Route {
 // See docs/computer-use-modelos.md for vendor references and maintenance checks.
 const ROUTES: &[Route] = &[
     Route { key: "flash", engine: "deepseek", model: "deepseek-flash" },
-    Route { key: "opus", engine: "anthropic-api", model: "claude-opus-5-5" },
+    Route { key: "opus", engine: "anthropic-api", model: "claude-opus-5-6" },
     Route { key: "astra", engine: "openai-api", model: "gpt-6.3-astra" },
 ];
 

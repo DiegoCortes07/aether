@@ -2283,7 +2283,7 @@ fn a_model_of_claude_is_saved_like_any_other_and_the_note_says_when_it_applies()
     let note = panel.note().unwrap().to_owned();
     assert!(note.contains("claude") && note.contains("opus") && note.contains("próximo turno") && !note.contains("deshabilitado"), "{note}");
     assert_eq!(stored(&db).0.get("claude").map(String::as_str), Some("opus"));
-    assert_eq!(panel.engine_label().as_deref(), Some("claude · claude-opus-5-5 · medium"), "the header shows the full name of the stored alias");
+    assert_eq!(panel.engine_label().as_deref(), Some("claude · claude-opus-5-6 · medium"), "the header shows the full name of the stored alias");
     panel.run_command("model gpt-9");
     assert!(panel.note().unwrap().contains("sonnet"), "{:?}", panel.note());
 }
@@ -2420,7 +2420,7 @@ fn computer_models_lists_local_routes_without_changing_selection_or_authority() 
     for line in [
         "Actual: deepseek · deepseek-v4-pro",
         "flash   deepseek       deepseek-flash      AX + capturas con permiso",
-        "opus    anthropic-api  claude-opus-5-5     AX + capturas con permiso",
+        "opus    anthropic-api  claude-opus-5-6     AX + capturas con permiso",
         "astra   openai-api     gpt-6.3-astra       Solo AX",
         "/computer model <alias>",
     ] {
@@ -2435,7 +2435,7 @@ fn computer_model_saves_native_pair_and_revokes_without_granting_access() {
     let (_dir, db, mut panel) = real_panel();
     for (key, engine, model) in [
         ("flash", "deepseek", "deepseek-flash"),
-        ("opus", "anthropic-api", "claude-opus-5-5"),
+        ("opus", "anthropic-api", "claude-opus-5-6"),
         ("astra", "openai-api", "gpt-6.3-astra"),
     ] {
         assert!(crate::assistant::registry::get(engine).unwrap().native);

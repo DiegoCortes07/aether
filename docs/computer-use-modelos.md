@@ -13,7 +13,7 @@ AX es el árbol de accesibilidad de la ventana. Las capturas requieren permiso e
 | Clave | Ruta directa de Aether | Entrada compatible | Referencia del proveedor |
 |---|---|---|---|
 | `flash` | `deepseek` / `deepseek-flash` | AX y capturas | [DeepSeek](https://api-docs.deepseek.com/guides/computer_use/): V4.1-Flash-1214 o posterior, no V4-Pro |
-| `opus` | `anthropic-api` / `claude-opus-5-5` | AX y capturas | [Anthropic](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) |
+| `opus` | `anthropic-api` / `claude-opus-5-6` | AX y capturas | [Anthropic](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) |
 | `astra` | `openai-api` / `gpt-6.3-astra` | Solo AX | [OpenAI](https://developers.openai.com/api/docs/models/gpt-6.3-astra): llamadas a funciones |
 
 Estas referencias no garantizan disponibilidad, versión desplegada ni rendimiento. Aether usa sus herramientas nativas y sus propios controles, no un nuevo protocolo del proveedor.
