@@ -92,6 +92,7 @@
 //! escape sequences or control characters reach the terminal. Validated memory-save approvals and their exact next
 //! question use the same cleaner with a larger bounded budget, so their snapshots stay complete when scrolling.
 //! The log keeps the last `MAX_ENTRIES` entries.
+use super::interface::{self, Interface};
 use super::last;
 use super::theme;
 use super::universe::{self, NIGHT};
@@ -440,6 +441,8 @@ struct Place {
     /// Entry position for presentation-only folds and annotations.
     index: usize,
     user_expanded: bool,
+    /// The design the entry is dressed for, `None` with the interfaces that are not one of them.
+    look: Option<Interface>,
 }
 
 /// How a tool call is drawn inside its activity. A call of an activity that is closed, and waits for nothing, has no
@@ -2758,11 +2761,19 @@ fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Li
     let aether = base().fg(LAVENDER);
     match entry {
         Entry::User(sent) => {
-            let user = speakers::user(sent, inner, place.user_expanded);
+            let user = match place.look {
+                Some(Interface::Horizon) => speakers::prompted(sent, inner, place.user_expanded, false),
+                Some(Interface::Colony) => speakers::prompted(sent, inner, place.user_expanded, true),
+                _ => speakers::user(sent, inner, place.user_expanded),
+            };
             *user_fold = user.fold;
             user.rows
         }
         Entry::Context(divider) => divider.lines(inner),
+        Entry::Plan(plan) if place.look.is_some() => plan.bare_lines(inner.saturating_sub(INDENT)).into_iter().map(|mut line| {
+            line.spans.splice(0..0, [margin(), Span::styled(" ".repeat(INDENT), base())]);
+            line
+        }).collect(),
         Entry::Plan(plan) => plan.lines(inner).into_iter().map(|mut line| {
             line.spans.insert(0, margin());
             line
@@ -2787,7 +2798,8 @@ fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Li
         Entry::Options { labels, pick } => {
             // Under the answer they belong to: indented like its words and as wide as they are.
             let shown: Vec<String> = labels.iter().map(|label| super::commands::clip(label, crate::aether::protocol::OPTION_CHARS)).collect();
-            let drawn = selector::draw(&shown, *pick, inner.saturating_sub(INDENT).max(1), NIGHT);
+            let room = inner.saturating_sub(INDENT).max(1);
+            let drawn = if place.look.is_some() { selector::draw_caps(&shown, *pick, room, NIGHT) } else { selector::draw(&shown, *pick, room, NIGHT) };
             if *pick == Pick::Open {
                 hits.extend(drawn.hits.iter().map(|hit| selector::Hit { x: hit.x + MARGIN + INDENT, ..*hit }));
             }
@@ -2852,6 +2864,7 @@ fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Li
             }
             rows.into_iter().map(|(text, color)| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(text, base().fg(color))])).collect()
         }
+        Entry::MissionCard(card) if place.look.is_some() => card.plate(inner),
         Entry::MissionCard(card) => card.lines(inner),
         Entry::Check { header, body, truncated } => {
             let mut lines: Vec<_> = last::wrap(header, inner).into_iter().map(|text| Line::from(vec![margin(), Span::styled(text, aether)])).collect();
@@ -3019,6 +3032,9 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
     #[cfg(test)]
     let _full_layout = (height == usize::MAX).then(super::perf::FullLayout::start).flatten();
     let need = height.saturating_add(offset);
+    let look = interface::design();
+    // Where the user's words stand out at the left, what is not theirs is AETHER's: only the other looks sign it.
+    let signs = !matches!(look, Some(Interface::Horizon | Interface::Colony));
     let mut chunks: Vec<Vec<Line<'static>>> = Vec::new();
     let mut total_rows = 0usize;
     let mut newer: Option<&Entry> = None;
@@ -3067,6 +3083,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
             fold,
             index,
             user_expanded: log.details.user_expanded.contains(&index),
+            look,
         };
         let mut hits = Vec::new();
         // A call that waits says so on its row, unless its question is an open card below it: then the card says it.
@@ -3161,7 +3178,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
             }
             // An answer ends what it was the answer of: what AETHER says after it is signed again.
             if !previous.is_some_and(|previous| speaks(previous) && !matches!(previous, Entry::Aether { is_final: true, .. })) {
-                if std::mem::take(&mut words) && width >= 2 * MARGIN + cells(SIGNATURE) {
+                if std::mem::take(&mut words) && signs && width >= 2 * MARGIN + cells(SIGNATURE) {
                     // Its line is about the answer, as the name is: they stand together.
                     signed = 1 + usize::from(summary.is_none());
                     lines.splice(0..0, std::iter::once(signature(model.as_deref(), width)).chain(summary.is_none().then(Line::default)));
@@ -3557,6 +3574,8 @@ fn scroll_thumb(buf: &mut Buffer, body: Rect, panel: &Panel) {
 /// The message chosen to act on (`panel::pick`): a thin rail down the rows `ys` of it in view, in the margin of an
 /// answer and on the edge of the surface of a message of the user's. Only on a frame, never on the kept rows.
 fn picked_rail(buf: &mut Buffer, area: Rect, ys: std::ops::Range<u16>, user: bool) {
+    // Horizonte gives the user's words no surface: their rail is in the margin too.
+    let user = user && interface::design() != Some(Interface::Horizon);
     for y in ys {
         let x = if user { (area.x..area.right()).find(|x| buf[(*x, y)].bg == USER_BG) } else { Some(area.x) };
         if let Some(cell) = x.and_then(|x| buf.cell_mut((x, y))) { cell.set_symbol("▎").set_fg(LAVENDER); }

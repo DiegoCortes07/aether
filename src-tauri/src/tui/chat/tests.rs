@@ -287,6 +287,47 @@ fn reliability_user_history_retains_multiline_indentation_and_wraps_long_words()
     assert!(lines.iter().skip(1).flat_map(|l| &l.spans).any(|span| span.content.contains("check") && span.style.fg == Some(TEXT) && span.style.bg == Some(USER_BG)));
 }
 
+/// The conversation as a design dresses it, 60 cells wide, and what is where in it.
+fn dressed(log: &Log, design: Interface) -> (Vec<Line<'static>>, Noted) {
+    interface::set(design);
+    let out = laid_out(log, 60);
+    interface::set(Interface::Classic);
+    out
+}
+
+/// Horizonte and Colonia head the user's words with the prompt, from the left; then nothing of AETHER's needs a name.
+#[test]
+fn horizonte_and_colonia_head_the_users_words_with_the_prompt_and_sign_no_answer() {
+    let mut log = Log::default();
+    log.push(Entry::User(Sent { text: "une las ramas de esta tarde".into(), at: Some((9, 42)) }));
+    log.apply(&say("Listo, quedaron unidas.", true));
+    for design in [Interface::Horizon, Interface::Colony] {
+        let (lines, _) = dressed(&log, design);
+        let rows = plain(&lines);
+        assert!(rows[0].starts_with(" ❯ une las ramas de esta tarde") && rows[0].trim_end().ends_with("09:42"), "{rows:#?}");
+        assert!(lines.iter().all(|line| line.width() <= 60), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("quedaron unidas")) && !rows.iter().any(|row| row.contains(SIGNATURE)), "{rows:#?}");
+        let band = lines[0].spans.iter().all(|span| span.style.bg == Some(USER_BG));
+        assert_eq!(band, design == Interface::Colony, "only Colonia gives them a band");
+    }
+    let rows = plain(&dressed(&log, Interface::Orbit).0);
+    assert!(rows.iter().any(|row| row.contains(SIGNATURE)), "{rows:#?}");
+}
+
+#[test]
+fn a_long_message_folds_where_its_label_is_in_every_design() {
+    let mut log = Log::default();
+    log.push(Entry::User(Sent { text: "línea\n".repeat(speakers::VISIBLE_USER_ROWS + 6), at: Some((21, 15)) }));
+    for design in [Interface::Orbit, Interface::Horizon, Interface::Colony] {
+        let (lines, noted) = dressed(&log, design);
+        let rows = plain(&lines);
+        let fold = &noted.user_folds[0];
+        let label: String = rows[rows.len() - 1 - fold.up].chars().skip(fold.x).take(fold.width).collect();
+        assert!(label.starts_with("▸ Mostrar") && label.ends_with("más"), "{design:?}: {label:?} in {rows:#?}");
+    }
+}
+
+
 #[test]
 fn user_turns_are_right_aligned_surfaces_with_a_reversible_long_message_fold() {
     let mut log = Log::default();

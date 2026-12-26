@@ -94,7 +94,13 @@ pub(super) fn rail() -> bool {
 
 /// Whether the interface in use is one of the designs of the prototype.
 pub(super) fn designed() -> bool {
-    matches!(current(), Interface::Orbit | Interface::Horizon | Interface::Colony)
+    design().is_some()
+}
+
+/// The design of the prototype in use, `None` with the other interfaces: how the pieces of the conversation are dressed
+/// (`chat::Place`).
+pub(super) fn design() -> Option<Interface> {
+    Some(current()).filter(|interface| matches!(interface, Interface::Orbit | Interface::Horizon | Interface::Colony))
 }
 
 /// Uses `interface` from the next frame on (not saved: `command` saves).

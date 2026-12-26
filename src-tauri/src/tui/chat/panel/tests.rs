@@ -5432,3 +5432,32 @@ fn live_dispatch_long_wait_progress_starts_at_fifteen_seconds_and_names_engine_a
     assert_eq!(super::long_wait_progress(Duration::from_secs(15), Some("OpenCode · DeepSeek"), Some("dispatch_mission")), Some("OpenCode · DeepSeek · dispatch_mission".into()));
     assert_eq!(super::long_wait_progress(Duration::from_secs(16), None, None), Some("Aether · esperando respuesta".into()));
 }
+
+/// Another design lays the same conversation out again: the kept rows are for the one they were laid out for.
+#[test]
+fn the_kept_rows_of_the_conversation_follow_the_design() {
+    use crate::tui::interface::{self, Interface};
+    let mut panel = Panel::no_session();
+    panel.log.push(Entry::User("hola".into()));
+    let rows = |design: Interface| {
+        interface::set(design);
+        let rows: Vec<String> = panel.rendered_rows().iter().map(|line| line.to_string()).collect();
+        interface::set(Interface::Classic);
+        rows
+    };
+    let orbit = rows(Interface::Orbit);
+    let horizon = rows(Interface::Horizon);
+    assert_ne!(orbit, horizon);
+    assert!(horizon.iter().any(|row| row.starts_with(" ❯ hola")), "{horizon:#?}");
+    assert_eq!(rows(Interface::Orbit), orbit);
+}
+
+/// What the light of Horizonte follows: nothing at rest, and the steps behind of the plan in course.
+#[test]
+fn the_steps_of_the_plan_are_told_only_while_it_runs() {
+    let mut panel = Panel::no_session();
+    assert_eq!(panel.plan_steps(), None);
+    panel.integration_progress = Some(Vec::new());
+    assert_eq!(panel.plan_steps(), None, "no steps, no plan");
+    assert!(panel.mission_stages().is_empty());
+}

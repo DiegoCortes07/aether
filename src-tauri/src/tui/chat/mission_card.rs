@@ -115,12 +115,98 @@ impl MissionCard {
         }
         rows.lines
     }
+
+    /// The card as the designs draw it: four rows on a plate, under the words of the answer. Its icon, its name and how
+    /// far it has come; what it does; what does it; and a bar of the stages behind it. What the card does not know is
+    /// left out, and a warning or a question it waits on has a row of its own over the bar.
+    pub(super) fn plate(&self, inner: usize) -> Vec<Line<'static>> {
+        let width = inner.saturating_sub(super::INDENT).min(PLATE).max(1);
+        if width < 24 { return self.lines(inner); }
+        let ink = |color| Style::new().fg(color).bg(theme::SURFACE);
+        let room = width - 6;
+        let key = self.program.split_whitespace().next().unwrap_or_default().to_lowercase();
+        let tone = theme::identity_ink(&key);
+        let ready = self.phase == Phase::Ready;
+        let (stage, all) = (self.phase as usize + 1, Phase::Ready as usize + 1);
+        // Every row is filled to the plate's edge.
+        let row = |head: Span<'static>, left: Span<'static>, right: Span<'static>| {
+            let used = 4 + left.width() + right.width() + 2;
+            Line::from(vec![margin(), Span::styled(" ".repeat(super::INDENT), base()), Span::styled("  ", ink(theme::TEXT)), head,
+                left, Span::styled(" ".repeat(width.saturating_sub(used)), ink(theme::TEXT)), right, Span::styled("  ", ink(theme::TEXT))])
+        };
+        let blank = || Span::styled("  ", ink(theme::TEXT));
+        let clip = super::tool_cell_clip;
+        let state = if ready { Span::styled("lista", ink(theme::EMERALD)) } else { Span::styled(format!("{stage} de {all}"), ink(theme::NEUTRAL)) };
+        let mut lines = vec![row(
+            Span::styled(format!("{} ", theme::identity(&key).icon), ink(tone)),
+            Span::styled(clip(&self.name, room.saturating_sub(state.width() + 2)), ink(theme::TEXT).add_modifier(Modifier::BOLD)),
+            state,
+        )];
+        // What it does, what was counted of it and how long ago it began.
+        let secs = self.age_at_ms.saturating_sub(self.started_ms) / 1_000;
+        let age = if secs < 60 { format!("hace {secs} s") } else if secs < 3600 { format!("hace {} min", secs / 60) } else { format!("hace {} h", secs / 3600) };
+        let phase = match self.phase {
+            Phase::Launched => "lanzada",
+            Phase::Started => "arrancó",
+            Phase::Working => "trabajando",
+            Phase::Verifying => "verificando",
+            Phase::Ready => "terminó",
+        };
+        let counts = [(self.subagents, "subagente"), (self.commits, "commit"), (self.files, "archivo")];
+        let doing = std::iter::once(phase.to_owned()).chain(counts.iter().filter_map(|(n, noun)| n.filter(|n| *n > 0).map(|n| if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") })))
+            .collect::<Vec<_>>().join(", ");
+        let age = Span::styled(age, ink(theme::MUTED));
+        lines.push(row(blank(), Span::styled(clip(&doing, room.saturating_sub(age.width() + 2)), ink(theme::MUTED)), age));
+        // With what. A model or an effort nobody confirmed says so.
+        let observed = self.observed_model.is_some() || self.observed_effort.is_some();
+        let (model, effort) = if observed { (&self.observed_model, &self.observed_effort) } else { (&self.chosen_model, &self.chosen_effort) };
+        let mut with = [Some(self.program.as_str()), model.as_deref(), effort.as_deref().map(effort_words)].into_iter().flatten().collect::<Vec<_>>().join(", ");
+        if !observed && (model.is_some() || effort.is_some()) { with.push_str(" (sin confirmar)"); }
+        let none = || Span::styled("", ink(theme::TEXT));
+        lines.push(row(blank(), Span::styled(clip(&with, room), ink(theme::MUTED)), none()));
+        if self.waiting { lines.push(row(blank(), Span::styled(clip(VIEW_QUESTION, room), ink(theme::AMBER)), none())); }
+        if let Some(warning) = &self.warning {
+            for line in last::wrap(&tool_ui_text(warning, 240), room) { lines.push(row(blank(), Span::styled(line, ink(theme::AMBER)), none())); }
+        }
+        let bar = width - 4;
+        let gone = if ready { bar } else { (bar * stage / all).max(1) };
+        lines.push(Line::from(vec![margin(), Span::styled(" ".repeat(super::INDENT), base()), blank(),
+            Span::styled("━".repeat(gone), ink(if ready { theme::EMERALD } else { tone })),
+            Span::styled("━".repeat(bar - gone), ink(theme::BORDER)), blank()]));
+        lines
+    }
 }
+
+/// The widest a mission's plate is.
+const PLATE: usize = 90;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::aether::AetherEvent;
+    /// The card of the designs: four rows on a plate, with a bar of its stages and nothing about what it does not know.
+    #[test]
+    fn the_plate_says_the_stage_of_the_mission_and_leaves_out_what_is_unknown() {
+        let card = MissionCard { id: "mission-17".into(), hosted: "terminal-1".into(), branch: None, clean: None, name: "revisar transcripción".into(), program: "codex".into(), chosen_model: Some("gpt-6.3-astra".into()), chosen_effort: Some("ultra".into()), observed_model: None, observed_effort: None, phase: Phase::Working, started_ms: 1_000, age_at_ms: 9_000, files: None, waiting: false, subagents: Some(1), commits: Some(2), warning: None };
+        let said = |lines: &[Line]| lines.iter().map(|line| line.to_string()).collect::<Vec<_>>();
+        for inner in [30, 60, 200] {
+            let lines = card.plate(inner);
+            let width = lines[0].width();
+            assert_eq!(lines.len(), 4);
+            assert!(lines.iter().all(|line| line.width() == width) && width <= (inner + super::super::MARGIN).min(PLATE + 3), "{inner}: {:#?}", said(&lines));
+        }
+        let rows = said(&card.plate(100));
+        assert!(rows[0].contains("revisar transcripción") && rows[0].trim_end().ends_with("3 de 5"), "{rows:#?}");
+        assert!(rows[1].contains("trabajando, 1 subagente, 2 commits") && rows[1].trim_end().ends_with("hace 8 s"), "{rows:#?}");
+        assert!(rows[2].contains("codex, gpt-6.3-astra, ultra (sin confirmar)"), "{rows:#?}");
+        assert!(!rows.join("\n").contains("sin datos"), "{rows:#?}");
+        // A question it waits on is found by its row, as in the other card.
+        let waiting = MissionCard { waiting: true, ..card };
+        assert_eq!(question_row(&waiting.plate(100)), Some(3));
+        let ready = MissionCard { waiting: false, phase: Phase::Ready, ..waiting };
+        assert!(said(&ready.plate(100))[0].trim_end().ends_with("lista"));
+    }
+
     #[test]
     fn renders_observed_mission_and_unknowns_without_inventing_progress() {
         let card = MissionCard { id: "mission-17".into(), hosted: "terminal-1".into(), branch: None, clean: None, name: "revisar transcripción".into(), program: "codex".into(), chosen_model: Some("gpt-6.3-astra".into()), chosen_effort: Some("ultra".into()), observed_model: None, observed_effort: None, phase: Phase::Launched, started_ms: 1_000, age_at_ms: 9_000, files: None, waiting: false, subagents: None, commits: None, warning: None };
