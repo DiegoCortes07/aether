@@ -2549,6 +2549,8 @@ fn exact_chat_handoff(native: bool, request: &str) {
     assert!(wait_for(|| r.host.log.lock().unwrap().iter().any(|line| line.starts_with("n1:Lee primero el handoff:") && line.ends_with(handoff.to_str().unwrap()))));
     assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
     if native {
+        // The delivery types the text and then sends Enter from its own thread: count its writes only once it is over.
+        assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
         r.aether.say("¿Cuál es el estado de la misión exacto?").unwrap();
         let calls = runner.1.lock().unwrap();
         assert_eq!(calls.len(), 2);

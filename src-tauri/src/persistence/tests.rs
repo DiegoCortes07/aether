@@ -249,10 +249,14 @@ fn clear_wipes_memory_and_records_but_never_the_audit_log_and_counting_starts_ov
     m.observe(&ev("s", Some("/w/UNIQUE_PROJECT_NAME"), Kind::TurnEnd, 3));
     assert_eq!(m.session("s").unwrap().turn_count, 1, "the live counters were reset too");
     m.clear().unwrap();
+    // `response_benchmarks` outlives a reset on purpose, with the project of each answer (docs/aether-benchmarks.md): without
+    // its rows, nothing else in the file may name the project. Windows stores projects in lowercase, so compare in lowercase.
+    assert_eq!(count("response_benchmarks"), 1, "the measurement of its answer survives a reset");
+    m.conn.lock().unwrap().execute_batch("DELETE FROM response_benchmarks; VACUUM;").unwrap();
     drop(m);
     let bytes = std::fs::read(&path).unwrap();
-    let text = String::from_utf8_lossy(&bytes);
-    assert!(!text.contains("UNIQUE_PROJECT_NAME") && !text.contains("UNIQUE_FILE_NAME"), "cleared content is gone from the file");
+    let text = String::from_utf8_lossy(&bytes).to_lowercase();
+    assert!(!text.contains("unique_project_name") && !text.contains("unique_file_name"), "cleared content is gone from the file");
     let _ = std::fs::remove_dir_all(dir);
 }
 
