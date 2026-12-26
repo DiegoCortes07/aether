@@ -1,0 +1,302 @@
+//! The snapshot is the typed source of truth. An IMMEDIATE transaction serializes
+//! revision checks across connections, journal projections and audit before spawn.
+//! Only the daemon holding the exclusive lock may reconcile orphaned launches.
+use super::{audit, load_in, unavailable, Memory, Status, Transaction, Workbench, NOT_FOUND};
+use crate::aether::workbench::night::{Attempt, Night};
+use rusqlite::{params, TransactionBehavior};
+
+mod rows;
+#[cfg(test)]
+mod tests;
+
+const INVALID: &str = "transición nocturna no válida";
+const UNCERTAIN: &str = "intento interrumpido sin confirmación; no se relanzará";
+
+pub(super) fn initialize(tx: &Transaction, w: &Workbench, n: &Night) -> Result<(), String> {
+    if w.status != Status::PendingApproval
+        || n.revision != 0
+        || !n.attempts.is_empty()
+        || !n.candidates.is_empty()
+        || !n.findings.is_empty()
+        || n.tracks.iter().any(|t| t.last.is_some())
+    {
+        return Err(INVALID.into());
+    }
+    rows::sync(tx, w, n)
+}
+
+fn pending(a: &Attempt) -> bool {
+    matches!(a.state.as_str(), "launching" | "running")
+}
+
+fn valid_progress(old: &Attempt, a: &Attempt) -> bool {
+    if !pending(old) {
+        return old == a;
+    }
+    let mut updated = old.clone();
+    updated.state = a.state.clone();
+    updated.detail = a.detail.clone();
+    updated.delivery = a.delivery.clone();
+    updated.ended_ms = a.ended_ms;
+    updated.cursor = a.cursor;
+    if old.head.is_none() {
+        updated.head = a.head.clone();
+    }
+    if old.version.is_empty() {
+        updated.version = a.version.clone();
+    }
+    if old.session.is_none() {
+        updated.session = a.session.clone();
+    }
+    updated == *a
+        && a.cursor >= old.cursor
+        && match a.state.as_str() {
+            "launching" => old.state == "launching",
+            "running" | "ok" | "failed" | "timed_out" | "uncertain" | "blocked" => true,
+            _ => false,
+        }
+}
+
+// A final snapshot admits only explicit decisions on the last reviewed candidates.
+fn decision(before: &Workbench, w: &Workbench, n: &Night) -> Result<(), String> {
+    let mut expected = before.clone();
+    let old = expected.night.as_mut().ok_or(INVALID)?;
+    let mut changed = false;
+    for (c, next) in old.candidates.iter_mut().zip(&n.candidates) {
+        if c.stage == next.stage {
+            continue;
+        }
+        if c.stage != "reviewed"
+            || !matches!(next.stage.as_str(), "accepted" | "rejected")
+            || !old
+                .tracks
+                .iter()
+                .any(|t| t.id == c.track && t.last.as_ref() == Some(&c.id))
+        {
+            return Err(INVALID.into());
+        }
+        c.stage = next.stage.clone();
+        changed = true;
+    }
+    if !changed || expected != *w {
+        return Err(INVALID.into());
+    }
+    Ok(())
+}
+
+fn history(old: &Night, n: &Night) -> Result<(), String> {
+    if n.tracks.len() < old.tracks.len()
+        || n.attempts.len() < old.attempts.len()
+        || n.candidates.len() < old.candidates.len()
+        || n.findings.len() < old.findings.len()
+        || !n.incidents.starts_with(&old.incidents)
+        || (old.base_moved && !n.base_moved)
+    {
+        return Err(INVALID.into());
+    }
+    for (t, next) in old.tracks.iter().zip(&n.tracks) {
+        // The engine re-inspects Git even for closed tracks. If a reviewed
+        // checkout drifts it must revoke credit, without rewriting its evidence.
+        let revoked = t.last.as_ref().is_some_and(|id| {
+            next.last.is_none()
+                && next.status == "partial"
+                && !next.reason.is_empty()
+                && n.candidates
+                    .iter()
+                    .any(|c| c.id == *id && c.stage == "rejected")
+        });
+        if t.id != next.id
+            || t.budget != next.budget
+            || t.category != next.category
+            || t.title != next.title
+            || (t.spec.is_some() && t.spec != next.spec)
+            || (t.last.is_some() && next.last.is_none() && !revoked)
+            || (!matches!(t.status.as_str(), "pending" | "active") && t != next && !revoked)
+        {
+            return Err(INVALID.into());
+        }
+    }
+    for (a, next) in old.attempts.iter().zip(&n.attempts) {
+        if !valid_progress(a, next) {
+            return Err(INVALID.into());
+        }
+    }
+    for (f, next) in old.findings.iter().zip(&n.findings) {
+        let mut expected = f.clone();
+        expected.status = next.status.clone();
+        expected.resolved_by = next.resolved_by.clone();
+        if expected != *next {
+            return Err(INVALID.into());
+        }
+    }
+    for (i, c) in n.candidates.iter().enumerate() {
+        if !matches!(
+            c.stage.as_str(),
+            "delivered" | "verified" | "reviewed" | "no_gain" | "rejected"
+        ) || !n
+            .attempts
+            .iter()
+            .any(|a| a.id == c.attempt && a.track == c.track)
+            || c.parent.as_ref().is_some_and(|id| {
+                !n.candidates[..i]
+                    .iter()
+                    .any(|p| &p.id == id && p.track == c.track)
+            })
+        {
+            return Err(INVALID.into());
+        }
+        if let Some(prev) = old.candidates.get(i) {
+            if prev == c {
+                continue;
+            }
+            if prev.stage == "reviewed" && c.stage == "rejected" {
+                let mut expected = prev.clone();
+                expected.stage = c.stage.clone();
+                if expected == *c
+                    && old.tracks.iter().any(|t| t.last.as_ref() == Some(&c.id))
+                    && n.tracks.iter().any(|t| t.id == c.track && t.last.is_none())
+                {
+                    continue;
+                }
+            }
+            if prev.id != c.id
+                || prev.sha != c.sha
+                || prev.track != c.track
+                || prev.parent != c.parent
+                || prev.attempt != c.attempt
+                || prev.created_ms != c.created_ms
+                || !matches!(
+                    (prev.stage.as_str(), c.stage.as_str()),
+                    (
+                        "delivered",
+                        "delivered" | "verified" | "no_gain" | "rejected"
+                    ) | ("verified", "verified" | "reviewed" | "no_gain" | "rejected")
+                )
+            {
+                return Err(INVALID.into());
+            }
+        }
+    }
+    for t in &n.tracks {
+        if let Some(last) = &t.last {
+            if !n
+                .candidates
+                .iter()
+                .any(|c| &c.id == last && c.track == t.id && c.stage == "reviewed")
+            {
+                return Err(INVALID.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn transition(before: &Workbench, w: &Workbench, n: &Night) -> Result<&'static str, String> {
+    let old = before.night.as_ref().ok_or(INVALID)?;
+    if old.revision != n.revision {
+        return Err("el encargo cambió; vuelve a cargarlo".into());
+    }
+    if before.status.is_final() {
+        decision(before, w, n)?;
+        return Ok("night_decision");
+    }
+    if old.grant != n.grant
+        || before.repo != w.repo
+        || before.base_branch != w.base_branch
+        || before.limits != w.limits
+        || before.objective != w.objective
+        || before.kind != w.kind
+        || before.created_ms != w.created_ms
+        || before.conversation != w.conversation
+        || w.status == Status::PendingApproval
+        || (before.status == Status::PendingApproval
+            && !matches!(w.status, Status::Running | Status::Cancelled))
+        || (w.status.is_final() && n.attempts.iter().any(pending))
+    {
+        return Err(INVALID.into());
+    }
+    history(old, n)?;
+    match &n.attempts[old.attempts.len()..] {
+        [] => Ok("night_update"),
+        [a] if before.status == Status::Running
+            && w.status == Status::Running
+            && !old.attempts.iter().any(pending)
+            && a.state == "launching"
+            && !a.key.is_empty()
+            && (n
+                .tracks
+                .iter()
+                .any(|t| t.id == a.track && matches!(t.status.as_str(), "active" | "pending"))
+                || (n.grant.kind == "descubrimiento"
+                    && a.track == "D0"
+                    && n.tracks.is_empty())) =>
+        {
+            Ok("night_reserve")
+        }
+        _ => Err(INVALID.into()),
+    }
+}
+
+impl Memory {
+    /// Publish the incremented revision to the caller only after durable commit.
+    pub(crate) fn night_save(&self, w: &mut Workbench, now: u64) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(unavailable)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(unavailable)?;
+        let before = load_in(&tx, &w.id)?.ok_or(NOT_FOUND)?;
+        let n = w.night.as_ref().ok_or(INVALID)?;
+        let kind = transition(&before, w, n)?;
+        let mut next = w.clone();
+        let journal = next.night.as_mut().ok_or(INVALID)?;
+        journal.revision = n.revision.checked_add(1).ok_or(INVALID)?;
+        audit(&tx, kind, &next, "night", Some(before.status), now)?;
+        rows::sync(&tx, &next, next.night.as_ref().ok_or(INVALID)?)?;
+        tx.execute(
+            "UPDATE workbenches SET status=?2, updated_ms=?3, state=?4 WHERE id=?1",
+            params![
+                next.id,
+                next.status.as_str(),
+                now,
+                serde_json::to_string(&next).map_err(unavailable)?
+            ],
+        )
+        .map_err(unavailable)?;
+        tx.commit().map_err(unavailable)?;
+        *w = next;
+        Ok(())
+    }
+
+    /// Requires the daemon lock. Never infer that an unanswered launch was safe to repeat.
+    pub(crate) fn night_recover(&self, now: u64) -> Result<(), String> {
+        for mut w in self.workbenches_active()? {
+            let Some(n) = &mut w.night else {
+                continue;
+            };
+            let Some(a) = n.attempts.iter_mut().find(|a| pending(a)) else {
+                continue;
+            };
+            a.state = "uncertain".into();
+            a.ended_ms = now;
+            a.detail = UNCERTAIN.into();
+            n.incidents
+                .push(format!("{} · {}: {UNCERTAIN}", a.track, a.id));
+            if let Some(t) = n.tracks.iter_mut().find(|t| t.id == a.track) {
+                t.status = if t.last.is_some() {
+                    "partial"
+                } else {
+                    "blocked"
+                }
+                .into();
+                t.reason = UNCERTAIN.into();
+                t.ended_ms = now;
+            } else if a.track == "D0" {
+                w.status = Status::Finished;
+                w.summary = Some(UNCERTAIN.into());
+            }
+            w.in_flight = None;
+            self.night_save(&mut w, now)?;
+        }
+        Ok(())
+    }
+}
