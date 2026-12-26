@@ -11,6 +11,16 @@ pub(super) struct Step {
     pub executor: usize,
 }
 
+impl Grant {
+    pub(super) fn until(&self, role: &str, now: u64) -> u64 {
+        let deadline = match role {
+            "verify" | "critic_tech" | "critic_visual" => self.deadline,
+            _ => self.deadline.saturating_sub(self.reserve_ms),
+        };
+        now.saturating_add(self.timeout_ms).min(deadline)
+    }
+}
+
 impl Track {
     pub(super) fn close(&mut self, status: &str, reason: &str, now: u64) {
         self.status = status.into();
@@ -28,10 +38,15 @@ impl Night {
         let expired = now >= g.deadline;
         let closing = now.saturating_add(g.reserve_ms) >= g.deadline || used >= g.max_iterations;
         let count = g.executors.len();
-        let pick = |start: usize| {
-            (0..count)
-                .map(|i| (i + start) % count)
-                .find(|i| !self.unavailable.contains(i))
+        let pick = |start: usize, role: &str| {
+            (0..count).map(|i| (i + start) % count).find(|i| {
+                !self.unavailable.contains(i)
+                    && match role {
+                        "implement" | "fix" | "verify" => true,
+                        "critic_visual" => g.executors[*i].program == "codex",
+                        _ => matches!(g.executors[*i].program.as_str(), "claude" | "codex"),
+                    }
+            })
         };
         if self.tracks.is_empty()
             && g.kind == "descubrimiento"
@@ -45,7 +60,7 @@ impl Night {
                 track: "D0".into(),
                 role: "discover",
                 base: g.base_sha.clone(),
-                executor: pick(0)?,
+                executor: pick(0, "discover")?,
             });
         }
         for t in &mut self.tracks {
@@ -93,8 +108,22 @@ impl Night {
             } else {
                 t.passes as usize
             };
-            let Some(executor) = pick(start) else {
-                t.close("partial", "sin ejecutores autorizados disponibles", now);
+            // Mechanical verification does not consume model quota.
+            let selected = if role == "verify" {
+                Some(author.unwrap_or(0))
+            } else {
+                pick(start, role)
+            };
+            let Some(executor) = selected else {
+                t.close(
+                    "partial",
+                    if role == "critic_visual" {
+                        "Verificación visual pendiente: sin crítico con imágenes"
+                    } else {
+                        "sin ejecutores autorizados disponibles"
+                    },
+                    now,
+                );
                 continue;
             };
             let base = if role == "implement" && g.mode != "encadenado" {
@@ -179,7 +208,7 @@ mod tests {
     use serde_json::json;
 
     fn run() -> Night {
-        Night::new(&json!({"kind":"pistas","objective":"Ideas","plan":["uno","dos"],"executors":[{"program":"codex"},{"program":"agy"}],"checks":[["cargo","test"]]}),&"a".repeat(40),&Default::default(),0,false).unwrap()
+        Night::new(&json!({"kind":"pistas","objective":"Ideas","plan":["uno","dos"],"executors":[{"program":"codex"},{"program":"agy"},{"program":"claude"}],"checks":[["cargo","test"]]}),&"a".repeat(40),&Default::default(),0,false).unwrap()
     }
     fn candidate(id: &str, stage: &str) -> Candidate {
         Candidate {
@@ -264,7 +293,7 @@ mod tests {
         n.tracks.clear();
         n.grant.kind = "descubrimiento".into();
         n.unavailable.push(0);
-        assert_eq!(n.next(0, 1).unwrap().executor, 1);
+        assert_eq!(n.next(0, 1).unwrap().executor, 2);
         n.attempts.push(Attempt {
             role: "discover".into(),
             state: "uncertain".into(),
@@ -272,4 +301,21 @@ mod tests {
         });
         assert!(n.next(0, 2).is_none());
     }
+}
+
+#[test]
+fn closing_budget_is_not_spent_on_a_late_edit() {
+    let g = Grant {
+        deadline: 10_000,
+        reserve_ms: 2_000,
+        timeout_ms: 4_000,
+        ..Default::default()
+    };
+    for role in ["specify", "discover", "implement", "fix"] {
+        assert_eq!(g.until(role, 7_000), 8_000);
+    }
+    for role in ["verify", "critic_visual", "critic_tech"] {
+        assert_eq!(g.until(role, 7_000), 10_000);
+    }
+    assert_eq!(g.until("implement", 2_000), 6_000);
 }
