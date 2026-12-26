@@ -64,6 +64,7 @@ pub(crate) mod pipelines;
 mod pipelines_tests;
 mod schedules;
 pub(crate) mod workbenches;
+mod cloud;
 #[cfg(test)]
 mod workbenches_tests;
 #[cfg(test)]
@@ -681,6 +682,7 @@ impl Memory {
         conn.execute_batch(pipelines::TABLE).map_err(|e| e.to_string())?;
         conn.execute_batch(schedules::TABLE).map_err(|e| e.to_string())?;
         conn.execute_batch(workbenches::TABLE).map_err(|e| e.to_string())?;
+        conn.execute_batch(cloud::TABLE).map_err(|e| e.to_string())?;
         let this = Self { conn: Mutex::new(conn), acc: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), failures: AtomicU64::new(0), usage: Mutex::new(Default::default()), turns: Mutex::new(Default::default()), hidden: Mutex::new(Hidden::default()) };
         // Until a store is attached the memory keeps its own set, so the flags still work and persist.
         let own = Hidden::default();

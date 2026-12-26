@@ -1,0 +1,85 @@
+use super::*;
+use crate::persistence::Memory;
+
+fn project() -> Project {
+    let root = crate::aether::workspace::real_path(&std::env::temp_dir()).unwrap();
+    Project::new(root, Profile::parse(include_str!("../../../../.aether/cloud.json")).unwrap())
+}
+
+fn sample(name: &str, c: &str) -> Delivery {
+    Delivery {
+        branch: name.into(), sha: c.repeat(40), summary: "A local fix".into(),
+        checks: vec!["git show --check".into()], pending: vec!["external tests".into()], published: false,
+    }
+}
+
+#[test]
+fn queue_never_upgrades_an_old_publication_or_selects_an_implicit_superset() {
+    let mut p = project();
+    p.enqueue(vec![sample("a", "a"), sample("b", "b")]).unwrap();
+    p.queue[0].published = true;
+    assert!(p.select(&[], false).is_err());
+    assert!(p.select(&["a".into(), "a".into()], false).is_err());
+    assert_eq!(p.select(&["a".into()], true).unwrap().len(), 1);
+    p.enqueue(vec![sample("a", "c")]).unwrap();
+    assert_eq!(p.queue.len(), 2);
+    assert!(p.select(&["a".into()], true).is_err());
+    let before = p.queue.clone();
+    assert!(p.enqueue(vec![sample("d", "d"), sample("main", "e")]).is_err());
+    assert!(p.enqueue(vec![sample("topic", "0")]).is_err());
+    assert_eq!(p.queue, before);
+}
+
+#[test]
+fn stale_writers_cannot_replace_a_durable_queue_or_a_concurrent_operation() {
+    let db = Memory::open_in_memory().unwrap();
+    let mut p = project();
+    db.cloud_store(&mut p).unwrap();
+    let mut stale = db.cloud_projects().unwrap().remove(0);
+    p.enqueue(vec![sample("a", "a")]).unwrap();
+    db.cloud_store(&mut p).unwrap();
+    assert!(db.cloud_store(&mut stale).is_err());
+    let loaded = db.cloud_projects().unwrap().remove(0);
+    assert_eq!(loaded.queue, p.queue);
+    assert!(db.cloud_git_only(&p.root));
+    p.enabled = false;
+    db.cloud_store(&mut p).unwrap();
+    assert!(!db.cloud_git_only(&p.root));
+}
+
+#[test]
+fn corrections_drop_previous_receipts_and_spend_the_retry_budget() {
+    let mut p = project();
+    p.profile.retries = 1;
+    let mut d = sample("a", "a");
+    d.published = true;
+    let base = "1".repeat(40);
+    let control = "2".repeat(40);
+    let mut batch = Batch::new(vec![d], base.clone(), control.clone());
+    batch.candidate = Some("3".repeat(40));
+    batch.run = Some(70);
+    batch.failure("bad build".into(), p.profile.retries);
+    assert_eq!(batch.stage, Stage::Fix);
+    assert!(batch.advance(&base, &control, Some("3".repeat(40)), 1).is_err());
+    batch.advance(&base, &control, Some("4".repeat(40)), 1).unwrap();
+    assert_eq!((batch.attempt, batch.fixes), (1, 1));
+    assert!(batch.run.is_none() && batch.candidate.is_none() && batch.error.is_none());
+    batch.failure("still broken".into(), 1);
+    assert_eq!(batch.stage, Stage::Escalated);
+    assert!(batch.advance(&base, &control, Some("5".repeat(40)), 1).is_err());
+}
+
+#[test]
+fn changed_base_requires_fresh_platform_and_review_evidence() {
+    let mut b = Batch::new(vec![sample("a", "a")], "1".repeat(40), "2".repeat(40));
+    b.stage = Stage::Verified;
+    b.run = Some(10);
+    b.candidate = Some("3".repeat(40));
+    b.approval = Some(Approval { login: "external".into(), id: 7 });
+    b.stale();
+    assert_eq!(b.stage, Stage::Stale);
+    assert!(b.approval.is_none());
+    b.advance(&"4".repeat(40), &"2".repeat(40), Some("3".repeat(40)), 3).unwrap();
+    assert_eq!((b.fixes, b.attempt), (0, 1));
+    assert!(b.run.is_none() && b.candidate.is_none() && b.platforms.is_empty());
+}

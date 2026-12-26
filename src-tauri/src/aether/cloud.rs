@@ -1,3 +1,11 @@
 //! Opt-in coordination only. Neither loading a profile nor opening the dashboard authorizes work.
 mod profile;
+mod state;
 pub(crate) use profile::{LocalPolicy, Profile};
+pub(crate) use state::{Approval, Batch, Delivery, PlatformResult, Project, Remote, Stage};
+
+impl super::Aether {
+    pub(crate) fn cloud_git_only(&self, folder: &std::path::Path) -> bool {
+        self.assistant.memory().is_some_and(|memory| memory.cloud_git_only(folder))
+    }
+}
