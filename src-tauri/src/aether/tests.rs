@@ -6695,57 +6695,57 @@ fn u1_read(folder: &std::path::Path, path: &str) -> serde_json::Value { serde_js
 fn u1_script(r: &Rig, calls: Vec<serde_json::Value>, answer: &str) {
     *r.seq.replies.lock().unwrap() = [serde_json::json!({"say":"Reviso.","calls":calls}).to_string(), serde_json::json!({"say":answer}).to_string()].into_iter().collect();
 }
-/// Nothing was looked up in `folder`: no lookup audit row, no outside read, no marker handed to the model.
-fn u1_assert_untouched(r: &Rig, folder: &std::path::Path, marker: &str) {
-    let name = u1_name(folder);
-    assert!(!r.memory.audit_list(100).iter().any(|row| row.target_session.as_deref().is_some_and(|t| t.contains(&name))), "audited a read of {name}");
+/// Two recognized reads still go through the ordinary lookup audit, not the outside-project path.
+fn u1_assert_both_read(r: &Rig, prompt: &str) {
+    assert!(prompt.contains("FOUND_ME") && prompt.contains("BETA_ONLY_MARKER"), "{prompt}");
+    let rows = r.memory.audit_list(100);
+    assert_eq!(rows.iter().filter(|row| row.action_kind == "lookup" && row.execution_status == "ok").count(), 2);
+    assert!(!rows.iter().any(|row| row.action_kind == "read_outside_project"));
     assert!(!r.events.lock().unwrap().iter().any(|e| serde_json::to_value(e).unwrap()["type"] == "outsideRead"));
-    assert!(!r.prompts().iter().any(|p| p.contains(marker)), "{marker} reached the model");
+    u1_passive(r);
 }
 fn u1_passive(r: &Rig) { assert!(r.host.log.lock().unwrap().is_empty()); assert!(r.host.tail_calls().is_empty()); }
 
 #[test]
-fn u1_code_question_about_a_reads_a_and_never_reads_b() {
+fn u1_explicit_focus_survives_a_read_in_another_recognized_project() {
     let (r, beta) = u1_two_repos();
     let alpha = u1_name(&r.folder);
     u1_script(&r, vec![u1_read(&r.folder, "notes.md"), u1_read(&beta.0, "b-notes.md")], "En notes.md está FOUND_ME.");
     let reply = r.aether.say(&format!("¿Cómo funciona notes.md en {alpha}?")).unwrap().reply;
     assert!(reply.starts_with("En notes.md está FOUND_ME."), "{reply}");
     assert!(reply.contains("Lectura de archivos (disponible): contenido leído (acotado)"), "{reply}");
-    assert!(reply.contains("Lectura de archivos (rechazada): sin contenido consultado"), "{reply}");
+    assert!(!reply.contains("Lectura de archivos (rechazada)"), "{reply}");
     let prompts = r.prompts();
     assert!(prompts[0].contains("## Code target (untrusted labels; engine-verified paths)") && prompts[0].contains("\"explicit\":true"), "{}", prompts[0]);
-    assert!(prompts.iter().any(|p| p.contains("FOUND_ME")), "alpha content reached the model");
-    assert!(prompts[1].contains("refused: el destino de la pregunta es") && prompts[1].contains(&alpha), "{}", prompts[1]);
-    u1_assert_untouched(&r, &beta.0, "BETA_ONLY_MARKER");
+    u1_assert_both_read(&r, &prompts[1]);
+    assert_eq!(u3_destination(&r).unwrap().label, alpha);
     assert!(!reply.contains(&*r.folder.to_string_lossy()) && !reply.contains(&*beta.0.to_string_lossy()));
-    u1_passive(&r);
 }
 
 #[test]
-fn u1_code_question_ambiguous_target_refuses_reads_and_offers_verified_candidates() {
+fn u1_missing_focus_exposes_candidates_without_requiring_a_choice_or_pinning_one() {
     let (r, beta) = u1_two_repos();
     let (alpha, other) = (u1_name(&r.folder), u1_name(&beta.0));
-    u1_script(&r, vec![u1_read(&r.folder, "notes.md"), u1_read(&beta.0, "b-notes.md")], "¿Sobre cuál proyecto?");
+    u1_script(&r, vec![u1_read(&r.folder, "notes.md"), u1_read(&beta.0, "b-notes.md")], "Encontré los dos.");
     let reply = r.aether.say("¿Cómo funciona el módulo de notas?").unwrap().reply;
     let prompts = r.prompts();
     assert!(prompts[0].contains("## Code target (untrusted labels; engine-verified paths)") && prompts[0].contains("\"state\":\"ambiguous\"") && prompts[0].contains("missing_target"), "{}", prompts[0]);
-    assert!(prompts[1].contains("refused: ") && prompts[1].contains(&alpha) && prompts[1].contains(&other), "{}", prompts[1]);
-    assert_eq!(reply.matches("Lectura de archivos (rechazada): sin contenido consultado").count(), 1, "{reply}");
-    assert!(!reply.contains("disponible): contenido leído"), "{reply}");
-    u1_assert_untouched(&r, &beta.0, "BETA_ONLY_MARKER");
-    u1_assert_untouched(&r, &r.folder, "FOUND_ME");
-    u1_passive(&r);
+    assert_eq!(u3_labels(&u3_target(&prompts[0])), [alpha, other]);
+    u1_assert_both_read(&r, &prompts[1]);
+    assert!(reply.contains("disponible): contenido leído") && !reply.contains("(rechazada)"), "{reply}");
+    assert!(u3_destination(&r).is_none());
 }
 
 #[test]
-fn u1_code_question_naming_both_repos_is_ambiguous_with_multiple_matches() {
+fn u1_code_question_naming_both_repos_compares_them_without_picking_a_winner() {
     let (r, beta) = u1_two_repos();
-    u1_script(&r, vec![u1_read(&beta.0, "b-notes.md")], "¿Cuál de los dos?");
+    u1_script(&r, vec![u1_read(&beta.0, "b-notes.md"), u1_read(&r.folder, "notes.md")], "Son distintos.");
     r.aether.say(&format!("Compara {} con {}", u1_name(&r.folder), u1_name(&beta.0))).unwrap();
     let prompts = r.prompts();
     assert!(prompts[0].contains("\"state\":\"ambiguous\"") && prompts[0].contains("multiple_matches"), "{}", prompts[0]);
-    u1_assert_untouched(&r, &beta.0, "BETA_ONLY_MARKER");
+    u1_assert_both_read(&r, &prompts[1]);
+    assert!(u3_destination(&r).is_none());
+    assert!(offered(&r).is_empty());
 }
 
 #[test]
@@ -6851,7 +6851,7 @@ fn u2_say_refuses_an_invalid_range_without_a_source_audit_cursor_or_event_trace(
 }
 
 #[test]
-fn u2_say_ranged_reads_keep_the_code_target_and_never_use_the_read_anywhere_permission() {
+fn u2_say_ranged_reads_cross_projects_but_never_use_the_read_anywhere_permission() {
     let (r, beta) = u1_two_repos();
     let alpha = u1_name(&r.folder);
     let outside = std::env::current_dir().unwrap().join(".tmp").join(format!("u2-out-{}", uuid::Uuid::new_v4()));
@@ -6861,12 +6861,12 @@ fn u2_say_ranged_reads_keep_the_code_target_and_never_use_the_read_anywhere_perm
     let reply = r.aether.say(&format!("¿Cómo funciona notes.md en {alpha}?")).unwrap().reply;
     let prompt = &r.prompts()[1];
     assert!(prompt.contains("FOUND_ME"), "the named project is read");
-    assert!(prompt.contains("refused: el destino de la pregunta es") && prompt.contains(&alpha), "{prompt}");
+    assert!(prompt.contains("BETA_ONLY_MARKER"), "{prompt}");
     assert!(prompt.contains(r#"{"state":"refused","reason":"access_denied"}"#), "an unrecognized folder is denied: {prompt}");
-    for marker in ["BETA_ONLY_MARKER", "OUTSIDE_RANGED_MARKER"] { assert!(!r.prompts().iter().any(|p| p.contains(marker)), "{marker}"); }
+    assert!(!r.prompts().iter().any(|p| p.contains("OUTSIDE_RANGED_MARKER")));
     assert!(reply.contains("Lectura de archivos (disponible)") && reply.contains("Lectura de archivos (rechazada): sin contenido consultado"), "{reply}");
     assert!(!r.events.lock().unwrap().iter().any(|e| serde_json::to_value(e).unwrap()["type"] == "outsideRead"));
-    u1_assert_untouched(&r, &beta.0, "BETA_ONLY_MARKER");
+    assert_eq!(u3_destination(&r).unwrap().label, alpha);
     u1_passive(&r);
     let _ = std::fs::remove_dir_all(&outside);
 }
@@ -6924,7 +6924,7 @@ fn u3_labels(target: &serde_json::Value) -> Vec<String> {
 fn u3_destination(r: &Rig) -> Option<thread::Destination> { r.aether.thread.destination(r.aether.conversation_key().as_ref()) }
 
 #[test]
-fn u3_actor_in_a_sibling_worktree_binds_to_it_and_never_reads_the_other_tree() {
+fn u3_reading_a_sibling_does_not_change_the_bound_actor_or_worktree() {
     let (r, w) = u3_rig();
     u3_terminal(&r, "gs2", &w.0, "codex-w2-77aa");
     assert_ne!(settled(&w.0), settled(&std::env::current_dir().unwrap()), "the actor's folder is not Aether's");
@@ -6933,26 +6933,24 @@ fn u3_actor_in_a_sibling_worktree_binds_to_it_and_never_reads_the_other_tree() {
     assert_eq!((t["state"].as_str(), t["explicit"].as_bool(), t["via"].as_str(), t["target"]["label"].as_str()), (Some("resolved"), Some(true), Some("actor"), Some("second-tree")), "{t}");
     assert_eq!((t["actor"]["source"].as_str(), t["actor"]["sessionId"].as_str()), (Some("codex"), Some("codex-w2-77aa")), "{t}");
     assert!(p.iter().any(|x| x.contains("W2_ONLY_MARKER")), "the actor's tree was read");
-    assert!(p[1].contains("refused: el destino de la pregunta es") && p[1].contains("second-tree"), "{}", p[1]);
-    assert!(!r.prompts().iter().any(|x| x.contains("FOUND_ME")), "the sibling tree reached the model");
-    u1_assert_untouched(&r, &r.folder, "FOUND_ME");
+    assert!(p[1].contains("FOUND_ME"), "the sibling is also readable");
+    let kept = u3_destination(&r).unwrap();
+    assert_eq!((kept.label.as_str(), kept.actor.unwrap().session_id.as_str()), ("second-tree", "codex-w2-77aa"));
     assert!(!reply.contains(&*w.0.to_string_lossy()) && !reply.contains(&*r.folder.to_string_lossy()), "{reply}");
     u1_passive(&r);
 }
 
 #[test]
-fn u3_a_session_whose_references_disagree_on_the_worktree_is_a_conflict_that_reads_nothing() {
+fn u3_a_session_conflict_prevents_attribution_not_reading_either_tree() {
     let (r, w) = u3_rig();
     u3_terminal(&r, "gs2", &r.folder, "codex-w2-77aa");
     let (reply, p) = u3_turn(&r, "¿Qué hace el agente codex en notes.md?", None, vec![u1_read(&w.0, "notes.md"), u1_read(&r.folder, "notes.md")]);
     let t = u3_target(&p[0]);
     assert_eq!((t["state"].as_str(), t["reason"].as_str()), (Some("ambiguous"), Some("session_worktree_conflict")), "{t}");
     assert_eq!(u3_labels(&t), ["main-repo", "second-tree"]);
-    assert!(p[1].contains("destino ambiguo") && p[1].matches("refused: ").count() >= 2, "{}", p[1]);
-    for marker in ["FOUND_ME", "W2_ONLY_MARKER"] { assert!(!r.prompts().iter().any(|x| x.contains(marker)), "{marker}"); }
-    assert!(!reply.contains("available: contenido leído"), "{reply}");
-    u1_assert_untouched(&r, &w.0, "W2_ONLY_MARKER");
-    u1_assert_untouched(&r, &r.folder, "FOUND_ME");
+    assert!(p[1].contains("FOUND_ME") && p[1].contains("W2_ONLY_MARKER"), "{}", p[1]);
+    assert!(reply.contains("Lectura de archivos (disponible)"), "{reply}");
+    assert!(t["actor"].is_null());
     assert!(u3_destination(&r).is_none(), "a conflict is not remembered");
     u1_passive(&r);
 }
@@ -6964,12 +6962,14 @@ fn u3_two_actors_of_one_harness_in_two_trees_are_ambiguous_until_one_is_named() 
     let t = u3_target(&p[0]);
     assert_eq!((t["state"].as_str(), t["reason"].as_str()), (Some("ambiguous"), Some("multiple_actors")), "{t}");
     assert_eq!(u3_labels(&t), ["main-repo", "second-tree"]);
-    for marker in ["FOUND_ME", "W2_ONLY_MARKER"] { assert!(!r.prompts().iter().any(|x| x.contains(marker)), "{marker}"); }
+    assert!(p[1].contains("FOUND_ME") && p[1].contains("W2_ONLY_MARKER"), "{}", p[1]);
+    assert!(t["actor"].is_null());
     assert!(u3_destination(&r).is_none());
     let (_, p) = u3_turn(&r, "Me refiero a claude-w2-55bb", None, vec![u1_read(&w.0, "notes.md"), u1_read(&r.folder, "notes.md")]);
     let t = u3_target(&p[0]);
     assert_eq!((t["state"].as_str(), t["via"].as_str(), t["target"]["label"].as_str(), t["actor"]["sessionId"].as_str()), (Some("resolved"), Some("actor"), Some("second-tree"), Some("claude-w2-55bb")), "{t}");
-    assert!(p.iter().any(|x| x.contains("W2_ONLY_MARKER")) && !p.iter().any(|x| x.contains("FOUND_ME")));
+    assert!(p[1].contains("W2_ONLY_MARKER") && p[1].contains("FOUND_ME"));
+    assert_eq!(u3_destination(&r).unwrap().actor.unwrap().session_id, "claude-w2-55bb");
     u1_passive(&r);
 }
 
@@ -6988,6 +6988,7 @@ fn u3_named_project_disambiguates_bare_harness_topic_without_weakening_conflicts
     let (_, p) = u3_turn(&r, "¿Qué hizo codex en main-repo?", None, vec![u1_read(&r.folder, "notes.md"), u1_read(&w.0, "notes.md")]);
     let t = u3_target(&p[0]);
     assert_eq!((t["state"].as_str(), t["reason"].as_str()), (Some("ambiguous"), Some("actor_worktree_conflict")), "{t}");
+    assert!(p[1].contains("FOUND_ME") && p[1].contains("W2_ONLY_MARKER"));
     // Even when a live agy actor has no worktree (actor_without_worktree) and only 1 folder is recognized, a how-it-works
     // code question mentioning «agy» resolves to the unique recognized folder instead of refusing all code reads.
     let only = vec![r.folder.clone()];
@@ -6997,19 +6998,17 @@ fn u3_named_project_disambiguates_bare_harness_topic_without_weakening_conflicts
 }
 
 #[test]
-fn u3_repeated_ambiguous_read_refusal_stops_refusal_loop() {
+fn u3_multiple_actors_can_be_investigated_with_list_and_search_in_the_same_turn() {
     let (r, w) = u3_rig();
-    let search_call = serde_json::json!({"say": "", "calls": [{"tool": "search", "args": {"folder": r.folder.to_string_lossy(), "pattern": "foo"}}]}).to_string();
-    let final_say = serde_json::json!({"say": "Elige entre main-repo y second-tree."}).to_string();
-    // Model tries to call search 4 times against an ambiguous target; after the second step hits the same destination refusal,
-    // AETHER forces synthesis_only on step 3 so it ends cleanly instead of burning all steps.
-    *r.seq.replies.lock().unwrap() = [search_call.clone(), search_call.clone(), final_say.clone(), search_call].into_iter().collect();
-    let out = r.aether.say("¿Cómo funciona el buscador en este proyecto?").unwrap();
-    let prompts = r.prompts();
-    assert_eq!(prompts.len(), 3, "stopped on step 3 instead of looping: {}", prompts.len());
-    assert!(prompts[2].contains("this destination refusal cannot change in this turn"), "{}", prompts[2]);
-    assert!(out.reply.contains("Elige entre main-repo y second-tree"), "{}", out.reply);
-    drop(w);
+    let (reply, p) = u3_turn(&r, "¿Qué hace claude en notes.md?", None, vec![
+        serde_json::json!({"tool":"list_dir","args":{"folder":w.0}}),
+        serde_json::json!({"tool":"search","args":{"folder":r.folder,"pattern":"FOUND_ME"}}),
+    ]);
+    assert_eq!(u3_target(&p[0])["reason"], "multiple_actors");
+    assert!(p[1].contains("FOUND_ME") && p[1].contains("notes.md"), "{}", p[1]);
+    assert!(reply.contains("Listado de carpeta (disponible)") && reply.contains("Búsqueda en archivos (parcial)"), "{reply}");
+    assert!(u3_destination(&r).is_none());
+    u1_passive(&r);
 }
 
 #[test]
@@ -7021,8 +7020,7 @@ fn u3_a_follow_up_stays_on_the_thread_destination_and_the_radar_cursor_needs_to_
     let (_, p) = u3_turn(&r, "¿Y por qué?", Some("radar-1"), vec![u1_read(&r.folder, "notes.md"), u1_read(&w.0, "notes.md")]);
     let t = u3_target(&p[0]);
     assert_eq!((t["state"].as_str(), t["explicit"].as_bool(), t["via"].as_str(), t["target"]["label"].as_str(), t["actor"]["sessionId"].as_str()), (Some("resolved"), Some(false), Some("thread"), Some("second-tree"), Some("codex-w2-77aa")), "{t}");
-    assert!(p[1].contains("refused: el destino de la pregunta es") && p[1].contains("W2_ONLY_MARKER"), "{}", p[1]);
-    assert!(!r.prompts().iter().any(|x| x.contains("FOUND_ME")), "the cursor's tree was read");
+    assert!(p[1].contains("FOUND_ME") && p[1].contains("W2_ONLY_MARKER"), "{}", p[1]);
     assert_eq!(u3_destination(&r).unwrap().label, "second-tree");
     // Naming the cursor's session ("la seleccionada") is an explicit target: the destination moves with it.
     let (_, p) = u3_turn(&r, "¿Y la sesión seleccionada?", Some("radar-1"), vec![u1_read(&r.folder, "notes.md")]);
@@ -7042,11 +7040,12 @@ fn u3_naming_another_worktree_switches_the_destination_and_the_next_follow_up_ke
     assert_eq!((t["via"].as_str(), t["explicit"].as_bool(), t["target"]["label"].as_str(), t["actor"].is_null()), (Some("user"), Some(true), Some("main-repo"), true), "{t}");
     let after = u3_destination(&r).unwrap();
     assert_eq!((after.label.as_str(), after.actor.is_none()), ("main-repo", true), "the actor of the old destination is gone");
-    assert!(!r.prompts().iter().any(|x| x.contains("W2_ONLY_MARKER")));
+    assert!(p[1].contains("W2_ONLY_MARKER") && p[1].contains("FOUND_ME"));
     let (_, p) = u3_turn(&r, "¿Y por qué?", None, vec![u1_read(&w.0, "notes.md")]);
     let t = u3_target(&p[0]);
     assert_eq!((t["via"].as_str(), t["target"]["label"].as_str()), (Some("thread"), Some("main-repo")), "{t}");
-    assert!(p[1].contains("refused: ") && !r.prompts().iter().any(|x| x.contains("W2_ONLY_MARKER")));
+    assert!(p[1].contains("W2_ONLY_MARKER"));
+    assert_eq!(u3_destination(&r).unwrap().label, "main-repo");
     u1_passive(&r);
 }
 
@@ -7156,9 +7155,10 @@ fn resolve_code_target_matches_natural_language_worktree_slug_and_allows_fleet_o
     let prior = thread::Destination { worktree: rail.clone(), label: "riel-izquierdo-cristalino".into(), actor: None };
     let fleet = resolve_code_target("resumeme, que hicieron todos los agentes?", &recognized, &[], &[], None, Some(&prior), &[]);
     assert!(matches!(fleet, CodeTarget::Ambiguous { reason: "fleet_overview", .. }), "{fleet:?}");
-    let turn = TurnTarget { target: fleet, recognized: recognized.clone(), roots: vec![], pointed: Default::default(), said: String::new() };
-    let call = Call { tool: "read_file".into(), args: serde_json::json!({"folder": visual.to_string_lossy(), "path": "docs/aether-live-visual-proposals.md"}) };
-    assert!(turn.refusal(&call).is_none(), "fleet overview must allow reading any recognized worktree");
+    let (r, w) = u3_rig();
+    let (_, p) = u3_turn(&r, "resumeme, que hicieron todos los agentes?", None,
+        vec![u1_read(&r.folder, "notes.md"), u1_read(&w.0, "notes.md")]);
+    assert!(p[1].contains("W2_ONLY_MARKER") && p[1].contains("FOUND_ME"));
 }
 
 /// U5: a provider that answers a fixed list of steps (a reply, or the code of the error it fails with) and remembers every prompt.
@@ -7979,8 +7979,8 @@ fn u7_end_to_end_copilot_flow_spans_code_actor_continuation_receipt_and_reset() 
     let t1 = u3_target(&p1[0]);
     assert_eq!((t1["state"].as_str(), t1["via"].as_str(), t1["target"]["label"].as_str()), (Some("resolved"), Some("actor"), Some("second-tree")), "{t1}");
     assert_eq!(t1["actor"]["sessionId"].as_str(), Some("claude-w2-55bb"), "{t1}");
-    assert!(p1[1].contains("refused: el destino de la pregunta es") && !p1.iter().any(|x| x.contains("FOUND_ME")), "sibling worktree untouched");
-    assert!(reply1.contains("Lectura de archivos (parcial): líneas 1-") && reply1.contains("Lectura de archivos (rechazada): sin contenido consultado"), "{reply1}");
+    assert!(p1[1].contains("FOUND_ME"), "sibling worktree available without moving the cursor");
+    assert!(reply1.contains("Lectura de archivos (parcial): líneas 1-") && reply1.contains("Lectura de archivos (disponible): contenido leído"), "{reply1}");
     let cursor1 = u5_cursor(&r);
 
     // Turn 2 (U3 + U4 + U5 + U6): UI cursor moves elsewhere; follow-up stays anchored on second-tree + claude-w2-55bb.

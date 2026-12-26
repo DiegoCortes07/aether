@@ -47,16 +47,6 @@ impl Sources {
         };
         self.push(format!("{label} (parcial): {detail}"));
     }
-    /// A read the engine refused before touching the disk (the turn's destination guard): nothing was consulted.
-    pub(super) fn local_refused(&mut self, tool: &str) {
-        let label = match tool {
-            "read_file" => "Lectura de archivos",
-            "list_dir" => "Listado de carpeta",
-            "search" => "Búsqueda en archivos",
-            _ => return,
-        };
-        self.push(format!("{label} (rechazada): sin contenido consultado"));
-    }
     pub(super) fn record(&mut self, call: &Call, text: &str) {
         let Ok(v) = serde_json::from_str::<Value>(text) else { return };
         let state = state(&v);

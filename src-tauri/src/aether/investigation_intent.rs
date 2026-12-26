@@ -29,6 +29,25 @@ fn looks_like_file(text: &str) -> bool {
         || (name.contains('-') && name.to_ascii_lowercase().starts_with("adr-"))
 }
 
+/// A project qualifier belongs to the requested file, not to the held conversation.
+/// Do not treat ordinary follow-ups ("de este proyecto") or presentation hints
+/// ("en tres líneas") as a request to discover another project.
+pub(super) fn file_project(user: &str, path: &str) -> Option<String> {
+    let (_, after) = user.split_once(path)?;
+    let after = after.trim_start_matches(['`', '"', '»', '”']).trim();
+    let clause = fold(after.split([',', ':', '!', '?']).next()?);
+    let subject = [
+        "del proyecto ", "del repositorio ", "del repo ", "en el proyecto ", "en el repositorio ",
+        "in the project ", "in project ", "from the project ", "of the project ", "de ", "from ", "of ",
+    ].iter().find_map(|&prefix| clause.strip_prefix(prefix))?;
+    let subject = subject.trim_matches(|c: char| !c.is_alphanumeric());
+    let first = subject.split_whitespace().next()?;
+    if matches!(first, "este" | "esta" | "aqui" | "nuevo" | "forma" | "manera" | "principio" | "this" | "here")
+        || matches!(subject, "actual" | "proyecto" | "repositorio" | "current project")
+        || subject.chars().count() > 80 { return None; }
+    Some(subject.to_owned())
+}
+
 const ACTIONS: &[&str] = &[
     "edita", "editar", "modifica", "modificar", "cambia", "cambiar", "actualiza", "actualizar", "corrige",
     "corregir", "arregla", "arreglar", "implementa", "implementar", "agrega", "anade", "borra", "elimina",
