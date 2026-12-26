@@ -14,7 +14,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::Terminal;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -118,6 +118,93 @@ fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Send
     // The chat opens empty; `history` is what a test wants on screen from the start.
     let panel = Panel::new(fake.clone(), rx).seeded(&history);
     (fake, tx, panel)
+}
+
+struct ProcessEngine {
+    controls: Mutex<Vec<String>>,
+    said: Mutex<Vec<String>>,
+    started: Sender<()>,
+    gate: Mutex<Receiver<()>>,
+    release: Sender<()>,
+    shutdowns: AtomicUsize,
+}
+
+impl Engine for ProcessEngine {
+    fn say(&self, text: &str, _: Option<&str>) -> Result<(), String> {
+        self.said.lock().unwrap().push(text.to_owned());
+        let _ = self.started.send(());
+        let _ = self.gate.lock().unwrap().recv();
+        Ok(())
+    }
+    fn cancel(&self) { let _ = self.release.send(()); }
+    fn process_control(&self, text: &str) -> Option<String> {
+        if text.starts_with("/processes") || text.starts_with("/procesos") || text.starts_with("/kill ") || text == "mata el servidor" {
+            self.controls.lock().unwrap().push(text.to_owned());
+            Some(if text.starts_with("/proc") {
+                "p1 · servidor · /kill p1\np2 · servidor · /kill p2".into()
+            } else { "Deteniendo p1".into() })
+        } else { None }
+    }
+    fn process_indicator(&self) -> Option<String> { Some("p1 servidor · /processes".into()) }
+    fn shutdown_processes(&self) { self.shutdowns.fetch_add(1, Ordering::SeqCst); }
+}
+
+fn process_panel() -> (Arc<ProcessEngine>, Panel, Receiver<()>) {
+    let (started, ready) = channel();
+    let (release, gate) = channel();
+    let engine = Arc::new(ProcessEngine { controls: Mutex::default(), said: Mutex::default(), started, gate: Mutex::new(gate), release, shutdowns: AtomicUsize::new(0) });
+    let (_events, rx) = channel();
+    (engine.clone(), Panel::new(engine, rx), ready)
+}
+
+#[test]
+fn typed_process_controls_run_locally_during_a_turn_and_leave_a_pending_question_untouched() {
+    let (engine, mut panel, started) = process_panel();
+    assert_eq!(panel.submit("ordinary turn"), Submit::Sent);
+    started.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+    panel.asking = true;
+    panel.question = Some(Asked { step: None, danger: false, asked_at: 1, expires_at: 100 });
+
+    assert_eq!(panel.submit("mata el servidor"), Submit::Sent);
+    panel.run_command("kill p1");
+    assert_eq!(*engine.controls.lock().unwrap(), ["mata el servidor", "/kill p1"]);
+    assert_eq!(*engine.said.lock().unwrap(), ["ordinary turn"]);
+    assert_eq!(panel.queue_len(), 0);
+    assert!(!panel.log.entries().any(|entry| format!("{entry:?}").contains("mata el servidor")));
+    assert!(panel.asking && panel.question.is_some());
+    assert_eq!(panel.note.as_deref(), Some("Deteniendo p1"));
+    assert_eq!(panel.process_indicator().as_deref(), Some("p1 servidor · /processes"));
+
+    let _ = engine.release.send(());
+    panel.shutdown(std::time::Duration::from_secs(1));
+    assert!(engine.shutdowns.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn slash_process_commands_use_the_local_registry_path() {
+    let (engine, mut panel, _) = process_panel();
+    panel.run_command("processes p1");
+    panel.run_command("procesos");
+    // A header note clips the second target on compact layouts. Local command output scrolls.
+    assert!(panel.log.entries().any(|entry| matches!(entry, Entry::Output { body, .. }
+        if body.contains("/kill p1") && body.contains("/kill p2"))));
+    panel.run_command("kill p1");
+    assert_eq!(*engine.controls.lock().unwrap(), ["/processes p1", "/procesos", "/kill p1"]);
+    assert!(engine.said.lock().unwrap().is_empty());
+    assert_eq!(panel.note.as_deref(), Some("Deteniendo p1"));
+}
+
+#[test]
+fn process_controls_are_not_intercepted_from_attachments_or_voice() {
+    let (engine, mut panel, _) = process_panel();
+    let _ = engine.release.send(());
+    panel.submit_as("mata el servidor", vec!["img.png".into()], None, None, false);
+    assert!(engine.controls.lock().unwrap().is_empty());
+
+    let (engine, mut panel, _) = process_panel();
+    let _ = engine.release.send(());
+    panel.submit_as("mata el servidor", Vec::new(), None, None, true);
+    assert!(engine.controls.lock().unwrap().is_empty());
 }
 
 fn wait_idle(panel: &mut Panel) {
