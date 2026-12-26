@@ -995,6 +995,35 @@ fn propose_tasks_publishes_the_clean_steps_and_the_answer_clears_them() {
     assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Tasks { tasks } if tasks == &["Leer las notas", "Resumirlas"])));
 }
 
+/// 2026-12-26: with one agent to launch the list was «Lanzar el agente» and «Avisar cuando termine», and nobody has to do either.
+#[test]
+fn a_list_of_nothing_left_to_do_is_no_plan_and_no_error() {
+    let r = rig(true);
+    let fake = Fake::new(|mcp, _, _| {
+        let (text, is_error) = mcp.call("propose_tasks", json!({"tasks": ["Esperar tu confirmación", "Avisarte cuando termine"]}));
+        assert!(!is_error && text.contains("nada que anotar"), "{text}");
+        answer("Hecho.")
+    });
+    r.aether.native_turn(&input("haz dos cosas", ""), &fake).unwrap();
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Tasks { .. })), "nothing was shown as work to do");
+}
+
+/// Written before the call, the list held the call itself, and it stayed as work to do until the end of the request.
+#[test]
+fn a_list_written_before_its_call_keeps_only_what_is_left_after_it() {
+    let r = rig(true);
+    add_root(&r);
+    let args = new_project(&r, "tienda");
+    let fake = Fake::new(move |mcp, cancel, _| {
+        let (text, is_error) = mcp.call("propose_tasks", json!({"tasks": ["Crear el proyecto tienda", "Esperar tu confirmación", "Escribir el README"]}));
+        assert!(!is_error && text.contains("(2)"), "{text}");
+        mcp.call("create_project", args.clone());
+        Err(wait_for_cancel(cancel))
+    });
+    assert_eq!(r.aether.native_turn(&input("crea el proyecto tienda y escribe su README", ""), &fake).unwrap(), card_question(&r));
+    assert_eq!(r.aether.pending_tasks(), ["Escribir el README"]);
+}
+
 #[test]
 fn native_idle_budget_renews_for_text_and_bridge_progress() {
     let r = rig(true);

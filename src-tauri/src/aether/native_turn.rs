@@ -281,6 +281,8 @@ impl Drop for NotifyOnDrop<'_> {
 #[derive(Default)]
 struct Guardrails {
     plan: backlog::NativePlan,
+    /// The actions that already ran in this turn: the model's list of what is left never holds them.
+    made: Vec<Call>,
     reads: read_progress::ReadProgress,
     failed_git: failed_git::FailedGit,
     missing_sessions: missing_sessions::MissingSessions,
@@ -315,7 +317,9 @@ impl Guardrails {
 
     /// What a dispatched call returned, remembered the way the envelope loop remembers it.
     fn record(&mut self, call: &Call, text: &str) -> Option<String> {
-        let attended = if text.starts_with("refused: ") { self.plan.refuse(call); None } else { self.plan.attend_call(call) };
+        let refused = text.starts_with("refused: ");
+        if !refused && !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) { self.made.push(call.clone()); }
+        let attended = if refused { self.plan.refuse(call); None } else { self.plan.attend_call(call) };
         self.reads.record(call, text);
         self.failed_git.record(call, text);
         self.missing_sessions.record(call, text);
@@ -408,10 +412,10 @@ impl TurnTools {
             }),
             json!({
                 "name": PROPOSE_TASKS,
-                "description": "Muestra al usuario los pasos ordenados que quedan de su petición. No ejecuta nada y no da permiso para nada: cada paso que actúe sigue pidiendo su confirmación.",
+                "description": "Anota, en orden, lo que TÚ todavía tienes que hacer de la petición después de lo que llamas ahora; el usuario lo ve como un plan cuando son tres pasos o más. Cada paso es trabajo concreto, con su verbo y su objeto («Actualizar las pruebas del selector»). No es un paso la acción que estás llamando ni su confirmación, lo que ya está hecho, esperar, vigilar o avisar, ni lo que hará el agente que lanzas. Si no queda nada más, no la uses. No ejecuta nada y no da permiso para nada: cada paso que actúe sigue pidiendo su confirmación.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {"tasks": {"type": "array", "items": {"type": "string"}, "description": "Los pasos, en orden"}},
+                    "properties": {"tasks": {"type": "array", "items": {"type": "string"}, "description": "Los pasos que quedan, en orden"}},
                     "required": ["tasks"],
                 },
                 "annotations": {"readOnlyHint": true},
@@ -451,26 +455,33 @@ impl TurnTools {
         (text, false)
     }
 
-    /// The steps a `propose_tasks` lists, or why none of them serve.
+    /// The steps a `propose_tasks` lists that somebody has to do (perhaps none), or why it is no list of steps.
     fn listed_tasks(args: &Value) -> Result<Vec<String>, String> {
         let items = args.get("tasks").and_then(Value::as_array).ok_or_else(|| format!("{PROPOSE_TASKS}: «tasks» debe ser una lista de textos"))?;
         let labels = items.iter().map(|item| item.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>().ok_or_else(|| format!("{PROPOSE_TASKS}: cada paso debe ser un texto"))?;
-        let tasks = backlog::clean_steps(labels);
-        if tasks.is_empty() { Err(format!("{PROPOSE_TASKS}: ningún paso sirve; no se mostró nada")) } else { Ok(tasks) }
+        if labels.iter().all(|label| label.trim().is_empty()) { return Err(format!("{PROPOSE_TASKS}: ningún paso sirve; no se mostró nada")); }
+        Ok(backlog::clean_steps(labels))
     }
 
     fn propose_tasks(&self, args: &Value) -> (String, bool) {
-        let tasks = match Self::listed_tasks(args) { Ok(tasks) => tasks, Err(why) => return (why, true) };
+        let mut tasks = match Self::listed_tasks(args) { Ok(tasks) => tasks, Err(why) => return (why, true) };
         // A failed-check continuation never changes the queue (the envelope loop's own rule).
         if self.delegation_only.is_none() {
             let labels = {
-                let plan = &mut self.guards.lock().unwrap_or_else(|e| e.into_inner()).plan;
-                plan.replace(&tasks);
-                plan.labels()
+                let mut guards = self.guards.lock().unwrap_or_else(|e| e.into_inner());
+                tasks = backlog::not_called(tasks, &guards.made, false);
+                if !tasks.is_empty() { guards.plan.replace(&tasks); }
+                guards.plan.labels()
             };
-            self.aether.publish_tasks(labels);
+            // A list of nothing left to do changes nothing.
+            if !tasks.is_empty() { self.aether.publish_tasks(labels); }
         }
-        (format!("Pasos registrados ({}).", tasks.len()), false)
+        (Self::tasks_note(&tasks), false)
+    }
+
+    fn tasks_note(tasks: &[String]) -> String {
+        if tasks.is_empty() { return format!("{PROPOSE_TASKS}: nada que anotar. Lo que ya llamaste, esperar, confirmar y avisar no son pasos pendientes: sigue sin lista."); }
+        format!("Pasos registrados ({}).", tasks.len())
     }
 }
 
@@ -528,7 +539,7 @@ impl mcp_rpc::ToolHost for TurnTools {
                 let listed = Self::listed_tasks(&args);
                 self.end_after(asked);
                 return match listed {
-                    Ok(tasks) => { let text = format!("Pasos registrados ({}).", tasks.len()); asked.declared = tasks; (text, false) }
+                    Ok(tasks) => { let note = Self::tasks_note(&tasks); asked.declared = tasks; (note, false) }
                     Err(why) => (why, true),
                 };
             }
@@ -943,9 +954,13 @@ impl Aether {
                 self.speak_turn(&left, true, input.save_transcript);
                 committed.push(left);
             }
-            let plan = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
+            let (plan, made) = {
+                let mut guards = host.guards.lock().unwrap_or_else(|e| e.into_inner());
+                (std::mem::take(&mut guards.plan), std::mem::take(&mut guards.made))
+            };
             let later = plan.without_repeats(&asked.call, &asked.later);
-            let declared = backlog::not_called(asked.declared, &asked.call, &later);
+            // Written after the call that asked and the ones behind it, so there the place alone tells which step each one is.
+            let declared = backlog::not_called(backlog::not_called(asked.declared, &made, false), std::iter::once(&asked.call).chain(&later), true);
             let remaining = plan.after_ask_declared(&asked.call, &later, &declared);
             let unrun = std::mem::take(&mut *host.unrun.lock().unwrap_or_else(|e| e.into_inner()));
             let is_pair_gate = matches!(input.gate, backlog::OwnedToolGate::PairRecover(_) | backlog::OwnedToolGate::PairNoMoreLaunches);

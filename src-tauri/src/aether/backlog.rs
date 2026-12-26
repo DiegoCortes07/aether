@@ -408,8 +408,10 @@ fn split_chained_request_raw(request: &str) -> Vec<String> {
             // An adverb in a feature description is not a new instruction. In particular, «al darle»,
             // «se muestren» and «que estén» introduce dependent clauses, and «poder seleccionar X y luego
             // seleccionar Y» coordinates two infinitives. Leave punctuated infinitive requests alone.
+            // Nor is one inside its clause: «no quiero que luego en el chat me pregunte» says a single thing.
+            let inside = !conjunction && i > 0 && words[i - 1].1.eq_ignore_ascii_case("que");
             let descriptive = matches!(head.as_str(), "luego" | "después" | "despues" | "finalmente" | "a" | "por")
-                && (matches!(after.as_str(), "al" | "se" | "que")
+                && (inside || matches!(after.as_str(), "al" | "se" | "que")
                     || (spanish_conjunction && !prefix.ends_with([',', ';', ':', '.', '!', '?'])
                         && ["ar", "er", "ir"].iter().any(|ending| after.ends_with(ending))));
             let before = clause(prefix);
@@ -453,8 +455,9 @@ pub(super) fn explicit_chain_launches(request: &str) -> usize {
     count_explicit_launches(&split_chained_request(request))
 }
 
+/// The steps a model lists as left, without the ones that are nobody's work (`plan_steps`).
 pub(super) fn clean_steps(items: impl IntoIterator<Item = String>) -> Vec<String> {
-    items.into_iter().map(|item| step_label(&item)).filter(|label| !label.is_empty()).take(MAX_STEPS_QUEUED).collect()
+    items.into_iter().map(|item| step_label(&item)).filter(|label| !label.is_empty() && !plan_steps::is_no_work(label)).take(MAX_STEPS_QUEUED).collect()
 }
 
 fn step_label(item: &str) -> String { clean(item, TASK_CHARS).trim().to_owned() }
@@ -968,6 +971,8 @@ pub(super) struct PlanTracker {
     steps: Vec<PlanStep>,
     /// What a closed question left, until the same is asked again (`wake`).
     asleep: Vec<PlanStep>,
+    /// The steps are the model's own list, and not what was read in the user's words.
+    listed: bool,
 }
 
 impl PlanTracker {
@@ -981,7 +986,7 @@ impl PlanTracker {
         } else {
             steps.into_iter().flat_map(PlanStep::split).take(MAX_STEPS_QUEUED).collect()
         };
-        Self { steps, asleep: Vec::new() }
+        Self { steps, ..Self::default() }
     }
 
     /// The plan of a new turn: what its calls attend is counted apart from what earlier turns did.
@@ -991,7 +996,7 @@ impl PlanTracker {
             list.truncate(MAX_STEPS_QUEUED);
             list.iter_mut().filter_map(PlanStep::several_mut).for_each(Several::new_turn);
         }
-        Self { steps, asleep }
+        Self { steps, asleep, listed: false }
     }
 
     /// `call` asks again for what a closed question was about: what was left behind it goes on with this turn's plan.
@@ -1011,7 +1016,7 @@ impl PlanTracker {
 
     pub(super) fn from_strings(items: impl IntoIterator<Item = String>) -> Self {
         let steps = items.into_iter().filter_map(|s| PlanStep::new(&s)).take(MAX_STEPS_QUEUED).collect();
-        Self { steps, asleep: Vec::new() }
+        Self { steps, ..Self::default() }
     }
 
     pub(super) fn replace(&mut self, steps: &[String]) {
@@ -1021,6 +1026,7 @@ impl PlanTracker {
         let short = declared.len() < left && !declared.iter().any(|s| s.several().is_some());
         if short && self.steps.iter().any(|s| s.several().is_some()) { return; }
         self.steps = declared;
+        self.listed = true;
     }
 
     fn shown(&self) -> impl Iterator<Item = &PlanStep> { self.steps.iter().filter(|s| s.shown()) }
@@ -1046,10 +1052,23 @@ impl PlanTracker {
         attended
     }
 
-    /// Attends the matching step for `call`: read-only calls attend a leading Read step;
-    /// verification commands (`run_command`) may also attend a leading or remaining Read step («verifica»);
-    /// action calls attend the first Action step (never silently deleting an unanswered Reply step).
+    /// Attends the step of `call`. What a launched agent takes with it is no step any more either: in the model's list, what
+    /// the launch prepares by itself; in the user's own words, a whole passage that its brief already repeats.
     pub(super) fn attend_call(&mut self, call: &Call) -> Option<String> {
+        let attended = self.attend_step(call);
+        let listed = self.listed;
+        let taken = |s: &PlanStep| if listed { plan_steps::is_part_of(&s.text, call) } else {
+            s.kind == StepKind::Action && s.agents.is_none() && s.was.is_none() && plan_steps::is_given_to(&s.text, call)
+        };
+        self.steps.retain(|s| !taken(s));
+        attended
+    }
+
+    /// The matching step for `call`: read-only calls attend a leading Read step;
+    /// verification commands (`run_command`) may also attend a leading or remaining Read step («verifica»);
+    /// action calls attend the step that says that very act, or else the first Action step (never silently deleting an
+    /// unanswered Reply step).
+    fn attend_step(&mut self, call: &Call) -> Option<String> {
         if READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
             if self.steps.first().is_some_and(|s| s.kind == StepKind::Read) {
                 return Some(self.steps.remove(0).label());
@@ -1063,6 +1082,7 @@ impl PlanTracker {
         let action = |s: &PlanStep| s.kind == StepKind::Action;
         let Some(pos) = self.steps.iter().position(|s| s.was.as_ref().is_some_and(|was| was.exactly(call)))
             .or_else(|| self.steps.iter().position(|s| s.was.is_some() && s.may(call)))
+            .or_else(|| self.steps.iter().position(|s| s.several().is_none() && s.is_free_for(call) && plan_steps::is_the_call(&s.text, call)))
             .or_else(|| self.place_of(call))
             .or_else(|| self.steps.iter().position(|s| action(s) && s.may(call)))
             .or_else(|| self.steps.iter().position(|s| action(s) && !s.latent && s.several().is_none() && s.was.is_none()))
@@ -1117,7 +1137,7 @@ impl PlanTracker {
 
     /// The same, with what the model itself lists as left: its list stands when it leaves out nothing of the user's.
     pub(super) fn after_ask_declared(self, asking: &Call, later: &[Call], declared: &[String]) -> Vec<PlanStep> {
-        let mut left = Self { steps: self.after_ask_steps(asking, later), asleep: Vec::new() };
+        let mut left = Self { steps: self.after_ask_steps(asking, later), ..Self::default() };
         if !declared.is_empty() { left.replace(declared); }
         left.steps
     }
@@ -1263,12 +1283,26 @@ pub(super) fn steps_seed(steps: &[PlanStep]) -> String {
     format!("[AETHER] Quedan tareas pendientes de la petición del usuario: {}. Continúa ahora con la siguiente en orden.\n{each}", texts.join("; "))
 }
 
-/// The model's own list of what is left, written after its calls, without the ones those calls already are.
-pub(super) fn not_called(mut declared: Vec<String>, asking: &Call, later: &[Call]) -> Vec<String> {
-    for call in std::iter::once(asking).chain(later) {
-        if let Some(i) = declared.iter().position(|step| several::is_about(step, call)) { declared.remove(i); }
+/// The model's own list of what is left, without what `calls` already are: the step of each one, what a launch prepares by
+/// itself, and «lanzar los 3 agentes» once there are three. `by_place`: the list was written after them, so a step that only
+/// names the place of a call is that call too.
+pub(super) fn not_called<'a>(mut declared: Vec<String>, calls: impl IntoIterator<Item = &'a Call>, by_place: bool) -> Vec<String> {
+    let calls: Vec<&Call> = calls.into_iter().collect();
+    declared.retain(|step| !calls.iter().any(|call| plan_steps::is_part_of(step, call)) && !is_all_of(step, &calls));
+    for call in calls {
+        let step = declared.iter().position(|step| plan_steps::is_the_call(step, call))
+            .or_else(|| declared.iter().position(|step| by_place && several::is_about(step, call)));
+        if let Some(i) = step { declared.remove(i); }
     }
     declared
+}
+
+/// Whether a step asks for several agents and each of them had its call.
+fn is_all_of(step: &str, calls: &[&Call]) -> bool {
+    let Some(mut step) = PlanStep::new(step) else { return false };
+    let Some(several) = step.several_mut() else { return false };
+    for call in calls { if several.takes(call) { several.attend(call); } }
+    several.settled()
 }
 
 /// What the user reads when the turn ends with something of the request undone.

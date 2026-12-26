@@ -4196,6 +4196,43 @@ fn no_cancels_the_first_action_but_still_runs_the_model_declared_next_task() {
     r.aether.stop_all();
 }
 
+/// 2026-12-26: asked for one agent, AETHER showed a plan of two steps, and the first was the very launch it was asking about.
+#[test]
+fn the_models_list_never_holds_the_launch_that_asks_nor_its_answer_nor_its_notice() {
+    for (tasks, left) in [
+        (vec!["Lanzar el agente", "Avisar cuando termine"], vec![]),
+        (vec!["1. Lanzar el agente Claude", "Confirmar el lanzamiento", "Actualizar el CHANGELOG", "Avisarte cuando termine"], vec!["Actualizar el CHANGELOG"]),
+    ] {
+        let r = rig();
+        r.model(&[serde_json::json!({
+            "calls": [{"tool": "start_agent", "args": {"program": "claude", "folder": r.repo(), "task": "revisa el README"}}], "tasks": tasks,
+        }).to_string(), DONE.into()]);
+        let reply = r.aether.say("crea un agente Claude que revise el README").unwrap().reply;
+        assert!(reply.contains("iniciar claude en ") && reply.contains("revisa el README"), "{reply}");
+        assert_eq!(r.aether.pending_tasks(), left, "{tasks:?}");
+        assert!(task_updates(&r).iter().all(|update| *update == task_update(&left)), "never shown, not even for a moment: {:?}", task_updates(&r));
+        if left.is_empty() {
+            assert_eq!(r.aether.say("sí").unwrap().reply, STARTED);
+            assert_eq!(r.script.prompts.lock().unwrap().len(), 1, "nothing was left to go on with");
+        }
+        r.aether.stop_all();
+    }
+}
+
+#[test]
+fn a_step_for_every_agent_of_the_reply_is_not_listed_next_to_their_own_calls() {
+    let r = rig();
+    let mut reply: serde_json::Value = serde_json::from_str(&two_agents(&r)).unwrap();
+    reply["tasks"] = serde_json::json!(["Lanzar los 2 agentes", "Esperar a que terminen"]);
+    r.model(&[reply.to_string(), DONE.into()]);
+    r.aether.say(TWO_AGENTS).unwrap();
+    assert_eq!(r.aether.pending_tasks().len(), 1, "only the call that waits: {:?}", r.aether.pending_tasks());
+    assert!(r.aether.say("sí").unwrap().reply.contains("Siguiente encargo (2 de 2)"));
+    assert_eq!(r.aether.say("sí").unwrap().reply, STARTED);
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 1);
+    r.aether.stop_all();
+}
+
 #[test]
 fn stopping_after_an_action_without_a_confirmation_nudges_the_model_once() {
     let r = rig();
