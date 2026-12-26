@@ -174,3 +174,33 @@ fn the_list_over_the_chat_takes_the_click_and_the_wheel_before_what_is_under_it(
         assert_eq!(act(click, x, y), Action::FocusInput, "{design:?}");
     }
 }
+
+/// The lights of Horizonte go over the edge of its world, which a long draft covers.
+#[test]
+fn the_agents_at_work_are_never_drawn_over_the_chat_nor_over_what_the_user_writes() {
+    let mut state = writing();
+    state.input = "m".repeat(4000);
+    for design in DESIGNS {
+        interface::set(design);
+        for (width, height) in [(100, 24), (100, 30), (133, 37), (191, 46), (300, 90)] {
+            let area = Rect::new(0, 0, width, height);
+            for draft in 1..=layout::INPUT_MAX_ROWS {
+                let Some(p) = panels(area, true, draft) else { continue };
+                for phase in [0, 7, 90, 900] {
+                    let screen = |agent: &'static str| {
+                        let mut content = content();
+                        let rows: Vec<_> = (0..6).map(|n| row(&format!("one{n}"), "claude", agent, "paleta")).collect();
+                        content.tree = tree::tree(&rows, &HashSet::new());
+                        content.phase = Some(phase);
+                        paint(area, &state, &content, draft)
+                    };
+                    let (busy, calm) = (screen("working"), screen("idle"));
+                    for rect in [chat_inside(&p), layout::input_box(p.input)] {
+                        assert_eq!(cells(&busy, rect), cells(&calm, rect), "{design:?} {width}x{height}, {draft} rows, phase {phase}, {rect:?}");
+                    }
+                    assert!(cells(&busy, p.input).contains("mmmm"));
+                }
+            }
+        }
+    }
+}

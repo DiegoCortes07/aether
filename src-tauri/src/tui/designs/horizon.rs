@@ -99,7 +99,11 @@ pub(super) fn render(frame: &mut Frame, view: &View) {
     let first = if alone { 0 } else { 2 };
     sheet.stars(first..last, 46.0, seconds);
     let agents = agents(view.content);
+    // At least one row is free between the last of the conversation and the box of the composer (`panels`): a light stays
+    // in there where the edge goes behind the words of either.
+    let (highest, lowest) = (last, i32::from(input_box.y) - i32::from(area.y) - 1);
     for (agent, (x, y)) in lights(&agents, &world, seconds) {
+        let y = y.clamp(highest, lowest.max(highest));
         sheet.mark(x, y, if agent.selected { "◉" } else { "●" }, agent.tone(), true);
     }
     if !alone {
