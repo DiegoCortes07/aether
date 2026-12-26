@@ -3903,12 +3903,12 @@ fn slash_down_tab_completes_key_and_shows_its_hint_in_the_loop() {
 }
 
 #[test]
-fn slash_down_down_enter_completes_login_and_the_next_enter_runs_it() {
+fn slash_down_down_enter_completes_login_and_the_next_enter_its_value() {
     let text = flow("/", &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
     assert!(text.lines().last().map(input_part).unwrap().contains("/login "), "{text}");
     assert!(text.contains("/login openai") && !text.contains("Comando desconocido"), "completed, nothing run yet:\n{text}");
     let text = flow("/", &[KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Enter]);
-    assert!(text.contains("Uso: /login openai"), "the note of /login:\n{text}");
+    assert!(text.lines().last().map(input_part).unwrap().contains("/login openai "), "its one value is suggested, as /key does:\n{text}");
 }
 
 #[test]
@@ -3936,7 +3936,7 @@ fn enter_on_a_complete_word_runs_it_and_the_loop_keeps_answering_afterwards() {
     assert!(text.contains("Selección actual"), "{text}");
     // After a completion the popup keeps working: a second round on the same line.
     let mut events = vec![press(KeyCode::Char('i'))];
-    events.extend(chars("/lo"));
+    events.extend(chars("/hel"));
     events.extend([press(KeyCode::Tab), press(KeyCode::Enter)]);
     events.extend(chars("/"));
     events.extend([press(KeyCode::Down), press(KeyCode::Tab)]);
@@ -6553,6 +6553,11 @@ mod terminal_management {
     /// Runs the loop over `steps` with `panel` and `board` at 140×60 (room for AETHER's question and its answer), then
     /// quits; the last frame.
     pub(super) fn drive(panel: Panel, board: Board, steps: Vec<Step<'_>>) -> String {
+        drive_on(panel, board, steps, crate::terminal::client::ClientConfig::for_app())
+    }
+
+    /// `drive` with the terminals a pane attaches to behind `config`.
+    fn drive_on(panel: Panel, board: Board, steps: Vec<Step<'_>>, config: crate::terminal::client::ClientConfig) -> String {
         let mut steps: VecDeque<Step> = steps.into();
         steps.push_back((Box::new(|| true), scripted_quit()));
         let mut terminal = Terminal::new(TestBackend::new(140, 60)).unwrap();
@@ -6571,7 +6576,7 @@ mod terminal_management {
             }
             Ok(None)
         };
-        run_loop_hosted(&mut terminal, source, || None, |_| None, Some(panel), || {}, || {}, board, crate::terminal::client::ClientConfig::for_app()).unwrap();
+        run_loop_hosted(&mut terminal, source, || None, |_| None, Some(panel), || {}, || {}, board, config).unwrap();
         screen(&terminal)
     }
 
@@ -6851,6 +6856,66 @@ mod terminal_management {
         let frame = drive(panel, board, steps);
         assert!(rig.store.hidden().is_empty(), "an argument hides nothing\n{frame}");
         assert!(says(&aether_note(&frame), "Uso: /clear"), "{frame}");
+    }
+
+    /// `/clear` and then `line`, both typed.
+    fn clear_then<'a>(rig: &'a Rig, line: &str) -> Vec<Step<'a>> {
+        let mut steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('i')))];
+        steps.extend(command("clear").into_iter().map(|event| (now(), event)));
+        let mut typed = command(line).into_iter();
+        steps.extend(typed.next().map(|event| -> Step { (Box::new(|| rig.store.hidden().contains("t-a1")), event) }));
+        steps.extend(typed.map(|event| (now(), event)));
+        steps
+    }
+
+    #[test]
+    fn after_clear_open_lists_the_hidden_agents_and_enter_brings_one_back_and_opens_it() {
+        let (rig, panel, board) = crowded_radar();
+        let frame = drive(panel, board, clear_then(&rig, "open"));
+        let row = frame.lines().find(|l| l.contains("❯") && l.contains("Codex")).unwrap_or_else(|| panic!("the hidden agent is listed\n{frame}"));
+        assert!(row.contains("proj") && row.contains("build") && row.contains("oculto · activo") && row.contains("t-a1"), "{row}");
+        assert!(frame.contains("más ocultos") && frame.contains("Lo devuelve al radar y abre su terminal"), "{frame}");
+        assert!(rig.store.hidden().contains("t-a1"), "looking changes nothing");
+
+        let (rig, panel, board) = crowded_radar();
+        let host = terminal_view::FakeHost::start(vec![hosted("a1")], &[("a1", b"pantalla-de-build\r\n")]);
+        let mut steps = clear_then(&rig, "open");
+        steps.push((now(), press(KeyCode::Enter)));
+        steps.push((Box::new(|| host.count("attach") == 1), press(KeyCode::Char('z'))));
+        let frame = drive_on(panel, board, steps, host.config());
+        assert!(!rig.store.hidden().contains("t-a1"), "it is back on the radar\n{frame}");
+        assert!(rig.store.hidden().contains("s-ajena"), "only the chosen one\n{frame}");
+        assert!(frame.contains("pantalla-de-build") && frame.contains("foco: terminal"), "{frame}");
+        assert_eq!(rig.model.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn after_clear_unhide_names_each_agent_and_enter_shows_the_chosen_one() {
+        let (rig, panel, board) = crowded_radar();
+        let frame = drive(panel, board, clear_then(&rig, "unhide"));
+        let row = |text: &str| frame.lines().find(|l| l.contains(text) && l.contains("oculto ahora")).unwrap_or_else(|| panic!("no {text}\n{frame}"));
+        assert!(row("Codex").contains("❯") && row("Codex").contains("proj") && row("Codex").contains("sigue activo"), "{frame}");
+        assert!(row("Claude Code").contains("proj") && row("Claude Code").contains("s-ajena"), "{frame}");
+        let (rig, panel, board) = crowded_radar();
+        let mut steps = clear_then(&rig, "unhide");
+        steps.extend([(now(), press(KeyCode::Down)), (now(), press(KeyCode::Enter)), (Box::new(|| !rig.store.hidden().contains("s-ajena")) as Box<dyn Fn() -> bool>, press(KeyCode::Esc))]);
+        let frame = drive(panel, board, steps);
+        assert!(!rig.store.hidden().contains("s-ajena") && rig.store.hidden().contains("t-a1"), "{frame}");
+        assert!(says(&frame, "Volví a mostrar a «claude"), "{frame}");
+    }
+
+    #[test]
+    fn a_command_with_no_agent_to_choose_says_why_and_the_popup_lists_the_hidden_ones_too() {
+        let (rig, panel) = Rig::new(|_| vec![]);
+        let steps = std::iter::once((Box::new(|| rig.listed() >= 2) as Box<dyn Fn() -> bool>, press(KeyCode::Char('i'))))
+            .chain(command("stop").into_iter().map(|event| (now(), event))).collect();
+        let frame = drive(panel, board(), steps);
+        assert!(says(&aether_note(&frame), "No hay agentes activos. /new inicia uno.") && !frame.contains("Uso: /stop"), "{frame}");
+        let (rig, panel, board) = crowded_radar();
+        let mut steps = clear_then(&rig, "open ");
+        steps.pop();
+        let frame = drive(panel, board, steps);
+        assert!(frame.lines().any(|l| l.contains("❯ Codex") && l.contains("oculto · activo · t-a1")), "{frame}");
     }
 
     /// Each character of `text` as a step of its own.

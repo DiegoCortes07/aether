@@ -1912,11 +1912,12 @@ fn the_providers_scroll_on_a_short_screen_and_a_click_follows_the_window() {
 
 #[test]
 fn a_command_s_list_says_under_it_what_enter_does_with_the_row_under_the_cursor() {
-    use crate::tui::commands::choices::{choices, Data};
-    let data = Data { agents: vec![("t-1".into(), "codex · radar".into()), ("t-2".into(), "claude · voybus".into())], ..Data::default() };
+    use crate::tui::commands::choices::{choices, AgentRow, Data};
+    let agent = |word: &str, program: &str, project: &str| AgentRow { word: word.into(), program: program.into(), project: project.into(), alive: true, hosted: true, ..AgentRow::default() };
+    let data = Data { agents: vec![agent("t-1", "codex", "radar"), agent("t-2", "claude", "voybus")], ..Data::default() };
     let p = Picker::for_choices("stop", "/stop".into(), choices("stop", &data).unwrap());
     let (rows, _, area) = drawn(100, 30, &p);
     assert_only_inside(&rows, area);
     assert_eq!(rows.iter().filter(|r| r.contains("Lo detiene (pide confirmación)")).count(), 1, "{}", rows.join("\n"));
-    assert!(row_of(&rows, "claude · voybus") + 2 == row_of(&rows, "Lo detiene"), "a free line parts it from the rows\n{}", rows.join("\n"));
+    assert!(row_of(&rows, "voybus") + 2 == row_of(&rows, "Lo detiene"), "a free line parts it from the rows\n{}", rows.join("\n"));
 }

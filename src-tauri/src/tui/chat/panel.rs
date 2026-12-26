@@ -176,7 +176,7 @@ fn radar_note(done: &crate::aether::visibility::HideAll) -> String {
     }
     let mut said = if done.hidden > 0 {
         let rows = if done.hidden == 1 { "1 fila".to_owned() } else { format!("{} filas", done.hidden) };
-        format!("Oculté {rows} del radar: no borré nada ni detuve ningún proceso; /hidden las lista y /unhide <agente> vuelve a mostrar una.")
+        format!("Oculté {rows} del radar: no borré nada ni detuve ningún proceso; /open o /unhide vuelven a mostrar la que elijas.")
     } else {
         String::new()
     };
@@ -258,6 +258,10 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn direct(&self, _call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> { Err(NO_DIRECT.to_owned()) }
     /// The exact host terminal id the user's word names (`/open`). Blocking.
     fn resolve_terminal(&self, _reference: &str) -> Result<String, String> { Err(NO_DIRECT.to_owned()) }
+    /// `/open` of a terminal the user had hidden: shows it again and returns it; `None` when it was not hidden. Blocking.
+    fn show_terminal(&self, _id: &str) -> Result<Option<crate::terminal::protocol::SessionInfo>, String> { Ok(None) }
+    /// The agents the user hid or deleted, named with what `terminals` (the host's, already listed) and the store know.
+    fn hidden_rows(&self, _terminals: &[crate::terminal::protocol::SessionInfo]) -> Vec<aether::visibility::HiddenRow> { Vec::new() }
     /// The folder of a radar row (`/new` without `@carpeta`). Blocking.
     fn session_folder(&self, _row: &str) -> Option<String> { None }
     /// When the open question expires (ms), if one is open (`/status`). Reads one slot.
@@ -383,6 +387,12 @@ impl Engine for aether::Aether {
     fn resolve_terminal(&self, reference: &str) -> Result<String, String> {
         aether::Aether::resolve_terminal(self, reference)
     }
+    fn show_terminal(&self, id: &str) -> Result<Option<crate::terminal::protocol::SessionInfo>, String> {
+        aether::Aether::show_terminal(self, id)
+    }
+    fn hidden_rows(&self, terminals: &[crate::terminal::protocol::SessionInfo]) -> Vec<aether::visibility::HiddenRow> {
+        aether::Aether::hidden_rows(self, terminals)
+    }
     fn session_folder(&self, row: &str) -> Option<String> {
         aether::Aether::session_folder(self, row)
     }
@@ -477,6 +487,8 @@ impl Engine for aether::Aether {
 pub(in crate::tui) enum Request {
     /// `/open <agente>`: show this host terminal (its exact id, without `t-`) in the terminal view. Nothing was written to it.
     OpenTerminal(String),
+    /// `/open` of a terminal the user had hidden, which that command just showed again.
+    OpenShown(Box<crate::terminal::protocol::SessionInfo>),
     /// Observe only the visible host screen of this exact terminal id.
     ObserveTerminal(String),
     OpenIntegratorPrompt(Box<crate::terminal::protocol::SessionInfo>),
@@ -779,34 +791,46 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// What the command selectors list that only the chat knows (`commands::choices::Data`): the state of each engine a
     /// key can be saved for, edits and plan mode, the roots, the MCP servers, the approved folders, the watched agents,
     /// the user's prompts, the hidden agents and, while no turn holds the database, the conversations. Read once, when a
-    /// selector opens (a key the user pressed), never while drawing. Never reads or returns a key: only whether an engine
-    /// is ready, as the provider picker says it.
-    pub(in crate::tui) fn choice_data(&self) -> commands::choices::Data {
-        let key_states = self.provider_state().map(|(caps, _)| caps.iter().map(|c| (c.engine, crate::tui::provider::state_word(c))).collect()).unwrap_or_default();
+    /// selector opens (a key the user pressed) or its popup is refreshed, never while drawing, and only what `command`
+    /// lists. Never reads or returns a key: only whether an engine is ready, as the provider picker says it.
+    pub(in crate::tui) fn choice_data(&self, command: &str) -> commands::choices::Data {
+        let of = |names: &[&str]| names.contains(&command);
+        let key_states = self.provider_state().filter(|_| of(&["key"])).map(|(caps, _)| caps.iter().map(|c| (c.engine, crate::tui::provider::state_word(c))).collect()).unwrap_or_default();
         let engine = self.engine.as_ref();
-        let conversations = engine.filter(|_| !self.busy()).and_then(|e| e.conversations().ok()).unwrap_or_default();
+        let conversations = engine.filter(|_| of(&["resume", "tree"]) && !self.busy()).and_then(|e| e.conversations().ok()).unwrap_or_default();
+        let messages = engine.filter(|_| of(&["fork"]) && !self.busy()).and_then(|e| e.fork_messages().ok()).unwrap_or_default();
         let now = crate::collector::now_ms();
-        let hidden = self.live_hidden().map(|h| {
-            let mut ids: Vec<String> = h.ids().into_iter().filter(|id| !id.starts_with("@aether-integrator-")).collect();
-            ids.sort();
-            ids
-        });
         commands::choices::Data {
             key_states,
+            messages: messages.into_iter().map(|turn| (turn.role, crate::tui::radar::clean(&turn.text, 120))).collect(),
+            synthesis: engine.and_then(|e| e.memory_synthesis()),
+            voice: self.voice_folder().filter(|_| of(&["voz"])).map(|dir| crate::voice::Settings::load(&dir)).map(|s| (s.mode, s.muted, s.conversation)),
+            motor: engine.filter(|_| of(&["computer"])).and_then(|e| e.live_memory()).and_then(|m| m.desktop_motor()),
             edits: self._backend.is_some().then(|| self.edits_mode()),
             plan: self._backend.is_some().then(|| self.plan_mode()),
-            vision: self._backend.as_ref().map(|b| b.assistant.image_reader_options()).unwrap_or_default(),
-            roots: engine.map(|e| e.live_roots()).unwrap_or_default(),
-            mcp: engine.and_then(|e| e.mcp_overview()).map(|o| o.servers.into_iter().map(|s| (s.name, s.enabled)).collect()).unwrap_or_default(),
-            folders: self._backend.as_ref().map(|b| b.assistant.launch_folders()).unwrap_or_default(),
+            vision: self._backend.as_ref().filter(|_| of(&["vision"])).map(|b| b.assistant.image_reader_options()).unwrap_or_default(),
+            roots: engine.filter(|_| of(&["roots"])).map(|e| e.live_roots()).unwrap_or_default(),
+            mcp: engine.filter(|_| of(&["mcp"])).and_then(|e| e.mcp_overview()).map(|o| o.servers.into_iter().map(|s| (s.name, s.enabled)).collect()).unwrap_or_default(),
+            folders: self._backend.as_ref().filter(|_| of(&["folders"])).map(|b| b.assistant.launch_folders()).unwrap_or_default(),
             watched: self.watch.choices(),
-            prompts: self.data_root().map(|root| crate::tui::prompts::listing(&root.join(crate::tui::prompts::PROMPTS), |_| false).names).unwrap_or_default(),
-            hidden: hidden.unwrap_or_default(),
+            prompts: self.data_root().filter(|_| of(&["prompt"])).map(|root| crate::tui::prompts::listing(&root.join(crate::tui::prompts::PROMPTS), |_| false).names).unwrap_or_default(),
             conversations: conversations.into_iter().map(|c| commands::choices::Conversation {
                 idle_ms: now.saturating_sub(c.updated_at), id: c.id, title: c.title, turns: c.turns, current: c.current,
             }).collect(),
             ..Default::default()
         }
+    }
+
+    /// The terminals of the host the user hid and did not delete, as last observed.
+    pub(in crate::tui) fn hidden_terminals(&self) -> Vec<crate::terminal::protocol::SessionInfo> {
+        let (Some(host), Some(hidden)) = (&self.host, self.live_hidden()) else { return Vec::new() };
+        host.every_session().into_iter().filter(|s| hidden.hid_terminal(s)).collect()
+    }
+
+    /// The agents the user hid or deleted, named (`Aether::hidden_rows`).
+    pub(in crate::tui) fn hidden_agents(&self) -> Vec<aether::visibility::HiddenRow> {
+        let terminals = self.host.as_ref().map(assistant::HostObservation::every_session).unwrap_or_default();
+        self.engine.as_ref().map_or_else(Vec::new, |engine| engine.hidden_rows(&terminals))
     }
 
     /// What AETHER sent an agent, for the help window (`h` on the radar): its handoff, else the task it typed.

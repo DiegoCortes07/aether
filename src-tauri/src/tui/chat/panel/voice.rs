@@ -61,7 +61,7 @@ impl Panel {
         self
     }
 
-    fn voice_folder(&self) -> Option<PathBuf> {
+    pub(super) fn voice_folder(&self) -> Option<PathBuf> {
         self.voice_dir.clone().or_else(voice::dir)
     }
 

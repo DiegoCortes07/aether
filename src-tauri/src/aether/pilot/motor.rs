@@ -21,6 +21,10 @@ const MOTORS: &[Motor] = &[
     Motor { alias: "neon", engine: "agy", model: "gemini-4-neon-high", effort: None, about: "tu plan de Antigravity, sin clave" },
     Motor { alias: "go", engine: "opencode", model: "opencode-go/deepseek-v4.1-flash", effort: None, about: "tu plan de OpenCode Go, sin clave; lento" },
 ];
+/// What `/computer motor` takes, for its selector: the alias, the engine, the model and what is said of it.
+pub(crate) fn motors() -> impl Iterator<Item = (&'static str, &'static str, &'static str, &'static str)> {
+    MOTORS.iter().map(|m| (m.alias, m.engine, m.model, m.about))
+}
 /// Whether the engine is a program of a subscription and not a direct API.
 fn plan(engine: &str) -> bool { matches!(engine, "agy" | "claude" | "openai" | "opencode") }
 const AUTO: &str = "auto";

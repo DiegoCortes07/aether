@@ -131,8 +131,8 @@ pub(crate) const COMMANDS: [Command; 80] = [
     Command { name: "autonomy", usage: "/autonomy [preset|set|stop] [--project <ruta>]", about: "estado y control de la autonomía; stop la apaga al instante", takes_args: true },
     Command { name: "budget", usage: "/budget [set|clear] <ámbito> [valor]", about: "consumo hoy y semana; set/clear fijan topes (global, project, mission)", takes_args: true },
     // After `budget`, so `/b` still completes to `/budget`.
-    Command { name: "benchmarks", usage: "/benchmarks [modelos|agentes|proveedores] [7d] [filtro]", about: "compara rapidez, coste, tokens y detalle de las respuestas (24h, 7d, 30d o todo)", takes_args: true },
-    Command { name: "computer", usage: "/computer [<tarea>|on|off|pausa|motor|connect|window]", about: "usa tu computador por ti: pídele algo; Esc dos veces lo detiene y /computer off lo cierra", takes_args: true },
+    Command { name: "benchmarks", usage: "/benchmarks [agentes|…] [7d] [filtro]", about: "compara rapidez, coste, tokens y detalle de las respuestas (24h, 7d, 30d o todo)", takes_args: true },
+    Command { name: "computer", usage: "/computer [<tarea>|on|off|pausa|motor|…]", about: "usa tu computador por ti: pídele algo; Esc dos veces lo detiene y /computer off lo cierra", takes_args: true },
     Command { name: "mcp", usage: "/mcp [enable|disable|restart <nombre>]", about: "servidores MCP: estado y herramientas; enable, disable o restart un servidor", takes_args: true },
     Command { name: "pipelines", usage: "/pipelines", about: "pipelines de misiones: grafo y estado de cada paso (solo lectura)", takes_args: false },
     Command { name: "planet", usage: "/planet [corazón|nombre]", about: "enciende o apaga el corazón o el nombre del planeta (se guarda)", takes_args: true },
@@ -218,13 +218,19 @@ pub(crate) struct CompletionContext {
     pub(crate) programs: Option<Vec<String>>,
     pub(crate) folders: Vec<String>,
     pub(crate) profiles: Vec<(String, bool)>,
+    /// What the selector of the command being typed lists from the running program (agents, missions, folders…).
+    pub(crate) data: choices::Data,
 }
 
 /// A value replaces only the argument being completed, never submits the line.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Value {
     pub(crate) insert: String,
     pub(crate) about: String,
+    /// What the row is called when it is not what it inserts: an agent by its name, a conversation by its title.
+    pub(crate) label: String,
+    /// Only the running program knows it: Enter runs what was typed until the user moves to a row.
+    pub(crate) live: bool,
 }
 
 /// What the popup shows for the line typed after the command prefix.
@@ -295,7 +301,7 @@ impl Preview {
         let start = line.len() - arg.trim_start().len();
         let typed = &line[start..];
         let mut values: Vec<Value> = Vec::new();
-        let mut add = |insert: String, about: String| values.push(Value { insert, about });
+        let mut add = |insert: String, about: String| values.push(Value { insert, about, ..Value::default() });
         match command.name {
             "theme" => for name in theme::theme_names() {
                 add(name.to_owned(), if name == theme::active_theme() { "tema activo" } else { "tema" }.to_owned());
@@ -357,10 +363,11 @@ impl Preview {
                 }
             }
             // Every other command with a selector suggests, after its word, what its selector lists at the level typed so
-            // far (`choices`): the same words, so the popup and the selector never disagree. What only the running
-            // program knows (agents, missions, roots…) is listed by the selector alone.
+            // far (`choices`): the same rows, so the popup and the selector never disagree. What only the running
+            // program knows (agents, missions, roots…) comes in `context.data`, and is found by its name too.
             _ => {
-                let data = choices::Data { programs: context.programs.clone(), profiles: context.profiles.clone(), ..Default::default() };
+                let own = choices::Data { programs: context.programs.clone(), profiles: context.profiles.clone(), ..Default::default() };
+                let data = choices::Data { programs: own.programs.clone(), profiles: own.profiles.clone(), ..context.data.clone() };
                 let done = if typed.ends_with(char::is_whitespace) { typed } else { typed.rsplit_once(char::is_whitespace).map_or("", |(done, _)| done) };
                 let level = format!("{} {}", command.name, done.trim());
                 let items = choices::choices(level.trim(), &data)?;
@@ -368,15 +375,24 @@ impl Preview {
                 if !typed.trim().is_empty() && items.iter().any(|c| c.line.get(command.name.len()..).is_some_and(|rest| rest.trim().eq_ignore_ascii_case(typed.trim()))) {
                     return None;
                 }
+                let always: Vec<String> = choices::choices(level.trim(), &own).unwrap_or_default().into_iter().map(|c| c.line).collect();
+                let last = super::radar::fold(typed[done.len()..].trim());
                 for choice in items {
-                    let rest = choice.line.get(command.name.len()..).unwrap_or_default().trim();
-                    if rest.is_empty() {
+                    // A row of another command («más ocultos» of `/open`) is the selector's alone.
+                    let Some(rest) = choice.line.strip_prefix(command.name).map(str::trim).filter(|rest| !rest.is_empty()) else { continue };
+                    let live = !always.contains(&choice.line);
+                    let label = if rest.contains(&choice.label) || !live { String::new() } else { choice.label.clone() };
+                    let facts = [&choice.about, &choice.more, &choice.code].into_iter().filter(|fact| !fact.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
+                    let named = live && (last.is_empty() || super::radar::fold(&format!("{} {facts}", choice.label)).split_whitespace().any(|word| word.starts_with(&last)));
+                    if !named && !rest.to_lowercase().starts_with(&typed.to_lowercase()) {
                         continue;
                     }
-                    let about = if choice.about.is_empty() { &choice.note } else { &choice.about };
-                    let about = if choice.then == choices::Then::Type { format!("{about} (escribe el resto)") } else { about.clone() };
-                    add(rest.to_owned(), about);
+                    let about = if facts.is_empty() || !live && choice.about.is_empty() { choice.note.clone() } else if live { facts } else { choice.about.clone() };
+                    let about = if choice.then == choices::Then::Type { format!("{about} (escribe el resto)") } else { about };
+                    values.push(Value { insert: rest.to_owned(), about, label, live });
                 }
+                if values.is_empty() { return None; }
+                return Some(Self::Arguments { command, cursor: choice.min(values.len() - 1), items: values, start });
             }
         }
         let typed = typed.to_lowercase();
@@ -452,7 +468,8 @@ fn items(preview: &Preview) -> Vec<Item> {
         // The built-ins, then the user's own commands (terminal-manager S14).
         Preview::List { items, own, .. } => items.iter().map(|c| Item::new(format!("/{}", c.name)).cell(c.about))
             .chain(own.iter().map(|name| Item::new(format!("/{}", clean(name))).cell(OWN_ABOUT))).collect(),
-        Preview::Arguments { items, .. } => items.iter().map(|value| Item::new(clean(&value.insert)).cell(value.about.as_str())).collect(),
+        Preview::Arguments { items, .. } => items.iter()
+            .map(|value| Item::new(clean(if value.label.is_empty() { &value.insert } else { &value.label })).cell(clean(&value.about))).collect(),
         Preview::Mentions { items, .. } => items.iter().map(|m| Item::new(format!("@{}", m.insert)).cell(m.about.as_str())).collect(),
         Preview::Usage(c) => vec![Item::new(c.usage).cell(c.about)],
         Preview::Models(c, names) => vec![Item::new(c.usage).cell(names.join(" · "))],

@@ -166,12 +166,12 @@ fn the_watch_off_selector_row_stops_watching_the_terminal_it_shows() {
     eventually(&mut r, "a first listing", |r| r.panel.host.as_ref().and_then(|h| h.latest_after(None)).is_some());
     r.run("watch build");
     r.run("watch t-a2");
-    let rows = crate::tui::commands::choices::choices("watch off", &r.panel.choice_data()).expect("/watch off lists the watched");
+    let rows = crate::tui::commands::choices::choices("watch off", &r.panel.choice_data("watch")).expect("/watch off lists the watched");
     let shown: Vec<(&str, &str)> = rows.iter().map(|c| (c.label.as_str(), c.line.as_str())).collect();
     assert_eq!(shown, [("t-a1 (codex · «build»)", "watch off t-a1"), ("t-a2 (codex · «review»)", "watch off t-a2")]);
     r.panel.run_command(&rows[1].line);
     assert_eq!(r.panel.note(), Some("Ya no vigilo t-a2 (codex · «review»)."));
-    let left = crate::tui::commands::choices::choices("watch off", &r.panel.choice_data()).unwrap();
+    let left = crate::tui::commands::choices::choices("watch off", &r.panel.choice_data("watch")).unwrap();
     assert_eq!(left.iter().map(|c| c.line.as_str()).collect::<Vec<_>>(), ["watch off t-a1"], "only the other one is still watched");
     assert!(r.writes().is_empty() && r.calls() == 0);
 }

@@ -504,11 +504,18 @@ fn hidden_text(value: &Value) -> (String, String) {
     if rows.is_empty() {
         return ("Agentes ocultos".into(), "No hay ningún agente oculto. d en el radar o /hide <agente> oculta uno.".into());
     }
-    let mut lines: Vec<String> = rows.iter().map(|row| format!("{} · {}", field(row, "sessionId"), if row["deleted"].as_bool() == Some(true) { "borrado" } else { "oculto" })).collect();
+    let mut lines: Vec<String> = rows.iter().map(|row| {
+        let deleted = row["deleted"].as_bool() == Some(true);
+        let state = match row["alive"].as_bool() { _ if deleted => "borrado", Some(true) => "oculto, sigue activo", Some(false) => "oculto, terminó", None => "oculto" };
+        let agent = Some(field(row, "agent")).filter(|a| !a.is_empty()).map(|a| crate::assistant::actions::launch::label(&a).to_owned());
+        let project = row["project"].as_str().map(base).filter(|p| !p.is_empty());
+        let reference = row["terminal"].as_str().map(|t| text(t, FIELD)).unwrap_or_else(|| field(row, "sessionId"));
+        agent.into_iter().chain(project).chain([state.to_owned(), reference]).collect::<Vec<_>>().join(" · ")
+    }).collect();
     if value["truncated"].as_bool() == Some(true) {
         lines.push("… la lista se recortó.".into());
     }
-    lines.push("/unhide <agente> vuelve a mostrar uno; lo que Radar guardó de uno borrado no se recupera.".into());
+    lines.push("/unhide abre la lista para volver a mostrar uno; lo que Radar guardó de uno borrado no se recupera.".into());
     (format!("Agentes ocultos ({})", value["total"].as_u64().unwrap_or(rows.len() as u64)), lines.join("\n"))
 }
 

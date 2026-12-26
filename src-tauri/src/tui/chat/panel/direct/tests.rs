@@ -373,7 +373,7 @@ fn mission_and_missions_are_two_commands_from_the_key_machine_to_the_panel() {
         }
         s.handle(key(KeyCode::Enter))
     };
-    let (Action::Command(mission), Action::Command(missions)) = (enter("/mission"), enter("/missions")) else { panic!("both are commands") };
+    let (Action::OpenChoice(mission), Action::Command(missions)) = (enter("/mission"), enter("/missions")) else { panic!("one lists the folders, the other the missions") };
     let mut r = rig();
     r.panel.run_command(&mission);
     assert_eq!(r.panel.note(), Some(usage_note("mission").as_str()), "/mission alone needs its repository and task");

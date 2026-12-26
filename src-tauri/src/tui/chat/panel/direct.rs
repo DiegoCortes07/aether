@@ -23,6 +23,10 @@ pub(super) fn run(engine: &dyn Engine, command: Direct, session: Option<String>,
     match &command {
         Direct::Open { agent } => {
             let id = engine.resolve_terminal(agent).map_err(|why| refusal(&why, name))?;
+            if let Some(shown) = engine.show_terminal(&id).map_err(|why| refusal(&why, name))? {
+                let note = format!("Abriendo la terminal t-{id}, que vuelve a estar en el radar.");
+                return Ok(Finished { note: Some(note), request: Some(Request::OpenShown(Box::new(shown))), ..Finished::default() });
+            }
             return Ok(Finished { note: Some(format!("Abriendo la terminal t-{id}.")), request: Some(Request::OpenTerminal(id)), ..Finished::default() });
         }
         Direct::Watch { agent } => {

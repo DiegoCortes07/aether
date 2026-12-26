@@ -139,6 +139,43 @@ fn real_mouse_routing_and_buffers_work_at_wide_breakpoint_and_narrow_sizes() {
     interface::set(Classic);
 }
 
+/// The popup of `/open` with the agents of the running program.
+fn with_agents(text: &str) -> State {
+    let agent = |word: &str, program: &str, name: &str| choices::AgentRow {
+        word: word.into(), program: program.into(), name: name.into(), project: "radar".into(), state: "trabajando".into(), alive: true, hosted: true, ..Default::default()
+    };
+    let mut state = input(text);
+    let data = choices::Data { agents: vec![agent("t-a1", "codex", ""), agent("t-b2", "claude", "Revisión")], ..Default::default() };
+    state.set_completion_context(CompletionContext { data, ..CompletionContext::default() });
+    state
+}
+
+#[test]
+fn an_agent_is_suggested_by_name_and_found_by_its_ref_its_name_or_its_project() {
+    let shown = visible(&with_agents("/open "));
+    assert!(shown.contains("Codex") && shown.contains("radar · trabajando · t-a1") && shown.contains("Revisión"), "{shown}");
+    for (typed, inserts) in [("t-b", vec!["t-b2"]), ("codex", vec!["t-a1"]), ("revision", vec!["t-b2"]), ("RAD", vec!["t-a1", "t-b2"])] {
+        let Some(Preview::Arguments { items, .. }) = with_agents(&format!("/open {typed}")).preview() else { panic!("{typed} suggests") };
+        assert_eq!(items.iter().map(|v| v.insert.as_str()).collect::<Vec<_>>(), inserts, "{typed}");
+    }
+}
+
+#[test]
+fn enter_runs_what_was_typed_until_the_user_goes_to_an_agent_and_tab_completes_it() {
+    let mut state = with_agents("/open codex");
+    assert_eq!(key(&mut state, KeyCode::Enter), Action::Command("open codex".into()), "the text form is as it was");
+    let mut state = with_agents("/open ");
+    assert_eq!(key(&mut state, KeyCode::Enter), Action::OpenChoice("open".into()), "nothing typed: the selector");
+    let mut state = with_agents("/open ");
+    key(&mut state, KeyCode::Down);
+    assert_eq!(key(&mut state, KeyCode::Enter), Action::Redraw);
+    assert_eq!(state.input, "/open t-b2 ");
+    assert_eq!(key(&mut state, KeyCode::Enter), Action::Command("open t-b2 ".into()));
+    let mut state = with_agents("/open codex");
+    assert_eq!(key(&mut state, KeyCode::Tab), Action::Redraw);
+    assert_eq!(state.input, "/open t-a1 ");
+}
+
 #[test]
 fn known_folder_with_spaces_completes_as_the_existing_parser_accepts_it() {
     let mut state = input("/new codex @\"C:/mi pro");

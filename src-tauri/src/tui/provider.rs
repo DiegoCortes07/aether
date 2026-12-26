@@ -999,7 +999,7 @@ impl Picker {
         let rows = level.items.iter().map(|c| ModelRow {
             icon: (!c.brand.is_empty()).then(|| select::brand(&c.brand)),
             // The state of an engine looks as it does among the providers.
-            cells: vec![if c.state { state_inks(&c.about) } else { quiet(c.about.clone()) }, quiet(c.more.clone())],
+            cells: vec![if c.state { state_inks(&c.about) } else { quiet(c.about.clone()) }, quiet(c.more.clone()), quiet(c.code.clone())],
             path: c.path,
             then: c.then.mark(),
             note: c.note.clone(),

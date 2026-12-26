@@ -41,7 +41,9 @@ AETHER dispone de estas herramientas de visibilidad; se pueden pedir por su nomb
 
 El nombre aceptado puede ser un ID de sesión que aparezca en el árbol/listado o una terminal alojada que esté enlazada a una sesión. AETHER resuelve el objetivo contra las sesiones observadas, registros y terminales existentes; si el nombre es desconocido o ambiguo, no debe adivinarse. Una terminal sin sesión de agente vinculada aún se puede detener desde la vista de terminales, pero no hay una identidad de agente que ocultar.
 
-Un identificador oculto deja de aparecer en listados generales. Las operaciones de lectura que nombran el ID exacto pueden seguir describiendo esa sesión e indicarán que está oculta; sirve para investigar el caso sin volver a colocarla en la vista general. `hidden_agents` permite localizarla para mostrarla de nuevo.
+Un identificador oculto deja de aparecer en listados generales. Las operaciones de lectura que nombran el ID exacto pueden seguir describiendo esa sesión e indicarán que está oculta; sirve para investigar el caso sin volver a colocarla en la vista general. `hidden_agents` permite localizarla para mostrarla de nuevo: dice el agente, el proyecto y, si la tiene, su terminal y si sigue activa. De una sesión eliminada solo queda su identificador.
+
+En la terminal, `/open` y `/unhide` abren la lista de los agentes ocultos. Mostrar una terminal retira todas las marcas que la ocultan: la suya y la de su sesión. `/open` solo devuelve al radar lo que estaba oculto; lo eliminado se recupera con `/unhide`, sin los datos que se borraron.
 
 ## Qué se conserva y qué no
 

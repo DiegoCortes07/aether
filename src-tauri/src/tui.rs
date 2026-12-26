@@ -535,13 +535,7 @@ impl Board {
                 // The worker filtered this listing when it took it. A hide or /clear may have happened since then;
                 // do not let a queued pre-hide listing reinsert a row the user just removed.
                 if let Some(hidden) = panel.and_then(Panel::live_hidden) {
-                    let ids = hidden.ids();
-                    if !ids.is_empty() {
-                        sessions.retain(|s| !ids.contains(&s.id) && !ids.contains(&format!("t-{}", s.id))
-                            && !s.linked_session_id.as_ref().is_some_and(|id| ids.contains(id))
-                            && !s.agents.iter().rev().find(|a| a.running()).or_else(|| s.agents.last())
-                                .and_then(|a| a.session_id.as_ref()).is_some_and(|id| ids.contains(id)));
-                    }
+                    sessions.retain(|s| !hidden.flags_terminal(s));
                 }
                 let changed = self.sync_hosted(sessions, now);
                 self.host_seen = Some(at);
@@ -1718,6 +1712,13 @@ where
                 }
                 changed = true;
             }
+            // It was hidden until this very command: the radar lists it from the next host listing on.
+            chat::Request::OpenShown(target) => {
+                open_pane(terminal, &target, attached, leaving, host)?;
+                *selection = None;
+                state.focus = Focus::Navigation;
+                changed = true;
+            }
             chat::Request::ObserveTerminal(id) => {
                 board.sync_missions(Some(&*panel), crate::collector::now_ms());
                 let target = board.host_current.then(|| board.hosted.iter().find(|session| session.id == id)).flatten();
@@ -1887,18 +1888,25 @@ const CLEAR_COMMAND: &str = "clear";
 const OWN_COMMANDS_EVERY: Duration = Duration::from_secs(1);
 
 /// The user's own commands for the `/` preview (terminal-manager S14), read from the chat's data root while a command
-/// line is typed, at most once every `OWN_COMMANDS_EVERY` (`read` is when they were last read).
-fn sync_own_commands(state: &mut State, panel: Option<&Panel>, read: &mut Option<std::time::Instant>, board: &Board) {
-    if !state.wants_own_commands() || read.is_some_and(|at| at.elapsed() < OWN_COMMANDS_EVERY) {
+/// line is typed, at most once every `OWN_COMMANDS_EVERY` (`read` is when they were last read, and for which command its
+/// values were: another one reads its own at once).
+fn sync_own_commands(state: &mut State, panel: Option<&Panel>, read: &mut Option<(std::time::Instant, String)>, board: &Board) {
+    if !state.wants_own_commands() {
         return;
     }
-    *read = Some(std::time::Instant::now());
+    let command = state.argument_of().unwrap_or_default();
+    if read.as_ref().is_some_and(|(at, of)| at.elapsed() < OWN_COMMANDS_EVERY && *of == command) {
+        return;
+    }
+    let data = if commands::choices::has_selector(&command) { choice_data(board, panel, &command) } else { Default::default() };
+    *read = Some((std::time::Instant::now(), command));
     state.set_own_commands(panel.map(Panel::own_commands).unwrap_or_default());
     state.set_completion_context(commands::CompletionContext {
         programs: Some(board.startable_programs().into_iter().map(|p| p.id).collect()),
         folders: board.new_folders().into_iter().map(|f| f.path).collect(),
         profiles: crate::terminal::gentle_profiles::list(&|key| std::env::var(key).ok())
             .into_iter().map(|p| (p.name, p.active)).collect(),
+        data,
     });
 }
 
@@ -2341,7 +2349,7 @@ where
     // When the HUD and the radar were last brought up to date: an attached pane makes the loop wake more often than that.
     let mut last_tick = std::time::Instant::now();
     // When the user's own commands were last read for the `/` preview (terminal-manager S14).
-    let mut own_read: Option<std::time::Instant> = None;
+    let mut own_read: Option<(std::time::Instant, String)> = None;
     // An isolated view of the selected code snapshot. Nothing typed here enters the chat.
     let code_reader = std::cell::RefCell::new(None::<chat::code_view::Viewer>);
     // The file picker of «+ Adjuntar», while it is open.
@@ -3323,7 +3331,7 @@ where
         }
         // The command selectors: opening one, and Enter on one of its rows, become what the row's line typed is, so what
         // follows answers them as it answers the text form.
-        let action = choice_action(action, &mut picker, &mut state, panel.as_ref(), &board, &mut selector);
+        let action = choice_action(action, &mut picker, &mut state, panel.as_mut(), &board, &mut selector);
         // `d` and the typed forms use the visibility commands, whose results enter the board through the mirror.
         // `D` and `/clear` already apply their changes to the board directly via `drop_hidden`.
         let visibility_action = matches!(&action, Action::Manage(keys::Manage::Remove))
@@ -3699,21 +3707,74 @@ struct Selector {
     theme_before: Option<&'static str>,
 }
 
-/// The lists of the command selectors: what the chat knows (`Panel::choice_data`) and what the radar holds (its hosted
-/// agents, their missions, the folders `n` offers, the programs it starts). Read once, as a selector opens.
-fn choice_data(board: &Board, panel: Option<&Panel>) -> commands::choices::Data {
-    let mut data = panel.map(Panel::choice_data).unwrap_or_default();
-    data.agents = board
-        .hosted
-        .iter()
-        .map(|s| {
-            let (program, folder) = radar::host_agent(s);
-            let name = board.aliases.get(&s.id).cloned().unwrap_or_else(|| program.to_owned());
-            let place = std::path::Path::new(folder).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-            let said = [name, place, if s.alive { String::new() } else { "terminó".to_owned() }].into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" · ");
-            (format!("t-{}", s.id), said)
-        })
-        .collect();
+/// The last folder of `path`, on one line.
+fn folder_name(path: &str) -> String {
+    let name = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default();
+    radar::clean(name, 40)
+}
+
+/// A terminal of the host as the agent commands list it: what the radar says of it, or that it is hidden.
+fn agent_row(board: &Board, s: &crate::terminal::protocol::SessionInfo, hidden: bool) -> commands::choices::AgentRow {
+    let (program, folder) = radar::host_agent(s);
+    let id = radar::host_row_id(s);
+    let state = board.rows.iter().find(|r| r.id == id).map(|r| r.state).filter(|_| !hidden);
+    let said = match state {
+        _ if !s.alive => "terminó",
+        Some(state) if !state.starts_with("host-") => radar::state_word(state),
+        _ => "activo",
+    };
+    commands::choices::AgentRow {
+        word: format!("t-{}", s.id),
+        program: program.to_owned(),
+        name: board.aliases.get(&s.id).map(|name| radar::clean(name, settings::ALIAS_CHARS)).unwrap_or_default(),
+        project: folder_name(folder),
+        title: radar::clean(&s.title, 120),
+        state: if hidden { format!("oculto · {said}") } else { said.to_owned() },
+        alive: s.alive,
+        waiting: s.alive && state == Some("waiting-permission"),
+        hidden,
+        deleted: false,
+        hosted: true,
+    }
+}
+
+/// What `/unhide` lists: every agent the user hid or deleted, with when.
+fn hidden_rows(board: &Board, panel: &Panel) -> Vec<commands::choices::AgentRow> {
+    let now = crate::collector::now_ms();
+    panel.hidden_agents().into_iter().map(|h| commands::choices::AgentRow {
+        name: h.terminal.as_ref().and_then(|id| board.aliases.get(id)).map(|name| radar::clean(name, settings::ALIAS_CHARS)).unwrap_or_default(),
+        project: h.project.as_deref().map(folder_name).unwrap_or_default(),
+        title: radar::clean(&h.title, 120),
+        state: format!("{} {}{}", if h.deleted { "borrado" } else { "oculto" }, commands::choices::ago(now.saturating_sub(h.hidden_at)), if h.alive { " · sigue activo" } else { "" }),
+        alive: h.alive,
+        waiting: false,
+        hidden: true,
+        deleted: h.deleted,
+        hosted: h.terminal.is_some(),
+        word: h.terminal.map_or(h.session, |id| format!("t-{id}")),
+        program: h.agent,
+    }).collect()
+}
+
+/// The lists of the selector of `command`: what the chat knows (`Panel::choice_data`) and what the radar holds (its
+/// hosted agents and the hidden ones, their missions, the folders `n` offers, the programs it starts). Read once, as a
+/// selector opens, and at most every `OWN_COMMANDS_EVERY` while its line is typed.
+fn choice_data(board: &Board, panel: Option<&Panel>, command: &str) -> commands::choices::Data {
+    let mut data = panel.map(|p| p.choice_data(command)).unwrap_or_default();
+    if commands::choices::takes_agent(command) {
+        data.agents = board.hosted.iter().map(|s| agent_row(board, s, false)).collect();
+        let gone = panel.map(Panel::hidden_terminals).unwrap_or_default();
+        data.agents.extend(gone.iter().filter(|s| !board.hosted.iter().any(|h| h.id == s.id)).map(|s| agent_row(board, s, true)));
+    }
+    if command == "unhide" || commands::choices::takes_agent(command) {
+        data.hidden = panel.map(|p| hidden_rows(board, p)).unwrap_or_default();
+    }
+    if command == "compare" {
+        data.comparisons = board.mission_comparisons.iter().filter_map(|pair| {
+            let brief = pair.ids.iter().find_map(|id| board.mission_briefs.iter().find(|b| b.id == *id))?;
+            Some((brief.id.clone(), commands::clip(&brief.objective, 60), pair.models.join(" / ")))
+        }).collect();
+    }
     data.missions = board.mission_briefs.iter().map(|m| (m.slug.clone(), commands::clip(&m.objective, 60))).collect();
     data.projects = board.new_folders().into_iter().map(|f| f.path).collect();
     data.programs = Some(board.startable_programs().into_iter().map(|p| p.id).collect());
@@ -3722,16 +3783,16 @@ fn choice_data(board: &Board, panel: Option<&Panel>) -> commands::choices::Data 
 }
 
 /// The command selectors in the loop, before anything answers the action: a bare `/theme`, `/key`, `/roots`… opens its
-/// selector (or, with nothing to list, goes on as the bare command it always was); Enter on a row becomes what the row's
+/// selector (or, with nothing to list, says why, else goes on as the bare command it always was); Enter on a row becomes what the row's
 /// line typed is (`State::run_choice`), opens its next choices, or is put in the input to finish; Esc on the theme
 /// selector (or quitting with it open) goes back to the theme in use. `/key` where no key can be stored is refused before anything is listed.
-fn choice_action(action: Action, picker: &mut Picker, state: &mut State, panel: Option<&Panel>, board: &Board, selector: &mut Selector) -> Action {
+fn choice_action(action: Action, picker: &mut Picker, state: &mut State, panel: Option<&mut Panel>, board: &Board, selector: &mut Selector) -> Action {
     match action {
         Action::OpenChoice(word) => {
-            if word == commands::KEY && !panel.is_some_and(Panel::can_set_key) {
+            if word == commands::KEY && !panel.as_deref().is_some_and(Panel::can_set_key) {
                 return Action::SecretStart;
             }
-            selector.data = choice_data(board, panel);
+            selector.data = choice_data(board, panel.as_deref(), &word);
             match commands::choices::choices(&word, &selector.data).filter(|items| !items.is_empty()) {
                 Some(items) => {
                     *picker = Picker::for_choices(&word, commands::choices::title(&word), items);
@@ -3739,7 +3800,13 @@ fn choice_action(action: Action, picker: &mut Picker, state: &mut State, panel: 
                     selector.theme_before = (word == "theme").then(theme::active_theme);
                     Action::Redraw
                 }
-                None => Action::Command(word),
+                None => match (commands::choices::nothing(&word, &selector.data), panel) {
+                    (Some(why), Some(panel)) => {
+                        panel.tell(why);
+                        Action::Redraw
+                    }
+                    _ => Action::Command(word),
+                },
             }
         }
         Action::ModalChoose if picker.choice_command().is_some() => {

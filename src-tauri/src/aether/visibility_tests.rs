@@ -155,6 +155,59 @@ fn hidden_agents_lists_what_is_hidden_and_deleted_with_when() {
 }
 
 #[test]
+fn what_is_hidden_is_named_by_its_terminal_its_events_or_its_record_and_what_runs_goes_first() {
+    let r = rig();
+    r.session("s-seen", "C:/work/visto");
+    r.memory.observe(&{ let mut e = AgentEvent::new(Agent::Codex, "s-old", 500, Kind::SessionStart); e.project = Some("C:/work/viejo".into()); e });
+    r.memory.observe(&AgentEvent::new(Agent::Codex, "s-old", 501, Kind::SessionEnd));
+    let list = vec![terminal("h1", Some("s-link"), true), terminal("h2", None, false)];
+    *r.host.sessions.lock().unwrap() = list.clone();
+    for (id, at) in [("s-link", 10), ("t-h1", 11), ("t-h2", 20), ("s-seen", 30), ("s-old", 40), ("s-nobody", 50)] { r.memory.hide_agent(id, at).unwrap(); }
+    r.memory.delete_agent("s-gone", 60).unwrap();
+    let rows = r.aether.hidden_rows(&list);
+    let said: Vec<_> = rows.iter().map(|h| (h.session.as_str(), h.terminal.as_deref(), h.agent.as_str(), h.project.as_deref(), h.hidden_at, h.deleted, h.alive)).collect();
+    assert_eq!(said.len(), 6, "one row per agent, whatever flags it: {said:?}");
+    assert_eq!((said[0].1, said[0].2, said[0].3, said[0].4, said[0].6), (Some("h1"), "claude", Some("C:\\work\\proj"), 11, true));
+    assert_eq!(said[1], ("s-old", None, "codex", Some("c:/work/viejo"), 40, false, false), "only its record knows it");
+    assert_eq!(said[2], ("s-seen", None, "claude", Some("C:/work/visto"), 30, false, false));
+    assert_eq!((said[3].1, said[3].6), (Some("h2"), false));
+    assert_eq!(said[4], ("s-nobody", None, "", None, 50, false, false), "nothing names it: it is still listed");
+    assert_eq!(said[5], ("s-gone", None, "", None, 60, true, false), "a deleted one says nothing but its id");
+    let v: serde_json::Value = serde_json::from_str(&r.text("hidden_agents", serde_json::json!({}))).unwrap();
+    assert_eq!((v["total"].as_u64(), v["rows"][0]["terminal"].as_str(), v["rows"][0]["alive"].as_bool()), (Some(6), Some("t-h1"), Some(true)), "{v}");
+    assert_eq!((v["rows"][2]["agent"].as_str(), v["rows"][2]["project"].as_str()), (Some("claude"), Some("C:/work/visto")), "{v}");
+    assert!(v["rows"][4].get("agent").is_none(), "{v}");
+}
+
+#[test]
+fn unhiding_a_terminal_takes_back_every_flag_that_hides_it() {
+    for named in ["t-h1", "s-link"] {
+        let r = rig();
+        *r.host.sessions.lock().unwrap() = vec![terminal("h1", Some("s-link"), true)];
+        for id in ["t-h1", "s-link", "s-other"] { r.memory.hide_agent(id, 5).unwrap(); }
+        let said = r.text("unhide_agent", serde_json::json!({ "session": named }));
+        assert!(said.starts_with("Volví a mostrar") && !said.contains("actividad reciente"), "{said}");
+        assert!(!r.memory.is_agent_hidden("t-h1") && !r.memory.is_agent_hidden("s-link"), "{named}");
+        assert!(r.memory.is_agent_hidden("s-other"), "nothing else comes back");
+    }
+}
+
+#[test]
+fn opening_a_hidden_terminal_shows_it_again_and_a_visible_or_deleted_one_changes_nothing() {
+    let r = rig();
+    *r.host.sessions.lock().unwrap() = vec![terminal("h1", Some("s-link"), true), terminal("h2", None, true), terminal("h3", None, true)];
+    for id in ["t-h1", "s-link"] { r.memory.hide_agent(id, 5).unwrap(); }
+    r.memory.delete_agent("t-h3", 6).unwrap();
+    assert_eq!(r.aether.show_terminal("h1").unwrap().map(|s| s.id), Some("h1".to_owned()));
+    assert!(!r.memory.is_agent_hidden("t-h1") && !r.memory.is_agent_hidden("s-link"));
+    assert_eq!(r.audit("aether_unhide_agent"), vec!["auto_ok", "auto_ok"], "audited as /unhide is");
+    assert!(r.aether.show_terminal("h2").unwrap().is_none(), "it was not hidden");
+    assert!(r.aether.show_terminal("h3").unwrap().is_none() && r.memory.is_agent_hidden("t-h3"), "a deleted one stays deleted");
+    assert!(r.aether.show_terminal("h9").unwrap().is_none());
+    assert!(r.killed().is_empty(), "nothing was written to the host");
+}
+
+#[test]
 fn unhide_agent_shows_it_again_and_refuses_what_was_not_hidden() {
     let r = rig();
     r.session("s1", "uno");
