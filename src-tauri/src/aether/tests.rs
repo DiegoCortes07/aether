@@ -2270,6 +2270,7 @@ fn latest_project_report_keeps_the_full_catalog_and_allows_the_model_to_choose_i
     }
     assert!(!prompts[0].contains("[0.1] already read"), "the agent report is not predetermined");
     assert!(prompts[0].contains("¿Qué hizo el último agente de este proyecto?"));
+    assert!(prompts[0].contains("recorded write"), "a workspace diff cannot establish who made it");
     assert!(r.host.log.lock().unwrap().is_empty() && r.aether.question_expires().is_none());
 }
 
@@ -7353,6 +7354,18 @@ fn the_reads_a_question_names_run_before_the_first_step_and_the_answer_lists_the
 }
 
 #[test]
+fn a_detailed_agent_question_asks_for_activity_evidence_not_an_implementation_tour() {
+    let r = rig(&[r#"{"say":"Solo consta el inicio."}"#], none());
+    let question = "¿Qué hizo en detalle el último agente de Bruma, qué archivo modificó, qué probó y cuánto tardó?";
+    assert_eq!(r.aether.say(question).unwrap().reply, "Solo consta el inicio.");
+    let prompts = r.prompts();
+    assert!(prompts[0].contains(question) && prompts[0].contains(r#""tool":"session_read""#));
+    assert!(prompts[0].contains("event times") && prompts[0].contains("exit code"));
+    assert!(!prompts[0].contains(DEPTH_NOTE), "an agent's activity is not a code walkthrough");
+    assert!(r.host.log.lock().unwrap().is_empty() && r.aether.question_expires().is_none());
+}
+
+#[test]
 fn a_question_about_an_active_agent_lets_the_model_investigate_instead_of_closing_after_seeds() {
     let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([
         r#"{"calls":[{"tool":"agent_tree","args":{"limit":6}}]}"#.to_owned(),
@@ -7365,6 +7378,7 @@ fn a_question_about_an_active_agent_lets_the_model_investigate_instead_of_closin
     let prompts = r.prompts();
     assert!(prompts[0].contains(r#""tool":"session_read""#) && !prompts[0].contains("These are all the tool steps you get"));
     assert!(!prompts[0].contains("[0.1] already read"));
+    assert!(prompts[0].contains("exit code 0 or explicit passing output"), "tool success is not a passing test result");
     assert_eq!(prompts.len(), 2);
     assert!(prompts[1].contains("[1.1] agent_tree ->"));
     assert!(reply.starts_with("El agente tiene una auditoría asignada."), "{reply}");

@@ -1788,19 +1788,31 @@ const EDIT_NAMES: &str = "{\"tool\":\"edit_file\",\"args\":{}}\n{\"tool\":\"run_
 const PLAIN_NOTE: &str = "\n[Only what the user needs: not how you looked, gaps, a clean tree, other projects nor AETHER:TASK_DONE.]\n";
 /// The same for an everyday question, which also has a length.
 const BRIEF_NOTE: &str = "\n[Choose tools as needed. Greetings or thanks: one short line, no tools. Otherwise 1–2 sentences, no extras or AETHER:TASK_DONE.]\n";
-const PROJECT_NOTE: &str = "\n[Choose project tools to verify the answer. Batch independent reads, e.g. search and read relevant files together; follow pages as needed. Give just the purpose or role in 1–2 short sentences. Distinguish documented intent from verified behavior. No unsolicited audit, Git status or next steps.]\n";
-const SESSION_NOTE: &str = "\n[For a simple question, answer in 1–2 sentences (under 45 words). Use the latest relevant record; inspect missing details with parallel session and workspace tools. Stop once answered. No audit or retries on unavailable sources. A report isn't proof; Git diff alone can't identify an author. A short tag is an ID suffix, not a title. Expand when asked for details.]\n";
+const PROJECT_NOTE: &str = "\n[Simple purpose or role question, not an audit. Pick the most relevant tools; batch independent reads in the first step. Follow references or pages if needed. Answer in one short sentence, usually under 35 words. If the implementation differs from the docs, briefly distinguish them. No walkthrough.]\n";
+const SESSION_NOTE: &str = "\n[Use session evidence: agent_status, captured activity and event times. Batch missing reads; don't retry unavailable sources. Attribute reports. Only credit edits backed by a recorded write by that agent: a workspace diff NEVER proves authorship. Tool 'ok' is NOT a passing test: require exit code 0 or explicit passing output. ID suffixes are not titles. Keep simple answers under 45 words, expand when asked.]\n";
 
 /// Words of a request whose answer needs room.
 const NEEDS_ROOM: [&str; 24] = ["expl", "detall", "resum", "inform", "report", "compar", "revis", "anali", "audit", "plan", "lista", "tabla", "document",
     "por que", "porque", "que hizo", "que hicieron", "a fondo", "paso a paso", "diferencia", "propon", "redact", "escrib", "investiga"];
 
-/// `BRIEF_NOTE` for a short request that asks for nothing long; `PLAIN_NOTE` otherwise.
+fn mentions_session(question: &str) -> bool {
+    question.contains("sesion") || question.contains("session") || question.contains("agent")
+}
+
+/// A detailed activity report needs the timeline, not the instructions for
+/// explaining a code mechanism. This changes guidance only, never tool access.
+fn activity_report(question: &str) -> bool {
+    question.contains("que pruebas ejecuto") || (mentions_session(question)
+        && ["que hizo ", "que hicieron ", "que modifico", "que cambio ", "que esta haciendo ",
+            "cuanto tardo", "what did ", "how long did "].iter().any(|phrase| question.contains(phrase)))
+}
+
+/// Short, turn-specific guidance alongside the question.
 fn brief_note(user: &str) -> &'static str {
     let request = context::work_state::fold(user);
     if user.chars().count() > 160 { return PLAIN_NOTE; }
     let question = request.trim().trim_start_matches('¿');
-    if question.contains("sesion") || question.contains("session") || question.contains("agent") || question.starts_with("que hizo ") {
+    if mentions_session(question) || question.starts_with("que hizo ") || question.contains("que pruebas ejecuto") {
         return SESSION_NOTE;
     }
     if NEEDS_ROOM.iter().any(|word| request.contains(word)) { return PLAIN_NOTE; }
@@ -3574,7 +3586,7 @@ impl Aether {
         let reading_turn = delegation_only.is_none() && user.contains('?');
         // «¿Cómo funciona X?» / «explícame en detalle»: the user asked for the mechanism itself, so the turn reads its code
         // instead of stopping at the documents (S6: quick budgets made such answers shorter than the baseline's).
-        let deep = reading_turn && prefetch::asks_how(user);
+        let deep = reading_turn && prefetch::asks_how(user) && !activity_report(&context::work_state::fold(user));
         let mut acted = false;
         let mut synthesis_only = false;
         let mut brake_warned = false;
