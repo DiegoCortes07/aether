@@ -66,6 +66,17 @@ pub(super) fn hit(area: Rect, offered: &[Choice], at: Position) -> Option<Choice
     actions(area, offered).into_iter().find(|(button, _, _)| button.contains(at)).map(|(_, _, choice)| choice)
 }
 
+/// A pointer action uses the same handlers as an explicit pick without pinning its reply.
+pub(super) fn click(area: Rect, at: Position, mut passage: Option<&mut selection::Selection>, panel: &mut Panel, state: &mut State) -> bool {
+    if !free(state) { return false; }
+    let choices = offered(passage.as_deref_mut(), panel);
+    let Some(choice) = hit(area, &choices, at) else { return false };
+    let temporary = passage.is_none() && panel.choose_hovered();
+    let handled = apply(choice, passage, panel, state);
+    if temporary { panel.unpick(); }
+    handled
+}
+
 /// What is offered now: for the passage dragged over an answer, else for the message chosen.
 pub(super) fn offered(selected: Option<&mut selection::Selection>, panel: &Panel) -> Vec<Choice> {
     if selected.is_some_and(|selected| panel.selected_response(selected).is_some()) { return PASSAGE.to_vec(); }

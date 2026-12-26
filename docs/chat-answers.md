@@ -1,6 +1,6 @@
 # Chat answer presentation
 
-Hover a completed reply or select it with Alt+M to copy, quote or regenerate it. Expand folded sections with **Ampliar** and inspect available sources via **Fuentes y detalles**. Alt+↑ and Alt+↓ move between questions.
+Hover a completed reply to copy, quote or regenerate it. Hover actions are temporary: you can open one reply's sources and move straight to another reply. To keep a message selected, click the message itself or use Alt+M. Expand folded sections with **Ampliar** and inspect available sources via **Fuentes y detalles**. Alt+↑ and Alt+↓ move between questions.
 
 AETHER should choose a useful presentation for each answer rather than defaulting to a wall of prose. Keep ordinary facts brief; use a compact comparison table for comparable options, a small labeled text chart for a real measured trend, or an arrow flow for a process. For multiple agents, favor compact `Agent · Task · Status` rows and include a concrete next action when the evidence supports one.
 

@@ -2391,10 +2391,20 @@ fn dependable_quoted_instruction_and_later_launch_keep_the_inline_route() {
 
 #[test]
 fn delegation_preserves_approved_visuals_when_the_last_turn_only_refines_the_proposal() {
-    let r = rig();
+    let r = rig_with_temp_handoffs();
     r.aether.bind_conversation("design");
-    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
-    let design = "Diseño: Obsidian 90 % + Nebula 10 %. Fondo #0D0F14, Aether #B4A0FF.\n✦ Aether ▁▂▄▆▄▂▁ Revisando los cambios…\n┌─────────────────────────────────┐\n│ Codex · Refactorización · Activo │\n└─────────────────────────────────┘\nAl pasar el cursor: copiar, repetir, ampliar y consultar fuentes.";
+    let design = concat!(
+        "Diseño: Obsidian 90 % sobrio + Nebula 10 % espacial.\n",
+        "Fondo #0D0F14, superficies #151820, texto #E6E8EF, secundario #858B9C, ",
+        "Aether #B4A0FF, éxito #75C9A3, aviso #E5B567, error #F08080.\n",
+        "✦ Aether ▁▂▄▆▄▂▁ Revisando los cambios…\n",
+        "┌────────────────────────────────────┐\n",
+        "│ Codex    Refactorización    Activo │\n",
+        "│ Claude   Diseño             Espera │\n",
+        "│ Gemini   Pruebas            Activo │\n",
+        "└────────────────────────────────────┘\n",
+        "Al pasar el cursor: copiar, repetir, ampliar y consultar fuentes."
+    );
     let proposal = "Propuesta: aplicar ese diseño con marcas laterales para saltar entre preguntas.";
     let correction = "Mantén la estrella de cuatro puntas, negrita blanca sin dorado.";
     for (i, (role, text)) in [
@@ -2408,15 +2418,30 @@ fn delegation_preserves_approved_visuals_when_the_last_turn_only_refines_the_pro
     let current = "no solo eso, si no en sus respuestas del dia a dia, que intente siempre buscar la mejor manera de desplegar la informacion, no solo texto!";
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "Rediseñar el chat", "slug": "redesign"}))]);
     let reply = r.aether.say(current).unwrap().reply;
-    let events = r.events.lock().unwrap();
-    let document = events.iter().find_map(|event| match event {
-        AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| &p.text),
-        _ => None,
-    }).unwrap_or_else(|| panic!("expected the handoff preview: {reply}"));
-    assert!(document.contains(design) && document.contains(proposal) && document.contains(correction), "{document}");
-    assert!(document.split_once("## user_request").unwrap().1.contains(current));
-    assert!(!document.contains("TAREA-ANTERIOR") && !document.contains("OTRO-CHAT"));
+    let assert_design = |document: &str| {
+        let context = document.split_once("## context\n").unwrap().1.split_once("## constraints\n").unwrap().0;
+        assert!(context.contains(design) && context.contains(proposal) && context.contains(correction), "{document}");
+        assert!(context.find(proposal).unwrap() < context.find(correction).unwrap());
+        assert!(document.split_once("## user_request").unwrap().1.contains(current));
+        assert!(!document.contains("TAREA-ANTERIOR") && !document.contains("OTRO-CHAT"));
+    };
+    {
+        let events = r.events.lock().unwrap();
+        let preview = events.iter().find_map(|event| match event {
+            AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| &p.text),
+            _ => None,
+        }).unwrap_or_else(|| panic!("expected the handoff preview: {reply}"));
+        assert_design(preview);
+    }
     assert!(r.host.spawned.lock().unwrap().is_empty() && r.memory.mission_briefs().is_empty());
+    assert!(!r.t.root.join(".handoffs").exists());
+
+    // Approving the design is not launch consent. Inspect the file sent to the mock agent
+    // only after a separate confirmation, not just the preview shown in the chat.
+    let approved = r.aether.say("sí").unwrap().reply;
+    assert!(approved.starts_with("Hecho."), "{approved}");
+    assert_design(&read_delivered_handoff(&r));
+    assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -2502,13 +2527,16 @@ fn universal_history_exclusions_do_not_attach_the_chat_to_a_mission() {
         "No adjuntes nada de mis últimos dos mensajes. Crea una misión para revisar README.md.",
         "Crea una misión para revisar README.md. No le pases\nmis últimos dos mensajes.",
         "Crea una misión para revisar README.md con todo el historial excepto mi mensaje anterior.",
+        "Añade la revisión de README.md, pero no adjuntes el historial.",
+        "Añade la revisión de README.md. No le pases\nmis últimos dos mensajes.",
     ] {
         let r = rig();
         r.aether.bind_conversation("exclude");
         *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
         for (i, (role, text)) in [
-            ("user", "BORRADOR-ANTERIOR"), ("aether", "RESPUESTA-ANTERIOR"),
-            ("user", "CORRECCION-ANTERIOR"), ("aether", "RESPUESTA-FINAL"),
+            // Even when the conversation would qualify for an implicit approved exchange.
+            ("user", "BORRADOR-ANTERIOR"), ("aether", "Propuesta: RESPUESTA-ANTERIOR"),
+            ("user", "Sí, CORRECCION-ANTERIOR"), ("aether", "RESPUESTA-FINAL"),
         ].iter().enumerate() {
             r.memory.conversation_add_turn("exclude", role, text, 1 + i as u64).unwrap();
         }
