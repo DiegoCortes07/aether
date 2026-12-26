@@ -1335,8 +1335,7 @@ fn the_figure_stays_the_large_one_once_there_is_a_message_and_the_conversation_s
                 assert_eq!(rows[usize::from(y - inner.y)][usize::from(x - inner.x)], sky[(x, y)], "{w}x{h}: idle header at ({x}, {y})");
             }
         }
-        // The track, with the marks of its turns over it (chat-mejoras S4).
-        let track = |row: usize| matches!(rows[row].last().unwrap().symbol(), "┃" | "│" | "●" | "•");
+        let track = |row: usize| matches!(rows[row].last().unwrap().symbol(), "┃" | "│");
         assert!(!track(11) && (12..rows.len() - 1).all(track), "{w}x{h}: the conversation is rows 12 to the footer");
         assert!(rows[12..16].iter().any(|r| text_of(r).contains("mensaje número")), "{w}x{h}: the conversation starts right under the figure");
     }
@@ -1648,51 +1647,38 @@ fn the_panel_has_no_row_of_key_hints_and_its_last_row_only_says_what_the_convers
     assert!(last.trim().starts_with("↑ historial · turno ") && last.trim().ends_with(" de 15    Alt+K   Alt+J  entre turnos    End  volver"), "{last:?}");
 }
 
-/// The scroll track of a drawn panel: the row it starts on and what each of its rows shows, top to bottom.
-fn track_of(rows: &[Row]) -> (usize, String) {
-    const TRACK: [&str; 4] = ["┃", "│", "●", "•"];
-    let x = rows.iter().find_map(|row| row.iter().position(|cell| cell.symbol() == "┃")).expect("a thumb");
-    let top = rows.iter().position(|row| TRACK.contains(&row[x].symbol())).unwrap();
-    (top, rows[top..].iter().map(|row| row[x].symbol()).take_while(|symbol| TRACK.contains(symbol)).collect())
-}
-
-/// chat-mejoras S4: the scroll track marks where each message of the user's starts, brighter for the turns in view; the
-/// footer says which turn is read; a click on a mark brings its message to the top of the view, as Alt+K does.
 #[test]
-fn the_scroll_track_marks_every_turn_and_a_click_on_a_mark_goes_to_it() {
+fn the_scroll_track_shows_only_the_viewport_and_the_footer_keeps_the_turn() {
     let mut panel = long_chat();
-    let (top, track) = track_of(&screen(120, 40, &panel).0);
-    assert_eq!(track.matches('●').count() + track.matches('•').count(), 15, "one mark for each of the 15 messages: {track}");
-    assert!(track.contains('●') && track.rfind('•').unwrap() < track.find('●').unwrap(), "the turns in view are the last ones: {track}");
-    // The oldest mark opens the track: a click on it shows the first message at the top, and that turn is the one read.
-    assert_eq!(track.chars().position(|c| c == '•'), Some(0), "{track}");
-    assert!(panel.click_turn(0));
+    let (rows, inner) = screen(120, 40, &panel);
+    let body = universe::layout(inner).body;
+    let top = usize::from(body.y - inner.y);
+    let x = usize::from(body.right() - inner.x - 1);
+    let track = |rows: &[Row]| {
+        let edge: String = rows[top..rows.len() - 1].iter().map(|row| row[x].symbol()).collect();
+        assert!(edge.chars().all(|c| matches!(c, '│' | '┃')), "{edge}");
+        edge
+    };
+    let bottom = track(&rows);
+    assert!(bottom.starts_with('│') && bottom.ends_with('┃'), "{bottom}");
+    panel.scroll_by(panel.max_scroll() as isize);
     let (rows, _) = screen(120, 40, &panel);
+    let first = track(&rows);
+    assert!(first.starts_with('┃') && first.ends_with('│'), "{first}");
     assert!(rows[top..top + 3].iter().any(|row| text_of(row).contains("mensaje número 0 ")), "{}", text_of(&rows[top]));
     assert!(text_of(rows.last().unwrap()).trim().starts_with("↑ historial · turno 1 de 15 "));
-    let track = track_of(&rows).1;
-    // Under the newest mark the track goes on with the answer to that message.
-    assert!(track.starts_with('●') && track.trim_end_matches(['│', '┃']).ends_with('•'), "{track}");
-    // A row of the track without a mark jumps nowhere; a narrow footer keeps the turn and the way back before the keys.
-    let free = track.chars().position(|c| c != '●' && c != '•').unwrap();
-    let before = panel.scroll_offset();
-    assert!(!panel.click_turn(free) && panel.scroll_offset() == before);
     let narrow = text_of(screen(50, 40, &panel).0.last().unwrap());
     assert!(narrow.contains("turno") && narrow.contains("End") && !narrow.contains("Alt+K"), "{narrow}");
 }
 
-/// A conversation with one message of the user's has no turns to tell apart: no mark, and the footer it always had.
 #[test]
-fn one_message_alone_gets_no_turn_rail() {
+fn one_message_alone_keeps_the_plain_history_footer() {
     let turns: Vec<AetherTurn> = std::iter::once(turn("user", "una sola pregunta")).chain((0..20).map(|i| turn("aether", &format!("respuesta larga número {i}")))).collect();
     let mut panel = fixture(turns, false).2;
     let _ = screen(100, 30, &panel);
     panel.scroll_by(5);
     let (rows, _) = screen(100, 30, &panel);
-    let track = track_of(&rows).1;
-    assert!(!track.contains('●') && !track.contains('•'), "{track}");
     assert_eq!(text_of(rows.last().unwrap()).trim(), "↑ historial · End para volver");
-    assert!(!panel.click_turn(0));
 }
 
 #[test]

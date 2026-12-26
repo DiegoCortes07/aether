@@ -2344,20 +2344,21 @@ fn welcome_constellation_uses_only_spare_columns() {
 }
 
 #[test]
-fn obsidian_lights_only_the_top_rule_while_working() {
+fn obsidian_applies_the_static_palette_across_the_whole_top_rule() {
     let mut buf = Buffer::empty(Rect::new(0, 0, 32, 10));
     let area = Rect::new(2, 1, 28, 8);
-    for x in 0..32 { buf[(x, 1)].set_symbol("─").set_fg(theme::FAINT).set_bg(NIGHT); }
+    for x in 0..32 { buf[(x, 1)].set_symbol("─").set_fg(theme::MUTED).set_bg(NIGHT); }
+    let outside = buf[(1, 1)].clone();
     buf[(3, 3)].set_fg(STRONG).set_bg(USER_BG);
-    finish_chat(&mut buf, area, None);
-    assert_eq!(buf[(2, 1)].bg, Color::Rgb(13, 15, 20));
+    finish_chat(&mut buf, area);
+    for x in area.x..area.right() {
+        assert_eq!(buf[(x, 1)].symbol(), "─");
+        assert_eq!(buf[(x, 1)].fg, Color::Rgb(0x85, 0x8b, 0x9c), "column {x}");
+        assert_eq!(buf[(x, 1)].bg, Color::Rgb(13, 15, 20));
+    }
+    assert_eq!(buf[(1, 1)], outside);
     assert_eq!(buf[(3, 3)].bg, Color::Rgb(21, 24, 32));
     assert_eq!(buf[(3, 3)].fg, Color::Rgb(255, 255, 255));
-    let still = buf.clone();
-    finish_chat(&mut buf, area, Some(12));
-    assert_ne!(buf[(14, 1)].fg, still[(14, 1)].fg);
-    assert_eq!(buf[(1, 1)], still[(1, 1)]);
-    assert_eq!(buf[(3, 3)], still[(3, 3)]);
 }
 
 /// 2026-12-01: «hay información referente a las acciones que puede realizar aether que podríamos mostrar al usuario».

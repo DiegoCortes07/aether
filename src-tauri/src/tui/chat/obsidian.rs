@@ -15,7 +15,7 @@ fn ink(colour: Color) -> Color {
     }
 }
 
-pub(in crate::tui) fn finish_chat(buf: &mut Buffer, area: Rect, working: Option<usize>) {
+pub(in crate::tui) fn finish_chat(buf: &mut Buffer, area: Rect) {
     if theme::active_theme() != theme::theme_names()[0] { return; }
     let area = area.intersection(buf.area);
     for y in area.y..area.bottom() {
@@ -23,16 +23,6 @@ pub(in crate::tui) fn finish_chat(buf: &mut Buffer, area: Rect, working: Option<
             let cell = &mut buf[(x, y)];
             cell.fg = ink(cell.fg);
             cell.bg = ink(cell.bg);
-        }
-    }
-    // Sweep along the existing rule, never over text or turn marks. No timer of our own.
-    let Some(frame) = working.filter(|_| !area.is_empty()) else { return };
-    let centre = usize::from(area.width) * (frame % 32) / 28;
-    for x in area.x..area.right() {
-        let distance = usize::from(x - area.x).abs_diff(centre);
-        let cell = &mut buf[(x, area.y)];
-        if distance < 6 && cell.symbol() == "─" {
-            cell.fg = theme::mix(cell.fg, ink(theme::LAVENDER), 0.8 - distance as f32 * 0.13);
         }
     }
 }
