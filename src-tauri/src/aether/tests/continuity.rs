@@ -118,6 +118,10 @@ fn shared_rules_choose_terminal_friendly_visual_answers_without_inventing_data()
     for guidance in [
         "proactively choose the clearest way to show this answer",
         "a compact Markdown table",
+        "inventories, verifications, requirements, progress updates and compliance checklists",
+        "one row per item with its status",
+        "Elemento | Recibido",
+        "Constelación de bienvenida | Sí",
         "only when the underlying values and labels are actually available",
         "exactly the observed agent, task and state",
         "Do not invent, infer or normalize missing values or states into facts",
