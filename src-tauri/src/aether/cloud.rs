@@ -8,6 +8,7 @@ mod review;
 mod plan;
 mod operations;
 mod monitor;
+mod night;
 mod chat;
 mod onboarding;
 pub(super) use onboarding::Offers;

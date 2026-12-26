@@ -15,6 +15,7 @@
 //! text, model.rs) is what every other line carries.
 
 mod assistant;
+pub(crate) use assistant::night_worker;
 mod away;
 mod balance;
 mod changes;

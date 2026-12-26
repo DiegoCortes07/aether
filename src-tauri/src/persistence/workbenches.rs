@@ -2,9 +2,10 @@
 //!
 //! Every create and update is audited in the same transaction as the write: no log, no change. Nothing is resumed by
 //! loading: `workbenches_recover_after_restart` pauses an encargo that had a mission in flight and the coordinator
-//! re-checks it; only the newest `KEEP_FINAL` final encargos are kept, journal included.
+//! re-checks it. Retention and legacy recovery exclude structured nights; only the daemon may reconcile them.
 use rusqlite::{params, OptionalExtension, Transaction};
 
+mod night;
 use super::Memory;
 use crate::aether::workbench::{self as wb, Area, Entry, EntryKind, Status, Workbench};
 
@@ -40,18 +41,53 @@ CREATE TABLE IF NOT EXISTS workbench_entries (
   PRIMARY KEY (workbench_id, seq)
 );
 CREATE INDEX IF NOT EXISTS workbenches_by_status ON workbenches(status, created_ms);
+CREATE TABLE IF NOT EXISTS workbench_tracks (
+  workbench_id TEXT NOT NULL REFERENCES workbenches(id), track_id TEXT NOT NULL,
+  mode TEXT, origin TEXT, category TEXT, title TEXT, original_prompt_ref TEXT, mini_spec_ref TEXT,
+  base_sha TEXT, last_valid_candidate_id TEXT, budget_iterations INTEGER, status TEXT,
+  PRIMARY KEY(workbench_id, track_id)
+);
+CREATE TABLE IF NOT EXISTS workbench_attempts (
+  workbench_id TEXT NOT NULL REFERENCES workbenches(id), attempt_id TEXT NOT NULL,
+  track_id TEXT NOT NULL, round INTEGER, role TEXT, idempotency_key TEXT NOT NULL,
+  executor TEXT, executor_version TEXT, profile_or_model TEXT, external_session_id TEXT,
+  repo TEXT, worktree_path TEXT, branch TEXT, commit_base TEXT, commit_head TEXT,
+  run_state TEXT NOT NULL, delivery_state TEXT, last_event_cursor INTEGER,
+  PRIMARY KEY(workbench_id, attempt_id), UNIQUE(workbench_id, idempotency_key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS workbench_one_launch ON workbench_attempts(workbench_id)
+  WHERE run_state IN ('launching','running');
+CREATE TABLE IF NOT EXISTS workbench_candidates (
+  workbench_id TEXT NOT NULL REFERENCES workbenches(id), candidate_id TEXT NOT NULL,
+  track_id TEXT NOT NULL, sha TEXT, parent_candidate_id TEXT, stage TEXT, is_last_valid INTEGER,
+  check_recipe_sha TEXT, bench_before_json TEXT, bench_after_json TEXT, created_ms INTEGER,
+  PRIMARY KEY(workbench_id, candidate_id)
+);
+CREATE TABLE IF NOT EXISTS workbench_findings (
+  workbench_id TEXT NOT NULL REFERENCES workbenches(id), finding_id TEXT NOT NULL,
+  track_id TEXT NOT NULL, candidate_id TEXT, criterion_id TEXT, kind TEXT, severity TEXT,
+  evidence_ref TEXT, status TEXT, resolved_by_candidate_id TEXT,
+  PRIMARY KEY(workbench_id, finding_id)
+);
 ";
 
 fn unavailable<E>(_: E) -> String { UNAVAILABLE.to_owned() }
 
 fn audit(tx: &Transaction, kind: &str, w: &Workbench, origin: &str, before: Option<Status>, now_ms: u64) -> Result<(), String> {
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "workbench": w.id, "origin": origin, "before": before.map(Status::as_str), "after": w.status.as_str(), "reason": w.pause_reason,
         "iterations": w.iterations, "inFlight": w.in_flight,
     });
+    let status = if kind == "night_reserve" { "pending" } else { "ok" };
+    if let Some(n) = &w.night {
+        payload["revision"] = n.revision.into();
+        if let Some(a) = n.attempts.last() {
+            payload["attempt"] = serde_json::json!({"id":a.id,"key":a.key,"track":a.track,"state":a.state});
+        }
+    }
     tx.execute(
-        "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,?3,NULL,?4,1,'ok')",
-        params![uuid::Uuid::new_v4().to_string(), now_ms as i64, kind, super::agent_digest::store_redact(&payload.to_string())],
+        "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,?3,NULL,?4,1,?5)",
+        params![uuid::Uuid::new_v4().to_string(), now_ms as i64, kind, super::agent_digest::store_redact(&payload.to_string()), status],
     ).map(|_| ()).map_err(unavailable)
 }
 
@@ -62,7 +98,7 @@ fn load_in(conn: &rusqlite::Connection, id: &str) -> Result<Option<Workbench>, S
 
 /// Deletes the final encargos beyond the newest `KEEP_FINAL`, journal included.
 fn prune(tx: &Transaction) -> Result<(), String> {
-    let old = "SELECT id FROM workbenches WHERE status IN ('finished','cancelled') ORDER BY created_ms DESC, id DESC LIMIT -1 OFFSET ?1";
+    let old = "SELECT id FROM workbenches WHERE status IN ('finished','cancelled') AND json_extract(state,'$.night') IS NULL ORDER BY created_ms DESC, id DESC LIMIT -1 OFFSET ?1";
     tx.execute(&format!("DELETE FROM workbench_entries WHERE workbench_id IN ({old})"), [KEEP_FINAL as i64]).map_err(unavailable)?;
     tx.execute(&format!("DELETE FROM workbenches WHERE id IN ({old})"), [KEEP_FINAL as i64]).map_err(unavailable)?;
     Ok(())
@@ -80,6 +116,18 @@ fn entry_from(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
 const ENTRY_COLUMNS: &str = "seq, at_ms, kind, area, mission_id, text";
 
 impl Memory {
+    /// Never redirect an approval on an alternate or transient connection to the user's queue.
+    pub(crate) fn night_database(&self) -> Result<std::path::PathBuf, String> {
+        const WRONG_DB: &str = "el proceso nocturno requiere la base de datos del observador";
+        let path = self.conn.lock().map_err(unavailable)?.path()
+            .filter(|s| !s.is_empty()).map(std::path::PathBuf::from).ok_or(WRONG_DB)?;
+        let expected = crate::platform_paths::data_root().ok_or(WRONG_DB)?.join(super::DB_FILE);
+        if !expected.is_file() { return Err(WRONG_DB.into()); }
+        let expected = expected.canonicalize().map_err(|_| WRONG_DB)?;
+        if path.canonicalize().map_err(|_| WRONG_DB)? != expected { return Err(WRONG_DB.into()); }
+        Ok(expected)
+    }
+
     /// Stores a new encargo, audited in the same step. A refused one changes nothing, audit included.
     pub fn workbench_create(&self, w: &Workbench, origin: &str, now_ms: u64) -> Result<(), String> {
         if w.id.is_empty() || w.id.chars().count() > MAX_ID_CHARS || w.id.chars().any(char::is_control) { return Err(BAD_ID.to_owned()); }
@@ -93,6 +141,7 @@ impl Memory {
             "INSERT INTO workbenches (id, conversation, status, created_ms, updated_ms, state) VALUES (?1,?2,?3,?4,?5,?6)",
             params![w.id, w.conversation, w.status.as_str(), w.created_ms as i64, now_ms as i64, state],
         ).map_err(unavailable)?;
+        if let Some(n) = &w.night { night::initialize(&tx, w, n)?; }
         prune(&tx)?;
         tx.commit().map_err(unavailable)
     }
@@ -102,8 +151,9 @@ impl Memory {
         let state = serde_json::to_string(w).map_err(unavailable)?;
         let mut conn = self.conn.lock().map_err(unavailable)?;
         let tx = conn.transaction().map_err(unavailable)?;
-        let before: Option<String> = tx.query_row("SELECT status FROM workbenches WHERE id = ?1", [&w.id], |r| r.get(0)).optional().map_err(unavailable)?;
-        let before = Status::parse(&before.ok_or_else(|| NOT_FOUND.to_owned())?).ok_or_else(|| UNAVAILABLE.to_owned())?;
+        let stored = load_in(&tx, &w.id)?.ok_or_else(|| NOT_FOUND.to_owned())?;
+        if w.night.is_some() || stored.night.is_some() { return Err("usa el registro nocturno del encargo".into()); }
+        let before = stored.status;
         if before.is_final() { return Err(FINISHED.to_owned()); }
         audit(&tx, "workbench_update", w, origin, Some(before), now_ms)?;
         tx.execute(
@@ -184,7 +234,7 @@ impl Memory {
         let mut active = self.workbenches_active()?;
         for w in active.iter_mut() {
             let Some(mission) = w.in_flight.clone() else { continue };
-            if w.status != Status::Running { continue; }
+            if w.night.is_some() || w.status != Status::Running { continue; }
             w.pause(&format!("AETHER se reinició con la misión {mission} en curso; revisa su estado y reanuda el encargo"))?;
             self.workbench_update(w, origin, now_ms)?;
         }

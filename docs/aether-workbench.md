@@ -1,16 +1,78 @@
 # Mesa de trabajo autónoma (encargos)
 
-Un **encargo** es trabajo que AETHER sigue haciendo solo cuando el turno de chat ya terminó: lanza una misión de agente, espera a que termine, revisa lo que dejó, anota pruebas y propuestas de mejora, y lanza la siguiente. Se detiene cuando el encargo está cumplido o cuando llega a los límites que tú elegiste. Está pensado para que puedas irte a dormir: tras tu único «sí» inicial, AETHER no vuelve a pedirte permiso.
+**Un encargo nocturno prepara candidatos para tu revisión. No integra en la base.** Pide el trabajo en el chat, revisa la única tarjeta inicial y confirma por escrito. Puedes cerrar la TUI cuando el proceso independiente confirme el arranque. El equipo debe permanecer encendido. Si se suspende, el reloj del encargo sigue avanzando.
 
-Un encargo **no amplía permisos**. Las protecciones de siempre siguen en pie: nunca hace push ni merge (eso sigue siendo una confirmación tuya aparte), solo trabaja en repositorios dentro de tus raíces, «parar todo» lo detiene y el tope de `/budget` lo pausa. El [modo YOLO](#modo-yolo) quita los límites del propio encargo, no estas protecciones.
+> Ejemplo: «En mi repositorio de notas sobre la rama main, implementa estas dos pistas independientes: buscar por etiqueta y exportar una nota a texto. Usa Codex y Claude, ejecuta node --test, hasta cuatro iteraciones durante la noche. No publiques nada».
 
-> **Para desarrollo:** el [laboratorio de iteración nocturna](../scripts/overnight-lab/README.md) prepara tres experimentos externos sobre continuidad, verificación y crítica visual. No añade modos al producto ni acredita aún que se pueda cerrar la terminal durante un encargo.
+El **worktree** es una carpeta de trabajo de Git con rama propia. Las pistas no comparten carpeta ni incorporan entre sí sus commits. El identificador **SHA** fija el commit que se verificó, aunque después se mueva una rama.
 
-## Las dos formas de pedirlo
+## Elige cómo dividir el trabajo
+
+| `kind` | Ejemplo | Resultado |
+|---|---|---|
+| `objetivo` | «Añade exportación a texto y conserva los acentos» | Una pista G1 con criterios verificables. Si declaras un benchmark, debe demostrar una mejora. |
+| `mejora` | «Haz tres pasadas visuales» o «dame tres variantes» | `encadenado` continúa desde el último SHA revisado de V1. En `variantes`, V1, V2 y V3 parten de la misma base. |
+| `pistas` | «Una carpeta de trabajo por idea» | F1, F2… independientes. Antes de editar, cada una documenta arquitectura, invariantes, criterios y una prueba o demo reproducible. |
+| `descubrimiento` | «Propón hasta tres mejoras de lectura» | El explorador propone pistas P1, P2… con referencias reales. AETHER filtra duplicados, propuestas sin evidencia y rendimiento sin benchmark. |
+
+### Qué estás autorizando
+
+La tarjeta incluye el texto del turno, las ideas o criterios, la rama y su SHA, los ejecutores y sus alternativas, los comandos exactos, el plazo y la reserva de cierre. **Rechaza y pide otro encargo si falta algo**. El contrato nocturno no admite cambios en marcha. Una receta ejecuta código del proyecto, no es un entorno aislado de seguridad. Utiliza un equipo de confianza y revisa los comandos antes de autorizar.
+
+El coordinador es código Rust: no tiene herramientas de chat. Lanza una sesión estructurada por intento, no una terminal interactiva. Se admiten `claude`, `codex`, `agy` y `gentle-shell` con perfil de sesión. Incluye Claude o Codex para las etapas de solo lectura; la crítica con imágenes requiere Codex. La lista es cerrada: AETHER no añade proveedores si se agota la cuota. Una cuota no medible no equivale a gasto cero.
+
+La forma estructurada de `workbench_start` contiene `executors` y `checks`. Aquí tienes un ejemplo de argumentos, no un comando de terminal:
+
+```json
+{
+  "repo": "C:/proyectos/notas",
+  "base_branch": "main",
+  "kind": "pistas",
+  "mode": "independiente",
+  "objective": "Buscar por etiqueta y exportar a texto",
+  "plan": ["Buscar por etiqueta", "Exportar una nota a texto"],
+  "executors": [{"program":"codex"}, {"program":"claude"}],
+  "checks": [["node","--test"]],
+  "limits": "toda la noche, 4 iteraciones",
+  "attempt_timeout": 1800,
+  "reserve_seconds": 900,
+  "max_fixes": 2
+}
+```
+
+- `count` fija el máximo de propuestas, pasadas o variantes. En `pistas` cuenta la lista de ideas. Cada implementación o corrección consume una iteración.
+- `deadline_ms` es la hora límite absoluta en milisegundos desde la época Unix. Sin horas declaradas son 10 h. Al entrar en la reserva solo se completan verificaciones y críticas. Un fallo admite hasta dos correcciones, siempre en otro árbol. Si continúa el mismo ejecutor sobre su propia entrega, reanuda su sesión. Nunca se reutiliza una sesión para otra pista, una variante independiente ni la crítica.
+- `benchmark` es una lista de argumentos como `["node","bench.mjs"]`. Ejecuta la misma receta en la base y en el candidato. El programa hace el calentamiento, las repeticiones y la agregación; debe imprimir solo JSON, por ejemplo `{"value":100,"metrics":{"rss":10}}`. Menos es mejor. Si la reducción no supera `noise_pct` (5 por defecto) o empeora una métrica secundaria, el resultado es **Experimento sin mejora**.
+- `visual` es otra lista de argumentos. El renderizador del proyecto debe escribir un PNG en `AETHER_VISUAL_OUTPUT` con el mismo escenario, tamaño y datos en las dos revisiones. El crítico recibe las dos imágenes, el diff, los criterios y la petición literal. Sin capturas no hay aprobación visual. El [laboratorio](../scripts/overnight-lab/README.md) incluye una prueba web reproducible.
+- Declara rendimiento e interfaz en encargos separados. Las recetas aceptan `git status --porcelain`, `git diff --check`, `git rev-parse HEAD`, `cargo build|check|test|bench` con opciones de compilación acotadas, `node --test` o `node [--test] ruta/al/script.cjs` (también `.js` y `.mjs`). No admiten intérpretes de comandos, código en línea ni acciones de publicación. Los procesos locales reciben un entorno limitado, sin tokens heredados ni transporte Git. Esto no aísla el sistema de archivos ni la red: ejecuta solo código de confianza, en un host dedicado si necesitas aislamiento.
+
+### Seguimiento y decisiones
+
+Pide el estado o el informe con el identificador del encargo. La cola procesa los proyectos de forma secuencial. Pausar detiene el intento activo; reanudar exige confirmación escrita. Cancelar termina el encargo. Un lanzamiento sin respuesta queda registrado como incierto y no se repite a ciegas. Si el equipo se reinicia, abre la TUI para reconciliar la cola.
+
+El informe distingue entrega, verificación mecánica y revisión independiente. Un intento posterior fallido no sustituye al último candidato válido. Ningún resultado del agente sustituye a los checks de Git. En los ejemplos sustituye `abc123` por el identificador de tu encargo.
+
+| Escribe | Efecto |
+|---|---|
+| `/diff abc123:F1` o `/diff abc123:V1@SHA` | Inspecciona una sola pista: el último candidato válido o un SHA completo ya revisado. |
+| `/merge abc123:F1,F3` | Solicita confirmación. Comprueba la base, verifica la combinación antes de avanzar la rama local y limpia únicamente árboles integrados sin cambios. Si hay conflictos, no avanza la base. Selecciona juntas las pistas que quieras integrar. Si se interrumpe el registro de la decisión, repite el mismo `/merge` con la selección original: se comprueba el SHA guardado sin duplicar la integración, incluso si después hubo otros commits. Si la base avanzó sin incluir la integración pendiente, `/discard` permite anular esa intención y descartar solo las pistas elegidas, previa confirmación. La rama y los commits ajenos no se modifican. |
+| `/discard abc123:F2` | Pide confirmación de eliminación. Conserva el informe y el diario. No fuerza el borrado de carpetas con cambios o de intentos inciertos. |
+
+### Proyectos Cloud y política git-only
+
+`cloud: true` exige un proyecto Cloud ya activado, remoto y receta conocidos y ninguna operación manual pendiente. **No traslada por sí solo el trabajo a otra máquina**. En un proyecto `git-only` el PC local rechaza la ejecución desatendida. Si el administrador habilita un host de compilación independiente, ejecuta allí AETHER con el repositorio autorizado. El identificador exacto `propietario/repositorio` se registra fuera del proyecto: valor de cadena `ExternalBuildRepository` en `HKLM\SOFTWARE\Aether` (Windows) o `/etc/aether/external-build-repository` (Unix, archivo y directorio de root sin escritura de grupo ni de otros).
+
+La concesión permite publicar la fuente `aether/night-…` y despachar y consultar su lote temporal `aether-cloud/<batch>`. Solo vale el SHA probado. En Cloud, `/merge` transfiere **un** lote a revisión humana: no crea la PR ni ejecuta `Promote`. Sigue el [flujo Cloud](cloud-integration.md) para aprobar y entregar. Un descarte requiere verificar las referencias temporales y el recibo; ante dudas se conservan para inspección.
+
+---
+
+## Encargos interactivos anteriores
+
+Los encargos sin contrato nocturno conservan las misiones interactivas y sus reglas. No adquieren permisos de ejecución independiente ni de publicación. Las secciones siguientes describen **solo este flujo anterior**.
 
 | Forma | `kind` | Cómo se dice | Qué hace AETHER |
 |---|---|---|---|
-| Mejora abierta | `mejora` | «implementa X, despliega agentes para desarrollar e iterar durante toda la noche; cada vez que terminen, mira el trabajo realizado, piensa si se puede mejorar, si hay algo que agregar o probar, lanza otro agente y déjalo documentado» | Itera mientras haya algo que mejorar, agregar o probar, dentro de los límites. |
+| Mejora abierta | `mejora` | «implementa X, despliega agentes para desarrollar e iterar durante dos horas; cada vez que terminen, mira el trabajo realizado, piensa si se puede mejorar, si hay algo que agregar o probar, lanza otro agente y déjalo documentado» | Itera mientras haya algo que mejorar, agregar o probar, dentro de los límites. |
 | Objetivo concreto | `objetivo` | «quiero dejar trabajando agentes para que hagan una copia de X programa» | Itera hasta que el objetivo está cumplido; entonces termina con un resumen. |
 
 En ambas, AETHER convierte tu petición en un plan de pasos (opcional) y pide **una** confirmación con una tarjeta: el repositorio, la rama base, el objetivo, el plan y la **independencia** que le das (los límites). La tarjeta siempre te dice cómo cambiarla antes de confirmar.

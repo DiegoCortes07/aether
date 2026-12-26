@@ -353,6 +353,9 @@ pub struct PlanItem {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Workbench {
+    /// Missing on legacy single-mission workbenches; never infer a grant on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub night: Option<night::Night>,
     pub id: String,
     /// The conversation the encargo belongs to; its notices and wakes go there.
     pub conversation: Option<String>,
@@ -417,7 +420,7 @@ impl Workbench {
         if plan.len() > MAX_PLAN_ITEMS { return Err(format!("el plan admite hasta {MAX_PLAN_ITEMS} pasos")); }
         let plan = plan.iter().filter_map(|t| clean_field(t, MAX_PLAN_ITEM_CHARS)).map(|text| PlanItem { text, done: false }).collect();
         Ok(Workbench {
-            id: id.to_owned(), conversation, repo: repo.trim().to_owned(), base_branch: base_branch.trim().to_owned(), objective, kind, limits,
+            night: None, id: id.to_owned(), conversation, repo: repo.trim().to_owned(), base_branch: base_branch.trim().to_owned(), objective, kind, limits,
             status: Status::PendingApproval, pause_reason: None, created_ms: now_ms, started_ms: None, iterations: 0, in_flight: None,
             needs_decision: false, wakes: 0, plan, quota_start: BTreeMap::new(), quota_last: BTreeMap::new(), quota_spent: BTreeMap::new(), last_mission: None, summary: None,
         })
@@ -469,7 +472,7 @@ impl Workbench {
 
     /// Whether a wake is due now: running, nothing in flight, a decision pending and wakes left.
     pub fn wants_wake(&self) -> bool {
-        self.status == Status::Running && self.in_flight.is_none() && self.needs_decision && self.wakes < MAX_WAKES
+        self.night.is_none() && self.status == Status::Running && self.in_flight.is_none() && self.needs_decision && self.wakes < MAX_WAKES
     }
 
     pub fn pause(&mut self, reason: &str) -> Result<(), String> {
@@ -501,6 +504,19 @@ impl Workbench {
 
     pub fn cancel(&mut self) -> Result<(), String> {
         if self.status.is_final() { return Err("el encargo ya terminó".to_owned()); }
+        if let Some(n)=&mut self.night {
+            for a in n.attempts.iter_mut().filter(|a|matches!(a.state.as_str(),"launching"|"running")){
+                a.state="uncertain".into();
+                a.ended_ms=crate::collector::now_ms();
+                a.detail="Cancelado; no se acredita ni se relanza el intento".into();
+                a.delivery="failed".into();
+            }
+            for t in n.tracks.iter_mut().filter(|t|matches!(t.status.as_str(),"active"|"pending")){
+                t.status="partial".into();
+                t.ended_ms=crate::collector::now_ms();
+                t.reason="Cancelado por el usuario".into();
+            }
+        }
         self.status = Status::Cancelled;
         self.needs_decision = false;
         self.pause_reason = None;
@@ -597,6 +613,7 @@ fn elapsed(ms: u64) -> String {
 
 /// The encargo's report in Markdown: what was asked, the limits, the plan, every iteration and the proposals by area.
 pub fn render_report(w: &Workbench, entries: &[Entry]) -> String {
+    if let Some(n)=&w.night { return n.report(w); }
     let mut out = format!("# Encargo {}\n\n- Objetivo ({}): {}\n- Repositorio: {} (base {})\n- Estado: {}{}\n- Independencia: {}\n- Iteraciones: {}\n",
         w.id, if w.kind == Kind::Goal { "objetivo concreto" } else { "mejora abierta" }, w.objective, w.repo, w.base_branch, status_word(w.status),
         w.pause_reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default(), describe(&w.limits), w.iterations);
@@ -628,6 +645,7 @@ pub fn render_report(w: &Workbench, entries: &[Entry]) -> String {
     out
 }
 
+pub(crate) mod night;
 mod coordinator;
 mod tools;
 pub(in crate::aether) use coordinator::State;

@@ -2885,6 +2885,7 @@ impl Aether {
     fn say_locked(&self, text: &str, paths: &[String], voice: bool, session_id: Option<&str>, prompt_save: Option<&std::sync::OnceLock<bool>>) -> Result<TurnOutcome, AssistantError> {
         let user = text.trim();
         let _local_request = self.local_checks.enter(user, voice);
+        let _night_source = self.workbenches.bind_original(text);
         let profile_offer = self.take_profile_offer();
         let mut attached = images::attach(paths);
         // Held for `message_agent`, `start_agent` and `dispatch_mission` while this turn runs, and gone when it ends.
