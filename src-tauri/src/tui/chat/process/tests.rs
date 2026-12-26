@@ -138,6 +138,28 @@ fn the_parts_that_are_over_say_how_long_they_took_and_the_action_leaves_its_row_
 }
 
 #[test]
+fn the_wait_for_the_model_is_said_by_the_signs_it_gave() {
+    let row = |model: Option<&str>, asked, heard: Option<u64>, writes| {
+        let wait = Wait { model: model.map(str::to_owned), asked: Duration::from_secs(asked), heard: heard.map(Duration::from_secs) };
+        waiting(&wait, writes, 0, 90).map(text)
+    };
+    let said = |row: Option<String>, words: &str| assert_eq!(row.as_deref(), Some(words));
+    said(row(Some("Claude Opus 5.5"), 0, None, false), " ◓ Esperando a Claude Opus 5.5");
+    said(row(Some("Gemini 4 Neon (High)"), 14, None, false), " ◓ Esperando a Gemini 4 Neon  14 s");
+    said(row(Some("Claude Opus 5.5"), 22, None, false), " ◓ Esperando a Claude Opus 5.5  22 s · límite 90 s");
+    // It works: however long that takes, there is no limit to say.
+    said(row(Some("Claude Opus 5.5"), 80, Some(1), false), " ◓ Claude Opus 5.5 prepara el siguiente paso  1 min 20 s");
+    // It went quiet: since when, not how long the whole wait is.
+    said(row(Some("Claude Opus 5.5"), 80, Some(16), false), " ◓ Claude Opus 5.5 no da señales  16 s · límite 90 s");
+    // While it writes only a silence is said.
+    assert_eq!((row(None, 5, None, true), row(None, 40, Some(2), true)), (None, None));
+    said(row(Some("Claude Opus 5.5"), 40, Some(20), true), " ◓ Claude Opus 5.5 no da señales  20 s · límite 90 s");
+    // Nobody said which model it is.
+    said(row(None, 3, None, false), " ◓ Esperando al modelo  3 s");
+    said(row(None, 3, Some(0), false), " ◓ El modelo prepara el siguiente paso  3 s");
+}
+
+#[test]
 fn a_narrow_row_gives_up_the_names_then_the_time_and_last_the_end_of_its_words() {
     let detail = format!("{ARGUMENT}uno.rs (10 ms) · dos.rs (20 ms) · tres.rs (30 ms)");
     let at = |width| text(ended("read_file", true, &detail, 3, Some(1_100), width));

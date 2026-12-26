@@ -98,7 +98,10 @@ fn working(state: &'static str) -> Panel {
     panel.set_console_events(events);
     panel.submit("¿Qué cambió en este proyecto?");
     tx.send(ConsoleMessage::EngineStep(EngineStep::Model(3, 64))).unwrap();
-    let send = |event, emitted_at, argument: Option<&str>| tx.send(ConsoleMessage::Event(ConsoleEvent { event, emitted_at, argument: argument.map(str::to_owned), call: None, duration_ms: None })).unwrap();
+    let send = |event, emitted_at, argument: Option<&str>| {
+        let argument = argument.map(str::to_owned);
+        tx.send(ConsoleMessage::Event(ConsoleEvent { event, emitted_at, call: argument.clone(), argument, duration_ms: None })).unwrap();
+    };
     let mut at = std::time::Instant::now() - std::time::Duration::from_secs(4);
     for (tool, acts_on, ok, ms) in [
         ("list_projects", "", true, 6), ("worktrees_status", "C:/work/aether", true, 1_240), ("read_file", "src/tui/chat.rs", true, 12), ("read_file", "src/tui/theme.rs", true, 9),
@@ -112,10 +115,11 @@ fn working(state: &'static str) -> Panel {
     if state == "investigando" {
         send(AetherEvent::ToolStart { tool: "git".into(), summary: "log en aether".into() }, at, None);
     }
+    if state == "pensando" { tx.send(ConsoleMessage::Heard(std::time::Instant::now())).unwrap(); }
     panel.poll();
     panel.set_frame(121);
     std::mem::forget(tx);
-    panel.with_memory_state("available")
+    panel.with_memory_state("available").with_model("Claude Opus 5.5")
 }
 
 /// The chat right after the launch screen: what the user chose there is starting, a row for each part of it.

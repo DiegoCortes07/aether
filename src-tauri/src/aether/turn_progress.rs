@@ -127,6 +127,8 @@ impl MessageCalls {
 pub(crate) struct IdleClock {
     limit: Duration,
     last: Arc<Mutex<Instant>>,
+    /// When the model last gave a sign of its own: a piece of its text or of its reasoning, or a call. Never which.
+    heard: Arc<Mutex<Option<Instant>>>,
     /// Travels with the clock: the provider that renews it is the one that knows where a message starts and ends.
     pub(crate) message: Arc<MessageCalls>,
 }
@@ -140,7 +142,7 @@ thread_local! {
 
 impl From<Duration> for IdleClock {
     fn from(limit: Duration) -> Self {
-        Self { limit, last: Arc::new(Mutex::new(Instant::now())), message: Arc::default() }
+        Self { limit, last: Arc::new(Mutex::new(Instant::now())), heard: Arc::default(), message: Arc::default() }
     }
 }
 
@@ -160,7 +162,17 @@ impl IdleClock {
 
     pub(crate) fn limit(&self) -> Duration { self.limit }
 
+    /// The model gave a sign of working on the turn.
     pub(crate) fn pulse(&self) {
+        self.renew();
+        *self.heard.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    /// The last sign the model gave; `None` before the first one.
+    pub(crate) fn heard(&self) -> Option<Instant> { *self.heard.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    /// The turn goes on, by a step of AETHER or of the program that carries it: it says nothing of the model.
+    pub(crate) fn renew(&self) {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         // A late event cannot revive an already expired turn.
         if last.elapsed() < self.limit { *last = Instant::now(); }
@@ -173,7 +185,7 @@ impl IdleClock {
     pub(crate) fn expired(&self) -> bool { self.remaining().is_zero() }
 
     pub(super) fn begin_tool(&self) -> ToolActivity<'_> {
-        self.pulse();
+        self.renew();
         ToolActivity(self)
     }
 }
@@ -181,7 +193,7 @@ impl IdleClock {
 /// Early returns and failed tools are completed tool exchanges too.
 pub(super) struct ToolActivity<'a>(&'a IdleClock);
 impl Drop for ToolActivity<'_> {
-    fn drop(&mut self) { self.0.pulse(); }
+    fn drop(&mut self) { self.0.renew(); }
 }
 
 /// Only text from the provider's visible-text channel. In particular this is
@@ -284,6 +296,26 @@ impl Progress {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn a_step_of_aether_renews_the_clock_and_only_the_model_gives_signs() {
+        let idle = IdleClock::from(Duration::from_secs(90));
+        let left = |idle: &IdleClock| *idle.last.lock().unwrap();
+        let began = left(&idle);
+        std::thread::sleep(Duration::from_millis(20));
+        idle.renew();
+        assert!(left(&idle) > began && idle.heard().is_none());
+        drop(idle.begin_tool());
+        assert!(idle.heard().is_none(), "what AETHER answered a call is no sign either");
+        let before = Instant::now();
+        idle.clone().pulse();
+        assert!(left(&idle) >= before && idle.heard().is_some_and(|at| at >= before), "one clock, whoever holds it");
     }
 }
 

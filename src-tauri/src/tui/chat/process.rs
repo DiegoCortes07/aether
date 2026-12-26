@@ -1,22 +1,23 @@
 //! The process of a running turn, in words: what AETHER already did for this message and what it is at now, one row per
 //! call. A row says only what the engine announced: the tool that ran (`AetherEvent::ToolStart`, `Tool`), what it acted
 //! on (its hint, already short and masked) and how long it took. A long action also says its parts, as each one begins
-//! (`aether::stages`). It never shows the name of a tool of AETHER's, a whole path, what a call returned nor what the
-//! model thinks. When the answer arrives the rows fold into the one line of the turn (`Run`), and Ctrl+O opens the trail
-//! with the names and the details.
+//! (`aether::stages`), and between two calls the row says whom the turn waits for. It never shows the name of a tool of
+//! AETHER's, a whole path, what a call returned nor what the model thinks. When the answer arrives the rows fold into the
+//! one line of the turn (`Run`), and Ctrl+O opens the trail with the names and the details.
+use super::panel::Wait;
 use super::{acted_on, base, cells, elapsed, margin, spent, spinner, theme, tool_cell_clip, tool_line, tool_ui_text, Activity, Panel, ARGUMENT, HINT_MIN, INDENT, MARGIN, MUTED, TEXT, TRAIL_END, TRAIL_ON};
 use crate::aether::stages::Stage;
-use crate::aether::turn_progress::TOOL_TIMEOUT;
+use crate::aether::turn_progress::{IDLE_TIMEOUT, TOOL_TIMEOUT};
 use crate::assistant::actions::launch;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The newest calls of the running turn that have a row of their own, of the ones that ended and of the ones that run at
 /// the same time; the line over them counts the ones before.
 pub(super) const ROWS: usize = 5;
-/// Seconds a call runs before its row also says how long it may take.
-const LONG_CALL: u64 = 15;
+/// Seconds a call runs, or the model is quiet, before the row also says how long that may take.
+const LONG: u64 = 15;
 /// A call shorter than this (ms) was over at once: its time tells nobody anything.
 const AT_ONCE: u128 = 100;
 
@@ -350,8 +351,12 @@ fn over(ok: bool, words: &str, names: &str, ms: Option<u128>, width: usize) -> L
 pub(super) fn running(tool: &str, hint: &str, frame: usize, secs: u64, width: usize) -> Line<'static> {
     let (tool, hint) = (tool_ui_text(tool, 40), tool_ui_text(hint, 80));
     let (words, _) = sentence(&tool, Tense::Now, &[hint.as_str()], 1);
-    let limit = if secs < LONG_CALL { String::new() } else { format!(" · límite {} s", TOOL_TIMEOUT.as_secs()) };
-    in_course(&words, secs, &limit, frame, width)
+    in_course(&words, secs, &limit(secs, TOOL_TIMEOUT), frame, width)
+}
+
+/// How long what already took `secs` may take, once that is long.
+fn limit(secs: u64, most: Duration) -> String {
+    if secs < LONG { String::new() } else { format!(" · límite {} s", most.as_secs()) }
 }
 
 /// What goes on now, with a spinner that turns with the live row's clock.
@@ -390,12 +395,33 @@ pub(super) fn parts(stages: &[(Stage, Instant)], frame: usize, width: usize) -> 
     }).collect()
 }
 
+/// The row of the wait for the model: who it is, whether it gave a sign since it was asked and, once it is quiet for
+/// long, when the turn would end. What it thinks is never said. While it writes its words are on the screen, so only a
+/// silence has a row.
+fn waiting(wait: &Wait, writes: bool, frame: usize, width: usize) -> Option<Line<'static>> {
+    let quiet = wait.heard.unwrap_or(wait.asked).as_secs();
+    // Some names end with a level, which is not who it is: «Gemini 4 Neon (High)».
+    let model = wait.model.as_deref().map(|name| tool_ui_text(name.split(" (").next().unwrap_or(name), 40));
+    let who = model.as_deref().unwrap_or("El modelo");
+    let (words, secs) = match wait.heard {
+        Some(_) if quiet >= LONG => (format!("{who} no da señales"), quiet),
+        _ if writes => return None,
+        Some(_) => (format!("{who} prepara el siguiente paso"), wait.asked.as_secs()),
+        None => (model.as_deref().map_or_else(|| "Esperando al modelo".to_owned(), |model| format!("Esperando a {model}")), quiet),
+    };
+    Some(in_course(&words, secs, &limit(quiet, IDLE_TIMEOUT), frame, width))
+}
+
 /// What the running turn is at, for the rows right above its live one: the parts of a long action or, without them, the
-/// calls that have not ended. With the trail open the calls are its last rows, by the names it gives them.
+/// calls that have not ended or the wait for the model. With the trail open the calls are its last rows, by the names it
+/// gives them.
 pub(super) fn now(panel: &Panel, activity: &Activity, width: usize) -> Vec<Line<'static>> {
     let Some(running) = panel.running() else { return Vec::new() };
     let room = width.saturating_sub(2 * MARGIN + INDENT);
     if !running.stages.is_empty() { return parts(&running.stages, activity.frame, room); }
+    if running.calls.is_empty() {
+        return panel.wait().and_then(|wait| waiting(&wait, activity.state == "hablando", activity.frame, room)).into_iter().collect();
+    }
     let calls = &running.calls[running.calls.len().saturating_sub(ROWS)..];
     let open = panel.log().trail_open();
     calls.iter().enumerate().map(|(i, call)| {

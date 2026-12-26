@@ -51,7 +51,15 @@ Una acción larga muestra además **sus partes**, cada una cuando empieza. Al la
 
 **Ctrl+O** abre o cierra el detalle, con el nombre de cada herramienta. El símbolo **◆** marca una pregunta pendiente de tu respuesta.
 
-Tras 15 segundos, si hay espacio, verás el motor y el límite de **90 s de inactividad**. Es tiempo sin actividad del motor, no una cuenta atrás desde que enviaste el mensaje. **Ctrl+X** cancela el turno.
+Entre una acción y la siguiente, la última fila dice **a qué modelo se espera y cómo va**:
+
+| Fila | Qué significa |
+|---|---|
+| `Esperando a Claude Opus 5.5  3 s` | Aether ya le preguntó y aún no dio señales. |
+| `Claude Opus 5.5 prepara el siguiente paso  8 s` | Está respondiendo: razona o escribe su próxima acción. Aether no muestra ese razonamiento. |
+| `Claude Opus 5.5 no da señales  16 s · límite 90 s` | Empezó y se quedó callado. |
+
+El **límite de 90 s** es tiempo sin señales del modelo, no una cuenta atrás desde que enviaste el mensaje: cada señal lo reinicia. Aparece tras 15 segundos de silencio. Si se cumple, el turno se detiene y conserva lo que ya encontró. **Ctrl+X** cancela el turno en cualquier momento.
 
 Si el turno se corta, **al final del avance** verás la causa y el último contador disponible. Por ejemplo: `Se detuvo: conexión interrumpida · Paso 3/64`. La nota solo aparece en el chat. Si el motor se recupera y responde, no se marca el turno como interrumpido.
 

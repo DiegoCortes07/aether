@@ -340,6 +340,8 @@ pub(crate) enum ConsoleMessage {
     TurnStopped(TurnStopReason),
     /// An API answer has begun. Provisional text is not a publishable reply.
     Writing,
+    /// The model gave a sign of working on the turn: when, never what it was.
+    Heard(std::time::Instant),
     /// Closes a start if the tool did not emit its own result. `hint` is its start's; never contains output.
     ToolReturned { tool: String, hint: String, ok: bool, at: std::time::Instant },
     /// A part of the running call, or of what the user approved, begins.
@@ -2472,6 +2474,15 @@ impl Aether {
         if let Some(console) = self.console_events.lock().unwrap().as_ref() {
             let _ = console.send(block());
         }
+    }
+
+    /// Tells the chat of the sign the model gave `at`, unless it is not newer than the last one `told` or that one was
+    /// just now: a model writes many pieces a second, and all of them say the same.
+    fn tell_sign(&self, at: std::time::Instant, told: &mut Option<std::time::Instant>) {
+        const APART: std::time::Duration = std::time::Duration::from_millis(500);
+        if told.is_some_and(|last| at <= last || last.elapsed() < APART) { return; }
+        *told = Some(at);
+        self.emit_console_block(|| ConsoleMessage::Heard(at));
     }
 
     /// Report a terminal outcome only after retry, recovery and confirmation paths have been ruled out.

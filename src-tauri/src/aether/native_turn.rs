@@ -503,7 +503,7 @@ impl TurnTools {
 
 impl mcp_rpc::ToolHost for TurnTools {
     fn tools(&self) -> Vec<Value> {
-        if !self.listed.swap(true, Ordering::SeqCst) { self.idle.pulse(); }
+        if !self.listed.swap(true, Ordering::SeqCst) { self.idle.renew(); }
         let plan = self.gate.is_read_only_only() || self.aether.plan.load(Ordering::SeqCst);
         self.listed_plan.store(plan, Ordering::SeqCst);
         let window = self.window.as_ref().filter(|_| self.delegation_only.is_none());
@@ -868,7 +868,9 @@ impl Aether {
         let result = std::thread::scope(|scope| {
             scope.spawn(|| {
                 let mut guard = done.done.lock().unwrap_or_else(|e| e.into_inner());
+                let mut told = None;
                 while !*guard {
+                    if let Some(at) = host.idle.heard() { self.tell_sign(at, &mut told); }
                     if self.stop.load(Ordering::SeqCst) || host.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).should_stop(Instant::now()) {
                         cancel.store(true, Ordering::SeqCst);
                     } else if host.idle.expired() {

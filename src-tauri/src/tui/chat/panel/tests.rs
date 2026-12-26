@@ -1472,6 +1472,7 @@ fn a_fallback_hop_relabels_the_running_turn_with_the_engine_that_answered() {
     panel.poll();
     let hop = panel.activity().unwrap().progress.unwrap();
     assert!(hop.starts_with("agy · ") && !hop.contains("deepseek") && !hop.contains("claude"), "{hop}");
+    assert_eq!(panel.turn.as_ref().unwrap().model.as_deref(), Some("AGY"), "nor does it wait for the model that failed");
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
 }
@@ -3595,6 +3596,51 @@ fn reads_that_run_at_the_same_time_have_a_row_each_and_end_on_their_own() {
 }
 
 #[test]
+fn between_two_calls_a_row_says_how_the_wait_for_the_model_goes() {
+    use aether::{ConsoleMessage, EngineStep};
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    panel.submit("¿qué cambió?");
+    assert_eq!(panel.wait(), None, "nobody asked it anything yet");
+    let mut panel = panel.with_model("Claude Opus 5.5");
+    let ago = |ms| Instant::now() - Duration::from_millis(ms);
+    tx.send(ConsoleMessage::EngineStep(EngineStep::Model(1, 64))).unwrap();
+    panel.poll();
+    assert_eq!(process_rows(&panel, 2), ["", " ◓ Esperando a Claude Opus 5.5"]);
+    panel.turn.as_mut().unwrap().asked = Some(ago(22_500));
+    tx.send(ConsoleMessage::Heard(ago(500))).unwrap();
+    panel.poll();
+    assert_eq!(process_rows(&panel, 2), ["", " ◓ Claude Opus 5.5 prepara el siguiente paso  22 s"]);
+    // A step of the same wait does not start it again; a result does, and what it said before is of the last one.
+    tx.send(ConsoleMessage::EngineStep(EngineStep::Model(2, 64))).unwrap();
+    panel.poll();
+    assert!(panel.wait().unwrap().asked >= Duration::from_secs(22));
+    called(&tx, "git_status", "C:/work/aether", true, 0);
+    panel.poll();
+    assert_eq!(process_rows(&panel, 2), [" ✓ Revisé el estado de git en aether", " ◓ Esperando a Claude Opus 5.5"]);
+    // What ended in the background was not given to it.
+    panel.turn.as_mut().unwrap().asked = Some(ago(3_500));
+    ended(&tx, "term_spawn", None, true, Instant::now());
+    panel.poll();
+    assert!(panel.wait().unwrap().asked >= Duration::from_secs(3));
+    // Its words are on the screen; then AETHER has the answer and waits for nobody.
+    tx.send(ConsoleMessage::Heard(Instant::now())).unwrap();
+    tx.send(console_event(AetherEvent::SayDelta { text: "Cambió".into() })).unwrap();
+    panel.poll();
+    assert!(panel.wait().is_some() && !chat_rows(&panel).iter().any(|row| row.contains("Claude Opus 5.5")));
+    tx.send(console_event(AetherEvent::State { state: "hablando" })).unwrap();
+    panel.poll();
+    assert_eq!(panel.wait(), None);
+    // Nor while it is being cancelled.
+    tx.send(ConsoleMessage::EngineStep(EngineStep::Model(3, 64))).unwrap();
+    panel.poll();
+    assert!(panel.wait().is_some() && panel.escape() && panel.wait().is_none());
+    let _ = fake.release.send(Ok(()));
+    wait_idle(&mut panel);
+}
+
+#[test]
 fn an_approved_launch_shows_its_parts_as_they_begin_and_folds_into_what_it_did() {
     use aether::stages::Stage;
     let (fake, _, mut panel) = fixture(vec![], false);
@@ -5499,11 +5545,11 @@ fn engine_feedback_distinguishes_tool_time_waiting_for_results_and_writing() {
     tx.send(ConsoleMessage::ToolReturned { tool: "git_status".into(), hint: "C:/demo".into(), ok: true, at: Instant::now() }).unwrap();
     panel.poll();
     let shown = all_text(120, 22, &panel);
-    assert!(shown.contains("✓ Revisé el estado de git") && shown.contains("Pensando…") && shown.contains("90 s de inactividad") && !shown.contains("PRIVATE_OUTPUT"), "{shown}");
+    assert!(shown.contains("✓ Revisé el estado de git") && shown.contains("Pensando…") && shown.contains("◓ Esperando al modelo") && !shown.contains("PRIVATE_OUTPUT"), "{shown}");
     tx.send(ConsoleMessage::Writing).unwrap();
     panel.poll();
     let shown = all_text(96, 22, &panel);
-    assert!(shown.contains("Escribiendo la respuesta…") && !shown.contains("inactividad"), "{shown}");
+    assert!(shown.contains("Escribiendo la respuesta…") && !shown.contains("Esperando al modelo"), "{shown}");
     assert!(panel.log().entries().any(|e| matches!(e, Entry::Tool { times: 1, .. })));
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);

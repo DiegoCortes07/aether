@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex};
 /// message is content, the queue goes over the cap rather than lose one.
 pub(crate) const CONSOLE_QUEUE_CAP: usize = 2_000;
 
-/// Pure progress that a later event supersedes: engine step, state, live tool and its parts. Everything else (answers,
+/// Pure progress that a later event supersedes: engine step, state, sign, live tool and its parts. Everything else (answers,
 /// `SayDelta` chunks, results, errors, questions, tasks, counters, diffs, checks) carries content and is kept.
 fn is_progress(message: &ConsoleMessage) -> bool {
-    matches!(message, ConsoleMessage::EngineStep(_) | ConsoleMessage::Writing | ConsoleMessage::Stage { .. })
+    matches!(message, ConsoleMessage::EngineStep(_) | ConsoleMessage::Writing | ConsoleMessage::Heard(_) | ConsoleMessage::Stage { .. })
         || matches!(message, ConsoleMessage::Event(e) if matches!(e.event, AetherEvent::State { .. } | AetherEvent::ToolStart { .. }))
 }
 

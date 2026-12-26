@@ -649,6 +649,34 @@ fn engine_feedback_observes_api_prose_without_relaying_it_and_closes_silent_tool
 }
 
 #[test]
+fn the_chat_hears_that_the_model_gives_signs_and_not_the_steps_of_aether() {
+    use super::super::ConsoleMessage;
+    const SIGNS: usize = 16;
+    struct Thinking;
+    impl NativeRunner for Thinking {
+        fn run_native(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            let mut mcp = Mcp::open(&req.mcp_config);
+            mcp.names();
+            mcp.call("list_workspaces", json!({}));
+            std::thread::sleep(super::WATCH_EVERY * 4);
+            for _ in 0..SIGNS {
+                req.idle.pulse();
+                std::thread::sleep(super::WATCH_EVERY);
+            }
+            answer("Listo.")
+        }
+    }
+    let r = rig(true);
+    let events = r.aether.console_events();
+    r.aether.native_turn(&input("Mira mis espacios", ""), &Thinking).unwrap();
+    let events: Vec<_> = events.try_iter().collect();
+    let heard: Vec<usize> = events.iter().enumerate().filter(|(_, m)| matches!(m, ConsoleMessage::Heard(_))).map(|(i, _)| i).collect();
+    assert!((2..SIGNS).contains(&heard.len()), "now and then, not each one: {}", heard.len());
+    let answered = events.iter().position(|m| matches!(m, ConsoleMessage::ToolReturned { .. })).unwrap();
+    assert!(heard[0] > answered, "the list of tools and the answer to a call are not the model's");
+}
+
+#[test]
 fn engine_feedback_call_based_runners_show_the_effective_bound_even_on_a_continuation() {
     use super::super::{ConsoleMessage, EngineStep};
     for (max, limit) in [(NATIVE_MAX_TURNS, super::MAX_STEPS - 1), (2, 6)] {

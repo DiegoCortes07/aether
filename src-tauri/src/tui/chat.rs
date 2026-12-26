@@ -3710,10 +3710,10 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     let mut tool = activity.as_ref().map(|activity| process::now(panel, activity, width)).unwrap_or_default();
     // The calls in course go on with the trail; the parts of an action are under it.
     let in_trail = trail_open && panel.running().is_some_and(|running| running.stages.is_empty() && !running.calls.is_empty());
-    if tool.is_empty() {
-        tool.extend(activity.as_ref().and_then(|_| panel.dispatch_refusal()).map(|reason| Line::from(vec![
-            margin(), Span::styled(format!("Despacho rechazado: {reason}."), note),
-        ])));
+    // Until the next call, why the last launch was turned down stays over whom the turn waits for.
+    let at_rest = activity.is_some() && panel.running().is_some_and(|running| running.is_empty());
+    if let Some(reason) = panel.dispatch_refusal().filter(|_| at_rest) {
+        tool.insert(0, Line::from(vec![margin(), Span::styled(format!("Despacho rechazado: {reason}."), note)]));
     }
     let live = activity.as_ref().map(|activity| {
         let mut line = activity_line(activity, width);
@@ -3767,13 +3767,12 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     }
     let newest = panel.newest();
     // Reuse the spacer above the live row rather than moving the transcript,
-    // selection or card when a wait becomes long or the user scrolls.
-    let context = if panel.waiting().is_some() && panel.waiting_step().is_some() {
-        newest.pending.filter(|block| seen(block.up).is_none()).and_then(|block| {
-            let Entry::Tool { tool, waiting: Some(words), .. } = panel.log().entries.get(block.index)? else { return None };
-            Some(pending_line(words, tool, "", width.saturating_sub(2 * MARGIN + INDENT)))
-        })
-    } else { activity.as_ref().and_then(|a| engine_feedback::idle_limit(panel, a, width)) };
+    // selection or card when the user scrolls.
+    let asks = panel.waiting().is_some() && panel.waiting_step().is_some();
+    let context = newest.pending.filter(|block| asks && seen(block.up).is_none()).and_then(|block| {
+        let Entry::Tool { tool, waiting: Some(words), .. } = panel.log().entries.get(block.index)? else { return None };
+        Some(pending_line(words, tool, "", width.saturating_sub(2 * MARGIN + INDENT)))
+    });
     for spot in panel.code_spots() {
         if let Some(row) = seen(spot.up) { offer_copy(&mut lines[row], panel.log().details.copied == Some((spot.index, spot.block))); }
     }

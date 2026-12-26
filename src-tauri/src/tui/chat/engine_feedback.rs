@@ -2,9 +2,9 @@
 //! transcript. It never reads the provider, arguments or tool output.
 use super::{
     base, breathing_star, cells, doing, elapsed, margin, theme, tool_cell_clip,
-    Activity, Line, Panel, Span, MARGIN, MUTED,
+    Activity, Line, Span, MARGIN, MUTED,
 };
-use crate::aether::{turn_progress, EngineStep};
+use crate::aether::EngineStep;
 
 pub(super) fn label(step: EngineStep, compact: bool) -> String {
     match step {
@@ -52,24 +52,9 @@ pub(super) fn line(activity: &Activity, step: EngineStep, width: usize) -> Line<
         spans.push(Span::styled(part, style));
     }
     if !activity.cancelling {
-        if let Some(engine) = &activity.progress {
-            let hint = format!("  {engine}");
-            if cells(&hint) + cells(key) <= room {
-                room -= cells(&hint);
-                spans.push(Span::styled(hint, quiet));
-            }
-        }
         let full = "  ·  Ctrl+X para cancelar";
         if cells(full) <= room { spans.push(Span::styled(full, quiet)); }
         else if cells(key) <= room { spans.push(Span::styled(key, quiet)); }
     }
     Line::from(spans)
-}
-
-/// How long the engine may stay silent, said once a wait is long and nothing else on the screen explains it.
-pub(super) fn idle_limit(panel: &Panel, activity: &Activity, width: usize) -> Option<Line<'static>> {
-    let waits = activity.step.is_some() && activity.state == "pensando" && activity.progress.is_some();
-    if !waits || activity.cancelling || panel.asking() || panel.dispatch_refusal().is_some() { return None; }
-    let limit = format!("Límite: {} s de inactividad", turn_progress::IDLE_TIMEOUT.as_secs());
-    Some(Line::from(vec![margin(), Span::styled(tool_cell_clip(&limit, width.saturating_sub(2 * MARGIN)), base().fg(MUTED))]))
 }

@@ -28,7 +28,7 @@ pub(in crate::tui::chat) struct Running {
 }
 
 impl Running {
-    pub(super) fn is_empty(&self) -> bool { self.calls.is_empty() && self.stages.is_empty() }
+    pub(in crate::tui::chat) fn is_empty(&self) -> bool { self.calls.is_empty() && self.stages.is_empty() }
 
     /// Nothing runs any more. Whether something did.
     pub(super) fn clear(&mut self) -> bool {

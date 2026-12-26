@@ -4,7 +4,7 @@ use crate::persistence::AetherTurn;
 #[test]
 fn engine_feedback_compacts_the_phase_before_losing_the_counter_clock_or_cancel_key() {
     let activity = Activity { step: Some(crate::aether::EngineStep::Model(12, 64)),
-        state: "resultado", frame: 7, secs: 125, cancelling: false, progress: Some("Motor · modelo".into()) };
+        state: "resultado", frame: 7, secs: 125, cancelling: false, progress: None };
     for width in 4..=120 {
         let row = activity_line(&activity, width);
         assert!(row.width() <= width, "overflow at {width}: {row:?}");

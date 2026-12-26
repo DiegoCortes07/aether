@@ -577,8 +577,17 @@ pub(in crate::tui) struct Activity {
     pub(in crate::tui) secs: u64,
     /// Cancellation was requested and the turn has not ended yet.
     pub(in crate::tui) cancelling: bool,
-    /// What is happening during a long wait, never the provider's internal reasoning.
+    /// Who works during a long wait of a turn that says nothing of its steps, never the provider's internal reasoning.
     pub(in crate::tui) progress: Option<String>,
+}
+
+/// The wait of a running turn for its model: who it is, how long ago it was asked and, once it gave a sign of working on
+/// it, how long ago the last one was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Wait {
+    pub(super) model: Option<String>,
+    pub(super) asked: Duration,
+    pub(super) heard: Option<Duration>,
 }
 
 fn long_wait_progress(elapsed: Duration, engine: Option<&str>) -> Option<String> {
@@ -654,6 +663,13 @@ struct Turn {
     /// provider picked meanwhile is for the next turn and never relabels this one. A fallback hop puts the engine that
     /// answered here.
     engine_label: Option<String>,
+    /// Its model, as a person knows it.
+    model: Option<String>,
+    /// Since when the turn waits for that model: its first step, or the last result it was given. `None` before, and once
+    /// AETHER has the answer.
+    asked: Option<Instant>,
+    /// The last sign the model gave (`ConsoleMessage::Heard`).
+    heard: Option<Instant>,
     done: Receiver<Result<Finished, String>>,
     /// The result once read (`Some(None)`: the thread died without one); read before the events are drained.
     result: Option<Option<Result<Finished, String>>>,
@@ -1523,6 +1539,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.turn = Some(Turn {
             step: None, phase: "pensando", dispatch_refusal: None, stop_reason: None,
             resendable: false, choosing: false, handle, started: Instant::now(), engine_label: self.view_cache.label.clone(), done, result: None,
+            model: self.view_cache.eyes.as_ref().map(|eyes| eyes.model.clone()), asked: None, heard: None,
             voice: false, call: RefCell::new(None),
         });
         true
@@ -2184,18 +2201,30 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             } else { turn.phase };
         // The running turn's own engine; the header's (the next turn's) only for a turn started with none known.
         let engine = turn.engine_label.as_deref().or(self.view_cache.label.as_deref());
-        // With something in course its own row says what it is.
-        let progress = if self.cancelling || !self.running.is_empty() || matches!(state, "hablando" | "esperando" | "peligro") { None }
-        else if turn.step.is_some() && turn.started.elapsed() >= Duration::from_secs(15) {
-            Some(engine.unwrap_or("Aether").to_owned())
-        } else {
-            long_wait_progress(turn.started.elapsed(), engine)
-        };
+        // Once the turn says its steps, a row of its own says what is in course or whom it waits for (`process::now`).
+        let said = turn.step.is_some() || !self.running.is_empty();
+        let progress = if said || self.cancelling || matches!(state, "hablando" | "esperando" | "peligro") { None }
+        else { long_wait_progress(turn.started.elapsed(), engine) };
         Some(Activity { step: turn.step, state, frame: self.frame, secs, cancelling: self.cancelling, progress })
     }
 
     /// What the running turn is at; `None` at rest.
     pub(super) fn running(&self) -> Option<&running::Running> { self.turn.as_ref().map(|_| &self.running) }
+
+    /// How the wait for the model goes; `None` while the turn is at anything else.
+    pub(super) fn wait(&self) -> Option<Wait> {
+        let turn = self.turn.as_ref().filter(|turn| turn.step.is_some() && matches!(turn.phase, "pensando" | "hablando"))?;
+        let asked = turn.asked.filter(|_| self.running.is_empty() && !self.asking && !self.cancelling)?;
+        // What it said before it was asked again is of another wait.
+        let heard = turn.heard.filter(|at| *at >= asked).map(|at| at.elapsed());
+        Some(Wait { model: turn.model.clone(), asked: asked.elapsed(), heard })
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn with_model(mut self, model: &str) -> Self {
+        if let Some(turn) = &mut self.turn { turn.model = Some(model.to_owned()); }
+        self
+    }
 
     pub(super) fn waiting_step(&self) -> Option<aether::EngineStep> {
         self.question?.step
@@ -2991,6 +3020,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         }
                         continue;
                     }
+                    // Its row changes with the next frame of the turn's clock.
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::Heard(at))) => {
+                        if let Some(turn) = &mut self.turn { turn.heard = Some(at); }
+                        continue;
+                    }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::ToolReturned { tool, hint, ok, at })) => {
                         // An explicit result or question already removed the live row.
                         // Only complete an unmatched start, never count a call twice.
@@ -3007,6 +3041,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::EngineStep(step))) => {
                         if let Some(turn) = &mut self.turn {
+                            if turn.step.is_none() || turn.asked.is_none() { turn.asked = Some(Instant::now()); }
                             header |= turn.step.replace(step) != Some(step) || turn.phase != "pensando";
                             turn.phase = "pensando";
                         }
@@ -3069,11 +3104,20 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 }
                 if let Some(turn) = &mut self.turn {
                     match &event {
-                        AetherEvent::State { state } => turn.phase = state,
+                        AetherEvent::State { state } => {
+                            turn.phase = state;
+                            if *state == "hablando" { turn.asked = None; }
+                        }
                         AetherEvent::SayDelta { text } if !text.trim().is_empty() => turn.phase = "hablando",
-                        AetherEvent::Tool { .. } => turn.phase = "pensando",
+                        AetherEvent::Tool { .. } => {
+                            turn.phase = "pensando";
+                            if call.is_some() { turn.asked = at; }
+                        }
                         AetherEvent::ToolWaiting { .. } => turn.phase = "esperando",
-                        AetherEvent::Engine { engine, fell_back_from: Some(_), .. } => turn.engine_label = Some((*engine).to_owned()),
+                        AetherEvent::Engine { engine, fell_back_from: Some(_), .. } => {
+                            turn.engine_label = Some((*engine).to_owned());
+                            turn.model = Some(crate::assistant::registry::get(engine).map_or(*engine, |row| row.label).to_owned());
+                        }
                         _ => {}
                     }
                 }

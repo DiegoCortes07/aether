@@ -198,6 +198,7 @@ impl Aether {
         let mut visible = super::turn_progress::Draft::default();
         let started = Instant::now();
         let mut first_chunk_ms = None;
+        let mut told = None;
         let mut prompt_bytes = prompt.len();
         let retry = reminder.is_some();
         let reminder = reminder.unwrap_or_default();
@@ -212,6 +213,7 @@ impl Aether {
                 self.latency.observe(true);
                 self.latency.first_text();
             }
+            if !chunk.is_empty() { self.tell_sign(Instant::now(), &mut told); }
             // API-selected turns show only validated speech, including when a legacy fallback streams.
             if !engine.is_direct_api() {
                 extractor.push(chunk, &mut |text| {
