@@ -4313,7 +4313,7 @@ fn the_text_forms_keep_working() {
     let mut events = command("provider claude");
     events.extend(command("model opus"));
     let frame = run_chat(panel, events);
-    assert!(header_row(&frame).contains("claude · claude-opus-5-5"), "an alias typed by the user is still accepted, shown by its full name\n{frame}");
+    assert!(header_row(&frame).contains("claude · claude-opus-5-6"), "an alias typed by the user is still accepted, shown by its full name\n{frame}");
     assert_eq!(stored_pair(&db).1.get("claude").map(String::as_str), Some("opus"));
     let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
     let mut events = command("provider deepseek");
@@ -4368,7 +4368,7 @@ fn the_input_row_legend_says_volver_in_the_model_step_and_cerrar_in_the_provider
 
 #[test]
 fn a_stored_claude_alias_starts_step_two_on_its_full_name_marked_actual_and_the_header_shows_it() {
-    for (alias, full) in [("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-5"), ("fable", "claude-fable-5-2")] {
+    for (alias, full) in [("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-6"), ("fable", "claude-fable-5-2")] {
         let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
         let mut events = command("provider claude");
         events.extend(command(&format!("model {alias}")));

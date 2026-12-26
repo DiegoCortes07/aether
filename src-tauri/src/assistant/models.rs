@@ -89,8 +89,9 @@ const AGY: [Model; 18] = [
     model("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)", AGY_SRC),
 ];
 /// Claude's table leaves out the Mythos models on purpose: they are limited-availability, not something every account can select.
-const CLAUDE: [Model; 13] = [
+const CLAUDE: [Model; 14] = [
     efforts(model("claude-sonnet-5-5", "Claude Sonnet 5.5", CLAUDE_SRC), LOW_TO_MAX, Some("high")),
+    efforts(model("claude-opus-5-6", "Claude Opus 5.6", CLAUDE_SRC), LOW_TO_MAX, Some("medium")),
     efforts(model("claude-opus-5-5", "Claude Opus 5.5", CLAUDE_SRC), LOW_TO_MAX, Some("medium")),
     efforts(model("claude-fable-5-2", "Claude Fable 5.2", CLAUDE_SRC), LOW_TO_MAX, Some("high")),
     efforts(model("claude-haiku-5-5", "Claude Haiku 5.5", CLAUDE_SRC), LOW_TO_MAX, Some("medium")),
@@ -140,7 +141,7 @@ pub enum Catalogue { None, Claude, Codex, OpenAiApi, Deepseek, Agy, Free }
 /// that T3 stored before the full names were listed. Every engine with that catalogue accepts them.
 const ALIASES: [(Catalogue, &str, &str); 3] = [
     (Catalogue::Claude, "sonnet", "claude-sonnet-5-5"),
-    (Catalogue::Claude, "opus", "claude-opus-5-5"),
+    (Catalogue::Claude, "opus", "claude-opus-5-6"),
     (Catalogue::Claude, "fable", "claude-fable-5-2"),
 ];
 
