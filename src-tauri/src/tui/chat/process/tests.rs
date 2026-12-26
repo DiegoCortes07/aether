@@ -184,7 +184,7 @@ fn each_part_of_a_long_action_is_said_while_it_goes_on_and_once_it_is_over() {
 
 #[test]
 fn the_parts_that_are_over_say_how_long_they_took_and_the_action_leaves_its_row_to_them() {
-    let began = Instant::now() - std::time::Duration::from_millis(4_500);
+    let began = Instant::now() - std::time::Duration::from_millis(4_300);
     let at = |stage, ms| (stage, began + std::time::Duration::from_millis(ms));
     let action = || at(Stage::Action { tool: "aether_dispatch_mission".into(), acts_on: String::new() }, 0);
     let rows = |stages: &[(Stage, Instant)]| parts(stages, 0, 90).into_iter().map(text).collect::<Vec<_>>();
