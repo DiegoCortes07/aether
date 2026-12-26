@@ -140,6 +140,37 @@ fn expected_argv(workspace: &str, model: Option<&str>) -> Vec<String> {
 }
 
 #[test]
+fn only_a_native_public_search_enables_live_web_on_the_isolated_command() {
+    let (mut p, dir) = fake(r#"
+        require('fs').writeFileSync('seen.json', JSON.stringify({argv,input}));
+        out({type:'thread.started',thread_id:'t'});
+        out({type:'item.completed',item:{type:'web_search',id:'s',query:'Venus',results:[
+            {title:'Venus',url:'https://science.nasa.gov/venus/'}
+        ]}});
+        out({type:'item.completed',item:{type:'agent_message',id:'m',text:'Venus tiene una atmósfera densa.'}});
+        out({type:'turn.completed'});
+    "#);
+    let _cleanup = Tmp(dir);
+    p.model = "test-model".into();
+    p.effort = Some("high".into());
+    let lookup = p.native_search().unwrap();
+    let folder = p.workspace.join("web-search");
+    let seen = folder.join("seen.json");
+    assert!(lookup.execute("Venus", &AtomicBool::new(true)).is_err());
+    assert!(!seen.exists());
+
+    let result = lookup.execute("Venus", &AtomicBool::new(false)).unwrap();
+    assert!(result.sources[0].url.contains("science.nasa.gov/venus"));
+    assert!(result.summary.contains("atmósfera densa"));
+    let request: Value = serde_json::from_slice(&std::fs::read(seen).unwrap()).unwrap();
+    let mut expected = expected_argv(folder.to_str().unwrap(), Some("test-model"));
+    let mode = expected.iter().position(|arg| arg == "web_search=disabled").unwrap();
+    expected.splice(mode..=mode, ["web_search=\"live\"", "-c", "model_reasoning_effort=\"high\""].map(String::from));
+    assert_eq!(request["argv"], serde_json::json!(expected));
+    assert!(request["input"].as_str().unwrap().ends_with("\nVenus"));
+}
+
+#[test]
 fn the_prompt_travels_on_stdin_every_isolation_flag_is_present_and_it_runs_in_the_empty_workspace() {
     const AUTH: &[&str] = &["CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"];
     if !in_synthetic_cli_parent(AUTH) { return; }

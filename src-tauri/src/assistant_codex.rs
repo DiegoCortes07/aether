@@ -14,6 +14,8 @@ use crate::opencode_process;
 use serde_json::Value;
 use std::{ffi::OsString, path::PathBuf, process::Command, sync::{atomic::AtomicBool, Arc}};
 
+mod web_search;
+
 pub const DEFAULT_MODEL: &str = "default";
 pub const TOOL_USE: &str = "Codex intentó usar herramientas; respuesta descartada.";
 
@@ -22,7 +24,7 @@ pub const TOOL_USE: &str = "Codex intentó usar herramientas; respuesta descarta
 pub const DISABLED_FEATURES: [&str; 15] = [
     "shell_tool", "unified_exec", "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "computer_use",
     "image_generation", "in_app_browser", "multi_agent", "hooks", "plugins", "view_image", "skill_search", "tool_suggest",
-    // Web search is turned off with `-c web_search=disabled`: the old `web_search_cached` and `web_search_request` features are deprecated and Codex reports their use as an error item (seen live on 0.167.0, 2026-11-13).
+    // Web search is controlled separately by the top-level web_search option, not deprecated feature flags.
 ];
 
 /// Variables that would switch the credential, the billing or the endpoint of the user's own login (`CODEX_HOME` is kept: it is where that login lives).
@@ -142,6 +144,7 @@ pub(crate) fn parse_usage(value: &Value) -> Option<Usage> {
 }
 
 impl Provider for OpenAiProvider {
+    fn native_search(&self) -> Option<crate::web_research::NativeSearch> { Some(web_search::capability(self)) }
     fn name(&self) -> &'static str { "openai" }
     fn model(&self) -> String { self.model.clone() }
 
@@ -180,19 +183,28 @@ impl Provider for OpenAiProvider {
 }
 
 impl OpenAiProvider {
-    fn run_with(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
-        if prompt.len() > limits.input_bytes { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada configurado")); }
-        std::fs::create_dir_all(&self.workspace).map_err(|_| AssistantError::new("provider", "Radar no pudo preparar su carpeta del asistente para Codex"))?;
+    /// The public web turn and the tool-free envelope share the same sandbox and disabled features.
+    fn isolated_command(&self, live_search: bool) -> Command {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.prefix)
             .args(["exec", "--sandbox", "read-only", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "-C"])
             .arg(&self.workspace)
             .arg("--json");
         for feature in DISABLED_FEATURES { cmd.args(["--disable", feature]); }
-        cmd.args(["-c", "features.memories=false", "-c", "web_search=disabled"]);
+        let search = if live_search { "web_search=\"live\"" } else { "web_search=disabled" };
+        cmd.args(["-c", "features.memories=false", "-c", search]);
         // A TOML string, so the value keeps its double quotes inside the one argument. `effort` was validated against the model's table.
         if let Some(effort) = &self.effort { cmd.arg("-c").arg(format!("model_reasoning_effort=\"{effort}\"")); }
         if self.model != DEFAULT_MODEL { cmd.args(["-m", &self.model]); }
+        cmd.current_dir(&self.workspace);
+        for var in SCRUBBED_ENV { cmd.env_remove(var); }
+        cmd
+    }
+
+    fn run_with(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+        if prompt.len() > limits.input_bytes { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada configurado")); }
+        std::fs::create_dir_all(&self.workspace).map_err(|_| AssistantError::new("provider", "Radar no pudo preparar su carpeta del asistente para Codex"))?;
+        let mut cmd = self.isolated_command(false);
         // As the native turn sends them: files of this run, written from the checked bytes and removed after it.
         let files = TempFile::of_images(&self.workspace, images).map_err(|_| AssistantError::new("provider", "Radar no pudo preparar las imágenes para Codex"))?;
         for file in &files {
@@ -200,8 +212,7 @@ impl OpenAiProvider {
             arg.push(file.path());
             cmd.arg(arg);
         }
-        cmd.arg("-").current_dir(&self.workspace);
-        for var in SCRUBBED_ENV { cmd.env_remove(var); }
+        cmd.arg("-");
         match opencode_process::run_with_input(cmd, prompt.as_bytes(), stop, limits.timeout, limits.output_bytes) {
             Ok(out) => parse_stream(&out.bytes, &self.model).map_err(|e| {
                 // A failing exit with no usable events still needs a plain explanation.

@@ -30,7 +30,7 @@ pub(super) fn capability(provider: &ClaudeProvider) -> NativeSearch {
     NativeSearch::new("Claude Code", "Claude Code · WebSearch", move |query, stop| run(&provider, query, stop))
 }
 
-fn run(provider: &ClaudeProvider, query: &str, stop: &AtomicBool) -> Result<String, String> {
+fn run(provider: &ClaudeProvider, query: &str, stop: &AtomicBool) -> Result<web_research::NativeAnswer, String> {
     if !web_research::active(stop) { return Err("cancelled".into()); }
     std::fs::create_dir_all(&provider.workspace).map_err(|_| ERROR)?;
     let mut command = Command::new(&provider.program);
@@ -72,8 +72,7 @@ fn run(provider: &ClaudeProvider, query: &str, stop: &AtomicBool) -> Result<Stri
     let evidence = web_research::native_evidence(&summary, stream.sources, None)?;
     // Safe URL/title normalization may discard every source. Never present an
     // uncited model answer as the outcome of a successful search.
-    let envelope: Value = serde_json::from_str(&evidence).map_err(|_| ERROR)?;
-    if envelope["evidence"].as_array().is_none_or(Vec::is_empty) { return Err(ERROR.into()); }
+    if evidence.sources.is_empty() { return Err(ERROR.into()); }
     Ok(evidence)
 }
 

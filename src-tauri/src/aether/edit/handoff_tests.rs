@@ -685,7 +685,7 @@ fn agent_web_research_guidance_is_conditional_safe_and_idempotent() {
     let once = with_task_done_instruction("Search the web for public sources about volcanoes".into());
     assert_eq!(once, with_task_done_instruction(once.clone()));
     assert!(once.contains("solo el tema público") && once.contains("cita enlaces reales"));
-    assert!(once.contains("«Investiga …» en el chat de AETHER"));
+    assert!(once.contains("escriba «Investiga …» en el chat de AETHER"));
     assert!(once.contains("No eludas permisos ni uses shell"));
 }
 

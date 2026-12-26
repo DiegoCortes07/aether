@@ -18,7 +18,6 @@ const GOES_ON: &str = "Sigue en segundo plano: puedes seguir escribiendo y te av
 /// What a yes to `op` brings.
 pub(super) fn of_op(op: &Op) -> Vec<&'static str> {
     match op {
-        Op::WebSearch { .. } => vec!["La consulta sale de tu equipo tal como la ves aquí."],
         Op::CreateProject { .. } => vec!["Se crean archivos en tu disco; no se publica nada."],
         Op::CreateRepo { public: true, .. } => vec!["Cualquiera en internet podrá ver el repositorio."],
         Op::CreateRepo { public: false, .. } => vec!["Solo lo verás tú y a quien invites."],

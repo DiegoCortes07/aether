@@ -88,6 +88,6 @@ La [lista de órdenes admitidas](../src-tauri/src/verify/allowlist.rs) limita pr
 
 El modo plan limita las [herramientas del modelo](aether-native-tools.md), no los programas que lanzas tú ni una línea `!` que tecleas en el [compositor](aether-tui-commands.md). Una [raíz de trabajo](aether-setup.md) tampoco equivale a una carpeta aprobada para lanzamientos. Verifica siempre la ruta y el destino.
 
-Una confirmación solo cubre la operación mostrada. Para acciones como [guardar en Engram](verifiable-memory.md) o [investigar en la web](aether-web-research.md), ni una respuesta por voz ni un ajuste de autonomía sustituyen el consentimiento por teclado. Si el estado tras una interrupción es incierto, inspecciona el resultado antes de volver a intentarlo.
+Una confirmación solo cubre la operación mostrada. Para [guardar en Engram](verifiable-memory.md), ni la voz ni la autonomía sustituyen el consentimiento por teclado. La [búsqueda web](aether-web-research.md) parte de una pregunta pública escrita, sin una segunda confirmación; no autoriza otras acciones. Si el estado tras una interrupción es incierto, inspecciona el resultado antes de volver a intentarlo.
 
 Código: [perfiles e interruptores](../src-tauri/src/persistence/autonomy.rs), [comandos del panel](../src-tauri/src/tui/chat/panel/autonomy.rs), [efecto de `/edits`](../src-tauri/src/aether.rs#L2273) y [contrato de edición](../src-tauri/src/aether.rs#L5831).

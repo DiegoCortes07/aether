@@ -1404,7 +1404,7 @@ pub(super) enum ToolGate<'a> {
     LocalSources(&'a super::direct_investigation::Scope),
     /// The message is the only action. The separate, validated public query is
     /// held by the engine, never by a model-proposed step or queued tool call.
-    MessageThenSearch(&'a str),
+    MessageThenSearch(&'a super::research::Request),
     Pair(PairContinuation<'a>),
 }
 
@@ -1418,7 +1418,7 @@ fn handoff_block(call: &Call) -> Option<&'static str> {
     let target = call.text("target");
     (!handoff_tool(&call.tool) || (message && (call.args.get("instruction").is_none()
         || call.args.get("targets").is_some() || matches!(target.trim().to_ascii_lowercase().as_str(), "" | "*" | "todos" | "all"))))
-        .then_some("Solo se puede proponer un mensaje con instruction a un agente concreto. La consulta web se autoriza aparte.")
+        .then_some("Solo se puede proponer un mensaje con instruction a un agente concreto. La consulta web es independiente del mensaje.")
 }
 
 impl<'a> ToolGate<'a> {
@@ -1450,7 +1450,7 @@ impl<'a> ToolGate<'a> {
     pub(super) fn to_owned(&self) -> OwnedToolGate {
         match self {
             Self::Normal => OwnedToolGate::Normal,
-            Self::MessageThenSearch(query) => OwnedToolGate::MessageThenSearch((*query).to_owned()),
+            Self::MessageThenSearch(query) => OwnedToolGate::MessageThenSearch((*query).clone()),
             Self::LocalSources(scope) => OwnedToolGate::LocalSources((*scope).clone()),
             Self::ReadOnlyOnly | Self::Observations(_) => OwnedToolGate::ReadOnlyOnly,
             Self::Pair(PairContinuation::Recover(agent)) => OwnedToolGate::PairRecover((*agent).clone()),
@@ -1466,7 +1466,7 @@ pub(super) enum OwnedToolGate {
     Normal,
     ReadOnlyOnly,
     LocalSources(super::direct_investigation::Scope),
-    MessageThenSearch(String),
+    MessageThenSearch(super::research::Request),
     PairRecover(MissingAgent),
     PairNoMoreLaunches,
 }
@@ -1529,7 +1529,7 @@ pub(super) fn is_substantive_pre_ask_answer(text: &str) -> bool {
 #[derive(Clone)]
 pub(super) struct Backlog {
     /// A typed public topic paired with exactly one pending message token.
-    public_query: Option<String>,
+    public_query: Option<super::research::Request>,
     /// The question it waits behind, and the call that asked it.
     question: String,
     asking: Option<Call>,
@@ -1563,10 +1563,10 @@ pub(super) struct Backlog {
 }
 
 impl Backlog {
-    pub(super) fn after_message(asking: &Call, query: &str) -> Option<Self> {
+    pub(super) fn after_message(asking: &Call, query: &super::research::Request) -> Option<Self> {
         if asking.tool != "message_agent" { return None; }
         let mut backlog = Self::behind("", None, asking, &[], &[], &[], true)?;
-        backlog.public_query = Some(query.to_owned());
+        backlog.public_query = Some(query.clone());
         Some(backlog)
     }
 
@@ -1598,7 +1598,8 @@ impl Backlog {
         if asking.tool == "message_agent" && handoff_addenda(request) && later.iter().all(|c|
             READ_ONLY_TOOLS.contains(&c.tool.as_str()) || (c.tool == asking.tool && c.text("target") == asking.text("target")))
         { return None; }
-        let mut actions = later.iter().filter(|call| !READ_ONLY_TOOLS.contains(&call.tool.as_str())).cloned();
+        let mut actions = later.iter().filter(|call| !READ_ONLY_TOOLS.contains(&call.tool.as_str())
+            && !matches!(call.tool.as_str(), super::research::TOOL | super::research::INTENT)).cloned();
         let calls: VecDeque<Call> = actions.by_ref().take(MAX_QUEUED).collect();
         let overflow: Vec<Call> = actions.collect();
         let refused = unrun.iter().filter(|(_, why)| !why.starts_with("Bloqueado por seguridad")).cloned().collect();
@@ -1727,7 +1728,7 @@ impl Backlog {
     pub(super) fn tracks_pair(&self) -> bool { self.pair_waiting.is_some() }
 
     pub(super) fn pending_labels(&self) -> Vec<String> {
-        if let Some(query) = &self.public_query { return vec![format!("Confirmar búsqueda web: {query}")]; }
+        if self.public_query.is_some() { return vec!["Consultar la web después del mensaje".into()]; }
         bounded_labels(self.calls.iter().chain(&self.overflow).map(call_label)
             .chain(self.refused.iter().map(|(tool, why)| format!("{tool} ({why})")))
             .chain(self.steps.iter().map(PlanStep::label)).chain(self.missing_agent.iter()
@@ -2034,9 +2035,9 @@ impl Aether {
         if let Some(query) = backlog.public_query.take() {
             self.publish_tasks(Vec::new());
             if stopped() || !ran || !yes || expired || self.plan_mode() { return head; }
-            // Consent to write is spent. The normal web card still needs its own typed yes.
-            let card = self.propose_web_search(&query, engine);
-            return format!("{head}\n\n{}", self.finish_turn(&card, save_transcript));
+            // Only the original, independent user request can run here.
+            let answer = self.native_web_answer(query, engine);
+            return format!("{head}\n\n{}", self.publish_web_answer(answer, save_transcript));
         }
         if backlog.pair_waiting == Some(true) {
             backlog.pair_waiting = Some(false);
@@ -2175,7 +2176,7 @@ impl Aether {
         };
         let limit = CONTINUE_STEPS;
         let left: Vec<String> = remaining_steps.iter().map(PlanStep::label).collect();
-        match self.think_with_origin(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, remaining_steps, limit, false, None, None, backlog.original.as_deref(), gate) {
+        match self.think_with_origin(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, remaining_steps, limit, false, None, backlog.original.as_deref(), gate) {
             Ok(continued) if !continued.is_empty() => {
                 let shown = evidence.filter(|_| super::carry_on::stopped_short(&continued) && !stopped())
                     .map(|result| format!("\n\n{}", self.finish_turn(&result, save_transcript))).unwrap_or_default();

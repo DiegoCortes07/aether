@@ -48,7 +48,7 @@ fn scripted_with_request(events: &[Value], before: &str, request: Value) -> (Cla
         }});"#, json!(events), request))
 }
 
-fn execute(provider: &ClaudeProvider) -> Result<String, String> {
+fn execute(provider: &ClaudeProvider) -> Result<crate::web_research::NativeAnswer, String> {
     provider.native_search().expect("native WebSearch capability").execute("clima de Marte", &AtomicBool::new(false))
 }
 
@@ -60,11 +60,11 @@ fn web_research_claude_only_uses_structured_search_sources() {
     let mut request = permission();
     request["request"]["input"]["mode"] = json!("standard");
     let (provider, _dir) = scripted_with_request(&stream, "", request);
-    let evidence: Value = serde_json::from_str(&execute(&provider).unwrap()).unwrap();
-    assert_eq!(evidence["summary"], "Marte tiene una atmósfera tenue.");
-    assert_eq!(evidence["evidence"][0]["url"], "https://science.nasa.gov/mars/");
-    assert_eq!(evidence["evidence"].as_array().unwrap().len(), 1);
-    assert!(!evidence.to_string().contains("invented"));
+    let evidence = execute(&provider).unwrap();
+    assert_eq!(evidence.summary, "Marte tiene una atmósfera tenue.");
+    assert_eq!(evidence.sources[0].url, "https://science.nasa.gov/mars/");
+    assert_eq!(evidence.sources.len(), 1);
+    assert!(!format!("{evidence:?}").contains("invented"));
 }
 
 #[test]
@@ -72,9 +72,9 @@ fn web_research_claude_keeps_the_verified_sources_when_prose_contains_a_link() {
     let mut stream = events();
     stream[4]["result"] = json!("https://invented.example");
     let (provider, _dir) = scripted(&stream, "");
-    let result: Value = serde_json::from_str(&execute(&provider).unwrap()).unwrap();
-    assert_eq!(result["evidence"][0]["url"], "https://science.nasa.gov/mars/");
-    assert!(!result.to_string().contains("invented"));
+    let result = execute(&provider).unwrap();
+    assert_eq!(result.sources[0].url, "https://science.nasa.gov/mars/");
+    assert!(!format!("{result:?}").contains("invented"));
 }
 
 #[test]

@@ -1,5 +1,5 @@
 //! Isolated, single-request native searches; ordinary chat never uses this transport.
-use super::{active, native_evidence};
+use super::{active, native_evidence, NativeAnswer};
 use serde_json::{json, Value};
 use std::io::Read;
 use std::sync::atomic::AtomicBool;
@@ -26,7 +26,7 @@ impl Wire {
 
 struct Request<'a> { wire: Wire, key: &'a str, body: Value }
 
-pub(crate) fn search(wire: Wire, model: &str, query: &str, stop: &AtomicBool, key: impl FnOnce() -> Option<String>) -> Result<String, String> {
+pub(crate) fn search(wire: Wire, model: &str, query: &str, stop: &AtomicBool, key: impl FnOnce() -> Option<String>) -> Result<NativeAnswer, String> {
     search_with(wire, model, query, stop, key, post)
 }
 
@@ -34,7 +34,7 @@ fn search_with(
     wire: Wire, model: &str, query: &str, stop: &AtomicBool,
     key: impl FnOnce() -> Option<String>,
     send: impl FnOnce(Request<'_>, &AtomicBool) -> Result<(u16, Vec<u8>), String>,
-) -> Result<String, String> {
+) -> Result<NativeAnswer, String> {
     let check = || if active(stop) { Ok(()) } else { Err("cancelled".to_owned()) };
     check()?;
     let key = key().filter(|k| !k.is_empty() && k.len() <= 512 && k.bytes().all(|b| b.is_ascii_graphic())).ok_or(FAILURE)?;
@@ -181,13 +181,12 @@ mod tests {
         }
     }
 
-    fn execute(wire: Wire, response: Value) -> Result<Value, String> {
+    fn execute(wire: Wire, response: Value) -> Result<NativeAnswer, String> {
         search_with(wire, MODEL, QUERY, &AtomicBool::new(false), || Some(KEY.into()), |_, _| Ok((200, response.to_string().into_bytes())))
-            .map(|s| serde_json::from_str(&s).unwrap())
     }
 
     #[test]
-    fn web_research_direct_only_approved_query_model_and_search_tool_reach_fixed_host() {
+    fn web_research_direct_only_public_query_model_and_search_tool_reach_fixed_host() {
         for wire in [Wire::OpenAi, Wire::Anthropic] {
             let result = search_with(wire, MODEL, QUERY, &AtomicBool::new(false), || Some(KEY.into()), |req, _| {
                 assert_eq!(req.key, KEY);
@@ -219,10 +218,9 @@ mod tests {
                 }
                 Ok((200, fixture(wire).to_string().into_bytes()))
             }).unwrap();
-            let result: Value = serde_json::from_str(&result).unwrap();
-            assert_eq!(result["summary"], "Resumen breve.");
-            assert_eq!(result["evidence"].as_array().unwrap().len(), 2);
-            assert_eq!(result["evidence"][0]["url"], "https://example.org/source");
+            assert_eq!(result.summary, "Resumen breve.");
+            assert_eq!(result.sources.len(), 2);
+            assert_eq!(result.sources[0].url, "https://example.org/source");
         }
     }
 
@@ -321,8 +319,8 @@ mod tests {
         let mut response = fixture(Wire::OpenAi);
         response["output"][0]["action"]["sources"] = json!([{"type":"url","url":"https://example.org/cited"}]);
         let result = execute(Wire::OpenAi, response).unwrap();
-        assert_eq!(result["evidence"].as_array().unwrap().len(), 1);
-        assert_eq!(result["evidence"][0]["title"], "Citation");
+        assert_eq!(result.sources.len(), 1);
+        assert_eq!(result.sources[0].title, "Citation");
     }
 
     #[test]
@@ -334,10 +332,10 @@ mod tests {
             let text = if matches!(wire, Wire::OpenAi) { &mut raw["output"][1]["content"][0]["text"] } else { &mut raw["content"][2]["text"] };
             *text = json!(format!("Invented https://fabricated.example/ and {KEY}"));
             let result = execute(wire, raw).unwrap();
-            assert_eq!(result["summary"], "");
-            assert!(!result.to_string().contains(KEY));
-            assert!(!result.to_string().contains("fabricated"));
-            assert_eq!(result["evidence"].as_array().unwrap().len(), 2);
+            assert!(result.summary.is_empty());
+            assert!(!format!("{result:?}").contains(KEY));
+            assert!(!format!("{result:?}").contains("fabricated"));
+            assert_eq!(result.sources.len(), 2);
         }
     }
 }

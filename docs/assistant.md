@@ -37,7 +37,7 @@ Si dos proyectos distintos se llaman igual, AETHER conserva el contexto completo
 | Revisar una decisión anterior | [`/memory`](verifiable-memory.md) o pedir el [mensaje original](portable-conversation.md) | Engram busca por proyecto; el historial corresponde al chat. |
 | Corregir un texto pequeño | Revisa primero [`/edits` y sus límites](aether-autonomy.md#ediciones-pequeñas-del-asistente). | No es el editor manual de la pantalla Cambios. |
 | Cambiar varios archivos | [`/mission`](aether-dispatch.md) con objetivo y restricciones | Se prepara una rama de trabajo; integrarla es otra decisión. |
-| Consultar el exterior | [Búsqueda pública](aether-web-research.md) o [servidores MCP](aether-mcp.md) | Revisa destinatario y argumentos antes de confirmar. |
+| Consultar el exterior | [Búsqueda pública](aether-web-research.md) o [servidores MCP](aether-mcp.md) | Comprueba el proveedor antes de preguntar: la búsqueda nativa no abre una tarjeta. Las llamadas MCP conservan sus permisos. |
 | Inspeccionar una aplicación | [Control de ventana en Windows](aether-computer-use.md) | Autoriza una ventana concreta y termina con `/computer off`. |
 
 ## Qué autoriza una tarjeta
