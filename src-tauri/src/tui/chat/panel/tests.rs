@@ -2000,14 +2000,14 @@ fn theme_alone_lists_the_themes_marking_the_one_in_use_and_a_name_applies_it() {
     let (fake, _, mut panel) = fixture(vec![], false);
     assert_eq!(theme::active_theme(), "constelación");
     panel.run_command("theme");
-    assert_eq!(panel.note(), Some("Temas: constelación (actual), alto-contraste, claro. Cambia con /theme <nombre>."));
+    assert_eq!(panel.note(), Some("Temas: constelación (actual), alto-contraste, claro, nebulosa, medianoche, eclipse, aurora, marte, cobalto, selene, alba. Cambia con /theme <nombre>."));
     // Written however: case, accents and blanks do not matter (`theme::set_theme`). The tests have no settings folder,
     // so the choice applies to this session only, and the note says so.
     panel.run_command("theme Alto Contraste");
     assert_eq!(theme::active_theme(), "alto-contraste");
     assert_eq!(panel.note(), Some(theme::Applied { name: "alto-contraste", saved: false }.sentence().as_str()));
     panel.run_command("theme");
-    assert_eq!(panel.note(), Some("Temas: constelación, alto-contraste (actual), claro. Cambia con /theme <nombre>."));
+    assert_eq!(panel.note(), Some("Temas: constelación, alto-contraste (actual), claro, nebulosa, medianoche, eclipse, aurora, marte, cobalto, selene, alba. Cambia con /theme <nombre>."));
     assert!(fake.said.lock().unwrap().is_empty(), "nothing reaches the model");
 }
 
@@ -2042,7 +2042,7 @@ fn theme_with_a_name_no_theme_has_changes_nothing_and_lists_the_valid_ones() {
     let (_, _, mut panel) = fixture(vec![], false);
     panel.run_command("theme claro");
     panel.run_command("theme rosa");
-    assert_eq!(panel.note(), Some("No hay ningún tema «rosa». Temas: constelación, alto-contraste, claro."));
+    assert_eq!(panel.note(), Some("No hay ningún tema «rosa». Temas: constelación, alto-contraste, claro, nebulosa, medianoche, eclipse, aurora, marte, cobalto, selene, alba."));
     assert_eq!(theme::active_theme(), "claro", "the theme in use stays");
 }
 

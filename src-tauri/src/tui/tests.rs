@@ -1899,7 +1899,7 @@ mod visual {
             ("❀ gentle-shell", ROSE),
             ("✻ claude", TERRACOTTA),
             ("⬡ codex", Color::Rgb(66, 214, 166)),
-            ("✦ agy", Color::Rgb(188, 150, 255)),
+            ("✦ agy", Color::Rgb(187, 150, 255)),
             ("ϟ opencode", Color::Rgb(122, 166, 255)),
         ];
         for (session, color) in brand {

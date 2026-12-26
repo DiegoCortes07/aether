@@ -318,6 +318,14 @@ fn theme_about(name: &str) -> &'static str {
         "constelación" => "oscuro, el predeterminado",
         "alto-contraste" => "máximo contraste para leer mejor",
         "claro" => "fondo claro",
+        "nebulosa" => "berenjena y lavanda, el de órbita",
+        "medianoche" => "azul de noche y luz cálida, el de horizonte",
+        "eclipse" => "casi negro y oro",
+        "aurora" => "verde polar sobre agua profunda",
+        "marte" => "tierra roja y luz azul, el de colonia",
+        "cobalto" => "azul pleno y amarillo",
+        "selene" => "claro, gris frío y ultramar",
+        "alba" => "claro y cálido, rosa y ciruela",
         _ => "tema",
     }
 }

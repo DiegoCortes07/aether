@@ -297,7 +297,7 @@ fn the_dual_identity_is_styled_rose_bold_then_the_provider_colour() {
 fn the_provider_colours_of_the_other_families() {
     let table = [
         (Agent::Codex, "gpt-5.5", "[⬡ gpt-5.5]", Color::Rgb(66, 214, 166)),
-        (Agent::Agy, "gemini-3-pro", "[✦ gemini-3-pro]", Color::Rgb(188, 150, 255)),
+        (Agent::Agy, "gemini-3-pro", "[✦ gemini-3-pro]", Color::Rgb(187, 150, 255)),
         (Agent::Deepseek, "deepseek-v4", "[◈ deepseek-v4]", Color::Rgb(77, 107, 254)),
     ];
     for (agent, model, tag, color) in table {

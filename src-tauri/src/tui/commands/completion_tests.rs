@@ -34,9 +34,14 @@ fn slash_and_filtered_prefix_render_real_popup() {
 fn theme_arguments_render_values_and_accept_without_execution() {
     for accept in [KeyCode::Tab, KeyCode::Enter] {
         let mut state = input("/theme ");
-        let shown = visible(&state);
-        for name in theme::theme_names() { assert!(shown.contains(name), "missing {name}: {shown}"); }
-        assert!(shown.contains("activo"));
+        assert!(visible(&state).contains("activo"));
+        // More themes than rows: the cursor brings each one into view.
+        let mut looking = input("/theme ");
+        for (at, name) in theme::theme_names().into_iter().enumerate() {
+            if at > 0 { assert_eq!(key(&mut looking, KeyCode::Down), Action::Redraw, "{name}"); }
+            let shown = visible(&looking);
+            assert!(shown.contains(name), "missing {name}: {shown}");
+        }
         assert_eq!(key(&mut state, KeyCode::Down), Action::Redraw);
         assert_eq!(key(&mut state, accept), Action::Redraw);
         assert_eq!(state.input, format!("/theme {} ", theme::theme_names()[1]));
@@ -98,8 +103,7 @@ fn profiles_and_projects_render_filter_and_complete_by_click_or_keys() {
 fn argument_navigation_clamps_filters_and_does_not_change_input_until_acceptance() {
     let mut state = input("/theme ");
     assert_eq!(key(&mut state, KeyCode::Up), Action::None);
-    key(&mut state, KeyCode::Down);
-    key(&mut state, KeyCode::Down);
+    for _ in 1..theme::theme_names().len() { assert_eq!(key(&mut state, KeyCode::Down), Action::Redraw); }
     assert_eq!(key(&mut state, KeyCode::Down), Action::None);
     assert_eq!(state.input, "/theme ");
     assert!(state.complete(2));

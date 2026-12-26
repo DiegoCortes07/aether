@@ -4804,6 +4804,7 @@ fn no_terminal() -> String {
 /// Only the two base colours change. Keep symbols and modifiers intact, including on embedded boards.
 fn paint_canvas(frame: &mut Frame, area: Rect) {
     let buf = frame.buffer_mut();
+    theme::begin_frame(buf.area);
     if area == buf.area {
         for cell in &mut buf.content {
             cell.fg = theme::TEXT;
