@@ -71,6 +71,32 @@ fn isolated_restart_and_selective_review() {
 }
 
 #[test]
+fn isolated_recipe_and_interrupted_joint_publication() {
+    let (repo, base) = fixture();
+    let selected = [
+        attempt(&repo, &base, "one", "1"),
+        attempt(&repo, &base, "two", "2"),
+    ];
+    let joint = prepare(&repo, "main", &base, &selected, &mut |before, after, _| {
+        assert_ne!(before, repo);
+        assert_ne!(after, repo);
+        assert_ne!(before, after);
+        assert_eq!(git(before, &["rev-parse", "HEAD"])?, base);
+        assert!(!before.join("one").exists() && after.join("one").exists());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(tip(&repo, "main").unwrap(), base);
+    // Simulate a crash on either side of the ff with the same persisted object.
+    publish(&repo, "main", &base, &selected, &joint).unwrap();
+    publish(&repo, "main", &base, &selected, &joint).unwrap();
+    assert_eq!(tip(&repo, "main").unwrap(), joint);
+    let moved = commit(&repo, "extra", "new");
+    assert!(publish(&repo, "main", &base, &selected, &joint).is_err());
+    assert_eq!(tip(&repo, "main").unwrap(), moved);
+}
+
+#[test]
 fn joint_check_precedes_publication() {
     let (repo, base) = fixture();
     let selected = [

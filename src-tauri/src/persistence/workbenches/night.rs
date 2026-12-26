@@ -16,6 +16,7 @@ const UNCERTAIN: &str = "intento interrumpido sin confirmación; no se relanzar�
 pub(super) fn initialize(tx: &Transaction, w: &Workbench, n: &Night) -> Result<(), String> {
     if w.status != Status::PendingApproval
         || n.revision != 0
+        || n.integration.is_some()
         || !n.attempts.is_empty()
         || !n.candidates.is_empty()
         || !n.findings.is_empty()
@@ -228,16 +229,91 @@ fn history(old: &Night, n: &Night) -> Result<(), String> {
     Ok(())
 }
 
+// Only an exact list of reviewed deliveries may be saved as an integration
+// intent. The second CAS commits those same choices; it cannot swap a SHA,
+// drop a choice or discard a sibling while the receipt is unresolved.
+fn integration(before: &Workbench, w: &Workbench, old: &Night, n: &Night) -> Result<bool, String> {
+    let Some(receipt) = &n.integration else {
+        return if old.integration.is_none() {
+            Ok(false)
+        } else {
+            Err(INVALID.into())
+        };
+    };
+    if let Some(prev) = &old.integration {
+        if receipt != prev {
+            return Err(INVALID.into());
+        }
+        let selected = prev["selected"].as_array().ok_or(INVALID)?;
+        if n.candidates
+            .iter()
+            .filter(|c| c.stage == "accepted")
+            .count()
+            != selected.len()
+            || n.tracks.iter().filter(|t| t.status == "accepted").count() != selected.len()
+            || selected.iter().any(|r| {
+                !n.candidates.iter().any(|c| {
+                    c.stage == "accepted"
+                        && r["attempt"] == c.attempt
+                        && r["sha"] == c.sha
+                        && r["track"] == c.track
+                })
+            })
+        {
+            return Err(INVALID.into());
+        }
+        return Ok(false);
+    }
+    let mut expected = before.clone();
+    expected.night.as_mut().ok_or(INVALID)?.integration = n.integration.clone();
+    let rows = receipt["selected"].as_array().ok_or(INVALID)?;
+    let commit = receipt["commit"].as_str().ok_or(INVALID)?;
+    let mut seen = std::collections::HashSet::new();
+    if expected != *w
+        || old.grant.cloud
+        || old.base_moved
+        || rows.is_empty()
+        || old.tracks.iter().any(|t| t.status == "accepted")
+        || receipt["base"] != old.grant.base_sha
+        || receipt["branch"] != before.base_branch
+        || commit.len() != old.grant.base_sha.len()
+        || !commit.bytes().all(|b| b.is_ascii_hexdigit())
+        || (rows.len() == 1 && rows[0]["sha"] != commit)
+        || rows.iter().any(|r| {
+            !seen.insert(r["track"].as_str())
+                || !old.candidates.iter().any(|c| {
+                    c.stage == "reviewed"
+                        && r["track"] == c.track
+                        && r["attempt"] == c.attempt
+                        && r["sha"] == c.sha
+                        && old.attempts.iter().any(|a| {
+                            a.id == c.attempt
+                                && a.track == c.track
+                                && a.state == "ok"
+                                && a.head.as_ref() == Some(&c.sha)
+                        })
+                })
+        })
+    {
+        return Err(INVALID.into());
+    }
+    Ok(true)
+}
+
 fn transition(before: &Workbench, w: &Workbench, n: &Night) -> Result<&'static str, String> {
     let old = before.night.as_ref().ok_or(INVALID)?;
     if old.revision != n.revision {
         return Err("el encargo cambió; vuelve a cargarlo".into());
     }
     if before.status.is_final() {
+        if integration(before, w, old, n)? {
+            return Ok("night_integration_intent");
+        }
         decision(before, w, n)?;
         return Ok("night_decision");
     }
-    if old.grant != n.grant
+    if n.integration.is_some()
+        || old.grant != n.grant
         || before.repo != w.repo
         || before.base_branch != w.base_branch
         || before.limits != w.limits

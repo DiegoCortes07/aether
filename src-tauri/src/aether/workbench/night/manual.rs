@@ -11,6 +11,41 @@ use crate::{
 use serde_json::json;
 use std::path::Path;
 
+#[cfg(test)]
+mod tests;
+
+fn diff_choice(items: &str) -> Result<(), String> {
+    if items.contains(',') {
+        return Err("/diff: selecciona una sola pista".into());
+    }
+    Ok(())
+}
+
+fn intent(branch: &str, base: &str, attempts: &[Attempt], commit: &str) -> serde_json::Value {
+    let selected: Vec<_> = attempts
+        .iter()
+        .map(|a| json!({"track":a.track,"attempt":a.id,"sha":a.head}))
+        .collect();
+    json!({"branch":branch,"base":base,"commit":commit,"selected":selected})
+}
+
+fn resume(
+    receipt: &serde_json::Value,
+    branch: &str,
+    base: &str,
+    attempts: &[Attempt],
+) -> Result<String, String> {
+    let sha = receipt["commit"].as_str().ok_or("integración sin SHA")?;
+    if *receipt != intent(branch, base, attempts, sha) {
+        return Err("hay una integración pendiente; repite la selección original".into());
+    }
+    Ok(sha.to_owned())
+}
+
+fn pending(n: &Night) -> bool {
+    n.integration.is_some() && !n.tracks.iter().any(|t| t.status == "accepted")
+}
+
 #[derive(Clone)]
 pub(in crate::aether) struct Selection {
     pub id: String,
@@ -23,6 +58,9 @@ pub(in crate::aether) struct Selection {
 }
 
 fn selection(w: &Workbench, items: &str, merge: bool, inspect: bool) -> Result<Selection, String> {
+    if inspect {
+        diff_choice(items)?;
+    }
     let n = w.night.as_ref().ok_or("no es un encargo de pistas")?;
     if (!inspect && !w.status.is_final())
         || n.attempts
@@ -107,7 +145,20 @@ fn selection(w: &Workbench, items: &str, merge: bool, inspect: bool) -> Result<S
             }
         }
     }
-    if n.grant.cloud && !inspect {
+    if !inspect && pending(n) {
+        if !merge {
+            return Err("hay una integración pendiente; repite /merge".into());
+        }
+        let sha = resume(
+            n.integration.as_ref().unwrap(),
+            &w.base_branch,
+            &n.grant.base_sha,
+            &out.attempts,
+        )?;
+        out.card.push_str(&format!(
+            "\nReanudar la integración ya verificada en {sha}. Sin push."
+        ));
+    } else if n.grant.cloud && !inspect {
         if merge && out.attempts.len() != 1 {
             return Err("Cloud: selecciona un solo lote para revisión".into());
         }
@@ -155,7 +206,35 @@ impl Aether {
                     a.head.as_deref().unwrap(),
                     false,
                 )?;
-                let row = json!({"mission":raw,"slug":raw,"branch":a.branch,"worktree":a.path,"base":w.base_branch,"diff":crate::assistant::redact(&diff)});
+                let candidate = n
+                    .candidates
+                    .iter()
+                    .find(|c| c.attempt == a.id)
+                    .ok_or("sin candidato")?;
+                let mut merged = None;
+                if candidate.stage == "accepted" {
+                    merged = n
+                        .integration
+                        .as_ref()
+                        .and_then(|r| r["commit"].as_str())
+                        .or(a.head.as_deref());
+                } else if pending(n) {
+                    let receipt = n.integration.as_ref().unwrap();
+                    if receipt["selected"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|r| r["attempt"] == a.id))
+                    {
+                        let tip = trees::tip(Path::new(&w.repo), &w.base_branch)?;
+                        if receipt["commit"] == tip {
+                            merged = receipt["commit"].as_str();
+                        } else if tip != n.grant.base_sha {
+                            return Err("integración pendiente con base desplazada".into());
+                        }
+                    }
+                }
+                let row = json!({"mission":raw,"slug":raw,"branch":a.branch,"worktree":a.path,
+                    "base":w.base_branch,"diff":crate::assistant::redact(&diff),"state":candidate.stage,
+                    "merged":merged,"into":w.base_branch});
                 return Ok(ToolOutcome::Result(json!({"rows":[row]}).to_string()));
             }
             if choice.merge && !choice.cloud && cloud_policy::git_only(Some(&m), Path::new(&w.repo))
@@ -191,15 +270,25 @@ impl Aether {
             .map_err(|e| e.to_string())?;
         lock.try_lock().map_err(|_| "hay otra decisión en curso")?;
         let mut w = m.workbench_load(&s.id)?.ok_or("encargo desconocido")?;
-        let repo = Path::new(&w.repo);
+        let repo_path = w.repo.clone();
+        let repo = Path::new(&repo_path);
         self.mission_repo_allowed(repo)?;
         let n = w.night.as_ref().ok_or("sin contrato")?;
-        if !w.status.is_final() || n.revision != s.revision {
+        // The first CAS advances exactly one revision without changing candidates.
+        // A repeated confirmation must still match the complete durable receipt below.
+        let retry = pending(n) && s.merge && s.revision.checked_add(1) == Some(n.revision);
+        if !w.status.is_final() || (n.revision != s.revision && !retry) {
             return Err("la selección ha caducado".into());
+        }
+        if pending(n) && !s.merge {
+            return Err("hay una integración pendiente; repite /merge".into());
         }
         let g = &n.grant;
         let mut result = String::new();
         if s.merge {
+            if !s.tracks.iter().eq(s.attempts.iter().map(|a| &a.track)) {
+                return Err("las pistas no coinciden con la selección".into());
+            }
             if g.cloud {
                 let [a] = s.attempts.as_slice() else {
                     return Err("Cloud: solo una pista por lote".into());
@@ -236,17 +325,28 @@ impl Aether {
                 .tracks
                 .iter()
                 .any(|t| s.tracks.contains(&t.id) && t.category == "performance");
-            let mut check = |tree: &Path, sha: &str| {
+            let mut check = |baseline: &Path, tree: &Path, sha: &str| {
                 let category = if performance { "performance" } else { "goal" };
-                let stats = verify::measure(g, repo, tree, sha, category, &dir, until, &|| {
-                    now_ms() >= until || self.stop.load(std::sync::atomic::Ordering::SeqCst)
-                })?;
+                let stats =
+                    verify::measure(g, baseline, tree, sha, category, &dir, until, &|| {
+                        now_ms() >= until || self.stop.load(std::sync::atomic::Ordering::SeqCst)
+                    })?;
                 if stats.no_gain {
                     return Err("El conjunto no acredita mejora de rendimiento".into());
                 }
                 Ok(())
             };
-            let commit = trees::accept(repo, &w.base_branch, &g.base_sha, &s.attempts, &mut check)?;
+            let base = g.base_sha.clone();
+            let commit = if let Some(receipt) = &n.integration {
+                resume(receipt, &w.base_branch, &base, &s.attempts)?
+            } else {
+                let sha = trees::prepare(repo, &w.base_branch, &base, &s.attempts, &mut check)?;
+                let receipt = intent(&w.base_branch, &base, &s.attempts, &sha);
+                w.night.as_mut().unwrap().integration = Some(receipt);
+                m.night_save(&mut w, now_ms())?;
+                sha
+            };
+            trees::publish(repo, &w.base_branch, &base, &s.attempts, &commit)?;
             result.push_str(&format!("Integración verificada en {commit}. Sin push."));
         } else {
             for a in &s.attempts {

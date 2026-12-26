@@ -256,11 +256,12 @@ fn remove(repo: &Path, a: &Attempt, protect_ignored: bool) -> Result<(), String>
 fn review(
     repo: &Path,
     branch: &str,
+    expected_tip: &str,
     base: &str,
     selected: &[Attempt],
 ) -> Result<Vec<String>, String> {
     is_repo_root(&SystemRunner, repo)?;
-    if selected.is_empty() || tip(repo, branch)? != base {
+    if selected.is_empty() || tip(repo, branch)? != expected_tip {
         return Err("selección vacía o base desplazada".into());
     }
     let mut heads = Vec::new();
@@ -276,14 +277,29 @@ fn review(
     Ok(heads)
 }
 
-pub(crate) fn accept(
+#[cfg(test)]
+fn accept(
     repo: &Path,
     branch: &str,
     base: &str,
     selected: &[Attempt],
     verify: &mut dyn FnMut(&Path, &str) -> Result<(), String>,
 ) -> Result<String, String> {
-    let heads = review(repo, branch, base, selected)?;
+    let joint = prepare(repo, branch, base, selected, &mut |_, path, sha| {
+        verify(path, sha)
+    })?;
+    publish(repo, branch, base, selected, &joint)?;
+    Ok(joint)
+}
+
+pub(crate) fn prepare(
+    repo: &Path,
+    branch: &str,
+    base: &str,
+    selected: &[Attempt],
+    verify: &mut dyn FnMut(&Path, &Path, &str) -> Result<(), String>,
+) -> Result<String, String> {
+    let heads = review(repo, branch, base, base, selected)?;
     // merge-tree solo escribe objetos: ni siquiera un conflicto deja un índice por resolver.
     let mut joint = heads[0].clone();
     for next in &heads[1..] {
@@ -305,17 +321,32 @@ pub(crate) fn accept(
         )?;
         oid(&joint)?;
     }
+    scratch(repo, branch, base, |before| {
+        scratch(repo, branch, &joint, |after| verify(before, after, &joint))
+    })?;
+    review(repo, branch, base, base, selected)?;
+    check_branch(repo, branch, 1)?;
+    clean(repo, false)?;
+    Ok(joint)
+}
+
+fn scratch(
+    repo: &Path,
+    branch: &str,
+    sha: &str,
+    run: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     let key = uuid::Uuid::new_v4().simple().to_string();
-    let (path, scratch_branch) = plan(repo, branch, &joint, &key)?;
+    let (path, scratch_branch) = plan(repo, branch, sha, &key)?;
     let scratch = Attempt {
         key,
         path,
         branch: scratch_branch,
-        base: joint.clone(),
+        base: sha.into(),
         ..Default::default()
     };
     create(repo, &scratch)?;
-    let checked = verify(&scratch.path, &joint);
+    let checked = run(&scratch.path);
     // Incluso si la receta falla, nunca forzar la eliminación de un árbol modificado.
     remove(repo, &scratch, false).map_err(|e| {
         format!(
@@ -323,12 +354,43 @@ pub(crate) fn accept(
             scratch.path.display()
         )
     })?;
-    checked?;
-    review(repo, branch, base, selected)?;
+    checked
+}
+
+/// Only called with the exact joint SHA saved by the decision CAS.
+pub(crate) fn publish(
+    repo: &Path,
+    branch: &str,
+    base: &str,
+    selected: &[Attempt],
+    joint: &str,
+) -> Result<(), String> {
+    commit(repo, joint)?;
+    let current = tip(repo, branch)?;
+    if current != base && current != joint {
+        return Err("la base se movió".into());
+    }
+    let heads = review(repo, branch, &current, base, selected)?;
+    // Walk the exact ordered parent chain produced by prepare, not just ancestry.
+    let mut cursor = joint.to_owned();
+    for head in heads[1..].iter().rev() {
+        let parents = git(repo, &["show", "-s", "--format=%P", &cursor])?;
+        let (left, right) = parents.split_once(' ').ok_or("integración no válida")?;
+        if right != head {
+            return Err("candidato distinto del aprobado".into());
+        }
+        cursor = left.into();
+    }
+    if cursor != heads[0] {
+        return Err("candidato distinto del aprobado".into());
+    }
     check_branch(repo, branch, 1)?;
     clean(repo, false)?;
-    if tip(repo, branch)? != base {
+    if tip(repo, branch)? != current {
         return Err("la base se movió".into());
+    }
+    if current == joint {
+        return Ok(());
     }
     git(
         repo,
@@ -341,13 +403,13 @@ pub(crate) fn accept(
             "--no-autostash",
             "--no-overwrite-ignore",
             "--no-stat",
-            &joint,
+            joint,
         ],
     )?;
     if tip(repo, branch)? != joint {
         return Err("revisar la integración: SHA inesperado".into());
     }
-    Ok(joint)
+    Ok(())
 }
 
 /// A fast-forward hides cross-track inclusion from rev-list --merges.

@@ -49,6 +49,9 @@ pub struct Night {
     pub base_moved: bool,
     pub incidents: Vec<String>,
     pub unavailable: Vec<usize>,
+    /// Exact Git intent for crash-safe, user-approved local acceptance.
+    #[serde(default)]
+    pub integration: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

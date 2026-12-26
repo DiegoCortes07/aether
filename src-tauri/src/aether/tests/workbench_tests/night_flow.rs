@@ -211,6 +211,10 @@ fn two_tracks_go_through_real_git_checks_and_review_then_only_one_is_accepted() 
             .unwrap()
     };
     assert!(matches!(
+        ask("mission_status", "F1,F2"),
+        crate::aether::direct::Direct::Refused(_)
+    ));
+    assert!(matches!(
         ask("discard_mission", "F2"),
         crate::aether::direct::Direct::Asked(_)
     ));
@@ -235,6 +239,65 @@ fn two_tracks_go_through_real_git_checks_and_review_then_only_one_is_accepted() 
         assert!(!a.path.exists(), "no se limpió {}", a.path.display());
     }
     assert_eq!(git(&w.repo.repo, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn retry_after_published_joint_reconciles_without_a_second_merge() {
+    use crate::aether::direct::Direct;
+    let w = world();
+    let id = begin_night(&w);
+    let m = &w.r.memory;
+    w.r.aether
+        .night_run(m, load(&w, &id), synthetic_turn)
+        .unwrap();
+    let mut saved = load(&w, &id);
+    let n = saved.night.as_mut().unwrap();
+    let base = n.grant.base_sha.clone();
+    let a = n
+        .attempts
+        .iter()
+        .find(|a| a.track == "F1" && a.role == "implement")
+        .unwrap()
+        .clone();
+    let target = a.head.clone().unwrap();
+    n.integration = Some(
+        json!({"branch":"main","base":base,"commit":target,"selected":[{"track":"F1","attempt":a.id,"sha":target}]}),
+    );
+    let mut wrong = saved.clone();
+    wrong.night.as_mut().unwrap().integration.as_mut().unwrap()["base"] = json!("b".repeat(40));
+    assert!(m
+        .night_save(&mut wrong, crate::collector::now_ms())
+        .is_err());
+    let mut stale = saved.clone();
+    m.night_save(&mut saved, crate::collector::now_ms())
+        .unwrap();
+    wb::night::trees::publish(&w.repo.repo, "main", &base, &[a], &target).unwrap();
+    assert!(m
+        .night_save(&mut stale, crate::collector::now_ms())
+        .is_err());
+    let ask = |tool: &str, tracks: &str| {
+        w.r.aether
+            .run_direct(&Call {
+                tool: tool.into(),
+                args: json!({"mission":format!("{id}:{tracks}")}),
+            })
+            .unwrap()
+    };
+    assert!(matches!(ask("merge_mission", "F2"), Direct::Refused(_)));
+    assert!(matches!(ask("merge_mission", "F1"), Direct::Asked(_)));
+    let answer = yes(&w);
+    assert_eq!(
+        load(&w, &id).night.unwrap().tracks[0].status,
+        "accepted",
+        "{answer}"
+    );
+    assert_eq!(git(&w.repo.repo, &["rev-parse", "main"]), target);
+    let Direct::Answer(raw) = ask("mission_status", "F1") else {
+        panic!("missing integrated diff")
+    };
+    let data: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(data["rows"][0]["merged"], target);
+    assert_eq!(data["rows"][0]["into"], "main");
 }
 
 #[test]
