@@ -164,8 +164,8 @@ pub(super) const CODE_BG: Color = Color::Rgb(5, 6, 15);
 pub(super) const CODE: Color = Color::Rgb(186, 222, 255);
 /// The background of inline code.
 pub(super) const CHIP_BG: Color = Color::Rgb(28, 33, 62);
-/// Emphasis stays white; amber is reserved for warnings.
-pub(super) const STRONG: Color = Color::Rgb(255, 255, 255);
+/// `**bold**` in an answer: a warm gold, distinct from prose and the amber of a warning.
+pub(super) const STRONG: Color = Color::Rgb(255, 214, 140);
 /// Inline code: a brighter cyan than a fenced block's text, on its chip.
 pub(super) const INLINE_CODE: Color = Color::Rgb(137, 221, 255);
 /// The prompt a confirmation will send to an agent: a surface of its own inside the card, tinted with AETHER's colour.

@@ -1095,8 +1095,9 @@ fn inline_bold_and_code_lose_their_marks_and_a_lone_mark_is_left_alone() {
     let lines = answer("usa **negrita** y `codigo` aquí", 60);
     assert_eq!(plain(&lines)[0], "   usa negrita y codigo aquí");
     let span = |needle: &str| lines[0].spans.iter().find(|s| s.content == needle).unwrap_or_else(|| panic!("{needle} in {:?}", lines[0])).style;
-    // White emphasis, cyan code and plain prose.
+    // Restore the warm emphasis colour without changing code or surrounding prose.
     assert!(span("negrita").add_modifier.contains(Modifier::BOLD) && span("negrita").fg == Some(STRONG));
+    assert_eq!(STRONG, Color::Rgb(255, 214, 140));
     assert_eq!((span("codigo").fg, span("codigo").bg), (Some(INLINE_CODE), Some(CHIP_BG)));
     assert!(!span(" y ").add_modifier.contains(Modifier::BOLD) && span(" y ").fg == Some(TEXT));
     // A lone mark is text: it never restyles the rest of the answer.
@@ -2434,7 +2435,7 @@ fn obsidian_applies_the_static_palette_across_the_whole_top_rule() {
     }
     assert_eq!(buf[(1, 1)], outside);
     assert_eq!(buf[(3, 3)].bg, Color::Rgb(21, 24, 32));
-    assert_eq!(buf[(3, 3)].fg, Color::Rgb(255, 255, 255));
+    assert_eq!(buf[(3, 3)].fg, STRONG);
 }
 
 /// 2026-12-01: «hay información referente a las acciones que puede realizar aether que podríamos mostrar al usuario».

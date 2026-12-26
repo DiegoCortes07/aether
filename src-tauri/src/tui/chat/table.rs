@@ -9,9 +9,9 @@
 //! ```
 //!
 //! In columns when they fit in the width, measured in cells of what is drawn (`**bold**` and `` `code` `` lose their
-//! marks), and otherwise one record per row, each value after its title and wrapped under itself: a table is never cut.
+//! marks). Long values wrap within their columns; if the grid itself is too narrow, show one record per row.
 use super::{inline, pairs_of, Marks, Paper, LAVENDER, STRONG};
-use crate::tui::{last, theme};
+use crate::tui::{last, layout, theme};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -36,6 +36,8 @@ const GAP: usize = 3;
 const VALUE_MIN: usize = 12;
 /// Cells of the line between two records.
 const RULE: usize = 15;
+/// Minimum useful width of a compact Markdown table column before falling back to records.
+const COMPACT_MIN: usize = 14;
 
 /// The cells of one line of a table: what its bars separate, without the ones at its ends. A `\|` is a bar of the text,
 /// and so is one inside `` `code` `` that closes on the line.
@@ -110,9 +112,20 @@ impl Table {
         if let Some(rows) = self.agent_rows(room, paper) { return rows; }
         let titles: Vec<Vec<Span>> = self.titles.iter().map(|cell| drawn(cell, title)).collect();
         let body: Vec<Vec<Vec<Span>>> = self.rows.iter().map(|row| row.iter().map(|cell| drawn(cell, paper.base())).collect()).collect();
-        let widths: Vec<usize> = (0..titles.len()).map(|n| body.iter().map(|row| width(&row[n])).chain([width(&titles[n]), 1]).max().unwrap_or(1)).collect();
-        if widths.iter().sum::<usize>() + GAP * (widths.len() - 1) > room {
-            return self.records(room, paper, title);
+        let mut widths: Vec<usize> = (0..titles.len()).map(|n| body.iter().map(|row| width(&row[n])).chain([width(&titles[n]), 1]).max().unwrap_or(1)).collect();
+        let available = room.saturating_sub(GAP * (widths.len() - 1));
+        let compact = widths.iter().sum::<usize>() > available;
+        if compact {
+            if available / widths.len() < COMPACT_MIN { return self.records(room, paper, title); }
+            // Leave short fields at their natural width, then share the rest among longer ones.
+            let mut columns: Vec<_> = widths.iter_mut().collect();
+            columns.sort_by_key(|w| **w);
+            let mut remaining = available;
+            let count = columns.len();
+            for (i, w) in columns.into_iter().enumerate() {
+                *w = (*w).min(remaining / (count - i));
+                remaining -= *w;
+            }
         }
         let line = |cells: Vec<Vec<Span<'static>>>| {
             let mut spans = paper.lead();
@@ -131,8 +144,20 @@ impl Table {
             }
             Line::from(spans)
         };
+        // Wrap rendered spans, not raw Markdown: a break must not cut a delimiter or lose a style.
+        let row = |cells: Vec<Vec<Span<'static>>>| {
+            if !compact { return vec![line(cells)]; }
+            let mut columns: Vec<_> = cells.into_iter().zip(&widths).map(|(spans, &w)| {
+                layout::wrap_editable(&Line::from(spans), w).into_iter().map(|(_, part)| part.spans)
+            }).collect();
+            let height = columns.iter().map(|column| column.len()).max().unwrap_or(1);
+            (0..height).map(|_| line(columns.iter_mut().map(|column| column.next().unwrap_or_default()).collect())).collect()
+        };
         let rule = widths.iter().map(|w| vec![Span::styled("─".repeat(*w), paper.base().fg(theme::FAINT))]).collect();
-        [line(titles), line(rule)].into_iter().chain(body.into_iter().map(line)).collect()
+        let mut out = row(titles);
+        out.push(line(rule));
+        out.extend(body.into_iter().flat_map(row));
+        out
     }
 
     /// A Markdown agent table is a compact group rather than a general-purpose grid. It keeps each supplied value intact,
@@ -264,5 +289,27 @@ mod tests {
         let rows = table.rows(60, Paper::flush(theme::CANVAS));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].spans.iter().map(|span| span.content.as_ref()).collect::<String>(), "▎ Codex · Refactor · Active · Review diff");
+    }
+
+    #[test]
+    fn long_markdown_cells_wrap_inside_compact_columns_before_records_fallback() {
+        let (table, _) = read(&[
+            "| Archivo | Descripción |",
+            "| --- | --- |",
+            "| src | una **explicación bastante larga** para una terminal mediana |",
+            "| docs | breve |",
+        ]).unwrap();
+        let rows = table.rows(32, Paper::flush(theme::CANVAS));
+        let text: Vec<String> = rows.iter().map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect()).collect();
+        assert_eq!(text[0], "Archivo   Descripción");
+        assert!(text[2].starts_with("src       una explicación"));
+        assert!(text.last().unwrap().starts_with("docs      breve"));
+        assert!(text.iter().any(|line| line.contains("mediana")));
+        for word in ["explicación", "bastante"] {
+            assert!(rows.iter().flat_map(|line| &line.spans).any(|s| s.content.contains(word)
+                && s.style.fg == Some(STRONG) && s.style.add_modifier.contains(Modifier::BOLD)));
+        }
+        assert!(rows.iter().all(|line| line.width() <= 32));
+        assert!(rows.len() < 8, "compact columns should avoid one label/value record per field: {text:?}");
     }
 }

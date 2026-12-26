@@ -395,6 +395,18 @@ fn every_theme_keeps_the_contrast_rules_of_the_default_one() {
     }
 }
 
+#[test]
+fn chat_emphasis_keeps_a_distinct_readable_warm_ink_in_every_theme() {
+    let strong = super::super::chat::STRONG;
+    for name in theme_names() {
+        let ink = under(name, strong);
+        assert_ne!(ink, under(name, TEXT), "{name}: emphasis must remain distinct from prose");
+        for ground in [NIGHT, CANVAS, USER_BG] {
+            assert!(contrast(ink, under(name, ground)) >= AA, "{name}: emphasis on {ground:?}");
+        }
+    }
+}
+
 /// The grounds of the chat's cards (a finished task's gold, a question's amber, a danger's ruby): their own accent and
 /// both tones of their words are readable on them in every theme, and gold is a colour of its own in each.
 #[test]

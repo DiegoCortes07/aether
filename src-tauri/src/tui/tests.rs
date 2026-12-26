@@ -1995,7 +1995,7 @@ mod visual {
         assert_bold(&heading, "heading");
         assert_fg(&cells(&buf, p.detail, "•"), theme::LAVENDER, "a bullet wears the colour of its depth");
         let strong = cells(&buf, p.detail, "tres");
-        assert_fg(&strong, chat::STRONG, "bold is white");
+        assert_fg(&strong, chat::STRONG, "bold keeps the chat's emphasis colour");
         assert_bold(&strong, "what the agent stressed");
         let chip = cells(&buf, p.detail, "cargo test");
         assert!(chip.iter().all(|c| c.fg == Color::Rgb(137, 221, 255) && c.bg == Color::Rgb(28, 33, 62)), "inline code is a cyan chip");

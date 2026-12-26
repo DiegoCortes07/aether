@@ -123,8 +123,8 @@ const fn dressed(name: &'static str, light: bool, ink: [u32; 14], ramps: Ramps, 
         accent, text, mute, faint, blend(bg, accent, 14), user, blend(bg, line, 55), line,
         // SHADOW, NEUTRAL, CALM
         sunk, soft, blend(faint, accent, 35),
-        // The chat: its code, its chip, strong text, inline code, a string and a number
-        sunk, blend(soft, text, 50), plate, text, accent2, ok, warn_ink,
+        // The chat: its code, its chip, warm bold emphasis, inline code, a string and a number
+        sunk, blend(soft, text, 50), plate, blend(warn, text, 35), accent2, ok, warn_ink,
         // The three accents of the prose
         blend(accent, soft, 40), blend(accent2, soft, 40), blend(warn, soft, 50),
         // The night, its two star colours, the bright star and the ring
