@@ -33,6 +33,16 @@ fn words(text: &str) -> String {
     fold_ascii(text).split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
+/// The words outside hyphenated names. «investigar-modelos-integrables» names a session or a branch: the verb inside it
+/// is not a request to search the web.
+fn spoken(user: &str) -> String {
+    let named = |word: &&str| {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        word.contains('-') || word.contains('_')
+    };
+    words(&user.split_whitespace().filter(|word| !named(word)).collect::<Vec<_>>().join(" "))
+}
+
 fn reference(text: &str) -> bool {
     matches!(text, "buscalo" | "buscalo en internet" | "buscalo en la web" | "busca eso en la web"
         | "busca eso en internet" | "investigalo" | "averigualo" | "look it up" | "search for it"
@@ -85,6 +95,7 @@ fn person_question(text: &str) -> bool {
 pub(super) fn topic(user: &str) -> Option<String> {
     if user.len() > 600 || user.chars().any(char::is_control) || user.contains(['\u{2028}', '\u{2029}']) { return None; }
     let text = words(user);
+    let asked = spoken(user);
     if reference(&text) || text.split_whitespace().count() < 2 { return None; }
     // Names of CLI products double as references to active agents. Do not
     // interpret their status or work as an implicit public question.
@@ -95,13 +106,13 @@ pub(super) fn topic(user: &str) -> Option<String> {
         let prefix = user[..index].trim_end().trim_end_matches([':', ',']).trim_end();
         let link = user[index..].trim_end_matches(['.', '?', '!', ',']);
         let (host, slug) = safe_public_link(link)?;
-        if !prefix.is_empty() && !public_request(&text)
+        if !prefix.is_empty() && !public_request(&asked)
             && !["revisa ", "mira ", "hay ", "existe ", "check "].iter().any(|s| text.starts_with(s))
         { return None; }
         [prefix, &host, slug.as_deref().unwrap_or_default()].into_iter()
             .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
     } else {
-        if !public_request(&text)
+        if !public_request(&asked)
             || matches!(investigation_intent::request(user), Some(investigation_intent::Request::Search { .. }))
         { return None; }
         user.to_owned()
@@ -115,6 +126,8 @@ pub(super) fn topic(user: &str) -> Option<String> {
 fn public_subject(text: &str) -> bool {
     let folded = fold_ascii(text).replace("claude code", "claude");
     !local_or_mixed(text) && !declines_lookup(&folded)
+        // «The history of Mount Everest» is a subject; a history without one is the chat's.
+        && (!format!(" {folded} ").contains(" history ") || folded.contains("history of "))
         // A bare lowerCamelCase symbol can be the only clue that "does X exist?"
         // is about code. Inspect the original casing, even when there is also a link.
         && !text.split(|c: char| !c.is_alphanumeric()).any(|word| {
@@ -134,7 +147,7 @@ fn public_subject(text: &str) -> bool {
             | "historial" | "conversaciones" | "engram" | "pendientes" | "encargo" | "encargos"
             | "agentes" | "mision" | "pruebas" | "compila" | "refactor" | "servidor" | "suite" | "login"
             | "file" | "files" | "code" | "directory" | "project" | "repository" | "folder" | "function"
-            | "agent" | "agents" | "tests" | "session" | "branch" | "message" | "memory" | "history"
+            | "agent" | "agents" | "tests" | "session" | "branch" | "message" | "memory"
             | "private" | "secret" | "credentials" | "attached" | "offline" | "intranet" | "localhost"))
 }
 

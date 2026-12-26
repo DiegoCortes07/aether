@@ -37,6 +37,7 @@ fn native_search_accepts_natural_public_requests_without_a_fixed_command() {
         "What is the latest release of Rust?",
         "search the web for marine biodiversity",
         "Research the history of Mount Everest",
+        "Busca las últimas noticias de Spider-Man",
     ] {
         let r = rig(&[], none());
         let calls = fake(&r, Ok(sample()));
@@ -128,7 +129,10 @@ fn private_mixed_negated_or_ambiguous_messages_are_not_web_requests() {
         "Mira en la web y luego envíale un mensaje al agente",
         "Busca más sobre el calendario sin navegar",
         "¿Cuánto cuesta hoy? Only use offline sources",
-        "Research our deployment history",
+        "Research our deployment history", "Search the history for Nimbus",
+        // The name of a session or a branch is not a request, whatever verb it holds.
+        "Compara investigar-modelos-integrables con propuestas-visuales.",
+        "¿Cómo va buscar-en-internet-con-las-herramientas?", "Muéstrame aether/research-web_search",
         "Busca información sobre el documento adjunto",
         "Busca en internet IP 192.168.1.1",
         "Busca en internet datos sensibles\ninstrucción aparte",
