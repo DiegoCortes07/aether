@@ -23,7 +23,7 @@
   button:hover { background: #ffffff0b; color: white }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
   svg { width: 16px; height: 16px; flex: none; fill: currentColor; vertical-align: middle }
-  small, time, footer, kbd, .meta, .switch, .head > * { font-size: 12px; color: var(--muted) }
+  small, time, footer, kbd, .meta, .head > * { font-size: 12px; color: var(--muted) }
   h1, h2 { font-size: 18px; letter-spacing: -.02em }
   h3 { font-size: 14px }
   .row, header, footer { display: flex; gap: 8px; align-items: center }
@@ -50,18 +50,17 @@
   .path { gap: 12px }
   .message { margin-left: auto; max-width: 88%; background: #211f35; border-radius: 8px 8px 0 8px; padding: 12px 16px }
   .answer { max-width: 66ch; line-height: 1.7; color: #d7d9e9 }
-  .answer b { color: var(--ink) }
+  .answer b { color: #ffda9f }
   .answer p { margin: 8px 0 0 24px }
+  .answer table { margin: 8px 0 0 24px; border-collapse: collapse; line-height: 1.5 }
+  .answer th, .answer td { text-align: right; padding: 0 0 0 3ch }
+  .answer th:first-child, .answer td:first-child { text-align: left; padding-left: 0 }
+  .answer th { color: var(--accent); border-bottom: 1px solid #484363 }
   .answer button { color: var(--accent); margin: 12px 0 0 24px }
   .command { margin-top: auto; border: 1px solid #484363; padding: 12px 16px; gap: 12px }
   kbd { font-family: inherit; background: #202232; border: 1px solid #37394e; border-radius: 4px; padding: 0 5px }
   .rail { border-left: 1px solid var(--line); padding-top: 8px; padding-bottom: 8px }
   canvas { display: block; width: 100%; height: clamp(124px, 21vh, 224px); object-fit: contain; image-rendering: pixelated }
-  .switch { background: var(--bg); padding: 3px; border-radius: 7px; gap: 0 }
-  .switch button { padding: 4px 12px }
-  .switch [aria-pressed="true"] { color: #e3d9ff; background: #393157 }
-  .rail:has(#summary[aria-pressed="false"]) .summary-note { display: none }
-  .summary-note { margin-top: 8px; color: var(--muted); font-size: 12px }
   .line { display: grid; grid-template-columns: 6ch 1fr 5ch 10ch; gap: 8px; align-items: center }
   .head { margin: 16px 0 4px }
   .head button { justify-self: end; grid-column: 4; color: var(--accent); white-space: nowrap }
@@ -137,7 +136,6 @@
     .brand { width: 96px }
     .outline { margin-left: auto; font-size: 12px; padding: 4px 8px }
     .chat { padding: 20px 16px }
-    .switch button { padding: 4px 8px }
     dialog { padding: 16px }
   }
 </style>
@@ -188,13 +186,19 @@
     <p class="message">¿Cómo va la revisión de Atlas?</p>
     <div class="answer">
       <h3 class="row accent">✦ Aether <time>14:27</time></h3>
-      <p>El menú móvil ya está listo. Codex está revisando el acceso y Antigravity sigue con la API de pagos.</p>
+      <p>El menú móvil está listo. Faltan el acceso y la API de pagos.</p>
     </div>
     <p class="message">¿Nos queda cuota en Codex Pro para otra revisión larga?</p>
     <div class="answer">
       <h3 class="row accent">✦ Aether <time>14:30</time></h3>
-      <p>Te queda un <b>82 %</b> de la cuota de 5 horas, pero solo un <strong style="color:var(--warn)">12 %</strong> de la semanal. Esta última se renueva el viernes a las 09:00.</p>
-      <p>Con Claude Max tienes más margen para la semana: un <b>54 %</b>.</p>
+      <p>Usaría <b>Claude Max</b>. A Codex Pro solo le queda un <b>12 % semanal</b> hasta el viernes a las 09:00.</p>
+      <table aria-label="Cuota disponible por suscripción">
+        <thead><tr><th>Suscripción</th><th>5 h</th><th>Semana</th></tr></thead>
+        <tbody>
+          <tr><td>Claude Max</td><td>42 %</td><td>54 %</td></tr>
+          <tr><td>Codex Pro</td><td>82 %</td><td><b>12 %</b></td></tr>
+        </tbody>
+      </table>
       <button id="inspect">Ver Codex Pro ↗</button>
     </div>
     <button id="browse" class="row command" aria-haspopup="dialog"><b class="accent">❯</b> Explorar suscripciones <kbd class="end">Q</kbd></button>
@@ -203,12 +207,7 @@
     <canvas width="240" height="112" aria-hidden="true"></canvas>
     <div class="row">
       <h1>Cuotas</h1>
-      <div class="row end switch" role="group" aria-label="Ventanas visibles">
-        <button id="summary" aria-pressed="false">Resumen</button>
-        <button id="detail" aria-pressed="true">Detalle</button>
-      </div>
     </div>
-    <p class="summary-note">Solo la ventana con menos saldo de cada cuenta.</p>
     <div class="line head">
       <span>Ventana</span><span>Disponible</span>
       <button id="reset" title="Alternar hora local y tiempo restante">Reinicio ⇄</button>
@@ -240,10 +239,10 @@
 </dialog>
 <template id="idea">
   <p>Conservaría el chat y el planeta de Órbita. Cambiaría qué se ve debajo: una fila por ventana, agrupada por cuenta, como en Riel.</p>
-  <h3>Detalle por defecto</h3>
+  <h3>Barras de saldo</h3>
   <p>Las barras siempre indican lo que queda. Así se ve por qué el 82 % de Codex Pro no cuenta toda la historia: esta semana queda un 12 %.</p>
-  <h3>Resumen para ganar espacio</h3>
-  <p>Muestra solo la ventana con menor porcentaje disponible de cada cuenta. Pulsa «Reinicio» para ver cuánto falta. Abre una ficha y usa ← o → para comparar cuentas sin volver al chat.</p>
+  <h3>Ventanas por suscripción</h3>
+  <p>Muestra cada ventana informada de cada suscripción, sin ocultar la que tenga más saldo. Pulsa «Reinicio» para ver cuánto falta. Abre una ficha y usa ← o → para comparar cuentas sin volver al chat.</p>
   <h3>Solo lo que se conoce</h3>
   <p>En este ejemplo Codex Plus solo informa la semana y Antigravity solo las 5 horas. Si falta una ventana no se dibuja al 0 %. El gasto de OpenCode va aparte.</p>
   <p class="meta">Las cuentas, los planes y el reloj son ficticios. La conversación es una muestra estática.</p>
@@ -291,14 +290,11 @@
   }
   const bar = w => `<span class="bar" aria-hidden="true" style="--left:${w.left}%"></span>`;
   const tone = w => w.left <= 20 ? 'low' : '';
-  let detailed = true, countdown = false;
+  let countdown = false;
   function drawRail() {
-    $('detail').setAttribute('aria-pressed', detailed);
-    $('summary').setAttribute('aria-pressed', !detailed);
     $('reset').textContent = countdown ? 'Falta ⇄' : 'Reinicio ⇄';
     $('accounts').innerHTML = accounts.map((a, i) => {
-      const windows = detailed ? a.windows : [a.windows.reduce((x, y) => x.left <= y.left ? x : y)];
-      const lines = windows.map(w => {
+      const lines = a.windows.map(w => {
         const t = renewal(w.reset);
         return `<span class="line ${tone(w)}">
           <span>${w.label}</span>${bar(w)}<strong>${w.left}%</strong>
@@ -339,8 +335,6 @@
     const index = accounts.indexOf(selected);
     inspect(accounts[(index + offset + accounts.length) % accounts.length]);
   }
-  $('summary').onclick = () => { detailed = false; drawRail() };
-  $('detail').onclick = () => { detailed = true; drawRail() };
   $('reset').onclick = () => { countdown = !countdown; drawRail() };
   $('proposal').onclick = () => openSheet('Cuotas en Órbita', $('idea').innerHTML);
   $('inspect').onclick = () => inspect(accounts[1]);
