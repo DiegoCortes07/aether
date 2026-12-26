@@ -38,24 +38,42 @@ fn reference(text: &str) -> bool {
         | "busca eso en internet" | "investigalo" | "averigualo" | "look it up" | "search for it"
         | "busca en internet" | "busca en la web" | "search the web" | "buscalo por favor"
         | "si buscalo" | "buscalo directamente" | "investiga en internet")
+        || text.ends_with("a internet y ver") || text.ends_with("a la web y ver")
+        || text.split_once(" en ").is_some_and(|(verb, site)| {
+            matches!(verb, "busca" | "buscame" | "buscar" | "buscarme")
+                && matches!(site, "linkedin" | "google" | "wikipedia" | "youtube" | "reddit")
+        })
+}
+
+/// An explicit outside destination can disambiguate e.g. “qué hace …”,
+/// which would otherwise mean the work of an active agent.
+fn outside(text: &str) -> bool {
+    let padded = format!(" {text} ");
+    [" en internet ", " por internet ", " a internet ", " en la web ", " a la web ", " en google ",
+        " on the web ", " on the internet ", " search the web ", " ojo afuera "]
+        .iter().any(|cue| padded.contains(*cue))
 }
 
 /// Only decide whether the turn belongs on the public side of the boundary.
 /// Do not parse a search language, pick sites or construct keywords for the model.
 fn public_request(text: &str) -> bool {
+    let existence = text.split_once(" si ").is_some_and(|(lead, subject)| {
+        matches!(lead.split_whitespace().next_back(), Some("revisa" | "revisar" | "verifica" | "verificar"
+            | "comprueba" | "comprobar" | "ve" | "ver" | "veas" | "mira" | "mirar"))
+            && matches!(subject.split_whitespace().next(), Some("hay" | "existe" | "existen"))
+    });
     let padded = format!(" {text} ");
-    let mentions = |phrases: &[&str]| phrases.iter().any(|p| padded.contains(&format!(" {p} ")));
-    mentions(&["en internet", "en la web", "por internet", "a internet", "en google", "on the web",
-        "on the internet", "look up", "revisa si hay", "revisa si existe", "ve si", "ve que", "mira si",
-        "mira que", "que se sabe de", "que hay de nuevo", "que novedades hay", "quien gano",
-        "cuando sale", "cuanto cuesta", "a cuanto esta", "precio actual", "ultima version",
-        "ultimas noticias", "noticias sobre", "clima en", "tiempo en", "que tiempo hace", "who won",
-        "the latest", "latest news", "how much does", "current price", "weather in", "que me detalles"])
+    outside(text) || existence || person_question(text)
         || text.split_whitespace().any(|word| matches!(word,
             "investiga" | "investigar" | "investigues" | "investigame" | "averigua" | "averiguar"
-            | "averigues" | "busca" | "buscame" | "buscar" | "buscarme" | "busques" | "buscalo"
+            | "averigues" | "busca" | "buscame" | "buscar" | "buscarme" | "busques"
             | "detallame" | "detallar" | "research" | "search" | "online"))
-        || person_question(text)
+        || [" look up ", " ve si ", " ve que ", " mira si ", " mira que ", " que se sabe de ",
+            " que hay de nuevo ", " que novedades hay ", " quien gano ", " cuando sale ", " cuanto cuesta ",
+            " a cuanto esta ", " precio actual ", " ultima version ", " ultimas noticias ", " noticias sobre ",
+            " clima en ", " tiempo en ", " que tiempo hace ", " who won ", " the latest ", " latest news ",
+            " how much does ", " current price ", " weather in ", " que me detalles ", " buscalo quiero saber "]
+            .iter().any(|cue| padded.contains(*cue))
 }
 
 fn person_question(text: &str) -> bool {
@@ -70,9 +88,8 @@ pub(super) fn topic(user: &str) -> Option<String> {
     if reference(&text) || text.split_whitespace().count() < 2 { return None; }
     // Names of CLI products double as references to active agents. Do not
     // interpret their status or work as an implicit public question.
-    if prefetch::asks_about_an_agent(user)
-        && !(text.contains("en internet") || text.contains("en la web") || text.contains("on the web")
-            || text.starts_with("investiga con ") || text.starts_with("research with "))
+    if prefetch::asks_about_an_agent(user) && !outside(&text)
+        && !text.starts_with("investiga con ") && !text.starts_with("research with ")
     { return None; }
     let query = if let Some(index) = user.find("https://") {
         let prefix = user[..index].trim_end().trim_end_matches([':', ',']).trim_end();
@@ -180,7 +197,7 @@ fn declines_lookup(folded: &str) -> bool {
     let mut negated = false;
     folded.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’')).any(|word| {
         negated |= matches!(word, "sin" | "no" | "nunca" | "without" | "not" | "never" | "don't" | "don’t");
-        negated && (matches!(word, "internet" | "web" | "online" | "conexion" | "red" | "network" | "look")
+        negated && (matches!(word, "internet" | "web" | "online" | "conexion" | "red" | "network" | "look" | "afuera")
             || ["busc", "busqu", "naveg", "brows", "search", "investig", "averigu", "consult", "research", "detall"].iter().any(|prefix| word.starts_with(prefix)))
     })
 }
@@ -364,8 +381,7 @@ impl Aether {
             // A rejected explicit web destination must not be handed to ordinary
             // chat (and its possible fallback) to try a different way.
             let explicit = text.starts_with("investiga ") || text.starts_with("research ")
-                || text.starts_with("https ") || text.contains("en internet") || text.contains("en la web")
-                || text.contains("search the web");
+                || text.starts_with("https ") || outside(&text);
             return (explicit && !declines_lookup(&fold_ascii(user))
                 && web_research::validate_query(user).is_err()).then(|| INVALID_QUERY.into());
         };
