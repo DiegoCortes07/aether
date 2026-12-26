@@ -712,7 +712,6 @@ impl Log {
         self.resume_window();
     }
 
-    #[cfg(test)]
     pub(super) fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter()
     }

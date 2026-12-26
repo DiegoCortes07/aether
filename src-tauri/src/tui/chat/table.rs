@@ -152,7 +152,7 @@ impl Table {
         if names + tasks + 8 > room { return None; }
         let lines: Vec<Line<'static>> = self.rows.iter().map(|row| {
             let name = row[agent].clone();
-            let task = row[task].clone();
+            let about = row[task].clone();
             let state = row[status].clone();
             let key = name.to_lowercase();
             let identity = theme::identity_ink(&key);
@@ -161,7 +161,7 @@ impl Table {
                 Span::styled("▎ ", paper.base().fg(identity)),
                 Span::styled(name, paper.base().fg(identity).add_modifier(Modifier::BOLD)),
                 Span::styled(format!("{} · ", " ".repeat(names - super::cells(&row[agent]))), paper.base().fg(theme::MUTED)),
-                Span::styled(task, paper.base()),
+                Span::styled(about, paper.base()),
                 Span::styled(format!("{} · ", " ".repeat(tasks - super::cells(&row[task]))), paper.base().fg(theme::MUTED)),
                 Span::styled(state, paper.base().fg(state_ink).add_modifier(Modifier::BOLD)),
             ];
