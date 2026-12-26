@@ -60,6 +60,8 @@
   .switch { background: var(--bg); padding: 3px; border-radius: 7px; gap: 0 }
   .switch button { padding: 4px 12px }
   .switch [aria-pressed="true"] { color: #e3d9ff; background: #393157 }
+  .rail:has(#summary[aria-pressed="false"]) .summary-note { display: none }
+  .summary-note { margin-top: 8px; color: var(--muted); font-size: 12px }
   .line { display: grid; grid-template-columns: 6ch 1fr 5ch 10ch; gap: 8px; align-items: center }
   .head { margin: 16px 0 4px }
   .head button { justify-self: end; grid-column: 4; color: var(--accent); white-space: nowrap }
@@ -90,8 +92,17 @@
   dialog h3 { margin-top: 20px }
   dialog h3 + p { margin-top: 4px }
   .window { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line) }
-  .window .bar { flex: 1; margin: 12px 0; height: 14px }
+  .window .bar { display: block; margin: 12px 0; height: 14px }
   .window .row { flex-wrap: wrap }
+  #pager:not([hidden]) {
+    display: flex; justify-content: space-between; align-items: center;
+    border-top: 1px solid var(--line); padding-top: 12px; margin-top: 20px;
+  }
+  #pager button { color: var(--accent); padding: 4px 0 }
+  @media (min-width: 576px) {
+    /* Keep the previous/next buttons steady across accounts with one or two windows. */
+    dialog:has(#pager:not([hidden])) #content { min-height: 264px }
+  }
   @media (max-height: 820px), (max-width: 1250px) {
     header { min-height: 52px }
     .account { padding: 9px 0 }
@@ -186,7 +197,7 @@
       <p>Con Claude Max tienes más margen para la semana: un <b>54 %</b>.</p>
       <button id="inspect">Ver Codex Pro ↗</button>
     </div>
-    <button id="jump" class="row command"><b class="accent">❯</b> Explorar suscripciones <kbd class="end">Q</kbd></button>
+    <button id="browse" class="row command" aria-haspopup="dialog"><b class="accent">❯</b> Explorar suscripciones <kbd class="end">Q</kbd></button>
   </section>
   <section class="rail" aria-label="Cuotas restantes por suscripción">
     <canvas width="240" height="112" aria-hidden="true"></canvas>
@@ -197,6 +208,7 @@
         <button id="detail" aria-pressed="true">Detalle</button>
       </div>
     </div>
+    <p class="summary-note">Solo la ventana con menos saldo de cada cuenta.</p>
     <div class="line head">
       <span>Ventana</span><span>Disponible</span>
       <button id="reset" title="Alternar hora local y tiempo restante">Reinicio ⇄</button>
@@ -216,17 +228,22 @@
 </footer>
 <dialog aria-labelledby="title">
   <div class="row">
-    <h2 class="row" id="title"></h2>
+    <h2 class="row" id="title" aria-live="polite"></h2>
     <button class="end close" aria-label="Cerrar" autofocus>×</button>
   </div>
   <div id="content"></div>
+  <nav id="pager" aria-label="Cambiar de suscripción" hidden>
+    <button id="prev" aria-keyshortcuts="ArrowLeft">← Anterior</button>
+    <small id="position"></small>
+    <button id="next" aria-keyshortcuts="ArrowRight">Siguiente →</button>
+  </nav>
 </dialog>
 <template id="idea">
   <p>Conservaría el chat y el planeta de Órbita. Cambiaría qué se ve debajo: una fila por ventana, agrupada por cuenta, como en Riel.</p>
   <h3>Detalle por defecto</h3>
   <p>Las barras siempre indican lo que queda. Así se ve por qué el 82 % de Codex Pro no cuenta toda la historia: esta semana queda un 12 %.</p>
   <h3>Resumen para ganar espacio</h3>
-  <p>Muestra solo la ventana con menor porcentaje disponible de cada cuenta. Abre una cuenta para verlas todas o pulsa «Reinicio» para ver cuánto falta.</p>
+  <p>Muestra solo la ventana con menor porcentaje disponible de cada cuenta. Pulsa «Reinicio» para ver cuánto falta. Abre una ficha y usa ← o → para comparar cuentas sin volver al chat.</p>
   <h3>Solo lo que se conoce</h3>
   <p>En este ejemplo Codex Plus solo informa la semana y Antigravity solo las 5 horas. Si falta una ventana no se dibuja al 0 %. El gasto de OpenCode va aparte.</p>
   <p class="meta">Las cuentas, los planes y el reloj son ficticios. La conversación es una muestra estática.</p>
@@ -294,22 +311,33 @@
     }).join('');
   }
   const dialog = document.querySelector('dialog');
-  function openSheet(title, content) {
+  let selected;
+  function openSheet(title, content, account = null) {
+    selected = account;
+    $('pager').hidden = !account;
+    if (account) $('position').textContent = (accounts.indexOf(account) + 1) + ' / ' + accounts.length;
     $('title').innerHTML = title;
     $('content').innerHTML = content;
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
   }
   function inspect(a) {
     const windows = a.windows.map(w => {
       const t = renewal(w.reset);
       return `<section class="window ${tone(w)}">
         <div class="row"><b>${w.label === '5 h' ? 'Ventana de 5 horas' : 'Semana'}</b>
-          <strong class="end">${w.left} % disponible</strong></div>
-        <div class="row">${bar(w)}<small>${100 - w.left} % usado</small></div>
+          <small>${100 - w.left} % usado</small><strong class="end">${w.left} % disponible</strong></div>
+        ${bar(w)}
         <div class="row">Reinicio: ${t.full} <small class="end">en ${t.duration}</small></div>
       </section>`;
     });
-    openSheet(nameOf(a), `<small>${a.alias} · Hora local · Datos de ejemplo</small>${windows.join('')}`);
+    const note = a.windows.length === 1
+      ? `<p class="meta">Esta cuenta no informa ${a.windows[0].label === '5 h' ? 'una cuota semanal' : 'una cuota de 5 horas'}.</p>`
+      : '';
+    openSheet(nameOf(a), `<small>${a.alias} · Hora local · Datos de ejemplo</small>${windows.join('')}${note}`, a);
+  }
+  function step(offset) {
+    const index = accounts.indexOf(selected);
+    inspect(accounts[(index + offset + accounts.length) % accounts.length]);
   }
   $('summary').onclick = () => { detailed = false; drawRail() };
   $('detail').onclick = () => { detailed = true; drawRail() };
@@ -321,10 +349,17 @@
     if (button) inspect(accounts[button.dataset.index]);
   };
   dialog.querySelector('.close').onclick = () => dialog.close();
-  $('jump').onclick = () => $('accounts').firstElementChild.focus();
+  $('browse').onclick = () => inspect(accounts[0]);
+  $('prev').onclick = () => step(-1);
+  $('next').onclick = () => step(1);
   document.addEventListener('keydown', e => {
-    if (dialog.open || e.ctrlKey || e.metaKey || e.altKey) return;
-    if (e.key.toLowerCase() === 'q') $('jump').click();
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (dialog.open) {
+      if (selected && e.key === 'ArrowLeft') step(-1);
+      if (selected && e.key === 'ArrowRight') step(1);
+      return;
+    }
+    if (e.key.toLowerCase() === 'q') $('browse').click();
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
     const buttons = [...$('accounts').children];
     const current = buttons.indexOf(document.activeElement);
