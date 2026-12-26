@@ -83,3 +83,29 @@ fn changed_base_requires_fresh_platform_and_review_evidence() {
     assert_eq!((b.fixes, b.attempt), (0, 1));
     assert!(b.run.is_none() && b.candidate.is_none() && b.platforms.is_empty());
 }
+
+#[test]
+fn an_interrupted_dispatch_is_not_implicitly_retried_or_verified() {
+    let mut p = project();
+    let mut delivery = sample("topic", "a");
+    delivery.published = true;
+    p.queue = vec![delivery.clone(), sample("later", "b")];
+    p.begin_batch(vec![delivery], &Remote {
+        base: "1".repeat(40), control: "2".repeat(40), temporary: None, login: "me".into(), node: "repo".into()
+    }).unwrap();
+    let mut restored: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    assert_eq!(restored.queue.len(), 1);
+    assert_eq!(restored.queue[0].branch, "later");
+    assert_eq!(restored.active_batch().unwrap().stage, Stage::Submitting);
+    assert!(restored.release().is_err());
+    restored.recover(123).unwrap();
+    assert_eq!(restored.batch.unwrap().stage, Stage::Cancelled);
+}
+
+#[test]
+fn a_live_reservation_cannot_be_cleared_by_a_second_window() {
+    let mut p = project();
+    p.pending = Some("1000 Publish".into());
+    assert!(p.recover(1001).is_err());
+    assert!(p.pending.is_some());
+}

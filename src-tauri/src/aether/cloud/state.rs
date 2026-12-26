@@ -149,6 +149,9 @@ pub(crate) struct Project {
     /// Last successful delivery survives the start of the next batch.
     pub latest: Option<Batch>,
     pub notify: bool,
+    /// Identifies the one live, explicitly requested observer. Never spawned from disk.
+    #[serde(default)]
+    pub observer: Option<String>,
     pub notice: Option<String>,
     /// A persisted reservation closes the window between confirmation and a remote write.
     pub pending: Option<String>,
@@ -158,7 +161,7 @@ impl Project {
     pub(crate) fn new(root: PathBuf, profile: Profile) -> Self {
         Self {
             root, version: 0, enabled: true, profile, queue: vec![], waiting: vec![],
-            remote: None, batch: None, latest: None, notify: false, notice: None, pending: None,
+            remote: None, batch: None, latest: None, notify: false, observer: None, notice: None, pending: None,
         }
     }
 

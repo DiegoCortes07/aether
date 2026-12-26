@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Action {
     Status, Brief, Enable, Disable, Queue, Wait, Remove, Publish, Refresh, Dispatch, Retry,
-    Review, Promote, Cancel, Notify, Download, MainPr, Recover,
+    Review, Promote, Cancel, Notify, Unwatch, Download, MainPr, Recover,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -81,6 +81,7 @@ impl Action {
             Self::Promote => "Advance the integration branch to the verified commit",
             Self::Cancel => "Cancel the active batch or local wait; preserve all refs",
             Self::Notify => "Notify me when the target is ready; follow this run while Aether is open",
+            Self::Unwatch => "Stop following this run and turn off local notifications",
             Self::Download => "Download one verified build without running it",
             Self::MainPr => "Open or reuse a PR for human approval; do not merge into the default branch",
             Self::Recover => "Release an interrupted local operation after manually reconciling GitHub; never repeat it",
@@ -124,6 +125,9 @@ impl Plan {
             }
         }
         if self.action == Action::Wait { lines.push(format!("Only: {}. Publication asks again.", self.names.join(", "))); }
+        if self.action == Action::Recover {
+            lines.push("Only after checking GitHub for any outstanding writes. Unknown runs are not cancelled or treated as successes.".into());
+        }
         if matches!(self.action, Action::Dispatch | Action::Retry) {
             lines.push("Writes only a temporary batch branch. Hosted minutes and storage may be billed.".into());
         }
