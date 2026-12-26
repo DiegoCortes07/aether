@@ -424,7 +424,7 @@ fn x_is_native(seed: u64, id: &str, run: usize) -> bool {
 
 /// How an answer was produced, from what the run saw: `native` (a native run and no envelope model call), `fellBack` (a
 /// native run started and the envelope then answered), `envelopeByDesign` (no native run: the turn is one the envelope
-/// keeps, like a typed research request or a question the prefetch already answers). The envelope side is `envelope`.
+/// keeps, like a question the prefetch already answers). The envelope side is `envelope`.
 fn answer_mode(side: Side, native_runs: usize, envelope_calls: usize) -> &'static str {
     match (side, native_runs, envelope_calls) {
         (Side::Envelope, _, _) => "envelope",

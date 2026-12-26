@@ -146,7 +146,7 @@ pub(crate) fn native_rules() -> String {
 /// `native_rules` for a chat turn, whose tool list holds more than reads outside plan mode: the same text, with an opening
 /// that does not say the session can only read. What the list holds is what the turn allows; whatever acts still asks the user.
 pub(crate) fn turn_rules() -> String {
-    rules_with("Your tools are AETHER's tools (named mcp__aether__<tool>); call them natively. The tools you can see are the ones allowed right now (in plan mode only the ones that read). A call that acts is not run until the user confirms it in the chat: you never confirm for them, and what they must type is theirs to type.\n- When the user asks you to search or research any public topic on the web/internet — with any natural or colloquial phrasing (such as «búscame a X», «puedes buscarme en LinkedIn», «quiero salir a internet…», «averigua…») — your first and only call is web_research_intent: it takes no arguments, Radar asks the user and builds the search from the user's own words.\n- In plan mode, never say a change can run without confirmation: describe the plan, because every step that acts asks the user first.\n")
+    rules_with("Your tools are AETHER's tools (named mcp__aether__<tool>); call them natively. The tools you can see are the ones allowed right now (in plan mode only the ones that read). A call that acts is not run until the user confirms it in the chat: you never confirm for them, and what they must type is theirs to type.\n- This private/local turn cannot browse. Never simulate a web search or use local tools as a substitute for searching the web. A public web request goes through AETHER's isolated native web turn for the selected provider; no model-carried arguments from this turn are used there.\n- In plan mode, never say a change can run without confirmation: describe the plan, because every step that acts asks the user first.\n")
 }
 
 fn rules_with(intro: &str) -> String {
@@ -254,7 +254,7 @@ mod turn_tests {
         let first = |text: &str| text.lines().position(|l| l.starts_with("Your tools are"));
         assert_eq!(first(&turn), first(&read_only));
         let at = first(&turn).unwrap();
-        let tail = |text: &str| text.lines().skip(at + 1).filter(|l| !l.contains("web_research_intent") && !l.starts_with("- In plan mode, never say")).collect::<Vec<_>>().join("\n");
+        let tail = |text: &str| text.lines().skip(at + 1).filter(|l| !l.starts_with("- This private/local turn") && !l.starts_with("- In plan mode, never say")).collect::<Vec<_>>().join("\n");
         assert_eq!(tail(&turn), tail(&read_only), "only the opening and the two rules of the chat turn differ");
     }
 }
@@ -397,11 +397,13 @@ mod rule_tests {
     use super::*;
 
     #[test]
-    fn a_chat_turn_reads_the_research_and_the_plan_rules_in_its_fixed_text() {
+    fn a_chat_turn_never_simulates_web_search_and_keeps_the_plan_rule_in_its_fixed_text() {
         let turn = turn_rules();
-        assert!(turn.contains("web_research_intent") && turn.contains("first and only call"), "{turn}");
+        assert!(turn.contains("cannot browse") && turn.contains("Never simulate a web search"), "{turn}");
+        assert!(turn.contains("isolated native web turn for the selected provider") && turn.contains("no model-carried arguments"), "{turn}");
+        assert!(!turn.contains("web_research_intent") && !turn.contains("web_search"), "{turn}");
         assert!(turn.contains("never say a change can run without confirmation"), "{turn}");
-        assert!(!native_rules().contains("first and only call"), "only the chat turn's rules gain them");
+        assert!(!native_rules().contains("isolated native web turn"), "the private turn rules stay on the chat turn");
         assert_eq!(turn, turn_rules(), "fixed text: no world or user text");
         let system = format!("{}\n{turn}", crate::assistant::INFERENCE_MARKER);
         assert!(system.starts_with(crate::assistant::INFERENCE_MARKER));

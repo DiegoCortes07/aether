@@ -3811,12 +3811,12 @@ impl Aether {
         // Native tool calls over the MCP bridge are the default transport for every supported engine,
         // including continuations after confirmations so every provider keeps its native tools.
         // `None` means the resolved engine has no native runner (its CLI is not installed).
-        if self.native_applies(engine, delegation_only, typed_research, synthesis_only, append_unverified_if_plain_say) {
+        if self.native_applies(engine, delegation_only, synthesis_only, append_unverified_if_plain_say) {
             let all_steps = plan_tracker.clone().into_steps();
             let turn = native_turn::NativeTurn {
                 user, original, user_limit, history, session_id, engine, profile, world: &world, digest: &digest, cut: &cut, deep,
                 terminals: &snapshot.terminals, results: &results, omitted, shortened,
-                research: typed_research.filter(|_| !seeded && results.is_empty()), sources: &mut sources, guests: &guests,
+                sources: &mut sources, guests: &guests,
                 continuing, remaining_steps: &all_steps, gate, max_steps,
             };
             if let Some(done) = self.native_branch(turn) { return done; }

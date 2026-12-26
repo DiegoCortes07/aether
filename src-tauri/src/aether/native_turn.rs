@@ -229,8 +229,6 @@ pub(super) struct NativeInput<'a> {
     pub images: &'a [super::images::ImageInput],
     /// The turn's own prompt sections (`live_test_tools::prompt_for`, the pipeline, CI and MCP sections): their `{"tool":"` lines.
     pub extra_catalogs: &'a str,
-    /// The typed request, only on a turn the envelope would offer `web_research_intent` on (step 1, nothing prefetched, not plan mode).
-    pub research: Option<&'a str>,
     pub save_transcript: bool,
     /// The turn's metered provider when its engine is a CLI (`claude`, `openai`): where the envelope counts its calls, and so
     /// where the turn counts its own, once. `None` for the API engines, whose runner counts each request.
@@ -260,8 +258,6 @@ struct Asked {
     declared: Vec<String>,
     /// When the question was made.
     at: Instant,
-    /// The research card: like the envelope loop, the turn ends on it and nothing waits behind it.
-    intent: bool,
 }
 
 /// Wakes the watcher thread as soon as the runner returns (including on panic unwind) instead of waiting out `WATCH_EVERY`.
@@ -349,8 +345,6 @@ struct TurnTools {
     save_transcript: bool,
     budget: usize,
     extra_catalogs: String,
-    /// The typed request `web_research_intent` builds its question from; `None` when that tool does not exist this turn.
-    research: Option<String>,
     sources: Mutex<response::Sources>,
     /// What `offer_options` collected: shown after the answer, never before.
     options: Mutex<Vec<String>>,
@@ -425,36 +419,6 @@ impl TurnTools {
         ]
     }
 
-    /// The effect-free tool of the research card: no arguments, described by the envelope's own catalogue line.
-    fn research_intent_tool() -> Value {
-        let line = research::INTENT_CATALOGUE.trim();
-        json!({
-            "name": research::INTENT,
-            "description": line.split_once(" — ").map_or(line, |(_, what)| what),
-            "inputSchema": {"type": "object", "properties": {}},
-            "annotations": {"readOnlyHint": true},
-        })
-    }
-
-    /// `web_research_intent`, only as the first call of the turn: the question is built from the user's typed text (the
-    /// model supplies no query) and the turn ends on it, like an Ask.
-    fn research_intent(&self, first: bool) -> (String, bool) {
-        let Some(request) = self.research.as_deref().filter(|_| first) else {
-            return (format!("{}: solo vale como la primera y única llamada del turno, y solo cuando el usuario pidió investigar un tema público; no se ejecutó nada", research::INTENT), true);
-        };
-        // The plan was switched on after `tools/list`: the card is a question that stores a `Pending`, and plan mode asks nothing.
-        if self.aether.plan.load(Ordering::SeqCst) {
-            return (format!("{}: el modo plan está activo, así que no se preguntó nada al usuario ni se ejecutó nada", research::INTENT), true);
-        }
-        let _transport = crate::persistence::transport_scope("mcp");
-        let topic = research::intent_topic(request);
-        let question = self.aether.propose_web_search(&topic, &self.aether.assistant.engine_snapshot());
-        let call = Call { tool: research::INTENT.to_owned(), args: json!({}) };
-        self.asked.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Asked { question, call, later: Vec::new(), declared: Vec::new(), at: Instant::now(), intent: true });
-        self.cancel.store(true, Ordering::SeqCst);
-        (ASKED_RESULT.to_owned(), false)
-    }
-
     fn offer_options(&self, args: &Value) -> (String, bool) {
         let Some(items) = args.get("options").and_then(Value::as_array) else {
             return (format!("{OFFER_OPTIONS}: «options» debe ser una lista de textos"), true);
@@ -512,7 +476,7 @@ impl TurnTools {
 
 impl TurnTools {
     /// `desktop`: the tool that takes the user's screen, mouse and keyboard, when there is a model that can (`pilot_tools`).
-    fn catalog(plan: bool, extra: &str, window: Option<&super::computer::Access>, research: bool, desktop: Vec<Value>) -> Vec<Value> {
+    fn catalog(plan: bool, extra: &str, window: Option<&super::computer::Access>, desktop: Vec<Value>) -> Vec<Value> {
         let mut tools = native_tools::tools_for(plan, extra);
         // build_tools adds new names at the end. Keep presentation schemas in
         // the common prefix, but retain any per-turn changes to base schemas.
@@ -521,7 +485,6 @@ impl TurnTools {
         if !plan {
             if let Some(access) = window { tools.extend(super::computer::tools(access)); }
             tools.extend(desktop);
-            if research { tools.push(Self::research_intent_tool()); }
         }
         tools
     }
@@ -534,7 +497,7 @@ impl mcp_rpc::ToolHost for TurnTools {
         self.listed_plan.store(plan, Ordering::SeqCst);
         let window = self.window.as_ref().filter(|_| self.delegation_only.is_none());
         let desktop = if self.delegation_only.is_none() { self.aether.pilot_tools() } else { Vec::new() };
-        let mut tools = Self::catalog(plan, &self.extra_catalogs, window, self.research.is_some(), desktop);
+        let mut tools = Self::catalog(plan, &self.extra_catalogs, window, desktop);
         if matches!(self.gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) {
             tools.retain(|tool| tool["name"].as_str().is_some_and(|name| self.gate.advertises(name)));
         }
@@ -561,7 +524,7 @@ impl mcp_rpc::ToolHost for TurnTools {
         // The turn ends on the question: what the model still calls is not run, only remembered for the backlog.
         if let Some(asked) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // The list of what is left, written in the message that asked: only an engine that says where its message ends tells it from a later one.
-            if name == PROPOSE_TASKS && !asked.intent && self.delegation_only.is_none() && self.idle.message.reported() {
+            if name == PROPOSE_TASKS && self.delegation_only.is_none() && self.idle.message.reported() {
                 let listed = Self::listed_tasks(&args);
                 self.end_after(asked);
                 return match listed {
@@ -569,7 +532,8 @@ impl mcp_rpc::ToolHost for TurnTools {
                     Err(why) => (why, true),
                 };
             }
-            let queued = !asked.intent && self.delegation_only.is_none() && !super::READ_ONLY_TOOLS.contains(&name) && !is_presentation_tool(name) && name != research::INTENT;
+            let queued = self.delegation_only.is_none() && !super::READ_ONLY_TOOLS.contains(&name)
+                && !is_presentation_tool(name) && !matches!(name, research::INTENT | research::TOOL);
             if queued { asked.later.push(Call { tool: name.to_owned(), args }); }
             self.end_after(asked);
             return if queued { (QUEUED_RESULT.to_owned(), false) } else { (WAITING_RESULT.to_owned(), true) };
@@ -594,7 +558,7 @@ impl mcp_rpc::ToolHost for TurnTools {
         if let Some(limit) = self.call_limit {
             self.aether.emit_console_block(|| ConsoleMessage::EngineStep(EngineStep::Calls(before + 1, limit)));
         }
-        let (mut text, failed) = self.dispatch(name, args, before);
+        let (mut text, failed) = self.dispatch(name, args);
         if self.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).end_tool(Instant::now()) {
             self.cancel.store(true, Ordering::SeqCst);
         }
@@ -617,15 +581,16 @@ impl TurnTools {
     /// Tells the provider to stop once the question has everything its message had to say: the calls written after the
     /// one that asked. The model never gets to read what the question returned.
     fn end_after(&self, asked: &Asked) {
-        if asked.intent || !self.idle.message.more_to_come(asked.at) { self.cancel.store(true, Ordering::SeqCst); }
+        if !self.idle.message.more_to_come(asked.at) { self.cancel.store(true, Ordering::SeqCst); }
     }
 
-    fn dispatch(&self, name: &str, args: Value, before: usize) -> (String, bool) {
+    fn dispatch(&self, name: &str, args: Value) -> (String, bool) {
         if matches!(self.gate, backlog::OwnedToolGate::LocalSources(_)) && !self.gate.advertises(name) {
             return ("refused: Solo se permiten lecturas de las fuentes solicitadas.".into(), true);
         }
         match name {
-            research::INTENT => return self.research_intent(before == 0),
+            // Count a fabricated call against the normal budget without dispatching or storing its payload.
+            research::INTENT | research::TOOL => return (format!("refused: unknown tool {name}"), true),
             OFFER_OPTIONS => return self.offer_options(&args),
             SUGGEST_REPLIES => return self.suggest_replies(&args),
             PROPOSE_TASKS => return self.propose_tasks(&args),
@@ -721,7 +686,7 @@ impl TurnTools {
                 // `dispatch_call` already stored the `Pending` and showed the card. The turn is told to stop before the
                 // model can read the result; the answer (a yes, or the phrase typed on the keyboard) is the user's.
                 let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
-                self.end_after(asked.get_or_insert(Asked { question, call, later: Vec::new(), declared: Vec::new(), at: Instant::now(), intent: false }));
+                self.end_after(asked.get_or_insert(Asked { question, call, later: Vec::new(), declared: Vec::new(), at: Instant::now() }));
                 (ASKED_RESULT.to_owned(), false)
             }
         }
@@ -806,7 +771,6 @@ impl Aether {
             save_transcript: input.save_transcript,
             budget: context::TOOL_RESULT_BYTES.saturating_sub(128),
             extra_catalogs: input.extra_catalogs.to_owned(),
-            research: input.research.map(str::to_owned),
             sources: Mutex::new(std::mem::take(&mut *input.sources.lock().unwrap_or_else(|e| e.into_inner()))),
             options: Mutex::new(Vec::new()),
             suggestions: Mutex::new(Vec::new()),
@@ -973,31 +937,28 @@ impl Aether {
             self.clear_offered_options();
             self.record_unanswered(input, started.elapsed());
             if input.delegation_only.is_some() { return NativeOutcome::Done(Ok(asked.question)); }
-            // What the model called after the question, and what the turn left, wait behind it instead of being dropped
-            // (the research card keeps nothing behind it, as in the envelope loop).
+            // What the model called after the question, and what the turn left, wait behind it instead of being dropped.
             let mut committed = committed;
             if let Some(left) = self.unlaunched_before(&asked.call) {
                 self.speak_turn(&left, true, input.save_transcript);
                 committed.push(left);
             }
-            if !asked.intent {
-                let plan = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
-                let later = plan.without_repeats(&asked.call, &asked.later);
-                let declared = backlog::not_called(asked.declared, &asked.call, &later);
-                let remaining = plan.after_ask_declared(&asked.call, &later, &declared);
-                let unrun = std::mem::take(&mut *host.unrun.lock().unwrap_or_else(|e| e.into_inner()));
-                let is_pair_gate = matches!(input.gate, backlog::OwnedToolGate::PairRecover(_) | backlog::OwnedToolGate::PairNoMoreLaunches);
-                self.keep_backlog(if let backlog::OwnedToolGate::MessageThenSearch(query) = &input.gate {
-                    backlog::Backlog::after_message(&asked.call, query)
-                } else if missing_agent.is_some() {
-                    None
-                } else {
-                    backlog::Backlog::behind(input.user, input.profile, &asked.call, &later, &unrun, &remaining, true).map(|b| {
-                        let b = b.with_original(original).from_native_turn();
-                        if is_pair_gate { b.without_more_launches() } else { b }
-                    })
-                });
-            }
+            let plan = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
+            let later = plan.without_repeats(&asked.call, &asked.later);
+            let declared = backlog::not_called(asked.declared, &asked.call, &later);
+            let remaining = plan.after_ask_declared(&asked.call, &later, &declared);
+            let unrun = std::mem::take(&mut *host.unrun.lock().unwrap_or_else(|e| e.into_inner()));
+            let is_pair_gate = matches!(input.gate, backlog::OwnedToolGate::PairRecover(_) | backlog::OwnedToolGate::PairNoMoreLaunches);
+            self.keep_backlog(if let backlog::OwnedToolGate::MessageThenSearch(query) = &input.gate {
+                backlog::Backlog::after_message(&asked.call, query)
+            } else if missing_agent.is_some() {
+                None
+            } else {
+                backlog::Backlog::behind(input.user, input.profile, &asked.call, &later, &unrun, &remaining, true).map(|b| {
+                    let b = b.with_original(original).from_native_turn();
+                    if is_pair_gate { b.without_more_launches() } else { b }
+                })
+            });
             let shown = self.finish_turn(&asked.question, input.save_transcript);
             let combined = if committed.is_empty() { shown } else { format!("{}\n\n{shown}", committed.join("\n\n")) };
             return NativeOutcome::Done(Ok(combined));
@@ -1352,8 +1313,6 @@ pub(super) struct NativeTurn<'a> {
     pub results: &'a [String],
     pub omitted: bool,
     pub shortened: bool,
-    /// The typed request, when the envelope would offer the research intent on this turn (nothing prefetched).
-    pub research: Option<&'a str>,
     pub sources: &'a mut response::Sources,
     /// The turn's guest list: the ids of known sessions the user's own words may carry (`known_sessions`).
     pub guests: &'a super::known_sessions::Guests<'a>,
@@ -1378,19 +1337,16 @@ impl Aether {
 
     /// Whether the turn is answered natively: the resolved engine has native tools and nothing makes this a turn the envelope
     /// must keep. A failed-check continuation (`delegation_only`), a post-edit verification suffix (`append_unverified`),
-    /// an explicit web-research request (its confirmation card is opened by the envelope loop), and a question the prefetch
-    /// already answers (`synthesis_only`, one call) keep the envelope. Continuations after confirmations stay native on
+    /// a question the prefetch already answers (`synthesis_only`, one call) keep the envelope. Continuations after confirmations stay native on
     /// native engines so every provider keeps its native tools and capabilities.
     pub(super) fn native_applies(
         &self,
         snapshot: &crate::assistant::engine::EngineSnapshot,
         delegation_only: Option<&Path>,
-        typed_research: Option<&str>,
         synthesis_only: bool,
         append_unverified: bool,
     ) -> bool {
-        let research = typed_research.is_some_and(|typed| super::research::topic(typed.trim().trim_matches(['¿', '?', '¡', '!']).trim()).is_some());
-        delegation_only.is_none() && !append_unverified && !research && !synthesis_only && self.engine().is_some() && self.native_covers(snapshot.effective_engine())
+        delegation_only.is_none() && !append_unverified && !synthesis_only && self.engine().is_some() && self.native_covers(snapshot.effective_engine())
     }
 
     /// The runner of the engine this turn resolves to (`auto` included), when that engine has native tools: the Claude and
@@ -1454,7 +1410,6 @@ impl Aether {
         let budget = context::Budget::for_model(limit, native.id, &native.model, catalogs.len())
             .with_persistent_chat(self.thread.portable.persistent_chat());
         let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules());
-        let research = t.research.filter(|_| !self.plan.load(Ordering::SeqCst));
         let attached = t.engine.images();
         let mut sees = !t.engine.blind(native.id, &native.model);
         let save_transcript = self.thread.portable.saves_transcript(t.engine);
@@ -1489,7 +1444,7 @@ impl Aether {
             let window = if matches!(gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) { None }
                 else { self.computer_access(native.id, &native.model) };
             let read_only = gate.is_read_only_only() || self.plan.load(Ordering::SeqCst);
-            let catalog = TurnTools::catalog(read_only, &catalogs, window.as_ref(), attempt == 0 && research.is_some(), self.pilot_tools());
+            let catalog = TurnTools::catalog(read_only, &catalogs, window.as_ref(), self.pilot_tools());
             let has_image_guide = !image_guide.is_empty();
             let active = context::active_tools(
                 catalog.iter().filter_map(|t| t["name"].as_str()).filter(|&n| has_image_guide || n != super::image_reading::TOOL),
@@ -1541,7 +1496,7 @@ impl Aether {
                 unrun: unrun.clone(),
                 user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
                 system: &system, prompt: message, history: &prior, images, extra_catalogs: &catalogs,
-                save_transcript, meter: native.meter.clone(), research: if attempt == 0 { research } else { None },
+                save_transcript, meter: native.meter.clone(),
                 sources: Mutex::new(sources),
                 remaining_steps: remaining_steps.clone(),
                 gate: gate.clone(),
