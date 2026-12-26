@@ -376,9 +376,9 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
             .collect(),
         ("interfaz", []) => {
             let current = super::super::interface::current();
-            [("riel", super::super::interface::Interface::Rail, "Riel · Órbita"), ("clásica", super::super::interface::Interface::Classic, "la interfaz clásica")]
+            super::super::interface::Interface::ALL
                 .into_iter()
-                .map(|(word, which, about)| Choice::run(format!("interfaz {word}"), word, about).current(which == current))
+                .map(|which| Choice::run(format!("interfaz {}", which.name()), which.name(), which.about()).current(which == current))
                 .collect()
         }
         ("planet", []) => {
