@@ -529,6 +529,13 @@ fn a_stream_says_the_call_it_is_at_and_once_it_ended_what_it_was_about() {
     let (tool, detail, since, ended, ok) = at(&events).unwrap();
     assert_eq!((tool.as_str(), since, ended, ok), ("Bash", 9_000, true, Some(false)));
     assert!(detail.is_some_and(|d| d.starts_with("cargo test")), "the end does not say it: its start did");
+    // A program that stamps its calls with when their message was asked for says apart when each one ran.
+    let o = Agent::Opencode;
+    let ran = |mut e: AgentEvent, at: u64| { e.measured = crate::measure::Measured::seen_at(T0 + at); e };
+    let mut events = vec![prompt(o, "orch", 1_000, None), ran(tool_start(o, "orch", 1_500, "bash", None, Some("cargo test"), "c1"), 61_000)];
+    assert_eq!(at(&events).map(|call| (call.2, call.3)), Some((61_000, false)));
+    events.push(ran(tool_end(o, "orch", 1_500, "bash", "c1", Status::Ok, None), 90_000));
+    assert_eq!(at(&events).map(|call| (call.2, call.3)), Some((90_000, true)));
     // What a sub-agent does is its own, and only while it works.
     let o = seen(&claude_events(true), "orch", NOW);
     let of = |id: &str| o.subagents.iter().find(|s| s.id == id).unwrap().at.clone();
