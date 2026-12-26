@@ -69,7 +69,9 @@ fn u1_local_outcome_distinguishes_partial_available_unavailable_and_refused() {
     assert!(rows("search", true, "a.rs:1: x").contains("Búsqueda en archivos (parcial): búsqueda acotada; no proyecto completo"));
     let failed = rows("read_file", false, "refused: lectura local no disponible o ruta no permitida");
     assert!(failed.contains("Lectura de archivos (no disponible): sin contenido consultado") && !failed.contains("lectura local"), "{failed}");
-    let mut guard = Sources::default(); guard.local_refused("read_file");
+    let mut guard = Sources::default();
+    let call = Call { tool: "read_file".into(), args: serde_json::json!({"path":"notes.md","startLine":1,"endLine":2}) };
+    guard.record(&call, r#"{"state":"refused","reason":"access_denied"}"#);
     let refused = guard.finish("R", false, false);
     assert!(refused.contains("Lectura de archivos (rechazada): sin contenido consultado"), "{refused}");
 }

@@ -12,12 +12,6 @@ pub(super) fn catalog_metadata(tool: &'static str, refusal: Option<&str>) -> Too
     }
 }
 
-/// A turn's read that the question's destination stopped before it ran. Its refusal names the projects involved, so the
-/// row keeps only the fixed cause; before, no row was written and the call vanished from `/tools`.
-pub(super) fn local_target_refusal(tool: &'static str) -> ToolMetadata<'static> {
-    ToolMetadata::LocalFailure { tool, cause: "Fuera del destino de la pregunta", argument: None }
-}
-
 fn mission_refusal(why: &str) -> &'static str {
     match why {
         super::PLAN_REFUSAL => "Modo plan activo",
@@ -370,13 +364,6 @@ mod tests {
         assert_eq!(start("«pwsh» no está disponible: AETHER solo puede iniciar agentes, no consolas ni programas desconocidos. "), "Programa no disponible");
         assert_eq!(start("El programa ya no está disponible"), "Programa no disponible");
         assert_eq!(start("Las acciones no están disponibles: no hay registro de auditoría"), "Acciones no disponibles");
-    }
-
-    /// A read the question's destination stopped is recorded under its own tool, with the fixed cause and no path.
-    #[test]
-    fn a_read_stopped_by_the_destination_keeps_only_a_fixed_cause() {
-        assert!(matches!(local_target_refusal("list_dir"),
-            ToolMetadata::LocalFailure { tool: "list_dir", cause: "Fuera del destino de la pregunta", argument: None }));
     }
 
     /// The row is read later by the user and by the model: a refusal's own words may quote a task, a folder or a

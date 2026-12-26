@@ -86,6 +86,21 @@ fn public_request(text: &str) -> bool {
             .iter().any(|cue| padded.contains(*cue))
 }
 
+/// Words for the work at hand or for what the chat just said: «investiga por qué falla el scroll», «detállame el plan».
+/// Such a sentence stays in the chat unless it names the web itself; the search needs no confirmation, so a doubt is not sent.
+fn about_the_work(text: &str) -> bool {
+    let padded = format!(" {text} ");
+    text.split_whitespace().any(|word| matches!(word,
+        "error" | "errores" | "bug" | "bugs" | "fallo" | "fallos" | "falla" | "fallan" | "fallando" | "falta" | "faltan"
+        | "compilar" | "compilacion" | "compilando" | "boton" | "botones" | "menu" | "panel" | "scroll" | "pestana"
+        | "pendiente" | "puerto" | "guardar" | "rompa" | "rompe" | "rompio" | "ese" | "esa" | "esos" | "esas"
+        | "errors" | "crash" | "crashes" | "fails" | "failing" | "button"))
+        || [" se cae ", " se cuelga ", " se congela ", " se cierra ", " se demora ", " se tarda ", " detallame mas ",
+            " detallame lo ", " detallame el plan ", " detallame la opcion ", " detallame el punto ", " detallame el paso ",
+            " detallame los pasos ", " detallame los cambios ", " detallame el resultado ", " detallame la respuesta "]
+            .iter().any(|cue| padded.contains(*cue))
+}
+
 fn person_question(text: &str) -> bool {
     ["quien es ", "quienes son ", "who is "].iter().any(|prefix| text.starts_with(prefix))
 }
@@ -112,7 +127,7 @@ pub(super) fn topic(user: &str) -> Option<String> {
         [prefix, &host, slug.as_deref().unwrap_or_default()].into_iter()
             .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
     } else {
-        if !public_request(&asked)
+        if !public_request(&asked) || !outside(&text) && about_the_work(&asked)
             || matches!(investigation_intent::request(user), Some(investigation_intent::Request::Search { .. }))
         { return None; }
         user.to_owned()

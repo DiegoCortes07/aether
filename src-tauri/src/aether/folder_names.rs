@@ -47,9 +47,9 @@ fn says_whole_name(said: &[String], folder: &Path) -> bool {
 /// Other folders the user's words point to, next to the one the turn is bound to.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Pointed {
-    /// Said clearly enough: a read of one of them moves the destination there.
+    /// A single matching hint and a successful read can move the conversation there.
     pub(super) named: Vec<PathBuf>,
-    /// The words fit all of them alike («mis ayudantias» with two of those): only the user can say which.
+    /// The words fit all of them alike («mis ayudantias» with two of those): investigate without picking a default.
     pub(super) unsure: Vec<PathBuf>,
 }
 impl Pointed {

@@ -8,6 +8,52 @@ const FILES: &[&str] = &["package.json", "Cargo.toml", "pyproject.toml", "go.mod
 #[derive(Default)]
 pub(super) struct State { busy: AtomicBool, cache: Mutex<VecDeque<Entry>> }
 struct Entry { path: PathBuf, head: String, stamps: Vec<Option<(u64,SystemTime)>>, card: project_card::ProjectCard }
+
+/// Folder names, titles and spoken clues use different separators (e.g. "same-call" vs "Same Call").
+pub(super) fn clue(text: &str) -> String {
+    super::investigation_intent::fold(text).split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+impl State {
+    pub(super) fn title_hints(&self, query: &str) -> BTreeSet<String> {
+        let mut titles = BTreeSet::new();
+        if query.is_empty() { return titles; }
+        if let Ok(cache) = self.cache.lock() {
+            for entry in cache.iter() {
+                let Some(heading) = project_card::readme_title(&entry.card.readme) else { continue };
+                if clue(heading).contains(query) {
+                    titles.insert(crate::assistant::norm(&super::strip_verbatim(entry.path.clone()).to_string_lossy()));
+                }
+            }
+        }
+        titles
+    }
+
+    /// Filter the existing inventory *before* either output limit. A previously seen README heading is only
+    /// a hint: it can neither add a path to the inventory nor authorize a read. Never open files to list projects.
+    fn inventory(&self, known: &[String], args: &Value) -> Value {
+        let query = match args {
+            Value::Null => String::new(),
+            Value::Object(fields) if fields.is_empty() => String::new(),
+            Value::Object(fields) if fields.len() == 1 => {
+                let Some(raw) = fields.get("query").and_then(Value::as_str) else { return missing("refused") };
+                if raw.chars().count() > 80 || raw.chars().any(char::is_control) { return missing("refused"); }
+                let query = clue(raw);
+                if query.is_empty() { return missing("refused"); }
+                query
+            }
+            _ => return missing("refused"),
+        };
+        let titles = self.title_hints(&query);
+        let mut matches = known.iter().filter(|path| query.is_empty()
+            || clue(&crate::assistant::redact(crate::assistant::base_name(path))).contains(&query)
+            || titles.contains(&crate::assistant::norm(path)));
+        let projects = matches.by_ref().take(64).map(|p| crate::assistant::redact(p)).collect::<Vec<_>>();
+        json!({"origin":"local:project","state":"available","projects":projects,"truncated":matches.next().is_some()})
+    }
+}
+
 fn missing(state: &str) -> Value { json!({"origin":"local:project","state":state,"note":"sin datos: consulta incompleta o no disponible"}) }
 fn expired(deadline: Instant, stop: &AtomicBool) -> bool { Instant::now() >= deadline || stop.load(Ordering::SeqCst) }
 struct DeadlineRunner { runner: Arc<dyn Runner>, deadline: Instant, stop: Arc<AtomicBool> }
@@ -29,8 +75,7 @@ impl Aether {
         let known=self.known_projects();
         let roots=self.roots();
         let value=if call.tool=="list_projects" {
-            if !call.args.is_null() && !call.args.as_object().is_some_and(|args|args.is_empty()) { missing("refused") }
-            else { json!({"origin":"local:project","state":"available","projects":known.iter().take(64).map(|p|crate::assistant::redact(p)).collect::<Vec<_>>(),"truncated":known.len()>64}) }
+            self.projects.inventory(&known, &call.args)
         } else {
             let key=if call.tool=="project_card" {"path"} else {"base"};
             let path=call.args.as_object().filter(|args|args.len()==1).and_then(|args|args.get(key)).and_then(Value::as_str);

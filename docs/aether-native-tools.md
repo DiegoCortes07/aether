@@ -7,6 +7,20 @@ Cada herramienta de este catálogo lleva un esquema JSON declarado en [`native_s
 
 Al añadir una línea a `RULES`, declara también su esquema; una prueba falla si falta la herramienta o uno de sus argumentos.
 
+## Consultar varios proyectos en un chat
+
+El proyecto del hilo orienta las preguntas de seguimiento; **no delimita las lecturas**. Puedes preguntar «¿Cómo ejecuto el videojuego Same Call?» aunque estés hablando de Aether, o «Compara cómo arrancan estos dos proyectos». No necesitas cambiar de chat, elegir una carpeta ni saber su nombre exacto.
+
+AETHER puede listar, buscar y leer en varios proyectos reconocidos en el mismo turno. Si hay varias sesiones o carpetas posibles, primero contrasta las fuentes y distingue a qué proyecto pertenece cada hallazgo. Si todavía no puede distinguirlos, puede pedirte una pista. Leer otro proyecto no selecciona a su agente ni autoriza cambios.
+
+Por ejemplo, una pista como «Cloud9» sirve para encontrar `cloud9-event-game` aunque el primer inventario esté recortado. `list_projects` admite una pista opcional (`query`, de 1 a 80 caracteres) y filtra **antes** de recortar la lista. Compara nombres de carpeta y títulos de README que ya estén en la caché de fichas. No abre archivos ni recorre el disco. Una coincidencia no confirma la identidad y una lista vacía no descarta el proyecto: AETHER puede comprobar el título y los comandos en la ficha, el README y el manifiesto de cada candidato.
+
+Si pides «Resume README.md de Same Call» y el título no coincide con la carpeta, AETHER no da por hecho que te refieres al proyecto del hilo. Para identificar el proyecto, contrasta el título con el primer encabezado de las ocho primeras líneas de `README.md` en hasta ocho proyectos reconocidos. Las fichas previas ayudan a decidir dónde mirar primero. Si no puede confirmar el título, pide otra pista. No envía esos extractos de identificación al modelo ni los habilita para lecturas posteriores.
+
+Si pides un archivo o una búsqueda documental concreta y hay varios proyectos candidatos, la consulta directa reparte su límite de tres fuentes entre ellos. El resultado distingue los proyectos e indica si quedaron candidatos sin consultar. Las páginas siguientes solo pueden proceder de la combinación de proyecto y archivo que se encontró. Si especificas un único proyecto, esta consulta no busca el archivo en otro cuando falta.
+
+Se conservan los filtros de credenciales y rutas, el enmascaramiento y la auditoría. La lectura por rango o cursor sigue limitada a proyectos reconocidos. Las lecturas locales ordinarias fuera de proyecto mantienen su política y su aviso propios. Las acciones, los escaneos y las confirmaciones conservan sus permisos independientes.
+
 ## Catálogo base
 
 | Tarea | Nombres exactos |

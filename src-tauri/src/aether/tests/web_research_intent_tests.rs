@@ -149,3 +149,21 @@ fn web_research_does_not_send_a_public_question_with_a_local_attachment() {
     assert!(r.aether.question_expires().is_none() && calls.lock().unwrap().is_empty());
     assert!(!r.prompts()[0].contains("web_research_intent"));
 }
+
+/// The search asks for no confirmation: a sentence about the work or about the chat's last answer must reach the model.
+#[test]
+fn a_request_about_the_work_is_not_sent_to_the_web_unless_it_names_it() {
+    for request in ["Investiga por qué falla el scroll", "Investiga por qué se demora tanto en compilar", "Averigua por qué se cae al abrir",
+        "Busca errores en la compilación", "Detállame el plan", "Detállame más", "Detállame la opción 2", "Detállame lo que hiciste",
+        "Ve si hay errores", "Ve qué falta", "Revisa si existe un botón de cancelar", "Busca ese texto y cámbialo"] {
+        let r = rig(&[r#"{"say":"Seguimos en el chat."}"#], none());
+        let calls = fake(&r, Ok(sample()));
+        let _ = r.aether.say(request).unwrap();
+        assert!(calls.lock().unwrap().is_empty(), "sent to the web: {request}");
+        assert!(!r.prompts().is_empty(), "never reached the chat: {request}");
+    }
+    for request in ["Busca en internet por qué falla el scroll en Firefox", "Investiga el calendario de eclipses",
+        "Detállame los últimos avances del telescopio Webb", "Ve si hay una hackatón de Fly.io", "Clima en Antofagasta"] {
+        assert!(research::topic(request).is_some(), "{request}");
+    }
+}

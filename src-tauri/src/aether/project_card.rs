@@ -361,6 +361,11 @@ fn heading_level(line: &str) -> Option<usize> {
     ((1..=6).contains(&n) && (rest.is_empty() || rest.starts_with(' '))).then_some(n)
 }
 
+/// Use the same Markdown heading rules for cached cards and guarded title lookups.
+pub(super) fn readme_title(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| heading_level(line).map(|level| line[level..].trim()))
+}
+
 /// From the first heading to the next heading of the same or a higher level; the whole text without headings.
 fn first_section(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
