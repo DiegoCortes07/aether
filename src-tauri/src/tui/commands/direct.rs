@@ -85,7 +85,12 @@ pub(crate) enum Direct {
     RemoveRoot { path: String },
     /// C5 `/prs`: the open PRs of the radar's selected project with a CI traffic light (the read-only `pr_status` tool).
     Prs,
+    /// `/integrations`: local cross-project Cloud Integration status, or a confirmed refresh/cancel of one root.
+    Integrations { action: Option<CloudAction>, folder: Option<String> },
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloudAction { Refresh, Cancel }
 
 /// What `/approve`, `/deny` and `/interrupt` press, by intent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +232,19 @@ impl Direct {
             "worktrees" => optional_folder(arg).map(|repo| Direct::Worktrees { repo }),
             "project" => optional_folder(arg).map(|folder| Direct::Project { folder }),
             "prs" => arg.trim().is_empty().then_some(Direct::Prs),
+            "integrations" => match word(arg) {
+                None if arg.trim().is_empty() => Some(Direct::Integrations { action: None, folder: None }),
+                Some((verb, after)) => optional_folder(after).flatten().and_then(|path| {
+                    let action = match verb.to_ascii_lowercase().as_str() {
+                        "show" => None,
+                        "refresh" => Some(CloudAction::Refresh),
+                        "cancel" => Some(CloudAction::Cancel),
+                        _ => return None,
+                    };
+                    Some(Direct::Integrations { action, folder: Some(path) })
+                }),
+                None => None,
+            },
             "memory" => Some(Direct::Memory { query: rest(arg) }),
             "profile" => if arg.trim().is_empty() { Some(Direct::Profile { name: None }) } else { only_word(arg).map(|name| Direct::Profile { name: Some(name) }) },
             // The folder is the whole rest of the line (a path may hold blanks), quotes and a leading `@` dropped.
@@ -289,6 +307,7 @@ impl Direct {
             self,
             Direct::Send { .. } | Direct::Stop { .. } | Direct::New { .. } | Direct::Mission { .. } | Direct::Compare { .. } | Direct::Merge { .. } | Direct::Resolve { .. } | Direct::StopIntegrator { .. } | Direct::Discard { .. } | Direct::Key { .. } | Direct::Restart { .. }
                 | Direct::Forget { .. } | Direct::Deliver { .. } | Direct::AddRoot { .. } | Direct::RemoveRoot { .. }
+                | Direct::Integrations { action: Some(_), .. }
         )
     }
 
@@ -340,6 +359,7 @@ impl Direct {
             Direct::Folders | Direct::ForgetFolder { .. } => "folders",
             Direct::Roots | Direct::AddRoot { .. } | Direct::RemoveRoot { .. } => "roots",
             Direct::Prs => "prs",
+            Direct::Integrations { .. } => "integrations",
         }
     }
 
@@ -369,6 +389,11 @@ impl Direct {
             Direct::Folders => ("launch_folders", json!({})),
             Direct::ForgetFolder { folder } => ("forget_launch_folder", json!({ "folder": folder })),
             Direct::Prs => ("pr_status", json!({ "folder": folder? })),
+            Direct::Integrations { action: Some(action), folder: Some(path) } => {
+                let action = match action { CloudAction::Refresh => "refresh", CloudAction::Cancel => "cancel" };
+                ("cloud_integration", json!({ "action": action, "folder": path }))
+            }
+            Direct::Integrations { .. } => return None,
             Direct::Roots => ("list_roots", json!({})),
             Direct::AddRoot { path } => ("add_root", json!({ "path": path })),
             Direct::RemoveRoot { path } => ("remove_root", json!({ "path": path })),

@@ -104,7 +104,7 @@ fn the_writes_are_exactly_the_commands_the_table_says_ask_for_confirmation() {
     let samples = [
         "agents", "tail a", "send a b", "stop a", "new codex", "open a", "mission r t", "missions", "diff m", "merge m", "resolve m", "discard m",
         "recommend t", "approve a", "deny a", "deliver m", "interrupt a", "restart a", "forget a", "folders", "roots", "watch a", "alerts", "worktrees", "project", "memory", "profile p",
-        "compare r opus sonnet task", "hide a", "unhide a", "hidden", "prs", "integrador", "stop-integrator m", "integrator-prompt id",
+        "compare r opus sonnet task", "hide a", "unhide a", "hidden", "prs", "integrations", "integrador", "stop-integrator m", "integrator-prompt id",
     ];
     let mut named: Vec<&str> = Vec::new();
     for line in samples {
@@ -115,6 +115,23 @@ fn the_writes_are_exactly_the_commands_the_table_says_ask_for_confirmation() {
     }
     let agent_commands: Vec<&str> = COMMANDS.iter().filter(|c| Direct::parse(c.name, "").is_some()).map(|c| c.name).collect();
     assert_eq!(named, agent_commands, "every agent command of the table is checked, in its order");
+}
+
+#[test]
+fn integrations_panel_commands_are_read_only_or_confirmed_and_bind_the_exact_root() {
+    assert_eq!(ok("integrations"), Direct::Integrations { action: None, folder: None });
+    assert_eq!(ok(r#"integrations show "C:\Mis repos\app""#), Direct::Integrations { action: None, folder: Some(r"C:\Mis repos\app".into()) });
+    let refresh = ok(r#"integrations refresh "C:\Mis repos\app""#);
+    assert_eq!(refresh, Direct::Integrations { action: Some(CloudAction::Refresh), folder: Some(r"C:\Mis repos\app".into()) });
+    assert_eq!(refresh.call(None).map(|c| (c.tool, c.args)), Some(("cloud_integration".into(), json!({"action":"refresh","folder":r"C:\Mis repos\app"}))));
+    let cancel = ok("integrations cancel C:/repo");
+    assert_eq!(cancel.call(None).map(|c| (c.tool, c.args)), Some(("cloud_integration".into(), json!({"action":"cancel","folder":"C:/repo"}))));
+    assert!(ok("integrations").call(None).is_none() && !ok("integrations").is_write());
+    assert!(refresh.is_write() && cancel.is_write());
+    for line in ["integrations refresh", "integrations cancel", "integrations show", "integrations other C:/repo",
+        "integrations \"", "integrations cancel @", "integrations refresh \"\""] {
+        assert!(parse(line).is_some_and(|result| result.is_err()), "{line}");
+    }
 }
 
 #[test]

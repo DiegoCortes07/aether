@@ -3613,6 +3613,7 @@ pub(super) fn pinned_layout(area: Rect, panel: &Panel) -> PinnedLayout {
 /// input row's alone (tui-remodel S3: one row of key hints on the screen, not two). The name is the block's title, not
 /// repeated here.
 pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
+    if panel.render_integrations(frame, inner) { return; }
     let (inner, spectator) = panel.live_test.areas(inner);
     if let Some(area) = spectator {
         panel.live_test.render(frame, area);
