@@ -12,6 +12,8 @@ pub(in crate::tui::chat) struct Call {
     pub(in crate::tui::chat) hint: String,
     /// When it started, for an engine that says it.
     pub(super) at: Option<Instant>,
+    /// It returned with no result of its own before (`Running::returned`).
+    returned: bool,
 }
 
 impl Call {
@@ -25,6 +27,8 @@ pub(in crate::tui::chat) struct Running {
     /// The parts of a long action, each with when it began. The last one is in course and the ones before went well: the
     /// engine only goes on to the next part after them.
     pub(in crate::tui::chat) stages: Vec<(Stage, Instant)>,
+    /// The calls, by name and what they act on, whose result came in and whose return did not yet.
+    told: Vec<(String, String)>,
 }
 
 impl Running {
@@ -35,13 +39,14 @@ impl Running {
         let ran = !self.is_empty();
         self.calls.clear();
         self.stages.clear();
+        self.told.clear();
         ran
     }
 
     /// A call starts. An engine that does not say when runs them one by one, and a start is then the end of the one before.
     pub(super) fn start(&mut self, tool: String, hint: String, at: Option<Instant>) {
         if at.is_none() { self.calls.clear(); }
-        self.calls.push(Call { tool, hint, at });
+        self.calls.push(Call { tool, hint, at, returned: false });
     }
 
     /// A part of a long action begins. The action is the whole, so nothing from before it is a part of it. One more of the
@@ -53,14 +58,25 @@ impl Running {
         self.stages.push((stage, at));
     }
 
-    /// Whether this very call is still running: another one of the same tool is not it.
-    pub(super) fn has(&self, tool: &str, hint: &str) -> bool { self.calls.iter().any(|call| call.tool == tool && call.hint == hint) }
+    /// A call returned (`ConsoleMessage::ToolReturned`): whether that is how it ended, with no result before it. Every call
+    /// returns, so the return of one whose result was told says nothing new, not even of another one just like it that
+    /// still runs.
+    pub(super) fn returned(&mut self, tool: &str, hint: &str) -> bool {
+        if let Some(at) = self.told.iter().position(|(name, acts_on)| name == tool && acts_on == hint) {
+            self.told.remove(at);
+            return false;
+        }
+        let Some(call) = self.calls.iter_mut().find(|call| call.tool == tool && call.hint == hint) else { return false };
+        call.returned = true;
+        true
+    }
 
     /// A result of `tool` came in. `call` is what the call, or the approved action, that it is of acts on; none when the
     /// engine says no such thing, as it does of what goes on in the background. What it ends runs no more; the return is
     /// when that began.
     pub(super) fn end(&mut self, tool: &str, call: Option<&str>) -> Option<Instant> {
         let ended = self.which(tool, call).map(|at| self.calls.remove(at));
+        if let Some(ended) = ended.as_ref().filter(|ended| call.is_some() && !ended.returned) { self.told.push((ended.tool.clone(), ended.hint.clone())); }
         // Only the console tells the parts, and it also says whose a result is.
         let part = call.and_then(|_| self.stages.iter().rposition(|(stage, _)| stage.ends_with(tool)));
         let began = part.map(|at| self.stages[at].1);
@@ -111,8 +127,30 @@ mod tests {
         // Two that name nothing: a result under another name may be of either.
         for tool in ["memory_status", "list_projects"] { running.start(tool.into(), String::new(), Some(later(t, 20))); }
         assert_eq!((running.end("mcp_bridge", Some("")), names(&running)), (None, vec!["a.rs", "", ""]));
-        assert!(running.has("read_file", "a.rs") && !running.has("read_file", "b.rs"));
+        assert!(running.returned("read_file", "a.rs") && !running.returned("read_file", "b.rs"));
         assert!(running.clear() && running.is_empty() && !running.clear());
+    }
+
+    /// The first reads of a turn may ask git for the log of the same folder twice at once, for two reasons.
+    #[test]
+    fn two_equal_calls_at_once_are_two_and_the_return_of_one_does_not_end_the_other() {
+        const LOG: &str = "log en aether";
+        let t = Instant::now();
+        let mut running = Running::default();
+        for ms in [0, 5] { running.start("git".into(), LOG.into(), Some(later(t, ms))); }
+        assert_eq!(running.end("git", Some(LOG)), Some(t));
+        assert!(!running.returned("git", LOG), "its result was told");
+        assert_eq!(names(&running), [LOG]);
+        // The other one has no result of its own: its return is how it ended, once.
+        assert!(running.returned("git", LOG));
+        assert_eq!((running.end("git", Some(LOG)), running.is_empty()), (Some(later(t, 5)), true));
+        assert!(!running.returned("git", LOG));
+        // What a turn left untold is not of the next one.
+        running.start("git".into(), LOG.into(), Some(t));
+        running.end("git", Some(LOG));
+        running.clear();
+        running.start("git".into(), LOG.into(), Some(t));
+        assert!(running.returned("git", LOG));
     }
 
     #[test]

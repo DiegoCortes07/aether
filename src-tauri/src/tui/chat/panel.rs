@@ -3058,7 +3058,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     Ok(PanelEvent::Console(aether::ConsoleMessage::ToolReturned { tool, hint, ok, at })) => {
                         // An explicit result or question already removed the live row.
                         // Only complete an unmatched start, never count a call twice.
-                        if self.turn.is_none() || !self.running.has(&tool, &hint) { continue; }
+                        if self.turn.is_none() || !self.running.returned(&tool, &hint) { continue; }
                         let argument = Some(hint.clone()).filter(|hint| !hint.is_empty());
                         (AetherEvent::Tool { tool, ok, summary: String::new() }, Some(at), argument, Some(hint), None)
                     }

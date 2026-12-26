@@ -3606,17 +3606,38 @@ fn process_rows(panel: &Panel, count: usize) -> Vec<String> {
 }
 
 #[test]
+fn two_equal_calls_at_once_are_counted_as_two() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    panel.submit("¿por qué cambió chat.rs?");
+    for _ in 0..2 { tx.send(console_event(AetherEvent::ToolStart { tool: "git".into(), summary: "log en aether".into() })).unwrap(); }
+    for running in [Some(("git", "log en aether")), None] {
+        ended(&tx, "git", Some("log en aether"), true, Instant::now());
+        tx.send(aether::ConsoleMessage::ToolReturned { tool: "git".into(), hint: "log en aether".into(), ok: true, at: Instant::now() }).unwrap();
+        panel.poll();
+        assert_eq!(panel.using(), running);
+    }
+    assert!(panel.log().entries().any(|e| matches!(e, Entry::Tool { tool, ok: true, times: 2, .. } if tool == "git")));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+}
+
+#[test]
 fn reads_that_run_at_the_same_time_have_a_row_each_and_end_on_their_own() {
     let (fake, _, mut panel) = fixture(vec![], false);
     let (tx, rx) = aether::console_queue::channel();
     panel.set_console_events(rx);
     panel.submit("lee los dos");
-    for file in ["src/a.rs", "src/b.rs"] { tx.send(console_event(AetherEvent::ToolStart { tool: "read_file".into(), summary: file.into() })).unwrap(); }
+    let start = Instant::now();
+    for file in ["src/a.rs", "src/b.rs"] {
+        tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::ToolStart { tool: "read_file".into(), summary: file.into() }, emitted_at: start, argument: None, call: None, duration_ms: None })).unwrap();
+    }
     panel.poll();
     assert_eq!(process_rows(&panel, 3), ["", " ◓ Leyendo a.rs", " ◓ Leyendo b.rs"]);
     // The second one is over first, and what goes on in the background ends neither.
-    ended(&tx, "read_file", Some("src/b.rs"), true, Instant::now());
-    ended(&tx, "term_spawn", None, true, Instant::now() + Duration::from_secs(9));
+    ended(&tx, "read_file", Some("src/b.rs"), true, start);
+    ended(&tx, "term_spawn", None, true, start + Duration::from_secs(9));
     panel.poll();
     assert_eq!(process_rows(&panel, 3), [" ✓ Leí b.rs", " ✓ Abrí el agente en su terminal", " ◓ Leyendo a.rs"], "nor is it said how long that took");
     // Open, the trail goes on through all of them.
