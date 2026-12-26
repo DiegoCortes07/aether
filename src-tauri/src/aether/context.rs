@@ -196,6 +196,9 @@ pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selecte
             by_session.entry(e.session_id.as_str()).or_default().push(e);
         }
     }
+    // Only activity questions need the attribution caveat. Other requests should
+    // keep that space for paged tool results, especially on 64 KiB engines.
+    let show_gaps = super::session_question(&work_state::fold(user));
     let mut live: Vec<Value> = ids.into_iter().map(|(id, source, actor)| {
         let mut own: Vec<&AgentEvent> = by_session.get(id).into_iter().flat_map(|v| v.iter().copied()).filter(|e| {
             if event_source(e) != source { return false; }
@@ -229,6 +232,11 @@ pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selecte
             "detail": e.detail.as_deref().map(|s| clean(s, 300)), "text": e.text.as_deref().map(|s| clean(s, 300))
         })).collect();
         let mut row = json!({"sessionId": clean(id, 120), "source": source_name(source), "actorId": actor.map(|s| clean(s, 120)), "objective": instruction, "objectiveStatus": status, "latestStateEvidence": current, "recent": recent});
+        // Check this source and actor's full window, not just the five recent entries.
+        // A request for permission is not an observed tool invocation.
+        if show_gaps && !own.iter().any(|e| matches!(e.kind, Kind::ToolStart | Kind::ToolEnd)) {
+            row["toolEvidence"] = json!("No tool events captured for this actor. The objective is a request, not a result. A matching diff does not establish authorship.");
+        }
         if let Some(id) = handoff {
             row["mission"] = json!(id);
             row["why"] = json!(mission.and_then(|m| m.why.as_deref()).map(|w| clean(w, 480)));

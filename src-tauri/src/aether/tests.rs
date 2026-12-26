@@ -1491,6 +1491,12 @@ fn first_request_keeps_actor_source_permission_and_later_end_distinct() {
     assert_eq!(find("claude", "actor-ended")["latestStateEvidence"]["kind"], "SessionEnd");
     assert_eq!(find("claude", "actor-resumed")["latestStateEvidence"]["kind"], "ToolStart");
     assert_eq!(find("claude", "actor-ended")["objectiveStatus"], "sin encargo observado");
+    // A permission prompt isn't an operation; another source or actor cannot fill the gap.
+    for actor in ["actor-child", "actor-ended"] {
+        assert!(find("claude", actor)["toolEvidence"].as_str().is_some_and(|s| s.contains("No tool events captured")));
+    }
+    assert!(find("codex", "actor-child").get("toolEvidence").is_none());
+    assert!(find("claude", "actor-resumed").get("toolEvidence").is_none());
     assert!(value["agentTree"]["orchestrators"].as_array().unwrap().is_empty(), "ambiguous source ids must not be merged");
 }
 
@@ -2255,6 +2261,7 @@ fn latest_project_report_keeps_the_full_catalog_and_allows_the_model_to_choose_i
     let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"El agente informó que revisó el umbral."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
     let r = rig_events(seq.clone(), seq, none(), |store, cwd| {
         let now = crate::collector::now_ms();
+        store.push(ev(Agent::Claude, "radar-1", Kind::Prompt, now, Some(cwd), Some("Revisa la documentación de Bruma.")));
         store.push(ev(Agent::Claude, "radar-1", Kind::Message, now + 1, Some(cwd), Some("Revisé el umbral. Queda pendiente validar la lluvia negativa.")));
         store.push(ev(Agent::Claude, "radar-1", Kind::SessionEnd, now + 2, Some(cwd), None));
         store.push(ev(Agent::Claude, "other", Kind::Message, now + 3, Some("other"), Some("OTHER_PRIVATE_REPORT")));
@@ -2270,7 +2277,12 @@ fn latest_project_report_keeps_the_full_catalog_and_allows_the_model_to_choose_i
     }
     assert!(!prompts[0].contains("[0.1] already read"), "the agent report is not predetermined");
     assert!(prompts[0].contains("¿Qué hizo el último agente de este proyecto?"));
+    assert!(prompts[0].contains("goal, not a result"), "an assignment is not a recorded accomplishment");
+    assert!(prompts[0].contains("A matching diff does not establish authorship"),
+        "a prompt and a final report do not show the agent edited files");
     assert!(prompts[0].contains("recorded write"), "a workspace diff cannot establish who made it");
+    assert!(prompts[0].contains("authorship unknown") && prompts[0].contains("changed nothing"),
+        "missing edit events cannot prove the agent made no changes either");
     assert!(r.host.log.lock().unwrap().is_empty() && r.aether.question_expires().is_none());
 }
 

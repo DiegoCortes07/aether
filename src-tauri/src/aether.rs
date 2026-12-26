@@ -1789,7 +1789,7 @@ const PLAIN_NOTE: &str = "\n[Only what the user needs: not how you looked, gaps,
 /// The same for an everyday question, which also has a length.
 const BRIEF_NOTE: &str = "\n[Choose tools as needed. Greetings or thanks: one short line, no tools. Otherwise 1–2 sentences, no extras or AETHER:TASK_DONE.]\n";
 const PROJECT_NOTE: &str = "\n[Quick purpose or role, not a code audit. Choose authoritative sources. In a resolved folder, avoid a discovery-only round: request likely docs (e.g. read_file README.md) and any search or listing you need in parallel, not list_dir first. Follow other files/pages if needed. If docs suffice, attribute the stated purpose, not verified implementation. Answer only the question in 1–2 short sentences.]\n";
-const SESSION_NOTE: &str = "\n[Use session evidence: agent_status, captured activity and event times. Batch missing reads; don't retry unavailable sources. Attribute reports. Only credit edits backed by a recorded write by that agent: a workspace diff NEVER proves authorship. Tool 'ok' is NOT a passing test: require exit code 0 or explicit passing output. ID suffixes are not titles. Keep simple answers under 45 words, expand when asked.]\n";
+const SESSION_NOTE: &str = "\n[A prompt is a goal, not a result. Use agent_status, reports and event times. Without a recorded write by this agent, say authorship unknown, NOT that they edited or changed nothing. A diff is not proof. Tool 'ok' is NOT a passing test: require exit code 0 or explicit passing output. ID suffixes are not titles. Batch reads; skip failed sources. Simple status: under 45 words. Give details when asked.]\n";
 
 /// Words of a request whose answer needs room.
 const NEEDS_ROOM: [&str; 24] = ["expl", "detall", "resum", "inform", "report", "compar", "revis", "anali", "audit", "plan", "lista", "tabla", "document",
@@ -1797,6 +1797,10 @@ const NEEDS_ROOM: [&str; 24] = ["expl", "detall", "resum", "inform", "report", "
 
 fn mentions_session(question: &str) -> bool {
     question.contains("sesion") || question.contains("session") || question.contains("agent")
+}
+
+fn session_question(question: &str) -> bool {
+    mentions_session(question) || question.trim().trim_start_matches('¿').starts_with("que hizo ") || question.contains("que pruebas ejecuto")
 }
 
 /// A detailed activity report needs the timeline, not the instructions for
@@ -1812,7 +1816,7 @@ fn brief_note(user: &str) -> &'static str {
     let request = context::work_state::fold(user);
     if user.chars().count() > 160 { return PLAIN_NOTE; }
     let question = request.trim().trim_start_matches('¿');
-    if mentions_session(question) || question.starts_with("que hizo ") || question.contains("que pruebas ejecuto") {
+    if session_question(question) {
         return SESSION_NOTE;
     }
     if NEEDS_ROOM.iter().any(|word| request.contains(word)) { return PLAIN_NOTE; }
