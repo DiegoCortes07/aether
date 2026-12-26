@@ -1365,7 +1365,7 @@ fn the_figure_stays_the_large_one_once_there_is_a_message_and_the_conversation_s
         let mut sky = ratatui::buffer::Buffer::empty(inner);
         sky.set_style(inner, Style::new().fg(crate::tui::theme::TEXT));
         universe::paint_sky(&mut sky, inner);
-        crate::tui::chat::finish_chat(&mut sky, inner, None);
+        crate::tui::chat::finish_chat(&mut sky, inner);
         for y in parts.head.y..parts.head.bottom() {
             for x in parts.head.x..parts.head.right() {
                 assert_eq!(rows[usize::from(y - inner.y)][usize::from(x - inner.x)], sky[(x, y)], "{w}x{h}: idle header at ({x}, {y})");
