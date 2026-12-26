@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { compose, parseDispatch, validateProfile, validateRefName } from "./runner.mjs";
+import { compose, matrixEnvironment, parseDispatch, validateProfile, validateRefName } from "./runner.mjs";
 
 const profile = {
   provider: "github-actions", repository: "DiegoCortes07/aether", control: "main",
@@ -31,6 +31,7 @@ test("rejects non-manual, unprotected, wrong-control, and malformed dispatches",
     { eventName: "push" }, { refProtected: "false" }, { ref: "refs/heads/other" },
     { control: "c".repeat(40) }, { batch: "B".repeat(32) }, { attempt: "-1" },
     { base: "" }, { sources: "[]" }, { sources: "not-json" },
+    { sources: JSON.stringify([{ branch: "topic", sha: [sha] }]) },
     { sources: JSON.stringify([{ branch: "develop", sha }]) }
   ]) assert.throws(() => parseDispatch({ ...env, ...changes }, profile));
 });
@@ -42,6 +43,19 @@ test("profile commands remain argv arrays and platform ids and refs are constrai
   assert.equal(validateProfile({ ...profile, platforms: [{ ...profile.platforms[0], test: [["printf", ";"]] }] }), true);
   assert.throws(() => validateProfile({ ...profile, platforms: [{ ...profile.platforms[0], test: [["tool", "password=secret"]] }] }));
   assert.throws(() => validateProfile({ ...profile, platforms: [{ ...profile.platforms[0], id: "../linux" }] }));
+  for (const item of [
+    { id: ["linux"] }, { runner: ["ubuntu-latest"] }, { extra: "bad" }, { setup: null },
+    { artifacts: ["dir\\file"] }, { artifacts: ["dir/a."] }, { test: [[" "]] }
+  ]) assert.throws(() => validateProfile({ ...profile, platforms: [{ ...profile.platforms[0], ...item }] }));
+  assert.throws(() => validateProfile({ ...profile, token: "not-a-credential" }));
+});
+
+test("configured commands do not inherit Actions write channels or login tokens", () => {
+  const env = matrixEnvironment({
+    PATH: "tools", GITHUB_SHA: sha, GITHUB_ENV: "env", GITHUB_PATH: "path", GITHUB_OUTPUT: "output",
+    GITHUB_STEP_SUMMARY: "summary", GH_TOKEN: "fixture", GITHUB_TOKEN: "fixture", ACTIONS_RUNTIME_TOKEN: "fixture"
+  });
+  assert.deepEqual(env, { PATH: "tools", GITHUB_SHA: sha });
 });
 
 test("a resolved conflict is not replayed; a new base is reconciled on top", () => {

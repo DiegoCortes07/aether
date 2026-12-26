@@ -20,29 +20,36 @@ export function validateRefName(name) {
 function validCommands(commands, required) {
   return Array.isArray(commands) && (!required || commands.length > 0) && commands.length <= 32
     && commands.every((argv) => Array.isArray(argv) && argv.length > 0 && argv.length <= 64
+      && typeof argv[0] === "string" && argv[0].trim().length > 0
       && argv.every((arg) => typeof arg === "string" && arg.length <= 2048 && !/[\x00-\x1f\x7f]/.test(arg)
         && !/^(?:token|password|secret|authorization|api[_-]?key)=/i.test(arg)));
 }
 
 export function validateProfile(profile) {
-  if (!profile || profile.provider !== "github-actions" || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(profile.repository)
+  const keys = ["provider", "repository", "control", "target", "localPolicy", "main", "fixer", "reviewer", "retries", "platforms"];
+  if (!profile || Object.keys(profile).some((k) => !keys.includes(k))
+    || profile.provider !== "github-actions" || typeof profile.repository !== "string"
+    || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(profile.repository)
     || !validateRefName(profile.control) || !validateRefName(profile.target)
     || ["main", "master", profile.control.toLowerCase()].includes(profile.target.toLowerCase())
     || !["git-only", "standard"].includes(profile.localPolicy) || profile.main !== "manual"
     || !Number.isInteger(profile.retries) || profile.retries < 0 || profile.retries > 10
     || typeof profile.fixer !== "string" || typeof profile.reviewer !== "string"
+    || profile.fixer.trim() !== profile.fixer || profile.reviewer.trim() !== profile.reviewer
     || profile.fixer.toLowerCase() === profile.reviewer.toLowerCase() || !/^[\p{L}\p{N} ._-]{1,60}$/u.test(profile.fixer)
     || !/^[\p{L}\p{N} ._-]{1,60}$/u.test(profile.reviewer)
     || !Array.isArray(profile.platforms) || profile.platforms.length < 1 || profile.platforms.length > 12) fail("Invalid trusted .aether/cloud.json profile.");
   const ids = new Set();
   for (const platform of profile.platforms) {
-    if (!platform || !ID.test(platform.id) || ids.has(platform.id)
-      || !/^(?:windows|ubuntu|macos)-(?:latest|[0-9.]{1,8})$/.test(platform.runner)
-      || !validCommands(platform.setup ?? [], false) || !validCommands(platform.test, true)
-      || !validCommands(platform.build, true) || !Array.isArray(platform.artifacts ?? [])
+    if (!platform || Object.keys(platform).some((k) => !["id", "runner", "setup", "test", "build", "artifacts"].includes(k))
+      || typeof platform.id !== "string" || !ID.test(platform.id) || ids.has(platform.id)
+      || typeof platform.runner !== "string" || !/^(?:windows|ubuntu|macos)-(?:latest|[0-9.]{1,8})$/.test(platform.runner)
+      || !validCommands(platform.setup === undefined ? [] : platform.setup, false) || !validCommands(platform.test, true)
+      || !validCommands(platform.build, true) || (platform.artifacts !== undefined && !Array.isArray(platform.artifacts))
       || (platform.artifacts ?? []).length > 64
       || !(platform.artifacts ?? []).every((item) => typeof item === "string" && item.length <= 256
-        && item.split(/[\\/]/).every((part) => part && !part.startsWith(".") && /^[A-Za-z0-9 ._-]+$/.test(part)))) fail("Invalid trusted .aether/cloud.json platform.");
+        && item.split("/").every((part) => part && !part.startsWith(".") && !/[. ]$/.test(part)
+          && /^[A-Za-z0-9 ._-]+$/.test(part)))) fail("Invalid trusted .aether/cloud.json platform.");
     ids.add(platform.id);
   }
   return true;
@@ -61,7 +68,7 @@ export function parseDispatch(env, profile) {
   const branches = new Set();
   for (const source of sources) {
     if (!source || Object.keys(source).some((key) => !["branch", "sha"].includes(key))
-      || !validateRefName(source.branch) || !SHA.test(source.sha ?? "") || branches.has(source.branch.toLowerCase())
+      || !validateRefName(source.branch) || typeof source.sha !== "string" || !SHA.test(source.sha) || branches.has(source.branch.toLowerCase())
       || source.branch.toLowerCase() === profile.target.toLowerCase()
       || ["main", "master", profile.control.toLowerCase()].includes(source.branch.toLowerCase())) fail("A source branch or SHA is invalid or protected.");
     branches.add(source.branch.toLowerCase());
@@ -210,6 +217,15 @@ function loadPlatform() {
   return platform;
 }
 
+export function matrixEnvironment(input) {
+  const env = { ...input };
+  for (const key of ["GITHUB_TOKEN", "GH_TOKEN", "ACTIONS_RUNTIME_TOKEN", "GITHUB_ENV", "GITHUB_OUTPUT",
+    "GITHUB_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_STATE"]) delete env[key];
+  // In particular keep Windows tests out of AppData, like this project's normal CI.
+  if (env.RUNNER_TEMP) env.TEMP = env.TMP = env.TMPDIR = env.RUNNER_TEMP;
+  return env;
+}
+
 function runCommands(commands) {
   for (const argv of commands) {
     let program = argv[0];
@@ -222,7 +238,12 @@ function runCommands(commands) {
       program = process.execPath;
       args = [cli, ...args];
     }
-    const result = spawnSync(program, args, { cwd: process.env.CANDIDATE_DIR, stdio: "inherit", shell: false, env: { ...process.env, GITHUB_TOKEN: "", GH_TOKEN: "" } });
+    const marker = randomUUID();
+    console.log("::stop-commands::" + marker);
+    const result = spawnSync(program, args, {
+      cwd: process.env.CANDIDATE_DIR, stdio: "inherit", shell: false, env: matrixEnvironment(process.env)
+    });
+    console.log("\n::" + marker + "::");
     if (result.error || result.status !== 0) fail(`Configured command failed: ${argv[0]} (${result.status ?? result.error?.message}).`);
   }
 }
@@ -239,7 +260,8 @@ function runMatrix(stage) {
     fs.mkdirSync(staging);
     for (const item of platform.artifacts ?? []) {
       const source = path.resolve(root, item);
-      if (!fs.lstatSync(source).isFile() || fs.realpathSync(source) !== source) {
+      const info = fs.lstatSync(source);
+      if (!info.isFile() || info.size === 0 || fs.realpathSync(source) !== source) {
         fail("Expected a regular file inside the candidate checkout: " + item);
       }
       const destination = path.join(staging, item);

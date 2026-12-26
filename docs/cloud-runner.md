@@ -31,6 +31,15 @@ gh workflow run aether-cloud.yml --ref main \
 
 ## What runs
 
+Only the runner itself needs Node 24. The trusted profile selects project tools;
+the Aether pilot selects stable Rust through the hosted image's rustup. Child
+commands get the runner's temporary directory and not its workflow command files
+or login tokens. Console workflow commands are suspended during each invocation.
+This limits accidental interference, **not** a sandbox against hostile code on the
+same VM. Use disposable hosted runners, no secrets, no deployment environments,
+and review untrusted changes before authorizing the run. Artifact files must be
+regular, nonempty files, with relative slash-separated paths.
+
 `Prepare` checks out only the trusted control SHA, validates its profile and dispatch, fetches exact refs, and composes commits with `git merge-tree --write-tree` and `git commit-tree`. It uses a short-lived write token only to make a non-force push to `aether-cloud/<batch>`. It does not check out or run candidate code. The matrix jobs are read-only, fail independently, and check the pushed candidate SHA. The configured setup, `test`, and `build` argv run in the candidate directory; `Test` and `Build` are separate visible steps. Configured artifact paths must exist and are uploaded as `aether-<platform-id>-<candidate-sha>`.
 
 Platform setup/build commands come from the profile at the trusted control SHA, while candidate contents are untrusted. Matrix jobs have only read permission, do not persist checkout credentials, and clear token environment variables before running configured commands. Do not put credentials or secrets in the profile. Configure any additional required toolchain explicitly in trusted runner setup; the workflow supplies Node.js 24 and Rust tooling for this project.
