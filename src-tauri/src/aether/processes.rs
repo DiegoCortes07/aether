@@ -15,7 +15,9 @@ mod git_tests;
 mod command;
 mod git;
 mod launch;
+mod routing;
 pub(super) use launch::Plan;
+pub(super) use routing::{direct_tool, NUDGE};
 pub(super) const TOOL: &str = "project_process";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

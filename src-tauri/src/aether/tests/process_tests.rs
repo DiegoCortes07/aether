@@ -29,6 +29,66 @@ fn project_chat(command: &str) -> (Rig, TempRepo) {
 }
 
 #[test]
+fn a_misdirected_launch_is_corrected_to_a_proposal_in_the_same_chat() {
+    let (r, repo) = project_chat("node server.js");
+    std::fs::write(repo.repo.join("server.js"), "console.log('not yet')").unwrap();
+    let launch = one_call("start_agent", serde_json::json!({
+        "program":"claude", "folder":repo.repo, "task":"Run the server"
+    }));
+    r.seq.replies.lock().unwrap().push_front(launch);
+    r.seq.replies.lock().unwrap().push_front(r#"{"say":"¿Quieres que inicie un agente para esto?"}"#.into());
+    let reply = r.aether.say("Levanta el servidor de mi proyecto").unwrap().reply;
+    assert!(reply.contains("node server.js"), "{reply}");
+    assert!(r.prompts().iter().any(|p| p.contains(processes::NUDGE.trim())));
+    assert!(r.prompts().iter().skip(1).any(|p| p.contains("sin iniciar otro agente") && p.contains("project_process")));
+    assert!(r.aether.question_expires().is_some());
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(r.aether.process_indicator().is_none());
+}
+
+#[test]
+fn routine_tools_remain_direct_even_when_the_model_asks_for_a_new_agent() {
+    let r = rig(&[], every_switch());
+    for (message, expected) in [
+        ("¿Puedes compilar el proyecto?", "project_process"),
+        ("Haz git pull", "project_process"),
+        ("Cambia a la rama develop", "project_process"),
+        ("Sube la rama a Git sin PR", "publish_branches"),
+        ("Lee el archivo notes.md", "read_file"),
+    ] {
+        for name in ["recommend_agent", "start_agent", "dispatch_mission"] {
+            let call = Call { tool: name.into(), args: serde_json::json!({"task":"do this"}) };
+            let outcome = r.aether.dispatch_call(&call, message, None, None, 4000, None);
+            assert!(matches!(outcome, ToolOutcome::Result(text)
+                if text.starts_with("refused: ") && text.contains(expected)), "{name}: {message}");
+        }
+    }
+    let call = Call { tool: "read_file".into(), args: serde_json::json!({"folder":r.folder,"path":"notes.md"}) };
+    let result = r.aether.dispatch_call(&call, "Lee el archivo notes.md", None, None, 4000, None);
+    assert!(matches!(result, ToolOutcome::Result(text) if text.contains("FOUND_ME")));
+    for fetch in [false, true] {
+        let status = Call { tool: "git_status".into(), args: serde_json::json!({"folder":r.folder,"fetch":fetch}) };
+        let result = r.aether.dispatch_call(&status, "Trae los cambios de Git", None, None, 4000, None);
+        assert!(matches!(result, ToolOutcome::Result(text) if text.contains("project_process") && text.contains("GitHub")));
+    }
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(r.aether.question_expires().is_none());
+}
+
+#[test]
+fn explicit_delegation_and_development_requests_keep_the_mission_path() {
+    for request in [
+        "Inicia un agente que compile la app",
+        "Pídele a Codex que levante el servidor",
+        "Implementa un servidor y crea una rama",
+        "Cambia de rama y corrige el error de la API",
+        "Compila el proyecto con un agente nuevo",
+    ] {
+        assert!(processes::direct_tool(request).is_none(), "{request}");
+    }
+}
+
+#[test]
 fn a_confirmed_server_runs_without_an_agent_and_can_be_stopped_by_the_user() {
     let (r, repo) = project_chat("node server.js");
     std::fs::write(repo.repo.join("server.js"), "console.log('READY'); setTimeout(() => {}, 60000);").unwrap();
