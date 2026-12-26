@@ -57,6 +57,9 @@ struct Step {
     status: Status,
 }
 
+/// Fewer steps than these are no plan: the live rows say what AETHER is at, and the pending list what comes after an answer.
+pub(in crate::tui::chat) const MIN_STEPS: usize = 3;
+
 /// The in-place transcript plan. Task snapshots describe only remaining work; disappearance never proves completion.
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
 pub(in crate::tui) struct Plan {
@@ -106,10 +109,15 @@ impl Plan {
     pub(in crate::tui::chat) fn gone(&self) -> (usize, usize) {
         (self.steps.iter().filter(|step| matches!(step.status, Status::Done | Status::Attended | Status::Failed)).count(), self.steps.len())
     }
+
+    /// Whether there is a plan to show, and not just a step or two.
+    pub(in crate::tui::chat) fn shown(&self) -> bool { self.steps.len() >= MIN_STEPS }
+
     /// Merge remaining-step snapshots without dropping history or interpreting omission as success.
     pub(in crate::tui::chat) fn update(&mut self, event: &AetherEvent) {
         match event {
             AetherEvent::Tasks { tasks } => {
+                self.recount(tasks);
                 for label in tasks {
                     if !label.trim().is_empty() {
                         let wanted = tasks.iter().filter(|candidate| *candidate == label).count();
@@ -117,6 +125,7 @@ impl Plan {
                         if present < wanted { self.steps.push(Step { label: label.clone(), status: Status::Pending }); }
                     }
                 }
+                self.drop_withdrawn(tasks);
             }
             AetherEvent::ToolStart { tool, summary } => {
                 if let Some(index) = self.correlated_index(tool, summary) {
@@ -144,6 +153,36 @@ impl Plan {
         }
     }
 
+    /// A step for several agents says how many it already had («… (van 1 de 3)»). With another count it is the same step, and
+    /// it stays where it was.
+    fn recount(&mut self, tasks: &[String]) {
+        const COUNT: &str = " (van ";
+        // A longer count leaves less room for the words before it.
+        let said = |label: &str| label.split(COUNT).next().unwrap_or_default().trim_end_matches(['…', ' ']).to_owned();
+        for label in tasks {
+            if !label.contains(COUNT) || self.count(label) > 0 { continue; }
+            let own = said(label);
+            let same = |old: &str| { let old = said(old); own.starts_with(&old) || old.starts_with(&own) };
+            if let Some(step) = self.steps.iter_mut().find(|step| step.status == Status::Pending && !tasks.contains(&step.label) && same(&step.label)) {
+                step.label.clone_from(label);
+            }
+        }
+    }
+
+    /// Forget the steps that never began and that the engine no longer lists: each one became the question on screen, went
+    /// with an agent or was withdrawn. None is pending any more, and nothing says that it was done.
+    fn drop_withdrawn(&mut self, tasks: &[String]) {
+        let mut index = 0;
+        while index < self.steps.len() {
+            let step = &self.steps[index];
+            let listed = tasks.iter().filter(|label| **label == step.label).count();
+            let pending = self.steps.iter().filter(|other| other.status == Status::Pending && other.label == step.label).count();
+            if step.status != Status::Pending || pending <= listed { index += 1; continue; }
+            self.steps.remove(index);
+            for (_, at) in self.active.iter_mut().filter(|(_, at)| *at > index) { *at -= 1; }
+        }
+    }
+
     /// Record engine consumption of a natural-language step, not successful execution or verification.
     pub(in crate::tui::chat) fn attended(&mut self, label: &str) {
         if let Some(step) = self.unique_step_mut(label) {
@@ -157,8 +196,7 @@ impl Plan {
 
     /// Render every known step in order, clipped by terminal cells and sanitized as a single line.
     pub(in crate::tui::chat) fn lines(&self, width: usize) -> Vec<Line<'static>> {
-        // One step is no plan: the row of the activity and the pending ones already say it.
-        if self.steps.len() < 2 || width == 0 { return Vec::new(); }
+        if !self.shown() || width == 0 { return Vec::new(); }
         let heading = tool_cell_clip(&format!("✦ Plan · {}", self.steps.len()), width);
         let mut lines = vec![Line::styled(heading, Style::new().fg(theme::LAVENDER).bg(NIGHT).add_modifier(Modifier::BOLD))];
         for step in &self.steps {
@@ -177,7 +215,7 @@ impl Plan {
     /// The steps alone, as the designs list them: a mark and its words, with the word of the state only where the mark
     /// does not say it. The one in course is the one that stands out.
     pub(in crate::tui::chat) fn bare_lines(&self, width: usize) -> Vec<Line<'static>> {
-        if self.steps.len() < 2 || width == 0 { return Vec::new(); }
+        if !self.shown() || width == 0 { return Vec::new(); }
         let ink = |color| Style::new().fg(color).bg(NIGHT);
         self.steps.iter().map(|step| {
             let words = match step.status {

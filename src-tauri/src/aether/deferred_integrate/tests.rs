@@ -3,7 +3,9 @@ use crate::aether::dispatch::tools::{Mission, MissionRequest};
 use crate::aether::dispatch::watch::Settled;
 use crate::aether::dispatch::worktree::Plan;
 use crate::aether::dispatch::worktree_tests::{git, temp_repo, TempRepo};
+use crate::aether::stages::Stage;
 use crate::aether::workspace::SystemRunner;
+use crate::aether::{ConsoleEvent, ConsoleMessage};
 use aether_worktrees::{config, integrate};
 use std::path::{Path, PathBuf};
 
@@ -807,12 +809,18 @@ fn mission_review_in_chat_shows_findings_then_rejects_a_changed_tip() {
     m.request.task = "Cover empty input".into();
     h.aether.missions.lock().unwrap().push(m);
 
+    let console = h.aether.console_events();
     let question = h.aether.say("integra la misión uno").unwrap().reply;
     assert!(question.contains(finding), "{question}");
-    assert!(h.events.lock().unwrap().iter().any(|event| matches!(event,
-        AetherEvent::Confirm { parts, .. } if parts.iter().any(|p|
+    let told: Vec<ConsoleMessage> = console.try_iter().collect();
+    // What comes later is read from the events again.
+    *h.aether.console_events.lock().unwrap() = None;
+    assert!(told.iter().any(|message| matches!(message, ConsoleMessage::Event(ConsoleEvent { event:
+        AetherEvent::Confirm { parts, .. }, .. }) if parts.iter().any(|p|
             p.label == "Revisión independiente" && p.text.contains(finding))
     )), "the structured TUI card must show the actual finding");
+    let reviews = told.iter().filter(|message| matches!(message, ConsoleMessage::Stage { stage: Stage::Review { mission, engine }, .. } if mission == "uno" && engine == "AGY")).count();
+    assert_eq!(reviews, 1, "the chat says who reads the changes, and of which mission");
     assert_eq!(git_head(&repo.repo), base);
     assert_eq!(git_head(&wt), reviewed);
 

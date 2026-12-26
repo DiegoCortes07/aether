@@ -18,21 +18,65 @@ Esta página reúne los **79 comandos** que aparecen en el registro del composit
 
 Si el motor solo informa de llamadas (Codex, OpenCode o AGY), verás **Llamadas 2/63** o **Llam. 2/63** con el límite efectivo, no un número de pasos inventado. Una continuación puede tener un presupuesto menor.
 
-La estrella indica si el motor está pensando, ejecutando una herramienta o escribiendo. Si la herramienta sigue activa tras dos segundos, verás **Esperando resultado**. Su reloj es independiente: `4 s / 75 s` indica cuánto lleva la llamada y su límite, no la duración del turno. **Esperando tu respuesta** significa que te toca decidir en la tarjeta; no es un fallo.
+La estrella indica si el motor está pensando, ejecutando una herramienta o escribiendo. Si la herramienta sigue activa tras dos segundos, verás **Esperando resultado**. **Esperando tu respuesta** significa que te toca decidir en la tarjeta; no es un fallo.
 
-Cuando hay espacio, encima de la estrella aparecen hasta tres resultados recientes. **Ctrl+O** abre o cierra la actividad completa. Por ejemplo:
+Mientras Aether trabaja, encima de la estrella aparece **lo que ya hizo y lo que está haciendo**, una fila por acción y sin nombres técnicos. Por ejemplo:
 
 ```text
-✓ read_file ×2   ✕ search
-◓ git_status   C:/demo                    4 s / 75 s
+✓ Revisé las ramas y worktrees de aether  1,2 s
+✓ Leí 2 archivos · chat.rs · theme.rs
+✕ No pude buscar «PlanTracker» en aether
+◓ Consultando git log en aether  4 s
+
 ✦ Esperando resultado…  Paso 3/64  12 s  Ctrl+X
 ```
 
-En este caso, dos lecturas salieron bien, la búsqueda falló y `git_status` sigue en curso. El símbolo **◆** marca una pregunta pendiente de tu respuesta.
+- **✓** terminó, **✕** no se pudo y **◓** sigue en curso. El tiempo es el de esa acción, no el del turno. Si pasa de 15 segundos, la fila añade su límite: `20 s · límite 75 s`.
+- Cada fila corresponde a una llamada real. Si no se sabe sobre qué actuó, lo dice en general: «Leí un archivo».
+- Quedan a la vista las cinco más recientes. Si hubo más, una línea las cuenta todas: `▸ 9 llamadas · archivos, git y más`.
+- Si varias lecturas van a la vez, cada una tiene su fila.
+- Al llegar la respuesta, todo se pliega en esa línea.
 
-Tras 15 segundos, si hay espacio, verás el motor y el límite de **90 s de inactividad**. Es tiempo sin actividad del motor, no una cuenta atrás desde que enviaste el mensaje. **Ctrl+X** cancela el turno.
+Una acción larga muestra además **sus partes**, cada una cuando empieza. Al lanzar un agente:
+
+```text
+✓ Escribí el encargo del agente
+✓ Creé el worktree «menu-accesible»  1,2 s
+◓ Abriendo Claude Code en su terminal  3 s
+```
+
+- Una búsqueda en la web dice qué busca y con quién. Si el proveedor lo informa, también cuántos resultados llegaron: `Claude Code resume 8 resultados`.
+- Un mensaje a varios agentes, o su cierre, dice a cuál le toca: `Escribiendo a Codex en web · 2 de 5`. El resultado de cada uno está en la respuesta.
+- Antes de integrar una misión, dice qué motor revisa sus cambios: `Claude revisa los cambios de «parser»`.
+- Integrar worktrees y publicar ramas siguen **en segundo plano** después de tu «sí». Tienen su propia franja con el paso en que van, como `Subiendo menu-accesible · 1/2`, y su resultado queda en el chat.
+
+**Ctrl+O** abre o cierra el detalle, con el nombre de cada herramienta. El símbolo **◆** marca una pregunta pendiente de tu respuesta.
+
+Entre una acción y la siguiente, la última fila dice **a qué modelo se espera y cómo va**:
+
+| Fila | Qué significa |
+|---|---|
+| `Esperando a Claude Opus 5.5  3 s` | Aether ya le preguntó y aún no dio señales. |
+| `Claude Opus 5.5 prepara el siguiente paso  8 s` | Está respondiendo: razona o escribe su próxima acción. Aether no muestra ese razonamiento. |
+| `Claude Opus 5.5 no da señales  16 s · límite 90 s` | Empezó y se quedó callado. |
+
+El **límite de 90 s** es tiempo sin señales del modelo, no una cuenta atrás desde que enviaste el mensaje: cada señal lo reinicia. Aparece tras 15 segundos de silencio. Si se cumple, el turno se detiene y conserva lo que ya encontró. **Ctrl+X** cancela el turno en cualquier momento.
 
 Si el turno se corta, **al final del avance** verás la causa y el último contador disponible. Por ejemplo: `Se detuvo: conexión interrumpida · Paso 3/64`. La nota solo aparece en el chat. Si el motor se recupera y responde, no se marca el turno como interrumpido.
+
+### El plan de una petición
+
+Cuando a Aether le quedan **tres trabajos o más**, el chat los dibuja como un plan y marca cada uno según avanza. Con uno o dos no hay plan: si esperan detrás de una pregunta, aparecen como pendientes.
+
+Un paso es trabajo que Aether todavía tiene que hacer. Por eso no propone como pasos:
+
+- la acción que ya está en marcha o que te está preguntando, ni su confirmación;
+- esperar, vigilar o avisarte cuando algo termine;
+- lo que hará el agente que acabas de lanzar, que ya va en su encargo.
+
+Si un paso del plan te pide confirmación, sigue en su lugar como **atendido** y los demás siguen pendientes. Lanzar un agente tiene su propia pantalla, así que ese paso sale del plan.
+
+Por ejemplo, «deja un agente con el menú» no dibuja ningún plan. Si añades «y después actualiza el README, corre las pruebas y publica la rama», el plan tiene esos tres pasos y ninguno es «lanzar el agente».
 
 ## Proveedor y modelo
 
@@ -99,7 +143,7 @@ Si el turno se corta, **al final del avance** verás la causa y el último conta
 | `/stop-integrator` | `/stop-integrator <misión o id>` | Detiene un integrador; pide confirmación. |
 | `/integrator-prompt` | `/integrator-prompt <id>` | Abre el aviso de un integrador que espera respuesta. |
 
-La autorización de una operación siempre se confirma en su tarjeta; la mera escritura de un comando no salta esa confirmación. Consulta [despacho](aether-dispatch.md), [worktrees](aether-worktrees.md) y [host de terminales](terminal-host.md) para sus límites.
+La autorización de una operación se confirma en su tarjeta o, si es un inicio que abre la [pantalla de inicio](launch-picker.md), eligiendo en ella; la mera escritura de un comando no salta esa confirmación. Consulta [despacho](aether-dispatch.md), [worktrees](aether-worktrees.md) y [host de terminales](terminal-host.md) para sus límites.
 
 ## Conversaciones y contenido
 

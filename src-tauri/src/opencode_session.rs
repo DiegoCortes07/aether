@@ -56,6 +56,7 @@ impl Session {
                         // Its own time, or its message's when the record has none: AETHER may read an old one when it opens.
                         let told = part["time"]["created"].as_u64().or(part["state"]["time"]["start"].as_u64()).or(v["time"]["completed"].as_u64());
                         e.measured = Measured::seen_at(told.unwrap_or(now));
+                        e.call_ts = Some(told.unwrap_or(now));
                         if capture {
                             let input = &part["state"]["input"];
                             let text = ["command", "path", "filePath", "description", "pattern", "content", "oldString", "newString"].iter()
@@ -66,6 +67,8 @@ impl Session {
                     }
                     if let Some(status) = terminal {
                         let mut e = make(Kind::ToolEnd, status, "end");
+                        let told = part["time"]["completed"].as_u64().or(part["state"]["time"]["end"].as_u64()).or(v["time"]["completed"].as_u64());
+                        e.call_ts = Some(told.unwrap_or(now));
                         if capture {
                             let mut text: String = part["state"]["content"].as_array().into_iter().flatten()
                                 .filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str())
@@ -205,15 +208,25 @@ mod tests {
     ] }
     #[test]
     fn a_tool_is_timed_by_its_own_record_and_not_by_when_it_was_read() {
-        let at = |time: Value, part: Value| {
+        let of = |kind: Kind, time: Value, part: Value| {
             let r = [json!({"id":"m","type":"assistant","time":time,"content":[part]})];
-            Session::default().apply("s", &r, false, true, 900).iter().find(|e| e.kind == Kind::ToolStart).unwrap().measured.as_deref().unwrap().at
+            let event = Session::default().apply("s", &r, false, true, 900).into_iter().find(|e| e.kind == kind).unwrap();
+            assert_eq!(event.ts, 1, "the order of the events is still the one of their messages");
+            if kind == Kind::ToolStart { assert_eq!(event.measured.as_deref().unwrap().at, event.call_ts); }
+            // The process that shows it is not the one that read it.
+            serde_json::from_str::<AgentEvent>(&serde_json::to_string(&event).unwrap()).unwrap().call_ts
         };
+        let at = |time: Value, part: Value| of(Kind::ToolStart, time, part);
         let part = |time: Value, state: Value| json!({"id":"t","type":"tool","name":"shell","time":time,"state":state});
         assert_eq!(at(json!({"created":1,"completed":40}), part(json!({"created":12,"ran":13}), json!({"status":"completed"}))), Some(12));
         assert_eq!(at(json!({"created":1,"completed":40}), part(Value::Null, json!({"status":"completed","time":{"start":14}}))), Some(14));
         assert_eq!(at(json!({"created":1,"completed":40}), part(Value::Null, json!({"status":"completed"}))), Some(40), "never later than its message");
         assert_eq!(at(json!({"created":1}), part(Value::Null, json!({"status":"running"}))), Some(900));
+        let end = |time: Value, part: Value| of(Kind::ToolEnd, time, part);
+        assert_eq!(end(json!({"created":1,"completed":40}), part(json!({"created":12,"completed":30}), json!({"status":"completed"}))), Some(30));
+        assert_eq!(end(json!({"created":1,"completed":40}), part(Value::Null, json!({"status":"error","time":{"start":14,"end":31}}))), Some(31));
+        assert_eq!(end(json!({"created":1,"completed":40}), part(Value::Null, json!({"status":"completed"}))), Some(40));
+        assert_eq!(end(json!({"created":1}), part(Value::Null, json!({"status":"completed"}))), Some(900));
     }
     #[test]
     fn a_reply_is_measured_when_it_was_done_not_when_it_was_asked_for() {

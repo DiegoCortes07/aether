@@ -4773,6 +4773,61 @@ fn a_paste_with_the_queue_empty_after_each_line_stays_one_paste_and_sends_nothin
     assert!(rows[28].contains("❯ linea uno") && rows[29].contains("  linea dos") && !rows[29].contains('❯'), "both lines wait in the input:\n{frame}");
 }
 
+/// An engine whose launch choice is open, which keeps the models chosen on it and starts nothing.
+#[derive(Default)]
+struct Launching {
+    chosen: std::sync::Mutex<Vec<String>>,
+    /// When the choice was first seen on the screen.
+    shown: std::sync::OnceLock<std::time::Instant>,
+}
+impl chat::Engine for Launching {
+    fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { Ok(()) }
+    fn cancel(&self) {}
+    fn launch_selection(&self) -> Option<crate::aether::LaunchSelection> {
+        let models = ["gpt-6.2-astra", "gpt-6.2-sol"].map(str::to_owned).to_vec();
+        Some(crate::aether::LaunchSelection { id: "launch".into(), program: "codex".into(), models, catalog_available: true, ..Default::default() })
+    }
+    fn hold_launch_selection(&self, _: &str) { self.shown.get_or_init(std::time::Instant::now); }
+    fn choose_launch_for(&self, _: &str, _: Option<&str>, model: &str, _: Option<(&str, &str)>) -> Result<crate::aether::ChosenLaunch, String> {
+        self.chosen.lock().unwrap().push(model.to_owned());
+        Err("aquí no se inicia nada".into())
+    }
+}
+
+/// 2026-12-26: Enter on the launch choice starts the agent and nothing is asked after it. The choice opens by itself, so a
+/// text pasted for the chat, which Windows Terminal types as keys, must not answer it with its line breaks.
+#[test]
+fn a_text_pasted_over_a_launch_choice_launches_nothing_and_the_keys_of_the_user_still_do() {
+    let enter = || vec![None, Some(press(KeyCode::Enter)), None, None];
+    let pasted = |lines: &[&str]| lines.iter().flat_map(|line| pasted_line(line)).collect::<Vec<_>>();
+    for (keys, chosen) in [
+        ([pasted(&["corrige el pie"]), enter()].concat(), &["gpt-6.2-astra"][..]),
+        (pasted(&["corrige el pie", "y el buscador"]), &[]),
+        ([pasted(&["corrige el pie"]), typed("y el buscador")].concat(), &[]),
+        // One that begins with empty lines: each has its moment with nothing behind it, as the user's own Enter.
+        (pasted(&["", "corrige el pie"]), &[]),
+        ([pasted(&["", ""]), typed("corrige el pie")].concat(), &[]),
+        // What was typed while the loop was busy comes together too, and is still the keys it was.
+        ([vec![Some(press(KeyCode::Char('/'))), None], typed("sol"), enter()].concat(), &["gpt-6.2-sol"]),
+        ([typed("jj"), enter()].concat(), &["gpt-6.2-sol"]),
+    ] {
+        let engine = Arc::new(Launching::default());
+        let (_events, rx) = std::sync::mpsc::channel();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let start = std::time::Instant::now();
+        let mut rest = scripted([keys, vec![None, None, Some(scripted_quit())]].concat());
+        let source = |wait: Duration| {
+            // The choice takes no key until it has been on the screen for a while (`Picker::takes_key`).
+            if engine.shown.get().is_some_and(|at| at.elapsed() >= Duration::from_millis(600)) { return rest(wait); }
+            assert!(start.elapsed() < Duration::from_secs(20), "the choice never opened");
+            std::thread::sleep(wait.min(Duration::from_millis(10)));
+            Ok(None)
+        };
+        run_loop_chat(&mut terminal, source, || None, |_| None, Some(Panel::new(engine.clone(), rx)), || {}, || {}).unwrap();
+        assert_eq!(*engine.chosen.lock().unwrap(), chosen, "{}", screen(&terminal));
+    }
+}
+
 /// The pane attached on the hosted terminal showing `snapshot`; once it shows it, the loop reads `script` as `scripted`
 /// hands it over, a run of keys on zero-wait reads included (a paste Windows Terminal types). Returns the host.
 fn attached_burst_run(snapshot: &[u8], script: Vec<Option<Event>>) -> terminal_view::FakeHost {

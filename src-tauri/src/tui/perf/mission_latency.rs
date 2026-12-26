@@ -22,7 +22,7 @@ impl Fixture {
     fn emit(&self, label: &str, event: AetherEvent) {
         let emitted_at = Instant::now();
         self.sent.send((label.into(), emitted_at)).unwrap();
-        self.tx.send(ConsoleMessage::Event(ConsoleEvent { event, emitted_at, argument: None, duration_ms: None })).unwrap();
+        self.tx.send(ConsoleMessage::Event(ConsoleEvent { event, emitted_at, argument: None, call: None, duration_ms: None })).unwrap();
     }
 }
 

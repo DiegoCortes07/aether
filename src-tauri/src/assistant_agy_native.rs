@@ -499,7 +499,10 @@ impl AcpSession {
                             self.cancel(session_id);
                             return Err(err);
                         }
-                        if session_id.is_some() && v["params"]["sessionId"].as_str() == session_id { idle.pulse(); }
+                        if session_id.is_some() && v["params"]["sessionId"].as_str() == session_id {
+                            // The update of a call says how it went, not that the model goes on.
+                            if kind == "tool_call" { idle.pulse(); } else { idle.renew(); }
+                        }
                     }
                     Some("agent_thought_chunk") if session_id.is_some() && v["params"]["sessionId"].as_str() == session_id => {
                         if update["content"]["type"] == "text" && update["content"]["text"].as_str().is_some_and(|s| !s.is_empty()) {
@@ -521,7 +524,7 @@ impl AcpSession {
             }
 
             if v["id"].as_u64() == Some(target_id) {
-                idle.pulse();
+                idle.renew();
                 return Ok(v);
             }
         }

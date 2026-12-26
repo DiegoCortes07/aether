@@ -4,12 +4,14 @@
 //!   user asked for something else, so once it ran the request goes on with what it gave, instead of ending on «Hecho»
 //!   or on a tool's raw output.
 //! - A message can ask for several agents. The card of the first one lists the ones queued behind it, with the agent, the
-//!   model and the brief of each, and that same «sí» launches them. Whatever is not on the card, or turns out to need the
-//!   exact phrase, is asked on its own as always.
+//!   model and the brief of each, and that same «sí» launches them. Its launch screen lists them the same way
+//!   (`batch_preview`), so the choice made there launches them too. Whatever is not listed, or turns out to need the exact
+//!   phrase, is asked on its own as always.
 //!
 //! Neither widens what runs: every call still goes through the gates of its turn (`Aether::dispatch_call`), and a listed
 //! launch is staged, checked, audited and run as if the user had answered its own card.
-use super::{clean, Aether, Call, Op, Pending, FIRST_TASK_CHARS};
+use super::{backlog::Backlog, clean, launch_selection::Queued, Aether, Call, Op, Pending, FIRST_TASK_CHARS};
+use crate::assistant::actions::launch;
 use crate::assistant::policy::{launch_danger, Danger};
 use crate::terminal::protocol::LaunchOptions;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -92,6 +94,32 @@ fn brief(call: &Call) -> Option<String> {
     (!text.is_empty() && text.chars().count() <= 2 * FIRST_TASK_CHARS).then(|| clean(&text, 2 * FIRST_TASK_CHARS))
 }
 
+/// Characters of a queued launch's brief on the launch screen of the first one; its card has it whole.
+const PREVIEW_CHARS: usize = 160;
+
+/// A queued launch the confirmation of the first one can also answer: all it starts with is known, except a model it does
+/// not name (`own`), which is then the one chosen for that same agent.
+struct Waiting { call: Call, slug: String, agent: String, place: String, brief: String, own: Option<LaunchOptions> }
+
+fn waiting(backlog: &Backlog) -> Vec<Waiting> {
+    // Shared images are shown on the card of the launch that carries them.
+    if backlog.has_images() { return Vec::new(); }
+    backlog.queued().iter().filter_map(|call| {
+        let isolated = matches!(call.text("isolation").trim(), "" | "worktree");
+        let (slug, agent) = (clean(&call.text("slug"), 60), clean(&call.text("program"), 30));
+        if call.tool != "dispatch_mission" || !isolated || slug.is_empty() || agent.is_empty() || call.flag("no_task") || call.args.get("live_run_id").is_some() { return None; }
+        let brief = brief(call).filter(|brief| launch_danger(brief) == Danger::None)?;
+        let said = |key: &str| Some(call.text(key).trim().to_owned()).filter(|v| !v.is_empty());
+        let own = match said("model") {
+            Some(model) => Some(LaunchOptions { model: Some(model), effort: said("effort"), profile: said("profile"), ..LaunchOptions::default() }),
+            None if said("profile").is_none() && said("effort").is_none() => None,
+            // An effort or a profile without its model: the user chooses it.
+            None => return None,
+        };
+        Some(Waiting { slug, agent, place: place(&call.text("repo")), brief, own, call: call.clone() })
+    }).collect()
+}
+
 impl Aether {
     /// Whether the question open now is only a means for `request`.
     pub(super) fn open_question_is_means(&self, request: &str) -> bool {
@@ -105,29 +133,32 @@ impl Aether {
         let mut slot = self.backlog.lock().unwrap();
         let backlog = slot.as_mut().filter(|b| b.is_behind(&format!("launch:{id}")))?;
         backlog.listed.clear();
-        // Shared images are shown on the card of the launch that carries them.
-        if backlog.has_images() { return None; }
         let (mut lines, mut listed) = (Vec::new(), Vec::new());
-        for call in backlog.queued() {
-            let isolated = matches!(call.text("isolation").trim(), "" | "worktree");
-            let (slug, agent) = (clean(&call.text("slug"), 60), clean(&call.text("program"), 30));
-            if call.tool != "dispatch_mission" || !isolated || slug.is_empty() || agent.is_empty() || call.flag("no_task") || call.args.get("live_run_id").is_some() { continue; }
-            let Some(brief) = brief(call).filter(|brief| launch_danger(brief) == Danger::None) else { continue };
-            let own = |key: &str| Some(call.text(key).trim().to_owned()).filter(|v| !v.is_empty());
-            let options = match own("model") {
-                Some(model) => LaunchOptions { model: Some(model), effort: own("effort"), profile: own("profile"), ..LaunchOptions::default() },
-                None if agent == program && own("profile").is_none() && own("effort").is_none() => LaunchOptions { model: launch.model.clone(), effort: launch.effort.clone(), profile: launch.profile.clone(), ..LaunchOptions::default() },
+        for Waiting { call, slug, agent, place, brief, own } in waiting(backlog) {
+            let options = match own {
+                Some(own) => own,
+                None if agent == program => LaunchOptions { model: launch.model.clone(), effort: launch.effort.clone(), profile: launch.profile.clone(), ..LaunchOptions::default() },
                 // Another agent without a model of its own: the user chooses it.
                 None => continue,
             };
-            let place = place(&call.text("repo"));
-            lines.push(format!("- «{slug}» · {agent}{} · en {place}: {brief}", crate::assistant::actions::launch::describe(&options)));
-            listed.push(Listed { call: call.clone(), launch: options });
+            lines.push(format!("- «{slug}» · {agent}{} · en {place}: {brief}", launch::describe(&options)));
+            listed.push(Listed { call, launch: options });
         }
         if lines.is_empty() { return None; }
         backlog.listed = listed;
         backlog.listed_first();
         Some(lines.join("\n"))
+    }
+
+    /// The same launches for the screen where the first one is chosen, before anything is: the ones `list_batch` will list
+    /// with the choice made there. One that follows that choice says so, as its model is not known yet.
+    pub(super) fn batch_preview(&self, id: &str) -> Vec<Queued> {
+        let slot = self.backlog.lock().unwrap();
+        let Some(backlog) = slot.as_ref().filter(|b| b.is_behind(&format!("launch:{id}"))) else { return Vec::new() };
+        waiting(backlog).into_iter().map(|Waiting { slug, agent, place, brief, own, .. }| {
+            let with = own.as_ref().map_or_else(|| " con lo que elijas aquí".to_owned(), launch::describe);
+            Queued { text: format!("«{slug}» · {}{with} · en {place}: {}", launch::label(&agent), super::dispatch::router::brief(&brief, PREVIEW_CHARS)), follows: own.is_none().then_some(agent) }
+        }).collect()
     }
 
     /// The question `listed` just opened, answered with the «sí» its card already got. `None`: it needs an answer of its

@@ -12,6 +12,7 @@ use std::time::Duration;
 use super::{diff, effective, models, router, watch, worktree};
 use crate::aether::edit::handoff::HandoffBrief;
 use crate::aether::protocol::Call;
+use crate::aether::stages::Stage;
 use crate::aether::{agents, record_turn, workspace, Aether, AetherEvent, ConsoleMessage, ConfirmPart, Op, ToolOutcome};
 use crate::assistant::actions::{launch, RawProposal};
 use crate::assistant::clean;
@@ -32,6 +33,9 @@ const NO_PROGRAMS: &str = "no se pudo consultar los programas disponibles del ho
 
 /// What a folder mission's card and status say about it: nothing isolates it from the folder's contents.
 pub(crate) const FOLDER_NOTICE: &str = "Sin worktree Git: el agente trabaja directamente sobre esta carpeta (sin rama aislada)";
+
+/// Where an agent with no branch of its own works, as its launch screen says it.
+pub(in crate::aether) fn folder_place(path: &str) -> String { format!("directo en {}, sin rama aparte", clean(path, 200)) }
 
 pub(in crate::aether) struct PlannedMission {
     pub request: MissionRequest,
@@ -148,6 +152,15 @@ impl MissionRequest {
             lines.push(format!("Base: commit {} de {}; los cambios sin commitear de tu árbol no entran", short(&self.plan.commit_base), clean(&self.plan.repo.to_string_lossy(), 200)));
         }
         lines.join("\n")
+    }
+
+    /// Where the agent will work, in the one line its launch screen has for it (`launch_selection::Facts`).
+    pub fn place_text(&self) -> String {
+        if self.plan.is_folder() { return folder_place(&self.plan.path.to_string_lossy()); }
+        format!(
+            "rama y carpeta propias ({}) desde {} de {}; tus cambios sin commitear no entran",
+            self.plan.branch, short(&self.plan.commit_base), clean(&self.plan.repo.to_string_lossy(), 200),
+        )
     }
 
     /// What was chosen for the agent, and why this one: the words both forms of the plan share.
@@ -493,6 +506,23 @@ pub(in crate::aether) fn host_waiting(term: &dyn crate::assistant::actions::Term
             Err(_) => term.tail(&host.id, crate::aether::first_task::SCREEN_LINES)
                 .is_ok_and(|rows| crate::aether::first_task::asks_now(&host.program, &rows)),
         }
+}
+
+/// When the session `linked` asked for the user's permission, while whoever asked for it did nothing after that: the
+/// sub-agents of a session go on meanwhile.
+fn asked_ms(events: &[crate::model::AgentEvent], linked: &str) -> Option<u64> {
+    let own: Vec<_> = events.iter().filter(|e| e.session_id == linked).collect();
+    let asked = own.iter().filter(|e| e.kind == crate::model::Kind::PermissionRequest).max_by_key(|e| e.ts)?;
+    (!own.iter().any(|e| e.actor_id == asked.actor_id && e.ts > asked.ts)).then_some(asked.ts)
+}
+
+/// Whether the terminal of a program that never tells that it asks (`pty_wait`) draws a request for the user's permission.
+/// Its screen must be still.
+fn draws_permission(term: &dyn crate::assistant::actions::Terminals, host: &SessionInfo) -> bool {
+    use crate::pty_wait::{agent_of, detect, Observation};
+    agent_of(&host.program).is_some() && term.screen(&host.id).is_ok_and(|screen| {
+        detect(&Observation { program: &host.program, screen: &screen, unchanged_ms: 1, since_event_ms: 1 }, 1).is_some()
+    })
 }
 
 /// A receipt describes a verification run, not acceptance of the user's requirements.
@@ -874,6 +904,7 @@ impl Aether {
             self.folder_mission_folder(&m.plan.path.to_string_lossy())?;
             return self.launch_mission_in_worktree(m, false);
         }
+        self.stage(Stage::Worktree(clean(&m.plan.slug, 60)));
         worktree::create(&*self.runner, &m.plan)?;
         self.launch_mission_in_worktree(m, true)
     }
@@ -924,6 +955,8 @@ impl Aether {
     }
 
     pub(in crate::aether) fn launch_mission_in_worktree(&self, m: &MissionRequest, cleanup_on_error: bool) -> Result<String, String> {
+        let program = clean(&m.label, 40);
+        self.stage(Stage::Terminal(program.clone()));
         let (hosted, degraded) = match self.spawn_mission_terminal_noted(m) {
             Ok(started) => started,
             Err(why) => {
@@ -934,7 +967,7 @@ impl Aether {
                 return Err(format!("no pude lanzar el agente ({}); {undo}", clean(&why, 400)));
             }
         };
-        self.emit(AetherEvent::Tool { tool: "term_spawn".into(), ok: true, summary: clean(&format!("{}{} · {}", m.label, launch::describe(&m.launch), m.plan.path.to_string_lossy()), 160) });
+        self.emit_console(AetherEvent::Tool { tool: "term_spawn".into(), ok: true, summary: clean(&format!("{}{} · {}", m.label, launch::describe(&m.launch), m.plan.path.to_string_lossy()), 160) }, Some(program), None);
         let started_ms = now_ms();
         let mission = Mission { request: m.clone(), hosted: hosted.clone(), started_ms, settled: None, failed: None, merged: None, discarded: false, settled_ms: None, ready: None };
         let delivery = (!m.task.is_empty()).then(|| Arc::new(crate::aether::direct::deliver::Track::new(&mission)));
@@ -976,7 +1009,7 @@ impl Aether {
     /// Polls the mission's terminal on its own thread until the mission settles, then says the diff. Only "parar
     /// todo" (`mission_epoch`, bumped by `stop_all` alone) ends it early: cancelling an unrelated turn does not.
     fn spawn_mission_watch(&self, m: MissionRequest, hosted: String, delivery: Option<Arc<crate::aether::direct::deliver::Track>>, started_ms: u64) {
-        use crate::aether::mission_card::Phase;
+        use crate::aether::mission_card::{Doing, Phase};
         let assistant = self.assistant.clone();
         let sink = self.sink.clone();
         let console = self.console_events.lock().unwrap().clone();
@@ -994,6 +1027,7 @@ impl Aether {
             chosen_model: approved.model.clone(), chosen_effort: approved.effort.clone(),
             observed_model: None, observed_effort: None, phase: crate::aether::mission_card::Phase::Launched,
             started_ms, age_at_ms: started_ms, subagents: None, commits: None, files: None, waiting: false, warning: None,
+            doing: delivery.is_some().then_some(Doing::Opening),
         };
         self.emit_console_block(|| ConsoleMessage::MissionCard { card: card.clone(), launch: true });
         let engine = self.me.get().cloned().unwrap_or_default();
@@ -1050,15 +1084,25 @@ impl Aether {
             // When a long silence last read the tree, and the result the user was last told, with the card that said it.
             let mut calm_read_ms = 0;
             let mut told: Option<(_, crate::aether::mission_card::MissionCard)> = None;
+            // When its last result was read (0: never). What the agent did until then is part of that result.
+            let mut settled_ms = 0;
+            // The call that needed the user's permission, and until when it was seen to.
+            let mut held: Option<(u64, u64)> = None;
             loop {
             let mut asks_at_close = false;
             let verdict = loop {
-                // The user knows how it ended: from here on this only looks for an agent that is given more work.
-                if told.is_some() && (epoch.load(Ordering::SeqCst) != born || engine.upgrade().is_none() || assistant.terminals().is_none()) { return; }
+                // The user knows how it ended: from here on this only looks for an agent that is given more work. Nobody
+                // follows it after that, so its card stops saying what it does.
+                if told.is_some() && (epoch.load(Ordering::SeqCst) != born || engine.upgrade().is_none() || assistant.terminals().is_none()) {
+                    card.doing = None;
+                    publish_card(&card, &mut last_card);
+                    return;
+                }
                 // "parar todo" ends the watch; the mission stays on disk and mission_status still reads it.
                 if epoch.load(Ordering::SeqCst) != born {
                     let why = watch::HALTED;
                     card.warning = Some(why.into());
+                    card.doing = None;
                     publish_card(&card, &mut last_card);
                     settle_as(why.into(), true, None);
                     tick();
@@ -1069,6 +1113,7 @@ impl Aether {
                 let Some(term) = assistant.terminals() else {
                     let why = watch::LOST;
                     card.warning = Some(why.into());
+                    card.doing = None;
                     publish_card(&card, &mut last_card);
                     settle_as(why.into(), true, None);
                     tick();
@@ -1098,13 +1143,24 @@ impl Aether {
                     card.waiting = false;
                 }
                 if console.is_some() {
+                    if settled_ms == 0 { card.delivered(delivery.as_ref().map(|d| d.phase())); }
                     if let Some(session) = seen.as_ref().filter(|s| s.alive) {
                         card.phase = card.phase.max(Phase::Started);
                         if let Some(linked) = session.linked_session_id.as_deref() {
                             let events = assistant.events();
                             let rows = crate::assistant::session_rows(&events);
                             if let Some(activity) = agents::observed(&events, &rows, linked, now_ms()) {
-                                card.observe(&activity);
+                                card.observe(&activity, settled_ms);
+                                // A call that needs the user's permission did not begin, long before the silence that makes a
+                                // question of it. Not every program says when it was given, but its screen moves again.
+                                let still = session.idle_ms.is_none_or(|ms| ms >= 1_000);
+                                let tells = asked_ms(&events, linked).is_some_and(|at| still || now_ms().saturating_sub(at) < 2_000);
+                                // Codex and OpenCode never tell that they ask: with a call open, what they draw says it.
+                                if tells || (still && card.mid_call() && draws_permission(term.as_ref(), session)) {
+                                    held = card.asks().map(|call| (call, now_ms()));
+                                } else if let Some((call, until)) = held {
+                                    card.allowed(call, until);
+                                }
                             }
                         }
                     }
@@ -1162,17 +1218,22 @@ impl Aether {
                     told_waiting = Some(asked);
                 }
             };
+            settled_ms = now_ms();
+            card.doing = None;
             // Told once already: only a result that is not the one the user knows is worth saying.
             let quiet = matches!(verdict, watch::Settled::TurnOver | watch::Settled::Idle);
             if let Some((mark, shown)) = &told {
                 if nothing_new(&m.plan, mark, &result_mark(&read_changes(&m.plan))) {
-                    if !quiet { return; }
                     card = shown.clone();
                     publish_card(&card, &mut last_card);
+                    if !quiet { return; }
                     watch.rearm();
                     continue;
                 }
-                if missions.lock().unwrap().iter().find(|x| x.request.id == m.id).is_none_or(|x| x.merged.is_some() || x.discarded) { return; }
+                if missions.lock().unwrap().iter().find(|x| x.request.id == m.id).is_none_or(|x| x.merged.is_some() || x.discarded) {
+                    publish_card(&card, &mut last_card);
+                    return;
+                }
             }
             let failed = told.is_none() && crate::aether::deferred_integrate::failure_of(&verdict).is_some();
             let why = settle_as(verdict.describe(), failed, Some(&verdict));

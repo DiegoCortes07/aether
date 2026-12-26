@@ -32,6 +32,12 @@
 //! in a few words (`LaunchSelection::brief`: «para interfaz»), so the reason is always about the row it is written on; a
 //! modal too narrow to hold it there draws it on a line of its own under that row.
 //!
+//! Enter on its last step launches: nothing is asked after it, so the modal also says what that Enter settles
+//! (`LaunchSelection::facts`) — what the agent is for, where it works, what goes with it, what else starts and the risks
+//! of the task. On a screen too short for all of it nothing is settled: that Enter only chooses, and the chat asks for the
+//! rest (`Picker::launch_accepts`). As it opens by itself, it takes no key until the user stops typing for the chat
+//! (`Picker::takes_key`).
+//!
 //! How a row looks, its columns, its marks, the keys of the border and the scroll bar are `select`'s, the same for every
 //! list of the terminal. What is drawn line by line is decided once (`plan`), for the draw and for the clicks.
 
@@ -42,7 +48,7 @@ use super::theme;
 use crate::assistant::engine::{capabilities, EngineCapability};
 use crate::assistant::{discovery, models, registry, vision};
 use ratatui::buffer::Buffer;
-use std::{borrow::Cow, cell::Cell};
+use std::{borrow::Cow, cell::Cell, time::{Duration, Instant}};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -203,16 +209,31 @@ pub(super) struct Launch {
     pub(super) program: Option<String>,
 }
 
-/// The keys of a launch choice's step that another step follows, in its bottom border (as wide as the last step's).
+/// The keys of a launch choice's step that another step, or a question in the chat, follows, in its bottom border (as wide
+/// as the last step's).
 const LAUNCH_NEXT_HINT: &str = "Enter sigue · Esc cancela";
-/// The keys of its last step.
-const LAUNCH_HINT: &str = "Enter elige · Esc cancela";
+/// The keys of its last step: that Enter starts the agent.
+const LAUNCH_HINT: &str = "Enter lanza · Esc cancela";
+/// The same for a task with a risk (`Head::Risk`), which that Enter authorizes too.
+const LAUNCH_RISK_HINT: &str = "Enter autoriza y lanza · Esc cancela";
 /// What the bottom border of a choice with agent tabs adds before its other keys.
 const TABS_HINT: &str = "←/→ agente";
 /// What heads the lines that say what the agent of a launch choice is for, and the most lines of them (a longer one
 /// ends in «…» on its last line, as does one a short screen cuts: `purpose_cut`).
 const PURPOSE_LABEL: &str = "Para qué: ";
 const PURPOSE_LINES: usize = 10;
+/// What heads the lines of what launching settles besides the choice: where the agent works, what goes with it, and every
+/// launch that starts with this one. The most lines of the place and of each launch, which say first what counts; what goes
+/// with the agent is several things in one text, and a cut would hide one of them.
+const PLACE_LABEL: &str = "Dónde: ";
+const ALSO_LABEL: &str = "Además: ";
+const QUEUED_LABEL: &str = "También lanza: ";
+const FACT_LINES: usize = 2;
+/// What heads the risks of the task: every one is said whole, because Enter authorizes them.
+const RISK_LABEL: &str = "Riesgo: ";
+/// How long a launch choice that opened by itself takes no key, counted again from every character typed meanwhile
+/// (`Picker::takes_key`): longer than the gap between two keys of someone who is typing.
+const LAUNCH_SETTLE: Duration = Duration::from_millis(500);
 
 /// `lines` of what the agent is for, the last one ending in «…» when `cut`: the reader sees the text goes on.
 fn purpose_cut(mut lines: Vec<String>, cut: bool, width: usize) -> Vec<String> {
@@ -656,6 +677,13 @@ pub(super) struct Picker {
     tab: usize,
     /// What the agent of a launch choice is for (`LaunchSelection::task`), said above its rows.
     purpose: String,
+    /// What else launching settles, said after it: the same on every tab, but for the queued launches that follow the
+    /// choice of one agent.
+    facts: crate::aether::LaunchFacts,
+    /// The last frame said everything that launching settles (`launch_accepts`).
+    told: Cell<bool>,
+    /// A launch choice that opened by itself: when it starts taking keys (`takes_key`).
+    settles: Option<Instant>,
     /// The levels of a command's choices, the open one last; empty for every other picker.
     choices: Vec<Level>,
     /// The command whose choices are open; empty for every other picker.
@@ -670,6 +698,10 @@ enum Head {
     Gap,
     /// A line of what the agent of a launch choice is for (`Picker::purpose`).
     Purpose(String),
+    /// A line of what else launching settles (`Picker::facts`).
+    Fact(String),
+    /// A line of the risks that launching authorizes.
+    Risk(String),
     Tabs,
     Rule,
     Warn(String),
@@ -706,7 +738,7 @@ impl Default for Picker {
 
 impl Picker {
     pub(super) fn new(caps: &[EngineCapability], current: Option<&str>) -> Self {
-        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, model_watch: discovery::Watch::default(), flow: None, effort_choice: None, tabs: Vec::new(), tab: 0, purpose: String::new(), choices: Vec::new(), command: String::new() }
+        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, model_watch: discovery::Watch::default(), flow: None, effort_choice: None, tabs: Vec::new(), tab: 0, purpose: String::new(), facts: Default::default(), told: Cell::new(false), settles: None, choices: Vec::new(), command: String::new() }
     }
 
     /// A picker that is one list (`step`) from the start: the effort modal, a launch choice.
@@ -750,11 +782,45 @@ impl Picker {
         let tabs = std::mem::take(&mut view.tabs);
         let tab = tabs.iter().position(|t| t.program == view.program).unwrap_or(0);
         let purpose = view.task.clone();
+        let mut facts = std::mem::take(&mut view.facts);
+        // Without tabs the agent is the request's own: a queued launch that follows another one's choice does not start.
+        if tabs.is_empty() { facts.queued.retain(|queued| queued.follows.as_deref().is_none_or(|program| program == view.program)); }
         let mut picker = Self::launch_choice(view);
         picker.tabs = tabs;
         picker.tab = tab;
         picker.purpose = purpose;
+        picker.facts = facts;
         picker
+    }
+
+    /// This launch choice opened by itself `now`, maybe while the user was typing in the chat: see `takes_key`.
+    pub(super) fn settle(&mut self, now: Instant) { self.settles = Some(now + LAUNCH_SETTLE); }
+
+    /// Whether a key pressed `now` is for this launch choice. Not until it has been open for `LAUNCH_SETTLE`, nor while the
+    /// user goes on typing (`typed`: the key is a character) what was for the chat: such a key neither moves the choice nor
+    /// closes it, and an Enter launches nothing.
+    pub(super) fn takes_key(&mut self, typed: bool, now: Instant) -> bool {
+        if self.settles.is_none_or(|settles| now >= settles) {
+            self.settles = None;
+            return true;
+        }
+        if typed { self.settle(now); }
+        false
+    }
+
+    /// The risks of the task that launching from here authorizes. `None` when the last frame had no room for everything that
+    /// launching settles: what else starts or goes with the agent was not said, so the choice is only a choice and the chat
+    /// asks for the rest.
+    pub(super) fn launch_accepts(&self) -> Option<&[String]> {
+        self.told.get().then_some(self.facts.danger.as_slice())
+    }
+
+    /// Draws this picker on a screen of its own, as the loop does before it waits for a key: what Enter settles is what the
+    /// last frame said.
+    #[cfg(test)]
+    pub(super) fn show(&self, w: u16, h: u16) {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        terminal.draw(|frame| render(frame, Rect::new(0, 0, w, h), self)).unwrap();
     }
 
     /// ←/→ in a launch choice with agent tabs: the next (`forward`) or previous agent's choice opens from its first step,
@@ -766,6 +832,8 @@ impl Picker {
         let tabs = std::mem::take(&mut self.tabs);
         let mut next = Self::launch_choice(tabs[tab].clone());
         next.purpose = std::mem::take(&mut self.purpose);
+        next.facts = std::mem::take(&mut self.facts);
+        next.settles = self.settles;
         next.tabs = tabs;
         next.tab = tab;
         *self = next;
@@ -1212,9 +1280,27 @@ impl Picker {
         (items, columns, step.visible().into_iter().find(|&i| step.rows[i].recommended))
     }
 
-    /// The lines above the rows. A launch choice: what its agent is for, its agent tabs and the rule under them, why what
-    /// the request chose was dropped (at most `HEAD_LINES` lines), its steps and the buttons of its filter. Any list being
-    /// searched: its search line. A free line parts each group from the next and all of them from the rows.
+    /// What launching settles besides the choice, each fact with its label: where the agent works, what goes with it and the
+    /// launches that start with the one of the open tab.
+    fn fact_texts(&self) -> Vec<String> {
+        let mut texts = Vec::new();
+        if !self.facts.place.is_empty() { texts.push(format!("{PLACE_LABEL}{}", self.facts.place)); }
+        if !self.facts.also.is_empty() { texts.push(format!("{ALSO_LABEL}{}", self.facts.also.join(" · "))); }
+        // Without tabs `for_launch` already left only the ones that start.
+        let starts = |follows: Option<&str>| follows.is_none() || self.tabs.is_empty() || follows == self.launch_program();
+        texts.extend(self.facts.queued.iter().filter(|queued| starts(queued.follows.as_deref())).map(|queued| format!("{QUEUED_LABEL}{}", queued.text)));
+        texts
+    }
+
+    /// The risks of the task in one text with their label; `None` for a task without any.
+    fn risk_text(&self) -> Option<String> {
+        (!self.facts.danger.is_empty()).then(|| format!("{RISK_LABEL}el encargo {}", self.facts.danger.join("; ")))
+    }
+
+    /// The lines above the rows. A launch choice: what its agent is for, what else launching settles and the risks it
+    /// authorizes, its agent tabs and the rule under them, why what the request chose was dropped (at most `HEAD_LINES`
+    /// lines), its steps and the buttons of its filter. Any list being searched: its search line. A free line parts each
+    /// group from the next and all of them from the rows.
     fn head_lines(&self, width: usize) -> Vec<Head> {
         let mut out = vec![Head::Gap];
         let Some(step) = self.models.as_ref() else { return out };
@@ -1223,12 +1309,18 @@ impl Picker {
             out.push(Head::Gap);
         };
         if step.launch.is_some() {
-            if !self.purpose.is_empty() {
-                let mut purpose = wrap(&format!("{PURPOSE_LABEL}{}", self.purpose), width);
-                let cut = purpose.len() > PURPOSE_LINES;
-                purpose.truncate(PURPOSE_LINES);
-                group(purpose_cut(purpose, cut, width).into_iter().map(Head::Purpose).collect());
-            }
+            // At most `most` lines of a text; one cut there says it goes on.
+            let short = |text: &str, most: usize| {
+                let mut lines = wrap(text, width);
+                let cut = lines.len() > most;
+                lines.truncate(most);
+                purpose_cut(lines, cut, width)
+            };
+            let purpose = if self.purpose.is_empty() { Vec::new() } else { short(&format!("{PURPOSE_LABEL}{}", self.purpose), PURPOSE_LINES) };
+            let most = |fact: &str| if fact.starts_with(ALSO_LABEL) { usize::MAX } else { FACT_LINES };
+            let facts = self.fact_texts().into_iter().flat_map(|fact| short(&fact, most(&fact))).map(Head::Fact);
+            group(purpose.into_iter().map(Head::Purpose).chain(facts).collect());
+            group(self.risk_text().iter().flat_map(|risk| wrap(risk, width)).map(Head::Risk).collect());
             if !self.tabs.is_empty() { group(vec![Head::Tabs, Head::Rule]); }
             group(step.note.iter().flat_map(|text| wrap(text, width)).map(Head::Warn).take(HEAD_LINES).collect());
             if !step.path.is_empty() { group(vec![Head::Path]); }
@@ -1275,21 +1367,40 @@ impl Picker {
             .take_while(|tab| tab.index == self.tab || tab.end <= width).collect()
     }
 
-    /// The keys of the open step, for the bottom border.
-    fn keys(&self) -> String {
-        let Some(step) = &self.models else { return if self.chose { CHOOSE_LATER } else { PROVIDERS_HINT }.to_owned() };
-        let keys = match (&step.launch, &step.list) {
+    /// Whether Enter on the open step of a launch choice ends it: it is the last step, or the model under the cursor takes
+    /// no effort and so has no step after it.
+    fn last_step(&self, step: &ModelStep) -> bool {
+        let no_effort = |choice: &EffortChoice| choice.model.is_none() && step.current().is_some_and(|row| choice.levels(&row.name).is_empty());
+        !step.more || self.effort_choice.as_ref().is_some_and(no_effort)
+    }
+
+    /// What Enter does on the open step, with its Esc.
+    fn hint(&self, step: &ModelStep) -> &'static str {
+        match (&step.launch, &step.list) {
             (Some(_), _) if step.rows.is_empty() => "Esc cancela",
-            (Some(_), _) if step.more => LAUNCH_NEXT_HINT,
-            (Some(_), _) => LAUNCH_HINT,
+            // A choice that starts nothing yet goes on in the chat: one with a decision of its own (`LaunchFacts::asks`) or
+            // with something that this screen had no room to say (`launch_accepts`).
+            (Some(_), _) if self.facts.asks || !self.last_step(step) || !self.told.get() => LAUNCH_NEXT_HINT,
+            (Some(_), _) if self.facts.danger.is_empty() => LAUNCH_HINT,
+            (Some(_), _) => LAUNCH_RISK_HINT,
             (None, Some((kind, _))) => kind.hint(),
             (None, None) if step.rows.is_empty() => "Esc vuelve",
             (None, None) => MODELS_HINT,
-        };
+        }
+    }
+
+    /// The keys of the open step, for the bottom border.
+    fn keys(&self) -> String {
+        let Some(step) = &self.models else { return if self.chose { CHOOSE_LATER } else { PROVIDERS_HINT }.to_owned() };
+        self.keys_saying(step, self.hint(step))
+    }
+
+    /// The bottom border of `step` with `hint` as what its Enter does.
+    fn keys_saying(&self, step: &ModelStep, hint: &'static str) -> String {
         let tabs = (self.tabs.len() > 1).then_some(TABS_HINT);
         let group = step.filter.is_some().then_some(GROUP_HINT);
         let search = (!step.rows.is_empty()).then_some(SEARCH_HINT);
-        tabs.into_iter().chain([keys]).chain(group).chain(search).collect::<Vec<_>>().join(" · ")
+        tabs.into_iter().chain([hint]).chain(group).chain(search).collect::<Vec<_>>().join(" · ")
     }
 
     /// Row `i` of the open step as plain words: its name and what is said of it joined by «·», what is marked in
@@ -1399,7 +1510,10 @@ pub(super) fn modal_area(body: Rect, picker: &Picker) -> Rect {
     fit(select::cells(&title(picker)) + 4);
     fit(picker.tab_strip(usize::MAX).last().map_or(0, |tab| tab.end + margin));
     if !picker.purpose.is_empty() { fit(select::cells(PURPOSE_LABEL) + select::cells(&picker.purpose) + margin); }
+    for said in picker.fact_texts().into_iter().chain(picker.risk_text()) { fit(select::cells(&said) + margin); }
     if let Some(step) = &picker.models {
+        // The longest thing Enter says on any of its rows.
+        if picker.risk_text().is_some() { fit(select::cells(&picker.keys_saying(step, LAUNCH_RISK_HINT)) + 2); }
         fit(path_width(step) + margin);
         fit(step.filter.as_ref().map_or(0, |filter| filter.width() + margin));
         // The source of a list stays on one line when the terminal has room for it.
@@ -1448,9 +1562,9 @@ struct Plan {
 
 /// Lays the modal out in `area`. On a screen too short for everything the free lines go first, until `ROOMY` rows fit;
 /// then what is said gives way until `LEAST_ROWS` fit: the warning from its end, the steps, the buttons of the filter from
-/// their last line (Tab still turns them on), the rule under the tabs, what the agent is for, and the quiet lines under the
-/// rows. The tabs, the search line and what the last Enter answered are the last to go: the row under the cursor is never
-/// pushed out of sight.
+/// their last line (Tab still turns them on), the rule under the tabs, what the agent is for, the quiet lines under the
+/// rows, and what else launching settles. The tabs, the search line, what the last Enter answered and, after all of them,
+/// the risks that launching authorizes are the last to go: the row under the cursor is never pushed out of sight.
 fn plan(picker: &Picker, area: Rect) -> Plan {
     let inner = theme::block(TITLE).inner(area);
     let (width, height) = (usize::from(inner.width), usize::from(inner.height));
@@ -1469,11 +1583,13 @@ fn plan(picker: &Picker, area: Rect) -> Plan {
             cut |= matches!(head.remove(at), Head::Purpose(_));
         } else if let Some(at) = foot.iter().rposition(|f| !matches!(f, Foot::Loud(_) | Foot::Plain(_))) {
             foot.remove(at);
+        } else if let Some(at) = head.iter().rposition(|h| matches!(h, Head::Fact(_))) {
+            head.remove(at);
         } else if height > head.len() + foot.len() {
             break;
-        } else if !head.is_empty() {
-            head.remove(0);
-        } else if foot.pop().is_none() {
+        } else if let Some(at) = head.iter().position(|h| !matches!(h, Head::Risk(_))) {
+            head.remove(at);
+        } else if foot.pop().is_none() && head.pop().is_none() {
             break;
         }
     }
@@ -1667,6 +1783,12 @@ fn labelled(line: &str, label: &'static str, ink: Style, rest: Style) -> Line<'s
     }
 }
 
+/// A line of what launching settles (`Head::Fact`): its label muted, so what the agent is for stays the first thing read.
+fn fact_line(line: &str) -> Line<'static> {
+    let label = [PLACE_LABEL, ALSO_LABEL, QUEUED_LABEL].into_iter().find(|label| line.starts_with(*label)).unwrap_or_default();
+    labelled(line, label, Style::new().fg(theme::MUTED), Style::new().fg(theme::NEUTRAL))
+}
+
 /// Dims what is under the modal (S26): every cell of `body` keeps its symbol and loses most of its colour, so the
 /// floating window is the one bright thing on screen.
 pub(super) fn dim_backdrop(buf: &mut Buffer, body: Rect) {
@@ -1713,6 +1835,12 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     let plan = plan(picker, area);
     let width = usize::from(plan.inner.width);
     let text = select::text_width(width);
+    // Enter settles what the screen says and nothing else: every line of the facts and of the risks, and at least the first
+    // one of what the agent is for.
+    let drawn = &plan.head[..plan.head.len().min(usize::from(plan.inner.height))];
+    let settled = |head: &[Head]| head.iter().filter(|line| matches!(line, Head::Fact(_) | Head::Risk(_))).count();
+    let purpose = picker.purpose.is_empty() || drawn.iter().any(|line| matches!(line, Head::Purpose(_)));
+    picker.told.set(purpose && settled(drawn) == settled(&picker.head_lines(text)));
     let step = picker.models.as_ref();
     if let Some(step) = step { window_top(step, plan.cap); }
     let (top, visible, cursor) = (picker.top(plan.cap), picker.visible(), picker.at());
@@ -1727,6 +1855,8 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     let mut lines: Vec<Line> = plan.head.iter().map(|head| match head {
         Head::Gap => Line::default(),
         Head::Purpose(line) => select::indented(labelled(line, PURPOSE_LABEL, Style::new().fg(accent.unwrap_or(theme::LAVENDER)).add_modifier(Modifier::BOLD), Style::new().fg(theme::TEXT))),
+        Head::Fact(line) => select::indented(fact_line(line)),
+        Head::Risk(line) => select::indented(labelled(line, RISK_LABEL, Style::new().fg(theme::RUBY).add_modifier(Modifier::BOLD), Style::new().fg(theme::AMBER))),
         Head::Tabs => tabbed(tab_line(picker, tabs_width)),
         Head::Rule => tabbed(rule_line(picker, tabs_width)),
         Head::Warn(line) => select::indented(Line::styled(line.clone(), Style::new().fg(theme::AMBER))),

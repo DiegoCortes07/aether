@@ -38,7 +38,8 @@ pub(crate) struct Citation {
     pub(crate) url: String,
 }
 
-type SearchCall = dyn Fn(&str, &AtomicBool) -> Result<NativeAnswer, String> + Send + Sync;
+/// The query, the user's stop and who is told how many results came in.
+type SearchCall = dyn Fn(&str, &AtomicBool, &dyn Fn(usize)) -> Result<NativeAnswer, String> + Send + Sync;
 
 /// Created from the selected provider without fetching a key or launching a process.
 #[derive(Clone)]
@@ -50,13 +51,22 @@ pub struct NativeSearch {
 
 impl NativeSearch {
     pub(crate) fn new(label: &'static str, destination: &'static str, call: impl Fn(&str, &AtomicBool) -> Result<NativeAnswer, String> + Send + Sync + 'static) -> Self {
+        Self::telling(label, destination, move |query, stop, _| call(query, stop))
+    }
+
+    /// For a provider that says what the search found before it puts it in words.
+    pub(crate) fn telling(label: &'static str, destination: &'static str, call: impl Fn(&str, &AtomicBool, &dyn Fn(usize)) -> Result<NativeAnswer, String> + Send + Sync + 'static) -> Self {
         Self { label, destination, call: Arc::new(call) }
     }
 
-    pub(crate) fn execute(&self, query: &str, stop: &AtomicBool) -> Result<NativeAnswer, String> {
+    #[cfg(test)]
+    pub(crate) fn execute(&self, query: &str, stop: &AtomicBool) -> Result<NativeAnswer, String> { self.execute_telling(query, stop, &|_| {}) }
+
+    /// Searches; `found` is told how many results came in, by the providers that say it on the way.
+    pub(crate) fn execute_telling(&self, query: &str, stop: &AtomicBool, found: &dyn Fn(usize)) -> Result<NativeAnswer, String> {
         validate_query(query)?;
         if !active(stop) { return Err("cancelled".into()); }
-        (self.call)(query, stop)
+        (self.call)(query, stop, found)
     }
 }
 
