@@ -729,6 +729,8 @@ impl HandoffStore {
         // A new Linux account has no `~/.local/state` yet. What exists of the path is resolved before anything is made,
         // so a link never leads the new folders into the project.
         if !parent.exists() {
+            // `missing/../link` would only lead through the link once `missing` is made.
+            if parent.components().any(|part| part == std::path::Component::ParentDir) { return Err("base de handoff inválida".into()); }
             let existing = parent.ancestors().find(|p| p.exists()).ok_or("base de handoff inválida")?;
             if fs::canonicalize(existing).map_err(problem)?.starts_with(&project) {
                 return Err("el handoff debe quedar fuera del proyecto".into());

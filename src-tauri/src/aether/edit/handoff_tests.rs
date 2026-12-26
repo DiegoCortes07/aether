@@ -158,7 +158,9 @@ fn the_store_makes_the_missing_state_folder_but_never_inside_the_project() {
         // The same through a link that leads into the project.
         let link = root.join("state-link");
         std::os::unix::fs::symlink(&project, &link).unwrap();
-        assert!(HandoffStore::new(link.join("state/agent-radar")).write(&project, "abc123", &handoff).is_err());
+        for base in [link.join("state/agent-radar"), root.join("missing/../state-link/state/agent-radar")] {
+            assert!(HandoffStore::new(base).write(&project, "abc123", &handoff).is_err());
+        }
         assert!(!project.join("state").exists());
     }
 }
