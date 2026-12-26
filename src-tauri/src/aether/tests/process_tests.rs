@@ -1,0 +1,210 @@
+use super::*;
+use crate::aether::processes::Kind as ProcessKind;
+use dispatch::worktree_tests::{temp_repo, TempRepo};
+
+#[test]
+fn process_controls_remain_available_while_chat_is_busy_and_do_not_consult_a_model() {
+    let r = rig(&[], none());
+    let process = r.aether.processes.register(ProcessKind::Server, "npm run dev".into(), None).unwrap();
+    let _busy = r.aether.turn.lock().unwrap();
+    assert!(r.aether.say("/processes").unwrap().reply.contains("npm run dev"));
+    assert!(r.aether.say_with("mata el servidor", true).is_err());
+    assert!(!process.stopping());
+    assert!(r.aether.say("mata el servidor").unwrap().reply.contains("p1"));
+    assert!(process.stopping());
+    assert!(r.prompts().is_empty());
+}
+
+fn project_chat(command: &str) -> (Rig, TempRepo) {
+    project_chat_with(command, |_| Arc::new(workspace::SystemRunner))
+}
+
+fn project_chat_with(command: &str, runner: impl FnOnce(&TempRepo) -> Arc<dyn workspace::Runner>) -> (Rig, TempRepo) {
+    let repo = temp_repo();
+    let call = serde_json::json!({"calls":[{"tool":"project_process","args":{
+        "folder": repo.repo, "command":command
+    }}]}).to_string();
+    let seq = Arc::new(Seq { replies: Mutex::new([call].into_iter().collect()), prompts: Mutex::new(vec![]) });
+    let r = rig_events_runner(seq.clone(), seq, AutonomySettings { enabled: true, edits: true, ..none() },
+        runner(&repo), |_, _| {});
+    save_root(&r, &repo.root);
+    r.aether.bind_conversation("tui");
+    (r, repo)
+}
+
+// Real local Git with a private HOME and a synthetic global config. Keep the same distinction
+// as SystemRunner between local-only reads and the effective config of a confirmed Git command.
+struct FilterFixture(std::path::PathBuf);
+
+impl FilterFixture {
+    fn read(&self, args: &[String], cwd: &std::path::Path, global: bool) -> Result<(i32, String), String> {
+        if !matches!(args.first().map(String::as_str),
+            Some("config" | "rev-parse" | "symbolic-ref" | "check-ref-format" | "status" | "remote")) {
+            return Err("not a local fixture read".into());
+        }
+        let mut cmd = fixture_command(cwd);
+        if global { cmd.env("GIT_CONFIG_GLOBAL", &self.0); }
+        let result = cmd.env("GIT_ALLOW_PROTOCOL", "").args(args).output().unwrap();
+        Ok((result.status.code().unwrap_or(-1), String::from_utf8(result.stdout).unwrap()))
+    }
+}
+
+impl workspace::Runner for FilterFixture {
+    fn run(&self, program: &str, args: &[String], cwd: &std::path::Path) -> Result<(i32, String), String> {
+        if program != "git" { return Err("only local Git is available".into()); }
+        self.read(args, cwd, true)
+    }
+    fn run_readonly_git(&self, args: &[String], cwd: &std::path::Path) -> Result<(i32, String), String> {
+        self.read(args, cwd, false)
+    }
+}
+
+fn filter_project() -> (Rig, TempRepo) {
+    let (r, repo) = project_chat_with("git switch target", |repo| {
+        let config = repo.root.join("fixture.gitconfig");
+        std::fs::write(&config, "").unwrap();
+        Arc::new(FilterFixture(config))
+    });
+    fixture_git(&repo.repo, &["switch", "-c", "target"]);
+    std::fs::write(repo.repo.join(".gitattributes"), "protected.txt filter=probe\n").unwrap();
+    std::fs::write(repo.repo.join("protected.txt"), "fixture\n").unwrap();
+    fixture_git(&repo.repo, &["add", ".gitattributes", "protected.txt"]);
+    fixture_git(&repo.repo, &["commit", "-m", "add filtered target"]);
+    fixture_git(&repo.repo, &["switch", "main"]);
+    (r, repo)
+}
+
+#[test]
+fn a_smudge_filter_on_the_target_prevents_even_the_switch_proposal() {
+    let (r, repo) = filter_project();
+    fixture_git(&repo.repo, &["config", "filter.probe.smudge", "echo probe > FILTER_EXECUTED"]);
+    r.seq.replies.lock().unwrap().push_back(r#"{"say":"No se inició el cambio."}"#.into());
+    r.aether.say("Cambia a la rama target").unwrap();
+    assert!(r.events().iter().any(|event| matches!(event,
+        AetherEvent::Tool { tool, ok: false, summary } if tool == "project_process" && summary.contains("filtros"))));
+    assert!(r.aether.question_expires().is_none());
+    assert_eq!(fixture_git(&repo.repo, &["branch", "--show-current"]), "main");
+    assert!(!repo.repo.join("FILTER_EXECUTED").exists());
+}
+
+#[test]
+fn newly_configured_effective_filters_invalidate_a_pending_switch_before_spawn() {
+    for name in ["clean", "process", "smudge"] {
+        let (r, repo) = filter_project();
+        let question = r.aether.say("Cambia a la rama target").unwrap().reply;
+        assert!(r.aether.question_expires().is_some() && question.contains("git switch target"), "{question}");
+        std::fs::write(repo.root.join("fixture.gitconfig"),
+            format!("[filter \"probe\"]\n\t{name} = echo probe > FILTER_EXECUTED\n")).unwrap();
+        let reply = r.aether.say("sí").unwrap().reply;
+        assert!(reply.contains("filtros"), "{name}: {reply}");
+        assert!(r.aether.process_indicator().is_none());
+        assert_eq!(fixture_git(&repo.repo, &["branch", "--show-current"]), "main");
+        assert!(!repo.repo.join("FILTER_EXECUTED").exists());
+        assert!(!r.memory.audit_list(100).iter().any(|row| row.action_kind == "aether_project_process"));
+    }
+}
+
+#[test]
+fn a_misdirected_launch_is_corrected_to_a_proposal_in_the_same_chat() {
+    let (r, repo) = project_chat("node server.js");
+    std::fs::write(repo.repo.join("server.js"), "console.log('not yet')").unwrap();
+    let launch = one_call("start_agent", serde_json::json!({
+        "program":"claude", "folder":repo.repo, "task":"Run the server"
+    }));
+    r.seq.replies.lock().unwrap().push_front(launch);
+    r.seq.replies.lock().unwrap().push_front(r#"{"say":"¿Quieres que inicie un agente para esto?"}"#.into());
+    let reply = r.aether.say("Levanta el servidor de mi proyecto").unwrap().reply;
+    assert!(reply.contains("node server.js"), "{reply}");
+    assert!(r.prompts().iter().any(|p| p.contains(processes::NUDGE.trim())));
+    assert!(r.prompts().iter().skip(1).any(|p| p.contains("sin iniciar otro agente") && p.contains("project_process")));
+    assert!(r.aether.question_expires().is_some());
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(r.aether.process_indicator().is_none());
+}
+
+#[test]
+fn routine_tools_remain_direct_even_when_the_model_asks_for_a_new_agent() {
+    let r = rig(&[], every_switch());
+    for (message, expected) in [
+        ("¿Puedes compilar el proyecto?", "project_process"),
+        ("Haz git pull", "project_process"),
+        ("Cambia a la rama develop", "project_process"),
+        ("Sube la rama a Git sin PR", "publish_branches"),
+        ("Lee el archivo notes.md", "read_file"),
+    ] {
+        for name in ["recommend_agent", "start_agent", "dispatch_mission"] {
+            let call = Call { tool: name.into(), args: serde_json::json!({"task":"do this"}) };
+            let outcome = r.aether.dispatch_call(&call, message, None, None, 4000, None);
+            assert!(matches!(outcome, ToolOutcome::Result(text)
+                if text.starts_with("refused: ") && text.contains(expected)), "{name}: {message}");
+        }
+    }
+    let call = Call { tool: "read_file".into(), args: serde_json::json!({"folder":r.folder,"path":"notes.md"}) };
+    let result = r.aether.dispatch_call(&call, "Lee el archivo notes.md", None, None, 4000, None);
+    assert!(matches!(result, ToolOutcome::Result(text) if text.contains("FOUND_ME")));
+    for fetch in [false, true] {
+        let status = Call { tool: "git_status".into(), args: serde_json::json!({"folder":r.folder,"fetch":fetch}) };
+        let result = r.aether.dispatch_call(&status, "Trae los cambios de Git", None, None, 4000, None);
+        assert!(matches!(result, ToolOutcome::Result(text) if text.contains("project_process") && text.contains("GitHub")));
+    }
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(r.aether.question_expires().is_none());
+}
+
+#[test]
+fn explicit_delegation_and_development_requests_keep_the_mission_path() {
+    for request in [
+        "Inicia un agente que compile la app",
+        "Pídele a Codex que levante el servidor",
+        "Implementa un servidor y crea una rama",
+        "Cambia de rama y corrige el error de la API",
+        "Compila el proyecto con un agente nuevo",
+    ] {
+        assert!(processes::direct_tool(request).is_none(), "{request}");
+    }
+}
+
+#[test]
+fn a_confirmed_server_runs_without_an_agent_and_can_be_stopped_by_the_user() {
+    let (r, repo) = project_chat("node server.js");
+    std::fs::write(repo.repo.join("server.js"), "console.log('READY'); setTimeout(() => {}, 60000);").unwrap();
+    let ask = r.aether.say("Levanta el servidor de este proyecto con node server.js").unwrap().reply;
+    assert!(ask.contains("node server.js") && r.aether.question_expires().is_some(), "{ask}");
+    assert!(r.aether.process_indicator().is_none());
+    r.aether.say_with("sí", true).unwrap();
+    assert!(r.aether.process_indicator().is_none());
+    let started = r.aether.say("sí").unwrap().reply;
+    assert!(started.contains("PID") && started.contains("/kill p1"), "{started}");
+    assert!(r.aether.say("/processes").unwrap().reply.contains("node server.js"));
+    assert!(r.aether.say("mata el servidor").unwrap().reply.contains("p1"));
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    while r.aether.process_indicator().is_some() {
+        assert!(std::time::Instant::now() < until, "the process did not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let audit = r.memory.audit_list(100);
+    assert!(audit.iter().any(|a| a.action_kind == "aether_project_process" && a.approved_by_user));
+    assert!(!audit.iter().any(|a| a.action_kind.contains("spawn") || a.action_kind.contains("dispatch")));
+    assert_eq!(r.prompts().len(), 1);
+}
+
+#[test]
+fn changing_the_entry_point_or_revoking_permission_cancels_the_plan() {
+    for revoke in [false, true] {
+        let (r, repo) = project_chat("node server.js");
+        let path = repo.repo.join("server.js");
+        std::fs::write(&path, "console.log('original')").unwrap();
+        r.aether.say("Inicia el servidor con node server.js").unwrap();
+        assert!(r.aether.question_expires().is_some());
+        if revoke {
+            r.aether.set_edits_enabled(false).unwrap();
+            assert!(r.aether.question_expires().is_none());
+        } else {
+            std::fs::write(path, "console.log('changed')").unwrap();
+            let reply = r.aether.say("sí").unwrap().reply;
+            assert!(reply.contains("cambió"), "{reply}");
+        }
+        assert!(r.aether.process_indicator().is_none());
+        assert!(!r.memory.audit_list(100).iter().any(|a| a.action_kind == "aether_project_process"));
+    }
+}

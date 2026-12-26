@@ -47,10 +47,10 @@ fn ok_out(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Option<String> {
     git(runner, dir, args).filter(|(code, _)| *code == 0).map(|(_, out)| out.trim().to_owned())
 }
 fn first_line(s: &str) -> String { crate::assistant::clean(s.lines().find(|l| !l.trim().is_empty()).unwrap_or(""), 200) }
-fn oid(s: &str) -> bool { (s.len() == 40 || s.len() == 64) && s.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) }
+pub(in crate::aether) fn oid(s: &str) -> bool { (s.len() == 40 || s.len() == 64) && s.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) }
 
 /// A local branch name git accepts and that cannot be read as an option or a refspec.
-fn valid_branch(runner: &dyn Runner, dir: &Path, name: &str) -> Result<(), String> {
+pub(in crate::aether) fn valid_branch(runner: &dyn Runner, dir: &Path, name: &str) -> Result<(), String> {
     let plain = !name.is_empty() && name.chars().count() <= 200 && !name.starts_with('-')
         && !name.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, ':' | '~' | '^' | '?' | '*' | '[' | '\\'));
     if plain && git(runner, dir, &["check-ref-format", "--branch", name]).is_some_and(|(code, _)| code == 0) { Ok(()) }

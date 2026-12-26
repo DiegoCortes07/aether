@@ -335,6 +335,9 @@ mod schema_tests {
         let tools = tools_for(false, "");
         let of = |name: &str| &tool(&tools, name)["inputSchema"];
         assert_eq!(of("git")["required"], json!(["folder", "args"]));
+        assert_eq!(of("project_process")["required"], json!(["folder", "command"]));
+        assert_eq!(tool(&tools, "project_process")["annotations"]["readOnlyHint"], false);
+        assert!(!tools_for(true, "").iter().any(|t| t["name"] == "project_process"));
         assert_eq!(of("git")["properties"]["args"]["items"]["type"], "string");
         assert_eq!(of("session_read")["required"], json!(["sessionId"]));
         assert_eq!(of("session_read")["properties"]["view"]["enum"], json!(["index", "text"]));

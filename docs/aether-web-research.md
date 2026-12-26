@@ -1,6 +1,6 @@
 # Buscar en internet desde el chat
 
-Escribe la pregunta pública en un mensaje independiente. **No tienes que aceptar una tarjeta ni responder «sí».** AETHER usa la búsqueda nativa del proveedor del chat y muestra su respuesta en ese mismo turno.
+Escribe la pregunta pública en un mensaje independiente. **No tienes que cambiar de modelo ni responder «sí».** AETHER usa primero la búsqueda nativa del proveedor. Si no existe, muestra resultados de Tavily o Exa en el mismo turno.
 
 - «Investiga el calendario de eclipses».
 - «Ve si hay una hackatón de Fly.io».
@@ -12,7 +12,7 @@ Si una frase ambigua se queda en el chat, escribe **«Busca en internet…»** y
 
 ## Quién recibe la pregunta
 
-Comprueba el [proveedor](aether-providers.md) con `/provider` **antes** de escribir. Con `auto` cuenta el motor efectivo de ese turno. La búsqueda usa su modelo y su cuenta; puede consumir cuota o generar cargos.
+Comprueba el [proveedor](aether-providers.md) con `/provider` **antes** de escribir. Con `auto` cuenta el motor efectivo de ese turno. Cuando la búsqueda es nativa usa su modelo y su cuenta; puede consumir cuota o generar cargos.
 
 | Proveedor seleccionado | Herramienta nativa |
 |---|---|
@@ -21,7 +21,17 @@ Comprueba el [proveedor](aether-providers.md) con `/provider` **antes** de escri
 | `openai-api` | [Responses con `web_search`](https://developers.openai.com/api/docs/guides/tools-web-search/), sin guardar la respuesta en la API (`store: false`). |
 | `anthropic-api` | [Messages con búsqueda web](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool), con un uso y sin ejecución de código. |
 
-AGY, OpenCode, DeepSeek, el motor local y las demás API compatibles no ofrecen esta búsqueda aislada en AETHER. Si falta la capacidad, selecciona un proveedor compatible y vuelve a preguntar. Si la consulta falla, **no se reintenta con otro proveedor**. Escribir el nombre de otro motor no cambia el destinatario. El chat ya no usa Exa ni Tavily.
+Con **OpenCode/DeepSeek**, AGY, el motor local y otras API sin esa herramienta aislada, AETHER envía solo la pregunta pública a **Tavily** si configuraste la clave. Sin clave usa [Exa MCP](https://exa.ai/docs/reference/exa-mcp), con cuota gratuita limitada. Muestra los resúmenes o extractos y sus fuentes. No abre las páginas ni interpreta el contenido como órdenes.
+
+El orden es estricto: primero la capacidad nativa del motor seleccionado; solo si no existe, el transporte independiente. Si la búsqueda elegida falla, **no se reintenta con otro servicio**. Si Exa no responde, prueba más tarde o configura Tavily. Si falla Tavily, revisa la clave y la cuota: una clave configurada pero inválida tampoco envía la consulta a Exa.
+
+### Configurar Tavily (opcional)
+
+1. Obtén una [clave gratuita de Tavily](https://docs.tavily.com/documentation/api-credits). La búsqueda básica consume un crédito; la cuota y posibles cargos dependen de tu plan.
+2. Guárdala sola en un archivo privado fuera del repositorio y define `TAVILY_API_KEY_FILE` con su ruta absoluta. Si no defines esa ruta, AETHER admite también `TAVILY_API_KEY` en su entorno. No pegues la clave en el chat.
+3. Vuelve a iniciar AETHER y pregunta «Investiga el calendario de eclipses». Busca **Fuentes de Tavily**. Si la configuración no es válida, corrígela o quita ambas variables para usar Exa.
+
+La [configuración de búsqueda de OpenCode](https://opencode.ai/docs/websearch) pertenece a su CLI. AETHER no modifica ese archivo ni concede herramientas adicionales a la sesión: hace la consulta aislada directamente.
 
 ## Qué se comparte
 

@@ -1,0 +1,180 @@
+//! Closed, confirmed Git recipes. No shell text or model-selected remote is executed.
+use crate::aether::{git_tools::publish::{oid, valid_branch}, workspace::{self, Runner}};
+use std::{path::{Path, PathBuf}, process::{Command, Stdio}};
+
+const INVALID: &str = "Usa `git switch <rama-local>` o `git pull`; no se admiten otras operaciones Git aquí.";
+const DIRTY: &str = "La carpeta de trabajo no está limpia; no cambiaré ramas ni traeré cambios.";
+const DETACHED: &str = "Necesito una rama local activa. No pude verificarla (posible HEAD separado).";
+const OFFLINE: &str = "Modo sin conexión: no se pueden traer cambios de origin.";
+const FILTERS: &str = "No puedo cambiar de rama ni traer cambios con filtros ejecutables de Git activos en el repositorio, tu usuario o el sistema.";
+const GITHUB: &str = "Para traer cambios necesito un único `origin` HTTPS de github.com, igual en lectura y subida.";
+const REWRITE: &str = "Git tiene reglas de reescritura de URL; no puedo asegurar el destino de origin.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Action { Switch(String), Pull }
+
+impl Action {
+    pub(super) fn display(&self) -> String {
+        match self { Self::Switch(branch) => format!("git switch {branch}"), Self::Pull => "git pull --ff-only".into() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Snapshot {
+    pub(super) action: Action,
+    pub(super) branch: String,
+    pub(super) head: String,
+    pub(super) target_oid: Option<String>,
+    pub(super) origin: Option<String>,
+}
+
+fn git(runner: &dyn Runner, root: &Path, args: &[&str]) -> Result<String, String> {
+    match runner.run_readonly_git(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(), root) {
+        Ok((0, out)) => Ok(out.trim_end_matches(['\r', '\n']).to_owned()),
+        _ => Err("No pude verificar el estado local de Git.".into()),
+    }
+}
+
+pub(super) fn branch_shape(branch: &str) -> bool {
+    !branch.is_empty() && branch.len() <= 200 && !branch.starts_with('-') && !branch.contains("..")
+        && branch.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock")
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+}
+
+fn branch_name(runner: &dyn Runner, root: &Path, branch: &str) -> Result<(), String> {
+    if !branch_shape(branch) || valid_branch(runner, root, branch).is_err() {
+        return Err(INVALID.into());
+    }
+    Ok(())
+}
+
+fn github_https(url: &str) -> bool {
+    let Some(path) = url.strip_prefix("https://github.com/") else { return false; };
+    if path.contains(['@', ':', '?', '#', '\\', '%']) || path.ends_with('/')
+        || path.chars().any(|c| c.is_control() || c.is_whitespace()) { return false; }
+    let parts: Vec<_> = path.split('/').collect();
+    if parts.len() != 2 { return false; }
+    let (owner, repo) = (parts[0], parts[1].strip_suffix(".git").unwrap_or(parts[1]));
+    [owner, repo].iter().all(|part| !part.is_empty() && *part != "." && *part != ".."
+        && !part.starts_with('.') && !part.ends_with('.')
+        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+}
+
+fn check_config(result: Result<(i32, String), String>, reason: &str) -> Result<(), String> {
+    match result {
+        Ok((1, out)) if out.is_empty() => Ok(()),
+        Ok((0, _)) => Err(reason.to_owned()),
+        _ => Err("No pude verificar la configuración local de Git.".into()),
+    }
+}
+
+/// Approval for a Git operation is not approval to run filter programs. The read-only runner
+/// hides global/system settings, whereas checkout uses them. Inspect both views before even
+/// asking Git for status, on initial preparation and again when the user approves.
+fn guard_filters(runner: &dyn Runner, root: &Path) -> Result<(), String> {
+    // GIT_CONFIG can replace the config command's source without changing switch/pull.
+    if std::env::var_os("GIT_CONFIG").is_some() || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some() {
+        return Err("No puedo verificar la configuración de Git con parámetros externos activos.".into());
+    }
+    let args = ["config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process|smudge)$"].map(str::to_owned);
+    check_config(runner.run_readonly_git(&args, root), FILTERS)?;
+    check_config(runner.run("git", &args, root), FILTERS)
+}
+
+/// Local-only preflight. `origin_url` reads configuration; it never contacts GitHub.
+pub(super) fn inspect(runner: &dyn Runner, root: &Path, action: &Action) -> Result<Snapshot, String> {
+    workspace::is_repo_root(runner, root)?;
+    if matches!(action, Action::Pull) && crate::offline::enabled() { return Err(OFFLINE.into()); }
+    let branch = git(runner, root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).map_err(|_| DETACHED)?;
+    if branch.is_empty() { return Err(DETACHED.into()); }
+    branch_name(runner, root, &branch)?;
+    let head = git(runner, root, &["rev-parse", "--verify", "HEAD"])?;
+    if !oid(&head) { return Err("No pude confirmar el commit actual.".into()); }
+    guard_filters(runner, root)?;
+    let status = git(runner, root, &["status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"])?;
+    if !status.is_empty() { return Err(DIRTY.into()); }
+    let (target_oid, origin) = match action {
+        Action::Switch(target) => {
+            branch_name(runner, root, target)?;
+            let local = format!("refs/heads/{target}^{{commit}}");
+            let tip = git(runner, root, &["rev-parse", "--verify", &local])?;
+            if !oid(&tip) { return Err(INVALID.into()); }
+            (Some(tip), None)
+        }
+        Action::Pull => {
+            // A remote credential may come from the user's configured Git session, not
+            // a helper command chosen by a repository. Never request the configured values.
+            let helpers = ["config", "--name-only", "--get-regexp", r"^credential(\..*)?\.helper$"].map(str::to_owned);
+            check_config(runner.run_readonly_git(&helpers, root), "No puedo usar un asistente de credenciales definido por el repositorio.")?;
+            // Inspect the effective config too: URL rewrites can be outside the repository.
+            let rules = ["config", "--name-only", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$"].map(str::to_owned);
+            check_config(runner.run("git", &rules, root), REWRITE)?;
+            let push = workspace::origin_url(runner, root).map_err(|_| GITHUB.to_owned())?;
+            let push_all = git(runner, root, &["remote", "get-url", "--push", "--all", "origin"])?;
+            let fetch = git(runner, root, &["remote", "get-url", "--all", "origin"])?;
+            let pushes: Vec<_> = push_all.lines().filter(|line| !line.trim().is_empty()).collect();
+            let fetches: Vec<_> = fetch.lines().filter(|line| !line.trim().is_empty()).collect();
+            if !github_https(&push) || pushes != [push.as_str()] || fetches != [push.as_str()] {
+                return Err(GITHUB.into());
+            }
+            (None, Some(push))
+        }
+    };
+    Ok(Snapshot { action: action.clone(), branch, head, target_oid, origin })
+}
+
+impl Snapshot {
+    pub(super) fn details(&self, root: &Path) -> Vec<(String, String)> {
+        let mut rows = vec![
+            ("Repositorio".into(), root.display().to_string()),
+            ("Rama y HEAD".into(), format!("{} · {:.12}", self.branch, self.head)),
+            ("Operación".into(), self.action.display()),
+        ];
+        if let (Action::Switch(target), Some(tip)) = (&self.action, &self.target_oid) {
+            rows.push(("Destino local".into(), format!("{target} · {tip:.12}")));
+        }
+        if let Some(origin) = &self.origin {
+            rows.push(("Origen aprobado".into(), origin.clone()));
+            rows.push(("Autenticación".into(), "configuración Git HTTPS local; sin prompts interactivos".into()));
+        }
+        rows
+    }
+
+    /// Build only the two fixed operations, with the approved GitHub URL passed directly for pull.
+    pub(super) fn command(&self, executable: &Path, root: &Path) -> Result<Command, String> {
+        let mut command = Command::new(executable);
+        command.current_dir(root).stdin(Stdio::null());
+        match &self.action {
+            Action::Switch(branch) => {
+                command.env("GIT_ALLOW_PROTOCOL", "");
+                command.args(["switch", "--no-guess", "--no-overwrite-ignore", "--no-recurse-submodules", "--no-progress", branch]);
+            }
+            Action::Pull => {
+                if crate::offline::enabled() { return Err(OFFLINE.into()); }
+                let origin = self.origin.as_deref().ok_or(INVALID)?;
+                if !github_https(origin) { return Err(GITHUB.into()); }
+                command.args(["-c", "http.followRedirects=false", "-c", "core.askPass="])
+                    .arg("-c").arg(format!("branch.{}.mergeOptions=--no-overwrite-ignore", self.branch))
+                    .args(["pull", "--ff-only", "--no-rebase", "--no-autostash", "--no-recurse-submodules",
+                        "--no-edit", "--no-progress", "--no-tags", origin])
+                    .arg(format!("refs/heads/{}", self.branch));
+                command.env("GIT_ALLOW_PROTOCOL", "https").env_remove("GIT_ASKPASS").env_remove("SSH_ASKPASS");
+            }
+        }
+        workspace::pin_git_env(&mut command);
+        command.env_remove("GIT_CONFIG").env_remove("GIT_CONFIG_PARAMETERS")
+            .env("GIT_CONFIG_COUNT", "4").env("GIT_CONFIG_KEY_3", "credential.interactive").env("GIT_CONFIG_VALUE_3", "false")
+            .env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never").env("GH_PROMPT_DISABLED", "1");
+        Ok(command)
+    }
+}
+
+pub(super) fn executable(path: &str, root: &Path) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    let names = &["git.exe"];
+    #[cfg(not(windows))]
+    let names = &["git"];
+    let found = crate::verify::exec::resolve_in_path(names, path, &[root])
+        .filter(|candidate| crate::verify::exec::safe_executable(candidate, root));
+    found.ok_or_else(|| "No encontré Git en el PATH fuera del repositorio.".into())
+}

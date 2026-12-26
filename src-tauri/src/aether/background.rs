@@ -67,7 +67,7 @@ impl Jobs {
             return String::new();
         }
         let mut text = String::from(
-            "\n## Background operations (running now)\nThe user confirmed these and they run on their own thread: the chat stays free. Their outcome is said in the chat when each ends; until then, say it is still running and where it is. Git integration and publication cannot be interrupted part-way; a mission integrator can be stopped by the user with /stop-integrator. The same target cannot get a second job until this one ends.\n",
+            "\n## Background operations (running now)\nThe user confirmed these and they run on their own thread: the chat stays free. Their outcome is said in the chat when each ends; until then, say it is still running and where it is. Users can see chat processes and publications with /processes and stop a listed ID with /kill p1. Cancellation does not undo completed changes. Worktree integration cannot be interrupted part-way; a mission integrator can be stopped by the user with /stop-integrator. The same target cannot get a second job until this one ends.\n",
         );
         for job in jobs {
             let step = if job.step.is_empty() { String::new() } else { format!(" · now: {}", job.step) };

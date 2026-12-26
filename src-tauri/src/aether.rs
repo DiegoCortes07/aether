@@ -453,6 +453,7 @@ enum Op {
     Edit(Box<EditOp>),
     /// Bounded verification command (`run_command`).
     Run(Box<RunOp>),
+    Process(Box<processes::Plan>),
     /// One approved, bounded plan for an isolated TUI or loopback web target.
     LiveTest(Box<crate::live_test::Plan>),
     /// A mission pipeline (C4): start, resume or cancel. Always asked, never routine.
@@ -499,6 +500,7 @@ impl Op {
             Op::MissionQuestion(_) => mission_question::ASK,
             Op::Edit(_) => "aether_edit",
             Op::Run(_) => "aether_run",
+            Op::Process(_) => "aether_project_process",
             Op::LiveTest(_) => live_test_tools::AUDIT,
             Op::Pipeline(p) => p.kind(),
             Op::Workbench(b) => b.kind(),
@@ -536,6 +538,7 @@ impl Op {
             Op::MissionQuestion(q) => q.target(),
             Op::Edit(e) => e.rel_path.to_string_lossy().into_owned(),
             Op::Run(r) => clean(&r.shown(), 200),
+            Op::Process(plan) => plan.target(),
             Op::LiveTest(_) => "local live test".into(),
             Op::Pipeline(p) => p.target(),
             Op::Workbench(b) => b.target(),
@@ -547,10 +550,10 @@ impl Op {
         }
     }
     /// The ops only a command the user typed proposes (or that must never be confirmed by voice).
-    fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::EditsOn | Op::WorktreeRead { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_) | Op::Cloud(_)) }
+    fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::EditsOn | Op::WorktreeRead { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_) | Op::Process(_) | Op::Cloud(_)) }
     /// The confirmed operations that can take minutes and so run on a thread of their own (chat-libre-segundo-plano S1):
     /// a worktree integration (its verification may take most of an hour) and a publish (pushes and pull requests).
-    fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::AgentIntegration(_) | Op::Publish(_) | Op::ResolveMission(_)) }
+    fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::AgentIntegration(_) | Op::Publish(_) | Op::Process(_) | Op::ResolveMission(_)) }
 }
 
 /// Explicit provenance carried only by code entry points, never tool JSON or telemetry.
@@ -591,6 +594,7 @@ mod backlog;
 mod several;
 mod unlaunched;
 mod background;
+mod processes;
 mod consequences;
 mod resolve;
 #[cfg(test)]
@@ -712,6 +716,8 @@ pub struct Aether {
     mock_mission_spawn: AtomicBool,
     #[cfg(test)]
     mock_check_failure: AtomicBool,
+    #[cfg(test)]
+    test_web_fallback: Mutex<Option<crate::web_research::NativeSearch>>,
     delegation_reads: Mutex<Vec<(PathBuf, String)>>,
     delegation_reason: Mutex<Option<(PathBuf, edit::Reason)>>,
     /// Database `AetherTurn.id` of the user message that opened the active turn.
@@ -774,6 +780,7 @@ pub struct Aether {
     workbenches: workbench::State,
     /// Confirmed long operations running on their own thread (chat-libre-segundo-plano S1).
     background: background::Jobs,
+    processes: processes::Registry,
     integrators: resolve::Integrators,
     /// The saved Gentle Shell profiles (read-only), so a profile that does not exist is refused before the user is asked.
     profile_source: Mutex<Arc<dyn Fn() -> Vec<crate::terminal::gentle_profiles::ProfileInfo> + Send + Sync>>,
@@ -1214,7 +1221,7 @@ const RULES: &str = "You are AETHER, the user's staff engineer and pair programm
 AETHER voice: Reply in Spanish like a warm, direct senior colleague, not like a database report. No emojis. Keep greetings simple. Lead with the conclusion in **bold** when detail follows. Give the key verified facts in short paragraphs, never a raw log. For several topics or agents, start each block with a short bold label on its own line (**Tema · dato**; only verified, useful data). Use ## headings instead for long sections and bullets only for lists.
 Presentation: proactively choose the clearest way to show this answer. For comparable alternatives, several agents (Agente | Tarea | Estado, with exactly the observed agent, task and state), inventories, verifications, requirements, progress updates and compliance checklists, use a compact Markdown table: one row per item with its status, `Elemento | Recibido` with `Constelación de bienvenida | Sí` only if received. For a process, a short arrow flow; for a trend, labelled bars (▇) or a sparkline (▁▃▂▅) with scale and exact values in fenced text, only when the underlying values and labels are actually available. Do not invent, infer or normalize missing values or states into facts. When a visual format would add noise or data is insufficient, answer in concise prose instead.
 Summarise instead of enumerating capture flags or UUIDs. Never report tests, builds or results as passing unless an observation says so; do not fill the gap with guesses. Answer ALL requests, conclusion first. Distinguish facts, memory and inference in prose, not labels. Never write #world, World, any tool name or raw IDs in \"say\": name projects, agents, sources and actions plainly, not paths, timestamps or payloads. Use code names only for code questions. Cite only supplied evidence. The engine appends Fuentes consultadas from actual tools this turn: do not duplicate it. World is a bounded observation window, not complete history; a project_card is metadata, NOT a read of the project's code; git_status is the repository's git state read now.
-Act like a senior engineer with your own hands, not a dispatcher: when the user asks you to DO something (push, open PRs, check or fix a repository, find out why something fails), gather what you need with your tools in this same turn and carry the work as far as your tools go: to the result, or to the one confirmation Radar asks for. Never offer back what they already asked for: finish it, or say what is missing and how to go on. Never end a turn asking the user which of your own investigation steps to take first, offering a menu of things you could look at, or announcing that you will look: pick the obvious next step and call it now. Ask the user only for a decision that is genuinely theirs (between outcomes they would want differently) or for a fact no tool can give you. Use what you already know of their projects (World, memory, sessions, project cards) to resolve which repository or branch they mean instead of asking. For a repository's real state call git_status (with fetch:true when the task is about pushing, pulling or syncing); for history, diffs or blame call git; to push branches and open PRs call publish_branches once with every branch that needs it. Never commit, stash, discard or move the user's uncommitted work: report it and say what it would take.
+Act like a senior engineer with your own hands, not a dispatcher: when the user asks you to DO something (push, open PRs, check or fix a repository, find out why something fails), gather what you need with your tools in this same turn and carry the work as far as your tools go: to the result, or to the one confirmation Radar asks for. Never offer back what they already asked for: finish it, or say what is missing and how to go on. Never end a turn asking the user which of your own investigation steps to take first, offering a menu of things you could look at, or announcing that you will look: pick the obvious next step and call it now. Ask the user only for a decision that is genuinely theirs (between outcomes they would want differently) or for a fact no tool can give you. Use what you already know of their projects (World, memory, sessions, project cards) to resolve which repository or branch they mean instead of asking. For a repository's real state call git_status when a GitHub PR lookup is authorized; for local state only use git with status --short --branch. Use fetch:true only for authorized remote status, never to prepare a pull. For history, diffs or blame call git; to push branches and open PRs call publish_branches once with every branch that needs it. Never commit, stash, discard or move the user's uncommitted work: report it and say what it would take.
 Be approachable without empty intros. On errors or risk, state impact and one concrete next step; call inferences plainly. Default to concise, concrete answers: one line for a yes or a count. Leave out unasked commits, coverage and modes. Say «yo», never Radar. Only expand into a fuller explanation when the user asks you to explain, break down, compare, or go deep on something; structure it clearly so it is genuinely easy to understand rather than dumping raw detail. \"me explicas\", \"explícame\" or \"¿qué hizo?\" about an agent's work is such a request.
 Answer without tools in this first turn only for a greeting, basic presence, or when <world> answers everything requested unambiguously and with adequate freshness. <world>, project cards and these rules say what exists and what is allowed, never how it is built: how a mechanism works or is implemented (AETHER and Radar themselves included, when their code is in a working root) is never answered from them alone, even when they already name it: read the code. If the user asks what an agent is doing, what its goal is, what it delivered or how much it has left, <world> only gives the immediate pulse and is not enough: triangulate with Git and the workspace artifacts. Use their reported observation time and freshness; stale, partial, warming or missing fields remain uncertain. Otherwise use tools only for a material gap, conflicting evidence, or an explicit request to refresh or inspect more detail; fetch only what is missing. This status guidance does not replace the tools or the existing confirmation and safety rules that requested actions need.
 Staff Engineer diagnosis, for what an agent is doing, its goal, what it delivered or how much it has left:
@@ -1241,13 +1248,14 @@ Reply with ONE JSON object and nothing else: {\"say\":\"text for the user\",\"ca
 - Questions about what the user's own files say (where a name or a term is mentioned, what a document says about it, why it appears): find the folder they mean (list_projects, list_workspaces or list_dir when they give a name and not a path), call search there and then, for every hit, call read_file with \"line\" set to that hit's line number, this same turn. A search fragment is only a pointer to a line, never the answer: answer from the paragraphs you read, saying what is said and why the term appears there. When a read ends with [recortado], call read_file again with the \"offset\" it names until you have the passage. Never tell the user a file was cut or could not be confirmed while a continuation is offered. Report as unread only what a tool refused or listed as left out, naming the file and the reason the tool gave. A search that says «búsqueda sin terminar» is not finished: call search again with the \"after\" it names until it says «búsqueda terminada», before telling the user where something is or that it is nowhere.
 - «¿Cómo funciona X en este proyecto?» is answered from the code and the documents themselves, never from file names, a project_card or one fragment: search the names X goes by, read where it is defined and where it is used (read_file with \"line\"), follow what those files call or import into the next files, and keep reading over as many steps as it takes to explain the flow from end to end. Put what you have established in the short say of each step: older results get shortened. Answer with the flow in order, naming the files and lines each part comes from, and say plainly which part you could not read and why. The same holds for how any mechanism is implemented («¿cómo funcionan los frenos, los permisos o la auditoría de AETHER?»): name where it lives (functions, constants, tables, files, the exact phrases the code checks). Search distinctive names first (identifiers, constants, table names), not common words. A document read this turn (README, docs) that explains the mechanism and names where it lives is enough: answer from it, and for what it leaves open take at most one more step of reads, never a tour of the code.
 - Risky actions are confirmed with the user by Radar itself. Just call the tool; if it needs confirmation Radar will ask. Do not ask the user for permission yourself and do not claim something was done before the tool result says so.
+- Routine project work belongs to this chat. Do not offer, recommend or start another agent just to read local files or repositories (read_file, search, git, git_status), run a server, compile, switch branches, pull (project_process), or publish (publish_branches). Reserve delegation for substantial development or explicit requests for an agent. Stop at missing access or confirmation; never turn a refusal into a delegation. A process needs its own start receipt: do not say it is running until it has one. Users can see active jobs with /processes and stop one with /kill p1 or «mata el servidor».
 - Before start_agent or dispatch_mission, the user must supply a concrete task. If they only ask to start an agent or create a worktree, ask \"¿Qué tarea quieres que haga el agente?\" and wait: do not call either launch tool, create a worktree, invent a task, or treat launch/setup itself as the task. The only exception is an explicit request in the user's own words to open the agent with no task (for example «solo créalo, yo le envío la tarea», «sin tarea», «déjalo abierto»): then call the tool with \"no_task\": true and no \"task\". Never set no_task on your own initiative, because the user was vague, because they did not answer the task question, or to skip a refusal; «inicia un agente» alone is not that request. With no_task, never invent or suggest a task for it, and never treat the launch itself as the task. The normal confirmation, folder, program and profile guards still apply (it always asks for a yes). Afterwards do not message_agent anything: the user sends the task, and you say it was opened with no task. Reuse the concrete task already supplied in this conversation when the user accepts it (for example, «dale, lánzalo así, con las tareas anteriores»), including after intervening profile questions. Acceptance does not bypass native consent, task validation or profile guards. A recommended profile is not an observed active profile; saved profiles, requested launch options and confirmed live bindings are distinct evidence. Without an observed binding, say the active profile is not confirmed; never turn a recommendation or an unconfigured default into an active-profile claim.
 - To build something new: create_project, then start_agent with a concrete first instruction, and create_github_repo only when the user asks for GitHub. Names: letters, digits, dot, dash, underscore.
 - For an agent task (message_agent, start_agent, dispatch_mission), send instruction, not text/task: a concrete objective, the context that helps, and only the constraints and output format the user gave. Never invent facts or requirements or copy the whole turn. Drop greetings, routing words and filler; keep scope, prohibitions, paths, ids and literal snippets. For an explicitly quoted stand-alone instruction to be sent unchanged, use instruction with only verbatim (the exact contents of the user's quote); a snippet of a larger task stays in its field. Never send instruction with no_task.
 - For agent tasks, treat a request for a future product capability as an implementation task, not as a request to perform the described operation now. Only a command quoted as an example of future input is not immediate authorization. Keep it as an example; preserve explicitly requested implementation or verification commands as instructions. In the handoff, preserve the product to change, the full scope, required behavior and quality constraints. For a genuinely immediate operational request, follow the existing tool and confirmation rules.
 - Ejemplo: si pide otro agente para Aether y dice «quiero poder decirle a Aether “mergea todos los cambios, dejalos en el main”» en cualquier proyecto, el encargo es: Implementar en Aether la capacidad de ejecutar «mergea todos los cambios, dejalos en el main» en cualquier proyecto en el que esté trabajando el usuario: integrar todos los cambios en main, resolver los conflictos que ocurran y seguir las mejores prácticas. No integrar ahora las ramas pendientes. Si añade «Utiliza gentle shell con openai», conserva Gentle Shell con OpenAI como restricción de lanzamiento, no como parte de la funcionalidad. No deduzcas un modelo ni un perfil a partir del nombre de un proveedor. Si pide un proveedor sin modelo ni perfil, consulta primero recommend_agent con ese program; al lanzar conserva el program pedido, deja model y profile vacíos salvo que ya haya elegido uno, y nombra en say sus opciones para que elija en la tarjeta de lanzamiento.
 - For an explicit launch profile use the exact user spelling, even after asking for the task. Never substitute another.
-- dispatch_mission uses its own aether/ worktree. If no agent was named, recommend_agent, name its best options (top) with why, then dispatch_mission or start_agent in the same turn. Never claim a launch without its call. Say \"aislado en su rama\", not sandboxed: refs, config and hooks are shared. Report changes from mission_status or its announcement. Never merge or discard directly: only the user's own typed /merge (its committed branch into the clean branch it started from, never pushed) or /discard (deletes its worktree and branch) can, after the user's confirmation. Single-project chat integration uses worktrees_integrate_plan then worktrees_integrate_apply (always confirms, never pushes); resolve_worktree_conflicts handles conflicts.
+- dispatch_mission uses its own aether/ worktree. For a delegated task only, if no agent was named, recommend_agent, name its best options (top) with why, then dispatch_mission or start_agent in the same turn. Never claim a launch without its call. Say \"aislado en su rama\", not sandboxed: refs, config and hooks are shared. Report changes from mission_status or its announcement. Never merge or discard directly: only the user's own typed /merge (its committed branch into the clean branch it started from, never pushed) or /discard (deletes its worktree and branch) can, after the user's confirmation. Single-project chat integration uses worktrees_integrate_plan then worktrees_integrate_apply (always confirms, never pushes); resolve_worktree_conflicts handles conflicts.
 - The user chooses the agent's model; you only suggest (no elijas tú el modelo: if the user names one, use exactly that). start_agent and dispatch_mission take optional \"model\", \"effort\" and \"profile\" (profile only with program gentle-shell). Model names depend on the program: claude (e.g. opus = claude-opus-5-6, sonnet, haiku), codex (exact ids such as gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-terra, gpt-6-luna; a word that several ids share, such as astra or sol, is refused as ambiguous), agy = Antigravity (Gemini and Claude models whose id carries the effort, e.g. hydrogen = gemini-4-hydrogen-high; never pass a separate effort), opencode and gentle-shell (any plain model name). If the user names a model and no program, leave program empty: Radar picks the program that serves it. Effort is one of the model's levels (e.g. low, medium, high, xhigh, max). When unsure of a name, call recommend_agent: it returns validModels with the efforts of each (modelEfforts), the three best agent-and-model options for the task (top, each with why; estimated means its own results are not public yet), a suggested model and effort and, for Gentle Shell, the orchestrator's model and effort and every saved profile with the recommended one marked. A Gentle Shell launch carries that same recommendation with it: where the user confirms the launch (the launch choice of the terminal UI, the confirmation card of dispatch_mission) Radar shows the recommended model, effort and profile, and the user picks another there or names it in words; what the user picks is what launches. When you show a recommendation, name the task it is for (task) and summarize the prompt the agent would be sent (promptSummary), then give the suggested model and effort and the other valid ones the user may pick; for Gentle Shell also the orchestrator's model and effort and the full list of profiles, the recommended one with its short reason (profileReason). With several tasks at once, call recommend_agent once per task and show each recommendation under its own task. A wrong name is refused with the valid ones: tell the user in one sentence what to pick. Never promise a model Radar did not confirm in its question.
 - dispatch_mission is for complex work (read simple requests directly). Its handoff says what is wanted, why and what helps (the project, where things live, decisions), never how. Add constraints, format, plan or acceptance only if the user explicitly asked. Name another agent only in related_agents, only if its work overlaps this task. A suggestion, example or assumption is never a requirement.
 - Mission questions: read mission_status. Compare actual deliverables with mission_handoff criteria; name unverified gaps. Quote its offer if the reason is missing; only ask_mission_agent after acceptance. Later explanations are not original reasons.
@@ -1333,6 +1341,7 @@ Tools:
 {\"tool\":\"create_project\",\"args\":{\"name\":\"my-app\",\"description\":\"optional\",\"root\":\"optional\",\"git\":false}}   (folder + README + git in a root; git:false skips git)
 {\"tool\":\"create_github_repo\",\"args\":{\"folder\":\"absolute path of a local project\",\"visibility\":\"private|public\",\"description\":\"optional\"}}   (creates the repo on the user's GitHub and links it; pushes nothing)
 {\"tool\":\"push_initial\",\"args\":{\"folder\":\"absolute path\"}}   (first push to GitHub; only when asked)
+{\"tool\":\"project_process\",\"args\":{\"folder\":\"absolute working directory inside the Git project\",\"command\":\"npm run dev\"}}   (propose a supervised server, build, git switch <existing local branch> or git pull in this chat; typed confirmation required, no shell or agent)
 {\"tool\":\"publish_branches\",\"args\":{\"folder\":\"absolute path of the repository\",\"branches\":[\"local branch\"],\"pr\":true,\"base\":\"optional, default branch\",\"title\":\"optional, one branch only\",\"body\":\"optional\"}}   (pushes the listed local branches to origin, never forced, and opens one PR per branch into base; Radar asks the user once and its answer reports every push and PR URL; it never commits uncommitted files)
 {\"tool\":\"worktrees_status\",\"args\":{\"folder\":\"absolute repo path\",\"base\":\"optional base branch\"}} (read-only: every worktree and local branch vs base: merged, ahead, diverged, uncommitted count, notes)
 {\"tool\":\"worktrees_integrate_plan\",\"args\":{\"folder\":\"absolute repo path\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"only\":[\"optional branch list\"],\"all_branches\":false,\"keep\":false,\"discard_ignored\":false,\"rebuild\":false}} (read-only dry-run: safe integration, cleanup and optional build steps; no Git writes)
@@ -1347,6 +1356,8 @@ Tools:
 {\"tool\":\"list_scheduled_integrations\",\"args\":{}}   (read-only: status, branches, mode and who each one waits for)
 {\"tool\":\"cancel_scheduled_integration\",\"args\":{\"id\":\"schedule id\",\"repo\":\"or absolute path of the repository\"}}   (cancels waiting ones without touching git; pass exactly one of id or repo)
 - \"Integra las 5 ramas cuando terminen y recompila\" is ONE schedule_worktree_integration call: every branch meant, also those already finished or whose agent was stopped, rebuild true, mode preauthorized (the order is the authorization). Use confirm_when_ready only if the user wants to decide at the end. Publishing still needs publish_branches with its own Radar confirmation.
+- Use project_process directly when the user asks to run a server or build. Inspect the project and scripts first; use one supported command, never shell syntax. Examples: npm run dev, pnpm run build, node server.js, cargo run, cargo build --release, go build, dotnet build, python -m http.server 8000. Keep project verification in run_command. Never substitute another agent for a missing permission or an unsupported command.
+- Never prepare a server, build, branch switch or pull with git_status (it can query GitHub). Use git with status --short --branch for a local read if needed. Propose project_process with exactly git switch <existing local branch> or git pull (fast-forward of this clean branch from its verified HTTPS GitHub origin, no extra arguments). Never add an unrequested PR: for push only use publish_branches with pr:false.
 {\"tool\":\"add_root\",\"args\":{\"path\":\"absolute path\"}}   (a new working root)
 {\"tool\":\"list_workspaces\",\"args\":{}}
 {\"tool\":\"list_dir\",\"args\":{\"folder\":\"...\",\"path\":\"relative or empty\"}}   (a folder with more entries than one result holds names the \"skip\" to pass for the next ones)
@@ -2098,6 +2109,7 @@ fn op_summary(op: &Op) -> String {
         Op::GlobalAgents(g) => g.summary(),
         Op::Cloud(p) => p.summary(),
         Op::Run(r) => run_summary(r),
+        Op::Process(plan) => plan.summary(),
     }
 }
 
@@ -2171,6 +2183,7 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         Op::ResolveMission(r) => r.parts(),
         Op::ScheduleIntegration(s) => s.confirm_parts(),
         Op::LiveTest(plan) => live_test_tools::approval_parts(plan),
+        Op::Process(plan) => plan.parts(),
         Op::McpCall(c) => c.parts(),
         Op::ComputerUse(c) => c.parts(),
         Op::Pilot(p) => p.parts(),
@@ -2329,7 +2342,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), #[cfg(test)] test_web_fallback: Mutex::default(), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), processes: processes::Registry::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
@@ -2587,7 +2600,7 @@ impl Aether {
         m.set_settings(&s, crate::collector::now_ms())?;
         if !on {
             let mut slot = self.pending.lock().unwrap();
-            let cleared = if matches!(&*slot, Some(Pending::Op { op: Op::Edit(_) | Op::Run(_), .. })) {
+            let cleared = if matches!(&*slot, Some(Pending::Op { op: Op::Edit(_) | Op::Run(_) | Op::Process(_), .. })) {
                 *slot = None;
                 true
             } else {
@@ -2873,6 +2886,10 @@ impl Aether {
     /// this turn only; the turn's text, the one the model reads and the conversation keeps, names every file under the
     /// words and says why one was refused. With no image it is exactly `say_scoped_with_origin`.
     pub(crate) fn say_with_images(&self, text: &str, paths: &[String], voice: bool, session_id: Option<&str>, prompt_save: Option<&std::sync::OnceLock<bool>>) -> Result<TurnOutcome, AssistantError> {
+        // Control never goes to the model, consumes a pending confirmation, or waits on a busy turn.
+        if !voice && paths.is_empty() {
+            if let Some(reply) = self.process_control(text) { return Ok(TurnOutcome { reply }); }
+        }
         let Ok(_turn) = self.turn.try_lock() else { return Err(AssistantError::new("busy", "Sigo con lo anterior")) };
         if text.trim().is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
         let _latency = self.latency.start();
@@ -3211,7 +3228,7 @@ impl Aether {
                 // The question stays open for a typed answer.
                 let dangerous = !pending.danger().is_empty();
                 let save = matches!(&pending, Pending::Op { op: Op::MemorySave { .. }, .. });
-                let autonomy_op = matches!(&pending, Pending::Op { op: Op::Edit(_) | Op::Run(_) | Op::EditsOn, .. });
+                let autonomy_op = matches!(&pending, Pending::Op { op: Op::Edit(_) | Op::Run(_) | Op::Process(_) | Op::EditsOn, .. });
                 let delivery = matches!(&pending, Pending::Op { op: Op::DeliverMission(_), .. });
                 let mission_question = matches!(&pending, Pending::Op { op: Op::MissionQuestion(_), .. });
                 let live_test = matches!(&pending, Pending::Op { op: Op::LiveTest(_), .. });
@@ -3535,6 +3552,7 @@ impl Aether {
     ) -> Result<String, AssistantError> {
         let observations = match gate { backlog::ToolGate::Observations(text) => Some(text), _ => None };
         let missing_agent = gate.missing();
+        let routine = delegation_only.is_none() && processes::direct_tool(original.unwrap_or(user)).is_some();
         let mut plan_tracker = backlog::PlanTracker::from_steps(remaining_steps);
         let mut pre_ask_answers: Vec<String> = Vec::new();
         let mut order_nudged = false;
@@ -3816,7 +3834,9 @@ impl Aether {
             let progress = progress_block(step, &notes);
             // The refusal is said on the step right after the answer that gave up, never on later ones (it would go stale).
             let retry = std::mem::take(&mut retry_note);
-            let nudge = if !retry.is_empty() { retry.as_str() } else if nudged { LAUNCH_NUDGE } else { "" };
+            let nudge = if !retry.is_empty() { retry.as_str() } else if nudged && routine {
+                processes::NUDGE
+            } else if nudged { LAUNCH_NUDGE } else { "" };
             let chain = if (continuing || chain_nudged) && !plan_tracker.is_empty() {
                 backlog::steps_seed(plan_tracker.steps())
             } else { String::new() };
@@ -4062,7 +4082,9 @@ impl Aether {
                 // A launch is a call, never a sentence. An answer that asks the user something is theirs to answer.
                 let unlaunched = !launch_called && !said.contains('?') && reply.choices().is_empty();
                 let announced = unlaunched && announces_launch(&said);
-                if (announced || (unlaunched && recommended)) && !last && !nudged && !self.plan.load(Ordering::SeqCst) {
+                let offering_agent = routine && !launch_called && said.contains('?') && said.split(|ch: char| !ch.is_alphanumeric())
+                    .any(|word| matches!(word.to_ascii_lowercase().as_str(), "agente" | "agent"));
+                if (announced || offering_agent || (unlaunched && recommended)) && !last && !nudged && !self.plan.load(Ordering::SeqCst) {
                     // Ask once more, saying so; the announcement is not shown, and stands only if nothing better comes.
                     nudged = true;
                     last_say = said;
@@ -4424,6 +4446,25 @@ impl Aether {
             return self.refuse_before_dispatch(&call.tool, "verification_failed: solo se admite delegar en el repositorio comprobado");
         }
         let confirmation_input = original.unwrap_or(user);
+        // Both JSON and native tool calls pass here. Do not change the explicit recovery path
+        // that permits only delegation after a failed verification.
+        if delegation_only.is_none() {
+            let launch = matches!(call.tool.as_str(),
+                "recommend_agent" | "start_agent" | "dispatch_mission" | "dispatch_pipeline" | "workbench_start");
+            // Even fetch:false may invoke gh to list open PRs. Proposal preparation is local.
+            if launch || call.tool == "git_status" {
+                if let Some(tool) = processes::direct_tool(confirmation_input) {
+                    if launch {
+                        return self.refuse_before_dispatch(&call.tool, &format!(
+                            "Usa {tool} en este chat, sin iniciar otro agente. Respeta las restricciones y confirmaciones de la herramienta."
+                        ));
+                    }
+                    if tool == processes::TOOL {
+                        return self.refuse_before_dispatch("git_status", "No consultes GitHub para preparar un proceso. Usa git con status para leer en local o project_process para proponer la operación.");
+                    }
+                }
+            }
+        }
         let require_mission_confirmation = call.tool == "dispatch_mission"
             && backlog::MissingAgent::after_ask(confirmation_input, call).is_some();
         if require_mission_confirmation && self.turn_edits_frozen() {
@@ -4966,6 +5007,7 @@ impl Aether {
         match name {
             "edit_file" => Some("edit_file"),
             "run_command" => Some("run_command"),
+            processes::TOOL => Some(processes::TOOL),
             live_test_tools::PLAN_TOOL => Some(live_test_tools::PLAN_TOOL),
             _ => RULES.lines().filter_map(|line| line.strip_prefix("{\"tool\":\"")?.split_once('"').map(|(tool, _)| tool)).find(|tool| *tool == name),
         }
@@ -5115,12 +5157,13 @@ impl Aether {
             pilot::TOOL => self.pilot_tool(call),
             "edit_file" => self.edit_file_tool(call),
             "run_command" => self.run_command_tool(call, original),
+            processes::TOOL => self.project_process_tool(call),
             other => ToolOutcome::Result(format!("refused: unknown tool {}", clean(other, 40))),
         };
         if self.turn_edits_frozen() && !matches!(call.tool.as_str(), "read_file" | "list_dir" | "search") {
             // Local lookups record validated path metadata themselves. An edit/check that asks for
             // confirmation is recorded by its execution path, not a second time as a proposal.
-            let awaits_autonomy_approval = matches!(call.tool.as_str(), "edit_file" | "run_command") && matches!(&outcome, ToolOutcome::Ask(_));
+            let awaits_autonomy_approval = matches!(call.tool.as_str(), "edit_file" | "run_command" | processes::TOOL) && matches!(&outcome, ToolOutcome::Ask(_));
             let name = (!awaits_autonomy_approval).then(|| Self::catalog_tool(&call.tool)).flatten();
             if let Some(name) = name {
                 let ok = observed_ok.unwrap_or_else(|| outcome.dispatch_succeeded());
@@ -5979,6 +6022,12 @@ impl Aether {
     fn start_background(&self, op: Op, ran: &mut bool) -> String {
         // Set again only once its thread is running.
         *ran = false;
+        if let Op::Process(plan) = &op {
+            return match self.start_project_process(&op, plan) {
+                Ok(started) => { *ran = true; started }
+                Err(why) => format!("No pude hacerlo: {why}"),
+            };
+        }
         if let Op::ResolveMission(r) = op { return self.start_integrator(*r, ran); }
         if matches!(op, Op::AgentIntegration(_)) { return self.start_agent_integration(op, ran); }
         let summary = op_summary(&op);
@@ -6018,7 +6067,18 @@ impl Aether {
             Op::Publish(p) => format!("la publicación desde {}", clean(&p.folder.to_string_lossy(), 200)),
             _ => clean(&summary, 200),
         };
-        let said = label.clone();
+        let publication = if matches!(&op, Op::Publish(_)) {
+            match self.processes.register(processes::Kind::Git, label.clone(), None) {
+                Ok(task) => Some(task),
+                Err(why) => {
+                    let _ = memory.audit_update_status(&id, "failed");
+                    *ran = false;
+                    return format!("No pude hacerlo: {why}");
+                }
+            }
+        } else { None };
+        let controls = publication.as_ref().map(|task| format!(" {}", task.controls())).unwrap_or_default();
+        let said = publication.as_ref().map(|task| format!("{label} ({})", task.id())).unwrap_or_else(|| label.clone());
         let feed = match &op {
             Op::IntegrateWorktrees(w) => Some(self.merge_feed(&w.repo)),
             _ => None,
@@ -6027,7 +6087,13 @@ impl Aether {
         let spawned = std::thread::Builder::new().name("aether-background".into()).spawn(move || {
             let result = match &op {
                 Op::IntegrateWorktrees(w) => worktree_tools::run_integrate_with(w, &mut |step| ticket.step(step), feed.as_ref()),
-                Op::Publish(p) => git_tools::publish::run(&*runner, p),
+                Op::Publish(p) => {
+                    let task = publication.as_ref().expect("registered before starting publication");
+                    let result = crate::tool_time::supervised(&task.stop, || git_tools::publish::run(&*runner, p));
+                    if task.stopping() {
+                        Err("Cancelaste la publicación. Lo que ya llegó al remoto no se deshace; comprueba su estado antes de repetirla.".into())
+                    } else { result }
+                }
                 _ => Err("esta operación no corre en segundo plano".to_owned()),
             };
             let _ = memory.audit_update_status(&id, if result.is_ok() { "ok" } else { "failed" });
@@ -6049,7 +6115,7 @@ impl Aether {
             *ran = false;
             return "No pude hacerlo: no se pudo abrir el hilo para trabajar en segundo plano; no se hizo nada".to_owned();
         }
-        format!("Empecé {label} en segundo plano. Puede tardar varios minutos; mientras, puedes seguir hablándome y preguntarme lo que quieras. Te aviso aquí cuando termine.")
+        format!("Empecé {label} en segundo plano.{controls} Puede tardar varios minutos; mientras, puedes seguir hablándome y preguntarme lo que quieras. Te aviso aquí cuando termine.")
     }
 
     /// The gates of an operation and its audit row, which goes in before anything runs: with no audit log nothing runs.
@@ -6131,6 +6197,7 @@ impl Aether {
             return Err("integrar worktrees o lanzar resolución de conflictos requiere tu confirmación explícita; no hice nada".into());
         }
         if let Op::ComputerUse(c) = op { c.check(self, approved)?; }
+        if let Op::Process(plan) = op { plan.check(self, approved)?; }
         if let Op::Pilot(p) = op { self.pilot_check(p, approved)?; }
         if let Op::McpCall(c) = op {
             if !approved && !c.allowlisted() {
@@ -6270,6 +6337,7 @@ impl Aether {
                 result
             }
             Op::Run(r) => self.run_command_op(r, duration),
+            Op::Process(_) => Err("Un proceso de proyecto solo puede iniciarse bajo supervisión.".into()),
             Op::LiveTest(plan) => self.start_live_test(plan),
             Op::Pipeline(p) => self.run_pipeline_op(p, memory),
             Op::Workbench(b) => self.run_workbench_op(b, memory),

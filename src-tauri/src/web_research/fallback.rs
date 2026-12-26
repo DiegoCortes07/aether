@@ -1,0 +1,272 @@
+//! A search-only fallback for selected chat engines without an independent web capability.
+use super::{active, citation_url, native_evidence, source_text, validate_query, NativeAnswer, NativeSearch};
+use serde_json::{json, Value};
+use std::{io::Read, path::PathBuf, sync::atomic::AtomicBool, time::Duration};
+
+const TAVILY_URL: &str = "https://api.tavily.com/search";
+// The advanced tool supplies structured result records. Never parse citations out of free-form text.
+const EXA_TOOL: &str = "web_search_advanced_exa";
+const EXA_URL: &str = "https://mcp.exa.ai/mcp?tools=web_search_advanced_exa";
+const RPC_ID: &str = "aether-web-search";
+const FAILURE: &str = "La búsqueda web alternativa no se pudo completar.";
+const MAX_BYTES: usize = 1024 * 1024;
+
+enum Route { TavilyFile(PathBuf), TavilyEnv, Exa }
+
+/// Read configuration presence only; credential material is read only when a search is actually run.
+fn route(file: Option<PathBuf>, env_present: bool) -> Route {
+    if let Some(path) = file { Route::TavilyFile(path) }
+    else if env_present { Route::TavilyEnv }
+    else { Route::Exa }
+}
+
+pub(crate) fn capability() -> NativeSearch {
+    let file = std::env::var_os("TAVILY_API_KEY_FILE").map(PathBuf::from);
+    let route = route(file, std::env::var_os("TAVILY_API_KEY").is_some());
+    let (label, destination) = match &route {
+        Route::Exa => ("Exa", "Exa MCP web_search_advanced_exa"),
+        _ => ("Tavily", "Tavily Search"),
+    };
+    NativeSearch::new(label, destination, move |query, stop| search(&route, query, stop))
+}
+
+/// Preserve first-party search whenever the selected provider has it.
+pub(crate) fn select(native: Option<NativeSearch>, fallback: impl FnOnce() -> NativeSearch) -> NativeSearch {
+    native.unwrap_or_else(fallback)
+}
+
+fn key(route: &Route) -> Result<String, String> {
+    let raw = match route {
+        Route::TavilyFile(path) => {
+            // Never interpret a relative path against a project or read a device/pipe as a key.
+            if !path.is_absolute() || path.to_string_lossy().starts_with(r"\\")
+                || !path.is_file() { return Err(FAILURE.into()); }
+            let file = std::fs::File::open(path).map_err(|_| FAILURE)?;
+            if !file.metadata().map_err(|_| FAILURE)?.is_file() { return Err(FAILURE.into()); }
+            let mut raw = String::new();
+            file.take(515).read_to_string(&mut raw).map_err(|_| FAILURE)?;
+            raw
+        }
+        Route::TavilyEnv => std::env::var("TAVILY_API_KEY").map_err(|_| FAILURE)?,
+        Route::Exa => return Err(FAILURE.into()),
+    };
+    valid_key(&raw)
+}
+
+fn valid_key(raw: &str) -> Result<String, String> {
+    let secret = raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n')).unwrap_or(raw);
+    if !secret.starts_with("tvly-") || secret.len() <= 5 || secret.len() > 512
+        || !secret.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(FAILURE.into());
+    }
+    Ok(secret.to_owned())
+}
+
+fn search(route: &Route, query: &str, stop: &AtomicBool) -> Result<NativeAnswer, String> {
+    validate_query(query)?;
+    // Unit tests inject the transport. Never touch a developer's credential or network in a test.
+    if cfg!(test) || !active(stop) { return Err("cancelled".into()); }
+    match route {
+        Route::TavilyFile(_) | Route::TavilyEnv => {
+            let secret = key(route)?;
+            if query.contains(&secret) { return Err(FAILURE.into()); }
+            search_with(query, Some(&secret), stop, post)
+        }
+        Route::Exa => search_with(query, None, stop, post),
+    }
+}
+
+fn search_with(query: &str, key: Option<&str>, stop: &AtomicBool,
+    send: impl FnOnce(&str, Option<&str>, &AtomicBool) -> Result<(u16, Vec<u8>), String>) -> Result<NativeAnswer, String> {
+    if !active(stop) { return Err("cancelled".into()); }
+    let (status, bytes) = send(query, key, stop).map_err(|_| FAILURE)?;
+    if !active(stop) { return Err("cancelled".into()); }
+    if status != 200 || bytes.len() > MAX_BYTES { return Err(FAILURE.into()); }
+    let (summary, sources) = match key {
+        Some(secret) => tavily(&serde_json::from_slice(&bytes).map_err(|_| FAILURE)?, secret)?,
+        None => exa(&response_value(&bytes).ok_or(FAILURE)?)?,
+    };
+    let answer = native_evidence(&summary, sources, key).map_err(|_| FAILURE)?;
+    if answer.sources.is_empty() { return Err(FAILURE.into()); }
+    Ok(answer)
+}
+
+fn payload(query: &str, tavily: bool) -> (&'static str, Value, &'static str) {
+    if tavily {
+        (TAVILY_URL, json!({"query":query,"search_depth":"basic","max_results":6,"include_answer":true,"include_raw_content":false}), "application/json")
+    } else {
+        // Exa's dynamic highlights reject a per-result highlight cap. Bound bytes and snippets here instead.
+        (EXA_URL, json!({
+            "jsonrpc":"2.0", "id":RPC_ID, "method":"tools/call",
+            "params":{"name":EXA_TOOL, "arguments":{
+                "query":query, "numResults":6, "textMaxCharacters":1800, "enableHighlights":true
+            }}
+        }), "application/json, text/event-stream")
+    }
+}
+
+fn post(query: &str, key: Option<&str>, stop: &AtomicBool) -> Result<(u16, Vec<u8>), String> {
+    let agent = ureq::AgentBuilder::new().redirects(0).try_proxy_from_env(false)
+        .timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(45)).build();
+    let (url, body, accept) = payload(query, key.is_some());
+    let mut request = agent.post(url).set("Content-Type", "application/json").set("Accept", accept);
+    if let Some(key) = key { request = request.set("Authorization", &format!("Bearer {key}")); }
+    if !active(stop) { return Err("cancelled".into()); }
+    // A single fixed-host request; redirects, retries, proxies and page fetching are deliberately disabled.
+    let response = request.send_string(&body.to_string()).map_err(|_| FAILURE)?;
+    let status = response.status();
+    let mut bytes = Vec::new();
+    response.into_reader().take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| FAILURE)?;
+    if !active(stop) || bytes.len() > MAX_BYTES { return Err("cancelled".into()); }
+    Ok((status, bytes))
+}
+
+fn response_value(bytes: &[u8]) -> Option<Value> {
+    if let Ok(value) = serde_json::from_slice(bytes) { return Some(value); }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut frames = text.lines().filter_map(|line| line.strip_prefix("data:"));
+    let response = serde_json::from_str(frames.next()?.trim()).ok()?;
+    frames.next().is_none().then_some(response)
+}
+
+fn rows(value: &Value, secret: &str) -> Vec<(String, String, String)> {
+    value.as_array().into_iter().flatten().filter_map(|row| {
+        let url = row.get("url")?.as_str()?;
+        if !citation_url(url, secret) { return None; }
+        let title = row.get("title").and_then(Value::as_str).unwrap_or_default();
+        let text = row["highlights"].as_array().into_iter().flatten().filter_map(Value::as_str)
+            .find(|s| !s.trim().is_empty())
+            .or_else(|| row["content"].as_str()).or_else(|| row["text"].as_str()).unwrap_or_default();
+        if title.contains(secret) || text.contains(secret) { return None; }
+        Some((source_text(title, super::MAX_TITLE_CHARS), url.to_owned(), source_text(text, 900)))
+    }).take(super::MAX_RESULTS).collect()
+}
+
+fn summary_from_rows(rows: &[(String, String, String)]) -> String {
+    rows.iter().filter(|(_, _, text)| !text.trim().is_empty()).take(5)
+        .map(|(title, _, text)| if title.is_empty() { text.clone() } else { format!("{title}: {text}") })
+        .collect::<Vec<_>>().join("\n")
+}
+
+fn tavily(value: &Value, key: &str) -> Result<(String, Vec<(String, String)>), String> {
+    if value.get("error").is_some() { return Err(FAILURE.into()); }
+    let found = rows(value.get("results").ok_or(FAILURE)?, key);
+    let sources = found.iter().map(|(title, url, _)| (title.clone(), url.clone())).collect();
+    let summary = value.get("answer").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+        .map(str::to_owned).unwrap_or_else(|| summary_from_rows(&found));
+    if summary.contains(key) { return Err(FAILURE.into()); }
+    Ok((summary, sources))
+}
+
+fn exa(value: &Value) -> Result<(String, Vec<(String, String)>), String> {
+    if value["jsonrpc"] != "2.0" || value["id"] != RPC_ID || value.get("error").is_some() {
+        return Err(FAILURE.into());
+    }
+    let result = value.get("result").ok_or(FAILURE)?;
+    if !matches!(result.get("isError"), None | Some(Value::Bool(false))) { return Err(FAILURE.into()); }
+    let decoded: Value;
+    let nested = if let Some(records) = result.get("structuredContent") {
+        records
+    } else {
+        let content = result["content"].as_array().ok_or(FAILURE)?;
+        if content.len() != 1 || content[0]["type"] != "text" { return Err(FAILURE.into()); }
+        decoded = serde_json::from_str(content[0]["text"].as_str().ok_or(FAILURE)?).map_err(|_| FAILURE)?;
+        &decoded
+    };
+    let found = rows(nested.get("results").ok_or(FAILURE)?, "\0");
+    let sources = found.iter().map(|(title, url, _)| (title.clone(), url.clone())).collect();
+    Ok((summary_from_rows(&found), sources))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn route_prefers_configured_tavily_and_uses_exa_only_without_any_tavily_setting() {
+        assert!(matches!(route(Some("keyfile".into()), true), Route::TavilyFile(_)));
+        assert!(matches!(route(None, true), Route::TavilyEnv));
+        assert!(matches!(route(None, false), Route::Exa));
+    }
+
+    #[test]
+    fn native_capability_is_preserved_instead_of_selecting_the_independent_service() {
+        let native = NativeSearch::new("first-party", "Selected Provider WebSearch", |_, _| Err("offline".into()));
+        let chosen = select(Some(native), || panic!("must not read fallback configuration"));
+        assert_eq!(chosen.label, "first-party");
+        assert_eq!(chosen.destination, "Selected Provider WebSearch");
+    }
+
+    #[test]
+    fn malformed_configured_tavily_key_fails_closed_without_exa_transfer() {
+        assert!(valid_key("\n").is_err());
+        assert!(valid_key("not-a-tavily-credential").is_err());
+        assert!(valid_key("tvly-secret\nextra").is_err());
+        assert_eq!(valid_key("tvly-test-only\r\n").unwrap(), "tvly-test-only");
+        assert!(valid_key(&"x".repeat(513)).is_err());
+        assert!(matches!(route(None, true), Route::TavilyEnv));
+    }
+
+    #[test]
+    fn exa_does_not_accept_another_rpc_response_or_error_content_as_evidence() {
+        let mut rpc = json!({"jsonrpc":"2.0","id":"aether-web-search","result":{"structuredContent":{
+            "results":[{"url":"https://example.org/report","highlights":["A sourced fact."],"text":"Other text"}]
+        }}});
+        assert!(exa(&rpc).unwrap().0.contains("A sourced fact."));
+        rpc["result"]["isError"] = json!(true);
+        assert!(exa(&rpc).is_err());
+        rpc["result"]["isError"] = json!(false);
+        rpc["id"] = json!("another-request");
+        assert!(exa(&rpc).is_err());
+        let duplicate = format!("data: {rpc}\n\ndata: {rpc}\n\n");
+        assert!(response_value(duplicate.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn stopped_search_never_sends_and_invalid_sources_are_not_an_answer() {
+        assert!(search_with("tema", None, &AtomicBool::new(true), |_, _, _| panic!("sent")).is_err());
+        let payload = json!({"answer":"Unsafe reply","results":[{"url":"http://localhost/","content":"hidden"}]});
+        assert!(search_with("tema", Some("tvly-test"), &AtomicBool::new(false), |_, _, _| {
+            Ok((200, payload.to_string().into_bytes()))
+        }).is_err());
+    }
+
+    #[test]
+    fn tavily_results_are_returned_as_sourced_answer_and_transport_is_injectable() {
+        let payload = json!({"answer":"Dato verificado.","results":[{"title":"Fuente","url":"https://example.org/report","content":"Detalle relevante."}]});
+        let answer = search_with("tema público", Some("synthetic-key"), &AtomicBool::new(false), |query, key, _| {
+            assert_eq!(query, "tema público"); assert_eq!(key, Some("synthetic-key"));
+            Ok((200, payload.to_string().into_bytes()))
+        }).unwrap();
+        assert_eq!(answer.summary, "Dato verificado.");
+        assert_eq!(answer.sources.len(), 1);
+        assert_eq!(answer.sources[0].url, "https://example.org/report");
+    }
+
+    #[test]
+    fn search_payloads_send_only_the_public_topic_and_service_options() {
+        let (url, body, accept) = payload("eclipses", false);
+        assert_eq!(url, "https://mcp.exa.ai/mcp?tools=web_search_advanced_exa");
+        assert!(accept.contains("text/event-stream"));
+        assert_eq!(body, json!({
+            "jsonrpc":"2.0", "id":"aether-web-search", "method":"tools/call",
+            "params":{"name":"web_search_advanced_exa", "arguments":{
+                "query":"eclipses", "numResults":6, "textMaxCharacters":1800, "enableHighlights":true
+            }}
+        }));
+        let (url, body, accept) = payload("eclipses", true);
+        assert_eq!((url, accept), ("https://api.tavily.com/search", "application/json"));
+        assert_eq!(body, json!({
+            "query":"eclipses","search_depth":"basic","max_results":6,"include_answer":true,"include_raw_content":false
+        }));
+    }
+
+    #[test]
+    fn exa_mcp_sse_result_is_parsed_without_page_fetching() {
+        let text = json!({"results":[{"title":"Fuente","url":"https://example.org/report","text":"Resumen útil."}]}).to_string();
+        let wire = format!("event: message\ndata: {}\n\n", json!({"jsonrpc":"2.0","id":"aether-web-search","result":{"content":[{"type":"text","text":text}]}}));
+        let value = response_value(wire.as_bytes()).unwrap();
+        let (summary, sources) = exa(&value).unwrap();
+        assert!(summary.contains("Resumen útil."));
+        assert_eq!(sources, [("Fuente".to_owned(), "https://example.org/report".to_owned())]);
+    }
+}

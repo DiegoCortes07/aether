@@ -240,6 +240,12 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
         self.say_with_origin(text, session, prompt_save)
     }
     fn cancel(&self);
+    /// A directly typed, local process-control request. `None` means ordinary chat should continue.
+    fn process_control(&self, _text: &str) -> Option<String> { None }
+    /// A compact local-only status for supervised processes that are still alive.
+    fn process_indicator(&self) -> Option<String> { None }
+    /// Explicit application shutdown; ordinary conversation changes must not stop these processes.
+    fn shutdown_processes(&self) {}
     fn live_memory(&self) -> Option<Arc<crate::persistence::Memory>> { None }
     fn live_roots(&self) -> Vec<String> { Vec::new() }
     /// Trusted run-local worktree/source pairs; empty for engines without mission metadata.
@@ -374,6 +380,9 @@ impl Engine for aether::Aether {
     fn cancel(&self) {
         let _ = self.cancel_turn();
     }
+    fn process_control(&self, text: &str) -> Option<String> { aether::Aether::process_control(self, text) }
+    fn process_indicator(&self) -> Option<String> { aether::Aether::process_indicator(self) }
+    fn shutdown_processes(&self) { aether::Aether::shutdown_processes(self); }
     fn mission_project_groups(&self) -> Vec<(String, String)> {
         aether::Aether::mission_project_groups(self)
     }
@@ -932,6 +941,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn run_command_scoped(&mut self, text: &str, session: Option<&str>) {
         let text = text.trim();
         let (word, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        if matches!(word.to_ascii_lowercase().as_str(), "processes" | "procesos" | "kill") {
+            if !self.control_process(&format!("/{text}")) { self.tell(NO_SESSION.into()); }
+            return;
+        }
         // Another command withdraws a preset that waits for its «sí»; `/autonomy` itself decides what to do with it.
         if word != "autonomy" { self.autonomy_pending = None; }
         match word {
@@ -1283,6 +1296,18 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.log.push(Entry::Output { title, body });
         self.rendered.take();
         self.scroll.set(0);
+    }
+
+    /// Local command output is scrollable and is not a user/assistant message, even during another turn.
+    fn control_process(&mut self, text: &str) -> bool {
+        let Some(result) = self.engine.as_ref().and_then(|engine| engine.process_control(text)) else { return false };
+        if result.contains('\n') || result.chars().count() > 42 {
+            let body = result.strip_prefix("Procesos del chat:\n").unwrap_or(&result);
+            self.print(("Procesos del chat".into(), body.to_owned()));
+        } else {
+            self.tell(result);
+        }
+        true
     }
 
     /// Puts a structured cosmic usage card at the bottom of the log, and the view with it.
@@ -2408,6 +2433,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if text.is_empty() {
             return Submit::Empty;
         }
+        // Only a direct keyboard line controls processes: do this before question handling and queueing,
+        // but never reinterpret an attachment or spoken message as a command.
+        if !voice && images.is_empty() && self.control_process(text) {
+            if let Some(origin) = prompt_save { let _ = origin.set(false); }
+            return Submit::Sent;
+        }
         // The line that answers a `/autonomy preset` confirmation is never a message: it applies or cancels, and ends there.
         if self.autonomy_pending.is_some() {
             // A spoken line never answers it: the preset changes what AETHER may do alone, so it is the keyboard's.
@@ -2577,6 +2608,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// How many messages wait in the queue (S14).
     pub(in crate::tui) fn queue_len(&self) -> usize {
         self.queue.len()
+    }
+
+    pub(in crate::tui) fn process_indicator(&self) -> Option<String> {
+        self.engine.as_ref().and_then(|engine| engine.process_indicator())
     }
 
     /// A root session declared its task done (`finished`): a card of its own at the bottom of the conversation, and the view
@@ -3206,7 +3241,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn shutdown(&mut self, wait: Duration) -> bool {
         self.stop_shell(wait);
         // MCP servers are children of this process: they end here, whatever else still holds the engine (C6 S7).
-        if let Some(engine) = &self.engine { engine.mcp_shutdown(); }
+        if let Some(engine) = &self.engine {
+            engine.mcp_shutdown();
+            engine.shutdown_processes();
+        }
         let Some(turn) = self.turn.take() else { return true };
         if let Some(engine) = &self.engine {
             engine.cancel();

@@ -193,7 +193,7 @@ pub fn drive_is_remote(letter: char) -> bool {
     return { let _ = letter; false };
 }
 
-fn real_location_problem(path: &Path) -> Option<String> { canonical_location_problem(path, &drive_is_remote) }
+pub(crate) fn real_location_problem(path: &Path) -> Option<String> { canonical_location_problem(path, &drive_is_remote) }
 
 /// True when `path` is `base` or inside it (case-insensitive on Windows, links resolved when they can be).
 fn inside(path: &Path, base: &Path) -> bool {
@@ -245,7 +245,15 @@ pub fn resolve_program(program: Program, path_var: &str, forbidden: &[&Path]) ->
         Program::Go => &["go.exe"],
         Program::Dotnet => &["dotnet.exe"],
     };
+    resolve_in_path(files, path_var, forbidden)
+}
+
+pub(crate) fn resolve_in_path(files: &[&str], path_var: &str, forbidden: &[&Path]) -> Option<PathBuf> {
     good_dirs(path_var, forbidden).into_iter().find_map(|dir| files.iter().map(|f| dir.join(f)).find(|candidate| is_program(candidate)))
+}
+
+pub(crate) fn safe_executable(file: &Path, root: &Path) -> bool {
+    file.is_absolute() && is_program(file) && real_location_problem(file).is_none() && !inside(file, root)
 }
 
 /// `PATH` reduced to absolute local folders that exist and are not inside `forbidden`.
