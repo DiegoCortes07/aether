@@ -98,11 +98,19 @@ fn engines() -> Picker {
     picker
 }
 
+fn agent(word: &str, program: &str, name: &str, project: &str, state: &str) -> choices::AgentRow {
+    choices::AgentRow {
+        word: word.into(), program: program.into(), name: name.into(), project: project.into(), state: state.into(),
+        alive: true, hidden: state.starts_with("oculto"), hosted: word.starts_with("t-"), ..Default::default()
+    }
+}
+
 fn data() -> Data {
     let talk = |id: &str, title: &str, minutes: u64, turns: usize, current: bool| choices::Conversation { id: id.into(), title: title.into(), idle_ms: minutes * 60_000, turns, current };
     Data {
         key_states: vec![("deepseek", "Disponible".into()), ("anthropic-api", "Sin clave.".into()), ("openai-api", "Disponible".into())],
-        agents: vec![("t-3f2a".into(), "revisor · voybus".into()), ("t-91bc".into(), "codex · agent-radar".into()), ("t-77d0".into(), "claude · hackamine2026 · terminó".into())],
+        agents: vec![agent("t-3f2a", "claude", "revisor", "voybus", "trabajando"), agent("t-91bc", "codex", "", "agent-radar", "esperando permiso"), agent("t-77d0", "gentle-shell", "", "hackamine2026", "oculto · activo")],
+        hidden: vec![agent("t-77d0", "gentle-shell", "", "hackamine2026", "oculto hace 3 min · sigue activo"), agent("0f8a2c1e-51aa", "opencode", "", "radar", "oculto hace 2 h")],
         missions: vec![("selecciones-chat-visual".into(), "Mejorar el aspecto de todas las selecciones".into()), ("busqueda-sin-tildes".into(), "Que la búsqueda ignore tildes".into())],
         mcp: vec![("github".into(), true), ("playwright".into(), false)],
         roots: vec!["C:/work".into()],
@@ -206,6 +214,12 @@ fn write_the_selectors_page() {
         ("/key", modal(w, h, Modal::Choice, &command("key", 0))),
         ("/mcp", modal(w, h, Modal::Choice, &command("mcp", 1))),
         ("/stop", modal(w, h, Modal::Choice, &command("stop", 0))),
+        ("/open", modal(w, h, Modal::Choice, &command("open", 2))),
+        ("/unhide", modal(w, h, Modal::Choice, &command("unhide", 0))),
+        ("/voz", modal(w, h, Modal::Choice, &command("voz", 0))),
+        ("/computer", modal(w, h, Modal::Choice, &command("computer", 0))),
+        ("/computer motor", modal(w, h, Modal::Choice, &command("computer motor", 0))),
+        ("/mission", modal(w, h, Modal::Choice, &command("mission", 0))),
         ("/merge", modal(w, h, Modal::Choice, &command("merge", 0))),
         ("/budget", modal(w, h, Modal::Choice, &command("budget", 1))),
         ("lanzar · Claude Code", modal(w, h, Modal::Provider, &launching(0, 0))),
@@ -222,6 +236,8 @@ fn write_the_selectors_page() {
         ("menciones @", typed(w, h, "@", 0)),
         ("80×24 · /model · proveedores", modal(80, 24, Modal::Provider, &engines())),
         ("80×24 · /model · modelos", modal(80, 24, Modal::Provider, &models("claude", "claude-opus-5-5", None))),
+        ("80×24 · /open", modal(80, 24, Modal::Choice, &command("open", 2))),
+        ("80×24 · /unhide", modal(80, 24, Modal::Choice, &command("unhide", 0))),
         ("80×24 · /resume", modal(80, 24, Modal::Choice, &command("resume", 1))),
         ("80×24 · lanzar", modal(80, 24, Modal::Provider, &launching(0, 0))),
         ("80×24 · lanzar · perfil", modal(80, 24, Modal::Provider, &launching(1, 0))),

@@ -9,11 +9,12 @@
 //! bare form, so nothing the bare command did is lost.
 //!
 //! Only commands whose values can be listed have a selector (`SELECTORS`); free-text commands (`/rename`, `/send`'s
-//! message, `/memory`'s query) keep the plain input, and so does `/login`, whose one value its usage already names. What the lists need from the running program (the agents of the
-//! radar, the missions, the roots, the MCP servers…) is handed in as `Data`, read by the loop when the selector opens:
-//! nothing here reads a disk or a store.
+//! message, `/memory`'s query) keep the plain input. What the lists need from the running program (the agents of the
+//! radar and the hidden ones, the missions, the roots, the MCP servers…) is handed in as `Data`, read by the loop when
+//! the selector opens: nothing here reads a disk or a store. With nothing to choose, `nothing` says why and what to do.
 
-use super::super::theme;
+use super::super::{mention, theme};
+use crate::assistant::actions::launch;
 use crate::assistant::registry;
 
 /// What Enter does with a row.
@@ -38,6 +39,8 @@ pub(crate) struct Choice {
     pub(crate) about: String,
     /// A second fact, in a column of its own.
     pub(crate) more: String,
+    /// The short reference it is typed with, when the label is not it: the last column, the first a narrow list drops.
+    pub(crate) code: String,
     /// What Enter does with it, when every row would say the same: told once, under the list.
     pub(crate) note: String,
     /// The value in use.
@@ -64,7 +67,7 @@ impl Then {
 
 impl Choice {
     fn new(line: impl Into<String>, label: impl Into<String>, about: impl Into<String>, then: Then) -> Self {
-        Self { line: line.into(), label: label.into(), about: about.into(), more: String::new(), note: String::new(), current: false, brand: String::new(), path: false, state: false, then }
+        Self { line: line.into(), label: label.into(), about: about.into(), more: String::new(), code: String::new(), note: String::new(), current: false, brand: String::new(), path: false, state: false, then }
     }
 
     fn run(line: impl Into<String>, label: impl Into<String>, about: impl Into<String>) -> Self {
@@ -94,11 +97,122 @@ impl Choice {
     /// Its row as plain words: its label and what is said of it, the value in use and its mark after them.
     #[cfg(test)]
     pub(crate) fn said(&self) -> String {
-        let words = [&self.label, &self.about, &self.more].into_iter().filter(|text| !text.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
+        let words = [&self.label, &self.about, &self.more, &self.code].into_iter().filter(|text| !text.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
         let current = if self.current { " (actual)" } else { "" };
         let gap = if self.then.mark().is_empty() { "" } else { " " };
         format!("{words}{current}{gap}{}", self.then.mark())
     }
+}
+
+/// An agent as every agent command lists it: the one the user sees on the radar, or one they hid.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AgentRow {
+    /// The word the commands take: `t-1a2b`, or the session id of a hidden agent without a terminal.
+    pub(crate) word: String,
+    /// Its program (`codex`, `gentle-shell`…); empty when nothing says it.
+    pub(crate) program: String,
+    /// The name this computer gave it (`/alias`); empty for none.
+    pub(crate) name: String,
+    /// The last folder of its project.
+    pub(crate) project: String,
+    /// The title of its terminal.
+    pub(crate) title: String,
+    /// What it is doing, in the words of the radar.
+    pub(crate) state: String,
+    /// Its terminal still runs.
+    pub(crate) alive: bool,
+    /// It waits for a permission.
+    pub(crate) waiting: bool,
+    /// The user hid it from the radar.
+    pub(crate) hidden: bool,
+    /// The user deleted it (`/unhide` alone lists it).
+    pub(crate) deleted: bool,
+    /// The host has a terminal of it.
+    pub(crate) hosted: bool,
+}
+
+impl AgentRow {
+    /// How the user knows it: the name they gave it, else its program.
+    fn label(&self) -> String {
+        match (self.name.as_str(), self.program.as_str()) {
+            ("", "") => "Agente sin datos".to_owned(),
+            ("", program) => launch::label(program).to_owned(),
+            (name, _) => name.to_owned(),
+        }
+    }
+
+    /// Where it works, and the title of its terminal when it says something else.
+    fn about(&self) -> String {
+        let said = [&self.program, &self.name, &self.project];
+        let title = Some(super::clip(&self.title, 32)).filter(|t| !t.is_empty() && !said.iter().any(|s| s.eq_ignore_ascii_case(&self.title)) && *t != launch::label(&self.program));
+        [Some(self.project.clone()).filter(|p| !p.is_empty()), title].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    }
+
+    fn choice(&self, verb: &str, then: Then, note: &str) -> Choice {
+        Choice {
+            more: self.state.clone(), code: super::clip(&self.word, 12),
+            ..Choice::new(format!("{verb} {}", self.word), self.label(), self.about(), then).note(note).brand(self.program.clone())
+        }
+    }
+}
+
+/// The agents a command can act on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Who {
+    /// The ones on the radar.
+    Shown,
+    /// Those and the hidden ones the host still has.
+    All,
+    /// Of all, the ones that run.
+    Running,
+    /// Of all, the ones that ended.
+    Ended,
+}
+
+/// The commands that act on an agent, and on which.
+const AGENTS: [(&str, Who); 12] = [
+    ("tail", Who::All), ("send", Who::Running), ("stop", Who::Running), ("open", Who::All), ("approve", Who::Running), ("deny", Who::Running),
+    ("interrupt", Who::Running), ("restart", Who::All), ("forget", Who::Ended), ("hide", Who::Shown), ("alias", Who::Shown), ("watch", Who::Shown),
+];
+
+/// The commands that act on a mission and list nothing else.
+const MISSIONS: [&str; 7] = ["diff", "merge", "resolve", "discard", "deliver", "stop-integrator", "integrator-prompt"];
+
+/// Whether `command` lists the agents (`Data::agents`).
+pub(crate) fn takes_agent(command: &str) -> bool {
+    AGENTS.iter().any(|(name, _)| *name == command)
+}
+
+/// The agents `command` lists: the visible ones first, then the ones that run, each group as it came. For a permission,
+/// the ones that wait for it go before.
+fn agents_for<'a>(command: &str, data: &'a Data) -> Vec<&'a AgentRow> {
+    let who = AGENTS.iter().find(|(name, _)| *name == command).map_or(Who::All, |(_, who)| *who);
+    let mut rows: Vec<&AgentRow> = data.agents.iter().filter(|a| match who {
+        Who::Shown => !a.hidden,
+        Who::All => true,
+        Who::Running => a.alive,
+        Who::Ended => !a.alive,
+    }).collect();
+    let asks = matches!(command, "approve" | "deny");
+    rows.sort_by_key(|a| (asks && !a.waiting, a.hidden, !a.alive));
+    rows
+}
+
+/// Why the selector of `command` has nothing to list, and what to do about it. `None` when the bare command says it better.
+pub(crate) fn nothing(command: &str, data: &Data) -> Option<String> {
+    let hidden = if data.hidden.iter().any(|a| !a.deleted) { " /unhide muestra los que ocultaste." } else { "" };
+    if let Some((_, who)) = AGENTS.iter().find(|(name, _)| *name == command) {
+        return Some(match who {
+            Who::Ended => "No hay agentes terminados que olvidar; uno activo se detiene antes con /stop.".to_owned(),
+            Who::Running => format!("No hay agentes activos. /new inicia uno.{hidden}"),
+            Who::Shown => format!("No hay agentes en el radar. /new inicia uno.{hidden}"),
+            Who::All => format!("No hay agentes abiertos. /new inicia uno.{hidden}"),
+        });
+    }
+    if MISSIONS.contains(&command) {
+        return Some("No hay misiones. /mission despacha una.".to_owned());
+    }
+    (command == "unhide").then(|| "No hay ningún agente oculto. d en el radar o /hide oculta uno.".to_owned())
 }
 
 /// A saved conversation as `/resume` lists it.
@@ -139,10 +253,20 @@ pub(crate) struct Data {
     pub(crate) plan: Option<bool>,
     /// Who can read images for a model that does not see them (`/vision`).
     pub(crate) vision: Vec<crate::assistant::image_reader::Offer>,
-    /// The agents of the radar: the word the agent commands take and what the row says of it.
-    pub(crate) agents: Vec<(String, String)>,
-    /// The agents hidden from the radar (`/unhide`).
-    pub(crate) hidden: Vec<String>,
+    /// The agents of the radar, and the hidden ones the host still has a terminal of.
+    pub(crate) agents: Vec<AgentRow>,
+    /// Every agent the user hid or deleted (`/unhide`).
+    pub(crate) hidden: Vec<AgentRow>,
+    /// The comparisons of two missions: the id `/compare` takes, the task and the two models.
+    pub(crate) comparisons: Vec<(String, String, String)>,
+    /// The messages of this conversation, oldest first: who wrote each one and how it starts (`/fork`).
+    pub(crate) messages: Vec<(String, String)>,
+    /// Whether the memory is summed up by a model (`None` without a chat).
+    pub(crate) synthesis: Option<bool>,
+    /// The mode of the voice, whether it is muted and whether it goes on listening after each reply.
+    pub(crate) voice: Option<(crate::voice::Mode, bool, bool)>,
+    /// The model chosen to look at the screen (`/computer motor`); `None` for the automatic one.
+    pub(crate) motor: Option<String>,
     /// The missions: the word the mission commands take and what the row says of it.
     pub(crate) missions: Vec<(String, String)>,
     /// The work roots (`/roots remove`).
@@ -169,12 +293,14 @@ pub(crate) struct Data {
 pub(crate) const SELECTORS: &[&str] = &[
     "theme", "key", "roots", "cuotas", "mcp", "budget", "autonomy", "edits", "interfaz", "planet", "watch", "worktrees", "project", "profile", "resume", "prompt", "folders", "new", "tail", "send", "stop",
     "open", "approve", "deny", "interrupt", "restart", "forget", "hide", "unhide", "alias", "diff", "merge", "resolve",
-    "discard", "deliver", "stop-integrator", "integrator-prompt", "vision",
+    "discard", "deliver", "stop-integrator", "integrator-prompt", "vision", "login", "mission", "compare", "tree", "fork",
+    "synthesis", "voz", "computer",
 ];
 
 /// Commands whose bare form already does something (`/plan` switches plan mode, `/live` opens or closes its view,
-/// `/copy` copies the last reply): alone they keep doing it, and only the preview lists their values.
-pub(crate) const PREVIEW_ONLY: &[&str] = &["plan", "live", "copy"];
+/// `/copy` copies the last reply, `/benchmarks` compares the models): alone they keep doing it, and only the preview
+/// lists their values.
+pub(crate) const PREVIEW_ONLY: &[&str] = &["plan", "live", "copy", "benchmarks"];
 
 /// Whether `word` alone opens a selector.
 pub(crate) fn has_selector(word: &str) -> bool {
@@ -209,7 +335,7 @@ pub(crate) fn key_engines() -> Vec<(&'static str, &'static str, &'static str)> {
 
 /// The choices of `line` (a bare command, or a command and the words a `Then::Next` row added), or `None` when the
 /// command has no selector or the line is past what can be listed. An empty list means there is nothing to choose now
-/// (no agents, no missions): the loop then answers as the bare command always did.
+/// (no agents, no missions): the loop then says why (`nothing`) or answers as the bare command always did.
 pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
     let mut words = line.split_whitespace();
     let command = words.next()?.to_lowercase();
@@ -218,7 +344,7 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
         return None;
     }
     let agents = |verb: &str, then: Then, note: &str| -> Vec<Choice> {
-        data.agents.iter().map(|(word, said)| Choice::new(format!("{verb} {word}"), word.clone(), said.clone(), then).note(note)).collect()
+        agents_for(verb, data).into_iter().map(|agent| agent.choice(verb, then, note)).collect()
     };
     let missions = |verb: &str| -> Vec<Choice> {
         data.missions.iter().map(|(word, said)| Choice::run(format!("{verb} {word}"), word.clone(), said.clone())).collect()
@@ -319,7 +445,15 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
         ("tail", []) => agents("tail", Then::Run, "Muestra sus últimas líneas"),
         ("send", []) => agents("send", Then::Type, "Escribe el mensaje"),
         ("stop", []) => agents("stop", Then::Run, "Lo detiene (pide confirmación)"),
-        ("open", []) => agents("open", Then::Run, "Abre su terminal"),
+        ("open", []) => {
+            let mut list: Vec<Choice> = agents_for("open", data).into_iter()
+                .map(|a| a.choice("open", Then::Run, if a.hidden { "Lo devuelve al radar y abre su terminal" } else { "Abre su terminal" })).collect();
+            // One without a terminal cannot be opened, only shown again.
+            if data.hidden.iter().any(|a| !a.hosted && !a.deleted) {
+                list.push(Choice::new("unhide", "más ocultos", "", Then::Next).note("No tienen terminal que abrir: solo vuelven al radar"));
+            }
+            list
+        }
         ("approve", []) => agents("approve", Then::Run, "Aprueba su permiso (pide confirmación)"),
         ("deny", []) => agents("deny", Then::Run, "Rechaza su permiso (pide confirmación)"),
         ("interrupt", []) => agents("interrupt", Then::Run, "Lo interrumpe (pide confirmación)"),
@@ -327,7 +461,8 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
         ("forget", []) => agents("forget", Then::Run, "Lo olvida (pide confirmación)"),
         ("hide", []) => agents("hide", Then::Run, "Lo quita del radar"),
         ("alias", []) => agents("alias", Then::Type, "Escribe su nombre (vacío lo quita)"),
-        ("unhide", []) => data.hidden.iter().map(|name| Choice::run(format!("unhide {name}"), name.clone(), "").note("Vuelve a mostrarlo")).collect(),
+        ("unhide", []) => data.hidden.iter()
+            .map(|a| a.choice("unhide", Then::Run, if a.deleted { "Vuelve a mostrarlo; lo que se borró no se recupera" } else { "Vuelve a mostrarlo" })).collect(),
         ("watch", []) => {
             let mut list = vec![Choice::run("watch", "lista", "los agentes que vigilas")];
             if !data.watched.is_empty() {
@@ -368,14 +503,86 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
         ("folders", ["forget"]) => data.folders.iter().map(|f| Choice::folder(format!("folders forget {f}"), f, "La revoca")).collect(),
         ("worktrees", []) => {
             let mut list = vec![Choice::run("worktrees", "todos", "worktrees de las misiones")];
-            list.extend(data.projects.iter().map(|p| Choice::folder(format!("worktrees {p}"), p, "Worktrees de este repositorio")));
+            list.extend(data.projects.iter().map(|p| Choice::folder(format!("worktrees {}", mention::quote(p)), p, "Worktrees de este repositorio")));
             list
         }
         ("project", []) => {
             let mut list = vec![Choice::run("project", "seleccionado", "la ficha del proyecto seleccionado en el radar")];
-            list.extend(data.projects.iter().map(|p| Choice::folder(format!("project {p}"), p, "Su ficha")));
+            list.extend(data.projects.iter().map(|p| Choice::folder(format!("project {}", mention::quote(p)), p, "Su ficha")));
             list
         }
+        ("login", []) => vec![Choice::run("login openai", "OpenAI", "inicia sesión con tu cuenta (Codex)").brand("openai")],
+        ("mission", []) => {
+            let mut list: Vec<Choice> = data.projects.iter()
+                .map(|p| Choice { then: Then::Type, ..Choice::folder(format!("mission {}", mention::quote(p)), p, "Escribe la tarea (pide confirmación)") }).collect();
+            list.push(Choice::new("mission", "otra carpeta", "escribe su ruta y la tarea", Then::Type));
+            list
+        }
+        ("compare", []) => {
+            let mut list: Vec<Choice> = data.comparisons.iter()
+                .map(|(id, task, models)| Choice { more: models.clone(), ..Choice::run(format!("compare {id}"), task.clone(), "").note("Muestra las dos respuestas") }).collect();
+            list.push(Choice::new("compare", "nueva", "escribe <repo> <modelo A> <modelo B> <tarea>", Then::Type));
+            list
+        }
+        ("tree", []) => {
+            let mut list = vec![Choice::run("tree", "esta conversación", "sus ramas y de dónde sale")];
+            list.extend(data.conversations.iter().filter(|c| !c.current).map(|c| Choice::run(format!("tree {}", c.id), c.title.clone(), ago(c.idle_ms)).note("Muestra sus ramas")));
+            list
+        }
+        // The newest first: the numbers are the ones `/fork` takes.
+        ("fork", []) => data.messages.iter().enumerate().rev().map(|(at, (who, text))| Choice {
+            code: format!("n.º {}", at + 1),
+            ..Choice::run(format!("fork {}", at + 1), super::clip(text, 60), if who == "user" { "tú" } else { "AETHER" }).note("Abre una rama nueva hasta este mensaje")
+        }).collect(),
+        ("synthesis", []) => {
+            let mut list = vec![Choice::run("synthesis", "estado", "cuándo se usa y qué gasta")];
+            list.extend(on_off("synthesis", data.synthesis, "resume la memoria con IA (gasta cuota)"));
+            list
+        }
+        ("voz", []) => {
+            let (mode, muted, talks) = data.voice.map_or((None, false, false), |(mode, muted, talks)| (Some(mode), muted, talks));
+            let mut list = vec![Choice::run("voz", "estado", "el modo y lo que falta")];
+            list.extend([("economico", "la voz de Windows"), ("avanzado", "Whisper y Piper, en este PC"), ("nube", "Gemini: tu audio sale de este PC"), ("off", "apaga la voz")]
+                .into_iter().map(|(word, about)| Choice::run(format!("voz {word}"), word, about).current(mode.is_some() && mode == crate::voice::Mode::parse(word))));
+            list.extend([
+                Choice::run("voz silencio", "silencio", if muted { "en silencio: devuelve el sonido" } else { "calla las respuestas" }),
+                Choice::new("voz conversar", "conversar", if talks { "encendido: te escucha tras cada respuesta" } else { "apagado: escucharte tras cada respuesta" }, Then::Next),
+                Choice::new("voz activacion", "activacion", "empezar a escuchar al llamarlo", Then::Next),
+                Choice::run("voz detener", "detener", "corta lo que está diciendo"),
+                Choice::run("voz probar", "probar", "dice una frase de prueba"),
+            ]);
+            list
+        }
+        ("voz", [verb @ ("conversar" | "activacion")]) => {
+            let on = data.voice.map(|(_, _, talks)| talks).filter(|_| *verb == "conversar");
+            vec![Choice::run(format!("voz {verb} si"), "si", "lo enciende").current(on == Some(true)), Choice::run(format!("voz {verb} no"), "no", "lo apaga").current(on == Some(false))]
+        }
+        ("computer", []) => vec![
+            Choice::run("computer", "estado", "si está usando el computador y con qué modelo"),
+            Choice::new("computer", "pedir", "escribe lo que quieres que haga", Then::Type),
+            Choice::run("computer on", "on", "le deja usarlo un rato (pide confirmación)"),
+            Choice::run("computer off", "off", "lo cierra"),
+            Choice::run("computer pausa", "pausa", "lo deja quieto"),
+            Choice::run("computer sigue", "sigue", "continúa donde estaba"),
+            Choice::run("computer para", "para", "detiene la tarea"),
+            Choice::new("computer motor", "motor", "el modelo que mira la pantalla", Then::Next),
+            Choice::new("computer connect", "connect", "le da el control a otro agente", Then::Next),
+            Choice::new("computer window", "window", "una sola ventana, confirmando cada acción", Then::Type),
+        ],
+        ("computer", ["motor"]) => {
+            let mut list = vec![Choice::run("computer motor auto", "auto", "el primero que esté listo").current(data.motor.as_deref().is_none_or(|m| m == "auto"))];
+            list.extend(crate::aether::pilot::motors().map(|(alias, engine, model, about)| Choice {
+                more: model.to_owned(), ..Choice::run(format!("computer motor {alias}"), alias, about).brand(engine)
+                    .current(data.motor.as_deref().is_some_and(|m| m == alias || m.split_once('/') == Some((engine, model))))
+            }));
+            list
+        }
+        ("computer", ["connect"]) => ["claude", "codex", "opencode", "agy"].into_iter()
+            .map(|p| Choice::run(format!("computer connect {p}"), launch::label(p), "").brand(p).note("Le da las herramientas del escritorio")).collect(),
+        ("benchmarks", []) => [("modelos", "compara los modelos"), ("agentes", "compara los agentes"), ("proveedores", "compara los proveedores")].into_iter().chain(WINDOWS)
+            .map(|(word, about)| Choice::run(format!("benchmarks {word}"), word, about)).collect(),
+        ("benchmarks", [view @ ("modelos" | "agentes" | "proveedores")]) => WINDOWS.into_iter()
+            .map(|(word, about)| Choice::run(format!("benchmarks {view} {word}"), word, about)).collect(),
         ("live", []) => LIVE.iter().map(|(word, about, then)| Choice::new(format!("live {word}").trim().to_owned(), *word, *about, *then)).collect(),
         ("autonomy", []) => vec![
             Choice::run("autonomy", "estado", "la autonomía y sus límites"),
@@ -393,6 +600,9 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
     };
     Some(list)
 }
+
+/// How far back `/benchmarks` looks.
+const WINDOWS: [(&str, &str); 4] = [("24h", "el último día"), ("7d", "la última semana"), ("30d", "el último mes"), ("todo", "todo lo medido")];
 
 /// The scopes `/budget set|clear` takes.
 const BUDGET_SCOPES: [(&str, &str); 4] = [("global", "todo el gasto"), ("project", "el proyecto seleccionado"), ("mission", "por misión"), ("mission-tokens", "tokens por misión")];

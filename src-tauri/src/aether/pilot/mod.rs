@@ -8,6 +8,7 @@
 //! The supervised window of `computer` is another thing and stays as it is: there every action is confirmed.
 mod intent;
 mod motor;
+pub(crate) use motor::motors;
 mod plan;
 mod session;
 #[cfg(windows)]

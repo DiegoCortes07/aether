@@ -325,6 +325,9 @@ pub(super) struct HostObservation {
     /// The newest listing that answered, numbered (`/watch` compares watched terminals on each new one; the loop
     /// keeps draining `rx` for the radar).
     latest: Arc<Mutex<Option<(u64, Vec<SessionInfo>)>>>,
+    /// Every terminal of the newest listing that answered, the ones the user hid included and never an integrator's:
+    /// what the command selectors offer to show again.
+    all: Arc<Mutex<Vec<SessionInfo>>>,
 }
 
 /// One observation in numbers (S12 `/status`): whether the host was up (`None`: this link cannot tell) and the
@@ -344,14 +347,14 @@ impl HostObservation {
         let record = seen.clone();
         let latest = Arc::new(Mutex::new(None));
         let keep = latest.clone();
+        let all = Arc::new(Mutex::new(Vec::new()));
+        let whole = all.clone();
         std::thread::spawn(move || loop {
             let at = std::time::Instant::now();
             let snapshot = terminals.list().map(|mut list| {
-                let ids = hidden.ids();
-                list.retain(|s| !hidden.internal_terminal(s) && !ids.contains(&s.id) && !ids.contains(&format!("t-{}", s.id))
-                    && !s.linked_session_id.as_ref().is_some_and(|id| ids.contains(id))
-                    && !s.agents.iter().rev().find(|a| a.running()).or_else(|| s.agents.last())
-                        .and_then(|a| a.session_id.as_ref()).is_some_and(|id| ids.contains(id)));
+                list.retain(|s| !hidden.internal_terminal(s));
+                whole.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&list);
+                list.retain(|s| !hidden.flags_terminal(s));
                 list
             }).map_err(|_| ());
             let counted = match &snapshot {
@@ -373,7 +376,7 @@ impl HostObservation {
                 _ => break,
             }
         });
-        Self { rx, stop, seen, latest }
+        Self { rx, stop, seen, latest, all }
     }
 
     pub(super) fn take(&self) -> Option<(std::time::Instant, Result<Vec<SessionInfo>, ()>)> { self.rx.try_iter().last() }
@@ -386,6 +389,9 @@ impl HostObservation {
         let kept = self.latest.lock().unwrap_or_else(|e| e.into_inner());
         kept.as_ref().filter(|(seq, _)| after.is_none_or(|a| *seq > a)).cloned()
     }
+
+    /// The newest observed terminals, the ones the user hid included (`all`). Asks nothing.
+    pub(super) fn every_session(&self) -> Vec<SessionInfo> { self.all.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
     /// The newest observed session list without asking the host (`Vec::new()` before the first observation).
     pub(super) fn latest_sessions(&self) -> Vec<SessionInfo> {

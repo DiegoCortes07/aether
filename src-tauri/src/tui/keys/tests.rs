@@ -954,7 +954,7 @@ fn no_match_and_no_slash_mean_no_popup() {
 
 #[test]
 fn a_complete_word_shows_its_usage_as_one_row_or_nothing_for_a_word_that_is_no_command() {
-    for (line, usage) in [("/provider ", "/provider <motor>"), ("/PROVIDER au", "/provider <motor>"), ("/key deepseek", "/key deepseek|anthropic|openai|opencode-go"), ("/login ", "/login openai"), ("/model ", "/model <nombre>"), ("/model x", "/model <nombre>")] {
+    for (line, usage) in [("/provider ", "/provider <motor>"), ("/PROVIDER au", "/provider <motor>"), ("/key deepseek", "/key deepseek|anthropic|openai|opencode-go"), ("/login openai", "/login openai"), ("/model ", "/model <nombre>"), ("/model x", "/model <nombre>")] {
         match slashing(line).preview() {
             Some(Preview::Usage(c)) => assert_eq!(c.usage, usage, "{line:?}"),
             other => panic!("{line:?}: {other:?}"),
@@ -1204,7 +1204,7 @@ fn a_bare_slash_then_arrows_then_enter_completes_the_chosen_one_and_does_not_swa
     let mut s = slashing("/");
     assert_eq!(press_all(&mut s, &[K::Down, K::Down, K::Enter]), Action::Redraw);
     assert_eq!(s.input, "/login ");
-    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "login"));
+    assert!(matches!(s.preview(), Some(Preview::Arguments { command, .. }) if command.name == "login"), "what it takes");
     let mut s = slashing("/");
     assert_eq!(s.handle(key(K::Enter)), Action::Redraw, "the first suggestion");
     assert_eq!(s.input, "/provider ");

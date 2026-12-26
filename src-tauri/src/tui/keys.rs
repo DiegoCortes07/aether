@@ -1233,7 +1233,7 @@ impl State {
             if !typed.ends_with(char::is_whitespace) && !names.iter().any(|name| name.eq_ignore_ascii_case(typed)) {
                 let prefix = typed.to_lowercase();
                 let items: Vec<commands::Value> = names.iter().filter(|name| name.to_lowercase().starts_with(&prefix))
-                    .map(|name| commands::Value { insert: (*name).to_owned(), about: command.about.to_owned() }).collect();
+                    .map(|name| commands::Value { insert: (*name).to_owned(), about: command.about.to_owned(), ..Default::default() }).collect();
                 if !items.is_empty() {
                     return Some(Preview::Arguments { command, cursor: self.choice.min(items.len() - 1), items, start });
                 }
@@ -1254,6 +1254,12 @@ impl State {
     /// Whether a command line is being typed, so the loop reads the user's own commands for its preview then.
     pub(crate) fn wants_own_commands(&self) -> bool {
         self.focus == Focus::Input && (self.command_mode || self.input.starts_with('/'))
+    }
+
+    /// The command whose argument is being typed, in lower case; `None` while its own word is.
+    pub(crate) fn argument_of(&self) -> Option<String> {
+        let line = self.input.strip_prefix('/').unwrap_or(&self.input);
+        line.find(char::is_whitespace).map(|end| line[..end].to_lowercase())
     }
 
     /// The newest line of the run-local history (`/prompt guardar`, terminal-manager S14): the last message the user
@@ -1353,7 +1359,9 @@ impl State {
             // An exact typed value is already complete. Keep the suggestions visible, but do not
             // intercept its submission as another completion (or replace it with a different row).
             let typed = word[start..].trim_end();
-            return items.iter().any(|value| value.insert.eq_ignore_ascii_case(typed));
+            // What only the running program knows never takes the place of what was typed (the start of a name, a
+            // number, nothing at all) unless the user went to a row.
+            return items.iter().any(|value| value.insert.eq_ignore_ascii_case(typed)) || (self.choice == 0 && items[0].live);
         }
         commands::find(word).is_some() || self.own_commands.iter().any(|name| name.eq_ignore_ascii_case(word))
     }
