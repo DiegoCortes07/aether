@@ -100,6 +100,24 @@ pub(crate) fn test_launch_from_the_picker(aether: Arc<Aether>, events: Receiver<
     assert!(choice.contains(model) && choice.contains(task), "{text}");
 }
 
+/// Several launches that start with one choice: with all of them started nothing waits for the user, and no row says so. A
+/// message of the user's is not what ends the wait, because there is none.
+pub(crate) fn test_launches_started_with_one_choice(aether: Arc<Aether>, request: &str, model: &str, names: &[&str]) {
+    let mut panel = Panel::new(aether.clone(), std::sync::mpsc::channel().1);
+    panel.set_console_events(aether.console_events());
+    panel.submit(request);
+    let (mut state, mut picker) = (State::default(), Picker::default());
+    open_the_picker(&mut state, &mut picker, &mut panel, &aether);
+    const WAITS: &str = "Esperando tu elección";
+    assert_eq!(conversation(&panel).matches(WAITS).count(), 1, "{}", conversation(&panel));
+    picker.show(120, 50);
+    let id = picker.launch_id().expect("the picker is open").to_owned();
+    panel.choose_launch(&id, None, model, None, picker.launch_accepts());
+    let text = launched_with_no_question(&mut state, &mut picker, &mut panel, &aether);
+    for name in names { assert!(text.contains(&format!("✦ {name} ")), "no card of {name}: {text}"); }
+    assert!(!text.contains(WAITS), "{text}");
+}
+
 /// What the screen had no room to say is never settled by its Enter, be it a risk (`risky`) or not: the card asks, and
 /// «cambiar modelo» opens the picker again under an id of its own. Chosen with all of it on screen, the agent starts with no
 /// question.

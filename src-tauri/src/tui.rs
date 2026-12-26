@@ -3672,7 +3672,7 @@ where
 #[path = "tui/launch_model/tests.rs"]
 mod launch_model_tests;
 #[cfg(test)]
-pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_gentle_launch_handoff, test_launch_from_a_short_screen, test_launch_from_the_picker, test_launch_handoff, test_launch_picker_outlives_deadline};
+pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_gentle_launch_handoff, test_launch_from_a_short_screen, test_launch_from_the_picker, test_launch_handoff, test_launch_picker_outlives_deadline, test_launches_started_with_one_choice};
 
 fn terminal_keys_allowed(state: &State, attached_focused: bool, global_key: bool) -> bool {
     attached_focused && state.modal.is_none() && !global_key
