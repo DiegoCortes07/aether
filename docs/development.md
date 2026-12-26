@@ -60,7 +60,7 @@ Los módulos internos, procesos y almacenes se describen en [arquitectura](ARCHI
 git diff --check
 ```
 
-En la máquina externa, `npm test` ejecuta el grupo de siete archivos de pruebas de Node definido por el paquete raíz: extensión de perfiles, verificador, comparación, captura de fixtures, navegador de pruebas, lanzador npm y selección de pruebas. No significa «todas las pruebas Rust» ni «cada archivo `*.test.*` del repositorio». Para una comprobación aún más concreta puedes ejecutar, por ejemplo, `node --test scripts/npm-wrapper.test.mjs`.
+En la máquina externa, `npm test` ejecuta el grupo de ocho archivos de pruebas de Node definido por el paquete raíz: [runner de Cloud](cloud-runner.md), extensión de perfiles, verificador, comparación, captura de fixtures, navegador de pruebas, lanzador npm y selección de pruebas. No significa «todas las pruebas Rust» ni «cada archivo `*.test.*` del repositorio». Para una comprobación aún más concreta puedes ejecutar, por ejemplo, `node --test scripts/npm-wrapper.test.mjs`.
 
 En la máquina de validación, elige **una** de las dos entradas de cada fila. No hay que ejecutar ambas. El gestor `aether-worktrees` debe corresponder al esquema de la copia. Si solo tienes el paquete npm, el prefijo equivalente es `aether worktrees`.
 

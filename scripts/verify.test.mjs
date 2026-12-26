@@ -18,7 +18,7 @@ test('quick type-checks both crates and runs the script tests; full runs every t
   assert.deepEqual(full[2], ['cargo', ['test', '--manifest-path', 'crates/aether-desktop/Cargo.toml'], '.']);
   assert.equal(full.length, 4);
   // Quick runs the script tests with node; full runs them through `npm test`, as CI does.
-  assert.deepEqual(quick[2], ['node', ['--test', 'scripts/aether-profile-extension.test.cjs', 'scripts/verify.test.mjs', 'scripts/aether-compare.test.mjs', 'scripts/capture-fixtures.test.mjs', 'scripts/live-browser.test.cjs', 'scripts/npm-wrapper.test.mjs', 'scripts/focused-verification.test.mjs'], '.']);
+  assert.deepEqual(quick[2], ['node', ['--test', '.github/aether-cloud/runner.test.mjs', 'scripts/aether-profile-extension.test.cjs', 'scripts/verify.test.mjs', 'scripts/aether-compare.test.mjs', 'scripts/capture-fixtures.test.mjs', 'scripts/live-browser.test.cjs', 'scripts/npm-wrapper.test.mjs', 'scripts/focused-verification.test.mjs'], '.']);
   assert.deepEqual(full[3][1], ['test']);
   const build = steps('build');
   assert.deepEqual(build, [
