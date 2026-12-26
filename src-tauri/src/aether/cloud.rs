@@ -1,6 +1,7 @@
 //! Opt-in coordination only. Neither loading a profile nor opening the dashboard authorizes work.
 mod profile;
 mod state;
+mod delivery;
 pub(crate) use profile::{LocalPolicy, Profile};
 pub(crate) use state::{Approval, Batch, Delivery, PlatformResult, Project, Remote, Stage};
 

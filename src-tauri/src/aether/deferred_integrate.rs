@@ -294,6 +294,18 @@ pub(super) fn folder_key(path: &Path) -> String {
 }
 
 impl Aether {
+    /// The cloud queue uses the same terminal evidence as immediate integrations, without
+    /// constructing a local integration plan or choosing a default base for the project.
+    pub(super) fn cloud_idle(&self, branches: &[Expected], missions: &[Mission]) -> Result<(), String> {
+        let sight = self.sight();
+        for branch in branches {
+            if awaiting::busy(branch, missions, sight.as_ref()) || !awaiting::settled(branch) {
+                return Err(format!("Waiting for {} to be idle and fully committed.", branch.branch));
+            }
+        }
+        Ok(())
+    }
+
     /// Immediate integrations use the same evidence of activity as scheduled ones. A branch
     /// name alone isn't a mission identity: different projects often have the same names.
     pub(super) fn busy_agent_branches(&self, plan: &integrate::Plan) -> Vec<String> {
@@ -925,6 +937,7 @@ impl Aether {
             std::thread::sleep(pause);
             let Some(me) = me.upgrade() else { return };
             me.integrations_tick();
+            crate::tool_time::bounded(Duration::from_secs(6), &lookout_stop, || me.cloud_waiting_tick());
             // Do not let a slow worktree consume the next integration check.
             crate::tool_time::bounded(Duration::from_secs(6), &lookout_stop, || {
                 followups.check(&me, crate::collector::now_ms());
@@ -1154,7 +1167,7 @@ impl Aether {
         ToolOutcome::Result(msg)
     }
 
-    fn say_deferred(&self, text: String) {
+    pub(super) fn say_deferred(&self, text: String) {
         let conversation = self.conversation_key();
         if let Some(mem) = self.assistant.memory() {
             let _ = record_turn(&mem, conversation.as_ref(), "aether", &text, crate::collector::now_ms());
