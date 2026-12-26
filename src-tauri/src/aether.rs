@@ -3669,7 +3669,7 @@ impl Aether {
         let prepared = match local {
             Some(request) => {
                 self.clear_offered_options();
-                match self.direct_sources(request, user, &turn_target.target, &mut sources) {
+                match self.direct_sources(request, user, &turn_target, &mut sources) {
                     Ok(prepared) => Some(prepared),
                     Err(reason) => return Ok(finish(&reason)),
                 }

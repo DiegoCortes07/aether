@@ -125,6 +125,55 @@ fn a_game_title_does_not_have_to_name_its_folder_or_move_the_thread() {
 }
 
 #[test]
+fn a_file_request_by_product_title_does_not_use_the_held_projects_file() {
+    let t = Topic::new();
+    let game = t.parent.join("cloud9-event-game");
+    std::fs::create_dir_all(&game).unwrap();
+    std::fs::write(game.join("README.md"), "# Same Call\nGAME_README\n").unwrap();
+    std::fs::write(t.r.folder.join("README.md"), "# Aether\nWRONG_HELD_README\n").unwrap();
+    save_root(&t.r, &game);
+
+    let (answer, p) = t.turn("Resume README.md de Same Call", vec![
+        u2_range(&t.r.folder, "README.md", 1.into(), 10.into()),
+    ]);
+    assert!(p[0].contains("GAME_README"), "{answer}");
+    assert!(!p.iter().any(|page| page.contains("WRONG_HELD_README")));
+    assert!(p[1].contains("refused"), "only the matching project's README may be paged");
+    assert!(answer.contains("cloud9-event-game"), "{answer}");
+    assert!(offered(&t.r).is_empty());
+    assert_eq!(t.kept(), "Aether");
+    let (_, next) = t.turn("Resume README.md de este proyecto", vec![]);
+    assert!(next[0].contains("WRONG_HELD_README") && !next[0].contains("GAME_README"));
+    u1_passive(&t.r);
+}
+
+#[test]
+fn a_cached_title_can_prioritize_a_project_but_cannot_authorize_a_stale_match() {
+    let t = Topic::new();
+    let game = t.parent.join("cloud9-event-game");
+    std::fs::create_dir_all(&game).unwrap();
+    std::fs::write(game.join("README.md"), "# Same Call\nTITLE_PROBE_ONLY\n").unwrap();
+    std::fs::write(game.join("notes.md"), "GAME_NOTES\n").unwrap();
+    save_root(&t.r, &game);
+    assert_eq!(evidence(&t.r, "project_card", serde_json::json!({"path":game}))["state"], "available");
+    for i in 0..10 {
+        let extra = t.parent.join(format!("00-extra-{i}"));
+        std::fs::create_dir_all(&extra).unwrap();
+        save_root(&t.r, &extra);
+    }
+    let (answer, p) = t.turn("Resume `notes.md` del proyecto Same Call", vec![
+        u2_range(&game, "README.md", 1.into(), 10.into()),
+    ]);
+    assert!(p[0].contains("GAME_NOTES") && !p[0].contains("FOUND_ME"), "{answer}");
+    assert!(p[1].contains("refused") && !p.iter().any(|page| page.contains("TITLE_PROBE_ONLY")));
+    std::fs::write(game.join("README.md"), "# Another Game\n").unwrap();
+    let (missing, p) = t.turn("Resume notes.md de Same Call", vec![]);
+    assert!(p.is_empty() && missing.contains("título"), "{missing}");
+    assert_eq!(t.kept(), "Aether");
+    u1_passive(&t.r);
+}
+
+#[test]
 fn conflicting_actors_do_not_hide_the_held_project_outside_their_worktrees() {
     let (r, _w) = u3_rig();
     let tree = ScratchTree::new();

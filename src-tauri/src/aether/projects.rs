@@ -10,12 +10,26 @@ pub(super) struct State { busy: AtomicBool, cache: Mutex<VecDeque<Entry>> }
 struct Entry { path: PathBuf, head: String, stamps: Vec<Option<(u64,SystemTime)>>, card: project_card::ProjectCard }
 
 /// Folder names, titles and spoken clues use different separators (e.g. "same-call" vs "Same Call").
-fn clue(text: &str) -> String {
+pub(super) fn clue(text: &str) -> String {
     super::investigation_intent::fold(text).split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 impl State {
+    pub(super) fn title_hints(&self, query: &str) -> BTreeSet<String> {
+        let mut titles = BTreeSet::new();
+        if query.is_empty() { return titles; }
+        if let Ok(cache) = self.cache.lock() {
+            for entry in cache.iter() {
+                let Some(heading) = project_card::readme_title(&entry.card.readme) else { continue };
+                if clue(heading).contains(query) {
+                    titles.insert(crate::assistant::norm(&super::strip_verbatim(entry.path.clone()).to_string_lossy()));
+                }
+            }
+        }
+        titles
+    }
+
     /// Filter the existing inventory *before* either output limit. A previously seen README heading is only
     /// a hint: it can neither add a path to the inventory nor authorize a read. Never open files to list projects.
     fn inventory(&self, known: &[String], args: &Value) -> Value {
@@ -31,17 +45,7 @@ impl State {
             }
             _ => return missing("refused"),
         };
-        let mut titles = BTreeSet::new();
-        if !query.is_empty() {
-            if let Ok(cache) = self.cache.lock() {
-                for entry in cache.iter() {
-                    let Some(heading) = entry.card.readme.lines().next().and_then(|s| s.strip_prefix('#')) else { continue };
-                    if clue(heading).contains(&query) {
-                        titles.insert(crate::assistant::norm(&super::strip_verbatim(entry.path.clone()).to_string_lossy()));
-                    }
-                }
-            }
-        }
+        let titles = self.title_hints(&query);
         let mut matches = known.iter().filter(|path| query.is_empty()
             || clue(&crate::assistant::redact(crate::assistant::base_name(path))).contains(&query)
             || titles.contains(&crate::assistant::norm(path)));

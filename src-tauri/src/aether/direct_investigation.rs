@@ -1,8 +1,8 @@
 //! Guarded sources for an explicit local question. Both transports use the normal model turn.
-use super::{prefetch, response, Aether, Call, CodeTarget, ToolOutcome};
-use super::investigation_intent::{fold, Request};
+use super::{prefetch, project_card, projects, response, Aether, Call, CodeTarget, ToolOutcome, TurnTarget, Via};
+use super::investigation_intent::{file_project, fold, Request};
 use serde_json::{json, Value};
-use std::{path::Path, sync::atomic::Ordering};
+use std::{path::{Path, PathBuf}, sync::atomic::Ordering};
 
 const PAGE_BYTES: usize = 4_000;
 const MAX_SOURCES: usize = 3;
@@ -66,15 +66,57 @@ impl Aether {
         serde_json::from_str(&text).ok()
     }
 
+    /// A natural title can differ entirely from the folder. Resolve it before preparing the scoped
+    /// source; do not send unrelated READMEs to the model or turn a title into a new thread destination.
+    fn titled_projects(
+        &self, request: &Request, user: &str, turn: &TurnTarget, sources: &mut response::Sources,
+    ) -> Result<Option<Vec<PathBuf>>, String> {
+        let Request::File { path, .. } = request else { return Ok(None) };
+        if !matches!(&turn.target, CodeTarget::Resolved { via: Via::Thread | Via::Unique, .. }
+            | CodeTarget::Ambiguous { reason: "missing_target", .. })
+            || !relative_path(Path::new(&path.replace('\\', "/"))) {
+            return Ok(None);
+        }
+        let Some(subject) = file_project(user, path) else { return Ok(None) };
+        let query = projects::clue(&subject);
+        // Cache hits only affect order. Use the current guarded inventory and recheck the title
+        // through the same ranged reader as the eventual file, even on a warm cache.
+        let hints = self.projects.title_hints(&query);
+        let mut candidates = turn.recognized.clone();
+        candidates.sort_by_key(|dir| !hints.contains(&crate::assistant::norm(&dir.to_string_lossy())));
+        let mut matched = Vec::new();
+        let readme = if path.eq_ignore_ascii_case("README.md") { path.as_str() } else { "README.md" };
+        for folder in candidates.iter().take(MAX_FILE_PROJECTS) {
+            if self.stop.load(Ordering::SeqCst) { return Err("Me detuve.".into()); }
+            let Some(page) = self.direct_read(folder, readme, 1, 8, user) else { continue };
+            if page["state"] != "ok" { continue; }
+            let Some(title) = page["text"].as_str().and_then(project_card::readme_title) else { continue };
+            let name = title.split([':', '|', '—', '–']).next().unwrap_or(title);
+            if projects::clue(title) == query || projects::clue(name) == query {
+                matched.push(folder.clone());
+            }
+        }
+        if self.stop.load(Ordering::SeqCst) { return Err("Me detuve.".into()); }
+        if matched.is_empty() {
+            return Err("No pude confirmar ese título en los README consultados. ¿Recuerdas otra pista del proyecto?".into());
+        }
+        if candidates.len() > MAX_FILE_PROJECTS {
+            sources.push(format!("Búsqueda de título acotada a {MAX_FILE_PROJECTS} de {} proyectos.", candidates.len()));
+        }
+        Ok(Some(matched))
+    }
+
     /// Resolve explicit sources with the same policy as a tool call. Never turn the
     /// first page of a long file into the only evidence the model can consult.
     pub(super) fn direct_sources(
-        &self, request: Request, user: &str, target: &CodeTarget, sources: &mut response::Sources,
+        &self, request: Request, user: &str, turn: &TurnTarget, sources: &mut response::Sources,
     ) -> Result<(Scope, String), String> {
-        let projects = match target {
-            CodeTarget::Resolved { target, .. } => std::slice::from_ref(target),
-            CodeTarget::Ambiguous { candidates, .. } => candidates.as_slice(),
-            CodeTarget::Unresolved => &[],
+        let titled = self.titled_projects(&request, user, turn, sources)?;
+        let projects: &[PathBuf] = match (titled.as_deref(), &turn.target) {
+            (Some(matches), _) => matches,
+            (_, CodeTarget::Resolved { target, .. }) => std::slice::from_ref(target),
+            (_, CodeTarget::Ambiguous { candidates, .. }) => candidates,
+            (_, CodeTarget::Unresolved) => &[],
         };
         let mut scope = Scope::default();
         let mut groups = Vec::new();
@@ -109,6 +151,8 @@ impl Aether {
             // Same-named worktrees must not collapse into one provenance row.
             let prefix = if projects.len() > 1 {
                 format!("{checked}. {} · ", reference(&super::label(folder)))
+            } else if titled.is_some() {
+                format!("{} · ", reference(&super::label(folder)))
             } else { String::new() };
             let folder = folder.to_string_lossy().into_owned();
             let mut evidence = Vec::new();
@@ -121,7 +165,7 @@ impl Aether {
                     item["text"] = text["text"].clone();
                     sources.record(&Call { tool: "read_file".into(), args: Value::Null }, &text.to_string());
                     sources.push(format!("{prefix}`{}` (líneas 1–{})", reference(&path), covered["endLine"]));
-                } else if projects.len() > 1 {
+                } else if !prefix.is_empty() {
                     sources.push(format!("{prefix}`{}` (localizado; lectura por rango)", reference(&path)));
                 }
                 scope.files.push((folder.clone(), path));
