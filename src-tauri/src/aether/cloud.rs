@@ -2,6 +2,7 @@
 mod profile;
 mod state;
 mod delivery;
+mod github;
 pub(crate) use profile::{LocalPolicy, Profile};
 pub(crate) use state::{Approval, Batch, Delivery, PlatformResult, Project, Remote, Stage};
 

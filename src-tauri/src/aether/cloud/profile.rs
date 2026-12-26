@@ -138,6 +138,17 @@ impl Profile {
         if !repo_slug(&url).is_some_and(|slug| slug.eq_ignore_ascii_case(&expected)) {
             return Err("The GitHub push destination must match the approved cloud repository.".into());
         }
+        // The publication guard reads origin as well as pushing. Do not contact a
+        // second host through a split fetch URL, or fan out to multiple push URLs.
+        for mode in [vec!["--all"], vec!["--push", "--all"]] {
+            let mut args = vec!["remote".to_owned(), "get-url".to_owned()];
+            args.extend(mode.into_iter().map(str::to_owned));
+            args.push("origin".into());
+            let (code, addresses) = runner.run("git", &args, root)?;
+            if code != 0 || addresses.trim() != url {
+                return Err("Cloud Integration requires one matching fetch and push address.".into());
+            }
+        }
         Ok(url)
     }
 }
