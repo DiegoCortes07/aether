@@ -81,6 +81,11 @@ function observe(driver) {
     } else {
       requireValid(keys === 'step,wire' || keys === 'session,step,wire');
       requireValid(steps.has(row.step));
+      // A new process must not silently replace the active one in this capture.
+      if (driver === 'exec' || driver === 'claude') requireValid(sent === sentAtExit);
+      if (driver === 'agy' || driver === 'codex') {
+        requireValid((row.step === 'init') === (sent === sentAtExit));
+      }
       requireValid(typeof row.wire === 'string' && row.wire.length && !/[\r\n]/.test(row.wire));
       if ('session' in row) {
         requireValid(typeof row.session === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}$/.test(row.session));

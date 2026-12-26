@@ -74,6 +74,19 @@ test('an acknowledgement, process loss or non-zero exit never closes a clean cap
   }
 });
 
+test('a new single-turn process or RPC handshake cannot substitute for a recorded exit', () => {
+  const init = { step: 'init', wire: frame('', ['codex', 'init']) };
+  const cases = [
+    ['codex', [init, incoming({ id: 1, result: {} })], init],
+    ['exec', [first, started, ...turn('ok')], { step: 'recover', wire: frame('', ['exec', 'recover']), session: id }],
+  ];
+  for (const [driver, previous, command] of cases) {
+    const output = run(driver, lines([...previous, command]), 1, invalid);
+    assert.equal(output.trimEnd().split('\n').length, previous.length);
+    assert.doesNotMatch(output, /luna|session-private/);
+  }
+});
+
 test('an incomplete Gentle control exchange cannot be hidden by a zero exit', () => {
   const records = [
     { step: 'get_state', wire: JSON.stringify({ id: 'A1', type: 'get_state' }) },

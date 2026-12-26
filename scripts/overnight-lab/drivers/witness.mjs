@@ -13,7 +13,8 @@ export function createWitness(driver) {
   };
   const seenTurns = new Set();
   let session, word, pending, active, turn;
-  let identified = false, loadable = false, cancelling = false, acknowledged = false, interrupted = false;
+  let identified = false, initialized = false, loadable = false, resumed = false;
+  let cancelling = false, acknowledged = false, interrupted = false;
   let text = '', permission = false;
 
   function fail() { flags.incident = true; }
@@ -41,17 +42,18 @@ export function createWitness(driver) {
     }
     if (pending || active || cancelling) return fail();
     if (rpc) {
+      if (step !== 'init' && !initialized) return fail();
       if (step === 'ready') {
         if (acp || frame.method !== 'initialized') fail();
         return;
       }
       if (!Number.isSafeInteger(frame.id)) return fail();
-      if (step === 'init') identified = loadable = false;
+      if (step === 'init') identified = initialized = loadable = resumed = false;
       else if (step === 'new') {
         if (session !== undefined) return fail();
       } else if (step === 'load') {
-        if (!session || target !== session || (acp && !loadable)) return fail();
-        identified = false;
+        if (identified || !session || target !== session || (acp && !loadable)) return fail();
+        if (frame.method !== (acp ? 'session/load' : 'thread/resume')) return fail();
       } else if (!identified || target !== session) return fail();
       pending = { step, id: frame.id };
       if (['init', 'new', 'load'].includes(step)) return;
@@ -72,6 +74,7 @@ export function createWitness(driver) {
       word = prompt.match(/\bluna[a-f0-9]{8}\b/)?.[0];
       if (!word) return fail();
     }
+    if (step === 'block') resumed = false;
     active = step;
     text = '';
     permission = false;
@@ -84,7 +87,9 @@ export function createWitness(driver) {
       if (active === 'first') flags.first = true;
       if (active === 'next' && flags.first && hasWord(text, word)) flags.continuation = true;
       if (active === 'block' && hasWord(text, 'BLOQUEADO')) flags.blocked = true;
-      if (active === 'recover' && flags.first && hasWord(text, word) && hasWord(text, 'RECUPERADO')) flags.recovered = true;
+      if (active === 'recover' && (!rpc || resumed) && flags.first && hasWord(text, word) && hasWord(text, 'RECUPERADO')) {
+        flags.recovered = true;
+      }
     }
     active = undefined;
     text = '';
@@ -139,12 +144,13 @@ export function createWitness(driver) {
     pending = undefined;
     if (step === 'init') {
       if (acp && result.protocolVersion !== 1) return fail();
+      initialized = true;
       loadable = result.agentCapabilities?.loadSession === true;
     } else if (step === 'new' || step === 'load') {
       // ACP load returns {}: correlate the request target and require fresh updates for text.
       const acpId = step === 'load' && !('sessionId' in result) ? session : result.sessionId;
       identify(acp ? acpId : result.thread?.id);
-      if (step === 'load' && !flags.incident) flags.loaded = true;
+      if (step === 'load' && !flags.incident) resumed = flags.loaded = true;
     } else if (acp) {
       if (cancelling && result.stopReason === 'cancelled') {
         flags.cancelled = true;

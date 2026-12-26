@@ -121,6 +121,18 @@ test('ACP separates load replay from new chunks and prompt completion', () => {
   }
 });
 
+test('a recovery marker in the uninterrupted ACP session does not prove reopening', () => {
+  const channel = rpc('agy');
+  const { send, receive, check } = channel;
+  send('first', word, sid);
+  receive(chunk('ok'));
+  receive(done(3));
+  send('recover', sid);
+  receive(chunk(`RECUPERADO ${word}`));
+  receive(done(6));
+  check({ first: true, loaded: false, recovered: false });
+});
+
 test('ACP rejects another session and malformed text', () => {
   for (const event of [chunk(null), { method: 'session/update', params: { ...chunk(word).params, sessionId: 'wrong' } }]) {
     const { send, receive, check } = rpc('agy');
@@ -157,6 +169,31 @@ test('app-server correlates both message and terminal with the active turn', () 
     receive(item(mismatch === 'item' ? 'a' : 'b'));
     receive(terminal(mismatch === 'terminal' ? 'a' : 'b'));
     check({ first: true, continuation: mismatch === 'none', incident: mismatch !== 'none' });
+  }
+});
+
+test('Codex recovery needs a successful resume of this thread after the decision block', () => {
+  for (const resume of [false, true]) {
+    const channel = rpc('codex');
+    const { send, receive, check } = channel;
+    function complete(id, turn, text) {
+      receive(start(id, turn));
+      const event = item(turn);
+      event.params.item.text = text;
+      receive(event);
+      receive(terminal(turn));
+    }
+    send('first', word, sid);
+    complete(3, 'first', 'ok');
+    send('block', sid);
+    complete(5, 'block', 'BLOQUEADO');
+    if (resume) {
+      rpc('codex', 'load', channel);
+      receive({ id: 2, result: { thread: { id: sid } } });
+    }
+    send('recover', sid);
+    complete(6, 'recover', `RECUPERADO ${word}`);
+    check({ blocked: true, recovered: resume, loaded: resume });
   }
 });
 
