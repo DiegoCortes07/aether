@@ -158,19 +158,10 @@ fn after_phrase<'a>(text: &'a str, phrases: &[&str]) -> Option<&'a str> {
 
 fn safe_public_link(link: &str) -> Option<(String, Option<String>)> {
     let rest = link.strip_prefix("https://")?;
-    if rest.is_empty() || !rest.is_ascii() || rest.contains(['?', '#', '@', '%', '\\', ':']) { return None; }
+    if rest.contains(['?', '#', '@', '%', '\\', ':']) || !web_research::citation_url(link, "\0") {
+        return None;
+    }
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    if host.is_empty() || host.len() > 253 || host.parse::<std::net::IpAddr>().is_ok() { return None; }
-    let labels: Vec<_> = host.split('.').collect();
-    if labels.len() < 2 || labels.iter().any(|label| {
-        label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
-            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    }) { return None; }
-    let tld = labels.last()?;
-    if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic())
-        || matches!(tld.to_ascii_lowercase().as_str(), "localhost" | "local" | "internal" | "test" | "invalid"
-            | "example" | "lan" | "home" | "corp" | "intranet" | "onion" | "arpa")
-    { return None; }
     let slug = if path.is_empty() {
         None
     } else {
