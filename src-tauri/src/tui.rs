@@ -2408,7 +2408,8 @@ where
                     }
                     // What can be done with the passage selected, or with the message chosen.
                     if area.is_some() && answer_actions::free(state) && !board.inbox.is_open() && !board.window_open() {
-                        answer_actions::render(frame, answer_actions::row(&p), &answer_actions::offered(selection.as_deref_mut(), panel));
+                        let bar = area.and_then(|area| panel.hover_bar(area)).unwrap_or_else(|| answer_actions::row(&p));
+                        answer_actions::render(frame, bar, &answer_actions::offered(selection.as_deref_mut(), panel));
                     }
                 }
                 if let Some(selection) = selection {
@@ -2443,6 +2444,7 @@ where
     let mut burst_breaks = 0usize;
     // Coalesce queued input into a frame, without letting a permanently ready queue block the idle work.
     let mut dirty = false;
+    let mut welcome_phase = chat::sky_phase();
     let mut local_batch = false;
     let mut drain_reads = 0;
     let mut draining_since = None;
@@ -2773,6 +2775,12 @@ where
                     let told = say_away(panel, &mut watch, &board);
                     let polled = panel.poll();
                     chat = panel.animate() || polled || told;
+                    // Reuse the idle poll, never wake a resting terminal for a decoration.
+                    if panel.log().entries().next().is_none() && panel.activity().is_none() {
+                        let phase = chat::sky_phase();
+                        chat |= phase != welcome_phase;
+                        welcome_phase = phase;
+                    }
                     chat |= sync_launch_picker(&mut state, &mut picker, panel, board.manage.is_none());
                     if matches!(state.modal, Some(Modal::Provider)) && last_model_poll.elapsed() >= std::time::Duration::from_secs(1) {
                         last_model_poll = std::time::Instant::now();
@@ -3142,14 +3150,32 @@ where
                 } else { None };
                 // A press anywhere but on the conversation or on its actions lets go of the message chosen.
                 let mut dropped = false;
+                if let (Screen::Panels(p), Some(panel)) = (screen, panel.as_mut()) {
+                    let at = Position::new(event.column, event.row);
+                    let bar = transcript.and_then(|area| panel.hover_bar(area)).unwrap_or_else(|| answer_actions::row(&p));
+                    let over_bar = bar.contains(at) && at.y + 1 == bar.bottom();
+                    if event.kind == MouseEventKind::Moved && !over_bar {
+                        let row = transcript.filter(|area| area.contains(at) && answer_actions::free(&state)
+                            && !board.window_open() && !board.inbox.is_open() && state.inspector == inspector::View::General
+                            && !selection.as_ref().is_some_and(|s| s.held() || !s.is_empty()))
+                            .map(|area| panel.transcript_top() + usize::from(at.y - area.y));
+                        dropped = panel.hover_answer(row);
+                    } else if event.kind != MouseEventKind::Moved && !over_bar {
+                        dropped = panel.hover_answer(None);
+                    }
+                }
                 let control = if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
                     && state.modal.is_none() && state.secret.is_none() && !board.window_open() {
                     let at = Position::new(event.column, event.row);
                     if let (Screen::Panels(p), Some(panel)) = (screen, panel.as_mut()) {
                         let mut passage = selection.as_mut().filter(|s| !s.held() && !s.is_empty());
                         let offered = answer_actions::offered(passage.as_deref_mut(), panel);
-                        let clicked = answer_actions::hit(answer_actions::row(&p), &offered, at).is_some_and(|choice| answer_actions::apply(choice, passage, panel, &mut state));
-                        dropped = !clicked && !transcript.is_some_and(|area| area.contains(at)) && panel.unpick();
+                        let bar = transcript.and_then(|area| panel.hover_bar(area)).unwrap_or_else(|| answer_actions::row(&p));
+                        let clicked = answer_actions::hit(bar, &offered, at).is_some_and(|choice| {
+                            if passage.is_none() { panel.choose_hovered(); }
+                            answer_actions::apply(choice, passage, panel, &mut state)
+                        });
+                        dropped |= !clicked && !transcript.is_some_and(|area| area.contains(at)) && panel.unpick();
                         let satellite = board.content().filter(|_| !clicked && state.inspector == inspector::View::General
                             && p.quota.height > 1 && p.quota.contains(at))
                             .and_then(|c| orbit_hit_map(p.quota, &c.tree, c.selected, &c.travel, c.phase)
@@ -3609,7 +3635,7 @@ where
 #[path = "tui/launch_model/tests.rs"]
 mod launch_model_tests;
 #[cfg(test)]
-pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_gentle_launch_handoff, test_launch_handoff, test_launch_picker_outlives_deadline, test_safe_launch_preview};
+pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_gentle_launch_handoff, test_launch_handoff, test_launch_picker_before_confirmation, test_launch_picker_outlives_deadline};
 
 fn terminal_keys_allowed(state: &State, attached_focused: bool, global_key: bool) -> bool {
     attached_focused && state.modal.is_none() && !global_key
@@ -3652,7 +3678,6 @@ if let Some(open) = picker.launch_id() { panel.hold_launch_selection(open); }
         }
     } else if room && state.modal.is_none() && state.secret.is_none() && !panel.busy() {
         if let Some(selection) = selection {
-            if panel.preview_preselected_launch(&selection.id) { return true; }
             *picker = Picker::for_launch(selection);
             state.modal = Some(Modal::Provider);
             return true;
@@ -3954,12 +3979,15 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
                             && !state.command_mode && state.search_view().is_none() && state.find_query().is_none()) {
                             composer_controls::draw(frame, layout::input_box(p.input), panel);
                         }
+                        let pane = p.aether.union(layout::input_box(p.input));
+                        chat::finish_chat(frame.buffer_mut(), pane, panel.and_then(Panel::activity).map(|a| a.frame));
                         render_sheet(frame, area, p.detail, content);
                     }
                 }
             } else {
                 render_hud(frame, hud, content, panel, p.hud);
                 render_panels(frame, &p, state, content, panel, quota, label.as_deref(), window);
+                if !window { chat::finish_chat(frame.buffer_mut(), p.aether, panel.and_then(Panel::activity).map(|a| a.frame)); }
                 render_input(frame, state, p.input, bar, panel.and_then(Panel::find_status), panel.and_then(Panel::ghost), theme::SURFACE);
             }
             if let Some(panel) = panel.filter(|_| state.inspector != inspector::View::General && !content.window_open()) {
@@ -5186,11 +5214,11 @@ fn render_bar_right(frame: &mut Frame, area: Rect, used: u16, bar: &'static [sho
 }
 
 /// Shown in the empty input while it has the focus; the key bar says how to send and leave beside it.
-const PLACEHOLDER: &str = "Escribe un mensaje…";
+const PLACEHOLDER: &str = "Pregúntale a Aether…";
 #[cfg(test)]
 #[test]
 fn composer_placeholder_uses_the_requested_spanish_copy() {
-    assert_eq!(PLACEHOLDER, "Escribe un mensaje…");
+    assert_eq!(PLACEHOLDER, "Pregúntale a Aether…");
 }
 /// After the suggested reply shown in an empty input (keys rule 26): the key that copies it; nothing sends it.
 const GHOST_HINT: &str = "  · Tab la copia";

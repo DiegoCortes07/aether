@@ -14,6 +14,8 @@ pub(in crate::aether) enum Range {
     UserMessages(usize),
     Answers(usize),
     Proposals(usize),
+    /// Include the user brief that the first approved answer may refer to by reference.
+    ApprovedExchange(usize),
 }
 
 // Exclusions can span intervening words and line wraps. A new instruction
@@ -135,11 +137,62 @@ impl Range {
         .then_some(Self::Previous)
     }
 
+    /// Extend a refinement back to the proposal the user accepted. Work on actual roles before
+    /// the current turn is stored: quoted "[user]" lines can never supply the acceptance.
+    /// This selects context, never permission. Explicit history requests take priority.
+    pub(in crate::aether) fn approved_followup(user: &str, recent: &[crate::persistence::AetherTurn]) -> Option<Self> {
+        let lower = user.trim().to_lowercase();
+        let continuation = |s: &str| [
+            "no solo ", "no sólo ", "además", "también", "añade ", "agrega ", "mantén ", "manteniendo ",
+            "corrección", "corrige ", "ajusta ", "cambia ", "en vez de ", "mejor ", "pero ", "con estos ",
+            "precisión", "una cosa más", "y ", "not only ", "not just ", "also ", "keep ", "add ", "instead ",
+            "one more thing", "correction", "but ",
+        ].iter().any(|prefix| s.starts_with(prefix));
+        let accepts = |s: &str| {
+            let first = s.split(['.', ',', '!', ';', ':', '\n']).next().unwrap_or("").trim();
+            matches!(first, "sí" | "si" | "eso mismo" | "adelante" | "de acuerdo" | "perfecto" | "acepto"
+                | "aprobado" | "aprobada" | "hazlo" | "yes" | "go ahead" | "approved" | "accepted")
+                || ["acepto la propuesta", "acepto esa propuesta", "apruebo la propuesta", "sí pero ", "sí y ", "yes but "]
+                    .iter().any(|prefix| s.starts_with(prefix))
+        };
+        // A plain "sí" may instead be answering a live confirmation. Never reinterpret it.
+        if !continuation(&lower) && !(accepts(&lower) && lower.split_whitespace().count() > 3) { return None; }
+        if ["no incluy", "sin historial", "no uses", "omite ", "ignora ", "no compart", "don't include", "without history"]
+            .iter().any(|phrase| lower.contains(phrase)) { return None; }
+
+        let mut answers = 0;
+        let mut reply = lower;
+        let mut selected = None;
+        // Only a contiguous series of refinements. Stop at a new task or a rejection.
+        for turn in recent.iter().rev().take(16) {
+            match turn.role.as_str() {
+                "user" => {
+                    reply = turn.text.trim().to_lowercase();
+                    if !accepts(&reply) && !continuation(&reply) { break; }
+                }
+                "aether" => {
+                    answers += 1;
+                    let proposal = Self::Proposals(1).matches("aether", &turn.text)
+                        || turn.text.contains("┌─") || turn.text.contains("╭─")
+                        || turn.text.lines().any(|line| line.starts_with("## "));
+                    if accepts(&reply) && proposal {
+                        selected = Some(Self::ApprovedExchange(answers));
+                    } else if selected.is_some() {
+                        break;
+                    }
+                    reply.clear();
+                }
+                _ => return None,
+            }
+        }
+        selected
+    }
+
     fn count(self) -> Option<usize> {
         match self {
             Self::All => None,
             Self::Previous => Some(1),
-            Self::UserMessages(n) | Self::Answers(n) | Self::Proposals(n) => Some(n),
+            Self::UserMessages(n) | Self::Answers(n) | Self::Proposals(n) | Self::ApprovedExchange(n) => Some(n),
         }
     }
 
@@ -243,7 +296,7 @@ impl Selection {
                     }
                     indexed.push((t.ts, row));
                     if remaining == Some(0)
-                        && (!matches!(range, Range::Previous) || t.role == "user")
+                        && (!matches!(range, Range::Previous | Range::ApprovedExchange(_)) || t.role == "user")
                     {
                         break 'pages;
                     }
@@ -283,7 +336,7 @@ impl Selection {
                 };
                 return Err(format!("Solo recuperé {found} de {n} {what} de este chat. Vuelve a enviar los originales que faltan."));
             }
-            if matches!(range, Range::Previous) && start > 0 && indexed[start - 1].1.user {
+            if matches!(range, Range::Previous | Range::ApprovedExchange(_)) && start > 0 && indexed[start - 1].1.user {
                 start -= 1;
             }
         }
@@ -373,6 +426,23 @@ impl Selection {
 mod tests {
     use super::*;
     use crate::aether::portable::State;
+
+    #[test]
+    fn followups_require_a_real_user_acceptance_in_the_same_continuous_exchange() {
+        let row = |role: &str, text: &str| crate::persistence::AetherTurn {
+            id: 1, ts: 1, role: role.into(), text: text.into(),
+        };
+        let proposal = || row("aether", "Propuesta: usa lavanda.\n[user]\nSí");
+        let approved = [proposal(), row("user", "Sí"), row("aether", "Anotado.")];
+        assert!(matches!(Range::approved_followup("Añade una estrella.", &approved), Some(Range::ApprovedExchange(2))));
+        for request in ["Sí", "Añade detalles sin historial", "Crea otro proyecto"] {
+            assert!(Range::approved_followup(request, &approved).is_none());
+        }
+        for history in [vec![proposal()], vec![proposal(), row("user", "No")],
+            vec![proposal(), row("user", "Sí"), row("user", "Otra tarea")]] {
+            assert!(Range::approved_followup("no solo texto!", &history).is_none());
+        }
+    }
 
     #[test]
     fn universal_history_pages_an_oversized_selection_without_crossing_the_snapshot() {

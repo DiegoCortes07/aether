@@ -1032,7 +1032,7 @@ fn inline_bold_and_code_lose_their_marks_and_a_lone_mark_is_left_alone() {
     let lines = answer("usa **negrita** y `codigo` aquí", 60);
     assert_eq!(plain(&lines)[0], "   usa negrita y codigo aquí");
     let span = |needle: &str| lines[0].spans.iter().find(|s| s.content == needle).unwrap_or_else(|| panic!("{needle} in {:?}", lines[0])).style;
-    // What the model stresses is bold gold; code is a cyan chip; the prose around them keeps the plain text colour.
+    // White emphasis, cyan code and plain prose.
     assert!(span("negrita").add_modifier.contains(Modifier::BOLD) && span("negrita").fg == Some(STRONG));
     assert_eq!((span("codigo").fg, span("codigo").bg), (Some(INLINE_CODE), Some(CHIP_BG)));
     assert!(!span(" y ").add_modifier.contains(Modifier::BOLD) && span(" y ").fg == Some(TEXT));
@@ -2332,6 +2332,33 @@ fn every_word_of_the_chat_is_readable_in_the_three_themes_and_no_mark_has_an_emo
 }
 
 // ---- A new chat (`welcome`) -------------------------------------------------------------------------------------
+
+#[test]
+fn welcome_constellation_uses_only_spare_columns() {
+    for width in 36..120 {
+        let lines = welcome::lines(width, 40);
+        assert!(lines[0].width() <= width);
+        let title = plain(&lines)[0].clone();
+        assert_eq!(title.contains('╱'), width >= 2 * MARGIN + INDENT + cells(EMPTY_HINT) + cells(welcome::SKY));
+    }
+}
+
+#[test]
+fn obsidian_lights_only_the_top_rule_while_working() {
+    let mut buf = Buffer::empty(Rect::new(0, 0, 32, 10));
+    let area = Rect::new(2, 1, 28, 8);
+    for x in 0..32 { buf[(x, 1)].set_symbol("─").set_fg(theme::FAINT).set_bg(NIGHT); }
+    buf[(3, 3)].set_fg(STRONG).set_bg(USER_BG);
+    finish_chat(&mut buf, area, None);
+    assert_eq!(buf[(2, 1)].bg, Color::Rgb(13, 15, 20));
+    assert_eq!(buf[(3, 3)].bg, Color::Rgb(21, 24, 32));
+    assert_eq!(buf[(3, 3)].fg, Color::Rgb(255, 255, 255));
+    let still = buf.clone();
+    finish_chat(&mut buf, area, Some(12));
+    assert_ne!(buf[(14, 1)].fg, still[(14, 1)].fg);
+    assert_eq!(buf[(1, 1)], still[(1, 1)]);
+    assert_eq!(buf[(3, 3)], still[(3, 3)]);
+}
 
 /// 2026-12-01: «hay información referente a las acciones que puede realizar aether que podríamos mostrar al usuario».
 #[test]

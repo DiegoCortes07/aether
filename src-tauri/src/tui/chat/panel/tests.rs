@@ -939,7 +939,7 @@ fn a_busy_panel_shows_the_state_and_the_queued_message() {
     let (terminal, area) = drawn(120, 40, &panel);
     let buf = terminal.backend().buffer();
     let all: String = (area.y..area.y + area.height).map(|y| (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect();
-    assert!(all.contains(" ✦ Pensando…") && !all.contains("pensando…"), "the live row says the state, and nothing repeats it: {all}");
+    assert!(all.contains(" ✦ Aether ▁▂▄▆▄▂▁ Pensando…") && !all.contains("pensando…"), "the live row says the state, and nothing repeats it: {all}");
     assert!(all.contains("Ctrl+X"), "{all}");
     assert!(all.contains("en cola (1)") && all.contains("› dos"), "S14: the queued message is in view: {all}");
     let _ = fake.release.send(Ok(()));
@@ -950,12 +950,14 @@ fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
     let (fake, tx, mut panel) = fixture(vec![], false);
     panel.submit("¿qué hacen mis agentes?");
     // At once, before the engine has said anything: the user is heard.
-    assert!(all_text(120, 40, &panel).contains(" ✦ Escuchando…"), "{}", all_text(120, 40, &panel));
+    assert!(all_text(120, 40, &panel).contains(" ✦ Aether ▁▂▄▆▄▂▁ Escuchando…"), "{}", all_text(120, 40, &panel));
     for (state, words) in [("pensando", "Pensando…"), ("investigando", "Buscando información…"), ("actuando", "Ejecutando la acción…"), ("hablando", "Escribiendo la respuesta…")] {
         tx.send(AetherEvent::State { state }).unwrap();
         panel.poll();
         let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-        assert!(all.contains(&format!(" ✦ {words}")) && all.contains("Ctrl+X para cancelar"), "{state}\n{all}");
+        let mark = if state == "hablando" { "✦" } else { "✦ Aether ▁▂▄▆▄▂▁" };
+        assert!(all.contains(&format!(" {mark} {words}")) && all.contains("Ctrl+X para cancelar"), "{state}\n{all}");
+        assert_eq!(all.contains("▁▂▄▆▄▂▁"), state != "hablando");
     }
     // The row is the last one above the footer, a blank row under the conversation.
     let (rows, _) = screen(120, 40, &panel);
@@ -1043,7 +1045,7 @@ fn without_the_figure_the_phase_is_said_once_by_the_live_row_and_the_header_keep
     let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
     let all = text.join("\n");
     assert_eq!(all.to_lowercase().matches("pensando…").count(), 1, "{all}");
-    assert!(all.contains(" ✦ Pensando…") && text[0].trim_start().starts_with("✦ Pendientes · 2"), "{all}");
+    assert!(all.contains(" ✦ Aether ▁▂▄▆▄▂▁ Pensando…") && text[0].trim_start().starts_with("✦ Pendientes · 2"), "{all}");
     assert_eq!(all.matches("Pendientes · 2").count(), 1, "do not duplicate the pinned plan: {all}");
     // No room for a conversation, so no live row: the header says it, or nobody would.
     let (rows, _) = rail_rows(60, 1, &panel);
@@ -5086,6 +5088,26 @@ fn a_notice_that_announces_a_card_does_not_say_its_question_again() {
 fn choosable() -> Panel {
     let sourced = "Va bien.\n\n### Fuentes consultadas (este turno)\n- Git (disponible): estado";
     fixture(vec![turn("user", "¿cómo va?"), turn("aether", sourced), turn("user", "dame la función"), turn("aether", "Toma:\n```rust\nfn f() {}\n```")], false).2
+}
+
+#[test]
+fn hovering_an_answer_offers_actions_without_choosing_or_running_them() {
+    use crate::tui::answer_actions::Choice;
+    let mut panel = choosable();
+    panel.set_view(80, 40);
+    let before = panel.rendered_rows();
+    let at = before.iter().position(|l| l.to_string().contains("Va bien.")).unwrap();
+    assert!(panel.hover_answer(Some(at)));
+    assert!(!panel.hover_answer(Some(at)));
+    assert!(panel.picked().is_none());
+    let offers = panel.action_target().unwrap().offers();
+    assert!(offers.contains(&Choice::Copy) && offers.contains(&Choice::Regenerate) && offers.contains(&Choice::Details));
+    assert_eq!(panel.rendered_rows(), before);
+    assert!(panel.hover_answer(None));
+    assert!(panel.action_target().is_none());
+    panel.pick(at);
+    assert!(!panel.hover_answer(Some(at)));
+    assert!(panel.picked().is_some());
 }
 
 #[test]

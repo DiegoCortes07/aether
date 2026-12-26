@@ -276,7 +276,7 @@ fn launch_selection_requires_choice_and_then_a_separate_approval() {
 }
 
 #[test]
-fn a_safe_explicit_mission_model_is_one_tui_confirmation_and_can_still_be_changed() {
+fn a_safe_explicit_mission_model_opens_the_picker_before_its_tui_confirmation() {
     let (tx, rx) = std::sync::mpsc::channel();
     let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });
     r.aether.enable_launch_selection();
@@ -288,7 +288,7 @@ fn a_safe_explicit_mission_model_is_one_tui_confirmation_and_can_still_be_change
         "repo": r.repo(), "program": "opencode", "model": model, "slug": "sensors", "instruction": {"objective": task},
     })), DONE.into()]);
     let request = format!("Lanza un agente de OpenCode con el modelo {model} en este repositorio, en una rama aislada, para que {task}. Solo lectura: no cambies archivos.");
-    crate::tui::test_safe_launch_preview(r.aether.clone(), rx, &request, task, model);
+    crate::tui::test_launch_picker_before_confirmation(r.aether.clone(), rx, &request, task, model);
     assert!(r.host.spawned.lock().unwrap().is_empty(), "the preview cannot spawn an agent");
     assert!(!r.t.root.join("proj-worktrees").exists(), "the preview cannot create an isolated worktree");
     assert!(r.host.launches.lock().unwrap().is_empty(), "no launch before the one confirmation");
@@ -2354,6 +2354,36 @@ fn dependable_quoted_instruction_and_later_launch_keep_the_inline_route() {
     assert!(r.host.spawned.lock().unwrap().is_empty());
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho. Creé el worktree"));
     assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn delegation_preserves_approved_visuals_when_the_last_turn_only_refines_the_proposal() {
+    let r = rig();
+    r.aether.bind_conversation("design");
+    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
+    let design = "Diseño: Obsidian 90 % + Nebula 10 %. Fondo #0D0F14, Aether #B4A0FF.\n✦ Aether ▁▂▄▆▄▂▁ Revisando los cambios…\n┌─────────────────────────────────┐\n│ Codex · Refactorización · Activo │\n└─────────────────────────────────┘\nAl pasar el cursor: copiar, repetir, ampliar y consultar fuentes.";
+    let proposal = "Propuesta: aplicar ese diseño con marcas laterales para saltar entre preguntas.";
+    let correction = "Mantén la estrella de cuatro puntas, negrita blanca sin dorado.";
+    for (i, (role, text)) in [
+        ("user", "TAREA-ANTERIOR"), ("aether", "Terminado."),
+        ("user", design), ("aether", proposal), ("user", "Sí"),
+        ("aether", "Entendido."), ("user", correction), ("aether", "Anotado."),
+    ].into_iter().enumerate() {
+        r.memory.conversation_add_turn("design", role, text, i as u64 + 1).unwrap();
+    }
+    r.memory.conversation_add_turn("other", "user", "OTRO-CHAT", 42).unwrap();
+    let current = "no solo eso, si no en sus respuestas del dia a dia, que intente siempre buscar la mejor manera de desplegar la informacion, no solo texto!";
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "Rediseñar el chat", "slug": "redesign"}))]);
+    let reply = r.aether.say(current).unwrap().reply;
+    let events = r.events.lock().unwrap();
+    let document = events.iter().find_map(|event| match event {
+        AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| &p.text),
+        _ => None,
+    }).unwrap_or_else(|| panic!("expected the handoff preview: {reply}"));
+    assert!(document.contains(design) && document.contains(proposal) && document.contains(correction), "{document}");
+    assert!(document.split_once("## user_request").unwrap().1.contains(current));
+    assert!(!document.contains("TAREA-ANTERIOR") && !document.contains("OTRO-CHAT"));
+    assert!(r.host.spawned.lock().unwrap().is_empty() && r.memory.mission_briefs().is_empty());
 }
 
 #[test]

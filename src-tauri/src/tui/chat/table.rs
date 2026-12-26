@@ -107,6 +107,7 @@ impl Table {
     /// The table in `room` cells after the lead of `paper`.
     pub(super) fn rows(&self, room: usize, paper: Paper) -> Vec<Line<'static>> {
         let title = paper.base().fg(LAVENDER).add_modifier(Modifier::BOLD);
+        if let Some(rows) = self.agent_rows(room, paper) { return rows; }
         let titles: Vec<Vec<Span>> = self.titles.iter().map(|cell| drawn(cell, title)).collect();
         let body: Vec<Vec<Vec<Span>>> = self.rows.iter().map(|row| row.iter().map(|cell| drawn(cell, paper.base())).collect()).collect();
         let widths: Vec<usize> = (0..titles.len()).map(|n| body.iter().map(|row| width(&row[n])).chain([width(&titles[n]), 1]).max().unwrap_or(1)).collect();
@@ -132,6 +133,48 @@ impl Table {
         };
         let rule = widths.iter().map(|w| vec![Span::styled("─".repeat(*w), paper.base().fg(theme::FAINT))]).collect();
         [line(titles), line(rule)].into_iter().chain(body.into_iter().map(line)).collect()
+    }
+
+    /// A Markdown agent table is a compact group rather than a general-purpose grid. It keeps each supplied value intact,
+    /// puts the agent's identity colour on its name, and uses the state colour only for the supplied status value.
+    /// Overlong rows return to the ordinary table/record renderer below, which already wraps them safely.
+    fn agent_rows(&self, room: usize, paper: Paper) -> Option<Vec<Line<'static>>> {
+        if self.rows.is_empty() { return None; }
+        let column = |names: &[&str]| self.titles.iter().position(|title| names.iter().any(|name| title.trim().eq_ignore_ascii_case(name)));
+        let (agent, task, status) = (column(&["agent", "agente"])?, column(&["task", "tarea"])?, column(&["status", "estado"])?);
+        if agent == task || agent == status || task == status { return None; }
+        let next = column(&["next", "next step", "follow-up", "followup", "acción", "accion", "siguiente paso"]);
+        // Do not hide any other supplied columns in the compact projection.
+        if self.titles.len() != 3 && (self.titles.len() != 4 || next.is_none()) { return None; }
+        if self.rows.is_empty() || self.rows.iter().flatten().any(|s| s.contains("**") || s.contains('`')) { return None; }
+        let widest = |index: usize| self.rows.iter().map(|row| super::cells(&row[index])).max().unwrap_or(0);
+        let (names, tasks) = (widest(agent), widest(task));
+        if names + tasks + 8 > room { return None; }
+        let lines: Vec<Line<'static>> = self.rows.iter().map(|row| {
+            let name = row[agent].clone();
+            let task = row[task].clone();
+            let state = row[status].clone();
+            let key = name.to_lowercase();
+            let identity = theme::identity_ink(&key);
+            let state_ink = status_ink(&state);
+            let mut spans = vec![
+                Span::styled("▎ ", paper.base().fg(identity)),
+                Span::styled(name, paper.base().fg(identity).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{} · ", " ".repeat(names - super::cells(&row[agent]))), paper.base().fg(theme::MUTED)),
+                Span::styled(task, paper.base()),
+                Span::styled(format!("{} · ", " ".repeat(tasks - super::cells(&row[task]))), paper.base().fg(theme::MUTED)),
+                Span::styled(state, paper.base().fg(state_ink).add_modifier(Modifier::BOLD)),
+            ];
+            if let Some(next) = next {
+                spans.extend([Span::styled(" · ", paper.base().fg(theme::FAINT)), Span::styled(row[next].clone(), paper.base().fg(theme::NEUTRAL))]);
+            }
+            Line::from(spans)
+        }).collect();
+        lines.iter().all(|line| width(&line.spans) <= room).then(|| lines.into_iter().map(|line| {
+            let mut spans = paper.lead();
+            spans.extend(line.spans);
+            Line::from(spans)
+        }).collect())
     }
 
     /// The table as one record per row: its titles down the left, their values beside them, or under them when there is
@@ -171,5 +214,55 @@ impl Table {
             }
         }
         out
+    }
+}
+
+/// Known state words get an accent; unknown words remain neutral rather than being guessed into a status.
+fn status_ink(state: &str) -> ratatui::style::Color {
+    let state = state.trim().to_lowercase();
+    if ["activo", "activa", "active", "working", "running", "ejecutando"].contains(&state.as_str()) { theme::EMERALD }
+    else if ["espera", "esperando", "waiting", "pending", "pendiente"].contains(&state.as_str()) { theme::AMBER }
+    else if ["error", "fallido", "failed"].contains(&state.as_str()) { theme::RUBY }
+    else { theme::NEUTRAL }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_tables_become_compact_identity_coloured_rows_without_changing_values() {
+        let (table, taken) = read(&[
+            "| Agente | Tarea | Estado |",
+            "| --- | --- | --- |",
+            "| Codex | Refactorización | Activo |",
+            "| Claude | Diseño | Espera |",
+            "| Gemini | Pruebas | Activo |",
+        ]).unwrap();
+        assert_eq!(taken, 5);
+        let rows = table.rows(60, Paper::flush(theme::CANVAS));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].spans.iter().map(|span| span.content.as_ref()).collect::<String>(), "▎ Codex  · Refactorización · Activo");
+        let agent_inks: Vec<_> = rows.iter().map(|row| row.spans[1].style.fg).collect();
+        assert_eq!(agent_inks, [Some(theme::identity_ink("codex")), Some(theme::identity_ink("claude")), Some(theme::identity_ink("gemini"))]);
+        assert_ne!(agent_inks[0], agent_inks[1]);
+        assert_ne!(agent_inks[1], agent_inks[2]);
+        assert_eq!(rows[1].spans.last().unwrap().content, "Espera");
+    }
+
+    #[test]
+    fn narrow_agent_tables_keep_the_existing_wrapping_fallback() {
+        let (table, _) = read(&["| Agent | Task | Status |", "| --- | --- | --- |", "| Codex | Refactoring a very long task | Active |"]).unwrap();
+        let rows = table.rows(14, Paper::flush(theme::CANVAS));
+        assert!(rows.iter().any(|line| line.spans.iter().any(|span| span.content.contains("Agent"))));
+        assert!(rows.iter().any(|line| line.spans.iter().any(|span| span.content.contains("Codex"))));
+    }
+
+    #[test]
+    fn agent_rows_keep_a_supplied_follow_up_column() {
+        let (table, _) = read(&["| Agent | Task | Status | Next step |", "| --- | --- | --- | --- |", "| Codex | Refactor | Active | Review diff |"]).unwrap();
+        let rows = table.rows(60, Paper::flush(theme::CANVAS));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].spans.iter().map(|span| span.content.as_ref()).collect::<String>(), "▎ Codex · Refactor · Active · Review diff");
     }
 }

@@ -7596,7 +7596,7 @@ fn the_rail_composer_has_no_badge_while_typing_and_says_any_other_mode() {
     state.focus = Focus::Input;
     let shown = |state: &State| { interface::set(interface::Interface::Rail); let text = screen(&drawn(140, 44, state)); interface::set(interface::Interface::Classic); text };
     let typing = shown(&state);
-    assert!(!typing.contains("INPUT") && typing.contains("│ ❯ Escribe un mensaje…"), "{typing}");
+    assert!(!typing.contains("INPUT") && typing.contains("│ ❯ Pregúntale a Aether…"), "{typing}");
     state.focus = Focus::Navigation;
     assert!(shown(&state).contains(" NORMAL "), "with the keys elsewhere the composer says so");
 }

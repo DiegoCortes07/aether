@@ -1,0 +1,9 @@
+# Chat answer presentation
+
+Hover a completed reply or select it with Alt+M to copy, quote or regenerate it. Expand folded sections with **Ampliar** and inspect available sources via **Fuentes y detalles**. Alt+↑ and Alt+↓ move between questions.
+
+AETHER should choose a useful presentation for each answer rather than defaulting to a wall of prose. Keep ordinary facts brief; use a compact comparison table for comparable options, a small labeled text chart for a real measured trend, or an arrow flow for a process. For multiple agents, favor compact `Agent · Task · Status` rows and include a concrete next action when the evidence supports one.
+
+For inventories, checks, requirements, progress and compliance, prefer one row per item with an explicit status. For example, `Elemento | Recibido` and `Constelación de bienvenida | Sí` report receipt, not implementation or verification.
+
+Presentation never changes the answer's evidence or permissions. Do not invent missing values, agent tasks, or states. If a visual would add noise or the data is incomplete, use concise prose and say what is unknown. Keep output readable in a plain terminal: simple Markdown, short labels, and labeled text bars, sparklines or arrows. The TUI renders Markdown agent tables as compact rows with a distinct identity accent for each agent and an accent on known status words; unknown status text stays neutral.

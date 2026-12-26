@@ -125,6 +125,14 @@ mod memory_confirmation;
 mod selector;
 mod table;
 mod welcome;
+mod obsidian;
+pub(super) use obsidian::finish_chat;
+
+/// A slow pass over the welcome stars, sampled on ordinary idle ticks.
+pub(super) fn sky_phase() -> usize {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    (START.get_or_init(std::time::Instant::now).elapsed().as_secs() / 2 % 22) as usize
+}
 pub(super) mod usage_card;
 pub(super) mod benchmark_card;
 #[cfg(test)]
@@ -153,8 +161,8 @@ pub(super) const CODE_BG: Color = Color::Rgb(5, 6, 15);
 pub(super) const CODE: Color = Color::Rgb(186, 222, 255);
 /// The background of inline code.
 pub(super) const CHIP_BG: Color = Color::Rgb(28, 33, 62);
-/// `**bold**` in an answer: a warm gold, so what the model stresses stands out from the prose (paler than the amber of a warning).
-pub(super) const STRONG: Color = Color::Rgb(255, 214, 140);
+/// Emphasis stays white; amber is reserved for warnings.
+pub(super) const STRONG: Color = Color::Rgb(255, 255, 255);
 /// Inline code: a brighter cyan than a fenced block's text, on its chip.
 pub(super) const INLINE_CODE: Color = Color::Rgb(137, 221, 255);
 /// The prompt a confirmation will send to an agent: a surface of its own inside the card, tinted with AETHER's colour.
@@ -3710,7 +3718,18 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     }).or_else(|| panel.dispatch_refusal().map(|reason| Line::from(vec![
         margin(), Span::styled(format!("Despacho rechazado: {reason}."), note),
     ]))));
-    let live = activity.as_ref().map(|activity| activity_line(activity, width))
+    let live = activity.as_ref().map(|activity| {
+        let mut line = activity_line(activity, width);
+        // Never displace the cancellation key or time. Once text arrives the answer owns the signature.
+        if panel.log().draft.is_none() && activity.state != "hablando" && !activity.cancelling {
+            let extra = width.saturating_sub(line.width() + MARGIN);
+            let mark = [" Aether ▁▂▄▆▄▂▁", " Aether ·"].into_iter().find(|mark| cells(mark) <= extra);
+            if let Some(mark) = mark {
+                line.spans.insert(2, Span::styled(mark, base().fg(LAVENDER)));
+            }
+        }
+        line
+    })
         .or_else(|| panel.waiting().filter(|_| room_for_live).map(|waiting| waiting_line(&waiting, panel.waiting_step(), width)));
     // A running `!` line (S14) has a live row of its own, above AETHER's, whether or not a turn runs.
     let shell = panel.shell_activity().filter(|_| room_for_live).map(|(line, frame, elapsed)| shell_line(line, frame, elapsed.as_secs(), width));

@@ -267,7 +267,6 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// When the open question expires (ms), if one is open (`/status`). Reads one slot.
     fn question_expires(&self) -> Option<u64> { None }
     fn launch_selection(&self) -> Option<aether::LaunchSelection> { None }
-    fn preview_preselected_launch(&self, _id: &str) -> bool { false }
     fn reopen_launch_selection(&self, _id: &str) -> bool { false }
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { None }
     fn choose_launch_model(&self, _id: &str, _model: &str) -> Result<aether::ChosenLaunch, String> { Err(NO_DIRECT.into()) }
@@ -400,7 +399,6 @@ impl Engine for aether::Aether {
         aether::Aether::question_expires(self)
     }
     fn launch_selection(&self) -> Option<aether::LaunchSelection> { aether::Aether::launch_selection(self) }
-    fn preview_preselected_launch(&self, id: &str) -> bool { aether::Aether::preview_preselected_launch(self, id) }
     fn reopen_launch_selection(&self, id: &str) -> bool { aether::Aether::reopen_launch_selection(self, id) }
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { aether::Aether::launch_approval(self) }
     fn choose_launch_model(&self, id: &str, model: &str) -> Result<aether::ChosenLaunch, String> { aether::Aether::choose_launch_model(self, id, model) }
@@ -1856,10 +1854,6 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     pub(in crate::tui) fn hold_launch_selection(&self, id: &str) {
         if let Some(engine) = &self.engine { engine.hold_launch_selection(id); }
-    }
-
-    pub(in crate::tui) fn preview_preselected_launch(&self, id: &str) -> bool {
-        self.engine.as_ref().is_some_and(|engine| engine.preview_preselected_launch(id))
     }
 
     /// The choice made in the launch picker: the model alone or, with `rest`, the effort and the profile chosen beside
