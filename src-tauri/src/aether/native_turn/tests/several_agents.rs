@@ -120,7 +120,8 @@ fn ordered_handoff_only_keeps_the_users_search_not_a_second_model_action() {
         let reply = c.say("sí");
         assert!(reply.contains("Información sintética del evento") && !reply.contains("Comunica otra vez"), "{reply}");
         assert_eq!(searches.lock().unwrap().len(), 1, "only the user-authorized search");
-        assert!(searches.lock().unwrap()[0].contains("https://fly.io/hackmas/"));
+        let query = &searches.lock().unwrap()[0];
+        assert!(query.contains("fly.io") && query.contains("hackmas") && !query.contains("Envíale el mensaje"), "{query}");
         assert_eq!(c.rig.host_log().len(), 2, "one guarded message and Enter");
         c.over();
     }
