@@ -121,3 +121,27 @@ fn conflict_dirty_or_moved_ref_fails_closed() {
     assert!(accept(&repo, "main", &base, &[b], &mut |_, _| panic!()).is_err());
     assert_eq!(tip(&repo, "main").unwrap(), moved);
 }
+
+#[test]
+fn linear_history_cannot_smuggle_a_discarded_sibling_into_another_track() {
+    let (repo, base) = fixture();
+    let mut other = attempt(&repo, &base, "two", "2");
+    other.track = "F2".into();
+    let mut dirty = attempt(&repo, other.head.as_ref().unwrap(), "one", "1");
+    dirty.track = "F1".into();
+    let mut own = attempt(&repo, &base, "separate", "okay");
+    own.track = "F1".into();
+    discard(&repo, &other).unwrap();
+    assert!(independent(
+        &repo,
+        "F1",
+        dirty.head.as_deref().unwrap(),
+        &[other.clone()]
+    )
+    .is_err());
+    independent(&repo, "F1", own.head.as_deref().unwrap(), &[other]).unwrap();
+    assert_eq!(tip(&repo, "main").unwrap(), base);
+    discard(&repo, &dirty).unwrap();
+    discard(&repo, &own).unwrap();
+    fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}

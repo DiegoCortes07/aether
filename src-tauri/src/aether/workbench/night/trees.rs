@@ -349,3 +349,32 @@ pub(crate) fn accept(
     }
     Ok(joint)
 }
+
+/// A fast-forward hides cross-track inclusion from rev-list --merges.
+/// Keep the check even after the originating diagnostic branch was discarded.
+pub(crate) fn independent(
+    repo: &Path,
+    track: &str,
+    sha: &str,
+    attempts: &[Attempt],
+) -> Result<(), String> {
+    oid(sha)?;
+    for a in attempts.iter().filter(|a| a.track != track) {
+        let Some(other) = a.head.as_deref().filter(|h| *h != a.base) else {
+            continue;
+        };
+        oid(other)?;
+        let args = ["merge-base", "--is-ancestor", other, sha].map(String::from);
+        match SystemRunner.run("git", &args, repo)?.0 {
+            1 => (),
+            0 => {
+                return Err(format!(
+                    "La pista {track} incluye la entrega de {}",
+                    a.track
+                ))
+            }
+            _ => return Err("No se pudo comprobar la independencia de las pistas".into()),
+        }
+    }
+    Ok(())
+}
