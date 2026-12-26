@@ -210,6 +210,31 @@ fn the_chat_sees_what_a_task_did_when_the_model_is_asked_again_and_never_while_a
     assert!(session.take_over().is_empty(), "each one is told once");
 }
 
+/// docs/aether-desktop.md: «Dice en qué programa, nunca qué texto escribió ni el título de la ventana».
+#[test]
+fn what_a_task_did_never_says_the_title_of_the_window_it_went_to() {
+    let script = Script::new(&[]);
+    let (session, _said) = session(Fake::default(), Some(script.clone()), None);
+    session.hear("busca los correos de ayer", false);
+    until("the model is asked", || !lock(&script.asked).is_empty());
+    let kept = |what: &str, window: &str, done: bool| {
+        let status = if done { Status::Done } else { Status::Failed("no pudo".into()) };
+        session.note(&Event::Acted { what: what.into(), window: window.into(), status, ms: 1 });
+        session.note(&Event::Thinking);
+        session.progress().unwrap().trail.steps.back().unwrap().what.clone()
+    };
+    for (what, window, done, said) in [
+        ("pasa a Banco de Ana", "msedge.exe · Banco de Ana", true, "pasa a Edge"),
+        ("pasa a Fotos de Ana", "explorer.exe · Fotos de Ana", true, "pasa al Explorador de archivos"),
+        ("pasa a secreto.txt", "", false, "pasa a otra ventana"),
+        ("abre C:\\Users\\ana\\secreto.txt", "", false, "abre un programa"),
+        ("abre https://banco.example/ana", "", false, "abre un programa"),
+        ("abre Google Chrome", "chrome.exe · Banco de Ana", true, "abre Google Chrome"),
+    ] {
+        assert_eq!(kept(what, window, done), said);
+    }
+}
+
 #[test]
 fn a_session_whose_hands_die_ends_and_says_so() {
     let fake = Fake::default();

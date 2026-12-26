@@ -73,8 +73,8 @@ impl Bell {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Busy { Task { goal: String }, Agent(String) }
 
-/// Acts of a task that came one after the other and were the same, as the hands said them (`grammar::describe`: never a text
-/// that was typed).
+/// Acts of a task that came one after the other and were the same, as the hands said them (`grammar::describe`): never a text
+/// that was typed, nor the title of a window (`untitled`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Step {
     pub(crate) what: String,
@@ -92,18 +92,30 @@ pub(crate) struct Trail {
     pub(crate) steps: VecDeque<Step>,
 }
 
+/// What an act did without the names the model gave: a window goes by its title, and what it tries to open may be a path or an
+/// address.
+fn untitled(what: &str, app: &str) -> String {
+    match what.split_once(' ') {
+        Some(("pasa", _)) if app.is_empty() => "pasa a otra ventana".into(),
+        Some(("pasa", _)) => app.strip_prefix("el ").map_or_else(|| format!("pasa a {app}"), |app| format!("pasa al {app}")),
+        Some(("abre", name)) if name.contains(['/', '\\']) => "abre un programa".into(),
+        _ => what.to_owned(),
+    }
+}
+
 impl Trail {
     /// `window` is where it landed, «program · title»: of it only the program is kept, as in the audit.
     fn add(&mut self, what: &str, window: &str, done: bool) {
         let process = window.split(" · ").next().unwrap_or_default();
         let app = if process.is_empty() { String::new() } else { aether_desktop::risk::application(process) };
+        let what = untitled(what, &app);
         self.acts += 1;
         self.undone += u32::from(!done);
         if let Some(same) = self.steps.back_mut().filter(|step| step.what == what && step.app == app && step.done == done) {
             same.times += 1;
             return;
         }
-        self.steps.push_back(Step { what: what.to_owned(), app, done, times: 1 });
+        self.steps.push_back(Step { what, app, done, times: 1 });
         if self.steps.len() > STEPS { self.steps.pop_front(); }
     }
 }
