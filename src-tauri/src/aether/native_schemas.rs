@@ -325,9 +325,9 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
                 ("new", text("Text that replaces it")),
             ], "One replacement"), "Replacements in that file, at most 20 changed lines in all")),
         ]),
-        "project_process" => ("Proposes a supervised server or build in this chat, without another agent. Requires typed confirmation.", &["folder", "command"], vec![
+        "project_process" => ("Proposes a supervised server, build, branch switch or fast-forward pull in this chat. Requires typed confirmation; no agent.", &["folder", "command"], vec![
             ("folder", text("Absolute working directory in the allowed Git project; use the folder containing the script or manifest")),
-            ("command", text("One supported command, e.g. npm run dev, npm run build, node server.js, cargo build --release or python -m http.server 8000. No shell expressions.")),
+            ("command", text("One supported command, e.g. npm run dev, npm run build, node server.js, cargo build --release or python -m http.server 8000. For Git: git switch <existing local branch> or git pull (current branch, HTTPS GitHub origin, fast-forward only). Use publish_branches for pushes. No shell expressions.")),
         ]),
         "run_command" => ("Proposes a check in a project; the user confirms it.", &["folder", "command"], vec![
             ("folder", text(REPOSITORY)),

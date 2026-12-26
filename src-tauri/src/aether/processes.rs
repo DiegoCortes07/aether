@@ -9,8 +9,11 @@ use std::{
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod git_tests;
 
 mod command;
+mod git;
 mod launch;
 pub(super) use launch::Plan;
 pub(super) const TOOL: &str = "project_process";
@@ -64,6 +67,7 @@ impl Running {
     // Only used by local /processes detail. No tail enters a tool result, audit or model prompt.
     fn detail(&self) -> String {
         let row = self.row();
+        if self.kind == Kind::Git { return row; }
         let raw = self.child.lock().unwrap().as_ref().map(ManagedChild::tail).unwrap_or_default();
         let mut lines = crate::assistant::redact(&raw).lines().rev().take(12)
             .map(|line| clean(line, 240)).collect::<Vec<_>>();

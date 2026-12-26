@@ -23,6 +23,18 @@ fn server_and_build_recipes_are_argv_not_shell_strings() {
 }
 
 #[test]
+fn git_recipes_accept_only_local_switch_and_fast_forward_pull_forms() {
+    for input in ["git switch feature/topic", "git pull"] {
+        assert_eq!(Recipe::parse(input).unwrap().kind, Kind::Git, "{input}");
+    }
+    for input in ["git push", "git push --force", "git checkout -b new", "git switch --detach main",
+                  "git switch ../other", "git pull --rebase", "git pull origin main", "git -C ../other pull",
+                  "git reset --hard", "git fetch https://evil.example/repo", "git switch main; git pull"] {
+        assert!(Recipe::parse(input).is_err(), "{input}");
+    }
+}
+
+#[test]
 fn npm_approval_is_bound_to_a_local_manifest_and_the_actual_script() {
     let root = std::env::temp_dir().join(format!("aether-recipe-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();

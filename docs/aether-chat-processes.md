@@ -30,6 +30,16 @@ No se aceptan cadenas de shell, redirecciones ni rutas arbitrarias de ejecutable
 
 Solo hay una operación de fondo por repositorio a la vez. El proceso sigue vivo aunque termine el turno. Cerrar AETHER detiene los procesos locales del chat. No guarda un registro completo de su salida ni la envía automáticamente al modelo.
 
+## Cambiar de rama o traer cambios
+
+Pide «cambia a la rama `feature/ui`» (`git switch feature/ui`) o «trae los cambios de origin» (`git pull`). Son los dos comandos de Git que acepta esta herramienta; para publicar se usa la operación separada de abajo.
+
+- **Cambiar rama:** debe existir ya como rama local. No se crea una rama ni se sigue una coincidencia remota; se exige un árbol limpio y se confirma el repositorio, la rama y el commit de destino.
+- **Traer cambios:** exige un árbol limpio, una rama adjunta y que `origin` use la misma URL HTTPS de `github.com` para fetch y push, sin reglas Git de reescritura de URL. La confirmación muestra la URL aprobada, la rama y el `HEAD`. Git recibe `--ff-only`; los conflictos o una historia divergente no se integran.
+- La confirmación autoriza el uso de la configuración HTTPS local de Git para esa URL. AETHER no lee ni muestra credenciales y desactiva los prompts interactivos. Si no hay autenticación disponible, el proceso falla sin pedirla.
+
+Un cambio de rama, `HEAD`, árbol de trabajo o destino invalida la confirmación. No se hace `stash` ni se actualizan submódulos. Si el repositorio incluye filtros locales que podrían ejecutar código al comprobar el estado, AETHER se detiene antes de hacer esa comprobación. En `/processes` puedes ver el estado de la operación, pero no la salida de autenticación de Git.
+
 ## Publicar ramas
 
 Pide «sube la rama mejoras a origin, sin PR». La publicación sigue revisando el destino, los commits salientes, las rutas sensibles y tu confirmación. Una vez autorizada, el chat te da el identificador de la operación. Puedes detenerla durante los pasos de Git; no se muestran las salidas de autenticación.

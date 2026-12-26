@@ -12,6 +12,7 @@ pub(in crate::aether) struct Plan {
     recipe: Recipe,
     executable: PathBuf,
     fingerprint: Vec<u8>,
+    git: Option<super::git::Snapshot>,
 }
 
 impl Plan {
@@ -27,9 +28,11 @@ impl Plan {
         if let Some(why) = cloud_policy::local_execution_refusal(chat, &project, "ejecutar un proceso del proyecto") {
             return Err(why);
         }
+        let folder = if recipe.git.is_some() { project.clone() } else { folder };
         let executable = recipe.resolve(&project)?;
         let fingerprint = recipe.fingerprint(&folder)?;
-        Ok(Self { project, folder, conversation, recipe, executable, fingerprint })
+        let git = recipe.git.as_ref().map(|action| super::git::inspect(chat.runner.as_ref(), &project, action)).transpose()?;
+        Ok(Self { project, folder, conversation, recipe, executable, fingerprint, git })
     }
 
     pub(in crate::aether) fn check(&self, chat: &Aether, approved: bool) -> Result<(), String> {
@@ -52,16 +55,22 @@ impl Plan {
     }
 
     pub(in crate::aether) fn parts(&self) -> Vec<ConfirmPart> {
-        vec![
+        let mut parts = vec![
             ConfirmPart::action(format!("Iniciar {} en este PC", self.recipe.kind.label())),
             ConfirmPart::data("Comando", self.recipe.display()),
             ConfirmPart::data("Carpeta", clean(&self.folder.to_string_lossy(), 1024)),
             ConfirmPart::data("Programa", clean(&self.executable.to_string_lossy(), 1024)),
-        ]
+        ];
+        if let Some(git) = &self.git {
+            parts.extend(git.details(&self.project).into_iter().map(|(label, value)| ConfirmPart::data(label, clean(&value, 1024))));
+        }
+        parts
     }
 
     pub(in crate::aether) fn consequences(&self) -> Vec<&'static str> {
-        let mut notes = vec!["Ejecuta código del proyecto con tu usuario. Puede escribir archivos o usar la red. Detenerlo no deshace sus cambios."];
+        let mut notes = if self.recipe.kind == Kind::Git {
+            vec!["Git puede cambiar el estado del repositorio. La confirmación se vuelve inválida si cambian la rama, HEAD, destino o árbol de trabajo."]
+        } else { vec!["Ejecuta código del proyecto con tu usuario. Puede escribir archivos o usar la red. Detenerlo no deshace sus cambios."] };
         if self.recipe.kind == Kind::Server {
             notes.push("El servidor puede exponer archivos o puertos según su configuración. Usa /processes para verlo y /kill para detenerlo.");
         }
@@ -101,7 +110,8 @@ impl Aether {
         &self, plan: &Plan, ticket: background::Ticket,
         memory: std::sync::Arc<crate::persistence::Memory>, audit: String,
     ) -> Result<String, String> {
-        let command = plan.recipe.command(&plan.executable, &plan.folder, &plan.project)?;
+        let command = if let Some(git) = &plan.git { git.command(&plan.executable, &plan.project)? }
+            else { plan.recipe.command(&plan.executable, &plan.folder, &plan.project)? };
         let task = self.processes.register(plan.recipe.kind, plan.target(), None)?;
         let pid = {
             let mut child = task.child.lock().unwrap();
