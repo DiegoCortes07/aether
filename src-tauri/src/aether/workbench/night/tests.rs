@@ -63,6 +63,50 @@ fn four_contracts_pin_prompt_and_topology() {
 }
 
 #[test]
+fn morning_report_never_promotes_a_failed_candidate() {
+    use super::super::{Kind, Limits, Workbench};
+    let mut w = Workbench::new(
+        "w1",
+        None,
+        "C:/repo",
+        "main",
+        "texto",
+        Kind::Goal,
+        Limits::default(),
+        &[],
+        10,
+    )
+    .unwrap();
+    let mut n = build("pistas", "independiente", 2).unwrap();
+    n.tracks[0].status = "no_gain".into();
+    n.tracks[1].status = "blocked".into();
+    n.base_moved = true;
+    n.candidates.push(Candidate {
+        id: "bad".into(),
+        track: "F1".into(),
+        sha: "c".repeat(40),
+        stage: "no_gain".into(),
+        before: json!(20),
+        after: json!(22),
+        ..Default::default()
+    });
+    w.night = Some(n);
+    let report = super::super::render_report(&w, &[]);
+    for text in [
+        "F1",
+        "F2",
+        "Experimento sin mejora",
+        "Bloqueado",
+        "base_moved",
+        "20",
+        "22",
+    ] {
+        assert!(report.contains(text), "{text}: {report}");
+    }
+    assert!(!report.contains("/merge w1:F1"));
+}
+
+#[test]
 fn grant_is_explicit_bounded_and_not_a_shell_escape() {
     let mut args = json!({"kind":"objetivo","objective":"hola","checks":[["cargo","test"]],"executors":[{"program":"claude"}]});
     let make = |v: &serde_json::Value, local_only| {
