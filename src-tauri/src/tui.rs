@@ -2443,6 +2443,7 @@ where
     let mut burst_breaks = 0usize;
     // Coalesce queued input into a frame, without letting a permanently ready queue block the idle work.
     let mut dirty = false;
+    let mut welcome_phase = chat::sky_phase();
     let mut local_batch = false;
     let mut drain_reads = 0;
     let mut draining_since = None;
@@ -2773,6 +2774,12 @@ where
                     let told = say_away(panel, &mut watch, &board);
                     let polled = panel.poll();
                     chat = panel.animate() || polled || told;
+                    // Reuse the idle poll, never wake a resting terminal for a decoration.
+                    if panel.log().entries().next().is_none() && panel.activity().is_none() {
+                        let phase = chat::sky_phase();
+                        chat |= phase != welcome_phase;
+                        welcome_phase = phase;
+                    }
                     chat |= sync_launch_picker(&mut state, &mut picker, panel, board.manage.is_none());
                     if matches!(state.modal, Some(Modal::Provider)) && last_model_poll.elapsed() >= std::time::Duration::from_secs(1) {
                         last_model_poll = std::time::Instant::now();
@@ -3953,12 +3960,15 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
                             && !state.command_mode && state.search_view().is_none() && state.find_query().is_none()) {
                             composer_controls::draw(frame, layout::input_box(p.input), panel);
                         }
+                        let pane = p.aether.union(layout::input_box(p.input));
+                        chat::finish_chat(frame.buffer_mut(), pane, panel.and_then(Panel::activity).map(|a| a.frame));
                         render_sheet(frame, area, p.detail, content);
                     }
                 }
             } else {
                 render_hud(frame, hud, content, panel, p.hud);
                 render_panels(frame, &p, state, content, panel, quota, label.as_deref(), window);
+                if !window { chat::finish_chat(frame.buffer_mut(), p.aether, panel.and_then(Panel::activity).map(|a| a.frame)); }
                 render_input(frame, state, p.input, bar, panel.and_then(Panel::find_status), panel.and_then(Panel::ghost), theme::SURFACE);
             }
             if let Some(panel) = panel.filter(|_| state.inspector != inspector::View::General && !content.window_open()) {
@@ -5185,11 +5195,11 @@ fn render_bar_right(frame: &mut Frame, area: Rect, used: u16, bar: &'static [sho
 }
 
 /// Shown in the empty input while it has the focus; the key bar says how to send and leave beside it.
-const PLACEHOLDER: &str = "Escribe un mensaje…";
+const PLACEHOLDER: &str = "Pregúntale a Aether…";
 #[cfg(test)]
 #[test]
 fn composer_placeholder_uses_the_requested_spanish_copy() {
-    assert_eq!(PLACEHOLDER, "Escribe un mensaje…");
+    assert_eq!(PLACEHOLDER, "Pregúntale a Aether…");
 }
 /// After the suggested reply shown in an empty input (keys rule 26): the key that copies it; nothing sends it.
 const GHOST_HINT: &str = "  · Tab la copia";

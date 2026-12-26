@@ -20,7 +20,7 @@ struct Section {
 
 const SECTIONS: [Section; 5] = [
     Section { label: "Agentes", example: "«crea un agente para arreglar la vista y otro para revisar cómo responde AETHER»", commands: &["new", "agents", "send", "stop"] },
-    Section { label: "Seguimiento", example: "«¿qué está haciendo Claude?» · «¿alguno espera mi permiso?»", commands: &["tail", "approve", "watch", "alerts"] },
+    Section { label: "Seguimiento", example: "«muéstrame qué hace cada agente y quién espera mi permiso»", commands: &["tail", "approve", "watch", "alerts"] },
     Section { label: "Misiones", example: "«despacha una misión en <repo> para …»: rama y worktree aparte, tú decides si se integra", commands: &["mission", "missions", "diff", "merge"] },
     Section { label: "Proyecto", example: "«revisa el README de <carpeta> y dime qué falta» · leo, busco y compruebo", commands: &["project", "recommend", "worktrees", "memory"] },
     Section { label: "Esta charla", example: "elige el modelo de AETHER, activa el modo plan o deshaz su último cambio", commands: &["model", "plan", "undo", "export"] },
@@ -59,9 +59,21 @@ pub(super) fn lines(width: usize, height: usize) -> Vec<Line<'static>> {
     out
 }
 
+/// A small constellation in the negative space, never in place of an example or command.
+pub(super) const SKY: &str = "    ·   ✧──╱✦   ·";
+
 fn first_line(room: usize) -> Line<'static> {
     let mut spans = vec![margin(), Span::styled(AETHER_MARK, base().fg(LAVENDER).add_modifier(Modifier::BOLD))];
     spans.extend(last::wrap(EMPTY_HINT, room).into_iter().take(1).map(|l| Span::styled(l, Style::new().fg(MUTED).bg(NIGHT))));
+    if room >= super::cells(EMPTY_HINT) + super::cells(SKY) {
+        let phase = super::sky_phase();
+        // Only the light travels; the hint and the stars never shift columns.
+        for (i, c) in SKY.chars().enumerate() {
+            let distance = i.abs_diff(phase);
+            let ink = if distance <= 1 { super::STRONG } else if distance <= 4 { LAVENDER } else { MUTED };
+            spans.push(Span::styled(c.to_string(), base().fg(ink)));
+        }
+    }
     Line::from(spans)
 }
 
