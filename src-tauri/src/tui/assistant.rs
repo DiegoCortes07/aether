@@ -156,6 +156,23 @@ pub(super) fn assemble_feed(db: &Path, parts: Parts, providers: impl FnOnce() ->
         quota: quota.clone(),
     });
     backend.wire_terminal(None, Some(terminals));
+    // A run survives UI closure. After a machine restart a single owner
+    // reconciles open attempts before scheduling anything else.
+    #[cfg(not(test))]
+    if let Some(memory) = backend.assistant.memory() {
+        use aether::workbench::night::daemon;
+        if let Ok(mut rows) = memory.workbenches_active() {
+            rows.retain(|w| w.night.as_ref().is_some_and(|n|
+                w.status == aether::workbench::Status::Running ||
+                n.attempts.iter().any(|a| matches!(a.state.as_str(), "launching" | "running"))
+            ));
+            if !rows.is_empty() && memory.night_database().is_ok() && daemon::launch(&memory).is_err() {
+                for w in &mut rows {
+                    let _ = daemon::pause_unconfirmed(&backend.aether, &memory, w);
+                }
+            }
+        }
+    }
     // The conversation of the `tui` family the user was in last (`tui` itself until a `/reset` or `/resume`).
     backend.aether.bind_last_conversation(CONVERSATION);
     // `db` is `<data root>/radar_memory.db` (`DataRoot::memory_path`); the folder is only created by an export.
@@ -411,6 +428,42 @@ impl Drop for HostObservation {
 /// AETHER's quota brief over this client's data and an empty OpenCode report.
 fn quota_text(usage: &(dyn Fn() -> Vec<PlanUsage> + Send + Sync), claude: &(dyn Fn() -> ClaudeUsageStatus + Send + Sync)) -> String {
     aether::quota::brief(&usage(), &claude(), &opencode_usage::Report::default(), crate::collector::now_ms())
+}
+
+/// Headless observer mode: never enters the terminal, opens a PTY or runs
+/// legacy startup recovery on a second UI's live missions. Only the fixed
+/// per-user database is accepted; command-line paths cannot supply grants.
+pub(crate) fn night_worker(argc: usize) -> i32 {
+    use aether::workbench::night::daemon;
+    if argc != 1 { return 2; }
+    let Ok(root) = super::root::data_root() else { return 1 };
+    let Ok(db) = root.memory_path().canonicalize() else { return 1 };
+    if !db.is_file() || !daemon::expected_database(&db) { return 1; }
+    let Ok(memory) = Memory::open(&db) else { return 1 };
+    let memory = Arc::new(memory);
+    let session = super::observer::start(&root, |_| crate::observer::startup::LaunchResult::AlreadyRunning);
+    let Parts { store, usage, claude } = session.chat_parts();
+    let Providers { primary, fallback, limits, key_reader } = Providers::from_env();
+    // Aether::new runs legacy recovery if given a database. Attach it only
+    // afterwards; the queue owner reconciles the night journal under lock.
+    let backend = Backend::new(Inputs {
+        store, primary, fallback, limits, memory: None,
+        monitor: Arc::new(Monitor::new(Arc::new(|_| {}))),
+        key_reader, spend: Arc::new(SpendLog::new()),
+        jarvis_slot: Arc::new(OnceLock::new()), feed: None,
+    }, Callbacks {
+        note: Arc::new(|_| {}),
+        event: Arc::new(|_| {}),
+        quota: Arc::new(move || quota_text(&*usage, &*claude)),
+    });
+    backend.assistant.set_memory(memory.clone());
+    match daemon::drain(root.as_path(), &backend.aether, &memory) {
+        Ok(()) => 0,
+        Err(why) => {
+            eprintln!("No se pudo procesar la cola nocturna: {}", crate::assistant::redact(&why));
+            1
+        }
+    }
 }
 
 #[cfg(test)]

@@ -116,6 +116,18 @@ fn entry_from(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
 const ENTRY_COLUMNS: &str = "seq, at_ms, kind, area, mission_id, text";
 
 impl Memory {
+    /// Never redirect an approval on an alternate or transient connection to the user's queue.
+    pub(crate) fn night_database(&self) -> Result<std::path::PathBuf, String> {
+        const WRONG_DB: &str = "el proceso nocturno requiere la base de datos del observador";
+        let path = self.conn.lock().map_err(unavailable)?.path()
+            .filter(|s| !s.is_empty()).map(std::path::PathBuf::from).ok_or(WRONG_DB)?;
+        let expected = crate::platform_paths::data_root().ok_or(WRONG_DB)?.join(super::DB_FILE);
+        if !expected.is_file() { return Err(WRONG_DB.into()); }
+        let expected = expected.canonicalize().map_err(|_| WRONG_DB)?;
+        if path.canonicalize().map_err(|_| WRONG_DB)? != expected { return Err(WRONG_DB.into()); }
+        Ok(expected)
+    }
+
     /// Stores a new encargo, audited in the same step. A refused one changes nothing, audit included.
     pub fn workbench_create(&self, w: &Workbench, origin: &str, now_ms: u64) -> Result<(), String> {
         if w.id.is_empty() || w.id.chars().count() > MAX_ID_CHARS || w.id.chars().any(char::is_control) { return Err(BAD_ID.to_owned()); }
