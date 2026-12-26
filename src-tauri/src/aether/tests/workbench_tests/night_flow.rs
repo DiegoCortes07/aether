@@ -242,7 +242,69 @@ fn two_tracks_go_through_real_git_checks_and_review_then_only_one_is_accepted() 
 }
 
 #[test]
+fn interrupted_unpublished_acceptance_does_not_trap_a_sibling() {
+    use crate::aether::direct::Direct;
+    let w = world();
+    let id = begin_night(&w);
+    let m = &w.r.memory;
+    w.r.aether
+        .night_run(m, load(&w, &id), synthetic_turn)
+        .unwrap();
+    let mut saved = load(&w, &id);
+    let n = saved.night.as_mut().unwrap();
+    let a = n
+        .attempts
+        .iter()
+        .find(|a| a.track == "F1" && a.role == "implement")
+        .unwrap()
+        .clone();
+    n.integration = Some(json!({
+        "branch":"main", "base":n.grant.base_sha,
+        "commit":a.head, "selected":[{
+            "track":"F1","attempt":a.id,"sha":a.head
+        }]
+    }));
+    m.night_save(&mut saved, crate::collector::now_ms())
+        .unwrap();
+    git(&w.repo.repo, &["commit", "--allow-empty", "-m", "external"]);
+    let moved = git(&w.repo.repo, &["rev-parse", "main"]);
+    let ask = |tool: &str, track: &str| {
+        w.r.aether
+            .run_direct(&Call {
+                tool: tool.into(),
+                args: json!({"mission":format!("{id}:{track}")}),
+            })
+            .unwrap()
+    };
+    assert!(matches!(ask("discard_mission", "F2"), Direct::Asked(_)));
+    assert_eq!(
+        load(&w, &id),
+        saved,
+        "the request alone must not clear the intent"
+    );
+    w.r.aether.say(crate::aether::MAX_PHRASE).unwrap();
+    let end = load(&w, &id).night.unwrap();
+    assert_eq!(end.tracks[1].status, "rejected");
+    assert_eq!(end.tracks[0].status, "ready");
+    assert!(a.path.is_dir());
+    assert!(end.integration.is_none() && end.base_moved);
+    assert!(end.incidents.iter().any(|s| s.contains(&moved)));
+    assert!(matches!(ask("merge_mission", "F1"), Direct::Refused(_)));
+    assert_eq!(git(&w.repo.repo, &["rev-parse", "main"]), moved);
+    assert_eq!(git(&w.repo.repo, &["status", "--porcelain"]), "");
+}
+
+#[test]
 fn retry_after_published_joint_reconciles_without_a_second_merge() {
+    retry_published(false);
+}
+
+#[test]
+fn retry_after_published_joint_preserves_a_later_descendant() {
+    retry_published(true);
+}
+
+fn retry_published(descendant: bool) {
     use crate::aether::direct::Direct;
     let w = world();
     let id = begin_night(&w);
@@ -272,6 +334,15 @@ fn retry_after_published_joint_reconciles_without_a_second_merge() {
     m.night_save(&mut saved, crate::collector::now_ms())
         .unwrap();
     wb::night::trees::publish(&w.repo.repo, "main", &base, &[a], &target).unwrap();
+    let expected_tip = if descendant {
+        git(
+            &w.repo.repo,
+            &["commit", "--allow-empty", "-m", "after joint"],
+        );
+        git(&w.repo.repo, &["rev-parse", "main"])
+    } else {
+        target.clone()
+    };
     assert!(m
         .night_save(&mut stale, crate::collector::now_ms())
         .is_err());
@@ -284,6 +355,7 @@ fn retry_after_published_joint_reconciles_without_a_second_merge() {
             .unwrap()
     };
     assert!(matches!(ask("merge_mission", "F2"), Direct::Refused(_)));
+    assert!(matches!(ask("discard_mission", "F2"), Direct::Refused(_)));
     assert!(matches!(ask("merge_mission", "F1"), Direct::Asked(_)));
     let answer = yes(&w);
     assert_eq!(
@@ -291,7 +363,7 @@ fn retry_after_published_joint_reconciles_without_a_second_merge() {
         "accepted",
         "{answer}"
     );
-    assert_eq!(git(&w.repo.repo, &["rev-parse", "main"]), target);
+    assert_eq!(git(&w.repo.repo, &["rev-parse", "main"]), expected_tip);
     let Direct::Answer(raw) = ask("mission_status", "F1") else {
         panic!("missing integrated diff")
     };

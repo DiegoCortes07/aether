@@ -44,6 +44,29 @@ fn commit(repo: &Path, sha: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Distinguish an unpublished joint from a later descendant. Missing
+/// objects or incomplete history must never be taken as proof of absence.
+pub(super) fn contains(repo: &Path, tip: &str, joint: &str) -> Result<bool, String> {
+    commit(repo, tip)?;
+    commit(repo, joint)?;
+    if git(repo, &["rev-parse", "--is-shallow-repository"])? != "false" {
+        return Err("historial incompleto: revisa la integración".into());
+    }
+    let args = [
+        "--no-replace-objects",
+        "merge-base",
+        "--is-ancestor",
+        joint,
+        tip,
+    ]
+    .map(String::from);
+    match SystemRunner.run("git", &args, repo)?.0 {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => Err("no se pudo comprobar la integración".into()),
+    }
+}
+
 pub(crate) fn tip(repo: &Path, branch: &str) -> Result<String, String> {
     let reference = format!("refs/heads/{branch}");
     git(repo, &["check-ref-format", &reference])?;

@@ -55,7 +55,7 @@ El informe distingue entrega, verificación mecánica y revisión independiente.
 | Escribe | Efecto |
 |---|---|
 | `/diff abc123:F1` o `/diff abc123:V1@SHA` | Inspecciona una sola pista: el último candidato válido o un SHA completo ya revisado. |
-| `/merge abc123:F1,F3` | Solicita confirmación. Comprueba la base, verifica la combinación antes de avanzar la rama local y limpia únicamente árboles integrados sin cambios. Si hay conflictos, no avanza la base. Selecciona juntas las pistas que quieras integrar. Si se interrumpe el registro de la decisión, repite el mismo `/merge` con la selección original: se comprueba el SHA guardado sin duplicar la integración. |
+| `/merge abc123:F1,F3` | Solicita confirmación. Comprueba la base, verifica la combinación antes de avanzar la rama local y limpia únicamente árboles integrados sin cambios. Si hay conflictos, no avanza la base. Selecciona juntas las pistas que quieras integrar. Si se interrumpe el registro de la decisión, repite el mismo `/merge` con la selección original: se comprueba el SHA guardado sin duplicar la integración, incluso si después hubo otros commits. Si la base avanzó sin incluir la integración pendiente, `/discard` permite anular esa intención y descartar solo las pistas elegidas, previa confirmación. La rama y los commits ajenos no se modifican. |
 | `/discard abc123:F2` | Pide confirmación de eliminación. Conserva el informe y el diario. No fuerza el borrado de carpetas con cambios o de intentos inciertos. |
 
 ### Proyectos Cloud y política git-only

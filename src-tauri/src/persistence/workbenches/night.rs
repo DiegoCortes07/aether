@@ -405,9 +405,58 @@ impl Memory {
     ) -> Result<Workbench, String> {
         let n = w.night.as_ref().ok_or(INVALID)?;
         let kind = transition(before, w, n)?;
+        Self::persist_night(tx, before, w, now, kind)
+    }
+
+    /// Called only after a written discard and a second observation of drift.
+    /// The caller cannot supply a modified snapshot, even with a fresh revision.
+    pub(crate) fn night_abandon_unpublished(
+        &self,
+        w: &mut Workbench,
+        tip: &str,
+        now: u64,
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(unavailable)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(unavailable)?;
+        let before = load_in(&tx, &w.id)?.ok_or(NOT_FOUND)?;
+        let mut next = before.clone();
+        let n = next.night.as_mut().ok_or(INVALID)?;
+        let intent = n.integration.take().ok_or(INVALID)?;
+        let commit = intent["commit"].as_str().ok_or(INVALID)?;
+        if before != *w
+            || !before.status.is_final()
+            || n.grant.cloud
+            || n.base_moved
+            || n.tracks.iter().any(|t| t.status == "accepted")
+            || tip == n.grant.base_sha
+            || tip == commit
+            || tip.len() != n.grant.base_sha.len()
+            || !tip.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(INVALID.into());
+        }
+        n.base_moved = true;
+        n.incidents.push(format!(
+            "Integración no publicada {commit} anulada: la base se movió a {tip}."
+        ));
+        let saved = Self::persist_night(&tx, &before, &next, now, "night_integration_abandoned")?;
+        tx.commit().map_err(unavailable)?;
+        *w = saved;
+        Ok(())
+    }
+
+    fn persist_night(
+        tx: &Transaction,
+        before: &Workbench,
+        w: &Workbench,
+        now: u64,
+        kind: &'static str,
+    ) -> Result<Workbench, String> {
         let mut next = w.clone();
         let journal = next.night.as_mut().ok_or(INVALID)?;
-        journal.revision = n.revision.checked_add(1).ok_or(INVALID)?;
+        journal.revision = journal.revision.checked_add(1).ok_or(INVALID)?;
         audit(tx, kind, &next, "night", Some(before.status), now)?;
         rows::sync(tx, &next, next.night.as_ref().ok_or(INVALID)?)?;
         tx.execute(

@@ -46,12 +46,26 @@ fn pending(n: &Night) -> bool {
     n.integration.is_some() && !n.tracks.iter().any(|t| t.status == "accepted")
 }
 
+// Only a positively observed, unrelated advance can retire an intent.
+// The same observation is required again under the cross-process decision lock.
+fn unpublished_drift(w: &Workbench, n: &Night) -> Result<String, String> {
+    let repo = Path::new(&w.repo);
+    let tip = trees::tip(repo, &w.base_branch)?;
+    let receipt = n.integration.as_ref().ok_or("sin integración")?;
+    let joint = receipt["commit"].as_str().ok_or("falta el SHA conjunto")?;
+    if tip == n.grant.base_sha || trees::contains(repo, &tip, joint)? {
+        return Err("hay una integración pendiente; repite /merge".into());
+    }
+    Ok(tip)
+}
+
 #[derive(Clone)]
 pub(in crate::aether) struct Selection {
     pub id: String,
     pub revision: u64,
     pub merge: bool,
     pub cloud: bool,
+    drift: Option<String>,
     pub tracks: Vec<String>,
     pub attempts: Vec<Attempt>,
     pub card: String,
@@ -77,6 +91,7 @@ fn selection(w: &Workbench, items: &str, merge: bool, inspect: bool) -> Result<S
         revision: n.revision,
         merge,
         cloud: n.grant.cloud,
+        drift: None,
         tracks: vec![],
         attempts: vec![],
         card: format!(
@@ -147,7 +162,10 @@ fn selection(w: &Workbench, items: &str, merge: bool, inspect: bool) -> Result<S
     }
     if !inspect && pending(n) {
         if !merge {
-            return Err("hay una integración pendiente; repite /merge".into());
+            let tip = unpublished_drift(w, n)?;
+            out.card.push_str(&format!("\nLa base avanzó a {}. Se anulará la integración pendiente no publicada. Se descartarán solo las pistas elegidas, sin tocar la base.",&tip[..12]));
+            out.drift = Some(tip);
+            return Ok(out);
         }
         let sha = resume(
             n.integration.as_ref().unwrap(),
@@ -225,7 +243,14 @@ impl Aether {
                         .is_some_and(|rows| rows.iter().any(|r| r["attempt"] == a.id))
                     {
                         let tip = trees::tip(Path::new(&w.repo), &w.base_branch)?;
-                        if receipt["commit"] == tip {
+                        if receipt["commit"] == tip
+                            || (tip != n.grant.base_sha
+                                && trees::contains(
+                                    Path::new(&w.repo),
+                                    &tip,
+                                    receipt["commit"].as_str().ok_or("falta el SHA conjunto")?,
+                                )?)
+                        {
                             merged = receipt["commit"].as_str();
                         } else if tip != n.grant.base_sha {
                             return Err("integración pendiente con base desplazada".into());
@@ -281,8 +306,14 @@ impl Aether {
             return Err("la selección ha caducado".into());
         }
         if pending(n) && !s.merge {
-            return Err("hay una integración pendiente; repite /merge".into());
+            let tip = unpublished_drift(&w, n)?;
+            if s.drift.as_ref() != Some(&tip) {
+                return Err("la base cambió desde la confirmación".into());
+            }
+            m.night_abandon_unpublished(&mut w, &tip, now_ms())?;
+            self.write_report(m, &w);
         }
+        let n = w.night.as_ref().ok_or("sin contrato")?;
         let g = &n.grant;
         let mut result = String::new();
         if s.merge {
@@ -337,6 +368,7 @@ impl Aether {
                 Ok(())
             };
             let base = g.base_sha.clone();
+            let reconciling = pending(n);
             let commit = if let Some(receipt) = &n.integration {
                 resume(receipt, &w.base_branch, &base, &s.attempts)?
             } else {
@@ -346,7 +378,17 @@ impl Aether {
                 m.night_save(&mut w, now_ms())?;
                 sha
             };
-            trees::publish(repo, &w.base_branch, &base, &s.attempts, &commit)?;
+            let tip = trees::tip(repo, &w.base_branch)?;
+            if reconciling && tip != base && tip != commit && trees::contains(repo, &tip, &commit)?
+            {
+                // This is a journal-only acknowledgement of an already published
+                // joint, not authority to advance or rewrite the new tip.
+                if trees::tip(repo, &w.base_branch)? != tip {
+                    return Err("la base se movió".into());
+                }
+            } else {
+                trees::publish(repo, &w.base_branch, &base, &s.attempts, &commit)?;
+            }
             result.push_str(&format!("Integración verificada en {commit}. Sin push."));
         } else {
             for a in &s.attempts {
