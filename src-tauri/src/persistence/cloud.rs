@@ -21,20 +21,26 @@ fn unavailable<T>(_: T) -> String { "Cannot read or persist the Cloud Integratio
 impl Memory {
     pub(crate) fn cloud_projects(&self) -> Result<Vec<Project>, String> {
         let conn = self.conn.lock().map_err(unavailable)?;
-        let mut stmt = conn.prepare("SELECT root, version, state FROM cloud_projects ORDER BY root").map_err(unavailable)?;
+        let mut stmt = conn.prepare("SELECT root, version, state, git_only FROM cloud_projects ORDER BY root").map_err(unavailable)?;
         let rows = stmt.query_map([], |row| Ok((
-            row.get::<_, String>(0)?, row.get::<_, u64>(1)?, row.get::<_, String>(2)?
+            row.get::<_, String>(0)?, row.get::<_, u64>(1)?, row.get::<_, String>(2)?, row.get::<_, bool>(3)?
         ))).map_err(unavailable)?;
         rows.map(|row| {
-            let (root, version, state) = row.map_err(unavailable)?;
+            let (root, version, state, guarded) = row.map_err(unavailable)?;
             let p: Project = serde_json::from_str(&state).map_err(unavailable)?;
-            if p.version != version || key(&p.root) != root { return Err(unavailable(())); }
+            p.validate_record()?;
+            if p.version != version || key(&p.root) != root
+                || guarded != (p.enabled && p.profile.local_policy == LocalPolicy::GitOnly)
+            {
+                return Err(unavailable(()));
+            }
             Ok(p)
         }).collect()
     }
 
     /// No SQLite locks are held over Git, filesystem or network operations.
     pub(crate) fn cloud_store(&self, p: &mut Project) -> Result<(), String> {
+        p.validate_record()?;
         let mut next = p.clone();
         next.version = p.version.checked_add(1).ok_or_else(|| unavailable(()))?;
         let state = serde_json::to_string(&next).map_err(unavailable)?;

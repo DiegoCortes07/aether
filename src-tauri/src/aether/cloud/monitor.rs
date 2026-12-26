@@ -14,9 +14,8 @@ impl Aether {
     pub(super) fn poll_cloud(&self, client: &Client<'_>, p: &mut Project, remote: super::Remote) -> Result<(), String> {
         p.remote = Some(remote.clone());
         let Some(batch) = &mut p.batch else { return Ok(()) };
-        if matches!(batch.stage, Stage::Fix | Stage::Stale) && (batch.base != remote.base || batch.control != remote.control) {
-            batch.stale();
-        }
+        // A pending failure remains a correction (and spends its budget) even if the
+        // base moves too. The retry reconciles it with the new pinned base.
         if !matches!(batch.stage, Stage::Running | Stage::Cancelling | Stage::Review | Stage::Verified) { return Ok(()); }
         let mut next = batch.clone();
         // If a refresh fails, an older green badge is not current evidence.

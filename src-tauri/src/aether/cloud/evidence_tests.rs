@@ -16,7 +16,8 @@ fn example() -> (Profile, Batch, Value, Value, Value) {
     for (n, platform) in p.platforms.iter().enumerate() {
         jobs.push(json!({"name":format!("Check {} @ {candidate}", platform.id),"run_id":7,
             "conclusion":"success","steps":[{"name":"Test","conclusion":"success"},
-            {"name":"Build","conclusion":"success"},{"name":"Upload configured artifacts","conclusion":"success"}]}));
+            {"name":"Build","conclusion":"success"},{"name":"Verify configured artifacts","conclusion":"success"},
+            {"name":"Upload configured artifacts","conclusion":"success"}]}));
         artifacts.push(json!({"name":format!("aether-{}-{candidate}",platform.id),"id":n+1,"expired":false,
             "workflow_run":{"id":7}}));
     }
@@ -40,6 +41,9 @@ fn a_green_badge_is_not_a_proof() {
         assert!(bound(&p, &b, &wrong).is_err(), "{field}");
     }
     let mut incomplete = jobs.clone();
+    incomplete["jobs"][1]["steps"][2]["conclusion"] = json!("skipped");
+    assert!(checks(&p, &b, &incomplete, Some(&artifacts)).is_err());
+    incomplete = jobs.clone();
     incomplete["jobs"][1]["steps"][0]["conclusion"] = json!("skipped");
     assert!(checks(&p, &b, &incomplete, Some(&artifacts)).is_err());
     incomplete["jobs"][1] = jobs["jobs"][2].clone();
@@ -52,6 +56,24 @@ fn a_green_badge_is_not_a_proof() {
     expired["artifacts"][0]["expired"] = json!(false);
     expired["artifacts"][0]["workflow_run"]["id"] = json!(99);
     assert!(checks(&p, &b, &jobs, Some(&expired)).is_err());
+}
+
+#[test]
+fn a_download_needs_every_expected_file_and_no_unlisted_payload() {
+    let paths = vec!["dist/one".to_owned(), "dist/two".to_owned()];
+    let temp = std::env::temp_dir().join(format!("aether-verified-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&temp).unwrap();
+    let dist = temp.join("dist");
+    std::fs::create_dir(&dist).unwrap();
+    std::fs::write(dist.join("one"), b"fixture").unwrap();
+    assert!(verify_download(&temp, &paths).is_err());
+    std::fs::write(dist.join("two"), b"").unwrap();
+    assert!(verify_download(&temp, &paths).is_err());
+    std::fs::write(dist.join("two"), b"other fixture").unwrap();
+    verify_download(&temp, &paths).unwrap();
+    std::fs::write(dist.join("extra"), b"extra").unwrap();
+    assert!(verify_download(&temp, &paths).is_err());
+    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[test]

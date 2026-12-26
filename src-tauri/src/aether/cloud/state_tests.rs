@@ -85,6 +85,44 @@ fn changed_base_requires_fresh_platform_and_review_evidence() {
 }
 
 #[test]
+fn a_new_revision_cannot_bypass_the_correction_limit_by_moving_the_base() {
+    let mut b = Batch::new(vec![sample("a", "a")], "1".repeat(40), "2".repeat(40));
+    b.candidate = Some("3".repeat(40));
+    b.stale();
+    let mut exhausted = b.clone();
+    assert!(exhausted.advance(&"4".repeat(40), &"2".repeat(40), Some("5".repeat(40)), 0).is_err());
+    assert_eq!(exhausted, b);
+    b.advance(&"4".repeat(40), &"2".repeat(40), Some("5".repeat(40)), 1).unwrap();
+    assert_eq!(b.fixes, 1);
+    assert_eq!(b.attempt, 1);
+}
+
+#[test]
+fn restored_green_badges_require_coherent_bindings_and_complete_platform_records() {
+    let mut p = project();
+    let mut source = sample("topic", "a");
+    source.published = true;
+    let mut b = Batch::new(vec![source], "1".repeat(40), "2".repeat(40));
+    b.stage = Stage::Verified;
+    b.candidate = Some("3".repeat(40));
+    b.run = Some(10);
+    b.pr = Some(20);
+    b.approval = Some(Approval { login:"other".into(), id:30 });
+    p.batch = Some(b);
+    assert!(p.validate_record().is_err());
+    let receipts = p.profile.platforms.iter().enumerate().map(|(n, platform)| PlatformResult {
+        id: platform.id.clone(), test: "success".into(), build: "success".into(), artifact: Some(n as u64 + 1),
+    }).collect();
+    p.batch.as_mut().unwrap().platforms = receipts;
+    assert!(p.validate_record().is_ok());
+    p.batch.as_mut().unwrap().deliveries[0].branch = "main".into();
+    assert!(p.validate_record().is_err());
+    p.batch.as_mut().unwrap().deliveries[0].branch = "aether/topic".into();
+    p.batch.as_mut().unwrap().id = "../batch".into();
+    assert!(p.validate_record().is_err());
+}
+
+#[test]
 fn an_interrupted_dispatch_is_not_implicitly_retried_or_verified() {
     let mut p = project();
     let mut delivery = sample("topic", "a");

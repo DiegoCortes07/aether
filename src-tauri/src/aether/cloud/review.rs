@@ -106,7 +106,7 @@ impl Client<'_> {
         Ok(())
     }
 
-    pub(super) fn promote(&self, b: &Batch, remote: &Remote) -> Result<(), String> {
+    pub(super) fn revalidate(&self, b: &Batch, remote: &Remote) -> Result<(), String> {
         if b.stage != Stage::Verified { return Err("Wait for independent review of the exact build.".into()); }
         let mut fresh = b.clone();
         self.trusted_recipe(&b.control)?;
@@ -115,7 +115,12 @@ impl Client<'_> {
         if &fresh != b || &self.snapshot(Some(b))? != remote {
             return Err("Evidence, base, candidate or account changed. Refresh and revalidate before delivery.".into());
         }
-        self.update_target(&fresh, remote)
+        Ok(())
+    }
+
+    pub(super) fn promote(&self, b: &Batch, remote: &Remote) -> Result<(), String> {
+        self.revalidate(b, remote)?;
+        self.update_target(b, remote)
     }
 
     /// This is the sole target writer. A preflight read followed by an ordinary ref

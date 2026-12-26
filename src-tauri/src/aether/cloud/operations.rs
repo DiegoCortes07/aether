@@ -43,6 +43,12 @@ impl Project {
             if let Some(run) = b.run { lines.push(format!("https://github.com/{}/actions/runs/{run}", config.repository)); }
             if let Some(pr) = b.pr { lines.push(format!("https://github.com/{}/pull/{pr}", config.repository)); }
             if let Some(error) = &b.error { lines.push(format!("External diagnostics (untrusted): {}", clean(error, 640))); }
+            match b.stage {
+                Stage::Fix => lines.push(format!("Correction brief for {} available via brief · not sent.", config.fixer)),
+                Stage::Escalated => lines.push("No more retries. Owner escalation brief available via brief.".into()),
+                Stage::Review => lines.push(format!("Independent brief for {} available via brief · no approval inferred.", config.reviewer)),
+                _ => {}
+            }
         }
         lines.join("\n")
     }
@@ -135,6 +141,13 @@ impl Aether {
         db.cloud_store(&mut p)?;
         let result = self.remote_cloud(plan, db, &mut p);
         p.pending = None;
+        if result.is_err() && matches!(action, Refresh | Promote | Download) {
+            if let Some(b) = p.batch.as_mut().filter(|b| b.stage == Stage::Verified) {
+                // Fail closed even if the first account or ref read failed, before poll_cloud.
+                b.stage = Stage::Review;
+                b.approval = None;
+            }
+        }
         p.notice = Some(match &result { Ok(text) => text.clone(), Err(why) => clean(why, 360) });
         db.cloud_store(&mut p)?;
         let message = result?;
@@ -236,7 +249,9 @@ impl Aether {
             }
             Download => {
                 let dir = plan.download.as_deref().ok_or(INCOMPLETE)?;
-                client.download(p.release()?, plan.platform.as_deref().ok_or(INCOMPLETE)?, dir)?;
+                let release = p.release()?;
+                if release.stage == Stage::Verified { client.revalidate(release, &remote)?; }
+                client.download(release, plan.platform.as_deref().ok_or(INCOMPLETE)?, dir)?;
                 Ok(format!("Verified build downloaded to {}. Nothing was executed.", dir.display()))
             }
             _ => Err(INCOMPLETE.into()),
