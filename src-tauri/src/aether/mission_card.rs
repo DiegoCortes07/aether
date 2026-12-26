@@ -38,6 +38,8 @@ pub(crate) enum Doing {
     Opening,
     /// The task is in its terminal and no call of it was seen yet.
     Given,
+    /// It asked for the user's permission, in its terminal, and has none yet.
+    Asks,
     Call(AgentCall),
 }
 
@@ -99,6 +101,8 @@ impl MissionCard {
 
     /// Reads what its agent is at. A call from before `after` is part of a result that was already told.
     pub(super) fn observe(&mut self, activity: &Observed, after: u64) {
+        // Whether it still asks is for whoever looks at its terminal to say again.
+        if self.doing == Some(Doing::Asks) { self.doing = None; }
         if let Some(call) = call_now(activity).filter(|call| call.ts >= after) { self.doing = Some(Doing::Call(call)); }
         self.subagents = Some(activity.subagents.len());
         if activity.commands.iter().any(|c| c.running && c.command.as_deref().is_some_and(check_command)) {
@@ -196,6 +200,12 @@ mod tests {
         assert_eq!(card.doing, None);
         card.observe(&seen(Some(call("Read", "d.rs", 70, None)), vec![]), 61);
         assert_eq!(said(&card).1, "Read");
+        // A permission it asked for is not said by itself again.
+        card.doing = Some(Doing::Asks);
+        assert_eq!(card.call_ms(), None);
+        card.observe(&seen(None, vec![]), 61);
+        assert_eq!(card.doing, None);
+        card.observe(&seen(Some(call("Read", "d.rs", 70, None)), vec![]), 61);
         // It waits for the user: its clock has nothing to say.
         card.waiting = true;
         assert_eq!(card.call_ms(), None);

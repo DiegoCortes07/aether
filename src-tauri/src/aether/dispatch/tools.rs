@@ -1132,6 +1132,12 @@ impl Aether {
                             let rows = crate::assistant::session_rows(&events);
                             if let Some(activity) = agents::observed(&events, &rows, linked, now_ms()) {
                                 card.observe(&activity, settled_ms);
+                                // A call that needs the user's permission did not begin, long before the silence that makes a
+                                // question of it. Not every program says when it was given, but its screen moves again.
+                                let asked = events.iter().filter(|e| e.session_id == linked).max_by_key(|e| e.ts)
+                                    .filter(|e| e.kind == crate::model::Kind::PermissionRequest).map(|e| e.ts);
+                                let still = session.idle_ms.is_none_or(|ms| ms >= 1_000);
+                                if asked.is_some_and(|at| still || now_ms().saturating_sub(at) < 2_000) { card.doing = Some(Doing::Asks); }
                             }
                         }
                     }

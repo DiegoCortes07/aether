@@ -115,7 +115,9 @@ impl Doing {
     fn said(&self, program: &str, at_ms: u64) -> (String, String) {
         let call = match self {
             Doing::Opening => return (format!("Abriendo {program}; le escribo la tarea cuando esté listo"), String::new()),
-            Doing::Given => return ("Ya tiene la tarea; espero su primera acción".to_owned(), String::new()),
+            // Not that it was sent, nor that an action comes: a program may refuse the Enter, and another never tells its calls.
+            Doing::Given => return ("Le escribí la tarea en su terminal".to_owned(), String::new()),
+            Doing::Asks => return ("Pide tu permiso en su terminal".to_owned(), String::new()),
             Doing::Call(call) => call,
         };
         let ([now, done], on) = deed(&call.tool, call.on.as_deref());
@@ -163,7 +165,11 @@ impl MissionCard {
         if let Some(doing) = self.doing.as_ref().filter(|_| !self.waiting) {
             let (words, rest) = doing.said(&self.program, self.age_at_ms);
             let words = tool_cell_clip(&words, rows.width.saturating_sub(2 + cells(&rest)));
-            let tone = if matches!(doing, Doing::Call(call) if !call.over) { theme::TEXT } else { theme::NEUTRAL };
+            let tone = match doing {
+                Doing::Asks => theme::AMBER,
+                Doing::Call(call) if !call.over => theme::TEXT,
+                _ => theme::NEUTRAL,
+            };
             rows.put(vec![said("  ", base()), said(&words, ink(tone)), said(&rest, ink(theme::MUTED))]);
         }
         // With what: the program under its mascot, then the model and the effort it runs with, or the ones chosen for
@@ -222,7 +228,8 @@ mod tests {
             lines[1].to_string().split_once("▌   ").expect("it is under the name").1.to_owned()
         };
         assert_eq!(said(Doing::Opening), "Abriendo Claude Code; le escribo la tarea cuando esté listo");
-        assert_eq!(said(Doing::Given), "Ya tiene la tarea; espero su primera acción");
+        assert_eq!(said(Doing::Given), "Le escribí la tarea en su terminal");
+        assert_eq!(said(Doing::Asks), "Pide tu permiso en su terminal");
         for (by, tool, on, words) in [
             (None, "Bash", Some("cd C:/w/radar && cargo test --lib"), "Ejecuta cargo test --lib  4 s"),
             (None, "exec_command", None, "Ejecuta un comando  4 s"),

@@ -79,7 +79,8 @@ Con Codex, que el texto aparezca en el cuadro de entrada no prueba que se haya e
 ### Qué te cuenta el chat de una misión
 
 - La tarjeta de la misión muestra la entrega de la tarea y el modelo. El chat solo habla de eso si algo falla o el modelo no es el que aprobaste.
-- Mientras el agente trabaja, una fila de la tarjeta dice **qué hace ahora** y desde cuándo: `Ejecuta cargo test --lib  12 s` o `Su subagente Explore busca en el código: menu  4 s`. Entre dos acciones muestra la última: `Editó menu.rs · hace 8 s`. Sale de lo que su programa comparte con AETHER; con la captura de texto apagada, dice la acción sin el archivo ni el comando. No muestra lo que piensa ni lo que le respondió una herramienta.
+- Mientras el agente trabaja, una fila de la tarjeta dice **qué hace ahora** y desde cuándo: `Ejecuta cargo test --lib  12 s` o `Su subagente Explore busca en el código: menu  4 s`. Entre dos acciones muestra la última: `Editó menu.rs · hace 8 s`. Si necesita que le autorices algo, lo dice en vez de darlo por empezado: `Pide tu permiso en su terminal`.
+- Esa fila sale de lo que su programa comparte con AETHER. Con la captura de texto apagada, dice la acción sin el archivo ni el comando. Antigravity no comparte sus acciones: su fila se queda en `Le escribí la tarea en su terminal`. Nunca muestra lo que el agente piensa ni lo que le respondió una herramienta.
 - Una pausa no es un final. Si el agente calla, AETHER sigue vigilando hasta 24 horas y avisa cuando cierra su turno, termina su terminal o lleva mucho rato en silencio: 10 minutos si su trabajo ya está en commits, 30 si no. Si dejó algo en marcha en segundo plano, espera hasta dos horas.
 - El aviso final cabe en dos líneas: «Lista para integrar en main: 2 commits, 5 archivos» y qué falta. Los archivos, los hashes y el consumo están en `/diff <misión>` y en la tarjeta.
 - Si después el agente sigue trabajando y cambia el resultado, recibes otro aviso. Si no cambia nada, no.

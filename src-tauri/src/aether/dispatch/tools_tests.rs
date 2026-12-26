@@ -5780,6 +5780,36 @@ fn the_missions_card_follows_its_agent_from_its_launch_to_its_result() {
     assert!(doing(&|now| now.is_none()), "{:?}", cards.borrow());
 }
 
+/// A call that needs the user's permission did not begin: the card says what it waits for and, once it was given, the call.
+#[test]
+fn a_card_never_says_that_a_call_without_the_users_permission_runs() {
+    use crate::aether::{mission_card::Doing, ConsoleMessage};
+    use crate::model::Kind;
+    let r = rig();
+    r.aether.attach();
+    let shown = r.aether.console_events();
+    assert!(dispatch(&r, "permiso").starts_with("Hecho."));
+    let last = std::cell::RefCell::new(None);
+    let card = |wanted: &dyn Fn(&(Option<Doing>, bool)) -> bool| wait_for(|| {
+        for message in shown.try_iter() { if let ConsoleMessage::MissionCard { card, .. } = message { *last.borrow_mut() = Some((card.doing, card.waiting)); } }
+        last.borrow().as_ref().is_some_and(wanted)
+    });
+    let asks = |command: &str, ago: u64| for kind in [Kind::ToolStart, Kind::PermissionRequest] {
+        session_event(&r, kind, |e| { e.ts -= ago; (e.tool, e.detail, e.call_id) = (Some("Bash".into()), Some(command.into()), Some(command.into())); });
+    };
+    assert!(card(&|(now, _)| *now == Some(Doing::Given)), "{last:?}");
+    // Its question stands on a screen that does not move.
+    session_event(&r, Kind::Prompt, |e| e.ts -= 6_000);
+    asks("cargo publish", 5_000);
+    assert!(card(&|(now, waiting)| *now == Some(Doing::Asks) && !waiting), "{last:?}");
+    // The user gives it: the program says nothing, and its screen moves.
+    r.host.idle.store(0, Ordering::SeqCst);
+    assert!(card(&|(now, _)| matches!(now, Some(Doing::Call(call)) if !call.over && call.on.as_deref() == Some("cargo publish"))), "{last:?}");
+    // Asked just now: that same screen still draws the question.
+    asks("git push", 0);
+    assert!(card(&|(now, _)| *now == Some(Doing::Asks)), "{last:?}");
+}
+
 /// What its agent does is followed after its result was told too: however that ends, the card does not go on saying it.
 #[test]
 fn a_card_whose_result_was_told_never_keeps_the_last_thing_its_agent_did() {
