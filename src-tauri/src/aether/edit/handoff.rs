@@ -337,6 +337,8 @@ pub(crate) struct Handoff {
     /// The user's own request, once attached, and whether it reads as explicit steps.
     request: Option<String>,
     steps: bool,
+    /// Whether the mission's repository explicitly opted into cloud-only execution.
+    git_only: bool,
     markdown: String,
     /// Byte range of AETHER's own closing words, never a match inside quoted history.
     finish: std::ops::Range<usize>,
@@ -415,16 +417,16 @@ impl Handoff {
                 if let Ok(path) = metadata_path(project, Path::new(&row.detail)) { paths.insert(path); }
             }
         }
-        Self::compose(brief, paths, project, partial_diff)
+        Self::compose(brief, paths, project, partial_diff, memory.cloud_git_only(project))
     }
 
     /// A turn with no stored row (a direct-API engine keeps no transcript; an unbound instance has no conversation) has no
     /// recorded reads to add: the brief is the whole handoff. A launch never waits on bookkeeping that only adds evidence.
     pub(crate) fn build_unrecorded(brief: HandoffBrief, project: &Path, partial_diff: Option<(&Path, &str)>) -> Result<Self, String> {
-        Self::compose(brief, BTreeSet::new(), project, partial_diff)
+        Self::compose(brief, BTreeSet::new(), project, partial_diff, false)
     }
 
-    fn compose(brief: HandoffBrief, paths: BTreeSet<String>, project: &Path, partial_diff: Option<(&Path, &str)>) -> Result<Self, String> {
+    fn compose(brief: HandoffBrief, paths: BTreeSet<String>, project: &Path, partial_diff: Option<(&Path, &str)>, git_only: bool) -> Result<Self, String> {
         // Only Rust evidence (including its section headers), not the brief or finish instructions, is bounded here.
         let mut evidence = String::new();
         let files = paths.into_iter().map(|path| format!("- {path}\n")).collect::<String>();
@@ -457,6 +459,7 @@ impl Handoff {
             shared_images: Vec::new(),
             request: None,
             steps: false,
+            git_only,
             markdown: String::new(),
             finish: 0..0,
         };
@@ -530,6 +533,10 @@ impl Handoff {
         markdown.push_str("## finish\n\n");
         let start = markdown.len();
         markdown.push_str(FINISH);
+        if self.git_only {
+            markdown.push_str("\n\n");
+            markdown.push_str(crate::aether::cloud_policy::MISSION_INSTRUCTION);
+        }
         let finish = start..markdown.len();
         markdown.push_str("\n\n");
         markdown.push_str(&self.evidence);
@@ -578,6 +585,14 @@ impl Handoff {
     }
 
     pub(crate) fn markdown(&self) -> &str { &self.markdown }
+
+    pub(crate) fn with_git_only(mut self) -> Self {
+        if !self.git_only {
+            self.git_only = true;
+            self.render();
+        }
+        self
+    }
 
     /// What the confirmation card says of other agents: one line for each the handoff mentions, with how its work
     /// crosses the mission, and one for each the model named and the handoff leaves out, with why.

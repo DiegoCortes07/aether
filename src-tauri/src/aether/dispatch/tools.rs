@@ -783,6 +783,13 @@ impl Aether {
         // the same in its own section). It is part of the task the card shows, so what is approved is what is typed.
         let task = match (brief.is_some(), folder.is_some()) {
             (true, _) => task,
+            (false, false) if !task.is_empty() && self.cloud_git_only(&plan.repo) => {
+                let task = format!("{task}\n\n{}", crate::aether::cloud_policy::MISSION_INSTRUCTION);
+                if task.chars().count() > crate::aether::FIRST_TASK_CHARS {
+                    return Err(self.refuse(TOOL, "Use a handoff to include the Git-only project policy."));
+                }
+                with_finish(task)
+            }
             (false, false) => with_finish(task),
             (false, true) => crate::aether::edit::handoff::with_task_done_instruction(task),
         };

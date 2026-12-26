@@ -206,7 +206,11 @@ impl Aether {
     /// The marker is removed however this ends, a panic while storing included.
     fn run_verify(&self, key: (String, String), worktree: PathBuf, verify: Verify) {
         let _marker = VerifyMarker { state: &self.pipelines, key: &key };
-        let outcome = catch_unwind(AssertUnwindSafe(|| verify(&worktree))).unwrap_or_else(|_| Err("la verificación terminó de forma inesperada".to_owned()));
+        let outcome = if self.assistant.memory().is_some_and(|memory| memory.cloud_git_only(&worktree)) {
+            Err(format!("No puedo verificar localmente este proyecto Git-only. {}", crate::aether::cloud_policy::CLOUD_ALTERNATIVE))
+        } else {
+            catch_unwind(AssertUnwindSafe(|| verify(&worktree))).unwrap_or_else(|_| Err("la verificación terminó de forma inesperada".to_owned()))
+        };
         let _guard = self.pipelines.hold();
         self.store_verify_outcome(&key, outcome);
     }

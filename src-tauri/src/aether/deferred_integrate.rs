@@ -950,6 +950,9 @@ impl Aether {
         let repo = book.repository(&names, &wait_for, repo.as_deref())?;
         let dir = self.git_folder_allowed(&repo.to_string_lossy())?;
         self.mission_repo_allowed(&dir)?;
+        if let Some(why) = crate::aether::cloud_policy::local_execution_refusal(self, &dir, "programar integración local") {
+            return Err(why);
+        }
 
         let branches: Vec<String> = targets::tips(&dir)?.into_keys().collect();
         let batch = book.batch(&dir, &names, &branches)?;
@@ -1063,6 +1066,9 @@ impl Aether {
     ) -> Result<String, String> {
         let dir = self.git_folder_allowed(&item.repo.to_string_lossy())?;
         self.mission_repo_allowed(&dir)?;
+        if let Some(why) = crate::aether::cloud_policy::local_execution_refusal(self, &dir, "programar integración local") {
+            return Err(why);
+        }
         let kept = self.register_schedule(item)?;
         let when = if item.waiting_on.is_empty() {
             "nadie sigue trabajando en ellas y empiezo ya a".to_owned()
@@ -1235,6 +1241,10 @@ impl Aether {
     /// it the user should decide (`doubts`).
     fn integrate_due(&self, item: &DeferredIntegration, tips: &targets::Tips, doubts: Vec<String>) {
         let wait = |why: &str| self.scheduled.looked(&item.id, vec![why.to_owned()], tips);
+        if let Some(why) = crate::aether::cloud_policy::local_execution_refusal(self, &item.repo, "ejecutar una integración diferida") {
+            self.block_deferred(item, &why);
+            return;
+        }
         // One operation at a time per repository: this one goes after the one that runs there.
         if self.background.available(&item.repo.to_string_lossy(), crate::collector::now_ms()).is_err() {
             return wait("la operación en curso en el repositorio");

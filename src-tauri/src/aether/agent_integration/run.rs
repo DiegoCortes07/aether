@@ -119,6 +119,13 @@ impl Aether {
 
     fn spawn_agent_integration(&self, op: Op) -> Result<usize, String> {
         let Op::AgentIntegration(plan) = &op else { return Err("falta el plan de proyectos".into()); };
+        for project in &plan.projects {
+            if let Some(operation) = &project.operation {
+                if let Some(why) = crate::aether::cloud_policy::local_execution_refusal(self, &operation.repo, "integrar ramas") {
+                    return Err(why);
+                }
+            }
+        }
         let engine = self.me.get().and_then(|weak| weak.upgrade()).ok_or("el chat no está conectado al ejecutor")?;
         let mut tickets = Vec::new();
         for p in &plan.projects {
@@ -185,6 +192,9 @@ impl Aether {
     fn run_agent_project(&self, work: &worktree_tools::IntegrateOp,
         resolve: impl FnMut(super::resolver::Conflict) -> Result<String, String>, mut step: impl FnMut(&str),
     ) -> Result<String, String> {
+        if let Some(why) = crate::aether::cloud_policy::local_execution_refusal(self, &work.repo, "integrar ramas") {
+            return Err(why);
+        }
         let path = self.agent_repository(&work.repo.to_string_lossy())?;
         if path != work.repo { return Err("cambió el repositorio autorizado".into()); }
         let (_, frozen) = work.approved_batch.as_ref().ok_or("no se fijaron las ramas de este proyecto")?;

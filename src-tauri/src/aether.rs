@@ -35,6 +35,9 @@ pub(crate) mod merge_activity;
 mod live_test_tools;
 mod github_ci;
 pub(crate) mod cloud;
+mod cloud_policy;
+#[cfg(test)]
+mod cloud_policy_tests;
 mod resume;
 mod mcp_tools;
 pub use mcp_tools::{McpOverview, McpServerView};
@@ -6112,6 +6115,17 @@ impl Aether {
     /// The gates of an operation and its audit row, which goes in before anything runs: with no audit log nothing runs.
     /// Returns the log and the row's id for the caller to update when the operation ends.
     fn admit_op(&self, op: &Op, approved: bool) -> Result<(Arc<crate::persistence::Memory>, String), String> {
+        // Foreground and background confirmations share this last gate.
+        let integration = match op {
+            Op::IntegrateWorktrees(work) => Some(&work.repo),
+            Op::ResolveConflicts(work) => Some(&work.repo),
+            _ => None,
+        };
+        if let Some(repo) = integration {
+            if let Some(why) = cloud_policy::local_execution_refusal(self, repo, "integrar ramas") {
+                return Err(why);
+            }
+        }
         if let Op::WebSearch { query, .. } = op {
             if crate::offline::enabled() { return Err(research::OFFLINE.into()); }
             if !approved || self.stop.load(Ordering::SeqCst) || self.plan_mode() {
@@ -6365,6 +6379,11 @@ impl Aether {
     }
 
     fn run_command_op(&self, op: &RunOp, duration: &mut Option<u128>) -> Result<String, String> {
+        if op.declared.is_some() || cloud_policy::blocks_command(&op.command) {
+            if let Some(why) = cloud_policy::local_execution_refusal(self, &op.project, "ejecutar comprobaciones locales") {
+                return Err(why);
+            }
+        }
         #[cfg(test)]
         let timeout = *self.run_timeout.lock().unwrap();
         #[cfg(not(test))]
@@ -6838,6 +6857,10 @@ impl Aether {
         let allowed = crate::verify::allowlist::check_aether(&command);
         let declared = if allowed.is_err() { edit::declared::asked(&project, &command) } else { None };
         if let Some(declared) = declared {
+            if let Some(why) = cloud_policy::local_execution_refusal(self, &project, "ejecutar la verificación declarada") {
+                self.record_autonomy_decision_with_command("read_only", &[], 0, edit::Reason::Category, Some(&command), None);
+                return self.refuse("run_command", &why);
+            }
             let ready = declared.and_then(|d| d.danger().map(|danger| (d, danger)));
             return match ready {
                 Ok((declared, danger)) => self.ask_op(
@@ -6871,6 +6894,13 @@ impl Aether {
                 return self.refuse("run_command", &format!("{why}{hint}"));
             }
         };
+
+        if cloud_policy::blocks_command(&checked.display()) {
+            if let Some(why) = cloud_policy::local_execution_refusal(self, &project, "ejecutar comprobaciones locales") {
+                self.record_autonomy_decision_with_command("read_only", &[], 0, edit::Reason::Category, Some(&command), None);
+                return self.refuse("run_command", &why);
+            }
+        }
 
         self.ask_op(
             Op::Run(Box::new(RunOp {

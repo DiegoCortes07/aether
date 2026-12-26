@@ -273,6 +273,7 @@ impl Aether {
 
     /// After the yes and before the audit row (`run_op`): the same mission, the same facts. A refusal here runs nothing.
     pub(in crate::aether) fn merge_ready(&self, op: &MergeOp) -> Result<(), String> {
+        if self.cloud_git_only(&op.plan.repo) { return Err(crate::aether::cloud_policy::CLOUD_ALTERNATIVE.into()); }
         let m = self.mission_now(&op.id).map_err(|why| format!("{why}; no integré nada"))?;
         if m.discarded || m.request.plan != op.plan {
             return Err("la misión cambió desde la pregunta; no integré nada".into());
