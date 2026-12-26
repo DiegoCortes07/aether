@@ -113,6 +113,21 @@ fn history(prompt: &str) -> &str { super::section(prompt, "history") }
 fn rules(prompt: &str) -> &str { prompt.split_once("<history>\n").unwrap().0 }
 
 #[test]
+fn shared_rules_choose_terminal_friendly_visual_answers_without_inventing_data() {
+    let rules = super::super::stable_prompt_prefix();
+    for guidance in [
+        "proactively choose the clearest way to show this answer",
+        "a compact Markdown table",
+        "only when the underlying values and labels are actually available",
+        "exactly the observed agent, task and state",
+        "Do not invent, infer or normalize missing values or states into facts",
+        "When a visual format would add noise or data is insufficient, answer in concise prose instead",
+    ] {
+        assert!(rules.contains(guidance), "missing presentation guidance: {guidance}");
+    }
+}
+
+#[test]
 fn agent_progress_follows_the_last_mention_instead_of_the_newest_session_or_cursor() {
     for (question, answer) in [
         ("Háblame del agente de investigar-modelos-integrables.", "Está revisando opciones."),

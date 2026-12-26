@@ -1,0 +1,5 @@
+# Chat answer presentation
+
+AETHER should choose a useful presentation for each answer rather than defaulting to a wall of prose. Keep ordinary facts brief; use a compact comparison table for comparable options, a small labeled text chart for a real measured trend, or an arrow flow for a process. For multiple agents, favor compact `Agent · Task · Status` rows and include a concrete next action when the evidence supports one.
+
+Presentation never changes the answer's evidence or permissions. Do not invent missing values, agent tasks, or states. If a visual would add noise or the data is incomplete, use concise prose and say what is unknown. Keep output readable in a plain terminal: simple Markdown, short labels, and ASCII chart bars or arrows only. The TUI renders Markdown agent tables as compact rows with a distinct identity accent for each agent and an accent on known status words; unknown status text stays neutral.
