@@ -4,6 +4,8 @@ Un **encargo** es trabajo que AETHER sigue haciendo solo cuando el turno de chat
 
 Un encargo **no amplía permisos**. Las protecciones de siempre siguen en pie: nunca hace push ni merge (eso sigue siendo una confirmación tuya aparte), solo trabaja en repositorios dentro de tus raíces, «parar todo» lo detiene y el tope de `/budget` lo pausa. El [modo YOLO](#modo-yolo) quita los límites del propio encargo, no estas protecciones.
 
+> **Para desarrollo:** el [laboratorio de iteración nocturna](../scripts/overnight-lab/README.md) prepara tres experimentos externos sobre continuidad, verificación y crítica visual. No añade modos al producto ni acredita aún que se pueda cerrar la terminal durante un encargo.
+
 ## Las dos formas de pedirlo
 
 | Forma | `kind` | Cómo se dice | Qué hace AETHER |

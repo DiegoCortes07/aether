@@ -9,7 +9,7 @@
 
    ```powershell
    $env:PLAYWRIGHT_BROWSERS_PATH = '0'
-   npm install --no-save --no-package-lock --ignore-scripts playwright@1.56.1
+   npm install --prefix . --no-save --no-package-lock --ignore-scripts playwright@1.56.1
    node ./node_modules/playwright/cli.js install chromium
    ```
 

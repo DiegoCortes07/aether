@@ -67,7 +67,7 @@ no se puede demostrar qué archivo lee el launcher o no está disponible RPC.
 La ayuda del launcher no tiene por qué listar las opciones que reenvía. Ejecuta `Guard` antes y después de cada arranque,
 aplicación y cierre. Contrasta además con auditoría de escritura de la VM ya
 habilitada sobre el archivo y reemplazos: hash y fecha solos no descartan un
-cambio transitorio. Si falta auditoría, anota ese límite; ante escritura, detén
+cambio transitorio. Sin auditoría, el aislamiento queda sin demostrar; ante escritura, detén
 ambos sin intentar restaurar. Nunca uses `default`, borradores ni guardado.
 
 ## Abrir cuatro consolas adicionales
@@ -103,7 +103,8 @@ marca transporte no demostrado y para. No registres stderr como protocolo.
    cualquier orden: `response` de `prompt` con `data.disposition=handled` y
    `extension_ui_request` de `setWidget`, `widgetKey=gentle-desktop-rpc`.
    Lee el JSON de `widgetLines[0]`: `schema=gentle-shell.desktop-rpc/v1`,
-   `kind=response`, `requestId=desktop-<id exterior>`, `ok=true`. No confundas
+   `kind=response`, `requestId=desktop-<id exterior>`, `ok=true` (excepto el
+   control negativo de aislamiento que debe devolver `not_found`). No confundas
    eventos con respuestas. Exige en `data.methods` los cinco métodos de abajo
    (`apply_profile`, `get_profile_binding`, `list_subagents`, `get_subagent_thread`,
    `cancel_subagent`). Sin soporte, para: no pruebes símbolos privados.
