@@ -12,6 +12,7 @@ use std::time::Duration;
 use super::{diff, effective, models, router, watch, worktree};
 use crate::aether::edit::handoff::HandoffBrief;
 use crate::aether::protocol::Call;
+use crate::aether::stages::Stage;
 use crate::aether::{agents, record_turn, workspace, Aether, AetherEvent, ConsoleMessage, ConfirmPart, Op, ToolOutcome};
 use crate::assistant::actions::{launch, RawProposal};
 use crate::assistant::clean;
@@ -886,6 +887,7 @@ impl Aether {
             self.folder_mission_folder(&m.plan.path.to_string_lossy())?;
             return self.launch_mission_in_worktree(m, false);
         }
+        self.stage(Stage::Worktree(clean(&m.plan.slug, 60)));
         worktree::create(&*self.runner, &m.plan)?;
         self.launch_mission_in_worktree(m, true)
     }
@@ -936,6 +938,8 @@ impl Aether {
     }
 
     pub(in crate::aether) fn launch_mission_in_worktree(&self, m: &MissionRequest, cleanup_on_error: bool) -> Result<String, String> {
+        let program = clean(&m.label, 40);
+        self.stage(Stage::Terminal(program.clone()));
         let (hosted, degraded) = match self.spawn_mission_terminal_noted(m) {
             Ok(started) => started,
             Err(why) => {
@@ -946,7 +950,7 @@ impl Aether {
                 return Err(format!("no pude lanzar el agente ({}); {undo}", clean(&why, 400)));
             }
         };
-        self.emit(AetherEvent::Tool { tool: "term_spawn".into(), ok: true, summary: clean(&format!("{}{} · {}", m.label, launch::describe(&m.launch), m.plan.path.to_string_lossy()), 160) });
+        self.emit_console(AetherEvent::Tool { tool: "term_spawn".into(), ok: true, summary: clean(&format!("{}{} · {}", m.label, launch::describe(&m.launch), m.plan.path.to_string_lossy()), 160) }, Some(program), None);
         let started_ms = now_ms();
         let mission = Mission { request: m.clone(), hosted: hosted.clone(), started_ms, settled: None, failed: None, merged: None, discarded: false, settled_ms: None, ready: None };
         let delivery = (!m.task.is_empty()).then(|| Arc::new(crate::aether::direct::deliver::Track::new(&mission)));

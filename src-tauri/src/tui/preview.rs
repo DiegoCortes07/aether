@@ -98,7 +98,7 @@ fn working(state: &'static str) -> Panel {
     panel.set_console_events(events);
     panel.submit("¿Qué cambió en este proyecto?");
     tx.send(ConsoleMessage::EngineStep(EngineStep::Model(3, 64))).unwrap();
-    let send = |event, emitted_at, argument: Option<&str>| tx.send(ConsoleMessage::Event(ConsoleEvent { event, emitted_at, argument: argument.map(str::to_owned), duration_ms: None })).unwrap();
+    let send = |event, emitted_at, argument: Option<&str>| tx.send(ConsoleMessage::Event(ConsoleEvent { event, emitted_at, argument: argument.map(str::to_owned), call: None, duration_ms: None })).unwrap();
     let mut at = std::time::Instant::now() - std::time::Duration::from_secs(4);
     for (tool, acts_on, ok, ms) in [
         ("list_projects", "", true, 6), ("worktrees_status", "C:/work/aether", true, 1_240), ("read_file", "src/tui/chat.rs", true, 12), ("read_file", "src/tui/theme.rs", true, 9),
@@ -257,7 +257,7 @@ fn tool_detail() -> Panel {
         (AetherEvent::ToolStart { tool: "read_file".into(), summary: String::new() }, start, None),
         (AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: String::new() }, start + std::time::Duration::from_millis(37), Some("src/tui/chat.rs".into())),
     ] {
-        tx.send(crate::aether::ConsoleMessage::Event(crate::aether::ConsoleEvent { event, emitted_at, argument, duration_ms: None })).unwrap();
+        tx.send(crate::aether::ConsoleMessage::Event(crate::aether::ConsoleEvent { event, emitted_at, argument, call: None, duration_ms: None })).unwrap();
     }
     tx.send(crate::aether::ConsoleMessage::Diff("@@ -8,2 +8,2 @@\n contexto\n-anterior\n+nuevo".into())).unwrap();
     tx.send(crate::aether::ConsoleMessage::Check { header: "cargo check · cwd: C:/demo · salida: 0 · 82 ms".into(), body: "Finished dev profile".into(), truncated: false }).unwrap();
@@ -277,7 +277,7 @@ fn activity(asks: bool) -> Panel {
     let mut at = std::time::Instant::now();
     let mut send = |event: AetherEvent, after_ms: u64, argument: Option<&str>| {
         at += std::time::Duration::from_millis(after_ms);
-        tx.send(crate::aether::ConsoleMessage::Event(crate::aether::ConsoleEvent { event, emitted_at: at, argument: argument.map(str::to_owned), duration_ms: None })).unwrap();
+        tx.send(crate::aether::ConsoleMessage::Event(crate::aether::ConsoleEvent { event, emitted_at: at, argument: argument.map(str::to_owned), call: None, duration_ms: None })).unwrap();
     };
     let calls: &[(&str, bool, u64, Option<&str>)] = if asks {
         &[("list_projects", true, 6, None), ("recommend_agent", true, 31, Some("arregla el test que falla"))]
@@ -440,7 +440,7 @@ fn conversation() -> Panel {
     let mut at = std::time::Instant::now();
     let mut send = |event: AetherEvent, after_ms: u64, argument: Option<&str>| {
         at += std::time::Duration::from_millis(after_ms);
-        tx.send(crate::aether::ConsoleMessage::Event(crate::aether::ConsoleEvent { event, emitted_at: at, argument: argument.map(str::to_owned), duration_ms: None })).unwrap();
+        tx.send(crate::aether::ConsoleMessage::Event(crate::aether::ConsoleEvent { event, emitted_at: at, argument: argument.map(str::to_owned), call: None, duration_ms: None })).unwrap();
     };
     for (tool, took, argument) in [("agent_tree", 12, None), ("session_read", 140, Some("s1")), ("git_status", 900, Some("C:/work/hackamine2026"))] {
         send(AetherEvent::ToolStart { tool: tool.into(), summary: String::new() }, 0, None);

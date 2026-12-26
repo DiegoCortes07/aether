@@ -7,7 +7,8 @@ use std::time::Duration;
 use super::global::{AUDIT_MESSAGE, AUDIT_STOP, MAX_GLOBAL_OPS_PER_WINDOW};
 use crate::aether::direct::Direct;
 use crate::aether::protocol::Call;
-use crate::aether::{workspace, Aether, AetherEvent, ConfirmPart};
+use crate::aether::stages::Stage;
+use crate::aether::{workspace, Aether, AetherEvent, ConfirmPart, ConsoleMessage};
 use crate::assistant::actions::Terminals;
 use crate::assistant::policy::MAX_PHRASE;
 use crate::assistant::{Assistant, AssistantError, Limits, Provider, ProviderReply};
@@ -118,6 +119,14 @@ impl Rig {
             _ => None,
         }).collect()
     }
+}
+
+/// The agents the chat was told that AETHER is at, each as its turn came: which one, whether it is stopped, and its place.
+fn told(console: &crate::aether::console_queue::Receiver) -> Vec<(String, bool, usize, usize)> {
+    console.try_iter().filter_map(|message| match message {
+        ConsoleMessage::Stage { stage: Stage::Agent { label, stops, nth, of }, .. } => Some((label, stops, nth, of)),
+        _ => None,
+    }).collect()
 }
 
 fn rig(sessions: Vec<SessionInfo>) -> Rig {
@@ -385,7 +394,10 @@ fn broadcast_rechecks_waiting_and_owner_and_reports_partial_failure_without_abor
     // a5 changes owner before user says yes -> reported as failed without writing!
     r.host.sessions.lock().unwrap().iter_mut().find(|s| s.id == "a5").unwrap().linked_session_id = Some("sess-different".into());
 
+    let console = r.aether.console_events();
     let done = r.aether.say("sí").unwrap().reply;
+    // Only the ones it does write to, whatever came of it.
+    assert_eq!(told(&console), [("Claude Code en repo-a".to_owned(), false, 1, 5), ("Gentle Shell en repo-d".to_owned(), false, 4, 5)]);
     let log = r.host.log.lock().unwrap().clone();
     assert!(log.iter().any(|l| l.starts_with("a1:")), "a1 must still succeed: {log:?}");
     assert!(!log.iter().any(|l| l.starts_with("a2:")), "a2 started waiting and must NOT be written: {log:?}");
@@ -585,7 +597,9 @@ fn global_stop_agents_always_confirms_excludes_internal_and_stops_all_live_with_
     assert_eq!(confirms[0].0, AUDIT_STOP);
     assert!(r.host.log.lock().unwrap().is_empty(), "nothing stopped before yes");
 
+    let console = r.aether.console_events();
     let done = r.aether.say("sí").unwrap().reply;
+    assert_eq!(told(&console), [("Claude Code en repo-a".to_owned(), true, 1, 2), ("Codex en repo-b".to_owned(), true, 2, 2)]);
     let log = r.host.log.lock().unwrap().clone();
     assert!(log.contains(&"kill a1".to_owned()), "{log:?}");
     assert!(log.contains(&"kill a2".to_owned()), "{log:?}");

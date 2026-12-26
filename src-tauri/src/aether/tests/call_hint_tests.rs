@@ -97,28 +97,30 @@ fn the_result_of_a_call_says_what_it_acted_on_as_its_start_did() {
     let (mut ended, mut returned) = (Vec::new(), Vec::new());
     for message in events.try_iter() {
         match message {
-            ConsoleMessage::Event(ConsoleEvent { event: AetherEvent::Tool { tool, .. }, argument, .. }) => ended.push((tool, argument)),
-            ConsoleMessage::Event(ConsoleEvent { event, argument, .. }) => assert_eq!(argument, None, "only a call acts on something: {event:?}"),
+            ConsoleMessage::Event(ConsoleEvent { event: AetherEvent::Tool { tool, .. }, argument, call, .. }) => ended.push((tool, argument, call)),
+            ConsoleMessage::Event(ConsoleEvent { event, argument, call, .. }) => assert_eq!((argument, call), (None, None), "only a call acts on something: {event:?}"),
             ConsoleMessage::ToolReturned { tool, hint, .. } => returned.push((tool, hint)),
             _ => {}
         }
     }
-    assert!(ended.contains(&("terminal_agents".to_owned(), Some("t-gs1".to_owned()))), "{ended:?}");
+    let hint = Some("t-gs1".to_owned());
+    assert!(ended.contains(&("terminal_agents".to_owned(), hint.clone(), hint)), "{ended:?}");
     assert!(returned.contains(&("terminal_agents".to_owned(), "t-gs1".to_owned())), "{returned:?}");
 }
 
 #[test]
 fn what_a_call_acts_on_is_only_of_its_thread_and_ends_with_the_call() {
-    let now = || ACTS_ON.with_borrow(String::clone);
+    let now = || ACTS_ON.with_borrow(Clone::clone);
     let outer = ActingOn::new("a.rs");
-    std::thread::scope(|scope| { scope.spawn(|| assert_eq!(now(), "", "a call that runs at the same time")); });
+    std::thread::scope(|scope| { scope.spawn(|| assert_eq!(now(), None, "a call that runs at the same time")); });
     {
-        let _inner = ActingOn::new("b.rs");
-        assert_eq!(now(), "b.rs");
+        // A call that names nothing is a call all the same.
+        let _inner = ActingOn::new("");
+        assert_eq!(now().as_deref(), Some(""));
     }
-    assert_eq!(now(), "a.rs");
+    assert_eq!(now().as_deref(), Some("a.rs"));
     drop(outer);
-    assert_eq!(now(), "");
+    assert_eq!(now(), None);
 }
 
 #[test]

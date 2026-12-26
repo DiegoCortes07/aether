@@ -3465,7 +3465,7 @@ fn a_new_step_or_the_answer_ends_the_tool_in_use_even_for_a_tool_that_sends_no_r
 /// A call of the running turn as the engine reports it: its start, what it acts on and, `ms` later, how it ended.
 fn called(tx: &aether::console_queue::Sender, tool: &str, acts_on: &str, ok: bool, ms: u64) {
     let start = Instant::now();
-    let send = |event, emitted_at, argument| tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event, emitted_at, argument, duration_ms: None })).unwrap();
+    let send = |event, emitted_at, argument| tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event, emitted_at, argument, call: None, duration_ms: None })).unwrap();
     send(AetherEvent::ToolStart { tool: tool.into(), summary: acts_on.into() }, start, None);
     let argument = Some(acts_on.to_owned()).filter(|acts_on| !acts_on.is_empty());
     send(AetherEvent::Tool { tool: tool.into(), ok, summary: String::new() }, start + Duration::from_millis(ms), argument);
@@ -4515,8 +4515,8 @@ fn folded_activity_keeps_its_duration_and_expanded_rows_keep_individual_times() 
     panel.set_console_events(rx);
     let start = Instant::now();
     for (tool, argument, elapsed) in [("list_dir", "docs", 5), ("read_file", "src/\x1b[31mlatest.rs", 37)] {
-        tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::ToolStart { tool: tool.into(), summary: String::new() }, emitted_at: start, argument: None, duration_ms: None })).unwrap();
-        tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::Tool { tool: tool.into(), ok: true, summary: "raw output must stay hidden".into() }, emitted_at: start + Duration::from_millis(elapsed), argument: Some(argument.into()), duration_ms: None })).unwrap();
+        tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::ToolStart { tool: tool.into(), summary: String::new() }, emitted_at: start, argument: None, call: None, duration_ms: None })).unwrap();
+        tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::Tool { tool: tool.into(), ok: true, summary: "raw output must stay hidden".into() }, emitted_at: start + Duration::from_millis(elapsed), argument: Some(argument.into()), call: None, duration_ms: None })).unwrap();
     }
     panel.poll();
     let text = |panel: &Panel| screen(80, 24, panel).0.iter().map(|row| text_of(row)).collect::<Vec<_>>().join("\n");
@@ -4543,8 +4543,8 @@ fn calls_of_the_same_tool_in_a_row_are_one_row_that_counts_them_and_a_failure_ke
     panel.set_console_events(rx);
     let start = Instant::now();
     let send = |tool: &str, ok: bool, argument: &str, elapsed: u64| {
-        tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::ToolStart { tool: tool.into(), summary: String::new() }, emitted_at: start, argument: None, duration_ms: None })).unwrap();
-        tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::Tool { tool: tool.into(), ok, summary: String::new() }, emitted_at: start + Duration::from_millis(elapsed), argument: Some(argument.into()), duration_ms: None })).unwrap();
+        tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::ToolStart { tool: tool.into(), summary: String::new() }, emitted_at: start, argument: None, call: None, duration_ms: None })).unwrap();
+        tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::Tool { tool: tool.into(), ok, summary: String::new() }, emitted_at: start + Duration::from_millis(elapsed), argument: Some(argument.into()), call: None, duration_ms: None })).unwrap();
     };
     send("session_read", true, "s1", 10);
     send("session_read", true, "s2", 20);
@@ -4978,7 +4978,7 @@ fn live_dispatch_panel_reports_the_refusal_not_the_call_argument_before_the_answ
     tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent {
         event: AetherEvent::Tool { tool: "dispatch_mission".into(), ok: false,
             summary: "Indica el repositorio por su ruta completa: PRIVATE_REASON".into() },
-        emitted_at: Instant::now(), argument: Some("PRIVATE_ARGUMENT".into()), duration_ms: Some(12),
+        emitted_at: Instant::now(), argument: Some("PRIVATE_ARGUMENT".into()), call: None, duration_ms: Some(12),
     })).unwrap();
     panel.poll();
     for (width, height) in [(80, 24), (120, 40)] {
@@ -5003,7 +5003,7 @@ fn a_tool_call_that_ends_at_a_confirmation_is_a_waiting_row_with_no_duration_tha
     let (tx, rx) = aether::console_queue::channel();
     panel.set_console_events(rx);
     let start = Instant::now();
-    let send = |event: AetherEvent, after: u64| tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event, emitted_at: start + Duration::from_millis(after), argument: None, duration_ms: None })).unwrap();
+    let send = |event: AetherEvent, after: u64| tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event, emitted_at: start + Duration::from_millis(after), argument: None, call: None, duration_ms: None })).unwrap();
     send(AetherEvent::ToolStart { tool: "dispatch_mission".into(), summary: "C:/proj".into() }, 0);
     send(AetherEvent::ToolWaiting { tool: "dispatch_mission".into(), summary: "esperando confirmación".into() }, 361);
     panel.poll();
@@ -5041,7 +5041,7 @@ fn a_failed_save_shows_the_fixed_no_secret_service_sentence_and_nothing_else_fro
 }
 
 fn console_event(event: AetherEvent) -> aether::ConsoleMessage {
-    aether::ConsoleMessage::Event(aether::ConsoleEvent { event, emitted_at: Instant::now(), argument: None, duration_ms: None })
+    aether::ConsoleMessage::Event(aether::ConsoleEvent { event, emitted_at: Instant::now(), argument: None, call: None, duration_ms: None })
 }
 
 #[test]

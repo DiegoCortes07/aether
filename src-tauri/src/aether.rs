@@ -127,6 +127,7 @@ mod thread;
 pub(crate) mod history_window;
 mod research;
 pub(crate) mod console_queue;
+pub(crate) mod stages;
 
 /// Model steps per turn. Room for an investigate-then-act request (state, history, then the action) to reach its
 /// confirmation in one turn (odd/tasks/aether-self-sufficient.md S4), and for a question about how something works in
@@ -341,6 +342,8 @@ pub(crate) enum ConsoleMessage {
     Writing,
     /// Closes a start if the tool did not emit its own result. `hint` is its start's; never contains output.
     ToolReturned { tool: String, hint: String, ok: bool, at: std::time::Instant },
+    /// A part of the running call, or of what the user approved, begins.
+    Stage { stage: stages::Stage, at: std::time::Instant },
     Merge(merge_activity::Update),
     Context(history_window::Window),
     /// Ephemeral display receipt. Not persisted, parsed from prose or shared with a provider.
@@ -360,6 +363,8 @@ pub(crate) struct ConsoleEvent {
     pub emitted_at: std::time::Instant,
     /// What the call of a result, or of the question it stopped at, acts on: short and masked.
     pub argument: Option<String>,
+    /// The same as the start of that call said it: which of the ones that run at the same time this is of.
+    pub call: Option<String>,
     pub duration_ms: Option<u128>,
 }
 
@@ -562,20 +567,21 @@ thread_local! {
     // Scoped to planning a paired chat mission. The normal mission planner still validates the repository;
     // this suppresses only the saved-folder shortcut into unattended execution.
     static PAIRED_MISSION_CONFIRMATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    // What the call this thread runs acts on (`ActingOn`).
-    static ACTS_ON: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    // What the call or the approved action this thread runs acts on (`ActingOn`); nothing when it runs neither.
+    static ACTS_ON: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The call a thread runs, while it runs: what it reports says what it acts on (`Aether::emit_console`). The first reads
-/// of a turn run in parallel, each on a thread of its own, so the name of a tool does not tell which call ended.
-struct ActingOn(String);
+/// The call, or the approved action, a thread runs, while it runs: what it reports says what it acts on
+/// (`Aether::emit_console`). The first reads of a turn run in parallel, each on a thread of its own, so the name of a
+/// tool does not tell which call ended.
+struct ActingOn(Option<String>);
 
 impl ActingOn {
-    fn new(hint: &str) -> Self { Self(ACTS_ON.replace(hint.to_owned())) }
+    fn new(hint: &str) -> Self { Self(ACTS_ON.replace(Some(hint.to_owned()))) }
 }
 
 impl Drop for ActingOn {
-    fn drop(&mut self) { ACTS_ON.set(std::mem::take(&mut self.0)); }
+    fn drop(&mut self) { ACTS_ON.set(self.0.take()); }
 }
 
 fn with_paired_mission_confirmation<T>(plan: impl FnOnce() -> T) -> T {
@@ -2454,8 +2460,9 @@ impl Aether {
         let console = self.console_events.lock().unwrap();
         if let Some(console) = console.as_ref() {
             let of_a_call = matches!(&e, AetherEvent::Tool { .. } | AetherEvent::ToolWaiting { .. });
-            let argument = argument.or_else(|| of_a_call.then(|| ACTS_ON.with_borrow(String::clone)).filter(|hint| !hint.is_empty()));
-            let _ = console.send(ConsoleMessage::Event(ConsoleEvent { event: e, emitted_at: std::time::Instant::now(), argument, duration_ms }));
+            let call = of_a_call.then(|| ACTS_ON.with_borrow(Clone::clone)).flatten();
+            let argument = argument.or_else(|| call.clone().filter(|hint| !hint.is_empty()));
+            let _ = console.send(ConsoleMessage::Event(ConsoleEvent { event: e, emitted_at: std::time::Instant::now(), argument, call, duration_ms }));
         } else {
             drop(console);
             (self.sink)(&e);
@@ -3473,6 +3480,7 @@ impl Aether {
         }
         if let Pending::LaunchApproval(_, inner) = pending { return self.run_pending(*inner, confirmation, now, ran); }
         self.state("actuando");
+        let _acting = self.acting(&pending);
         match pending {
             Pending::LaunchApproval(..) => unreachable!(),
             Pending::Selection(s) => s.choose_text().into(),
@@ -5404,7 +5412,8 @@ impl Aether {
         match self.assistant.execute_action(&p.token, &p.proposal, None) {
             Ok(done) => {
                 self.drop_pending();
-                self.emit(AetherEvent::Tool { tool: raw.action, ok: true, summary: clean(&p.target_label, 120) });
+                let opened = stages::opens(&raw.action, &raw.payload);
+                self.emit_console(AetherEvent::Tool { tool: raw.action, ok: true, summary: clean(&p.target_label, 120) }, opened, None);
                 if let (Some(then), Some(id)) = (then, done.spawned) {
                     let _ = self.deliver_followup(id, then, Some(false));
                 }
@@ -5584,7 +5593,7 @@ impl Aether {
         self.state("actuando");
         let (pending, rejected, auto) = self.assistant.propose_for_chat(&raw, confirm_only);
         if let Some(done) = auto {
-            self.emit(AetherEvent::Tool { tool: raw.action.clone(), ok: done.status == "ok", summary: clean(&done.target_label, 120) });
+            self.emit_console(AetherEvent::Tool { tool: raw.action.clone(), ok: done.status == "ok", summary: clean(&done.target_label, 120) }, stages::opens(&raw.action, &raw.payload), None);
             let mut text = format!("{}: {}", if done.status == "ok" { "done" } else { "failed" }, done.message);
             if raw.launch.profile.is_some() { text.push_str(" Perfil solicitado; el arranque no confirma su enlace ni ejecución."); }
             if let (Some(then), Some(id)) = (then, done.spawned) {

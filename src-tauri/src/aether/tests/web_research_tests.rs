@@ -24,8 +24,9 @@ impl Provider for SearchProvider {
     fn readiness(&self) -> Result<(), String> { Ok(()) }
     fn native_search(&self) -> Option<crate::web_research::NativeSearch> {
         let (calls, result) = (self.calls.clone(), self.result.clone());
-        Some(crate::web_research::NativeSearch::new("Claude Code", "Claude Code · WebSearch", move |query, _| {
+        Some(crate::web_research::NativeSearch::telling("Claude Code", "Claude Code · WebSearch", move |query, _, found| {
             calls.lock().unwrap().push(query.to_owned());
+            if let Ok(answer) = &result { found(answer.sources.len()); }
             result.clone()
         }))
     }
@@ -66,6 +67,26 @@ fn native_search_answers_in_one_turn_without_a_card_or_another_model() {
     assert!(!web[0].approved_by_user && web[0].execution_status == "auto_ok");
     assert_eq!(web[0].target_session.as_deref(), Some("Claude Code · WebSearch"));
     assert!(!serde_json::to_string(web[0]).unwrap().contains("eclipses"));
+}
+
+#[test]
+fn a_search_tells_what_it_looks_for_and_with_whom_and_then_how_much_was_found() {
+    use super::stages::Stage;
+    let r = rig(&[], none());
+    fake(&r, Ok(sample()));
+    let console = r.aether.console_events();
+    r.aether.say(REQUEST).unwrap();
+    let (mut told, mut ended) = (Vec::new(), Vec::new());
+    for message in console.try_iter() {
+        match message {
+            ConsoleMessage::Stage { stage, .. } => told.push(stage),
+            ConsoleMessage::Event(ConsoleEvent { event: AetherEvent::Tool { tool, .. }, argument, .. }) => ended.push((tool, argument)),
+            _ => {}
+        }
+    }
+    let provider = || "Claude Code".to_owned();
+    assert_eq!(told, [Stage::Web { query: REQUEST.into(), provider: provider() }, Stage::Results { provider: provider(), count: 1 }]);
+    assert_eq!(ended, [("web_search".to_owned(), Some(REQUEST.to_owned()))]);
 }
 
 #[test]

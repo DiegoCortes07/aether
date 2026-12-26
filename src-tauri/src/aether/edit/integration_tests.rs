@@ -1,6 +1,7 @@
 use crate::aether::edit::checkpoint::CheckpointStore;
+use crate::aether::stages::Stage;
 use crate::aether::workspace::SystemRunner;
-use crate::aether::{Aether, AetherEvent, PartKind};
+use crate::aether::{Aether, AetherEvent, ConsoleMessage, PartKind};
 use crate::assistant::actions::Terminals;
 use crate::assistant::{Assistant, AssistantError, Limits, Provider, ProviderReply};
 use crate::model::{Agent, AgentEvent, Kind};
@@ -573,10 +574,14 @@ fn autonomy_delegate_handoff_is_project_scoped_and_requires_approval() {
             }
             _ => (),
         }
+        let console = rig.aether.console_events();
         let reply = rig.aether.say(answer).unwrap().reply;
+        let told: Vec<Stage> = console.try_iter().filter_map(|message| match message { ConsoleMessage::Stage { stage, .. } => Some(stage), _ => None }).collect();
+        assert_eq!(told.contains(&Stage::Brief), approve, "an assignment that is not written is not told: {told:?}");
         let audit = rig.memory.audit_list(20).into_iter().find(|row| row.action_kind == "aether_dispatch_mission");
         if approve {
             assert!(reply.starts_with("Hecho."), "{reply}");
+            assert!(matches!(told.as_slice(), [Stage::Action { .. }, Stage::Brief, Stage::Worktree(_), Stage::Terminal(_)]), "{told:?}");
             assert_eq!(rig.host.sessions.lock().unwrap()[0].program, program);
             let entry = std::fs::read_dir(base.join("aether/handoffs")).unwrap().next().unwrap().unwrap();
             let md = std::fs::read_to_string(entry.path()).unwrap();

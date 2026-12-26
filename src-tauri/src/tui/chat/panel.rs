@@ -2998,6 +2998,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         if self.turn.is_none() || !self.using.as_ref().is_some_and(|(name, acts_on)| *name == tool && *acts_on == hint) { continue; }
                         (AetherEvent::Tool { tool, ok, summary: String::new() }, Some(at), Some(hint).filter(|hint| !hint.is_empty()), None)
                     }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::Stage { .. })) => continue,
                     Ok(PanelEvent::Console(aether::ConsoleMessage::EngineStep(step))) => {
                         if let Some(turn) = &mut self.turn {
                             header |= turn.step.replace(step) != Some(step) || turn.phase != "pensando";

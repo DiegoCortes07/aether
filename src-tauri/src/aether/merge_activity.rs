@@ -56,7 +56,7 @@ impl Feed {
     pub(super) fn summary(&self, text: &str) -> bool {
         self.console.as_ref().is_some_and(|tx| tx.send(ConsoleMessage::Event(ConsoleEvent {
             event: AetherEvent::IntegratorResult { text: text.to_owned() },
-            emitted_at: std::time::Instant::now(), argument: None, duration_ms: None,
+            emitted_at: std::time::Instant::now(), argument: None, call: None, duration_ms: None,
         })).is_ok())
     }
 }

@@ -443,6 +443,9 @@ impl Aether {
         }
         let Some(target) = provider.and_then(|p| p.native_search()) else { return UNAVAILABLE.into() };
         let label = target.label;
+        let asked = clean(&request.query, 60);
+        let _acting = ActingOn::new(&asked);
+        self.stage(stages::Stage::Web { query: asked, provider: label.into() });
         // Use the existing fail-closed audit path, not a fabricated user approval.
         let result = self.run_op(&Op::WebSearch { query: request.query, target }, false);
         self.emit(AetherEvent::Tool {
@@ -455,7 +458,8 @@ impl Aether {
     pub(super) fn execute_web_search(&self, query: &str, target: &NativeSearch) -> Result<String, String> {
         self.state("investigando");
         if !web_research::active(&self.stop) || self.plan_mode() { return Err(CANCELLED.into()); }
-        let result = target.execute(query, &self.stop);
+        let found = |count| self.stage(stages::Stage::Results { provider: target.label.into(), count });
+        let result = target.execute_telling(query, &self.stop, &found);
         if !web_research::active(&self.stop) || self.plan_mode() { return Err(CANCELLED.into()); }
         // Provider errors can contain raw HTTP/CLI diagnostics. Never echo them,
         // retry another engine or send the answer through the local tool loop.

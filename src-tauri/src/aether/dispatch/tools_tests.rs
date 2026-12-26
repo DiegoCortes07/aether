@@ -358,6 +358,35 @@ fn a_launch_chosen_on_its_screen_starts_with_no_message_nor_model_call_and_with_
     r.aether.stop_all();
 }
 
+/// What the chat shows of a launch while it goes on. Each part is told by the code that does it, right before.
+#[test]
+fn a_launch_tells_its_parts_as_each_one_begins_and_one_that_goes_on_in_the_background_tells_none() {
+    use crate::aether::stages::Stage;
+    use crate::aether::{ConsoleEvent, ConsoleMessage};
+    let r = rig();
+    let view = mission_on_its_screen(&r, PARSER_TASK);
+    r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    let console = r.aether.console_events();
+    assert!(r.aether.launch_chosen(&view.id, &[], None).unwrap().reply.starts_with("Hecho."));
+    let (mut told, mut ended) = (Vec::new(), Vec::new());
+    for message in console.try_iter() {
+        match message {
+            ConsoleMessage::Stage { stage, .. } => told.push(stage),
+            ConsoleMessage::Event(ConsoleEvent { event: AetherEvent::Tool { tool, ok, .. }, argument, .. }) => ended.push((tool, ok, argument)),
+            _ => {}
+        }
+    }
+    let action = Stage::Action { tool: "aether_dispatch_mission".into(), acts_on: String::new() };
+    assert_eq!(told, [action, Stage::Worktree("parser".into()), Stage::Terminal("Claude Code".into())]);
+    assert_eq!(ended, [("term_spawn".to_owned(), true, Some("Claude Code".to_owned())), ("aether_dispatch_mission".to_owned(), true, None)]);
+    // A chain of missions launches its agents through the same code, from a thread that runs neither a call nor what the user
+    // just approved: it is no part of what is on the screen.
+    let request = r.aether.missions.lock().unwrap()[0].request.clone();
+    let _ = r.aether.launch_mission_in_worktree(&request, false);
+    assert!(!console.try_iter().any(|message| matches!(message, ConsoleMessage::Stage { .. })));
+    r.aether.stop_all();
+}
+
 /// Everything the screen did not settle stays closed: another launch, a risk it did not say, plan mode, a question that ran
 /// out. Nothing runs, and what was open stays open for its own answer.
 #[test]

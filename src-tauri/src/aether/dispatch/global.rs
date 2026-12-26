@@ -6,8 +6,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::aether::protocol::Call;
+use crate::aether::stages::Stage;
 use crate::aether::{Aether, ConfirmPart, Op, ToolOutcome, PROMPT_CHARS};
-use crate::assistant::actions::{clean_message, targets, Target, Terminals, ACTION_WRITE};
+use crate::assistant::actions::{clean_message, launch, targets, Target, Terminals, ACTION_WRITE};
 use crate::assistant::policy::{self, Danger};
 use crate::assistant::{clean, redact, session_rows, waiting_sessions};
 use crate::terminal::protocol::{ExpectedOwner, SessionInfo};
@@ -432,8 +433,13 @@ impl Aether {
             .collect();
         let mut failed: Vec<(String, String)> = Vec::new();
 
-        for planned in &op.recipients {
+        for (i, planned) in op.recipients.iter().enumerate() {
             let current_session = list.iter().find(|s| s.id == planned.hosted_id);
+            // By its program and its folder, which is how the user tells them apart; its terminal is in the report.
+            let turn = |stops| self.stage(Stage::Agent {
+                label: current_session.map_or_else(|| clean(&planned.label, 60), |s| format!("{} en {}", clean(launch::label(&s.program), 30), clean(base_name(&s.cwd), 40))),
+                stops, nth: i + 1, of: op.recipients.len(),
+            });
             if current_session.is_some_and(|s| self.assistant.internal_terminal(s)) {
                 skipped.push((planned.label.clone(), "terminal interna de integrador de Aether".into()));
                 continue;
@@ -462,6 +468,7 @@ impl Aether {
                             continue;
                         }
                     }
+                    turn(false);
                     match self.assistant.execute_approved_global_write(target, expected_owner, payload) {
                         Ok(_) => delivered.push((planned.label.clone(), "entregado".into())),
                         Err(e) => failed.push((planned.label.clone(), clean(&e.message, 160))),
@@ -476,6 +483,7 @@ impl Aether {
                         failed.push((planned.label.clone(), "la terminal ya no es la misma; no se detuvo nada".into()));
                         continue;
                     }
+                    turn(true);
                     let result = self.execute_global_stop_target(target, planned.owner.as_ref());
                     match result {
                         Ok(()) => delivered.push((planned.label.clone(), "detenido".into())),

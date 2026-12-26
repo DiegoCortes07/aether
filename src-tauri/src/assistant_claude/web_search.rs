@@ -27,10 +27,10 @@ pub(super) fn capability(provider: &ClaudeProvider) -> NativeSearch {
         program: provider.program.clone(), prefix: provider.prefix.clone(), workspace: provider.workspace.join("web-search"),
         model: provider.model.clone(), effort: provider.effort.clone(),
     };
-    NativeSearch::new("Claude Code", "Claude Code · WebSearch", move |query, stop| run(&provider, query, stop))
+    NativeSearch::telling("Claude Code", "Claude Code · WebSearch", move |query, stop, found| run(&provider, query, stop, found))
 }
 
-fn run(provider: &ClaudeProvider, query: &str, stop: &AtomicBool) -> Result<web_research::NativeAnswer, String> {
+fn run(provider: &ClaudeProvider, query: &str, stop: &AtomicBool, found: &dyn Fn(usize)) -> Result<web_research::NativeAnswer, String> {
     if !web_research::active(stop) { return Err("cancelled".into()); }
     std::fs::create_dir_all(&provider.workspace).map_err(|_| ERROR)?;
     let mut command = Command::new(&provider.program);
@@ -59,7 +59,9 @@ fn run(provider: &ClaudeProvider, query: &str, stop: &AtomicBool) -> Result<web_
                     if !web_research::active(stop) { return Err("cancelled".into()); }
                     child.write_line(reply.to_string().as_bytes()).map_err(|_| ERROR)?;
                 } else {
+                    let searching = !stream.received;
                     stream.feed(&event, query).map_err(|_| ERROR)?;
+                    if searching && stream.received { found(stream.sources.len()); }
                     if stream.summary.is_some() { child.close_stdin(); }
                 }
             }

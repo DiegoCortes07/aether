@@ -1,5 +1,6 @@
 //! Read-only, independent review immediately before asking to integrate a live mission.
 use super::super::dispatch::tools::Mission;
+use crate::aether::stages::Stage;
 use crate::aether::{Aether, Op};
 use crate::assistant::{self, Limits, Provider};
 use std::path::Path;
@@ -115,6 +116,7 @@ impl Aether {
             Some(candidate) => candidate,
             None => return failure_report("no hay un proveedor disponible para revisar la misión"),
         };
+        self.stage(Stage::Review { mission: assistant::clean(&input.mission, 60), engine: assistant::registry::get(&engine).map_or_else(|| assistant::clean(&engine, 40), |known| known.label.to_owned()) });
         let answer = match provider.run(&prompt, &self.stop, &Limits::from_env()) {
             Ok(reply) => reply,
             Err(error) => return failure_report(&format!("falló el proveedor revisor ({})", assistant::clean(error.code, 60))),
