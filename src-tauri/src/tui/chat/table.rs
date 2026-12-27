@@ -116,17 +116,20 @@ fn joint(span: &Span) -> bool {
 
 /// A complete grid row is one Markdown line, even when it wrapped on screen. A drag that cuts
 /// through a value falls back to the normal cell selection; never copy a hidden or unselected value.
-/// `to` is inclusive and applies to the last selected line only.
-pub(in crate::tui) fn copy_grid_row(lines: &[Line], from: u16, to: u16, width: u16) -> Option<(String, usize)> {
+/// `to` is inclusive and applies to the last selected line only. Look one line ahead for an
+/// unselected continuation: even a full-width drag over half a record is a partial selection.
+pub(in crate::tui) fn copy_grid_row(lines: &[Line], selected: usize, from: u16, to: u16, width: u16) -> Option<(String, usize)> {
     let first = lines.first()?;
     let divider = first.spans.iter().find(|s| joint(s))?;
+    if divider.content.contains('┊') { return None; }
     let rule = divider.content == CROSS;
     let mut columns = Vec::<String>::new();
     let mut used = 0;
     for (at, line) in lines.iter().enumerate() {
         if at != 0 && (rule || !line.spans.iter().any(|s| joint(s) && s.content.contains('┊'))) { break; }
+        if at >= selected { return None; }
         let left = line.spans.iter().take_while(|s| s.content.trim().is_empty()).map(Span::width).sum::<usize>();
-        let right = if at + 1 == lines.len() { usize::from(to) + 1 } else { usize::from(width) };
+        let right = if at + 1 == selected { usize::from(to) + 1 } else { usize::from(width) };
         if (at == 0 && usize::from(from) > left) || right < line.width() { return None; }
         let mut count = 0;
         for (i, spans) in line.spans.split(joint).enumerate() {
@@ -150,11 +153,20 @@ pub(in crate::tui) fn copy_grid_row(lines: &[Line], from: u16, to: u16, width: u
                 cell.push_str(&span.content.replace('|', "\\|"));
                 cell.push_str(mark);
             }
-            let part = cell.trim();
-            if !part.is_empty() {
-                if !column.is_empty() { column.push(' '); }
-                column.push_str(part);
+            let mut part = cell.trim();
+            if part.is_empty() { continue; }
+            if !column.is_empty() {
+                // A code or bold span crossing the break gets one pair of delimiters, not two.
+                for mark in ["`", "**"] {
+                    if column.ends_with(mark) && part.starts_with(mark) {
+                        column.truncate(column.len() - mark.len());
+                        part = &part[mark.len()..];
+                        break;
+                    }
+                }
+                if !spans.iter().any(|s| s.content.is_empty()) { column.push(' '); }
             }
+            column.push_str(part);
         }
         if count != columns.len() { return None; }
         used += 1;
@@ -166,8 +178,9 @@ pub(in crate::tui) fn copy_grid_row(lines: &[Line], from: u16, to: u16, width: u
 /// break is on neither row, and only a word wider than the column is cut.
 fn wrapped(spans: &[Span], room: usize) -> Vec<Vec<Span<'static>>> {
     let words: String = spans.iter().map(|span| span.content.as_ref()).collect();
-    let mut inks = spans.iter().flat_map(|span| span.content.chars().map(|c| (c, span.style)));
-    last::wrap(&words, room).iter().map(|row| {
+    let mut inks = spans.iter().flat_map(|span| span.content.chars().map(|c| (c, span.style))).peekable();
+    last::wrap(&words, room).iter().enumerate().map(|(i, row)| {
+        let inside_word = i > 0 && inks.peek().is_some_and(|(c, _)| *c != ' ');
         let mut out: Vec<Span<'static>> = Vec::new();
         for c in row.chars() {
             // What the wrap left out (the blank of a break) is passed over.
@@ -177,6 +190,9 @@ fn wrapped(spans: &[Span], room: usize) -> Vec<Vec<Span<'static>>> {
                 None => out.push(Span::styled(c.to_string(), style)),
             }
         }
+        // A zero-cell boundary in the logical transcript tells copy not to insert a space.
+        // No invisible characters reach the terminal or clipboard.
+        if inside_word { out.insert(0, Span::raw("")); }
         out
     }).collect()
 }
@@ -216,7 +232,7 @@ impl Table {
                 spans.extend(cell);
                 if n != last && free > before { spans.push(Span::styled(" ".repeat(free - before), base)); }
             }
-            if let Some(span) = spans.last_mut().filter(|s| s.content == joint) {
+            if let Some(span) = spans.last_mut().filter(|s| s.style.fg == Some(theme::FAINT) && s.content == joint) {
                 span.content = joint.trim_end().into();
             }
             Line::from(spans)

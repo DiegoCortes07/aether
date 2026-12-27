@@ -179,7 +179,7 @@ impl Selection {
             while y < until {
                 let from = if y == start.0 { start.1 } else { 0 };
                 if y != start.0 { out.push('\n'); }
-                if let Some((row, used)) = super::chat::copy_grid_row(&log.rows[y..until], from, end.1, area.width) {
+                if let Some((row, used)) = super::chat::copy_grid_row(&log.rows[y..], until - y, from, end.1, area.width) {
                     out.push_str(&row);
                     if out.len() >= max_bytes { break; }
                     y += used;
@@ -320,5 +320,14 @@ mod transcript_tests {
         assert_eq!(copy_markdown(table, 31, Position::new(7, 2), Position::new(13, 2)), "one two");
         let plain = "echo a | grep x|y";
         assert_eq!(copy_markdown(plain, 31, Position::new(0, 0), Position::new(30, 0)), plain);
+    }
+
+    #[test]
+    fn a_break_inside_a_path_is_not_a_space_or_a_new_code_span() {
+        let table = "Name | Value\n--- | ---\nfile | `src/very-long-directory/filename.rs`";
+        let copy = |start, end| copy_markdown(table, 31, Position::new(0, start), Position::new(30, end));
+        assert_eq!(copy(2, 3), "| file | `src/very-long-directory/filename.rs` |");
+        assert_eq!(copy(2, 2), "file │ src/very-long-directory/");
+        assert_eq!(copy(3, 3), "     ┊ filename.rs");
     }
 }
