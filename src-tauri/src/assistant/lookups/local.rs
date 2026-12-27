@@ -169,7 +169,7 @@ impl Reader<'_> {
             let shown=slashes(&rel);
             if folder {
                 let name=path.file_name().unwrap_or_default().to_string_lossy();
-                if !SKIP_DIRS.contains(&name.as_ref()) {
+                if !skip_dir(&name) {
                     if depth>=SEARCH_DEPTH {walk.deep+=1;} else if !self.visit(&path,depth+1,walk)? {return Ok(false);}
                 }
                 walk.last=Some((rel,usize::MAX));

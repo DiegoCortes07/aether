@@ -2,7 +2,7 @@
 //! Pure: files are read from a fixed list of names (manifests and README, each capped), git goes through the
 //! injected `Runner`, and everything that reaches the card is redacted. No database, no clock, no network.
 use super::workspace::Runner;
-use crate::assistant::lookups::{secret_dir, secretish, SKIP_DIRS};
+use crate::assistant::lookups::{secret_dir, secretish, skip_dir};
 use crate::assistant::redact;
 use std::io::Read;
 use std::path::Path;
@@ -286,7 +286,7 @@ fn plain_kind(path: &Path) -> Option<bool> {
 
 /// A name worth showing: not build noise, not a secret folder and not credential-like.
 fn listable(name: &str) -> bool {
-    !(secretish(name) || secret_dir(name) || name.contains(':') || SKIP_DIRS.contains(&name.to_lowercase().as_str()))
+    !(secretish(name) || secret_dir(name) || name.contains(':') || skip_dir(name))
 }
 
 /// The listable names of one folder, folders first and then files, each group in case-insensitive order.

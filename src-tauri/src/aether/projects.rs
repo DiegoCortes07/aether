@@ -225,7 +225,7 @@ fn scan_once(base: &Path, deadline: Instant, stop: &AtomicBool) -> Value {
             let Ok(child)=child else {partial=true;continue;};
             let path=child.path();let name=child.file_name().to_string_lossy().into_owned();
             if lookups::secretish(&name) || lookups::secret_dir(&name) || lookups::agent_data_path(&path)
-                || lookups::SKIP_DIRS.contains(&name.as_str()) || !plain(&path) {continue;}
+                || lookups::skip_dir(&name) || !plain(&path) {continue;}
             if child.file_type().is_ok_and(|kind|kind.is_dir()) {
                 if depth<4 {pending.push((path,depth+1));} else {partial=true;}
             }

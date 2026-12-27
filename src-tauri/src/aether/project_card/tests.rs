@@ -882,9 +882,10 @@ fn workspace_members_are_bounded_and_redacted() {
 #[test]
 fn source_dirs_name_the_main_folders_and_their_children_one_level_deep() {
     let s = Scratch::new("p");
-    tree(&s, &["src/aether", "src/tui", "src-tauri/src/engine", "src-tauri/target", "crates", "node_modules/x"], &["src/main.rs", "src/.env", "src/id_rsa"]);
+    tree(&s, &["src/aether", "src/tui", "src/Reports", "src-tauri/src/engine", "src-tauri/target", "crates", "node_modules/x"],
+        &["src/history.rs", "src/main.rs", "src/.env", "src/id_rsa", "src/credentials.ts"]);
     let c = card(&s);
-    assert_eq!(c.source_dirs, ["src/: aether/, tui/, main.rs", "src-tauri/src/: engine/", "crates/"]);
+    assert_eq!(c.source_dirs, ["src/: aether/, tui/, history.rs, main.rs", "src-tauri/src/: engine/", "crates/"]);
     assert!(!everything(&c).contains("id_rsa"));
 
     let s = Scratch::new("p");

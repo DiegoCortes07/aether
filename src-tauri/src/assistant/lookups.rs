@@ -128,15 +128,43 @@ pub fn context_section(folders: &[String], list: &[crate::terminal::protocol::Se
 
 pub(crate) fn secretish(name: &str) -> bool {
     let n = name.to_lowercase();
-    n == ".env" || n.starts_with(".env.") || n.ends_with(".env")
+    // Never waive key material, environment files, access settings or identities based on the extension.
+    if n == ".env" || n.starts_with(".env.") || n.starts_with(".env-") || n.ends_with(".env") || n.starts_with(".envrc")
         || [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk", ".gpg", ".asc"].iter().any(|e| n.ends_with(e))
-        || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credential", "secret", "password", "passwd", "private_key", "privatekey", "apikey", "api_key", "api-key", "_token", "-token", ".token", "oauth_creds", "serviceaccount", "service-account", "service_account", "kubeconfig", "tfstate", "history"].iter().any(|k| n.contains(k))
-        || n.starts_with("token") || n.ends_with(".tfvars") || n.ends_with(".tfvars.json") || n.starts_with(".envrc")
+        || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "private_key", "privatekey", "private-key", "apikey", "api_key", "api-key", "oauth_creds", "serviceaccount", "service-account", "service_account", "kubeconfig", "tfstate"].iter().any(|k| n.contains(k))
+        || n.ends_with(".tfvars") || n.ends_with(".tfvars.json")
         || [".npmrc", ".netrc", ".pypirc", ".git-credentials", ".htpasswd", ".dockercfg", "auth.json", ".claude.json", ".pgpass", ".vault-token", ".dev.vars", "hosts.yml", ".s3cfg", ".boto", "settings.local.json"].contains(&n.as_str())
+    {
+        return true;
+    }
+
+    // Preserve the conservative rule for data, directories and backups. Only a simple source
+    // filename can disambiguate a code identifier such as tokenizer, history or password_reset.
+    let sensitive = n.starts_with("token") || ["credential", "secret", "password", "passwd", "_token", "-token", ".token"]
+        .iter().any(|k| n.contains(k));
+    if !sensitive && !n.contains("history") { return false; }
+    let Some((stem, ext)) = n.rsplit_once('.') else { return true };
+    if stem.contains('.') || !matches!(ext, "rs" | "go" | "py" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs"
+        | "java" | "kt" | "swift" | "c" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "vue" | "svelte") {
+        return true;
+    }
+    if !sensitive || matches!(stem, "tokenizer" | "tokeniser" | "tokenize" | "tokenizer_tests") {
+        return false;
+    }
+    // Single-noun compiled modules include Aether's own tui/secret.rs.
+    if matches!(ext, "rs" | "go" | "java" | "kt" | "swift" | "cs") && matches!(stem, "secret" | "credential" | "password" | "token") {
+        return false;
+    }
+    // For ambiguous names require a code role, not merely a source suffix (secrets.py,
+    // credentials.ts and token_dump.js can be real private configuration).
+    let Some((_, role)) = stem.rsplit_once(['_', '-']) else { return true };
+    !matches!(role, "parser" | "scanner" | "validator" | "validation" | "reset" | "manager" | "helper" | "handler"
+        | "provider" | "service" | "counter" | "count" | "usage" | "lexer" | "tests")
 }
 
 const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".gcloud", ".gemini", ".claude", ".config", ".terraform", ".password-store", "appdata", ".codex", ".gentle-shell"];
-pub(crate) const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", ".next", ".venv", "__pycache__"];
+const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", ".next", ".venv", "__pycache__", "reports"];
+pub(crate) fn skip_dir(name: &str) -> bool { SKIP_DIRS.iter().any(|dir| name.eq_ignore_ascii_case(dir)) }
 
 pub(crate) fn secret_dir(name: &str) -> bool { SECRET_DIRS.contains(&name.to_lowercase().as_str()) }
 
@@ -352,7 +380,7 @@ fn search(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
             if ft.is_symlink() || secret_dir(&name) || secretish(&name) || agent_data_path(&e.path()) { continue; }
             let path = e.path();
             if ft.is_dir() {
-                if !SKIP_DIRS.contains(&name.as_str()) { stack.push(path); }
+                if !skip_dir(&name) { stack.push(path); }
                 continue;
             }
             if files >= SEARCH_FILES { break 'walk; }
