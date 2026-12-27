@@ -48,9 +48,14 @@ pub(crate) enum Break {
     Limit(Limit),
 }
 
+pub(super) type Target = (isize, u32);
+
+/// A review may concern a control without a known foreground window. That still needs an explicit decision.
+struct Approval { target: Option<Target> }
+
 /// Only the most recent successful act, separate from the whole reply's progress.
 #[derive(Clone, Copy, Default)]
-pub(super) struct Receipt { pub changed: bool, pub console_input: bool }
+pub(super) struct Receipt { pub changed: bool, pub console: Option<Target> }
 
 /// What the lines have done.
 #[derive(Default)]
@@ -134,7 +139,7 @@ fn points<P>(act: &Act<P>) -> bool {
 
 /// What became of an act given to the desktop.
 enum Sent {
-    Did { changed: bool, settled: bool, console_input: bool },
+    Did { receipt: Receipt, settled: bool },
     Blocked(String),
     /// Waits for the user's approval of this.
     Review(String),
@@ -255,9 +260,9 @@ impl<'a> Hands<'a> {
         let sent = self.send(&resolved, view, &(self.parts.describe)(act));
         tally.blocked = matches!(sent, Sent::Blocked(_) | Sent::Review(_));
         match sent {
-            Sent::Did { changed, settled, console_input } => {
-                tally.receipt = Receipt { changed, console_input };
-                tally.done(text, resolved, changed, settled);
+            Sent::Did { receipt, settled } => {
+                tally.receipt = receipt;
+                tally.done(text, resolved, receipt.changed, settled);
                 None
             }
             Sent::Blocked(why) | Sent::Not(why) => {
@@ -278,14 +283,14 @@ impl<'a> Hands<'a> {
     fn send(&self, act: &Act<Point>, view: &View, what: &str) -> Sent {
         self.desk.hud(&Hud::Acting(what.to_owned()));
         (self.on_event)(Event::Acting { what: what.to_owned() });
-        match self.once(act, view.layout, false, what) {
+        match self.once(act, view.layout, None, what) {
             Sent::Review(question) => self.reviewed(act, view, what, question),
             sent => sent,
         }
     }
 
-    fn once(&self, act: &Act<Point>, layout: u64, approved: bool, what: &str) -> Sent {
-        let outcome = match self.desk.act(act, layout, approved) {
+    fn once(&self, act: &Act<Point>, layout: u64, approval: Option<Approval>, what: &str) -> Sent {
+        let outcome = match self.desk.act(act, layout, approval.is_some()) {
             Ok(outcome) => outcome,
             Err(Fault(why)) => {
                 self.report(what, "", Status::Failed(why.clone()), 0);
@@ -297,11 +302,14 @@ impl<'a> Hands<'a> {
         };
         if !matches!(outcome.status, Status::Review(_)) { self.report(what, &outcome.window, outcome.status.clone(), outcome.ms); }
         match outcome.status {
-            Status::Done => Sent::Did {
-                changed: outcome.changed, settled: outcome.settled,
-                // Only the worker issues this receipt. The process is before the separator, never taken from the title.
-                console_input: approved && outcome.window.split_once(" · ").is_some_and(|(process, _)| process.eq_ignore_ascii_case("conhost.exe")),
-            },
+            Status::Done => {
+                // The worker rechecked the reviewed destination. Pair keyboard receipts by the window and PID seen
+                // before the review, never the title, which can change while a command is in progress.
+                let console = approval.and_then(|a| a.target).filter(|_| {
+                    outcome.window.split_once(" · ").is_some_and(|(process, _)| process.eq_ignore_ascii_case("conhost.exe"))
+                });
+                Sent::Did { receipt: Receipt { changed: outcome.changed, console }, settled: outcome.settled }
+            }
             Status::Review(question) => Sent::Review(question),
             Status::Refused(why) => Sent::Blocked(format!("refused: {}. Do not try another way to do it", clip(&why, 160))),
             Status::Failed(why) => Sent::Not(why),
@@ -346,7 +354,7 @@ impl<'a> Hands<'a> {
         match self.glance(Some(view.monitor)) {
             // Someone who answers «sí» in the chat leaves Aether in front: the hands go back to where the work was, and ask again
             // if what is there now is not what was approved.
-            Ok(frame) if front(&frame) == before || answered_in_aether(&frame) => self.once(act, view.layout, true, what),
+            Ok(frame) if front(&frame) == before || answered_in_aether(&frame) => self.once(act, view.layout, Some(Approval { target: before }), what),
             Ok(_) => {
                 self.report(what, "", Status::Failed("otra ventana pasó al frente antes de hacerlo".into()), 0);
                 Sent::Not("approved, but another window came to the front before it was done: look again".into())
@@ -399,7 +407,7 @@ impl<'a> Hands<'a> {
 
 fn answered_in_aether(frame: &Frame) -> bool { frame.foreground.as_ref().is_some_and(|w| crate::risk::forbidden(&w.process, &w.class)) }
 
-fn front(frame: &Frame) -> Option<(isize, u32)> { frame.foreground.as_ref().map(|w| (w.hwnd, w.pid)) }
+fn front(frame: &Frame) -> Option<Target> { frame.foreground.as_ref().map(|w| (w.hwnd, w.pid)) }
 
 /// Leaves the bar at rest however the work ends, a panic included.
 pub(crate) struct Rest<'a>(pub &'a dyn Desk);

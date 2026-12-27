@@ -9,7 +9,7 @@ const MAX_WAIT: u32 = 10_000;
 const SOME_NOTCHES: u32 = 3;
 
 /// The driver and external agents have exactly the same terminal contract.
-pub(crate) const CONSOLES: &str = r"Terminals: open terminal (CMD), open powershell or open pwsh. Check the prompt. Use type COMMAND\n for one user-reviewed line with Enter; verify output. Never use other terminals or Aether.";
+pub(crate) const CONSOLES: &str = r"Terminals: open terminal (CMD), open powershell or open pwsh. Check the prompt. Use type COMMAND\n for one user-reviewed line with Enter; verify fresh output, not old results. Never use other terminals or Aether.";
 
 /// Every command, how it is written and what it does. The system prompt and the errors are made from this list alone.
 const FORMS: &[(&str, &str)] = &[

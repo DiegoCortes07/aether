@@ -161,6 +161,21 @@ fn a_visible_result_can_be_reported_without_input_but_an_empty_claim_cannot() {
     assert_eq!(brain.requests(), 1);
 }
 
+#[test]
+fn already_satisfied_goals_do_not_require_pro_forma_input() {
+    for (goal, result) in [
+        ("cierra la calculadora", "La calculadora ya está cerrada"),
+        ("escribe lunes en el documento", "El documento ya contiene lunes"),
+    ] {
+        let desk = FakeDesk::new();
+        let claim = format!("done visible: {result}");
+        let brain = FakeBrain::saying(&[&claim]);
+        assert_eq!(run(goal, &brain, &desk, &Control::default(), &|_| {}, &limits()), done(result));
+        assert!(desk.sent().is_empty());
+        assert_eq!(brain.requests(), 1);
+    }
+}
+
 /// Real grammar and console verdicts, with no Windows process or keyboard. The user, not the brain, answers reviews.
 fn with_console<'a>() -> FakeDesk<'a> {
     let active = AtomicBool::new(false);
@@ -204,6 +219,40 @@ fn a_command_with_enter_is_previewed_once_without_putting_the_text_in_the_review
 }
 
 #[test]
+fn refocusing_the_same_console_preserves_the_line_without_resubmitting_it() {
+    for focus in ["focus cmd", "open cmd"] {
+        let desk = with_console();
+        let brain = FakeBrain::saying(&["open cmd", "type ver", focus, "key enter", "done CMD abierto | Versión de Windows visible"]);
+        let end = approved_console("abre cmd y ejecuta ver", &brain, &desk, &Log::default());
+        assert_eq!(end, done("CMD abierto · Versión de Windows visible"));
+        assert_eq!(brain.requests(), 5);
+        let sent = lock(&desk.acts);
+        assert_eq!(sent.iter().filter(|(a, approved)| *approved && matches!(a, crate::Act::Press { .. })).count(), 1);
+    }
+}
+
+#[test]
+fn an_enter_in_a_different_console_does_not_submit_the_pending_line() {
+    let desk = with_console();
+    let claim = "done CMD abierto | Versión de Windows visible";
+    let brain = FakeBrain::new([say("open cmd"), say("type ver"), Box::new(|_: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)| {
+        // A different console with the same title and executable took the foreground.
+        {
+            let mut screen = desk.screen();
+            let host = screen.front.as_mut().unwrap();
+            host.hwnd = 16;
+            host.pid = 101;
+        }
+        on_text("key enter");
+        reply("key enter")
+    }), say(claim), say(claim)]);
+    let end = approved_console("abre cmd y ejecuta ver", &brain, &desk, &Log::default());
+    assert!(matches!(end, End::Failed(_)), "{end:?}");
+    assert!(brain.news(4).contains("Enter"));
+    assert_eq!(lock(&desk.acts).iter().filter(|(_, approved)| *approved).count(), 2);
+}
+
+#[test]
 fn an_enter_in_an_editor_or_an_empty_prompt_is_not_command_execution() {
     for first in ["open notepad", "open cmd"] {
         let desk = with_console();
@@ -214,6 +263,12 @@ fn an_enter_in_an_editor_or_an_empty_prompt_is_not_command_execution() {
         assert!(matches!(end, End::Failed(_)), "{end:?}");
         assert!(brain.news(3).contains("Enter"));
     }
+    // A visible prompt or old listing is not proof of a newly requested execution.
+    let claim = "done visible: CMD abierto | Veo un listado anterior";
+    let brain = FakeBrain::saying(&[claim, claim]);
+    let desk = with_console();
+    let end = approved_console("abre CMD y ejecuta dir", &brain, &desk, &Log::default());
+    assert!(matches!(end, End::Failed(_)) && desk.sent().is_empty());
 }
 
 #[test]

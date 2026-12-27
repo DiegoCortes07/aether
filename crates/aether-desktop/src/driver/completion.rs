@@ -1,6 +1,6 @@
 //! A completion is a claim about the current goal, not another successful input event.
 //! The driver can check the inputs and the shape of the report. Reading the result still takes the vision model.
-use super::{hands::Receipt, End};
+use super::{hands::{Receipt, Target}, End};
 use crate::grammar::plain;
 use crate::{Act, Key, Spot};
 
@@ -71,7 +71,7 @@ pub(super) struct Evidence {
     wrote: bool,
     wrote_here: bool,
     after_write: bool,
-    command_pending: bool,
+    command_pending: Option<Target>,
     submissions: usize,
     missed: bool,
     denied: bool,
@@ -83,14 +83,13 @@ impl Evidence {
         self.denied |= denied;
     }
 
-    pub fn saw(&mut self, act: &Act<Spot>, Receipt { changed, console_input }: Receipt) {
+    pub fn saw(&mut self, act: &Act<Spot>, Receipt { changed, console }: Receipt) {
         if matches!(act, Act::Move { .. }) { return; }
         self.missed = false;
         self.acted = true;
         self.changed = changed;
         if matches!(act, Act::Open { .. } | Act::Focus { .. }) {
-            // Do not pair text in one shell with an Enter in a different one.
-            self.command_pending = false;
+            // Refocusing does not erase the line. The next Enter has to land in the same reviewed console.
             if matches!(act, Act::Open { .. }) { self.wrote_here = false; }
             return;
         }
@@ -110,10 +109,13 @@ impl Evidence {
         self.wrote |= wrote;
         self.wrote_here |= wrote;
         self.after_write = self.wrote && (!wrote || enter);
-        self.command_pending |= console_input && wrote;
-        if console_input && enter && self.command_pending {
-            self.submissions += 1;
-            self.command_pending = false;
+        if let Some(target) = console {
+            if wrote { self.command_pending = Some(target); }
+            if enter && self.command_pending == Some(target) {
+                self.submissions += 1;
+                self.command_pending = None;
+                self.wrote_here = true;
+            }
         }
     }
 }
@@ -175,9 +177,12 @@ impl Check {
         }
         let commands = self.needs.iter().filter(|&&n| n == Need::Command).count();
         let last_is_command = self.needs.iter().rev().find(|n| matches!(n, Need::Write | Need::Command)) == Some(&Need::Command);
-        if e.submissions < commands || e.command_pending && last_is_command {
+        if e.submissions < commands || e.command_pending.is_some() && last_is_command {
             return Some("Opening a shell or typing is not running a command. Check which requested line lacks an approved Enter in the session console.");
         }
+        // A requested state may already hold. Do not press a key, duplicate existing text or close a different
+        // app just to accumulate input. This exception cannot certify a new execution, denial or partial attempt.
+        if visible && !e.acted && !e.missed { return None; }
         let text_after_open = self.needs.iter().rposition(|n| *n == Need::Window)
             .is_some_and(|at| self.needs[at + 1..].contains(&Need::Write));
         if self.needs.contains(&Need::Write) && (!e.wrote || text_after_open && !e.wrote_here) {
