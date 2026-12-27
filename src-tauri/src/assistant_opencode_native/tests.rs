@@ -205,7 +205,7 @@ const dir = process.env.OPENCODE_CONFIG_DIR;
 note({ flags, dir, cwd: process.cwd(), env: ENV, config: JSON.parse(fs.readFileSync(dir + '/opencode.json', 'utf8')),
     providers: fs.existsSync(dir + '/opencode.jsonc') ? JSON.parse(fs.readFileSync(dir + '/opencode.jsonc', 'utf8')) : null,
     opencode: Object.keys(process.env).filter((k) => k.toUpperCase().startsWith('OPENCODE_')).sort() });
-let model = 'other/model', mode = 'build';
+let model = scenario === 'preconfigured' ? 'opencode-go/some-model' : 'other/model', mode = scenario === 'preconfigured' ? 'radar-native' : 'build';
 const out = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
 const update = (sessionId, u) => out({ method: 'session/update', params: { sessionId, update: u } });
 const say = (sid, messageId, text) => update(sid, { sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
@@ -423,4 +423,11 @@ fn images_go_as_acp_blocks_only_to_an_opencode_that_says_it_takes_them() {
     };
     assert_eq!(asked("sees"), json!([{"type": "image", "mimeType": "image/png", "data": "YWJj"}, {"type": "text", "text": "¿QUÉ VES?"}]));
     assert_eq!(asked("answer"), json!([{"type": "text", "text": images::with_unseen_note("¿QUÉ VES?", 1)}]));
+}
+
+#[test]
+fn already_confirmed_mode_and_model_skip_redundant_set_config_option_rpcs() {
+    let lab = Lab::new("preconfigured");
+    assert_eq!(lab.ask(None).0.unwrap().text, "Respuesta final.");
+    assert_eq!(lab.methods(), ["initialize", "session/new", "session/prompt", "session/delete"]);
 }
