@@ -6,12 +6,31 @@ Las ves en `/recommend <tarea>`, en el chat y en el selector de lanzamiento: la 
 
 ## Qué decide la recomendación
 
-1. **El tipo de tarea**, por las palabras del encargo. Las menciones fuertes de interfaz y revisión pesan más, y un empate favorece interfaz, revisión, refactor y backend, en ese orden.
+1. **El tipo de tarea**, por lo que el encargo pide y no por lo que solo cita. Las menciones fuertes de interfaz y revisión pesan más, y un empate favorece interfaz, revisión, refactor y backend, en ese orden. Detalle en [Qué pide y qué cita](#qué-pide-y-qué-cita).
 2. **Los resultados públicos de cada modelo** en ese tipo de trabajo, de 0 a 100. Solo compiten los modelos que cada programa lista ahora, así que un modelo nuevo entra sin actualizar AETHER.
 3. **La cuota que queda.** Con un 15 % o menos, la opción pierde 35 puntos; sin cuota, sale de las tres salvo que no haya otra. Una lectura ausente ni suma ni resta.
 4. **El orden de desempate** de la tabla siguiente, que vale 3 puntos como mucho: decide casi empates, como qué agente ejecuta el mismo modelo.
 
 De las tres opciones, ninguna repite una línea de modelos (no verás Opus 5.5 y Opus 5) y como mucho dos son del mismo fabricante mientras haya otros.
+
+### Qué pide y qué cita
+
+Un encargo de desarrollo suele nombrar documentos sin pedir que se escriban. AETHER lee los verbos que piden algo y sobre qué actúan:
+
+| Encargo | Tipo |
+|---|---|
+| «desarrolla lo que detalla docs/plan.md» | Desarrollo |
+| «arregla el login según el README» | Desarrollo |
+| «arregla el login y actualiza el README» | Desarrollo |
+| «implementa la pantalla que describe docs/ajustes.md» | Interfaz |
+| «actualiza docs/plan.md», «añade una sección al README» | Documentación |
+| «documenta cómo implementar un plugin» | Documentación |
+
+- Una ruta, una rama, un título entre comillas y lo que sigue a «según» o «que detalla» no indican documentación, búsqueda, revisión ni refactor.
+- Si el encargo pide crear o corregir código, no se clasifica como documentación ni como búsqueda aunque también las pida: manda el trabajo más exigente.
+- «Desarrollo» es código sin un área concreta. Usa las medidas y el orden de «General».
+
+La lectura es por reglas de español e inglés, no por un modelo, y puede fallar con frases poco comunes. Si el motivo no describe tu encargo, elige otra opción.
 
 ### Qué se mide en cada tarea
 
@@ -21,7 +40,7 @@ Los números son el peso de cada medida, sobre 100. «Ahorro» es lo poco que cu
 |---|---|
 | Interfaz | Arena WebDev 60 · Arena Agent 30 · ahorro 10 |
 | Backend | Arena Agent 50 · Epoch AI 20 · Arena Coding 15 · ahorro 15 |
-| General | Arena Agent 40 · Arena WebDev 20 · Arena Coding 20 · ahorro 20 |
+| Desarrollo y general | Arena Agent 40 · Arena WebDev 20 · Arena Coding 20 · ahorro 20 |
 | Arquitectura y diseño técnico | Epoch AI 50 · Arena Expert 30 · Arena Agent 20 |
 | Alto riesgo (concurrencia, datos, seguridad) | Epoch AI 45 · Arena Agent 35 · Arena Expert 20 |
 | Revisión | Epoch AI 40 · Arena Expert 30 · Arena Coding 30 |
@@ -46,7 +65,7 @@ Se compara el extremo bajo del intervalo de confianza publicado, para que un mod
 | Documentación | Claude Code → Gentle Shell → AGY → Codex |
 | Búsqueda | Claude Code → AGY |
 | Revisión | Gentle Shell → Claude Code → AGY → Codex |
-| General | Claude Code → Gentle Shell → AGY → Codex → OpenCode |
+| Desarrollo o general | Claude Code → Gentle Shell → AGY → Codex → OpenCode |
 
 El router omite los programas que el host no puede iniciar. «El ideal no está disponible» significa que la mejor opción no se puede iniciar en este equipo, no que la alternativa sea equivalente. AETHER no instala CLIs ni configura cuentas o permisos.
 
@@ -92,7 +111,7 @@ Para reducir gasto explícitamente, pide que use un perfil económico disponible
 
 ## Fuentes
 
-- [Tipo de tarea y desempate](../src-tauri/src/aether/dispatch/router.rs), [las tres mejores opciones](../src-tauri/src/aether/dispatch/ranking.rs), [pesos por tarea y perfiles por cuota](../src-tauri/src/aether/dispatch/models.rs), [resultados públicos](../src-tauri/src/assistant/benchmarks.rs), [perfiles cargados](../src-tauri/src/terminal/gentle_profiles.rs)
+- [Tipo de tarea y desempate](../src-tauri/src/aether/dispatch/router.rs), [qué pide y qué cita un encargo](../src-tauri/src/aether/dispatch/intent.rs), [las tres mejores opciones](../src-tauri/src/aether/dispatch/ranking.rs), [pesos por tarea y perfiles por cuota](../src-tauri/src/aether/dispatch/models.rs), [resultados públicos](../src-tauri/src/assistant/benchmarks.rs), [perfiles cargados](../src-tauri/src/terminal/gentle_profiles.rs)
 - [Lanzamiento de agentes](aether-dispatch.md) · [perfiles](aether-gentle-shell-profiles.md) · [proveedores](aether-providers.md)
 
 [Índice de documentación](README.md)
