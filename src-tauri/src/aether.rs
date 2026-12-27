@@ -96,6 +96,7 @@ pub mod quota;
 pub mod workspace;
 pub mod world;
 pub(crate) mod agents;
+pub(crate) mod live_wait;
 pub(crate) mod mission_card;
 mod mission_question;
 pub(crate) mod conversation;

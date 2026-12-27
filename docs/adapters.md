@@ -47,7 +47,7 @@ El observador conserva una ventana acotada de 5.000 eventos; un cursor viejo pue
 - **Linaje de subagentes:** relaciones de padre/hijo disponibles en algunas fuentes. Si falta el enlace, el hijo puede no aparecer bajo su padre aunque sí haya actividad registrada.
 - **Sin señal y sin datos:** estados distintos. El primero describe una señal que el arnés no entrega; el segundo que Aether no cuenta con una lectura de cuota para mostrar.
 
-Codex, OpenCode y AGY no tienen actualmente señal nativa de permiso en esta matriz; no se debe describir un aviso inferido por pantalla como hook. Los avisos por heurística PTY se consideran una fuente distinta y de menor certeza que un evento nativo. En la tabla pública el resultado actual permanece `sin señal`.
+Codex, OpenCode y AGY no tienen un hook de permiso en esta matriz. En una misión, Aether también lee el diálogo visible en la terminal alojada: puede avisar de un posible permiso o de una pregunta con opciones incluso sin una sesión enlazada ni una herramienta en ejecución. El aviso no copia la pantalla ni responde por ti. Que el diálogo desaparezca no significa que hayas autorizado nada.
 
 ## Cuotas: fuente, alcance y límites
 

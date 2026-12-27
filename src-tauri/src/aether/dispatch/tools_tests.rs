@@ -5993,6 +5993,57 @@ fn a_card_reads_on_the_screen_that_a_program_asks_for_the_users_permission() {
     assert!(doing(&runs), "{last:?}");
 }
 
+#[test]
+fn a_live_question_without_a_link_or_tool_call_is_said_once_per_wait_and_never_answered() {
+    use crate::aether::ConsoleMessage;
+    let r = rig();
+    r.aether.attach();
+    let shown = r.aether.console_events();
+    *r.host.listed_program.lock().unwrap() = Some("codex");
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "codex", "task": "arregla el CSS", "slug": "opciones"}))]);
+    assert!(r.aether.say("lanza una misión con codex").unwrap().reply.starts_with("Para esto necesito tu OK"));
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert!(wait_for(|| shown.try_iter().any(|msg| matches!(msg, ConsoleMessage::MissionCard { card, .. }
+        if card.doing == Some(crate::aether::mission_card::Doing::Given)))));
+    let writes = r.host.write_attempts.load(Ordering::SeqCst);
+    let mut sessions = r.host.list().unwrap();
+    sessions[0].linked_session_id = None;
+    // No busy sample even armed the idle completion check.
+    sessions[0].idle_ms = Some(30_000);
+    *r.host.sessions.lock().unwrap() = Some(sessions.clone());
+    let dialog = vec!["Which SECRET folder?".into(), "› 1. Small".into(), " 2. Large".into(), "Enter to select".into()];
+    let notices = std::cell::Cell::new(0);
+    let waiting = std::cell::Cell::new(false);
+    let read = || {
+        for msg in shown.try_iter() {
+            match msg {
+                ConsoleMessage::MissionCard { card, .. } => waiting.set(card.waiting),
+                ConsoleMessage::BackgroundSay(s) => {
+                    assert!(!s.contains("SECRET") && !s.contains("Lista para integrar"), "{s}");
+                    if s.contains("parece esperar una respuesta tuya") { notices.set(notices.get() + 1); }
+                }
+                _ => {}
+            }
+        }
+        (waiting.get(), notices.get())
+    };
+    *r.host.screen.lock().unwrap() = Some(dialog.clone());
+    assert!(wait_for(|| read() == (true, 1)));
+    *r.host.sessions.lock().unwrap() = Some(vec![]);
+    std::thread::sleep(Duration::from_millis(100));
+    *r.host.sessions.lock().unwrap() = Some(sessions);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(read(), (true, 1));
+    *r.host.screen.lock().unwrap() = Some(vec!["›".into()]);
+    assert!(wait_for(|| read() == (false, 1)));
+    *r.host.screen.lock().unwrap() = Some(dialog);
+    assert!(wait_for(|| read() == (true, 2)));
+    assert!(r.aether.missions.lock().unwrap()[0].settled.is_none());
+    assert_eq!(writes, r.host.write_attempts.load(Ordering::SeqCst));
+    r.host.alive.store(false, Ordering::SeqCst);
+    *r.host.sessions.lock().unwrap() = None;
+}
+
 /// What its agent does is followed after its result was told too: however that ends, the card does not go on saying it.
 #[test]
 fn a_card_whose_result_was_told_never_keeps_the_last_thing_its_agent_did() {

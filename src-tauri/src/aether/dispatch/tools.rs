@@ -516,15 +516,6 @@ fn asked_ms(events: &[crate::model::AgentEvent], linked: &str) -> Option<u64> {
     (!own.iter().any(|e| e.actor_id == asked.actor_id && e.ts > asked.ts)).then_some(asked.ts)
 }
 
-/// Whether the terminal of a program that never tells that it asks (`pty_wait`) draws a request for the user's permission.
-/// Its screen must be still.
-fn draws_permission(term: &dyn crate::assistant::actions::Terminals, host: &SessionInfo) -> bool {
-    use crate::pty_wait::{agent_of, detect, Observation};
-    agent_of(&host.program).is_some() && term.screen(&host.id).is_ok_and(|screen| {
-        detect(&Observation { program: &host.program, screen: &screen, unchanged_ms: 1, since_event_ms: 1 }, 1).is_some()
-    })
-}
-
 /// A receipt describes a verification run, not acceptance of the user's requirements.
 fn completion_evidence(plan: &worktree::Plan, git: Option<&diff::MissionDiff>, waiting: bool) -> serde_json::Value {
     use serde_json::json;
@@ -1101,6 +1092,7 @@ impl Aether {
             let poll = Duration::from_millis((settle.active_ms / 2).clamp(10, 2_000));
             let mut watch = watch::Watch::new(now_ms(), settle);
             let mut told_waiting: Option<String> = None;
+            let mut screen_wait = None;
             // Last tree probe and last notice (changes, card, whether only a provisional silence).
             let mut calm_read_ms = 0;
             let mut told: Option<(_, crate::aether::mission_card::MissionCard, bool)> = None;
@@ -1162,9 +1154,12 @@ impl Aether {
                         running = Some(now);
                     }
                 }
-                if card.waiting && seen.as_ref().is_some_and(|s| !s.alive || s.idle_ms.is_some_and(|ms| ms < 1_000)) {
+                if seen.as_ref().is_some_and(|s| !s.alive || s.idle_ms.is_some_and(|ms| ms < 1_000)) {
                     card.waiting = false;
+                    screen_wait = None;
+                    told_waiting = None;
                 }
+                let mut hook = false;
                 if console.is_some() {
                     if settled_ms == 0 { card.delivered(delivery.as_ref().map(|d| d.phase())); }
                     if let Some(session) = seen.as_ref().filter(|s| s.alive) {
@@ -1177,21 +1172,34 @@ impl Aether {
                                 // A call that needs the user's permission did not begin, long before the silence that makes a
                                 // question of it. Not every program says when it was given, but its screen moves again.
                                 let still = session.idle_ms.is_none_or(|ms| ms >= 1_000);
-                                let tells = asked_ms(&events, linked).is_some_and(|at| still || now_ms().saturating_sub(at) < 2_000);
-                                // Codex and OpenCode never tell that they ask: with a call open, what they draw says it.
-                                if tells || (still && card.mid_call() && draws_permission(term.as_ref(), session)) {
-                                    held = card.asks().map(|call| (call, now_ms()));
-                                } else if let Some((call, until)) = held {
-                                    card.allowed(call, until);
-                                }
+                                hook = asked_ms(&events, linked).is_some_and(|at| still || now_ms().saturating_sub(at) < 2_000);
                             }
                         }
                     }
                     if delivery.as_ref().is_some_and(|d| d.phase() == crate::aether::direct::deliver::Phase::Retryable) {
                         card.warning = Some("No se pudo confirmar el envío de la tarea.".into());
                     }
-                    publish_card(&card, &mut last_card);
                 }
+                // A startup dialog, or a question between tools, need not have
+                // a linked transcript, an open call or a preceding busy poll.
+                // Only an actual new drawing can replace a known prompt.
+                let previous = screen_wait;
+                let still_ms = if card.mid_call() { 1_000 } else { 1_500 };
+                if let Some(s) = seen.as_ref().filter(|s| s.alive && crate::pty_wait::agent_of(&s.program).is_some()
+                    && s.idle_ms.is_none_or(|ms| ms >= still_ms)) {
+                    if let Ok(rows) = term.screen(&s.id) {
+                        screen_wait = crate::aether::live_wait::detect(&s.program, &rows);
+                        if screen_wait.is_some() || previous.is_some() { card.waiting = screen_wait.is_some(); }
+                    }
+                }
+                if hook || screen_wait.is_some() {
+                    if let Some(call) = card.asks() { held = Some((call, now_ms())); }
+                } else if card.doing == Some(Doing::Asks) && seen.is_some() {
+                    card.doing = None;
+                } else if let Some((call, until)) = held {
+                    card.allowed(call, until);
+                }
+                publish_card(&card, &mut last_card);
                 // A quiet startup can be a permission prompt. It must never count
                 // as work or completion, but don't wait for the delivery timeout to say so.
                 let sent = delivery.as_ref().is_some_and(|d| d.sent());
@@ -1200,6 +1208,14 @@ impl Aether {
                     && delivery.as_ref().is_some_and(|d| d.phase() == DeliveryPhase::Waiting);
                 if !sent { if let Some(s) = seen.as_mut() { s.idle_ms = None; } }
                 match watch.observe(seen.as_ref(), now_ms()) {
+                    Some(watch::Settled::Idle) | None if screen_wait.is_some() => {
+                        watch.rearm();
+                        if let Some(prompt) = screen_wait.filter(|_| screen_wait != previous) {
+                            say(format!("La misión «{}» con {} parece esperar una respuesta tuya en su terminal (posible {} · heurística PTY).",
+                                m.plan.slug, clean(&m.label, 40), prompt.need.label()));
+                        }
+                        continue;
+                    }
                     Some(watch::Settled::Idle) => {}
                     Some(v) => break v,
                     None if check_start => {}
