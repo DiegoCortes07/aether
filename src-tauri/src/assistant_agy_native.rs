@@ -290,10 +290,10 @@ impl Drop for PersistentBridge {
 struct AgyWarmWorker {
     key: AgyWarmKey,
     // Drop order is critical: kill `session` (which kills `agy` and its relay) BEFORE stopping
-    // `_bridge` and BEFORE removing `_staged` (which holds the junction and config file).
+    // `_bridge` and BEFORE removing `staged` (which holds the junction and config file).
     session: AcpSession,
     _bridge: PersistentBridge,
-    _staged: StagedGeminiDir,
+    staged: StagedGeminiDir,
     slot: Arc<TurnSlot>,
     reach: Arc<mcp_bridge::Reach>,
     init_resp: Value,
@@ -428,6 +428,13 @@ impl StagedGeminiDir {
     }
 
     fn path(&self) -> &Path { &self.path }
+
+    /// A warm worker outlives `STALE_AGE` one short turn after another: an entry that comes and goes renews the
+    /// folder's date, so no sweep, of this process or of another one, takes it for a forgotten one.
+    fn renew(&self) {
+        let mark = self.path.join("in-use");
+        let _ = std::fs::write(&mark, b"").and_then(|()| std::fs::remove_file(&mark));
+    }
 }
 
 impl Drop for StagedGeminiDir {
@@ -1129,6 +1136,7 @@ impl AgyNativeRunner {
         let mut worker = if let Some(existing) = take_agy_warm_worker(&key, &*turn_host, listed.as_ref()) {
             #[cfg(test)]
             if std::env::var_os("AETHER_PERF_PROVIDER").is_some() { println!("PERF agy reused_worker=true"); }
+            existing.staged.renew();
             existing
         } else {
             let slot = Arc::new(TurnSlot::new());
@@ -1156,7 +1164,7 @@ impl AgyNativeRunner {
                 key,
                 session,
                 _bridge: bridge,
-                _staged: staged,
+                staged,
                 slot,
                 reach,
                 init_resp,
@@ -1741,6 +1749,32 @@ rl.on("line", (line) => {
             assert!(validate_aether_only(&bad).is_err(), "{bad}");
         }
         validate_aether_only(&crate::aether::mcp_bridge::mcp_config(Path::new("aether-tui"), "lbl", "tok")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_warm_workers_folder_in_use_is_not_swept() {
+        let mcp = json!({"mcpServers": {"aether": {"command": "a", "args": []}}});
+        let old = |staged: &StagedGeminiDir| {
+            std::fs::File::open(staged.path()).unwrap().set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        };
+        let swept = |renewed: bool| {
+            let base = std::env::temp_dir().join(format!("aether-sweep-{}", uuid::Uuid::new_v4()));
+            let path = base.join(format!("{STAGED_PREFIX}warm"));
+            let made = StagedGeminiDir::create(&mcp, None).unwrap();
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::rename(made.path(), &path).unwrap();
+            let staged = StagedGeminiDir { path };
+            old(&staged);
+            if renewed { staged.renew(); }
+            sweep_stale_dirs(&base);
+            let kept = staged.path().join("config").join("mcp_config.json").is_file();
+            drop(staged);
+            let _ = std::fs::remove_dir_all(&base);
+            !kept
+        };
+        assert!(swept(false), "a forgotten one goes");
+        assert!(!swept(true), "one in use stays, and leaves no mark behind");
     }
 
     #[cfg(windows)]
