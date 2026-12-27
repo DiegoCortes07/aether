@@ -59,12 +59,87 @@ impl workspace::Runner for FilterFixture {
     }
 }
 
-fn filter_project() -> (Rig, TempRepo) {
-    let (r, repo) = project_chat_with("git switch target", |repo| {
+fn isolated_git_chat(command: &str) -> (Rig, TempRepo) {
+    project_chat_with(command, |repo| {
         let config = repo.root.join("fixture.gitconfig");
         std::fs::write(&config, "").unwrap();
         Arc::new(FilterFixture(config))
-    });
+    })
+}
+
+#[test]
+fn git_only_switch_requires_written_confirmation_and_changes_the_local_branch() {
+    let (r, repo) = isolated_git_chat("git switch target");
+    fixture_git(&repo.repo, &["branch", "target"]);
+    r.memory.cloud_enable_for_test(&repo.repo);
+
+    let question = r.aether.say("Cambia a la rama target").unwrap().reply;
+    assert!(r.aether.question_expires().is_some() && question.contains("git switch target"), "{question}");
+    r.aether.say_with("sí", true).unwrap();
+    assert_eq!(fixture_git(&repo.repo, &["branch", "--show-current"]), "main");
+    assert!(!r.memory.audit_list(100).iter().any(|a| a.action_kind == "aether_project_process"));
+
+    let started = r.aether.say("sí").unwrap().reply;
+    assert!(started.contains("PID"), "{started}");
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    while r.aether.process_indicator().is_some() {
+        assert!(std::time::Instant::now() < until, "git switch did not finish");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fixture_git(&repo.repo, &["branch", "--show-current"]), "target");
+    assert!(r.memory.audit_list(100).iter().any(|a| a.action_kind == "aether_project_process"
+        && a.approved_by_user && a.execution_status == "ok"));
+    assert!(r.memory.cloud_git_only(&repo.repo));
+}
+
+#[test]
+fn git_only_switch_rechecks_the_worktree_on_confirmation() {
+    let (r, repo) = isolated_git_chat("git switch target");
+    fixture_git(&repo.repo, &["branch", "target"]);
+    r.memory.cloud_enable_for_test(&repo.repo);
+    r.aether.say("Cambia a la rama target").unwrap();
+    assert!(r.aether.question_expires().is_some());
+
+    std::fs::write(repo.repo.join("README.md"), "uncommitted").unwrap();
+    let refused = r.aether.say("sí").unwrap().reply;
+    assert!(refused.contains("no está limpia"), "{refused}");
+    assert_eq!(fixture_git(&repo.repo, &["branch", "--show-current"]), "main");
+    assert!(!r.memory.audit_list(100).iter().any(|a| a.action_kind == "aether_project_process"));
+}
+
+#[test]
+fn git_only_pull_proposes_the_verified_origin_and_does_not_run_on_decline() {
+    let (r, repo) = isolated_git_chat("git pull");
+    let origin = "https://github.com/example/project.git";
+    fixture_git(&repo.repo, &["remote", "add", "origin", origin]);
+    r.memory.cloud_enable_for_test(&repo.repo);
+
+    let question = r.aether.say("Haz git pull").unwrap().reply;
+    assert!(r.aether.question_expires().is_some() && question.contains("git pull --ff-only"), "{question}");
+    assert!(r.events().iter().any(|event| matches!(event,
+        AetherEvent::Confirm { parts, .. } if parts.iter().any(|p| p.text == origin))));
+    r.aether.say("no").unwrap();
+    assert!(r.aether.question_expires().is_none());
+    assert!(!r.memory.audit_list(100).iter().any(|a| a.action_kind == "aether_project_process"));
+}
+
+#[test]
+fn git_only_still_refuses_builds_and_servers_through_project_process() {
+    for command in ["cargo build", "node server.js"] {
+        let (r, repo) = project_chat(command);
+        r.memory.cloud_enable_for_test(&repo.repo);
+        r.seq.replies.lock().unwrap().push_back(r#"{"say":"No se inició el proceso."}"#.into());
+        r.aether.say(command).unwrap();
+        assert!(r.events().iter().any(|event| matches!(event,
+            AetherEvent::Tool { tool, ok: false, summary }
+                if tool == "project_process" && summary.contains("Git-only"))), "{command}");
+        assert!(r.aether.question_expires().is_none());
+        assert!(r.aether.process_indicator().is_none());
+    }
+}
+
+fn filter_project() -> (Rig, TempRepo) {
+    let (r, repo) = isolated_git_chat("git switch target");
     fixture_git(&repo.repo, &["switch", "-c", "target"]);
     std::fs::write(repo.repo.join(".gitattributes"), "protected.txt filter=probe\n").unwrap();
     std::fs::write(repo.repo.join("protected.txt"), "fixture\n").unwrap();

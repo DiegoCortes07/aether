@@ -15,6 +15,7 @@ This runs **only what is already in that checkout**. It does not bring in other 
 ## What remains available
 
 - Lightweight, read-only Git inspection through Aether's command tool (status, diff, log, show, branch listing, top-level/prefix lookup, and worktree listing).
+- In chat, `project_process` can [switch to an existing local branch or update the current branch](aether-chat-processes.md#cambiar-de-rama-o-traer-cambios). Request `git switch <branch>` or `git pull` and confirm each operation in writing. Both require a clean working tree and recheck the repository before starting. Pull only fast-forwards the current branch from its verified GitHub HTTPS `origin`. This does not enable arbitrary Git commands, builds or servers through `project_process`.
 - Aether's existing edit and confirmation flows.
 - Delegated missions. Git-only mission instructions require committed work, the exact commit SHA, a concise summary, honest observed check results and pending checks, and prohibit agents from integrating or publishing on their own.
 - Read-only integration planning; applying that plan is refused for an opted-in project.
