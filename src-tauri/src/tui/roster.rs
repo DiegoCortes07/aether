@@ -100,6 +100,8 @@ pub(super) struct Roster {
     pub(super) height: usize,
     /// The rows of the selected line.
     pub(super) selected: Option<Range<usize>>,
+    /// When a parent is selected, keep its expanded children in view when space permits.
+    context_end: Option<usize>,
     /// A compact session uses the empty left margin for focus instead of a background.
     pub(super) margin_cursor: bool,
 }
@@ -110,7 +112,13 @@ pub(super) fn scroll(list: &Roster, height: usize) -> usize {
     if height == 0 || list.height <= height {
         return 0;
     }
-    list.selected.as_ref().map_or(0, |rows| rows.end.saturating_sub(height).min(list.height - height))
+    list.selected.as_ref().map_or(0, |rows| {
+        let start = match list.context_end {
+            Some(end) => end.max(rows.end).saturating_sub(height).min(rows.start),
+            None => rows.end.saturating_sub(height),
+        };
+        start.min(list.height - height)
+    })
 }
 
 /// What a session does, in the fewest words a column takes (the detail panel says it in full, `radar::state_word`).
@@ -568,10 +576,11 @@ fn cut_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
 struct Block {
     rows: Vec<(Vec<Span<'static>>, usize)>,
     selected: Option<Range<usize>>,
+    context_end: Option<usize>,
 }
 
 fn block(group: &Project, columns: Columns, width: usize, selected: Option<usize>) -> Block {
-    let mut out = Block { rows: Vec::new(), selected: None };
+    let mut out = Block { rows: Vec::new(), selected: None, context_end: None };
     let push = |spans: Vec<Span<'static>>, line: usize, out: &mut Block| {
         if selected == Some(line) {
             out.selected = Some(out.rows.len()..out.rows.len() + 1);
@@ -590,6 +599,7 @@ fn block(group: &Project, columns: Columns, width: usize, selected: Option<usize
             for (at, kid, last) in &family.kids {
                 push(kid_row(kid, *last, columns, width, selected == Some(*at)), *at, &mut out);
             }
+            if selected == Some(family.at) { out.context_end = Some(out.rows.len()); }
         }
     }
     out
@@ -674,6 +684,7 @@ pub(super) fn roster(tree: &[TreeLine], selected: Option<usize>, width: usize) -
         taken += closed + GAP_Y;
         if let Some(rows) = block.selected {
             out.selected = Some(y + rows.start..y + rows.end);
+            out.context_end = block.context_end.map(|end| y + end);
         }
         let x = MARGIN + list * (list_width + GAP_X);
         let rows = block.rows.len();

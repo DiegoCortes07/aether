@@ -361,6 +361,8 @@ fn a_list_taller_than_the_panel_scrolls_just_enough_to_show_the_selection() {
     let top = roster(&lines, Some(GENTLE), 58);
     assert_eq!(top.height, 16, "the selected session lists its three sub-agents");
     assert_eq!(scroll(&top, 6), 0, "the selection is in the first rows");
+    assert_eq!(scroll(&top, 4), 1, "the expanded family fits when the parent scrolls to the top");
+    assert_eq!(scroll(&top, 2), 1, "a family taller than the panel must never scroll its selected parent out");
     let low = roster(&lines, Some(OPENCODE), 58);
     assert_eq!(low.selected, Some(12..13));
     assert_eq!(scroll(&low, 6), 7, "the last row of the selection is the last row of the panel");
