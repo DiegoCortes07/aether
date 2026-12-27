@@ -477,6 +477,7 @@ struct Ctx<'a> {
     store: &'a dyn Fn(&str) -> Vec<AgentDigestRow>,
     now: u64,
     missions: &'a [MissionBrief],
+    waits: &'a [super::live_wait::Signal],
 }
 
 fn store_key(id: &str) -> &str { id.rsplit(':').next().unwrap_or(id) }
@@ -501,7 +502,7 @@ fn timing(a: &Act, state: &str) -> (Value, Value) {
 }
 
 /// A separate session's events remain its own even if it no longer has a parent in the current projection.
-fn own_events<'a>(is_child: bool, evs: &[&'a AgentEvent]) -> Vec<&'a AgentEvent> {
+pub(super) fn own_events<'a>(is_child: bool, evs: &[&'a AgentEvent]) -> Vec<&'a AgentEvent> {
     if is_child { evs.to_vec() } else { evs.iter().copied().filter(|e| e.actor_id.is_none() || e.parent_session_id.is_some()).collect() }
 }
 
@@ -536,7 +537,7 @@ impl<'a> Ctx<'a> {
             // A cycle never reaches a root, so its members are simply not listed as children of each other.
             if let Some(p) = r.parent.as_deref().filter(|p| row_map.contains_key(p) && *p != r.id) { children.entry(p).or_default().push(r.id.as_str()); }
         }
-        Ctx { by_session, rows: row_map, children, store, now, missions }
+        Ctx { by_session, rows: row_map, children, store, now, missions, waits: &[] }
     }
 
     /// Indexes only `session` and its reachable descendants, avoiding work for unrelated sessions on every TUI tick.
@@ -577,7 +578,7 @@ impl<'a> Ctx<'a> {
                 .filter(|e| assistant::in_session_actor_ref(e) == Some(actor)).collect();
             by_session.insert(session, own);
         }
-        Some(Ctx { by_session, rows: row_map, children, store, now, missions: &[] })
+        Some(Ctx { by_session, rows: row_map, children, store, now, missions: &[], waits: &[] })
     }
 
     fn events_of(&self, id: &str) -> &[&'a AgentEvent] {
@@ -591,9 +592,19 @@ impl<'a> Ctx<'a> {
         let row = self.rows[id];
         let evs = self.events_of(id);
         let mut a = act(&own_events(row.parent.is_some(), evs));
-        a.last_ts = a.last_ts.max(row.last_ts);
+        // Includes actor activity but excludes replayed lineage and retained
+        // metadata. Use the same clock for state, "now" and lastActivityAt.
+        a.last_ts = row.last_ts;
         a.first_ts = if a.first_ts == 0 { row.first_ts } else { a.first_ts.min(row.first_ts) };
         a
+    }
+
+    fn display(&self, row: &assistant::SessionRow, a: &Act) -> (&'static str, String) {
+        if let Some(need) = super::live_wait::for_session(self.waits, row) {
+            return (need.state(), format!("posible {} pendiente (heurística PTY)", need.label()));
+        }
+        let st = state(a, self.now);
+        (st, doing(a, st, self.now))
     }
 
     fn session_view(&self, id: &str, depth: usize) -> Value {
@@ -604,7 +615,7 @@ impl<'a> Ctx<'a> {
         let motive = motive(&a, row.project.as_deref(), self.missions, NO_BRIEF);
         let stored = (self.store)(store_key(id));
         let mine: Vec<&AgentDigestRow> = stored.iter().filter(|r| r.pointer.actor_id.is_none()).collect();
-        let st = state(&a, self.now);
+        let (st, what) = self.display(row, &a);
         let (started, ended) = timing(&a, st);
         let mut subs: Vec<Value> = Vec::new();
         if !is_child { subs.extend(self.actors(evs, &stored)); }
@@ -621,7 +632,7 @@ impl<'a> Ctx<'a> {
             "project": row.project.as_deref().map(|p| clean(assistant::base_name(p), 40)),
             "model": row.model.as_deref().map(|m| clean(m, 40)),
             "objective": motive.objective, "objectiveStatus": motive.status, "why": motive.why, "mission": motive.mission,
-            "state": st, "now": doing(&a, st, self.now), "startedAt": started, "endedAt": ended,
+            "state": st, "now": what, "startedAt": started, "endedAt": ended,
             "lastActivityAt": when(row.last_ts), "lastActivityAgoSeconds": self.now.saturating_sub(row.last_ts) / 1000,
             "filesModified": files(&a, &mine), "commands": commands(&a, &mine, COMMANDS_ORCH),
             "subagents": subs, "subagentsOmitted": omitted, "subagentsNote": note,
@@ -631,17 +642,16 @@ impl<'a> Ctx<'a> {
     /// A child that is its own session (Pi, Antigravity, OpenCode, Claude children carried with a parent link).
     fn child_view(&self, id: &str, depth: usize) -> Value {
         let row = self.rows[id];
-        let evs = self.events_of(id);
-        let a = act(evs);
+        let a = self.session_act(id);
         let stored = (self.store)(store_key(id));
         let mine: Vec<&AgentDigestRow> = stored.iter().collect();
-        let st = state(&a, self.now);
+        let (st, what) = self.display(row, &a);
         let (started, ended) = timing(&a, st);
         let motive = motive(&a, None, self.missions, NO_BRIEF);
         let nested: Vec<Value> = self.children.get(id).into_iter().flatten().filter(|_| depth < MAX_DEPTH).map(|c| self.child_view(c, depth + 1)).collect();
         let mut view = json!({
             "id": ident(id), "label": clean(a.label.as_deref().unwrap_or("subagent"), 30), "model": a.model.as_deref().or(row.model.as_deref()).map(|m| clean(m, 40)),
-            "state": st, "now": doing(&a, st, self.now), "objective": motive.objective, "objectiveStatus": motive.status,
+            "state": st, "now": what, "objective": motive.objective, "objectiveStatus": motive.status,
             "startedAt": started, "endedAt": ended, "filesModified": files(&a, &mine), "commands": commands(&a, &mine, COMMANDS_SUB),
             "subagents": nested,
         });
@@ -873,8 +883,7 @@ impl Ctx<'_> {
 
     /// `child_view`, typed.
     fn child_seen(&self, id: &str, depth: usize) -> SubAgent {
-        let evs = self.events_of(id);
-        let a = act(evs);
+        let a = self.session_act(id);
         let nested = self.children.get(id).into_iter().flatten().filter(|_| depth < MAX_DEPTH).map(|c| self.child_seen(c, depth + 1)).collect();
         seen(ident(id), &a, a.model.as_deref().or(self.rows[id].model.as_deref()), captured(a.brief.as_ref()), self.now, nested)
     }
@@ -897,8 +906,14 @@ pub(crate) fn fixture_tree(events: &[AgentEvent], now: u64) -> Value {
 
 /// The answer for the orchestrators in `events`, shrunk to `q.budget` by dropping the oldest orchestrators last-first.
 pub(super) fn tree(events: &[AgentEvent], store: &dyn Fn(&str) -> Vec<AgentDigestRow>, now: u64, q: &Query) -> Value {
+    tree_with_waits(events, store, now, q, &[])
+}
+
+pub(super) fn tree_with_waits(events: &[AgentEvent], store: &dyn Fn(&str) -> Vec<AgentDigestRow>, now: u64, q: &Query,
+                              waits: &[super::live_wait::Signal]) -> Value {
     let rows = assistant::session_rows(events);
-    let ctx = Ctx::index(events, &rows, store, now, q.missions);
+    let mut ctx = Ctx::index(events, &rows, store, now, q.missions);
+    ctx.waits = waits;
     let child_ids: HashSet<&str> = ctx.children.values().flatten().copied().collect();
     // A child id asks for its orchestrator's subtree; an id nobody observed says so instead of an empty "all clear".
     let mut asked = q.session;
@@ -913,9 +928,19 @@ pub(super) fn tree(events: &[AgentEvent], store: &dyn Fn(&str) -> Vec<AgentDiges
         }
     }
     let mut roots: Vec<&assistant::SessionRow> = rows.iter().filter(|r| !child_ids.contains(r.id.as_str()) && asked.is_none_or(|s| s == r.id)).collect();
-    // Sessions that coordinate sub-agents or are alive come first; rows are already newest first.
-    let live = |r: &assistant::SessionRow| !r.ended && now.saturating_sub(r.last_ts) <= assistant::LIVE_WINDOW_MS;
-    roots.sort_by_key(|r| (!(ctx.children.contains_key(r.id.as_str()) || live(r)),));
+    // A quiet orchestrator may still have the newest active child. Rank
+    // families before applying the limit, without changing the parent's state.
+    fn priority(ctx: &Ctx<'_>, id: &str, depth: usize) -> (bool, bool, std::cmp::Reverse<u64>) {
+        let row = ctx.rows[id];
+        let mut key = (super::live_wait::for_session(ctx.waits, row).is_none(), !row.live_at(ctx.now), std::cmp::Reverse(row.last_ts));
+        if depth < MAX_DEPTH {
+            for child in ctx.children.get(id).into_iter().flatten() {
+                key = key.min(priority(ctx, child, depth + 1));
+            }
+        }
+        key
+    }
+    roots.sort_by_cached_key(|r| priority(&ctx, &r.id, 0));
     let total = roots.len();
     let mut views: Vec<Value> = roots.iter().take(q.limit).map(|r| ctx.session_view(&r.id, 0)).collect();
     let mut truncated = total > views.len();

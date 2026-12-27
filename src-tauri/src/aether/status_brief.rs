@@ -98,6 +98,9 @@ impl Aether {
     }
 
     fn status_evidence(&self, question: Question) -> Option<Value> {
+        // The abbreviated inventory is transcript-only and cannot represent
+        // a possible modal on an unlinked terminal. Use World in that case.
+        if !self.screen_waits().is_empty() { return None; }
         let hidden = self.hidden_session_ids();
         let hidden_id = |id: &str| hidden.contains(id) || hidden.contains(id.rsplit(':').next().unwrap_or(id));
         if matches!(question, Question::Terminals) {

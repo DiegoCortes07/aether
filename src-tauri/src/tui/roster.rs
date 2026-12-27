@@ -528,7 +528,7 @@ fn rail_card(family: &Family, width: usize, reserved: usize, selected: bool) -> 
     });
 
     let mut status = vec![blank(4), Span::styled(symbol, Style::new().fg(colour)), Span::raw(" ")];
-    let mut activity = if row.done { "finalizada" } else { word(row.state) }.to_owned();
+    let mut activity = if row.done { "finalizada" } else { row_word(row) }.to_owned();
     let room = width.saturating_sub(cells(&status) + END);
     if let Some(tool) = row.tool.as_deref().filter(|_| !row.done && is_active(row.state)) {
         let extra = wide(" · ");
@@ -814,9 +814,16 @@ fn rail_kid(kid: &RadarRow, last: bool, picked: bool, width: usize) -> Vec<Span<
 pub(super) struct Stage {
     pub(super) reached: u8,
     pub(super) all: u8,
+    /// Display-only: not a freshly checked worktree or advice to merge.
+    pub(super) recovered: bool,
 }
 
 impl Stage {
+    pub(super) fn from_phase(phase: crate::aether::mission_card::Phase, recovered: bool) -> Self {
+        use crate::aether::mission_card::Phase;
+        Self { reached: phase as u8 + 1, all: Phase::Ready as u8 + 1, recovered }
+    }
+
     /// The last stage: its branch waits to be joined.
     fn ready(self) -> bool {
         self.reached >= self.all
@@ -843,12 +850,21 @@ pub(super) enum Telling {
     Resting,
 }
 
+fn row_word(row: &RadarRow) -> &'static str {
+    if row.word.ends_with(" · PTY") { row.word } else { word(row.state) }
+}
+
 pub(super) fn telling(row: &RadarRow, stage: Option<Stage>) -> Telling {
-    if let Some(colour) = alert_colour(row.state) { return Telling::Alert(word(row.state), colour); }
+    if let Some(colour) = alert_colour(row.state) { return Telling::Alert(row_word(row), colour); }
+    if row.state == "interrupted" && stage.is_some_and(|s| s.recovered) {
+        return Telling::Alert(row_word(row), theme::MUTED);
+    }
     let works = doing(row) == Doing::Working && !row.done;
     match stage {
+        Some(stage) if stage.recovered && matches!(row.state, "working" | "running-tool" | "host-alive" | "idle") => Telling::Mission(stage),
+        Some(stage) if stage.recovered => Telling::Resting,
         Some(stage) if stage.ready() && !works => Telling::Done("Listo para unir"),
-        Some(stage) if works => Telling::Mission(stage),
+        Some(stage) if works || row.state == "host-alive" => Telling::Mission(stage),
         _ if row.done => Telling::Done("Terminó"),
         _ if works => Telling::Working(match row.tool.as_deref() {
             Some(tool) => format!("{} · {}", word(row.state), clean(tool, MAX_FIELD)),
@@ -909,7 +925,8 @@ pub(super) fn brief(tree: &[TreeLine], selected: Option<usize>, stages: &[(Strin
         }
         let mut resting = Vec::new();
         for family in &group.families {
-            let telling = telling(family.row, stage_of(stages, &family.row.id));
+            let stage = stage_of(stages, &family.row.id);
+            let telling = telling(family.row, stage);
             let portrait = orbit_portrait(family.row);
             if telling == Telling::Resting && portrait.is_none() {
                 resting.push(family);
@@ -917,7 +934,7 @@ pub(super) fn brief(tree: &[TreeLine], selected: Option<usize>, stages: &[(Strin
             }
             let picked = selected == Some(family.at);
             out.margin_cursor |= picked;
-            let [first, second] = brief_card(family, &telling, portrait, picked, width);
+            let [first, second] = brief_card(family, &telling, stage, portrait, picked, width);
             place(&mut out, 0, y, first, Some(family.at));
             place(&mut out, 0, y + 1, second, Some(family.at));
             y += 2;
@@ -969,7 +986,7 @@ fn orbit_portrait(row: &RadarRow) -> Option<[&'static str; 2]> {
 }
 
 /// The two rows of a named session in `brief`.
-fn brief_card(family: &Family, telling: &Telling, portrait: Option<[&'static str; 2]>, picked: bool, width: usize) -> [Vec<Span<'static>>; 2] {
+fn brief_card(family: &Family, telling: &Telling, stage: Option<Stage>, portrait: Option<[&'static str; 2]>, picked: bool, width: usize) -> [Vec<Span<'static>>; 2] {
     let who = theme::identity_of(&family.row.agent, family.row.source.as_deref());
     let mut marks = Vec::new();
     if family.row.unread { marks.extend([Span::raw(" "), unread()]); }
@@ -1006,17 +1023,26 @@ fn brief_card(family: &Family, telling: &Telling, portrait: Option<[&'static str
     }
     let room = width.saturating_sub(indent + GAP + cells(&age));
     let mut second = if portrait.is_some() { vec![Span::styled(feet, brand), blank(1)] } else { vec![blank(2)] };
+    let draw_stage = |spans: &mut Vec<Span<'static>>, stage: Stage, room: usize| {
+        let bar = STAGE_BAR.min(room);
+        if bar == 0 { return; }
+        let filled = ((bar as f64 * stage.share()).round() as usize).clamp(usize::from(stage.reached > 0), bar);
+        spans.push(Span::styled("━".repeat(filled), Style::new().fg(who.color)));
+        spans.push(Span::styled("━".repeat(bar - filled), Style::new().fg(theme::TRACK)));
+    };
     match telling {
-        Telling::Alert(word, colour) => second.push(Span::styled(cut(word, room), Style::new().fg(*colour).add_modifier(Modifier::BOLD))),
+        Telling::Alert(word, colour) => {
+            second.push(Span::styled(cut(word, room), Style::new().fg(*colour).add_modifier(Modifier::BOLD)));
+            let left = room.saturating_sub(wide(word) + 1);
+            if let Some(stage) = stage.filter(|s| left >= 5 && (s.recovered || matches!(family.row.state, "waiting-permission" | "waiting-answer"))) {
+                second.push(blank(1));
+                draw_stage(&mut second, stage, left);
+            }
+        }
         Telling::Done(word) => second.push(Span::styled(cut(word, room), Style::new().fg(theme::EMERALD))),
         Telling::Working(what) => second.push(Span::styled(cut(what, room), quiet(picked))),
         Telling::Resting => second.push(Span::styled(cut(word(family.row.state), room), quiet(picked))),
-        Telling::Mission(stage) => {
-            let bar = STAGE_BAR.min(room);
-            let filled = ((bar as f64 * stage.share()).round() as usize).clamp(usize::from(stage.reached > 0), bar);
-            second.push(Span::styled("━".repeat(filled), Style::new().fg(who.color)));
-            second.push(Span::styled("━".repeat(bar - filled), Style::new().fg(theme::TRACK)));
-        }
+        Telling::Mission(stage) => draw_stage(&mut second, *stage, room),
     }
     [first, joined(second, age, width, false)]
 }

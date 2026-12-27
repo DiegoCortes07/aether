@@ -2,7 +2,7 @@ use super::*;
 use crate::observer::mirror::{Counters, End, Report, Status};
 use crate::store::CursorGap;
 
-fn counters() -> Counters { Counters { events_applied: 12, omitted: 1, retention_losses: 2, epoch_resets: 3, errors: 9 } }
+fn counters() -> Counters { Counters { events_applied: 12, omitted: 1, retention_losses: 2, epoch_resets: 3, errors: 9, behind: 0 } }
 
 fn report(status: Status, ended: Option<End>) -> Report {
     Report { ended, status, counters: counters(), last_ok_at_ms: Some(4000), consecutive_failures: 0 }

@@ -57,7 +57,7 @@ pub(super) fn current_input<'a>(program: &str, screen: &'a [String]) -> &'a [Str
 }
 
 pub(super) fn asks_now(program: &str, screen: &[String]) -> bool {
-    super::looks_like_question(current_input(program, screen))
+    super::looks_like_question(current_input(program, screen)) || super::live_wait::detect(program, screen).is_some()
 }
 
 /// Codex can paint an input and shortcuts *before* deciding whether to ask about

@@ -769,6 +769,13 @@ fn typed_tick_helpers_match_json_observer_view_contract() {
     use crate::observer::mirror::{Counters, End, Report, Status};
     use crate::observer::status_view::{Launch, LaunchReason, ObserverView};
     let now = 50_000u64;
+    let behind = Report { status: Status::Live { at_ms: now }, last_ok_at_ms: Some(now),
+        counters: Counters { behind: 3, ..Default::default() }, consecutive_failures: 0, ended: None };
+    let view = serde_json::to_value(ObserverView::client(Some(&behind), true, None)).unwrap();
+    assert_eq!(coverage_from_report(Some(&behind), now), Coverage::Incomplete);
+    assert_eq!(coverage(&view, now), Coverage::Incomplete);
+    assert_eq!(hud_word_from_report(Some(&behind), None, now), "Actualizando");
+    assert_eq!(hud_text(&view, now), "Actualizando");
     let statuses = [
         Status::NotConnected,
         Status::Live { at_ms: 49_000 },

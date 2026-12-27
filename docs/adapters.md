@@ -9,9 +9,9 @@ Para empezar, abre la vista de agentes del TUI o pregunta a AETHER por `agent_tr
 | harness | permission | turn end | quota | lineage |
 |---|---|---|---|---|
 | claude | hook | sí | oauth | sí |
-| codex | sin señal | sí | app_server | sí |
-| opencode | sin señal | sí | sin datos | sí |
-| agy | sin señal | sí | sin datos | sí |
+| codex | heurística PTY | sí | app_server | sí |
+| opencode | heurística PTY | sí | sin datos | sí |
+| agy | heurística PTY | sí | sin datos | sí |
 | gentle-shell | hook | sí | cuota del proveedor subyacente | sí |
 
 Estas cinco filas se mantienen exactamente en el formato que verifica la prueba de `capabilities.rs`. `pi` es Gentle Shell, no un sexto arnés. La columna `lineage: sí` indica que el adaptador puede transportar relaciones de subagente; **no garantiza** que cada proveedor emita padres, ni que todas las generaciones, anidamientos o mensajes sean visibles.
@@ -38,6 +38,8 @@ Si el estado no se actualiza, primero vuelve a consultar el estado/conexión des
 
 El observador conserva una ventana acotada de 5.000 eventos; un cursor viejo puede dar `gap` por `retentionLoss`, `epochMismatch` o `futureCursor`. Reiniciar el observador corrige una instancia detenida o antigua, pero **no** reconstruye eventos omitidos o nunca capturados. Para una sesión pasada consulta el archivo original con [la CLI de historial](history-cli.md), si todavía existe y tienes permiso de leerlo; no afirmes que se recuperó un tramo en vivo perdido. `captureEnabled: false` o fallos de escritura señalan falta de persistencia/captura, no una transcripción vacía del agente.
 
+**Actualizando** indica que al último sondeo aún le faltaban eventos. El cliente sigue leyendo desde el cursor recibido, incluso cuando una página llega recortada por tamaño. Si la transferencia se corta, vuelve a pedir menos eventos desde ese mismo cursor. World distingue el estado de esa conexión de la hora de la última actividad capturada. Si han pasado más de cinco minutos sin actividad nueva, la marca como antigua: una conexión reciente o un host actualizado no demuestran que todas las transcripciones estén al día.
+
 ### Cómo interpretar una señal
 
 - **Permiso en vivo:** `hook` significa que Aether recibe un evento explícito en los caminos cubiertos por ese hook. En Gentle Shell/Pi cubre los avisos que la extensión de Pi comunica; no cualquier aprobación solicitada por otra ruta. `sin señal` significa que Aether no tiene un evento nativo en vivo para esa petición. No equivale a «no hay permisos pendientes».
@@ -45,7 +47,11 @@ El observador conserva una ventana acotada de 5.000 eventos; un cursor viejo pue
 - **Linaje de subagentes:** relaciones de padre/hijo disponibles en algunas fuentes. Si falta el enlace, el hijo puede no aparecer bajo su padre aunque sí haya actividad registrada.
 - **Sin señal y sin datos:** estados distintos. El primero describe una señal que el arnés no entrega; el segundo que Aether no cuenta con una lectura de cuota para mostrar.
 
-Codex, OpenCode y AGY no tienen actualmente señal nativa de permiso en esta matriz; no se debe describir un aviso inferido por pantalla como hook. Los avisos por heurística PTY se consideran una fuente distinta y de menor certeza que un evento nativo. En la tabla pública el resultado actual permanece `sin señal`.
+Codex, OpenCode y AGY no tienen un hook de permiso en esta matriz. En una misión, Aether también lee el diálogo visible en la terminal alojada: puede avisar de un posible permiso o de una pregunta con opciones incluso sin una sesión enlazada ni una herramienta en ejecución. El aviso no copia la pantalla ni responde por ti. Que el diálogo desaparezca no significa que hayas autorizado nada.
+
+La **heurística PTY** solo cubre agentes visibles en el host de terminales de Aether, también al volver a abrir la aplicación. La observación general espera 20 segundos sin actividad de la terminal ni eventos recientes de la sesión enlazada (`AETHER_PTY_WAIT_IDLE_SECS`, entre 5 y 300 segundos). Si el host no indica el tiempo de inactividad, se exige ver el mismo diálogo durante ese intervalo. El vigilante de una misión puede avisar antes, en cuanto detecta un diálogo estable. Los avisos pueden equivocarse: inspecciona la terminal antes de responder. Una pantalla inaccesible, una sesión externa o un diálogo no reconocido no descartan una espera.
+
+En la lista, **permiso · PTY** o **respuesta · PTY** tienen prioridad sobre la barra de etapas (si hay ancho, se ven ambos). World distingue `inferred_pty` de los eventos nativos. En `agent_tree`, una sesión enlazada puede mostrar `waiting-permission` o `waiting-answer` con «heurística PTY» en `now`. La hora de la última actividad sigue siendo la de la transcripción. Sin enlace, usa la referencia de la terminal (`t-…`), no un id de sesión inventado.
 
 ## Cuotas: fuente, alcance y límites
 
@@ -81,9 +87,15 @@ La ficha puede resumir herramientas, rutas, actividad reciente y mensajes del as
 
 Cuando una fuente proporciona el vínculo, la vista muestra el rol, el padre, estado, herramientas abiertas y actividad reciente del hijo. Los hijos sin vínculo, eventos anteriores al tramo retenido y resultados no emitidos por el proveedor no se pueden reconstruir. Un turno raíz puede haber terminado mientras espera subagentes o procesos en segundo plano: Aether representa esa espera aparte. La marca de tarea terminada requiere una declaración explícita; no se infiere por silencio, duración, edición de archivos, salida de una herramienta ni `TurnEnd`. Consulta [cuándo anuncia Aether que terminó](fin-real-de-tarea.md).
 
+World y `agent_tree` dan prioridad a la actividad reciente de la familia, aunque la última novedad venga de un hijo. Un turno abierto sin actividad observada durante más de dos horas aparece como `observation_lost`: no implica ni trabajo en curso ni cierre. Los anuncios de parentesco y las fichas de historial de Gentle Shell no reactivan por sí solos una sesión conocida.
+
 ## Datos locales, privacidad y recuperación
 
 Aether combina observación en vivo, archivos de actividad que cada CLI conserva y, en algunos casos, lecturas de uso. No todas las fuentes se copian ni todas se guardan: los adaptadores aplican límites, filtros y opciones de captura. Los fragmentos recibidos son contenido no confiable, no instrucciones para AETHER. Las rutas e identificadores pueden revelar nombres de proyectos; revisa la salida antes de compartirla. Para leer una transcripción local sin iniciar la aplicación, usa el ejecutable acotado que describe [Historiales locales](history-cli.md), con una raíz que tengas autorización para inspeccionar.
+
+En `source_coverage`, `digestCoverage` describe la lectura de historiales, no la conexión con los agentes. El observador reparte la muestra de hasta 256 flujos entre las fuentes presentes. `status` es el peor caso por fuente; compara `stalledStreams` con `observedStreams` para distinguir un atasco aislado de uno general. Cero flujos en la muestra no descarta sesiones en vivo.
+
+Si un registro filtrado de Claude, Codex o AGY abarca varias lecturas, el observador continúa en la siguiente pasada. Guarda el fragmento solo en memoria (hasta 512 KiB por flujo y 8 MiB en total; caduca tras 10 minutos sin lectura). El cursor persistente sigue en un límite de línea. Si otros flujos ocupan toda la memoria disponible, el observador vuelve a intentarlo sin esperar cambios en el archivo. Un fragmento mayor de 512 KiB aún puede aparecer como `stalled`.
 
 Si la sesión falta o queda «observación perdida»:
 

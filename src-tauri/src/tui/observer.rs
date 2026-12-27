@@ -385,7 +385,7 @@ impl Drop for Session {
 // status view produces), so the words cannot drift from that contract.
 // Fixed tables only: anything outside them reads as unknown and is never echoed.
 
-const STALE_MS: f64 = 15_000.0; // a link older than this is unconfirmed
+const STALE_MS: f64 = crate::store::MIRROR_STALE_MS as f64;
 pub(super) const UNKNOWN: &str = "Estado desconocido";
 
 /// The word for each mirror status.
@@ -504,14 +504,18 @@ pub(super) fn badge(view: &Value, now_ms: u64) -> Option<Badge> {
     let last_ok = m.get("lastOkAtMs").and_then(Value::as_f64).filter(|n| n.is_finite());
     let age_ms = last_ok.map(|ok| (now_ms as f64 - ok).max(0.0));
     let ended = truthy(m.get("endedReason"));
+    let behind = count(m.get("behind"));
     let stale = !ended && matches!(status, Some("live" | "gap")) && age_ms.is_some_and(|age| age > STALE_MS);
     let text = if ended {
         m.get("endedReason").and_then(Value::as_str).and_then(ended_word).unwrap_or(UNKNOWN)
     } else if stale {
         "Sin confirmar"
+    } else if status == Some("live") && behind > 0 {
+        "Actualizando"
     } else {
         status.and_then(mirror_word).unwrap_or(UNKNOWN)
     };
+    if behind > 0 { lines.push(format!("Eventos pendientes en el último sondeo: {behind}")); }
     if status == Some("gap") {
         if let Some(word) = m.get("gapCause").and_then(Value::as_str).and_then(gap_word) {
             lines.push(format!("Causa del hueco: {word}"));
@@ -527,7 +531,7 @@ pub(super) fn badge(view: &Value, now_ms: u64) -> Option<Badge> {
     if write_failures > 0 { lines.push(format!("Fallos de escritura del observador: {write_failures}")); }
     if view.get("usageMergeRunning") == Some(&Value::Bool(false)) { lines.push("Uso del observador sin actualizar".into()); }
     // The observer's facts keep their last value while it is unreachable; only a live, recent link vouches for them.
-    if observer.is_some() && (ended || stale || status != Some("live")) {
+    if observer.is_some() && (ended || stale || behind > 0 || status != Some("live")) {
         lines.push("Datos del observador posiblemente desactualizados".into());
     }
     Some(Badge { text: text.to_string(), lines, warn: write_failures > 0 })
@@ -538,7 +542,7 @@ pub(super) fn badge(view: &Value, now_ms: u64) -> Option<Badge> {
 fn coverage_from_report(report: Option<&Report>, now_ms: u64) -> Coverage {
     let Some(r) = report else { return Coverage::Incomplete };
     let stale = r.last_ok_at_ms.is_some_and(|ok| (now_ms as f64 - ok as f64).max(0.0) > STALE_MS);
-    if matches!(r.status, crate::observer::mirror::Status::Live { .. }) && r.ended.is_none() && !stale {
+    if matches!(r.status, crate::observer::mirror::Status::Live { .. }) && r.ended.is_none() && !stale && r.counters.behind == 0 {
         Coverage::Live
     } else {
         Coverage::Incomplete
@@ -567,6 +571,8 @@ fn hud_word_from_report(report: Option<&Report>, launch: Option<Launch>, now_ms:
         ended_word(word).unwrap_or(UNKNOWN)
     } else if stale {
         "Sin confirmar"
+    } else if status_word == "live" && report.is_some_and(|r| r.counters.behind > 0) {
+        "Actualizando"
     } else {
         mirror_word(status_word).unwrap_or(UNKNOWN)
     };
@@ -604,7 +610,8 @@ pub(super) fn coverage(view: &Value, now_ms: u64) -> Coverage {
     let Some(m) = view.get("mirror").and_then(Value::as_object) else { return Coverage::Incomplete };
     let age_ms = m.get("lastOkAtMs").and_then(Value::as_f64).filter(|n| n.is_finite()).map(|ok| (now_ms as f64 - ok).max(0.0));
     let stale = age_ms.is_some_and(|age| age > STALE_MS);
-    let live = m.get("status").and_then(Value::as_str) == Some("live") && !truthy(m.get("endedReason")) && !stale;
+    let live = m.get("status").and_then(Value::as_str) == Some("live") && !truthy(m.get("endedReason"))
+        && !stale && count(m.get("behind")) == 0;
     if live { Coverage::Live } else { Coverage::Incomplete }
 }
 

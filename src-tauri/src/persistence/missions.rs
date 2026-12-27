@@ -5,6 +5,7 @@
 //! that tie a session to the mission, for as long as the row lasts (the newest `MAX_MISSIONS`), across restarts of
 //! AETHER. The caller passes text that is already redacted and bounded; no handoff path is stored.
 use super::*;
+use crate::aether::mission_card::Phase;
 
 /// Missions kept: the newest ones, more than any view names at once.
 pub(crate) const MAX_MISSIONS: usize = 64;
@@ -29,6 +30,62 @@ pub struct MissionBrief {
     pub objective: String,
     /// Why: the handoff's context. `None` for a task typed straight to the agent, which carries no reason of its own.
     pub why: Option<String>,
+}
+
+/// Last observed stage, solely for the roster. This is not a delivery track,
+/// permission, verification receipt or authority to act on a terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MissionStage {
+    pub id: String,
+    pub created_ms: u64,
+    pub hosted: String,
+    pub program: String,
+    pub host_started_ms: Option<u64>,
+    pub phase: Phase,
+    pub observed_ms: u64,
+}
+
+/// Coalesce the latest transition per recovered launch. The roster only
+/// queues metadata; the existing discovery thread owns the disk writes.
+#[derive(Clone, Default)]
+pub(crate) struct StageUpdates(std::sync::Arc<std::sync::Mutex<Vec<MissionStage>>>);
+
+impl StageUpdates {
+    pub(crate) fn observe(&self, saved: &MissionStage, start: u64, phase: Phase, at: u64) {
+        if start == 0 || saved.host_started_ms.is_some_and(|known| known != start) || at <= saved.observed_ms { return; }
+        let mut pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = pending.iter_mut().find(|p| p.id == saved.id && p.created_ms == saved.created_ms
+            && p.hosted == saved.hosted && p.host_started_ms == Some(start)) {
+            // A short check can both start and finish between two flushes.
+            if at >= prev.observed_ms { prev.phase = phase; prev.observed_ms = at; }
+        } else if phase != saved.phase || saved.host_started_ms.is_none() {
+            if pending.len() == MAX_MISSIONS { pending.remove(0); }
+            pending.push(MissionStage { host_started_ms: Some(start), phase, observed_ms: at, ..saved.clone() });
+        }
+    }
+
+    pub(crate) fn flush(&self, memory: &Memory) {
+        // Never hold the queue lock across SQLite. Leave failed or superseded
+        // observations in the bounded queue for the next discovery pass.
+        let batch = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for stage in batch {
+            if memory.mission_stage_save(&stage).is_ok() {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p != &stage);
+            }
+        }
+    }
+}
+
+fn stage_name(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Launched => "launched", Phase::Started => "started", Phase::Working => "working",
+        Phase::Verifying => "verifying", Phase::Ready => "ready",
+    }
+}
+
+fn stage_from(name: &str) -> Option<Phase> {
+    [Phase::Launched, Phase::Started, Phase::Working, Phase::Verifying, Phase::Ready]
+        .into_iter().find(|phase| stage_name(*phase) == name)
 }
 
 /// Explicitly reserved pair of missions comparing the same assignment. `ids[0]` is the stable group key.
@@ -100,17 +157,50 @@ impl Memory {
     /// Records a launched mission. A mission id already recorded keeps its first row; the oldest rows past
     /// `MAX_MISSIONS` go in the same step.
     pub fn mission_brief_save(&self, brief: &MissionBrief) -> Result<(), String> {
+        self.save_mission(brief, None)
+    }
+
+    pub(crate) fn mission_launch_save(&self, brief: &MissionBrief, hosted: &str, program: &str) -> Result<(), String> {
+        self.save_mission(brief, Some((hosted, program)))
+    }
+
+    fn save_mission(&self, brief: &MissionBrief, launch: Option<(&str, &str)>) -> Result<(), String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        tx.execute(
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO aether_mission_briefs (mission_id, created_at, slug, branch, worktree, objective, why) VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![brief.id, brief.created_ms as i64, brief.slug, brief.branch, brief.worktree, brief.objective, brief.why],
         ).map_err(|e| e.to_string())?;
+        if let Some((hosted, program)) = launch.filter(|(id, _)| inserted == 1 && !id.is_empty()) {
+            tx.execute(
+                "INSERT INTO aether_mission_stages (mission_id, created_at, hosted_id, program, phase, observed_at)
+                 VALUES (?1,?2,?3,?4,?5,?2)",
+                params![brief.id, brief.created_ms as i64, hosted, program, stage_name(Phase::Launched)],
+            ).map_err(|e| e.to_string())?;
+        }
         tx.execute(
             "DELETE FROM aether_mission_briefs WHERE mission_id NOT IN (SELECT mission_id FROM aether_mission_briefs ORDER BY created_at DESC, mission_id DESC LIMIT ?1)",
             params![MAX_MISSIONS as i64],
         ).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Only an existing brief can acquire a checkpoint (including a live
+    /// pre-checkpoint handoff). Recheck identity and age in the same write:
+    /// a delayed sample must not resurrect a cleared or rebound launch.
+    pub(crate) fn mission_stage_save(&self, stage: &MissionStage) -> Result<(), String> {
+        let Some(start) = stage.host_started_ms.filter(|&ts| ts != 0) else { return Ok(()) };
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO aether_mission_stages (mission_id, created_at, hosted_id, program, host_started_at, phase, observed_at)
+             SELECT mission_id, created_at, ?3, ?4, ?5, ?6, ?7 FROM aether_mission_briefs
+             WHERE mission_id=?1 AND created_at=?2 AND created_at<=?7
+             ON CONFLICT(mission_id) DO UPDATE SET
+               host_started_at=excluded.host_started_at, phase=excluded.phase, observed_at=excluded.observed_at
+             WHERE created_at=excluded.created_at AND hosted_id=excluded.hosted_id AND program=excluded.program
+               AND (host_started_at IS NULL OR host_started_at=excluded.host_started_at) AND observed_at<=excluded.observed_at",
+            params![stage.id, stage.created_ms as i64, stage.hosted, stage.program,
+                start as i64, stage_name(stage.phase), stage.observed_ms as i64],
+        ).map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// Confirmed exchanges for this mission only. Other activity must not crowd them out.
@@ -130,11 +220,47 @@ impl Memory {
         let Ok(mut stmt) = conn.prepare(
             "SELECT mission_id, created_at, slug, branch, worktree, objective, why FROM aether_mission_briefs ORDER BY created_at DESC, mission_id DESC LIMIT ?1",
         ) else { return Vec::new() };
-        stmt.query_map(params![MAX_MISSIONS as i64], |r| Ok(MissionBrief {
-            id: r.get(0)?, created_ms: r.get::<_, i64>(1)?.max(0) as u64, slug: r.get(2)?, branch: r.get(3)?,
-            worktree: r.get(4)?, objective: r.get(5)?, why: r.get(6)?,
-        })).map(|rows| rows.flatten().collect()).unwrap_or_default()
+        stmt.query_map(params![MAX_MISSIONS as i64], read_brief)
+            .map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
+
+    /// One snapshot, including pre-checkpoint briefs, instead of a second
+    /// round trip per UI refresh or a read per agent.
+    pub(crate) fn mission_roster(&self) -> (Vec<MissionBrief>, Vec<MissionStage>) {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT b.mission_id, b.created_at, b.slug, b.branch, b.worktree, b.objective, b.why,
+                    s.hosted_id, s.program, s.host_started_at, s.phase, s.observed_at
+             FROM aether_mission_briefs b LEFT JOIN aether_mission_stages s
+             ON s.mission_id=b.mission_id AND s.created_at=b.created_at
+             ORDER BY b.created_at DESC, b.mission_id DESC LIMIT ?1",
+        ) else { return Default::default() };
+        let Ok(mut rows) = stmt.query(params![MAX_MISSIONS as i64]) else { return Default::default() };
+        let mut briefs = Vec::new();
+        let mut stages = Vec::new();
+        while let Ok(Some(r)) = rows.next() {
+            let Ok(brief) = read_brief(r) else { continue };
+            if let Some(stage) = read_stage(r, &brief) { stages.push(stage); }
+            briefs.push(brief);
+        }
+        (briefs, stages)
+    }
+}
+
+fn read_brief(r: &rusqlite::Row<'_>) -> rusqlite::Result<MissionBrief> {
+    Ok(MissionBrief {
+        id: r.get(0)?, created_ms: r.get::<_, i64>(1)?.max(0) as u64, slug: r.get(2)?, branch: r.get(3)?,
+        worktree: r.get(4)?, objective: r.get(5)?, why: r.get(6)?,
+    })
+}
+
+fn read_stage(r: &rusqlite::Row<'_>, brief: &MissionBrief) -> Option<MissionStage> {
+    let name: String = r.get(10).ok()?;
+    Some(MissionStage {
+        id: brief.id.clone(), created_ms: brief.created_ms, hosted: r.get(7).ok()?, program: r.get(8).ok()?,
+        host_started_ms: r.get::<_, Option<i64>>(9).ok()?.map(|ts| ts.max(0) as u64),
+        phase: stage_from(&name)?, observed_ms: r.get::<_, i64>(11).ok()?.max(0) as u64,
+    })
 }
 
 /// `(mission_id, worktree)` of every recorded mission, newest first: the cheap read for resolving a folder to a mission

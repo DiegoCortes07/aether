@@ -24,14 +24,14 @@ impl Panel {
         cards.next().is_none().then_some(first)
     }
 
-    /// How far each mission in the conversation has come, by the terminal it runs in: only where exactly one mission
-    /// is linked to that terminal, as `mission_for_host`.
-    pub(in crate::tui) fn mission_stages(&self) -> Vec<(String, crate::tui::roster::Stage)> {
-        use crate::aether::mission_card::Phase;
+    /// Keep ambiguous host ids as explicit non-matches. A checkpoint must
+    /// never break a tie between two cards in the current chat.
+    pub(in crate::tui) fn mission_stages(&self) -> Vec<(String, Option<crate::tui::roster::Stage>)> {
         self.log.entries.iter().filter_map(|entry| match entry {
-            Entry::MissionCard(card) => self.mission_for_host(&card.hosted),
+            Entry::MissionCard(card) => Some((card.hosted.clone(), self.mission_for_host(&card.hosted)
+                .map(|one| crate::tui::roster::Stage::from_phase(one.phase, false)))),
             _ => None,
-        }).map(|card| (card.hosted.clone(), crate::tui::roster::Stage { reached: card.phase as u8 + 1, all: Phase::Ready as u8 + 1 })).collect()
+        }).collect()
     }
 
     /// The steps of the plan in course that are done, of all of them: what the pinned rows of the chat list. `None`

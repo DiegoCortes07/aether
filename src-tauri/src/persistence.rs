@@ -302,6 +302,19 @@ CREATE TABLE IF NOT EXISTS aether_mission_briefs (
   objective TEXT NOT NULL,
   why TEXT
 );
+CREATE TABLE IF NOT EXISTS aether_mission_stages (
+  mission_id TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL,
+  hosted_id TEXT NOT NULL,
+  program TEXT NOT NULL,
+  host_started_at INTEGER,
+  phase TEXT NOT NULL,
+  observed_at INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS aether_forget_mission_stage AFTER DELETE ON aether_mission_briefs
+BEGIN
+  DELETE FROM aether_mission_stages WHERE mission_id = OLD.mission_id;
+END;
 CREATE TABLE IF NOT EXISTS aether_mission_comparisons (
   comparison_id TEXT PRIMARY KEY,
   mission_a TEXT NOT NULL,

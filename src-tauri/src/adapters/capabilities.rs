@@ -26,13 +26,14 @@ pub struct HarnessCapabilities {
 pub const CAPABILITIES: [HarnessCapabilities; 5] = [
     // Evidence: adapters/claude.rs (PermissionRequest hook, Stop -> TurnEnd), claude_oauth_usage.rs, claude_origin.rs (parent ids).
     HarnessCapabilities { harness: "claude", live_permission_signal: PermissionSignal::Hook, turn_end_signal: true, provider_quota_source: QuotaSource::Oauth, subagent_lineage: true },
+    // aether/live_wait.rs: a current hosted screen only, not a native hook (Codex, OpenCode, AGY).
     // Evidence: codex_watcher.rs (task_complete/turn_aborted -> TurnEnd, spawn_parent; no PermissionRequest), codex_usage.rs (`codex app-server` JSON-RPC).
-    HarnessCapabilities { harness: "codex", live_permission_signal: PermissionSignal::None, turn_end_signal: true, provider_quota_source: QuotaSource::AppServer, subagent_lineage: true },
+    HarnessCapabilities { harness: "codex", live_permission_signal: PermissionSignal::PtyHeuristic, turn_end_signal: true, provider_quota_source: QuotaSource::AppServer, subagent_lineage: true },
     // Evidence: opencode_session.rs (idle -> TurnEnd), opencode_watcher.rs (parentID; no PermissionRequest), opencode_usage.rs (local spend, no provider quota).
-    HarnessCapabilities { harness: "opencode", live_permission_signal: PermissionSignal::None, turn_end_signal: true, provider_quota_source: QuotaSource::None, subagent_lineage: true },
+    HarnessCapabilities { harness: "opencode", live_permission_signal: PermissionSignal::PtyHeuristic, turn_end_signal: true, provider_quota_source: QuotaSource::None, subagent_lineage: true },
     // Evidence: agy_session.rs (TurnEnd on a response without tools; no PermissionRequest), agy_watcher.rs (parent ids), agy_usage.rs (`agy usage`, polled only while
     // `agy_usage::ENABLED`; it is off because agy can open a terminal window of its own).
-    HarnessCapabilities { harness: "agy", live_permission_signal: PermissionSignal::None, turn_end_signal: true, provider_quota_source: if crate::agy_usage::ENABLED { QuotaSource::UsageCmd } else { QuotaSource::None }, subagent_lineage: true },
+    HarnessCapabilities { harness: "agy", live_permission_signal: PermissionSignal::PtyHeuristic, turn_end_signal: true, provider_quota_source: if crate::agy_usage::ENABLED { QuotaSource::UsageCmd } else { QuotaSource::None }, subagent_lineage: true },
     // Evidence: pi_session.rs (stopReason stop/aborted -> TurnEnd; Lineage parents), pi_live.rs (permission frames -> PermissionRequest/Resolved),
     // scripts/aether-observer.ts `ui_prompt_start`/`ui_prompt_end` (prompts raised through pi's extension UI only),
     // aether/quota.rs gentle_shell_quota (agent_for_provider attributes the session to its provider's quota).
@@ -115,10 +116,10 @@ mod tests {
         let got: Vec<_> = CAPABILITIES.iter().map(|c| (c.harness, c.live_permission_signal, c.turn_end_signal, c.provider_quota_source, c.subagent_lineage)).collect();
         assert_eq!(got, vec![
             ("claude", P::Hook, true, Q::Oauth, true),
-            ("codex", P::None, true, Q::AppServer, true),
-            ("opencode", P::None, true, Q::None, true),
+            ("codex", P::PtyHeuristic, true, Q::AppServer, true),
+            ("opencode", P::PtyHeuristic, true, Q::None, true),
             // The AGY quota poll is off (agy_usage::ENABLED): no quota source is claimed while it is.
-            ("agy", P::None, true, Q::None, true),
+            ("agy", P::PtyHeuristic, true, Q::None, true),
             ("gentle-shell", P::Hook, true, Q::ProviderRollup, true),
         ]);
     }
@@ -149,8 +150,8 @@ mod tests {
     #[test]
     fn lines_are_generated_from_the_row() {
         assert_eq!(row("claude").line(), "claude · permiso en vivo: hook · fin de turno: sí · cuota: oauth · linaje de subagentes: sí");
-        assert!(row("opencode").line().contains("permiso en vivo: sin señal") && row("opencode").line().contains("cuota: sin datos"));
-        assert!(row("codex").short().starts_with("cobertura: permiso en vivo sin señal"));
+        assert!(row("opencode").line().contains("permiso en vivo: heurística PTY") && row("opencode").line().contains("cuota: sin datos"));
+        assert!(row("codex").short().starts_with("cobertura: permiso en vivo heurística PTY"));
     }
 
     /// `docs/adapters.md` carries the table as `| harness | permission | turn end | quota | lineage |` rows.

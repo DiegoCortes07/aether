@@ -147,6 +147,11 @@ pub trait Terminals: Send + Sync {
     /// Whether the host was up the last time `list` asked, as far as this link can tell without asking again (and never
     /// starting one). `None` when it cannot tell, the default.
     fn connected(&self) -> Option<bool> { None }
+    /// The listing and its own probe. Shared hosts that can report a failed probe as
+    /// an empty listing must capture both together: another caller may already be up.
+    fn list_observed(&self) -> Result<(Vec<SessionInfo>, Option<bool>), TermError> {
+        self.list().map(|list| (list, self.connected()))
+    }
     /// Drops an ended terminal and the output it kept (`ACTION_FORGET`). The default host cannot, and says so.
     fn forget(&self, _id: &str) -> Result<(), TermError> {
         Err(TermError::new("forget_unsupported", "Este host no puede olvidar terminales"))
@@ -227,7 +232,7 @@ pub struct Target {
     pub owner: Option<ExpectedOwner>,
 }
 
-fn safe_id(id: &str) -> bool { !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) }
+pub(crate) fn safe_id(id: &str) -> bool { !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) }
 
 impl super::Assistant {
     pub(crate) fn hide_integrator_folder(&self, path: &str) { self.store.hidden().suppress_integrator(path); }
@@ -236,6 +241,10 @@ impl super::Assistant {
 
     pub(crate) fn internal_terminal(&self, session: &SessionInfo) -> bool {
         self.store.hidden().internal_terminal(session) || self.memory().is_some_and(|m| m.internal_terminal(session))
+    }
+
+    pub(crate) fn visible_terminal(&self, session: &SessionInfo) -> bool {
+        !self.store.hidden().flags_terminal(session) && !self.internal_terminal(session)
     }
 
     pub(crate) fn hide_integrator_session(&self, id: &str) { self.store.hidden().suppress_integrator_session(id); }

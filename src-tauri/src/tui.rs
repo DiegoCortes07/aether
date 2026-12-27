@@ -56,6 +56,7 @@ mod shortcuts;
 mod quota;
 mod mention;
 mod motion;
+mod mission_stages;
 mod radar;
 mod shell;
 mod search;
@@ -436,8 +437,10 @@ struct Board {
     mission_groups: Vec<(String, String)>,
     mission_briefs: Vec<crate::persistence::MissionBrief>,
     mission_comparisons: Vec<crate::persistence::missions::MissionComparison>,
-    /// How far the missions of the conversation have come, by the terminal each runs in (`Panel::mission_stages`).
-    stages: Vec<(String, roster::Stage)>,
+    /// Display-only checkpoints and current cards, keyed by original terminal.
+    stages: mission_stages::Sources,
+    stage_updates: Option<crate::persistence::missions::StageUpdates>,
+    screen_waits: Vec<crate::aether::live_wait::Signal>,
     hosted: Vec<crate::terminal::protocol::SessionInfo>,
     host_current: bool,
     host_known: bool,
@@ -538,8 +541,9 @@ impl Board {
     }
 
     fn sync_missions(&mut self, panel: Option<&Panel>, now: u64) -> bool {
+        self.stage_updates = panel.and_then(Panel::stage_updates);
         let mut hosted = match panel.and_then(Panel::hosted_snapshot) {
-            Some((at, Ok(mut sessions))) => {
+            Some((at, Ok(mut sessions))) if at.elapsed() < std::time::Duration::from_secs(2) => {
                 // The worker filtered this listing when it took it. A hide or /clear may have happened since then;
                 // do not let a queued pre-hide listing reinsert a row the user just removed.
                 if let Some(hidden) = panel.and_then(Panel::live_hidden) {
@@ -549,7 +553,7 @@ impl Board {
                 self.host_seen = Some(at);
                 changed
             },
-            Some((_, Err(()))) => self.host_unavailable(now),
+            Some(_) => self.host_unavailable(now),
             None => false,
         };
         // A stalled request is not evidence that the last process is still alive.
@@ -557,16 +561,20 @@ impl Board {
             hosted |= self.host_unavailable(now);
         }
         let groups = panel.map_or_else(Vec::new, Panel::mission_project_groups);
-        let briefs = panel.map_or_else(Vec::new, Panel::mission_briefs);
+        let (briefs, saved) = panel.map_or_else(Default::default, Panel::mission_roster);
         let comparisons = panel.map_or_else(Vec::new, Panel::mission_comparisons);
-        let stages = panel.map_or_else(Vec::new, Panel::mission_stages);
-        if self.mission_groups == groups && self.mission_briefs == briefs && self.mission_comparisons == comparisons && self.stages == stages { return hosted; }
+        let stages = mission_stages::Sources { live: panel.map_or_else(Vec::new, Panel::mission_stages), saved };
+        let mut waits = panel.map_or_else(Vec::new, Panel::screen_waits);
+        waits.retain(|w| self.host_current && self.hosted.iter().any(|s| w.matches(s)));
+        if self.mission_groups == groups && self.mission_briefs == briefs && self.mission_comparisons == comparisons
+            && self.stages == stages && self.screen_waits == waits { return hosted; }
+        self.screen_waits = waits;
         self.stages = stages;
         self.nicks.retain(|_, nick| !nick.awaiting_brief.as_ref().is_some_and(|id| briefs.iter().any(|b| b.id == *id)));
         self.mission_briefs = briefs;
         self.mission_comparisons = comparisons;
         self.mission_groups = groups;
-        self.rebuild(now)
+        self.rebuild(now) || hosted
     }
 
     /// A comparison is bound only through the recorded mission worktree, never a shared project or matching task text.
@@ -1022,6 +1030,9 @@ impl Board {
         self.note_activity(&radar.rows, &rows);
         let events = &self.events;
         self.finished.observe(&radar.rows, now, events, &|id| finished::pending(events, id, now));
+        // Overlay only after observing the real events. Clearing a screen
+        // guess must not arm a turn-end notification or change the feed.
+        if self.host_current { radar::show_waits(&mut radar, &self.hosted, &self.screen_waits); }
         // Only the projects with an active session are listed (tui-remodel S5). A hosted terminal that was alive when
         // the host last answered counts, whatever its session does and although the host is not current.
         let alive: HashSet<String> = self.hosted.iter().filter(|s| s.alive).map(radar::host_row_id).collect();
@@ -1053,7 +1064,7 @@ impl Board {
         for line in &mut tree {
             if let tree::TreeLine::Session { row, .. } = line {
                 row.unread = self.unread.contains(&row.id);
-                row.done = self.finished.marked(&row.id);
+                row.done = !matches!(row.state, "waiting-answer" | "waiting-permission") && self.finished.marked(&row.id);
                 let host = self.hosted.iter().find(|s| radar::host_row_id(s) == row.id);
                 row.alias = host.and_then(|s| self.aliases.get(&s.id)).map(|name| radar::clean(name, settings::ALIAS_CHARS)).filter(|name| !name.is_empty());
                 if let Some(badge) = self.comparison_badge(row) {
@@ -1127,7 +1138,9 @@ impl Board {
         self.travel.note(travellers.iter().map(|(id, going)| (id.as_str(), *going)), self.motion.phase());
         let moving = roster::moving(&tree) || (interface::rail() && travellers.iter().any(|(_, going)| *going));
         let selected_host = self.selected_terminal().filter(|_| self.host_current).map(|terminal| terminal.id.clone());
-        let stages = self.stages.iter().filter_map(|(hosted, stage)| self.hosted.iter().find(|s| s.id == *hosted).map(|s| (radar::host_row_id(s), *stage))).collect();
+        let stages = if self.host_current {
+            self.stages.project(&self.hosted, &self.mission_briefs, &self.events, &rows, self.stage_updates.as_ref().map(|q| (q, now)))
+        } else { Vec::new() };
         let content = Content { selected_host, header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, stages, filter, observed: true, moving, travel: self.travel.clone(), phase: self.phase };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
@@ -3782,10 +3795,10 @@ fn folder_name(path: &str) -> String {
 fn agent_row(board: &Board, s: &crate::terminal::protocol::SessionInfo, hidden: bool) -> commands::choices::AgentRow {
     let (program, folder) = radar::host_agent(s);
     let id = radar::host_row_id(s);
-    let state = board.rows.iter().find(|r| r.id == id).map(|r| r.state).filter(|_| !hidden);
-    let said = match state {
+    let row = board.rows.iter().find(|r| r.id == id).filter(|_| !hidden);
+    let said = match row {
         _ if !s.alive => "terminó",
-        Some(state) if !state.starts_with("host-") => radar::state_word(state),
+        Some(row) if !row.state.starts_with("host-") => row.word,
         _ => "activo",
     };
     commands::choices::AgentRow {
@@ -3796,7 +3809,7 @@ fn agent_row(board: &Board, s: &crate::terminal::protocol::SessionInfo, hidden: 
         title: radar::clean(&s.title, 120),
         state: if hidden { format!("oculto · {said}") } else { said.to_owned() },
         alive: s.alive,
-        waiting: s.alive && state == Some("waiting-permission"),
+        waiting: s.alive && row.is_some_and(|r| r.state == "waiting-permission"),
         hidden,
         deleted: false,
         hosted: true,

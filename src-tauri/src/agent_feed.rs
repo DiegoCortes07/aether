@@ -78,7 +78,7 @@ fn misaligned_prefix(page: &Value) -> Option<Aligned<'_>> {
 pub enum Coverage {
     /// The reader reached end of data and every complete line was handled.
     Complete,
-    /// The page budget ran out before end of data, after making progress.
+    /// More data remains; another pass can progress without a change to the file.
     Partial,
     /// The reader reported a limited state (e.g. retained file over its read limit).
     Limited,
@@ -112,6 +112,23 @@ fn extractor(source: Source, session_id: &str, actor_id: Option<&str>) -> Extrac
 /// The reader's wording for a cursor that no longer matches the retained content.
 fn stale_cursor(error: &str) -> bool { matches!(error, "invalid or stale cursor" | "invalid read cursor") }
 
+const MAX_PARTIAL_BYTES: usize = 512 * 1024;
+
+// Only the scheduler can keep an unfinished filtered record across passes.
+// It must never reach SQLite, status, logs, or a different stream.
+struct PartialLine {
+    cursor: Value,
+    line: u64,
+    text: Box<str>,
+    seen_ms: u64,
+}
+
+impl std::fmt::Debug for PartialLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PartialLine(..)")
+    }
+}
+
 /// Feed one stream until end of data or `max_pages` pages. Supported sources include OpenCode.
 ///
 /// Line math: the stored `next_line` is the number of filtered lines before the stored reader
@@ -124,6 +141,14 @@ fn stale_cursor(error: &str) -> bool { matches!(error, "invalid or stale cursor"
 pub fn feed_once(
     memory: &Memory, reader: &dyn PageReader, source: Source, session_id: &str, actor_id: Option<&str>,
     now_ms: u64, policy: AgentDigestPolicy, max_pages: usize,
+) -> FeedOutcome {
+    feed_pages(memory, reader, source, session_id, actor_id, now_ms, policy, max_pages, &mut None, None)
+}
+
+fn feed_pages(
+    memory: &Memory, reader: &dyn PageReader, source: Source, session_id: &str, actor_id: Option<&str>,
+    now_ms: u64, policy: AgentDigestPolicy, max_pages: usize,
+    pending: &mut Option<PartialLine>, available: Option<usize>,
 ) -> FeedOutcome {
     let mut out = FeedOutcome { records_accepted: 0, records_rejected: 0, lines_seen: 0, pages_read: 0,
         reached_eof: false, coverage: Coverage::Partial };
@@ -143,12 +168,30 @@ pub fn feed_once(
     let mut parser = extractor(source, session_id, actor_id);
     // Partial trailing line of the previous page: in memory only, never persisted.
     let mut carry = String::new();
+    if let Some(part) = pending.take() {
+        // A native cursor validates the entire prefix before we can join any
+        // new bytes. A rewrite takes the same reset path as a stale disk cursor.
+        cursor = Some(part.cursor);
+        line = part.line;
+        carry = part.text.into_string();
+    }
     let mut advanced = false;
     let mut reset = false;
     loop {
         if out.pages_read >= max_pages {
-            // No aligned page end this run and a record still open: more budget is needed to move.
-            out.coverage = if !carry.is_empty() && !advanced { Coverage::Stalled } else { Coverage::Partial };
+            if !carry.is_empty() {
+                match (cursor, available) {
+                    (Some(cursor), Some(space)) if carry.len() <= MAX_PARTIAL_BYTES => {
+                        // If other streams fill the budget, drop this fragment and
+                        // retry from the aligned cursor next tick, without a file edit.
+                        if carry.len() <= space {
+                            *pending = Some(PartialLine { cursor, line, text: carry.into_boxed_str(), seen_ms: now_ms });
+                        }
+                    }
+                    _ if !advanced => out.coverage = Coverage::Stalled,
+                    _ => {}
+                }
+            }
             return out;
         }
         // No Memory lock is held here: the reader may be slow.

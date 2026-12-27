@@ -19,7 +19,7 @@ fn content() -> Content {
     let rows = [row("busy", "claude", "working", "paleta"), row("ask", "codex", "waiting-permission", "auditoria"), end, row("calm", "agy", "idle", "limpieza")];
     let mut content = Content {
         tree: tree::tree(&rows, &HashSet::new()),
-        stages: vec![("busy".into(), roster::Stage { reached: 3, all: 5 })],
+        stages: vec![("busy".into(), roster::Stage { reached: 3, all: 5, recovered: false })],
         observed: true,
         phase: Some(7),
         ..Content::default()

@@ -2,7 +2,7 @@
 use super::{Aether, Source};
 use crate::agent_feed::{Coverage, schedule::StreamKey, worker::CoverageSnapshot};
 use serde_json::{json, Value};
-const NOTE: &str = "Última cobertura de los flujos observados; no garantiza todas las sesiones ni su frescura. Sin datos no equivale a cero fallos.";
+const NOTE: &str = "Muestra de flujos observados; status indica el peor caso, no el estado de todos. No garantiza todas las sesiones ni su frescura. Sin datos no equivale a cero fallos.";
 impl Aether {
     pub fn set_feed_coverage(&self, snapshot: CoverageSnapshot) {
         if let Ok(mut slot) = self.feed_coverage.lock() { *slot = Some(snapshot); }
@@ -20,6 +20,7 @@ fn summarize(snapshot: &[(StreamKey, Coverage)], source: Option<Source>, session
         .filter(|(s,_)|source.is_none_or(|wanted|wanted==*s))
         .map(|(source,name)| {
             let mut count = 0usize;
+            let mut stalled = 0usize;
             let mut worst = None;
             for (key, coverage) in snapshot {
                 if key.source != source || session.is_some_and(|s|s!=key.session_id)
@@ -27,12 +28,12 @@ fn summarize(snapshot: &[(StreamKey, Coverage)], source: Option<Source>, session
                 count += 1;
                 let rank = match coverage {
                     Coverage::Complete=>0,Coverage::Partial=>1,Coverage::Limited=>2,
-                    Coverage::Stalled=>3,Coverage::Unavailable(_)=>4,
+                    Coverage::Stalled=>{ stalled += 1; 3 },Coverage::Unavailable(_)=>4,
                 };
                 worst = Some(worst.map_or(rank, |old: usize|old.max(rank)));
             }
             let status = worst.map(|rank|["complete","partial","limited","stalled","unavailable"][rank]);
-            json!({"source":name,"status":status,"observedStreams":count})
+            json!({"source":name,"status":status,"observedStreams":count,"stalledStreams":stalled})
         }).collect();
     json!({"scope":"last_known_observed_streams","note":NOTE,"sources":sources})
 }

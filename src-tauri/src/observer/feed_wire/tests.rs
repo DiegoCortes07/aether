@@ -30,6 +30,25 @@ fn the_stream_list_is_bounded_on_both_ends() {
 }
 
 #[test]
+fn a_full_snapshot_does_not_hide_every_stream_of_later_sources() {
+    let mut snapshot = Vec::new();
+    for (source, count) in [(Source::Claude, 201), (Source::Codex, 55), (Source::Pi, 4),
+        (Source::OpenCode, 1), (Source::Agy, 1)] {
+        for i in 0..count {
+            snapshot.push((key(source, &format!("s{i}"), None), Coverage::Partial));
+        }
+    }
+    let sample = from_wire(&to_wire(&snapshot));
+    assert_eq!(sample.len(), MAX_STREAMS);
+    for (source, count) in [(Source::Claude, 195), (Source::Codex, 55), (Source::Pi, 4),
+        (Source::OpenCode, 1), (Source::Agy, 1)] {
+        let streams: Vec<_> = sample.iter().filter(|(k, _)| k.source == source).collect();
+        assert_eq!(streams.len(), count);
+        assert_eq!(streams[0].0.session_id, "s0");
+    }
+}
+
+#[test]
 fn ids_are_stripped_of_control_characters_and_cut() {
     let long = format!("{}\u{1b}[31m\n", "x".repeat(500));
     let wire = to_wire(&[(key(Source::Codex, &long, Some("a\u{7}b")), Coverage::Complete)]);

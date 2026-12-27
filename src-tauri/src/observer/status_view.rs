@@ -104,6 +104,8 @@ pub(crate) struct MirrorView {
     omitted: u64,
     retention_losses: u64,
     epoch_resets: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    behind: Option<u64>,
 }
 
 fn gap_word(cause: CursorGap) -> &'static str {
@@ -130,6 +132,7 @@ impl MirrorView {
             status: word, at_ms, gap_cause, ended_reason, last_ok_at_ms, consecutive_failures,
             events_applied: counters.events_applied, omitted: counters.omitted,
             retention_losses: counters.retention_losses, epoch_resets: counters.epoch_resets,
+            behind: (counters.behind > 0).then_some(counters.behind),
         }
     }
 

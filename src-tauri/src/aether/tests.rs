@@ -61,13 +61,15 @@ impl Provider for Seq {
 }
 
 /// A host with one agent terminal (t-gs1, owned by the Radar session radar-1) open in `cwd`.
-struct Host { cwd: String, log: Mutex<Vec<String>>, tailed: Mutex<Vec<String>>, screen_for: Mutex<Option<String>>, screen: Mutex<Option<Vec<String>>>, extra: Mutex<Vec<SessionInfo>> }
+struct Host { cwd: String, log: Mutex<Vec<String>>, tailed: Mutex<Vec<String>>, screen_for: Mutex<Option<String>>, screen: Mutex<Option<Vec<String>>>, extra: Mutex<Vec<SessionInfo>>, disconnected: AtomicBool }
 impl Host {
     /// Terminals whose buffer was read: the counter that proves a read tool never touched one.
     fn tail_calls(&self) -> Vec<String> { self.tailed.lock().unwrap().clone() }
 }
 impl Terminals for Host {
+    fn connected(&self) -> Option<bool> { self.disconnected.load(Ordering::SeqCst).then_some(false) }
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
+        if self.connected() == Some(false) { return Ok(vec![]); }
         let mut all = vec![SessionInfo { id: "gs1".into(), program: "gentle-shell".into(), title: "t".into(), cwd: self.cwd.clone(), linked_session_id: Some("radar-1".into()), started_ms: 1, alive: true, exit_code: None, idle_ms: None, agents: vec![] }];
         all.extend(self.extra.lock().unwrap().clone());
         Ok(all)
@@ -319,7 +321,7 @@ fn rig_events_runner_in(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: Au
     store.push(e);
     more(&store, &cwd);
     let assistant = Arc::new(Assistant::new(store, provider, None, Limits::default()));
-    let host = Arc::new(Host { cwd, log: Mutex::new(vec![]), tailed: Mutex::new(vec![]), screen_for: Mutex::new(None), screen: Mutex::new(None), extra: Mutex::new(vec![]) });
+    let host = Arc::new(Host { cwd, log: Mutex::new(vec![]), tailed: Mutex::new(vec![]), screen_for: Mutex::new(None), screen: Mutex::new(None), extra: Mutex::new(vec![]), disconnected: AtomicBool::new(false) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&settings, 1).unwrap();
@@ -356,6 +358,21 @@ impl Terminals for SlowHost {
     fn kill(&self, id: &str) -> Result<(), TermError> { self.inner.kill(id) }
     fn tail(&self, id: &str, n: usize) -> Result<Vec<String>, TermError> { self.inner.tail(id, n) }
     fn spawn(&self, program: &str, cwd: &str, task: &str) -> Result<String, TermError> { self.inner.spawn(program, cwd, task) }
+}
+
+#[test]
+fn a_failed_host_probe_cannot_refresh_discovery_with_an_empty_listing() {
+    let r = rig(&[], none());
+    let previous = r.aether.snapshot.get();
+    assert!(previous.fresh_host_age().is_some());
+    r.host.disconnected.store(true, Ordering::SeqCst);
+    assert!(r.aether.freeze_snapshot_for_test(Duration::from_secs(5)));
+    let now = r.aether.snapshot.get();
+    assert!(now.host_failed && now.fresh_host_age().is_none());
+    assert!(now.label().contains("Host: stale"));
+    assert_eq!(now.terminals, previous.terminals, "retain the last listing as historical");
+    assert!(now.current_waits().is_empty());
+    assert!(now.programs.iter().any(|p| p.id == "claude"), "local launch catalog remains available");
 }
 
 #[test]
@@ -2054,6 +2071,12 @@ fn coverage_digest_states_are_scoped_and_never_echo_stream_ids_or_errors() {
     snapshot.lock().unwrap().push((StreamKey{source:Source::Claude,session_id:"other".into(),actor_id:None},Coverage::Limited));
     let mixed=evidence(&r,"agent_status",serde_json::json!({"source":"claude"}));
     assert_eq!(mixed["digestCoverage"]["sources"][0]["status"],"limited");
+    snapshot.lock().unwrap().push((StreamKey{source:Source::Claude,session_id:"slow".into(),actor_id:None},Coverage::Stalled));
+    let mixed=evidence(&r,"agent_status",serde_json::json!({"source":"claude"}));
+    let covered=&mixed["digestCoverage"]["sources"][0];
+    assert_eq!(covered["status"],"stalled");
+    assert_eq!(covered["observedStreams"],3);
+    assert_eq!(covered["stalledStreams"],1);
     let unknown=evidence(&r,"agent_status",serde_json::json!({"source":"claude","sessionId":"unobserved"}));
     assert!(unknown["digestCoverage"]["sources"][0]["status"].is_null());
 }
