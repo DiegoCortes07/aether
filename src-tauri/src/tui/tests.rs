@@ -59,6 +59,17 @@ fn drawn(w: u16, h: u16, state: &State) -> Terminal<TestBackend> {
     terminal
 }
 
+#[test]
+fn key_hints_keep_their_caps_and_share_the_surface_across_the_full_strip() {
+    let mut terminal = Terminal::new(TestBackend::new(80, 1)).unwrap();
+    terminal.draw(|frame| render_key_hints(frame, frame.area(), None, shortcuts::BAR_ENTRADA)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let row: String = (0..80).map(|x| buffer[(x, 0)].symbol()).collect();
+    assert!(row.contains("Enter"), "{row}");
+    assert!(buffer.content.iter().all(|cell| [theme::SURFACE, theme::PILL_BG].contains(&cell.bg)), "strip and keycaps stay on their shared surfaces");
+    assert!(buffer.content.iter().any(|cell| cell.bg == theme::PILL_BG), "keycaps keep their distinct tint");
+}
+
 /// Runs the loop over `events` (then a `q` press to stop), returning the draw count and final state
 /// reached through the same routing; `Err` from running out of events is a test bug.
 fn run(events: Vec<Event>) -> (usize, usize) {

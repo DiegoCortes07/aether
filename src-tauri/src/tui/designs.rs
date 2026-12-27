@@ -120,8 +120,8 @@ impl Agent<'_> {
         match &self.telling {
             roster::Telling::Alert(word, _) if self.row.state == "error" => ((*word).to_owned(), tones.err),
             roster::Telling::Alert(word, _) => ((*word).to_owned(), tones.warn),
-            roster::Telling::Mission(stage) => (format!("{} de {}", stage.reached, stage.all), tones.mute),
-            roster::Telling::Working(what) => (what.clone(), tones.mute),
+            roster::Telling::Mission(stage) => (format!("{} de {}", stage.reached, stage.all), tones.accent),
+            roster::Telling::Working(what) => (what.clone(), tones.soft),
             roster::Telling::Done(word) => ((*word).to_owned(), tones.ok),
             roster::Telling::Resting => (roster::word(self.row.state).to_owned(), tones.mute),
         }
@@ -205,7 +205,7 @@ fn render_notice(sheet: &mut Sheet, content: &Content, x: i32, y: i32, room: usi
         sheet.text(x, y, header, tones.warn, true, room);
     } else if let Some(filter) = &content.filter {
         let words = format!("{FILTER_WORD} «{}» · {} de {}", radar::clean(&filter.query, 24), filter.shown, filter.total);
-        sheet.text(x, y, &words, tones.accent, false, room);
+        sheet.text(x, y, &words, tones.accent, true, room);
     }
 }
 
@@ -216,7 +216,7 @@ fn render_rest(sheet: &mut Sheet, view: &View, x: i32, y: i32, resting: usize, h
     if hidden > 0 { said.push(format!("{hidden} más")); }
     if resting > 0 { said.push(format!("{resting} en reposo")); }
     if !view.content.observed { said.push(SIN_LECTURA.to_owned()); }
-    let at = sheet.text(x, y, &said.join(" · "), tones.mute, false, room);
+    let at = sheet.text(x, y, &said.join(" · "), tones.soft, false, room);
     let Some(progress) = view.panel.and_then(|panel| panel.live_test.progress()) else { return at };
     let from = if said.is_empty() { at } else { at + 3 };
     let run = format!("▷ pruebas {}/{}", (progress.done + 1).min(progress.total), progress.total);
