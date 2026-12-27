@@ -70,10 +70,18 @@ Nunca opera, aunque se lo pidas:
 
 - campos de contraseña y gestores de contraseñas;
 - ventanas de administrador;
-- terminales y la propia ventana de Aether.
+- la propia ventana de Aether, las terminales que ya tenías abiertas y las de otros agentes.
 
 > [!WARNING]
 > Estas reglas reconocen los controles por su nombre y su tipo. Una aplicación que no describa bien sus botones puede escapar a ellas. No lo dejes solo con algo que no puedas deshacer.
+
+## Abrir una terminal
+
+Con «abre una terminal» o «abre el símbolo del sistema», Aether abre **CMD en una consola nueva y visible**. También puedes pedir «abre PowerShell» (Windows PowerShell) o «abre pwsh» (PowerShell 7 instalado en su carpeta habitual). «Windows Terminal» se interpreta como una petición de consola: usa CMD, no una pestaña de la aplicación Windows Terminal.
+
+La consola arranca en tu carpeta de usuario, sin ejecutar un comando de inicio. Si vuelves a pedir la misma, la trae al frente. Solo reconoce las que abrió durante este control. Si Windows no permite identificar la ventana o si Aether está elevado, avisa y no usa otra en su lugar.
+
+**No dejes trabajos largos en esa consola.** Está ligada al control del escritorio: al cerrarlo, también por tiempo agotado, se cierra la consola.
 
 ## Hablarle
 

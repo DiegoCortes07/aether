@@ -292,6 +292,8 @@ struct Body {
     views: u64,
     /// The window the task works on: the last one operated or opened.
     target: Option<isize>,
+    /// At most one live host per fixed profile, never a terminal found by title.
+    consoles: Vec<apps::Console>,
     typed: bool,
     asked: Option<Asked>,
     /// Where the last wait that saw nothing began, so that one asked in slices misses nothing between them.
@@ -300,7 +302,8 @@ struct Body {
 
 impl Body {
     fn new(brake: Arc<Brake>, watch: Arc<hook::Watch>, looked_at: Arc<AtomicU64>) -> Self {
-        Self { brake, watch, looked_at, eyes: capture::Eyes::new(), hands: input::Hands::default(), probe: element::Probe::new(), given: Vec::new(), views: 0, target: None, typed: false, asked: None, waited: None }
+        Self { brake, watch, looked_at, eyes: capture::Eyes::new(), hands: input::Hands::default(), probe: element::Probe::new(),
+            given: Vec::new(), views: 0, target: None, consoles: Vec::new(), typed: false, asked: None, waited: None }
     }
 
     /// The slow first times happen now, while the user still reads that the session is open.
@@ -331,11 +334,13 @@ impl Body {
         self.hands.release();
     }
 
+    fn ours(&self, window: &Window) -> bool { self.consoles.iter().any(|console| console.owns(window)) }
+
     /// The monitor asked for, else the one where the work is.
     fn monitor(&self, asked: Option<u8>, monitors: &[Monitor]) -> Option<Monitor> {
         let by = |index: u8| monitors.iter().find(|m| m.index == index).copied();
         if asked.is_some() { return asked.and_then(by); }
-        let working = apps::foreground(monitors).filter(|w| !risk::forbidden(&w.process, &w.class)).map(|w| w.monitor)
+        let working = apps::foreground(monitors).filter(|w| !risk::forbidden(&w.process, &w.class) || self.ours(w)).map(|w| w.monitor)
             .or_else(|| self.target.and_then(|hwnd| apps::windows(monitors).into_iter().find(|w| w.hwnd == hwnd)).map(|w| w.monitor));
         working.and_then(by).or_else(|| monitors.iter().find(|m| m.primary).copied()).or_else(|| monitors.first().copied())
     }
@@ -395,11 +400,20 @@ impl Body {
 
     /// What stands in the way before anything is sent, or how it went.
     fn attempt(&mut self, act: &Act<Point>, layout: u64, approved: bool, landed: &mut String) -> Result<(Status, bool, bool), Status> {
+        let begun = self.brake.abandoned();
         if self.brake.on() { return Err(Status::Stopped); }
         if self.watch.human() { return Err(Status::Human); }
         apps::desktop_ready().map_err(Status::Failed)?;
         let monitors = capture::monitors();
         if capture::layout(&monitors) != layout { return Err(Status::Failed("the monitors changed: look at the new frame first".into())); }
+        let shell = match act {
+            Act::Open { app } | Act::Focus { window: app } => apps::Shell::named(app),
+            _ => None,
+        };
+        if let Some(shell) = shell {
+            self.asked = None;
+            return self.show_console(act, shell, &monitors, begun, landed);
+        }
         let keyboard = matches!(act, Act::Type { .. } | Act::Press { .. });
         // The user answered or corrected from Aether's own window: the work goes back to where it was.
         if keyboard || approved { self.back_to_target(&monitors); }
@@ -407,7 +421,6 @@ impl Body {
         // Their yes was for the control that was there then. Another one under the same point is another question.
         let asked = self.asked.take().filter(|asked| approved && asked.act == *act);
         let (from, granted) = asked.map_or((0, None), |asked| (asked.done, Some(asked.question)));
-        let begun = self.brake.abandoned();
         let mut started = None;
         let mut moves = true;
         for (i, piece) in pieces(act).iter().enumerate().skip(from) {
@@ -451,9 +464,49 @@ impl Body {
         let (changed, settled) = self.settle(before, sent, act, &watched);
         if !matches!(act, Act::Move { .. }) {
             // What the act left in front is what the task works on, whether it was clicked or just opened.
-            if let Some(front) = apps::foreground(&capture::monitors()).filter(|w| !risk::forbidden(&w.process, &w.class)) { self.target = Some(front.hwnd); }
+            if let Some(front) = apps::foreground(&capture::monitors()).filter(|w| !risk::forbidden(&w.process, &w.class) || self.ours(w)) { self.target = Some(front.hwnd); }
         }
         Ok((Status::Done, changed, settled))
+    }
+
+    /// Unlike a Start menu launch, an unrelated new foreground window is not evidence. Keep the handle on timeout so a
+    /// slow host can be found on the next attempt instead of launching a second shell.
+    fn show_console(&mut self, act: &Act<Point>, shell: apps::Shell, monitors: &[Monitor], begun: u64, landed: &mut String) -> Result<(Status, bool, bool), Status> {
+        let before = apps::front();
+        self.consoles.retain(apps::Console::alive);
+        if !self.consoles.iter().any(|c| c.shell == shell) {
+            if matches!(act, Act::Focus { .. }) { return Err(Status::Failed("no such console in this session: use open first".into())); }
+            if self.brake.on() { return Err(Status::Stopped); }
+            if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
+            self.consoles.push(apps::Console::start(shell).map_err(Status::Failed)?);
+        }
+        let console = self.consoles.iter_mut().find(|c| c.shell == shell).expect("existing or just started");
+        let until = Instant::now() + APPEAR;
+        let window = loop {
+            if self.brake.on() { return Err(Status::Stopped); }
+            if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
+            if !console.alive() || Instant::now() >= until {
+                return Err(Status::Failed("no se pudo identificar la consola de esta sesión; no se usó ninguna otra".into()));
+            }
+            if let Some(window) = apps::windows(monitors).into_iter().find(|w| console.bind(w)) { break window; }
+            std::thread::sleep(SAMPLE * 2);
+        };
+        if self.brake.on() { return Err(Status::Stopped); }
+        if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
+        apps::focus(window.hwnd).map_err(Status::Failed)?;
+        let monitor = monitors.iter().find(|m| m.index == window.monitor).ok_or_else(|| Status::Failed("no monitor".into()))?;
+        let thumb = self.eyes.thumb(monitor).map_err(Status::Failed)?;
+        self.waited = None;
+        let (changed, settled) = self.settle(thumb, Instant::now(), act, monitor);
+        if self.brake.on() { return Err(Status::Stopped); }
+        if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
+        if !apps::foreground(monitors).is_some_and(|w| w.hwnd == window.hwnd && !w.minimized && self.ours(&w)) {
+            return Err(Status::Failed("la consola no quedó en primer plano; vuelve a mirar antes de escribir".into()));
+        }
+        self.target = Some(window.hwnd);
+        self.typed = false;
+        *landed = format!("{} · {}", window.process, window.title);
+        Ok((Status::Done, changed || before != window.hwnd, settled))
     }
 
     /// The monitor where the act will show.
@@ -497,7 +550,7 @@ impl Body {
     }
 
     fn back_to_target(&mut self, monitors: &[Monitor]) {
-        let away = apps::foreground(monitors).is_none_or(|w| risk::forbidden(&w.process, &w.class));
+        let away = apps::foreground(monitors).is_none_or(|w| risk::forbidden(&w.process, &w.class) && !self.ours(&w));
         if let Some(hwnd) = self.target.filter(|_| away) { let _ = apps::focus(hwnd); }
     }
 

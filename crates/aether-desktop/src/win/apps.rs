@@ -1,7 +1,9 @@
 //! Windows and applications: which are open, which has the keyboard, and how to start or bring one forward.
 //!
 //! What the user or the model calls something is only ever compared with names that Windows gave us. It is never handed to the
-//! shell, so a path, an address or a command line can at most fail to be found.
+//! shell, so a path, an address or a command line can at most fail to be found. Dedicated consoles use fixed profiles instead.
+mod console;
+pub(crate) use console::{Console, Shell};
 use super::element::{plain, Apartment, Com};
 use crate::{Monitor, Point, Rect, Window};
 use std::collections::HashSet;
@@ -665,7 +667,7 @@ fn start(entry: &Entry) -> Result<(), String> {
 /// Starts an installed application by the name in the Start menu. Never a path, a command line or a document.
 pub fn launch(name: &str) -> Result<(), String> {
     let forbidden = |process: &str| crate::risk::forbidden(process, "");
-    let refusal = |name: &str| Err(format!("{} no se abre: Aether no maneja terminales, el registro de Windows ni gestores de contraseñas.", plain(name, 60)));
+    let refusal = |name: &str| Err(format!("{} no se abre desde Inicio: es una aplicación protegida.", plain(name, 60)));
     // Said before looking for it, so that a terminal is refused as one whatever it is called here.
     if barred(name, "", "", &forbidden) { return refusal(name); }
     let entry = look_up(name)?;
@@ -674,8 +676,8 @@ pub fn launch(name: &str) -> Result<(), String> {
     on_shell(Duration::from_secs(6), move || start(&entry)).unwrap_or_else(|| Err(format!("{shown} no ha terminado de abrirse: puede que Windows esté pidiendo permiso.")))
 }
 
-/// Whether `launch` would find it. The first call reads the Start menu: about half a second.
-pub fn installed(name: &str) -> bool { look_up(name).is_ok() }
+/// Whether the worker knows this profile or can find the app. The first Start menu lookup takes about half a second.
+pub fn installed(name: &str) -> bool { Shell::named(name).is_some() || look_up(name).is_ok() }
 
 // ---- The desktop ------------------------------------------------------------------------------------------------------------
 
@@ -908,7 +910,7 @@ mod tests {
     }
 
     #[test]
-    fn terminals_and_keys_are_turned_away_whatever_leads_to_them() {
+    fn shortcuts_to_terminals_and_keys_stay_barred_even_with_dedicated_console_profiles() {
         let list = ["windowsterminal.exe", "cmd.exe", "powershell.exe", "regedit.exe", "wsl.exe", "bitwarden.exe", "keepassxc.exe"];
         let forbidden = |process: &str| { assert!(process.len() > 4, "a program without a name says nothing"); list.contains(&process) };
         let store = |package: &str| format!("{APPS_FOLDER}{package}");
