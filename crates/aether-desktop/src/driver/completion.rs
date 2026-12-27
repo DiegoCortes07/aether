@@ -64,8 +64,8 @@ pub(super) struct Evidence {
     operated: bool,
     wrote: bool,
     wrote_here: bool,
-    submitted: bool,
-    earlier_submission: bool,
+    command_pending: bool,
+    submissions: usize,
     missed: bool,
     denied: bool,
 }
@@ -76,23 +76,25 @@ impl Evidence {
         self.denied |= denied;
     }
 
-    pub fn saw(&mut self, act: &Act<Spot>) {
+    pub fn saw(&mut self, act: &Act<Spot>, console_input: bool) {
         if matches!(act, Act::Move { .. }) { return; }
         self.missed = false;
         self.acted = true;
         if matches!(act, Act::Open { .. } | Act::Focus { .. }) {
-            // Writing down output in the next application does not undo submitting the command.
-            self.earlier_submission |= self.submitted;
-            self.submitted = false;
+            // Do not pair text in one shell with an Enter in a different one.
+            self.command_pending = false;
             if matches!(act, Act::Open { .. }) { self.wrote_here = false; }
             return;
         }
         self.operated = true;
+        let mut enter = false;
         match act {
             Act::Type { text } => {
-                self.wrote |= !text.is_empty();
-                self.wrote_here |= !text.is_empty();
-                self.submitted = text.ends_with(['\n', '\r']);
+                let wrote = text.chars().any(|c| !c.is_control());
+                self.wrote |= wrote;
+                self.wrote_here |= wrote;
+                self.command_pending |= console_input && wrote;
+                enter = text.ends_with('\n');
             }
             Act::Press { chord, .. } => {
                 let wrote = matches!(chord.key, Key::Char('v') if chord.ctrl)
@@ -100,10 +102,13 @@ impl Evidence {
                     || chord.shift && chord.key == Key::Insert;
                 self.wrote |= wrote;
                 self.wrote_here |= wrote;
-                if wrote { self.submitted = false; }
-                if chord.key == Key::Enter && !chord.alt && !chord.win && !chord.shift { self.submitted = true; }
+                enter = chord.key == Key::Enter;
             }
             _ => {}
+        }
+        if console_input && enter && self.command_pending {
+            self.submissions += 1;
+            self.command_pending = false;
         }
     }
 }
@@ -164,8 +169,10 @@ impl Check {
         if e.missed && !(self.challenged && visible) {
             return Some("The last attempt failed or its effect is unknown. Check what actually happened.");
         }
-        if self.needs.contains(&Need::Command) && !(e.submitted || e.earlier_submission) {
-            return Some("Opening a shell or typing a command is not running it. No successful Enter was observed.");
+        let commands = self.needs.iter().filter(|&&n| n == Need::Command).count();
+        let last_is_command = self.needs.iter().rev().find(|n| matches!(n, Need::Write | Need::Command)) == Some(&Need::Command);
+        if e.submissions < commands || e.command_pending && last_is_command {
+            return Some("Opening a shell or typing is not running a command. Check which requested line lacks an approved Enter in the session console.");
         }
         let text_after_open = self.needs.iter().rposition(|n| *n == Need::Window)
             .is_some_and(|at| self.needs[at + 1..].contains(&Need::Write));

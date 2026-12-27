@@ -70,6 +70,8 @@ pub(crate) struct Tally {
     pub(super) change_route: bool,
     /// A refusal or denial is not a transient failure.
     pub(super) blocked: bool,
+    /// The last successful act was reviewed input in the worker's console, not just an Enter somewhere.
+    pub(super) console_input: bool,
 }
 
 impl Tally {
@@ -129,7 +131,7 @@ fn points<P>(act: &Act<P>) -> bool {
 
 /// What became of an act given to the desktop.
 enum Sent {
-    Did { changed: bool, settled: bool },
+    Did { changed: bool, settled: bool, console_input: bool },
     Blocked(String),
     /// Waits for the user's approval of this.
     Review(String),
@@ -250,7 +252,11 @@ impl<'a> Hands<'a> {
         let sent = self.send(&resolved, view, &(self.parts.describe)(act));
         tally.blocked = matches!(sent, Sent::Blocked(_) | Sent::Review(_));
         match sent {
-            Sent::Did { changed, settled } => { tally.done(text, resolved, changed, settled); None }
+            Sent::Did { changed, settled, console_input } => {
+                tally.console_input = console_input;
+                tally.done(text, resolved, changed, settled);
+                None
+            }
             Sent::Blocked(why) | Sent::Not(why) => {
                 tally.last = Some(resolved);
                 tally.repeats = 0;
@@ -288,7 +294,11 @@ impl<'a> Hands<'a> {
         };
         if !matches!(outcome.status, Status::Review(_)) { self.report(what, &outcome.window, outcome.status.clone(), outcome.ms); }
         match outcome.status {
-            Status::Done => Sent::Did { changed: outcome.changed, settled: outcome.settled },
+            Status::Done => Sent::Did {
+                changed: outcome.changed, settled: outcome.settled,
+                // Only the worker issues this receipt. The process is before the separator, never taken from the title.
+                console_input: approved && outcome.window.split_once(" · ").is_some_and(|(process, _)| process.eq_ignore_ascii_case("conhost.exe")),
+            },
             Status::Review(question) => Sent::Review(question),
             Status::Refused(why) => Sent::Blocked(format!("refused: {}. Do not try another way to do it", clip(&why, 160))),
             Status::Failed(why) => Sent::Not(why),

@@ -422,7 +422,7 @@ impl Driver<'_> {
                 let outcome = self.hands.line(text, &line, view, &mut ran.tally);
                 if let Line::Act(act) = &line {
                     match outcome {
-                        None => ran.evidence.saw(act),
+                        None => ran.evidence.saw(act, ran.tally.console_input),
                         Some(Break::Broken) => ran.evidence.missed(ran.tally.blocked),
                         _ => {}
                     }

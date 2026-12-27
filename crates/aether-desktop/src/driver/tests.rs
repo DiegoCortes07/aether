@@ -137,37 +137,103 @@ fn a_visible_result_can_be_reported_without_input_but_an_empty_claim_cannot() {
     assert_eq!(brain.requests(), 1);
 }
 
+/// Real grammar and console verdicts, with no Windows process or keyboard. The user, not the brain, answers reviews.
+fn with_console<'a>() -> FakeDesk<'a> {
+    let active = AtomicBool::new(false);
+    let mut host = window(15, "conhost.exe", "A title is not authority");
+    host.class = "ConsoleWindowClass".into();
+    let scene = crate::risk::Scene { window: Some(host.clone()), ..Default::default() };
+    let desk = FakeDesk::acting(move |act, approved| {
+        if let crate::Act::Open { app } = act { active.store(app == "cmd", Ordering::SeqCst); }
+        if !active.load(Ordering::SeqCst) || !matches!(act, crate::Act::Press { .. } | crate::Act::Type { .. }) { return did(); }
+        let status = match crate::risk::console_input(act, &scene) {
+            crate::risk::Verdict::Review(_) if approved => Status::Done,
+            crate::risk::Verdict::Review(question) => Status::Review(question),
+            crate::risk::Verdict::Refuse(why) => Status::Refused(why),
+            crate::risk::Verdict::Allow => panic!("unreviewed console input"),
+        };
+        Ok(crate::Outcome { window: "conhost.exe · session".into(), ..outcome(status, approved) })
+    });
+    desk.screen().front = Some(host);
+    desk
+}
+
+fn approved_console(goal: &str, brain: &FakeBrain, desk: &FakeDesk, log: &Log) -> End {
+    let control = Control::default();
+    std::thread::scope(|s| run(goal, brain, desk, &control, &|event| {
+        if matches!(event, Event::Review(_)) { s.spawn(|| approve(&control)); }
+        log.push(event);
+    }, &limits()))
+}
+
+#[test]
+fn a_command_with_enter_is_previewed_once_without_putting_the_text_in_the_review_event() {
+    let (desk, log) = (with_console(), Log::default());
+    let brain = FakeBrain::saying(&["open cmd", r"type ver\n", "done CMD abierto | Versión de Windows visible"]);
+    let end = approved_console("abre cmd y ejecuta ver", &brain, &desk, &log);
+    assert_eq!(end, done("CMD abierto · Versión de Windows visible"));
+    assert_eq!(desk.sent(), ["open cmd", "type ver\n", "type ver\n!"]);
+    assert!(desk.huds().contains(&Hud::Review("escribir y ejecutar en la consola «ver»".into())));
+    let events = log.told();
+    assert_eq!(events.iter().filter(|ev| matches!(ev, Event::Review(_))).count(), 1);
+    assert!(!events.iter().any(|ev| matches!(ev, Event::Review(q) if q.contains("ver"))));
+}
+
+#[test]
+fn an_enter_in_an_editor_or_an_empty_prompt_is_not_command_execution() {
+    for first in ["open notepad", "open cmd"] {
+        let desk = with_console();
+        let claim = "done CMD abierto | Listado de archivos visible";
+        let attempt = if first == "open cmd" { "key enter" } else { r"type dir\n" };
+        let brain = FakeBrain::saying(&[first, attempt, claim, claim]);
+        let end = approved_console("abre cmd y ejecuta dir", &brain, &desk, &Log::default());
+        assert!(matches!(end, End::Failed(_)), "{end:?}");
+        assert!(brain.news(3).contains("Enter"));
+    }
+}
+
+#[test]
+fn each_requested_command_needs_a_separate_confirmed_submission() {
+    let desk = with_console();
+    let claim = "done CMD abierto | Versión visible | Directorio visible";
+    let brain = FakeBrain::saying(&["open cmd", r"type ver\n", claim, r"type dir\n", claim]);
+    let end = approved_console("abre cmd, ejecuta ver y ejecuta dir", &brain, &desk, &Log::default());
+    assert_eq!(end, done("CMD abierto · Versión visible · Directorio visible"));
+    assert!(brain.news(3).contains("Enter"));
+    assert_eq!(desk.sent(), ["open cmd", "type ver\n", "type ver\n!", "type dir\n", "type dir\n!"]);
+}
+
 #[test]
 fn typing_and_running_are_different_and_prior_commands_are_not_new_evidence() {
-    let desk = FakeDesk::new();
+    let desk = with_console();
     let brain = FakeBrain::saying(&[
         "open cmd", "type ver", "key enter", "type dir", "done Veo CMD | Veo los archivos",
         "key enter", "done CMD está abierto | El listado muestra dos archivos",
     ]);
-    let end = run("abre una terminal y ejecuta dir", &brain, &desk, &Control::default(), &|_| {}, &limits());
+    let end = approved_console("abre una terminal y ejecuta dir", &brain, &desk, &Log::default());
     assert_eq!(end, done("CMD está abierto · El listado muestra dos archivos"));
     assert!(brain.news(5).contains("Enter"));
-    assert_eq!(lock(&desk.acts).len(), 5);
+    assert_eq!(lock(&desk.acts).iter().filter(|(_, approved)| *approved).count(), 4);
 }
 
 #[test]
 fn multiple_apps_can_finish_in_one_observed_sequence_without_an_extra_model_call() {
-    let desk = FakeDesk::new();
+    let desk = with_console();
     let brain = FakeBrain::saying(&[
         "open cmd\ntype ver\nkey enter", "open notepad\ntype Windows",
         "done CMD abierto | Ver mostró Windows | Bloc abierto | Windows figura en el documento",
     ]);
-    let end = run("abre cmd, ejecuta ver, abre el bloc y escribe el resultado", &brain, &desk, &Control::default(), &|_| {}, &limits());
+    let end = approved_console("abre cmd, ejecuta ver, abre el bloc y escribe el resultado", &brain, &desk, &Log::default());
     assert_eq!(end, done("CMD abierto · Ver mostró Windows · Bloc abierto · Windows figura en el documento"));
-    assert_eq!((brain.requests(), lock(&desk.acts).len()), (3, 5));
+    assert_eq!((brain.requests(), lock(&desk.acts).len()), (3, 7));
 }
 
 #[test]
 fn typing_a_command_is_not_evidence_of_writing_in_the_next_app() {
-    let desk = FakeDesk::new();
+    let desk = with_console();
     let claim = "done CMD abierto | Versión visible | Bloc abierto | Texto escrito";
     let brain = FakeBrain::saying(&["open cmd\ntype ver\nkey enter", "open notepad", claim, "type Windows", claim]);
-    let end = run("abre cmd, ejecuta ver, abre el bloc y escribe el resultado", &brain, &desk, &Control::default(), &|_| {}, &limits());
+    let end = approved_console("abre cmd, ejecuta ver, abre el bloc y escribe el resultado", &brain, &desk, &Log::default());
     assert!(matches!(end, End::Done(_)));
     assert!(brain.news(3).contains("text input"));
     assert_eq!(desk.sent().last().map(String::as_str), Some("type Windows"));
