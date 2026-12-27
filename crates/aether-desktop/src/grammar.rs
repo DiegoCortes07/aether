@@ -23,7 +23,7 @@ const FORMS: &[(&str, &str)] = &[
     ("monitor N", "look at another monitor from now on"),
     ("say TEXT", "a few words for the user; the task goes on"),
     ("ask TEXT", "a question for the user that the task cannot go on without"),
-    ("done TEXT", "the task is finished: what was achieved"),
+    ("done TEXT", "only after checking every requested result"),
     ("fail TEXT", "the task cannot be finished: why"),
 ];
 

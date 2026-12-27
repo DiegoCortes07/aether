@@ -127,7 +127,7 @@ fn words_said_while_it_works_correct_the_task_and_words_said_after_it_begin_anot
     let (session, said) = session(Fake::default(), Some(script.clone()), None);
     session.hear("abre el primer archivo de la lista", false);
     until("the model thinks again", || lock(&script.asked).len() == 2);
-    lock(&script.replies).push_back("done Abrí el segundo.\n");
+    lock(&script.replies).push_back("done visible: Abrí el segundo.\n");
     session.hear("no, el segundo", true);
     until("the task ends", || !session.working());
     assert!(lock(&script.asked).last().unwrap().contains("no, el segundo"));
@@ -154,7 +154,7 @@ fn a_stop_ends_the_task_and_not_the_session_and_a_kill_ends_both() {
     until("the task ends", || !session.working());
     assert!(session.live() && session.mark() == Mark::Ready);
     assert_eq!(*lock(&said), ["Detenido."]);
-    lock(&script.replies).push_back("done Listo.\n");
+    lock(&script.replies).push_back("done Se ven los correos de hoy.\n");
     session.hear("ahora los de hoy por favor", false);
     until("it works again", || lock(&said).len() == 2);
     session.control().signal(Signal::Kill);
@@ -389,7 +389,7 @@ fn a_task_cut_because_the_control_closed_still_leaves_what_it_did() {
 #[test]
 fn asked_in_ones_own_words_it_shows_a_card_and_an_okey_starts_it() {
     let fake = Fake::default();
-    let script = Script::new(&["click 500 500\n", "done Suena tu lista.\n"]);
+    let script = Script::new(&["click 500 500\n", "done Spotify está abierto | Suena tu lista.\n"]);
     let b = ready(&fake, &script);
     let asked = b.aether().say("abre spotify y pon mi lista de favoritos").unwrap().reply;
     assert!(asked.contains("controlar tu ratón y tu teclado") && asked.contains("mi lista de favoritos"), "{asked}");
@@ -402,9 +402,10 @@ fn asked_in_ones_own_words_it_shows_a_card_and_an_okey_starts_it() {
     // The task is over: the chat is the chat again, and one more thing for the desktop needs no other card.
     assert!(b.aether().pilot_live() && !b.aether().pilot.live().unwrap().listens());
     assert!(!b.aether().pilot_hears("cómo va la misión de ayer", false));
-    lock(&script.replies).push_back("done Listo.\n");
+    lock(&script.replies).push_back("click 500 500\n");
+    lock(&script.replies).push_back("done Se ve WhatsApp | El mensaje figura enviado.\n");
     assert!(b.aether().pilot_hears("abre whatsapp y mandale un hola a Ana", false));
-    until("the second one ends", || lock(&script.asked).len() == 3 && !b.aether().pilot_working());
+    until("the second one ends", || lock(&script.asked).len() == 4 && !b.aether().pilot_working());
     assert_eq!(cards(&b), 1);
 }
 
@@ -424,7 +425,7 @@ fn a_no_to_the_card_leaves_the_desktop_alone_and_the_same_words_again_are_for_th
 
 #[test]
 fn a_task_does_not_make_the_next_message_an_order_unless_it_can_be_nothing_else() {
-    let (fake, script) = (Fake::default(), Script::new(&["done Listo.\n"]));
+    let (fake, script) = (Fake::default(), Script::new(&["done visible: Spotify abierto.\n"]));
     let b = ready(&fake, &script);
     b.aether().say("abre spotify").unwrap();
     b.aether().say("okey").unwrap();

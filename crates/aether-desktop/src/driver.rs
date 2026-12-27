@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+mod completion;
 #[cfg(test)]
 pub(crate) mod fakes;
 pub(crate) mod hands;
@@ -114,7 +115,7 @@ fn run_with(
     // The user's own hand may hold the task for as long as the task lasts.
     let hands = Hands::new(parts, brain.grid(), desk, control, on_event, limits.until, limits.acts, limits.review, limits.left());
     let mut driver = Driver {
-        goal, context, brain, limits, hands,
+        goal, context, brain, limits, hands, check: completion::Check::new(goal),
         system: prompt::system(brain.grid(), &(parts.help)()),
         history: History::default(), tally: Tally::default(), news: Vec::new(), zooms: Vec::new(),
         view: None, monitor: None, front: None, hand: None, touched: false, cut_off: false, requests: 0, recovery: recovery::Recovery::default(), empty: 0,
@@ -134,6 +135,7 @@ impl Limits {
 struct Driver<'a> {
     goal: &'a str,
     context: &'a str,
+    check: completion::Check,
     brain: &'a dyn Brain,
     limits: &'a Limits,
     hands: Hands<'a>,
@@ -167,6 +169,7 @@ enum Ended { Break(Break), Asked(String), Done(String), GaveUp(String) }
 /// What the runner did with one reply.
 struct Ran {
     tally: Tally,
+    evidence: completion::Evidence,
     zooms: Vec<(String, Rect)>,
     /// Lines that arrived and did not run.
     skipped: Vec<String>,
@@ -266,7 +269,8 @@ impl Driver<'_> {
         }
         lines.append(&mut self.news);
         // Taken last, so that a word said while the screen was being read goes out now.
-        let words = prompt::said(&self.hands.words());
+        let corrections = self.hands.words();
+        let words = prompt::said(&corrections);
         let (touched, cut_off) = (std::mem::take(&mut self.touched), std::mem::take(&mut self.cut_off));
         let hand = self.hand.take().or((touched && words.is_empty()).then_some(HAND));
         if let Some(hand) = hand { lines.push(format!("{hand}{}", if cut_off { "; the rest of your reply was skipped" } else { "" })); }
@@ -274,8 +278,13 @@ impl Driver<'_> {
             self.empty = 0;
             self.recovery = recovery::Recovery::default();
             self.tally.forget_repeats();
+            self.check.correct(&corrections);
+        }
+        if first || !words.is_empty() {
+            if let Some(instructions) = self.check.instructions() { lines.push(instructions); }
         }
         let refresh = self.recovery.refresh();
+        let recheck = self.check.refresh();
         if refresh {
             // Supplemental context: losing the window list need not waste a good frame.
             if let Ok(windows) = self.hands.desk.windows() { lines.extend(prompt::windows(&windows)); }
@@ -286,7 +295,7 @@ impl Driver<'_> {
         digest.extend(words.iter().cloned());
 
         let front = frame.foreground.as_ref().map(prompt::window);
-        if first || refresh || front != self.front {
+        if first || refresh || recheck || front != self.front {
             lines.push(format!("in front now: {}", front.as_deref().unwrap_or("no window")));
             self.front = front;
         }
@@ -295,7 +304,7 @@ impl Driver<'_> {
         let unseen = self.hands.unseen();
         let same = !(frame.changed || unseen || hand.is_some()) && self.history.has_frame();
         let (view, image) = match self.view {
-            Some(view) if same && !refresh && shape(&view) == shape(&frame.view) => (view, None),
+            Some(view) if same && !refresh && !recheck && shape(&view) == shape(&frame.view) => (view, None),
             _ => (frame.view, Some(Arc::new(frame.jpeg))),
         };
         self.view = Some(view);
@@ -321,8 +330,11 @@ impl Driver<'_> {
     fn request(&mut self, view: View) -> Said {
         self.requests += 1;
         self.tally.renew();
-        self.tally.change_route = self.recovery.active();
-        let ran = Ran { tally: std::mem::take(&mut self.tally), zooms: Vec::new(), skipped: Vec::new(), commands: 0, looked: false, ended: None };
+        self.tally.change_route = self.recovery.active() || self.check.challenged();
+        let ran = Ran {
+            tally: std::mem::take(&mut self.tally), evidence: self.check.evidence,
+            zooms: Vec::new(), skipped: Vec::new(), commands: 0, looked: false, ended: None,
+        };
         let this = &*self;
         let control = this.hands.control;
         (this.hands.on_event)(Event::Thinking);
@@ -380,6 +392,7 @@ impl Driver<'_> {
                 let broken = ran.tally.error(text, &why);
                 if chatter(text) { return None; }
                 ran.tally.tried = true;
+                ran.evidence.missed(false);
                 return broken.map(Ended::Break);
             }
         };
@@ -399,14 +412,22 @@ impl Driver<'_> {
             Line::Say(words) => { (self.hands.on_event)(Event::Say(words)); None }
             Line::Ask(question) => Some(Ended::Asked(question)),
             // Written before its own acts showed on the screen: a wish, not a result. One more look tells which.
-            Line::Done(_) if ran.tally.tried && self.requests < self.limits.requests => {
+            Line::Done(_) if ran.commands > 1 => {
                 ran.tally.news.push("not run: done. You wrote it before seeing what your last lines did: look at the image now, and write done alone if the goal is met".into());
                 Some(Ended::Break(Break::Broken))
             }
             Line::Done(result) => Some(Ended::Done(result)),
             Line::Fail(why) => Some(Ended::GaveUp(why)),
             Line::Act(_) | Line::Wait { .. } | Line::Monitor { .. } => {
-                let why = self.hands.line(text, &line, view, &mut ran.tally)?;
+                let outcome = self.hands.line(text, &line, view, &mut ran.tally);
+                if let Line::Act(act) = &line {
+                    match outcome {
+                        None => ran.evidence.saw(act),
+                        Some(Break::Broken) => ran.evidence.missed(ran.tally.blocked),
+                        _ => {}
+                    }
+                }
+                let why = outcome?;
                 if matches!(why, Break::Limit(_)) { ran.skipped.push(text.to_owned()); }
                 Some(Ended::Break(why))
             }
@@ -428,8 +449,13 @@ impl Driver<'_> {
         self.news.extend(ran.skipped.iter().take(12).map(|l| format!("not run: {}", clip(l, LINE))));
         if let Some(monitor) = self.tally.monitor { self.monitor = Some(monitor); }
         self.zooms = ran.zooms;
+        self.check.observe(ran.evidence, self.tally.moved);
         match ran.ended {
-            Some(Ended::Done(result)) => return Err(End::Done(result)),
+            Some(Ended::Done(result)) => {
+                self.alive()?;
+                if self.hands.spoken() || self.hands.control.held() { return Ok(()); }
+                return self.check.finish(result, !ran.skipped.is_empty(), &mut self.news);
+            }
             Some(Ended::GaveUp(_)) if self.recovery.reconsider(&self.tally) => return Ok(()),
             Some(Ended::GaveUp(why)) => return Err(End::Failed(why)),
             Some(Ended::Asked(question)) => return self.ask(question),
