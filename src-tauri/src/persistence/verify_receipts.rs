@@ -152,10 +152,12 @@ impl Memory {
         Ok(self.receipts_query(ReceiptFilter { session_id: None, project: Some(project) }, 1, false)?.into_iter().next())
     }
 
-    /// Deletes every receipt; secure_delete plus VACUUM leave no row bytes in the database file.
+    /// Deletes every receipt; secure_delete, VACUUM and WAL truncation leave no row bytes in the database files.
     pub fn verify_receipts_clear(&self) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
-        conn.execute_batch("DELETE FROM verify_receipts; VACUUM;").map_err(|_| UNAVAILABLE.to_owned())
+        conn.execute_batch("DELETE FROM verify_receipts; VACUUM;")
+            .map_err(|_| UNAVAILABLE.to_owned())?;
+        super::checkpoint_wal_truncate(&conn).map_err(|_| UNAVAILABLE.to_owned())
     }
 
     pub fn verify_receipts_count(&self) -> Result<u64, String> {

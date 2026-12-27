@@ -570,6 +570,34 @@ pub struct Memory {
     turns: Mutex<response_benchmarks::Turns>,
     /// Hidden and deleted sessions (`hidden.rs`); shared with the event store once attached.
     hidden: Mutex<Hidden>,
+    /// Cached global autonomy switches and per-project overrides (`autonomy.rs`), validated against SQLite's generation.
+    autonomy_cache: Mutex<autonomy::AutonomyCache>,
+    /// Exact row-count and oldest-timestamp bounds for `agent_digest` pruning (`agent_digest.rs`).
+    digest_prune: Mutex<agent_digest::DigestPruneState>,
+}
+
+/// Monotonic change token for this connection: `(data_version, total_changes)`.
+/// `data_version` bumps on commits from other connections; `total_changes` bumps on writes through this one.
+pub(super) fn db_generation(conn: &Connection) -> rusqlite::Result<(i64, i64)> {
+    let mut dv_stmt = conn.prepare_cached("PRAGMA data_version")?;
+    let data_version: i64 = dv_stmt.query_row([], |r| r.get(0))?;
+    let mut tc_stmt = conn.prepare_cached("SELECT total_changes()")?;
+    let total_changes: i64 = tc_stmt.query_row([], |r| r.get(0))?;
+    Ok((data_version, total_changes))
+}
+
+/// A privacy clear is complete only when SQLite reports that the WAL was fully truncated.
+/// `execute_batch` discards the pragma's busy result, so read and validate its status explicitly.
+pub(super) fn checkpoint_wal_truncate(conn: &Connection) -> Result<(), String> {
+    let (busy, log_frames, checkpointed): (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|_| "Database erasure could not be confirmed".to_owned())?;
+    if busy != 0 || (log_frames >= 0 && (log_frames != 0 || checkpointed != 0)) {
+        return Err("Database erasure could not be confirmed while the WAL is busy".to_owned());
+    }
+    Ok(())
 }
 
 fn agent_name(e: &AgentEvent) -> String {
@@ -659,31 +687,58 @@ fn add_transport_column(conn: &Connection) -> Result<(), String> {
 impl Memory {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
-        Self::with(Connection::open(path).map_err(|e| e.to_string())?)
+        Self::with(Connection::open(path).map_err(|e| e.to_string())?, true)
     }
 
     /// How many session writes failed since opening (busy beyond the timeout or any database error). Monotonic.
     pub fn write_failures(&self) -> u64 { self.failures.load(Ordering::Relaxed) }
 
     pub fn open_in_memory() -> Result<Self, String> {
-        Self::with(Connection::open_in_memory().map_err(|e| e.to_string())?)
+        Self::with(
+            Connection::open_in_memory().map_err(|e| e.to_string())?,
+            false,
+        )
     }
 
-    fn with(conn: Connection) -> Result<Self, String> {
+    fn with(conn: Connection, file_backed: bool) -> Result<Self, String> {
         // Deleted rows are overwritten, so "clear" really removes what was stored.
-        conn.execute_batch("PRAGMA secure_delete = ON; PRAGMA busy_timeout = 2000;").map_err(|e| e.to_string())?;
+        // Set busy_timeout first so concurrent openers wait cleanly while negotiating WAL.
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 2000; PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384;",
+        ).map_err(|e| e.to_string())?;
+        if file_backed {
+            // WAL + synchronous=NORMAL removes per-commit fsync stalls while remaining crash-safe
+            // and allowing concurrent readers (TUI / observer) without blocking writers.
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+                .map_err(|e| e.to_string())?;
+        }
         conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
         conn.execute_batch(engine_failures::SCHEMA).map_err(|e| e.to_string())?;
         migrate_audit_transport(&conn)?;
         live_journal::init(&conn)?;
         usage_ledger::init(&conn)?;
         response_benchmarks::init(&conn)?;
-        conn.execute_batch(budgets::TABLE).map_err(|e| e.to_string())?;
-        conn.execute_batch(pipelines::TABLE).map_err(|e| e.to_string())?;
-        conn.execute_batch(schedules::TABLE).map_err(|e| e.to_string())?;
-        conn.execute_batch(workbenches::TABLE).map_err(|e| e.to_string())?;
-        conn.execute_batch(cloud::TABLE).map_err(|e| e.to_string())?;
-        let this = Self { conn: Mutex::new(conn), acc: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), failures: AtomicU64::new(0), usage: Mutex::new(Default::default()), turns: Mutex::new(Default::default()), hidden: Mutex::new(Hidden::default()) };
+        conn.execute_batch(budgets::TABLE)
+            .map_err(|e| e.to_string())?;
+        conn.execute_batch(pipelines::TABLE)
+            .map_err(|e| e.to_string())?;
+        conn.execute_batch(schedules::TABLE)
+            .map_err(|e| e.to_string())?;
+        conn.execute_batch(workbenches::TABLE)
+            .map_err(|e| e.to_string())?;
+        conn.execute_batch(cloud::TABLE)
+            .map_err(|e| e.to_string())?;
+        let this = Self {
+            conn: Mutex::new(conn),
+            acc: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            failures: AtomicU64::new(0),
+            usage: Mutex::new(Default::default()),
+            turns: Mutex::new(Default::default()),
+            hidden: Mutex::new(Hidden::default()),
+            autonomy_cache: Mutex::new(Default::default()),
+            digest_prune: Mutex::new(Default::default()),
+        };
         // Until a store is attached the memory keeps its own set, so the flags still work and persist.
         let own = Hidden::default();
         this.attach_hidden(&own);
@@ -765,11 +820,14 @@ impl Memory {
         let mut conn = self.conn.lock().unwrap();
         // IMMEDIATE: the busy handler only runs when the write lock is taken up front, not on a read-to-write upgrade.
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let old: Option<SessionRecord> = tx.query_row(
-            "SELECT parent_session_id, agent, source, project, model, turn_count, touched_files, status, started_at, closed_at FROM session_records WHERE session_id = ?1",
-            [id],
-            |r| Ok(record_from(id, r)),
-        ).optional()?.transpose()?;
+        let old: Option<SessionRecord> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT parent_session_id, agent, source, project, model, turn_count, touched_files, status, started_at, closed_at FROM session_records WHERE session_id = ?1",
+            )?;
+            stmt.query_row([id], |r| Ok(record_from(id, r)))
+                .optional()?
+                .transpose()?
+        };
         let new_files = acc.files.clone();
         let rec = SessionRecord {
             session_id: id.to_owned(),
@@ -786,15 +844,43 @@ impl Memory {
             closed_at: if status == "closed" { closed_at.or(old.as_ref().and_then(|o| o.closed_at)) } else { None },
         };
         // Another process may have deleted this session since it was tracked here: its flag wins.
-        let deleted: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM hidden_agents WHERE session_id = ?1 AND deleted = 1)", [&rec.session_id], |r| r.get(0))?;
-        if deleted { return Ok(()); }
-        tx.execute(
-            "INSERT OR REPLACE INTO session_records (session_id, parent_session_id, agent, source, project, model, turn_count, touched_files, status, started_at, closed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![rec.session_id, rec.parent_session_id, rec.agent, rec.source, rec.project, rec.model, rec.turn_count as i64,
-                serde_json::to_string(&rec.touched_files).unwrap_or_else(|_| "[]".into()), rec.status, rec.started_at as i64, rec.closed_at.map(|v| v as i64)],
-        )?;
+        let deleted: bool = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM hidden_agents WHERE session_id = ?1 AND deleted = 1)",
+            )?;
+            stmt.query_row([&rec.session_id], |r| r.get(0))?
+        };
+        if deleted {
+            return Ok(());
+        }
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO session_records (session_id, parent_session_id, agent, source, project, model, turn_count, touched_files, status, started_at, closed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            )?;
+            stmt.execute(params![
+                rec.session_id,
+                rec.parent_session_id,
+                rec.agent,
+                rec.source,
+                rec.project,
+                rec.model,
+                rec.turn_count as i64,
+                serde_json::to_string(&rec.touched_files).unwrap_or_else(|_| "[]".into()),
+                rec.status,
+                rec.started_at as i64,
+                rec.closed_at.map(|v| v as i64),
+            ])?;
+        }
         if let Some(project) = rec.project.as_deref() {
-            refresh_project(&tx, project, &rec, &acc.errors, now)?;
+            let learnings_dirty = match &old {
+                Some(o)
+                    if o.project.as_deref() == Some(project) && o.started_at == rec.started_at =>
+                {
+                    !same_modified_files(&o.touched_files, &rec.touched_files)
+                }
+                _ => true,
+            };
+            refresh_project(&tx, project, &rec, &acc.errors, now, learnings_dirty)?;
         }
         tx.commit()
     }
@@ -807,9 +893,21 @@ impl Memory {
     /// The most recently updated projects, newest first.
     pub fn top_projects(&self, n: usize) -> Vec<ProjectMemory> {
         let conn = self.conn.lock().unwrap();
-        let Ok(mut stmt) = conn.prepare("SELECT project_key FROM project_memory ORDER BY updated_at DESC, project_key LIMIT ?1") else { return vec![] };
-        let keys: Vec<String> = stmt.query_map([n as i64], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default();
-        keys.iter().filter_map(|k| load_project(&conn, k)).collect()
+        let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT project_key, summary, learnings, difficulties, updated_at FROM project_memory ORDER BY updated_at DESC, project_key LIMIT ?1",
+        ) else { return vec![] };
+        stmt.query_map([n as i64], |r| {
+            let (learnings, difficulties): (String, String) = (r.get(2)?, r.get(3)?);
+            Ok(ProjectMemory {
+                project_key: r.get(0)?,
+                summary: r.get(1)?,
+                learnings: serde_json::from_str(&learnings).unwrap_or_default(),
+                difficulties: serde_json::from_str(&difficulties).unwrap_or_default(),
+                updated_at: r.get::<_, i64>(4)? as u64,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
     }
 
     /// Forgets one project: deletes exactly its `project_memory` row and reports whether one was removed.
@@ -844,10 +942,7 @@ impl Memory {
     /// The saved autonomy switches (all off when nothing was ever saved or the stored value is unreadable).
     pub fn settings(&self) -> AutonomySettings {
         let conn = self.conn.lock().unwrap();
-        conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'autonomy'", [], |r| r.get::<_, String>(0))
-            .optional().ok().flatten()
-            .and_then(|v| serde_json::from_str(&v).ok())
-            .unwrap_or_default()
+        self.global_autonomy_in(&conn).unwrap_or_default()
     }
 
     /// Saves the switches and logs the change in the audit log, in one step: no log, no change.
@@ -860,7 +955,9 @@ impl Memory {
             params![uuid::Uuid::new_v4().to_string(), now as i64, json],
         ).map_err(|e| e.to_string())?;
         tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('autonomy', ?1)", [&json]).map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())
+        tx.commit().map_err(|e| e.to_string())?;
+        self.autonomy_cache_invalidate();
+        Ok(())
     }
 
     /// Who reads an image for a model that cannot see it (`/vision`); the default when nothing was saved or it is unreadable.
@@ -1284,8 +1381,14 @@ impl Memory {
 
     fn insert_legacy_turn(conn: &Connection, role: &str, text: &str, ts: u64) -> Result<(), String> {
         conn.execute("INSERT INTO aether_turns (ts, role, text) VALUES (?1, ?2, ?3)", params![ts as i64, role, text]).map_err(|e| e.to_string())?;
-        // Only the latest lines are kept.
-        conn.execute("DELETE FROM aether_turns WHERE id <= (SELECT MAX(id) FROM aether_turns) - 500", []).map(|_| ()).map_err(|e| e.to_string())
+        // Only the latest lines are kept; while rowid <= 500, no row can be pruned.
+        let last_id = conn.last_insert_rowid();
+        if last_id > 500 {
+            conn.execute("DELETE FROM aether_turns WHERE id <= ?1", [last_id - 500])
+                .map(|_| ())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     /// The last `n` lines of the conversation, oldest first.
@@ -1298,7 +1401,8 @@ impl Memory {
 
     pub fn aether_clear_turns(&self) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("DELETE FROM aether_turns; DELETE FROM aether_conversation_memory WHERE conversation = 'legacy'; DELETE FROM aether_engine_failures WHERE conversation = ''; VACUUM;").map_err(|e| e.to_string())
+        conn.execute_batch("DELETE FROM aether_turns; DELETE FROM aether_conversation_memory WHERE conversation = 'legacy'; DELETE FROM aether_engine_failures WHERE conversation = ''; VACUUM;").map_err(|e| e.to_string())?;
+        checkpoint_wal_truncate(&conn)
     }
 
     /// Named chats keep authorized originals until undo/forget, independently of the prompt window.
@@ -1360,10 +1464,27 @@ impl Memory {
     /// `secure_delete` already overwrites the deleted rows.
     pub fn conversation_clear_turns(&self, conversation: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM aether_chat_sessions WHERE conversation = ?1", [conversation]).map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM aether_engine_failures WHERE conversation = ?1", [conversation]).map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM aether_conversation_turns WHERE conversation = ?1", [conversation]).map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM aether_conversation_memory WHERE conversation = ?1", [conversation]).map(|_| ()).map_err(|e| e.to_string())
+        conn.execute(
+            "DELETE FROM aether_chat_sessions WHERE conversation = ?1",
+            [conversation],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM aether_engine_failures WHERE conversation = ?1",
+            [conversation],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM aether_conversation_turns WHERE conversation = ?1",
+            [conversation],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM aether_conversation_memory WHERE conversation = ?1",
+            [conversation],
+        )
+        .map_err(|e| e.to_string())?;
+        checkpoint_wal_truncate(&conn)
     }
 
     /// Folders where AETHER may create things without asking again, oldest first.
@@ -1461,7 +1582,9 @@ impl Memory {
         self.acc.lock().unwrap().clear();
         let mut conn = self.conn.lock().unwrap();
         live_journal::clear(&mut conn)?;
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_chat_sessions; DELETE FROM aether_engine_failures; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM aether_conversation_memory; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_comparisons; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_chat_sessions; DELETE FROM aether_engine_failures; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM aether_conversation_memory; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_comparisons; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())?;
+        self.digest_prune_invalidate();
+        checkpoint_wal_truncate(&conn)
     }
 }
 
@@ -1566,47 +1689,139 @@ fn load_project(conn: &Connection, key: &str) -> Option<ProjectMemory> {
     }).optional().ok().flatten()
 }
 
+fn same_modified_files(a: &[FileTouch], b: &[FileTouch]) -> bool {
+    let mut am: Vec<&str> = a
+        .iter()
+        .filter(|f| f.kind == "modified")
+        .map(|f| f.path.as_str())
+        .collect();
+    let mut bm: Vec<&str> = b
+        .iter()
+        .filter(|f| f.kind == "modified")
+        .map(|f| f.path.as_str())
+        .collect();
+    if am.len() != bm.len() {
+        return false;
+    }
+    am.sort_unstable();
+    bm.sort_unstable();
+    am == bm
+}
+
+fn load_project_raw(conn: &Connection, key: &str) -> Option<(String, String, String, u64)> {
+    let mut stmt = conn
+        .prepare_cached("SELECT summary, learnings, difficulties, updated_at FROM project_memory WHERE project_key = ?1")
+        .ok()?;
+    stmt.query_row([key], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? as u64))
+    })
+    .optional()
+    .ok()
+    .flatten()
+}
+
 /// Rebuilds the project's summary, learnings and difficulties from its session records.
-fn refresh_project(tx: &rusqlite::Transaction, project: &str, rec: &SessionRecord, errors: &[(String, u64, u32)], now: u64) -> rusqlite::Result<()> {
-    let (sessions, turns): (i64, i64) = tx.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(turn_count), 0) FROM session_records WHERE project = ?1", [project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+/// Reuses persisted learnings and difficulties JSON directly when neither modified files nor tool errors changed.
+fn refresh_project(
+    tx: &rusqlite::Transaction,
+    project: &str,
+    rec: &SessionRecord,
+    errors: &[(String, u64, u32)],
+    now: u64,
+    learnings_dirty: bool,
+) -> rusqlite::Result<()> {
+    let (sessions, turns): (i64, i64) = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT COUNT(*), COALESCE(SUM(turn_count), 0) FROM session_records WHERE project = ?1",
+        )?;
+        stmt.query_row([project], |r| Ok((r.get(0)?, r.get(1)?)))?
+    };
     let agents: Vec<String> = {
-        let mut stmt = tx.prepare("SELECT DISTINCT agent FROM session_records WHERE project = ?1 ORDER BY agent")?;
+        let mut stmt = tx.prepare_cached(
+            "SELECT DISTINCT agent FROM session_records WHERE project = ?1 ORDER BY agent",
+        )?;
         let rows = stmt.query_map([project], |r| r.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    let old = load_project(tx, project);
-    let updated_at = now.max(old.as_ref().map_or(0, |o| o.updated_at));
+    let old = load_project_raw(tx, project);
+    let updated_at = now.max(old.as_ref().map_or(0, |o| o.3));
 
-    let mut difficulties = old.map(|o| o.difficulties).unwrap_or_default();
-    let short = short_session(&rec.session_id);
-    for (tool, ts, count) in errors {
-        difficulties.retain(|d| !(d.session == short && d.tool == *tool));
-        difficulties.push(Difficulty { ts: *ts, agent: rec.agent.clone(), session: short.clone(), tool: tool.clone(), count: *count });
-    }
-    difficulties.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| a.session.cmp(&b.session)).then_with(|| a.tool.cmp(&b.tool)));
-    difficulties.truncate(MAX_DIFFICULTIES);
-
-    // Files modified in several different recent sessions: where this project keeps getting touched.
-    let mut hot: HashMap<String, usize> = HashMap::new();
-    {
-        let mut stmt = tx.prepare("SELECT touched_files FROM session_records WHERE project = ?1 ORDER BY started_at DESC LIMIT ?2")?;
-        let rows = stmt.query_map(params![project, LEARNING_WINDOW as i64], |r| r.get::<_, Option<String>>(0))?;
-        for blob in rows.flatten().flatten() {
-            let files: Vec<FileTouch> = serde_json::from_str(&blob).unwrap_or_default();
-            for f in files.iter().filter(|f| f.kind == "modified") { *hot.entry(f.path.clone()).or_insert(0) += 1; }
+    let difficulties_json = match (&old, errors.is_empty()) {
+        (Some((_, _, old_diff, _)), true) => old_diff.clone(),
+        _ => {
+            let mut difficulties: Vec<Difficulty> = old
+                .as_ref()
+                .and_then(|(_, _, raw, _)| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            let short = short_session(&rec.session_id);
+            for (tool, ts, count) in errors {
+                difficulties.retain(|d| !(d.session == short && d.tool == *tool));
+                difficulties.push(Difficulty {
+                    ts: *ts,
+                    agent: rec.agent.clone(),
+                    session: short.clone(),
+                    tool: tool.clone(),
+                    count: *count,
+                });
+            }
+            difficulties.sort_by(|a, b| {
+                b.ts.cmp(&a.ts)
+                    .then_with(|| a.session.cmp(&b.session))
+                    .then_with(|| a.tool.cmp(&b.tool))
+            });
+            difficulties.truncate(MAX_DIFFICULTIES);
+            serde_json::to_string(&difficulties).unwrap_or_else(|_| "[]".into())
         }
-    }
-    let mut hot: Vec<(String, usize)> = hot.into_iter().filter(|(_, n)| *n >= 2).collect();
-    hot.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let learnings: Vec<String> = hot.into_iter().take(MAX_LEARNINGS).map(|(p, n)| format!("{p} was modified in {n} different sessions")).collect();
+    };
 
-    let summary = format!("{sessions} sessions recorded, {turns} turns; agents: {}; last activity {}", agents.join(", "), fmt_utc(updated_at));
-    tx.execute(
+    let learnings_json = match (&old, learnings_dirty) {
+        (Some((_, old_learnings, _, _)), false) => old_learnings.clone(),
+        _ => {
+            // Files modified in several different recent sessions: where this project keeps getting touched.
+            let mut hot: HashMap<String, usize> = HashMap::new();
+            {
+                let mut stmt = tx.prepare_cached("SELECT touched_files FROM session_records WHERE project = ?1 ORDER BY started_at DESC LIMIT ?2")?;
+                let rows = stmt.query_map(params![project, LEARNING_WINDOW as i64], |r| {
+                    r.get::<_, Option<String>>(0)
+                })?;
+                for blob in rows.flatten().flatten() {
+                    let files: Vec<FileTouch> = serde_json::from_str(&blob).unwrap_or_default();
+                    for f in files.iter().filter(|f| f.kind == "modified") {
+                        *hot.entry(f.path.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut hot: Vec<(String, usize)> = hot.into_iter().filter(|(_, n)| *n >= 2).collect();
+            hot.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let learnings: Vec<String> = hot
+                .into_iter()
+                .take(MAX_LEARNINGS)
+                .map(|(p, n)| format!("{p} was modified in {n} different sessions"))
+                .collect();
+            serde_json::to_string(&learnings).unwrap_or_else(|_| "[]".into())
+        }
+    };
+
+    let summary = format!(
+        "{sessions} sessions recorded, {turns} turns; agents: {}; last activity {}",
+        agents.join(", "),
+        fmt_utc(updated_at)
+    );
+    if old.as_ref().is_some_and(|(s, l, d, u)| {
+        *s == summary && *l == learnings_json && *d == difficulties_json && *u == updated_at
+    }) {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare_cached(
         "INSERT OR REPLACE INTO project_memory (project_key, summary, learnings, difficulties, updated_at) VALUES (?1,?2,?3,?4,?5)",
-        params![project, summary, serde_json::to_string(&learnings).unwrap_or_else(|_| "[]".into()),
-            serde_json::to_string(&difficulties).unwrap_or_else(|_| "[]".into()), updated_at as i64],
     )?;
+    stmt.execute(params![
+        project,
+        summary,
+        learnings_json,
+        difficulties_json,
+        updated_at as i64
+    ])?;
     Ok(())
 }
 
@@ -1778,5 +1993,153 @@ mod worktree_read_tests {
         assert!(reopened.aether_roots().is_empty());
         drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::autonomy::{Preset, Scope};
+    use super::*;
+    use crate::model::Agent;
+
+    #[test]
+    fn file_backed_memory_enables_wal_and_tuned_pragmas_with_secure_delete() {
+        let dir = std::env::temp_dir().join(format!("aether-wal-pragma-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join(DB_FILE);
+        {
+            let m = Memory::open(&db).unwrap();
+            let conn = m.conn.lock().unwrap();
+            let journal: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            let sync_mode: i64 = conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            let secure_del: i64 = conn
+                .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+                .unwrap();
+            let temp_store: i64 = conn
+                .query_row("PRAGMA temp_store", [], |r| r.get(0))
+                .unwrap();
+            let cache_size: i64 = conn
+                .query_row("PRAGMA cache_size", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(journal.to_ascii_lowercase(), "wal");
+            assert_eq!(sync_mode, 1, "synchronous = NORMAL");
+            assert_eq!(secure_del, 1, "secure_delete must stay ON");
+            assert_eq!(temp_store, 2, "temp_store = MEMORY");
+            assert_eq!(cache_size, -16384, "cache_size = -16384");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn autonomy_cache_reuses_reads_and_invalidates_on_local_and_external_mutations() {
+        let dir =
+            std::env::temp_dir().join(format!("aether-autonomy-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join(DB_FILE);
+        let proj = r"C:\work\cached-proj";
+        {
+            let m = Memory::open(&db).unwrap();
+            let on = AutonomySettings {
+                enabled: true,
+                ..Default::default()
+            };
+            let dev = Preset::Dev.flags();
+            m.set_autonomy(&Scope::Global, on, "test", 1).unwrap();
+            m.set_autonomy(&Scope::Project(proj.into()), dev, "test", 2)
+                .unwrap();
+
+            // First reads populate both global and overrides slots.
+            assert_eq!(m.effective_autonomy_for(Some(proj)), dev);
+            let loads_after_warm = m.autonomy_db_loads();
+            assert!(loads_after_warm >= 2);
+
+            // Repeated reads must hit the cache with zero additional DB loads.
+            for _ in 0..8 {
+                assert_eq!(m.effective_autonomy_for(Some(proj)), dev);
+                assert_eq!(
+                    m.effective_autonomy_for(Some(r"C:\work\cached-proj\src")),
+                    dev
+                );
+                assert_eq!(m.effective_autonomy_for(None), on);
+                assert_eq!(m.settings(), on);
+                assert_eq!(m.autonomy_overrides().unwrap().len(), 1);
+            }
+            assert_eq!(
+                m.autonomy_db_loads(),
+                loads_after_warm,
+                "repeated reads must hit cache"
+            );
+
+            // Local mutation through Memory invalidates immediately.
+            let strict = AutonomySettings::default();
+            m.set_autonomy(&Scope::Project(proj.into()), strict, "test", 3)
+                .unwrap();
+            assert_eq!(m.effective_autonomy_for(Some(proj)), strict);
+            assert!(m.autonomy_db_loads() > loads_after_warm);
+
+            // External connection mutation invalidates via PRAGMA data_version.
+            let other = Memory::open(&db).unwrap();
+            other.autonomy_emergency_stop(4).unwrap();
+            assert_eq!(m.settings().enabled, false);
+            assert_eq!(
+                m.effective_autonomy_for(Some(proj)),
+                AutonomySettings::default()
+            );
+            assert!(m.autonomy_overrides().unwrap().is_empty());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn flush_reuses_learnings_when_modified_files_unchanged_and_rebuilds_when_new_file_touched() {
+        let m = Memory::open_in_memory().unwrap();
+        let make = |sid: &str, kind: Kind, ts: u64, tool: Option<&str>, detail: Option<&str>| {
+            let mut e = AgentEvent::new(Agent::Claude, sid, ts, kind);
+            e.project = Some("C:/w/PerfProj".into());
+            e.tool = tool.map(str::to_owned);
+            e.detail = detail.map(str::to_owned);
+            e
+        };
+        m.observe(&make(
+            "s1",
+            Kind::ToolStart,
+            10,
+            Some("Edit"),
+            Some("src/core.rs"),
+        ));
+        m.observe(&make("s1", Kind::TurnEnd, 20, None, None));
+        m.observe(&make("s1", Kind::TurnEnd, 30, None, None));
+        let p = m.project("C:/w/PerfProj").unwrap();
+        assert!(
+            p.summary
+                .starts_with("1 sessions recorded, 2 turns; agents: claude"),
+            "{}",
+            p.summary
+        );
+        assert!(p.learnings.is_empty());
+
+        m.observe(&make(
+            "s2",
+            Kind::ToolStart,
+            40,
+            Some("Edit"),
+            Some("src/core.rs"),
+        ));
+        m.observe(&make("s2", Kind::TurnEnd, 50, None, None));
+        let p = m.project("C:/w/PerfProj").unwrap();
+        assert!(
+            p.summary
+                .starts_with("2 sessions recorded, 3 turns; agents: claude"),
+            "{}",
+            p.summary
+        );
+        assert_eq!(
+            p.learnings,
+            vec!["src/core.rs was modified in 2 different sessions".to_owned()]
+        );
     }
 }

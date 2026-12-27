@@ -746,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn agy_watcher_history_fails_closed_on_session_lookup_error() {
+    fn agy_watcher_history_stays_closed_while_a_wal_writer_is_active() {
         let root = std::env::temp_dir().join(format!("agy-lookup-{}", uuid::Uuid::new_v4()));
         let path = root.join("closed/.system_generated/logs/transcript.jsonl");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -757,7 +757,8 @@ mod tests {
         let memory = crate::persistence::Memory::open(&db).unwrap();
         memory.observe(&AgentEvent::new(crate::model::Agent::Agy, "agy:closed", now - 10_000, Kind::SessionEnd));
         let lock = rusqlite::Connection::open(&db).unwrap();
-        lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        // WAL permits this reader to see the closed session while another connection holds a writer reservation.
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
         let seen = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
         let copy = seen.clone();
         let w = AgyWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)),
@@ -767,6 +768,28 @@ mod tests {
         w.follow_once();
         assert!(seen.lock().unwrap().is_empty(), "unavailable session state must not resurrect history");
         assert_eq!(memory.session("agy:closed").unwrap().status, "closed");
+    }
+
+    #[test]
+    fn agy_watcher_history_fails_closed_when_session_lookup_errors() {
+        let root = std::env::temp_dir().join(format!("agy-lookup-error-{}", uuid::Uuid::new_v4()));
+        let path = root.join("closed/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = now_ms();
+        let ts = crate::assistant::fmt_utc(now - 60_000).replace(' ', "T");
+        std::fs::write(&path, format!("{}\n", serde_json::json!({"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":ts,"content":"synthetic"}))).unwrap();
+        let db = root.join("memory.db");
+        let memory = crate::persistence::Memory::open(&db).unwrap();
+        memory.observe(&AgentEvent::new(crate::model::Agent::Agy, "agy:closed", now - 10_000, Kind::SessionEnd));
+        // An unreadable session table makes the lookup genuinely fail, independent of journal-mode locking semantics.
+        rusqlite::Connection::open(&db).unwrap().execute_batch("DROP TABLE session_records").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let copy = seen.clone();
+        let w = AgyWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)),
+            Arc::new(AtomicBool::new(true)), vec![root]);
+        w.replay_recent_history(&memory);
+        w.follow_once();
+        assert!(seen.lock().unwrap().is_empty(), "an unavailable session lookup must not resurrect history");
     }
 
     #[test]
