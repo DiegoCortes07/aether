@@ -1039,3 +1039,24 @@ fn the_fades_of_the_rail_stay_in_order_under_every_theme() {
         }
     }
 }
+
+#[test]
+fn mission_stage_progress_keeps_its_count_and_distinct_track_in_default_and_light_themes() {
+    let tree = tree(&[row("mission", 0, "claude", "aether", "working", 0)], &HashSet::new());
+    let stage = Stage { reached: 3, all: 5, recovered: false };
+    let original = theme::active_theme();
+    for palette in ["constelación", "alba"] {
+        assert!(theme::preview_theme(palette), "{palette} exists");
+        let list = brief(&tree, None, &[("mission".into(), stage)], 48, false);
+        let rows: Vec<_> = list.marks.iter().filter(|mark| mark.line == Some(line_id(&tree, "mission"))).collect();
+        assert_eq!(rows.len(), 2, "the stage remains within the existing two-row card in {palette}");
+        let label = text(rows[1]);
+        assert!(label.contains("3/5"), "the real projected stage count is named in {palette}: {label}");
+        assert!(label.contains('━'), "progress still has a visual track in {palette}: {label}");
+        assert!(rows[1].width() <= 48, "no overflow in {palette}: {label}");
+        let count = rows[1].spans.iter().find(|span| span.content.contains("3/5")).unwrap();
+        assert_eq!(count.style.fg, Some(theme::NEUTRAL), "count remains legible on its tinted chip in {palette}");
+        assert_eq!(count.style.bg, Some(theme::tint(theme::CYAN)), "the count uses the semantic progress tint in {palette}");
+    }
+    assert!(theme::preview_theme(original));
+}

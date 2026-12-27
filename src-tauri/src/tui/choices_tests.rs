@@ -93,6 +93,17 @@ fn moving_in_the_theme_selector_previews_the_row_and_esc_goes_back_to_the_theme_
     let moved = bare_terminal([command("theme"), vec![press(KeyCode::Down), press(KeyCode::Down)]].concat());
     assert!(light(&moved), "the cursor on «claro» paints the screen in it");
     assert!(screen(&moved).contains("│ ❯ claro"), "{}", screen(&moved));
+    // Previewing one theme must not recolour the samples of the other themes.
+    for name in ["constelación", "alto-contraste", "claro", "nácar", "duna", "manglar", "prisma"] {
+        let tones = theme::palette_tones(name).unwrap();
+        let row = moved.backend().buffer().content.chunks(120).find(|row| {
+            row.iter().map(|cell| cell.symbol()).collect::<String>().contains(&format!(" {name} "))
+        }).unwrap_or_else(|| panic!("missing palette: {name}"));
+        assert!(row.windows(11).any(|sample| {
+            sample[0].bg == tones.sky[0] && sample[6].bg == tones.sky[5]
+                && sample[7].bg == tones.accent && sample[10].bg == tones.accent2
+        }), "missing original gradient and accents for {name}");
+    }
     let cancelled = bare_terminal([command("theme"), vec![press(KeyCode::Char('j')), press(KeyCode::Char('j')), esc()]].concat());
     assert!(!light(&cancelled), "Esc puts the theme in use back");
     assert_eq!(theme::active_theme(), "constelación");

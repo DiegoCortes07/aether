@@ -696,23 +696,17 @@ pub(super) fn render(frame: &mut Frame, inbox: &Inbox, entries: &[Entry], screen
     let pending = entries.iter().filter(|e| e.done.is_none()).count();
     let head = Rect::new(g.sheet.x + 3, g.sheet.y + 2, g.sheet.width.saturating_sub(6), 1);
     let count = match pending {
-        0 => Span::styled("nada te espera", Style::new().fg(theme::MUTED)),
-        1 => Span::styled("1 te espera", Style::new().fg(theme::AMBER)),
-        n => Span::styled(format!("{n} te esperan"), Style::new().fg(theme::AMBER)),
+        0 => theme::pill("nada te espera", theme::NEUTRAL),
+        1 => theme::pill("1 te espera", theme::AMBER),
+        n => theme::pill(format!("{n} te esperan"), theme::AMBER),
     };
-    frame.render_widget(Paragraph::new(Line::from(vec![Span::styled("Bandeja", Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD)), Span::raw("  "), count])), head);
+    frame.render_widget(Paragraph::new(Line::from(vec![theme::badge("Bandeja", theme::FOCUS), count])), head);
     let undo = inbox.sheet.as_ref().is_some_and(|s| !s.undo.is_empty());
     if pending == 0 {
         render_empty(frame.buffer_mut(), Rect::new(g.list.x, g.list.y, g.preview.right().saturating_sub(g.list.x), g.list.height.max(g.preview.bottom().saturating_sub(g.list.y))));
     } else {
         let selected = inbox.selected(entries);
         render_list(frame.buffer_mut(), g.list, entries, selected, now);
-        if g.preview.x > g.list.right() {
-            let x = g.list.right() + 2;
-            for y in g.list.y..g.list.bottom().saturating_sub(1) {
-                frame.buffer_mut()[(x, y)].set_symbol("│").set_fg(theme::FAINT);
-            }
-        }
         if let Some(entry) = selected.and_then(|at| entries.get(at)) {
             render_preview(frame.buffer_mut(), g.preview, entry, screen, now);
         }
@@ -722,8 +716,8 @@ pub(super) fn render(frame: &mut Frame, inbox: &Inbox, entries: &[Entry], screen
         if i > 0 {
             spans.push(Span::raw("    "));
         }
-        spans.push(Span::styled(key, Style::new().fg(theme::NEUTRAL)));
-        spans.push(Span::styled(format!(" {word}"), Style::new().fg(theme::FAINT)));
+        spans.push(Span::styled(key, Style::new().fg(theme::CYAN).bg(theme::PILL_BG).add_modifier(Modifier::BOLD)));
+        spans.push(Span::styled(format!(" {word}"), Style::new().fg(theme::NEUTRAL)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), g.hints);
 }
@@ -767,11 +761,12 @@ fn render_list(buf: &mut Buffer, list: Rect, entries: &[Entry], selected: Option
         let (mark, colour) = entry.item.need.mark();
         let (icon, name, brand) = who(&entry.item);
         if selected == Some(i) {
-            buf.set_style(Rect::new(list.x, y, list.width, 2).intersection(list), Style::new().bg(theme::SELECTED_BG));
+            let selected_bg = theme::mix(theme::CANVAS, colour, 0.14);
+            buf.set_style(Rect::new(list.x, y, list.width, 2).intersection(list), Style::new().bg(selected_bg));
             put(buf, list.x, y, right, &[Span::styled("❯", Style::new().fg(if entry.done.is_some() { theme::FAINT } else { colour }).add_modifier(Modifier::BOLD))]);
         }
         if let Some(said) = &entry.done {
-            let faint = Style::new().fg(theme::FAINT);
+            let faint = Style::new().fg(theme::NEUTRAL);
             put(buf, list.x + 2, y, right, &[Span::styled("✓", faint)]);
             put(buf, list.x + 4, y, right, &[Span::styled(format!("{icon} {name}"), faint)]);
             put(buf, list.x + 4, y + 1, right, &[Span::styled(said.clone(), faint)]);
@@ -814,7 +809,17 @@ fn render_preview(buf: &mut Buffer, area: Rect, entry: &Entry, screen: Option<&[
     let right = area.right();
     let (icon, name, brand) = who(item);
     let (_, colour) = item.need.mark();
-    let muted = Style::new().fg(theme::MUTED);
+    // The preview is the selected item's confirmation card: its own quiet semantic wash, with all text
+    // still drawn from the palette tokens so light themes can recolour the whole card coherently.
+    let card = theme::mix(theme::CANVAS, colour, 0.14);
+    buf.set_style(area, Style::new().bg(card));
+    // The gutter is already reserved in both the stacked and the side-by-side layout.
+    if area.x >= buf.area.x + 2 {
+        for y in area.y..area.bottom() {
+            put(buf, area.x - 2, y, area.x, &[Span::styled("▌ ", Style::new().fg(colour).bg(card))]);
+        }
+    }
+    let muted = Style::new().fg(theme::NEUTRAL);
     let mut y = area.y;
     let when = age(item, now).map(|age| format!(" · hace {age}")).unwrap_or_default();
     match (&item.agent, &item.need) {

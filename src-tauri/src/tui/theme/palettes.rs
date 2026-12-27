@@ -1,5 +1,5 @@
-//! The palettes `/theme` offers, as data. The first three are the terminal's own; the other eight are the ones of the
-//! visual prototype of 2026-12, and any of them dresses any interface.
+//! The palettes `/theme` offers: the three original themes, eight from the visual prototype, then four new gradients.
+//! Any palette can dress any interface.
 //!
 //! A palette is two tables. `colours` has one colour for each entry of `theme::SOURCE`, which is how everything the
 //! screen draws with the theme's constants is repainted. `tones` is what the scenes of the designs (`tui::scene`: the
@@ -49,9 +49,6 @@ pub(in crate::tui) struct Tones {
 /// The brand colours of the agents (`identity`), in the order of `Tones::agents`: Claude, Codex, Gentle Shell,
 /// Antigravity, OpenCode, DeepSeek.
 pub(super) const BRANDS: [Color; 6] = [rgb(244, 140, 95), rgb(66, 214, 166), rgb(255, 46, 136), rgb(187, 150, 255), rgb(122, 166, 255), rgb(77, 107, 254)];
-
-/// The theme with a light background.
-pub(super) const LIGHT: &str = "claro";
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb(r, g, b)
@@ -105,7 +102,7 @@ const fn written(name: &'static str, light: bool, colours: [Color; 35], ramps: R
         ok: colours[5], warn: colours[6], err: colours[7],
         planet: hexes(ramps.planet), ring: hexes(ramps.ring), sky, agents,
     };
-    Palette { name, colours, tones, dresses_agents: false }
+    Palette { name, colours, tones, dresses_agents: light }
 }
 
 /// A palette of the prototype. `ink` is, in its order: sunk, bg, plate, user, line, faint, mute, soft, text, accent,
@@ -144,7 +141,7 @@ const LIGHT_AGENTS: [u32; 6] = [0xa8431a, 0x00694a, 0xb01259, 0x6338b8, 0x1b56b0
 const NIGHT_AGENTS: [u32; 6] = [0xffb998, 0x86f2cc, 0xffaed0, 0xdccdff, 0xb4d4ff, 0xc8d0ff];
 
 /// The palettes, the default first. Contrast is pinned for each by `theme/tests.rs`.
-pub(super) static PALETTES: [Palette; 11] = [
+pub(super) static PALETTES: [Palette; 15] = [
     written("constelación", false, SOURCE,
         Ramps { planet: [0x2a2058, 0x5a45a0, 0x9078d8, 0xcdb4ff, 0xf0dcd8], ring: [0x965a8c, 0xffafe1], sky: [0x0b0d12, 0x1f1b40, 0x4a3a8c, 0x9a6cc8, 0xffafe1, 0xfff0e6] },
         BRANDS),
@@ -162,7 +159,7 @@ pub(super) static PALETTES: [Palette; 11] = [
         Ramps { planet: [0x2a2058, 0x5a45a0, 0x9078d8, 0xcdb4ff, 0xf0dcd8], ring: [0x965a8c, 0xffafe1], sky: [0x000000, 0x1a1040, 0x4a30a0, 0xa070f0, 0xffafe1, 0xffffff] },
         BRANDS),
     // A light background: near-white canvas and bars, dark text, deep accents.
-    written(LIGHT, true,
+    written("claro", true,
         [
             rgb(250, 250, 252), rgb(242, 243, 248), rgb(176, 180, 198), rgb(88, 40, 180), rgb(0, 76, 116), rgb(0, 88, 58), rgb(112, 60, 0), rgb(160, 16, 34),
             rgb(84, 40, 172), rgb(18, 20, 32), rgb(84, 90, 110), rgb(204, 208, 220), rgb(230, 235, 250), rgb(221, 228, 247), rgb(232, 235, 244), rgb(225, 228, 236),
@@ -173,7 +170,7 @@ pub(super) static PALETTES: [Palette; 11] = [
             rgb(116, 80, 0),
         ],
         Ramps { planet: [0x3c3060, 0x7a68a8, 0xb0a4d8, 0xd8d0f0, 0xffffff], ring: [0xb89ad8, 0xc83c8c], sky: [0xfafafc, 0xe0e2fa, 0xbcb4f2, 0xa184e0, 0xc84a9c, 0x5828b4] },
-        // The deep ones `identity_ink` writes with on this theme.
+        // Use the deep brand inks on every surface, including badges and the roster.
         [rgb(168, 66, 20), rgb(0, 104, 76), rgb(186, 16, 92), rgb(88, 40, 180), rgb(30, 86, 190), rgb(52, 78, 214)]),
     // Aubergine, lavender to act and the ring's pink as a second voice.
     dressed("nebulosa", false,
@@ -215,4 +212,24 @@ pub(super) static PALETTES: [Palette; 11] = [
         [0xecdfe7, 0xf7eff3, 0xfffafc, 0xedd2e3, 0xd9bfce, 0xb08aa0, 0x6d4e62, 0x4c3344, 0x210f1c, 0x902267, 0xb9431f, 0x14603f, 0x824300, 0xa81a34],
         Ramps { planet: [0x6b2c5e, 0xb0527f, 0xe88a90, 0xfbbf9f, 0xfff0dc], ring: [0xd98ab2, 0x9c2670], sky: [0xf7eff3, 0xfbdde0, 0xfcc1b8, 0xf79a9a, 0xd9638f, 0x9c2670] },
         LIGHT_AGENTS),
+    // Sea glass, deep teal and a berry note, with a tide of mint through the sky.
+    dressed("nácar", true,
+        [0xd9e7e2, 0xf0f7f4, 0xfcfffd, 0xdcece7, 0xb5cbc4, 0x86a99f, 0x3e5953, 0x30423e, 0x102423, 0x004e4a, 0x92234e, 0x155d40, 0x784316, 0x942d3d],
+        Ramps { planet: [0x17413d, 0x27766d, 0x57aa98, 0x9ed7c6, 0xf4fff9], ring: [0x9c6a8f, 0xb83f72], sky: [0xf0f7f4, 0xd9eee7, 0xa9d9cf, 0x66bdb1, 0x398f8a, 0xa3315c] },
+        LIGHT_AGENTS),
+    // Sun-warmed ivory, indigo shade and a rust-coloured horizon.
+    dressed("duna", true,
+        [0xe9dfc9, 0xf6f0e2, 0xfff9ec, 0xebe2d8, 0xc9bda4, 0x9f9279, 0x574d40, 0x453c32, 0x28231f, 0x303d92, 0x8d381d, 0x20583d, 0x794113, 0x932c3d],
+        Ramps { planet: [0x3c315c, 0x62508d, 0x9480ba, 0xd5b99b, 0xfff2d5], ring: [0xb56d44, 0xe7a26d], sky: [0xf6f0e2, 0xf0ddba, 0xe7bf8e, 0xc9794d, 0x6d5da1, 0x35469b] },
+        LIGHT_AGENTS),
+    // Mangrove shade with nectarine light and a cool mint tide.
+    dressed("manglar", false,
+        [0x04110e, 0x091b16, 0x10271f, 0x18382b, 0x244336, 0x4d7864, 0x91b49f, 0xc4ddcb, 0xf0f8ef, 0xffad74, 0x8ce1bd, 0x79d2a0, 0xe8bd72, 0xff8588],
+        Ramps { planet: [0x06251c, 0x14523d, 0x318b61, 0x83c996, 0xe5f5d2], ring: [0x5d9c81, 0x99e0c3], sky: [0x091b16, 0x10362a, 0x17664d, 0x3d9870, 0xffad74, 0xf2ffe9] },
+        NIGHT_AGENTS),
+    // Plum velvet, coral sparks and an ice-blue edge to the night.
+    dressed("prisma", false,
+        [0x0e0915, 0x180f20, 0x25152e, 0x35203f, 0x49304f, 0x795f83, 0xb5a0bd, 0xd9c9df, 0xfbf2ff, 0xff8c85, 0x9bdcf5, 0x8dd9b8, 0xffb46c, 0xff858e],
+        Ramps { planet: [0x1c102c, 0x542c63, 0x934e8c, 0xd583a8, 0xf5d8e7], ring: [0x8e5980, 0x9bdcf5], sky: [0x180f20, 0x382044, 0x67345f, 0xa34e72, 0xff8c85, 0xc4e9ff] },
+        NIGHT_AGENTS),
 ];

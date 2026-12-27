@@ -112,6 +112,32 @@ fn render_draws_the_tabs_the_pane_with_the_child_screen_its_cursor_and_the_statu
     assert_eq!(host.count("resize"), 2, "an unchanged size is not sent again");
 }
 
+#[test]
+fn agent_terminal_tabs_and_frame_keep_identity_and_focus_visible_in_light_theme() {
+    assert!(crate::tui::theme::preview_theme("claro"));
+    let mut first = session("t1", crate::terminal::console::PROGRAM_SHELL, true);
+    first.agents.push(crate::terminal::console::AgentRun {
+        run_id: None,
+        agent: "codex".into(),
+        cwd: "C:\\fixture".into(),
+        started_ms: 1,
+        ended_ms: None,
+        session_id: Some("different-feed-id".into()),
+    });
+    let sessions = vec![first, session("t2", "codex", true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", b"$ hola")]);
+    let mut view = attached(&host, "t1", &sessions);
+    let (rows, _) = drawn(&mut view, &sessions, 60, 12);
+    assert!(rows[0].contains("▶ 1:shell"), "focused tab has a non-colour marker: {}", rows[0]);
+    assert!(rows[0].contains("2:codex"), "other tabs remain visible: {}", rows[0]);
+    let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+    terminal.draw(|frame| view.render(frame, Rect::new(0, 0, 60, 12), &sessions)).unwrap();
+    let buf = terminal.backend().buffer();
+    assert_eq!(buf[(0, 1)].fg, crate::tui::theme::agent_tone("codex"), "agent colour frames the terminal in the light palette");
+    assert_eq!(buf[(3, 0)].bg, crate::tui::theme::agent_tone("codex"), "the active tab uses its agent hue");
+    assert!(crate::tui::theme::preview_theme("constelación"));
+}
+
 fn ctrl_b() -> KeyEvent {
     press(KeyCode::Char('b'), KeyModifiers::CONTROL)
 }

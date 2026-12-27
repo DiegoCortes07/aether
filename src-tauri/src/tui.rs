@@ -4366,7 +4366,9 @@ fn render_key_hints(frame: &mut Frame, area: Rect, panel: Option<&Panel>, bar: &
     } else { Vec::new() };
     let used: usize = hints.iter().map(Span::width).sum();
     hints.extend(keybar::spans(bar, usize::from(area.width).saturating_sub(used)));
-    frame.render_widget(Paragraph::new(Line::from(hints)), area);
+    if hints.is_empty() { return; }
+    // One calm, continuous strip across Riel and all three designs; the keycaps remain individually tinted by `theme::key`.
+    frame.render_widget(Paragraph::new(Line::from(hints)).style(Style::new().fg(theme::MUTED).bg(theme::SURFACE)), area);
 }
 
 /// The list of agents of `p.radar` without its box and, under its rows, the live run in course (S13) and what one needs

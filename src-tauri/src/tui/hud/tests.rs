@@ -39,6 +39,20 @@ fn a_live_process_keeps_a_compact_indicator_on_narrow_hud_rows() {
 }
 
 #[test]
+fn the_hud_emphasizes_counts_without_changing_their_words_or_width() {
+    let stats = Stats { sessions: 6, working: 2, ..Stats::default() };
+    let line = status_bar_with_edits(None, stats, None, &Chat::default(), false, None, 120);
+    assert!(text(&line).contains("6 sesiones · 2 trabajando"), "{:?}", text(&line));
+    let sessions = line.spans.iter().find(|span| span.content == "6 sesiones").unwrap();
+    let working = line.spans.iter().find(|span| span.content == " 2 ").unwrap();
+    assert_eq!(sessions.style, Style::new().fg(theme::NEUTRAL).add_modifier(Modifier::BOLD));
+    assert_eq!(working.style, theme::pill("2", theme::EMERALD).style);
+    for name in theme::theme_names() {
+        assert!(theme::contrast_under(name, working.style.fg.unwrap(), working.style.bg.unwrap()) >= 4.5, "{name}");
+    }
+}
+
+#[test]
 fn the_model_carries_the_quota_panel_data_and_changes_only_when_what_it_shows_changes() {
     let a = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, Some(125 * MIN)), window("Weekly", Some(10_080), 12.0, None)])];
     let same_text = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.2, Some(125 * MIN + 1)), window("Weekly", Some(10_080), 12.0, None)])];
@@ -157,12 +171,12 @@ fn a_bar_with_nothing_wrong_is_the_brand_one_sentence_and_en_linea() {
     assert_eq!(words(&line), format!("✦ AETHER │ 6 sesiones · 3 trabajando ● en línea {VERSION}"));
     assert_eq!(line.width(), 120, "the reading and the version end at the right edge");
     assert!(text(&line).ends_with(&format!("● en línea  {VERSION} ")), "{:?}", text(&line));
-    // No service is named while it is well, and nothing is a chip or a pill.
+    // No service is named while it is well; the working count is the only pill.
     assert!(!text(&line).contains("Observador") && !text(&line).contains("Engram") && !text(&line).contains("7437"), "{:?}", text(&line));
-    assert!(line.spans.iter().all(|s| s.style.bg.is_none()), "{line:?}");
-    // The only accent on the row is the emerald dot.
+    assert_eq!(line.spans.iter().filter(|s| s.style.bg.is_some()).collect::<Vec<_>>(), [&theme::pill("3", theme::EMERALD)]);
+    // The active count echoes the connection dot.
     let accents: Vec<&str> = line.spans.iter().filter(|s| s.style.fg.is_some_and(|fg| ACCENTS.contains(&fg))).map(|s| s.content.as_ref()).collect();
-    assert_eq!(accents, ["●"]);
+    assert_eq!(accents, [" 3 ", "●"]);
     assert_eq!(line.spans.iter().find(|s| s.content == "●").unwrap().style.fg, Some(theme::EMERALD));
     let style = |part: &str| line.spans.iter().find(|s| s.content.contains(part)).unwrap_or_else(|| panic!("{part}")).style.fg;
     assert_eq!([style("6 sesiones"), style("trabajando"), style("en línea"), style(VERSION)], [Some(theme::NEUTRAL), Some(theme::MUTED), Some(theme::MUTED), Some(theme::MUTED)]);
@@ -189,9 +203,9 @@ fn what_needs_the_user_is_one_amber_pill_and_it_is_absent_at_zero() {
     let one = bar(Some(&well()), Stats { sessions: 2, working: 0, alerts: 1, unread: 0 }, None, 200);
     assert!(text(&one).contains("2 sesiones   1 aviso "), "{:?}", text(&one));
     assert!(!text(&bar(Some(&well()), Stats { sessions: 2, working: 1, alerts: 0, unread: 0 }, None, 200)).contains("aviso"));
-    // The pill is the only thing on the row with a background, and the only amber.
+    // The active count precedes the amber alert count.
     let tinted: Vec<&str> = line.spans.iter().filter(|s| s.style.bg.is_some()).map(|s| s.content.as_ref()).collect();
-    assert_eq!(tinted, [" 2 avisos "]);
+    assert_eq!(tinted, [" 3 ", " 2 avisos "]);
 }
 
 #[test]

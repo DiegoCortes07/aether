@@ -2,10 +2,10 @@
 //! row of titles, a row of dashes (`:---`, `---:`, `:---:` align their column) and the rows after it. `rows` draws it:
 //!
 //! ```text
-//! Archivo     Cambio     Riesgo          Archivo  theme.rs
-//! ────────    ────────   ──────          Cambio   +1 color
-//! theme.rs    +1 color   bajo            ───────────────
-//! chat.rs     3 ramas    medio           Archivo  chat.rs
+//! Archivo  │ Cambio  │ Riesgo            Archivo  theme.rs
+//! ─────────┼─────────┼───────            Cambio   +1 color
+//! theme.rs │ +1 color│ bajo              ───────────────
+//! chat.rs  │ 3 ramas │ medio             Archivo  chat.rs
 //! ```
 //!
 //! In columns when they fit in the width, measured in cells of what is drawn (`**bold**` and `` `code` `` lose their
@@ -30,8 +30,11 @@ pub(super) struct Table {
     rows: Vec<Vec<String>>,
 }
 
-/// Blank cells between two columns.
+/// One rule and a cell of breathing room on each side. Wrapped continuations have a lighter joint.
 const GAP: usize = 3;
+const DIVIDE: &str = " │ ";
+const CONTINUE: &str = " ┊ ";
+const CROSS: &str = "─┼─";
 /// Fewest cells a value of a record needs beside its title; with less it goes under it.
 const VALUE_MIN: usize = 12;
 /// Cells of the line between two records.
@@ -68,7 +71,8 @@ fn split(line: &str) -> Vec<String> {
 /// The alignment a cell of the second line gives its column; none when the line is not the one under the titles.
 fn dashes(cell: &str) -> Option<Align> {
     let (left, right) = (cell.starts_with(':'), cell.ends_with(':'));
-    let line = cell.trim_matches(':');
+    let line = cell.strip_prefix(':').unwrap_or(cell);
+    let line = line.strip_suffix(':').unwrap_or(line);
     if line.is_empty() || !line.chars().all(|c| c == '-') { return None; }
     Some(match (left, right) { (true, true) => Align::Centre, (false, true) => Align::Right, _ => Align::Left })
 }
@@ -105,12 +109,78 @@ fn width(spans: &[Span]) -> usize {
     spans.iter().map(Span::width).sum()
 }
 
+/// Only joints we drew, not literal bars in prose, shell pipelines or an example in a code block.
+fn joint(span: &Span) -> bool {
+    span.style.fg == Some(theme::FAINT) && matches!(span.content.as_ref(), DIVIDE | CONTINUE | CROSS | " │" | " ┊")
+}
+
+/// A complete grid row is one Markdown line, even when it wrapped on screen. A drag that cuts
+/// through a value falls back to the normal cell selection; never copy a hidden or unselected value.
+/// `to` is inclusive and applies to the last selected line only. Look one line ahead for an
+/// unselected continuation: even a full-width drag over half a record is a partial selection.
+pub(in crate::tui) fn copy_grid_row(lines: &[Line], selected: usize, from: u16, to: u16, width: u16) -> Option<(String, usize)> {
+    let first = lines.first()?;
+    let divider = first.spans.iter().find(|s| joint(s))?;
+    if divider.content.contains('┊') { return None; }
+    let rule = divider.content == CROSS;
+    let mut columns = Vec::<String>::new();
+    let mut used = 0;
+    for (at, line) in lines.iter().enumerate() {
+        if at != 0 && (rule || !line.spans.iter().any(|s| joint(s) && s.content.contains('┊'))) { break; }
+        if at >= selected { return None; }
+        let left = line.spans.iter().take_while(|s| s.content.trim().is_empty()).map(Span::width).sum::<usize>();
+        let right = if at + 1 == selected { usize::from(to) + 1 } else { usize::from(width) };
+        if (at == 0 && usize::from(from) > left) || right < line.width() { return None; }
+        let mut count = 0;
+        for (i, spans) in line.spans.split(joint).enumerate() {
+            if at == 0 { columns.push(String::new()); }
+            let column = columns.get_mut(i)?;
+            count += 1;
+            if rule {
+                let bar = spans.iter().find(|s| s.content.starts_with('─'))?;
+                column.push_str(if bar.style.fg == Some(theme::CALM) { ":---:" }
+                    else if bar.style.add_modifier.contains(Modifier::BOLD) { "---:" } else { "---" });
+                continue;
+            }
+            let mut cell = String::new();
+            for span in spans {
+                let mark = match span.style.fg {
+                    Some(super::INLINE_CODE) => "`",
+                    Some(STRONG) => "**",
+                    _ => "",
+                };
+                cell.push_str(mark);
+                cell.push_str(&span.content.replace('|', "\\|"));
+                cell.push_str(mark);
+            }
+            let mut part = cell.trim();
+            if part.is_empty() { continue; }
+            if !column.is_empty() {
+                // A code or bold span crossing the break gets one pair of delimiters, not two.
+                for mark in ["`", "**"] {
+                    if column.ends_with(mark) && part.starts_with(mark) {
+                        column.truncate(column.len() - mark.len());
+                        part = &part[mark.len()..];
+                        break;
+                    }
+                }
+                if !spans.iter().any(|s| s.content.is_empty()) { column.push(' '); }
+            }
+            column.push_str(part);
+        }
+        if count != columns.len() { return None; }
+        used += 1;
+    }
+    Some((format!("| {} |", columns.join(" | ")), used))
+}
+
 /// The spans of a cell in rows of `room` cells, broken as every other text of the chat (`last::wrap`): the blank at a
 /// break is on neither row, and only a word wider than the column is cut.
 fn wrapped(spans: &[Span], room: usize) -> Vec<Vec<Span<'static>>> {
     let words: String = spans.iter().map(|span| span.content.as_ref()).collect();
-    let mut inks = spans.iter().flat_map(|span| span.content.chars().map(|c| (c, span.style)));
-    last::wrap(&words, room).iter().map(|row| {
+    let mut inks = spans.iter().flat_map(|span| span.content.chars().map(|c| (c, span.style))).peekable();
+    last::wrap(&words, room).iter().enumerate().map(|(i, row)| {
+        let inside_word = i > 0 && inks.peek().is_some_and(|(c, _)| *c != ' ');
         let mut out: Vec<Span<'static>> = Vec::new();
         for c in row.chars() {
             // What the wrap left out (the blank of a break) is passed over.
@@ -120,6 +190,9 @@ fn wrapped(spans: &[Span], room: usize) -> Vec<Vec<Span<'static>>> {
                 None => out.push(Span::styled(c.to_string(), style)),
             }
         }
+        // A zero-cell boundary in the logical transcript tells copy not to insert a space.
+        // No invisible characters reach the terminal or clipboard.
+        if inside_word { out.insert(0, Span::raw("")); }
         out
     }).collect()
 }
@@ -127,7 +200,7 @@ fn wrapped(spans: &[Span], room: usize) -> Vec<Vec<Span<'static>>> {
 impl Table {
     /// The table in `room` cells after the lead of `paper`.
     pub(super) fn rows(&self, room: usize, paper: Paper) -> Vec<Line<'static>> {
-        let title = paper.base().fg(LAVENDER).add_modifier(Modifier::BOLD);
+        let title = paper.base().fg(LAVENDER).bg(theme::PILL_BG).add_modifier(Modifier::BOLD);
         if let Some(rows) = self.agent_rows(room, paper) { return rows; }
         let titles: Vec<Vec<Span>> = self.titles.iter().map(|cell| drawn(cell, title)).collect();
         let body: Vec<Vec<Vec<Span>>> = self.rows.iter().map(|row| row.iter().map(|cell| drawn(cell, paper.base())).collect()).collect();
@@ -146,34 +219,43 @@ impl Table {
                 remaining -= *w;
             }
         }
-        let line = |cells: Vec<Vec<Span<'static>>>| {
+        let line = |cells: Vec<Vec<Span<'static>>>, joint: &'static str, base: Style| {
             let mut spans = paper.lead();
-            let mut blank = 0;
+            let last = cells.len() - 1;
             for (n, cell) in cells.into_iter().enumerate() {
-                let free = widths[n] - width(&cell);
+                if n > 0 { spans.push(Span::styled(joint, base.fg(theme::FAINT))); }
+                let free = widths[n].saturating_sub(width(&cell));
                 let before = match self.align[n] { Align::Left => 0, Align::Centre => free / 2, Align::Right => free };
-                // Blanks are drawn with what follows them, so no row ends in them.
-                if !cell.is_empty() {
-                    if blank + before > 0 { spans.push(Span::styled(" ".repeat(blank + before), paper.base())); }
-                    spans.extend(cell);
-                    blank = free - before + GAP;
-                } else {
-                    blank += widths[n] + GAP;
+                if before > 0 && (n != last || !cell.is_empty()) {
+                    spans.push(Span::styled(" ".repeat(before), base));
                 }
+                spans.extend(cell);
+                if n != last && free > before { spans.push(Span::styled(" ".repeat(free - before), base)); }
+            }
+            if let Some(span) = spans.last_mut().filter(|s| s.style.fg == Some(theme::FAINT) && s.content == joint) {
+                span.content = joint.trim_end().into();
             }
             Line::from(spans)
         };
         // Wrap rendered spans, not raw Markdown: a break must not cut a delimiter or lose a style.
-        let row = |cells: Vec<Vec<Span<'static>>>| {
-            if !compact { return vec![line(cells)]; }
+        let row = |cells: Vec<Vec<Span<'static>>>, base: Style| {
+            if !compact { return vec![line(cells, DIVIDE, base)]; }
             let mut columns: Vec<_> = cells.into_iter().zip(&widths).map(|(spans, &w)| wrapped(&spans, w).into_iter()).collect();
             let height = columns.iter().map(|column| column.len()).max().unwrap_or(0).max(1);
-            (0..height).map(|_| line(columns.iter_mut().map(|column| column.next().unwrap_or_default()).collect())).collect()
+            (0..height).map(|i| {
+                let cells = columns.iter_mut().map(|column| column.next().unwrap_or_default()).collect();
+                line(cells, if i == 0 { DIVIDE } else { CONTINUE }, base)
+            }).collect()
         };
-        let rule = widths.iter().map(|w| vec![Span::styled("─".repeat(*w), paper.base().fg(theme::FAINT))]).collect();
-        let mut out = row(titles);
-        out.push(line(rule));
-        out.extend(body.into_iter().flat_map(row));
+        let rule = widths.iter().zip(&self.align).map(|(w, align)| {
+            let mut style = paper.base().fg(theme::FAINT);
+            if *align != Align::Left { style = style.add_modifier(Modifier::BOLD); }
+            if *align == Align::Centre { style = style.fg(theme::CALM); }
+            vec![Span::styled("─".repeat(*w), style)]
+        }).collect();
+        let mut out = row(titles, title);
+        out.push(line(rule, CROSS, paper.base()));
+        out.extend(body.into_iter().flat_map(|cells| row(cells, paper.base())));
         out
     }
 
@@ -318,9 +400,9 @@ mod tests {
         ]).unwrap();
         let rows = table.rows(32, Paper::flush(theme::CANVAS));
         let text: Vec<String> = rows.iter().map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect()).collect();
-        assert_eq!(text[0], "Archivo   Descripción");
-        assert!(text[2].starts_with("src       una explicación"));
-        assert!(text.last().unwrap().starts_with("docs      breve"));
+        assert_eq!(text[0], "Archivo │ Descripción");
+        assert!(text[2].starts_with("src     │ una explicación"));
+        assert!(text.last().unwrap().starts_with("docs    │ breve"));
         assert!(text.iter().any(|line| line.contains("mediana")));
         for word in ["explicación", "bastante"] {
             assert!(rows.iter().flat_map(|line| &line.spans).any(|s| s.content.contains(word)
@@ -341,7 +423,28 @@ mod tests {
         ]).unwrap();
         let rows = table.rows(31, Paper::flush(theme::CANVAS));
         let text: Vec<String> = rows.iter().map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect()).collect();
-        assert_eq!(text[2..], ["exactamentecat   algo mucho más", "otramedidaigua   largo que la", "                 columna", ""], "{text:#?}");
+        assert_eq!(text[2..], ["exactamentecat │ algo mucho más", "otramedidaigua ┊ largo que la", "               ┊ columna", "               │"], "{text:#?}");
         assert!(rows[3].spans.iter().any(|s| s.content == "otramedidaigua" && s.style.fg == Some(STRONG)));
+    }
+
+    #[test]
+    fn markdown_tables_keep_alignment_and_pipe_literals_in_cells() {
+        let (table, taken) = read(&[
+            "Name | Value",
+            ":--- | ---:",
+            "left | `x|y`",
+            "right | a\\|b",
+        ]).unwrap();
+        assert_eq!(taken, 4);
+        assert_eq!(table.align, [Align::Left, Align::Right]);
+        assert_eq!(table.rows, [["left", "`x|y`"], ["right", "a|b"]]);
+    }
+
+    #[test]
+    fn shell_like_pipe_prose_is_not_a_table_without_a_valid_separator_row() {
+        assert!(read(&["echo a | b", "next | command"]).is_none());
+        assert!(read(&["a | b", "::-- | ---", "c | d"]).is_none());
+        assert!(read(&["a | b", "- | ---", "c | d"]).is_some());
+        assert!(read(&["a | b", "--- | --- trailing", "c | d"]).is_none());
     }
 }

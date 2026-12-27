@@ -68,9 +68,14 @@ fn the_theme_rows_are_the_palettes_with_the_one_in_use_marked() {
     let items = choices("theme", &Data::default()).unwrap();
     assert_eq!(lines(&items), [
         "theme constelación", "theme alto-contraste", "theme claro", "theme nebulosa", "theme medianoche", "theme eclipse",
-        "theme aurora", "theme marte", "theme cobalto", "theme selene", "theme alba",
+        "theme aurora", "theme marte", "theme cobalto", "theme selene", "theme alba", "theme nácar", "theme duna", "theme manglar", "theme prisma",
     ]);
-    assert!(items.iter().all(|c| c.about != "tema"), "each says what it looks like");
+    assert_eq!(items.iter().map(|c| c.about.as_str()).collect::<Vec<_>>(), [
+        "oscuro, el predeterminado", "máximo contraste para leer mejor", "fondo claro", "berenjena y lavanda, el de órbita",
+        "azul de noche y luz cálida, el de horizonte", "casi negro y oro", "verde polar sobre agua profunda", "tierra roja y luz azul, el de colonia",
+        "azul pleno y amarillo", "claro, gris frío y ultramar", "claro y cálido, rosa y ciruela", "claro, vidrio marino y mora",
+        "claro, marfil cálido, índigo y óxido", "oscuro, verde de manglar, nectarina y menta", "oscuro, ciruela, coral e hielo",
+    ]);
     assert_eq!(items.iter().filter(|c| c.current).count(), 1);
     assert!(items[0].current && items[0].said().ends_with("(actual)"), "{}", items[0].said());
     assert!(items.iter().all(|c| c.then == Then::Run));

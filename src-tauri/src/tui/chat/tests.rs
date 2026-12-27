@@ -1211,6 +1211,8 @@ fn headings_wear_one_colour_per_level() {
     let style = |row: usize| lines[row].spans.last().unwrap().style;
     assert_eq!([0, 1, 2, 3].map(|row| style(row).fg), [Some(LAVENDER), Some(theme::CYAN), Some(theme::EMERALD), Some(theme::EMERALD)]);
     assert!((0..4).all(|row| style(row).add_modifier.contains(Modifier::BOLD)));
+    assert_eq!(style(0).bg, Some(theme::PILL_BG));
+    assert_eq!(style(1).bg, Some(NIGHT));
 }
 
 #[test]
@@ -2295,13 +2297,14 @@ fn a_table_has_its_columns_lined_up_in_cells_and_its_inline_marks_drawn() {
     for (lines, lead) in [(answer(source, 60), "   "), (markdown(source, 60, Paper::flush(theme::CANVAS)), "")] {
         let text = plain(&lines);
         assert_eq!(text[1..], [
-            "Archivo     Cambio    Riesgo",
-            "────────   ────────   ──────",
-            "theme.rs   +1 color     bajo",
-            "界.rs       a | b      medio",
-            "solo",
+            "Archivo  │  Cambio  │ Riesgo",
+            "─────────┼──────────┼───────",
+            "theme.rs │ +1 color │   bajo",
+            "界.rs    │  a | b   │  medio",
+            "solo     │          │",
         ].map(|row| format!("{lead}{row}")).into_iter().chain([format!("{lead}fin")]).collect::<Vec<_>>());
         assert_eq!(style_of(&lines, "Archivo").fg, Some(LAVENDER));
+        assert_eq!(style_of(&lines, "Archivo").bg, Some(theme::PILL_BG));
         assert_eq!((style_of(&lines, "theme.rs").bg, style_of(&lines, "+1").fg), (Some(CHIP_BG), Some(STRONG)), "the look of any other words");
         assert_eq!(style_of(&lines, "────────").fg, Some(theme::FAINT));
     }
@@ -2351,7 +2354,7 @@ fn a_table_that_is_arriving_shows_whole_rows_only() {
     let all = plain(&rows(&log, 60, 30));
     assert_eq!(all, [
         " ✦ Aether", "", "   Cambios:", " ",
-        "   Archivo    Cambio", "   ────────   ──────", "   theme.rs   uno", "   chat.rs    dos",
+        "   Archivo  │ Cambio", "   ─────────┼───────", "   theme.rs │ uno", "   chat.rs  │ dos",
         " ", "   fin▌",
     ]);
 }

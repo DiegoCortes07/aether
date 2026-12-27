@@ -36,6 +36,7 @@ fn the_lines_are_the_legend_then_every_context_under_its_heading() {
     let lines = lines(100);
     let texts: Vec<String> = lines.iter().map(text).collect();
     assert_eq!(texts[0], LEGEND_HEADING);
+    assert_eq!(lines[0].spans[0].style.bg, Some(theme::PILL_BG));
     let legend: Vec<String> = legend::lines().iter().map(text).collect();
     assert_eq!(texts[1..=legend.len()], legend[..], "the legend of the radar, as its own section draws it");
     // Every context: a blank line, its heading, then its keys.
@@ -44,6 +45,7 @@ fn the_lines_are_the_legend_then_every_context_under_its_heading() {
         let at = texts.iter().position(|t| *t == heading).unwrap_or_else(|| panic!("{heading}"));
         assert_eq!(texts[at - 1], "", "{heading}");
         assert!(texts[at + 1].starts_with("  "), "{heading}: {}", texts[at + 1]);
+        assert_eq!(lines[at + 1].spans[1].style.bg, Some(theme::PILL_BG));
     }
     assert_eq!(heading("radar y entrada"), "Radar y entrada");
     assert_eq!(heading("ayuda"), "Ayuda");
