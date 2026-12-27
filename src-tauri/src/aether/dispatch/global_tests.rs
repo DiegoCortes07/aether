@@ -222,6 +222,10 @@ fn broadcast_message_all_live_agents_reaches_every_writable_agent_with_one_confi
     assert_eq!(confirms.len(), 1, "expected one aggregated confirmation; got reply={asked}");
     assert_eq!(confirms[0].0, AUDIT_MESSAGE);
     assert!(confirms[0].1.contains("t-a1") && confirms[0].1.contains("t-a2"), "card should list both agents: {}", confirms[0].1);
+    let action = confirms[0].3.iter().find(|part| part.kind == crate::aether::PartKind::Action).expect("card action");
+    assert!(!action.text.contains("t-a1") && !action.text.contains("t-a2"), "the full recipient block below must not be repeated in the action: {}", action.text);
+    let recipient_block = confirms[0].3.iter().find(|part| part.label.starts_with("Destinatarios")).expect("recipient block");
+    assert!(recipient_block.text.contains("t-a1") && recipient_block.text.contains("t-a2"), "recipient IDs remain complete: {}", recipient_block.text);
     assert!(r.host.log.lock().unwrap().is_empty(), "nothing sent before user confirmation");
 
     let done = r.aether.say("sí").unwrap().reply;

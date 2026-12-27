@@ -2147,26 +2147,29 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
     let accent = if danger.is_empty() { theme::AMBER } else { theme::RUBY };
     let over = matches!(card, Card::Closed | Card::Expired);
     let bg = theme::mix(NIGHT, accent, if over { 0.07 } else { 0.14 });
-    let on = Style::new().fg(if over { theme::NEUTRAL } else { TEXT }).bg(bg);
-    let loud = on.fg(if over { theme::NEUTRAL } else { accent }).add_modifier(Modifier::BOLD);
+    // Keep the accent at the edges of the decision. The body, which can run to several screens,
+    // sits on the same neutral surface as the rest of the interface.
+    let band = Style::new().fg(if over { theme::NEUTRAL } else { TEXT }).bg(bg);
+    let on = band.bg(theme::SURFACE);
+    let loud = band.fg(if over { theme::NEUTRAL } else { accent }).add_modifier(Modifier::BOLD);
     let room = inner.saturating_sub(3).max(1);
     let glyph = if card == Card::Expired { "○" } else { "◆" };
-    let mut rows: Vec<Vec<Span<'static>>> = last::wrap(&format!("{glyph} {}", card_title(title)), room).into_iter().map(|row| vec![Span::styled(row, loud)]).collect();
+    let mut heading: Vec<Vec<Span<'static>>> = last::wrap(&format!("{glyph} {}", card_title(title)), room).into_iter().map(|row| vec![Span::styled(row, loud)]).collect();
     if !over {
-        if let Some(first) = rows.first_mut() {
+        if let Some(first) = heading.first_mut() {
             if let Some(gap) = room.checked_sub(first[0].width() + cells(NEEDS_YOU)).filter(|gap| *gap >= 2) {
-                first.extend([Span::styled(" ".repeat(gap), on), Span::styled(NEEDS_YOU, loud)]);
+                first.extend([Span::styled(" ".repeat(gap), band), Span::styled(NEEDS_YOU, loud)]);
             }
         }
     }
-    rows.push(Vec::new());
+    let mut rows = vec![Vec::new()];
     if parts.is_empty() {
         rows.extend(last::wrap(what, room).into_iter().map(|l| vec![Span::styled(l, on)]));
     } else {
         // What makes a dangerous card dangerous may be in its documents: there they are never folded.
         rows.extend(part_rows(parts, room, on, danger.is_empty().then_some(opened)));
     }
-    rows.extend(danger.iter().flat_map(|d| last::wrap(&format!("peligro: {d}"), room)).map(|l| vec![Span::styled(l, loud)]));
+    rows.extend(danger.iter().flat_map(|d| last::wrap(&format!("peligro: {d}"), room)).map(|l| vec![Span::styled(l, loud.bg(theme::SURFACE))]));
     let answer = match (card, danger.is_empty()) {
         (Card::Ask, true) if matches!(title, "action_batch" | "aether_agent_integration") =>
             Some("«sí» para aprobar el plan completo · «no» para cancelar".to_owned()),
@@ -2198,6 +2201,7 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
         (Card::Closed, Some(button)) => Some(Pick::Chosen(button)),
         _ => None,
     };
+    let mut buttons = Vec::new();
     if let Some(pick) = pick {
         let labels: &[&str] = if !danger.is_empty() { &selector::CARD_DANGER }
             else if launch_parts(parts) { &selector::LAUNCH }
@@ -2207,17 +2211,20 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
         if rows.last().is_some_and(|row| !row.is_empty()) { rows.push(Vec::new()); }
         if pick == Pick::Open {
             // In the entry's rows: after the hazard rule, past the margin and the bar.
-            let (top, left) = (rows.len() + usize::from(!danger.is_empty()), MARGIN + 2);
+            let (top, left) = (heading.len() + rows.len() + usize::from(!danger.is_empty()), MARGIN + 2);
             hits.extend(drawn.hits.iter().map(|hit| selector::Hit { row: hit.row + top, x: hit.x + left, ..*hit }));
         }
-        rows.extend(drawn.rows);
+        buttons = drawn.rows;
     }
-    let bar = Span::styled("▌ ", Style::new().fg(if over { theme::mix(NIGHT, accent, 0.45) } else { accent }).bg(bg));
+    let edge = if over { theme::mix(NIGHT, accent, 0.45) } else { accent };
+    let bar = Span::styled("▌ ", band.fg(edge));
     let mut lines = Vec::new();
     if !danger.is_empty() {
         lines.push(Line::from(vec![margin(), Span::styled(HAZARD.repeat(inner), Style::new().fg(theme::mix(NIGHT, accent, if over { 0.35 } else { 0.7 })).bg(bg))]));
     }
-    lines.extend(barred(rows, bar, on, inner));
+    lines.extend(barred(heading, bar.clone(), band, inner));
+    lines.extend(barred(rows, Span::styled("▌ ", on.fg(edge)), on, inner));
+    lines.extend(barred(buttons, bar, band, inner));
     lines
 }
 
@@ -2313,6 +2320,25 @@ enum Handed {
     Folded(usize),
 }
 
+/// Separate a recipient's readable name from its terminal reference without changing the text.
+/// The offsets are in the original line, so a long id stays secondary even across several wraps.
+fn recipient_rows(line: &str, room: usize, on: Style) -> Vec<Vec<Span<'static>>> {
+    let name = line.find(" · ").map_or(0, |at| at + " · ".len());
+    let id = line.rfind("(t-").filter(|&at| at >= name).unwrap_or(line.len());
+    let quiet = on.fg(theme::NEUTRAL);
+    let mut offset = 0;
+    wrap_keeping_spaces(line, room.saturating_sub(2).max(1)).into_iter().map(|row| {
+        let mut spans = vec![Span::styled("│ ", on.fg(theme::FAINT))];
+        let start = name.saturating_sub(offset).min(row.len());
+        let end = id.saturating_sub(offset).min(row.len());
+        for (text, ink) in [(&row[..start], quiet), (&row[start..end], on), (&row[end..], quiet)] {
+            if !text.is_empty() { spans.push(Span::styled(text.to_owned(), ink)); }
+        }
+        offset += row.len();
+        spans
+    }).collect()
+}
+
 /// `part_rows` in one of its forms, and how many rows what is handed over took in it.
 fn part_rows_as(parts: &[ConfirmPart], room: usize, on: Style, open: Option<bool>, handed: Option<Handed>) -> (Vec<Vec<Span<'static>>>, usize) {
     let start = parts.iter().position(|part| part.kind == PartKind::Action && brief::has_facts(&part.text));
@@ -2347,14 +2373,13 @@ fn part_rows_as(parts: &[ConfirmPart], room: usize, on: Style, open: Option<bool
                 rows.push(Vec::new());
             }
             let emphasis = on.add_modifier(Modifier::BOLD);
-            rows.extend(last::wrap(&part.text, room).into_iter().enumerate().map(|(i, line)| {
-                vec![Span::styled(line, if i == 0 { emphasis } else { on })]
-            }));
+            rows.extend(last::wrap(&part.text, room).into_iter().map(|line| vec![Span::styled(line, emphasis)]));
             continue;
         }
         if part.kind == PartKind::Consequence {
             if rows.last().is_some_and(|row| !row.is_empty()) { rows.push(Vec::new()); }
-            rows.extend(last::wrap(&part.label, room).into_iter().map(|l| vec![Span::styled(l, on.add_modifier(Modifier::BOLD))]));
+            let label = on.fg(LAVENDER).add_modifier(Modifier::BOLD);
+            rows.extend(last::wrap(&part.label, room).into_iter().map(|l| vec![Span::styled(l, label)]));
             for line in part.text.split('\n') {
                 rows.extend(last::wrap(line, room.saturating_sub(2).max(1)).into_iter().enumerate().map(|(i, l)| vec![Span::styled(if i == 0 { "· " } else { "  " }, on.fg(theme::NEUTRAL)), Span::styled(l, on)]));
             }
@@ -2363,17 +2388,26 @@ fn part_rows_as(parts: &[ConfirmPart], room: usize, on: Style, open: Option<bool
         }
         let (bar, label, ink) = match part.kind {
             PartKind::Prompt => (Span::styled("▎ ", on.fg(LAVENDER).bg(PROMPT_BG)), on.fg(LAVENDER), on.bg(PROMPT_BG)),
+            PartKind::Data => (Span::styled("│ ", on.fg(theme::FAINT)), on.fg(theme::NEUTRAL), on),
             // The muted grey falls under AA on a card's tint, so what is secondary here is the neutral one.
             _ => (Span::styled("│ ", on.fg(theme::FAINT)), on.fg(theme::NEUTRAL), on.fg(theme::NEUTRAL)),
         };
         // One blank row before the block and one after it; two blocks in a row share theirs.
         if rows.last().is_some_and(|row| !row.is_empty()) { rows.push(Vec::new()); }
         rows.extend(last::wrap(&part.label, room).into_iter().map(|l| vec![Span::styled(l, label.add_modifier(Modifier::BOLD))]));
-        if part.kind == PartKind::Document {
-            if let Some(label) = rows.last_mut().filter(|_| start.is_some()) {
+        if part.kind == PartKind::Data || (part.kind == PartKind::Document && start.is_some()) {
+            if let Some(label) = rows.last_mut() {
                 let rule = room.saturating_sub(label.iter().map(Span::width).sum::<usize>() + 1);
                 if rule > 0 { label.push(Span::styled(format!(" {}", "─".repeat(rule)), on.fg(theme::FAINT))); }
             }
+        }
+        // Only use source offsets when the text column can fit a double-width character.
+        if room >= 4 && part.kind == PartKind::Data && (part.label.starts_with("Destinatarios (") || part.label.starts_with("Omitidos (")) {
+            rows.extend(part.text.split('\n').flat_map(|line| recipient_rows(line, room, on)));
+            rows.push(Vec::new());
+            continue;
+        }
+        if part.kind == PartKind::Document {
             rows.extend(brief::rows(part, &parts[..at], &bar, room, on, open));
             rows.push(Vec::new());
             continue;
