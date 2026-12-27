@@ -239,11 +239,13 @@ fn a_fresh_lineage_announcement_does_not_restart_an_old_gentle_shell_turn() {
     meta.id = "pi-lineage:gentle11".into();
     meta.ts = NOW + crate::assistant::LIVE_WINDOW_MS;
     let now = meta.ts;
-    let v = tree(&[old, meta], &no_store, now, &query());
-    let row = orchestrator(&v, "gentle11");
-    assert_eq!(row["state"], "observation_lost", "{row}");
-    assert!(row["endedAt"].is_null());
-    assert_eq!(row["lastActivityAgoSeconds"], (now - T0 - 1_000) / 1_000);
+    for events in [[old.clone(), meta.clone()], [meta, old]] {
+        let v = tree(&events, &no_store, now, &query());
+        let row = orchestrator(&v, "gentle11");
+        assert_eq!(row["state"], "observation_lost", "{row}");
+        assert!(row["endedAt"].is_null());
+        assert_eq!(row["lastActivityAgoSeconds"], (now - T0 - 1_000) / 1_000);
+    }
 }
 
 #[test]

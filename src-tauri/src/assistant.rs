@@ -1018,6 +1018,8 @@ struct RowAcc<'a> {
     effort: Option<&'a str>,
     first_ts: u64,
     last_ts: u64,
+    /// A PI relationship announcement can precede its first transcript event.
+    lineage_clock: bool,
     ended: bool,
     state: &'static str,
     open_tools: Vec<(Option<&'a str>, &'a str, Option<&'a str>)>,
@@ -1041,6 +1043,7 @@ impl<'a> RowAcc<'a> {
             effort: None,
             first_ts: ts,
             last_ts: ts,
+            lineage_clock: false,
             ended: false,
             state: "working",
             open_tools: Vec::new(),
@@ -1181,18 +1184,24 @@ fn visible_session_rows(events: &[AgentEvent], own: &HashSet<&str>) -> Vec<Sessi
         // identity/project metadata. They are not new work for a session we already know.
         let revoked = crate::pi_session::is_lineage_revocation(e);
         let existed = by.contains_key(sid);
-        let known_metadata = existed && pi_metadata(e);
+        let metadata = pi_metadata(e);
+        let lineage = metadata && !e.id.starts_with("pi-retained:");
         let row = by.entry(sid).or_insert_with(|| {
             order.push(sid);
             RowAcc::new(e.agent, projects.remove(sid).flatten(), e.ts)
         });
+        // The watcher may announce the parent at scan time *before* the
+        // child's older activity. Only a retained snapshot or an actual event
+        // supplies its own clock. Later relationship changes don't advance it.
+        let known_metadata = existed && metadata && (!row.lineage_clock || lineage);
         // A tailed transcript line delivered after the live approval frame carries an older timestamp and must not cancel the wait.
         let late = !matches!(e.kind, Kind::PermissionResolved | Kind::PermissionRequest | Kind::SessionEnd | Kind::Prompt)
             && row.state == "waiting-permission"
             && row.asked.is_some_and(|t| e.ts < t);
         if !known_metadata {
-            row.first_ts = row.first_ts.min(e.ts);
-            row.last_ts = row.last_ts.max(e.ts);
+            row.first_ts = if row.lineage_clock { e.ts } else { row.first_ts.min(e.ts) };
+            row.last_ts = if row.lineage_clock { e.ts } else { row.last_ts.max(e.ts) };
+            row.lineage_clock = lineage;
         }
         if in_session_actor_ref(e).is_some() && !matches!(e.kind, Kind::PermissionRequest | Kind::PermissionResolved) {
             continue;

@@ -271,7 +271,9 @@ fn session_tree(events: &[AgentEvent], rows: &[assistant::SessionRow], now: u64,
     for r in rows {
         let mut evs = by_session.remove(r.id.as_str()).unwrap_or_default();
         evs.sort_by_key(|e| e.ts);
-        let own: Vec<&AgentEvent> = evs.iter().copied().filter(|e| e.actor_id.is_none()).collect();
+        // Gentle Shell child sessions carry the task id on their own events.
+        // Don't invent a second, apparently live Claude actor for that id.
+        let own = super::agents::own_events(r.parent.is_some(), &evs);
         let mut t = trace(&own);
         let waiting = super::live_wait::for_session(waits, r);
         if waiting.is_some() {
@@ -293,7 +295,7 @@ fn session_tree(events: &[AgentEvent], rows: &[assistant::SessionRow], now: u64,
         let model = r.model.as_deref().map(|m| line(m, 40)).unwrap_or_else(|| "model unknown".into());
         let role = match parents.get(r.id.as_str()) { Some(p) => format!(" (subagent of {})", assistant::short_session(p)), None => String::new() };
         let mut actors: Vec<(&str, Vec<&AgentEvent>)> = Vec::new();
-        for e in evs.iter().copied().filter(|e| e.actor_id.is_some()) {
+        for e in evs.iter().copied().filter(|e| r.parent.is_none() && e.parent_session_id.is_none() && e.actor_id.is_some()) {
             let id = e.actor_id.as_deref().unwrap_or_default();
             match actors.iter_mut().find(|(a, _)| *a == id) { Some((_, v)) => v.push(e), None => actors.push((id, vec![e])) }
         }

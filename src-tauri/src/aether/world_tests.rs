@@ -129,6 +129,31 @@ fn days_old_gentle_turns_and_permission_requests_are_not_present_activity() {
 }
 
 #[test]
+fn a_gentle_childs_lineage_is_neither_activity_nor_a_second_claude_actor() {
+    let root = gentle(prompt("owner000", 1_000, "old parent"));
+    let mut child = gentle(tool("child007", 2_000, "bash", "cargo check", "a"));
+    child.actor = Some("worker".into());
+    child.actor_id = Some("task123".into());
+    child.parent_session_id = Some(root.session_id.clone());
+    let mut linked = gentle(ev("child007", 3_000, Kind::SessionStart));
+    linked.actor = child.actor.clone();
+    linked.actor_id = child.actor_id.clone();
+    linked.parent_session_id = child.parent_session_id.clone();
+    linked.id = "pi-lineage:child007:task123".into();
+    linked.ts = NOW + assistant::LIVE_WINDOW_MS;
+    for events in [[root.clone(), linked.clone(), child.clone()], [root, child, linked]] {
+        let mut w = input(&events);
+        w.now = NOW + assistant::LIVE_WINDOW_MS;
+        let view = world_text(&w);
+        assert!(view.lines().any(|s| s.contains("child007") && s.contains("observation_lost")), "{view}");
+        assert!(!view.contains("Claude subagent of") && !view.contains("· working ·"), "{view}");
+        let active = world_text(&input(&events));
+        assert!(active.lines().any(|s| s.contains("child007") && s.contains("running-tool")), "{active}");
+        assert!(!active.contains("Claude subagent of"), "{active}");
+    }
+}
+
+#[test]
 fn the_newest_child_and_other_live_roots_survive_an_oversized_family() {
     let mut events = vec![prompt("root0000", 1, "root"), prompt("active02", 590_000, "also live")];
     for i in 0..130 {

@@ -502,7 +502,7 @@ fn timing(a: &Act, state: &str) -> (Value, Value) {
 }
 
 /// A separate session's events remain its own even if it no longer has a parent in the current projection.
-fn own_events<'a>(is_child: bool, evs: &[&'a AgentEvent]) -> Vec<&'a AgentEvent> {
+pub(super) fn own_events<'a>(is_child: bool, evs: &[&'a AgentEvent]) -> Vec<&'a AgentEvent> {
     if is_child { evs.to_vec() } else { evs.iter().copied().filter(|e| e.actor_id.is_none() || e.parent_session_id.is_some()).collect() }
 }
 
