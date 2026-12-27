@@ -573,6 +573,49 @@ fn agent_schedule_multi_page_budget_reaches_complete_in_one_tick() {
 }
 
 #[test]
+fn a_long_native_record_can_span_ticks_without_moving_the_durable_cursor_mid_line() {
+    let memory = Memory::open_in_memory().unwrap();
+    let mut scheduler = Scheduler::new();
+    let lister = FakeLister::new(&[session(Source::Claude, "long", NOW)]);
+    let stream = key(Source::Claude, "long", None);
+    let first = format!(r#"{{"type":"user","message":{{"role":"user","content":"{SECRET}"#);
+    let readers = FakeFactory::new(FakeReader::new(&[(stream.clone(), vec![
+        first, "x".repeat(super::PAGE_CHARS), "\"}}\n".into(), claude_page("c1", "cargo test"),
+    ])]), empty_reader());
+    let opts = TickOptions { max_sessions: 10, max_pages: 2 };
+    let report = tick(&mut scheduler, &memory, &lister, &readers, NOW, &opts);
+    assert_eq!((report.partial, report.stalled, report.records_accepted), (1, 0, 0));
+    assert_eq!(readers.claude.reads_for(&stream), 2);
+    assert!(memory.agent_feed_cursor_get(Source::Claude, "long", None).unwrap().is_none());
+    assert!(!format!("{scheduler:?}").contains(SECRET));
+    let done = tick(&mut scheduler, &memory, &lister, &readers, NOW + 1, &opts);
+    assert_eq!((done.complete, done.records_accepted), (1, 1));
+    assert_eq!(readers.claude.cursors_for(&stream), vec![None, Some(json!({"page":1})),
+        Some(json!({"page":2})), Some(json!({"page":3}))]);
+    assert_eq!(memory.agent_feed_cursor_get(Source::Claude, "long", None).unwrap().unwrap().next_line, 1);
+    assert_eq!(rows(&memory).len(), 1);
+}
+
+#[test]
+fn a_rewritten_transcript_discards_the_unfinished_record_on_stale_cursor() {
+    let memory = Memory::open_in_memory().unwrap();
+    let mut scheduler = Scheduler::new();
+    let lister = FakeLister::new(&[session(Source::Codex, "rewritten", NOW)]);
+    let stream = key(Source::Codex, "rewritten", None);
+    let readers = FakeFactory::new(empty_reader(), FakeReader::new(&[(stream.clone(), vec![
+        "unfinished".into(), " tail\n".into(),
+    ])]));
+    let opts = TickOptions { max_sessions: 10, max_pages: 1 };
+    assert_eq!(tick(&mut scheduler, &memory, &lister, &readers, NOW, &opts).partial, 1);
+    readers.codex.set_pages(&stream, vec![codex_page("new", "cargo build")]);
+    lister.touch(Source::Codex, "rewritten", None, NOW + 1);
+    let report = tick(&mut scheduler, &memory, &lister, &readers, NOW + 1, &opts);
+    assert_eq!(readers.codex.cursors_for(&stream), vec![None, Some(json!({"page":1})), None]);
+    assert_eq!((report.complete, report.records_accepted), (1, 1));
+    assert_eq!(rows(&memory).len(), 1);
+}
+
+#[test]
 fn agent_schedule_unavailable_stream_is_marked_and_not_retried_until_it_changes() {
     let memory = Memory::open_in_memory().unwrap();
     let mut scheduler = Scheduler::new();

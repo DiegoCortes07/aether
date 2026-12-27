@@ -89,6 +89,8 @@ Aether combina observación en vivo, archivos de actividad que cada CLI conserva
 
 En `source_coverage`, `digestCoverage` describe la lectura de historiales, no la conexión con los agentes. El observador reparte la muestra de hasta 256 flujos entre las fuentes presentes. `status` es el peor caso por fuente; compara `stalledStreams` con `observedStreams` para distinguir un atasco aislado de uno general. Cero flujos en la muestra no descarta sesiones en vivo.
 
+Si un registro filtrado de Claude, Codex o AGY abarca varias lecturas, el observador continúa en la siguiente pasada. Guarda el fragmento solo en memoria (hasta 512 KiB por flujo y 8 MiB en total; caduca tras 10 minutos sin lectura). El cursor persistente sigue en un límite de línea. Un registro que excede esos límites aún puede aparecer como `stalled`.
+
 Si la sesión falta o queda «observación perdida»:
 
 1. Comprueba que el programa de origen sigue ejecutándose y que la captura/observador correspondiente está habilitada.
