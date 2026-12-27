@@ -65,14 +65,29 @@ pub struct DeleteReport {
     pub receipts: usize,
 }
 
+#[derive(Default)]
+struct HiddenInner {
+    flags: RwLock<HashMap<String, bool>>,
+    version: AtomicU64,
+}
+
 /// The shared set of hidden session ids (value: deleted rather than only hidden). Cloning shares it, so the
 /// `Memory` that writes the flag and the `EventStore` that every view reads from always agree.
 #[derive(Clone, Default)]
-pub struct Hidden(Arc<RwLock<HashMap<String, bool>>>);
+pub struct Hidden(Arc<HiddenInner>);
 
 impl Hidden {
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, bool>> { self.0.read().unwrap_or_else(|e| e.into_inner()) }
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, bool>> { self.0.write().unwrap_or_else(|e| e.into_inner()) }
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, bool>> {
+        self.0.flags.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, bool>> {
+        self.0.flags.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Monotonic version counter incremented on every mutation of the hidden set.
+    pub(crate) fn version(&self) -> u64 {
+        self.0.version.load(Ordering::Acquire)
+    }
 
     pub fn contains(&self, session_id: &str) -> bool { self.read().contains_key(session_id) }
 
@@ -115,15 +130,33 @@ impl Hidden {
         !set.is_empty() && hides_in(&set, event)
     }
 
-    /// Clones all visible events under a single read lock, taking a direct copy fast path when nothing is hidden.
-    pub(crate) fn snapshot_visible(&self, events: &std::collections::VecDeque<AgentEvent>) -> Vec<AgentEvent> {
+    /// Clones all visible events under a single read lock, returning the exact hidden version observed under that lock.
+    pub(crate) fn snapshot_visible_versioned(
+        &self,
+        events: &std::collections::VecDeque<AgentEvent>,
+    ) -> (u64, Vec<AgentEvent>) {
         let set = self.read();
-        if set.is_empty() {
+        let version = self.0.version.load(Ordering::Acquire);
+        let out = if set.is_empty() {
             let mut out = Vec::with_capacity(events.len());
             out.extend(events.iter().cloned());
-            return out;
-        }
-        events.iter().filter(|e| !hides_in(&set, e)).cloned().collect()
+            out
+        } else {
+            events
+                .iter()
+                .filter(|e| !hides_in(&set, e))
+                .cloned()
+                .collect()
+        };
+        (version, out)
+    }
+
+    /// Clones all visible events under a single read lock, taking a direct copy fast path when nothing is hidden.
+    pub(crate) fn snapshot_visible(
+        &self,
+        events: &std::collections::VecDeque<AgentEvent>,
+    ) -> Vec<AgentEvent> {
+        self.snapshot_visible_versioned(events).1
     }
 
     /// The same visibility window as `snapshot_visible`, without copying message bodies or tool payloads.
@@ -153,12 +186,36 @@ impl Hidden {
 
     /// Replaces the whole set with `ids` (all plainly hidden), for a reader that only mirrors the database.
     pub fn replace_ids(&self, ids: HashSet<String>) {
-        *self.write() = ids.into_iter().map(|id| (id, false)).collect();
+        let mut set = self.write();
+        if set.len() == ids.len() && set.iter().all(|(k, &deleted)| !deleted && ids.contains(k)) {
+            return;
+        }
+        *set = ids.into_iter().map(|id| (id, false)).collect();
+        self.0.version.fetch_add(1, Ordering::Release);
     }
 
-    fn replace(&self, rows: HashMap<String, bool>) { *self.write() = rows; }
-    fn set(&self, id: &str, deleted: bool) { self.write().insert(id.to_owned(), deleted); }
-    fn clear_one(&self, id: &str) { self.write().remove(id); }
+    fn replace(&self, rows: HashMap<String, bool>) {
+        let mut set = self.write();
+        if *set == rows {
+            return;
+        }
+        *set = rows;
+        self.0.version.fetch_add(1, Ordering::Release);
+    }
+    fn set(&self, id: &str, deleted: bool) {
+        let mut set = self.write();
+        if set.get(id).copied() == Some(deleted) {
+            return;
+        }
+        set.insert(id.to_owned(), deleted);
+        self.0.version.fetch_add(1, Ordering::Release);
+    }
+    fn clear_one(&self, id: &str) {
+        let mut set = self.write();
+        if set.remove(id).is_some() {
+            self.0.version.fetch_add(1, Ordering::Release);
+        }
+    }
 }
 
 fn valid(id: &str) -> Result<&str, String> {
@@ -236,6 +293,8 @@ impl Memory {
         gone("DELETE FROM usage_ledger WHERE session_id = ?1")?;
         gone("DELETE FROM response_benchmarks WHERE session_id = ?1")?;
         tx.commit().map_err(|e| e.to_string())?;
+        self.digest_prune_invalidate();
+        super::checkpoint_wal_truncate(&conn)?;
         Ok(report)
     }
 

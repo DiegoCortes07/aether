@@ -1281,7 +1281,11 @@ fn colours(panel: &Panel, words: &str, glyph: &str) -> (ratatui::style::Color, r
 
 /// Takes the arrivals `ms` back in time and moves them, as the loop would then.
 fn later(panel: &mut Panel, ms: u64) -> bool {
-    for (_, since, _) in &mut panel.arrivals { *since = since.checked_sub(Duration::from_millis(ms)).unwrap(); }
+    // Advance from the last drawn frame, not from wall time spent rendering the test assertions.
+    let now = std::time::Instant::now();
+    for (_, since, frame) in &mut panel.arrivals {
+        *since = now.checked_sub(FRAME * (*frame as u32) + Duration::from_millis(ms)).unwrap();
+    }
     panel.animate()
 }
 

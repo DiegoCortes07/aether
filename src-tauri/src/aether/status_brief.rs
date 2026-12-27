@@ -120,7 +120,7 @@ impl Aether {
         }
 
         let now = crate::collector::now_ms();
-        let events = self.assistant.events();
+        let events = self.assistant.events_arc();
         let mut rows = assistant::session_rows(&events);
         rows.retain(|r| !r.ended && r.parent.is_none() && !r.spawned && !hidden_id(&r.id)
             && now.checked_sub(r.last_ts).is_some_and(|ms| ms <= assistant::LIVE_WINDOW_MS));

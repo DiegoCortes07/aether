@@ -53,12 +53,12 @@ fn a_locked_database_answers_at_once_instead_of_waiting_for_the_writer() {
     let db = dir.join(DB_FILE);
     Memory::open(&db).unwrap().record_api_spend("openai-api", "gpt-6.1-sol", NOW, Some(3_240));
     let writer = rusqlite::Connection::open(&db).unwrap();
-    writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    writer.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE").unwrap();
     let started = std::time::Instant::now();
     let read = read_api_spend(&db, NOW);
     assert!(started.elapsed() < std::time::Duration::from_millis(100), "the terminal's tick waited {:?} for the lock", started.elapsed());
     assert_eq!(read, None, "a busy database is not 'nothing spent': the terminal keeps the last sums");
-    writer.execute_batch("COMMIT").unwrap();
+    writer.execute_batch("COMMIT; PRAGMA locking_mode = NORMAL;").unwrap();
     drop(writer);
     assert_eq!(of(&read_api_spend(&db, NOW).unwrap(), "openai-api").today_micro_usd, 3_240);
     std::fs::remove_dir_all(&dir).unwrap();

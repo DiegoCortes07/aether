@@ -1251,7 +1251,7 @@ mod board_tests {
     }
 
     #[test]
-    fn the_loop_asks_with_the_held_token_so_a_quiet_mirror_clones_nothing() {
+    fn idle_ticks_over_an_unchanged_mirror_never_repaint_or_request_another_snapshot() {
         let mut seen = Vec::new();
         let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
         mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
@@ -1259,7 +1259,40 @@ mod board_tests {
         let script = vec![None, None, Some(ctrl_c())];
         let (draws, _) = run_with(script, mirrors, &mut seen);
         assert_eq!(draws, 1, "idle ticks over an unchanged mirror never repaint");
-        assert_eq!(seen[1], Some([3, 0, 0]), "the held token is what the session is asked with");
+        assert_eq!(seen.first(), Some(&None), "the first mirror request has no held token");
+        assert!(seen.iter().skip(1).all(|last| *last == Some([3, 0, 0])), "every repeat request holds the same token: {seen:?}");
+        let mut board = Board::default();
+        board.sync(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)), NOW);
+        let snapshot = Arc::clone(&board.events);
+        assert!(!board.sync(Some(quiet(3, Coverage::Live)), NOW));
+        assert!(Arc::ptr_eq(&snapshot, &board.events), "a quiet mirror keeps the existing event allocation");
+    }
+
+    #[test]
+    fn navigation_reuses_the_projection_and_matches_a_fresh_board() {
+        let now = crate::collector::now_ms();
+        let mut board = Board::default();
+        board.sync(Some(feed(sessions_at(now), 3, Coverage::Live)), now);
+        let rows = board.session_rows.as_ptr();
+        let original = board.selection.index();
+        assert!(board.act(&Action::Move(keys::Dir::Down), now));
+        assert_ne!(board.selection.index(), original);
+        assert_eq!(board.session_rows.as_ptr(), rows);
+        assert!(!board.rebuild(now), "a full rebuild should paint the same selection and detail");
+    }
+
+    #[test]
+    fn mouse_move_bursts_keep_the_last_position_without_reordering_the_next_input() {
+        let moved = |column| Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Moved, column, row: 4, modifiers: KeyModifiers::NONE,
+        });
+        let mut ahead = VecDeque::from([moved(10), moved(20), Event::Resize(80, 24), moved(30)]);
+        let mut source = |_wait| Ok(None);
+        let latest = coalesce_mouse_moves(Some(moved(1)), &mut ahead, &mut source).unwrap().unwrap();
+        let Event::Mouse(latest) = latest else { panic!("expected latest pointer position") };
+        assert_eq!(latest.column, 20);
+        assert!(matches!(ahead.front(), Some(Event::Resize(80, 24))), "the first non-move event remains next");
+        assert!(matches!(ahead.get(1), Some(Event::Mouse(mouse)) if mouse.column == 30), "later motion stays behind input");
     }
 
     #[test]
@@ -6321,7 +6354,7 @@ mod radar_management {
         let mut board = board_with(fleet(NOW));
         let ended = crate::terminal::protocol::SessionInfo { alive: false, exit_code: Some(0), ..hosted("t2") };
         board.sync_hosted(vec![hosted("t1"), ended, hosted("t3")], NOW);
-        let switchable: Vec<String> = board.switchable().into_iter().map(|s| s.id).collect();
+        let switchable: Vec<String> = board.switchable().iter().map(|s| s.id.clone()).collect();
         assert_eq!(switchable, ["t1", "t3"], "the alive ones only, in the radar's order");
         assert!(board.ids.iter().any(|id| id == "t-t2"), "the ended one is still a row of the radar: {:?}", board.ids);
         assert!(board.act(&Action::Jump(2), NOW));

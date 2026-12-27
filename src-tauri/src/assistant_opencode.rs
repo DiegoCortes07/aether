@@ -63,6 +63,7 @@ impl OpenCodeProvider {
     pub(crate) fn native_runner(&self) -> crate::assistant_opencode_native::OpenCodeNativeRunner {
         crate::assistant_opencode_native::OpenCodeNativeRunner::new(self.program.clone(), self.prefix.clone(), self.workspace.clone(), self.model.clone())
             .with_user_config(user_config_dir())
+            .with_warm_pool(true)
     }
 
     #[cfg(test)]

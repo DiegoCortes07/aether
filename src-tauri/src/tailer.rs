@@ -33,6 +33,7 @@ const ADOPT_AFTER_MS: u64 = 1_500;
 const GIVE_UP_MS: u64 = 60_000;
 /// Transcripts the scan remembers having decided; past it the memory starts again (and re-decides, cheaply).
 const MAX_KNOWN: usize = 50_000;
+const MAX_HEAD_CACHE: usize = 4_096;
 /// How long after a folder changed it is listed on every scan (`discover_once`).
 const RECENT_FOLDER: Duration = Duration::from_secs(10);
 const HEAD_BYTES: u64 = 64 * 1024;
@@ -62,6 +63,9 @@ struct Discovery {
     known: HashSet<PathBuf>,
     /// New transcripts not decided yet: too young, or no entrypoint written yet.
     pending: HashSet<PathBuf>,
+    /// Cached negative/pending head probes keyed by path: `(modified, len, created_ms)`.
+    /// While an unchanged pending file keeps the same `(modified, len)`, we skip re-reading 64 KiB on each 1 s tick.
+    head_cache: HashMap<PathBuf, (Option<SystemTime>, u64, u64)>,
     /// `ADOPT_AFTER_MS`, shorter in tests.
     adopt_after_ms: u64,
 }
@@ -105,9 +109,14 @@ struct HeadInfo {
     own_inference: bool,
 }
 
+#[cfg(test)]
+thread_local! { static HEAD_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// Bounded head inspection of a Claude transcript: first `entrypoint`, `sessionId`, `cwd`, and whether
 /// it belongs to Radar's own assistant/engine inference.
 fn head_info(path: &Path) -> HeadInfo {
+    #[cfg(test)]
+    HEAD_PROBES.with(|c| c.set(c.get() + 1));
     let mut head = Vec::new();
     if let Ok(file) = std::fs::File::open(path) { let _ = file.take(HEAD_BYTES).read_to_end(&mut head); }
     let (mut entry, mut session, mut cwd) = (None, None, None);
@@ -194,7 +203,7 @@ impl Tailer {
             capture_text,
             allowed_root,
             watched: Mutex::new(HashMap::new()),
-            discovery: Mutex::new(Discovery { since_ms: now_ms(), folders: HashMap::new(), known: HashSet::new(), pending: HashSet::new(), adopt_after_ms: ADOPT_AFTER_MS }),
+            discovery: Mutex::new(Discovery { since_ms: now_ms(), folders: HashMap::new(), known: HashSet::new(), pending: HashSet::new(), head_cache: HashMap::new(), adopt_after_ms: ADOPT_AFTER_MS }),
             adapter: ClaudeAdapter::new(),
             names: Mutex::new(ToolNames::default()),
         })
@@ -229,7 +238,9 @@ impl Tailer {
             return false;
         }
         if is_own_inference_transcript(path) {
-            self.discovery.lock().unwrap().known.insert(path.to_path_buf());
+            let mut d = self.discovery.lock().unwrap();
+            d.head_cache.remove(path);
+            d.known.insert(path.to_path_buf());
             return false;
         }
         let mut watched = self.watched.lock().unwrap();
@@ -250,7 +261,9 @@ impl Tailer {
             if w.actor.is_some() && p.parent() == Some(subagents.as_path()) { w.hookless = false; }
         }
         drop(watched);
-        self.discovery.lock().unwrap().known.insert(path.to_path_buf());
+        let mut d = self.discovery.lock().unwrap();
+        d.head_cache.remove(path);
+        d.known.insert(path.to_path_buf());
         true
     }
 
@@ -260,6 +273,7 @@ impl Tailer {
         if !self.is_allowed(path) { return; }
         let mut discovery = self.discovery.lock().unwrap();
         discovery.pending.remove(path);
+        discovery.head_cache.remove(path);
         discovery.known.insert(path.to_path_buf());
     }
 
@@ -274,7 +288,10 @@ impl Tailer {
     /// Stops following `path` and the sub-agent files tailed with it. Only touches the watched set.
     pub fn unwatch(&self, path: &Path) -> bool {
         // Let go for good: the scan never takes it back.
-        self.discovery.lock().unwrap().known.insert(path.to_path_buf());
+        let mut d = self.discovery.lock().unwrap();
+        d.head_cache.remove(path);
+        d.known.insert(path.to_path_buf());
+        drop(d);
         let mut watched = self.watched.lock().unwrap();
         if watched.remove(path).is_none() {
             return false;
@@ -372,7 +389,13 @@ impl Tailer {
         let now = now_ms();
         let mut found = Vec::new();
         let mut discovery = self.discovery.lock().unwrap();
-        if discovery.known.len() > MAX_KNOWN { discovery.known.clear(); }
+        if discovery.known.len() > MAX_KNOWN {
+            discovery.known.clear();
+            discovery.head_cache.clear();
+        }
+        if discovery.head_cache.len() > MAX_HEAD_CACHE {
+            discovery.head_cache.clear();
+        }
         let Ok(folders) = std::fs::read_dir(&self.allowed_root) else { return };
         for folder in folders.flatten() {
             if !folder.file_type().is_ok_and(|t| t.is_dir()) { continue; }
@@ -391,20 +414,60 @@ impl Tailer {
                 }
             }
         }
-        let candidates: Vec<PathBuf> = discovery.pending.drain().chain(found).collect();
+        let mut seen_candidates: HashSet<PathBuf> = HashSet::new();
+        let candidates: Vec<PathBuf> = discovery
+            .pending
+            .drain()
+            .chain(found)
+            .filter(|p| seen_candidates.insert(p.clone()))
+            .collect();
         let (since, adopt_after) = (discovery.since_ms, discovery.adopt_after_ms);
         for path in candidates {
-            if discovery.known.contains(&path) || self.is_watching(&path) { discovery.known.insert(path); continue; }
-            let Some(created) = created_ms(&path) else { continue };
-            if created + FRESH_GRACE_MS < since { discovery.known.insert(path); continue; }
-            if now < created + adopt_after { discovery.pending.insert(path); continue; }
+            if discovery.known.contains(&path) || self.is_watching(&path) {
+                discovery.head_cache.remove(&path);
+                discovery.known.insert(path);
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&path) else {
+                discovery.head_cache.remove(&path);
+                continue;
+            };
+            let Some(created) = meta
+                .created()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+            else {
+                continue;
+            };
+            if created + FRESH_GRACE_MS < since {
+                discovery.head_cache.remove(&path);
+                discovery.known.insert(path);
+                continue;
+            }
+            if now < created + adopt_after {
+                discovery.pending.insert(path);
+                continue;
+            }
+            let stamp = (meta.modified().ok(), meta.len());
+            if stamp.0.is_some() && discovery.head_cache.get(&path) == Some(&(stamp.0, stamp.1, created)) {
+                if now.saturating_sub(created) > GIVE_UP_MS {
+                    discovery.head_cache.remove(&path);
+                    discovery.known.insert(path);
+                } else {
+                    discovery.pending.insert(path);
+                }
+                continue;
+            }
             let head = head_info(&path);
             if head.own_inference {
+                discovery.head_cache.remove(&path);
                 discovery.known.insert(path);
                 continue;
             }
             match (head.entry, head.session, head.cwd) {
                 (Some(entry), Some(session), cwd) if followed_entrypoint(&entry) => {
+                    discovery.head_cache.remove(&path);
                     discovery.known.insert(path.clone());
                     let mut watched = self.watched.lock().unwrap();
                     if watched.contains_key(&path) { continue; }
@@ -413,9 +476,20 @@ impl Tailer {
                     start.project = cwd;
                     (self.sink)(start);
                 }
-                (Some(_), _, _) => { discovery.known.insert(path); }
-                (None, _, _) if now.saturating_sub(created) > GIVE_UP_MS => { discovery.known.insert(path); }
-                (None, _, _) => { discovery.pending.insert(path); }
+                (Some(_), _, _) => {
+                    discovery.head_cache.remove(&path);
+                    discovery.known.insert(path);
+                }
+                (None, _, _) if now.saturating_sub(created) > GIVE_UP_MS => {
+                    discovery.head_cache.remove(&path);
+                    discovery.known.insert(path);
+                }
+                (None, _, _) => {
+                    if stamp.0.is_some() {
+                        discovery.head_cache.insert(path.clone(), (stamp.0, stamp.1, created));
+                    }
+                    discovery.pending.insert(path);
+                }
             }
         }
     }
@@ -597,6 +671,26 @@ mod tests {
         std::fs::write(&empty, claude_p_lines("sdk-cli")).unwrap();
         f.tailer.discover_once();
         assert!(f.tailer.is_watching(&empty), "taken once its head says what it is");
+    }
+
+    #[test]
+    fn discover_once_caches_unchanged_pending_head_info_and_reprobes_on_growth() {
+        let f = Fixture::new();
+        f.tailer.discovery_clock(now_ms().saturating_sub(5_000), 0);
+        let file = project(&f).join("pending.jsonl");
+        std::fs::write(&file, "{\"type\":\"queue-operation\"}\n").unwrap();
+
+        HEAD_PROBES.with(|c| c.set(0));
+        for _ in 0..4 {
+            f.tailer.discover_once();
+            assert!(!f.tailer.is_watching(&file));
+        }
+        assert_eq!(HEAD_PROBES.with(|c| c.get()), 1, "unchanged pending file must only be head-probed once");
+
+        f.append("C--Users-u-Aether/pending.jsonl", &claude_p_lines("sdk-cli"));
+        f.tailer.discover_once();
+        assert!(f.tailer.is_watching(&file), "growing pending file must be reprobed and adopted");
+        assert_eq!(HEAD_PROBES.with(|c| c.get()), 2);
     }
 
     #[test]

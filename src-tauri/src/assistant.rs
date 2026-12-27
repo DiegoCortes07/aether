@@ -1755,6 +1755,9 @@ impl Assistant {
 
     pub(crate) fn mirror_progress(&self) -> Option<crate::store::MirrorProgress> { self.store.mirror_progress() }
 
+    /// Cached shared snapshot of the visible events in memory, oldest first (O(1) clone when unchanged).
+    pub fn events_arc(&self) -> Arc<Vec<AgentEvent>> { self.store.snapshot_arc() }
+
     /// Who each session of `ids` is, the hidden ones included (`EventStore::identities`).
     pub(crate) fn identities(&self, ids: &HashSet<&str>) -> HashMap<String, crate::store::Identity> { self.store.identities(ids) }
 

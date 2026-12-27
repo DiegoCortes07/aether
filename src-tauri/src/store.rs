@@ -4,7 +4,7 @@ use crate::model::AgentEvent;
 use crate::persistence::Hidden;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Maximum number of event records returned in one page (not a byte limit).
 pub const MAX_EVENT_PAGE_SIZE: usize = 256;
@@ -47,6 +47,10 @@ struct State {
     sequence: u64,
     // Identity outlives the event ring and live-window refresh, but is bounded.
     projects: HashMap<(crate::model::Agent, String), (String, u64)>,
+    /// Monotonic generation bumped on `clear()` and epoch rebase.
+    epoch_gen: u64,
+    /// Cached visible snapshot keyed by `(epoch_gen, sequence, hidden_version)`.
+    snapshot: Option<(u64, u64, u64, Arc<Vec<AgentEvent>>)>,
 }
 
 /// Transport health of a mirrored ring only. An empty poll does not advance agent clocks.
@@ -92,6 +96,8 @@ impl EventStore {
                 epoch: uuid::Uuid::new_v4().to_string(),
                 sequence: 0,
                 projects: HashMap::new(),
+                epoch_gen: 0,
+                snapshot: None,
             }),
         }
     }
@@ -127,9 +133,11 @@ impl EventStore {
             // leaving room for this push. Old cursors report epoch mismatch.
             state.epoch = uuid::Uuid::new_v4().to_string();
             state.sequence = state.events.len() as u64;
+            state.epoch_gen = state.epoch_gen.wrapping_add(1);
         }
         state.sequence += 1;
         state.events.push_back(event);
+        state.snapshot = None;
     }
 
     /// Timestamp of the oldest event kept for a Claude session, or None when it has none.
@@ -144,11 +152,43 @@ impl EventStore {
     /// The hidden set every reader of this store goes through; hand it to `Memory::attach_hidden`.
     pub fn hidden(&self) -> Hidden { self.hidden.clone() }
 
+    /// Shared oldest-first snapshot of visible events, rebuilt only when events or hidden flags change.
+    pub fn snapshot_arc(&self) -> Arc<Vec<AgentEvent>> {
+        let mut state = self.state.lock().unwrap();
+        let hidden_ver = self.hidden.version();
+        if let Some((epoch_gen, seq, ver, ref cached)) = state.snapshot {
+            if epoch_gen == state.epoch_gen && seq == state.sequence && ver == hidden_ver {
+                return Arc::clone(cached);
+            }
+        }
+        let (ver, events) = self.hidden.snapshot_visible_versioned(&state.events);
+        let arc = Arc::new(events);
+        state.snapshot = Some((state.epoch_gen, state.sequence, ver, Arc::clone(&arc)));
+        arc
+    }
+
     /// Oldest-first snapshot of what is listed: events of hidden sessions are left out (they stay in the ring, so
     /// showing the agent again restores them). `read_page` is the raw transport and is not filtered.
     pub fn snapshot(&self) -> Vec<AgentEvent> {
         let state = self.state.lock().unwrap();
+        let hidden_ver = self.hidden.version();
+        if let Some((epoch_gen, seq, ver, ref cached)) = state.snapshot {
+            if epoch_gen == state.epoch_gen && seq == state.sequence && ver == hidden_ver {
+                return cached.as_ref().clone();
+            }
+        }
         self.hidden.snapshot_visible(&state.events)
+    }
+
+    /// Current high-water cursor without cloning any event records.
+    pub fn highwater(&self) -> EventCursor {
+        let state = self.state.lock().unwrap();
+        state.cursor(state.sequence)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_snapshot(&self) -> bool {
+        self.state.lock().unwrap().snapshot.is_some()
     }
 
     /// Who each session of `ids` is, hidden ones included: what its newest event says, for the lists that name what the
@@ -179,6 +219,8 @@ impl EventStore {
         state.projects.clear();
         state.epoch = uuid::Uuid::new_v4().to_string();
         state.sequence = 0;
+        state.epoch_gen = state.epoch_gen.wrapping_add(1);
+        state.snapshot = None;
     }
 
     /// Read retained insertion order atomically with cursor metadata.
@@ -314,5 +356,62 @@ mod tests {
         store.push(ev(1));
         store.clear();
         assert!(store.snapshot().is_empty());
+    }
+
+    #[test]
+    fn snapshot_arc_reuses_arc_until_push_clear_or_hidden_mutation() {
+        let store = EventStore::new(8);
+        store.push(AgentEvent::new(Agent::Claude, "s1", 1, Kind::ToolStart));
+        store.push(AgentEvent::new(Agent::Claude, "s2", 2, Kind::ToolStart));
+
+        let a = store.snapshot_arc();
+        let b = store.snapshot_arc();
+        assert!(Arc::ptr_eq(&a, &b), "repeated reads with no mutation must reuse the cached Arc");
+        assert_eq!(a.len(), 2);
+
+        // Replacing with an identical hidden set must not invalidate the cached Arc.
+        store.hidden().replace_ids(HashSet::new());
+        let same = store.snapshot_arc();
+        assert!(Arc::ptr_eq(&a, &same), "no-op hidden update must keep cached snapshot");
+
+        // Hiding a session must invalidate immediately.
+        store.hidden().replace_ids(["s1".to_owned()].into_iter().collect());
+        let hidden = store.snapshot_arc();
+        assert!(!Arc::ptr_eq(&a, &hidden));
+        assert_eq!(hidden.iter().map(|e| e.session_id.as_str()).collect::<Vec<_>>(), vec!["s2"]);
+        let hidden2 = store.snapshot_arc();
+        assert!(Arc::ptr_eq(&hidden, &hidden2), "filtered snapshot must also be cached");
+
+        // Pushing a new event must invalidate immediately.
+        store.push(AgentEvent::new(Agent::Claude, "s3", 3, Kind::ToolStart));
+        let pushed = store.snapshot_arc();
+        assert!(!Arc::ptr_eq(&hidden, &pushed));
+        assert_eq!(pushed.iter().map(|e| e.session_id.as_str()).collect::<Vec<_>>(), vec!["s2", "s3"]);
+
+        // Clearing must invalidate immediately.
+        store.clear();
+        let cleared = store.snapshot_arc();
+        assert!(!Arc::ptr_eq(&pushed, &cleared));
+        assert!(cleared.is_empty());
+    }
+
+    #[test]
+    fn highwater_matches_read_page_without_copying_events() {
+        let store = EventStore::new(3);
+        assert_eq!(store.highwater(), store.read_page(None, 1).unwrap().highwater);
+        assert_eq!(store.highwater().sequence, 0);
+
+        for n in 1..=5 {
+            store.push(ev(n));
+            assert_eq!(store.highwater(), store.read_page(None, 1).unwrap().highwater);
+            assert_eq!(store.highwater().sequence, n);
+        }
+
+        let before_clear = store.highwater();
+        store.clear();
+        let after_clear = store.highwater();
+        assert_eq!(after_clear, store.read_page(None, 1).unwrap().highwater);
+        assert_ne!(after_clear.epoch, before_clear.epoch);
+        assert_eq!(after_clear.sequence, 0);
     }
 }

@@ -211,6 +211,7 @@ impl Model {
         let row = rows.iter().find(|r| r.id == id)?;
         let seen = agents::observed(events, rows, id, now)?;
         let facts = radar::detail(rows, id, now, coverage, offset_min)?;
+        let summary = last::session_summary(events, id);
         Some(Model {
             who: theme::identity_of(&row.agent, row.source.as_deref()),
             name: radar::clean(theme::display_name(&row.agent, row.source.as_deref()), FIELD),
@@ -227,12 +228,28 @@ impl Model {
             subs: seen.subagents.iter().map(|s| Sub::of(s, now, offset_min)).collect(),
             open: seen.open.iter().map(tool).collect(),
             commands: commands(&seen.commands),
-            files: last::modified(events, id),
+            files: summary.files,
             // Looked up for the selected session alone, here where the board already rebuilds on change.
-            message: last::shown(last::find(events, id).as_ref(), now),
-            prompt: Some(last::shown_prompt(last::find_prompt(events, id).as_ref(), now)),
+            message: last::shown(summary.message.as_ref(), now),
+            prompt: Some(last::shown_prompt(summary.prompt.as_ref(), now)),
         })
     }
+}
+
+/// Only the role labels of `id`'s sub-agents (`sub.id -> role`), without building the parent's full `Model`,
+/// `radar::detail`, mascot, modified files, last message, or last prompt.
+pub(super) fn subagent_roles(events: &[AgentEvent], rows: &[SessionRow], id: &str, now: u64) -> Option<std::collections::HashMap<String, String>> {
+    fn collect(subs: &[agents::SubAgent], roles: &mut std::collections::HashMap<String, String>) {
+        for seen in subs {
+            let role = seen.role.as_deref().and_then(field).unwrap_or_else(|| NO_ROLE.to_owned());
+            roles.insert(seen.id.clone(), role);
+            collect(&seen.subagents, roles);
+        }
+    }
+    let seen = agents::observed(events, rows, id, now)?;
+    let mut roles = std::collections::HashMap::new();
+    collect(&seen.subagents, &mut roles);
+    Some(roles)
 }
 
 /// What is observed live for the harness of the session, from the capabilities table; nothing for an agent without a row.

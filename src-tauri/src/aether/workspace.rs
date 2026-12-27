@@ -126,6 +126,41 @@ pub struct SystemRunner;
 
 // Only this fixed, non-recursive query may see the normal checkout setting.
 const CHECKOUT_EOL: [&str; 4] = ["config", "--no-includes", "--get", "core.autocrlf"];
+const AUTOCRLF_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const AUTOCRLF_CACHE_CAP: usize = 64;
+
+#[derive(Clone, PartialEq, Eq)]
+struct AutocrlfStamp {
+    config: Option<(std::time::SystemTime, u64)>,
+}
+
+struct AutocrlfEntry {
+    key: PathBuf,
+    at: std::time::Instant,
+    stamp: AutocrlfStamp,
+    mode: Option<&'static str>,
+}
+
+fn autocrlf_cache() -> &'static std::sync::Mutex<Vec<AutocrlfEntry>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<AutocrlfEntry>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+#[cfg(test)]
+thread_local! { static AUTOCRLF_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
+fn autocrlf_stamp(cwd: &Path) -> AutocrlfStamp {
+    let dot_git = cwd.join(".git");
+    let config_path = if dot_git.is_dir() {
+        Some(dot_git.join("config"))
+    } else {
+        worktree_project(cwd).map(|wt| wt.parent.join(".git").join("config"))
+    };
+    let config = config_path
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| Some((m.modified().ok()?, m.len())));
+    AutocrlfStamp { config }
+}
 
 impl Runner for SystemRunner {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec(program, args, cwd, false, None) }
@@ -146,23 +181,49 @@ impl SystemRunner {
         self.exec_up_to(OUTPUT_LIMIT, program, args, cwd, gh_env, keep_tail, false)
     }
 
+    fn cached_autocrlf(&self, cwd: &Path) -> Option<&'static str> {
+        let key = real_path(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let stamp = autocrlf_stamp(cwd);
+        {
+            let guard = autocrlf_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard
+                .iter()
+                .find(|e| e.key == key && e.at.elapsed() < AUTOCRLF_CACHE_TTL && e.stamp == stamp)
+            {
+                return entry.mode;
+            }
+        }
+        #[cfg(test)]
+        AUTOCRLF_LOOKUPS.with(|c| c.set(c.get() + 1));
+        let query = CHECKOUT_EOL.map(str::to_owned);
+        // Only cache clean query outcomes (0 = set, 1 = unset); never cache cancellations or errors.
+        let mode = match self.exec_up_to(256, "git", &query, cwd, false, None, true) {
+            Ok((0, value)) => match value.trim().to_ascii_lowercase().as_str() {
+                "true" | "yes" | "on" | "1" => Some("true"),
+                "input" => Some("input"),
+                _ => None,
+            },
+            Ok((1, _)) => None,
+            _ => return None,
+        };
+        let mut guard = autocrlf_cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|e| e.key != key);
+        if guard.len() >= AUTOCRLF_CACHE_CAP {
+            guard.remove(0);
+        }
+        guard.push(AutocrlfEntry { key, at: std::time::Instant::now(), stamp, mode });
+        mode
+    }
+
     fn exec_readonly_git(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
         // An LF blob checked out as CRLF by Git for Windows otherwise looks
         // modified whenever the index must actually re-read the file. Carry
         // over this one typed setting, never a filter, hook or include.
         if args.iter().any(|s| matches!(s.as_str(), "status" | "diff" | "ls-files" | "blame")) {
-            let query = CHECKOUT_EOL.map(str::to_owned);
-            if let Ok((0, value)) = self.exec_up_to(256, "git", &query, cwd, false, None, true) {
-                let mode = match value.trim().to_ascii_lowercase().as_str() {
-                    "true" | "yes" | "on" | "1" => Some("true"),
-                    "input" => Some("input"),
-                    _ => None,
-                };
-                if let Some(mode) = mode {
-                    let mut adjusted = vec!["-c".to_owned(), format!("core.autocrlf={mode}")];
-                    adjusted.extend_from_slice(args);
-                    return self.exec_up_to(OUTPUT_LIMIT, "git", &adjusted, cwd, false, None, true);
-                }
+            if let Some(mode) = self.cached_autocrlf(cwd) {
+                let mut adjusted = vec!["-c".to_owned(), format!("core.autocrlf={mode}")];
+                adjusted.extend_from_slice(args);
+                return self.exec_up_to(OUTPUT_LIMIT, "git", &adjusted, cwd, false, None, true);
             }
         }
         self.exec_up_to(OUTPUT_LIMIT, "git", args, cwd, false, None, true)
@@ -558,3 +619,48 @@ pub fn push_initial(runner: &dyn Runner, folder: &Path, expected_url: &str) -> R
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod autocrlf_cache_tests {
+    use super::*;
+
+    #[test]
+    fn readonly_git_caches_autocrlf_and_invalidates_when_repo_config_changes() {
+        let dir = std::env::temp_dir().join(format!("aether-autocrlf-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", null_device())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "--local", "core.autocrlf", "true"]);
+        std::fs::write(dir.join("hello.txt"), "hello\n").unwrap();
+        git(&["add", "hello.txt"]);
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "init"]);
+
+        AUTOCRLF_LOOKUPS.with(|c| c.set(0));
+        let status1 = SystemRunner.run_readonly_git(&["status".into(), "--porcelain".into()], &dir).unwrap();
+        assert_eq!(status1.0, 0);
+        assert_eq!(AUTOCRLF_LOOKUPS.with(|c| c.get()), 1, "first readonly status queries core.autocrlf once");
+
+        let status2 = SystemRunner.run_readonly_git(&["status".into(), "--porcelain".into()], &dir).unwrap();
+        let diff = SystemRunner.run_readonly_git(&["diff".into()], &dir).unwrap();
+        assert_eq!((status2.0, diff.0), (0, 0));
+        assert_eq!(AUTOCRLF_LOOKUPS.with(|c| c.get()), 1, "subsequent readonly git calls must hit autocrlf cache");
+
+        // Changing local .git/config changes its size/mtime and invalidates the cache immediately.
+        git(&["config", "--local", "core.autocrlf", "input"]);
+        let status3 = SystemRunner.run_readonly_git(&["status".into(), "--porcelain".into()], &dir).unwrap();
+        assert_eq!(status3.0, 0);
+        assert_eq!(AUTOCRLF_LOOKUPS.with(|c| c.get()), 2, "config change must invalidate autocrlf cache");
+        assert_eq!(SystemRunner.cached_autocrlf(&dir), Some("input"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

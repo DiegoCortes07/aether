@@ -234,6 +234,7 @@ mod windows {
         fn SetInformationJobObject(job: Handle, class: u32, info: *const c_void, size: u32) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
         fn TerminateJobObject(job: Handle, code: u32) -> i32;
+        fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
         fn CloseHandle(handle: Handle) -> i32;
         fn PeekNamedPipe(pipe: Handle, buffer: Handle, size: u32, read: *mut u32, available: *mut u32, left: *mut u32) -> i32;
         fn GetLastError() -> u32;
@@ -322,15 +323,13 @@ mod windows {
                     Ok(Some(status)) if !a && !b => break Ok(Output { bytes: out, success: status.success() }),
                     Err(_) => break Err(Failure::Io), _ => {}
                 }
-                if !a && !b { std::thread::sleep(Duration::from_millis(10)); }
+                if !a && !b { unsafe { WaitForSingleObject(child.as_raw_handle(), 10); } }
             }
         };
         drop(job); // Kill descendants even when the direct child has already exited.
         if !assigned { let _ = child.kill(); }
-        let until = Instant::now() + Duration::from_millis(250);
-        while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        unsafe { WaitForSingleObject(child.as_raw_handle(), 250); }
+        let _ = child.try_wait();
         result
     }
 
@@ -389,10 +388,8 @@ mod windows {
     impl Drop for PersistentChild {
         fn drop(&mut self) {
             self._job.terminate();
-            let until = Instant::now() + Duration::from_millis(500);
-            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            unsafe { WaitForSingleObject(self.child.as_raw_handle(), 500); }
+            let _ = self.child.try_wait();
         }
     }
 }

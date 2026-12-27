@@ -442,6 +442,8 @@ struct Board {
     stage_updates: Option<crate::persistence::missions::StageUpdates>,
     screen_waits: Vec<crate::aether::live_wait::Signal>,
     hosted: Vec<crate::terminal::protocol::SessionInfo>,
+    /// The live terminals in radar order, rebuilt only when the radar or host snapshot changes.
+    switchable: Vec<crate::terminal::protocol::SessionInfo>,
     host_current: bool,
     host_known: bool,
     host_seen: Option<std::time::Instant>,
@@ -457,6 +459,8 @@ struct Board {
     /// Every row the radar listed at the last rebuild, the ones a folded project hides included: what `!` looks through
     /// (tui-constelacion S8), since a line that needs the user may not be displayed.
     rows: Vec<radar::RadarRow>,
+    /// Session rows from the last source rebuild; selection-only updates reuse them without rescanning the event log.
+    session_rows: Vec<crate::assistant::SessionRow>,
     /// The windows of the detail panel (S2): which one is open and where the user is in it.
     nav: detail::Nav,
     /// The session `nav`'s cursor and scroll belong to: another one selected makes them start again.
@@ -510,7 +514,12 @@ impl Board {
         for (old, new) in self.hosted.iter_mut().zip(&hosted) {
             if old.id == new.id { old.idle_ms = new.idle_ms; }
         }
-        if self.hosted == hosted { return recovered && self.rebuild(now); }
+        if self.hosted == hosted {
+            for cached in &mut self.switchable {
+                if let Some(fresh) = hosted.iter().find(|h| h.id == cached.id) { cached.idle_ms = fresh.idle_ms; }
+            }
+            return recovered && self.rebuild(now);
+        }
         // A feed link changes the display id, not the terminal the user selected.
         let selected = self.selected_terminal().map(|s| s.id.clone());
         self.hosted = hosted;
@@ -715,13 +724,18 @@ impl Board {
     /// a session changes nothing (the detail already follows the selection).
     fn act(&mut self, action: &Action, now: u64) -> bool {
         if let Action::Pick { line, fold } = action {
-            return self.pick(*line, *fold) && self.rebuild(now);
+            if !self.pick(*line, *fold) { return false; }
+            return if *fold { self.rebuild(now) } else { self.rebuild_selection(now) };
         }
-        if let Action::Jump(n) = action {
-            return self.jump_target(*n).is_some_and(|id| self.reveal(&id)) && self.rebuild(now);
-        }
-        if let Action::CycleTerminal(dir) = action {
-            return self.cycle_terminal(*dir) && self.rebuild(now);
+        if matches!(action, Action::Jump(_) | Action::CycleTerminal(_)) {
+            // reveal() may unfold the target's project; only that changes the tree.
+            let folded = self.collapsed.len();
+            let moved = match action {
+                Action::Jump(n) => self.jump_target(*n).is_some_and(|id| self.reveal(&id)),
+                Action::CycleTerminal(dir) => self.cycle_terminal(*dir),
+                _ => unreachable!(),
+            };
+            return moved && if folded == self.collapsed.len() { self.rebuild_selection(now) } else { self.rebuild(now) };
         }
         let fold = match action {
             Action::ToggleGroup => true,
@@ -731,7 +745,82 @@ impl Board {
         if fold {
             return self.toggle_group() && self.rebuild(now);
         }
-        self.selection.apply(action, &self.ids) && self.rebuild(now)
+        self.selection.apply(action, &self.ids) && self.rebuild_selection(now)
+    }
+
+    /// Updates selection-dependent content from the last source snapshot, leaving the radar projection untouched.
+    fn rebuild_selection(&mut self, now: u64) -> bool {
+        let Some(mut content) = self.content.take() else { return self.rebuild(now) };
+        let Some(index) = self.selection.index().filter(|at| *at < content.tree.len()) else {
+            self.content = Some(content);
+            return false;
+        };
+        let unread_before = self.unread.len();
+        if let Some(id) = self.selection.selected() { self.unread.remove(id); }
+        if let Some(watched) = self.watching.as_deref().and_then(|id| self.hosted.iter().find(|s| s.id == id)).map(radar::host_row_id) {
+            self.unread.remove(&watched);
+        }
+        content.stats.unread = content.stats.unread.saturating_sub(unread_before - self.unread.len());
+        for line in &mut content.tree {
+            if let tree::TreeLine::Session { row, .. } = line { row.unread = self.unread.contains(&row.id); }
+        }
+        (content.detail, content.session) = self.selection_detail(&mut content.tree, now);
+        content.selected = Some(index);
+        content.selected_host = self.selected_terminal().filter(|_| self.host_current).map(|terminal| terminal.id.clone());
+        content.nav = self.nav.clone();
+        content.radar = self.radar_text(&content.tree);
+        self.content = Some(content);
+        true
+    }
+
+    fn selection_detail(&mut self, tree: &mut [tree::TreeLine], now: u64) -> (Vec<String>, Option<detail::Model>) {
+        let coverage = self.coverage.unwrap_or(Coverage::Incomplete);
+        let rows = &self.session_rows;
+        // A project header selected shows the project summary; a session its own facts.
+        let selected_line = self.selection.index().and_then(|i| tree.get(i));
+        let mut detail = match selected_line {
+            Some(line) if line.is_header() => line.summary().unwrap_or_default(),
+            Some(line) => radar::detail(rows, line.id(), now, coverage, self.offset_min).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        if let Some(s) = self.selected_terminal() {
+            let (agent, cwd) = radar::host_agent(s);
+            let mut process = vec![
+                format!("terminal: t-{}{} · {}", radar::clean(&s.id, 80), self.alias_text(&s.id), radar::clean(agent, 60)),
+                format!("cwd: {}", radar::clean(cwd, 240)),
+                if !self.host_current { format!("host sin observación actual · último alive={} · último exitCode: {:?}", s.alive, s.exit_code) }
+                    else if s.alive { "proceso activo; no implica trabajo observado".into() }
+                    else { format!("proceso terminado · exitCode: {:?}", s.exit_code) },
+            ];
+            process.extend(detail);
+            detail = process;
+        }
+        // The session model of the detail windows, for the selected session alone (its last message and the engine's
+        // reading of its sub-agents included), here where the board already rebuilds on change.
+        let session = self.selected_session().filter(|_| self.selected_terminal().is_none_or(|s| s.alive && self.host_current))
+            .and_then(|id| detail::Model::build(&self.events, rows, id, now, coverage, self.offset_min))
+            .or_else(|| self.selected_terminal().map(|s| detail::Model::hosted(s, self.host_current, detail.clone())));
+        // The open window stays open across sessions; its cursor and its scroll belong to one and start again with another.
+        if let Some(model) = &session {
+            let id = self.selection.selected().map(str::to_owned);
+            if self.nav_of != id {
+                self.nav.restart();
+                self.nav_of = id;
+            }
+            self.nav.reconcile(model);
+        }
+        self.name_satellites(tree, rows, now);
+        (detail, session)
+    }
+
+    fn radar_text(&self, tree: &[tree::TreeLine]) -> Vec<String> {
+        // A named terminal's line says its name (`/alias`, `r`; terminal-manager S8).
+        let named = |line: &tree::TreeLine| {
+            let host = self.hosted.iter().find(|s| radar::host_row_id(s) == line.id()).filter(|_| !line.is_header());
+            let name = host.map(|s| self.alias_text(&s.id)).filter(|name| !name.is_empty());
+            name.map_or_else(|| line.line(), |name| format!("{} ·{name}", line.line()))
+        };
+        tree.iter().map(named).collect()
     }
 
     /// A click (T18b): selects tree line `line` (the same as moving there with j/k) and, on a project header's own text,
@@ -752,6 +841,10 @@ impl Board {
         if self.selection.selected() == Some(id) {
             return false;
         }
+        if self.ids.iter().any(|line| line == id) {
+            self.selection.select_id(id, &self.ids);
+            return true;
+        }
         let all = tree::tree_grouped(&self.rows, &HashSet::new(), &self.mission_groups);
         let Some(target) = all.iter().position(|line| line.id() == id) else { return false };
         let folded = all[..target].iter().rev().find(|line| line.is_header()).is_some_and(|header| self.collapsed.remove(header.id()));
@@ -765,7 +858,7 @@ impl Board {
     /// The radar lines of the terminals one can switch to (`switchable`), in the same order: what Ctrl+N and `<` / `>`
     /// walk (terminal-manager S8).
     fn hosted_order(&self) -> Vec<String> {
-        self.switchable().iter().map(radar::host_row_id).collect()
+        self.switchable.iter().map(radar::host_row_id).collect()
     }
 
     /// The terminals one can switch to (chat-decision-selector S4), in the radar's order with nothing folded: the ones
@@ -773,19 +866,11 @@ impl Board {
     /// alive, and that the radar lists (what its filter and its active projects keep). An ended terminal keeps its row
     /// on the radar and is none of them. The one list behind every way to switch, so the number on a tab is the digit
     /// of Ctrl+N that reaches it and neither has a gap (S5).
-    fn switchable(&self) -> Vec<crate::terminal::protocol::SessionInfo> {
-        let mut hosted: std::collections::HashMap<String, &crate::terminal::protocol::SessionInfo> =
-            self.hosted.iter().filter(|s| s.alive).map(|s| (radar::host_row_id(s), s)).collect();
-        tree::tree_grouped(&self.rows, &HashSet::new(), &self.mission_groups)
-            .into_iter()
-            .filter(|line| !line.is_header())
-            .filter_map(|line| hosted.remove(line.id()).cloned())
-            .collect()
-    }
+    fn switchable(&self) -> &[crate::terminal::protocol::SessionInfo] { &self.switchable }
 
     /// Ctrl+N (terminal-manager S8): the line of the n-th hosted terminal of the radar (from 1), when there is one.
     fn jump_target(&self, n: usize) -> Option<String> {
-        n.checked_sub(1).and_then(|at| self.hosted_order().into_iter().nth(at))
+        n.checked_sub(1).and_then(|at| self.switchable.get(at)).map(radar::host_row_id)
     }
 
     /// `>` / `<` (terminal-manager S8): the hosted terminal after (`Down`) or before (`Up`) the selected line in the
@@ -942,13 +1027,7 @@ impl Board {
     /// The roles are the engine's own reading (`aether::agents::observed`), the one the detail panel shows: taken from
     /// `session` when the session itself is selected, read once for it otherwise. Nothing is read for a session without
     /// sub-agents or a project header.
-    fn name_satellites(&self, tree: &mut [tree::TreeLine], rows: &[crate::assistant::SessionRow], session: Option<&detail::Model>, now: u64) {
-        fn collect(subs: &[detail::Sub], roles: &mut std::collections::HashMap<String, String>) {
-            for sub in subs {
-                roles.insert(sub.id.clone(), sub.role.clone());
-                collect(&sub.subs, roles);
-            }
-        }
+    fn name_satellites(&self, tree: &mut [tree::TreeLine], rows: &[crate::assistant::SessionRow], now: u64) {
         let Some(at) = self.selection.index().filter(|at| *at < tree.len()) else { return };
         let depth = |line: &tree::TreeLine| match line {
             tree::TreeLine::Session { row, .. } => Some(row.depth),
@@ -960,19 +1039,7 @@ impl Board {
             return;
         }
         let id = tree[star].id().to_owned();
-        let read;
-        let model = match session.filter(|_| self.selection.selected() == Some(id.as_str())) {
-            Some(model) => model,
-            None => match detail::Model::build(&self.events, rows, &id, now, self.coverage.unwrap_or(Coverage::Incomplete), self.offset_min) {
-                Some(model) => {
-                    read = model;
-                    &read
-                }
-                None => return,
-            },
-        };
-        let mut roles = std::collections::HashMap::new();
-        collect(&model.subs, &mut roles);
+        let Some(roles) = detail::subagent_roles(&self.events, rows, &id, now) else { return };
         for line in &mut tree[star + 1..] {
             match line {
                 // A sub-agent inside its parent's session is named by its own id in the engine's reading.
@@ -1078,40 +1145,8 @@ impl Board {
                 }
             }
         }
-        // A project header selected shows the project summary; a session its own facts.
-        let selected_line = self.selection.index().and_then(|i| tree.get(i));
-        let mut detail = match selected_line {
-            Some(line) if line.is_header() => line.summary().unwrap_or_default(),
-            Some(line) => radar::detail(&rows, line.id(), now, coverage, self.offset_min).unwrap_or_default(),
-            None => Vec::new(),
-        };
-        if let Some(s) = self.selected_terminal() {
-            let (agent, cwd) = radar::host_agent(s);
-            let mut process = vec![
-                format!("terminal: t-{}{} · {}", radar::clean(&s.id, 80), self.alias_text(&s.id), radar::clean(agent, 60)),
-                format!("cwd: {}", radar::clean(cwd, 240)),
-                if !self.host_current { format!("host sin observación actual · último alive={} · último exitCode: {:?}", s.alive, s.exit_code) }
-                    else if s.alive { "proceso activo; no implica trabajo observado".into() }
-                    else { format!("proceso terminado · exitCode: {:?}", s.exit_code) },
-            ];
-            process.extend(detail);
-            detail = process;
-        }
-        // The session model of the detail windows, for the selected session alone (its last message and the engine's
-        // reading of its sub-agents included), here where the board already rebuilds on change.
-        let session = self.selected_session().filter(|_| self.selected_terminal().is_none_or(|s| s.alive && self.host_current))
-            .and_then(|id| detail::Model::build(&self.events, &rows, id, now, coverage, self.offset_min))
-            .or_else(|| self.selected_terminal().map(|s| detail::Model::hosted(s, self.host_current, detail.clone())));
-        // The open window stays open across sessions; its cursor and its scroll belong to one and start again with another.
-        if let Some(model) = &session {
-            let id = self.selection.selected().map(str::to_owned);
-            if self.nav_of != id {
-                self.nav.restart();
-                self.nav_of = id;
-            }
-            self.nav.reconcile(model);
-        }
-        self.name_satellites(&mut tree, &rows, session.as_ref(), now);
+        self.session_rows = rows;
+        let (detail, session) = self.selection_detail(&mut tree, now);
         // A sub-agent is part of its session: the bar counts sessions, and what needs the user wherever it is.
         let sessions = || radar.rows.iter().filter(|r| r.depth == 0);
         let stats = hud::Stats {
@@ -1125,13 +1160,7 @@ impl Board {
             Some(format!("{}host sin observación actual; datos de terminal anteriores", radar.header().map_or(String::new(), |h| format!("{h} · "))))
         } else { radar.header() };
         let filter = (!needle.is_empty()).then(|| FilterView { query: self.filter.clone(), shown: listed.iter().filter(|r| r.depth == 0).count(), total: stats.sessions });
-        // A named terminal's line says its name (`/alias`, `r`; terminal-manager S8).
-        let named = |line: &tree::TreeLine| {
-            let host = self.hosted.iter().find(|s| radar::host_row_id(s) == line.id()).filter(|_| !line.is_header());
-            let name = host.map(|s| self.alias_text(&s.id)).filter(|name| !name.is_empty());
-            name.map_or_else(|| line.line(), |name| format!("{} ·{name}", line.line()))
-        };
-        let radar_text = tree.iter().map(named).collect();
+        let radar_text = self.radar_text(&tree);
         // The moons of «Riel · Órbita»: who goes round is noted at the clock's frame now (the one on screen may be an
         // old one after a rest), and a session at work, running a tool included, keeps the frames coming there.
         let travellers = roster::travellers(&tree);
@@ -1144,9 +1173,20 @@ impl Board {
         let content = Content { selected_host, header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, stages, filter, observed: true, moving, travel: self.travel.clone(), phase: self.phase };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
-        self.content = Some(content);
-        // What `!` and the jumps look through: the rows the filter keeps.
         self.rows = listed;
+        self.switchable.clear();
+        if !alive.is_empty() {
+            let mut hosted: std::collections::HashMap<_, _> =
+                self.hosted.iter().filter(|s| s.alive).map(|s| (radar::host_row_id(s), s)).collect();
+            let unfolded;
+            let lines = if self.collapsed.is_empty() { &content.tree } else {
+                unfolded = tree::tree_grouped(&self.rows, &HashSet::new(), &self.mission_groups);
+                &unfolded
+            };
+            self.switchable.extend(lines.iter().filter(|line| !line.is_header())
+                .filter_map(|line| hosted.remove(line.id()).cloned()));
+        }
+        self.content = Some(content);
         changed
     }
 }
@@ -1168,6 +1208,7 @@ mod tests_hosted {
         host.idle_ms = Some(8_000);
         assert!(!board.sync_hosted(vec![host.clone()], later));
         assert_eq!(board.selected_terminal().unwrap().idle_ms, host.idle_ms);
+        assert_eq!(board.switchable()[0].idle_ms, host.idle_ms);
         assert_eq!(board.bucket, now / AGE_BUCKET_MS, "an output clock alone must not rebuild the event feed");
         board.sync(None, later);
         assert_eq!(board.bucket, later / AGE_BUCKET_MS, "the age tick still runs");
@@ -2491,7 +2532,7 @@ where
         let mut framed = false;
         dirty |= coordinator::changed();
         let is_break = |event: &Event| matches!(event, Event::Key(key) if matches!(keys::paste_key(*key), Some(keys::PasteKey::Break(_))));
-        let event = match ahead.pop_front() {
+        let mut event = match ahead.pop_front() {
             Some(event) => {
                 state.burst_break = burst_breaks > 0 && is_break(&event);
                 burst_breaks = if state.burst_break { burst_breaks - 1 } else { 0 };
@@ -2549,6 +2590,7 @@ where
                 }
             }
         };
+        event = coalesce_mouse_moves(event, &mut ahead, &mut next_event)?;
         // Before the event is handled: what it does next already finds the images in the line.
         if let Some(chosen) = picking.as_ref().and_then(attachments::dialog::Picking::poll) {
             picking = None;
@@ -2724,7 +2766,7 @@ where
                 }
                 if let Some(panel) = panel.as_mut() {
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
-                    panel.select_session(board.selected_session());
+                    panel.select_session_with_folder(board.selected_session(), board.selected_folder().as_deref());
                     say_finished(panel, board.take_finished());
                     // Paint edits and scrolling against the transcript already on screen. Draining
                     // incoming text here would lay out the entire chat before showing the input.
@@ -2815,7 +2857,7 @@ where
                 let mut chat = false;
                 if let Some(panel) = panel.as_mut() {
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
-                    panel.select_session(board.selected_session());
+                    panel.select_session_with_folder(board.selected_session(), board.selected_folder().as_deref());
                     say_finished(panel, board.take_finished());
                     let told = say_away(panel, &mut watch, &board);
                     let polled = panel.poll();
@@ -3022,7 +3064,7 @@ where
                 state.busy = panel.as_ref().is_some_and(Panel::uncancelled);
                 state.merge_activity = panel.as_ref().is_some_and(|panel| panel.merges.active());
                 // ...and whether the conversation is longer than its panel: after Esc the arrows scroll it (keys rule 6).
-                state.chat_scrolls = panel.as_ref().is_some_and(|panel| panel.max_scroll() > 0);
+                state.chat_scrolls = state.reading && state.focus == Focus::Navigation && panel.as_ref().is_some_and(Panel::can_scroll);
                 // ...and whether a `!` line runs, which Ctrl+C stops first (keys rule 24).
                 state.shell = panel.as_ref().is_some_and(Panel::shell_running);
                 // ...and what the keys of AETHER's open question may answer, read from the engine now, and how many
@@ -3145,6 +3187,21 @@ where
                 // The machine emits Move/Select in navigation focus only (S14); the focus check is a second guard. Ctrl+N
                 // jumps from the input too (keys rule 17).
                 let jump = matches!(action, Action::Jump(_));
+                // A held arrow can have queued several identical repeats. Apply every
+                // step but build detail only for the row that will actually be drawn.
+                if matches!(action, Action::Move(_)) && state.focus == Focus::Navigation && state.modal.is_none()
+                    && key.kind == KeyEventKind::Repeat && matches!(key.code, KeyCode::Up | KeyCode::Down)
+                {
+                    for _ in 0..32 {
+                        let next = match ahead.pop_front() { Some(next) => Some(next), None => next_event(Duration::ZERO)? };
+                        let Some(next) = next else { break };
+                        if next != Event::Key(key) {
+                            ahead.push_front(next);
+                            break;
+                        }
+                        board.selection.apply(&action, &board.ids);
+                    }
+                }
                 let moved = (state.focus == Focus::Navigation || jump) && state.modal.is_none() && board.act(&action, crate::collector::now_ms());
                 // An attached pane follows Ctrl+N to the terminal it selected, its zoom and its focus kept (S8).
                 let switched = match (&action, attached.as_mut(), board.selected_terminal()) {
@@ -3187,7 +3244,12 @@ where
                 let action = right_click_paste(&mut state, panel.as_mut());
                 if unselected && action == Action::None { Action::Redraw } else { action }
             }
-            Some(Event::Mouse(event)) => {
+            Some(Event::Mouse(event)) if event.kind == MouseEventKind::Moved && !panel.as_ref().is_some_and(|p| {
+                p.has_hover() || (!p.has_action_target() && state.modal.is_none() && answer_actions::free(&state)
+                    && !board.window_open() && !board.inbox.is_open() && state.inspector == inspector::View::General
+                    && !selection.as_ref().is_some_and(|s| s.held() || !s.is_empty()) && p.has_final_answer())
+            }) => Action::None,
+            Some(Event::Mouse(event)) => 'mouse: {
                 // A left press anchors a new selection and ends the one on screen; the click itself acts as before.
                 // A drag from the chat stays in the conversation and one from the input in the input; radar and other
                 // terminal selection stay unchanged.
@@ -3209,7 +3271,7 @@ where
                     let bar = transcript.and_then(|area| panel.hover_bar(area)).unwrap_or_else(|| answer_actions::row(&p));
                     let over_bar = bar.contains(at) && at.y + 1 == bar.bottom();
                     if event.kind == MouseEventKind::Moved && !over_bar {
-                        let row = transcript.filter(|area| area.contains(at) && answer_actions::free(&state)
+                        let row = transcript.filter(|area| area.contains(at) && !panel.has_picked() && answer_actions::free(&state)
                             && !board.window_open() && !board.inbox.is_open() && state.inspector == inspector::View::General
                             && !selection.as_ref().is_some_and(|s| s.held() || !s.is_empty()))
                             .map(|area| panel.transcript_top() + usize::from(at.y - area.y));
@@ -3217,6 +3279,9 @@ where
                     } else if !matches!(event.kind, MouseEventKind::Moved | MouseEventKind::Down(MouseButton::Left)) || !over_bar {
                         dropped = panel.hover_answer(None);
                     }
+                }
+                if event.kind == MouseEventKind::Moved {
+                    break 'mouse if dropped { Action::Redraw } else { Action::None };
                 }
                 let mut reply_action = false;
                 let control = if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
@@ -3679,6 +3744,28 @@ where
             }
         }
     }
+}
+
+/// Keeps the latest contiguous mouse position for hover work, preserving the next non-move event in order.
+fn coalesce_mouse_moves(
+    mut event: Option<Event>,
+    ahead: &mut VecDeque<Event>,
+    next_event: &mut impl FnMut(Duration) -> io::Result<Option<Event>>,
+) -> io::Result<Option<Event>> {
+    if matches!(&event, Some(Event::Mouse(mouse)) if mouse.kind == MouseEventKind::Moved) {
+        // Bound the drain so a continuous mouse stream cannot starve input, polls, or idle work.
+        for _ in 0..64 {
+            let next = match ahead.pop_front() { Some(next) => Some(next), None => next_event(Duration::ZERO)? };
+            let Some(next) = next else { break };
+            if matches!(&next, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved) {
+                event = Some(next);
+            } else {
+                ahead.push_front(next);
+                break;
+            }
+        }
+    }
+    Ok(event)
 }
 
 #[cfg(test)]

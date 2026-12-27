@@ -4,7 +4,7 @@
 use super::build_id::BUILD_ID;
 use super::feed_wire::{self, FeedStream};
 use crate::agent_feed::worker::CoverageSnapshot;
-use super::protocol::MAX_FRAME_BYTES;
+use super::protocol::{EncodedFrame, MAX_FRAME_BYTES};
 use crate::store::{EventCursor, EventPage, EventStore, MAX_EVENT_PAGE_SIZE};
 use crate::usage::{AgyUsageStatus, ClaudeUsageStatus, PlanUsage, UsageStore};
 use serde::{Deserialize, Serialize};
@@ -121,8 +121,11 @@ pub(crate) struct Inputs<'a> {
 
 fn error(code: ErrorCode) -> Response { Response::Error { code } }
 
-fn fits(response: &Response) -> Result<bool, ()> {
-    serde_json::to_vec(response).map(|b| b.len() <= RESPONSE_BUDGET_BYTES).map_err(|_| ())
+/// Dispatched reply for the transport loop: either already framed during budget validation (avoiding a second
+/// JSON serialization) or a small `Response` ready for `Session::write`.
+pub(crate) enum DispatchReply {
+    Encoded(EncodedFrame),
+    Value(Response),
 }
 
 #[cfg(test)]
@@ -130,60 +133,75 @@ pub(crate) fn dispatch(request: &Request, inputs: &Inputs) -> Response { dispatc
 
 /// `dispatch` plus the host's Claude and Antigravity statuses (only `Usage` carries them), write-failure count and feed coverage (only `Status` does).
 /// The feed lock is held only for the copy; a `Status` over budget with it is sent without it. `away` answers `Away`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn dispatch_with(request: &Request, inputs: &Inputs, claude: Option<ClaudeUsageStatus>, agy: Option<AgyUsageStatus>, write_failures: Option<u64>, feed: Option<&CoverageSnapshot>, away: Option<&AwaySource>) -> Response {
+    dispatch_inner(request, inputs, claude, agy, write_failures, feed, away).0
+}
+
+/// Same semantics as `dispatch_with`, returning the already-serialized wire frame whenever budget validation already
+/// encoded the response so the server writes it directly without serializing a second time.
+pub(crate) fn dispatch_reply(request: &Request, inputs: &Inputs, claude: Option<ClaudeUsageStatus>, agy: Option<AgyUsageStatus>, write_failures: Option<u64>, feed: Option<&CoverageSnapshot>, away: Option<&AwaySource>) -> DispatchReply {
+    match dispatch_inner(request, inputs, claude, agy, write_failures, feed, away) {
+        (_, Some(frame)) => DispatchReply::Encoded(frame),
+        (response, None) => DispatchReply::Value(response),
+    }
+}
+
+fn dispatch_inner(request: &Request, inputs: &Inputs, claude: Option<ClaudeUsageStatus>, agy: Option<AgyUsageStatus>, write_failures: Option<u64>, feed: Option<&CoverageSnapshot>, away: Option<&AwaySource>) -> (Response, Option<EncodedFrame>) {
     match request {
         Request::Away { since } => match away {
             Some(source) => {
                 let now = crate::collector::now_ms();
-                Response::Away { report: crate::away::report(source.memory.as_deref(), &source.log, *since, now) }
+                (Response::Away { report: crate::away::report(source.memory.as_deref(), &source.log, *since, now) }, None)
             }
-            None => error(ErrorCode::Internal),
+            None => (error(ErrorCode::Internal), None),
         },
-        Request::Status {} => match inputs.events.read_page(None, 1) {
-            Ok(page) => {
-                let mut response = Response::Status {
-                    epoch: page.highwater.epoch,
-                    highwater: page.highwater.sequence,
-                    capture_enabled: inputs.status.capture_enabled,
-                    write_failures,
-                    build: Some(BUILD_ID.to_owned()),
-                    feed: feed.map(feed_wire::read),
-                };
-                if !matches!(fits(&response), Ok(true)) {
+        Request::Status {} => {
+            let highwater = inputs.events.highwater();
+            let mut response = Response::Status {
+                epoch: highwater.epoch,
+                highwater: highwater.sequence,
+                capture_enabled: inputs.status.capture_enabled,
+                write_failures,
+                build: Some(BUILD_ID.to_owned()),
+                feed: feed.map(feed_wire::read),
+            };
+            match EncodedFrame::try_encode(&response, RESPONSE_BUDGET_BYTES) {
+                Ok(Some(frame)) => (response, Some(frame)),
+                _ => {
                     if let Response::Status { feed, .. } = &mut response { *feed = None; }
+                    (response, None)
                 }
-                response
             }
-            Err(_) => error(ErrorCode::Internal),
-        },
-        Request::Stop {} => Response::Stopping {},
+        }
+        Request::Stop {} => (Response::Stopping {}, None),
         Request::Usage {} => {
             let response = Response::Usage { usage: inputs.usage.all(), claude_status: claude, agy_status: agy };
-            match fits(&response) {
-                Ok(true) => response,
-                Ok(false) => error(ErrorCode::ResponseTooLarge),
-                Err(()) => error(ErrorCode::Internal),
+            match EncodedFrame::try_encode(&response, RESPONSE_BUDGET_BYTES) {
+                Ok(Some(frame)) => (response, Some(frame)),
+                Ok(None) => (error(ErrorCode::ResponseTooLarge), None),
+                Err(()) => (error(ErrorCode::Internal), None),
             }
         }
         Request::EventsAfter { cursor, limit } => {
             let mut limit = *limit as usize;
-            if !(1..=MAX_EVENT_PAGE_SIZE).contains(&limit) { return error(ErrorCode::InvalidLimit); }
+            if !(1..=MAX_EVENT_PAGE_SIZE).contains(&limit) { return (error(ErrorCode::InvalidLimit), None); }
             // Halve and re-read from the same cursor; `next` always follows the returned events.
             loop {
                 let Ok(page) = inputs.events.read_page(cursor.as_ref(), limit) else {
-                    return error(ErrorCode::Internal);
+                    return (error(ErrorCode::Internal), None);
                 };
                 let response = Response::Events { page, omitted: 0 };
-                match fits(&response) {
-                    Ok(true) => return response,
-                    Ok(false) if limit > 1 => limit /= 2,
-                    Ok(false) => {
+                match EncodedFrame::try_encode(&response, RESPONSE_BUDGET_BYTES) {
+                    Ok(Some(frame)) => return (response, Some(frame)),
+                    Ok(None) if limit > 1 => limit /= 2,
+                    Ok(None) => {
                         // One event alone is too large: advance past it, uncut, and count it.
-                        let Response::Events { mut page, .. } = response else { return error(ErrorCode::Internal) };
+                        let Response::Events { mut page, .. } = response else { return (error(ErrorCode::Internal), None) };
                         page.events.clear();
-                        return Response::Events { page, omitted: 1 };
+                        return (Response::Events { page, omitted: 1 }, None);
                     }
-                    Err(()) => return error(ErrorCode::Internal),
+                    Err(()) => return (error(ErrorCode::Internal), None),
                 }
             }
         }

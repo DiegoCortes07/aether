@@ -199,6 +199,9 @@ pub(crate) trait NativeRunner: Send + Sync {
     /// check before it sends the question; the host checks it again after the answer.
     fn watch_listing(&self, _listed: &Arc<AtomicBool>) {}
 
+    /// Optional per-turn tool host for warm ACP workers that keep a single persistent MCP bridge relay alive across turns.
+    fn attach_host(&self, _host: Arc<dyn mcp_rpc::ToolHost + Send + Sync>) {}
+
     fn accepts_history(&self, _effort: Option<&str>) -> bool { false }
 
     /// Whether this runner's MCP client loads tools lazily without exposing JSON parameter schemas to the model
@@ -369,8 +372,12 @@ struct TurnTools {
     cancel: Arc<AtomicBool>,
     /// Serialize the decision to stop after a refusal with starting the next tool.
     dispatch_wait: Mutex<turn_progress::DispatchWait>,
+    /// Fast atomic gate so per-token streaming and watcher ticks skip `dispatch_wait` lock when no refusal occurred.
+    dispatch_wait_active: AtomicBool,
     /// The first call that asked. Once set, nothing else the model calls is dispatched.
     asked: Mutex<Option<Asked>>,
+    /// Fast atomic mirror of `asked.is_some()` for the per-token streaming hot path.
+    asked_flag: AtomicBool,
     /// How many tool calls the model made: a turn that failed before the first one has done nothing to repeat.
     calls: AtomicUsize,
     /// Whether the host ever received `tools/list`: every MCP client lists at startup, so one that did not never reached the bridge.
@@ -559,21 +566,23 @@ impl mcp_rpc::ToolHost for TurnTools {
         let before = self.calls.fetch_add(1, Ordering::SeqCst);
         self.idle.message.received();
         // The turn ends on the question: what the model still calls is not run, only remembered for the backlog.
-        if let Some(asked) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // The list of what is left, written in the message that asked: only an engine that says where its message ends tells it from a later one.
-            if name == PROPOSE_TASKS && self.delegation_only.is_none() && self.idle.message.reported() {
-                let listed = Self::listed_tasks(&args);
+        if self.asked_flag.load(Ordering::Acquire) {
+            if let Some(asked) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                // The list of what is left, written in the message that asked: only an engine that says where its message ends tells it from a later one.
+                if name == PROPOSE_TASKS && self.delegation_only.is_none() && self.idle.message.reported() {
+                    let listed = Self::listed_tasks(&args);
+                    self.end_after(asked);
+                    return match listed {
+                        Ok(tasks) => { let note = Self::tasks_note(&tasks); asked.declared = tasks; (note, false) }
+                        Err(why) => (why, true),
+                    };
+                }
+                let queued = self.delegation_only.is_none() && !super::READ_ONLY_TOOLS.contains(&name)
+                    && !is_presentation_tool(name) && !matches!(name, research::INTENT | research::TOOL);
+                if queued { asked.later.push(Call { tool: name.to_owned(), args }); }
                 self.end_after(asked);
-                return match listed {
-                    Ok(tasks) => { let note = Self::tasks_note(&tasks); asked.declared = tasks; (note, false) }
-                    Err(why) => (why, true),
-                };
+                return if queued { (QUEUED_RESULT.to_owned(), false) } else { (WAITING_RESULT.to_owned(), true) };
             }
-            let queued = self.delegation_only.is_none() && !super::READ_ONLY_TOOLS.contains(&name)
-                && !is_presentation_tool(name) && !matches!(name, research::INTENT | research::TOOL);
-            if queued { asked.later.push(Call { tool: name.to_owned(), args }); }
-            self.end_after(asked);
-            return if queued { (QUEUED_RESULT.to_owned(), false) } else { (WAITING_RESULT.to_owned(), true) };
         }
         if self.cancel.load(Ordering::SeqCst) || self.idle.expired() { return (STOPPED_RESULT.to_owned(), true); }
         let _activity = self.idle.begin_tool();
@@ -680,6 +689,7 @@ impl TurnTools {
             if self.delegation_only.is_none() && matches!(self.gate, backlog::OwnedToolGate::Normal)
                 && self.idle.message.more_to_come(at) && super::batch::automatic(name) && super::batch::joint(&self.user) {
                 let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+                self.asked_flag.store(true, Ordering::Release);
                 self.end_after(asked.get_or_insert(Asked {
                     deferred: true, question: String::new(), call, later: Vec::new(), declared: Vec::new(), at,
                 }));
@@ -706,7 +716,9 @@ impl TurnTools {
                 // Only a real dispatch result counts. A skipped or out-of-order
                 // call neither spends the correction nor clears an existing refusal.
                 if name == "dispatch_mission" {
-                    self.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).mission_result(refused, Instant::now());
+                    let mut wait = self.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner());
+                    if refused { self.dispatch_wait_active.store(true, Ordering::Release); }
+                    wait.mission_result(refused, Instant::now());
                 }
                 if !read_only {
                     let tool = super::clean(&call.tool, 40);
@@ -735,6 +747,7 @@ impl TurnTools {
                 // `dispatch_call` already stored the `Pending` and showed the card. The turn is told to stop before the
                 // model can read the result; the answer (a yes, or the phrase typed on the keyboard) is the user's.
                 let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+                self.asked_flag.store(true, Ordering::Release);
                 self.end_after(asked.get_or_insert(Asked { deferred: false, question, call, later: Vec::new(), declared: Vec::new(), at: Instant::now() }));
                 (ASKED_RESULT.to_owned(), false)
             }
@@ -826,7 +839,9 @@ impl Aether {
             listed_plan: AtomicBool::new(input.gate.is_read_only_only() || self.plan.load(Ordering::SeqCst)),
             cancel: cancel.clone(),
             dispatch_wait: Mutex::default(),
+            dispatch_wait_active: AtomicBool::new(false),
             asked: Mutex::new(None),
+            asked_flag: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
             listed: Arc::new(AtomicBool::new(false)),
             guards: Mutex::new(Guardrails { plan: initial_plan, ..Default::default() }),
@@ -877,31 +892,33 @@ impl Aether {
         };
         let (done, timed_out) = (DoneSignal::new(), AtomicBool::new(false));
         let previous = input.draft.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let is_non_api = crate::assistant::api::Engine::from_id(input.engine).is_none();
         // Once a call asked, what the model says is discarded: the turn ends on the question.
         let streamed = |text: &str| {
-            let asked = host.asked.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-            if !text.is_empty() && !asked {
-                if !host.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).allow_text(text, Instant::now()) {
-                    cancel.store(true, Ordering::SeqCst);
-                    return;
-                }
-                host.idle.pulse();
-                let first_words = {
-                    let mut draft = host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner());
-                    let first = draft.trim_start().is_empty() && !text.trim().is_empty();
-                    draft.push_str(text);
-                    first
-                };
-                input.draft.lock().unwrap_or_else(|e| e.into_inner()).push(text);
-                if first_words { self.latency.first_text(); }
-                if input.save_transcript && crate::assistant::api::Engine::from_id(input.engine).is_none() {
-                    self.emit(AetherEvent::SayDelta { text: text.to_owned() });
-                } else if input.save_transcript && first_words {
-                    self.emit_console_block(|| ConsoleMessage::Writing);
-                }
+            if text.is_empty() || host.asked_flag.load(Ordering::Acquire) { return; }
+            if host.dispatch_wait_active.load(Ordering::Acquire)
+                && !host.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).allow_text(text, Instant::now())
+            {
+                cancel.store(true, Ordering::SeqCst);
+                return;
+            }
+            host.idle.pulse();
+            let first_words = {
+                let mut draft = host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner());
+                let first = draft.trim_start().is_empty() && !text.trim().is_empty();
+                draft.push_str(text);
+                first
+            };
+            input.draft.lock().unwrap_or_else(|e| e.into_inner()).push(text);
+            if first_words { self.latency.first_text(); }
+            if input.save_transcript && is_non_api {
+                self.emit(AetherEvent::SayDelta { text: text.to_owned() });
+            } else if input.save_transcript && first_words {
+                self.emit_console_block(|| ConsoleMessage::Writing);
             }
         };
         runner.watch_listing(&host.listed);
+        runner.attach_host(host.clone());
         let (started, calls_before) = (Instant::now(), self.latency.calls());
         let result = std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -909,14 +926,19 @@ impl Aether {
                 let mut told = None;
                 while !*guard {
                     if let Some(at) = host.idle.heard() { self.tell_sign(at, &mut told); }
-                    if self.stop.load(Ordering::SeqCst) || host.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).should_stop(Instant::now()) {
+                    if self.stop.load(Ordering::SeqCst)
+                        || (host.dispatch_wait_active.load(Ordering::Acquire)
+                            && host.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).should_stop(Instant::now()))
+                    {
                         cancel.store(true, Ordering::SeqCst);
                     } else if host.idle.expired() {
                         timed_out.store(true, Ordering::SeqCst);
                         cancel.store(true, Ordering::SeqCst);
-                    } else if let Some(asked) = host.asked.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                        // A call of that message that never arrives does not keep the question waiting.
-                        host.end_after(asked);
+                    } else if host.asked_flag.load(Ordering::Acquire) {
+                        if let Some(asked) = host.asked.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                            // A call of that message that never arrives does not keep the question waiting.
+                            host.end_after(asked);
+                        }
                     }
                     let (g, _) = done.cv.wait_timeout(guard, WATCH_EVERY).unwrap_or_else(|e| e.into_inner());
                     guard = g;
@@ -1372,6 +1394,103 @@ fn calls_budget(engine: &str) -> Option<usize> {
     crate::assistant::registry::get(engine).is_some_and(|e| e.counts_calls).then(|| NATIVE_MAX_TURNS as usize * crate::assistant_codex_native::CALLS_PER_TURN as usize)
 }
 
+/// Short-TTL cache for positive CLI provider detections so consecutive turns avoid redundant `Host::current()`,
+/// `PATH` scans, and `Provider::detect_with` probes. Negative results are never cached so installing a CLI or
+/// signing in takes effect immediately on the next turn.
+#[cfg(not(test))]
+fn cached_cli_runner(id: &str, codex_counters: &Arc<crate::assistant_codex_native::Counters>) -> Option<Arc<dyn NativeRunner>> {
+    use crate::assistant::availability::{self, Availability, Host};
+    use std::sync::OnceLock;
+
+    const CLI_CACHE_TTL: Duration = Duration::from_secs(30);
+
+    #[derive(Default)]
+    struct CliCache {
+        claude: Option<(Instant, crate::assistant_claude::ClaudeProvider)>,
+        openai: Option<(Instant, crate::assistant_codex::OpenAiProvider)>,
+        agy: Option<(Instant, crate::assistant_agy::AgyProvider)>,
+        opencode: Option<(Instant, crate::assistant_opencode::OpenCodeProvider)>,
+    }
+
+    static CACHE: OnceLock<Mutex<CliCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(CliCache::default()));
+    let now = Instant::now();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        match id {
+            "claude" => if let Some((at, provider)) = &guard.claude {
+                if now.saturating_duration_since(*at) < CLI_CACHE_TTL {
+                    return Some(Arc::new(provider.native_runner()));
+                }
+            },
+            "openai" => if let Some((at, provider)) = &guard.openai {
+                if now.saturating_duration_since(*at) < CLI_CACHE_TTL {
+                    return Some(Arc::new(provider.native_runner().with_counters(codex_counters.clone())));
+                }
+            },
+            "agy" => if let Some((at, provider)) = &guard.agy {
+                if now.saturating_duration_since(*at) < CLI_CACHE_TTL {
+                    return Some(Arc::new(provider.native_runner()));
+                }
+            },
+            "opencode" => if let Some((at, provider)) = &guard.opencode {
+                if now.saturating_duration_since(*at) < CLI_CACHE_TTL {
+                    return Some(Arc::new(provider.native_runner()));
+                }
+            },
+            _ => return None,
+        }
+    }
+    let host = Host::current();
+    match id {
+        "claude" => {
+            if availability::claude(&host) == Availability::Ready {
+                let provider = crate::assistant_claude::ClaudeProvider::detect_with(&host);
+                let runner: Arc<dyn NativeRunner> = Arc::new(provider.native_runner());
+                cache.lock().unwrap_or_else(|e| e.into_inner()).claude = Some((now, provider));
+                Some(runner)
+            } else {
+                cache.lock().unwrap_or_else(|e| e.into_inner()).claude = None;
+                None
+            }
+        }
+        "openai" => {
+            if availability::openai(&host) == Availability::Ready {
+                let provider = crate::assistant_codex::OpenAiProvider::detect_with(&host);
+                let runner: Arc<dyn NativeRunner> = Arc::new(provider.native_runner().with_counters(codex_counters.clone()));
+                cache.lock().unwrap_or_else(|e| e.into_inner()).openai = Some((now, provider));
+                Some(runner)
+            } else {
+                cache.lock().unwrap_or_else(|e| e.into_inner()).openai = None;
+                None
+            }
+        }
+        "agy" => {
+            if availability::agy(&host) == Availability::Ready {
+                let provider = crate::assistant_agy::AgyProvider::detect();
+                let runner: Arc<dyn NativeRunner> = Arc::new(provider.native_runner());
+                cache.lock().unwrap_or_else(|e| e.into_inner()).agy = Some((now, provider));
+                Some(runner)
+            } else {
+                cache.lock().unwrap_or_else(|e| e.into_inner()).agy = None;
+                None
+            }
+        }
+        "opencode" => {
+            if crate::assistant_opencode::executable_on(&host.path) {
+                let provider = crate::assistant_opencode::OpenCodeProvider::for_engine();
+                let runner: Arc<dyn NativeRunner> = Arc::new(provider.native_runner());
+                cache.lock().unwrap_or_else(|e| e.into_inner()).opencode = Some((now, provider));
+                Some(runner)
+            } else {
+                cache.lock().unwrap_or_else(|e| e.into_inner()).opencode = None;
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The engine id the envelope's usage rows use, as the `EngineUse` label of a native turn.
 fn engine_label(id: &str) -> &'static str {
     crate::assistant::registry::get(id).filter(|e| e.native).map_or("unknown", |e| e.id)
@@ -1439,35 +1558,27 @@ impl Aether {
     fn native_engine(&self, snapshot: &crate::assistant::engine::EngineSnapshot) -> Option<NativeEngine> {
         let id = snapshot.effective_engine();
         if !self.native_covers(id) { return None; }
+        let provider = snapshot.provider_for(id);
         // OpenCode has no default model: without one it is not ready, and the turn takes the hop the user allowed, as any
         // engine that is not ready does.
-        if id == "opencode" && snapshot.provider_for(id).is_none_or(|p| p.model().is_empty()) { return None; }
+        if id == "opencode" && provider.as_ref().is_none_or(|p| p.model().is_empty()) { return None; }
         let runner: Arc<dyn NativeRunner> = {
             // A test never finds a real CLI or key: it names the runner it wants (`set_native_runner_for`).
             #[cfg(test)]
-            { let _ = snapshot; let hook = self.native_runner_for.lock().unwrap_or_else(|e| e.into_inner()).clone()?; hook(id)? }
+            { let hook = self.native_runner_for.lock().unwrap_or_else(|e| e.into_inner()).clone()?; hook(id)? }
             #[cfg(not(test))]
             {
-                use crate::assistant::availability::{self, Availability, Host};
-                let host = Host::current();
-                match id {
-                    "claude" if availability::claude(&host) == Availability::Ready => Arc::new(crate::assistant_claude::ClaudeProvider::detect_with(&host).native_runner()),
-                    "openai" if availability::openai(&host) == Availability::Ready => Arc::new(
-                        crate::assistant_codex::OpenAiProvider::detect_with(&host).native_runner()
-                            .with_counters(self.thread.codex_counters.clone())
-                    ),
-                    "agy" if availability::agy(&host) == Availability::Ready => Arc::new(crate::assistant_agy::AgyProvider::detect().native_runner()),
-                    "opencode" if crate::assistant_opencode::executable_on(&host.path) => Arc::new(crate::assistant_opencode::OpenCodeProvider::for_engine().native_runner()),
+                if id == "deepseek" || crate::assistant::api::Engine::from_id(id).is_some() {
                     // The API providers (every direct API row, compat ones included) the turn's snapshot built, with the model and effort applied (None: a CLI, or a disallowed DeepSeek base).
-                    id if id == "deepseek" || crate::assistant::api::Engine::from_id(id).is_some() => Arc::new(snapshot.provider_for(id)?.native_runner()?.with_call_hook(self.latency.request_hook(id))),
-                    _ => return None,
+                    Arc::new(provider.as_ref()?.native_runner()?.with_call_hook(self.latency.request_hook(id)))
+                } else {
+                    cached_cli_runner(id, &self.thread.codex_counters)?
                 }
             }
         };
         // What the turn's own snapshot provider carries is what the envelope sends on this turn (a file review's snapshot
         // thinks one effort level deeper); without one, the saved choices.
         let saved_effort = self.assistant.memory().and_then(|m| m.engine_efforts().remove(id));
-        let provider = snapshot.provider_for(id);
         let model = provider.as_ref().map_or_else(|| self.assistant.engine_model(id), |p| p.model());
         let effort = saved_effort.or_else(|| provider.as_ref().and_then(|p| p.effort()));
         // A CLI engine's native turn is counted once on the provider the envelope counts its calls on (`record_native_run`).
@@ -1494,7 +1605,7 @@ impl Aether {
         let limit = t.engine.input_limit(None);
         let budget = context::Budget::for_model(limit, native.id, &native.model, catalogs.len())
             .with_persistent_chat(self.thread.portable.persistent_chat());
-        let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules_for(native.id));
+        let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules_str(native.id));
         let attached = t.engine.images();
         let mut sees = !t.engine.blind(native.id, &native.model);
         let save_transcript = self.thread.portable.saves_transcript(t.engine);

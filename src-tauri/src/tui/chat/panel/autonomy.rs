@@ -224,7 +224,11 @@ impl Panel {
     /// The text of bare `/autonomy`: a table of the six switches, the profiles, the limits and the hard ceiling.
     fn autonomy_table(&self, memory: &Memory, session: Option<&str>) -> String {
         let global = memory.settings();
-        let folder = session.and_then(|row| self.engine.as_ref().and_then(|e| e.session_folder(row)));
+        let folder = if session.is_some() && self.selected.as_deref() == session && self.selected_folder_known {
+            self.selected_folder.clone().or_else(|| session.and_then(|row| self.engine.as_ref().and_then(|e| e.session_folder(row))))
+        } else {
+            session.and_then(|row| self.engine.as_ref().and_then(|e| e.session_folder(row)))
+        };
         let own = folder.as_deref().and_then(|f| memory.autonomy_override_for(f).ok().flatten());
         let effective = memory.effective_autonomy_for(folder.as_deref());
         let mut lines = vec![match (session, folder.as_deref()) {
@@ -262,15 +266,34 @@ impl Panel {
     /// and then its profile. The master switch alone grants nothing, so it alone shows no badge.
     pub(super) fn autonomy_badge_now(&self) -> Option<String> {
         let memory = self.autonomy_memory()?;
-        let folder = self.selected.as_deref().and_then(|row| self.engine.as_ref().and_then(|e| e.session_folder(row)));
+        let folder = if self.selected_folder_known {
+            self.selected_folder.clone()
+        } else {
+            self.selected.as_deref().and_then(|row| self.engine.as_ref().and_then(|e| e.session_folder(row)))
+        };
         let effective = memory.effective_autonomy_for(folder.as_deref());
         FLAGS.iter().any(|f| *f != "enabled" && flag(&effective, f)).then(|| Preset::of(effective).name().to_owned())
     }
 
     /// The radar row the user selected, so the badge follows its project. Reads the database only when the row changed.
     pub(in crate::tui) fn select_session(&mut self, row: Option<&str>) {
-        if self.selected.as_deref() == row { return; }
+        if self.selected.as_deref() == row && !self.selected_folder_known { return; }
         self.selected = row.map(str::to_owned);
+        self.selected_folder = None;
+        self.selected_folder_known = false;
+        self.autonomy_badge = self.autonomy_badge_now();
+    }
+
+    /// Like `select_session`, with the radar row's already-resolved folder from `Board` so UI-thread navigation
+    /// never clones the event store or calls synchronous terminal-host IPC.
+    pub(in crate::tui) fn select_session_with_folder(&mut self, row: Option<&str>, folder: Option<&str>) {
+        let next_folder = row.and(folder);
+        if self.selected.as_deref() == row && self.selected_folder.as_deref() == next_folder && self.selected_folder_known {
+            return;
+        }
+        self.selected = row.map(str::to_owned);
+        self.selected_folder = next_folder.map(str::to_owned);
+        self.selected_folder_known = true;
         self.autonomy_badge = self.autonomy_badge_now();
     }
 

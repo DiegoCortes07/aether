@@ -196,20 +196,29 @@ impl Memory {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| UNAVAILABLE.to_owned())?;
         let trees = if rows.iter().any(|r| r.mission_id.is_none() && r.project_key.is_some()) { super::missions::mission_trees(&tx) } else { Vec::new() };
         let mut inserted = 0;
-        for row in rows {
-            let project = row.project_key.as_deref().map(crate::assistant::norm);
-            let mission = row.mission_id.clone().or_else(|| project.as_deref().and_then(|p| mission_in(&trees, p)));
-            inserted += tx.execute(
+        {
+            let mut insert_stmt = tx.prepare_cached(
                 "INSERT OR IGNORE INTO usage_ledger (ts_ms, source, project_key, mission_id, session_id, provider, model, input_tokens, cached_input_tokens, output_tokens, estimated_usd, pricing_source, dedupe_key) \
                  SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13 WHERE NOT EXISTS (SELECT 1 FROM hidden_agents WHERE session_id = ?5 AND deleted = 1)",
-                params![clamp(row.ts_ms), row.source.as_str(), project, mission, row.session_id, row.provider, row.model,
-                    clamp(row.input_tokens), clamp(row.cached_input_tokens), clamp(row.output_tokens), row.estimated_usd,
-                    row.pricing_source.as_str(), row.dedupe_key],
             ).map_err(|_| UNAVAILABLE.to_owned())?;
+            for row in rows {
+                let project = row.project_key.as_deref().map(crate::assistant::norm);
+                let mission = row.mission_id.clone().or_else(|| project.as_deref().and_then(|p| mission_in(&trees, p)));
+                inserted += insert_stmt.execute(
+                    params![clamp(row.ts_ms), row.source.as_str(), project, mission, row.session_id, row.provider, row.model,
+                        clamp(row.input_tokens), clamp(row.cached_input_tokens), clamp(row.output_tokens), row.estimated_usd,
+                        row.pricing_source.as_str(), row.dedupe_key],
+                ).map_err(|_| UNAVAILABLE.to_owned())?;
+            }
         }
         if inserted > 0 {
             // Ids only grow, so «the newest `keep`» is every id above the last one minus `keep`.
-            tx.execute("DELETE FROM usage_ledger WHERE id <= last_insert_rowid() - ?1", [keep]).map_err(|_| UNAVAILABLE.to_owned())?;
+            // While `last_id <= keep`, no row can match `id <= last_id - keep` (ids start at 1).
+            let last_id = tx.last_insert_rowid();
+            if last_id > keep {
+                let mut prune_stmt = tx.prepare_cached("DELETE FROM usage_ledger WHERE id <= ?1").map_err(|_| UNAVAILABLE.to_owned())?;
+                prune_stmt.execute([last_id - keep]).map_err(|_| UNAVAILABLE.to_owned())?;
+            }
         }
         tx.commit().map_err(|_| UNAVAILABLE.to_owned())?;
         self.usage.lock().unwrap_or_else(|e| e.into_inner()).batches += 1;

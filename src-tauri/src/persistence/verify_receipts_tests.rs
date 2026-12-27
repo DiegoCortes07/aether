@@ -538,6 +538,16 @@ fn clear_local_memory_also_empties_verify_receipts() {
     assert_eq!(m.verify_receipt_last_for_project("C:/work/app").unwrap(), None);
 }
 
+fn read_db_and_wal(path: &std::path::Path) -> Vec<u8> {
+    let mut bytes = std::fs::read(path).unwrap_or_default();
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    if let Ok(wal_bytes) = std::fs::read(std::path::PathBuf::from(wal)) {
+        bytes.extend_from_slice(&wal_bytes);
+    }
+    bytes
+}
+
 #[test]
 fn clear_local_memory_leaves_no_receipt_bytes_in_the_database_file() {
     let dir = scratch("clear");
@@ -548,11 +558,101 @@ fn clear_local_memory_leaves_no_receipt_bytes_in_the_database_file() {
         i.command = "marker-command-9f3a1c".into();
         insert_at(&m, &i, NOW);
         assert_eq!(count(&m), 1);
-        assert!(contains_bytes(&std::fs::read(&path).unwrap(), "marker-command-9f3a1c"), "the row must reach the file first");
+        assert!(
+            contains_bytes(&read_db_and_wal(&path), "marker-command-9f3a1c"),
+            "the row must reach the file first"
+        );
         m.clear().unwrap();
     }
-    assert!(!contains_bytes(&std::fs::read(&path).unwrap(), "marker-command-9f3a1c"));
+    assert!(!contains_bytes(
+        &read_db_and_wal(&path),
+        "marker-command-9f3a1c"
+    ));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn assert_clear_waits_for_wal_reader(
+    tag: &str,
+    seed: impl FnOnce(&Memory, &str),
+    clear: impl Fn(&Memory, &str) -> Result<(), String>,
+) {
+    let dir = scratch(tag);
+    let path = dir.join(DB_FILE);
+    let marker = "marker-command-9f3a1c".to_owned();
+    let memory = Memory::open(&path).unwrap();
+    seed(&memory, &marker);
+    assert!(
+        contains_bytes(&read_db_and_wal(&path), &marker),
+        "{tag}: the seeded row must reach the database files"
+    );
+
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM sqlite_schema", [], |r| r.get(0))
+        .unwrap();
+    assert!(
+        clear(&memory, &marker).is_err(),
+        "privacy clear must not report success while WAL truncation is busy"
+    );
+    assert!(
+        contains_bytes(&read_db_and_wal(&path), &marker),
+        "the pinned reader keeps old WAL bytes until it releases its snapshot"
+    );
+
+    reader.execute_batch("ROLLBACK").unwrap();
+    clear(&memory, &marker).unwrap();
+    assert!(
+        !contains_bytes(&read_db_and_wal(&path), &marker),
+        "successful retry must erase the marker from the database and WAL"
+    );
+}
+
+#[test]
+fn privacy_clears_report_busy_wal_and_retry_after_reader_release() {
+    assert_clear_waits_for_wal_reader(
+        "clear-all",
+        |m, marker| {
+            let mut i = input();
+            i.command = marker.into();
+            insert_at(m, &i, NOW);
+        },
+        |m, _| m.clear(),
+    );
+    assert_clear_waits_for_wal_reader(
+        "clear-legacy",
+        |m, marker| {
+            m.aether_add_turn("user", marker, NOW).unwrap();
+        },
+        |m, _| m.aether_clear_turns(),
+    );
+    assert_clear_waits_for_wal_reader(
+        "clear-conversation",
+        |m, marker| {
+            m.conversation_add_turn(marker, "user", "synthetic", NOW)
+                .unwrap();
+        },
+        |m, marker| m.conversation_clear_turns(marker),
+    );
+    assert_clear_waits_for_wal_reader(
+        "clear-agent",
+        |m, marker| {
+            let mut i = input();
+            i.session_id = "agent-clear".into();
+            i.command = marker.into();
+            insert_at(m, &i, NOW);
+        },
+        |m, _| m.delete_agent("agent-clear", NOW).map(|_| ()),
+    );
+    assert_clear_waits_for_wal_reader(
+        "clear-receipts",
+        |m, marker| {
+            let mut i = input();
+            i.command = marker.into();
+            insert_at(m, &i, NOW);
+        },
+        |m, _| m.verify_receipts_clear(),
+    );
 }
 
 // ---- Rule 8: idempotent schema -----------------------------------------------------------------
@@ -677,19 +777,20 @@ fn receipt_dated_before_the_retention_window_of_a_full_table_is_refused_not_repo
 #[test]
 fn receipt_clearing_only_the_receipts_leaves_no_trace_of_them_in_the_database_file() {
     let dir = scratch("clear-receipts-only");
+    let path = dir.join(DB_FILE);
     let marker = "ReceiptMarkerProjectZq81";
     {
-        let m = Memory::open(&dir.join(DB_FILE)).unwrap();
+        let m = Memory::open(&path).unwrap();
         let mut i = input();
         i.project = format!("C:/work/{marker}");
         i.excerpt = "MarkerExcerptZq81 test result".into();
         insert_at(&m, &i, NOW);
-        let file = std::fs::read(dir.join(DB_FILE)).unwrap();
+        let file = read_db_and_wal(&path);
         assert!(contains_bytes(&file, marker) || contains_bytes(&file, &marker.to_lowercase()), "the marker is in the file before the clear");
         m.verify_receipts_clear().unwrap();
         assert_eq!(count(&m), 0);
     }
-    let file = std::fs::read(dir.join(DB_FILE)).unwrap();
+    let file = read_db_and_wal(&path);
     assert!(!contains_bytes(&file, marker) && !contains_bytes(&file, &marker.to_lowercase()) && !contains_bytes(&file, "MarkerExcerptZq81"), "no receipt bytes left");
     let _ = std::fs::remove_dir_all(dir);
 }

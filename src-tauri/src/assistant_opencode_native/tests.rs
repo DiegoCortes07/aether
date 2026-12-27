@@ -482,3 +482,35 @@ fn an_effort_confirmed_for_another_model_is_asked_for_again() {
     assert_eq!(lab.runner.run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
     assert!(lab.log().iter().any(|l| l["method"] == "session/set_config_option" && l["params"]["configId"] == "effort" && l["params"]["value"] == "high"));
 }
+
+#[test]
+fn warm_pool_reuses_initialized_acp_worker_with_fresh_mcp_servers_and_invalidates_on_system_change() {
+    let mut lab = Lab::new("preconfigured");
+    lab.runner = lab.runner.with_warm_pool(true);
+    let relay_with = |tok: &str| json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "p", "--token", tok]}}});
+    let r1 = NativeRequest { on_step: &|_| {}, system: "SYS-A", prompt: "Q1", mcp_config: relay_with("TOK-1"), max_turns: 4, idle: MINUTE.into(), model: Some(MODEL), effort: None, images: &[] };
+    let r2 = NativeRequest { on_step: &|_| {}, system: "SYS-A", prompt: "Q2", mcp_config: relay_with("TOK-2"), max_turns: 4, idle: MINUTE.into(), model: Some(MODEL), effort: None, images: &[] };
+    let r3 = NativeRequest { on_step: &|_| {}, system: "SYS-A", prompt: "Q3", mcp_config: relay_with("TOK-3"), max_turns: 4, idle: MINUTE.into(), model: Some("opencode-go/another-model"), effort: None, images: &[] };
+    let r4 = NativeRequest { on_step: &|_| {}, system: "SYS-B", prompt: "Q4", mcp_config: relay_with("TOK-4"), max_turns: 4, idle: MINUTE.into(), model: Some(MODEL), effort: None, images: &[] };
+
+    assert_eq!(lab.runner.run_native(&r1, &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
+    assert_eq!(lab.runner.run_native(&r2, &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
+    // Two turns with matching system rules must initialize only once and pass each turn's fresh token.
+    let methods_after_two = lab.methods();
+    assert_eq!(methods_after_two.iter().filter(|m| m.as_str() == "initialize").count(), 1, "warm turn skips initialize: {methods_after_two:?}");
+    let tokens: Vec<String> = lab.log().into_iter()
+        .filter(|l| l["method"] == "session/new")
+        .filter_map(|l| l["params"]["mcpServers"][0]["args"].as_array().and_then(|a| a.last()).and_then(|v| v.as_str()).map(str::to_owned))
+        .collect();
+    assert_eq!(tokens, ["TOK-1", "TOK-2"]);
+
+    // Changing the configured model must invalidate the warm worker and spawn a fresh initialized ACP process.
+    assert_eq!(lab.runner.run_native(&r3, &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
+    let methods_after_three = lab.methods();
+    assert_eq!(methods_after_three.iter().filter(|m| m.as_str() == "initialize").count(), 2, "model change must re-initialize: {methods_after_three:?}");
+    // A system change remains a separate invalidation trigger.
+    assert_eq!(lab.runner.run_native(&r4, &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
+    let methods_after_four = lab.methods();
+    assert_eq!(methods_after_four.iter().filter(|m| m.as_str() == "initialize").count(), 3, "system change must re-initialize: {methods_after_four:?}");
+    clear_warm_pool();
+}

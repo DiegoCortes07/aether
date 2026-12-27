@@ -90,12 +90,52 @@ impl<'a> DigestFilter<'a> {
     pub fn all() -> Self { Self::default() }
 }
 
+#[derive(Default)]
+pub(super) struct DigestPruneState {
+    generation: Option<(i64, i64)>,
+    row_count: u64,
+    min_ts: Option<i64>,
+}
+
 impl Memory {
+    pub(super) fn digest_prune_invalidate(&self) {
+        self.digest_prune
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation = None;
+    }
+
     /// Atomic insert + oldest-first cap/retention pruning, using the shared Memory connection.
     /// `now_ms` is caller-supplied; positive timestamps <= now, both fitting i64, are required.
     /// Retain the exact retention boundary (age <= retention_ms). Duplicate stream sequence is
     /// first-write-wins. All invalid input errors are fixed INVALID_INPUT, never an echoed value.
-    pub fn agent_store_insert(&self, input: &AgentDigestInput, now_ms: u64, policy: AgentDigestPolicy) -> Result<(), String> {
+    pub fn agent_store_insert(
+        &self,
+        input: &AgentDigestInput,
+        now_ms: u64,
+        policy: AgentDigestPolicy,
+    ) -> Result<(), String> {
+        self.agent_store_insert_inner(input, now_ms, policy, || {})
+    }
+
+    #[cfg(test)]
+    pub(super) fn agent_store_insert_after_commit(
+        &self,
+        input: &AgentDigestInput,
+        now_ms: u64,
+        policy: AgentDigestPolicy,
+        after_commit: impl FnOnce(),
+    ) -> Result<(), String> {
+        self.agent_store_insert_inner(input, now_ms, policy, after_commit)
+    }
+
+    fn agent_store_insert_inner(
+        &self,
+        input: &AgentDigestInput,
+        now_ms: u64,
+        policy: AgentDigestPolicy,
+        after_commit: impl FnOnce(),
+    ) -> Result<(), String> {
         validate(input, now_ms, policy)?;
         let pointer = &input.pointer;
         let record = &input.record;
@@ -124,27 +164,109 @@ impl Memory {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| UNAVAILABLE.to_owned())?;
         // INSERT OR IGNORE with AUTOINCREMENT would still consume a sequence value. Checking under
         // this same connection lock/transaction makes duplicates true no-ops, even for row IDs.
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_digest WHERE source=?1 AND session_id=?2 AND actor_id=?3 AND sequence=?4)",
-            params![source, pointer.session_id, actor, pointer.sequence as i64], |r| r.get(0),
-        ).map_err(|_| UNAVAILABLE.to_owned())?;
+        let exists: bool = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM agent_digest WHERE source=?1 AND session_id=?2 AND actor_id=?3 AND sequence=?4)",
+            ).map_err(|_| UNAVAILABLE.to_owned())?;
+            stmt.query_row(
+                params![source, pointer.session_id, actor, pointer.sequence as i64],
+                |r| r.get(0),
+            )
+            .map_err(|_| UNAVAILABLE.to_owned())?
+        };
         if exists { return Ok(()); }
-        tx.execute(
-            "INSERT INTO agent_digest (source,session_id,actor_id,call_id,sequence,timestamp_ms,command_head,exit_code,summary,error_excerpt,files_modified,confidence)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-            params![source, pointer.session_id, actor, pointer.call_id, pointer.sequence as i64,
-                input.timestamp_ms as i64, command, record.exit_code, summary, excerpt, files, confidence],
-        ).map_err(|_| UNAVAILABLE.to_owned())?;
+        let pre_generation = super::db_generation(&tx).map_err(|_| UNAVAILABLE.to_owned())?;
+        let cached = {
+            let state = self.digest_prune.lock().unwrap_or_else(|e| e.into_inner());
+            (state.generation == Some(pre_generation)).then_some((state.row_count, state.min_ts))
+        };
+        let (mut row_count, mut min_ts) = match cached {
+            Some(c) => c,
+            None => {
+                let mut stmt = tx
+                    .prepare_cached("SELECT COUNT(*), MIN(timestamp_ms) FROM agent_digest")
+                    .map_err(|_| UNAVAILABLE.to_owned())?;
+                let (cnt, min_t): (i64, Option<i64>) = stmt
+                    .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|_| UNAVAILABLE.to_owned())?;
+                (u64::try_from(cnt).unwrap_or(0), min_t)
+            }
+        };
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO agent_digest (source,session_id,actor_id,call_id,sequence,timestamp_ms,command_head,exit_code,summary,error_excerpt,files_modified,confidence)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            ).map_err(|_| UNAVAILABLE.to_owned())?;
+            stmt.execute(params![
+                source,
+                pointer.session_id,
+                actor,
+                pointer.call_id,
+                pointer.sequence as i64,
+                input.timestamp_ms as i64,
+                command,
+                record.exit_code,
+                summary,
+                excerpt,
+                files,
+                confidence,
+            ])
+            .map_err(|_| UNAVAILABLE.to_owned())?;
+        }
+        row_count += 1;
+        let ts = input.timestamp_ms as i64;
+        min_ts = Some(min_ts.map_or(ts, |m| m.min(ts)));
         // Strictly older only: the exact retention boundary is retained. Saturation supports early
         // clocks without wrapping to an enormous cutoff and accidentally deleting everything.
         let cutoff = now_ms.saturating_sub(policy.retention_ms) as i64;
-        tx.execute("DELETE FROM agent_digest WHERE timestamp_ms < ?1", [cutoff])
-            .map_err(|_| UNAVAILABLE.to_owned())?;
-        tx.execute(
-            "DELETE FROM agent_digest WHERE id IN (SELECT id FROM agent_digest ORDER BY timestamp_ms DESC, id DESC LIMIT -1 OFFSET ?1)",
-            [policy.max_rows as i64],
-        ).map_err(|_| UNAVAILABLE.to_owned())?;
-        tx.commit().map_err(|_| UNAVAILABLE.to_owned())
+        if min_ts.is_some_and(|m| m < cutoff) {
+            let dropped = {
+                let mut stmt = tx
+                    .prepare_cached("DELETE FROM agent_digest WHERE timestamp_ms < ?1")
+                    .map_err(|_| UNAVAILABLE.to_owned())?;
+                stmt.execute([cutoff]).map_err(|_| UNAVAILABLE.to_owned())? as u64
+            };
+            row_count = row_count.saturating_sub(dropped);
+            if dropped > 0 {
+                let mut stmt = tx
+                    .prepare_cached("SELECT MIN(timestamp_ms) FROM agent_digest")
+                    .map_err(|_| UNAVAILABLE.to_owned())?;
+                min_ts = stmt
+                    .query_row([], |r| r.get(0))
+                    .map_err(|_| UNAVAILABLE.to_owned())?;
+            }
+        }
+        if row_count > policy.max_rows {
+            // Reverse-scan the (timestamp_ms DESC, id DESC) covering index for only the exact excess rows
+            // instead of walking `OFFSET max_rows` entries on every insert.
+            let excess = (row_count - policy.max_rows).min(i64::MAX as u64) as i64;
+            let dropped = {
+                let mut stmt = tx.prepare_cached(
+                    "DELETE FROM agent_digest WHERE id IN (SELECT id FROM agent_digest ORDER BY timestamp_ms ASC, id ASC LIMIT ?1)",
+                ).map_err(|_| UNAVAILABLE.to_owned())?;
+                stmt.execute([excess]).map_err(|_| UNAVAILABLE.to_owned())? as u64
+            };
+            row_count = row_count.saturating_sub(dropped);
+            if dropped > 0 {
+                let mut stmt = tx
+                    .prepare_cached("SELECT MIN(timestamp_ms) FROM agent_digest")
+                    .map_err(|_| UNAVAILABLE.to_owned())?;
+                min_ts = stmt
+                    .query_row([], |r| r.get(0))
+                    .map_err(|_| UNAVAILABLE.to_owned())?;
+            }
+        }
+        // Capture the generation while the transaction still owns its writer reservation. A
+        // foreign writer cannot commit between this token and our own commit, so it can never
+        // label these local bounds as though they included a later external row.
+        let post_generation = super::db_generation(&tx).ok();
+        tx.commit().map_err(|_| UNAVAILABLE.to_owned())?;
+        after_commit();
+        let mut state = self.digest_prune.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = post_generation;
+        state.row_count = row_count;
+        state.min_ts = min_ts;
+        Ok(())
     }
 
     /// Newest timestamp/row ID first, at most `limit` rows (hard read ceiling: 20,000).

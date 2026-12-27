@@ -273,6 +273,34 @@ fn agent_store_cap_discards_oldest_and_default_is_twenty_thousand() {
 }
 
 #[test]
+fn agent_store_does_not_publish_a_foreign_generation_with_stale_prune_bounds() {
+    let path = std::env::temp_dir().join(format!("agent-digest-race-{}.db", uuid::Uuid::new_v4()));
+    let m = Memory::open(&path).unwrap();
+    let policy = AgentDigestPolicy {
+        max_rows: 2,
+        ..AgentDigestPolicy::default()
+    };
+    for seq in 0..2 {
+        m.agent_store_insert(&input(seq, NOW + seq), NOW + seq, policy)
+            .unwrap();
+    }
+
+    let inserted = input(2, NOW + 2);
+    m.agent_store_insert_after_commit(&inserted, NOW + 2, policy, || {
+        let external = Memory::open(&path).unwrap();
+        external.conn.lock().unwrap().execute(
+            "INSERT INTO agent_digest (source,session_id,actor_id,call_id,sequence,timestamp_ms,command_head,exit_code,summary,error_excerpt,files_modified,confidence)
+             VALUES (0,'external-session','external-actor','call-3',3,?1,'cargo test',0,'external row','', '[]',1)",
+            [NOW as i64 + 3],
+        ).unwrap();
+    }).unwrap();
+    m.agent_store_insert(&input(4, NOW + 4), NOW + 4, policy)
+        .unwrap();
+
+    assert_eq!(rows(&m).len(), 2, "an external commit between our commit and cache publication must invalidate stale count/min_ts");
+}
+
+#[test]
 fn agent_store_retention_uses_supplied_clock_and_keeps_exact_boundary() {
     let m = Memory::open_in_memory().unwrap();
     let policy = AgentDigestPolicy { max_rows: 10, retention_ms: 100 };
