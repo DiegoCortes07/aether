@@ -61,7 +61,23 @@ pub(super) fn base_tools(plan: bool) -> &'static [Value] {
 /// describe the tools that only exist for some users or turns (live tests, pipelines, CI, MCP servers).
 pub(crate) fn tools_for(plan: bool, extra: &str) -> Vec<Value> {
     if extra.is_empty() { return base_tools(plan).to_vec(); }
-    build_tools(plan, extra)
+    let extra_entries = catalog_of(extra);
+    if extra_entries.is_empty() { return base_tools(plan).to_vec(); }
+    let base = catalog();
+    let bullets = rules_bullets();
+    let mut tools = base_tools(plan).to_vec();
+    let mut handled: Vec<&str> = Vec::new();
+    for (extra_name, _, _) in &extra_entries {
+        let name = extra_name.as_str();
+        if handled.contains(&name) { continue; }
+        handled.push(name);
+        if let Some(pos) = tools.iter().position(|t| t["name"].as_str() == Some(name)) {
+            tools[pos] = build_tool(name, base, &extra_entries, bullets);
+        } else if !plan {
+            tools.push(build_tool(name, base, &extra_entries, bullets));
+        }
+    }
+    tools
 }
 
 fn names(plan: bool, extra_entries: &[(String, Value, String)]) -> Vec<&str> {
@@ -88,41 +104,43 @@ fn build_tools(plan: bool, extra: &str) -> Vec<Value> {
     let base = catalog();
     let extra_entries = if extra.is_empty() { Vec::new() } else { catalog_of(extra) };
     let bullets = rules_bullets();
-    names(plan, &extra_entries).into_iter().map(|name| {
-        let declared = super::native_schemas::declared(name);
-        let mut description = String::new();
-        let mut properties = declared.as_ref().map(|d| d.properties.clone()).unwrap_or_default();
-        for (tool, args, rest) in base.iter().chain(extra_entries.iter()).filter(|(tool, _, _)| tool == name) {
-            description.push_str(&format!("Ejemplo: {}{}\n", json!({"tool": tool, "args": args}).get("args").map(|a| a.to_string()).unwrap_or_default(), if rest.is_empty() { String::new() } else { format!(" {rest}") }));
-            if let Value::Object(args) = args {
-                for (key, value) in args {
-                    let kind = match value { Value::String(_) => json!({"type": "string"}), Value::Bool(_) => json!({"type": "boolean"}), Value::Number(_) => json!({"type": "number"}), Value::Array(_) => json!({"type": "array"}), _ => json!({}) };
-                    properties.entry(key.clone()).or_insert(kind);
-                }
+    names(plan, &extra_entries).into_iter().map(|name| build_tool(name, base, &extra_entries, bullets)).collect()
+}
+
+fn build_tool(name: &str, base: &[(String, Value, String)], extra_entries: &[(String, Value, String)], bullets: &HashMap<String, String>) -> Value {
+    let declared = super::native_schemas::declared(name);
+    let mut description = String::new();
+    let mut properties = declared.as_ref().map(|d| d.properties.clone()).unwrap_or_default();
+    for (_, args, rest) in base.iter().chain(extra_entries.iter()).filter(|(tool, _, _)| tool == name) {
+        description.push_str(&format!("Ejemplo: {}{}\n", args, if rest.is_empty() { String::new() } else { format!(" {rest}") }));
+        if let Value::Object(args) = args {
+            for (key, value) in args {
+                let kind = match value { Value::String(_) => json!({"type": "string"}), Value::Bool(_) => json!({"type": "boolean"}), Value::Number(_) => json!({"type": "number"}), Value::Array(_) => json!({"type": "array"}), _ => json!({}) };
+                properties.entry(key.clone()).or_insert(kind);
             }
         }
-        if let Some(text) = bullets.get(name) {
-            description.push_str(text);
+    }
+    if let Some(text) = bullets.get(name) {
+        description.push_str(text);
+    }
+    let read_only = READ_ONLY_TOOLS.contains(&name);
+    let mut schema = json!({"type": "object", "properties": properties, "additionalProperties": true});
+    match declared {
+        Some(declared) => {
+            if description.is_empty() { description = declared.purpose.to_owned(); }
+            if !declared.required.is_empty() { schema["required"] = json!(declared.required); }
         }
-        let read_only = READ_ONLY_TOOLS.contains(&name);
-        let mut schema = json!({"type": "object", "properties": properties, "additionalProperties": true});
-        match declared {
-            Some(declared) => {
-                if description.is_empty() { description = declared.purpose.to_owned(); }
-                if !declared.required.is_empty() { schema["required"] = json!(declared.required); }
-            }
-            None => {
-                if description.is_empty() { description = format!("{name} (herramienta {} de AETHER)", if read_only { "de solo lectura" } else { "con efectos" }); }
-                description = description.chars().take(INFERRED_DESCRIPTION_CHARS).collect();
-            }
+        None => {
+            if description.is_empty() { description = format!("{name} (herramienta {} de AETHER)", if read_only { "de solo lectura" } else { "con efectos" }); }
+            description = description.chars().take(INFERRED_DESCRIPTION_CHARS).collect();
         }
-        json!({
-            "name": name,
-            "description": description.trim(),
-            "inputSchema": schema,
-            "annotations": {"readOnlyHint": read_only},
-        })
-    }).collect()
+    }
+    json!({
+        "name": name,
+        "description": description.trim(),
+        "inputSchema": schema,
+        "annotations": {"readOnlyHint": read_only},
+    })
 }
 
 /// A prompt section without its `{"tool":"` catalog lines: for a native turn those lines become the tool list
@@ -140,7 +158,10 @@ pub(crate) fn only_catalog_lines(section: &str) -> String {
 /// contract and without the tool catalog, which the MCP tool list carries instead.
 #[cfg_attr(not(windows), allow(dead_code))] // read by the spike server (Windows only) until the native providers use it
 pub(crate) fn native_rules() -> String {
-    rules_with("Your tools are AETHER's read-only tools (named mcp__aether__<tool>); call them natively. In this session you can only read: nothing that writes, launches or sends exists here.\n")
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        rules_with("Your tools are AETHER's read-only tools (named mcp__aether__<tool>); call them natively. In this session you can only read: nothing that writes, launches or sends exists here.\n")
+    }).clone()
 }
 
 /// `native_rules` for a chat turn, whose tool list holds more than reads outside plan mode: the same text, with an opening
@@ -149,20 +170,42 @@ pub(crate) fn turn_rules() -> String {
     turn_rules_for("claude")
 }
 
+/// Memoized `&'static str` backing `turn_rules_for(engine)` so callers do not re-scan the 33 KB `RULES` text per turn.
+pub(crate) fn turn_rules_str(engine: &str) -> &'static str {
+    fn build(intro: &str) -> String {
+        let opening = format!(
+            "{intro} The tools you can see are the ones allowed right now (in plan mode only the ones that read). A call that acts is not run until the user confirms it in the chat: you never confirm for them, and what they must type is theirs to type.\n- This private/local turn cannot browse. Never simulate a web search or use local tools as a substitute for searching the web. A public web request goes through AETHER's isolated native web turn for the selected provider; no model-carried arguments from this turn are used there.\n- In plan mode, never say a change can run without confirmation: describe the plan, because every step that acts asks the user first.\n"
+        );
+        rules_with(&opening)
+    }
+    match engine {
+        "claude" => {
+            static CACHE: OnceLock<String> = OnceLock::new();
+            CACHE.get_or_init(|| build("Your tools are AETHER's tools (named mcp__aether__<tool>); call them natively.")).as_str()
+        }
+        "agy" => {
+            static CACHE: OnceLock<String> = OnceLock::new();
+            CACHE.get_or_init(|| build("Your tools are AETHER's tools, exposed through MCP server `aether` (invoke `call_mcp_tool` with `ServerName: \"aether\"`, `ToolName: \"<tool>\"`, and a JSON object `Arguments`, or `mcp_aether_<tool>` if declared directly). Never call any other MCP server (use `aether`'s `memory_*` tools for Engram).")).as_str()
+        }
+        "opencode" => {
+            static CACHE: OnceLock<String> = OnceLock::new();
+            CACHE.get_or_init(|| build("Your tools are AETHER's tools (named aether_<tool>); call them natively.")).as_str()
+        }
+        "openai" => {
+            static CACHE: OnceLock<String> = OnceLock::new();
+            CACHE.get_or_init(|| build("Your tools are AETHER's tools from the `aether` MCP server; call them natively.")).as_str()
+        }
+        _ => {
+            static CACHE: OnceLock<String> = OnceLock::new();
+            CACHE.get_or_init(|| build("Your tools are AETHER's tools; call them natively by their exact tool name.")).as_str()
+        }
+    }
+}
+
 /// Engine-specific variant of `turn_rules()` so each native runner tells the model the exact calling convention its
 /// transport exposes instead of Claude's `mcp__aether__<tool>` prefix.
 pub(crate) fn turn_rules_for(engine: &str) -> String {
-    let intro = match engine {
-        "claude" => "Your tools are AETHER's tools (named mcp__aether__<tool>); call them natively.",
-        "agy" => "Your tools are AETHER's tools, exposed through MCP server `aether` (invoke `call_mcp_tool` with `ServerName: \"aether\"`, `ToolName: \"<tool>\"`, and a JSON object `Arguments`, or `mcp_aether_<tool>` if declared directly). Never call any other MCP server (use `aether`'s `memory_*` tools for Engram).",
-        "opencode" => "Your tools are AETHER's tools (named aether_<tool>); call them natively.",
-        "openai" => "Your tools are AETHER's tools from the `aether` MCP server; call them natively.",
-        _ => "Your tools are AETHER's tools; call them natively by their exact tool name.",
-    };
-    let opening = format!(
-        "{intro} The tools you can see are the ones allowed right now (in plan mode only the ones that read). A call that acts is not run until the user confirms it in the chat: you never confirm for them, and what they must type is theirs to type.\n- This private/local turn cannot browse. Never simulate a web search or use local tools as a substitute for searching the web. A public web request goes through AETHER's isolated native web turn for the selected provider; no model-carried arguments from this turn are used there.\n- In plan mode, never say a change can run without confirmation: describe the plan, because every step that acts asks the user first.\n"
-    );
-    rules_with(&opening)
+    turn_rules_str(engine).to_owned()
 }
 
 /// Compact, deterministic parameter reference for native runners whose MCP client loads tools lazily without exposing
@@ -537,5 +580,32 @@ mod rule_tests {
         assert!(normal_ref.contains("- stop_agent(target:str, targets:str[])") && normal_ref.contains("target: \"all\""), "{normal_ref}");
         assert!(normal_ref.contains("handoff:obj{objective*,"), "{normal_ref}");
         assert!(normal_ref.len() < 12_000, "compact reference must stay small: {} bytes", normal_ref.len());
+    }
+
+    #[test]
+    fn tools_for_cached_matches_uncached_build_tools_for_all_extra_shapes() {
+        let extras = [
+            "",
+            "prose only with no catalog entries\n- bullet mentioning {\"tool\":\"inline\"}\n",
+            "{\"tool\":\"pr_status\",\"args\":{\"folder\":\"/repo\",\"pr\":42}}   (estado del PR)\n",
+            "{\"tool\":\"git_status\",\"args\":{\"folder\":7,\"only_now\":true}}   (override)\n{\"tool\":\"zz_one\",\"args\":{\"a\":\"x\"}}   (first)\n{\"tool\":\"zz_one\",\"args\":{\"b\":2}}   (second)\n{\"tool\":\"zz_two\",\"args\":{\"ok\":true}}\n",
+            crate::aether::cloud_guide::GUIDE,
+        ];
+        for plan in [false, true] {
+            for extra in extras {
+                assert_eq!(tools_for(plan, extra), build_tools(plan, extra), "plan={plan} extra_len={}", extra.len());
+            }
+        }
+    }
+
+    #[test]
+    fn turn_rules_for_memoization_returns_stable_cached_slices() {
+        for engine in ["claude", "agy", "opencode", "openai", "deepseek", "anthropic-api"] {
+            let a = turn_rules_str(engine);
+            let b = turn_rules_str(engine);
+            assert!(std::ptr::eq(a, b), "expected memoized &'static str for {engine}");
+            assert_eq!(turn_rules_for(engine), a);
+        }
+        assert!(std::ptr::eq(turn_rules_str("deepseek"), turn_rules_str("anthropic-api")));
     }
 }
