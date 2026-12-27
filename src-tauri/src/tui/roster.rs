@@ -103,6 +103,8 @@ pub(super) struct Roster {
     pub(super) height: usize,
     /// The rows of the selected line.
     pub(super) selected: Option<Range<usize>>,
+    /// A compact session uses the empty left margin for focus instead of a background.
+    pub(super) margin_cursor: bool,
 }
 
 /// The first row to draw so that a panel of `height` rows shows the selection: the top while it fits, else scrolled
@@ -910,6 +912,7 @@ pub(super) fn brief(tree: &[TreeLine], selected: Option<usize>, stages: &[(Strin
         let told: Vec<(&Family, Telling)> = group.families.iter().map(|family| (family, telling(family.row, stage_of(stages, &family.row.id)))).collect();
         for (family, telling) in told.iter().filter(|(_, telling)| *telling != Telling::Resting) {
             let picked = selected == Some(family.at);
+            out.margin_cursor |= picked;
             let [first, second] = brief_card(family, telling, picked, width);
             place(&mut out, 0, y, first, Some(family.at));
             place(&mut out, 0, y + 1, second, Some(family.at));
@@ -956,7 +959,7 @@ pub(super) fn brief(tree: &[TreeLine], selected: Option<usize>, stages: &[(Strin
 }
 
 /// Órbita's little portraits: ten by eight dots fit in the five cells at the start of each
-/// of the two existing rows. A single ink leaves the eyes and the selection pane transparent.
+/// of the two existing rows. A single ink leaves the eyes transparent.
 fn orbit_portrait(row: &RadarRow) -> Option<[&'static str; 2]> {
     if super::interface::current() != super::interface::Interface::Orbit { return None; }
     match theme::display_name(&row.agent, row.source.as_deref()) {
@@ -995,6 +998,11 @@ fn brief_card(family: &Family, telling: &Telling, picked: bool, width: usize) ->
     let brand = Style::new().fg(who.color);
     let mut first = vec![Span::styled(head, brand), blank(1), Span::styled(cut(&called(family.row), room), Style::new().fg(ink).add_modifier(Modifier::BOLD))];
     first.extend(marks);
+    // Keep the selected name's full click target even without the pane. The age already
+    // anchors the second row at the far edge.
+    if picked {
+        first.push(blank(width.saturating_sub(cells(&first))));
+    }
     let room = width.saturating_sub(indent + GAP + cells(&age));
     let mut second = if portrait.is_some() { vec![Span::styled(feet, brand), blank(1)] } else { vec![blank(2)] };
     match telling {
@@ -1009,7 +1017,7 @@ fn brief_card(family: &Family, telling: &Telling, picked: bool, width: usize) ->
             second.push(Span::styled("━".repeat(bar - filled), Style::new().fg(theme::TRACK)));
         }
     }
-    [pane(first, picked, width), pane(joined(second, age, width, false), picked, width)]
+    [first, joined(second, age, width, false)]
 }
 
 /// The list of «Riel · Órbita» (bandeja-riel-orbita S9) for an inner width of `width`: one list, the projects as quiet

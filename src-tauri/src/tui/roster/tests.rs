@@ -672,6 +672,44 @@ fn orbit_draws_the_agent_across_both_clickable_rows_without_displacing_the_statu
 }
 
 #[test]
+fn orbit_marks_both_rows_in_the_margin_without_tinting_the_portrait_or_shortening_the_hit_area() {
+    use crate::tui::{interface, render_radar, Content};
+    use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+
+    interface::set(interface::Interface::Orbit);
+    let fleet = [nicked(row("a", 0, "codex", "aether", "running-tool", 0), Some("corregir"), None)];
+    let lines = tree(&fleet, &HashSet::new());
+    let at = line_id(&lines, "a");
+    let mut content = Content {
+        tree: lines,
+        selected: Some(at),
+        stages: vec![("a".to_owned(), Stage { reached: 3, all: 5 })],
+        ..Content::default()
+    };
+    let list = brief(&content.tree, content.selected, &content.stages, 24, true);
+    let selected = list.selected.clone().unwrap();
+    assert_eq!(selected.len(), 2);
+    for mark in list.marks.iter().filter(|m| selected.contains(&m.y)) {
+        assert_eq!((mark.line, mark.width()), (Some(at), 24));
+        assert!(mark.spans.iter().all(|s| s.style.bg.is_none()));
+    }
+    let area = Rect::new(0, 0, 26, 10);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    for picked in [true, false] {
+        content.selected = picked.then_some(at);
+        terminal.draw(|frame| { render_radar(frame, area, &content, theme::Halo::Idle, false); }).unwrap();
+        let buf = terminal.backend().buffer();
+        let top = selected.start as u16 + 1;
+        for y in 0..area.height {
+            assert_eq!(buf[(0, y)].symbol() == "▎", picked && (top..top + 2).contains(&y));
+        }
+        assert_eq!(buf[(1, top)].symbol(), "⢀");
+        assert_eq!(buf[(7, top)].symbol(), "c");
+        assert!((7..19).all(|x| buf[(x, top + 1)].symbol() == "━"));
+    }
+}
+
+#[test]
 fn every_line_of_the_designs_list_is_on_it_once_and_nothing_overlaps_at_any_width() {
     let lines = rail_lines();
     let stages = [("c".to_owned(), Stage { reached: 2, all: 5 })];

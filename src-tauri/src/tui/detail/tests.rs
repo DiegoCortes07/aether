@@ -101,6 +101,33 @@ fn model(board: &Board) -> &Model {
 }
 
 #[test]
+fn the_agent_peek_keeps_the_age_and_model_visible_beside_a_long_project() {
+    let mut events = quiet();
+    events[0].agent = Agent::Codex;
+    let mut session = model(&board_of(events)).clone();
+    session.project = "corregir-simetria-y-espaciado".into();
+    session.model = Some("gpt-6.3-astra".into());
+    session.state = "running-tool";
+    let draw = |height| {
+        let area = Rect::new(0, 0, 24, height);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| crate::tui::render_peek(frame, area, &session)).unwrap();
+        rows(terminal.backend().buffer(), area)
+    };
+    let full = draw(18);
+    assert!(full.iter().any(|row| row.contains("codex") && row.contains('▀')), "{full:#?}");
+    assert!(full.iter().any(|row| row.ends_with("<1 min")));
+    assert!(full.iter().any(|row| row == "ejecutando herramienta"));
+    assert!(full.iter().any(|row| row == "corregir-simetria-y-esp…"));
+    assert!(full.iter().any(|row| row == "gpt-6.3-astra"));
+    assert!(full.iter().any(|row| row == "Enter terminal o detalle"));
+    let short = draw(5);
+    assert!(short.iter().any(|row| row.contains("codex") && row.ends_with("<1 min")), "{short:#?}");
+    assert!(short.iter().any(|row| row == "ejecutando herramienta"));
+    assert!(short.iter().any(|row| row == "gpt-6.3-astra"));
+}
+
+#[test]
 fn observed_subagent_history_messages_and_files_are_readable_and_scroll_at_narrow_widths() {
     for (agent, source) in [(Agent::Claude, None), (Agent::Claude, Some("gentle-shell")), (Agent::Codex, None)] {
         let mut events = vec![ev("orch", Kind::Prompt, 60_000)];

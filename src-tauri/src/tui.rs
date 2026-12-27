@@ -4623,16 +4623,8 @@ fn render_peek(frame: &mut Frame, area: Rect, session: &detail::Model) {
     // The rule: its agent's colour, then a hairline that fades into the night like the ones of the rail's projects.
     let mut rule = vec![Span::styled("─".repeat(6.min(width)), Style::new().fg(brand))];
     rule.extend(roster::hairline(width.saturating_sub(6)));
-    let mut lines: Vec<Line<'static>> = vec![Line::from(rule), Line::raw("")];
-    lines.extend(session.mascot.iter().cloned());
-    lines.push(Line::raw(""));
-    lines.push(Line::styled(format!("{} {}", session.who.icon, session.name), Style::new().fg(brand).add_modifier(Modifier::BOLD)));
-    let mut place = vec![Span::styled(session.project.clone(), Style::new().fg(theme::NEUTRAL))];
-    if let Some(model) = &session.model {
-        place.push(Span::styled(format!(" · {model}"), quiet));
-    }
-    lines.push(Line::from(place));
-    lines.push(Line::from(vec![Span::styled(radar::state_word(session.state), Style::new().fg(theme::state_glyph(session.state).1)), Span::styled(format!(" · {}", session.age), quiet)]));
+    let mut lines = vec![Line::from(rule)];
+    lines.extend(detail::peek_header(session, width, usize::from(area.height.saturating_sub(1))));
     if !session.subs.is_empty() {
         lines.push(Line::raw(""));
         let mut ended = 0;
@@ -4675,7 +4667,8 @@ fn render_peek(frame: &mut Frame, area: Rect, session: &detail::Model) {
         lines.extend(rows.into_iter().map(|row| Line::styled(row, quiet)));
     }
     lines.push(Line::raw(""));
-    lines.push(Line::from(vec![Span::styled("Enter", Style::new().fg(theme::NEUTRAL)), Span::styled(" terminal ", Style::new().fg(theme::FAINT)), Span::styled("o", Style::new().fg(theme::NEUTRAL)), Span::styled(" detalle", Style::new().fg(theme::FAINT))]));
+    let key = Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD);
+    lines.push(Line::from(vec![Span::styled("Enter", key), Span::styled(" terminal ", quiet), Span::styled("o", key), Span::styled(" detalle", quiet)]));
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -5224,6 +5217,9 @@ fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::H
         let (Some(row), Ok(x)) = (mark.y.checked_sub(view.scroll).filter(|row| *row < view.room), u16::try_from(mark.x)) else { continue };
         if x >= inner.width {
             continue;
+        }
+        if view.list.margin_cursor && mark.line == content.selected && inner.x > area.x {
+            buf.set_line(inner.x - 1, top + row as u16, &Line::styled("▎", Style::new().fg(theme::CYAN)), 1);
         }
         buf.set_line(inner.x + x, top + row as u16, &Line::from(mark.spans), inner.width - x);
         // A working session's dot turns with the animations' frame (`motion.rs`): one cell, its style kept.

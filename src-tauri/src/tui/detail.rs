@@ -429,6 +429,48 @@ fn spread(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> 
     line
 }
 
+/// The rail preview, below its rule. Give the state the full width and keep the age
+/// with the name, never past the end of a long state like «ejecutando herramienta».
+pub(super) fn peek_header(model: &Model, width: usize, height: usize) -> Vec<Line<'static>> {
+    let brand = Style::new().fg(model.who.color).add_modifier(Modifier::BOLD);
+    let name = Span::styled(format!("{} {}", model.who.icon, model.name), brand);
+    let age = muted(model.age.clone());
+    let state = Span::styled(radar::state_word(model.state), Style::new().fg(theme::state_glyph(model.state).1));
+    let mut facts = vec![fit(vec![state], width)];
+    let project = quiet(model.project.clone());
+    match model.model.clone().map(muted) {
+        Some(label) if !model.project.is_empty() && project.width() + dot().width() + label.width() <= width => {
+            facts.push(Line::from(vec![project, dot(), label]));
+        }
+        label => {
+            if !model.project.is_empty() { facts.push(fit(vec![project], width)); }
+            if let Some(label) = label { facts.push(fit(vec![label], width)); }
+        }
+    }
+
+    // Nest the two labels between the four rows of pixels. In a narrow rail stack
+    // them below the sprite; in a short one give the space back to the facts.
+    let beside = sprite::COLS + 1 + name.width().max(age.width()) <= width;
+    let portrait = width >= sprite::COLS && height >= model.mascot.len() + 2 + usize::from(!beside) + facts.len();
+    let mut lines = Vec::new();
+    if portrait {
+        lines.push(Line::raw(""));
+        for (i, mut row) in model.mascot.iter().cloned().enumerate() {
+            if beside && (1..=2).contains(&i) {
+                row.spans.push(Span::raw(" "));
+                row.spans.push(if i == 1 { name.clone() } else { age.clone() });
+            }
+            lines.push(row);
+        }
+        lines.push(Line::raw(""));
+    }
+    if !portrait || !beside {
+        lines.push(spread(vec![name], vec![age], width));
+    }
+    lines.extend(facts);
+    lines
+}
+
 /// The first of `rows` that fits `width` cells, else the last one cut to it: a row gives up its least important part
 /// before any of it is cut.
 fn widest(rows: Vec<Vec<Span<'static>>>, width: usize) -> Line<'static> {
