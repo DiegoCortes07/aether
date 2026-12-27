@@ -337,7 +337,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         ]),
         "project_process" => ("Proposes a supervised server, build or Git operation in chat. Requires typed confirmation; no agent.", &["folder", "command"], vec![
             ("folder", text("Absolute working directory in the allowed Git project; use the folder containing the script or manifest")),
-            ("command", text("One supported command, e.g. npm run dev, node server.js, cargo build --release. For Git: git switch <existing local branch>, git pull (fast-forward from HTTPS GitHub origin), git add or git commit. No shell or extra flags. Use publish_branches for pushes.")),
+            ("command", text("One supported command, e.g. npm run dev, node server.js, cargo build --release. For Git: git switch <existing local branch>, git pull (fast-forward from HTTPS GitHub origin), git add, git commit or git merge <local-branch> into the current clean branch. One source at a time. No shell or extra flags. Use publish_branches for pushes.")),
             ("paths", list(text("Literal repository-relative file path"), "Required only for git add and git commit. Select whole files; stage new files first. Other staged files stay out of this commit.")),
             ("message", text("Single-line commit message, required only for git commit")),
         ]),

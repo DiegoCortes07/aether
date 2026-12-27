@@ -77,6 +77,8 @@ impl Selection {
         Ok(Self { command: command.to_owned(), paths: selected, message })
     }
 
+    pub(super) fn is_commit(&self) -> bool { self.message.is_some() }
+
     pub(in crate::aether::processes) fn display(&self) -> String {
         let unit = if self.paths.len() == 1 { "archivo" } else { "archivos" };
         format!("{} ({} {unit})", self.command, self.paths.len())
@@ -170,6 +172,13 @@ fn fingerprint_file(digest: &mut Context, root: &Path, relative: &str, deleted: 
     }
     if deleted || !current.is_file() { return Err(format!("No es un archivo seleccionable: {relative}")); }
     let mut file = std::fs::File::open(current).map_err(|_| "No pude abrir el archivo seleccionado.")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Untracked records do not include the executable bit.
+        let meta = file.metadata().map_err(|_| "No pude comprobar los permisos del archivo.")?;
+        digest.update(&meta.permissions().mode().to_le_bytes());
+    }
     let mut buffer = [0u8; 16384];
     loop {
         let count = file.read(&mut buffer).map_err(|_| "No pude comprobar el contenido seleccionado.")?;

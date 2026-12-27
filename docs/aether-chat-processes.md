@@ -42,6 +42,8 @@ Puedes pedirlo en el chat, también en un proyecto `git-only`:
 
 Espera el resultado de cada paso. Si el contenido cambia después de la propuesta, pide otra. AETHER no sustituye una selección parcial de un mismo archivo ni permite rutas de secretos, enlaces o archivos ignorados sin registrar. Ninguno de estos pasos publica cambios.
 
+Selecciona hasta 32 archivos por operación y usa un mensaje de una línea. El chat no ejecuta hooks ni programas de firma. Si Git exige firmar los commits, AETHER no ofrece crear un commit ni fusionar ramas por esta vía.
+
 ## Cambiar de rama o traer cambios
 
 Pide «cambia a la rama `feature/ui`» (`git switch feature/ui`) o «trae los cambios de origin» (`git pull`). Para publicar se usa la operación separada de abajo.
@@ -53,6 +55,14 @@ Pide «cambia a la rama `feature/ui`» (`git switch feature/ui`) o «trae los ca
 Un cambio de rama, `HEAD`, árbol de trabajo o destino invalida la confirmación. No se hace `stash` ni se actualizan submódulos. En `/processes` puedes ver el estado de la operación, pero no la salida de autenticación de Git.
 
 **Si Git usa filtros ejecutables** (`clean`, `smudge` o `process`, incluidos los de Git LFS), AETHER no propone ni inicia el cambio de rama o la actualización. Comprueba la configuración del repositorio, del usuario y del sistema, tanto al preparar la operación como al confirmarla. Para traer cambios también rechaza asistentes de credenciales definidos por el propio repositorio. La aprobación de una operación de Git no autoriza a ejecutar esos programas.
+
+## Fusionar ramas locales
+
+Para incorporar dos ramas a `main`, pide «Fusiona la rama interfaz y luego la rama informes en main». Si estás en otra rama, confirma primero el cambio a `main`. El árbol debe estar limpio.
+
+Revisa la rama de origen y el destino con sus commits en cada tarjeta. Confirma por escrito una fusión a la vez y espera su resultado antes de continuar. Si cambia alguna de las dos ramas, pide otra propuesta. Si Git detecta conflictos en la comprobación previa, AETHER no inicia la fusión.
+
+La operación manual (`git merge <rama-local>`) permite un avance rápido o un commit de fusión, también en proyectos `git-only`. No publica, no elimina ramas ni ejecuta las pruebas del proyecto. La integración gestionada de misiones y worktrees conserva su propio flujo.
 
 ## Publicar ramas
 

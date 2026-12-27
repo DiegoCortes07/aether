@@ -27,7 +27,7 @@ impl Plan {
         }
         // Keep the Git-only exception exhaustive: a new Git action needs its own policy decision.
         let folder = match &recipe.git {
-            Some(Action::Switch(_) | Action::Pull | Action::Files(_)) => project.clone(),
+            Some(Action::Switch(_) | Action::Pull | Action::Files(_) | Action::Merge(_)) => project.clone(),
             None => {
                 if let Some(why) = cloud_policy::local_execution_refusal(chat, &project, "ejecutar un proceso del proyecto") {
                     return Err(why);
@@ -57,6 +57,12 @@ impl Plan {
     }
 
     pub(in crate::aether) fn summary(&self) -> String {
+        if let Some(git) = &self.git {
+            if let (Action::Merge(source), Some(tip)) = (&git.action, &git.target_oid) {
+                return format!("ejecutar git merge {source} ({tip:.12}) en {} ({:.12}) · {}",
+                    git.branch, git.head, clean(&self.folder.to_string_lossy(), 1024));
+            }
+        }
         if let Some(Action::Files(files)) = &self.recipe.git {
             let details = files.details().into_iter().map(|(key, value)| format!("{key}: «{value}»")).collect::<Vec<_>>().join("\n");
             return format!("ejecutar {} en {}\n{details}", files.display(), clean(&self.folder.to_string_lossy(), 1024));
@@ -84,6 +90,8 @@ impl Plan {
     pub(in crate::aether) fn consequences(&self) -> Vec<&'static str> {
         let mut notes = if matches!(&self.recipe.git, Some(Action::Files(_))) {
             vec!["Solo se incluyen los archivos indicados, completos. Los demás cambios quedan fuera. No se publica nada."]
+        } else if matches!(&self.recipe.git, Some(Action::Merge(_))) {
+            vec!["La fusión local puede avanzar la rama actual o crear un commit. Si se detectan conflictos, no se inicia. No publica ni ejecuta pruebas."]
         } else if self.recipe.kind == Kind::Git {
             vec!["Git puede cambiar el estado del repositorio. La confirmación se vuelve inválida si cambian la rama, HEAD, destino o árbol de trabajo."]
         } else { vec!["Ejecuta código del proyecto con tu usuario. Puede escribir archivos o usar la red. Detenerlo no deshace sus cambios."] };
@@ -102,6 +110,9 @@ impl Aether {
         if !self.turn_edits_frozen() { return self.ask_edits_on(TOOL); }
         let ready = (|| -> Result<Plan, String> {
             let recipe = Recipe::from_args(&call.args)?;
+            if matches!(&recipe.git, Some(Action::Files(_) | Action::Merge(_))) && crate::aether::batch::collecting() {
+                return Err("Propón cada cambio de Git por separado y espera su resultado antes del siguiente.".into());
+            }
             Plan::prepare(self, &call.text("folder"), recipe)
         })();
         match ready {
@@ -122,6 +133,13 @@ impl Aether {
         &self, plan: &Plan, ticket: background::Ticket,
         memory: std::sync::Arc<crate::persistence::Memory>, audit: String,
     ) -> Result<String, String> {
+        if let Some(git) = &plan.git {
+            if matches!(&git.action, Action::Merge(_)) {
+                git.check_merge(self.runner.as_ref(), &plan.project)?;
+                // The conflict probe can take time. Require the same two tips and clean checkout again.
+                plan.check(self, true)?;
+            }
+        }
         let command = if let Some(git) = &plan.git { git.command(&plan.executable, &plan.project)? }
             else { plan.recipe.command(&plan.executable, &plan.folder, &plan.project)? };
         let task = self.processes.register(plan.recipe.kind, plan.target(), None)?;

@@ -1,6 +1,6 @@
 # Git-only local execution policy
 
-When a repository opts into `localPolicy: "git-only"`, Aether keeps integration, automatic checks and builds off this PC. Linked worktrees inherit the repository policy. Projects without the opt-in keep their existing behavior.
+When a repository opts into `localPolicy: "git-only"`, Aether keeps managed integration, automatic checks and builds off this PC. Explicit Git operations in chat still require written approval for each change. Linked worktrees inherit the repository policy.
 
 ## Request one local run
 
@@ -19,7 +19,8 @@ This runs **only what is already in that checkout**. It does not bring in other 
 - Aether's existing edit and confirmation flows.
 - [Stage or commit selected files](aether-chat-processes.md#elegir-archivos-y-crear-un-commit) through `project_process`. Use `git add` with explicit paths for new files, then `git commit` with the intended paths and message. Each action needs written confirmation; unrelated staged files stay out of the commit.
 - Delegated missions. Git-only mission instructions require committed work, the exact commit SHA, a concise summary, honest observed check results and pending checks, and prohibit agents from integrating or publishing on their own.
-- Read-only integration planning; applying that plan is refused for an opted-in project.
+- [Merge a named local branch](aether-chat-processes.md#fusionar-ramas-locales) into the clean, checked-out branch with `git merge <branch>` through `project_process`. Confirm one source at a time. Aether checks both tips and probes for conflicts after approval, before merging. This does not publish or run project verification.
+- Read-only managed integration planning; applying that plan is still refused for an opted-in project.
 
 ## Limits
 

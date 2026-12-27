@@ -24,10 +24,11 @@ fn server_and_build_recipes_are_argv_not_shell_strings() {
 
 #[test]
 fn git_command_strings_do_not_accept_file_lists_or_extra_options() {
-    for input in ["git switch feature/topic", "git pull"] {
+    for input in ["git switch feature/topic", "git pull", "git merge feature/topic"] {
         assert_eq!(Recipe::parse(input).unwrap().kind, Kind::Git, "{input}");
     }
-    for input in ["git add .", "git commit -am all", "git push", "git push --force", "git checkout -b new", "git switch --detach main",
+    for input in ["git merge --abort", "git merge a b", "git merge refs/heads/topic", "git merge topic;git",
+                  "git add .", "git commit -am all", "git push", "git push --force", "git checkout -b new", "git switch --detach main",
                   "git switch ../other", "git pull --rebase", "git pull origin main", "git -C ../other pull",
                   "git reset --hard", "git fetch https://evil.example/repo", "git switch main; git pull"] {
         assert!(Recipe::parse(input).is_err(), "{input}");

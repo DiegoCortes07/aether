@@ -39,7 +39,7 @@ struct FilterFixture(std::path::PathBuf);
 impl FilterFixture {
     fn read(&self, args: &[String], cwd: &std::path::Path, global: bool) -> Result<(i32, String), String> {
         if !matches!(args.first().map(String::as_str),
-            Some("config" | "rev-parse" | "symbolic-ref" | "check-ref-format" | "status" | "remote")) {
+            Some("config" | "rev-parse" | "symbolic-ref" | "check-ref-format" | "status" | "remote" | "show-ref" | "merge-tree")) {
             return Err("not a local fixture read".into());
         }
         let mut cmd = fixture_command(cwd);
@@ -141,6 +141,95 @@ fn commit_rejects_changed_contents_even_when_the_status_letters_stay_the_same() 
     assert!(!refused.contains("PID"), "{refused}");
     assert!(!r.memory.audit_list(100).iter().any(|a| a.action_kind == "aether_project_process"));
     assert_eq!(fixture_git(&repo.repo, &["rev-parse", "HEAD"]), before);
+}
+
+fn topic(repo: &TempRepo, branch: &str, file: &str) -> String {
+    fixture_git(&repo.repo, &["switch", "-c", branch, "main"]);
+    std::fs::write(repo.repo.join(file), branch).unwrap();
+    fixture_git(&repo.repo, &["add", "--", file]);
+    fixture_git(&repo.repo, &["commit", "-m", branch]);
+    let tip = fixture_git(&repo.repo, &["rev-parse", "HEAD"]);
+    fixture_git(&repo.repo, &["switch", "main"]);
+    tip
+}
+
+#[test]
+fn git_only_merges_two_local_branches_into_main_with_fresh_written_approvals() {
+    let (r, repo) = isolated_git_chat("git merge first");
+    r.memory.cloud_enable_for_test(&repo.repo);
+    let first = topic(&repo, "first", "one.txt");
+    let second = topic(&repo, "second", "two.txt");
+    let head = || fixture_git(&repo.repo, &["rev-parse", "HEAD"]);
+    let before = head();
+    let ask = r.aether.say("Fusiona la rama first en main").unwrap().reply;
+    assert!(ask.contains("git merge first") && ask.contains("main"), "{ask}");
+    assert!(r.aether.question_expires().is_some());
+    r.aether.say_with("sí", true).unwrap();
+    assert_eq!(head(), before);
+    let started = r.aether.say("sí").unwrap().reply;
+    assert!(started.contains("PID"), "{started}");
+    wait_for_git(&r);
+    assert_eq!(head(), first);
+
+    *r.seq.replies.lock().unwrap() = [one_call("project_process", serde_json::json!({
+        "folder":repo.repo, "command":"git merge second"
+    }))].into_iter().collect();
+    let ask = r.aether.say("Fusiona la rama second en main").unwrap().reply;
+    assert!(ask.contains("git merge second") && ask.contains("main"), "{ask}");
+    assert!(r.aether.question_expires().is_some());
+    assert_eq!(head(), first);
+    let started = r.aether.say("sí").unwrap().reply;
+    assert!(started.contains("PID"), "{started}");
+    wait_for_git(&r);
+    assert_eq!(fixture_git(&repo.repo, &["branch", "--show-current"]), "main");
+    assert_eq!(fixture_git(&repo.repo, &["rev-parse", "HEAD^1"]), first);
+    assert_eq!(fixture_git(&repo.repo, &["rev-parse", "HEAD^2"]), second);
+    assert!(fixture_git(&repo.repo, &["status", "--porcelain"]).is_empty());
+    assert!(r.memory.cloud_git_only(&repo.repo));
+}
+
+#[test]
+fn a_changed_local_merge_source_invalidates_the_proposal() {
+    let (r, repo) = isolated_git_chat("git merge topic");
+    topic(&repo, "topic", "new.txt");
+    r.aether.say("Fusiona la rama topic en main").unwrap();
+    assert!(r.aether.question_expires().is_some());
+    fixture_git(&repo.repo, &["branch", "-f", "topic", "main"]);
+    let refused = r.aether.say("sí").unwrap().reply;
+    assert!(refused.contains("cambió"), "{refused}");
+    assert!(!repo.repo.join("new.txt").exists());
+    assert!(!r.memory.audit_list(100).iter().any(|a| a.action_kind == "aether_project_process"));
+}
+
+#[test]
+fn conflicting_merge_does_not_leave_a_half_merged_checkout() {
+    let (r, repo) = isolated_git_chat("git merge topic");
+    r.memory.cloud_enable_for_test(&repo.repo);
+    topic(&repo, "topic", "README.md");
+    std::fs::write(repo.repo.join("README.md"), "main").unwrap();
+    fixture_git(&repo.repo, &["commit", "-am", "changed on main"]);
+    let before = fixture_git(&repo.repo, &["rev-parse", "HEAD"]);
+    r.aether.say("Fusiona la rama topic en main").unwrap();
+    assert!(r.aether.question_expires().is_some());
+    let refused = r.aether.say("sí").unwrap().reply;
+    assert!(refused.contains("conflictos"), "{refused}");
+    assert!(r.aether.process_indicator().is_none());
+    assert_eq!(fixture_git(&repo.repo, &["rev-parse", "HEAD"]), before);
+    assert!(fixture_git(&repo.repo, &["status", "--porcelain"]).is_empty());
+    assert!(!repo.repo.join(".git/MERGE_HEAD").exists());
+}
+
+#[test]
+fn new_git_writes_cannot_skip_the_repository_signing_requirement() {
+    let (r, repo) = selected_files_chat("git commit", Some("fix: selected"));
+    fixture_git(&repo.repo, &["add", "--", "one file.txt", "two.txt"]);
+    fixture_git(&repo.repo, &["config", "commit.gpgsign", "true"]);
+    r.seq.replies.lock().unwrap().push_back(r#"{"say":"No se creó el commit."}"#.into());
+    r.aether.say("Haz un commit de los tres archivos").unwrap();
+    assert!(r.events().iter().any(|event| matches!(event,
+        AetherEvent::Tool { tool, ok: false, summary } if tool == "project_process" && summary.contains("sin firma"))));
+    assert!(r.aether.question_expires().is_none());
+    assert!(r.aether.process_indicator().is_none());
 }
 
 #[test]
@@ -277,6 +366,7 @@ fn routine_tools_remain_direct_even_when_the_model_asks_for_a_new_agent() {
         ("Haz git pull", "project_process"),
         ("Haz un commit de estos tres archivos", "project_process"),
         ("Prepara estos archivos para el commit", "project_process"),
+        ("Fusiona la rama feature/ui en main", "project_process"),
         ("Cambia a la rama develop", "project_process"),
         ("Sube la rama a Git sin PR", "publish_branches"),
         ("Lee el archivo notes.md", "read_file"),

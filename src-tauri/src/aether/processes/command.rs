@@ -5,7 +5,7 @@ use super::git::{Action, Selection};
 use crate::verify::{allowlist::Program, exec};
 use std::{io::Read, path::{Path, PathBuf}, process::Command};
 
-const INVALID: &str = "Usa un comando de servidor, compilación o Git admitido, sin shell ni operadores. Para Git: git switch rama, git pull, git add o git commit. Indica los archivos en paths y el mensaje del commit en message.";
+const INVALID: &str = "Usa un comando de servidor, compilación o Git admitido, sin shell ni operadores. Para Git: git switch rama, git pull, git add, git commit o git merge rama. Indica los archivos en paths y el mensaje del commit en message.";
 const MANIFEST: &str = "No pude verificar el archivo o el script en esa carpeta. Revisa la carpeta y los scripts del proyecto.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +42,8 @@ impl Recipe {
         let (kind, args, git) = match (program, args) {
             ("git", ["switch", branch]) if super::git::branch_shape(branch) => (Kind::Git, Vec::new(), Some(Action::Switch((*branch).into()))),
             ("git", ["pull"]) => (Kind::Git, Vec::new(), Some(Action::Pull)),
+            ("git", ["merge", branch]) if super::git::branch_shape(branch) && !branch.starts_with("refs/") =>
+                (Kind::Git, Vec::new(), Some(Action::Merge((*branch).into()))),
             ("npm" | "pnpm" | "yarn" | "bun", _) => {
                 let rest = args.strip_prefix(&["run"]).unwrap_or(args);
                 let Some((&script, options)) = rest.split_first() else { return Err(INVALID.into()); };
