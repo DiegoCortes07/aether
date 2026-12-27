@@ -28,6 +28,8 @@ La **barra de Aether** sobre el escritorio dice la acción de cada momento. El c
 
 Estas filas cambian cuando el modelo vuelve a mirar la pantalla, no durante cada acción. Tampoco tienen animación ni segundos: si la terminal está a la vista, Aether tomaría ese movimiento por un efecto de lo que hizo.
 
+Si se atasca, Aether vuelve a mirar la pantalla, revisa qué ventanas hay abiertas y cambia de estrategia. Frena los clics repetidos y las idas y vueltas entre dos ventanas, aunque una animación siga moviéndose. Si no avanza, te pide un dato o deja la tarea sin terminar. Puedes orientarlo con algo concreto: «es la ventana del monitor 2».
+
 ### Corregirlo y pedirle más
 
 Mientras trabaja, lo que escribas es para él: corrígelo sin más («no, el segundo»). Cuando termina, el chat vuelve a ser el de siempre. Durante dos minutos, una orden que solo puede ser para el computador («abre Spotify», «haz clic en…») sigue sin preguntar; cualquier otra, como «abre el navegador», muestra su tarjeta. Después el control se cierra.

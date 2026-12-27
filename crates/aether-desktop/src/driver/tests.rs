@@ -427,12 +427,81 @@ fn a_changed_layout_brings_a_new_image_even_if_nothing_else_changed() {
 }
 
 #[test]
-fn three_replies_without_effect_are_told_and_six_end_the_task() {
+fn recovery_refreshes_the_scene_at_each_stage_and_stops_without_progress() {
     let desk = FakeDesk::acting(|_, _| Ok(outcome(Status::Done, false)));
     let brain = FakeBrain::saying(&["click 1 1", "click 2 200", "click 3 400", "say sigo\nwait 0", "click 4 600", "click 5 800", "click 6 900"]);
-    assert_eq!(go(&brain, &desk, &Control::default()), End::Failed("No avancé: 6 intentos seguidos sin ningún cambio en la pantalla.".into()));
-    let warned: Vec<usize> = (0..7).filter(|&n| brain.news(n).contains("changed nothing you can see")).collect();
-    assert_eq!(warned, [3, 4, 5, 6], "a reply without acts neither counts nor helps");
+    let End::Failed(why) = go(&brain, &desk, &Control::default()) else { panic!("kept trying") };
+    assert!(why.contains("6 intentos") && why.contains("sin terminar"), "{why}");
+    let refreshed: Vec<usize> = (1..7).filter(|&n| brain.news(n).contains("open windows, front to back")).collect();
+    assert_eq!(refreshed, [2, 5], "one observation is free and the same context does not go out twice");
+    for n in refreshed {
+        let news = brain.news(n);
+        assert!(news.contains("image: monitor") && news.contains("monitors:") && news.contains("in front now:"), "{news}");
+    }
+    assert!(brain.news(2).contains("keyboard shortcut") && brain.news(5).contains("replan"));
+    assert!(brain.news(6).contains("specific question"));
+}
+
+#[test]
+fn looking_without_acting_cannot_spin_until_the_whole_budget_is_gone() {
+    for step in ["wait 0", "zoom 1 1 99 99", "monitor 1"] {
+        let brain = FakeBrain::saying(&[step; 8]);
+        let desk = FakeDesk::new();
+        assert!(matches!(go(&brain, &desk, &Control::default()), End::Failed(_)), "{step}");
+        assert_eq!(brain.requests(), 7);
+        assert!(desk.sent().is_empty());
+        assert!(brain.news(3).contains("observation"), "{step}");
+    }
+}
+
+#[test]
+fn a_stalled_pointer_approach_can_recover_with_a_distinct_action() {
+    let desk = FakeDesk::acting(|act, _| match act {
+        crate::Act::Press { .. } => did(),
+        _ => Ok(outcome(Status::Done, false)),
+    });
+    let brain = FakeBrain::saying(&["click 40 40", "click 42 41", "click 41 43\ntype ignored\n", "enter", "done listo"]);
+    assert_eq!(go(&brain, &desk, &Control::default()), done("listo"));
+    let acts = lock(&desk.acts);
+    assert_eq!(acts.len(), 3);
+    assert!(matches!(acts[2].0, crate::Act::Press { .. }));
+    let recovery = brain.news(3);
+    assert!(recovery.contains("not repeated") && recovery.contains("not run: type ignored"), "{recovery}");
+    assert!(brain.news(4).contains("did: enter") && !brain.news(4).contains("no progress"), "visible progress clears recovery");
+}
+
+#[test]
+fn a_refusal_is_not_a_navigation_problem() {
+    let desk = FakeDesk::acting(|_, _| Ok(outcome(Status::Refused("protected".into()), false)));
+    let brain = FakeBrain::saying(&["click 3 4", "click 3 4", "fail Necesito tu ayuda."]);
+    assert_eq!(go(&brain, &desk, &Control::default()), End::Failed("Necesito tu ayuda.".into()));
+    assert_eq!(desk.sent(), ["click 3 4"]);
+    assert!(brain.news(2).contains("do not bypass") && !brain.news(2).contains("keyboard shortcut"));
+}
+
+#[test]
+fn giving_up_on_a_window_gets_one_more_look_not_an_automatic_retry() {
+    let desk = FakeDesk::acting(|act, _| match act {
+        crate::Act::Open { app } if app == "email" => failed("no such app"),
+        _ => did(),
+    });
+    let brain = FakeBrain::saying(&["open email", "fail No hay correo", "open Outlook", "done Bandeja visible"]);
+    assert_eq!(go(&brain, &desk, &Control::default()), done("Bandeja visible"));
+    assert_eq!(desk.sent(), ["open email", "open Outlook"]);
+    assert!(brain.news(2).contains("current windows") && brain.news(2).contains("image: monitor 1"));
+
+    let brain = FakeBrain::saying(&["open email", "fail faltaba", "fail No veo esa ventana."]);
+    assert_eq!(go(&brain, &desk, &Control::default()), End::Failed("No veo esa ventana.".into()));
+    assert_eq!(desk.sent().len(), 3);
+}
+
+#[test]
+fn alternating_two_targets_with_motion_also_stalls() {
+    let desk = FakeDesk::new();
+    let script = ["click 100 100", "click 400 400"].repeat(15);
+    let brain = FakeBrain::saying(&script);
+    assert!(matches!(go(&brain, &desk, &Control::default()), End::Failed(_)));
+    assert!(desk.sent().len() < 12 && brain.requests() < script.len());
 }
 
 #[test]
@@ -441,6 +510,7 @@ fn the_same_click_over_and_over_is_no_progress_even_if_a_spinner_moves() {
     let brain = FakeBrain::saying(&["click 100 100"; 20]);
     assert!(matches!(go(&brain, &desk, &Control::default()), End::Failed(_)));
     assert_eq!(brain.requests(), 11, "five that count and six that do not");
+    assert_eq!(desk.sent().len(), 7, "the remaining attempts are not injected");
     let desk = FakeDesk::new();
     let steps: Vec<String> = (0..20).map(|i| format!("click {} 100", i * 40)).chain(["done ok".into()]).collect();
     let brain = FakeBrain::saying(&steps.iter().map(String::as_str).collect::<Vec<_>>());
@@ -451,7 +521,7 @@ fn the_same_click_over_and_over_is_no_progress_even_if_a_spinner_moves() {
 fn a_model_that_only_talks_is_not_left_talking() {
     let brain = FakeBrain::saying(&["say ya casi"; 6]);
     assert!(matches!(go(&brain, &FakeDesk::new(), &Control::default()), End::Failed(_)));
-    assert!(brain.news(3).contains("write done if the goal is met"));
+    assert!(brain.news(3).contains("concrete action"));
 }
 
 #[test]
@@ -459,10 +529,11 @@ fn a_word_of_the_users_starts_the_count_again() {
     let control = Control::default();
     let desk = FakeDesk::acting(|_, _| Ok(outcome(Status::Done, false)));
     let count = std::sync::atomic::AtomicU32::new(0);
-    let brain = FakeBrain::saying(&["click 1 1", "click 1 1", "click 1 1", "click 1 1", "click 1 1", "done ok"]);
-    let end = go_with(&brain, &desk, &control, limits(), &|event| if matches!(event, Event::Acted { .. }) && count.fetch_add(1, Ordering::SeqCst) == 3 { control.say("otra vez") });
+    let brain = FakeBrain::saying(&["click 1 1", "click 1 1", "click 1 1", "click 1 1", "done ok"]);
+    let end = go_with(&brain, &desk, &control, limits(), &|event| if matches!(event, Event::Thinking) && count.fetch_add(1, Ordering::SeqCst) == 2 { control.say("otra vez") });
     assert_eq!(end, done("ok"));
-    assert!(brain.news(3).contains("changed nothing you can see") && !brain.news(4).contains("changed nothing you can see"));
+    assert_eq!(desk.sent().len(), 3);
+    assert!(brain.news(2).contains("no progress") && brain.news(3).contains("user: otra vez") && !brain.news(3).contains("no progress"));
 }
 
 #[test]

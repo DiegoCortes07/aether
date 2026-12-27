@@ -18,12 +18,10 @@ pub(crate) mod fakes;
 pub(crate) mod hands;
 mod history;
 pub(crate) mod prompt;
+mod recovery;
 #[cfg(test)]
 mod tests;
 
-/// Replies in a row whose acts changed nothing: after some the model is told, after more the task ends.
-const STALE_TOLD: u32 = 3;
-const STALE_OVER: u32 = 6;
 /// Replies in a row without a single command.
 const EMPTY_OVER: u32 = 3;
 /// Images of a region that one reply may ask for.
@@ -112,7 +110,7 @@ fn run_with(
         goal, brain, limits, hands,
         system: prompt::system(brain.grid(), &(parts.help)()),
         history: History::default(), tally: Tally::default(), news: Vec::new(), zooms: Vec::new(),
-        view: None, monitor: None, front: None, hand: None, touched: false, cut_off: false, requests: 0, stale: 0, empty: 0,
+        view: None, monitor: None, front: None, hand: None, touched: false, cut_off: false, requests: 0, recovery: recovery::Recovery::default(), empty: 0,
     };
     let end = loop {
         if let Err(end) = driver.step() { break end; }
@@ -150,7 +148,7 @@ struct Driver<'a> {
     /// And part of the last reply was lost to it.
     cut_off: bool,
     requests: u32,
-    stale: u32,
+    recovery: recovery::Recovery,
     empty: u32,
 }
 
@@ -263,15 +261,23 @@ impl Driver<'_> {
         let (touched, cut_off) = (std::mem::take(&mut self.touched), std::mem::take(&mut self.cut_off));
         let hand = self.hand.take().or((touched && words.is_empty()).then_some(HAND));
         if let Some(hand) = hand { lines.push(format!("{hand}{}", if cut_off { "; the rest of your reply was skipped" } else { "" })); }
-        if !words.is_empty() { (self.stale, self.empty) = (0, 0); self.tally.forget_repeats(); }
-        if self.stale >= STALE_TOLD {
-            lines.push(format!("your last {} replies changed nothing you can see. Try something different (another control, a shortcut, scroll), ask the user, or write done if the goal is met", self.stale));
+        if !words.is_empty() {
+            self.empty = 0;
+            self.recovery = recovery::Recovery::default();
+            self.tally.forget_repeats();
         }
+        let refresh = self.recovery.refresh();
+        if refresh {
+            // Supplemental context: losing the window list need not waste a good frame.
+            if let Ok(windows) = self.hands.desk.windows() { lines.extend(prompt::windows(&windows)); }
+            if let Ok(monitors) = self.hands.desk.monitors() { lines.push(prompt::monitors(&monitors)); }
+        }
+        if let Some(advice) = self.recovery.guidance(&self.tally) { lines.push(advice); }
         let mut digest: Vec<String> = lines.iter().filter(|l| ["did: ", "no visible change", "not finished: ", "you asked: "].iter().any(|mark| l.starts_with(mark))).cloned().collect();
         digest.extend(words.iter().cloned());
 
         let front = frame.foreground.as_ref().map(prompt::window);
-        if first || front != self.front {
+        if first || refresh || front != self.front {
             lines.push(format!("in front now: {}", front.as_deref().unwrap_or("no window")));
             self.front = front;
         }
@@ -280,7 +286,7 @@ impl Driver<'_> {
         let unseen = self.hands.unseen();
         let same = !(frame.changed || unseen || hand.is_some()) && self.history.has_frame();
         let (view, image) = match self.view {
-            Some(view) if same && shape(&view) == shape(&frame.view) => (view, None),
+            Some(view) if same && !refresh && shape(&view) == shape(&frame.view) => (view, None),
             _ => (frame.view, Some(Arc::new(frame.jpeg))),
         };
         self.view = Some(view);
@@ -306,6 +312,7 @@ impl Driver<'_> {
     fn request(&mut self, view: View) -> Said {
         self.requests += 1;
         self.tally.renew();
+        self.tally.change_route = self.recovery.active();
         let ran = Ran { tally: std::mem::take(&mut self.tally), zooms: Vec::new(), skipped: Vec::new(), commands: 0, looked: false, ended: None };
         let this = &*self;
         let control = this.hands.control;
@@ -412,9 +419,9 @@ impl Driver<'_> {
         self.news.extend(ran.skipped.iter().take(12).map(|l| format!("not run: {}", clip(l, LINE))));
         if let Some(monitor) = self.tally.monitor { self.monitor = Some(monitor); }
         self.zooms = ran.zooms;
-        if self.tally.moved { self.stale = 0; }
         match ran.ended {
             Some(Ended::Done(result)) => return Err(End::Done(result)),
+            Some(Ended::GaveUp(_)) if self.recovery.reconsider(&self.tally) => return Ok(()),
             Some(Ended::GaveUp(why)) => return Err(End::Failed(why)),
             Some(Ended::Asked(question)) => return self.ask(question),
             Some(Ended::Break(Break::Stopped(stop))) => return Err(End::Stopped(stop)),
@@ -428,11 +435,8 @@ impl Driver<'_> {
             if self.empty == EMPTY_OVER { return Err(End::Failed(format!("El modelo ({}) no respondió con ninguna instrucción válida en {EMPTY_OVER} intentos seguidos.", self.brain.name()))); }
             self.news.push("that reply had no command that could run. Answer only with commands from the list, one per line".into());
         }
-        // A reply that only talks does not move the task either.
-        let idle = ran.commands > 0 && !self.tally.tried && !ran.looked;
-        if idle || self.tally.tried && !self.tally.moved {
-            self.stale += 1;
-            if self.stale == STALE_OVER { return Err(End::Failed(format!("No avancé: {STALE_OVER} intentos seguidos sin ningún cambio en la pantalla."))); }
+        if ran.commands > 0 || self.tally.tried {
+            self.recovery.observe(&self.tally, ran.looked).map_err(End::Failed)?;
         }
         Ok(())
     }

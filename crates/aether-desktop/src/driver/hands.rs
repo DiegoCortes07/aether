@@ -62,8 +62,14 @@ pub(crate) struct Tally {
     pub monitor: Option<u8>,
     /// Acts sent since the task began.
     pub acts: u32,
-    last: Option<Act<Point>>,
+    pub(super) last: Option<Act<Point>>,
     repeats: u32,
+    previous_target: Option<Act<Point>>,
+    alternations: u32,
+    /// Set by the driver between replies; never changes a tool caller's deliberate list of acts.
+    pub(super) change_route: bool,
+    /// A refusal or denial is not a transient failure.
+    pub(super) blocked: bool,
 }
 
 impl Tally {
@@ -72,18 +78,30 @@ impl Tally {
     /// Before a new reply.
     pub fn renew(&mut self) { (self.tried, self.moved, self.monitor, self.row) = (false, false, None, 0); self.news.clear(); }
     /// The user said something new: doing the same again may be just what they want.
-    pub fn forget_repeats(&mut self) { self.last = None; self.repeats = 0; }
+    pub fn forget_repeats(&mut self) {
+        self.last = None;
+        self.previous_target = None;
+        self.repeats = 0;
+        self.alternations = 0;
+        self.blocked = false;
+    }
 
     pub fn error(&mut self, line: &str, why: &str) -> Option<Break> {
         self.news.push(format!("error: {}: {}", clip(line, LINE), clip(why, 240)));
         Some(Break::Broken)
     }
 
+    fn alternates(&self, act: &Act<Point>) -> bool {
+        self.previous_target.as_ref().is_some_and(|a| same(a, act))
+            && self.last.as_ref().is_some_and(|b| matches!(b, Act::Click { .. } | Act::Open { .. } | Act::Focus { .. }) && !same(b, act))
+    }
+
     fn done(&mut self, line: &str, act: Act<Point>, changed: bool, settled: bool) {
         self.repeats = if self.last.as_ref().is_some_and(|last| same(last, &act)) { self.repeats + 1 } else { 1 };
-        self.last = Some(act);
-        // A spinner or a video makes any click look useful: the sixth equal one in a row no longer counts.
-        self.moved |= changed && self.repeats <= REPEATS;
+        self.alternations = if self.alternates(&act) { self.alternations + 1 } else { 0 };
+        self.previous_target = self.last.replace(act).filter(|a| matches!(a, Act::Click { .. } | Act::Open { .. } | Act::Focus { .. }));
+        // Spinners and switching back and forth between two windows can keep changing pixels indefinitely.
+        self.moved |= changed && self.repeats.max(self.alternations) <= REPEATS;
         let line = clip(line, LINE);
         self.news.push(match (changed, settled) {
             (false, _) => format!("no visible change after: {line}"),
@@ -112,6 +130,7 @@ fn points<P>(act: &Act<P>) -> bool {
 /// What became of an act given to the desktop.
 enum Sent {
     Did { changed: bool, settled: bool },
+    Blocked(String),
     /// Waits for the user's approval of this.
     Review(String),
     /// Not done, and why, for the model.
@@ -219,13 +238,30 @@ impl<'a> Hands<'a> {
             Ok(resolved) => resolved,
             Err(why) => return tally.error(text, &why),
         };
-        tally.row = if tally.last.as_ref().is_some_and(|last| same(last, &resolved)) { tally.row + 1 } else { 1 };
+        let repeated = tally.last.as_ref().is_some_and(|last| same(last, &resolved));
+        let stuck = repeated || tally.alternations > REPEATS && tally.alternates(&resolved);
+        if stuck && tally.row == 0 && (tally.change_route || tally.blocked) {
+            return tally.error(text, if tally.blocked { "not repeated: do not bypass a refusal or a missing approval" }
+                else { "not repeated: the same action already stalled. Look at the result and choose a different approach" });
+        }
+        tally.row = if repeated { tally.row + 1 } else { 1 };
         if tally.row > STUCK { return tally.error(text, &format!("you already did the same {STUCK} times in a row: look at the screen before going on")); }
         tally.acts += 1;
-        match self.send(&resolved, view, &(self.parts.describe)(act)) {
+        let sent = self.send(&resolved, view, &(self.parts.describe)(act));
+        tally.blocked = matches!(sent, Sent::Blocked(_) | Sent::Review(_));
+        match sent {
             Sent::Did { changed, settled } => { tally.done(text, resolved, changed, settled); None }
-            Sent::Not(why) => tally.error(text, &why),
-            Sent::Review(_) => tally.error(text, "it asks for the user's approval again: look at the screen first"),
+            Sent::Blocked(why) | Sent::Not(why) => {
+                tally.last = Some(resolved);
+                tally.repeats = 0;
+                tally.previous_target = None;
+                tally.alternations = 0;
+                tally.error(text, &why)
+            }
+            Sent::Review(_) => {
+                tally.last = Some(resolved);
+                tally.error(text, "it asks for the user's approval again: look at the screen first")
+            }
             Sent::Break(why) => { tally.news.push(format!("not finished: {}", clip(text, LINE))); Some(why) }
         }
     }
@@ -254,7 +290,7 @@ impl<'a> Hands<'a> {
         match outcome.status {
             Status::Done => Sent::Did { changed: outcome.changed, settled: outcome.settled },
             Status::Review(question) => Sent::Review(question),
-            Status::Refused(why) => Sent::Not(format!("refused: {}. Do not try another way to do it", clip(&why, 160))),
+            Status::Refused(why) => Sent::Blocked(format!("refused: {}. Do not try another way to do it", clip(&why, 160))),
             Status::Failed(why) => Sent::Not(why),
             Status::Human => Sent::Break(Break::User),
             Status::Stopped => Sent::Break(Break::Stopped(self.control.stopped().unwrap_or(Stop::Halted))),
@@ -283,9 +319,9 @@ impl<'a> Hands<'a> {
         (self.on_event)(Event::Reviewed { what: what.to_owned(), approved });
         match decision {
             Decision::Stopped(stop) => return Sent::Break(Break::Stopped(stop)),
-            _ if spoke => return Sent::Not("not approved: the user spoke instead, read their words".into()),
-            Decision::Denied => return Sent::Not(format!("the user said no. {NO}")),
-            Decision::TimedOut => return Sent::Not(format!("the user did not approve it in time, which is a no. {NO}")),
+            _ if spoke => return Sent::Blocked("not approved: the user spoke instead, read their words".into()),
+            Decision::Denied => return Sent::Blocked(format!("the user said no. {NO}")),
+            Decision::TimedOut => return Sent::Blocked(format!("the user did not approve it in time, which is a no. {NO}")),
             Decision::Approved => {}
         }
         // The approval is a key of the user's own: their hand is still on the keyboard.
