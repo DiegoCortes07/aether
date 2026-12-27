@@ -749,6 +749,39 @@ fn chat_input_latency() {
     measure_interactions(Workload::Chat);
 }
 
+/// Selection and pointer-motion hot paths on a full observer snapshot. Run with `tui::perf::navigation_mouse`.
+#[test]
+#[ignore = "measurement: prints timings, asserts nothing about them"]
+fn navigation_mouse() {
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+    let now = crate::collector::now_ms();
+    let mut board = Board::default();
+    board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(fleet(5, STORE_CAP, now)) }), now);
+    let moves = timed(500, || {
+        std::hint::black_box(board.act(&keys::Action::Move(keys::Dir::Down), now));
+        std::hint::black_box(board.act(&keys::Action::Move(keys::Dir::Up), now));
+    });
+    println!("[navigation_mouse] {STORE_CAP} events, 500 Down/Up pairs: {}", summary(moves));
+
+    let area = ratatui::layout::Rect::new(0, 0, SCREEN.0, SCREEN.1);
+    let screen = match layout::layout(area) { layout::Screen::Panels(p) => layout::Screen::Panels(p), other => other };
+    let picker = provider::Picker::default();
+    let view = mouse::View { area, content: board.content(), modal: false, help: false, chat: false, picker: &picker,
+        preview: None, input_rows: 1, typing: false };
+    let moved = MouseEvent { kind: MouseEventKind::Moved, column: SCREEN.0 - 1, row: SCREEN.1 - 1, modifiers: KeyModifiers::NONE };
+    let motion = timed(5_000, || { std::hint::black_box(mouse::act_choosing(&view, screen, moved, &[])); });
+    println!("[navigation_mouse] 5000 MouseEventKind::Moved hit tests: {}", summary(motion));
+
+    let (_tx, rx) = channel();
+    let mut panel = Panel::new(Arc::new(Quiet), rx).seeded(&conversation(100));
+    panel.set_view(SCREEN.0 as usize, SCREEN.1 as usize);
+    let answer_row = panel.rendered_rows().len().saturating_sub(1);
+    let active = timed(5_000, || { std::hint::black_box(panel.hover_answer(Some(answer_row))); });
+    println!("[navigation_mouse] active-panel answer hover: {}", summary(active));
+    let idle = timed(5_000, || { std::hint::black_box(panel.hover_answer(None)); });
+    println!("[navigation_mouse] idle-panel hover clear: {}", summary(idle));
+}
+
 fn chat_wheel() -> Event {
     Event::Mouse(crossterm::event::MouseEvent {
         kind: MouseEventKind::ScrollUp, column: SCREEN.0 / 2, row: SCREEN.1 / 2, modifiers: KeyModifiers::NONE,
