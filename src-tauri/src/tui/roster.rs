@@ -867,7 +867,7 @@ pub(super) fn called(row: &RadarRow) -> String {
 
 /// Every root session of `tree` with the lines it takes, in the tree's order, the finished ones included.
 pub(super) fn roots(tree: &[TreeLine]) -> impl Iterator<Item = (&RadarRow, Range<usize>)> {
-    animation_families(tree)
+    session_families(tree)
 }
 
 /// Cells of the bar of a mission's stages.
