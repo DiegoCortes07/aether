@@ -463,8 +463,8 @@ fn a_mix_of_two_palette_colours_becomes_the_same_mix_of_theirs_and_any_other_col
             }
         }
     }
-    // Brand colours, a named colour and the terminal's own default are not the palette's: kept.
-    for kept in [identity("claude").color, identity("deepseek").color, identity("gentle-shell").color, Color::Cyan, Color::Reset, Color::Indexed(17)] {
+    // A terminal's own defaults are not palette tokens.
+    for kept in [Color::Cyan, Color::Reset, Color::Indexed(17)] {
         assert_eq!(under("claro", kept), kept, "{kept:?}");
     }
     // Exact only (inside an attached terminal's pane): the table's colours change, nothing else does.
@@ -475,6 +475,67 @@ fn a_mix_of_two_palette_colours_becomes_the_same_mix_of_theirs_and_any_other_col
     for colour in [CANVAS, tint(AMBER), Color::Rgb(1, 2, 3)] {
         assert_eq!(remap_in(0, colour, false), colour);
     }
+}
+
+#[test]
+fn light_frames_resolve_terminal_defaults_and_bright_brands_without_recolouring_a_pty() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let area = Rect::new(0, 0, 12, 1);
+    for palette in PALETTES.iter().filter(|p| p.tones.light) {
+        assert!(preview_theme(palette.name));
+        begin_frame(area);
+        let mut buf = Buffer::empty(area);
+        for (cell, brand) in buf.content.iter_mut().zip(BRANDS) {
+            cell.set_symbol("A").set_style(Style::new().fg(brand).bg(SELECTED_BG));
+        }
+        buf[(6, 0)].set_symbol(">").fg = Color::Cyan;
+        buf[(7, 0)].set_symbol("é").bg = SURFACE;
+        buf[(8, 0)].set_symbol("1").fg = TEXT;
+        buf[(9, 0)].set_symbol("A").fg = BRANDS[1];
+        buf[(10, 0)].set_symbol("b").fg = Color::Cyan;
+        buf[(11, 0)].set_symbol("x").fg = Color::Indexed(17);
+        let before = buf.clone();
+        repaint(&mut buf, Rect::new(9, 0, 3, 1));
+        for (at, cell) in buf.content[..9].iter().enumerate() {
+            assert!(contrast(cell.fg, cell.bg) >= AA, "{}: {at} {cell:?}", palette.name);
+        }
+        for (brand, ink) in BRANDS.into_iter().zip(palette.tones.agents) {
+            assert_eq!(under(palette.name, brand), ink);
+        }
+        assert_eq!(buf[(7, 0)].fg, palette.tones.text);
+        assert_eq!(buf[(8, 0)].bg, palette.tones.bg);
+        assert_eq!(&buf.content[9..], &before.content[9..]);
+    }
+    activate(0);
+}
+
+#[test]
+fn contrast_is_checked_on_composed_words_not_on_pixels_or_individual_tokens() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let area = Rect::new(0, 0, 6, 1);
+    for palette in PALETTES.iter().filter(|p| p.tones.light) {
+        let t = &palette.tones;
+        assert!(preview_theme(palette.name));
+        begin_frame(area);
+        let mut buf = Buffer::empty(area);
+        for (x, symbol) in ["ñ", "?", "界", "▀", "⠄", "─"].into_iter().enumerate() {
+            let cell = &mut buf[(x as u16, 0)];
+            cell.set_symbol(symbol).set_style(Style::new().fg(t.accent).bg(t.sky[5]));
+            keep(x as u16, 0, Some(cell.fg), Some(cell.bg));
+        }
+        // Muted text on a light panel and a dark badge over a bright scene can each lose contrast.
+        buf[(0, 0)].fg = FAINT;
+        buf[(0, 0)].bg = PILL_BG;
+        buf[(1, 0)].bg = t.accent;
+        keep(1, 0, None, Some(t.accent));
+        let before = buf.clone();
+        repaint(&mut buf, Rect::default());
+        for cell in &buf.content[..3] {
+            assert!(contrast(cell.fg, cell.bg) >= AA, "{}: {cell:?}", palette.name);
+        }
+        assert_eq!(&buf.content[3..], &before.content[3..]);
+    }
+    activate(0);
 }
 
 #[test]

@@ -35,7 +35,7 @@ mod palettes;
 #[cfg(test)]
 mod tests;
 
-use palettes::{Palette, BRANDS, LIGHT, PALETTES};
+use palettes::{Palette, BRANDS, PALETTES};
 pub(super) use palettes::Tones;
 
 /// Mascot and brand colour of one agent.
@@ -107,14 +107,10 @@ fn is_gentle_shell(source: Option<&str>) -> bool {
     source == Some(GENTLE_SHELL)
 }
 
-/// The colour of `key` for what is said in it (a name, a title, a button): the one of its `identity`, or on a light theme
-/// a deep one of the same hue, since the bright ones do not read on near-white. Antigravity's is in the palette already,
-/// and a palette that dresses the agents (`dressed_brand`) has colours for them that read as words.
+/// Keep the source ink until repaint, even on light themes. A cached row or a tint made from an already
+/// darkened brand would no longer be recognisable when the user previews the next palette.
 pub(super) fn identity_ink(key: &str) -> Color {
-    let own = identity(key).color;
-    let palette = &PALETTES[active()];
-    if palette.name != LIGHT { return own; }
-    BRANDS.iter().position(|brand| *brand == own).filter(|at| *at != AGY).map_or(own, |at| palette.tones.agents[at])
+    identity(key).color
 }
 
 /// The colour of `key` in the theme in use, final: what a scene (`tones`) paints an agent with.
@@ -256,9 +252,8 @@ pub(super) fn divider() -> Span<'static> {
 // two of them (`tint` under every pill, `mix` in the chat, the picker's shadow, the quota bars) becomes the same mix of
 // their colours in the palette (`derived`), so a pill on the light theme is a light tint, not a dark one. Any other colour
 // is kept: the figure's sprites and, inside an attached terminal's pane, the program's own colours (there only the table's
-// exact colours change, which are the pane's defaults). The agents' brand colours are kept by the terminal's own three
-// themes and have a colour of their own in the others (`dressed_brand`). The default palette changes nothing and costs
-// nothing.
+// exact colours change, which are the pane's defaults). Only the two original dark themes keep the bright brands.
+// On light themes, check words against the final composite, including gradients. The default palette costs nothing.
 //
 // The scenes of the designs (`tui::scene`) are the exception: they are painted with the final colours of the theme
 // (`tones`), which no table could tell from the default palette's. Each cell they paint is noted (`keep`), and `repaint`
@@ -596,6 +591,38 @@ pub(super) fn kept(x: u16, y: u16, cell: &ratatui::buffer::Cell) -> (bool, bool)
     KEPT.with_borrow_mut(|kept| kept.at(x, y).map_or((false, false), |(ink, ground)| (*ink == Some(cell.fg), *ground == Some(cell.bg))))
 }
 
+/// WCAG relative luminance. Linearise the 256 possible channel values once, not once per glyph per frame.
+fn relative_light(colour: Color) -> Option<f64> {
+    let Color::Rgb(r, g, b) = colour else { return None };
+    static LINEAR: std::sync::OnceLock<[f64; 256]> = std::sync::OnceLock::new();
+    let linear = LINEAR.get_or_init(|| std::array::from_fn(|n| {
+        let c = n as f64 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    }));
+    Some(0.2126 * linear[r as usize] + 0.7152 * linear[g as usize] + 0.0722 * linear[b as usize])
+}
+
+/// A badge can reverse the two colours and a scene can supply just the background. Only the final pair
+/// knows which ink will read. Preserve the hue first, then try the palette's own dark and light inks.
+fn readable_pair(ink: Color, ground: Color, t: &Tones) -> (Color, Color) {
+    let Some(bg) = relative_light(ground) else { return (ink, ground) };
+    let reads = |colour| relative_light(colour).is_some_and(|fg| fg.max(bg) + 0.05 >= 4.5 * (fg.min(bg) + 0.05));
+    if reads(ink) { return (ink, ground); }
+    let deeper = mix(ink, t.text, 0.35);
+    for candidate in [deeper, t.soft, t.text, t.bg, t.plate] {
+        if reads(candidate) { return (candidate, ground); }
+    }
+    // In the middle of a gradient neither end of a tinted palette may reach AA.
+    (t.text, t.bg)
+}
+
+/// Exclude blanks and the TUI's line art, half-block pixels and braille. Never brighten a gradient into a rule.
+fn carries_text(symbol: &str) -> bool {
+    symbol.chars().next().is_some_and(|c| {
+        !c.is_whitespace() && !matches!(c, '─'..='▟' | '\u{2800}'..='\u{28ff}' | '·' | '⋅' | '✧' | '∙')
+    })
+}
+
 /// Every cell of a drawn frame in the active palette (see above); inside `raw` (an attached terminal's pane, or nothing)
 /// only the table's own colours change. The default palette leaves the frame as it is.
 pub(super) fn repaint(buf: &mut ratatui::buffer::Buffer, raw: ratatui::layout::Rect) {
@@ -612,6 +639,8 @@ pub(super) fn repaint(buf: &mut ratatui::buffer::Buffer, raw: ratatui::layout::R
     // Consecutive cells almost always repeat fg/bg; remember the last lookup per `(color, exact_only)`.
     let mut last_fg = (Color::Reset, false, Color::Reset);
     let mut last_bg = (Color::Reset, false, Color::Reset);
+    let tones = &PALETTES[index].tones;
+    let mut last_pair = None;
     DERIVED_CACHE.with_borrow_mut(|cache| {
         for (i, cell) in buf.content.iter_mut().enumerate() {
             let exact_only = has_raw && {
@@ -619,6 +648,17 @@ pub(super) fn repaint(buf: &mut ratatui::buffer::Buffer, raw: ratatui::layout::R
                 raw.contains(at)
             };
             let (ink, ground) = kept.as_ref().map_or((None, None), |kept| kept.cells[i]);
+            // Clear and unstyled spans inherit the emulator's colours, often white on black. Resolve
+            // each missing half independently; never impose our light defaults on an attached program.
+            let light = tones.light && !exact_only;
+            if light {
+                if cell.bg == Color::Reset { cell.bg = CANVAS; }
+                cell.fg = match cell.fg {
+                    Color::Reset => TEXT,
+                    Color::Cyan => CYAN,
+                    other => other,
+                };
+            }
             if cell.fg != Color::Reset && ink != Some(cell.fg) {
                 if cell.fg == last_fg.0 && exact_only == last_fg.1 {
                     cell.fg = last_fg.2;
@@ -636,6 +676,15 @@ pub(super) fn repaint(buf: &mut ratatui::buffer::Buffer, raw: ratatui::layout::R
                     last_bg = (cell.bg, exact_only, mapped);
                     cell.bg = mapped;
                 }
+            }
+            if light && carries_text(cell.symbol()) {
+                let pair = (cell.fg, cell.bg);
+                let resolved = match last_pair {
+                    Some((previous, resolved)) if previous == pair => resolved,
+                    _ => readable_pair(cell.fg, cell.bg, tones),
+                };
+                last_pair = Some((pair, resolved));
+                (cell.fg, cell.bg) = resolved;
             }
         }
     });

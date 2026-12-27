@@ -50,9 +50,6 @@ pub(in crate::tui) struct Tones {
 /// Antigravity, OpenCode, DeepSeek.
 pub(super) const BRANDS: [Color; 6] = [rgb(244, 140, 95), rgb(66, 214, 166), rgb(255, 46, 136), rgb(187, 150, 255), rgb(122, 166, 255), rgb(77, 107, 254)];
 
-/// The theme with a light background.
-pub(super) const LIGHT: &str = "claro";
-
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb(r, g, b)
 }
@@ -105,7 +102,7 @@ const fn written(name: &'static str, light: bool, colours: [Color; 35], ramps: R
         ok: colours[5], warn: colours[6], err: colours[7],
         planet: hexes(ramps.planet), ring: hexes(ramps.ring), sky, agents,
     };
-    Palette { name, colours, tones, dresses_agents: false }
+    Palette { name, colours, tones, dresses_agents: light }
 }
 
 /// A palette of the prototype. `ink` is, in its order: sunk, bg, plate, user, line, faint, mute, soft, text, accent,
@@ -162,7 +159,7 @@ pub(super) static PALETTES: [Palette; 15] = [
         Ramps { planet: [0x2a2058, 0x5a45a0, 0x9078d8, 0xcdb4ff, 0xf0dcd8], ring: [0x965a8c, 0xffafe1], sky: [0x000000, 0x1a1040, 0x4a30a0, 0xa070f0, 0xffafe1, 0xffffff] },
         BRANDS),
     // A light background: near-white canvas and bars, dark text, deep accents.
-    written(LIGHT, true,
+    written("claro", true,
         [
             rgb(250, 250, 252), rgb(242, 243, 248), rgb(176, 180, 198), rgb(88, 40, 180), rgb(0, 76, 116), rgb(0, 88, 58), rgb(112, 60, 0), rgb(160, 16, 34),
             rgb(84, 40, 172), rgb(18, 20, 32), rgb(84, 90, 110), rgb(204, 208, 220), rgb(230, 235, 250), rgb(221, 228, 247), rgb(232, 235, 244), rgb(225, 228, 236),
@@ -173,7 +170,7 @@ pub(super) static PALETTES: [Palette; 15] = [
             rgb(116, 80, 0),
         ],
         Ramps { planet: [0x3c3060, 0x7a68a8, 0xb0a4d8, 0xd8d0f0, 0xffffff], ring: [0xb89ad8, 0xc83c8c], sky: [0xfafafc, 0xe0e2fa, 0xbcb4f2, 0xa184e0, 0xc84a9c, 0x5828b4] },
-        // The deep ones `identity_ink` writes with on this theme.
+        // Use the deep brand inks on every surface, including badges and the roster.
         [rgb(168, 66, 20), rgb(0, 104, 76), rgb(186, 16, 92), rgb(88, 40, 180), rgb(30, 86, 190), rgb(52, 78, 214)]),
     // Aubergine, lavender to act and the ring's pink as a second voice.
     dressed("nebulosa", false,
