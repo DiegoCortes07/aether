@@ -29,10 +29,21 @@ fn says(wire: Wire, text: &str, input: u64, output: u64) -> String {
             + &sse(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":output}}))
             + &sse(json!({"type":"message_stop"}))
         }
+        Wire::OpenAi => response(text, Vec::new(), input, output),
         _ => chunk(json!({"role":"assistant","content":text}), Value::Null)
             + &chunk(json!({}), json!("stop"))
             + &usage_chunk(input, output) + "data: [DONE]\r\n\r\n",
     }
+}
+
+fn response(text: &str, calls: Vec<Value>, input: u64, output: u64) -> String {
+    let mut events = String::new();
+    if !text.is_empty() { events += &sse(json!({"type":"response.output_text.delta","delta":text})); }
+    let mut items = vec![json!({"type":"reasoning","encrypted_content":"opaque"})];
+    if !text.is_empty() { items.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]})); }
+    items.extend(calls);
+    events + &sse(json!({"type":"response.completed","response":{"status":"completed","model":"server-model","output":items,
+        "usage":{"input_tokens":input,"output_tokens":output,"input_tokens_details":{"cached_tokens":0}}}}))
 }
 
 fn chunk(delta: Value, finish: Value) -> String {
@@ -59,6 +70,10 @@ fn calls(wire: Wire, text: &str, id: &str, name: &str, fragments: &[&str], input
             for f in fragments { out += &sse(json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":f}})); }
             out += &sse(json!({"type":"content_block_stop","index":index}));
             out + &sse(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":output}})) + &sse(json!({"type":"message_stop"}))
+        }
+        Wire::OpenAi => {
+            let arguments = fragments.concat();
+            response(text, vec![json!({"type":"function_call","call_id":id,"name":name,"arguments":arguments})], input, output)
         }
         _ => {
             let mut out = String::new();
@@ -89,7 +104,7 @@ struct Mock {
 impl Mock {
     fn new(wire: Wire, steps: Vec<Step>) -> Self {
         let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
-        let url = format!("http://{}/v1/chat", server.server_addr().to_ip().unwrap());
+        let url = format!("http://{}/v1/chat/completions", server.server_addr().to_ip().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (http, log) = (server.clone(), seen.clone());
         let worker = std::thread::spawn(move || {
@@ -187,8 +202,8 @@ pub(crate) fn transcript_probe(id: &str) -> (Arc<dyn NativeRunner>, impl FnOnce(
 
 /// One reply that makes every call of `calls`, through the production runner and the real local bridge.
 pub(crate) fn calls_probe(calls: &[(&str, Value)]) -> (Arc<dyn NativeRunner>, impl FnOnce() -> Vec<Value>) {
-    let calls: Vec<Value> = calls.iter().enumerate().map(|(n, (name, args))| json!({"index":n,"id":format!("call_{n}"),"type":"function","function":{"name":name,"arguments":args.to_string()}})).collect();
-    let body = chunk(json!({"tool_calls":calls}), Value::Null) + &chunk(json!({}), json!("tool_calls")) + "data: [DONE]\r\n\r\n";
+    let calls: Vec<Value> = calls.iter().enumerate().map(|(n, (name, args))| json!({"type":"function_call","call_id":format!("call_{n}"),"name":name,"arguments":args.to_string()})).collect();
+    let body = response("", calls, 1, 1);
     let mock = Mock::new(Wire::OpenAi, vec![ok(body)]);
     (Arc::new(runner(Wire::OpenAi, &mock.url, None)), move || mock.requests())
 }
@@ -223,7 +238,14 @@ fn tool_image_round_trip_uses_real_mcp_framing_and_loopback_provider() {
         assert_eq!(code(&run), "ok", "{wire:?}");
         assert_eq!(run.requests.len(), 2);
         assert!(!run.requests[0].to_string().contains("iVBORw0KGgo="));
-        // Anthropic keeps system outside messages; chat-completions prepends it.
+        // Responses can carry attachments, but the screenshot policy does not grant them to OpenAI.
+        if wire == Wire::OpenAi {
+            let input = run.requests[1]["input"].as_array().unwrap();
+            assert!(!run.requests[1].to_string().contains("iVBORw0KGgo="));
+            assert_eq!(input.last().unwrap(), &json!({"type":"function_call_output","call_id":"call_1","output":"eco: {\"msg\":\"observe\"}"}));
+            continue;
+        }
+        // Anthropic keeps system outside messages; compatible Chat Completions prepends it.
         let result = run.requests[1]["messages"].as_array().unwrap().last().unwrap();
         let last = &result["content"];
         match wire {
@@ -369,6 +391,18 @@ fn a_scripted_model_calls_one_tool_then_answers_on_every_wire() {
                     {"type":"text","text":"Voy a leer. "},{"type":"tool_use","id":"call_1","name":"echo","input":{"msg":"hola"}}]}));
                 assert_eq!(second["messages"][2], json!({"role":"user","content":[
                     {"type":"tool_result","tool_use_id":"call_1","content":"eco: {\"msg\":\"hola\"}","cache_control":{"type":"ephemeral"}}]}));
+            }
+            Wire::OpenAi => {
+                assert_eq!(first["instructions"], "SYSTEM");
+                assert_eq!(first["input"][0], json!({"role":"user","content":"PROMPT"}));
+                assert_eq!(first["tools"][0], json!({"type":"function","name":"echo","description":"Echoes its message","parameters":schema(),"strict":false}));
+                assert_eq!(first["store"], false);
+                assert_eq!(first["include"], json!(["reasoning.encrypted_content"]));
+                assert_eq!(second["input"][0], first["input"][0]);
+                assert_eq!(second["input"][1], json!({"type":"reasoning","encrypted_content":"opaque"}));
+                assert_eq!(second["input"][2]["type"], "message");
+                assert_eq!(second["input"][3], json!({"type":"function_call","call_id":"call_1","name":"echo","arguments":"{\"msg\":\"hola\"}"}));
+                assert_eq!(second["input"][4], json!({"type":"function_call_output","call_id":"call_1","output":"eco: {\"msg\":\"hola\"}"}));
             }
             _ => {
                 assert_eq!(first["tools"], json!([{"type":"function","function":{"name":"echo","description":"Echoes its message","parameters":schema()}}]));
@@ -530,9 +564,10 @@ fn anthropic_incomplete_end_turn_after_a_tool_retries_without_repeating_the_tool
 #[test]
 fn the_requests_name_the_wires_own_path_and_limits() {
     let r = run(Wire::OpenAi, vec![ok(says(Wire::OpenAi, "ok", 1, 1))], Setup { effort: Some("high"), ..setup() });
-    assert_eq!(r.paths, ["/v1/chat"]);
-    assert_eq!(r.requests[0]["stream_options"], json!({"include_usage":true}));
-    assert_eq!(r.requests[0]["max_completion_tokens"], 32000);
+    assert_eq!(r.paths, ["/v1/responses"]);
+    assert_eq!(r.requests[0]["reasoning"]["effort"], "high");
+    assert_eq!(r.requests[0]["max_output_tokens"], 32000);
+    assert_eq!(r.requests[0]["store"], false);
 }
 
 #[test]
@@ -546,14 +581,20 @@ fn each_wire_carries_the_turns_images_in_its_own_blocks_including_deepseek_flash
     ]));
     for wire in [Wire::OpenAi, Wire::Local] {
         let r = run(wire, vec![ok(says(wire, "ok", 1, 1))], Setup { images: png(), ..setup() });
-        assert_eq!(user(&r), json!([{"type": "text", "text": "PROMPT"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]), "{wire:?}");
+        let content = if wire == Wire::OpenAi {
+            r.requests[0]["input"][0]["content"].clone()
+        } else { user(&r) };
+        let expected = if wire == Wire::OpenAi { json!([{"type":"input_text","text":"PROMPT"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]) }
+            else { json!([{"type": "text", "text": "PROMPT"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]) };
+        assert_eq!(content, expected, "{wire:?}");
     }
     let deepseek = run(Wire::Deepseek, vec![ok(says(Wire::Deepseek, "ok", 1, 1))], Setup { images: png(), ..setup() });
     assert_eq!(user(&deepseek), json!([{"type":"text","text":"PROMPT"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]));
     // Without images every wire sends the plain string, exactly as before.
     for wire in [Wire::Anthropic, Wire::OpenAi, Wire::Local, Wire::Deepseek] {
         let r = run(wire, vec![ok(says(wire, "ok", 1, 1))], setup());
-        assert_eq!(user(&r), json!("PROMPT"), "{wire:?}");
+        let content = if wire == Wire::OpenAi { r.requests[0]["input"][0]["content"].clone() } else { user(&r) };
+        assert_eq!(content, json!("PROMPT"), "{wire:?}");
     }
 }
 
@@ -673,9 +714,10 @@ fn a_tool_the_bridge_did_not_list_stops_the_run_before_anything_is_called() {
 #[test]
 fn one_unlisted_call_among_listed_ones_calls_none_of_them() {
     let wire = Wire::OpenAi;
-    let body = chunk(json!({"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"echo","arguments":"{\"msg\":\"x\"}"}},
-        {"index":1,"id":"b","type":"function","function":{"name":"shell","arguments":"{}"}}]}), Value::Null)
-        + &chunk(json!({}), json!("tool_calls")) + "data: [DONE]\r\n\r\n";
+    let body = response("", vec![
+        json!({"type":"function_call","call_id":"a","name":"echo","arguments":"{\"msg\":\"x\"}"}),
+        json!({"type":"function_call","call_id":"b","name":"shell","arguments":"{}"}),
+    ], 1, 1);
     let r = run(wire, vec![ok(body)], setup());
     assert_eq!(code(&r), "tool_use");
     assert!(r.tool_calls.is_empty());
@@ -696,16 +738,18 @@ fn a_server_side_tool_block_on_the_anthropic_wire_is_refused() {
 }
 
 #[test]
-fn a_non_function_tool_on_the_chat_wires_is_refused() {
+fn a_non_function_tool_on_openai_and_deepseek_wires_is_refused() {
     for call in [json!({"index":0,"id":"c","type":"custom","custom":{"name":"echo","input":"x"}}), json!({"index":0,"id":"c","type":"mcp","function":{"name":"echo","arguments":"{}"}})] {
         for wire in [Wire::OpenAi, Wire::Deepseek] {
-            let body = chunk(json!({"tool_calls":[call]}), Value::Null) + &chunk(json!({}), json!("tool_calls")) + "data: [DONE]\r\n\r\n";
+            let body = if wire == Wire::OpenAi {
+                response("", vec![json!({"type":call["type"],"call_id":"c","name":"echo","arguments":"{}"})], 1, 1)
+            } else { chunk(json!({"tool_calls":[call]}), Value::Null) + &chunk(json!({}), json!("tool_calls")) + "data: [DONE]\r\n\r\n" };
             let r = run(wire, vec![ok(body)], setup());
             assert_eq!(code(&r), "tool_use", "{wire:?} {call}");
             assert!(r.tool_calls.is_empty());
         }
     }
-    let legacy = chunk(json!({"function_call":{"name":"echo","arguments":"{}"}}), Value::Null) + &chunk(json!({}), json!("function_call")) + "data: [DONE]\r\n\r\n";
+    let legacy = response("", vec![json!({"type":"function_call","name":"echo","arguments":"{}"})], 1, 1);
     let r = run(Wire::OpenAi, vec![ok(legacy)], setup());
     assert_eq!(code(&r), "tool_use");
     assert!(r.tool_calls.is_empty());
@@ -714,18 +758,27 @@ fn a_non_function_tool_on_the_chat_wires_is_refused() {
 // ---- (c) arguments ----
 
 #[test]
-fn streamed_argument_fragments_are_assembled_by_index() {
+fn parallel_native_tool_calls_keep_arguments_and_result_ids_in_order() {
     for wire in [Wire::OpenAi, Wire::Deepseek] {
-        let body = chunk(json!({"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"echo","arguments":""}}]}), Value::Null)
+        let body = if wire == Wire::OpenAi {
+            response("", vec![
+                    json!({"type":"function_call","call_id":"a","name":"echo","arguments":"{\"msg\":\"ab\"}"}),
+                    json!({"type":"function_call","call_id":"b","name":"echo","arguments":"{\"msg\":\"c\"}"}),
+                ], 5, 2)
+        } else { chunk(json!({"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"echo","arguments":""}}]}), Value::Null)
             + &chunk(json!({"tool_calls":[{"index":0,"function":{"arguments":"{\"msg\":\"a"}}]}), Value::Null)
             + &chunk(json!({"tool_calls":[{"index":1,"id":"b","type":"function","function":{"name":"echo","arguments":"{\"msg\""}}]}), Value::Null)
             + &chunk(json!({"tool_calls":[{"index":0,"function":{"arguments":"b\"}"}}]}), Value::Null)
             + &chunk(json!({"tool_calls":[{"index":1,"function":{"arguments":":\"c\"}"}}]}), Value::Null)
-            + &chunk(json!({}), json!("tool_calls")) + &usage_chunk(5, 2) + "data: [DONE]\r\n\r\n";
+            + &chunk(json!({}), json!("tool_calls")) + &usage_chunk(5, 2) + "data: [DONE]\r\n\r\n" };
         let r = run(wire, vec![ok(body), ok(says(wire, "fin", 6, 1))], setup());
         assert_eq!(r.result.as_ref().map(|a| a.text.as_str()).ok(), Some("fin"), "{wire:?}");
         assert_eq!(r.tool_calls, [("echo".to_owned(), json!({"msg":"ab"})), ("echo".to_owned(), json!({"msg":"c"}))], "{wire:?}");
-        let tools: Vec<_> = r.requests[1]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["tool_call_id"].clone()).collect();
+        let tools: Vec<_> = if wire == Wire::OpenAi {
+            r.requests[1]["input"].as_array().unwrap().iter().filter(|m| m["type"] == "function_call_output").map(|m| m["call_id"].clone()).collect()
+        } else {
+            r.requests[1]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["tool_call_id"].clone()).collect()
+        };
         assert_eq!(tools, [json!("a"), json!("b")], "{wire:?}: one tool message per call, in order");
     }
 }
@@ -800,9 +853,10 @@ fn a_call_that_sets_cancel_ends_the_run_with_no_further_request() {
 #[test]
 fn the_calls_queued_behind_the_one_that_cancelled_are_not_made() {
     let wire = Wire::OpenAi;
-    let body = chunk(json!({"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"echo","arguments":"{\"msg\":\"1\"}"}},
-        {"index":1,"id":"b","type":"function","function":{"name":"echo","arguments":"{\"msg\":\"2\"}"}}]}), Value::Null)
-        + &chunk(json!({}), json!("tool_calls")) + "data: [DONE]\r\n\r\n";
+    let body = response("", vec![
+        json!({"type":"function_call","call_id":"a","name":"echo","arguments":"{\"msg\":\"1\"}"}),
+        json!({"type":"function_call","call_id":"b","name":"echo","arguments":"{\"msg\":\"2\"}"}),
+    ], 1, 1);
     let r = run(wire, vec![ok(body)], Setup { cancel_on_call: true, ..setup() });
     assert_eq!(code(&r), "cancelled");
     assert_eq!(r.tool_calls.len(), 1);
@@ -842,12 +896,14 @@ fn a_run_that_starts_cancelled_sends_nothing() {
 fn native_idle_budget_renews_within_one_http_response() {
     use std::io::Write;
     let http = Server::http("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1/chat", http.server_addr());
+    let url = format!("http://{}/v1/chat/completions", http.server_addr());
     let server = std::thread::spawn(move || {
         let request = http.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
         let mut writer = request.into_writer();
-        let part = chunk(json!({"content":"tick "}), Value::Null);
-        let end = chunk(json!({}), json!("stop")) + &usage_chunk(4, 5) + "data: [DONE]\r\n\r\n";
+        let part = sse(json!({"type":"response.output_text.delta","delta":"tick "}));
+        let end = sse(json!({"type":"response.completed","response":{"status":"completed","model":"server-model",
+            "output":[{"type":"reasoning","encrypted_content":"opaque"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"tick tick tick tick tick "}]}],
+            "usage":{"input_tokens":4,"output_tokens":5,"input_tokens_details":{"cached_tokens":0}}}}));
         write!(writer, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n", part.len() * 5 + end.len()).unwrap();
         for _ in 0..5 {
             if writer.write_all(part.as_bytes()).and_then(|_| writer.flush()).is_err() { return; }
@@ -1451,10 +1507,10 @@ fn native_api_caches_tool_list_until_list_changed_and_batches_read_only_calls() 
     let thread = mcp_bridge::serve(&label, &token, dynamic, stop.clone()).expect("bind");
 
     let wire = Wire::OpenAi;
-    let step1 = chunk(json!({"tool_calls":[
-        {"index":0,"id":"r1","type":"function","function":{"name":"read_file","arguments":"{\"msg\":\"a\"}"}},
-        {"index":1,"id":"r2","type":"function","function":{"name":"read_file","arguments":"{\"msg\":\"b\"}"}}
-    ]}), Value::Null) + &chunk(json!({}), json!("tool_calls")) + "data: [DONE]\r\n\r\n";
+    let step1 = response("", vec![
+        json!({"type":"function_call","call_id":"r1","name":"read_file","arguments":"{\"msg\":\"a\"}"}),
+        json!({"type":"function_call","call_id":"r2","name":"read_file","arguments":"{\"msg\":\"b\"}"}),
+    ], 1, 1);
     let step2 = calls(wire, "", "r3", "read_file", &[r#"{"msg":"c","flip":true}"#], 10, 2);
     let step3 = says(wire, "Listo.", 10, 2);
     let mock = Mock::new(wire, vec![ok(step1), ok(step2), ok(step3)]);

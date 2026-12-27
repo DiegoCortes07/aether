@@ -1,11 +1,11 @@
-//! One streamed model reply WITH tool calls, for both wire formats. The providers' own readers refuse tool calls (the
+//! One streamed model reply WITH tool calls, for each API wire format. The providers' own readers refuse tool calls (the
 //! envelope path must never see one); this one reads them, and refuses everything that is not a plain function call:
 //! server-side tools, MCP tool blocks, custom tools, the legacy `function_call`. Each reader is a state machine fed one SSE
 //! frame at a time (`Parser`), so the HTTP code only moves bytes.
 use super::Wire;
 use crate::assistant::{usage::Usage, AssistantError};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read};
 
 type Fail = fn(&'static str) -> AssistantError;
@@ -42,6 +42,7 @@ pub(super) trait Parser {
 pub(super) fn parser(wire: Wire) -> Box<dyn Parser> {
     match wire {
         Wire::Anthropic => Box::new(Messages::new(Wire::Anthropic.failer())),
+        Wire::OpenAi => Box::new(Responses::new(Wire::OpenAi.failer())),
         wire => Box::new(Chat::new(wire)),
     }
 }
@@ -109,6 +110,133 @@ fn append(into: &mut String, bytes: &mut usize, text: &str, fail: Fail, emit: &m
 fn arguments(raw: &str) -> Option<Value> {
     let raw = if raw.trim().is_empty() { "{}" } else { raw };
     serde_json::from_str::<Value>(raw).ok().filter(Value::is_object)
+}
+
+// ---- OpenAI Responses ----
+
+struct Responses {
+    fail: Fail,
+    completed: bool,
+    text: String,
+    bytes: usize,
+    output: Option<Vec<Value>>,
+    model: Option<String>,
+    usage: Usage,
+}
+
+impl Responses {
+    fn new(fail: Fail) -> Self {
+        Self { fail, completed: false, text: String::new(), bytes: 0, output: None,
+            model: None, usage: Usage::default() }
+    }
+
+    fn completed(&mut self, response: &Value, emit: &mut dyn FnMut(&str) -> Result<()>) -> Result<bool> {
+        let fail = self.fail;
+        if self.completed || !response["error"].is_null() || response["status"] != "completed" {
+            return Err(fail("invalid"));
+        }
+        let output = response["output"].as_array().ok_or_else(|| fail("invalid"))?.clone();
+        if response.to_string().len() > OUTPUT_CAP { return Err(fail("oversize")); }
+        let mut text = String::new();
+        for item in &output {
+            match item["type"].as_str() {
+                Some("reasoning" | "function_call") => {}
+                Some("message") if item["role"] == "assistant" => {
+                    let content = item["content"].as_array().ok_or_else(|| fail("invalid"))?;
+                    for part in content {
+                        if part["type"] == "output_text" {
+                            text.push_str(part["text"].as_str().ok_or_else(|| fail("invalid"))?);
+                        } else {
+                            return Err(fail("invalid"));
+                        }
+                    }
+                }
+                _ => return Err(fail("tool_use")),
+            }
+        }
+        if self.text.is_empty() {
+            append(&mut self.text, &mut self.bytes, &text, fail, emit)?;
+        } else if self.text != text {
+            return Err(fail("invalid"));
+        }
+        if let Some(model) = response["model"].as_str().filter(|s| !s.is_empty()) {
+            self.model = Some(model.to_owned());
+        }
+        let usage = &response["usage"];
+        if !usage.is_null() {
+            if !usage.is_object() { return Err(fail("invalid")); }
+            let input = usage["input_tokens"].as_u64();
+            let cache_read = usage["input_tokens_details"]["cached_tokens"].as_u64();
+            self.usage = Usage {
+                input,
+                output: usage["output_tokens"].as_u64(),
+                cache_read,
+                cache_miss: input.map(|n| n.saturating_sub(cache_read.unwrap_or(0))),
+                ..Usage::default()
+            };
+        }
+        self.output = Some(output);
+        self.completed = true;
+        Ok(true)
+    }
+}
+
+impl Parser for Responses {
+    fn frame(&mut self, data: &str, emit: &mut dyn FnMut(&str) -> Result<()>) -> Result<bool> {
+        let fail = self.fail;
+        if data.trim() == "[DONE]" {
+            return if self.completed { Ok(false) } else { Err(fail("truncated")) };
+        }
+        if self.completed { return Err(fail("invalid")); }
+        let event: Value = serde_json::from_str(data).map_err(|_| fail("invalid"))?;
+        match event["type"].as_str().unwrap_or_default() {
+            "response.output_text.delta" => {
+                let delta = event["delta"].as_str().ok_or_else(|| fail("invalid"))?;
+                append(&mut self.text, &mut self.bytes, delta, fail, emit)?;
+                Ok(!delta.is_empty())
+            }
+            "response.completed" => self.completed(&event["response"], emit),
+            "response.incomplete" if event["response"]["incomplete_details"]["reason"] == "max_output_tokens" => Err(generation_limit(fail)),
+            "response.incomplete" => Err(fail("invalid")),
+            "response.failed" | "error" => {
+                let error = if event["type"] == "error" { &event } else { &event["response"]["error"] };
+                if crate::assistant::overflow::is_error(error) { Err(crate::assistant::overflow::error()) }
+                else { Err(fail("invalid")) }
+            }
+            // Reasoning, tool argument deltas and item notifications are not user-facing text. The
+            // completed response carries the authoritative output, including encrypted reasoning.
+            "response.created" | "response.queued" | "response.in_progress" | "response.output_item.added"
+            | "response.output_item.done" | "response.content_part.added" | "response.content_part.done"
+            | "response.function_call_arguments.delta" | "response.function_call_arguments.done"
+            | "response.reasoning_text.delta" | "response.reasoning_text.done"
+            | "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done"
+            | "response.reasoning_summary_text.delta" | "response.reasoning_summary_text.done"
+            | "response.output_text.done" => Ok(true),
+            _ => Err(fail("invalid")),
+        }
+    }
+
+    fn finish(self: Box<Self>) -> Result<Reply> {
+        let fail = self.fail;
+        let Some(mut output) = self.output else { return Err(fail("truncated")); };
+        let mut calls = Vec::new();
+        let mut ids = HashSet::new();
+        for item in &mut output {
+            if item["type"] != "function_call" { continue; }
+            if calls.len() >= MAX_CALLS as usize { return Err(fail("oversize")); }
+            let id = item["call_id"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| fail("tool_use"))?;
+            if !ids.insert(id.to_owned()) { return Err(fail("tool_use")); }
+            let name = item["name"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| fail("tool_use"))?;
+            let raw = item["arguments"].as_str().ok_or_else(|| fail("tool_use"))?;
+            let args = arguments(raw);
+            let repair = args.is_none() || raw.trim().is_empty();
+            calls.push(ToolCall { id: id.to_owned(), name: name.to_owned(), args });
+            // The bridge reports malformed arguments as a tool error. Do not replay broken JSON.
+            if repair { item["arguments"] = json!("{}"); }
+        }
+        let assistant = json!({"role":"assistant","output":output});
+        Ok(Reply { text: self.text, calls, assistant, usage: self.usage, model: self.model })
+    }
 }
 
 // ---- Anthropic Messages ----
@@ -417,5 +545,80 @@ impl Parser for Chat {
             if self.wire == Wire::Deepseek && !self.reasoning.is_empty() { assistant["reasoning_content"] = json!(self.reasoning); }
         }
         Ok(Reply { text: self.text, calls, assistant, usage: self.usage, model: self.model })
+    }
+}
+
+#[cfg(test)]
+mod responses_tests {
+    use super::*;
+    use crate::assistant::native_api::Wire;
+
+    #[test]
+    fn responses_only_finishes_on_completed_and_keeps_tool_call_and_encrypted_history() {
+        let mut parser = parser(Wire::OpenAi);
+        let mut visible = String::new();
+        let mut emit = |text: &str| -> Result<()> { visible.push_str(text); Ok(()) };
+        assert!(parser.frame(r#"{"type":"response.output_text.delta","delta":"Checking "}"#, &mut emit).unwrap());
+        assert!(parser.frame(r#"{"type":"response.function_call_arguments.delta","delta":"{\"x\":1}"}"#, &mut emit).unwrap());
+        let done = json!({"type":"response.completed","response":{
+            "status":"completed","model":"gpt-6.1-sol",
+            "output":[
+                {"type":"reasoning","encrypted_content":"opaque"},
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checking "}]},
+                {"type":"function_call","call_id":"call_1","name":"echo","arguments":"{\"x\":1}"}
+            ],
+            "usage":{"input_tokens":7,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}
+        }}).to_string();
+        assert!(parser.frame(&done, &mut emit).unwrap());
+        let reply = parser.finish().unwrap();
+        assert_eq!(visible, "Checking ");
+        assert_eq!(reply.text, "Checking ");
+        assert_eq!(reply.model.as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(reply.calls.len(), 1);
+        assert_eq!(reply.calls[0].id, "call_1");
+        assert_eq!(reply.calls[0].args, Some(json!({"x":1})));
+        assert_eq!(reply.assistant["output"][0]["encrypted_content"], "opaque");
+        assert_eq!(reply.usage.input, Some(7));
+        assert_eq!(reply.usage.cache_read, Some(2));
+        assert_eq!(reply.usage.cache_miss, Some(5));
+    }
+
+    #[test]
+    fn responses_does_not_accept_done_or_an_incomplete_response_as_a_final_answer() {
+        let mut first = parser(Wire::OpenAi);
+        let mut emit = |_text: &str| -> Result<()> { Ok(()) };
+        assert_eq!(first.frame("[DONE]", &mut emit).unwrap_err().code, "truncated");
+
+        let mut second = parser(Wire::OpenAi);
+        assert_eq!(second.frame(r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#, &mut emit).unwrap_err().code, "truncated");
+
+        let mut third = parser(Wire::OpenAi);
+        let refusal = json!({"type":"response.completed","response":{"status":"completed","output":[
+            {"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"private refusal text"}]}
+        ]}}).to_string();
+        assert_eq!(third.frame(&refusal, &mut emit).unwrap_err().code, "invalid");
+    }
+
+    #[test]
+    fn responses_bounds_private_output_even_when_it_is_not_user_visible() {
+        let mut parser = parser(Wire::OpenAi);
+        let mut emit = |_text: &str| -> Result<()> { Ok(()) };
+        assert_eq!(parser.frame(r#"{"type":"response.created"}"#, &mut emit).unwrap(), true);
+        let response = json!({"type":"response.completed","response":{"status":"completed","output":[
+            {"type":"reasoning","encrypted_content":"x".repeat(OUTPUT_CAP + 1)}
+        ]}}).to_string();
+        assert_eq!(parser.frame(&response, &mut emit).unwrap_err().code, "oversize");
+    }
+
+    #[test]
+    fn duplicate_response_call_ids_fail_before_any_call_can_be_dispatched() {
+        let mut parser = parser(Wire::OpenAi);
+        let mut emit = |_text: &str| -> Result<()> { Ok(()) };
+        let response = json!({"type":"response.completed","response":{"status":"completed","output":[
+            {"type":"function_call","call_id":"same","name":"echo","arguments":"{}"},
+            {"type":"function_call","call_id":"same","name":"echo","arguments":"{}"}
+        ]}}).to_string();
+        assert_eq!(parser.frame(&response, &mut emit).unwrap(), true);
+        assert_eq!(parser.finish().err().unwrap().code, "tool_use");
     }
 }
