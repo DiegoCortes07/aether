@@ -125,6 +125,7 @@ mod constellation;
 mod memory_confirmation;
 mod selector;
 mod table;
+pub(super) use table::copy_grid_row;
 mod welcome;
 mod obsidian;
 pub(super) use obsidian::finish_chat;
@@ -1923,8 +1924,7 @@ fn accent_prose(lines: &mut [Line<'static>]) {
         let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         if plain.trim().to_ascii_lowercase().starts_with("fuentes consultadas") { break; }
         // Conservatively leave technical rows alone, including wrapped URLs and identifiers.
-        // The columns of a table are told from prose by the blanks between them.
-        if plain.contains("://") || plain.contains(['/', '_', '=', '@', '{', '}']) || plain.trim().contains("   ") { continue; }
+        if plain.contains("://") || plain.contains(['/', '_', '=', '@', '{', '}', '│', '┊']) || plain.trim().contains("   ") { continue; }
         let mut out = Vec::new();
         for span in std::mem::take(&mut line.spans) {
             if span.style != base() || painted >= 4 {
@@ -2002,7 +2002,9 @@ fn markdown_tracked(text: &str, inner: usize, paper: Paper, mut headings: Option
         let level = body.len() - heading.len();
         if (1..=6).contains(&level) && heading.starts_with(' ') {
             let first = out.len();
-            let style = base().fg(level_colour(level - 1)).add_modifier(Modifier::BOLD);
+            let mut style = base().fg(level_colour(level - 1)).add_modifier(Modifier::BOLD);
+            // Set off the title without adding a prefix to selected text or shifting fold targets.
+            if level == 1 { style = style.bg(theme::PILL_BG); }
             let (pairs, mut open) = (pairs_of(heading), Marks::default());
             for row in last::wrap(heading.trim(), room) {
                 let mut spans = paper.lead();
