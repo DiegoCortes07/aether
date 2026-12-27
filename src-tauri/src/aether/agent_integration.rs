@@ -7,6 +7,7 @@ use super::{
 };
 use crate::assistant::{clean, redact};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
 mod resolver;
@@ -22,13 +23,41 @@ const STATUS: &str = "agent_integration_status";
 
 fn visible(text: &str) -> String { clean(&redact(text), 2_000) }
 
-fn selection(args: &Value) -> Result<Option<Vec<String>>, &'static str> {
-    let error = "indica solo all_projects: true o una lista no vacía de carpetas absolutas en folders";
-    let args = args.as_object().filter(|a| a.len() == 1).ok_or(error)?;
-    if args.get("all_projects") == Some(&Value::Bool(true)) { return Ok(None); }
-    let paths = args.get("folders").and_then(Value::as_array).filter(|p| !p.is_empty()).ok_or(error)?;
-    paths.iter().map(|p| p.as_str().filter(|s| !s.trim().is_empty()).map(String::from).ok_or(error))
-        .collect::<Result<Vec<_>, _>>().map(Some)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExplicitProject {
+    folder: String,
+    branches: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IntegrationSelection {
+    Automatic,
+    Folders(Vec<String>),
+    Projects(Vec<ExplicitProject>),
+}
+
+fn selection(args: &Value) -> Result<IntegrationSelection, &'static str> {
+    const ERROR: &str = "indica solo all_projects: true, folders o projects con carpetas y ramas explícitas";
+    let args = args.as_object().filter(|a| a.len() == 1).ok_or(ERROR)?;
+    if args.get("all_projects") == Some(&Value::Bool(true)) { return Ok(IntegrationSelection::Automatic); }
+    if let Some(paths) = args.get("folders").and_then(Value::as_array).filter(|p| !p.is_empty()) {
+        let folders = paths.iter().map(|p| p.as_str().filter(|s| !s.trim().is_empty()).map(String::from).ok_or(ERROR))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(IntegrationSelection::Folders(folders));
+    }
+    let projects = args.get("projects").and_then(Value::as_array).filter(|p| !p.is_empty()).ok_or(ERROR)?;
+    let mut parsed = Vec::with_capacity(projects.len());
+    for project in projects {
+        let fields = project.as_object().filter(|fields| fields.len() == 2).ok_or(ERROR)?;
+        let folder = fields.get("folder").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or(ERROR)?.to_owned();
+        let branches = fields.get("branches").and_then(Value::as_array).filter(|v| !v.is_empty()).ok_or(ERROR)?;
+        let branches = branches.iter().map(|b| b.as_str().filter(|s| !s.trim().is_empty()).map(String::from).ok_or(ERROR))
+            .collect::<Result<Vec<_>, _>>()?;
+        let unique: BTreeSet<_> = branches.iter().collect();
+        if unique.len() != branches.len() { return Err("no repitas ramas en un proyecto"); }
+        parsed.push(ExplicitProject { folder, branches });
+    }
+    Ok(IntegrationSelection::Projects(parsed))
 }
 
 impl ProjectPlan {
@@ -118,15 +147,28 @@ impl Aether {
             return ToolOutcome::Result(fit_json(json!({"origin":"local:integration", "status":text}), budget));
         }
         match selection(&call.args) {
-            Ok(folders) => self.propose_agent_integrations(folders.as_deref()),
+            Ok(IntegrationSelection::Automatic) => self.propose_agent_integrations(None),
+            Ok(IntegrationSelection::Folders(folders)) => self.propose_agent_integrations(Some(&folders)),
+            Ok(IntegrationSelection::Projects(projects)) => self.propose_selected_agent_integrations(&projects),
             Err(why) => self.refuse(APPLY, why),
         }
+    }
+
+    fn propose_selected_agent_integrations(&self, projects: &[ExplicitProject]) -> ToolOutcome {
+        if self.plan_mode() { return self.refuse(APPLY, PLAN_REFUSAL); }
+        self.state("investigando");
+        let selected: Vec<_> = projects.iter().map(|p| (p.folder.clone(), p.branches.clone())).collect();
+        self.offer_integration_plan(self.agent_integration_selected_plan(&selected))
     }
 
     fn propose_agent_integrations(&self, folders: Option<&[String]>) -> ToolOutcome {
         if self.plan_mode() { return self.refuse(APPLY, PLAN_REFUSAL); }
         self.state("investigando");
-        let mut plan = match self.agent_integration_plan(folders) {
+        self.offer_integration_plan(self.agent_integration_plan(folders))
+    }
+
+    fn offer_integration_plan(&self, prepared: Result<ProjectIntegrationPlan, String>) -> ToolOutcome {
+        let mut plan = match prepared {
             Ok(plan) => plan,
             Err(why) => return self.refuse(APPLY, &visible(&why)),
         };

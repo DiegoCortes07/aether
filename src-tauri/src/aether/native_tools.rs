@@ -381,6 +381,13 @@ mod catalog_tests {
         assert_eq!(stop_props["targets"]["type"], "array");
         assert!(stop["description"].as_str().unwrap().contains("all"));
 
+        let integrate = normal.iter().find(|t| t["name"] == "integrate_agent_projects").expect("integrate_agent_projects schema");
+        let projects = &integrate["inputSchema"]["properties"]["projects"];
+        assert_eq!(projects["type"], "array");
+        assert_eq!(projects["items"]["required"], json!(["folder", "branches"]));
+        assert_eq!(projects["items"]["properties"]["branches"]["items"]["type"], "string");
+        assert!(integrate["description"].as_str().unwrap().contains("exact branches"));
+
         let rules = turn_rules();
         assert!(rules.contains("target:\"all\"") && rules.contains("include_waiting:true"), "{rules}");
     }

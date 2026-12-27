@@ -34,7 +34,7 @@ impl ProjectPlan {
         Self { path, label, branches: vec![], blockers: vec![], skipped: vec![], operation: None }
     }
 
-    fn prepare(&mut self, aether: &Aether) -> Result<(), String> {
+    fn prepare(&mut self, aether: &Aether, selected: Option<&[String]>) -> Result<(), String> {
         let refs = tips(&self.path)?;
         let missions = aether.missions.lock().unwrap().clone();
         let key = folder_key(&self.path);
@@ -52,14 +52,26 @@ impl ProjectPlan {
                 }
             }
         }
-        self.branches = refs.keys().filter(|b| *b != "main" && (is_agent_branch(b) || known.contains(*b))).cloned().collect();
+        self.branches = match selected {
+            Some(branches) => branches.to_vec(),
+            None => refs.keys().filter(|b| *b != "main" && (is_agent_branch(b) || known.contains(*b))).cloned().collect(),
+        };
         if self.branches.is_empty() { return Ok(()); }
+        if let Some(branches) = selected {
+            for branch in branches {
+                if branch == "main" { return Err("main es la base, no una rama para integrar.".into()); }
+                if !refs.contains_key(branch) { return Err(format!("La rama seleccionada {branch} no existe en el repositorio.")); }
+            }
+        }
         let base = refs.get("main").ok_or("No existe una rama local main; no voy a elegir otra base.")?;
         let mut request = agent_request(self.branches.clone());
         let mut plan = integrate::plan(&self.path, &request)?;
         if plan.entries.len() != self.branches.len() || plan.entries.iter().any(|entry|
             entry.branch.as_ref().and_then(|name| refs.get(name)) != entry.head.as_ref()) {
             return Err("Cambiaron las ramas mientras preparaba la integración. Pide un plan nuevo.".into());
+        }
+        if selected.is_some() && plan.entries.iter().any(|entry| entry.worktree.is_none()) {
+            return Err("Cada rama seleccionada debe pertenecer a un worktree enlazado.".into());
         }
         let busy = aether.busy_agent_branches(&plan);
         self.branches.clear();
@@ -112,8 +124,27 @@ impl Aether {
             };
             if !seen.insert(folder_key(&path)) { continue; }
             let mut project = ProjectPlan::new(path);
-            if let Err(why) = project.prepare(self) { project.blockers.push(why); }
+            if let Err(why) = project.prepare(self, None) { project.blockers.push(why); }
             if !automatic || !project.branches.is_empty() || !project.blockers.is_empty() { projects.push(project); }
+        }
+        let resolver = crate::aether::agent_integration::Target::prepare(self);
+        Ok(ProjectIntegrationPlan { projects, resolver })
+    }
+
+    pub(in crate::aether) fn agent_integration_selected_plan(&self, selections: &[(String, Vec<String>)]) -> Result<ProjectIntegrationPlan, String> {
+        if selections.is_empty() { return Err("Selecciona al menos un proyecto.".into()); }
+        let mut projects = Vec::with_capacity(selections.len());
+        let mut seen = BTreeSet::new();
+        for (folder, branches) in selections {
+            if self.stop.load(std::sync::atomic::Ordering::SeqCst) { return Err("Consulta cancelada.".into()); }
+            if branches.is_empty() { return Err("Cada proyecto requiere al menos una rama explícita.".into()); }
+            let path = self.agent_repository(folder)?;
+            if !seen.insert(folder_key(&path)) { return Err("No repitas proyectos o worktrees del mismo repositorio.".into()); }
+            let mut project = ProjectPlan::new(path);
+            if let Err(why) = project.prepare(self, Some(branches)) {
+                project.blockers.push(why);
+            }
+            projects.push(project);
         }
         let resolver = crate::aether::agent_integration::Target::prepare(self);
         Ok(ProjectIntegrationPlan { projects, resolver })
