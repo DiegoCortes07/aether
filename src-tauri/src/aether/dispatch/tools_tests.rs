@@ -43,6 +43,7 @@ struct Host {
     /// Every `spawn_launch` (a start that carried a choice), as `program cwd model/effort/profile`.
     launches: Mutex<Vec<String>>,
     launch_error: Mutex<Option<TermError>>,
+    web_grant: Mutex<Option<crate::terminal::protocol::MissionWeb>>,
     /// A host of another build: `spawn_launch` refuses with this only when the start asks for the shared Cargo directory.
     shared_refusal: Mutex<Option<TermError>>,
     sessions: Mutex<Option<Vec<SessionInfo>>>,
@@ -122,7 +123,10 @@ impl Terminals for Host {
     fn spawn_launch(&self, program: &str, cwd: &str, title: &str, o: &crate::terminal::protocol::LaunchOptions) -> Result<String, TermError> {
         if let Some(e) = self.launch_error.lock().unwrap().clone() { return Err(e); }
         if o.shared_cargo_target { if let Some(e) = self.shared_refusal.lock().unwrap().clone() { return Err(e); } }
-        if o.shared_cargo_target && o.is_empty() {
+        *self.web_grant.lock().unwrap() = o.mission_web.clone();
+        // A host-only web grant requires spawn_launch but isn't a user model selection.
+        let choices = crate::terminal::protocol::LaunchOptions { mission_web: None, ..o.clone() };
+        if o.shared_cargo_target && choices.is_empty() {
             let id = self.spawn(program, cwd, title)?;
             self.log.lock().unwrap().push(format!("shared Cargo target {cwd}"));
             return Ok(id);
@@ -232,7 +236,7 @@ fn rig_with_sink(project_root: bool, observe: impl Fn(&AetherEvent) + Send + Syn
     let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
     let store = Arc::new(EventStore::new(100));
     let assistant = Arc::new(Assistant::new(store.clone(), script.clone() as Arc<dyn Provider>, None, Limits::default()));
-    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), active_polls: AtomicU64::new(0), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), shared_refusal: Mutex::new(None), sessions: Mutex::new(None), listings: AtomicU64::new(0), listed_program: Mutex::new(None), spawned_programs: Mutex::new(Default::default()), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None), screen: Mutex::new(None) });
+    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), active_polls: AtomicU64::new(0), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), web_grant: Mutex::default(), shared_refusal: Mutex::new(None), sessions: Mutex::new(None), listings: AtomicU64::new(0), listed_program: Mutex::new(None), spawned_programs: Mutex::new(Default::default()), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None), screen: Mutex::new(None) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
@@ -1630,7 +1634,7 @@ fn a_mission_asks_once_then_works_in_its_own_worktree_and_reports_its_diff() {
     let q = r.aether.say("que un agente arregle el CSS del menú en proj").unwrap().reply;
     let worktree = r.t.root.join("proj-worktrees").join("menu-css");
     assert!(q.starts_with("Para esto necesito tu OK: voy a crear un worktree aislado en "), "{q}");
-    for part in [worktree.to_string_lossy().as_ref(), "rama aether/menu-css-", "los cambios sin commitear de tu árbol no entran", "Claude Code", "interfaz", "«arregla el CSS del menú Al terminar: haz commit de tu trabajo en esta rama"] {
+    for part in [worktree.to_string_lossy().as_ref(), "rama aether/menu-css-", "los cambios sin commitear de tu árbol no entran", "Claude Code", "interfaz", "«arregla el CSS del menú Web: preguntar.", "Al terminar: haz commit de tu trabajo en esta rama"] {
         assert!(q.contains(part), "{part} missing from: {q}");
     }
     assert!(!worktree.exists() && r.host.log.lock().unwrap().is_empty(), "asking creates nothing");
@@ -1646,7 +1650,7 @@ fn a_mission_asks_once_then_works_in_its_own_worktree_and_reports_its_diff() {
     assert!(git(&worktree, &["branch", "--show-current"]).starts_with("aether/menu-css-"));
     // Wait for every expected entry, the Enter included: it is typed after the task, on its own.
     assert!(wait_for(|| r.host.log.lock().unwrap().len() >= 4), "{:?}", r.host.log.lock().unwrap());
-    assert_eq!(*r.host.log.lock().unwrap(), vec![format!("spawn claude {}", worktree.to_string_lossy()), format!("shared Cargo target {}", worktree.to_string_lossy()), format!("n1:arregla el CSS del menú {}", crate::aether::edit::handoff::FINISH_LINE), "n1:\r".to_string()]);
+    assert_eq!(*r.host.log.lock().unwrap(), vec![format!("spawn claude {}", worktree.to_string_lossy()), format!("shared Cargo target {}", worktree.to_string_lossy()), format!("n1:arregla el CSS del menú {} {}", crate::aether::mission_web::Policy::Ask.notice("claude"), crate::aether::edit::handoff::FINISH_LINE), "n1:\r".to_string()]);
     let audit = r.memory.audit_list(20);
     assert!(audit.iter().any(|e| e.action_kind == "aether_dispatch_mission" && e.approved_by_user && e.execution_status == "ok"));
     assert!(audit.iter().any(|e| e.action_kind == "term_spawn" && e.approved_by_user));
@@ -3442,7 +3446,7 @@ fn a_mission_task_longer_than_a_routine_one_is_shown_whole_on_its_question_and_i
     let task = task.trim().to_owned();
     assert!((801..=2000).contains(&task.chars().count()), "{}", task.chars().count());
     let plan = super::worktree::Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) };
-    let request = super::tools::MissionRequest { id: "abc123".into(), plan, program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: task.clone(), note: None, launch: Default::default(), recommended: None, in_words: true, motive: None, shared_images: Vec::new() };
+    let request = super::tools::MissionRequest { web_policy: crate::aether::mission_web::Policy::No, id: "abc123".into(), plan, program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: task.clone(), note: None, launch: Default::default(), recommended: None, in_words: true, motive: None, shared_images: Vec::new() };
     assert!(request.summary().contains(&format!("con la tarea «{task}»")), "{}", request.summary());
     let parts = request.parts();
     assert!(parts.iter().any(|p| serde_json::to_string(p).unwrap().contains(&task)), "{parts:?}");
@@ -3450,7 +3454,7 @@ fn a_mission_task_longer_than_a_routine_one_is_shown_whole_on_its_question_and_i
 
 fn bare_request(program: &str, label: &str, launch: crate::terminal::protocol::LaunchOptions, recommended: Option<Recommended>, in_words: bool) -> super::tools::MissionRequest {
     let plan = super::worktree::Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) };
-    super::tools::MissionRequest { id: "abc123".into(), plan, program: program.into(), label: label.into(), reason: "motivo".into(), task: "haz esto".into(), note: None, launch, recommended, in_words, motive: None, shared_images: Vec::new() }
+    super::tools::MissionRequest { web_policy: crate::aether::mission_web::Policy::No, id: "abc123".into(), plan, program: program.into(), label: label.into(), reason: "motivo".into(), task: "haz esto".into(), note: None, launch, recommended, in_words, motive: None, shared_images: Vec::new() }
 }
 
 fn options(model: Option<&str>, effort: Option<&str>, profile: Option<&str>) -> crate::terminal::protocol::LaunchOptions {
@@ -4055,7 +4059,8 @@ fn a_mission_is_typed_with_how_to_leave_its_branch_ready_and_its_report_says_whe
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla el CSS del menú", "slug": "lista"}))]);
     let q = r.aether.say("que un agente arregle el CSS").unwrap().reply;
     // The closing line is part of the task the card shows: what is approved is what is typed.
-    let closing = crate::aether::edit::handoff::FINISH_LINE;
+    let closing = format!("{} {}", crate::aether::mission_web::Policy::Ask.notice("claude"), crate::aether::edit::handoff::FINISH_LINE);
+    assert!(closing.starts_with("Web: preguntar. No consultes internet."));
     assert!(q.contains(&format!("«arregla el CSS del menú {closing}»")), "{q}");
     assert!(q.contains("bastan las comprobaciones específicas del cambio"), "{q}");
     assert!(!q.contains("aether-worktrees verify") && !q.contains("scripts/verify.mjs"), "{q}");
@@ -5496,6 +5501,8 @@ fn agent_web_research_task_reaches_the_approved_mission_terminal_prompt() {
     assert!(wait_for(|| r.host.log.lock().unwrap().len() >= 4), "{:?}", r.host.log.lock().unwrap());
     let sent = &r.host.log.lock().unwrap()[2];
     assert!(sent.contains("solo el tema público") && sent.contains("cita enlaces reales"), "{sent}");
+    assert!(matches!(r.host.web_grant.lock().unwrap().as_ref().map(|config| &config.0),
+        Some(crate::aether::mission_web::LaunchConfig::Bridge { .. })));
     assert!(sent.ends_with(FINISH_LINE), "completion must remain last: {sent}");
 }
 

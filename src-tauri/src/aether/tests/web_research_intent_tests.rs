@@ -1,5 +1,4 @@
-//! Only the typed request can start a native search. Neither assistant transport
-//! can propose one, queue one behind an unrelated confirmation or supply a topic.
+//! Both model transports may propose a lookup, never invent authority or reuse private context.
 use super::*;
 use super::web_research_tests::{fake, sample};
 
@@ -31,13 +30,13 @@ fn ordered_handoff_sends_only_the_public_tail_after_the_message_has_its_own_appr
 }
 
 #[test]
-fn changing_the_engine_does_not_redirect_an_ordered_search() {
+fn ordered_search_remains_bound_to_the_original_provider_after_a_model_change() {
     let r = rig(&[&msg_call("Revisa el problema")], none());
     let calls = fake(&r, Ok(sample()));
     r.aether.say(SEND_THEN_SEARCH).unwrap();
     r.aether.assistant.set_engine("agy", false, 2).unwrap();
     let reply = r.aether.say("sí").unwrap().reply;
-    assert!(reply.contains("cambió") && calls.lock().unwrap().is_empty(), "{reply}");
+    assert!(reply.contains("Claude Code") && calls.lock().unwrap().len() == 1, "{reply}");
     assert_eq!(r.host.log.lock().unwrap().len(), 2);
 }
 
@@ -104,7 +103,7 @@ fn web_research_local_and_mixed_requests_stay_in_ordinary_chat() {
 }
 
 #[test]
-fn a_model_cannot_request_research_in_the_envelope_or_supply_a_query() {
+fn a_model_cannot_supply_private_or_invented_arguments() {
     for script in [
         INTENT,
         r#"{"calls":[{"tool":"web_research_intent","args":{"query":"model-only-marker"}}]}"#,
@@ -125,7 +124,7 @@ fn a_model_cannot_request_research_in_the_envelope_or_supply_a_query() {
 #[test]
 fn a_pending_action_cannot_carry_a_model_search_into_the_next_turn() {
     let mut reply: serde_json::Value = serde_json::from_str(&msg_call("pasa los tests")).unwrap();
-    for tool in ["web_search", "web_research_intent"] {
+    for tool in ["web_search", "web_fetch", "web_research_intent"] {
         reply["calls"].as_array_mut().unwrap().push(serde_json::json!({
             "tool":tool, "args":{"query":"model-only-marker"}
         }));

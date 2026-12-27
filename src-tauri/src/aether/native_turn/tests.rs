@@ -2143,7 +2143,7 @@ fn the_users_text_is_not_rewritten_by_the_prefix_sentence_swap() {
 }
 
 #[test]
-fn native_turns_never_advertise_or_dispatch_fabricated_web_tools_but_keep_local_tools() {
+fn native_turns_offer_web_tools_but_reject_fabricated_arguments() {
     let names = Arc::new(Mutex::new(Vec::new()));
     let seen_names = names.clone();
     let fake = Arc::new(Fake::new(move |mcp, _, _| {
@@ -2164,7 +2164,10 @@ fn native_turns_never_advertise_or_dispatch_fabricated_web_tools_but_keep_local_
     r.aether.say("hola").unwrap();
     let names = names.lock().unwrap();
     assert!(names.iter().any(|n| n == "list_workspaces"), "{names:?}");
-    assert!(!names.iter().any(|n| matches!(n.as_str(), "web_research_intent" | "web_search")), "{names:?}");
+    assert!(!names.iter().any(|n| n == "web_research_intent"));
+    for name in ["web_search", "web_fetch"] {
+        assert!(names.iter().any(|n| n == name), "{names:?}");
+    }
     assert_eq!(cards(&r), 0, "fabricated calls do not open a card");
 }
 

@@ -1,4 +1,4 @@
-//! Egress policy for AETHER's future `web_fetch` (G-05, G-06): pure, no network. Only GET over https, no
+//! Egress policy for AETHER's `web_fetch` (G-05, G-06): pure, no network. Only GET over https, no
 //! credentials, only public addresses (checked after resolving and on every redirect), bounded and
 //! opaque-free URLs, no secrets, no cookies. The fetch itself (W-02) must connect to `Checked::addrs`.
 use crate::persistence::AuditEntry;
@@ -88,6 +88,18 @@ impl Host {
 }
 
 pub fn check_url(url: &str, resolver: &dyn Resolver) -> Result<Checked, Blocked> {
+    let (host, target, path) = checked_parts(url)?;
+    let addrs = public_addresses(&host, resolver)?;
+    Ok(Checked { url: format!("https://{}{target}", host.in_url()), host: host.text(), path, addrs })
+}
+
+/// Applies every URL rule except DNS resolution. Use this before proposal approval so
+/// malformed or secret-bearing addresses are rejected without a network lookup.
+pub(crate) fn validate_url(url: &str) -> Result<(), Blocked> {
+    checked_parts(url).map(|_| ())
+}
+
+fn checked_parts(url: &str) -> Result<(Host, String, String), Blocked> {
     let (authority, rest) = split_url(url)?;
     let host = parse_authority(authority)?;
     let target = path_and_query(rest);
@@ -98,8 +110,8 @@ pub fn check_url(url: &str, resolver: &dyn Resolver) -> Result<Checked, Blocked>
     if has_opaque_run(path, query) || opaque_host(&host) {
         return Err(Blocked::Opaque);
     }
-    let addrs = public_addresses(&host, resolver)?;
-    Ok(Checked { url: format!("https://{}{target}", host.in_url()), host: host.text(), path: path.to_owned(), addrs })
+    let path = path.to_owned();
+    Ok((host, target, path))
 }
 
 /// `hop` is the number of redirects already followed; the 4th is refused.

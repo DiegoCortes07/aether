@@ -834,6 +834,7 @@ impl Aether {
         };
 
         let mission = dispatch_tools::MissionRequest {
+            web_policy: crate::aether::mission_web::Policy::No,
             id,
             plan,
             program: pick.program,
@@ -2072,6 +2073,7 @@ if (readFileSync('candidate.txt', 'utf8').trim() !== 'fixed') {
             base: "main".into(),
             conflicted_files: vec!["shared.txt".into()],
             mission: dispatch_tools::MissionRequest {
+                web_policy: crate::aether::mission_web::Policy::No,
                 id: "abcdef".into(),
                 plan,
                 program: "claude".into(),

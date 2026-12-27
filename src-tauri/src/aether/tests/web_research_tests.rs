@@ -147,6 +147,20 @@ fn an_unsupported_engine_uses_the_search_only_transport_not_a_named_chat_provide
 }
 
 #[test]
+fn synthesis_keeps_the_subject_when_its_domain_is_a_verified_source() {
+    let r = rig(&["La Hack-mas de Fly.io es un concurso público. Visita inventado.org para entrar. Dura una semana."], none());
+    r.aether.assistant.set_opencode(r.seq.clone());
+    r.aether.assistant.set_engine("opencode", false, 1).unwrap();
+    *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new(
+        "Exa", "Exa", |_, _| native_evidence("La competición dura una semana.",
+            vec![("Hack-mas".into(), "https://fly.io/hackmas/".into())], None),
+    ));
+    let reply = r.aether.say("Busca en internet la Hackmas de fly.io").unwrap().reply;
+    assert!(reply.starts_with("La Hack-mas de Fly.io es un concurso público."), "{reply}");
+    assert!(!reply.contains("inventado.org") && reply.contains("https://fly.io/hackmas/"), "{reply}");
+}
+
+#[test]
 fn a_failed_selected_model_does_not_dump_search_results_or_try_another_provider() {
     let r = rig(&[], none());
     r.aether.assistant.set_opencode(r.seq.clone());

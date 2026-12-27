@@ -92,6 +92,7 @@ fn change(path: &str) -> crate::verify::integrity::Change {
 fn mission(plan: Plan) -> Mission {
     Mission {
         request: MissionRequest {
+            web_policy: crate::aether::mission_web::Policy::No,
             id: "abc123".into(),
             plan,
             program: "codex".into(),

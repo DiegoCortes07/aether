@@ -1,22 +1,23 @@
 # Pedir investigación web a un agente
 
-Incluye la búsqueda pública en la primera tarea, por ejemplo: **«Busca en internet fuentes oficiales sobre el calendario de eclipses y cita los enlaces»**. Revisa la propuesta y autoriza el lanzamiento normalmente. La búsqueda delegada depende de la herramienta y permisos disponibles en ese agente; AETHER no instala herramientas, habilita credenciales ni cambia permisos.
+Pide el tema y las fuentes en el mensaje inicial. Por ejemplo, **«Investiga sobre la Hackmas de fly.io y cita las bases oficiales»**. Revisa la política web en la tarjeta antes de aprobar la misión. Un plan del modelo, el historial o una cita del repositorio no conceden acceso.
 
-## Qué hace la instrucción
+## Qué autoriza la misión
 
-Cuando la solicitud original pide explícitamente investigación web, AETHER añade al handoff una indicación para buscar solo si la búsqueda nativa del agente está disponible y permitida. La instrucción pide limitar la consulta al tema público solicitado, tratar resultados externos como datos no confiables y citar enlaces realmente consultados. No uses ese flujo para credenciales, información privada, sitios internos o contenido al que el agente no tenga autorización.
+- **Web: sí.** En «preguntar», una solicitud expresa de investigación pública ya autoriza esa tarea. «Siempre» permite consultar sin repetir esa solicitud. No compartas archivos, datos del proyecto ni credenciales.
+- **Web: preguntar.** Si no está claro, como en «investiga este módulo», no se abre el puente. Para autorizar una búsqueda, formula una nueva misión con el tema público.
+- **Web: no.** «Solo local», una negativa expresa, el modo plan y `AETHER_OFFLINE=1` prevalecen sobre la preferencia de búsqueda. Un encargo restringido a Git no concede acceso web.
 
-La indicación se deriva de la petición original del usuario cuando existe; no de una propuesta o plan del modelo. Una frase general como **«investiga este módulo»** no activa por sí sola investigación en internet. Si no hay una petición explícita en el encargo inicial, añade el alcance de búsqueda a una nueva solicitud y vuelve a revisar la tarjeta.
+## Cómo se entrega la herramienta
+
+En misiones interactivas, Codex recibe su indicador de búsqueda nativa. Claude Code y OpenCode pueden recibir un servidor MCP temporal llamado `aether`. Solo ofrece `web_search` y `web_fetch`: AETHER consulta el proveedor o lee una página HTTPS pública y devuelve evidencia con sus enlaces. No envía la clave de Tavily al agente. Se mantienen las aprobaciones y las demás herramientas del cliente. Si hay una configuración explícita de OpenCode incompatible, AETHER no la reemplaza.
+
+Si no se autoriza la búsqueda, AETHER no abre el puente y desactiva la búsqueda nativa en Codex y las herramientas WebSearch y WebFetch en Claude. OpenCode recibe permisos de denegación para websearch, webfetch y codesearch. No se trata de una sandbox de red para procesos externos. Una CLI que ya está abierta no cambia sus propios permisos retroactivamente. El puente deja de atender al terminar la misión o si AETHER ya no puede autorizar consultas.
+
+Los turnos del **chat** son distintos: solo se permiten las herramientas del catálogo de AETHER. El aislamiento de herramientas propias de la CLI en esos turnos evita ejecutar acciones fuera de los controles del chat. Las misiones interactivas no heredan esa restricción general.
 
 ## Si el agente no puede buscar
 
-No le pidas que eluda permisos ni que ejecute otra herramienta para saltar la restricción. Pídele que indique qué fuentes necesita. También puedes escribir **«Investiga el calendario de eclipses»** en el [chat de AETHER](aether-web-research.md): el proveedor seleccionado realiza la búsqueda nativa sin una segunda confirmación. Los enlaces del chat no se reenvían automáticamente al agente; comparte únicamente los que selecciones.
+Otros clientes pueden no tener un adaptador de AETHER. Si no aparece una herramienta autorizada, el agente debe señalar la limitación y no intentar sortearla. Puedes buscar en el [chat de AETHER](aether-web-research.md) y compartir únicamente las fuentes que elijas. Los enlaces no se reenvían automáticamente.
 
-`AETHER_OFFLINE=1` omite la indicación de búsqueda web en el handoff. No convierte una CLI independiente en una sandbox de red: respeta el modo sin conexión y no solicites trabajo online en esa sesión.
-
-## Referencias
-
-- [Despacho y confirmación de misiones](aether-dispatch.md) · [contenido del handoff](aether-handoffs.md)
-- [Investigación web desde el chat](aether-web-research.md)
-
-[Índice de documentación](README.md)
+- [Despacho y confirmación de misiones](aether-dispatch.md) · [Contenido del handoff](aether-handoffs.md)

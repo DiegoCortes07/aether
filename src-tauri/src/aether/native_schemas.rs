@@ -72,6 +72,12 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
     let mission = "Mission: its exact id or its unique short name (slug)";
     let hours_since = "Only what happened in the last N hours (0 to 720)";
     let (purpose, required, fields): (&'static str, &'static [&'static str], Vec<(&str, Value)>) = match name {
+        "web_search" => ("Request public evidence in any language; never send local context.", &["query"], vec![
+            ("query", text("The complete public question copied verbatim from the current user message, at most 400 bytes")),
+        ]),
+        "web_fetch" => ("Read a public HTTPS page named by the user, subject to web policy.", &["url"], vec![
+            ("url", text("Exact public HTTPS page URL supplied this turn, without credentials, query or fragment")),
+        ]),
         "batch_actions" => ("Prepare independent actions for one explicit approval.", &["actions"], vec![
             ("actions", list(object(&["tool", "args"], &[
                 ("tool", one_of(super::batch::TOOLS, "Action to prepare; use its ordinary argument schema")),

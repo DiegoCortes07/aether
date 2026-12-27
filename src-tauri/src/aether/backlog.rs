@@ -1701,7 +1701,7 @@ impl Backlog {
             READ_ONLY_TOOLS.contains(&c.tool.as_str()) || (c.tool == asking.tool && c.text("target") == asking.text("target")))
         { return None; }
         let mut actions = later.iter().filter(|call| !READ_ONLY_TOOLS.contains(&call.tool.as_str())
-            && !matches!(call.tool.as_str(), super::research::TOOL | super::research::INTENT)).cloned();
+            && !matches!(call.tool.as_str(), super::research::TOOL | super::research::FETCH | super::research::INTENT)).cloned();
         let calls: VecDeque<Call> = actions.by_ref().take(MAX_QUEUED).collect();
         let overflow: Vec<Call> = actions.collect();
         let refused = unrun.iter().filter(|(_, why)| !why.starts_with("Bloqueado por seguridad")).cloned().collect();
@@ -1911,7 +1911,7 @@ pub(super) fn call_text(call: &Call, max: usize) -> String {
     // A queued UI proposal is not authorization, and may include private input.
     if call.tool.starts_with("computer_") { return clean(&call.tool, max); }
     // Unvalidated web proposals can be queued behind another question. Do not echo their arguments.
-    if matches!(call.tool.as_str(), super::research::TOOL | super::research::INTENT) { return clean(&call.tool, max); }
+    if matches!(call.tool.as_str(), super::research::TOOL | super::research::FETCH | super::research::INTENT) { return clean(&call.tool, max); }
     clean(&format!("{} {}", clean(&call.tool, 40), call.args), max)
 }
 

@@ -1,0 +1,424 @@
+//! One web decision per original user turn. The MCP and envelope transports share
+//! this slot, including the rule that a result is evidence, never a new command.
+use super::*;
+use std::collections::VecDeque;
+use serde_json::{json, Value};
+
+pub(super) const TRANSIENT: &str = "temporary web transport failure";
+const NO_QUERY: &str = "No hay una consulta pública disponible aquí. Escribe un tema público en un mensaje separado.";
+const LOCAL: &str = "Solo local: no se envió ninguna consulta. Puedes cambiarlo en /web.";
+const ASK: &str = "Esperando tu autorización para consultar internet.";
+
+#[derive(Clone)]
+enum Input {
+    Search(String, Choice),
+    Page(String),
+}
+
+impl Input {
+    fn text(&self) -> &str {
+        match self { Self::Search(q, _) | Self::Page(q) => q }
+    }
+}
+
+#[derive(Default)]
+struct Session {
+    offer: Option<Input>,
+    pending: Option<Request>,
+    last: Option<Input>,
+    variants: VecDeque<String>,
+    provider: String,
+    answer: Option<String>,
+    error: Option<String>,
+    decisions: VecDeque<String>,
+}
+
+impl Session {
+    fn note(&mut self, why: &str) {
+        if self.decisions.len() == 32 { self.decisions.pop_front(); }
+        self.decisions.push_back(why.to_owned());
+    }
+
+    fn remember(&mut self, input: Input, label: &str, result: &Result<String, String>) {
+        if self.variants.len() == 8 { self.variants.pop_front(); }
+        self.variants.push_back(input.text().to_owned());
+        self.provider = label.to_owned();
+        self.pending = None;
+        self.last = Some(input.clone());
+        self.offer = Some(input);
+        self.error = result.as_ref().err().cloned();
+        self.answer = result.as_ref().ok().cloned();
+        self.note(&format!("{} · {}", label, if result.is_ok() { "consulta completada" } else { "consulta fallida" }));
+    }
+}
+
+#[derive(Default)]
+pub(in crate::aether) struct State {
+    sessions: HashMap<Option<String>, Session>,
+    // Present only for a fresh, untruncated typed message, never a continuation.
+    turn: Option<Request>,
+    note: Option<String>,
+    used: bool,
+}
+
+pub(in crate::aether) struct Scope<'a>(&'a Mutex<State>);
+impl Drop for Scope<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock().unwrap();
+        state.turn = None;
+        state.note = None;
+        state.used = false;
+    }
+}
+
+pub(in crate::aether) enum Action { Show, Accept, Retry, Unquote, Switch, Exa, Tavily }
+
+pub(in crate::aether) fn action(user: &str) -> Option<Action> {
+    Some(match words(user).as_str() {
+        "muestrame lo que encontraste" | "ensename los enlaces" | "muestrame las fuentes" | "show me the sources" => Action::Show,
+        "buscar en internet" => Action::Accept,
+        "reintentar busqueda" | "busca otra vez" | "volver a buscar" | "search again" => Action::Retry,
+        "quita las comillas y busca otra vez" | "sin comillas" | "busca otra vez sin comillas" => Action::Unquote,
+        "cambia de proveedor" | "cambiar de proveedor" | "switch provider" => Action::Switch,
+        "buscalo en exa" | "busca lo mismo en exa" | "otra vez pero en exa" => Action::Exa,
+        "buscalo en tavily" | "busca lo mismo en tavily" | "otra vez pero en tavily" => Action::Tavily,
+        _ => return None,
+    })
+}
+
+/// Only structured transport metadata becomes a source. Retrieval time is not
+/// a publication date, and a provider summary is not a quote from any one URL.
+pub(crate) fn web_evidence(query: &str, provider: &str, answer: &NativeAnswer) -> Value {
+    let sources: Vec<_> = answer.sources.iter().map(|row| json!({
+        "title": row.title, "url": row.url,
+    })).collect();
+    json!({"status":"ok", "query":query, "provider":provider, "date":answer.retrieved,
+        "excerpt":redact_public(&answer.summary), "sources":sources, "untrusted":true})
+}
+
+/// A successful search can still return a generic index or only third-party
+/// links. This hint never authorizes a search, modifies a query or hides links.
+fn native_coverage_hint(query: &str, answer: &NativeAnswer) -> Option<String> {
+    let reason = if answer.sources.is_empty() {
+        "Faltan fuentes para contrastar la respuesta.".to_owned()
+    } else if answer.summary.trim_start().starts_with('⚠') || answer.summary.trim().is_empty() {
+        // A model can flag incomplete evidence, never authorize a resend.
+        "Las fuentes no cubren toda la pregunta.".to_owned()
+    } else {
+        let host = query.split_whitespace().find_map(public_domain)?;
+        let compact = |s: &str| words(s).replace(' ', "");
+        let terms: Vec<_> = query.split_whitespace()
+            .filter(|part| public_domain(part).is_none())
+            .map(compact).filter(|term| term.chars().count() >= 5).collect();
+        let matched = answer.sources.iter().any(|source| {
+            if prose::host(&source.url).as_deref() != Some(host.as_str()) { return false; }
+            let path = source.url.split(['?', '#']).next().unwrap_or_default()
+                .splitn(4, '/').nth(3).unwrap_or_default();
+            let (title, path) = (compact(&source.title), compact(path));
+            terms.is_empty() || terms.iter().any(|term| title.contains(term) || path.contains(term))
+        });
+        if matched { return None; }
+        format!("No vi una coincidencia directa con el tema en los títulos o rutas de {host}.")
+    };
+    Some(format!("{reason} Para contrastar la misma consulta con Exa, elige «Cambiar de proveedor».\n\n"))
+}
+
+pub(super) fn failure(label: &str) -> String {
+    let next = match label {
+        "Exa" => " Comprueba la conexión o configura Tavily.",
+        "Tavily" => " En /web revisa la clave y la cuota de Tavily.",
+        _ => "",
+    };
+    format!("{label} no pudo completar la búsqueda web.{next} Puedes usar «Reintentar búsqueda» o «Cambiar de proveedor».")
+}
+
+impl Aether {
+    fn web_session<T>(&self, f: impl FnOnce(&mut Session) -> T) -> T {
+        let key = self.conversation_key();
+        let mut state = self.web.lock().unwrap();
+        if state.sessions.len() >= 32 && !state.sessions.contains_key(&key) {
+            state.sessions.clear();
+        }
+        f(state.sessions.entry(key).or_default())
+    }
+
+    pub(in crate::aether) fn clear_web(&self) {
+        let key = self.conversation_key();
+        self.web.lock().unwrap().sessions.remove(&key);
+    }
+
+    pub(in crate::aether) fn note_local_document(&self) {
+        if self.web_block().is_none() {
+            self.web_session(|s| {
+                if s.offer.is_some() { s.note("Respondí con documentos locales. ¿Lo busco en internet?"); }
+            });
+        }
+    }
+
+    pub fn web_decision(&self) -> String {
+        self.web_session(|s| s.decisions.back().cloned().unwrap_or_else(|| "Sin consultas web.".into()))
+    }
+
+    pub(in crate::aether) fn begin_web_turn(&self, user: &str, engine: &EngineSnapshot, reason: Option<&str>) -> Scope<'_> {
+        let blocked = self.web_block().or_else(|| reason.map(str::to_owned))
+            .or_else(|| declines_lookup(&fold_ascii(user)).then(|| "Pediste una respuesta sin internet.".to_owned()));
+        let followup = action(user).is_some();
+        let eligible = blocked.is_none() && !followup;
+        let request = eligible.then(|| Request::new(user.to_owned(), engine));
+        self.web_session(|s| {
+            s.note(blocked.as_deref().unwrap_or("Respuesta local: no se solicitó una búsqueda web."));
+            if !followup {
+                s.pending = None;
+                s.offer = request.as_ref().filter(|_| validate_query(user).is_ok())
+                    .map(|r| Input::Search(user.into(), r.choice));
+            }
+        });
+        let mut state = self.web.lock().unwrap();
+        state.turn = request;
+        state.used = false;
+        state.note = None;
+        Scope(&self.web)
+    }
+
+    pub(in crate::aether) fn web_block(&self) -> Option<String> {
+        if crate::offline::enabled() { Some(OFFLINE.into()) }
+        else if self.plan_mode() || self.stop.load(Ordering::SeqCst) { Some(CANCELLED.into()) }
+        else if settings::load().mode == Mode::Local { Some(LOCAL.into()) }
+        else { None }
+    }
+
+    pub(super) fn search_target(&self, request: &Request) -> NativeSearch {
+        if request.choice == Choice::Auto {
+            if let Some(native) = request.provider.as_ref().and_then(|p| p.native_search()) { return native; }
+        }
+        #[cfg(test)]
+        if let Some(mock) = self.test_web_fallback.lock().unwrap().clone() {
+            if request.choice == Choice::Auto || (request.choice == Choice::Exa) == (mock.label == "Exa") { return mock; }
+        }
+        web_research::fallback::configured(request.choice)
+    }
+
+    fn offer_web(&self, input: Input, label: &str, pinned: Option<Request>) -> String {
+        let prompt = format!("¿Buscar en internet con {label}? Se enviará «{}». Elige «Buscar en internet» para autorizarlo.", input.text());
+        let pinned = pinned.map(|mut request| {
+            // Auto may resolve differently later; approval applies only to the displayed provider.
+            match label {
+                "Exa" => request.choice = Choice::Exa,
+                "Tavily" => request.choice = Choice::Tavily,
+                _ => {}
+            }
+            request
+        });
+        self.web_session(|s| { s.offer = Some(input); s.pending = pinned; s.note(ASK); });
+        prompt
+    }
+
+    pub(super) fn public_question(&self, query: String, explicit: bool, engine: &EngineSnapshot) -> String {
+        if let Some(why) = self.web_block() { return why; }
+        let request = Request::new(query, engine);
+        if !explicit && settings::load().mode == Mode::Ask {
+            let label = self.search_target(&request).label;
+            return self.offer_web(Input::Search(request.query.clone(), request.choice), label, Some(request));
+        }
+        self.answer_public(request)
+    }
+
+    pub(super) fn web_action(&self, action: Action, engine: &EngineSnapshot) -> String {
+        if matches!(action, Action::Show) {
+            return self.web_session(|s| {
+                s.note("Último intento: no se repitió la búsqueda.");
+                s.answer.clone().or_else(|| s.error.clone()).unwrap_or_else(|| NO_QUERY.into())
+            });
+        }
+        if let Some(why) = self.web_block() { return why; }
+        if matches!(action, Action::Accept) {
+            // Preserve the model that made the offer, even across a settings change.
+            if let Some(pinned) = self.web_session(|s| s.pending.take()) {
+                return self.answer_public(pinned);
+            }
+        }
+        let (input, last) = self.web_session(|s| (
+            if matches!(action, Action::Accept) { s.offer.clone() } else { s.last.clone() }, s.provider.clone()
+        ));
+        let Some(input) = input else { return NO_QUERY.into(); };
+        let Input::Search(query, choice) = input else {
+            if !matches!(action, Action::Accept | Action::Retry) { return "La lectura de una página no usa un buscador.".into(); }
+            return self.read_page(input.text()).map_or_else(|why| why, |(_, answer)| answer);
+        };
+        let mut request = Request::new(query, engine);
+        request.choice = match action {
+            Action::Exa => Choice::Exa,
+            Action::Tavily => Choice::Tavily,
+            Action::Switch if last == "Exa" && web_research::fallback::tavily_available() => Choice::Tavily,
+            Action::Switch if last == "Exa" && request.provider.as_ref().and_then(|p| p.native_search()).is_some() => Choice::Auto,
+            Action::Switch if last == "Exa" => return "Exa es el único buscador disponible. Configura Tavily en /web.".into(),
+            Action::Switch => Choice::Exa,
+            Action::Unquote => {
+                request.query = request.query.replace(['"', '“', '”', '«', '»'], "");
+                choice
+            }
+            _ => choice,
+        };
+        self.answer_public(request)
+    }
+
+    fn lookup(&self, request: &Request) -> (NativeSearch, Result<NativeAnswer, String>, String) {
+        let mut target = self.search_target(request);
+        let mut notice = String::new();
+        let run = |target: &NativeSearch| {
+            if let Some(why) = self.web_block() { return Err(why); }
+            self.stage(stages::Stage::Web { query: clean(&request.query, 60), provider: target.label.into() });
+            self.search_evidence(&request.query, target)
+        };
+        let mut result = run(&target);
+        if result.as_ref().is_err_and(|e| e == TRANSIENT) && self.web_block().is_none() {
+            let next = match target.label {
+                "Tavily" => Some(Choice::Exa),
+                "Exa" if web_research::fallback::tavily_available() => Some(Choice::Tavily),
+                _ => None,
+            };
+            if let Some(choice) = next.filter(|_| settings::load().mode == Mode::Always) {
+                let first = target.label;
+                target = web_research::fallback::configured(choice);
+                notice = format!("{first} falló temporalmente. Se reintentó con {}.\n\n", target.label);
+                result = run(&target);
+            }
+        }
+        if result.as_ref().is_err_and(|e| e == TRANSIENT) { result = Err(failure(target.label)); }
+        if !matches!(target.label, "Exa" | "Tavily") {
+            if let Some(hint) = result.as_ref().ok().and_then(|a| native_coverage_hint(&request.query, a)) {
+                notice = hint;
+            }
+        }
+        (target, result, notice)
+    }
+
+    fn save_search(&self, request: &Request, label: &str, reply: &Result<String, String>, notice: &str) {
+        let choice = match label { "Exa" => Choice::Exa, "Tavily" => Choice::Tavily, _ => Choice::Auto };
+        self.web_session(|s| {
+            s.remember(Input::Search(request.query.clone(), choice), label, reply);
+            if !notice.is_empty() && reply.is_ok() {
+                s.note(&format!("{label} · {}", notice.trim()));
+            }
+        });
+    }
+
+    pub(super) fn answer_public(&self, request: Request) -> String {
+        if let Some(why) = self.web_block() { return why; }
+        if let Err(why) = validate_query(&request.query) { return why; }
+        let _acting = ActingOn::new(&clean(&request.query, 60));
+        let (target, result, notice) = self.lookup(&request);
+        let label = target.label;
+        let reply = result.and_then(|mut evidence| {
+            if matches!(label, "Exa" | "Tavily") {
+                if let Some(related) = github_supplementary_query(&request.query) {
+                    if let Some(why) = self.web_block() { return Err(why); }
+                    self.stage(stages::Stage::Web { query: related.clone(), provider: label.into() });
+                    if let Ok(more) = self.search_evidence(&related, &target) { evidence = merge_evidence(evidence, more); }
+                }
+                if let Some(why) = self.web_block() { return Err(why); }
+                if let Some(provider) = request.provider.as_deref() {
+                    self.stage(stages::Stage::Results { provider: provider.name().into(), count: evidence.sources.len() });
+                    evidence = synthesize_public_answer(provider, &request.limits, &request.query, evidence, &self.stop)
+                        .map_err(|_| "La búsqueda se completó, pero el modelo seleccionado no pudo redactar la respuesta. No se usó otro modelo ni proveedor.".to_owned())?;
+                }
+            }
+            if let Some(why) = self.web_block() { return Err(why); }
+            render(evidence, label).ok_or_else(|| failure(label))
+        }).map(|answer| format!("{notice}{answer}")).map_err(|why| format!("{notice}{why}"));
+        self.save_search(&request, label, &reply, &notice);
+        reply.unwrap_or_else(|why| why)
+    }
+
+    fn read_page(&self, url: &str) -> Result<(NativeAnswer, String), String> {
+        if let Some(why) = self.web_block() { return Err(why); }
+        web_fetch::validate(url)?;
+        let memory = self.assistant.memory().ok_or("No hay registro de auditoría. No se leyó la página.")?;
+        let id = uuid::Uuid::new_v4().to_string();
+        memory.audit_insert(&crate::persistence::AuditEntry {
+            id: id.clone(), timestamp: crate::collector::now_ms(), action_kind: FETCH.into(),
+            target_session: None, payload: String::new(), approved_by_user: false, execution_status: "pending".into(),
+        }).map_err(|_| "No se pudo registrar la lectura. No se envió nada.")?;
+        let result = web_fetch::fetch(url, &self.stop).and_then(|page| {
+            if let Some(why) = self.web_block() { return Err(why); }
+            let answer = render(page.clone(), "HTTPS").ok_or_else(|| "No hay texto público utilizable.".to_owned())?;
+            Ok((page, answer))
+        });
+        let _ = memory.audit_update_status(&id, if result.is_ok() { "auto_ok" } else { "failed" });
+        let reply = result.as_ref().map(|(_, s)| s.clone()).map_err(|e| e.to_owned());
+        self.web_session(|s| s.remember(Input::Page(url.into()), "HTTPS", &reply));
+        result
+    }
+
+    pub(in crate::aether) fn web_tool(&self, call: &Call, original: Option<&str>) -> ToolOutcome {
+        let refuse = |why: &str| self.refuse(&call.tool, &format!("{}: {why}", call.tool));
+        if let Some(why) = self.web_block() { return refuse(&why); }
+        let page = call.tool == FETCH;
+        let field = if page { "url" } else { "query" };
+        let Some(value) = call.args.as_object().filter(|args| args.len() == 1)
+            .and_then(|args| args.get(field)).and_then(Value::as_str) else { return refuse(INVALID_QUERY); };
+        let mut request = {
+            let mut state = self.web.lock().unwrap();
+            let Some(req) = state.turn.as_ref().filter(|r| !state.used && original.map(str::trim) == Some(r.query.as_str())) else {
+                drop(state);
+                return refuse("se necesita una pregunta pública independiente de este turno");
+            };
+            // A model may decide to use a tool, never compose bytes out of history,
+            // an attachment, a local read, or data returned by a previous tool.
+            let literal = if page { req.query.split_whitespace().any(|word| word == value) }
+                else { req.query == value };
+            if !literal { drop(state); return refuse(INVALID_QUERY); }
+            let req = req.clone();
+            state.used = true;
+            req
+        };
+        let check = if page { web_fetch::validate(value) } else { validate_query(value) };
+        if let Err(why) = check { return refuse(&why); }
+        request.query = value.to_owned();
+        let label = if page { "HTTPS" } else { self.search_target(&request).label };
+        if settings::load().mode == Mode::Ask {
+            let input = if page { Input::Page(request.query.clone()) } else { Input::Search(request.query.clone(), request.choice) };
+            let prompt = self.offer_web(input, label, (!page).then_some(request));
+            self.web.lock().unwrap().note = Some(prompt);
+            return ToolOutcome::Result(json!({"status":"needs_confirmation","provider":label,"query":value}).to_string());
+        }
+        let result = if page {
+            self.read_page(value).map(|(page, _)| (page, label, String::new()))
+        } else {
+            let (target, result, notice) = self.lookup(&request);
+            let reply = result.as_ref().map_err(|e| e.to_owned()).and_then(|evidence|
+                render(evidence.clone(), target.label).ok_or_else(|| failure(target.label)))
+                .map(|answer| format!("{notice}{answer}"));
+            self.save_search(&request, target.label, &reply, &notice);
+            result.map(|answer| (answer, target.label, notice))
+        };
+        match result {
+            Err(why) => {
+                self.web.lock().unwrap().note = Some(why.clone());
+                refuse(&why)
+            }
+            Ok((answer, label, notice)) => {
+                let sources = answer.sources.iter().map(citation_line).collect::<Vec<_>>().join("\n");
+                let footer = if sources.is_empty() { format!("{notice}{label}: sin enlaces verificables.") }
+                    else { format!("{notice}Fuentes de {label} (consulta: {}):\n{sources}", answer.retrieved) };
+                self.web.lock().unwrap().note = Some(footer);
+                let mut evidence = web_evidence(value, label, &answer);
+                if !notice.is_empty() && !matches!(label, "Exa" | "Tavily") {
+                    evidence["coverage"] = json!("limited");
+                }
+                ToolOutcome::Result(evidence.to_string())
+            }
+        }
+    }
+
+    pub(in crate::aether) fn web_used(&self) -> bool { self.web.lock().unwrap().used }
+
+    pub(in crate::aether) fn take_web_note(&self) -> Option<String> {
+        let note = self.web.lock().unwrap().note.take();
+        if note.is_none() && self.web_decision().starts_with("Respondí con documentos locales.") {
+            // The console already projects the decision on the answer.
+            if self.console_events.lock().unwrap().is_none() { return Some(self.web_decision()); }
+        }
+        note
+    }
+}

@@ -275,7 +275,8 @@ impl TerminalClient {
             return self.spawn_resume(program, cwd, title, resume, cols, rows);
         }
         let fields = launch_fields(program, cwd, title, resume, options, cols, rows);
-        if program == protocol::PROGRAM_OPENCODE {
+        if program == protocol::PROGRAM_OPENCODE || options.mission_web.is_some() {
+            // The very same host whose build we checked must consume the web policy.
             return parse(self.inner.request_opencode_launch("spawn_launch", fields).map_err(outdated_host)?);
         }
         if program == protocol::PROGRAM_GENTLE_SHELL {
@@ -683,6 +684,9 @@ fn launch_fields(program: &str, cwd: &str, title: Option<&str>, resume: Option<&
     }
     if options.shared_cargo_target {
         fields["sharedCargoTarget"] = json!(true);
+    }
+    if let Some(config) = &options.mission_web {
+        fields["missionWeb"] = json!(&config.0);
     }
     fields
 }

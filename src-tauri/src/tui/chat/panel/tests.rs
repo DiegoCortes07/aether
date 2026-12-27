@@ -5604,8 +5604,8 @@ fn a_click_chooses_the_message_under_it_and_offers_only_what_it_can_do() {
     let row = |panel: &Panel, words: &str| panel.rendered_rows().iter().position(|l| l.to_string().contains(words)).unwrap_or_else(|| panic!("{words}"));
     for (words, offers) in [
         ("dame la función", vec![Choice::Copy, Choice::Edit]),
-        ("Va bien.", vec![Choice::Copy, Choice::Quote, Choice::Regenerate, Choice::Details]),
-        ("fn f() {}", vec![Choice::Copy, Choice::Quote, Choice::Regenerate, Choice::Code]),
+        ("Va bien.", vec![Choice::WebSearch, Choice::Copy, Choice::Quote, Choice::Regenerate, Choice::Details]),
+        ("fn f() {}", vec![Choice::WebSearch, Choice::WebRetry, Choice::WebSwitch, Choice::Copy, Choice::Quote, Choice::Regenerate, Choice::Code]),
     ] {
         let at = row(&panel, words);
         assert!(panel.pick(at), "{words}");
@@ -5664,7 +5664,10 @@ fn a_chosen_message_shows_its_rail_and_its_actions_in_the_loop_and_its_keys_act_
     let (answer, _) = find(&plain, "Va bien.");
     script.extend(click(answer));
     let chosen = run(&script);
-    find(&chosen, " ⧉ Copiar  ❝ Citar  ↻ Regenerar");
+    let (search, _) = find(&chosen, "◎ Buscar en internet");
+    let mut clicked_search = script.clone();
+    clicked_search.extend(click(search));
+    assert!(shows(&run(&clicked_search), "❯ Buscar en internet: ¿cómo va?"));
     let rail = chosen.backend().buffer().content().iter().filter(|c| c.symbol() == "▎" && c.fg == crate::tui::chat::ink(super::super::LAVENDER)).count();
     assert_eq!(rail, 1, "one row of answer, one cell of rail");
     assert_eq!(reversed(&chosen), 0, "nothing is selected");
@@ -5673,6 +5676,10 @@ fn a_chosen_message_shows_its_rail_and_its_actions_in_the_loop_and_its_keys_act_
     quoted.push_back(alt('c'));
     let quoted = run(&quoted);
     assert!(shows(&quoted, "«Va bien.") && !shows(&quoted, "⧉ Copiar"), "the composer takes over");
+    let mut searched = script.clone();
+    searched.push_back(Event::Key(KeyEvent::new_with_kind(KeyCode::Char('w'), KeyModifiers::ALT, KeyEventKind::Press)));
+    let searched = run(&searched);
+    assert!(shows(&searched, "❯ Buscar en internet: ¿cómo va?"), "an older answer prefills only its own plain question");
     crate::tui::clipboard::set("antes").unwrap();
     let mut copied = script.clone();
     copied.push_back(alt('y'));
@@ -5702,6 +5709,41 @@ fn a_chosen_message_shows_its_rail_and_its_actions_in_the_loop_and_its_keys_act_
     kept.push_back(alt('e'));
     let kept = run(&kept);
     assert!(shows(&kept, "❯ borrador") && shows(&kept, "Vacía el borrador"));
+}
+
+#[test]
+fn web_actions_use_the_question_before_the_selected_answer_not_the_newest_question() {
+    let mut panel = choosable();
+    panel.set_view(120, 40);
+    let row = |panel: &Panel, text: &str| panel.rendered_rows().iter().position(|line| line.to_string().contains(text)).unwrap();
+
+    assert!(panel.pick(row(&panel, "Va bien.")));
+    assert_eq!(panel.picked_web_question(), Some(("¿cómo va?".to_owned(), false)));
+    assert!(panel.picked().unwrap().offers().contains(&crate::tui::answer_actions::Choice::WebSearch));
+    assert!(!panel.picked().unwrap().offers().contains(&crate::tui::answer_actions::Choice::WebRetry));
+
+    panel.unpick();
+    assert!(panel.pick(row(&panel, "Toma:")));
+    assert_eq!(panel.picked_web_question(), Some(("dame la función".to_owned(), true)));
+    let offers = panel.picked().unwrap().offers();
+    assert!(offers.contains(&crate::tui::answer_actions::Choice::WebRetry));
+    assert!(offers.contains(&crate::tui::answer_actions::Choice::WebSwitch));
+}
+
+#[test]
+fn web_action_question_is_plain_text_without_voice_or_image_context() {
+    let spoken = format!("{}¿qué se sabe?", super::VOICE_MARK);
+    let mut panel = fixture(vec![turn("user", &spoken), turn("aether", "Respuesta")], false).2;
+    panel.set_view(120, 40);
+    let row = panel.rendered_rows().iter().position(|line| line.to_string().contains("Respuesta")).unwrap();
+    assert!(panel.pick(row));
+    assert_eq!(panel.picked_web_question(), Some(("¿qué se sabe?".to_owned(), true)));
+
+    let mut panel = fixture(vec![turn("user", "¿qué es esto? [Imagen #1]"), turn("aether", "Respuesta")], false).2;
+    panel.set_view(120, 40);
+    let row = panel.rendered_rows().iter().position(|line| line.to_string().contains("Respuesta")).unwrap();
+    assert!(panel.pick(row));
+    assert_eq!(panel.picked_web_question(), None);
 }
 
 #[test]

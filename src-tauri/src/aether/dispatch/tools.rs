@@ -67,6 +67,8 @@ pub(crate) struct MissionRequest {
     pub motive: Option<Motive>,
     /// Temporary image copies created by AETHER (`shared_images`) for this mission, listed on the card.
     pub shared_images: Vec<crate::aether::shared_images::Shared>,
+    /// Saved web mode resolved against the trusted original user turn, never model-authored task text.
+    pub web_policy: crate::aether::mission_web::Policy,
 }
 
 /// What a mission with a handoff is asked (the handoff's objective) and why (its context).
@@ -145,6 +147,7 @@ impl MissionRequest {
         let mut lines = vec![if folder { format!("Lanzar {label} directamente en la carpeta") } else { format!("Crear un worktree aislado y lanzar {label}") }];
         lines.extend(launch::card_lines(&self.launch, &label, &self.reason, self.recommended.as_ref(), self.in_words));
         lines.push(format!("Carpeta: {path}"));
+        lines.push(self.web_policy.notice(&self.program).to_owned());
         if folder {
             lines.push(FOLDER_NOTICE.to_owned());
         } else {
@@ -215,7 +218,10 @@ pub(in crate::aether) fn task_without_closing_instruction(task: &str) -> &str {
     use crate::aether::edit::handoff::{FINISH_LINE, SHORT_FINISH_LINE, TASK_DONE_INSTRUCTION};
     let body = [FINISH_LINE, SHORT_FINISH_LINE, TASK_DONE_INSTRUCTION].into_iter()
         .find_map(|instruction| task.strip_suffix(instruction)).map_or(task, str::trim_end);
-    body.strip_suffix(crate::aether::edit::handoff::WEB_RESEARCH_GUIDANCE).map_or(body, str::trim_end)
+    use crate::aether::mission_web::Policy;
+    [crate::aether::edit::handoff::WEB_RESEARCH_GUIDANCE, Policy::No.notice(""), Policy::Ask.notice(""),
+        Policy::Yes.notice("codex"), Policy::Yes.notice("claude"), Policy::Yes.notice("")]
+        .into_iter().find_map(|notice| body.strip_suffix(notice)).map_or(body, str::trim_end)
 }
 
 /// `task` followed by AETHER's closing line, when there is a task and the two fit in what a terminal is sent at once.
@@ -823,7 +829,7 @@ impl Aether {
             (false, false) => with_finish(task),
             (false, true) => crate::aether::edit::handoff::with_task_done_instruction(task),
         };
-        let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note, recommended, in_words: !choosing, motive: None, shared_images: Vec::new() };
+        let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note, recommended, in_words: !choosing, motive: None, shared_images: Vec::new(), web_policy: crate::aether::mission_web::Policy::No };
         Ok(PlannedMission { request, brief, danger, explicit })
     }
 
@@ -834,6 +840,12 @@ impl Aether {
         let PlannedMission { mut request, brief, danger, explicit } = match self.prepare_mission(call, authorization, user_request) {
             Ok(plan) => plan, Err(outcome) => return outcome,
         };
+        let typed_task = call.text("task");
+        let trusted = original.or(user_request).or_else(||
+            (authorization == crate::aether::LaunchAuthorization::Typed).then_some(typed_task.as_str()));
+        request.web_policy = crate::aether::mission_web::current(
+            trusted.unwrap_or_default(), brief.as_ref().map_or("", |b| b.constraints.as_str()),
+        ).effective(self.plan_mode());
         let images = if explicit {
             Vec::new()
         } else {
@@ -863,6 +875,16 @@ impl Aether {
             };
             request.shared_images = shared;
         }
+        if self.cloud_git_only(&request.plan.repo) {
+            request.web_policy = crate::aether::mission_web::Policy::No;
+        }
+        let Some(task) = request.web_policy.instruction(&request.task, &request.program) else {
+            if !request.shared_images.is_empty() {
+                crate::aether::shared_images::release(&crate::aether::shared_images::base(), &crate::aether::shared_images::mission_key(&request.id));
+            }
+            return self.refuse(TOOL, "La tarea con la política web supera el límite. Acórtala o usa un handoff.");
+        };
+        request.task = task;
         // The mission's own repo decides: a project may be stricter than the global autonomy, never looser than its master switch.
         let settings_allow = self.assistant.memory().is_some_and(|m| {
             let s = m.effective_autonomy_for(Some(&request.plan.repo.to_string_lossy())); s.auto_spawn && s.auto_message
@@ -919,10 +941,29 @@ impl Aether {
     fn spawn_mission_terminal_noted(&self, m: &MissionRequest) -> Result<(String, bool), String> {
         m.check_cloud_draft(&m.plan.repo)?;
         m.check_cloud_draft(&m.plan.path)?;
+        use crate::aether::mission_web::{Broker, LaunchConfig, Policy};
+        use crate::terminal::protocol::{PROGRAM_CLAUDE, PROGRAM_CODEX, PROGRAM_OPENCODE};
+        let policy = m.web_policy.effective(self.plan_mode());
+        if policy != m.web_policy && m.web_policy == Policy::Yes {
+            return Err("La política web cambió. Vuelve a preparar la misión antes de iniciarla.".into());
+        }
+        let mut launch = m.launch.clone();
+        let mut broker = None;
+        launch.mission_web = match (policy, m.program.as_str()) {
+            (Policy::Yes, PROGRAM_CLAUDE | PROGRAM_OPENCODE) => {
+                let endpoint = Broker::start(self.me.get().cloned().unwrap_or_default())?;
+                let config = endpoint.launch_config();
+                broker = Some(endpoint);
+                Some(config)
+            }
+            (Policy::Yes, PROGRAM_CODEX) => Some(LaunchConfig::Native),
+            (_, PROGRAM_CLAUDE | PROGRAM_CODEX | PROGRAM_OPENCODE) => Some(LaunchConfig::Blocked),
+            _ => None,
+        }.map(crate::terminal::protocol::MissionWeb);
         let raw = RawProposal {
             title: "Iniciar un agente en una misión".into(), target_session: m.plan.path.to_string_lossy().into_owned(),
             action: "term_spawn".into(), payload: m.program.clone(), explanation: format!("Misión {} aprobada por el usuario", m.id),
-            launch: LaunchOptions { shared_cargo_target: !m.plan.is_folder(), ..m.launch.clone() },
+            launch: LaunchOptions { shared_cargo_target: !m.plan.is_folder(), ..launch },
         };
         // Always through the gate's own question, answered by the yes the user already gave to the whole mission:
         // the spawn is validated, audited as approved and run exactly like any other `term_spawn`.
@@ -940,6 +981,11 @@ impl Aether {
             self.assistant.terminals().expect("fake host").spawn(&m.program, &raw.target_session, &m.label)
                 .map_err(|e| e.message).map(|hosted| (hosted, false))
         } else { spawn() };
+        if spawned.is_ok() {
+            if let Some(broker) = broker {
+                self.mission_web_brokers.lock().unwrap().insert(m.id.clone(), broker);
+            }
+        }
         spawned
     }
 
@@ -990,6 +1036,7 @@ impl Aether {
         // held back (a trust prompt in the new folder); silence only counts once the task was actually typed.
         self.spawn_mission_watch(m.clone(), launch, started_ms);
         let cargo = if degraded { format!("\n- **Aviso:** {}", launch::WITHOUT_SHARED_CARGO) } else { String::new() };
+        let web_notice = format!("\n- {}", m.web_policy.effective(self.plan_mode()).notice(&m.program));
         // No task: the agent stays idle for the user to write to; there is nothing to deliver and no delivery row.
         let folder = m.plan.is_folder();
         // One sentence for what was done and a line for each fact: a paragraph with paths in it is not read.
@@ -1000,12 +1047,12 @@ impl Aether {
             format!("Creé el worktree «{}» y lancé {}{}.\n\n- **Carpeta:** `{path}`\n- **Rama:** `{}`; tu árbol y tus terminales no se tocan.", m.plan.slug, m.label, launch::describe(&m.launch), m.plan.branch)
         };
         let Some(delivery) = delivery else {
-            return Ok(format!("{placed}\n- **Tarea:** {}. No le escribí nada.{cargo}", crate::aether::NO_TASK));
+            return Ok(format!("{placed}\n- **Tarea:** {}. No le escribí nada.{cargo}{web_notice}", crate::aether::NO_TASK));
         };
         self.deliver_first(hosted, m.task.clone(), false, None, Some(delivery));
         // What was asked for is not what runs: the session's own word comes later, from the watch.
         let check = if m.launch.is_empty() { "que la sesión responda" } else { "que la sesión responda y en qué modelo corre de verdad" };
-        Ok(format!("{placed}\n- **Por comprobar:** {check}. La tarea queda pendiente hasta entonces; te aviso.{cargo}"))
+        Ok(format!("{placed}\n- **Por comprobar:** {check}. La tarea queda pendiente hasta entonces; te aviso.{cargo}{web_notice}"))
     }
 
     /// Polls the mission's terminal on its own thread until the mission settles, then says the diff. Only "parar
@@ -1065,6 +1112,9 @@ impl Aether {
                 Aether::emit_background_notice(&engine, &sink, conversation.as_deref(), text);
             };
             let settle_as = |why: String, failed: bool, verdict: Option<&watch::Settled>| {
+                if let Some(aether) = engine.upgrade() {
+                    aether.mission_web_brokers.lock().unwrap().remove(&m.id);
+                }
                 // Keep the stop lock through the status update so a concurrent approved kill either owns
                 // this report or sees the already-settled mission. Always take it before the missions lock.
                 let mut stops = user_stops.lock().unwrap();
