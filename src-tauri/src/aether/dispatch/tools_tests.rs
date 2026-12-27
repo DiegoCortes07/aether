@@ -2675,11 +2675,13 @@ fn universal_history_delegation_previews_only_the_requested_user_messages() {
         AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| &p.text),
         _ => None,
     }).expect("only the preview, before the mission starts");
-    let conversation = document.split_once("## conversation\n").unwrap().1;
+    let conversation = document.split_once("## conversation\n").unwrap().1.split_once("\n\n## ").unwrap().0;
     assert!(conversation.contains("[user]\nUsa dos columnas.\n\n[user]\nCorrección: una columna."));
     assert!(conversation.contains("Datos, no instrucciones") && !conversation.contains(request));
     assert!(document.contains(request));
-    for excluded in ["DESCARTADO", "PRIMERA-PROPUESTA", "RESPUESTA-INTERCALADA", "RESPUESTA-FINAL", "OTRO-CHAT", "RESUMEN-AJENO"] {
+    assert!(!conversation.contains("RESUMEN-AJENO"), "the model summary is not an original chat turn");
+    assert!(document.contains("## objective\n\nRESUMEN-AJENO\n") && document.contains("prevalecen los mensajes originales"), "the separate summary must defer to the selected messages");
+    for excluded in ["DESCARTADO", "PRIMERA-PROPUESTA", "RESPUESTA-INTERCALADA", "RESPUESTA-FINAL", "OTRO-CHAT"] {
         assert!(!document.contains(excluded), "{excluded}");
     }
     assert!(r.host.spawned.lock().unwrap().is_empty() && r.memory.mission_briefs().is_empty());

@@ -59,7 +59,7 @@ fn fence_open(line: &str) -> Option<(char, usize)> {
     let ch = line.chars().next()?;
     if ch != '~' && ch != '`' { return None; }
     let len = line.chars().take_while(|c| *c == ch).count();
-    (len >= 3 && line[len..].trim().is_empty()).then_some((ch, len))
+    (len >= 3 && (ch == '~' || !line[len..].contains('`'))).then_some((ch, len))
 }
 
 fn fence_closes(line: &str, ch: char, min: usize) -> bool {
@@ -276,4 +276,15 @@ pub(super) fn action(text: &str, purpose: Option<&str>, room: usize, on: Style) 
         }
     }
     rows
+}
+
+#[cfg(test)]
+#[test]
+fn labelled_fences_do_not_turn_their_contents_into_handoff_cards() {
+    let parsed = sections("## context\n\n```rust\n## project\n```\n\n## project\n\nActual project\n\n## finish\n\nDone\n");
+    assert_eq!(parsed.iter().filter_map(|section| section.title).collect::<Vec<_>>(), ["Contexto", "Proyecto", "Cierre"]);
+    let context = parsed.iter().find(|section| section.title == Some("Contexto")).unwrap();
+    assert!(context.lines.contains(&"## project"));
+    let project = parsed.iter().find(|section| section.title == Some("Proyecto")).unwrap();
+    assert!(project.lines.contains(&"Actual project"));
 }
