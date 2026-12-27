@@ -312,3 +312,80 @@ fn stop_and_wake_releases_an_idle_bridge_without_waiting_out_poll() {
     assert!(started.elapsed() < Duration::from_millis(100), "bridge teardown took {:?}", started.elapsed());
     assert_eq!(engine.calls(), 0, "wake must never invoke the host");
 }
+
+#[test]
+fn exchange_batch_runs_read_only_calls_in_parallel_and_serializes_acting_calls() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct ConcurrentHost {
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+        delay: Duration,
+    }
+    impl ToolHost for ConcurrentHost {
+        fn tools(&self) -> Vec<Value> { vec![] }
+        fn call(&self, name: &str, args: Value) -> (String, bool) {
+            let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            (format!("{name}:{args}"), false)
+        }
+    }
+
+    let (label, token) = (new_label(), new_token());
+    let host = Arc::new(ConcurrentHost {
+        in_flight: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        delay: Duration::from_millis(80),
+    });
+    let dynamic: Arc<dyn ToolHost + Send + Sync> = host.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = serve(&label, &token, dynamic, stop.clone()).expect("bind");
+
+    let mut client = Client::connect(&label, &token, TIMEOUT).expect("auth");
+    let ro_groups = client.exchange_batch(&[
+        request(1, "tools/call", json!({"name": "read_file", "arguments": {"n": 1}})),
+        request(2, "tools/call", json!({"name": "read_file", "arguments": {"n": 2}})),
+    ]).unwrap();
+    assert_eq!(ro_groups.len(), 2);
+    let r1 = parse(&ro_groups[0]);
+    let r2 = parse(&ro_groups[1]);
+    assert_eq!((&r1[0]["id"], &r2[0]["id"]), (&json!(1), &json!(2)));
+    assert_eq!(r1[0]["result"]["content"][0]["text"], "read_file:{\"n\":1}");
+    assert_eq!(r2[0]["result"]["content"][0]["text"], "read_file:{\"n\":2}");
+    assert!(host.peak.load(Ordering::SeqCst) >= 2, "read-only batch should run concurrently");
+
+    host.peak.store(0, Ordering::SeqCst);
+    let act_groups = client.exchange_batch(&[
+        request(3, "tools/call", json!({"name": "dispatch_mission", "arguments": {"n": 1}})),
+        request(4, "tools/call", json!({"name": "dispatch_mission", "arguments": {"n": 2}})),
+    ]).unwrap();
+    assert_eq!(act_groups.len(), 2);
+    assert_eq!(parse(&act_groups[0])[0]["id"], 3);
+    assert_eq!(parse(&act_groups[1])[0]["id"], 4);
+    assert_eq!(host.peak.load(Ordering::SeqCst), 1, "acting calls must remain strictly serialized");
+
+    drop(client);
+    stop.store(true, Ordering::SeqCst);
+    wake(&label);
+    thread.join().unwrap();
+}
+
+#[test]
+fn relay_channel_coalesces_queued_read_only_calls_and_preserves_order() {
+    let engine = Engine::start();
+    let (tx, rx) = mpsc::sync_channel(8);
+    tx.send(Ok(Some(request(1, "tools/call", json!({"name": "read_file", "arguments": {"n": 1}}))))).unwrap();
+    tx.send(Ok(Some(request(2, "tools/call", json!({"name": "read_file", "arguments": {"n": 2}}))))).unwrap();
+    tx.send(Ok(Some(request(3, "ping", json!({}))))).unwrap();
+    tx.send(Ok(None)).unwrap();
+    drop(tx);
+
+    let mut output = Vec::new();
+    let code = relay_channel(rx, &mut output, || engine.client());
+    assert_eq!(code, 0);
+    let text = String::from_utf8(output).unwrap();
+    let out: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(out.iter().map(|m| m["id"].clone()).collect::<Vec<_>>(), vec![json!(1), json!(2), json!(3)]);
+}

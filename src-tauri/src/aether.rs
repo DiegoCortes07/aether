@@ -1396,7 +1396,7 @@ Tools:
 
 /// The tools the model may call in plan mode (aether-tui-terminal-manager S14): the ones that only read. Every other
 /// name, a tool added later included, is refused while plan mode is on.
-const READ_ONLY_TOOLS: [&str; 45] = [
+pub(crate) const READ_ONLY_TOOLS: [&str; 45] = [
     "session_list", "session_read", "source_coverage", "list_dir", "read_file", "search", "terminal_tail", "memory", "audit",
     "project_card", "list_projects", "scan_projects", "agent_status", "last_failure", "agent_tree", "verification_status",
     "conversation_recall", chat_history::TOOL, "memory_status", "memory_projects", "memory_search", "memory_context", "memory_observation", "terminal_agents", mission_question::READ,

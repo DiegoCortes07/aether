@@ -1370,3 +1370,87 @@ fn anthropic_multiturn_cache_control_marks_only_last_tool_system_and_latest_user
     assert!(body["messages"][2]["content"][0].get("cache_control").is_none(), "earlier tool_result must not accumulate breakpoints");
     assert_eq!(body["messages"][4]["content"][0]["cache_control"], json!({"type": "ephemeral"}));
 }
+
+#[test]
+fn native_api_caches_tool_list_until_list_changed_and_batches_read_only_calls() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingHost {
+        list_calls: AtomicUsize,
+        plan_mode: AtomicBool,
+        changed: AtomicBool,
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+    }
+    impl ToolHost for CountingHost {
+        fn tools(&self) -> Vec<Value> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            let mut list = vec![json!({"name": "read_file", "description": "Read", "inputSchema": schema()})];
+            if !self.plan_mode.load(Ordering::SeqCst) {
+                list.push(json!({"name": "dispatch_mission", "description": "Act", "inputSchema": schema()}));
+            }
+            list
+        }
+        fn call(&self, name: &str, args: Value) -> (String, bool) {
+            let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(70));
+            if args.get("flip").and_then(Value::as_bool) == Some(true) {
+                self.plan_mode.store(true, Ordering::SeqCst);
+                self.changed.store(true, Ordering::SeqCst);
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            (format!("{name}:{args}"), false)
+        }
+        fn take_list_changed(&self) -> bool { self.changed.swap(false, Ordering::SeqCst) }
+    }
+
+    let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
+    let host = Arc::new(CountingHost {
+        list_calls: AtomicUsize::new(0),
+        plan_mode: AtomicBool::new(false),
+        changed: AtomicBool::new(false),
+        in_flight: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+    });
+    let dynamic: Arc<dyn ToolHost + Send + Sync> = host.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = mcp_bridge::serve(&label, &token, dynamic, stop.clone()).expect("bind");
+
+    let wire = Wire::OpenAi;
+    let step1 = chunk(json!({"tool_calls":[
+        {"index":0,"id":"r1","type":"function","function":{"name":"read_file","arguments":"{\"msg\":\"a\"}"}},
+        {"index":1,"id":"r2","type":"function","function":{"name":"read_file","arguments":"{\"msg\":\"b\"}"}}
+    ]}), Value::Null) + &chunk(json!({}), json!("tool_calls")) + "data: [DONE]\r\n\r\n";
+    let step2 = calls(wire, "", "r3", "read_file", &[r#"{"msg":"c","flip":true}"#], 10, 2);
+    let step3 = says(wire, "Listo.", 10, 2);
+    let mock = Mock::new(wire, vec![ok(step1), ok(step2), ok(step3)]);
+
+    let cancel = AtomicBool::new(false);
+    let config = mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), &label, &token);
+    let req = NativeRequest {
+        on_step: &|_| {},
+        system: "SYSTEM",
+        prompt: "PROMPT",
+        mcp_config: config,
+        max_turns: 6,
+        idle: Duration::from_secs(20).into(),
+        model: None,
+        effort: None,
+        images: &[],
+    };
+    let answer = runner(wire, &mock.url, None).run_native(&req, &cancel, &|_| {}).unwrap();
+    assert_eq!(answer.text, "Listo.");
+    assert!(host.peak.load(Ordering::SeqCst) >= 2, "contiguous read-only calls should execute concurrently");
+    assert_eq!(host.list_calls.load(Ordering::SeqCst), 2, "tools/list must run only on step 1 and after list_changed");
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(requests[1]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(requests[2]["tools"].as_array().unwrap().len(), 1);
+
+    stop.store(true, Ordering::SeqCst);
+    mcp_bridge::wake(&label);
+    thread.join().unwrap();
+}

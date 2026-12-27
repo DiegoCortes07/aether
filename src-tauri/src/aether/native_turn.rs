@@ -503,6 +503,20 @@ impl TurnTools {
         }
         tools
     }
+
+    /// Names of the active catalog without materializing every JSON schema (used for `context::active_tools`).
+    fn catalog_names(plan: bool, extra: &str, window: Option<&super::computer::Access>, desktop: &[Value]) -> Vec<String> {
+        let mut names = native_tools::names_for(plan, extra);
+        let split = native_tools::base_tools(plan).len().min(names.len());
+        names.splice(split..split, [OFFER_OPTIONS.to_owned(), SUGGEST_REPLIES.to_owned(), PROPOSE_TASKS.to_owned()]);
+        if !plan {
+            if let Some(access) = window {
+                names.extend(super::computer::tools(access).into_iter().filter_map(|t| t["name"].as_str().map(str::to_owned)));
+            }
+            names.extend(desktop.iter().filter_map(|t| t["name"].as_str().map(str::to_owned)));
+        }
+        names
+    }
 }
 
 impl mcp_rpc::ToolHost for TurnTools {
@@ -656,9 +670,11 @@ impl TurnTools {
             if stopped() { return (STOPPED_RESULT.to_owned(), true); }
         }
         // Rows the tool writes read `mcp`; the scope ends with this call, on this (bridge) thread only.
+        // Do not hold `self.sources` across tool execution so parallel read-only calls never serialize on it.
         let _transport = crate::persistence::transport_scope("mcp");
-        let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
-        let outcome = self.aether.dispatch_call_with_origin(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut sources), self.original.as_deref());
+        let mut call_sources = response::Sources::default();
+        let outcome = self.aether.dispatch_call_with_origin(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut call_sources), self.original.as_deref());
+        self.sources.lock().unwrap_or_else(|e| e.into_inner()).absorb(call_sources);
         if self.delegation_only.is_none() { self.aether.track_launch(&call, &outcome, super::unlaunched::Origin::Turn); }
         match outcome {
             ToolOutcome::Result(text) => {
@@ -1468,10 +1484,11 @@ impl Aether {
             let window = if matches!(gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) { None }
                 else { self.computer_access(native.id, &native.model) };
             let read_only = gate.is_read_only_only() || self.plan.load(Ordering::SeqCst);
-            let catalog = TurnTools::catalog(read_only, &catalogs, window.as_ref(), self.pilot_tools());
+            let pilot = self.pilot_tools();
+            let catalog = TurnTools::catalog_names(read_only, &catalogs, window.as_ref(), &pilot);
             let has_image_guide = !image_guide.is_empty();
             let active = context::active_tools(
-                catalog.iter().filter_map(|t| t["name"].as_str()).filter(|&n| has_image_guide || n != super::image_reading::TOOL),
+                catalog.iter().map(String::as_str).filter(|&n| has_image_guide || n != super::image_reading::TOOL),
                 &gate,
             );
             let header = context::turn_header(native.id, &native.model, limit, IDLE_TIMEOUT, max_turns as usize, 1);
