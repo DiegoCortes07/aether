@@ -2148,7 +2148,7 @@ fn a_recommendation_names_its_task_and_every_model_and_effort_the_user_may_choos
             }
         }
     }
-    assert_eq!(ui["modelEfforts"]["claude-sonnet-5-5"], serde_json::json!(crate::assistant::models::efforts_for("claude", "claude-sonnet-5-5")));
+    assert_eq!(ui["modelEfforts"]["claude-sonnet-5-5"], serde_json::json!(["low", "medium", "high", "xhigh", "max", "ultracode"]));
     assert_eq!(ui["orchestrator"], serde_json::Value::Null, "only Gentle Shell has an orchestrator");
     assert!(ui["note"].as_str().unwrap().contains("no lanza nada"), "it stays a suggestion: {ui}");
     assert!(r.host.spawned.lock().unwrap().is_empty() && r.host.launches.lock().unwrap().is_empty(), "recommending starts nothing");
@@ -3917,6 +3917,35 @@ fn a_codex_mission_launches_with_the_effort_chosen_in_the_launch_choice() {
     assert_eq!((chosen.model.as_str(), chosen.effort.as_deref(), chosen.profile.as_deref()), ("gpt-6.2-astra", Some("high"), None));
     assert!(card_text(&r).contains("Codex con modelo gpt-6.2-astra, esfuerzo high"), "{}", card_text(&r));
     r.aether.stop_all();
+}
+
+/// 2026-12-26: «no hay manera para inicializar un agente con /ultracode, por lo que lo quiero dentro de la seleccion de
+/// agentes al despachar misiones».
+#[test]
+fn a_claude_mission_is_offered_ultracode_beside_the_models_that_take_it() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "task": PARSER_TASK, "slug": "parser"}))]);
+    assert_eq!(r.aether.say(PARSER_TASK).unwrap().reply, "Elige el modelo y el esfuerzo del agente para lanzarlo.");
+    let view = r.aether.launch_selection().unwrap();
+    let efforts = |model: &str| &view.efforts[view.models.iter().position(|m| m == model).expect("the model is listed")];
+    assert_eq!(efforts("claude-opus-5-6").last().map(String::as_str), Some("ultracode"));
+    assert!(!efforts("claude-opus-4-6").iter().any(|e| e == "ultracode"), "it has no xhigh");
+    assert_eq!(r.aether.choose_launch(&view.id, "claude-opus-4-6", Some("ultracode"), Some("")).unwrap_err(), "El catálogo no confirma que ese modelo admita el esfuerzo solicitado.");
+    let chosen = r.aether.choose_launch(&view.id, "claude-opus-5-6", Some("ultracode"), Some("")).unwrap();
+    assert_eq!((chosen.model.as_str(), chosen.effort.as_deref()), ("claude-opus-5-6", Some("ultracode")));
+    assert!(card_text(&r).contains("Claude Code con modelo claude-opus-5-6, esfuerzo ultracode"), "{}", card_text(&r));
+    r.aether.stop_all();
+}
+
+#[test]
+fn ultracode_named_in_the_request_reaches_the_host_as_the_effort_of_the_launch() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("seed".into(), r.repo()));
+    let q = ask(&r, "start_agent", folder_args(&r, serde_json::json!({"program": "claude", "model": "opus", "effort": "ultracode"})));
+    assert!(q.contains("claude con modelo claude-opus-5-6, esfuerzo ultracode"), "{q}");
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert_eq!(*r.host.launches.lock().unwrap(), vec![format!("claude {} Some(\"claude-opus-5-6\")/Some(\"ultracode\")/None", r.repo())]);
 }
 
 #[test]

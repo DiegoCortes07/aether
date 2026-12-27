@@ -124,7 +124,7 @@ pub(crate) fn selection(program: &str) -> (Option<Vec<Choice>>, Option<String>) 
     let Some(engine) = launch::engine_for(program) else { return (None, None) };
     let (rows, note) = models::selection(engine);
     let choices = rows.iter().filter(|m| m.name != "default").map(|m| {
-        let levels = models::efforts_for(engine, m.name);
+        let levels = launch::efforts_for(engine, m.name);
         Choice { id: m.name.into(), efforts: Some(levels) }
     }).collect();
     (Some(choices), Some(note))

@@ -46,7 +46,7 @@ fn launch(program: &str) -> Vec<(&'static str, Value)> {
     vec![
         ("program", text(program)),
         ("model", text("Model of that program, e.g. opus, gpt-6-astra or gemini-4-hydrogen-high; omit it for the default one")),
-        ("effort", text("Reasoning effort the model accepts; agy takes none")),
+        ("effort", text("Reasoning effort the model accepts, or ultracode for claude; agy takes none")),
         ("profile", text("Saved profile; Gentle Shell only")),
     ]
 }

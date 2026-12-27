@@ -1193,7 +1193,7 @@ fn catalog_view(program: &str, preferred: Option<&str>, recommended: Option<&str
 
 /// The names of the rows of the open step, without the cursor and the marks.
 fn row_names(p: &Picker) -> Vec<String> {
-    launch_rows(p).iter().map(|r| r.trim_start_matches(CURSOR).trim().split("  ★").next().unwrap_or_default().split(" (").next().unwrap_or_default().split(" · el del ").next().unwrap_or_default().to_owned()).collect()
+    launch_rows(p).iter().map(|r| r.trim_start_matches(CURSOR).trim().split("  ★").next().unwrap_or_default().split(" (").next().unwrap_or_default().split(" · el del ").next().unwrap_or_default().split(" · xhigh + ").next().unwrap_or_default().to_owned()).collect()
 }
 
 fn family_of(program: &str, model: &str) -> Option<&'static str> {
@@ -2065,6 +2065,32 @@ fn a_claude_or_codex_launch_choice_chooses_the_effort_after_the_model() {
         assert!(p.pick(levels.iter().position(|l| l == level).unwrap()));
         assert_eq!(p.launch_enter(), Some(Launch { model: model.into(), rest: Some((level.into(), String::new())), program: None }), "{program}");
     }
+}
+
+#[test]
+fn a_claude_launch_choice_offers_ultracode_under_the_levels_only_where_the_model_takes_it() {
+    let view = effort_view("claude", None);
+    let step = |model: &str| {
+        let mut p = Picker::for_launch(view.clone());
+        assert!(p.pick(view.models.iter().position(|m| m == model).expect("the model is listed")));
+        assert_eq!(p.launch_enter(), None);
+        p
+    };
+    let mut p = step("claude-opus-5-6");
+    assert_eq!(row_names(&p), ["low", "medium", "high", "xhigh", "max", "ultracode", "por defecto"]);
+    // It says what it is in words, and the level before it still fills the whole meter.
+    assert!(by_id(&p, 5).contains("ultracode · xhigh + workflows; gasta más"), "{}", by_id(&p, 5));
+    let meters = |p: &Picker| p.models.as_ref().unwrap().rows[..5].iter().map(|row| row.cells.clone()).collect::<Vec<_>>();
+    let five = Picker::for_efforts("claude", "Esfuerzo".to_owned(), &CLAUDE, None, None).unwrap();
+    assert_eq!(meters(&p), meters(&five));
+    assert!(p.pick(5));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-6".into(), rest: Some(("ultracode".into(), String::new())), program: None }));
+    assert!(!row_names(&step("claude-opus-4-6")).iter().any(|row| row == "ultracode"), "Opus 4.6 has no xhigh");
+    // Asked for in the chat, it is where the cursor starts.
+    let mut p = Picker::for_launch(effort_view("claude", Some("ultracode")));
+    assert!(p.pick(view.models.iter().position(|m| m == "claude-opus-5-6").unwrap()));
+    assert_eq!(p.launch_enter(), None);
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-6".into(), rest: Some(("ultracode".into(), String::new())), program: None }));
 }
 
 #[test]

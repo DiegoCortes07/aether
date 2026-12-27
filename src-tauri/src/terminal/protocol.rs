@@ -1635,6 +1635,10 @@ mod tests {
         let r = resolve_program_launch("agy", None, &opts(Some("gemini-4-hydrogen-high"), None), &env).unwrap();
         assert_eq!(r.argv, vec![OsString::from(fake.dir.join(shim("agy"))), "--model".into(), "gemini-4-hydrogen-high".into()]);
 
+        // Claude Code takes ultracode on the same flag.
+        let r = resolve_program_launch("claude", None, &opts(Some("claude-opus-5-6"), Some("ultracode")), &env).unwrap();
+        assert!(r.argv.ends_with(&["--model", "claude-opus-5-6", "--effort", "ultracode"].map(OsString::from)), "{:?}", r.argv);
+
         // Only an effort is as valid as only a model.
         let r = resolve_program_launch("claude", None, &opts(None, Some("low")), &env).unwrap();
         assert_eq!(r.argv, vec![OsString::from(fake.dir.join(shim("claude"))), "--session-id".into(), r.linked_session_id.as_ref().unwrap().into(), "--effort".into(), "low".into()]);

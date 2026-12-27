@@ -49,6 +49,27 @@ fn discovered_efforts_beyond_a_fixed_list_are_launchable_for_each_program() {
 }
 
 #[test]
+fn ultracode_is_an_effort_of_a_claude_code_launch_and_of_nothing_else() {
+    use crate::assistant::models;
+    let o = ok("claude", "opus", "Ultracode", "");
+    assert_eq!((o.model.as_deref(), o.effort.as_deref()), (Some("claude-opus-5-6"), Some("ultracode")));
+    assert_eq!(ok("claude", "", "ultracode", "").effort.as_deref(), Some("ultracode"), "Claude Code's own default model");
+    assert_eq!(launch::efforts_for("claude", "claude-opus-5-6"), ["low", "medium", "high", "xhigh", "max", "ultracode"]);
+    // A model without xhigh cannot run it, and the refusal does not offer it.
+    let m = refused("claude", "claude-opus-4-6", "ultracode", "");
+    assert!(m.ends_with("Esfuerzos válidos: low, medium, high, max."), "{m}");
+    // No other program has it.
+    assert_eq!(launch::efforts_for("openai", "gpt-6.2-astra"), models::efforts_for("openai", "gpt-6.2-astra"));
+    for (program, model) in [("codex", "gpt-6.2-astra"), ("agy", "gemini-4-neon-high"), ("opencode", "anthropic/claude-opus-5-5"), ("gentle-shell", "claude-bridge/claude-opus-5-6")] {
+        refused(program, model, "ultracode", "");
+    }
+    // The chat's own engines send their effort to the provider, which knows no such level.
+    for engine in ["claude", "anthropic-api"] {
+        for model in models::names(engine) { assert_eq!(models::find_effort(engine, model, "ultracode"), None, "{engine} {model}"); }
+    }
+}
+
+#[test]
 fn a_choice_the_program_cannot_take_is_refused_naming_the_valid_ones() {
     let m = refused("claude", "zzz-model", "", "");
     assert!(m.contains("zzz-model") && m.contains("claude-opus-5-5") && m.contains("claude-sonnet-5-5"), "{m}");

@@ -45,6 +45,7 @@ use super::commands::choices::Choice;
 use super::keys::Dir;
 use super::select::{self, Brand, Columns, Item};
 use super::theme;
+use crate::assistant::actions::launch::ULTRACODE;
 use crate::assistant::engine::{capabilities, EngineCapability};
 use crate::assistant::{discovery, models, registry, vision};
 use ratatui::buffer::Buffer;
@@ -540,7 +541,13 @@ impl EffortChoice {
     /// The effort step of `model`.
     fn step(&self, model: &str) -> ModelStep {
         let levels = self.levels(model);
-        let mut rows: Vec<ModelRow> = levels.iter().enumerate().map(|(i, l)| ModelRow { cells: vec![level_meter(i, levels, self.brand)], ..ModelRow::plain(l.clone(), l.clone()) }).collect();
+        // Ultracode, always the last one, is a mode and not a level above the others: it has words where they have a meter,
+        // and `max` keeps the full one.
+        let scale: Vec<&str> = levels.iter().map(String::as_str).filter(|l| *l != ULTRACODE).collect();
+        let mut rows: Vec<ModelRow> = levels.iter().enumerate().map(|(i, l)| {
+            let beside = if l == ULTRACODE { quiet(ULTRACODE_SAYS) } else { level_meter(i, &scale, self.brand) };
+            ModelRow { cells: vec![beside], ..ModelRow::plain(l.clone(), l.clone()) }
+        }).collect();
         // No effort: the agent starts with the model's own default, which the row names when the catalog says it.
         let own = models::default_effort(self.engine, model).map(|own| quiet(format!("el del modelo: {own}")));
         rows.push(ModelRow { cells: own.into_iter().collect(), ..ModelRow::plain("", DEFAULT_EFFORT) });
@@ -553,6 +560,9 @@ impl EffortChoice {
         }
     }
 }
+
+/// What the ultracode row says beside its name: the level it runs at, what it adds and its price.
+const ULTRACODE_SAYS: &str = "xhigh + workflows; gasta más";
 
 /// The steps of a launch choice whose catalog confirms efforts.
 const EFFORT_STEPS: [&str; 2] = ["Modelo", "Esfuerzo"];
