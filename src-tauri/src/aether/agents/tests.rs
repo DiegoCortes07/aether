@@ -210,6 +210,32 @@ fn codex_has_no_observable_subagents_and_says_so() {
 }
 
 #[test]
+fn a_fresh_lineage_announcement_does_not_restart_an_old_gentle_shell_turn() {
+    let mut old = prompt(Agent::Claude, "gentle11", 1_000, Some("old"));
+    old.source = Some(crate::pi_session::SOURCE.into());
+    let mut meta = ev(Agent::Claude, "gentle11", 2_000, Kind::Message);
+    meta.source = old.source.clone();
+    meta.id = "pi-lineage:gentle11".into();
+    meta.ts = NOW + crate::assistant::LIVE_WINDOW_MS;
+    let now = meta.ts;
+    let v = tree(&[old, meta], &no_store, now, &query());
+    let row = orchestrator(&v, "gentle11");
+    assert_eq!(row["state"], "observation_lost", "{row}");
+    assert!(row["endedAt"].is_null());
+    assert_eq!(row["lastActivityAgoSeconds"], (now - T0 - 1_000) / 1_000);
+}
+
+#[test]
+fn the_tree_limit_ranks_a_family_by_its_latest_child_not_just_the_root() {
+    let a = Agent::Claude;
+    let events = [prompt(a, "root", 1, None), prompt(a, "other", 4_000, None),
+        child_of(prompt(a, "fresh", 5_000, None), "root")];
+    let v = tree(&events, &no_store, NOW, &Query { limit: 1, ..query() });
+    assert_eq!(v["orchestrators"][0]["sessionId"], "root", "{v}");
+    assert_eq!(v["orchestrators"][0]["subagents"][0]["id"], "fresh");
+}
+
+#[test]
 fn an_unended_child_gone_quiet_is_observation_lost_not_completed() {
     let c = Agent::Claude;
     let late = T0 + 1_100 + crate::assistant::LIVE_WINDOW_MS + 5_000;

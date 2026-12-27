@@ -977,6 +977,14 @@ pub(crate) struct SessionRow {
     pub(crate) spawned: bool,
 }
 
+impl SessionRow {
+    /// A stale open turn is neither evidence of work now nor evidence of exit.
+    /// Keep the recorded state intact for history and write guards.
+    pub(crate) fn live_at(&self, now: u64) -> bool {
+        !self.ended && now.saturating_sub(self.last_ts) <= LIVE_WINDOW_MS
+    }
+}
+
 /// The id of the sub-agent that produced `e` inside its parent's own session (Claude Code: the parent's `session_id`,
 /// the sub-agent's `actor_id`). A child that is a session of its own (Gentle Shell, Antigravity, Codex) names its parent
 /// instead and is not one of these.
@@ -1157,6 +1165,11 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
     visible_session_rows(events, &inference_sessions(events))
 }
 
+pub(crate) fn pi_metadata(e: &AgentEvent) -> bool {
+    e.source.as_deref() == Some(crate::pi_session::SOURCE)
+        && (crate::pi_session::is_lineage_revocation(e) || e.id.starts_with("pi-lineage:") || e.id.starts_with("pi-retained:"))
+}
+
 fn visible_session_rows(events: &[AgentEvent], own: &HashSet<&str>) -> Vec<SessionRow> {
     let mut projects = session_projects(events);
     let mut order: Vec<&str> = Vec::new();
@@ -1168,9 +1181,7 @@ fn visible_session_rows(events: &[AgentEvent], own: &HashSet<&str>) -> Vec<Sessi
         // identity/project metadata. They are not new work for a session we already know.
         let revoked = crate::pi_session::is_lineage_revocation(e);
         let existed = by.contains_key(sid);
-        let known_metadata = existed
-            && e.source.as_deref() == Some(crate::pi_session::SOURCE)
-            && (revoked || e.id.starts_with("pi-lineage:") || e.id.starts_with("pi-retained:"));
+        let known_metadata = existed && pi_metadata(e);
         let row = by.entry(sid).or_insert_with(|| {
             order.push(sid);
             RowAcc::new(e.agent, projects.remove(sid).flatten(), e.ts)

@@ -83,6 +83,8 @@ La ficha puede resumir herramientas, rutas, actividad reciente y mensajes del as
 
 Cuando una fuente proporciona el vínculo, la vista muestra el rol, el padre, estado, herramientas abiertas y actividad reciente del hijo. Los hijos sin vínculo, eventos anteriores al tramo retenido y resultados no emitidos por el proveedor no se pueden reconstruir. Un turno raíz puede haber terminado mientras espera subagentes o procesos en segundo plano: Aether representa esa espera aparte. La marca de tarea terminada requiere una declaración explícita; no se infiere por silencio, duración, edición de archivos, salida de una herramienta ni `TurnEnd`. Consulta [cuándo anuncia Aether que terminó](fin-real-de-tarea.md).
 
+World y `agent_tree` dan prioridad a la actividad reciente de la familia, aunque la última novedad venga de un hijo. Un turno abierto sin actividad observada durante más de dos horas aparece como `observation_lost`: no implica ni trabajo en curso ni cierre. Los anuncios de parentesco y las fichas de historial de Gentle Shell no reactivan por sí solos una sesión conocida.
+
 ## Datos locales, privacidad y recuperación
 
 Aether combina observación en vivo, archivos de actividad que cada CLI conserva y, en algunos casos, lecturas de uso. No todas las fuentes se copian ni todas se guardan: los adaptadores aplican límites, filtros y opciones de captura. Los fragmentos recibidos son contenido no confiable, no instrucciones para AETHER. Las rutas e identificadores pueden revelar nombres de proyectos; revisa la salida antes de compartirla. Para leer una transcripción local sin iniciar la aplicación, usa el ejecutable acotado que describe [Historiales locales](history-cli.md), con una raíz que tengas autorización para inspeccionar.

@@ -591,7 +591,9 @@ impl<'a> Ctx<'a> {
         let row = self.rows[id];
         let evs = self.events_of(id);
         let mut a = act(&own_events(row.parent.is_some(), evs));
-        a.last_ts = a.last_ts.max(row.last_ts);
+        // Includes actor activity but excludes replayed lineage and retained
+        // metadata. Use the same clock for state, "now" and lastActivityAt.
+        a.last_ts = row.last_ts;
         a.first_ts = if a.first_ts == 0 { row.first_ts } else { a.first_ts.min(row.first_ts) };
         a
     }
@@ -631,8 +633,7 @@ impl<'a> Ctx<'a> {
     /// A child that is its own session (Pi, Antigravity, OpenCode, Claude children carried with a parent link).
     fn child_view(&self, id: &str, depth: usize) -> Value {
         let row = self.rows[id];
-        let evs = self.events_of(id);
-        let a = act(evs);
+        let a = self.session_act(id);
         let stored = (self.store)(store_key(id));
         let mine: Vec<&AgentDigestRow> = stored.iter().collect();
         let st = state(&a, self.now);
@@ -873,8 +874,7 @@ impl Ctx<'_> {
 
     /// `child_view`, typed.
     fn child_seen(&self, id: &str, depth: usize) -> SubAgent {
-        let evs = self.events_of(id);
-        let a = act(evs);
+        let a = self.session_act(id);
         let nested = self.children.get(id).into_iter().flatten().filter(|_| depth < MAX_DEPTH).map(|c| self.child_seen(c, depth + 1)).collect();
         seen(ident(id), &a, a.model.as_deref().or(self.rows[id].model.as_deref()), captured(a.brief.as_ref()), self.now, nested)
     }
@@ -913,9 +913,19 @@ pub(super) fn tree(events: &[AgentEvent], store: &dyn Fn(&str) -> Vec<AgentDiges
         }
     }
     let mut roots: Vec<&assistant::SessionRow> = rows.iter().filter(|r| !child_ids.contains(r.id.as_str()) && asked.is_none_or(|s| s == r.id)).collect();
-    // Sessions that coordinate sub-agents or are alive come first; rows are already newest first.
-    let live = |r: &assistant::SessionRow| !r.ended && now.saturating_sub(r.last_ts) <= assistant::LIVE_WINDOW_MS;
-    roots.sort_by_key(|r| (!(ctx.children.contains_key(r.id.as_str()) || live(r)),));
+    // A quiet orchestrator may still have the newest active child. Rank
+    // families before applying the limit, without changing the parent's state.
+    fn priority(ctx: &Ctx<'_>, id: &str, depth: usize) -> (bool, std::cmp::Reverse<u64>) {
+        let row = ctx.rows[id];
+        let mut key = (!row.live_at(ctx.now), std::cmp::Reverse(row.last_ts));
+        if depth < MAX_DEPTH {
+            for child in ctx.children.get(id).into_iter().flatten() {
+                key = key.min(priority(ctx, child, depth + 1));
+            }
+        }
+        key
+    }
+    roots.sort_by_cached_key(|r| priority(&ctx, &r.id, 0));
     let total = roots.len();
     let mut views: Vec<Value> = roots.iter().take(q.limit).map(|r| ctx.session_view(&r.id, 0)).collect();
     let mut truncated = total > views.len();
