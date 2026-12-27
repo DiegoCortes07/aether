@@ -2052,7 +2052,7 @@ mod visual {
     }
 
     #[test]
-    fn the_header_wears_the_agent_colour_and_a_plain_message_stays_plain() {
+    fn the_header_wears_the_agent_colour_and_the_latest_message_line_is_highlighted() {
         let mut said = session(Agent::Codex, None, "x", Kind::Message, 20_000, "p");
         said.text = Some("todo listo".into());
         let board = board_of(vec![session(Agent::Codex, None, "x", Kind::Prompt, 30_000, "p"), said]);
@@ -2062,8 +2062,8 @@ mod visual {
         assert_fg(&name, Color::Rgb(66, 214, 166), "the mascot and the name of the header");
         assert_bold(&name, "the name of the header");
         let message = cells(&buf, p.detail, "todo listo");
-        assert_fg(&message, theme::TEXT, "message");
-        assert!(message.iter().all(|c| c.modifier.is_empty()), "plain: no bold, no dim");
+        assert_fg(&message, theme::CYAN, "latest message line");
+        assert!(message.iter().all(|c| c.modifier == Modifier::BOLD && c.bg == theme::CANVAS), "latest line: only the intended emphasis, on the same ground");
     }
 
     #[test]
@@ -2083,15 +2083,20 @@ mod visual {
         assert_bold(&strong, "what the agent stressed");
         let chip = cells(&buf, p.detail, "cargo test");
         assert!(chip.iter().all(|c| c.fg == Color::Rgb(137, 221, 255) && c.bg == Color::Rgb(28, 33, 62)), "inline code is a cyan chip");
-        // The marks are drawn, never shown raw, and inside the Mensaje window nothing but the chip leaves the panel's own background.
+        // Marks are drawn, never shown raw. Only the title band and code chip leave the panel's ground.
         let text: String = (0..inner(p.detail).height).map(|row| row_text(&buf, p.detail, row)).collect::<Vec<_>>().join("\n");
         assert!(!text.contains('#') && !text.contains("**") && !text.contains('`'), "{text}");
         let window = detail::plan(detail::inner(p.detail)).windows[3];
         let i = Rect::new(window.x, window.y + 1, window.width, window.height - 1); // under its title row
-        assert_fg(&cells(&buf, i, "Hecho"), theme::LAVENDER, "the message is the one inside the Mensaje window");
+        let title = cells(&buf, i, "Hecho");
+        assert_fg(&title, theme::LAVENDER, "the message is the one inside the Mensaje window");
         for y in i.y..i.y + i.height {
             for x in i.x..i.x + i.width {
-                assert!([theme::CANVAS, Color::Rgb(28, 33, 62)].contains(&buf[(x, y)].bg), "({x},{y}) {:?} sits on {:?}", buf[(x, y)].symbol(), buf[(x, y)].bg);
+                let cell = &buf[(x, y)];
+                let expected = if title.iter().any(|c| std::ptr::eq(*c, cell)) { theme::PILL_BG }
+                    else if chip.iter().any(|c| std::ptr::eq(*c, cell)) { Color::Rgb(28, 33, 62) }
+                    else { theme::CANVAS };
+                assert_eq!(cell.bg, expected, "({x},{y}) {:?} sits on the expected surface", cell.symbol());
             }
         }
     }
@@ -2285,12 +2290,13 @@ mod visual {
         assert_bold(&title, "title");
         assert_fg(&cells(&buf, Rect::new(area.x, b, area.width, 1), "Esc, q o ? cierra · ↑ ↓ desplaza"), theme::MUTED, "the hint");
         assert_fg(&cells(&buf, Rect::new(area.x, b, area.width, 1), "↓ más"), theme::MUTED, "there is more below");
-        assert!((area.y..=b).all(|y| (area.x..=r).all(|x| buf[(x, y)].bg == theme::SURFACE)), "the window sits on the lifted surface, over whatever was there");
-        // The headings in AETHER's hue, bold.
+        assert!((area.y..=b).all(|y| (area.x..=r).all(|x| [theme::SURFACE, theme::PILL_BG].contains(&buf[(x, y)].bg))), "the lifted surface has only heading bands and key caps");
+        // The headings in AETHER's hue, bold, on their own band.
         for heading in ["Leyenda del radar", "En cualquier sitio", "Radar"] {
             let cells = cells(&buf, area, heading);
             assert_fg(&cells, theme::LAVENDER, heading);
             assert_bold(&cells, heading);
+            assert!(cells.iter().all(|cell| cell.bg == theme::PILL_BG), "{heading}: heading band");
         }
         // The samples of the legend wear the list's own styles: bright in the brand colour, quiet, amber, ruby.
         let working = cells(&buf, area, "✻ claude");
@@ -2313,6 +2319,7 @@ mod visual {
         let cap = cells(&buf, Rect::new(area.x, row, area.width, 1), "o");
         assert_fg(&cap, theme::CYAN, "its key");
         assert_bold(&cap, "its key");
+        assert!(cap.iter().all(|cell| cell.bg == theme::PILL_BG), "shortcut key cap has its own ground");
         // Every panel rests: no halo on a border nor on a title, the radar included (a corner the window does not cover).
         for (title, (x, y)) in [
             ("Radar", (p.radar.x, p.radar.y)),
@@ -2631,15 +2638,24 @@ mod visual {
         assert_eq!(words(&row), format!("✦ AETHER │ 6 sesiones · 3 trabajando 2 avisos ● en línea {}", crate::version::VERSION));
         assert_fg(&cells(buf, bar, "✦ AETHER"), theme::LAVENDER, "brand");
         assert_fg(&cells(buf, bar, "│"), theme::FAINT, "divider");
-        assert_fg(&cells(buf, bar, "6 sesiones"), theme::NEUTRAL, "the sessions");
-        assert_fg(&cells(buf, bar, "· 3 trabajando"), theme::MUTED, "the ones at work");
+        let sessions = cells(buf, bar, "6 sesiones");
+        assert_fg(&sessions, theme::NEUTRAL, "the sessions");
+        assert_bold(&sessions, "session count");
+        let working = cells(buf, bar, " 3 ");
+        assert!(working.iter().all(|c| c.fg == theme::EMERALD && c.bg == theme::tint(theme::EMERALD) && c.modifier.contains(Modifier::BOLD)), "working count gets the green pill");
+        assert_fg(&cells(buf, bar, "trabajando"), theme::MUTED, "the working label stays quiet");
         let pill = cells(buf, bar, " 2 avisos ");
         assert!(pill.iter().all(|c| c.fg == theme::AMBER && c.bg == theme::tint(theme::AMBER)), "what needs the user is amber on its own tint");
         assert_fg(&cells(buf, bar, "●"), theme::EMERALD, "the one emerald dot");
         assert_fg(&cells(buf, bar, "en línea"), theme::MUTED, "the reading is quiet");
         // The version ends at the right edge, one cell in.
         assert_eq!(row.trim_end().chars().count(), 139, "{row:?}");
-        assert!(buf.content()[..140].iter().all(|c| [theme::SURFACE, theme::tint(theme::AMBER)].contains(&c.bg)), "one bar, and the pill is all that is tinted");
+        for cell in &buf.content()[..140] {
+            let expected = if working.iter().any(|c| std::ptr::eq(*c, cell)) { theme::tint(theme::EMERALD) }
+                else if pill.iter().any(|c| std::ptr::eq(*c, cell)) { theme::tint(theme::AMBER) }
+                else { theme::SURFACE };
+            assert_eq!(cell.bg, expected, "one bar with only its two pills tinted");
+        }
         // A folded project still counts what it hides.
         let mut folded = board_of(fleet());
         let ids = folded.ids.clone();
