@@ -59,6 +59,17 @@ fn drawn(w: u16, h: u16, state: &State) -> Terminal<TestBackend> {
     terminal
 }
 
+#[test]
+fn key_hints_keep_their_caps_and_share_the_surface_across_the_full_strip() {
+    let mut terminal = Terminal::new(TestBackend::new(80, 1)).unwrap();
+    terminal.draw(|frame| render_key_hints(frame, frame.area(), None, shortcuts::BAR_ENTRADA)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let row: String = (0..80).map(|x| buffer[(x, 0)].symbol()).collect();
+    assert!(row.contains("Enter"), "{row}");
+    assert!(buffer.content.iter().all(|cell| [theme::SURFACE, theme::PILL_BG].contains(&cell.bg)), "strip and keycaps stay on their shared surfaces");
+    assert!(buffer.content.iter().any(|cell| cell.bg == theme::PILL_BG), "keycaps keep their distinct tint");
+}
+
 /// Runs the loop over `events` (then a `q` press to stop), returning the draw count and final state
 /// reached through the same routing; `Err` from running out of events is a test bug.
 fn run(events: Vec<Event>) -> (usize, usize) {
@@ -1647,6 +1658,24 @@ mod board_tests {
     }
 
     #[test]
+    fn a_hosted_mission_without_prompt_capture_needs_a_real_launch_match_not_just_the_same_folder() {
+        use crate::persistence::MissionBrief;
+        let mut board = Board::default();
+        let mut host = hosted("launcher");
+        host.started_ms = NOW - 2_000;
+        host.title = "Asistente".into();
+        board.mission_briefs = vec![MissionBrief {
+            id: "abc123".into(), created_ms: NOW - 1_000, slug: "confirmaciones-agentes".into(), branch: "aether/confirmaciones-abc123".into(),
+            worktree: host.cwd.clone(), objective: "Mejorar confirmaciones y encargos".into(), why: None,
+        }];
+        board.sync_hosted(vec![host.clone()], NOW);
+        assert_eq!(board.rows[0].task.as_deref(), Some("Mejorar confirmaciones y encargos"));
+        host.started_ms = NOW;
+        board.sync_hosted(vec![host], NOW);
+        assert_eq!(board.rows[0].task, None, "the title must not follow a different launch in the same folder");
+    }
+
+    #[test]
     fn handoff_nicknames_follow_the_recorded_objective_then_slug() {
         use crate::persistence::{Memory, MissionBrief};
         use std::sync::Arc;
@@ -1684,6 +1713,11 @@ mod board_tests {
         assert_eq!(nick("b"), Some("reparar chat"));
         assert_eq!(nick("c"), Some("ordenar panel"));
         assert_eq!(nick("d"), fallback.as_deref());
+        let task = |id: &str| board.rows.iter().find(|r| r.id == id).unwrap().task.as_deref();
+        assert_eq!(task("a"), Some("Pulir filtros"));
+        assert_eq!(task("b"), Some("reparar chat"));
+        assert_eq!(task("c"), None, "a personal session uses only its nickname, never the full prompt");
+        assert_eq!(task("d"), None, "a missing handoff must not be displayed as a task");
         assert_eq!(board.first_prompt("a"), Some(prompts[0].1));
         assert!(!board.sync_missions(Some(&panel), NOW), "unchanged briefs keep the screen stable");
     }

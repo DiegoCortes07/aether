@@ -123,27 +123,26 @@ impl GlobalAgentsOp {
     }
 
     pub(in crate::aether) fn summary(&self) -> String {
+        format!("{}: {}{}", self.intent(), short_recipient_list(&self.recipients), self.omitted_summary())
+    }
+
+    /// The standalone summary previews names; the card already has the complete recipient list just below this line.
+    fn intent(&self) -> String {
         let count = self.recipients.len();
-        let names = short_recipient_list(&self.recipients);
-        let omitted = if self.skipped.is_empty() {
-            String::new()
-        } else {
-            format!(" ({} omitido{})", self.skipped.len(), if self.skipped.len() == 1 { "" } else { "s" })
-        };
+        let plural = if count == 1 { "" } else { "s" };
         match &self.kind {
-            GlobalKind::Message { .. } => format!(
-                "enviar este mensaje a {count} agente{}: {names}{omitted}",
-                if count == 1 { "" } else { "s" }
-            ),
-            GlobalKind::Stop => format!(
-                "detener {count} agente{} y todo lo que iniciaron: {names}{omitted}",
-                if count == 1 { "" } else { "s" }
-            ),
+            GlobalKind::Message { .. } => format!("enviar este mensaje a {count} agente{plural}"),
+            GlobalKind::Stop => format!("detener {count} agente{plural} y todo lo que iniciaron"),
         }
     }
 
+    fn omitted_summary(&self) -> String {
+        if self.skipped.is_empty() { String::new() }
+        else { format!(" ({} omitido{})", self.skipped.len(), if self.skipped.len() == 1 { "" } else { "s" }) }
+    }
+
     pub(in crate::aether) fn parts(&self) -> Vec<ConfirmPart> {
-        let mut parts = vec![ConfirmPart::action(self.summary())];
+        let mut parts = vec![ConfirmPart::action(format!("{}{}", self.intent(), self.omitted_summary()))];
         let recipient_lines = self.recipients.iter()
             .map(|r| format!("- {}", r.label))
             .collect::<Vec<_>>()

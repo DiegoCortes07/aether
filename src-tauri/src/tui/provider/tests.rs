@@ -1458,6 +1458,7 @@ fn a_launch_choice_says_what_its_agent_is_for_above_its_tabs_on_every_tab() {
             assert!(row_of(&rows, "Para qué:") < strip, "{text}");
             let label = cell_of(&p, w, h, "Para qué:", "Para qué");
             assert!(label.fg == own(p.launch_program().unwrap()) && label.modifier.contains(Modifier::BOLD), "{label:?}");
+            assert_eq!(label.bg, theme::USER_BG);
         }
         assert!(p.switch_tab(true));
     }
@@ -1573,6 +1574,7 @@ fn the_risks_of_a_task_are_said_whole_on_every_step_and_tab_and_enter_says_that_
                 assert!(p.launch_accepts().is_some_and(|risks| risks == RISKS), "{text}");
                 let risk = cell_of(&p, w, h, "Riesgo:", "Riesgo");
                 assert!(risk.fg == theme::RUBY && risk.modifier.contains(Modifier::BOLD), "{risk:?}");
+                assert_eq!(risk.bg, theme::tint(theme::RUBY));
                 let last = p.clone().launch_enter().is_some();
                 assert_eq!(text.contains("Enter autoriza y lanza · Esc cancela"), last, "{text}");
                 assert_eq!(text.contains("Enter sigue · Esc cancela"), !last, "{text}");
@@ -1939,6 +1941,7 @@ fn a_launch_choice_of_several_steps_says_them_in_one_line_and_its_reason_on_the_
         // The open step stands out, its dot in the agent's colour; what was chosen is ticked; what is to come is muted.
         let open = steps.split(" › ").find_map(|s| s.strip_prefix("● ")).unwrap();
         assert_eq!(cell_of(&p, 120, 30, steps, "●").fg, theme::identity("gentle-shell").color);
+        assert_eq!(cell_of(&p, 120, 30, steps, open).bg, theme::PILL_BG);
         assert!(cell_of(&p, 120, 30, steps, open).fg == theme::TEXT && bold(&cell_of(&p, 120, 30, steps, open)));
         assert_eq!(cell_of(&p, 120, 30, steps, "Esfuerzo").fg, theme::MUTED);
         if steps.contains('✓') { assert_eq!((cell_of(&p, 120, 30, steps, "✓").fg, cell_of(&p, 120, 30, steps, "opus-sonnet-deepseek").fg), (theme::EMERALD, theme::NEUTRAL)); }

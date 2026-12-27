@@ -38,6 +38,7 @@
 //! `unread`, the functions the list is drawn with: that is why they are visible to it, and why a mark has one look.
 use super::nick;
 use super::radar::{clean, RadarRow};
+use super::select::clip;
 use super::theme;
 use super::tree::{is_active, TreeLine, CURSOR};
 use super::universe::orbit::{Doing, Moon, Travel};
@@ -271,6 +272,25 @@ struct Family<'a> {
 }
 
 impl Family<'_> {
+    /// The short nickname already appears in the identity unless a terminal alias took its place.
+    fn assignment(&self) -> Option<&str> {
+        self.row.task.as_deref().or_else(|| self.row.alias.as_ref().and(self.row.nick.as_deref()))
+    }
+
+    /// In compact layouts the icon already identifies the program. Spend the name cell on the task
+    /// unless a user alias, comparison side or collision suffix must also stay visible.
+    fn compact_title(&self, room: usize, name: Style, picked: bool) -> Vec<Span<'static>> {
+        let task = self.assignment();
+        if let Some(title) = task.filter(|_| self.row.alias.is_none() && self.nicked.is_none()) {
+            return vec![Span::styled(clip(title, room), name)];
+        }
+        let identity = clip(&called(self.row), room);
+        let left = room.saturating_sub(wide(&identity));
+        let mut spans = vec![Span::styled(identity, name)];
+        if let Some(task) = task { append_task(&mut spans, task, left, picked); }
+        spans
+    }
+
     /// `label` in at most `room` cells. A nickname is what gives way, with «…», and the program's name stays whole while
     /// it fits; anything else is cut as a whole.
     fn label_in(&self, room: usize) -> String {
@@ -291,7 +311,7 @@ impl Family<'_> {
     /// The chip the classic row draws: only on a row the nickname or an open tool says something about, since its state
     /// word already says the rest.
     fn row_chip(&self) -> Option<&'static str> {
-        self.chip().filter(|_| self.row.nick.is_some() || self.row.tool.is_some())
+        self.chip().filter(|_| self.row.nick.is_some() || self.row.task.is_some() || self.row.tool.is_some())
     }
 
     /// The marks after the name: the «unread» dot and, closed, the count of its sub-agents.
@@ -312,7 +332,8 @@ impl Family<'_> {
 
     /// Cells its name cell takes when nothing is cut: the brand glyph, the name, the chip and the marks.
     fn who_width(&self) -> usize {
-        2 + wide(&self.label) + self.row_chip().map_or(0, |_| 2) + cells(&self.extras(false))
+        2 + wide(&self.label) + self.assignment().map_or(0, |task| 3 + wide(task))
+            + self.row_chip().map_or(0, |_| 2) + cells(&self.extras(false))
     }
 }
 
@@ -353,7 +374,9 @@ fn projects(tree: &[TreeLine], selected: Option<usize>) -> Vec<Project<'_>> {
             let kids: Vec<(usize, &RadarRow, bool)> = (line + 1..next).filter_map(|j| session(&tree[j]).map(|(kid, last)| (j, kid, last))).collect();
             let name = clean(theme::display_name(&row.agent, row.source.as_deref()), MAX_FIELD);
             // The alias wins over the nickname (panel-agentes-apodos D1); only a root session has either.
-            let (label, nicked) = match (row.alias.as_deref(), row.nick.as_deref()) {
+            // Do not say the first two words of a mission twice. Keep explicit comparison and collision markers.
+            let nick = row.nick.as_deref().filter(|nick| row.task.is_none() || nick.contains('·') || nick.starts_with('≋'));
+            let (label, nicked) = match (row.alias.as_deref(), nick) {
                 (Some(alias), _) => (format!("{name} «{alias}»"), None),
                 (None, Some(nick)) => (format!("{name}·{nick}"), Some((name, nick.to_owned()))),
                 (None, None) => (name, None),
@@ -421,6 +444,12 @@ fn cut(text: &str, room: usize) -> String {
     if wide(text) <= room { text.to_owned() } else { clean(text, room.max(1)) }
 }
 
+fn append_task(spans: &mut Vec<Span<'static>>, task: &str, room: usize, selected: bool) {
+    if room < 5 { return; }
+    spans.push(Span::styled(" · ", quiet(selected)));
+    spans.push(Span::styled(clip(task, room - 3), Style::new().fg(theme::TEXT)));
+}
+
 /// The right end of a row: the state word and the age, each at the right of its column, and the free cell after them.
 fn tail(columns: Columns, state: &str, age: Option<&str>, selected: bool) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
@@ -460,10 +489,14 @@ fn session_row(family: &Family, columns: Columns, width: usize, selected: bool) 
     let name = if active { brand.add_modifier(Modifier::BOLD) } else { quiet(selected) };
     let extras = family.extras(selected);
     let chip = family.row_chip();
-    let label = family.label_in(columns.name.saturating_sub(2 + cells(&extras) + chip.map_or(0, |_| 2)));
+    let room = columns.name.saturating_sub(2 + cells(&extras) + chip.map_or(0, |_| 2));
+    let label = family.label_in(room);
     let mut spans = vec![gutter(selected), glyph(row.state, selected), Span::raw(" ")];
     spans.push(Span::styled(who.icon, if active { brand.add_modifier(Modifier::BOLD) } else { brand }));
     spans.push(Span::styled(format!(" {label}"), name));
+    if let Some(task) = family.assignment() {
+        append_task(&mut spans, task, room.saturating_sub(wide(&label)), selected);
+    }
     if let Some(glyph) = chip {
         spans.extend([Span::raw(" "), chip_span(glyph, row.state, selected)]);
     }
@@ -527,8 +560,8 @@ fn rail_card(family: &Family, width: usize, reserved: usize, selected: bool) -> 
     }
     let top = cut_spans(top, width);
 
-    let second = row.nick.as_deref().map(|nick| {
-        let title = Span::styled(cut(&clean(nick, MAX_FIELD), width.saturating_sub(6 + END)), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD));
+    let second = row.task.as_deref().or(row.nick.as_deref()).map(|task| {
+        let title = Span::styled(clip(task, width.saturating_sub(6 + END)), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD));
         pane(vec![blank(4), Span::styled("· ", quiet(selected)), title], selected, width)
     });
 
@@ -704,7 +737,7 @@ fn comparison_badge_is_drawn_on_the_real_session_row_without_replacing_its_agent
         id: "session-a".into(), depth: 0, agent: "claude".into(), source: None,
         project: Some("C:/repo-worktrees/one".into()), model: Some("claude-sonnet".into()),
         state: "working", word: "ejecutando", age_ms: 1_000, open_tools: 0, role: None,
-        unread: false, alias: None, done: false, tool: None, nick: Some("≋pair001 · A · tests".into()),
+        unread: false, alias: None, done: false, tool: None, nick: Some("≋pair001 · A · tests".into()), task: None,
     };
     let tree = [TreeLine::Session { row, last: false }];
     let listed = roster(&tree, None, 80);
@@ -940,14 +973,15 @@ pub(super) fn brief(tree: &[TreeLine], selected: Option<usize>, stages: &[(Strin
         // The count, or the one the cursor is on: moving over the icons names them one by one in the same row.
         let on = resting.iter().find(|family| family.open);
         let picked = on.is_some_and(|family| selected == Some(family.at));
-        let (said, age) = match on {
-            Some(family) => (called(family.row), family.age.clone()),
-            None if resting.len() == 1 => (called(resting[0].row), resting[0].age.clone()),
-            None => (format!("{} en reposo", resting.len()), String::new()),
-        };
+        let named = on.copied().or_else(|| (resting.len() == 1).then_some(resting[0]));
+        let age = named.map(|family| family.age.clone()).unwrap_or_default();
         let ink = if picked { Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD) } else { quiet(false) };
         let room = width.saturating_sub(wide(&age) + GAP + END);
-        let row = joined(vec![Span::styled(cut(&said, room), ink)], vec![Span::styled(age, quiet(picked)), blank(END)], width, false);
+        let title = match named {
+            Some(family) => family.compact_title(room, ink, picked),
+            None => vec![Span::styled(cut(&format!("{} en reposo", resting.len()), room), ink)],
+        };
+        let row = joined(title, vec![Span::styled(age, quiet(picked)), blank(END)], width, false);
         place(&mut out, 0, y, pane(row, picked, width), on.map(|family| family.at));
         y += 1;
         let across = (width / 2).max(1);
@@ -1004,7 +1038,9 @@ fn brief_card(family: &Family, telling: &Telling, stage: Option<Stage>, portrait
     let room = width.saturating_sub(indent + cells(&marks) + END);
     let ink = if picked { theme::CYAN } else { theme::TEXT };
     let brand = Style::new().fg(who.color);
-    let mut first = vec![Span::styled(head, brand), blank(1), Span::styled(cut(&called(family.row), room), Style::new().fg(ink).add_modifier(Modifier::BOLD))];
+    let mut first = vec![Span::styled(head, brand), blank(1)];
+    let name = Style::new().fg(ink).add_modifier(Modifier::BOLD);
+    first.extend(family.compact_title(room, name, picked));
     first.extend(marks);
     // Keep the selected name's full click target even without the pane. The age already
     // anchors the second row at the far edge.
@@ -1019,6 +1055,11 @@ fn brief_card(family: &Family, telling: &Telling, stage: Option<Stage>, portrait
         let filled = ((bar as f64 * stage.share()).round() as usize).clamp(usize::from(stage.reached > 0), bar);
         spans.push(Span::styled("━".repeat(filled), Style::new().fg(who.color)));
         spans.push(Span::styled("━".repeat(bar - filled), Style::new().fg(theme::TRACK)));
+        let count = format!(" {}/{} ", stage.reached, stage.all);
+        if room >= bar + 1 + count.len() {
+            spans.push(blank(1));
+            spans.push(Span::styled(count, Style::new().fg(theme::NEUTRAL).bg(theme::tint(theme::CYAN)).add_modifier(Modifier::BOLD)));
+        }
     };
     match telling {
         Telling::Alert(word, colour) => {

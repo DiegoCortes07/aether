@@ -8,6 +8,26 @@ fn a_prompt_gives_its_first_two_significant_words() {
 }
 
 #[test]
+fn task_titles_keep_the_readable_assignment_instead_of_only_a_two_word_nickname() {
+    assert_eq!(task_from_text("Revisar confirmaciones de permisos").as_deref(), Some("Revisar confirmaciones de permisos"));
+    assert_eq!(task_from_text("Revisar confirmaciones. C:/private/customer").as_deref(), Some("Revisar confirmaciones"));
+    assert_eq!(task_from_text("por favor, arregla los tests del login").as_deref(), Some("por favor, arregla los tests del login"));
+    assert_eq!(task_from_text(""), None);
+}
+
+#[test]
+fn mission_task_titles_use_the_recorded_objective_and_never_show_worktree_paths() {
+    use crate::persistence::MissionBrief;
+    let brief = MissionBrief {
+        id: "abc123".into(), created_ms: 1, slug: "confirmaciones-agentes".into(), branch: String::new(),
+        worktree: r"C:\private\worktrees\task".into(), objective: "Mejorar confirmaciones y encargos".into(), why: None,
+    };
+    let title = task_from_brief(&brief).unwrap();
+    assert_eq!(title, "Mejorar confirmaciones y encargos");
+    assert!(!title.contains("private") && !title.contains("worktrees"));
+}
+
+#[test]
 fn a_prompt_with_one_significant_word_gives_that_word() {
     assert_eq!(from_text("por favor, tests").as_deref(), Some("tests"));
 }

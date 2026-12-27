@@ -169,7 +169,7 @@ Historial, ramificación y comportamiento de mensajes se explican en [lectura de
 
 | Comando | Uso | Efecto y límites |
 |---|---|---|
-| `/theme` | `/theme [nombre]` | Abre selector con vista previa o aplica el tema nombrado; se guarda. Hay once: `constelación`, `alto-contraste`, `claro`, `nebulosa`, `medianoche`, `eclipse`, `aurora`, `marte`, `cobalto`, `selene` y `alba`. |
+| `/theme` | `/theme [nombre]` | Abre selector con vista previa o aplica el tema nombrado; se guarda. Hay quince: `constelación`, `alto-contraste`, `claro`, `nebulosa`, `medianoche`, `eclipse`, `aurora`, `marte`, `cobalto`, `selene`, `alba`, `nácar`, `duna`, `manglar` y `prisma`. |
 | `/interfaz` | `/interfaz [riel o órbita o horizonte o colonia o clásica]` | Cambia el diseño de la pantalla; se guarda. Sin un tema elegido, cada diseño trae el suyo. |
 | `/cuotas` | `/cuotas`, `/cuotas agregar <nombre>`, `/cuotas quitar <nombre>` | Lista cuotas visibles/ocultas o cambia qué cuotas muestra el panel; selección persistente. También reconoce `añadir`, `mostrar`, `ocultar` y `todas`. |
 | `/planet` | `/planet [corazón o nombre]` | Enciende/apaga el corazón o el planeta nombrado; se guarda. |

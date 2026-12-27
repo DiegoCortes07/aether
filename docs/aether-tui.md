@@ -25,6 +25,8 @@ Una barra `/` en medio del texto es texto normal. Un signo `!` tecleado al inici
 
 El radar agrupa los agentes por proyecto. Si una misión o los datos de Git vinculan un *worktree* con su repositorio, lo verás bajo el nombre del repositorio. La sesión sigue trabajando en su propia carpeta. Sin ese vínculo, AETHER muestra la carpeta por separado.
 
+Para distinguir dos agentes del mismo proyecto, busca el **encargo** junto a su nombre o debajo de él en Riel. AETHER toma el título del objetivo de la misión o de su nombre corto. Si solo conoce el apodo de la sesión, muestra ese apodo; no atribuye una tarea solo porque dos agentes compartan carpeta. El estado indica qué está haciendo ahora.
+
 Los proyectos y sus agentes conservan el orden mientras trabajan. Una actualización de actividad no los lleva al principio de la lista. En Riel y Órbita, al seleccionar un agente verás el nombre de su proyecto bajo el planeta.
 
 | Tecla (en navegación) | Acción |
@@ -72,6 +74,7 @@ Con el menú visible, **↑/↓** elige, **Tab** o **Enter** completa la referen
 
 ### Cola, decisiones y cancelación
 
+- Antes de autorizar, lee la acción bajo el título y revisa **Si autorizas** cuando aparezca. Para enviar un mensaje o detener varios agentes, **Destinatarios** enumera las sesiones afectadas con su identificador completo. **Omitidos** indica cuáles quedan fuera y por qué. Las opciones están al pie de la tarjeta.
 - Si AETHER sigue respondiendo, puedes enviar otro mensaje para dejarlo en cola. Con el compositor vacío, **↑** retira el último mensaje pendiente para corregirlo. Una pregunta que espera tu decisión pausa la cola: el siguiente mensaje pendiente no se usa como respuesta.
 - Si un mensaje pide varias cosas, AETHER las lleva hasta el final con una confirmación por acción. Si escribes otra cosa en lugar de sí o no, esa pregunta se cierra; cuando la acción se vuelve a proponer, continúa con lo que faltaba. Consulta [cómo pedir varios agentes](aether-dispatch.md#pedir-varios-agentes-en-un-mensaje).
 - Si ves un selector, haz clic en una opción o pulsa su número visible (**1**, **2** o **3**) con la entrada vacía. Con texto ya escrito, esos números se añaden al borrador. Una sugerencia del modelo no sustituye una tarjeta de autorización de Aether.
@@ -82,6 +85,7 @@ Con el menú visible, **↑/↓** elige, **Tab** o **Enter** completa la referen
 
 - La **rueda**, **Ctrl+↑/↓** y **PageUp/PageDown** desplazan la conversación sin modificar el borrador; **Ctrl+Home/End** va al inicio o al extremo en vivo. Los mensajes que enviaste solo se recorren con **↑/↓** en el compositor.
 - Arrastra con el ratón para copiar: si empiezas en el chat, incluidos su borde y sus márgenes, solo se copia la conversación; si empiezas en el compositor, solo lo que hay en él.
+- Para pegar una tabla como Markdown, selecciona las filas completas de la cuadrícula, incluida la línea bajo los títulos. Se copian con separadores `|` y las líneas de continuación se reúnen en su fila. Si solo quieres un valor, selecciona sus caracteres. En ventanas estrechas que muestran fichas en vez de columnas, se copia el texto visible.
 - **Alt+K / Alt+J** salta a la pregunta anterior/siguiente sin enviar ni reemplazar el texto escrito.
 - Haz clic en un mensaje para seleccionarlo. **Alt+M** selecciona mensajes visibles en secuencia. La barra de acciones muestra las operaciones permitidas para ese tipo de mensaje; **Esc**, un clic fuera o volver a escribir suelta la selección.
 - **Alt+C** cita la selección de texto del mensaje en el borrador; **Ctrl+C** quita esa cita sin perder el borrador. La cita se envía como texto dentro de tu mensaje, no como instrucción separada.

@@ -8,7 +8,7 @@ const MIN: u64 = 60_000;
 const DESIGNS: [Interface; 3] = [Interface::Orbit, Interface::Horizon, Interface::Colony];
 
 fn row(id: &str, agent: &str, state: &'static str, name: &str) -> radar::RadarRow {
-    radar::RadarRow { id: id.into(), depth: 0, agent: agent.into(), source: None, project: Some("aether".into()), model: None, state, word: radar::state_word(state), age_ms: 4 * MIN, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: Some(name.into()) }
+    radar::RadarRow { id: id.into(), depth: 0, agent: agent.into(), source: None, project: Some("aether".into()), model: None, state, word: radar::state_word(state), age_ms: 4 * MIN, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: Some(name.into()), task: None }
 }
 
 /// One agent on a mission, one that waits for the user, one that finished and one that rests. To be called with the

@@ -174,10 +174,19 @@ impl Selection {
         if let (Some(log), Some(area)) = (&self.logical, self.bounds) {
             let (start, end) = (log.anchor.min(log.head), log.anchor.max(log.head));
             let mut out = String::new();
-            for y in start.0..=end.0.min(log.rows.len().saturating_sub(1)) {
+            let mut y = start.0;
+            let until = end.0.saturating_add(1).min(log.rows.len());
+            while y < until {
+                let from = if y == start.0 { start.1 } else { 0 };
+                if y != start.0 { out.push('\n'); }
+                if let Some((row, used)) = super::chat::copy_grid_row(&log.rows[y..], until - y, from, end.1, area.width) {
+                    out.push_str(&row);
+                    if out.len() >= max_bytes { break; }
+                    y += used;
+                    continue;
+                }
                 let mut row = Buffer::empty(Rect::new(0, 0, area.width, 1));
                 row.set_line(0, 0, &log.rows[y], area.width);
-                let from = if y == start.0 { start.1 } else { 0 };
                 let to = if y == end.0 { end.1 } else { area.width.saturating_sub(1) };
                 let mut text = String::new();
                 let mut x = 0;
@@ -186,8 +195,8 @@ impl Selection {
                     if (from..=to).contains(&x) { text.push_str(symbol); }
                     x = x.saturating_add(Span::raw(symbol).width().max(1) as u16);
                 }
-                if y != start.0 { out.push('\n'); }
                 out.push_str(text.trim_end());
+                y += 1;
                 if out.len() >= max_bytes { break; }
             }
             return Some(out);
@@ -284,5 +293,41 @@ mod transcript_tests {
         bounded.extend(Position::new(7, 4));
         old.extend(Position::new(7, 4));
         assert_eq!(bounded, old);
+    }
+
+    fn copy_markdown(source: &str, width: u16, first: Position, last: Position) -> String {
+        use crate::tui::{chat, theme};
+        let rows = chat::markdown(source, usize::from(width), chat::Paper::flush(theme::CANVAS));
+        let area = Rect::new(0, 0, width, rows.len() as u16);
+        let mut selection = Selection::in_transcript(first, Some(area));
+        selection.bind(std::rc::Rc::new(rows), 0);
+        selection.extend(last);
+        selection.text(&Buffer::empty(area))
+    }
+
+    #[test]
+    fn a_grid_pastes_as_markdown_with_alignment_escaped_pipes_and_inline_styles() {
+        let table = "Name | Value | 状態\n--- | :--: | --:\nleft | `a|b` | **ok**";
+        let copied = copy_markdown(table, 48, Position::new(0, 0), Position::new(47, 2));
+        assert_eq!(copied, "| Name | Value | 状態 |\n| --- | :---: | ---: |\n| left | `a\\|b` | **ok** |");
+    }
+
+    #[test]
+    fn a_wrapped_grid_pastes_each_record_once_and_partial_drags_never_grow() {
+        let table = "Name | Value\n--- | ---\nleft | one two three four five six seven eight";
+        let copied = copy_markdown(table, 31, Position::new(0, 0), Position::new(30, 9));
+        assert_eq!(copied, "| Name | Value |\n| --- | --- |\n| left | one two three four five six seven eight |");
+        assert_eq!(copy_markdown(table, 31, Position::new(7, 2), Position::new(13, 2)), "one two");
+        let plain = "echo a | grep x|y";
+        assert_eq!(copy_markdown(plain, 31, Position::new(0, 0), Position::new(30, 0)), plain);
+    }
+
+    #[test]
+    fn a_break_inside_a_path_is_not_a_space_or_a_new_code_span() {
+        let table = "Name | Value\n--- | ---\nfile | `src/very-long-directory/filename.rs`";
+        let copy = |start, end| copy_markdown(table, 31, Position::new(0, start), Position::new(30, end));
+        assert_eq!(copy(2, 3), "| file | `src/very-long-directory/filename.rs` |");
+        assert_eq!(copy(2, 2), "file │ src/very-long-directory/");
+        assert_eq!(copy(3, 3), "     ┊ filename.rs");
     }
 }

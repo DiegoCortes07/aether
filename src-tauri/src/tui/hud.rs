@@ -367,9 +367,11 @@ pub(super) fn status_bar_with_edits(model: Option<&HudModel>, stats: Stats, memo
     let muted = Style::new().fg(theme::MUTED);
     let mut sentence = Vec::new();
     if stats.sessions > 0 {
-        sentence.push(Span::styled(plural(stats.sessions, "sesión", "sesiones"), Style::new().fg(theme::NEUTRAL)));
+        sentence.push(Span::styled(plural(stats.sessions, "sesión", "sesiones"), Style::new().fg(theme::NEUTRAL).add_modifier(Modifier::BOLD)));
         if stats.working > 0 {
-            sentence.push(Span::styled(format!(" · {} trabajando", stats.working), muted));
+            sentence.push(Span::styled(" ·", muted));
+            sentence.push(theme::pill(stats.working.to_string(), theme::EMERALD));
+            sentence.push(Span::styled("trabajando", muted));
         }
     }
     // The quotas that run low (S2), each share in its level's colour, after the word that says what the numbers are.

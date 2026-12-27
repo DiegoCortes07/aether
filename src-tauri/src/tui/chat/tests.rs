@@ -921,6 +921,48 @@ fn a_card_with_parts_draws_the_action_the_prompt_and_the_data_as_blocks_of_their
     assert!(at("│ listo") < at("peligro: borra archivos") && at("peligro: borra archivos") < at("AUTORIZO PELIGRO"), "{text:#?}");
 }
 
+#[test]
+fn a_bulk_confirmation_keeps_each_recipient_readable_without_repeating_the_roster_in_its_action() {
+    use crate::aether::ConfirmPart;
+    let recipients: Vec<String> = (1..=18).map(|n| format!("- codex · agente-{n:02} (t-{n:02}-12345678)")).collect();
+    let mut log = Log::default();
+    log.apply(&AetherEvent::Confirm {
+        title: "aether_stop_agents".into(),
+        what: "detener 18 agentes y todo lo que iniciaron".into(),
+        danger: vec![],
+        parts: vec![
+            ConfirmPart::action("detener 18 agentes y todo lo que iniciaron (3 omitidos)"),
+            ConfirmPart::data("Destinatarios (18)", recipients.join("\n")),
+            ConfirmPart::data("Omitidos (3)", "- terminal-x: terminó\n- terminal-y: esperando respuesta\n- terminal-z: permiso pendiente"),
+        ],
+        question: String::new(),
+        expires_at: 1,
+    });
+    log.set_card(Card::Keys);
+    for width in [96, 48, 32] {
+        let lines = rows(&log, width, 60);
+        let text = plain(&lines).join("\n");
+        assert!(lines.iter().all(|line| line.width() <= width), "width {width}: {text}");
+        assert!(text.contains("Destinatarios (18)") && text.contains("Omitidos (3)"), "width {width}: {text}");
+        for n in 1..=18 {
+            assert!(text.contains(&format!("agente-{n:02}")) && text.contains(&format!("t-{n:02}-12345678")), "recipient {n} lost at width {width}: {text}");
+        }
+        let compact = text.replace(['▌', '│'], "").split_whitespace().collect::<String>();
+        for reason in ["terminó", "esperandorespuesta", "permisopendiente"] {
+            assert!(compact.contains(reason), "omission {reason} lost at width {width}: {text}");
+        }
+        assert!(compact.contains("detener18agentesytodoloqueiniciaron") && compact.contains("1Sí") && compact.contains("2No"), "width {width}: {text}");
+    }
+    let lines = rows(&log, 96, 60);
+    let text = plain(&lines).join("\n");
+    assert_eq!(text.matches("agente-01").count(), 1, "the action should not echo recipients already listed below: {text}");
+    let label = lines.iter().flat_map(|line| &line.spans).find(|span| span.content == "Destinatarios (18)").expect("section heading");
+    let recipient = lines.iter().flat_map(|line| &line.spans).find(|span| span.content.contains("agente-01")).expect("recipient row");
+    assert!(label.style.add_modifier.contains(Modifier::BOLD), "section label is a clear heading: {label:?}");
+    assert_eq!(recipient.style.fg, Some(TEXT), "recipient details remain primary and readable: {recipient:?}");
+    assert_eq!(style_of(&lines, "(t-01-12345678)").fg, Some(theme::NEUTRAL));
+}
+
 /// chat-prompts-y-estado S2: the question AETHER says right after a card repeats it, so it is not drawn again; anything
 /// else it says is.
 #[test]
@@ -1169,6 +1211,8 @@ fn headings_wear_one_colour_per_level() {
     let style = |row: usize| lines[row].spans.last().unwrap().style;
     assert_eq!([0, 1, 2, 3].map(|row| style(row).fg), [Some(LAVENDER), Some(theme::CYAN), Some(theme::EMERALD), Some(theme::EMERALD)]);
     assert!((0..4).all(|row| style(row).add_modifier.contains(Modifier::BOLD)));
+    assert_eq!(style(0).bg, Some(theme::PILL_BG));
+    assert_eq!(style(1).bg, Some(NIGHT));
 }
 
 #[test]
@@ -1238,11 +1282,12 @@ fn a_dangerous_confirmation_is_a_ruby_banner_under_one_hazard_rule_with_a_bar_on
     assert_eq!(text[0].trim(), HAZARD.repeat(48), "the hazard rule is the first row: {text:?}");
     assert_eq!(lines[0].spans[1].style, Style::new().fg(theme::mix(NIGHT, theme::RUBY, 0.7)).bg(fill));
     assert_eq!(text.iter().filter(|l| l.contains(HAZARD)).count(), 1, "and the only one: {text:?}");
-    for row in &lines[1..] {
+    for (i, row) in lines[1..].iter().enumerate() {
+        let surface = if i == 0 { fill } else { theme::SURFACE };
         let bar = &row.spans[1];
-        assert_eq!((bar.content.as_ref(), bar.style.fg, bar.style.bg), ("▌ ", Some(theme::RUBY), Some(fill)), "{row:?}");
+        assert_eq!((bar.content.as_ref(), bar.style.fg, bar.style.bg), ("▌ ", Some(theme::RUBY), Some(surface)), "{row:?}");
         assert_eq!(row.width(), 49, "the banner spans the row");
-        assert!(row.spans[2..].iter().all(|s| s.style.bg == Some(fill) || s.content == MAX_PHRASE), "one fill behind the whole row: {row:?}");
+        assert!(row.spans[2..].iter().all(|s| s.style.bg == Some(surface) || s.content == MAX_PHRASE), "one fill behind the whole row: {row:?}");
     }
     // Every word stays, in its colour: the title, what will be done, why it is dangerous and how to answer.
     let words: Vec<&str> = text[1..].iter().map(|l| l.trim_end().trim_end_matches(NEEDS_YOU).trim()).collect();
@@ -1464,6 +1509,9 @@ fn an_open_card_draws_its_selector_in_place_of_the_keys_hint_and_keeps_every_oth
     // chat-mejoras S7: a blank row and the key caps, with no sky and no planets.
     assert_eq!(text[3].trim(), "▌", "{text:?}");
     assert_eq!(text[4].trim_end(), " ▌  1  Sí    2  No    3  Otra respuesta");
+    assert_eq!(style_of(&lines, "Crear el repo demo").bg, Some(theme::SURFACE));
+    assert_ne!(style_of(&lines, "◆ Crear repo").bg, Some(theme::SURFACE));
+    assert_eq!(style_of(&lines, "Sí").bg, style_of(&lines, "◆ Crear repo").bg);
     assert!(!text.join("\n").contains("y sí") && !text.join("\n").contains("responde"), "{text:?}");
     // Still one block: the bar and a background on every row, each as wide as the card.
     for line in &lines {
@@ -1499,7 +1547,9 @@ fn a_closed_card_keeps_the_button_it_was_answered_with_lit_and_draws_none_when_i
     assert_eq!((answered[0].trim(), &answered[1..]), ("▌ ◆ Crear repo", &open[1..]), "answered: the buttons stay where they were");
     // It recedes: a weaker bar and tint, its title in the neutral tone, and every word still readable (proposal 8).
     let quiet = theme::mix(NIGHT, theme::AMBER, 0.07);
-    assert!(lines.iter().all(|line| line.spans[1].style == Style::new().fg(theme::mix(NIGHT, theme::AMBER, 0.45)).bg(quiet)), "{lines:?}");
+    assert!(lines.iter().all(|line| line.spans[1].style.fg == Some(theme::mix(NIGHT, theme::AMBER, 0.45))), "{lines:?}");
+    assert_eq!(style_of(&lines, "◆ Crear repo").bg, Some(quiet));
+    assert_eq!(style_of(&lines, "Crear el repo demo").bg, Some(theme::SURFACE));
     assert_eq!((style_of(&lines, "◆ Crear repo").fg, style_of(&lines, "Crear el repo demo").fg), (Some(theme::NEUTRAL), Some(theme::NEUTRAL)));
     assert!(style_of(&lines, "No").add_modifier.contains(Modifier::BOLD) && style_of(&lines, " 2 ").bg == Some(theme::CYAN), "«No» is lit");
     for (label, cap) in [("Sí", " 1 "), ("Otra respuesta", " 3 ")] {
@@ -2247,13 +2297,14 @@ fn a_table_has_its_columns_lined_up_in_cells_and_its_inline_marks_drawn() {
     for (lines, lead) in [(answer(source, 60), "   "), (markdown(source, 60, Paper::flush(theme::CANVAS)), "")] {
         let text = plain(&lines);
         assert_eq!(text[1..], [
-            "Archivo     Cambio    Riesgo",
-            "────────   ────────   ──────",
-            "theme.rs   +1 color     bajo",
-            "界.rs       a | b      medio",
-            "solo",
+            "Archivo  │  Cambio  │ Riesgo",
+            "─────────┼──────────┼───────",
+            "theme.rs │ +1 color │   bajo",
+            "界.rs    │  a | b   │  medio",
+            "solo     │          │",
         ].map(|row| format!("{lead}{row}")).into_iter().chain([format!("{lead}fin")]).collect::<Vec<_>>());
         assert_eq!(style_of(&lines, "Archivo").fg, Some(LAVENDER));
+        assert_eq!(style_of(&lines, "Archivo").bg, Some(theme::PILL_BG));
         assert_eq!((style_of(&lines, "theme.rs").bg, style_of(&lines, "+1").fg), (Some(CHIP_BG), Some(STRONG)), "the look of any other words");
         assert_eq!(style_of(&lines, "────────").fg, Some(theme::FAINT));
     }
@@ -2303,7 +2354,7 @@ fn a_table_that_is_arriving_shows_whole_rows_only() {
     let all = plain(&rows(&log, 60, 30));
     assert_eq!(all, [
         " ✦ Aether", "", "   Cambios:", " ",
-        "   Archivo    Cambio", "   ────────   ──────", "   theme.rs   uno", "   chat.rs    dos",
+        "   Archivo  │ Cambio", "   ─────────┼───────", "   theme.rs │ uno", "   chat.rs  │ dos",
         " ", "   fin▌",
     ]);
 }

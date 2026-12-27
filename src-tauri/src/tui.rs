@@ -398,8 +398,8 @@ impl Content {
     /// moving («<1 min» stays «<1 min»), so they are compared through the text and the identity instead.
     fn same_screen(&self, other: &Content) -> bool {
         let identity = |c: &Content| c.tree.iter().map(|l| match l {
-            tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth, row.role.clone(), row.unread, row.alias.clone(), row.nick.clone()),
-            tree::TreeLine::Header { .. } | tree::TreeLine::Section { .. } => (None, 0, None, false, None, None),
+            tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth, row.role.clone(), row.unread, row.alias.clone(), row.nick.clone(), row.task.clone()),
+            tree::TreeLine::Header { .. } | tree::TreeLine::Section { .. } => (None, 0, None, false, None, None, None),
         }).collect::<Vec<_>>();
         self.header == other.header
             && self.filter == other.filter
@@ -1047,15 +1047,33 @@ impl Board {
         }
     }
 
-    /// Gives every root session its nickname: from the first prompt with captured text, the first time one exists, and
-    /// unique among the root sessions of the same project and program. A dispatch pointer names its mission instead.
+    /// A mission may be visible before its first event, or with prompt capture off. Use the same launch binding as
+    /// its stage, never just a matching directory. Do not cache a title under a reusable terminal id.
+    fn hosted_assignment(&self, row: &radar::RadarRow) -> Option<&crate::persistence::MissionBrief> {
+        if self.mission_briefs.is_empty() { return None; }
+        let mut hosts = self.hosted.iter().filter(|s| radar::host_row_id(s) == row.id);
+        let host = hosts.next()?;
+        if host.id.is_empty() || hosts.next().is_some() || self.hosted.iter().filter(|s| s.id == host.id).count() != 1 {
+            return None;
+        }
+        self.stages.bound(host, &self.hosted, &self.mission_briefs, None).map(|(brief, _)| brief)
+    }
+
+    /// Keep the session nickname stable and separate from the assignment. A dispatch pointer identifies its
+    /// mission even after the terminal is gone. Personal sessions only provide the existing short nickname.
     fn fix_nicknames(&mut self, radar: &mut [radar::RadarRow], rows: &[crate::assistant::SessionRow]) {
         for row in radar.iter_mut().filter(|r| r.depth == 0) {
+            let session = rows.iter().find(|s| s.id == row.id);
+            if session.is_some_and(|s| s.parent.is_some()) { continue; }
+            let prompt = session.and_then(|s| s.first_prompt.as_deref());
+            let mission = prompt.and_then(crate::aether::agents::handoff_mission);
+            let brief = match mission {
+                Some(id) => self.mission_briefs.iter().find(|b| b.id == id),
+                None => self.hosted_assignment(row),
+            };
+            row.task = brief.and_then(nick::task_from_brief);
             if !self.nicks.contains_key(&row.id) {
-                let Some(session) = rows.iter().find(|s| s.id == row.id && s.parent.is_none()) else { continue };
-                let Some(prompt) = session.first_prompt.as_deref() else { continue };
-                let mission = crate::aether::agents::handoff_mission(prompt);
-                let brief = mission.and_then(|id| self.mission_briefs.iter().find(|b| b.id == id));
+                let Some(prompt) = prompt else { continue };
                 let Some(base) = brief.and_then(nick::from_brief).or_else(|| nick::from_text(prompt)) else { continue };
                 let group = format!("{}|{}|{}", row.project.as_deref().unwrap_or_default(), row.agent, row.source.as_deref().unwrap_or_default());
                 let name = {
@@ -1065,7 +1083,7 @@ impl Board {
                 let awaiting_brief = mission.filter(|_| brief.is_none()).map(str::to_owned);
                 self.nicks.insert(row.id.clone(), SessionNick { group, name, awaiting_brief });
             }
-            row.nick = self.nicks.get(&row.id).map(|n| n.name.clone());
+            row.nick = self.nicks.get(&row.id).filter(|n| n.awaiting_brief.is_none()).map(|n| n.name.clone());
         }
     }
 
@@ -4348,7 +4366,9 @@ fn render_key_hints(frame: &mut Frame, area: Rect, panel: Option<&Panel>, bar: &
     } else { Vec::new() };
     let used: usize = hints.iter().map(Span::width).sum();
     hints.extend(keybar::spans(bar, usize::from(area.width).saturating_sub(used)));
-    frame.render_widget(Paragraph::new(Line::from(hints)), area);
+    if hints.is_empty() { return; }
+    // One calm, continuous strip across Riel and all three designs; the keycaps remain individually tinted by `theme::key`.
+    frame.render_widget(Paragraph::new(Line::from(hints)).style(Style::new().fg(theme::MUTED).bg(theme::SURFACE)), area);
 }
 
 /// The list of agents of `p.radar` without its box and, under its rows, the live run in course (S13) and what one needs
@@ -4629,7 +4649,7 @@ fn orbit_session(state: &'static str) -> tree::TreeLine {
         row: radar::RadarRow {
             id: "session-1".into(), depth: 0, agent: "codex".into(), source: None,
             project: Some("C:/work/agent-radar".into()), model: None, state, word: "trabajando",
-            age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None,
+            age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None, task: None,
         },
         last: true,
     }

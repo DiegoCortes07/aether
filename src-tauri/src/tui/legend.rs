@@ -48,6 +48,7 @@ fn sample(agent: &str, depth: usize, state: &'static str, age_min: u64) -> Radar
         done: false,
         tool: None,
         nick: None,
+        task: None,
     }
 }
 
