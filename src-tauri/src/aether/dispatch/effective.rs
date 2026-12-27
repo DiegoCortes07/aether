@@ -4,6 +4,7 @@
 //! switches a new session to its default profile's orchestrator at start). The evidence comes from the session itself:
 //! the model its own events name (what answered), or, before it has answered, what AETHER's Gentle Shell extension read
 //! from the live session and acknowledged. Neither is proof of what a provider served; both are the agent's own word.
+use crate::assistant::actions::launch::ULTRACODE;
 use crate::assistant::{clean, models};
 use crate::terminal::gentle_extension::OrchestratorAck;
 use crate::terminal::gentle_profiles::{canonical_model, canonical_name, normalize_bridge_model, ProfileInfo};
@@ -136,6 +137,12 @@ fn same_model(approved: &str, observed: &str) -> bool {
     false
 }
 
+/// Whether ultracode was approved and the session reports `xhigh`, the level Claude Code starts it at. Its events name
+/// that level and never the mode.
+fn ultracode_level(approved: &str, observed: &str) -> bool {
+    approved.eq_ignore_ascii_case(ULTRACODE) && observed.eq_ignore_ascii_case("xhigh")
+}
+
 fn named(model: Option<&str>, effort: Option<&str>) -> String {
     match (model, effort) {
         (Some(m), Some(e)) => format!("{} · esfuerzo {}", clean(m, 80), clean(e, 20)),
@@ -162,7 +169,7 @@ pub(crate) fn differs(approved: &Approved, observed: &Observed) -> Option<bool> 
     let (a_model, a_effort) = normalize_model_and_effort(approved.model.as_deref(), approved.effort.as_deref());
     let (o_model, o_effort) = normalize_model_and_effort(observed.model.as_deref(), observed.effort.as_deref());
     let model = match (a_model.as_deref(), o_model.as_deref()) { (Some(a), Some(o)) => Some(!same_model(a, o)), _ => None };
-    let effort = match (a_effort.as_deref(), o_effort.as_deref()) { (Some(a), Some(o)) => Some(!a.eq_ignore_ascii_case(o)), _ => None };
+    let effort = match (a_effort.as_deref(), o_effort.as_deref()) { (Some(a), Some(o)) => Some(!a.eq_ignore_ascii_case(o) && !ultracode_level(a, o)), _ => None };
     if observed.reason.is_some() { return Some(true); }
     match (model, effort) { (None, None) => None, (m, e) => Some(m.unwrap_or(false) || e.unwrap_or(false)) }
 }
@@ -185,7 +192,12 @@ pub(crate) fn sentence(approved: &Approved, observed: Option<&Observed>) -> Stri
             let reason = observed.reason.as_deref().map(|code| format!(" Motivo: {}.", why(code))).unwrap_or_default();
             format!("⚠ La sesión NO corre en lo aprobado: aprobaste {} y corre en {}.{reason}{profile}", named(approved.model.as_deref(), approved.effort.as_deref()), running)
         }
-        Some(false) => format!("Modelo efectivo de la sesión: {running}; es lo aprobado.{profile}"),
+        Some(false) => {
+            // The level is confirmed, the mode is not: the session does not say whether it is on.
+            let asked = matches!((approved.effort.as_deref(), observed.effort.as_deref()), (Some(a), Some(o)) if ultracode_level(a, o));
+            let mode = if asked { " Se inició con ultracode; la sesión solo informa de su nivel." } else { "" };
+            format!("Modelo efectivo de la sesión: {running}; es lo aprobado.{mode}{profile}")
+        }
         None => format!("Modelo efectivo de la sesión: {running}.{profile}"),
     }
 }
@@ -251,6 +263,24 @@ mod tests {
         assert_eq!(sentence(&plain, None), "");
         let observed = Observed::from(Some("claude-sonnet-5-5".into()), None, None).unwrap();
         assert_eq!(sentence(&plain, Some(&observed)), "Modelo efectivo de la sesión: claude-sonnet-5-5.");
+    }
+
+    #[test]
+    fn a_session_started_with_ultracode_reports_xhigh_and_that_is_what_was_approved() {
+        let approved = Approved::of(&launch(Some("claude-opus-5-6"), Some("ultracode"), None), &[]);
+        let started = Observed::from(Some("claude-opus-5-6".into()), Some("xhigh".into()), None).unwrap();
+        assert_eq!(differs(&approved, &started), Some(false));
+        assert_eq!(sentence(&approved, Some(&started)),
+            "Modelo efectivo de la sesión: claude-opus-5-6 · esfuerzo xhigh; es lo aprobado. Se inició con ultracode; la sesión solo informa de su nivel.");
+        // Any other level is not how ultracode starts, and `xhigh` alone never stands for another approved level.
+        for level in ["high", "max"] {
+            let other = Observed::from(Some("claude-opus-5-6".into()), Some(level.into()), None).unwrap();
+            assert_eq!(differs(&approved, &other), Some(true), "{level}");
+        }
+        let max = Approved::of(&launch(Some("claude-opus-5-6"), Some("max"), None), &[]);
+        assert_eq!(differs(&max, &started), Some(true));
+        let xhigh = Approved::of(&launch(Some("claude-opus-5-6"), Some("xhigh"), None), &[]);
+        assert_eq!(sentence(&xhigh, Some(&started)), "Modelo efectivo de la sesión: claude-opus-5-6 · esfuerzo xhigh; es lo aprobado.");
     }
 
     #[test]

@@ -29,6 +29,17 @@ No cabe aquí el documento completo que recibe el agente. Una vez lanzado, léel
 
 El modelo que pediste, o el recomendado, aparece marcado. Aether valida modelo, esfuerzo y perfil contra el catálogo antes de lanzar; si algo no existe, lo dice sobre la lista.
 
+## Ultracode en Claude Code
+
+Con Claude Code, la lista de esfuerzos termina en **ultracode**. Elígelo para que Claude planifique por su cuenta workflows con varios subagentes; gasta más cuota que un esfuerzo normal. También puedes pedirlo en el chat: «lanza Claude con Opus en ultracode».
+
+- Aether inicia el agente con `claude --effort ultracode`: la sesión empieza en `xhigh` con el modo activo. Requiere Claude Code 2.1.203 o posterior.
+- Solo aparece en los modelos que admiten `xhigh`. Opus 4.6 y Sonnet 4.6, por ejemplo, no lo ofrecen.
+- Claude informa del nivel, no del modo. Por eso la tarjeta de la misión dice «muy alto (ultracode pedido)». Si desactivaste los workflows en Claude Code, la sesión arranca sin ultracode y Aether no puede saberlo.
+- Vale para los agentes que lanzas, no para el `/effort` del chat de Aether.
+
+Dentro de la sesión, `/effort ultracode off` lo apaga (Claude Code 2.1.284 o posterior). Fuente: [configuración de modelos de Claude Code](https://code.claude.com/docs/en/model-config).
+
 ## Cuándo sigue preguntando el chat
 
 La elección autoriza lo que la pantalla mostró, y nada más. Aparece la tarjeta de siempre, con su «sí» o su `AUTORIZO PELIGRO`, cuando:

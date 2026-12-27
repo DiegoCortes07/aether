@@ -8,6 +8,7 @@
 use super::{base, cells, effort_words, last, margin, theme, tool_cell_clip, tool_ui_text};
 use crate::aether::agents::{is_edit, is_shell, launches_subagent};
 use crate::aether::mission_card::{Doing, MissionCard, Phase};
+use crate::assistant::actions::launch::ULTRACODE;
 use crate::assistant::classify_file_tool;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -138,6 +139,14 @@ impl Doing {
 }
 
 impl MissionCard {
+    /// `effort` in words. A session started with ultracode reports `xhigh`, the level it runs at, so the card also says
+    /// that the mode was asked for.
+    fn effort_said(&self, effort: Option<&str>) -> Option<String> {
+        let effort = effort?;
+        let asked = effort == "xhigh" && self.chosen_effort.as_deref() == Some(ULTRACODE);
+        Some(format!("{}{}", effort_words(effort), if asked { " (ultracode pedido)" } else { "" }))
+    }
+
     pub(super) fn lines(&self, inner: usize) -> Vec<Line<'static>> {
         let mut rows = Rows { width: inner.saturating_sub(2).max(1), lines: Vec::new() };
         let ink = |color| base().fg(color);
@@ -178,7 +187,7 @@ impl MissionCard {
         let (model, effort) = if observed { (&self.observed_model, &self.observed_effort) } else { (&self.chosen_model, &self.chosen_effort) };
         let key = self.program.split_whitespace().next().unwrap_or_default().to_lowercase();
         let mut with = vec![Span::styled(format!("{} ", theme::identity(&key).icon), ink(theme::identity_ink(&key))), said(&self.program, ink(theme::TEXT))];
-        for known in [model.as_deref(), effort.as_deref().map(effort_words)].into_iter().flatten() {
+        for known in [model.as_deref(), self.effort_said(effort.as_deref()).as_deref()].into_iter().flatten() {
             with.extend([said(" · ", ink(theme::FAINT)), said(known, ink(theme::NEUTRAL))]);
         }
         let mut groups = vec![(none(), with)];
@@ -249,7 +258,7 @@ impl MissionCard {
         // With what. A model or an effort nobody confirmed says so.
         let observed = self.observed_model.is_some() || self.observed_effort.is_some();
         let (model, effort) = if observed { (&self.observed_model, &self.observed_effort) } else { (&self.chosen_model, &self.chosen_effort) };
-        let mut with = [Some(self.program.as_str()), model.as_deref(), effort.as_deref().map(effort_words)].into_iter().flatten().collect::<Vec<_>>().join(", ");
+        let mut with = [Some(self.program.as_str()), model.as_deref(), self.effort_said(effort.as_deref()).as_deref()].into_iter().flatten().collect::<Vec<_>>().join(", ");
         if !observed && (model.is_some() || effort.is_some()) { with.push_str(" (sin confirmar)"); }
         let none = || Span::styled("", ink(theme::TEXT));
         lines.push(row(blank(), Span::styled(clip(&with, room), ink(theme::MUTED)), none()));
@@ -339,6 +348,20 @@ mod tests {
     /// A card whose agent has worked for a minute, and is at `doing` since 4 s.
     fn at_work(doing: Doing) -> MissionCard {
         MissionCard { id: "m-9".into(), hosted: "terminal-9".into(), branch: None, clean: None, name: "menu".into(), program: "Claude Code".into(), chosen_model: None, chosen_effort: None, observed_model: Some("claude-opus-5-5".into()), observed_effort: None, phase: Phase::Working, started_ms: 1_000, age_at_ms: 65_000, files: None, waiting: false, subagents: Some(1), commits: None, warning: None, doing: Some(doing) }
+    }
+
+    #[test]
+    fn a_card_started_with_ultracode_says_the_level_it_runs_at_and_that_the_mode_was_asked_for() {
+        let card = |chosen: &str, observed: Option<&str>| MissionCard {
+            chosen_model: Some("claude-opus-5-5".into()), chosen_effort: Some(chosen.into()),
+            observed_model: observed.map(|_| "claude-opus-5-5".into()), observed_effort: observed.map(str::to_owned), ..at_work(Doing::Given)
+        };
+        let both = |card: MissionCard| [card.lines(120), card.plate(120, 1)].map(|rows| rows.iter().map(|row| row.to_string()).collect::<Vec<_>>().join("\n"));
+        for text in both(card("ultracode", Some("xhigh"))) { assert!(text.contains("muy alto (ultracode pedido)"), "{text}"); }
+        // Nothing observed yet: what was chosen, as it is called.
+        for text in both(card("ultracode", None)) { assert!(text.contains("ultracode") && !text.contains("ultracode pedido"), "{text}"); }
+        // The mode is only said where it was chosen and its own level runs.
+        for text in both(card("xhigh", Some("xhigh"))).into_iter().chain(both(card("ultracode", Some("high")))) { assert!(!text.contains("ultracode"), "{text}"); }
     }
 
     fn call(by: Option<&str>, tool: &str, on: Option<&str>) -> AgentCall {
