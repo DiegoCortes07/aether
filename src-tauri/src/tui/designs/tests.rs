@@ -118,6 +118,22 @@ fn every_design_says_who_works_and_what_is_left_in_every_theme() {
     }
 }
 
+#[test]
+fn orbit_shows_the_planet_and_agent_moons_without_a_dotted_track() {
+    interface::set(Interface::Orbit);
+    assert!(theme::wear("alba"));
+    let content = content();
+    for (width, height, rows) in [(160, 36, 15), (300, 90, 22)] {
+        let area = Rect::new(0, 0, width, height);
+        let p = panels(area, true, 1).unwrap();
+        let terminal = paint(area, &writing(), &content, 1);
+        let globe = cells(&terminal, Rect { height: rows, ..p.quota });
+        assert!(globe.contains('▀'), "missing planet:\n{globe}");
+        assert!(globe.contains('●') && globe.contains('◆'), "missing agents:\n{globe}");
+        assert!(!globe.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)), "dotted track:\n{globe}");
+    }
+}
+
 /// Órbita reports every known window, not only the one with the least remaining quota.
 #[test]
 fn orbit_quota_details_show_each_window_and_explain_overflow() {

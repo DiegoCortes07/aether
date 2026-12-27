@@ -100,35 +100,16 @@ fn the_planet_stays_inside_its_radius_and_the_moon_on_its_orbit() {
     let (top, right) = (orbit.cell(planet::angle(0.0)), orbit.cell(planet::angle(0.25)));
     assert_eq!(top, (22, 0), "a turn starts at the top");
     assert_eq!(right, (35, 7), "and goes clockwise");
-}
-
-/// Read back individual dots still visible after painting, including those sharing a cell.
-fn braille_dots(buf: &Buffer) -> Vec<(i32, i32)> {
-    let mut dots = Vec::new();
-    for y in 0..buf.area.height {
-        for x in 0..buf.area.width {
-            let glyph = buf[(x, y)].symbol().chars().next().unwrap() as u32;
-            if !(BRAILLE..BRAILLE + 256).contains(&glyph) { continue; }
-            for (dy, row) in DOTS.iter().enumerate() {
-                for (dx, &bit) in row.iter().enumerate() {
-                    if (glyph - BRAILLE) & bit != 0 {
-                        dots.push((2 * i32::from(x) + dx as i32, 4 * i32::from(y) + dy as i32));
-                    }
-                }
-            }
-        }
-    }
-    dots
+    assert_eq!(orbit.cell(planet::angle(0.75)), (8, 7), "the left moon keeps its original cell");
 }
 
 #[test]
-fn the_orbit_has_mirrored_arcs_and_even_gaps_at_both_sizes() {
+fn the_planet_stays_centred_at_both_sizes_and_across_column_widths() {
     for (width, radius, size) in [(28, 13, 6.2), (29, 13, 6.2), (40, 20, 9.7), (41, 20, 9.7), (42, 20, 9.7)] {
         let area = Rect::new(0, 0, width, 24);
         let mut buf = night(width, area.height);
         let orbit = planet::Orbit::centered(width, f64::from(radius));
         let mut sheet = Sheet::new(&mut buf, area);
-        orbit.draw(&mut sheet, WHITE, 0.0, WHITE);
         planet::draw(&mut sheet, orbit.cx, orbit.cy, size, 0.0);
         // Changing width by one must centre the planet again, even at the same cached spin.
         let mut columns = (0..width).filter(|&x| (0..area.height).any(|y| {
@@ -136,34 +117,7 @@ fn the_orbit_has_mirrored_arcs_and_even_gaps_at_both_sizes() {
             cell.symbol() == HALF || (cell.symbol() == " " && cell.bg != NIGHT)
         }));
         assert_eq!(columns.next().unwrap() + columns.next_back().unwrap(), width - 1, "width {width}");
-
-        let mut dots = braille_dots(&buf);
-        // Twice the centre, in dot indices. A dot is centred half a grid step into its slot.
-        let (cx, cy) = (2 * i32::from(width) - 1, 4 * radius + 5);
-        let right = dots.iter().map(|&(x, _)| x).max().unwrap();
-        let top = dots.iter().map(|&(_, y)| y).min().unwrap();
-        assert_eq!(dots.iter().filter(|&&(x, _)| x == right).count(), 2, "width {width}");
-        assert_eq!(dots.iter().filter(|&&(_, y)| y == top).count(), 2, "width {width}");
-        for &(x, y) in &dots {
-            assert!(dots.contains(&(cx - x, y)) && dots.contains(&(x, cy - y)), "width {width}: {x},{y}");
-        }
-        let angle = |&(x, y): &(i32, i32)| f64::from(2 * y - cy).atan2(f64::from(2 * x - cx));
-        dots.sort_by(|a, b| angle(a).total_cmp(&angle(b)));
-        for (&(x, y), &(u, v)) in dots.iter().zip(dots.iter().cycle().skip(1)) {
-            let gap = (x - u).pow(2) + (y - v).pow(2);
-            assert!((4..=10).contains(&gap), "width {width}: ({x},{y}) to ({u},{v})");
-        }
     }
-}
-
-#[test]
-fn live_progress_still_lights_the_orbit_clockwise_from_the_top() {
-    let area = Rect::new(0, 0, 28, 16);
-    let mut buf = night(area.width, area.height);
-    let orbit = planet::Orbit::centered(area.width, 13.0);
-    orbit.draw(&mut Sheet::new(&mut buf, area), WHITE, 0.25, BLACK);
-    assert_eq!(buf[(14, 0)].fg, BLACK);
-    assert_eq!(buf[(13, 0)].fg, WHITE);
 }
 
 #[test]
