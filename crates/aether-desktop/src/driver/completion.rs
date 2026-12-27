@@ -1,6 +1,6 @@
 //! A completion is a claim about the current goal, not another successful input event.
 //! The driver can check the inputs and the shape of the report. Reading the result still takes the vision model.
-use super::End;
+use super::{hands::Receipt, End};
 use crate::grammar::plain;
 use crate::{Act, Key, Spot};
 
@@ -31,21 +31,27 @@ fn outcomes(goal: &str) -> Vec<Need> {
         || text.contains("simbolo del sistema") || text.contains("command prompt");
     let mut needs = Vec::new();
     let mut boundary = true;
+    let mut negated = false;
     let mut tokens = words().peekable();
     while let Some(word) = tokens.next() {
         if matches!(word, ";" | "y" | "e" | "luego" | "despues" | "para" | "tambien" | "and" | "then" | "to" | "also") {
             boundary = true;
+            negated = false;
             continue;
         }
+        // A prohibition must not turn into a missing step that the model is prodded to perform.
+        negated |= matches!(word, "no" | "sin" | "nunca" | "never" | "not" | "without");
+        if negated { continue; }
         if !boundary && !needs.is_empty() { continue; }
+        if matches!(word, "lo" | "la" | "me" | "le" | "que") { continue; }
         let need = match word {
             "abre" | "abreme" | "abras" | "abrir" | "inicia" | "lanza" | "open" | "launch" | "focus" => Need::Window,
             "escribe" | "escribas" | "escribir" | "teclea" | "pega" | "pegar" | "type" | "write" | "paste" => Need::Write,
             "usa" | "utiliza" | "use" if shell => Need::Window,
             "ejecuta" | "run" if matches!(tokens.peek().copied(), Some("powershell" | "pwsh" | "cmd")) => Need::Window,
-            "ejecuta" | "ejecutar" | "corre" | "correr" | "run" if shell => Need::Command,
-            "dime" | "lee" | "leer" | "muestra" | "verifica" | "comprueba" | "confirma" | "tell" | "read" | "check" | "verify" => Need::Read,
-            "haz" | "guarda" | "guardar" | "envia" | "enviar" | "manda" | "mandale" | "pon" | "poner" | "reproduce" | "busca" | "buscar" |
+            "ejecuta" | "ejecutar" | "ejecutes" | "corre" | "correr" | "run" | "listar" | "list" if shell => Need::Command,
+            "dime" | "digas" | "lee" | "leer" | "muestra" | "verifica" | "comprueba" | "confirma" | "tell" | "read" | "show" | "check" | "verify" => Need::Read,
+            "haz" | "guarda" | "guardar" | "guardes" | "envia" | "enviar" | "manda" | "mandale" | "pon" | "poner" | "reproduce" | "busca" | "buscar" |
             "cambia" | "selecciona" | "copia" | "cierra" | "crea" | "suma" | "calcula" | "pulsa" | "presiona" | "ejecuta" | "corre" |
             "click" | "save" | "send" | "play" | "search" | "change" | "select" | "copy" | "close" | "create" | "add" | "calculate" | "press" | "run" => Need::Work,
             _ => { boundary = false; continue; }
@@ -64,6 +70,7 @@ pub(super) struct Evidence {
     operated: bool,
     wrote: bool,
     wrote_here: bool,
+    after_write: bool,
     command_pending: bool,
     submissions: usize,
     missed: bool,
@@ -76,10 +83,11 @@ impl Evidence {
         self.denied |= denied;
     }
 
-    pub fn saw(&mut self, act: &Act<Spot>, console_input: bool) {
+    pub fn saw(&mut self, act: &Act<Spot>, Receipt { changed, console_input }: Receipt) {
         if matches!(act, Act::Move { .. }) { return; }
         self.missed = false;
         self.acted = true;
+        self.changed = changed;
         if matches!(act, Act::Open { .. } | Act::Focus { .. }) {
             // Do not pair text in one shell with an Enter in a different one.
             self.command_pending = false;
@@ -87,25 +95,22 @@ impl Evidence {
             return;
         }
         self.operated = true;
-        let mut enter = false;
-        match act {
+        let (wrote, enter) = match act {
             Act::Type { text } => {
-                let wrote = text.chars().any(|c| !c.is_control());
-                self.wrote |= wrote;
-                self.wrote_here |= wrote;
-                self.command_pending |= console_input && wrote;
-                enter = text.ends_with('\n');
+                (text.chars().any(|c| !c.is_control()), text.ends_with('\n'))
             }
             Act::Press { chord, .. } => {
                 let wrote = matches!(chord.key, Key::Char('v') if chord.ctrl)
                     || matches!(chord.key, Key::Char(_) if !chord.ctrl && !chord.alt && !chord.win)
                     || chord.shift && chord.key == Key::Insert;
-                self.wrote |= wrote;
-                self.wrote_here |= wrote;
-                enter = chord.key == Key::Enter;
+                (wrote, chord.key == Key::Enter)
             }
-            _ => {}
-        }
+            _ => (false, false),
+        };
+        self.wrote |= wrote;
+        self.wrote_here |= wrote;
+        self.after_write = self.wrote && (!wrote || enter);
+        self.command_pending |= console_input && wrote;
         if console_input && enter && self.command_pending {
             self.submissions += 1;
             self.command_pending = false;
@@ -128,9 +133,11 @@ impl Check {
     /// The first turn already contains the reporting format: doing the task correctly costs no extra turn.
     pub fn instructions(&self) -> Option<String> {
         let n = self.needs.len();
-        (n > 1).then(|| format!(
-            "Check all {n} outcomes in order, including work after opening an app. Only when all are verified: done RESULT 1 | RESULT 2 ... (one visible result per outcome, separated by |)."
-        ))
+        if n < 2 { return None; }
+        let order = self.needs.iter().map(|need| match need {
+            Need::Window => "window", Need::Write => "text", Need::Command => "command output", Need::Read => "observation", Need::Work => "action result",
+        }).collect::<Vec<_>>().join(" | ");
+        Some(format!("Check all {n} outcomes in order ({order}). Only when verified: done RESULT 1 | RESULT 2 ... (one visible result per outcome, separated by |)."))
     }
 
     pub fn correct(&mut self, words: &[String]) {
@@ -158,10 +165,7 @@ impl Check {
 
     pub fn observe(&mut self, evidence: Evidence, moved: bool) {
         self.evidence = evidence;
-        if moved {
-            self.evidence.changed = true;
-            self.challenged = false;
-        }
+        if moved { self.challenged = false; }
     }
 
     fn missing(&self, visible: bool) -> Option<&'static str> {
@@ -179,6 +183,10 @@ impl Check {
         if self.needs.contains(&Need::Write) && (!e.wrote || text_after_open && !e.wrote_here) {
             return Some("No successful text input was observed. Opening or focusing a window is not writing.");
         }
+        if !e.after_write && !visible && self.needs.iter().rposition(|n| *n == Need::Write)
+            .is_some_and(|at| self.needs[at + 1..].contains(&Need::Work)) {
+            return Some("No action after writing was observed. Check the next requested step. If automatic, use done visible: with its evidence.");
+        }
         if self.needs.contains(&Need::Work) && !e.operated {
             return Some("Opening an app alone does not perform the requested work inside it.");
         }
@@ -186,7 +194,7 @@ impl Check {
             return Some("No action ran. If already satisfied on screen, use done visible: followed by the actual result.");
         }
         if e.acted && !e.changed && !visible {
-            return Some("There was no confirmed change. Use done visible: with the result only if you can see it.");
+            return Some("The last action had no confirmed change. Use done visible: with the result only if you can see it.");
         }
         None
     }
@@ -229,5 +237,9 @@ mod tests {
         assert_eq!(outcomes("Open Notepad, type hello and then save it; check the result"), [Need::Window, Need::Write, Need::Work, Need::Read]);
         assert_eq!(outcomes("abre una terminal para ejecutar dir\ndime qué aparece"), [Need::Window, Need::Command, Need::Read]);
         assert_eq!(outcomes("ejecuta dir en la consola"), [Need::Command]);
+        assert_eq!(outcomes("usa la terminal para listar las carpetas"), [Need::Window, Need::Command]);
+        assert_eq!(outcomes("quiero que abras el bloc, escribas hola y lo guardes"), [Need::Window, Need::Write, Need::Work]);
+        assert_eq!(outcomes("no ejecutes nada en CMD; solo dime qué hay en pantalla"), [Need::Read]);
+        assert_eq!(outcomes("abre la terminal y no ejecutes nada"), [Need::Window]);
     }
 }

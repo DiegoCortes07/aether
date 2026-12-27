@@ -48,6 +48,10 @@ pub(crate) enum Break {
     Limit(Limit),
 }
 
+/// Only the most recent successful act, separate from the whole reply's progress.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Receipt { pub changed: bool, pub console_input: bool }
+
 /// What the lines have done.
 #[derive(Default)]
 pub(crate) struct Tally {
@@ -70,8 +74,7 @@ pub(crate) struct Tally {
     pub(super) change_route: bool,
     /// A refusal or denial is not a transient failure.
     pub(super) blocked: bool,
-    /// The last successful act was reviewed input in the worker's console, not just an Enter somewhere.
-    pub(super) console_input: bool,
+    pub(super) receipt: Receipt,
 }
 
 impl Tally {
@@ -253,7 +256,7 @@ impl<'a> Hands<'a> {
         tally.blocked = matches!(sent, Sent::Blocked(_) | Sent::Review(_));
         match sent {
             Sent::Did { changed, settled, console_input } => {
-                tally.console_input = console_input;
+                tally.receipt = Receipt { changed, console_input };
                 tally.done(text, resolved, changed, settled);
                 None
             }

@@ -91,6 +91,30 @@ fn finishing_the_first_step_is_not_finishing_the_goal() {
 }
 
 #[test]
+fn the_launch_does_not_vouch_for_a_later_write_that_changed_nothing() {
+    let desk = FakeDesk::acting(|act, _| Ok(outcome(Status::Done, matches!(act, crate::Act::Open { .. }))));
+    let brain = FakeBrain::saying(&[
+        "open notepad\ntype lunes", "done Bloc abierto | Escribí lunes",
+        "done visible: Bloc abierto | El documento ya muestra lunes",
+    ]);
+    let end = run("abre el bloc y escribe lunes", &brain, &desk, &Control::default(), &|_| {}, &limits());
+    assert_eq!(end, done("Bloc abierto · El documento ya muestra lunes"));
+    assert_eq!(desk.sent(), ["open notepad", "type lunes"]);
+    assert!(brain.news(2).contains("visible:") && brain.news(2).contains("image: monitor"));
+}
+
+#[test]
+fn typing_is_not_a_later_save_even_when_the_claim_names_all_the_results() {
+    let claim = "done Bloc abierto | Contiene lunes | Archivo guardado";
+    let brain = FakeBrain::saying(&["open notepad", "type lunes", claim, "key ctrl+s", claim]);
+    let desk = FakeDesk::new();
+    let end = run("abre el bloc, escribe lunes y guarda el archivo", &brain, &desk, &Control::default(), &|_| {}, &limits());
+    assert_eq!(end, done("Bloc abierto · Contiene lunes · Archivo guardado"));
+    assert_eq!(lock(&desk.acts).len(), 3);
+    assert!(brain.news(3).contains("after writing") && brain.news(3).contains("3 outcomes"));
+}
+
+#[test]
 fn a_compound_success_needs_results_not_just_more_clicks() {
     let brain = FakeBrain::saying(&[
         "open calculadora", "click 200 110", "done Abrí la calculadora",

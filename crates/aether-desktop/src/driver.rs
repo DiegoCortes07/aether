@@ -280,11 +280,11 @@ impl Driver<'_> {
             self.tally.forget_repeats();
             self.check.correct(&corrections);
         }
-        if first || !words.is_empty() {
-            if let Some(instructions) = self.check.instructions() { lines.push(instructions); }
-        }
         let refresh = self.recovery.refresh();
         let recheck = self.check.refresh();
+        if first || !words.is_empty() || refresh || recheck {
+            if let Some(instructions) = self.check.instructions() { lines.push(instructions); }
+        }
         if refresh {
             // Supplemental context: losing the window list need not waste a good frame.
             if let Ok(windows) = self.hands.desk.windows() { lines.extend(prompt::windows(&windows)); }
@@ -422,7 +422,7 @@ impl Driver<'_> {
                 let outcome = self.hands.line(text, &line, view, &mut ran.tally);
                 if let Line::Act(act) = &line {
                     match outcome {
-                        None => ran.evidence.saw(act, ran.tally.console_input),
+                        None => ran.evidence.saw(act, ran.tally.receipt),
                         Some(Break::Broken) => ran.evidence.missed(ran.tally.blocked),
                         _ => {}
                     }
