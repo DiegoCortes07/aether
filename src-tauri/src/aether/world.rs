@@ -17,11 +17,12 @@ const WORLD_CHARS: usize = 9_000;
 /// Discovery polls host, links and digests independently of this event ring.
 /// A recently answered poll can still carry a backlog or only old activity.
 pub(super) fn event_pulse(events: &[AgentEvent], now: u64, progress: Option<crate::store::MirrorProgress>) -> String {
+    // Every turn pays for this line. That session_read may hold newer evidence is said under «Observation limits».
     let link = match progress {
-        None => "not reported".to_owned(),
-        Some(p) if !p.live || p.last_ok_ms.is_none_or(|at| now.saturating_sub(at) > crate::store::MIRROR_STALE_MS) => "stale or incomplete".to_owned(),
-        Some(p) if p.behind > 0 => format!("catching up ({} pending)", p.behind),
-        Some(_) => "caught up".to_owned(),
+        None => String::new(),
+        Some(p) if !p.live || p.last_ok_ms.is_none_or(|at| now.saturating_sub(at) > crate::store::MIRROR_STALE_MS) => "Event mirror: stale or incomplete; ".to_owned(),
+        Some(p) if p.behind > 0 => format!("Event mirror: catching up ({} pending); ", p.behind),
+        Some(_) => "Event mirror: caught up; ".to_owned(),
     };
     let own = assistant::inference_sessions(events);
     let newest = events.iter().filter(|e| !own.contains(e.session_id.as_str()) && !assistant::pi_metadata(e))
@@ -30,7 +31,7 @@ pub(super) fn event_pulse(events: &[AgentEvent], now: u64, progress: Option<crat
         let age = if now - ts > 5 * 60_000 { "stale" } else { "recent" };
         format!("{age} · {}", fmt_utc(ts))
     });
-    format!("Agent event mirror: {link}; latest captured activity: {last}. Discovery freshness does not cover sessions. Check session_read for newer evidence.\n\n")
+    format!("{link}Last activity: {last}\n\n")
 }
 
 #[cfg(test)]
@@ -414,26 +415,6 @@ fn coverage_section_from_rows(has_gentle: bool, rows: &[assistant::SessionRow]) 
     format!("{}\n\n", super::quota::gentle_shell_quota(&agents))
 }
 
-/// Same waiting-permission semantics as `assistant::waiting_sessions`, reusing `rows` to avoid
-/// recomputing `inference_sessions` and short-circuiting when no permission request is present.
-#[cfg(test)]
-fn waiting_sessions_from_rows(events: &[AgentEvent], rows: &[assistant::SessionRow]) -> Vec<String> {
-    if !events.iter().any(|e| e.kind == Kind::PermissionRequest) {
-        return Vec::new();
-    }
-    let visible: HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
-    let mut last: HashMap<&str, (u64, Kind)> = HashMap::new();
-    for e in events {
-        if !visible.contains(e.session_id.as_str()) { continue; }
-        let entry = last.entry(e.session_id.as_str()).or_insert((e.ts, e.kind));
-        if e.ts >= entry.0 { *entry = (e.ts, e.kind); }
-    }
-    rows.iter()
-        .filter(|r| last.get(r.id.as_str()).is_some_and(|(_, k)| *k == Kind::PermissionRequest))
-        .map(|r| r.id.clone())
-        .collect()
-}
-
 /// The text put in front of the model at every turn.
 pub fn world_text(w: &WorldInput) -> String {
     world_with_waits(w, &[])
@@ -570,12 +551,9 @@ mod opencode_world_tests {
 
         let events = vec![gs, perm, resolved, after, own, own_perm];
         let rows = assistant::session_rows(&events);
-        let mut expected_waiting = assistant::waiting_sessions(&events);
-        expected_waiting.sort();
-        let mut got_waiting = waiting_sessions_from_rows(&events, &rows);
-        got_waiting.sort();
-        assert_eq!(got_waiting, expected_waiting);
-        assert_eq!(got_waiting, vec!["gs-11111111".to_owned()]);
+        let waiting: Vec<_> = rows.iter().filter(|r| r.state == "waiting-permission").map(|r| r.id.clone()).collect();
+        assert_eq!(waiting, vec!["gs-11111111".to_owned()]);
+        assert_eq!(waiting, assistant::waiting_sessions(&events));
 
         let input = WorldInput {
             events: &events, terminals: &[], programs: &[], alerts: &[],
