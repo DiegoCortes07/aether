@@ -612,10 +612,8 @@ struct Advised {
 }
 
 impl Aether {
-    fn advise_launch(&self, program: &str, task: &str, kind: router::Kind) -> Advised {
-        let profiles = self.profiles();
-        let quota = self.quota_remaining();
-        let advice = models::advise_with_quota(program, models::role(task, kind), &profiles, &quota);
+    fn advise_launch_with(&self, program: &str, task: &str, kind: router::Kind, profiles: Vec<crate::terminal::gentle_profiles::ProfileInfo>, quota: &crate::aether::quota::QuotaRemaining) -> Advised {
+        let advice = models::advise_with_quota(program, models::role(task, kind), &profiles, quota);
         let leading = if program == crate::terminal::protocol::PROGRAM_GENTLE_SHELL {
             advice.profile.as_deref().and_then(|name| profiles.iter().find(|p| p.name == name)).or_else(|| profiles.iter().find(|p| p.active)).cloned()
         } else { None };
@@ -630,7 +628,14 @@ impl Aether {
     /// orchestrator's model and effort, and why. `None` for every other program: nothing is recommended at launch.
     pub(in crate::aether) fn recommended_launch(&self, program: &str, task: &str, kind: router::Kind) -> Option<launch::Recommended> {
         if program != crate::terminal::protocol::PROGRAM_GENTLE_SHELL { return None; }
-        let Advised { advice, leading, effort, .. } = self.advise_launch(program, task, kind);
+        let profiles = self.profiles();
+        let quota = self.quota_remaining();
+        self.recommended_launch_with(program, task, kind, &profiles, &quota)
+    }
+
+    pub(in crate::aether) fn recommended_launch_with(&self, program: &str, task: &str, kind: router::Kind, profiles: &[crate::terminal::gentle_profiles::ProfileInfo], quota: &crate::aether::quota::QuotaRemaining) -> Option<launch::Recommended> {
+        if program != crate::terminal::protocol::PROGRAM_GENTLE_SHELL { return None; }
+        let Advised { advice, leading, effort, .. } = self.advise_launch_with(program, task, kind, profiles.to_vec(), quota);
         Some(launch::Recommended {
             model: leading.and_then(|p| p.orchestrator_model).map(|m| crate::terminal::gentle_profiles::canonical_model(&m)),
             effort, profile: advice.profile, reason: advice.reason,
@@ -640,8 +645,8 @@ impl Aether {
     /// What the launch choice marks for `program` and `task`: the model suggested (for every program but Gentle Shell,
     /// whose recommendation travels as `launch::Recommended`; `None` when the catalog suggests none) and what the
     /// recommendation is for in a few words (`Advice::brief`; empty when nothing is recommended).
-    pub(in crate::aether) fn model_advice(&self, program: &str, task: &str) -> (Option<String>, String) {
-        let advice = self.advise_launch(program, task, router::classify(task)).advice;
+    pub(in crate::aether) fn model_advice_with(&self, program: &str, task: &str, profiles: &[crate::terminal::gentle_profiles::ProfileInfo], quota: &crate::aether::quota::QuotaRemaining) -> (Option<String>, String) {
+        let advice = self.advise_launch_with(program, task, router::classify(task), profiles.to_vec(), quota).advice;
         (advice.model, advice.brief)
     }
 
@@ -654,8 +659,9 @@ impl Aether {
         let Some(term) = self.assistant.terminals() else { return self.refuse(TOOL, NO_HOST) };
         let Ok(programs) = term.programs() else { return self.refuse(TOOL, NO_PROGRAMS) };
         let named = call.text("program");
-        let r = match router::choose(&named, &task, &self.means(programs)) { Ok(r) => r, Err(why) => return self.refuse(TOOL, &why) };
-        let Advised { advice, profiles, leading, effort } = self.advise_launch(&r.program, &task, r.kind);
+        let means = self.means(programs);
+        let r = match router::choose(&named, &task, &means) { Ok(r) => r, Err(why) => return self.refuse(TOOL, &why) };
+        let Advised { advice, profiles, leading, effort } = self.advise_launch_with(&r.program, &task, r.kind, means.profiles, &means.quota);
         let leading = leading.as_ref();
         let gentle = r.program == crate::terminal::protocol::PROGRAM_GENTLE_SHELL;
         let engine = launch::engine_for(&r.program);
@@ -786,9 +792,10 @@ impl Aether {
             },
             (p, _) => p,
         };
-        let pick = match router::choose(&named, &task, &self.means(programs)) { Ok(p) => p, Err(why) => return Err(self.refuse(TOOL, &why)) };
+        let means = self.means(programs);
+        let pick = match router::choose(&named, &task, &means) { Ok(p) => p, Err(why) => return Err(self.refuse(TOOL, &why)) };
         let validated = launch::validate(&pick.program, &model, &effort, &profile)
-            .and_then(|launch| self.check_profile(launch.profile.as_deref()).map(|()| launch));
+            .and_then(|launch| self.check_profile_in(&means.profiles, launch.profile.as_deref()).map(|()| launch));
         let launch = match validated {
             Ok(launch) => launch,
             Err(why) if choosing => { note.get_or_insert(why); LaunchOptions::default() }
@@ -808,7 +815,7 @@ impl Aether {
             None => worktree::plan(&*self.runner, repo, &slug, &id),
         };
         let plan = match planned { Ok(p) => p, Err(why) => return Err(self.refuse(TOOL, &plan_refusal(&why, named_slug))) };
-        let recommended = self.recommended_launch(&pick.program, &task, pick.kind);
+        let recommended = self.recommended_launch_with(&pick.program, &task, pick.kind, &means.profiles, &means.quota);
         // A mission typed straight into the agent ends with how to leave its branch ready to integrate (a handoff carries
         // the same in its own section). It is part of the task the card shows, so what is approved is what is typed.
         let task = match (brief.is_some(), folder.is_some()) {
@@ -1356,7 +1363,40 @@ impl Aether {
         let deliveries = self.mission_deliveries.lock().unwrap().clone();
         let now = now_ms();
         let waiting = crate::assistant::waiting_sessions(&events);
-        let mut rows: Vec<serde_json::Value> = missions.iter().map(|m| {
+        // Run git diff and live screen checks for all listed missions in parallel instead of sequentially.
+        let mission_probes: Vec<(Result<diff::MissionDiff, String>, bool)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = missions.iter().map(|m| {
+                let deliveries = &deliveries;
+                let terminals = &terminals;
+                let host = &host;
+                let waiting = &waiting;
+                scope.spawn(move || {
+                    let folder = m.request.plan.is_folder();
+                    let delivery = deliveries.get(&m.request.id);
+                    let terminal = match delivery {
+                        Some(track) => track.terminal(terminals),
+                        None => DeliveryTrack::new(m).terminal(terminals),
+                    };
+                    std::thread::scope(|inner| {
+                        let h_git = inner.spawn(|| {
+                            if m.discarded || folder { Err("sin worktree de misión".to_owned()) } else {
+                                self.mission_repo_allowed(&m.request.plan.repo).and_then(|()| read_changes(&m.request.plan))
+                            }
+                        });
+                        let h_wait = inner.spawn(|| {
+                            !m.discarded && host.as_ref().zip(terminal)
+                                .is_some_and(|(host, terminal)| host_waiting(host.as_ref(), terminal, waiting))
+                        });
+                        (
+                            h_git.join().unwrap_or_else(|_| Err("no se pudo leer el worktree".to_owned())),
+                            h_wait.join().unwrap_or(false),
+                        )
+                    })
+                })
+            }).collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| (Err("no se pudo leer el worktree".to_owned()), false))).collect()
+        });
+        let mut rows: Vec<serde_json::Value> = missions.iter().zip(mission_probes).map(|(m, (git, screen_waiting))| {
             let brief = brief_of(&m.request, m.started_ms);
             let delivery = deliveries.get(&m.request.id);
             let terminal = match delivery {
@@ -1377,9 +1417,6 @@ impl Aether {
             let session = agents::mission_session(&events, &brief, &m.request.task, linked, now);
             // A discarded mission has no worktree left to read.
             let folder = m.request.plan.is_folder();
-            let git = if m.discarded || folder { Err("sin worktree de misión".to_owned()) } else {
-                self.mission_repo_allowed(&m.request.plan.repo).and_then(|()| read_changes(&m.request.plan))
-            };
             let (state, diff) = if folder {
                 (m.settled.clone().unwrap_or_else(|| "terminal iniciada; este estado no confirma entrega ni ejecución".into()),
                     format!("{FOLDER_NOTICE}: AETHER no lee un diff porque no hay rama ni worktree; los cambios caen directo en la carpeta."))
@@ -1392,8 +1429,7 @@ impl Aether {
             let waiting_for_user = session.as_ref().and_then(|s| s.events.last()).is_some_and(|e| {
                 e.kind == crate::model::Kind::PermissionRequest && waiting.contains(&e.session_id)
             });
-            let waiting_for_user = !m.discarded && (waiting_for_user || host.as_ref().zip(terminal)
-                .is_some_and(|(host, terminal)| host_waiting(host.as_ref(), terminal, &waiting)));
+            let waiting_for_user = !m.discarded && (waiting_for_user || screen_waiting);
             let completion = completion_evidence(&m.request.plan, git.as_ref().ok(), waiting_for_user);
             let (resolves, resolution) = self.integrators.links(&m.request.id);
             let usage = mission_usage(self.assistant.memory().as_deref(), &m.request.id);

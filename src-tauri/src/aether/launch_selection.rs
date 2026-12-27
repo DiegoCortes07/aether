@@ -310,18 +310,19 @@ impl Aether {
         let (program, _) = request.options();
         let program = program.to_owned();
         // Every agent the host can start for the task, best first; the request's own agent keeps its own choices.
-        let means = self.assistant.terminals().and_then(|t| t.programs().ok()).map(|programs| self.means(programs)).unwrap_or_default();
+        let programs = self.assistant.terminals().and_then(|t| t.programs().ok()).unwrap_or_default();
+        let means = self.means(programs);
         let ranked = dispatch::router::ranked(request.routed(), &means);
         let top = dispatch::router::recommend(request.routed(), &means).map(|r| r.top).unwrap_or_default();
         let id = uuid::Uuid::new_v4().to_string();
         let own = ranked.iter().find(|r| r.program == program);
-        let (mut view, catalog) = self.launch_view(&id, &program, &request, true, own, &top);
+        let (mut view, catalog) = self.launch_view(&id, &program, &request, true, own, &top, &means);
         let mut catalogs = Vec::new();
         if !ranked.is_empty() {
             let mut tabs = if own.is_none() { vec![view.clone()] } else { Vec::new() };
             for r in &ranked {
                 if r.program == program { tabs.push(view.clone()); continue; }
-                let (tab, catalog) = self.launch_view(&id, &r.program, &request, false, Some(r), &top);
+                let (tab, catalog) = self.launch_view(&id, &r.program, &request, false, Some(r), &top, &means);
                 catalogs.push((r.program.clone(), catalog));
                 tabs.push(tab);
             }
@@ -384,13 +385,14 @@ impl Aether {
     /// profile; what it is and why it is offered (`about`, from `ranked`); and its catalog. `own`: this is the request's
     /// own program, whose model, effort, profile and note are the request's; any other starts from nothing asked. `top`: the
     /// best answers to the task across every agent, the first of which wears the star.
-    fn launch_view(&self, id: &str, program: &str, request: &Request, own: bool, ranked: Option<&dispatch::router::Ranked>, top: &[dispatch::ranking::Pick])
+    #[allow(clippy::too_many_arguments)]
+    fn launch_view(&self, id: &str, program: &str, request: &Request, own: bool, ranked: Option<&dispatch::router::Ranked>, top: &[dispatch::ranking::Pick], means: &dispatch::ranking::Means)
         -> (View, Vec<launch_models::Choice>) {
         use crate::terminal::gentle_profiles::{canonical_model, canonical_name};
         let nothing = LaunchOptions::default();
         let options = if own { request.options().1 } else { &nothing };
         let gentle_shell = program == crate::terminal::protocol::PROGRAM_GENTLE_SHELL;
-        let profiles = if options.profile.is_some() || gentle_shell { self.profiles() } else { Vec::new() };
+        let profiles = if options.profile.is_some() || gentle_shell { means.profiles.clone() } else { Vec::new() };
         let profile = options.profile.as_deref().map(canonical_name).and_then(|name| profiles.iter().find(|p| p.name == name));
         let preferred = options.model.clone().or_else(|| profile.and_then(|p| p.orchestrator_model.clone())).map(|m| {
             if gentle_shell { canonical_model(&m) } else { m }
@@ -430,7 +432,7 @@ impl Aether {
         // Gentle Shell with something to choose: the profile and the effort are chosen too, each against what the
         // request asked for and what is recommended for the task.
         let gentle = if gentle_shell && !models.is_empty() {
-            let recommended = if own { request.recommended().cloned() } else { self.recommended_launch(program, routed, dispatch::router::classify(routed)) };
+            let recommended = if own { request.recommended().cloned() } else { self.recommended_launch_with(program, routed, dispatch::router::classify(routed), &means.profiles, &means.quota) };
             Some(GentleChoice {
                 efforts: catalog.iter().map(|c| c.efforts.iter().flatten().map(|e| (*e).to_owned()).collect()).collect(),
                 asked: LaunchOptions {
@@ -454,7 +456,7 @@ impl Aether {
         // Which model suits the task (every program but Gentle Shell, whose profile is what is recommended), and what
         // the recommendation is for.
         let (recommended, mut brief) = if models.is_empty() { (None, String::new()) } else {
-            let (model, brief) = self.model_advice(program, routed);
+            let (model, brief) = self.model_advice_with(program, routed, &means.profiles, &means.quota);
             (model.filter(|m| gentle.is_none() && models.contains(m)), brief)
         };
         let star = top.first().is_some_and(|pick| pick.program == program);

@@ -35,12 +35,23 @@ impl MissionDiff {
 pub fn read(git: &dyn GitReader, worktree: &Path, commit_base: &str, stop: &AtomicBool) -> Result<MissionDiff, String> {
     let head = git.head(worktree, stop)?;
     let mut diff = MissionDiff { head: head.clone(), ..MissionDiff::default() };
-    if let Some(head) = head.filter(|h| h != commit_base) {
-        let out = git.changed_between(worktree, commit_base, &head, stop)?;
+    let (changed, status) = match head.as_deref().filter(|h| *h != commit_base) {
+        Some(head_ref) => std::thread::scope(|scope| {
+            let h_changed = scope.spawn(|| git.changed_between(worktree, commit_base, head_ref, stop));
+            let h_status = scope.spawn(|| git.status(worktree, stop));
+            (
+                Some(h_changed.join().unwrap_or_else(|_| Err("no se pudo leer el diff".into()))),
+                h_status.join().unwrap_or_else(|_| Err("no se pudo leer el estado de git".into())),
+            )
+        }),
+        None => (None, git.status(worktree, stop)),
+    };
+    if let Some(out) = changed {
+        let out = out?;
         diff.truncated |= out.truncated;
         diff.committed = parse_name_status(&out.bytes);
     }
-    let status = git.status(worktree, stop)?;
+    let status = status?;
     diff.truncated |= status.truncated;
     diff.uncommitted = parse_status(&status.bytes);
     Ok(diff)
