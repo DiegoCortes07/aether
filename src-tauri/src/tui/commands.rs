@@ -64,7 +64,7 @@ pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | ag
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. El chat guarda el historial localmente al cambiar de proveedor. /prompt guardar no guarda mensajes de API directa. local: un servidor en tu propio PC (Ollama), sin clave ni cobro; solo si lo eliges, nunca entra en auto ni en el respaldo. Elige su modelo con /model <nombre>. openrouter: API compatible con OpenAI, facturación en tu cuenta de OpenRouter (AETHER no estima el gasto); guarda tu clave con /key openrouter y elige el modelo con /model <proveedor/modelo>; solo si lo eliges, nunca entra en auto. groq, kimi, zai y gemini funcionan igual: /key groq, /key kimi (o moonshot), /key zai o /key gemini, y /model <nombre>.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 83] = [
+pub(crate) const COMMANDS: [Command; 84] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek|anthropic|openai|opencode-go", about: "guarda una API key con entrada oculta; sin motor, elige el proveedor en una lista", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -72,6 +72,7 @@ pub(crate) const COMMANDS: [Command; 83] = [
     Command { name: "effort", usage: "/effort <nivel>", about: "elige el esfuerzo de pensamiento del modelo", takes_args: true },
     Command { name: "help", usage: "/help", about: "lista los comandos y dónde ver los atajos", takes_args: false },
     Command { name: "status", usage: "/status", about: "proveedor, modelo, terminales, misiones y preguntas pendientes", takes_args: false },
+    Command { name: "web", usage: "/web [status|modo preguntar|siempre|local|proveedor auto|exa|tavily|clave-archivo <ruta>|sin-clave|probar]", about: "configura y prueba la búsqueda web; nunca muestra la clave", takes_args: true },
     Command { name: "agents", usage: "/agents", about: "lista los agentes del host de terminales", takes_args: false },
     Command { name: "tail", usage: "/tail <agente> [n]", about: "últimas líneas de un agente (20; máximo 60)", takes_args: true },
     Command { name: "send", usage: "/send <agente> <texto>", about: "escribe a un agente (pide confirmación)", takes_args: true },

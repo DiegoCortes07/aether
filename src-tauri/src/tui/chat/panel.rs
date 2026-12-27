@@ -257,6 +257,8 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn process_control(&self, _text: &str) -> Option<String> { None }
     /// A compact local-only status for supervised processes that are still alive.
     fn process_indicator(&self) -> Option<String> { None }
+    /// Concise local explanation of the most recent web-search decision; never includes a query or credential.
+    fn web_decision(&self) -> String { String::new() }
     /// Explicit application shutdown; ordinary conversation changes must not stop these processes.
     fn shutdown_processes(&self) {}
     fn live_memory(&self) -> Option<Arc<crate::persistence::Memory>> { None }
@@ -400,6 +402,7 @@ impl Engine for aether::Aether {
     }
     fn process_control(&self, text: &str) -> Option<String> { aether::Aether::process_control(self, text) }
     fn process_indicator(&self) -> Option<String> { aether::Aether::process_indicator(self) }
+    fn web_decision(&self) -> String { aether::Aether::web_decision(self) }
     fn shutdown_processes(&self) { aether::Aether::shutdown_processes(self); }
     fn mission_project_groups(&self) -> Vec<(String, String)> {
         aether::Aether::mission_project_groups(self)
@@ -1105,6 +1108,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "clear" => self.note = Some(self.clear_command(arg).to_owned()),
             "help" => self.help_command(arg),
             "status" => self.status_command(arg, session),
+            "web" => self.web_command(arg),
             "theme" => self.note = Some(theme_note(arg)),
             "planet" => self.note = Some(planet_note(arg)),
             "interfaz" => self.note = Some(crate::tui::interface::command(arg)),
@@ -1442,6 +1446,85 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.print(("Estado".to_owned(), body));
     }
 
+    /// `/web` exposes the private web-search preference without ever reading or displaying credential contents.
+    fn web_command(&mut self, arg: &str) {
+        use crate::web_research::settings::{Mode, Provider};
+
+        let arg = arg.trim();
+        if arg.is_empty() || arg.eq_ignore_ascii_case("status") {
+            let mut lines = vec![crate::web_research::settings::status()];
+            if let Some(decision) = self.engine.as_ref().map(|engine| engine.web_decision()).filter(|s| !s.is_empty()) {
+                lines.push(format!("Última decisión: {decision}"));
+            }
+            lines.push("Respuestas: «Buscar en internet», «Reintentar búsqueda» o «Cambiar de proveedor».".into());
+            self.note = None;
+            self.print(("Búsqueda web".into(), lines.join("\n")));
+            return;
+        }
+
+        if arg.eq_ignore_ascii_case("probar") {
+            if self.plan || crate::offline::enabled() {
+                self.note = Some("La prueba no se ejecutó: el modo plan o AETHER_OFFLINE bloquea la red.".into());
+                return;
+            }
+            if self.turn.is_some() {
+                self.note = Some(BUSY_NOTE.into());
+                return;
+            }
+            let engine = self.engine.clone();
+            if let Some(engine) = engine {
+                self.start(engine, STATE_COMMAND, move |_| {
+                    let stop = std::sync::atomic::AtomicBool::new(false);
+                    let result = crate::web_research::settings::test(&stop);
+                    Ok(Finished { output: Some(("Prueba de conexión web".into(), match result {
+                        Ok(message) | Err(message) => message,
+                    })), ..Finished::default() })
+                });
+            } else {
+                self.note = Some("Abre una sesión de Aether para probar la conexión web.".into());
+            }
+            return;
+        }
+
+        let mut current = crate::web_research::settings::load();
+        let result = if let Some(value) = arg.strip_prefix("modo ").or_else(|| arg.strip_prefix("mode ")) {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "preguntar" | "ask" => { current.mode = Mode::Ask; Ok("Modo web: preguntar antes de buscar.".to_owned()) }
+                "siempre" | "always" => { current.mode = Mode::Always; Ok("Modo web: siempre que la política lo permita.".to_owned()) }
+                "local" | "solo local" => { current.mode = Mode::Local; Ok("Modo web: solo local; no se harán búsquedas.".to_owned()) }
+                _ => Err("Uso: /web modo preguntar|siempre|local".to_owned()),
+            }
+        } else if let Some(value) = arg.strip_prefix("proveedor ").or_else(|| arg.strip_prefix("provider ")) {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "auto" => { current.provider = Provider::Auto; Ok("Proveedor web automático: nativo, Tavily si hay clave o Exa.".to_owned()) }
+                "exa" => { current.provider = Provider::Exa; Ok("Proveedor web preferido: Exa.".to_owned()) }
+                "tavily" => { current.provider = Provider::Tavily; Ok("Proveedor web preferido: Tavily.".to_owned()) }
+                _ => Err("Uso: /web proveedor auto|exa|tavily".to_owned()),
+            }
+        } else if let Some(path) = arg.strip_prefix("clave-archivo ").or_else(|| arg.strip_prefix("key-file ")) {
+            let path = path.trim().trim_matches('"').trim_matches('\'');
+            if path.is_empty() {
+                Err("Uso: /web clave-archivo <ruta-local-absoluta>".to_owned())
+            } else {
+                current.key_file = Some(std::path::PathBuf::from(path));
+                Ok("Ruta local de clave guardada; el contenido no se lee ni se muestra aquí.".to_owned())
+            }
+        } else if arg.eq_ignore_ascii_case("sin-clave") || arg.eq_ignore_ascii_case("clear-key") {
+            current.key_file = None;
+            Ok("Referencia a archivo de clave eliminada.".to_owned())
+        } else {
+            Err("Uso: /web [status|modo preguntar|siempre|local|proveedor auto|exa|tavily|clave-archivo <ruta>|sin-clave|probar]".to_owned())
+        };
+
+        self.note = Some(match result {
+            Ok(message) => match crate::web_research::settings::save(&current) {
+                Ok(()) => message,
+                Err(error) => error,
+            },
+            Err(error) => error,
+        });
+    }
+
     fn status_text(&self, session: Option<&str>) -> String {
         let mut lines = vec![self.engine_line()];
         lines.push(match self.host.as_ref().and_then(assistant::HostObservation::seen) {
@@ -1456,6 +1539,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         lines.push(self.question_line());
         lines.push(if self.busy() { format!("Turno: en curso ({})", self.state) } else { "Turno: ninguno".to_owned() });
         lines.push(self.plan_line());
+        lines.push(crate::web_research::settings::status());
+        if let Some(decision) = self.engine.as_ref().map(|engine| engine.web_decision()).filter(|s| !s.is_empty()) {
+            lines.push(format!("Última decisión web: {decision}"));
+        }
         lines.extend(self.autonomy_details(session));
         if !self.queue.is_empty() {
             lines.push(format!("Mensajes en cola: {}", self.queue.len()));
@@ -2202,6 +2289,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     pub(in crate::tui) fn busy(&self) -> bool {
         self.turn.is_some()
+    }
+
+    /// An explicit web control must not queue behind an active turn or an unanswered local question.
+    pub(in crate::tui) fn web_action_ready(&self) -> bool {
+        !self.busy() && !self.question_waits() && self.autonomy_pending.is_none()
     }
 
     /// Pinned rows for the active integration or an ordinary live multi-step plan.
@@ -3402,6 +3494,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                                 (AetherEvent::Say { is_final: true, .. }, Some(Entry::Aether { is_final: true, .. })) if applied => arrived.push(Some(super::Arrival::Answer)),
                                 (AetherEvent::Confirm { .. }, Some(Entry::Confirm { .. })) => arrived.push(Some(super::Arrival::Card)),
                                 _ => {}
+                            }
+                            if applied && matches!(event, AetherEvent::Say { is_final: true, .. }) {
+                                if let Some(decision) = self.engine.as_ref().map(|engine| engine.web_decision()).filter(|s| !s.trim().is_empty()) {
+                                    self.note = Some(format!("{decision} · Buscar en internet (Alt+W en la respuesta) · /web"));
+                                }
                             }
                         }
                     }
