@@ -376,14 +376,13 @@ fn exchange_batch_runs_read_only_calls_in_parallel_and_serializes_acting_calls()
 fn relay_channel_coalesces_queued_read_only_calls_and_preserves_order() {
     let engine = Engine::start();
     let (tx, rx) = mpsc::sync_channel(8);
-    tx.send(Ok(Some(request(1, "tools/call", json!({"name": "read_file", "arguments": {"n": 1}}))))).unwrap();
-    tx.send(Ok(Some(request(2, "tools/call", json!({"name": "read_file", "arguments": {"n": 2}}))))).unwrap();
-    tx.send(Ok(Some(request(3, "ping", json!({}))))).unwrap();
-    tx.send(Ok(None)).unwrap();
+    tx.send(vec![Ok(Some(request(1, "tools/call", json!({"name": "read_file", "arguments": {"n": 1}}))))]).unwrap();
+    tx.send(vec![Ok(Some(request(2, "tools/call", json!({"name": "read_file", "arguments": {"n": 2}}))))]).unwrap();
+    tx.send(vec![Ok(Some(request(3, "ping", json!({})))), Ok(None)]).unwrap();
     drop(tx);
 
     let mut output = Vec::new();
-    let code = relay_channel(rx, &mut output, || engine.client());
+    let code = relay_bursts(rx, &mut output, || engine.client());
     assert_eq!(code, 0);
     let text = String::from_utf8(output).unwrap();
     let out: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
@@ -415,6 +414,123 @@ fn large_answers_of_one_batch_never_share_a_frame() {
     assert_eq!(groups.iter().map(|g| parse(g)[0]["id"].clone()).collect::<Vec<_>>(), [json!(3), json!(4)]);
 
     drop(client);
+    stop.store(true, Ordering::SeqCst);
+    wake(&label);
+    thread.join().unwrap();
+}
+
+#[test]
+fn is_parallel_read_only_line_matches_exact_json_rpc_semantics() {
+    assert!(is_parallel_read_only_line(&request(1, "tools/call", json!({"name": "read_file", "arguments": {"path": "a.rs"}}))));
+    assert!(is_parallel_read_only_line(r#"{"jsonrpc":"2.0","id":"req-1","method":"tools\/call","params":{"name":"read\u005ffile","arguments":{"big":"payload"}}}"#));
+    assert!(is_parallel_read_only_line(r#"{"jsonrpc":"2.0","id":{"k":1},"method":"tools/call","params":{"name":"list_projects"}}"#));
+    assert!(!is_parallel_read_only_line(r#"{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"read_file"}}"#));
+    assert!(!is_parallel_read_only_line(r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"read_file"}}"#));
+    assert!(!is_parallel_read_only_line(&request(2, "tools/call", json!({"name": "dispatch_mission", "arguments": {}}))));
+    assert!(!is_parallel_read_only_line(&request(3, "ping", json!({}))));
+    assert!(!is_parallel_read_only_line(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":null}"#));
+    assert!(!is_parallel_read_only_line(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":["read_file"]}"#));
+    assert!(!is_parallel_read_only_line(r#"[5,"tools/call",{"name":"read_file"}]"#));
+    assert!(!is_parallel_read_only_line(r#"{"jsonrpc":"2.0","id":6,"method":123,"params":{"name":"read_file"}}"#));
+    assert!(!is_parallel_read_only_line("not json"));
+    assert!(!is_parallel_read_only_line("[1, 2, 3]"));
+}
+
+#[test]
+fn solitary_read_only_calls_complete_while_the_input_channel_is_still_open() {
+    struct LineSink { buf: Vec<u8>, tx: mpsc::Sender<String> }
+    impl Write for LineSink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8(self.buf.drain(..=pos).collect()).unwrap();
+                let _ = self.tx.send(line);
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    let engine = Engine::start();
+    let (in_tx, in_rx) = mpsc::sync_channel(8);
+    let (out_tx, out_rx) = mpsc::channel();
+    let label = engine.label.clone();
+    let token = engine.token.clone();
+    let relay_thread = std::thread::spawn(move || {
+        let sink = LineSink { buf: Vec::new(), tx: out_tx };
+        relay_bursts(in_rx, sink, || Client::connect(&label, &token, TIMEOUT))
+    });
+
+    in_tx.send(vec![Ok(Some(request(0, "ping", json!({}))))]).unwrap();
+    let warm: Value = serde_json::from_str(&out_rx.recv_timeout(TIMEOUT).unwrap()).unwrap();
+    assert_eq!(warm["id"], 0);
+
+    // Keep `in_tx` open so the channel stays empty after each solitary call.
+    // Timing is measured in perf::solitary_stdio, not against a loaded CI machine's clock.
+    for id in 1..=3 {
+        in_tx.send(vec![Ok(Some(request(id, "tools/call", json!({"name": "read_file", "arguments": {"n": id}}))))]).unwrap();
+        let reply: Value = serde_json::from_str(&out_rx.recv_timeout(TIMEOUT).unwrap()).unwrap();
+        assert_eq!(reply["id"], id);
+    }
+    in_tx.send(vec![Ok(None)]).unwrap();
+    drop(in_tx);
+    assert_eq!(relay_thread.join().unwrap(), 0);
+}
+
+#[test]
+fn burst_of_read_only_lines_from_stdin_reader_executes_in_parallel_in_one_batch() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct ConcurrentHost {
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+        delay: Duration,
+    }
+    impl ToolHost for ConcurrentHost {
+        fn tools(&self) -> Vec<Value> { vec![] }
+        fn call(&self, name: &str, args: Value) -> (String, bool) {
+            let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            (format!("{name}:{args}"), false)
+        }
+    }
+
+    let (label, token) = (new_label(), new_token());
+    let host = Arc::new(ConcurrentHost {
+        in_flight: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        delay: Duration::from_millis(80),
+    });
+    let dynamic: Arc<dyn ToolHost + Send + Sync> = host.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = serve(&label, &token, dynamic, stop.clone()).expect("bind");
+
+    let input = format!(
+        "{}\n\n{}\r\n{}\n",
+        request(1, "tools/call", json!({"name": "read_file", "arguments": {"n": 1}})),
+        request(2, "tools/call", json!({"name": "read_file", "arguments": {"n": 2}})),
+        request(3, "ping", json!({})),
+    );
+    let (tx, rx) = mpsc::sync_channel(8);
+    let mut reader = io::BufReader::with_capacity(STDIN_BUF_CAPACITY, Cursor::new(input.into_bytes()));
+    loop {
+        let burst = read_stdin_burst(&mut reader);
+        let done = burst.last().is_some_and(|item| matches!(item, Ok(None) | Err(_)));
+        tx.send(burst).unwrap();
+        if done { break; }
+    }
+    drop(tx);
+
+    let mut output = Vec::new();
+    let code = relay_bursts(rx, &mut output, || Client::connect(&label, &token, TIMEOUT));
+    assert_eq!(code, 0);
+    let text = String::from_utf8(output).unwrap();
+    let out: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(out.iter().map(|m| m["id"].clone()).collect::<Vec<_>>(), vec![json!(1), json!(2), json!(3)]);
+    assert!(host.peak.load(Ordering::SeqCst) >= 2, "burst of read-only lines from stdin should execute in parallel");
+
     stop.store(true, Ordering::SeqCst);
     wake(&label);
     thread.join().unwrap();

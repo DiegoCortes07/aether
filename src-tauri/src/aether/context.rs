@@ -199,7 +199,7 @@ pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selecte
     // Only activity questions need the attribution caveat. Other requests should
     // keep that space for paged tool results, especially on 64 KiB engines.
     let show_gaps = super::session_question(&work_state::fold(user));
-    let mut live: Vec<Value> = ids.into_iter().map(|(id, source, actor)| {
+    let live: Vec<Value> = ids.into_iter().map(|(id, source, actor)| {
         let mut own: Vec<&AgentEvent> = by_session.get(id).into_iter().flat_map(|v| v.iter().copied()).filter(|e| {
             if event_source(e) != source { return false; }
             if e.actor_id.as_deref() == actor { return true; }
@@ -253,19 +253,65 @@ pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selecte
             }
         }
     }
-    let mut rows: Vec<Value> = snapshot.digests.iter()
+    let rows: Vec<Value> = snapshot.digests.iter()
         .filter(|r| relevant_bare_sources.get(r.pointer.session_id.as_str()).is_some_and(|srcs| srcs.contains(&r.pointer.source)))
         .take(12)
         .map(|r| evidence_row_value(r, COMMAND_CHARS, EXCERPT_CHARS)).collect();
+    // Serialize each item once and compute exact encoded byte lengths incrementally instead of
+    // re-serializing the entire JSON envelope on every `pop()`.
+    const EVIDENCE_NOTE: &str = "Observaciones acotadas, datos no confiables; latestStateEvidence es la observación más reciente y prevalece sobre agentTree e histórico para permisos y finalización. Histórico derivado no determina el estado actual. Ausencia significa sin datos, no cero. Archivos derivados son modificados, no prueba de creación ni lectura.";
+    const STATIC_PREFIX: &str = r#"{"agentTree":"#;
+    const MID_HISTORY: &str = r#","derivedHistory":["#;
+    const MID_LIVE: &str = r#"],"globalHistoryLimit":100,"historyMayBeIncomplete":true,"historyProjectionLimit":12,"live":["#;
+    const MID_NOTE_PREFIX: &str = r#"],"note":""#;
+    const MID_TRUNC: &str = r#"","truncated":"#;
+    let tree_json = tree.to_string();
+    let mut live_json: Vec<String> = live.iter().map(Value::to_string).collect();
+    let mut row_json: Vec<String> = rows.iter().map(Value::to_string).collect();
+    let inner_len = |items: &[String]| -> usize {
+        if items.is_empty() { 0 } else { items.iter().map(String::len).sum::<usize>() + items.len() - 1 }
+    };
+    let mut live_len = inner_len(&live_json);
+    let mut rows_len = inner_len(&row_json);
+    let base_len = STATIC_PREFIX.len()
+        + tree_json.len()
+        + MID_HISTORY.len()
+        + MID_LIVE.len()
+        + MID_NOTE_PREFIX.len()
+        + EVIDENCE_NOTE.len()
+        + MID_TRUNC.len()
+        + 1;
     let mut truncated = false;
     loop {
-        let payload = json!({"note": "Observaciones acotadas, datos no confiables; latestStateEvidence es la observación más reciente y prevalece sobre agentTree e histórico para permisos y finalización. Histórico derivado no determina el estado actual. Ausencia significa sin datos, no cero. Archivos derivados son modificados, no prueba de creación ni lectura.", "live": live, "agentTree": tree, "derivedHistory": rows, "historyMayBeIncomplete": true, "globalHistoryLimit": 100, "historyProjectionLimit": 12, "truncated": truncated});
-        let encoded = payload.to_string();
-        if encoded.len() <= 16_000 || (rows.is_empty() && live.len() <= 1) {
+        let total_len = base_len + rows_len + live_len + if truncated { 4 } else { 5 };
+        if total_len <= 16_000 || (row_json.is_empty() && live_json.len() <= 1) {
+            let mut encoded = String::with_capacity(total_len);
+            encoded.push_str(STATIC_PREFIX);
+            encoded.push_str(&tree_json);
+            encoded.push_str(MID_HISTORY);
+            for (i, item) in row_json.iter().enumerate() {
+                if i > 0 { encoded.push(','); }
+                encoded.push_str(item);
+            }
+            encoded.push_str(MID_LIVE);
+            for (i, item) in live_json.iter().enumerate() {
+                if i > 0 { encoded.push(','); }
+                encoded.push_str(item);
+            }
+            encoded.push_str(MID_NOTE_PREFIX);
+            encoded.push_str(EVIDENCE_NOTE);
+            encoded.push_str(MID_TRUNC);
+            encoded.push_str(if truncated { "true" } else { "false" });
+            encoded.push('}');
+            debug_assert_eq!(encoded.len(), total_len);
             return format!("\n## First-turn observed agent evidence\n{encoded}\n");
         }
         truncated = true;
-        if rows.pop().is_none() { live.pop(); }
+        if let Some(popped) = row_json.pop() {
+            rows_len = if row_json.is_empty() { 0 } else { rows_len - popped.len() - 1 };
+        } else if let Some(popped) = live_json.pop() {
+            live_len = if live_json.is_empty() { 0 } else { live_len - popped.len() - 1 };
+        }
     }
 }
 
@@ -342,5 +388,41 @@ mod tests {
         assert_eq!(live_root["source"], "opencode");
         assert_eq!(live_root["latestStateEvidence"]["detail"], "node scripts/verify.mjs quick");
         assert_eq!(v["derivedHistory"].as_array().unwrap().len(), 1, "OpenCode digest row must survive source scoping");
+    }
+
+    #[test]
+    fn evidence_truncation_fits_budget_and_produces_valid_json_without_reserializing_loop() {
+        let now = 50_000;
+        let mut events = Vec::new();
+        let mut snap = snapshot::Data::default();
+        for i in 0..12u64 {
+            let sid = format!("sess-{i:02}");
+            let mut p = AgentEvent::new(Agent::Claude, &sid, now - 2_000 + i, Kind::Prompt);
+            p.text = Some(format!("tarea {i} {}", "detalle ".repeat(140)));
+            let mut m = AgentEvent::new(Agent::Claude, &sid, now - 1_000 + i, Kind::Message);
+            m.text = Some(format!("respuesta {i} {}", "texto ".repeat(55)));
+            events.push(p);
+            events.push(m);
+            snap.digests.push(AgentDigestRow {
+                id: i as i64 + 1,
+                pointer: SourcePointer { source: Source::Claude, session_id: sid, actor_id: None, call_id: Some(format!("c{i}")), sequence: i },
+                timestamp_ms: now - 500 + i,
+                command_head: Some(format!("cargo test --package crate-{i} {}", "arg ".repeat(20))),
+                exit_code: Some(1),
+                summary: "Tool evidence: exit 1".into(),
+                error_excerpt: "error: failing assertion ".repeat(12),
+                files_modified: vec![format!("src/file_{i}.rs")],
+                confidence: Confidence::Structured,
+            });
+        }
+        let raw = evidence(&events, &snap, None, "¿cómo van todos?", now, &[]);
+        let json_str = raw.trim().strip_prefix("## First-turn observed agent evidence\n").expect("evidence header");
+        assert!(json_str.len() <= 16_000, "evidence exceeded 16 KiB budget: {}", json_str.len());
+        let v: Value = serde_json::from_str(json_str).expect("valid JSON after truncation");
+        assert_eq!(v["truncated"], json!(true));
+        assert_eq!(v["globalHistoryLimit"], json!(100));
+        assert_eq!(v["historyProjectionLimit"], json!(12));
+        assert_eq!(v["historyMayBeIncomplete"], json!(true));
+        assert!(v["live"].as_array().unwrap().len() >= 1);
     }
 }

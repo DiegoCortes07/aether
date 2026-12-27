@@ -329,8 +329,20 @@ impl Aether {
             let ask_handles: Vec<_> = visible.iter()
                 .filter(|s| s.alive && s.program != crate::terminal::console::PROGRAM_SHELL)
                 .map(|s| scope.spawn(move || {
-                    super::super::screen_prompt::question(&super::super::screen_prompt::lines_now(term_ref, s))
-                        .map(|q| (s.id.clone(), q))
+                    let question = if crate::pty_wait::agent_of(&s.program).is_some() {
+                        use crate::aether::{live_wait, screen_prompt};
+                        match term_ref.screen(&s.id) {
+                            Ok(rows) => live_wait::detect(&s.program, &rows).map(|prompt| {
+                                screen_prompt::question(live_wait::current(&s.program, &rows))
+                                    .unwrap_or_else(|| format!("posible {} pendiente (heurística PTY)", prompt.need.label()))
+                            }),
+                            // Retain the explicit inspection fallback for older hosts.
+                            Err(_) => term_ref.tail(&s.id, 30).ok().and_then(|tail| screen_prompt::question(live_wait::current(&s.program, &tail))),
+                        }
+                    } else {
+                        super::super::screen_prompt::question(&super::super::screen_prompt::lines_now(term_ref, s))
+                    };
+                    question.map(|q| (s.id.clone(), q))
                 }))
                 .collect();
             let parent_handles: Vec<_> = unique_parents.iter()

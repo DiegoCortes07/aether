@@ -258,3 +258,63 @@ fn cells_matches_ratatui_line_width_for_ascii_unicode_and_control_chars() {
         assert_eq!(cells(c), ratatui::text::Line::from(c.to_string()).width(), "char {c:?} (U+{:04X})", c as u32);
     }
 }
+
+#[test]
+fn is_modified_tool_matches_assistant_classify_file_tool_across_variants() {
+    let cases = [
+        "Edit", "edit", "EDIT_FILE", "Write", "mcp:write_file", "server:ns:MultiEdit",
+        "NotebookEdit", "apply_patch", "patch_file", "replace_file_content",
+        "multi_replace_file_content", "str_replace_editor", "create_file", "delete_file",
+        "remove_file", "Read", "read_file", "view_file", "Bash", "Grep", "mcp:read",
+        "", ":", "édt", "Edit:Read", "Read:Edit",
+    ];
+    for name in cases {
+        assert_eq!(
+            is_modified_tool(name),
+            crate::assistant::classify_file_tool(name) == Some("modified"),
+            "mismatch for tool {name:?}"
+        );
+    }
+}
+
+#[test]
+fn session_summary_matches_modified_find_and_find_prompt_identically() {
+    let mut prompt1 = AgentEvent::new(Agent::Claude, "s", 1_000, Kind::Prompt);
+    prompt1.text = Some("  first prompt  ".into());
+    let mut prompt_sub = by_actor(AgentEvent::new(Agent::Claude, "s", 4_500, Kind::Prompt), "Explore", "a1");
+    prompt_sub.text = Some("sub prompt ignored for root".into());
+    let mut prompt_empty = AgentEvent::new(Agent::Claude, "s", 5_000, Kind::Prompt);
+    prompt_empty.text = None;
+    let mut failed = tool("s", 3_500, Kind::ToolEnd, "Edit", Some("src/failed.rs (+1/-1)"));
+    failed.status = Some(crate::model::Status::Error);
+    let events = vec![
+        prompt1,
+        tool("s", 1_500, Kind::ToolStart, "Edit", Some("C:\\work\\app\\src\\main.rs (+3/-1)")),
+        msg("s", 2_000, Some("older \x1b[31mmessage\x1b[0m")),
+        tool("s", 2_500, Kind::ToolStart, "Write", Some("src/tui/tests.rs (+5)")),
+        tool("s", 2_600, Kind::ToolStart, "Write", Some("src/chat/tests.rs (+2)")),
+        tool("s", 3_000, Kind::ToolStart, "MultiEdit", Some("c:/work/app/src/MAIN.rs (+7/-2)")),
+        failed,
+        by_actor(msg("s", 4_000, Some("sub says")), "Explore", "a1"),
+        prompt_sub,
+        prompt_empty,
+        msg("s", 5_500, None),
+        tool("other", 6_000, Kind::ToolStart, "Edit", Some("src/other.rs")),
+    ];
+    let summary = session_summary(&events, "s");
+    assert_eq!(summary.files, modified(&events, "s"));
+    assert_eq!(summary.message, find(&events, "s"));
+    assert_eq!(summary.prompt, find_prompt(&events, "s"));
+    assert_eq!(summary.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["MAIN.rs", "chat/tests.rs", "tui/tests.rs"]);
+    assert_eq!(summary.message.as_ref().and_then(|m| m.text.as_deref()), Some("older message"));
+    assert_eq!(summary.prompt.as_ref().and_then(|p| p.text.as_deref()), Some("first prompt"));
+}
+
+#[test]
+fn sanitize_head_and_bounded_preserve_ascii_trim_and_utf8_truncation() {
+    assert_eq!(sanitize_head("  plain ascii  ", 20), "plain ascii");
+    assert_eq!(sanitize_head("  abcdef  ", 3), "abc\n… +3 caracteres más");
+    assert_eq!(sanitize_head("a\tb\r\nc", 20), "a b\nc");
+    assert_eq!(sanitize_bounded("  plain ascii  ", 20), "plain ascii");
+    assert_eq!(sanitize_bounded("ñandú café", 4), "café");
+}

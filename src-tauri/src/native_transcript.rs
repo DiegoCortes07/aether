@@ -5,7 +5,7 @@ use crate::pi_transcript::{entry_is_link, is_stripped_content_key, meta_is_regul
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use crate::session_timeline::{Format, Timeline};
-use std::{collections::{HashMap, HashSet}, fs, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::{Path, PathBuf}, sync::{Arc, LazyLock, Mutex, Weak}, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::{HashMap, HashSet}, fs, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::{Path, PathBuf}, sync::{Arc, LazyLock, Mutex, Weak}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 mod feed;
 #[cfg(test)]
@@ -197,6 +197,41 @@ fn id_candidate(id: &str, target: &str) -> bool {
 /// One walk of a source's tree: its entries and whether it stopped at `MAX_FILES`.
 type Walked = Arc<(Vec<Entry>, bool)>;
 
+const SHORT_WALK_TTL: Duration = Duration::from_secs(2);
+/// Wait past NTFS's ~16 ms timestamp tick before trusting directory mtimes alone.
+const SHORT_WALK_SETTLE: Duration = Duration::from_millis(250);
+const SHORT_WALK_SLOTS: usize = 8;
+const SHORT_WALK_MAX_DIRS: usize = 512;
+
+struct CachedWalk {
+    source: NativeSource,
+    roots: Vec<PathBuf>,
+    at: Instant,
+    dir_stamps: Vec<(PathBuf, SystemTime)>,
+    walk: Option<Walked>,
+}
+
+static WALK_CACHE: LazyLock<Mutex<Vec<CachedWalk>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+#[cfg(test)]
+thread_local! { static WALK_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn record_dir_stamp(stamps: &mut Vec<(PathBuf, SystemTime)>, dir: &Path) {
+    if stamps.len() > SHORT_WALK_MAX_DIRS { return; }
+    if let Ok(modified) = fs::metadata(dir).and_then(|m| m.modified()) {
+        stamps.push((dir.to_path_buf(), modified));
+    }
+}
+
+fn stamps_fresh(stamps: &[(PathBuf, SystemTime)]) -> bool {
+    if stamps.is_empty() { return false; }
+    let now = SystemTime::now();
+    stamps.iter().all(|(dir, saved)| {
+        now.duration_since(*saved).is_ok_and(|age| age >= SHORT_WALK_SETTLE)
+            && fs::metadata(dir).and_then(|m| m.modified()).ok() == Some(*saved)
+    })
+}
+
 pub struct NativeTranscriptStore { roots: Vec<(NativeSource, PathBuf)>, feed: Option<Mutex<feed::FeedCache>> }
 impl NativeTranscriptStore {
     pub fn new(roots: Vec<(NativeSource, PathBuf)>) -> Self { Self { roots, feed: None } }
@@ -251,11 +286,21 @@ impl NativeTranscriptStore {
 
     /// `None` when no configured root of this source exists: that is "sin datos", not zero sessions.
     fn scan(&self, source: NativeSource) -> Option<(Vec<Entry>, bool)> {
+        self.scan_with_stamps(source).0
+    }
+
+    fn scan_with_stamps(&self, source: NativeSource) -> (Option<(Vec<Entry>, bool)>, Vec<(PathBuf, SystemTime)>) {
+        #[cfg(test)]
+        WALK_SCANS.with(|c| c.set(c.get() + 1));
         let mut found = None::<(Vec<Entry>, bool)>;
+        let mut stamps: Vec<(PathBuf, SystemTime)> = Vec::new();
+        let mut root_stamps: Vec<(PathBuf, SystemTime)> = Vec::new();
         for (_, root) in self.roots.iter().filter(|(s, _)| *s == source) {
             if network(root) || !root.is_dir() || !regular(root) { continue; }
             let Ok(base) = root.canonicalize() else { continue };
             if network(&base) { continue; }
+            record_dir_stamp(&mut stamps, root);
+            record_dir_stamp(&mut root_stamps, root);
             let (entries, limited) = found.get_or_insert_with(|| (Vec::new(), false));
             let mut walk = Walk { base, seen: 0, limited: false };
             match source {
@@ -263,6 +308,7 @@ impl NativeTranscriptStore {
                 NativeSource::Claude => for item in walk.entries(root) {
                     if !item.is_dir { continue; }
                     let project = item.path;
+                    record_dir_stamp(&mut stamps, &project);
                     let (first, name) = (entries.len(), project.file_name().and_then(|s| s.to_str()).map(str::to_owned));
                     if name.as_deref().is_some_and(crate::assistant::is_assistant_claude_project_dir) {
                         continue;
@@ -281,6 +327,7 @@ impl NativeTranscriptStore {
                         let Some(session) = p.file_name().and_then(|s| s.to_str()).map(str::to_owned) else { continue };
                         let subagents = p.join("subagents");
                         if !subagents.is_dir() || !regular(&subagents) || !subagents.canonicalize().is_ok_and(|c| c.starts_with(&walk.base)) { continue; }
+                        record_dir_stamp(&mut stamps, &subagents);
                         for sub_item in walk.entries(&subagents) {
                             let actor = stem(&sub_item.path).and_then(|s| s.strip_prefix("agent-")).map(str::to_owned);
                             if let (false, Some(actor)) = (sub_item.is_dir, actor) {
@@ -295,10 +342,13 @@ impl NativeTranscriptStore {
                 // sessions/<year>/<month>/<day>/rollout-<timestamp>-<uuid>.jsonl
                 NativeSource::Codex => for y in walk.entries(root) {
                     if !y.is_dir { continue; }
+                    record_dir_stamp(&mut stamps, &y.path);
                     for m in walk.entries(&y.path) {
                         if !m.is_dir { continue; }
+                        record_dir_stamp(&mut stamps, &m.path);
                         for d in walk.entries(&m.path) {
                             if !d.is_dir { continue; }
+                            record_dir_stamp(&mut stamps, &d.path);
                             for f in walk.entries(&d.path) {
                                 if let (false, Some(id)) = (f.is_dir, stem(&f.path).and_then(rollout_uuid)) {
                                     entries.extend(entry_with_ms(id, None, f.path.clone(), f.updated_ms));
@@ -310,9 +360,12 @@ impl NativeTranscriptStore {
                 // brain/<conversation>/.system_generated/logs/transcript.jsonl
                 NativeSource::Agy => for conv in walk.entries(root) {
                     if !conv.is_dir { continue; }
-                    let p = conv.path.join(".system_generated").join("logs").join("transcript.jsonl");
+                    record_dir_stamp(&mut stamps, &conv.path);
+                    let logs = conv.path.join(".system_generated").join("logs");
+                    let p = logs.join("transcript.jsonl");
                     let local = p.ancestors().take(3).all(regular) && p.is_file() && p.canonicalize().is_ok_and(|c| c.starts_with(&walk.base));
                     if let (true, Some(id)) = (local, conv.path.file_name().and_then(|s| s.to_str())) {
+                        record_dir_stamp(&mut stamps, &logs);
                         let updated_ms = fs::metadata(&p).ok().map_or(0, |m| modified_ms(&m));
                         entries.extend(entry_with_ms(id, None, p, updated_ms));
                     }
@@ -320,15 +373,43 @@ impl NativeTranscriptStore {
             }
             *limited |= walk.limited;
         }
-        found
+        if stamps.len() > SHORT_WALK_MAX_DIRS {
+            stamps = root_stamps;
+        }
+        (found, stamps)
     }
 
-    /// `scan`, except that a feed-scoped store reuses a recent walk of the same source (`feed::WALK_TTL`).
+    /// `scan`, reusing a recent walk from `FeedCache` (`feed_scoped`) or from the shared short-TTL
+    /// walk cache (2 s TTL, validated against settled directory mtimes).
     fn walked(&self, source: NativeSource) -> Option<Walked> {
-        let Some(cache) = &self.feed else { return self.scan(source).map(Arc::new) };
-        if let Some(recent) = feed::lock(cache).recent_walk(source) { return recent; }
-        let walk = self.scan(source).map(Arc::new);
-        feed::lock(cache).keep_walk(source, walk.clone());
+        if let Some(cache) = &self.feed {
+            if let Some(recent) = feed::lock(cache).recent_walk(source) { return recent; }
+            let walk = self.scan(source).map(Arc::new);
+            feed::lock(cache).keep_walk(source, walk.clone());
+            return walk;
+        }
+        let roots: Vec<PathBuf> = self.roots.iter().filter(|(s, _)| *s == source).map(|(_, p)| p.clone()).collect();
+        if !roots.is_empty() {
+            let candidate = {
+                let cache = WALK_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+                cache.iter()
+                    .find(|e| e.source == source && e.roots == roots && e.at.elapsed() < SHORT_WALK_TTL)
+                    .map(|e| (e.dir_stamps.clone(), e.walk.clone()))
+            };
+            if let Some((stamps, walk)) = candidate {
+                if stamps_fresh(&stamps) {
+                    return walk;
+                }
+            }
+        }
+        let (scanned, dir_stamps) = self.scan_with_stamps(source);
+        let walk = scanned.map(Arc::new);
+        if !roots.is_empty() && !dir_stamps.is_empty() {
+            let mut cache = WALK_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            cache.retain(|e| !(e.source == source && e.roots == roots));
+            if cache.len() >= SHORT_WALK_SLOTS { cache.remove(0); }
+            cache.push(CachedWalk { source, roots, at: Instant::now(), dir_stamps, walk: walk.clone() });
+        }
         walk
     }
 
@@ -467,15 +548,16 @@ impl NativeTranscriptStore {
             let updated = fs::metadata(&path).map_or(0, |m| modified_ms(&m));
             return Ok((session_id.to_owned(), path, updated));
         }
-        let Some((entries, _)) = self.scan(source) else { return Err("session not found".into()) };
+        let walk = if self.feed.is_none() { self.walked(source) } else { self.scan(source).map(Arc::new) };
+        let Some(walk) = walk else { return Err("session not found".into()) };
         let found = resolve_session(
-            entries.into_iter()
+            walk.0.iter()
                 .filter(|e| e.actor.is_none() && id_candidate(&e.id, session_id) && !is_own_inference_file(source, &e.path))
                 .map(|e| (e.id.clone(), e)),
             session_id,
         )?;
         self.still_confined(source, &found.path).ok_or("session not found")?;
-        Ok((found.id, found.path, found.updated_ms))
+        Ok((found.id.clone(), found.path.clone(), found.updated_ms))
     }
 
     /// Opens the one retained file `session_id` (and `actor_id`) names, returning its version before reading its body.
@@ -496,17 +578,34 @@ impl NativeTranscriptStore {
             let version = Version { path: canonical.clone(), len, modified: meta.modified().ok() };
             return Ok(Opened::File(file, version, Some(canonical)));
         }
-        let Some((entries, _)) = self.scan(source) else { return Ok(Opened::NoRoot) };
-        // The id may be the full one or the short tag World prints (see `resolve_session`).
-        let found = resolve_session(
-            entries.into_iter()
-                .filter(|e| e.actor.as_deref() == actor_id && id_candidate(&e.id, session_id))
-                .filter(|e| !is_own_inference_file(source, &e.path))
-                .map(|e| (e.id.clone(), e)),
-            session_id,
-        )?;
-        let canonical = self.still_confined(source, &found.path).ok_or_else(|| "source unreadable".to_owned())?;
-        let file = fs::File::open(&found.path).map_err(|_| "source unreadable")?;
+        let resolve = |entries: &[Entry]| -> Result<(PathBuf, PathBuf), String> {
+            // The id may be the full one or the short tag World prints (see `resolve_session`).
+            let found = resolve_session(
+                entries.iter()
+                    .filter(|e| e.actor.as_deref() == actor_id && id_candidate(&e.id, session_id))
+                    .filter(|e| !is_own_inference_file(source, &e.path))
+                    .map(|e| (e.id.clone(), e)),
+                session_id,
+            )?;
+            let canonical = self.still_confined(source, &found.path).ok_or_else(|| "source unreadable".to_owned())?;
+            Ok((found.path.clone(), canonical))
+        };
+        let (path, canonical) = if self.feed.is_none() {
+            let Some(walk) = self.walked(source) else { return Ok(Opened::NoRoot) };
+            match resolve(&walk.0) {
+                Ok(pair) => pair,
+                Err(e) if e == "source unreadable" => {
+                    // Cached entry moved or vanished since the short-TTL walk; rescan once directly.
+                    let Some((fresh, _)) = self.scan(source) else { return Ok(Opened::NoRoot) };
+                    resolve(&fresh)?
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            let Some((entries, _)) = self.scan(source) else { return Ok(Opened::NoRoot) };
+            resolve(&entries)?
+        };
+        let file = fs::File::open(&path).map_err(|_| "source unreadable")?;
         let meta = file.metadata().map_err(|_| "source unreadable")?;
         let len = meta.len();
         if len > MAX_RAW_BYTES { return Ok(Opened::TooLarge); }
@@ -686,7 +785,9 @@ impl NativeTranscriptStore {
         if let Some((_, main_canonical)) = self.claude_main_file(NativeSource::Claude, session_id, None) {
             return self.subagents_in_main_dir(&main_canonical, session_id);
         }
-        let Some((entries, _)) = self.scan(NativeSource::Claude) else { return Vec::new() };
+        let walk = if self.feed.is_none() { self.walked(NativeSource::Claude) } else { self.scan(NativeSource::Claude).map(Arc::new) };
+        let Some(walk) = walk else { return Vec::new() };
+        let entries = &walk.0;
         let parent_id = resolve_session(
             entries.iter().filter(|e| e.actor.is_none() && id_candidate(&e.id, session_id)).map(|e| (e.id.clone(), e.id.clone())),
             session_id,
@@ -1367,6 +1468,41 @@ mod fast_open_tests {
         assert!(FILTERED_BYTES.with(|c| c.get()) >= initial_a.len() - 40, "prefix mismatch must re-filter entire file");
         let text = tl_a_rewritten.page(&crate::session_timeline::Request { view: crate::session_timeline::View::Text, ..Default::default() });
         assert!(text["content"].as_str().unwrap_or("").contains("turn X"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn short_ttl_walk_cache_reuses_settled_walk_and_invalidates_on_new_file() {
+        let root = std::env::temp_dir().join(format!("aether-native-shortwalk-{}", uuid::Uuid::new_v4()));
+        let day = root.join("2026").join("12").join("27");
+        fs::create_dir_all(&day).unwrap();
+        let id1 = "11111111-1111-4111-8111-111111111111";
+        let id2 = "22222222-2222-4222-8222-222222222222";
+        let line = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hola\"}]}}\n";
+        fs::write(day.join(format!("rollout-2026-12-27T00-00-00-{id1}.jsonl")), line).unwrap();
+        // Wait past SHORT_WALK_SETTLE so directory mtimes are settled.
+        std::thread::sleep(SHORT_WALK_SETTLE + Duration::from_millis(60));
+
+        WALK_SCANS.with(|c| c.set(0));
+        let store1 = NativeTranscriptStore::new(vec![(NativeSource::Codex, root.clone())]);
+        let listed1 = store1.list("codex", None, 50).unwrap();
+        assert_eq!(listed1["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(WALK_SCANS.with(|c| c.get()), 1);
+
+        // A freshly constructed store over the same roots reuses the walk cache for both list and read.
+        let store2 = NativeTranscriptStore::new(vec![(NativeSource::Codex, root.clone())]);
+        let listed2 = store2.list("codex", None, 50).unwrap();
+        assert_eq!(listed2["sessions"].as_array().unwrap().len(), 1);
+        let read = store2.read("codex", id1, None, None, 200).unwrap();
+        assert_eq!(read["state"], "available");
+        assert_eq!(WALK_SCANS.with(|c| c.get()), 1, "list and read within TTL must reuse the cached walk");
+
+        // Adding a new file updates the day directory's mtime and invalidates immediately.
+        fs::write(day.join(format!("rollout-2026-12-27T00-01-00-{id2}.jsonl")), line).unwrap();
+        let listed3 = store2.list("codex", None, 50).unwrap();
+        assert_eq!(listed3["sessions"].as_array().unwrap().len(), 2);
+        assert_eq!(WALK_SCANS.with(|c| c.get()), 2, "new file in day directory must invalidate walk cache");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

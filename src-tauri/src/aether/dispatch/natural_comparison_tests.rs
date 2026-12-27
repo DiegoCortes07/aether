@@ -56,7 +56,8 @@ fn comparison_natural_visual_completion_prompts_only_the_selected_merge() {
     *r.aether.handoff_store.lock().unwrap() = Some(store.clone());
     // Production calls attach in observer::backend so the terminal watches can report back.
     r.aether.attach();
-    r.host.idle.store(0, Ordering::SeqCst);
+    // Delivery waits for a quiet input, not an actively printing startup.
+    r.host.idle.store(5_000, Ordering::SeqCst);
     let base = git(&r.t.repo, &["rev-parse", "HEAD"]);
     r.aether.say(REQUEST).unwrap();
     r.aether.say("dale").unwrap();
@@ -70,6 +71,8 @@ fn comparison_natural_visual_completion_prompts_only_the_selected_merge() {
         std::fs::write(tree.join("README.md"), id).unwrap();
         git(tree, &["commit", "-qam", id]);
     }
+    // Do not end an agent before its task was actually submitted.
+    assert!(wait_for(|| r.says().iter().filter(|s| s.contains("Ya le pasé la tarea")).count() >= 2), "{:?}", r.says());
     r.host.alive.store(false, Ordering::SeqCst);
     // Both watches read Git before the verdict. Use the fixture's watch budget for
     // that work, then check the recorded events (the observer runs before insertion).

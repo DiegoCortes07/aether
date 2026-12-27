@@ -87,6 +87,85 @@ pub(super) struct Snapshot {
     pub view: ObserverView,
 }
 
+enum DbPollCmd {
+    Stop,
+    #[cfg(test)]
+    PollNow(mpsc::Sender<()>),
+}
+
+struct DbPoller {
+    tx: mpsc::Sender<DbPollCmd>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+fn start_db_poller(
+    memory_db: std::path::PathBuf,
+    events: Arc<EventStore>,
+    spend: Arc<Mutex<Vec<crate::persistence::ApiSpend>>>,
+) -> Option<DbPoller> {
+    let (tx, rx) = mpsc::channel();
+    let poll_hidden = |db: &std::path::Path, store: &EventStore| {
+        if !db.is_file() {
+            return;
+        }
+        let hidden = store.hidden();
+        let before = hidden.ids();
+        // A database a writer holds right now is read on a later tick, never waited for here.
+        if let Some(now) = crate::persistence::read_hidden_ids(db) {
+            // If this client updated the shared set while our read was in flight, keep the newer local set.
+            if now != before && hidden.ids() == before {
+                hidden.replace_ids(now);
+            }
+        }
+    };
+    let poll_spend = |db: &std::path::Path, slot: &Mutex<Vec<crate::persistence::ApiSpend>>| {
+        if !db.is_file() {
+            return;
+        }
+        // Busy: keep the last sums and read again after the next `SPEND_POLL`.
+        if let Some(fresh) = crate::persistence::read_api_spend(db, collector::now_ms()) {
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = fresh;
+        }
+    };
+    let handle = std::thread::Builder::new()
+        .name("tui-db-poll".into())
+        .spawn(move || {
+            poll_hidden(&memory_db, &events);
+            poll_spend(&memory_db, &spend);
+            let mut next_hidden = std::time::Instant::now() + HIDDEN_POLL;
+            let mut next_spend = std::time::Instant::now() + SPEND_POLL;
+            loop {
+                let now = std::time::Instant::now();
+                let wait = next_hidden.min(next_spend).saturating_duration_since(now);
+                match rx.recv_timeout(wait) {
+                    Ok(DbPollCmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                    #[cfg(test)]
+                    Ok(DbPollCmd::PollNow(ack)) => {
+                        poll_hidden(&memory_db, &events);
+                        poll_spend(&memory_db, &spend);
+                        let done = std::time::Instant::now();
+                        next_hidden = done + HIDDEN_POLL;
+                        next_spend = done + SPEND_POLL;
+                        let _ = ack.send(());
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        let now = std::time::Instant::now();
+                        if now >= next_hidden {
+                            poll_hidden(&memory_db, &events);
+                            next_hidden = now + HIDDEN_POLL;
+                        }
+                        if now >= next_spend {
+                            poll_spend(&memory_db, &spend);
+                            next_spend = now + SPEND_POLL;
+                        }
+                    }
+                }
+            }
+        })
+        .ok()?;
+    Some(DbPoller { tx, handle: Some(handle) })
+}
+
 pub(super) struct Session {
     events: Arc<EventStore>,
     usage: Arc<UsageStore>,
@@ -105,16 +184,14 @@ pub(super) struct Session {
     balance: Option<Balance>,
     /// The reader of the OpenCode Go subscription's usage, like the balance: only the real session has one.
     opencode_go: Option<Balance<crate::opencode_go_usage::Report>>,
-    /// The database that keeps the hidden-agents flag; read-only, never created from here.
-    memory_db: std::path::PathBuf,
-    /// When the flag was last read, so the 250 ms tick does not open the database each time.
-    hidden_polled: Mutex<Option<std::time::Instant>>,
     /// The hidden ids the last mirror was read with. The set is shared with the chat's own `Memory` (`tui::assistant`),
     /// so an agent hidden from this client (`/hide`, `d` on the radar, AETHER's `hide_agent`) is in it before the
     /// database is read again: comparing with what the panels last saw is what tells them to read the events again.
     hidden_seen: Mutex<std::collections::HashSet<String>>,
-    /// What the direct API keys spent, as last read from the database, and when (`SPEND_POLL`).
-    spend: Mutex<(Option<std::time::Instant>, Vec<crate::persistence::ApiSpend>)>,
+    /// What the direct API keys spent, refreshed off the UI thread by `db_poller` (`SPEND_POLL`).
+    spend: Arc<Mutex<Vec<crate::persistence::ApiSpend>>>,
+    /// Background reader for read-only hidden-agents and direct-API spend queries so `mirror()` and `hud()` never touch SQLite on the UI thread.
+    db_poller: Option<DbPoller>,
     /// Result of the last `stop`, so a second call answers the same.
     clean: bool,
 }
@@ -257,8 +334,10 @@ pub(super) fn start(root: &DataRoot, launcher: impl FnOnce(&DataRoot) -> LaunchR
     // The copy is made by the mirror before this runs; the lock is held only for the swap, never across IPC.
     let on_feed: FeedSink = Arc::new(move |coverage| *feed_slot.lock().unwrap_or_else(PoisonError::into_inner) = coverage);
     let usage_mirror = startup::start_usage_mirror_with_feed(root, usage_sink, usage.clone(), on_status, on_agy, on_facts, on_feed);
+    let spend: Arc<Mutex<Vec<crate::persistence::ApiSpend>>> = Arc::default();
+    let db_poller = start_db_poller(root.memory_path(), events.clone(), spend.clone());
 
-    Session { events, usage, claude, agy, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, opencode_go: None, memory_db: root.memory_path(), hidden_polled: Mutex::new(None), hidden_seen: Mutex::default(), spend: Mutex::default(), clean: true }
+    Session { events, usage, claude, agy, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, opencode_go: None, hidden_seen: Mutex::default(), spend, db_poller, clean: true }
 }
 
 fn read<T: Clone>(slot: &Mutex<T>) -> T {
@@ -296,23 +375,21 @@ impl Session {
         Snapshot { events: self.events.snapshot(), usage: self.usage.all(), claude: read(&self.claude), report, view }
     }
 
-    /// Copies the persisted hidden-agents flag into the mirrored store, at most once a second. True when that changed the set.
-    fn refresh_hidden(&self) -> bool {
-        let mut polled = self.hidden_polled.lock().unwrap_or_else(PoisonError::into_inner);
-        if polled.is_some_and(|t| t.elapsed() < HIDDEN_POLL) { return false; }
-        *polled = Some(std::time::Instant::now());
-        // A database a writer holds right now is read on a later tick, never waited for here.
-        let Some(now) = crate::persistence::read_hidden_ids(&self.memory_db) else { return false };
-        let hidden = self.events.hidden();
-        if now == hidden.ids() { return false; }
-        hidden.replace_ids(now);
-        true
+    /// Triggers an immediate off-thread DB poll and waits for it to finish (tests only).
+    #[cfg(test)]
+    pub(super) fn poll_db_now(&self) {
+        if let Some(poller) = &self.db_poller {
+            let (tx, rx) = mpsc::channel();
+            if poller.tx.send(DbPollCmd::PollNow(tx)).is_ok() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+        }
     }
 
     /// What the panels read, cheaply: the change key and the coverage come from the mirror report alone, and the
     /// event store is cloned (up to 5000 events) only when `last` is not that key. The key moves when events were
     /// applied or the store was reset or lost history; it is read BEFORE the events, so at worst a later tick
-    /// repeats a snapshot, never skips one.
+    /// repeats a snapshot, never skips one. Never opens SQLite on the UI thread: periodic DB polls run in `db_poller`.
     pub(super) fn mirror(&self, last: Option<&FeedKey>) -> Mirror {
         let report = read(&self.report);
         let key = report.as_ref().map_or([0; 3], |r| {
@@ -321,16 +398,15 @@ impl Session {
         });
         let now = collector::now_ms();
         let coverage = coverage_from_report(report.as_ref(), now);
-        self.refresh_hidden();
-        // Whoever changed the set, another process through the database or this client through the shared set.
+        // Whoever changed the set, another process through `db_poller` or this client through the shared set.
         let hidden_changed = self.events.hidden().sync_seen(&mut self.hidden_seen.lock().unwrap_or_else(PoisonError::into_inner));
         let events = (hidden_changed || last != Some(&key)).then(|| self.events.snapshot());
         Mirror { key, coverage, offset_min: local_offset_min(), events }
     }
 
     /// What the HUD shows now: the observer word plus the usage strip. Reads only the status, the
-    /// usage store (at most a few entries) and the Claude slot, never the event store, so the 250 ms
-    /// tick stays cheap.
+    /// usage store (at most a few entries), the Claude slot and the cached spend snapshot, never the
+    /// event store or SQLite, so the 250 ms tick stays cheap.
     pub(super) fn hud(&self) -> HudModel {
         let now = collector::now_ms();
         let report = read(&self.report);
@@ -345,33 +421,23 @@ impl Session {
         };
         hud.with_build(facts.as_ref(), BUILD_ID)
             .with_balance(balance.as_ref())
-            .with_spend(&self.api_spend(now))
+            .with_spend(&read(&self.spend))
             .shown()
     }
 
-    /// What the direct API keys spent today and this month, read from the database the chat writes to
-    /// at most once every `SPEND_POLL`. The database is never created from here; without it nothing was spent.
-    fn api_spend(&self, now_ms: u64) -> Vec<crate::persistence::ApiSpend> {
-        let mut slot = self.spend.lock().unwrap_or_else(PoisonError::into_inner);
-        if slot.0.is_none_or(|read| read.elapsed() >= SPEND_POLL) {
-            slot.0 = Some(std::time::Instant::now());
-            // Busy: keep the last sums and read again after the next `SPEND_POLL`.
-            if let Some(spend) = crate::persistence::read_api_spend(&self.memory_db, now_ms) { slot.1 = spend; }
-        }
-        slot.1.clone()
-    }
-
-    /// Signals both workers, then joins both (bounded, see the module docs). True when neither had died of
+    /// Signals all workers, then joins them (bounded, see the module docs). True when none had died of
     /// a panic. Idempotent: a second call joins nothing and answers the same.
     pub(super) fn stop(&mut self) -> bool {
         // The balance reader is not joined (see `balance`): dropping it ends it, and it never writes to the terminal.
         self.balance = None;
         self.opencode_go = None;
+        if let Some(poller) = &self.db_poller { let _ = poller.tx.send(DbPollCmd::Stop); }
         if let Some(mirror) = &self.mirror { mirror.stop(); }
         if let Some(usage) = &self.usage_mirror { usage.stop(); }
+        let db_ok = self.db_poller.take().and_then(|mut p| p.handle.take()).is_none_or(|h| h.join().is_ok());
         let mirror_ok = self.mirror.take().is_none_or(|m| m.join().is_ok());
         let usage_ok = self.usage_mirror.take().is_none_or(|m| m.join().is_ok());
-        self.clean &= mirror_ok && usage_ok;
+        self.clean &= mirror_ok && usage_ok && db_ok;
         self.clean
     }
 }
@@ -385,7 +451,7 @@ impl Drop for Session {
 // status view produces), so the words cannot drift from that contract.
 // Fixed tables only: anything outside them reads as unknown and is never echoed.
 
-const STALE_MS: f64 = 15_000.0; // a link older than this is unconfirmed
+const STALE_MS: f64 = crate::store::MIRROR_STALE_MS as f64;
 pub(super) const UNKNOWN: &str = "Estado desconocido";
 
 /// The word for each mirror status.
@@ -504,14 +570,18 @@ pub(super) fn badge(view: &Value, now_ms: u64) -> Option<Badge> {
     let last_ok = m.get("lastOkAtMs").and_then(Value::as_f64).filter(|n| n.is_finite());
     let age_ms = last_ok.map(|ok| (now_ms as f64 - ok).max(0.0));
     let ended = truthy(m.get("endedReason"));
+    let behind = count(m.get("behind"));
     let stale = !ended && matches!(status, Some("live" | "gap")) && age_ms.is_some_and(|age| age > STALE_MS);
     let text = if ended {
         m.get("endedReason").and_then(Value::as_str).and_then(ended_word).unwrap_or(UNKNOWN)
     } else if stale {
         "Sin confirmar"
+    } else if status == Some("live") && behind > 0 {
+        "Actualizando"
     } else {
         status.and_then(mirror_word).unwrap_or(UNKNOWN)
     };
+    if behind > 0 { lines.push(format!("Eventos pendientes en el último sondeo: {behind}")); }
     if status == Some("gap") {
         if let Some(word) = m.get("gapCause").and_then(Value::as_str).and_then(gap_word) {
             lines.push(format!("Causa del hueco: {word}"));
@@ -527,7 +597,7 @@ pub(super) fn badge(view: &Value, now_ms: u64) -> Option<Badge> {
     if write_failures > 0 { lines.push(format!("Fallos de escritura del observador: {write_failures}")); }
     if view.get("usageMergeRunning") == Some(&Value::Bool(false)) { lines.push("Uso del observador sin actualizar".into()); }
     // The observer's facts keep their last value while it is unreachable; only a live, recent link vouches for them.
-    if observer.is_some() && (ended || stale || status != Some("live")) {
+    if observer.is_some() && (ended || stale || behind > 0 || status != Some("live")) {
         lines.push("Datos del observador posiblemente desactualizados".into());
     }
     Some(Badge { text: text.to_string(), lines, warn: write_failures > 0 })
@@ -538,7 +608,7 @@ pub(super) fn badge(view: &Value, now_ms: u64) -> Option<Badge> {
 fn coverage_from_report(report: Option<&Report>, now_ms: u64) -> Coverage {
     let Some(r) = report else { return Coverage::Incomplete };
     let stale = r.last_ok_at_ms.is_some_and(|ok| (now_ms as f64 - ok as f64).max(0.0) > STALE_MS);
-    if matches!(r.status, crate::observer::mirror::Status::Live { .. }) && r.ended.is_none() && !stale {
+    if matches!(r.status, crate::observer::mirror::Status::Live { .. }) && r.ended.is_none() && !stale && r.counters.behind == 0 {
         Coverage::Live
     } else {
         Coverage::Incomplete
@@ -567,6 +637,8 @@ fn hud_word_from_report(report: Option<&Report>, launch: Option<Launch>, now_ms:
         ended_word(word).unwrap_or(UNKNOWN)
     } else if stale {
         "Sin confirmar"
+    } else if status_word == "live" && report.is_some_and(|r| r.counters.behind > 0) {
+        "Actualizando"
     } else {
         mirror_word(status_word).unwrap_or(UNKNOWN)
     };
@@ -604,7 +676,8 @@ pub(super) fn coverage(view: &Value, now_ms: u64) -> Coverage {
     let Some(m) = view.get("mirror").and_then(Value::as_object) else { return Coverage::Incomplete };
     let age_ms = m.get("lastOkAtMs").and_then(Value::as_f64).filter(|n| n.is_finite()).map(|ok| (now_ms as f64 - ok).max(0.0));
     let stale = age_ms.is_some_and(|age| age > STALE_MS);
-    let live = m.get("status").and_then(Value::as_str) == Some("live") && !truthy(m.get("endedReason")) && !stale;
+    let live = m.get("status").and_then(Value::as_str) == Some("live") && !truthy(m.get("endedReason"))
+        && !stale && count(m.get("behind")) == 0;
     if live { Coverage::Live } else { Coverage::Incomplete }
 }
 

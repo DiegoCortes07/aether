@@ -977,6 +977,14 @@ pub(crate) struct SessionRow {
     pub(crate) spawned: bool,
 }
 
+impl SessionRow {
+    /// A stale open turn is neither evidence of work now nor evidence of exit.
+    /// Keep the recorded state intact for history and write guards.
+    pub(crate) fn live_at(&self, now: u64) -> bool {
+        !self.ended && now.saturating_sub(self.last_ts) <= LIVE_WINDOW_MS
+    }
+}
+
 /// The id of the sub-agent that produced `e` inside its parent's own session (Claude Code: the parent's `session_id`,
 /// the sub-agent's `actor_id`). A child that is a session of its own (Gentle Shell, Antigravity, Codex) names its parent
 /// instead and is not one of these.
@@ -1010,6 +1018,8 @@ struct RowAcc<'a> {
     effort: Option<&'a str>,
     first_ts: u64,
     last_ts: u64,
+    /// A PI relationship announcement can precede its first transcript event.
+    lineage_clock: bool,
     ended: bool,
     state: &'static str,
     open_tools: Vec<(Option<&'a str>, &'a str, Option<&'a str>)>,
@@ -1033,6 +1043,7 @@ impl<'a> RowAcc<'a> {
             effort: None,
             first_ts: ts,
             last_ts: ts,
+            lineage_clock: false,
             ended: false,
             state: "working",
             open_tools: Vec::new(),
@@ -1157,6 +1168,11 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
     visible_session_rows(events, &inference_sessions(events))
 }
 
+pub(crate) fn pi_metadata(e: &AgentEvent) -> bool {
+    e.source.as_deref() == Some(crate::pi_session::SOURCE)
+        && (crate::pi_session::is_lineage_revocation(e) || e.id.starts_with("pi-lineage:") || e.id.starts_with("pi-retained:"))
+}
+
 fn visible_session_rows(events: &[AgentEvent], own: &HashSet<&str>) -> Vec<SessionRow> {
     let mut projects = session_projects(events);
     let mut order: Vec<&str> = Vec::new();
@@ -1168,20 +1184,24 @@ fn visible_session_rows(events: &[AgentEvent], own: &HashSet<&str>) -> Vec<Sessi
         // identity/project metadata. They are not new work for a session we already know.
         let revoked = crate::pi_session::is_lineage_revocation(e);
         let existed = by.contains_key(sid);
-        let known_metadata = existed
-            && e.source.as_deref() == Some(crate::pi_session::SOURCE)
-            && (revoked || e.id.starts_with("pi-lineage:") || e.id.starts_with("pi-retained:"));
+        let metadata = pi_metadata(e);
+        let lineage = metadata && !e.id.starts_with("pi-retained:");
         let row = by.entry(sid).or_insert_with(|| {
             order.push(sid);
             RowAcc::new(e.agent, projects.remove(sid).flatten(), e.ts)
         });
+        // The watcher may announce the parent at scan time *before* the
+        // child's older activity. Only a retained snapshot or an actual event
+        // supplies its own clock. Later relationship changes don't advance it.
+        let known_metadata = existed && metadata && (!row.lineage_clock || lineage);
         // A tailed transcript line delivered after the live approval frame carries an older timestamp and must not cancel the wait.
         let late = !matches!(e.kind, Kind::PermissionResolved | Kind::PermissionRequest | Kind::SessionEnd | Kind::Prompt)
             && row.state == "waiting-permission"
             && row.asked.is_some_and(|t| e.ts < t);
         if !known_metadata {
-            row.first_ts = row.first_ts.min(e.ts);
-            row.last_ts = row.last_ts.max(e.ts);
+            row.first_ts = if row.lineage_clock { e.ts } else { row.first_ts.min(e.ts) };
+            row.last_ts = if row.lineage_clock { e.ts } else { row.last_ts.max(e.ts) };
+            row.lineage_clock = lineage;
         }
         if in_session_actor_ref(e).is_some() && !matches!(e.kind, Kind::PermissionRequest | Kind::PermissionResolved) {
             continue;
@@ -1732,6 +1752,11 @@ impl Assistant {
 
     /// The events in memory, oldest first.
     pub fn events(&self) -> Vec<AgentEvent> { self.store.snapshot() }
+
+    pub(crate) fn mirror_progress(&self) -> Option<crate::store::MirrorProgress> { self.store.mirror_progress() }
+
+    /// Cached shared snapshot of the visible events in memory, oldest first (O(1) clone when unchanged).
+    pub fn events_arc(&self) -> Arc<Vec<AgentEvent>> { self.store.snapshot_arc() }
 
     /// Who each session of `ids` is, the hidden ones included (`EventStore::identities`).
     pub(crate) fn identities(&self, ids: &HashSet<&str>) -> HashMap<String, crate::store::Identity> { self.store.identities(ids) }

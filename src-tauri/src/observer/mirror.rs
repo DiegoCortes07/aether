@@ -56,6 +56,8 @@ pub(crate) enum Status {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Counters {
     pub events_applied: u64,
+    /// Events still queued at the observer's most recent high-water mark, not a cumulative loss.
+    pub behind: u64,
     pub omitted: u64,
     pub retention_losses: u64,
     pub epoch_resets: u64,
@@ -68,6 +70,8 @@ pub(crate) struct Counters {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Outcome {
     pub events: Vec<SequencedEvent>,
+    /// An advancing page with more to fetch, even if the byte budget shortened it.
+    pub drain: bool,
     pub clear_store: bool,
     /// Events the observer skipped in this response (also added to `counters.omitted`).
     pub omitted: u32,
@@ -77,6 +81,7 @@ pub(crate) struct Outcome {
 #[derive(Debug, Clone)]
 pub(crate) struct Mirror {
     cursor: Option<EventCursor>,
+    page_limit: u32,
     counters: Counters,
     last_error: Option<ErrorKind>,
     last_ok_at_ms: Option<u64>,
@@ -86,7 +91,7 @@ pub(crate) struct Mirror {
 
 impl Mirror {
     pub(crate) fn new() -> Self {
-        Self { cursor: None, counters: Counters::default(), last_error: None, last_ok_at_ms: None, failures: 0, status: Status::NotConnected }
+        Self { cursor: None, page_limit: PAGE_LIMIT, counters: Counters::default(), last_error: None, last_ok_at_ms: None, failures: 0, status: Status::NotConnected }
     }
 
     #[cfg(test)]
@@ -104,7 +109,7 @@ impl Mirror {
     pub(crate) fn status(&self) -> Status { self.status }
 
     pub(crate) fn next_request(&self) -> Request {
-        Request::EventsAfter { cursor: self.cursor.clone(), limit: PAGE_LIMIT }
+        Request::EventsAfter { cursor: self.cursor.clone(), limit: self.page_limit }
     }
 
     /// 0 while healthy; else `min(cap, base * 2^(failures-1))` = 500, 1000, 2000 … 16000, 30000 ms.
@@ -121,7 +126,12 @@ impl Mirror {
             TransportError::Busy => Status::ObserverBusy,
             TransportError::Unavailable => Status::ObserverUnavailable,
             TransportError::Rejected => Status::Rejected,
-            TransportError::Broken => Status::Disconnected,
+            TransportError::Broken => {
+                // A large frame may repeatedly miss the exchange deadline on a loaded host.
+                // Retry a smaller prefix without skipping the record at the cursor.
+                self.page_limit = (self.page_limit / 4).max(1);
+                Status::Disconnected
+            }
         };
         self.fail(ErrorKind::Transport(kind));
     }
@@ -141,7 +151,7 @@ impl Mirror {
     /// `RetentionLoss` pages are applied (they restart at the oldest retained record), count
     /// one loss, and show `Gap` until the next page without a gap.
     pub(crate) fn apply(&mut self, response: Response, now_ms: u64) -> Outcome {
-        let mut out = Outcome { events: vec![], clear_store: false, omitted: 0, counters: self.counters };
+        let mut out = Outcome { events: vec![], drain: false, clear_store: false, omitted: 0, counters: self.counters };
         match response {
             Response::Events { page, omitted } => {
                 let reset = match (&self.cursor, page.gap) {
@@ -153,6 +163,8 @@ impl Mirror {
                 self.last_ok_at_ms = Some(now_ms);
                 if reset {
                     self.cursor = None;
+                    self.counters.behind = 0;
+                    self.page_limit = PAGE_LIMIT;
                     self.counters.epoch_resets += 1;
                     out.clear_store = true;
                     let cause = match page.gap {
@@ -161,6 +173,13 @@ impl Mirror {
                     };
                     self.status = Status::Gap { at_ms: now_ms, cause };
                 } else {
+                    // `next` is the only continuation. Highwater tells us whether to wait,
+                    // not where to resume. A short or omitted page can still have a backlog.
+                    self.counters.behind = page.highwater.sequence.saturating_sub(page.next.sequence);
+                    out.drain = self.counters.behind > 0 && page.next.epoch == page.highwater.epoch
+                        && page.next.sequence > self.cursor.as_ref().map_or(0, |c| c.sequence)
+                        && (!page.events.is_empty() || omitted > 0);
+                    self.page_limit = if out.drain { (self.page_limit + 1).min(PAGE_LIMIT) } else { PAGE_LIMIT };
                     self.counters.events_applied += page.events.len() as u64;
                     self.counters.omitted += u64::from(omitted);
                     self.status = match page.gap {

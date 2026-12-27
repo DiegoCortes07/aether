@@ -1,8 +1,8 @@
 //! Scheduling pass for the agent feed: which streams to feed, in what order, and what the pass
 //! could or could not see. Pure over its inputs: no thread, no sleeping, no hidden clock, and no
-//! Memory lock held across a lister/reader call, `feed_once` (which locks briefly per insert) or
+//! Memory lock held across a lister/reader call, `feed_pages` (which locks briefly per insert) or
 //! `pause` (the caller owns any sleeping).
-use super::{feed_once, Coverage, PageReader};
+use super::{feed_pages, Coverage, PageReader, PartialLine};
 use crate::persistence::agent_digest::AgentDigestPolicy;
 use crate::persistence::Memory;
 use serde_json::Value;
@@ -18,6 +18,10 @@ pub const LISTING_UNAVAILABLE: &str = "Agent feed listing unavailable";
 
 /// `NativeTranscriptStore::list` rejects a limit outside 1..=50, so a pass never asks for more.
 const MAX_LIST_LIMIT: usize = 50;
+
+// Keep the usual page/time budget even for large JSONL tool results.
+const MAX_IN_FLIGHT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IDLE_MS: u64 = 10 * 60 * 1_000;
 
 /// One (source, session, actor) stream: the unit the feed advances and the unit coverage describes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,7 +81,7 @@ pub trait ReaderFactory {
 }
 
 /// Per-pass bounds. `max_sessions` caps how many listed sessions one pass looks at (shared by all
-/// sources); `max_pages` is the page budget handed to `feed_once` for each stream.
+/// sources); `max_pages` is the page budget handed to `feed_pages` for each stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TickOptions {
     pub max_sessions: usize,
@@ -125,6 +129,8 @@ pub struct Scheduler {
     marks: BTreeMap<StreamKey, (u64, Coverage)>,
     /// Last observed coverage per stream, for the later read-only status tool. Never text.
     coverage: BTreeMap<StreamKey, Coverage>,
+    /// Bounded and transient. Only native readers validate the prefix we rely on here.
+    pending: BTreeMap<StreamKey, PartialLine>,
 }
 
 /// A previous feed of this stream at this exact `updatedMs` may be skipped: it either reached end
@@ -159,7 +165,7 @@ impl Scheduler {
     /// 6. Then feed the surviving streams in listing order. `stop` is checked before each one, and
     ///    `pause()` runs between two fed streams only — never before the first, never after the
     ///    last — with `stop` re-checked after it returns.
-    /// 7. Feed through `feed_once` with `readers.reader(source)` and `opts.max_pages` unchanged; no
+    /// 7. Feed through `feed_pages` with `readers.reader(source)` and `opts.max_pages` unchanged; no
     ///    lock is held here and no page is looped over without its own budget. Accepted/rejected
     ///    records, coverage counters, the mark and the coverage map are all updated from its
     ///    outcome — including `Unavailable`, which still records `updatedMs` so an unchanged broken
@@ -172,6 +178,8 @@ impl Scheduler {
         let mut report = TickReport::default();
         if stop.load(Ordering::SeqCst) { report.stopped = true; return report; }
         let cutoff = now_ms.saturating_sub(policy.retention_ms);
+        self.pending.retain(|_, part| now_ms.saturating_sub(part.seen_ms) <= MAX_IDLE_MS);
+        let mut in_flight: usize = self.pending.values().map(|part| part.text.len()).sum();
         // `budget` is the shared session allowance; it only shrinks, so the lister is never asked
         // for more than what is left.
         let mut budget = opts.max_sessions;
@@ -229,10 +237,20 @@ impl Scheduler {
                 pause();
                 if stop.load(Ordering::SeqCst) { report.stopped = true; break; }
             }
-            let outcome = feed_once(
+            let mut pending = self.pending.remove(&key);
+            if let Some(part) = &pending { in_flight -= part.text.len(); }
+            let available = match key.source {
+                Source::Claude | Source::Codex | Source::Agy => Some(MAX_IN_FLIGHT_BYTES.saturating_sub(in_flight)),
+                _ => None,
+            };
+            let outcome = feed_pages(
                 memory, readers.reader(key.source), key.source, &key.session_id,
-                key.actor_id.as_deref(), now_ms, policy, opts.max_pages,
+                key.actor_id.as_deref(), now_ms, policy, opts.max_pages, &mut pending, available,
             );
+            if let Some(part) = pending {
+                in_flight += part.text.len();
+                self.pending.insert(key.clone(), part);
+            }
             fed_any = true;
             report.streams_fed += 1;
             report.records_accepted += outcome.records_accepted;

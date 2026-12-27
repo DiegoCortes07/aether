@@ -2,7 +2,7 @@
 //! and performs the effects of each `Outcome` through injected callbacks. It is read-only (the
 //! transport has no stop path) and owns no store; the host supplies `deliver` and `clear`.
 //!
-//! Pacing: a full page (or the first store reset in a row) is followed by an immediate poll so a backlog
+//! Pacing: progress with more events pending (or the first store reset in a row) triggers an immediate poll so a backlog
 //! drains at pipe speed; a second consecutive reset waits like any other page; otherwise the thread waits `INTERVAL` when healthy or `Mirror::retry_delay_ms`
 //! after a failure. Waits are sliced (`SLICE`) so `stop` is noticed promptly.
 //!
@@ -18,7 +18,7 @@
 //! Like the repo's workers, dropping the `Client` signals the thread but does not join it; call
 //! `join` explicitly when the bound must be waited for.
 use super::transport::{poll_once, PollResult};
-use super::{Counters, Mirror, Status, PAGE_LIMIT};
+use super::{Counters, Mirror, Status};
 use crate::collector::{self, Sink};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,7 +98,7 @@ fn run(label: &str, stop: &AtomicBool, deliver: &Sink, clear: &ClearFn, report: 
             let drain = match poll_once(label, &mut mirror, POLL_TIMEOUT, collector::now_ms()) {
                 PollResult::Applied(outcome) => {
                     let reset = outcome.clear_store;
-                    let drain = (reset && !after_reset) || outcome.events.len() == PAGE_LIMIT as usize;
+                    let drain = (reset && !after_reset) || outcome.drain;
                     after_reset = reset;
                     if outcome.clear_store { clear(); }
                     for sequenced in outcome.events {

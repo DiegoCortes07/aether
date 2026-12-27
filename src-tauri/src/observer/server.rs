@@ -21,7 +21,7 @@
 //! | request read times out, EOF, invalid frame, or write fails | end that connection only |
 //! | authenticated `Stop {}` | acknowledge (best effort), set stop, return `Ok` |
 //! | client disconnect | never sets stop |
-use super::api::{dispatch_with, HostFacts, Inputs, Request};
+use super::api::{dispatch_reply, DispatchReply, HostFacts, Inputs, Request};
 use super::protocol::Session;
 use super::ipc::{self, IpcStream, LocalIpcEndpoint};
 use super::ownership::Guard;
@@ -108,8 +108,11 @@ fn converse<H: Into<HostFacts>>(
     while !stop.load(Ordering::SeqCst) {
         let Ok(request) = session.read::<Request>() else { break };
         let HostFacts { status, claude, write_failures, feed, away, agy } = host_status().into();
-        let response = dispatch_with(&request, &Inputs { events, usage, status }, claude, agy, write_failures, feed.as_ref(), away.as_ref());
-        let wrote = session.write(&response).is_ok();
+        let reply = dispatch_reply(&request, &Inputs { events, usage, status }, claude, agy, write_failures, feed.as_ref(), away.as_ref());
+        let wrote = match reply {
+            DispatchReply::Encoded(frame) => session.write_encoded(&frame).is_ok(),
+            DispatchReply::Value(response) => session.write(&response).is_ok(),
+        };
         // An authenticated stop is honoured even if the acknowledgement could not be delivered.
         if request == (Request::Stop {}) { return true; }
         if !wrote { break; }

@@ -330,7 +330,7 @@ mod verifier_probes {
     unsafe extern "system" {
         fn ImpersonateNamedPipeClient(pipe: *mut c_void) -> i32;
         fn OpenThreadToken(thread: *mut c_void, access: u32, as_self: i32, token: *mut *mut c_void) -> i32;
-        fn GetTokenInformation(token: *mut c_void, class: u32, info: *mut u32, len: u32, ret: *mut u32) -> i32;
+        fn GetTokenInformation(token: *mut c_void, class: u32, buffer: *mut c_void, size: u32, returned: *mut u32) -> i32;
         fn RevertToSelf() -> i32;
     }
     #[link(name = "kernel32")]
@@ -346,7 +346,7 @@ mod verifier_probes {
         unsafe {
             assert_ne!(ImpersonateNamedPipeClient(raw), 0);
             let opened = OpenThreadToken(GetCurrentThread(), 8, 1, &mut tok);
-            let got = opened != 0 && GetTokenInformation(tok, 9, &mut level, 4, &mut ret) != 0;
+            let got = opened != 0 && GetTokenInformation(tok, 9, (&mut level as *mut u32).cast(), 4, &mut ret) != 0;
             RevertToSelf();
             if opened != 0 { CloseHandle(tok); }
             assert!(got);
@@ -513,4 +513,86 @@ fn forgotten_stream_keeps_the_lease() {
     std::mem::forget(server); // leaks the handle; the lease must keep reset/accept refused
     assert_eq!(endpoint.reset().unwrap_err().to_string(), "observer pipe connection still open");
     assert_eq!(endpoint.accept(SHORT).err().unwrap().to_string(), "observer pipe connection still open");
+}
+
+#[test]
+fn multi_frame_roundtrip_across_4k_and_64k_boundaries_with_fragmented_reads() {
+    use crate::observer::protocol::Session;
+    use serde_json::{json, Value};
+
+    // Exercise Session framing across small, >4 KiB, and >64 KiB payloads back-to-back.
+    let name = label();
+    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let payloads = vec![
+        json!({"k": "small", "v": "ok"}),
+        json!({"k": "over-4k", "v": "a".repeat(12_000)}),
+        json!({"k": "over-64k", "v": "b".repeat(BUFFER * 2 + 17_321)}),
+        json!({"k": "tail", "v": 42}),
+    ];
+    let server_expected = payloads.clone();
+    let server = std::thread::spawn(move || {
+        let stream = endpoint.accept(LONG)?;
+        let mut session = Session::accept(stream, |s| s.verify_peer_user())?;
+        for expected in &server_expected {
+            let got: Value = session.read()?;
+            assert_eq!(&got, expected);
+            session.write(&got)?;
+        }
+        io::Result::Ok(())
+    });
+    let client = PipeStream::connect(&name, LONG).unwrap();
+    let mut session = Session::connect(client, |s| s.verify_peer_user()).unwrap();
+    for expected in &payloads {
+        session.write(expected).unwrap();
+        let reply: Value = session.read().unwrap();
+        assert_eq!(&reply, expected);
+    }
+    server.join().unwrap().unwrap();
+
+    // Exercise raw PipeStream read-ahead buffer with fragmented reads and interleaved writes.
+    let (mut server, mut client, _) = pair(LONG);
+    let big: Vec<u8> = (0..(BUFFER * 2 + 5_003)).map(|i| (i % 251) as u8).collect();
+    let sent = big.clone();
+    let writer = std::thread::spawn(move || {
+        client.write_all(&sent).unwrap();
+        let mut ack = [0u8; 5];
+        client.read_exact(&mut ack).unwrap();
+        assert_eq!(&ack, b"ready");
+        client
+    });
+    let mut received = Vec::with_capacity(big.len());
+    let mut sizes = [1usize, 3, 7, 13, 64, 4096].into_iter().cycle();
+    while received.len() < big.len() {
+        let want = sizes.next().unwrap().min(big.len() - received.len());
+        let mut chunk = vec![0u8; want];
+        server.read_exact(&mut chunk).unwrap();
+        received.extend_from_slice(&chunk);
+        // Interleave a write while read-ahead buffer still holds unread bytes to prove read_buf isolation.
+        if received.len() == 11 {
+            server.write_all(b"ready").unwrap();
+        }
+    }
+    assert_eq!(received, big);
+    let _client = writer.join().unwrap();
+}
+
+#[test]
+fn timeout_and_cancel_recovery_reuses_event_handle_across_mixed_reads_and_writes() {
+    let (mut server, mut client, _) = pair(SHORT);
+    for round in 0..4u8 {
+        assert_eq!(server.read(&mut [0u8; 16]).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let msg = [round; 12];
+        client.write_all(&msg).unwrap();
+        // Read in two tiny pieces to exercise both freshly completed IO and buffered read-ahead after timeout.
+        let (mut head, mut tail) = ([0u8; 4], [0u8; 8]);
+        server.read_exact(&mut head).unwrap();
+        server.read_exact(&mut tail).unwrap();
+        assert_eq!([&head[..], &tail[..]].concat(), msg);
+        // Write back on the same stream right after read timeouts to verify reusable event reset on WriteFile.
+        let reply = [round.wrapping_add(10); 6];
+        server.write_all(&reply).unwrap();
+        let mut got = [0u8; 6];
+        client.read_exact(&mut got).unwrap();
+        assert_eq!(got, reply);
+    }
 }

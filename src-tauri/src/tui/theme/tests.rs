@@ -556,3 +556,56 @@ fn a_missing_corrupt_or_unknown_saved_theme_starts_with_the_default() {
     activate(0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn thread_local_derived_cache_produces_identical_repaints_across_threads_and_palettes() {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    let build = || {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 8, 2));
+        for (i, cell) in buf.content.iter_mut().enumerate() {
+            cell.fg = match i % 4 {
+                0 => TEXT,
+                1 => tint(CYAN),
+                2 => mix(CANVAS, AMBER, 0.35),
+                _ => mix(CANVAS, CALM, 0.25),
+            };
+            cell.bg = if i % 2 == 0 { CANVAS } else { tint(EMERALD) };
+        }
+        buf
+    };
+    let claro = find("claro").unwrap();
+    let marte = find("marte").unwrap();
+    let expected_claro = {
+        let mut b = build();
+        activate(claro);
+        repaint(&mut b, Rect::default());
+        activate(0);
+        b
+    };
+    let expected_marte = {
+        let mut b = build();
+        activate(marte);
+        repaint(&mut b, Rect::default());
+        activate(0);
+        b
+    };
+    std::thread::scope(|s| {
+        let h1 = s.spawn(|| {
+            let mut b = build();
+            activate(claro);
+            repaint(&mut b, Rect::default());
+            activate(0);
+            b
+        });
+        let h2 = s.spawn(|| {
+            let mut b = build();
+            activate(marte);
+            repaint(&mut b, Rect::default());
+            activate(0);
+            b
+        });
+        assert_eq!(h1.join().unwrap(), expected_claro);
+        assert_eq!(h2.join().unwrap(), expected_marte);
+    });
+}

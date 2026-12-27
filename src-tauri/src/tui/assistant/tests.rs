@@ -179,6 +179,7 @@ fn gentle_shell_is_available_when_its_launcher_is_installed() {
 #[derive(Default)]
 struct FakeLink {
     running: bool,
+    probe_failed: Arc<AtomicBool>,
     spawn_fails: bool,
     list_fails: Arc<AtomicBool>,
     calls: Arc<Mutex<Vec<String>>>,
@@ -221,7 +222,7 @@ impl HostLink for FakeLink {
         s.agents.clear();
         Ok(())
     }
-    fn running(&self) -> bool { self.running }
+    fn running(&self) -> bool { self.running && !self.probe_failed.load(Ordering::SeqCst) }
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
         self.note("list".into());
         if self.list_fails.load(Ordering::SeqCst) { return Err(TermError::unavailable()); }
@@ -343,6 +344,41 @@ fn connected_says_what_the_last_listing_found_and_asks_nothing() {
     up.list().unwrap();
     assert_eq!(up.connected(), Some(true));
     assert!(calls.lock().unwrap().is_empty() && *up_calls.lock().unwrap() == ["list"], "connected itself asks the host nothing");
+}
+
+#[test]
+fn a_listing_has_its_own_probe_even_when_another_caller_has_already_reconnected() {
+    let fake = FakeLink { running: true, ..Default::default() };
+    let down = fake.probe_failed.clone();
+    let (terminals, calls) = with_link(fake);
+    down.store(true, Ordering::SeqCst);
+    let missed = terminals.list_observed().unwrap();
+    down.store(false, Ordering::SeqCst);
+    let empty = terminals.list_observed().unwrap();
+    assert_eq!(terminals.connected(), Some(true));
+    assert_eq!(missed, (Vec::new(), Some(false)));
+    assert_eq!(empty, (Vec::new(), Some(true)));
+    assert_eq!(*calls.lock().unwrap(), ["list"]);
+}
+
+#[test]
+fn a_missed_probe_does_not_publish_an_empty_roster_after_an_observed_agent() {
+    let session = SessionInfo { id: "a".into(), program: "codex".into(), title: "agent".into(),
+        cwd: "C:/w".into(), linked_session_id: None, started_ms: 1, alive: true, exit_code: None,
+        idle_ms: None, agents: vec![] };
+    let fake = FakeLink { running: true, sessions: Arc::new(Mutex::new(vec![session.clone()])), ..Default::default() };
+    let down = fake.probe_failed.clone();
+    let sessions = fake.sessions.clone();
+    let (terminals, _) = with_link(fake);
+    let observed = HostObservation::start(Arc::new(terminals), crate::persistence::Hidden::default());
+    let next = || observed.rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap().1;
+    assert_eq!(next().unwrap(), [session.clone()]);
+    down.store(true, Ordering::SeqCst);
+    assert!((0..3).any(|_| next().is_err()), "show the last roster as stale");
+    assert_eq!(observed.latest_sessions(), [session]);
+    sessions.lock().unwrap().clear();
+    down.store(false, Ordering::SeqCst);
+    assert!((0..3).any(|_| next().is_ok_and(|list| list.is_empty())), "a confirmed empty listing still clears the roster");
 }
 
 #[test]
@@ -827,14 +863,14 @@ fn the_mirrored_feed_coverage_is_what_aether_reports_in_the_terminal() {
         (StreamKey { source: Source::Claude, session_id: "s2".into(), actor_id: None }, Coverage::Stalled),
     ]));
     let prompt = coverage_prompt(Some(feed.clone()));
-    assert!(prompt.contains(r#""observedStreams":2,"source":"claude","status":"stalled""#), "the worst of the observed claude streams:\n{prompt}");
-    assert!(prompt.contains(r#""observedStreams":0,"source":"codex","status":null"#), "what was not observed stays unknown:\n{prompt}");
+    assert!(prompt.contains(r#""observedStreams":2,"source":"claude","stalledStreams":1,"status":"stalled""#), "the worst of the observed claude streams:\n{prompt}");
+    assert!(prompt.contains(r#""observedStreams":0,"source":"codex","stalledStreams":0,"status":null"#), "what was not observed stays unknown:\n{prompt}");
 }
 
 #[test]
 fn without_a_mirrored_feed_coverage_reads_unknown_never_zero() {
     for prompt in [coverage_prompt(None), coverage_prompt(Some(Arc::default()))] {
-        assert!(prompt.contains(r#""source":"claude","status":null"#), "{prompt}");
+        assert!(prompt.contains(r#""source":"claude","stalledStreams":0,"status":null"#), "{prompt}");
         assert!(!prompt.contains(r#""status":"complete""#), "{prompt}");
     }
 }

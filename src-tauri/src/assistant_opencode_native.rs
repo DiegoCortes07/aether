@@ -27,14 +27,18 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(crate) const AGENT_NAME: &str = "radar-native";
 /// How often the run looks at the cancel flag and the clock while OpenCode works.
 const POLL: Duration = Duration::from_millis(25);
+/// How long an idle warm `opencode acp` worker stays alive before being reaped.
+const WARM_IDLE_LIMIT: Duration = Duration::from_secs(60);
+/// Maximum sessions handled by a single warm `opencode acp` worker before recycling.
+const WARM_MAX_SESSIONS: usize = 16;
 /// How long an open session may take to show that the host served `tools/list` (normally it already did).
 const LISTING_GRACE: Duration = Duration::from_secs(5);
 /// How long a turn waits for OpenCode to delete a session nobody will continue.
@@ -511,6 +515,76 @@ fn option_confirmed(options: &Value, option: &str, value: &str) -> bool {
         .is_some_and(|options| options.iter().any(|o| o["id"] == option && o["currentValue"] == value))
 }
 
+#[derive(PartialEq, Eq)]
+struct WarmKey {
+    program: PathBuf,
+    prefix: Vec<OsString>,
+    workspace: PathBuf,
+    model: String,
+    providers: Option<Value>,
+    system: String,
+}
+
+struct WarmWorker {
+    key: WarmKey,
+    // Declared before `_config` so Rust always terminates and drops the child before removing its config dir.
+    child: PersistentChild,
+    _config: ConfigDir,
+    next_id: u64,
+    hello: Value,
+    sessions: usize,
+    idle_since: Instant,
+    generation: u64,
+}
+
+static WARM_POOL: OnceLock<Arc<Mutex<Option<WarmWorker>>>> = OnceLock::new();
+static WARM_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn warm_pool() -> &'static Arc<Mutex<Option<WarmWorker>>> {
+    WARM_POOL.get_or_init(|| Arc::new(Mutex::new(None)))
+}
+
+#[cfg(test)]
+pub(crate) fn clear_warm_pool() {
+    let old = warm_pool().lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(old);
+}
+
+fn take_warm_worker(key: &WarmKey) -> Option<WarmWorker> {
+    let mut guard = warm_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let stale = guard.as_mut().is_some_and(|w| {
+        w.key != *key || w.idle_since.elapsed() >= WARM_IDLE_LIMIT || w.sessions >= WARM_MAX_SESSIONS || !w.child.is_alive()
+    });
+    if stale {
+        let old = guard.take();
+        drop(guard);
+        drop(old);
+        return None;
+    }
+    guard.take()
+}
+
+fn park_warm_worker(mut worker: WarmWorker) {
+    let generation = WARM_GEN.fetch_add(1, Ordering::Relaxed);
+    worker.idle_since = Instant::now();
+    worker.generation = generation;
+    let pool = warm_pool().clone();
+    let replaced = {
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.replace(worker)
+    };
+    drop(replaced);
+    let _ = std::thread::Builder::new().name("aether-opencode-reaper".into()).spawn(move || {
+        std::thread::sleep(WARM_IDLE_LIMIT);
+        let expired = {
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let should_drop = guard.as_ref().is_some_and(|w| w.generation == generation && w.idle_since.elapsed() >= WARM_IDLE_LIMIT);
+            if should_drop { guard.take() } else { None }
+        };
+        drop(expired);
+    });
+}
+
 pub(crate) struct OpenCodeNativeRunner {
     program: PathBuf,
     prefix: Vec<OsString>,
@@ -520,14 +594,18 @@ pub(crate) struct OpenCodeNativeRunner {
     user_config: Option<PathBuf>,
     /// Whether the host of this turn has served `tools/list`.
     listed: Mutex<Option<Arc<AtomicBool>>>,
+    /// Keep an idle-reaped warm `opencode acp` process across turns with matching config/system.
+    pooled: bool,
 }
 
 impl OpenCodeNativeRunner {
     pub(crate) fn new(program: PathBuf, prefix: Vec<OsString>, workspace: PathBuf, model: String) -> Self {
-        Self { program, prefix, workspace, model, user_config: None, listed: Mutex::new(None) }
+        Self { program, prefix, workspace, model, user_config: None, listed: Mutex::new(None), pooled: false }
     }
 
     pub(crate) fn with_user_config(self, dir: Option<PathBuf>) -> Self { Self { user_config: dir, ..self } }
+
+    pub(crate) fn with_warm_pool(self, pooled: bool) -> Self { Self { pooled, ..self } }
 
     fn command(&self, config: &Path) -> Command {
         let mut command = Command::new(&self.program);
@@ -546,30 +624,75 @@ impl OpenCodeNativeRunner {
         let model = req.model.unwrap_or(&self.model);
         if !valid_model(model) || !model.contains('/') { return Err(provider(NO_MODEL)); }
         let servers = session_servers(&req.mcp_config)?;
-        let config = ConfigDir::create(&self.workspace, &config(model, req.system), self.user_config.as_deref().and_then(own_providers).as_ref())
-            .map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para OpenCode"))?;
-        let mut acp = Acp::spawn(self.command(&config.0), cancel, req.idle.clone())?;
+        let providers = self.user_config.as_deref().and_then(own_providers);
+        let warm_key = self.pooled.then(|| WarmKey {
+            program: self.program.clone(),
+            prefix: self.prefix.clone(),
+            workspace: self.workspace.clone(),
+            model: model.to_owned(),
+            providers: providers.clone(),
+            system: req.system.to_owned(),
+        });
+
+        let (mut acp, config_dir, hello, sessions) = if let Some(worker) = warm_key.as_ref().and_then(take_warm_worker) {
+            #[cfg(test)]
+            if std::env::var_os("AETHER_PERF_PROVIDER").is_some() { println!("PERF opencode reused_worker=true"); }
+            let WarmWorker { child, _config, next_id, hello, sessions, .. } = worker;
+            (Acp { child, next_id, cancel, idle: req.idle.clone() }, _config, Some(hello), sessions)
+        } else {
+            let config = ConfigDir::create(&self.workspace, &config(model, req.system), providers.as_ref())
+                .map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para OpenCode"))?;
+            let acp = Acp::spawn(self.command(&config.0), cancel, req.idle.clone())?;
+            (acp, config, None, 0)
+        };
+
         let mut session = None;
-        let result = self.converse(&mut acp, req, model, &servers, on_text, chat, &mut session);
+        let mut init_hello = hello;
+        let result = self.converse(&mut acp, &mut init_hello, req, model, &servers, on_text, chat, &mut session);
         // A failed turn never saves its session, so nothing would resume it.
         if let Some(session) = session.filter(|_| chat.is_none() || result.is_err()) {
             acp.forget(&session, cancel.load(Ordering::SeqCst));
         }
-        // The process ends before its config folder goes.
-        drop(acp);
-        drop(config);
+
+        let reusable = result.is_ok()
+            && !cancel.load(Ordering::SeqCst)
+            && sessions + 1 < WARM_MAX_SESSIONS
+            && acp.child.is_alive();
+        if let (Some(key), Some(hello), true) = (warm_key, init_hello, reusable) {
+            let Acp { child, next_id, .. } = acp;
+            park_warm_worker(WarmWorker {
+                key,
+                child,
+                _config: config_dir,
+                next_id,
+                hello,
+                sessions: sessions + 1,
+                idle_since: Instant::now(),
+                generation: 0,
+            });
+        } else {
+            // The process ends before its config folder goes.
+            drop(acp);
+            drop(config_dir);
+        }
         result
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn converse(&self, acp: &mut Acp<'_>, req: &NativeRequest<'_>, model: &str, servers: &Value, on_text: &(dyn Fn(&str) + Sync), chat: Option<&NativeSession>, opened: &mut Option<String>) -> Result<NativeAnswer, AssistantError> {
+    fn converse(&self, acp: &mut Acp<'_>, init_hello: &mut Option<Value>, req: &NativeRequest<'_>, model: &str, servers: &Value, on_text: &(dyn Fn(&str) + Sync), chat: Option<&NativeSession>, opened: &mut Option<String>) -> Result<NativeAnswer, AssistantError> {
         // The isolated live harness measures setup and tool cadence without recording
         // session identifiers, arguments, responses or configuration.
         #[cfg(test)]
         let probe = std::env::var_os("AETHER_CHAT_OUT").map(|_| Instant::now());
         let quiet: OnUpdate<'_> = &mut |_| Ok(false);
-        let hello = acp.request("initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}), quiet)?;
-        if !hello["result"].is_object() { return Err(provider("OpenCode no confirmó el inicio del turno")); }
+        let hello = if let Some(cached) = init_hello.as_ref() {
+            cached.clone()
+        } else {
+            let hello = acp.request("initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}), quiet)?;
+            if !hello["result"].is_object() { return Err(provider("OpenCode no confirmó el inicio del turno")); }
+            *init_hello = Some(hello.clone());
+            hello
+        };
         #[cfg(test)]
         if let Some(start) = probe { eprintln!("chat_live: acp initialized {}ms", start.elapsed().as_millis()); }
         let cwd = self.workspace.to_string_lossy();

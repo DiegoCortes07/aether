@@ -361,6 +361,18 @@ pub(super) fn reconcile_hosted(radar: &mut Radar, hosted: &[crate::terminal::pro
     }
 }
 
+pub(super) fn show_waits(radar: &mut Radar, hosted: &[crate::terminal::protocol::SessionInfo], waits: &[crate::aether::live_wait::Signal]) {
+    for wait in waits {
+        let Some(host) = hosted.iter().find(|s| wait.matches(s)) else { continue };
+        let id = host_row_id(host);
+        if hosted.iter().filter(|s| s.alive && (s.id == host.id || host_row_id(s) == id)).count() != 1 { continue; }
+        let Some(row) = radar.rows.iter_mut().find(|r| r.id == id && r.agent == wait.source.agent) else { continue };
+        if row.state == "waiting-permission" || row.source.as_deref() == Some(crate::pi_session::SOURCE) { continue; }
+        row.state = wait.prompt.need.state();
+        row.word = wait.prompt.need.badge();
+    }
+}
+
 #[cfg(test)]
 mod hosted_correlation_tests {
     use super::*;

@@ -31,11 +31,17 @@ pub(crate) fn start_mirror(
     on_reset: Arc<dyn Fn() + Send + Sync>,
     on_report: Arc<dyn Fn() + Send + Sync>,
 ) -> super::mirror::Client {
+    let progress = store.clone();
     super::mirror::Client::start(
         super::cli::label(root),
         mirrored,
         Arc::new(move || { store.clear(); on_reset(); }),
         Arc::new(move |report| {
+            progress.note_mirror(crate::store::MirrorProgress {
+                last_ok_ms: report.last_ok_at_ms,
+                live: report.ended.is_none() && matches!(report.status, super::mirror::Status::Live { .. }),
+                behind: report.counters.behind,
+            });
             *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*report);
             on_report();
         }),

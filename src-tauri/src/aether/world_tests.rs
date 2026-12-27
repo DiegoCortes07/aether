@@ -15,6 +15,31 @@ fn ev(session: &str, ts: u64, kind: Kind) -> AgentEvent {
     e
 }
 
+#[test]
+fn live_host_waits_are_explicitly_inferred_even_without_recent_transcript_events() {
+    use crate::aether::live_wait::Signal;
+    let mut e = ev("linked", 5, Kind::Prompt);
+    e.agent = Agent::Codex;
+    let events = [e];
+    let host = crate::terminal::protocol::SessionInfo {
+        linked_session_id: Some("linked".into()), id: "first".into(), program: "codex".into(),
+        title: String::new(), cwd: "C:/w/radar".into(), started_ms: T0,
+        alive: true, exit_code: None, idle_ms: Some(30_000), agents: vec![],
+    };
+    let other = crate::terminal::protocol::SessionInfo { id: "second".into(), linked_session_id: None, ..host.clone() };
+    let waits = [
+        Signal::for_test(&host, &["SECRET selection?".into(), "Enter to select".into()]),
+        Signal::for_test(&other, &["Allow? (y/n)".into()]),
+    ];
+    let terminals = [host, other];
+    let w = WorldInput { terminals: &terminals, ..input(&events) };
+    let text = world_with_waits(&w, &waits);
+    assert!(text.lines().any(|s| s.contains("[id: linked]") && s.contains("waiting-answer (inferred_pty)")), "{text}");
+    assert!(text.lines().any(|s| s.contains("t-second") && s.contains("waiting-permission (inferred_pty)")), "{text}");
+    assert!(!text.contains("SECRET"));
+    assert!(!world_text(&w).contains("inferred_pty"));
+}
+
 fn tool(session: &str, ts: u64, name: &str, detail: &str, call: &str) -> AgentEvent {
     let mut e = ev(session, ts, Kind::ToolStart);
     e.tool = Some(name.into());
@@ -30,6 +55,26 @@ fn prompt(session: &str, ts: u64, text: &str) -> AgentEvent {
 }
 
 fn gentle(mut e: AgentEvent) -> AgentEvent { e.source = Some("gentle-shell".into()); e }
+
+#[test]
+fn event_freshness_is_not_the_age_of_host_discovery_or_of_an_empty_poll() {
+    use crate::store::MirrorProgress;
+    let live = MirrorProgress { live: true, last_ok_ms: Some(NOW), behind: 0 };
+    let old = [ev("older", 0, Kind::Prompt)];
+    let pulse = event_pulse(&old, NOW, Some(live));
+    assert!(pulse.contains("mirror: caught up") && pulse.contains("stale") && pulse.contains(&fmt_utc(T0)), "{pulse}");
+    let mut metadata = gentle(ev("older", 599_000, Kind::Message));
+    metadata.id = "pi-retained:older".into();
+    assert_eq!(event_pulse(&[old[0].clone(), metadata], NOW, Some(live)), pulse);
+    let latest = [ev("now", 599_000, Kind::Prompt), ev("older", 0, Kind::Prompt)];
+    let recent = event_pulse(&latest, NOW, Some(live));
+    assert!(recent.contains(&fmt_utc(NOW - 1_000)) && recent.contains("recent"), "{recent}");
+    for lost in [MirrorProgress { live: false, ..live }, MirrorProgress { last_ok_ms: Some(T0), ..live }] {
+        assert!(event_pulse(&latest, NOW, Some(lost)).contains("mirror: stale"));
+    }
+    assert!(event_pulse(&latest, NOW, Some(MirrorProgress { behind: 9, ..live })).contains("9 pending"));
+    assert!(event_pulse(&[], NOW, None).contains("sin datos"));
+}
 
 /// Gentle Shell orchestrator (agent claude) that ran bash and launched a subagent, its child Pi
 /// session, and a native Claude session whose `Task` subagent is an actor inside the session.
@@ -56,6 +101,74 @@ fn scenario() -> Vec<AgentEvent> {
     sub.actor_id = Some("abc123".into());
     v.push(sub);
     v
+}
+
+#[test]
+fn days_old_gentle_turns_and_permission_requests_are_not_present_activity() {
+    let mut actor = tool("parent00", 5_000, "Read", "notes", "c");
+    actor.actor_id = Some("child00".into());
+    let events = vec![
+        gentle(prompt("gentle11", 1_000, "old task")),
+        gentle(tool("gentle19", 2_000, "bash", "cargo test", "c1")),
+        ev("wait0001", 3_000, Kind::PermissionRequest),
+        ev("ended001", 4_000, Kind::SessionEnd),
+        actor,
+    ];
+    let mut late = input(&events);
+    late.now += 8 * 24 * 60 * 60_000;
+    let w = world_text(&late);
+    for id in ["gentle11", "gentle19", "wait0001", "child00"] {
+        let row = w.lines().find(|s| s.contains(id)).unwrap();
+        assert!(row.contains("observation_lost"), "{row}");
+    }
+    assert!(w.lines().any(|s| s.contains("ended001") && s.contains("· ended ·")), "{w}");
+    assert!(!w.contains("Waiting at their own permission prompt"), "{w}");
+    let fresh = world_text(&input(&events));
+    assert!(fresh.contains("Waiting at their own permission prompt"), "{fresh}");
+    assert!(fresh.lines().any(|s| s.contains("gentle19") && s.contains("running-tool")));
+}
+
+#[test]
+fn a_gentle_childs_lineage_is_neither_activity_nor_a_second_claude_actor() {
+    let root = gentle(prompt("owner000", 1_000, "old parent"));
+    let mut child = gentle(tool("child007", 2_000, "bash", "cargo check", "a"));
+    child.actor = Some("worker".into());
+    child.actor_id = Some("task123".into());
+    child.parent_session_id = Some(root.session_id.clone());
+    let mut linked = gentle(ev("child007", 3_000, Kind::SessionStart));
+    linked.actor = child.actor.clone();
+    linked.actor_id = child.actor_id.clone();
+    linked.parent_session_id = child.parent_session_id.clone();
+    linked.id = "pi-lineage:child007:task123".into();
+    linked.ts = NOW + assistant::LIVE_WINDOW_MS;
+    for events in [[root.clone(), linked.clone(), child.clone()], [root, child, linked]] {
+        let mut w = input(&events);
+        w.now = NOW + assistant::LIVE_WINDOW_MS;
+        let view = world_text(&w);
+        assert!(view.lines().any(|s| s.contains("child007") && s.contains("observation_lost")), "{view}");
+        assert!(!view.contains("Claude subagent of") && !view.contains("· working ·"), "{view}");
+        let active = world_text(&input(&events));
+        assert!(active.lines().any(|s| s.contains("child007") && s.contains("running-tool")), "{active}");
+        assert!(!active.contains("Claude subagent of"), "{active}");
+    }
+}
+
+#[test]
+fn the_newest_child_and_other_live_roots_survive_an_oversized_family() {
+    let mut events = vec![prompt("root0000", 1, "root"), prompt("active02", 590_000, "also live")];
+    for i in 0..130 {
+        let mut child = prompt(&format!("kid{i:05}"), 100 + i, "child");
+        child.parent_session_id = Some("root0000".into());
+        events.push(child);
+    }
+    let mut recent = prompt("newest01", 599_000, "newest");
+    recent.parent_session_id = Some("root0000".into());
+    events.push(recent);
+    let w = world_text(&input(&events));
+    let tree = w.split("## Agents and sessions").nth(1).unwrap().split("\n\n").next().unwrap();
+    assert!(tree.contains("more sessions not shown") && tree.chars().count() <= TREE_CHARS, "{tree}");
+    assert!(tree.find("root0000").unwrap() < tree.find("newest01").unwrap());
+    assert!(tree.find("newest01").unwrap() < tree.find("active02").unwrap());
 }
 
 #[test]

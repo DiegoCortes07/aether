@@ -48,6 +48,15 @@ pub(crate) enum Break {
     Limit(Limit),
 }
 
+pub(super) type Target = (isize, u32);
+
+/// A review may concern a control without a known foreground window. That still needs an explicit decision.
+struct Approval { target: Option<Target> }
+
+/// Only the most recent successful act, separate from the whole reply's progress.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Receipt { pub changed: bool, pub console: Option<Target> }
+
 /// What the lines have done.
 #[derive(Default)]
 pub(crate) struct Tally {
@@ -62,8 +71,15 @@ pub(crate) struct Tally {
     pub monitor: Option<u8>,
     /// Acts sent since the task began.
     pub acts: u32,
-    last: Option<Act<Point>>,
+    pub(super) last: Option<Act<Point>>,
     repeats: u32,
+    previous_target: Option<Act<Point>>,
+    alternations: u32,
+    /// Set by the driver between replies; never changes a tool caller's deliberate list of acts.
+    pub(super) change_route: bool,
+    /// A refusal or denial is not a transient failure.
+    pub(super) blocked: bool,
+    pub(super) receipt: Receipt,
 }
 
 impl Tally {
@@ -72,18 +88,30 @@ impl Tally {
     /// Before a new reply.
     pub fn renew(&mut self) { (self.tried, self.moved, self.monitor, self.row) = (false, false, None, 0); self.news.clear(); }
     /// The user said something new: doing the same again may be just what they want.
-    pub fn forget_repeats(&mut self) { self.last = None; self.repeats = 0; }
+    pub fn forget_repeats(&mut self) {
+        self.last = None;
+        self.previous_target = None;
+        self.repeats = 0;
+        self.alternations = 0;
+        self.blocked = false;
+    }
 
     pub fn error(&mut self, line: &str, why: &str) -> Option<Break> {
         self.news.push(format!("error: {}: {}", clip(line, LINE), clip(why, 240)));
         Some(Break::Broken)
     }
 
+    fn alternates(&self, act: &Act<Point>) -> bool {
+        self.previous_target.as_ref().is_some_and(|a| same(a, act))
+            && self.last.as_ref().is_some_and(|b| matches!(b, Act::Click { .. } | Act::Open { .. } | Act::Focus { .. }) && !same(b, act))
+    }
+
     fn done(&mut self, line: &str, act: Act<Point>, changed: bool, settled: bool) {
         self.repeats = if self.last.as_ref().is_some_and(|last| same(last, &act)) { self.repeats + 1 } else { 1 };
-        self.last = Some(act);
-        // A spinner or a video makes any click look useful: the sixth equal one in a row no longer counts.
-        self.moved |= changed && self.repeats <= REPEATS;
+        self.alternations = if self.alternates(&act) { self.alternations + 1 } else { 0 };
+        self.previous_target = self.last.replace(act).filter(|a| matches!(a, Act::Click { .. } | Act::Open { .. } | Act::Focus { .. }));
+        // Spinners and switching back and forth between two windows can keep changing pixels indefinitely.
+        self.moved |= changed && self.repeats.max(self.alternations) <= REPEATS;
         let line = clip(line, LINE);
         self.news.push(match (changed, settled) {
             (false, _) => format!("no visible change after: {line}"),
@@ -111,7 +139,8 @@ fn points<P>(act: &Act<P>) -> bool {
 
 /// What became of an act given to the desktop.
 enum Sent {
-    Did { changed: bool, settled: bool },
+    Did { receipt: Receipt, settled: bool },
+    Blocked(String),
     /// Waits for the user's approval of this.
     Review(String),
     /// Not done, and why, for the model.
@@ -219,13 +248,34 @@ impl<'a> Hands<'a> {
             Ok(resolved) => resolved,
             Err(why) => return tally.error(text, &why),
         };
-        tally.row = if tally.last.as_ref().is_some_and(|last| same(last, &resolved)) { tally.row + 1 } else { 1 };
+        let repeated = tally.last.as_ref().is_some_and(|last| same(last, &resolved));
+        let stuck = repeated || tally.alternations > REPEATS && tally.alternates(&resolved);
+        if stuck && tally.row == 0 && (tally.change_route || tally.blocked) {
+            return tally.error(text, if tally.blocked { "not repeated: do not bypass a refusal or a missing approval" }
+                else { "not repeated: the same action already stalled. Look at the result and choose a different approach" });
+        }
+        tally.row = if repeated { tally.row + 1 } else { 1 };
         if tally.row > STUCK { return tally.error(text, &format!("you already did the same {STUCK} times in a row: look at the screen before going on")); }
         tally.acts += 1;
-        match self.send(&resolved, view, &(self.parts.describe)(act)) {
-            Sent::Did { changed, settled } => { tally.done(text, resolved, changed, settled); None }
-            Sent::Not(why) => tally.error(text, &why),
-            Sent::Review(_) => tally.error(text, "it asks for the user's approval again: look at the screen first"),
+        let sent = self.send(&resolved, view, &(self.parts.describe)(act));
+        tally.blocked = matches!(sent, Sent::Blocked(_) | Sent::Review(_));
+        match sent {
+            Sent::Did { receipt, settled } => {
+                tally.receipt = receipt;
+                tally.done(text, resolved, receipt.changed, settled);
+                None
+            }
+            Sent::Blocked(why) | Sent::Not(why) => {
+                tally.last = Some(resolved);
+                tally.repeats = 0;
+                tally.previous_target = None;
+                tally.alternations = 0;
+                tally.error(text, &why)
+            }
+            Sent::Review(_) => {
+                tally.last = Some(resolved);
+                tally.error(text, "it asks for the user's approval again: look at the screen first")
+            }
             Sent::Break(why) => { tally.news.push(format!("not finished: {}", clip(text, LINE))); Some(why) }
         }
     }
@@ -233,14 +283,14 @@ impl<'a> Hands<'a> {
     fn send(&self, act: &Act<Point>, view: &View, what: &str) -> Sent {
         self.desk.hud(&Hud::Acting(what.to_owned()));
         (self.on_event)(Event::Acting { what: what.to_owned() });
-        match self.once(act, view.layout, false, what) {
+        match self.once(act, view.layout, None, what) {
             Sent::Review(question) => self.reviewed(act, view, what, question),
             sent => sent,
         }
     }
 
-    fn once(&self, act: &Act<Point>, layout: u64, approved: bool, what: &str) -> Sent {
-        let outcome = match self.desk.act(act, layout, approved) {
+    fn once(&self, act: &Act<Point>, layout: u64, approval: Option<Approval>, what: &str) -> Sent {
+        let outcome = match self.desk.act(act, layout, approval.is_some()) {
             Ok(outcome) => outcome,
             Err(Fault(why)) => {
                 self.report(what, "", Status::Failed(why.clone()), 0);
@@ -252,9 +302,16 @@ impl<'a> Hands<'a> {
         };
         if !matches!(outcome.status, Status::Review(_)) { self.report(what, &outcome.window, outcome.status.clone(), outcome.ms); }
         match outcome.status {
-            Status::Done => Sent::Did { changed: outcome.changed, settled: outcome.settled },
+            Status::Done => {
+                // The worker rechecked the reviewed destination. Pair keyboard receipts by the window and PID seen
+                // before the review, never the title, which can change while a command is in progress.
+                let console = approval.and_then(|a| a.target).filter(|_| {
+                    outcome.window.split_once(" · ").is_some_and(|(process, _)| process.eq_ignore_ascii_case("conhost.exe"))
+                });
+                Sent::Did { receipt: Receipt { changed: outcome.changed, console }, settled: outcome.settled }
+            }
             Status::Review(question) => Sent::Review(question),
-            Status::Refused(why) => Sent::Not(format!("refused: {}. Do not try another way to do it", clip(&why, 160))),
+            Status::Refused(why) => Sent::Blocked(format!("refused: {}. Do not try another way to do it", clip(&why, 160))),
             Status::Failed(why) => Sent::Not(why),
             Status::Human => Sent::Break(Break::User),
             Status::Stopped => Sent::Break(Break::Stopped(self.control.stopped().unwrap_or(Stop::Halted))),
@@ -272,8 +329,9 @@ impl<'a> Hands<'a> {
         let before = match self.glance(Some(view.monitor)) { Ok(frame) => front(&frame), Err(fault) => return unseeable(fault) };
         // A word that is already waiting may change what is being asked.
         if self.spoken() { return Sent::Break(Break::User); }
-        (self.on_event)(Event::Review(question.clone()));
-        self.desk.hud(&Hud::Review(question));
+        let preview = crate::risk::on_bar(&question, act);
+        (self.on_event)(Event::Review(question));
+        self.desk.hud(&Hud::Review(preview));
         let decision = self.decide();
         // Words are not the approval, but they may take it back.
         let spoke = self.spoken();
@@ -283,9 +341,9 @@ impl<'a> Hands<'a> {
         (self.on_event)(Event::Reviewed { what: what.to_owned(), approved });
         match decision {
             Decision::Stopped(stop) => return Sent::Break(Break::Stopped(stop)),
-            _ if spoke => return Sent::Not("not approved: the user spoke instead, read their words".into()),
-            Decision::Denied => return Sent::Not(format!("the user said no. {NO}")),
-            Decision::TimedOut => return Sent::Not(format!("the user did not approve it in time, which is a no. {NO}")),
+            _ if spoke => return Sent::Blocked("not approved: the user spoke instead, read their words".into()),
+            Decision::Denied => return Sent::Blocked(format!("the user said no. {NO}")),
+            Decision::TimedOut => return Sent::Blocked(format!("the user did not approve it in time, which is a no. {NO}")),
             Decision::Approved => {}
         }
         // The approval is a key of the user's own: their hand is still on the keyboard.
@@ -296,7 +354,7 @@ impl<'a> Hands<'a> {
         match self.glance(Some(view.monitor)) {
             // Someone who answers «sí» in the chat leaves Aether in front: the hands go back to where the work was, and ask again
             // if what is there now is not what was approved.
-            Ok(frame) if front(&frame) == before || answered_in_aether(&frame) => self.once(act, view.layout, true, what),
+            Ok(frame) if front(&frame) == before || answered_in_aether(&frame) => self.once(act, view.layout, Some(Approval { target: before }), what),
             Ok(_) => {
                 self.report(what, "", Status::Failed("otra ventana pasó al frente antes de hacerlo".into()), 0);
                 Sent::Not("approved, but another window came to the front before it was done: look again".into())
@@ -349,7 +407,7 @@ impl<'a> Hands<'a> {
 
 fn answered_in_aether(frame: &Frame) -> bool { frame.foreground.as_ref().is_some_and(|w| crate::risk::forbidden(&w.process, &w.class)) }
 
-fn front(frame: &Frame) -> Option<(isize, u32)> { frame.foreground.as_ref().map(|w| (w.hwnd, w.pid)) }
+fn front(frame: &Frame) -> Option<Target> { frame.foreground.as_ref().map(|w| (w.hwnd, w.pid)) }
 
 /// Leaves the bar at rest however the work ends, a panic included.
 pub(crate) struct Rest<'a>(pub &'a dyn Desk);

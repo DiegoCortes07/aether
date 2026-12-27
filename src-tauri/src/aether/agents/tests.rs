@@ -36,6 +36,27 @@ fn actor(mut e: AgentEvent, kind: &str, id: &str) -> AgentEvent { e.actor = Some
 fn child_of(mut e: AgentEvent, parent: &str) -> AgentEvent { e.parent_session_id = Some(parent.into()); e }
 fn no_store(_: &str) -> Vec<AgentDigestRow> { vec![] }
 fn query() -> Query<'static> { Query { session: None, limit: 6, budget: 12_000, missions: &[] } }
+
+#[test]
+fn the_tree_reports_an_inferred_host_wait_without_advancing_the_activity_clock() {
+    let events = [prompt(Agent::Codex, "chosen", 7, None), prompt(Agent::Codex, "other", 8, None)];
+    let host = crate::terminal::protocol::SessionInfo {
+        linked_session_id: Some("chosen".into()), id: "first".into(), program: "codex".into(),
+        title: String::new(), cwd: "C:/w/radar".into(), started_ms: T0,
+        alive: true, exit_code: None, idle_ms: Some(30_000), agents: vec![],
+    };
+    let wait = crate::aether::live_wait::Signal::for_test(&host, &["secret command".into(), "Allow? (y/n)".into()]);
+    let base = tree(&events, &no_store, NOW, &query());
+    let view = tree_with_waits(&events, &no_store, NOW, &Query { limit: 1, ..query() }, &[wait]);
+    let row = &view["orchestrators"][0];
+    assert_eq!(row["sessionId"], "chosen");
+    assert_eq!(row["state"], "waiting-permission");
+    assert!(row["now"].as_str().unwrap().contains("heurística PTY"));
+    assert!(row["endedAt"].is_null());
+    assert_eq!(row["lastActivityAt"], base["orchestrators"][1]["lastActivityAt"]);
+    assert!(!view.to_string().contains("secret command"));
+    assert_eq!(base["orchestrators"][0]["sessionId"], "other");
+}
 fn row(session: &str, call: &str, command: &str, exit: Option<i64>, files: &[&str]) -> AgentDigestRow {
     AgentDigestRow {
         id: 1,
@@ -207,6 +228,34 @@ fn codex_has_no_observable_subagents_and_says_so() {
     let o = orchestrator(&v, "cx1");
     assert_eq!(o["subagents"].as_array().unwrap().len(), 0);
     assert_eq!(o["subagentsNote"], "no tiene subagentes observables");
+}
+
+#[test]
+fn a_fresh_lineage_announcement_does_not_restart_an_old_gentle_shell_turn() {
+    let mut old = prompt(Agent::Claude, "gentle11", 1_000, Some("old"));
+    old.source = Some(crate::pi_session::SOURCE.into());
+    let mut meta = ev(Agent::Claude, "gentle11", 2_000, Kind::Message);
+    meta.source = old.source.clone();
+    meta.id = "pi-lineage:gentle11".into();
+    meta.ts = NOW + crate::assistant::LIVE_WINDOW_MS;
+    let now = meta.ts;
+    for events in [[old.clone(), meta.clone()], [meta, old]] {
+        let v = tree(&events, &no_store, now, &query());
+        let row = orchestrator(&v, "gentle11");
+        assert_eq!(row["state"], "observation_lost", "{row}");
+        assert!(row["endedAt"].is_null());
+        assert_eq!(row["lastActivityAgoSeconds"], (now - T0 - 1_000) / 1_000);
+    }
+}
+
+#[test]
+fn the_tree_limit_ranks_a_family_by_its_latest_child_not_just_the_root() {
+    let a = Agent::Claude;
+    let events = [prompt(a, "root", 1, None), prompt(a, "other", 4_000, None),
+        child_of(prompt(a, "fresh", 5_000, None), "root")];
+    let v = tree(&events, &no_store, NOW, &Query { limit: 1, ..query() });
+    assert_eq!(v["orchestrators"][0]["sessionId"], "root", "{v}");
+    assert_eq!(v["orchestrators"][0]["subagents"][0]["id"], "fresh");
 }
 
 #[test]

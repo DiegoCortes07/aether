@@ -62,6 +62,34 @@ impl<S: Read + Write> Session<S> {
         self.poisoned = result.is_err();
         result
     }
+    pub(crate) fn write_encoded(&mut self, frame: &EncodedFrame) -> io::Result<()> {
+        self.ready()?;
+        let result = write_raw_frame(&mut self.stream, &frame.0);
+        self.poisoned = result.is_err();
+        result
+    }
+}
+
+/// Pre-serialized wire frame (`4-byte LE length || JSON payload`) already validated against `MAX_FRAME_BYTES`.
+pub(crate) struct EncodedFrame(Vec<u8>);
+
+impl EncodedFrame {
+    /// Serializes `value` directly into a wire frame when its JSON payload is non-empty and fits within
+    /// `max_payload` (clamped to `MAX_FRAME_BYTES`). Returns `Ok(None)` without over-allocating if serialization
+    /// would exceed `max_payload`, and `Err(())` on any other serialization failure.
+    pub(crate) fn try_encode<T: Serialize + ?Sized>(value: &T, max_payload: usize) -> Result<Option<Self>, ()> {
+        let mut frame = BoundedFrame::new(max_payload.min(MAX_FRAME_BYTES));
+        match serde_json::to_writer(&mut frame, value) {
+            Ok(()) => {
+                let payload_len = frame.bytes.len() - 4;
+                if payload_len == 0 { return Err(()); }
+                frame.bytes[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+                Ok(Some(Self(frame.bytes)))
+            }
+            Err(_) if frame.overflowed => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
 }
 
 fn read_frame<S: Read, T: DeserializeOwned>(stream: &mut S) -> io::Result<T> {
@@ -74,26 +102,43 @@ fn read_frame<S: Read, T: DeserializeOwned>(stream: &mut S) -> io::Result<T> {
     serde_json::from_slice(&body).map_err(|_| invalid("invalid observer frame"))
 }
 
-// Serialize into bounded storage before touching the underlying connection.
-struct Limited(Vec<u8>);
-impl Write for Limited {
+// Serialize into bounded storage with a reserved 4-byte LE header before touching the underlying connection.
+struct BoundedFrame {
+    bytes: Vec<u8>,
+    limit: usize,
+    overflowed: bool,
+}
+impl BoundedFrame {
+    fn new(limit: usize) -> Self {
+        let mut bytes = Vec::with_capacity(256);
+        bytes.extend_from_slice(&[0; 4]);
+        Self { bytes, limit, overflowed: false }
+    }
+}
+impl Write for BoundedFrame {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_FRAME_BYTES - self.0.len() {
+        let payload_len = self.bytes.len() - 4;
+        if bytes.len() > self.limit - payload_len {
+            self.overflowed = true;
             return Err(invalid("invalid observer outgoing frame"));
         }
-        self.0.extend_from_slice(bytes);
+        self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
-fn write_frame<S: Write, T: Serialize + ?Sized>(stream: &mut S, value: &T) -> io::Result<()> {
-    let mut body = Limited(Vec::new());
-    serde_json::to_writer(&mut body, value).map_err(|_| invalid("invalid observer outgoing frame"))?;
-    if body.0.is_empty() { return Err(invalid("invalid observer outgoing frame")); }
-    stream.write_all(&(body.0.len() as u32).to_le_bytes())
-        .and_then(|_| stream.write_all(&body.0))
+fn write_raw_frame<S: Write>(stream: &mut S, framed: &[u8]) -> io::Result<()> {
+    stream.write_all(framed)
         .and_then(|_| stream.flush())
         .map_err(|e| io::Error::new(e.kind(), "observer transport failure"))
+}
+fn write_frame<S: Write, T: Serialize + ?Sized>(stream: &mut S, value: &T) -> io::Result<()> {
+    let mut frame = BoundedFrame::new(MAX_FRAME_BYTES);
+    serde_json::to_writer(&mut frame, value).map_err(|_| invalid("invalid observer outgoing frame"))?;
+    let payload_len = frame.bytes.len() - 4;
+    if payload_len == 0 { return Err(invalid("invalid observer outgoing frame")); }
+    frame.bytes[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    write_raw_frame(stream, &frame.bytes)
 }
 
 #[cfg(test)]

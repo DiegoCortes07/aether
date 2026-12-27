@@ -37,7 +37,7 @@ const OPEN: &[&str] = &["abre la aplicacion de", "abre la aplicacion", "abre la 
 const ARTICLES: &[&str] = &["el", "la", "los", "las", "the"];
 const COURTESY: &[&str] = &["por favor", "porfavor", "porfa", "aether", "oye", "ey", "hey", "gracias", "please", "thanks"];
 /// What joins a second thing to do. A name that really has one of these is still opened, by the model.
-const JOINING: &[&str] = &["y", "e", "and", "then", "luego", "despues", "pero", "but"];
+const JOINING: &[&str] = &["y", "e", "and", "then", "luego", "despues", "pero", "but", "para", "to"];
 
 /// Ends a sentence or a part of it. «Notepad++» and «C#» keep theirs.
 fn stop(c: char) -> bool { matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '¡' | '¿' | '…') }
@@ -71,6 +71,8 @@ fn essence<'a, 'b>(mut words: &'b [Word<'a>]) -> &'b [Word<'a>] {
 
 /// The acts of a phrase understood completely, or `None`. `apps` tells whether an application of that name exists.
 pub fn plan(phrase: &str, apps: &dyn Fn(&str) -> bool) -> Option<Vec<Act<Point>>> {
+    // A fuzzy Start-menu hit on the first line must never swallow the rest of the task.
+    if phrase.trim().contains(['\n', '\r', ';']) { return None; }
     let words: Vec<Word> = phrase.split_whitespace().map(|raw| { let bare = raw.trim_matches(stop); Word { raw, bare, plain: plain(bare) } })
         .filter(|word| !word.bare.is_empty()).collect();
     let words = essence(&words);
@@ -153,6 +155,12 @@ mod tests {
         for phrase in ["abre el navegador y busca gatos", "abre spotify y pon musica", "abre spotify, pon musica", "abre spotify. pon musica", "open spotify and play",
             "baja y haz clic en enviar", "baja hasta el final del articulo", "copia el titulo", "sube el volumen", "baja el volumen", "pega esto en el chat", "deshaz el ultimo pago"] {
             assert_eq!(plan(phrase, &|_| phrase.contains(" y ") || phrase.contains(" and ") || phrase.contains("pon")), None, "{phrase}");
+        }
+        for phrase in [
+            "abre el bloc para escribir la lista", "open notepad to write hello", "abre la terminal\nejecuta dir",
+            "abre la calculadora; suma 2 + 2", "abre Spotify después pon la lista",
+        ] {
+            assert!(plan(phrase, &|_| true).is_none(), "{phrase}");
         }
     }
 

@@ -229,6 +229,9 @@ fn waiting_reason(
     if let Some(question) = crate::aether::screen_prompt::question(crate::aether::first_task::current_input(&session.program, &shown)) {
         return Some(format!("esperando respuesta del usuario ({})", clean(&question, 120)));
     }
+    if let Some(prompt) = crate::aether::live_wait::detect(&session.program, &shown) {
+        return Some(format!("posible {} pendiente en pantalla", prompt.need.label()));
+    }
     // What it asked in its chat stays above its input: the message would be the answer.
     crate::aether::looks_like_question(&shown).then(|| "esperando permiso o pregunta en pantalla".into())
 }

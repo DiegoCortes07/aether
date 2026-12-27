@@ -18,6 +18,8 @@ use crate::observer::ipc::{self, IpcStream, LocalIpcEndpoint};
 use crate::observer::protocol::Session;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
@@ -44,8 +46,8 @@ const UNAVAILABLE_CODE: i64 = -32000;
 const UNAVAILABLE_TEXT: &str = "AETHER no está disponible";
 /// Maximum read-only requests coalesced into a single parallel batch on the stdio relay.
 const MAX_RELAY_BATCH: usize = 16;
-/// Brief coalesce window on the stdio relay so back-to-back parallel read-only tool calls batch together.
-const RELAY_COALESCE: Duration = Duration::from_millis(3);
+/// Stdin reader buffer capacity on the stdio relay so a multi-call burst lands in one OS read.
+const STDIN_BUF_CAPACITY: usize = 64 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +57,35 @@ enum ClientMsg { Auth { token: String }, Line { text: String }, Batch { texts: V
 #[serde(deny_unknown_fields)]
 enum ServerMsg { AuthOk, Lines { lines: Vec<String> } }
 
+/// Zero-copy for unescaped names, with no DOM for potentially large tool arguments.
+#[derive(Deserialize)]
+struct ReadOnlyParams<'a> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+}
+
+#[derive(Deserialize)]
+struct ReadOnlyProbe<'a> {
+    id: Option<serde::de::IgnoredAny>,
+    #[serde(borrow)]
+    method: Cow<'a, str>,
+    #[serde(borrow, deserialize_with = "object_params")]
+    params: ReadOnlyParams<'a>,
+}
+
+// A derived struct also accepts positional arrays. Require a map just like the RPC dispatcher.
+fn object_params<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ReadOnlyParams<'de>, D::Error> {
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = ReadOnlyParams<'de>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("an object") }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            ReadOnlyParams::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Object)
+}
+
 /// True only for JSON-RPC `tools/call` requests targeting a read-only AETHER tool, which are safe to run in parallel.
 fn is_parallel_read_only(message: &Value) -> bool {
     message.get("id").is_some_and(|id| !id.is_null())
@@ -63,7 +94,11 @@ fn is_parallel_read_only(message: &Value) -> bool {
 }
 
 fn is_parallel_read_only_line(text: &str) -> bool {
-    serde_json::from_str::<Value>(text).is_ok_and(|message| is_parallel_read_only(&message))
+    text.trim_start().starts_with('{') && serde_json::from_str::<ReadOnlyProbe<'_>>(text).is_ok_and(|probe| {
+        probe.id.is_some()
+            && probe.method == "tools/call"
+            && super::READ_ONLY_TOOLS.contains(&probe.params.name.as_ref())
+    })
 }
 
 /// Equality of two byte strings whose running time does not depend on where they first differ.
@@ -188,13 +223,31 @@ fn reset(endpoint: &mut LocalIpcEndpoint) -> io::Result<()> {
     result
 }
 
+fn list_changed_notification() -> Value {
+    json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+}
+
+fn is_tools_call_request(message: &Value) -> bool {
+    message.get("id").is_some() && message["method"].as_str() == Some("tools/call")
+}
+
+/// Checks `take_list_changed` after a `tools/call` completes so a plan/catalog flip caused during execution
+/// is piggybacked on the response without requiring an extra `ping` round-trip.
+fn dispatch_rpc(host: &dyn ToolHost, message: &Value) -> Result<Vec<String>, ()> {
+    let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mcp_rpc::handle(host, message)));
+    let Ok(mut out) = handled else { return Err(()) };
+    if is_tools_call_request(message) && host.take_list_changed() {
+        let already = out.iter().any(|m| m.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed"));
+        if !already {
+            out.insert(0, list_changed_notification());
+        }
+    }
+    Ok(out.iter().map(Value::to_string).collect())
+}
+
 fn handle_one(host: &dyn ToolHost, text: &str) -> Result<Vec<String>, ()> {
     match serde_json::from_str::<Value>(text) {
-        Ok(message) => {
-            let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mcp_rpc::handle(host, &message)));
-            let Ok(out) = handled else { return Err(()) };
-            Ok(out.iter().map(Value::to_string).collect())
-        }
+        Ok(message) => dispatch_rpc(host, &message),
         Err(_) => Ok(Vec::new()), // not JSON: ignored
     }
 }
@@ -224,18 +277,21 @@ fn handle_batch(host: &(dyn ToolHost + Send + Sync), texts: &[String]) -> Result
                         }).collect();
                         handles.into_iter().map(|h| h.join().unwrap_or(Err(()))).collect()
                     });
-                    for res in results { groups.push(res?); }
+                    let mut chunk_groups = Vec::with_capacity(results.len());
+                    for res in results { chunk_groups.push(res?); }
+                    if host.take_list_changed() {
+                        if let Some(last) = chunk_groups.last_mut() {
+                            last.insert(0, list_changed_notification().to_string());
+                        }
+                    }
+                    groups.extend(chunk_groups);
                 }
                 i = end;
                 continue;
             }
         }
         match &parsed[i] {
-            Some(message) => {
-                let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mcp_rpc::handle(host, message)));
-                let Ok(out) = handled else { return Err(()) };
-                groups.push(out.iter().map(Value::to_string).collect());
-            }
+            Some(message) => groups.push(dispatch_rpc(host, message)?),
             None => groups.push(Vec::new()),
         }
         i += 1;
@@ -342,38 +398,79 @@ pub fn main(args: &[OsString]) -> i32 {
     let stdout = io::stdout();
     let (tx, rx) = std::sync::mpsc::sync_channel(64);
     let spawned = std::thread::Builder::new().name("aether-mcp-stdin".into()).spawn(move || {
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = io::BufReader::with_capacity(STDIN_BUF_CAPACITY, io::stdin());
         loop {
-            let next = read_line(&mut reader);
-            let done = matches!(&next, Ok(None) | Err(_));
-            if tx.send(next).is_err() || done { break; }
+            let burst = read_stdin_burst(&mut reader);
+            let done = burst.last().is_some_and(|item| matches!(item, Ok(None) | Err(_)));
+            if tx.send(burst).is_err() || done { break; }
         }
     });
     if spawned.is_ok() {
-        relay_channel(rx, stdout.lock(), || Client::connect(&label, &token, CONNECT_TIMEOUT))
+        relay_bursts(rx, stdout.lock(), || Client::connect(&label, &token, CONNECT_TIMEOUT))
     } else {
         relay(io::stdin().lock(), stdout.lock(), || Client::connect(&label, &token, CONNECT_TIMEOUT))
     }
 }
 
-/// Relays lines from `rx` to the engine, coalescing already-buffered read-only `tools/call` lines into one parallel
-/// batch without adding any wait for single requests.
-fn relay_channel(
-    rx: std::sync::mpsc::Receiver<io::Result<Option<String>>>,
+/// Reads one blocking line from `reader`, then immediately drains any additional complete `\n`-terminated lines
+/// already sitting in `reader`'s internal buffer (up to `MAX_RELAY_BATCH`) with zero extra OS reads or sleeps.
+fn read_stdin_burst<R: Read>(reader: &mut io::BufReader<R>) -> Vec<io::Result<Option<String>>> {
+    let first = read_line(reader);
+    let mut burst = vec![first];
+    if matches!(burst[0], Ok(None) | Err(_)) {
+        return burst;
+    }
+    while burst.len() < MAX_RELAY_BATCH {
+        match try_read_buffered_line(reader) {
+            Some(Ok(line)) => burst.push(Ok(Some(line))),
+            Some(Err(err)) => {
+                burst.push(Err(err));
+                break;
+            }
+            None => break,
+        }
+    }
+    burst
+}
+
+/// Extracts the next complete, non-blank `\n`-terminated line already present in `reader`'s internal buffer
+/// without performing any underlying OS read. Returns `None` if no complete non-blank line is buffered yet.
+fn try_read_buffered_line<R: Read>(reader: &mut io::BufReader<R>) -> Option<io::Result<String>> {
+    loop {
+        let buf = reader.buffer();
+        let pos = buf.iter().position(|&b| b == b'\n')?;
+        let raw_len = pos + 1;
+        let mut line_len = pos;
+        if line_len > 0 && buf[line_len - 1] == b'\r' { line_len -= 1; }
+        if line_len > mcp_rpc::MAX_FRAME {
+            reader.consume(raw_len);
+            return Some(Err(io::Error::new(io::ErrorKind::InvalidData, "line too long")));
+        }
+        let bytes = buf[..line_len].to_vec();
+        reader.consume(raw_len);
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => return Some(Err(io::Error::new(io::ErrorKind::InvalidData, "line is not UTF-8"))),
+        };
+        if !text.trim().is_empty() { return Some(Ok(text)); }
+    }
+}
+
+/// Relays pre-grouped stdin bursts from `rx` to the engine with zero timer wait for solitary requests.
+fn relay_bursts(
+    rx: std::sync::mpsc::Receiver<Vec<io::Result<Option<String>>>>,
     mut output: impl Write,
     connect: impl FnOnce() -> io::Result<Client>,
 ) -> i32 {
     let mut connect = Some(connect);
     let mut client: Option<Client> = None;
-    let mut queued: Option<io::Result<Option<String>>> = None;
+    let mut pending: VecDeque<io::Result<Option<String>>> = VecDeque::new();
     loop {
-        let next = match queued.take() {
-            Some(item) => item,
-            None => match rx.recv() {
-                Ok(item) => item,
-                Err(_) => return 0,
-            },
-        };
+        if pending.is_empty() {
+            let Ok(burst) = rx.recv() else { return 0 };
+            pending.extend(burst);
+        }
+        let Some(next) = pending.pop_front() else { continue };
         let line = match next {
             Ok(Some(line)) => line,
             Ok(None) => return 0,
@@ -381,20 +478,18 @@ fn relay_channel(
         };
         let mut batch = vec![line];
         if is_parallel_read_only_line(&batch[0]) {
-            let deadline = Instant::now() + RELAY_COALESCE;
             while batch.len() < MAX_RELAY_BATCH {
-                let polled = match rx.try_recv() {
-                    Ok(item) => Ok(item),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        let left = deadline.saturating_duration_since(Instant::now());
-                        if left.is_zero() { Err(()) } else { rx.recv_timeout(left).map_err(|_| ()) }
+                if pending.is_empty() {
+                    let Ok(burst) = rx.try_recv() else { break };
+                    pending.extend(burst);
+                }
+                let can_batch = matches!(pending.front(), Some(Ok(Some(more))) if is_parallel_read_only_line(more));
+                if can_batch {
+                    if let Some(Ok(Some(more))) = pending.pop_front() {
+                        batch.push(more);
                     }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(()),
-                };
-                match polled {
-                    Ok(Ok(Some(more))) if is_parallel_read_only_line(&more) => batch.push(more),
-                    Ok(other) => { queued = Some(other); break; }
-                    Err(()) => break,
+                } else {
+                    break;
                 }
             }
         }
@@ -480,3 +575,5 @@ fn read_line(input: &mut impl BufRead) -> io::Result<Option<String>> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod perf;

@@ -3,7 +3,7 @@
 //!
 //! Only the switches below can be automated. Actions that need «AUTORIZO PELIGRO» (pushes, publishing, public repos,
 //! deleting agents, adding roots, irreversible deletes) are not switches at all, so no preset or flag can reach them.
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use super::{AutonomySettings, Memory};
@@ -135,20 +135,108 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectAutonomy> {
 }
 
 const COLUMNS: &str = "project_key, profile, flags_json, updated_ms";
+const SELECT_OVERRIDES: &str =
+    "SELECT project_key, profile, flags_json, updated_ms FROM project_autonomy_overrides ORDER BY project_key LIMIT ?1";
 
-/// The global switches as `Memory::settings` reads them, inside an open transaction.
-fn global_in(conn: &rusqlite::Connection) -> AutonomySettings {
-    conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'autonomy'", [], |r| r.get::<_, String>(0))
-        .optional().ok().flatten()
+#[derive(Default)]
+pub(super) struct AutonomyCache {
+    generation: Option<(i64, i64)>,
+    global: Option<AutonomySettings>,
+    overrides: Option<Vec<ProjectAutonomy>>,
+    #[cfg(test)]
+    db_loads: u64,
+}
+
+impl AutonomyCache {
+    fn sync_generation(&mut self, generation: (i64, i64)) {
+        if self.generation != Some(generation) {
+            self.generation = Some(generation);
+            self.global = None;
+            self.overrides = None;
+        }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.generation = None;
+        self.global = None;
+        self.overrides = None;
+    }
+}
+
+/// The global switches as `Memory::settings` reads them, inside an open transaction or connection.
+fn global_in(conn: &Connection) -> AutonomySettings {
+    conn.prepare_cached("SELECT value FROM jarvis_settings WHERE key = 'autonomy'")
+        .ok()
+        .and_then(|mut stmt| stmt.query_row([], |r| r.get::<_, String>(0)).optional().ok().flatten())
         .and_then(|v| serde_json::from_str(&v).ok())
         .unwrap_or_default()
 }
 
 impl Memory {
+    pub(super) fn autonomy_cache_invalidate(&self) {
+        self.autonomy_cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
+    }
+
+    #[cfg(test)]
+    pub(super) fn autonomy_db_loads(&self) -> u64 {
+        self.autonomy_cache.lock().unwrap_or_else(|e| e.into_inner()).db_loads
+    }
+
+    pub(super) fn global_autonomy_in(&self, conn: &Connection) -> Result<AutonomySettings, String> {
+        let generation = super::db_generation(conn).map_err(|_| UNAVAILABLE.to_owned())?;
+        self.global_autonomy_at(conn, generation)
+    }
+
+    fn global_autonomy_at(&self, conn: &Connection, generation: (i64, i64)) -> Result<AutonomySettings, String> {
+        {
+            let mut cache = self.autonomy_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.sync_generation(generation);
+            if let Some(global) = cache.global {
+                return Ok(global);
+            }
+        }
+        let global = global_in(conn);
+        let mut cache = self.autonomy_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.sync_generation(generation);
+        cache.global = Some(global);
+        #[cfg(test)]
+        { cache.db_loads += 1; }
+        Ok(global)
+    }
+
+    fn with_overrides_at<T>(&self, conn: &Connection, generation: (i64, i64), f: impl FnOnce(&[ProjectAutonomy]) -> T) -> Result<T, String> {
+        {
+            let mut cache = self.autonomy_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.sync_generation(generation);
+            if let Some(overrides) = cache.overrides.as_deref() {
+                return Ok(f(overrides));
+            }
+        }
+        let loaded = {
+            let mut stmt = conn.prepare_cached(SELECT_OVERRIDES).map_err(|_| UNAVAILABLE.to_owned())?;
+            let rows = stmt.query_map(params![MAX_OVERRIDES as i64], row_from).map_err(|_| UNAVAILABLE.to_owned())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| UNAVAILABLE.to_owned())?
+        };
+        let result = f(&loaded);
+        let mut cache = self.autonomy_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.sync_generation(generation);
+        cache.overrides = Some(loaded);
+        #[cfg(test)]
+        { cache.db_loads += 1; }
+        Ok(result)
+    }
+
     /// The project's own autonomy, by exact folder (spelling-insensitive).
     pub fn autonomy_override(&self, project: &str) -> Result<Option<ProjectAutonomy>, String> {
         let key = crate::assistant::norm(project.trim());
         let conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
+        let generation = super::db_generation(&conn).map_err(|_| UNAVAILABLE.to_owned())?;
+        let (hit, at_cap) = self.with_overrides_at(&conn, generation, |overrides| {
+            (overrides.iter().find(|p| p.project == key).cloned(), overrides.len() >= MAX_OVERRIDES)
+        })?;
+        if hit.is_some() || !at_cap {
+            return Ok(hit);
+        }
         conn.query_row(&format!("SELECT {COLUMNS} FROM project_autonomy_overrides WHERE project_key = ?1"), params![key], row_from)
             .optional().map_err(|_| UNAVAILABLE.to_owned())
     }
@@ -156,27 +244,35 @@ impl Memory {
     /// The override that governs `folder`: the one of the folder itself or of its closest ancestor.
     pub fn autonomy_override_for(&self, folder: &str) -> Result<Option<ProjectAutonomy>, String> {
         let folder = folder_spelling(folder).ok_or_else(|| INVALID_PROJECT.to_owned())?;
-        Ok(self.autonomy_overrides()?.into_iter().filter(|p| covers(&p.project, &folder)).max_by_key(|p| p.project.len()))
+        let conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
+        let generation = super::db_generation(&conn).map_err(|_| UNAVAILABLE.to_owned())?;
+        self.with_overrides_at(&conn, generation, |overrides| {
+            overrides.iter().filter(|p| covers(&p.project, &folder)).max_by_key(|p| p.project.len()).cloned()
+        })
     }
 
     /// Every project with its own autonomy, sorted by folder.
     pub fn autonomy_overrides(&self) -> Result<Vec<ProjectAutonomy>, String> {
         let conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
-        let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM project_autonomy_overrides ORDER BY project_key LIMIT ?1"))
-            .map_err(|_| UNAVAILABLE.to_owned())?;
-        let rows = stmt.query_map(params![MAX_OVERRIDES as i64], row_from).map_err(|_| UNAVAILABLE.to_owned())?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| UNAVAILABLE.to_owned())
+        let generation = super::db_generation(&conn).map_err(|_| UNAVAILABLE.to_owned())?;
+        self.with_overrides_at(&conn, generation, |overrides| overrides.to_vec())
     }
 
     /// What is really allowed in `folder` (global when `None`). Fails closed: an unreadable override means all off.
     pub fn effective_autonomy_for(&self, folder: Option<&str>) -> AutonomySettings {
-        let global = self.settings();
+        let Ok(conn) = self.conn.lock() else { return AutonomySettings::default() };
+        let Ok(generation) = super::db_generation(&conn) else { return AutonomySettings::default() };
+        let Ok(global) = self.global_autonomy_at(&conn, generation) else { return AutonomySettings::default() };
+        if !global.enabled { return AutonomySettings::default(); }
         match folder {
             None => effective_autonomy_for(global, None),
-            Some(folder) => match self.autonomy_override_for(folder) {
-                Ok(project) => effective_autonomy_for(global, project.as_ref()),
-                Err(_) => AutonomySettings::default(),
-            },
+            Some(folder) => {
+                let Some(folder) = folder_spelling(folder) else { return AutonomySettings::default() };
+                self.with_overrides_at(&conn, generation, |overrides| {
+                    let project = overrides.iter().filter(|p| covers(&p.project, &folder)).max_by_key(|p| p.project.len());
+                    effective_autonomy_for(global, project)
+                }).unwrap_or_default()
+            }
         }
     }
 
@@ -213,7 +309,9 @@ impl Memory {
                 params![key, Preset::of(after).name(), after_json, now as i64],
             ).map_err(unavailable)?,
         };
-        tx.commit().map_err(unavailable)
+        tx.commit().map_err(unavailable)?;
+        self.autonomy_cache_invalidate();
+        Ok(())
     }
 
     /// The emergency brake: closes the global master switch and drops every project override, in one audited step,
@@ -236,6 +334,7 @@ impl Memory {
         tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('autonomy', ?1)", [&after_json]).map_err(unavailable)?;
         tx.execute("DELETE FROM project_autonomy_overrides", []).map_err(unavailable)?;
         tx.commit().map_err(unavailable)?;
+        self.autonomy_cache_invalidate();
         Ok(usize::try_from(cleared).unwrap_or(0))
     }
 }

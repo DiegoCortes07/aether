@@ -790,11 +790,15 @@ fn everything() -> Quota {
 #[test]
 fn a_gauge_is_the_tightest_window_of_a_provider_and_money_and_missing_readings_go_last() {
     let gauges = everything().gauges();
+    // The fixture's 90 minutes cross local midnight in some time zones. A compact gauge
+    // shows only the day in that case, and the time otherwise, without the reset glyph.
+    let (_, clock) = clock_at(NOW + 90 * MIN, NOW);
+    let expected_reset = clock.split_whitespace().next();
     assert_eq!(gauges.iter().map(|gauge| gauge.name).take(2).collect::<Vec<_>>(), ["Claude", "Codex"]);
     for gauge in &gauges[..2] {
         let Said::Left { left, short, label, reset } = &gauge.said else { panic!("{gauge:?}") };
         assert_eq!((*left, *short, label.as_str()), (58, Short::Enough, "5h"));
-        assert!(reset.as_deref().is_some_and(|reset| reset.contains(':') && !reset.contains('↻')), "{reset:?}");
+        assert_eq!(reset.as_deref(), expected_reset);
     }
     assert!(gauges[2..gauges.len() - 1].iter().all(|gauge| matches!(&gauge.said, Said::Money(sum) if sum.contains('$'))), "{gauges:?}");
     assert_eq!(gauges.last().map(|gauge| (gauge.name, &gauge.said)), Some(("Antigravity", &Said::Nothing)));

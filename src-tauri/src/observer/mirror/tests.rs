@@ -36,6 +36,41 @@ fn first_page_then_continuation() {
 }
 
 #[test]
+fn short_pages_and_omitted_events_drain_to_the_highwater_not_the_requested_count() {
+    let (store, mut mirror) = (EventStore::new(8), Mirror::new());
+    for n in 1..=4 { push(&store, n); }
+    // The server can shrink a page to fit its byte budget.
+    let page = store.read_page(None, 2).unwrap();
+    let out = mirror.apply(Response::Events { page, omitted: 0 }, 1);
+    assert_eq!((seqs(&out.events), out.counters.behind, out.drain), (vec![1, 2], 2, true));
+    let mut page = store.read_page(mirror.cursor(), 1).unwrap();
+    page.events.clear();
+    let out = mirror.apply(Response::Events { page, omitted: 1 }, 2);
+    assert_eq!((out.counters.behind, out.drain, seq(&mirror)), (1, true, Some(3)));
+    let out = poll(&mut mirror, &store, 3);
+    assert_eq!((seqs(&out.events), out.counters.behind, out.drain), (vec![4], 0, false));
+    let mut page = store.read_page(mirror.cursor(), 1).unwrap();
+    page.highwater.sequence += 10;
+    let out = mirror.apply(Response::Events { page, omitted: 0 }, 4);
+    assert!(!out.drain, "a non-advancing peer cannot spin the client");
+}
+
+#[test]
+fn a_broken_exchange_retries_smaller_at_the_same_cursor_and_recovers() {
+    let (store, mut mirror) = (EventStore::new(8), Mirror::new());
+    push(&store, 1);
+    poll(&mut mirror, &store, 1);
+    let before = mirror.cursor().cloned();
+    for _ in 0..12 { mirror.on_transport_error(TransportError::Broken, 2); }
+    assert_eq!(mirror.next_request(), Request::EventsAfter { cursor: before, limit: 1 });
+    for n in 2..=4 { push(&store, n); }
+    let out = poll(&mut mirror, &store, 3);
+    assert_eq!((seqs(&out.events), out.drain), (vec![2], true));
+    assert_eq!(seqs(&poll(&mut mirror, &store, 4).events), vec![3, 4]);
+    assert_eq!(mirror.next_request(), Request::EventsAfter { cursor: mirror.cursor().cloned(), limit: PAGE_LIMIT });
+}
+
+#[test]
 fn omitted_is_counted_and_cursor_still_advances() {
     let (store, mut m) = (EventStore::new(10), Mirror::new());
     push(&store, 1);

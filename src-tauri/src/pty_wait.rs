@@ -47,12 +47,12 @@ fn clean(line: &str) -> String {
     line.trim_matches(|c: char| c.is_whitespace() || "│┃║╭╮╰╯─━".contains(c)).to_owned()
 }
 
-fn is_prompt(lower: &str) -> bool {
+fn is_prompt(lower: &str, explicit_only: bool) -> bool {
     const ANSWERS: [&str; 6] = ["(y/n)", "[y/n]", "(yes/no)", "[yes/no]", "(y/n/", "[y/n/"];
     const OPENERS: [&str; 6] = ["do you want", "would you like", "allow ", "approve ", "do you approve", "apply this"];
     ANSWERS.iter().any(|a| lower.contains(a))
         || lower.contains("allow once") || lower.contains("allow always") || lower.contains("permission required")
-        || (OPENERS.iter().any(|o| lower.starts_with(o)) && (lower.ends_with('?') || lower.ends_with(':')))
+        || (!explicit_only && OPENERS.iter().any(|o| lower.starts_with(o)) && (lower.ends_with('?') || lower.ends_with(':')))
 }
 
 /// `› 1. Yes`: the selected row of a numbered menu.
@@ -67,6 +67,11 @@ fn composer(line: &str) -> bool {
     !selected_option(line) && (line.len() == first.len_utf8() || line[first.len_utf8()..].starts_with(' '))
 }
 
+/// Ignore earlier dialogs even when the program has already drawn a new input.
+pub(crate) fn after_composer(screen: &[String]) -> &[String] {
+    screen.iter().rposition(|line| composer(&clean(line))).map_or(screen, |i| &screen[i + 1..])
+}
+
 fn decides(lower: &str) -> bool {
     ["yes", "no,", "no ", "allow", "approve", "deny", "reject"].iter().any(|w| lower.contains(w)) && lower.contains(|c: char| c.is_ascii_digit())
 }
@@ -75,10 +80,16 @@ fn decides(lower: &str) -> bool {
 pub fn detect(obs: &Observation, idle_ms: u64) -> Option<String> {
     agent_of(obs.program)?;
     if obs.unchanged_ms < idle_ms || obs.since_event_ms < idle_ms { return None; }
-    let lines: Vec<String> = obs.screen.iter().map(|l| clean(l)).filter(|l| !l.is_empty()).collect();
+    permission_line(obs.screen, false)
+}
+
+/// Match the drawing independently of the caller's idle clock. For unsolicited
+/// notices, an ordinary "would you like ...?" sentence is not enough.
+pub(crate) fn permission_line(screen: &[String], explicit_only: bool) -> Option<String> {
+    let lines: Vec<String> = screen.iter().map(|l| clean(l)).filter(|l| !l.is_empty()).collect();
     let bottom = &lines[lines.len().saturating_sub(BOTTOM_LINES)..];
     let lower: Vec<String> = bottom.iter().map(|l| l.to_lowercase()).collect();
-    let prompts: Vec<usize> = (0..bottom.len()).filter(|&i| is_prompt(&lower[i])).collect();
+    let prompts: Vec<usize> = (0..bottom.len()).filter(|&i| is_prompt(&lower[i], explicit_only)).collect();
     let menu = bottom.iter().position(|l| selected_option(l)).filter(|_| lower.iter().any(|l| decides(l)));
     let (first, last) = match (prompts.first(), prompts.last(), menu) {
         (Some(&f), Some(&l), _) => (f, l),

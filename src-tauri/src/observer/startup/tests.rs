@@ -42,6 +42,7 @@ mod mirror {
             let client = start_mirror(&root, mirrored, local.clone(), slot.clone(), Arc::new(|| {}), Arc::new(|| {}));
             for ts in 1..=3 { remote.push(event(ts)); }
             wait_until("events", || timestamps(&local) == [1, 2, 3]);
+            wait_until("mirror caught up", || local.mirror_progress().is_some_and(|p| p.live && p.behind == 0));
             assert!(matches!(slot.lock().unwrap().unwrap().status, Status::Live { .. }));
 
             remote.clear();
@@ -58,6 +59,8 @@ mod mirror {
             assert!(started.elapsed() < Duration::from_secs(10));
         });
         assert!(!matches!(slot.lock().unwrap().unwrap().status, Status::Live { .. }));
+        let progress = local.mirror_progress().unwrap();
+        assert!(!progress.live && progress.last_ok_ms.is_some(), "the last success is historical after a disconnect");
     }
 
     // The tests below were designed by the independent verifier of U14a-4b.

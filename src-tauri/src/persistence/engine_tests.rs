@@ -8,10 +8,10 @@ fn every_engine_choice_reloads_with_its_audit_and_unknown_changes_nothing() {
     for (i, engine) in ["auto", "claude", "openai", "deepseek", "agy"].into_iter().enumerate() {
         let settings = EngineSettings { engine: engine.into(), fallback: i % 2 == 0 };
         {
-            let memory = Memory::with(Connection::open(&uri).unwrap()).unwrap();
+            let memory = Memory::with(Connection::open(&uri).unwrap(), false).unwrap();
             memory.set_engine_settings(&settings, i as u64).unwrap();
         }
-        let reloaded = Memory::with(Connection::open(&uri).unwrap()).unwrap();
+        let reloaded = Memory::with(Connection::open(&uri).unwrap(), false).unwrap();
         assert_eq!(reloaded.engine_settings(), settings);
         let audit = reloaded.audit_list(100);
         assert_eq!(audit.len(), i + 1);
@@ -160,8 +160,8 @@ fn clearing_a_model_is_one_audited_write_and_keeps_the_rest() {
 fn two_connections_writing_engine_models_both_land() {
     let uri = format!("file:engine-busy-{}?mode=memory&cache=shared", uuid::Uuid::new_v4());
     let anchor = Connection::open(&uri).unwrap();
-    let a = Memory::with(Connection::open(&uri).unwrap()).unwrap();
-    let b = Memory::with(Connection::open(&uri).unwrap()).unwrap();
+    let a = Memory::with(Connection::open(&uri).unwrap(), false).unwrap();
+    let b = Memory::with(Connection::open(&uri).unwrap(), false).unwrap();
     a.set_engine_model("deepseek", "deepseek-v4-pro", 1).unwrap();
     b.set_engine_model("claude", "opus", 2).unwrap();
     assert_eq!(a.engine_models(), models(&[("claude", "opus"), ("deepseek", "deepseek-v4-pro")]));

@@ -328,7 +328,10 @@ impl Memory {
         }.map_err(|_| UNAVAILABLE.to_owned())?;
         let id = if written == 0 { None } else { known.or_else(|| Some(tx.last_insert_rowid())) };
         if let (None, Some(id)) = (known, id) {
-            tx.execute("DELETE FROM response_benchmarks WHERE id <= ?1", [id - keep]).map_err(|_| UNAVAILABLE.to_owned())?;
+            if id > keep {
+                let mut prune_stmt = tx.prepare_cached("DELETE FROM response_benchmarks WHERE id <= ?1").map_err(|_| UNAVAILABLE.to_owned())?;
+                prune_stmt.execute([id - keep]).map_err(|_| UNAVAILABLE.to_owned())?;
+            }
         }
         tx.commit().map_err(|_| UNAVAILABLE.to_owned())?;
         Ok(id)

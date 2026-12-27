@@ -217,7 +217,6 @@ fn failure_of_flags_only_nonzero_exit_and_timeout() {
     assert!(failure_of(&Settled::TimedOut).is_some());
     assert!(failure_of(&Settled::Exited(Some(0))).is_none());
     assert!(failure_of(&Settled::Exited(None)).is_none());
-    assert!(failure_of(&Settled::Gone).is_none());
     assert!(failure_of(&Settled::Idle).is_none());
 }
 

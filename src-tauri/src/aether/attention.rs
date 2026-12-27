@@ -18,6 +18,7 @@ mod questions;
 #[derive(Default)]
 pub(super) struct Lookout {
     episodes: HashMap<String, Episode>,
+    announced: Vec<super::live_wait::Signal>,
 }
 
 #[derive(Default)]
@@ -49,7 +50,32 @@ fn reply_tag(id: &str) -> String {
 }
 
 impl Lookout {
+    /// A modal is for the person at the terminal, not a question to answer
+    /// from history. No editable draft, transcript, or synthetic hook event.
+    fn dialogs(&mut self, aether: &Aether) {
+        let waits = aether.screen_waits();
+        self.announced.retain(|w| waits.contains(w));
+        if waits.is_empty() { return; }
+        let Ok(_turn) = aether.turn.try_lock() else { return };
+        if aether.question_expires().is_some() || aether.backlog.lock().unwrap().is_some() { return; }
+        let conversation = aether.conversation_key();
+        let engine = aether.me.get().cloned().unwrap_or_default();
+        for wait in waits {
+            if self.announced.contains(&wait) { continue; }
+            // A running mission watcher owns its more specific chat notice.
+            let watched = aether.missions.lock().unwrap().iter().any(|m| m.hosted == wait.source.hosted
+                && m.settled.is_none() && !m.discarded && m.merged.is_none());
+            if !watched {
+                let text = format!("{} · t-{}: posible {} pendiente (heurística PTY). Revisa el diálogo en su terminal.",
+                    wait.source.agent, wait.source.hosted, wait.prompt.need.label());
+                Aether::emit_background_notice(&engine, &aether.sink, conversation.as_deref(), text);
+            }
+            self.announced.push(wait);
+        }
+    }
+
     pub(super) fn check(&mut self, aether: &Aether, now: u64) {
+        self.dialogs(aether);
         let mut events = aether.assistant.events();
         if events.is_empty() { self.episodes.clear(); return; }
         events.sort_by_key(|e| e.ts);
@@ -79,8 +105,10 @@ impl Lookout {
             if episode.started != started { *episode = Episode { started, ..Episode::default() }; }
             if episode.delivered { continue; }
             let live = terminals.iter().find(|t| t.alive && awaiting::runs(t, &row.id));
+            if live.is_some_and(|s| self.announced.iter().any(|w| w.matches(s))) { continue; }
             let ended = live.is_none() && (row.ended || awaiting::ended_by_host(row, &terminals, now));
             let screen = live.and_then(|t| host.as_ref().and_then(|h| h.screen(&t.id).ok()));
+            if live.zip(screen.as_deref()).is_some_and(|(s, rows)| super::live_wait::detect(&s.program, rows).is_some()) { continue; }
             let question = questions::pending(own, row.state, screen.as_deref());
             if question.is_none() && !ended { continue; }
             let folder = own.iter().rev().find_map(|e| e.project.as_deref().filter(|p| !p.is_empty()));

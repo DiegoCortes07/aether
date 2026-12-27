@@ -33,6 +33,12 @@ Aether conserva las preguntas sin responder y solicitudes de permiso pendientes 
 
 Los eventos llegan de forma asíncrona y pueden faltar por desconexión o límites del proveedor. Por eso la ausencia de una espera visible no demuestra que no haya más trabajo en una fuente que Aether no observó.
 
+Si una misión desaparece del listado del host, Aether sigue consultando la misma terminal. Ni una lista vacía ni un identificador ambiguo confirman una salida. Cuando la terminal reaparece, la vigilancia continúa. Si vence el plazo de vigilancia (24 horas), el aviso indica ese límite y no recomienda integrar la rama, aunque ya tenga commits y el árbol esté limpio.
+
+Un aviso de silencio tampoco ofrece `/merge` ni desbloquea una integración aplazada. La vigilancia continúa aunque la pantalla no cambie. Si el observador todavía está recuperando eventos, Aether no usa el cierre de un turno anterior como resultado. Cuando se confirma el cierre del turno o la salida del agente, puede avisar aunque el último commit no haya cambiado.
+
+Si el agente declara `RAMA LISTA PARA INTEGRAR: no`, un árbol limpio no contradice ese aviso. Un nuevo encargo o una nueva llamada del agente retira la recomendación anterior de la bandeja; un simple redibujado de la pantalla no.
+
 ## Cómo usar el aviso
 
 Trata el aviso como una declaración del agente y verifica el trabajo de forma independiente:

@@ -49,7 +49,7 @@ fn program(process: &str) -> String {
 /// «whatsapp» for `whatsapp.root.exe`.
 fn family(process: &str) -> String { program(process).split('.').next().unwrap_or_default().to_owned() }
 
-/// Processes never operated: terminals and shells (Aether and other agents live there), password managers, system prompts.
+/// Protected by default, including every terminal. A live session-owned console has a separate keyboard gate.
 pub fn forbidden(process: &str, class: &str) -> bool {
     let name = program(process);
     CONSOLE_CLASSES.contains(&class.to_lowercase().as_str())
@@ -299,7 +299,7 @@ fn place(element: Option<&Element>, process: &str, text: &str) -> String {
 }
 
 /// Why this is never done, or `None`.
-fn refusal(act: &Act<Point>, scene: &Scene) -> Option<String> {
+fn refusal(act: &Act<Point>, scene: &Scene, dedicated: bool) -> Option<String> {
     let writes = matches!(act, Act::Type { .. } | Act::Press { .. });
     if let Act::Press { chord: Chord { ctrl, alt, shift, win, key }, .. } = *act {
         let system = (win && !ctrl && !alt && !shift && matches!(key, Key::Char('r' | 'x' | 'l'))) || (ctrl && alt && key == Key::Delete);
@@ -309,7 +309,9 @@ fn refusal(act: &Act<Point>, scene: &Scene) -> Option<String> {
     if window.elevated { return Some(format!("{} se ejecuta como administrador y Aether no la opera", application(&window.process))); }
     if matches!(act, Act::Move { .. } | Act::Scroll { .. }) { return None; }
     if window.process.is_empty() { return Some("no se pudo saber de qué aplicación es la ventana".into()); }
-    if forbidden(&window.process, &window.class) { return Some(format!("{} no se opera nunca: es una terminal, un gestor de contraseñas o una ventana de seguridad", application(&window.process))); }
+    if !dedicated && forbidden(&window.process, &window.class) {
+        return Some(format!("{} está protegida: no se operan terminales ajenas, gestores de contraseñas ni ventanas de seguridad", application(&window.process)));
+    }
     if !writes { return None; }
     if scene.element.as_ref().is_some_and(confidential) { return Some("ese campo es para una contraseña, una tarjeta o un código: lo escribe el usuario".into()); }
     if family(&window.process) == "explorer" && window.class == "#32770" { return Some("el cuadro Ejecutar no se opera nunca".into()); }
@@ -357,8 +359,47 @@ pub fn start_menu(process: &str) -> bool { matches!(family(process).as_str(), "s
 pub fn judge(act: &Act<Point>, scene: &Scene) -> Verdict {
     // They land on no window: they choose one.
     if matches!(act, Act::Open { .. } | Act::Focus { .. }) { return Verdict::Allow; }
-    if let Some(why) = refusal(act, scene) { return Verdict::Refuse(why); }
+    if let Some(why) = refusal(act, scene, false) { return Verdict::Refuse(why); }
     review(act, scene).map_or(Verdict::Allow, Verdict::Review)
+}
+
+const WRITE: &str = "escribir en la consola la línea que muestra la barra";
+const EXECUTE: &str = "escribir y ejecutar en la consola la línea que muestra la barra";
+#[cfg(any(windows, test))]
+const ENTER: &str = "pulsar Enter en la consola de la sesión con lo que haya en pantalla";
+
+/// Only the transient overlay needs the command itself. Chat, voice and the audit get no copy of the typed line.
+pub(crate) fn on_bar(question: &str, act: &Act<Point>) -> String {
+    match (question, act) {
+        (WRITE, Act::Type { text }) => format!("escribir en la consola «{text}»"),
+        (EXECUTE, Act::Type { text }) => format!("escribir y ejecutar en la consola «{}»", text.trim_end_matches('\n')),
+        _ => question.to_owned(),
+    }
+}
+
+/// Called only after the worker matched the actual HWND to a live process it owns. Judge the *whole* act before
+/// the first character: even a single letter can answer a prompt. Never accept paste, macros or multiple submits.
+#[cfg(any(windows, test))]
+pub(crate) fn console_input(act: &Act<Point>, scene: &Scene) -> Verdict {
+    if !scene.window.as_ref().is_some_and(|w| !w.minimized && w.process.eq_ignore_ascii_case("conhost.exe") && w.class.eq_ignore_ascii_case("ConsoleWindowClass")) {
+        return Verdict::Refuse("no se identificó la consola de la sesión".into());
+    }
+    if let Some(why) = refusal(act, scene, true) { return Verdict::Refuse(why); }
+    let question = match act {
+        Act::Type { text } if text == "\n" => ENTER,
+        Act::Type { text } => {
+            let line = text.strip_suffix('\n').unwrap_or(text);
+            let hidden = |c: char| c.is_control() || c != ' ' && c.is_whitespace()
+                || matches!(c, '«' | '»' | '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
+            if line.trim().is_empty() || line.chars().any(hidden) {
+                return Verdict::Refuse("usa una sola línea visible, sin tabulaciones ni controles, y como máximo un Enter al final".into());
+            }
+            if text.ends_with('\n') { EXECUTE } else { WRITE }
+        }
+        Act::Press { chord: Chord { ctrl: false, alt: false, shift: false, win: false, key: Key::Enter }, times: 1 } => ENTER,
+        _ => return Verdict::Refuse("la consola de la sesión solo acepta una línea de texto o un Enter, con tu confirmación".into()),
+    };
+    Verdict::Review(question.into())
 }
 
 #[cfg(test)]
@@ -412,7 +453,43 @@ mod tests {
     }
 
     #[test]
-    fn terminals_password_managers_and_system_prompts_are_never_operated() {
+    fn only_a_verified_console_can_ask_for_a_single_visible_line_or_one_enter() {
+        let mut console = scene("conhost.exe", Element::default(), false);
+        console.window.as_mut().unwrap().class = "ConsoleWindowClass".into();
+        for (act, preview) in [
+            (text("dir"), "escribir en la consola «dir»"),
+            (text("dir\n"), "escribir y ejecutar en la consola «dir»"),
+            (text("\n"), ENTER),
+            (key(Key::Enter), ENTER),
+        ] {
+            assert!(refused(&act, &console), "no ownership, no exception");
+            let Verdict::Review(question) = console_input(&act, &console) else { panic!("{act:?}"); };
+            assert!(!question.contains("dir"), "no command in chat or audit");
+            assert_eq!(on_bar(&question, &act), preview);
+        }
+        for act in [
+            text("dir\nver"), text("dir\r"), text("dir\n\n"), text("\tdir"), text("dir\u{1b}"), text("dir\u{202e}"),
+            text("echo 4111 1111 1111 1111"), click(Button::Right), key(Key::Space),
+            chord(true, false, false, false, Key::Char('v')), chord(false, false, true, false, Key::Insert),
+            chord(false, true, false, false, Key::Enter),
+            Act::Press { chord: Chord { ctrl: false, alt: false, shift: false, win: false, key: Key::Enter }, times: 2 },
+        ] {
+            assert!(matches!(console_input(&act, &console), Verdict::Refuse(_)), "{act:?}");
+        }
+        let act = text("dir\n");
+        console.element.as_mut().unwrap().password = true;
+        assert!(matches!(console_input(&act, &console), Verdict::Refuse(_)));
+        console.element = None;
+        console.window.as_mut().unwrap().elevated = true;
+        assert!(matches!(console_input(&act, &console), Verdict::Refuse(_)));
+        for process in ["aether.exe", "windowsterminal.exe", "bitwarden.exe", "logonui.exe", "chrome.exe"] {
+            console.window = Some(window(process));
+            assert!(matches!(console_input(&act, &console), Verdict::Refuse(_)), "{process}");
+        }
+    }
+
+    #[test]
+    fn other_terminals_password_managers_and_system_prompts_are_never_operated() {
         for process in ["windowsterminal.exe", "WindowsTerminal.exe", "openconsole.exe", "conhost.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "wezterm-gui.exe", "wezterm.exe", "alacritty.exe", "mintty.exe",
             "warp.exe", "hyper.exe", "tabby.exe", "kitty.exe", "putty.exe", "wsl.exe", "bash.exe", "aether.exe", "aether-desktop.exe", "1password.exe", "bitwarden.exe", "keepass.exe", "keepassxc.exe",
             "lastpass.exe", "dashlane.exe", "nordpass.exe", "proton pass.exe", "protonpass.exe", "enpass.exe", "consent.exe", "credentialuibroker.exe", "logonui.exe", "lockapp.exe",

@@ -287,21 +287,39 @@ impl HostTerminals {
     }
 }
 
+/// True iff at least one alive terminal in `list` still waits to be linked by `protocol::session_links`.
+/// Matches `console_link::console_links`'s `waiting` check so idle polls skip `EventStore::snapshot_arc()`.
+fn needs_session_link(list: &[SessionInfo]) -> bool {
+    list.iter().filter(|s| s.alive).any(|s| {
+        if s.program == terminal::console::PROGRAM_SHELL {
+            s.agents.iter().any(|r| r.running() && r.session_id.is_none())
+        } else {
+            protocol::native_launch_owner(s).is_some()
+        }
+    })
+}
+
 impl Terminals for HostTerminals {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
+        self.list_observed().map(|(list, _)| list)
+    }
+    fn list_observed(&self) -> Result<(Vec<SessionInfo>, Option<bool>), TermError> {
         let running = self.link.running();
         self.up.store(if running { HOST_UP } else { HOST_DOWN }, Ordering::SeqCst);
-        if !running { return Ok(vec![]); }
+        if !running { return Ok((vec![], Some(false))); }
         let list = self.link.list()?;
         let mut linked = false;
         if let Some(store) = &self.store {
-            for (host, session) in protocol::session_links(&list, &store.snapshot()) {
-                linked |= self.link.link(&host, &session).is_ok();
+            if needs_session_link(&list) {
+                let events = store.snapshot_arc();
+                for (host, session) in protocol::session_links(&list, &events) {
+                    linked |= self.link.link(&host, &session).is_ok();
+                }
             }
         }
         // Linking changes ExpectedOwner synchronously. Never return the pre-link owner;
         // one refresh is enough here (later changes still face the host's guarded write).
-        if linked { self.link.list() } else { Ok(list) }
+        Ok((if linked { self.link.list()? } else { list }, Some(true)))
     }
     /// What the last `list` found; asks nothing.
     fn connected(&self) -> Option<bool> {
@@ -366,16 +384,22 @@ impl HostObservation {
         let keep = latest.clone();
         let all = Arc::new(Mutex::new(Vec::new()));
         let whole = all.clone();
+        let mut had_roster = false;
         std::thread::spawn(move || loop {
             let at = std::time::Instant::now();
-            let snapshot = terminals.list().map(|mut list| {
+            let mut connected = None;
+            let snapshot = terminals.list_observed().map_err(|_| ()).and_then(|(mut list, up)| {
+                // Startup with no host is ordinary. Losing an observed roster is not.
+                if had_roster && up == Some(false) { return Err(()); }
+                connected = up;
                 list.retain(|s| !hidden.internal_terminal(s));
+                had_roster = !list.is_empty();
                 whole.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&list);
                 list.retain(|s| !hidden.flags_terminal(s));
-                list
-            }).map_err(|_| ());
+                Ok(list)
+            });
             let counted = match &snapshot {
-                Ok(list) => HostSeen { connected: terminals.connected(), alive: list.iter().filter(|s| s.alive).count(), ended: list.iter().filter(|s| !s.alive).count() },
+                Ok(list) => HostSeen { connected, alive: list.iter().filter(|s| s.alive).count(), ended: list.iter().filter(|s| !s.alive).count() },
                 Err(()) => HostSeen { connected: Some(false), alive: 0, ended: 0 },
             };
             *record.lock().unwrap_or_else(|e| e.into_inner()) = Some(counted);
@@ -468,3 +492,87 @@ pub(crate) fn night_worker(argc: usize) -> i32 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod list_perf_tests {
+    use super::*;
+    use crate::model::{Agent, AgentEvent, Kind};
+
+    struct StubLink {
+        sessions: Arc<Mutex<Vec<SessionInfo>>>,
+    }
+
+    impl HostLink for StubLink {
+        fn running(&self) -> bool { true }
+        fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.sessions.lock().unwrap().clone()) }
+        fn link(&self, host: &str, session: &str) -> Result<(), TermError> {
+            let mut list = self.sessions.lock().unwrap();
+            let s = list.iter_mut().find(|s| s.id == host).ok_or_else(TermError::not_found)?;
+            s.linked_session_id = Some(session.to_owned());
+            s.agents.clear();
+            Ok(())
+        }
+        fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { Ok(()) }
+        fn kill(&self, _: &str) -> Result<(), TermError> { Ok(()) }
+        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(vec![]) }
+        fn spawn_launch(&self, _: &str, _: &str, _: &str, _: &LaunchOptions) -> Result<String, TermError> { Ok("t-1".into()) }
+    }
+
+    #[test]
+    fn host_terminals_list_skips_event_snapshot_when_no_unlinked_terminal_waits() {
+        let store = Arc::new(EventStore::new(16));
+        let mut ev = AgentEvent::new(Agent::Codex, "codex-1", 1_100, Kind::SessionStart);
+        ev.project = Some("C:/work/app".into());
+        store.push(ev);
+
+        let linked_native = SessionInfo {
+            id: "t-linked".into(), program: "codex".into(), title: "Codex".into(), cwd: "C:/work/app".into(),
+            linked_session_id: Some("codex-0".into()), started_ms: 900, alive: true, exit_code: None, idle_ms: None, agents: vec![],
+        };
+        let ended_native = SessionInfo {
+            id: "t-dead".into(), program: "codex".into(), title: "Codex".into(), cwd: "C:/work/app".into(),
+            linked_session_id: None, started_ms: 900, alive: false, exit_code: Some(0), idle_ms: None,
+            agents: vec![protocol::native_launch_run("t-dead", "codex", "C:/work/app", 900).unwrap()],
+        };
+        let settled_shell = SessionInfo {
+            id: "t-shell".into(), program: terminal::console::PROGRAM_SHELL.into(), title: "Shell".into(), cwd: "C:/work/app".into(),
+            linked_session_id: None, started_ms: 900, alive: true, exit_code: None, idle_ms: None,
+            agents: vec![terminal::console::AgentRun {
+                run_id: Some("r1".into()), agent: "claude".into(), cwd: "C:/work/app".into(),
+                started_ms: 950, ended_ms: None, session_id: Some("already-linked".into()),
+            }],
+        };
+
+        let sessions = Arc::new(Mutex::new(vec![linked_native, ended_native, settled_shell]));
+        let terminals = HostTerminals::with_link(Box::new(StubLink { sessions: sessions.clone() }), |_| None)
+            .with_store(store.clone());
+
+        assert!(!store.has_cached_snapshot());
+        let got = terminals.list().unwrap();
+        assert_eq!(got.len(), 3);
+        assert!(!store.has_cached_snapshot(), "list must skip EventStore::snapshot_arc when no terminal needs linking");
+
+        // Adding a live unlinked native terminal triggers linking through snapshot_arc.
+        let waiting_native = SessionInfo {
+            id: "t-new".into(), program: "codex".into(), title: "Codex".into(), cwd: "C:/work/app".into(),
+            linked_session_id: None, started_ms: 1_000, alive: true, exit_code: None, idle_ms: None,
+            agents: vec![protocol::native_launch_run("t-new", "codex", "C:/work/app", 1_000).unwrap()],
+        };
+        sessions.lock().unwrap().push(waiting_native);
+        let after = terminals.list().unwrap();
+        assert!(store.has_cached_snapshot(), "unlinked waiting terminal must consult snapshot_arc");
+        let bound = after.iter().find(|s| s.id == "t-new").unwrap();
+        assert_eq!(bound.linked_session_id.as_deref(), Some("codex-1"));
+
+        // A live shell with an active unlinked run is also recognized as waiting.
+        let waiting_shell = SessionInfo {
+            id: "t-shell-wait".into(), program: terminal::console::PROGRAM_SHELL.into(), title: "Shell".into(), cwd: "C:/work/app".into(),
+            linked_session_id: None, started_ms: 1_000, alive: true, exit_code: None, idle_ms: None,
+            agents: vec![terminal::console::AgentRun {
+                run_id: Some("r2".into()), agent: "claude".into(), cwd: "C:/work/app".into(),
+                started_ms: 1_050, ended_ms: None, session_id: None,
+            }],
+        };
+        assert!(needs_session_link(&[waiting_shell]));
+    }
+}

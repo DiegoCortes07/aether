@@ -429,6 +429,8 @@ fn what_a_closed_turn_left_running_is_waited_for_until_its_agent_is_done_with_it
 #[test]
 fn terminals_that_cannot_be_read_hold_everything_and_a_missed_probe_is_not_believed() {
     let c = case();
+    // The background snapshot now probes independently. Reserve the deterministic missed-probe sequence for the integration itself.
+    assert!(c.h.aether.freeze_snapshot_for_test(Duration::from_secs(10)));
     c.terminal("uno", |t| t.idle_ms = Some(500));
     c.host.broken.store(true, Ordering::SeqCst);
     c.ask("confirm_when_ready");
@@ -438,6 +440,12 @@ fn terminals_that_cannot_be_read_hold_everything_and_a_missed_probe_is_not_belie
     // One missed probe reads as a host without terminals.
     c.host.broken.store(false, Ordering::SeqCst);
     c.host.misses.store(1, Ordering::SeqCst);
+    assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["uno".into()]));
+
+    // Exhausting the retries still says nothing about the running agents.
+    c.host.misses.store(4, Ordering::SeqCst);
+    assert_eq!(c.look(), "waiting");
+    assert_eq!(c.waiting_on(), ["uno (no veo su terminal)", "dos (no veo su terminal)"]);
     assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["uno".into()]));
 }
 
