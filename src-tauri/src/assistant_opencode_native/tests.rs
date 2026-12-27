@@ -205,12 +205,14 @@ const dir = process.env.OPENCODE_CONFIG_DIR;
 note({ flags, dir, cwd: process.cwd(), env: ENV, config: JSON.parse(fs.readFileSync(dir + '/opencode.json', 'utf8')),
     providers: fs.existsSync(dir + '/opencode.jsonc') ? JSON.parse(fs.readFileSync(dir + '/opencode.jsonc', 'utf8')) : null,
     opencode: Object.keys(process.env).filter((k) => k.toUpperCase().startsWith('OPENCODE_')).sort() });
-let model = 'other/model', mode = 'build';
+let model = 'other/model', mode = 'build', effort = 'low';
 const out = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
 const update = (sessionId, u) => out({ method: 'session/update', params: { sessionId, update: u } });
 const say = (sid, messageId, text) => update(sid, { sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
 const call = (sid, id, name) => update(sid, { sessionUpdate: 'tool_call', toolCallId: id, name, title: name, kind: 'other', status: 'pending', rawInput: {} });
-const options = () => ({ configOptions: [{ id: 'model', currentValue: model }, { id: 'mode', currentValue: mode }] });
+const options = () => ({ configOptions: scenario === 'effort'
+    ? [{ id: 'model', currentValue: model }, { id: 'mode', currentValue: mode }, { id: 'effort', currentValue: effort, options: [{ value: 'low' }, { value: 'high' }] }]
+    : [{ id: 'model', currentValue: model }, { id: 'mode', currentValue: mode }] });
 require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
     const { id, method, params } = JSON.parse(line);
     note({ method, params });
@@ -228,6 +230,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
         if (params.value === 'opencode-go/unknown') return fail(-32602, 'Invalid params: model not found: secret', {});
         if (params.configId === 'model' && scenario !== 'stubborn') model = params.value;
         if (params.configId === 'mode' && scenario !== 'unruly') mode = params.value;
+        if (params.configId === 'effort' && scenario === 'effort') effort = params.value;
         reply(options());
     }
     else if (method === 'session/delete') reply({});
@@ -423,4 +426,42 @@ fn images_go_as_acp_blocks_only_to_an_opencode_that_says_it_takes_them() {
     };
     assert_eq!(asked("sees"), json!([{"type": "image", "mimeType": "image/png", "data": "YWJj"}, {"type": "text", "text": "¿QUÉ VES?"}]));
     assert_eq!(asked("answer"), json!([{"type": "text", "text": images::with_unseen_note("¿QUÉ VES?", 1)}]));
+}
+
+#[test]
+fn unsupported_or_missing_effort_option_is_skipped_and_supported_effort_is_applied() {
+    let make_req = |effort| NativeRequest { on_step: &|_| {}, system: "SYSTEM RULES", prompt: "Q", mcp_config: relay(), max_turns: 4, idle: MINUTE.into(), model: Some(MODEL), effort, images: &[] };
+    // Model without an ACP "effort" configOption still succeeds when a stale effort is saved.
+    let no_effort = Lab::new("answer");
+    assert_eq!(no_effort.runner.run_native(&make_req(Some("high")), &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
+    assert!(!no_effort.log().iter().any(|l| l["method"] == "session/set_config_option" && l["params"]["configId"] == "effort"));
+
+    // Model that exposes "effort" applies a supported value and skips an incompatible one.
+    let with_effort = Lab::new("effort");
+    assert_eq!(with_effort.runner.run_native(&make_req(Some("high")), &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
+    assert!(with_effort.log().iter().any(|l| l["method"] == "session/set_config_option" && l["params"]["configId"] == "effort" && l["params"]["value"] == "high"));
+
+    let bad_effort = Lab::new("effort");
+    assert_eq!(bad_effort.runner.run_native(&make_req(Some("xhigh")), &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
+    assert!(!bad_effort.log().iter().any(|l| l["method"] == "session/set_config_option" && l["params"]["configId"] == "effort"));
+}
+
+#[test]
+fn turn_reports_sibling_calls_to_message_calls_across_batches() {
+    let msgs = Arc::new(crate::aether::turn_progress::MessageCalls::default());
+    let mut turn = Turn::new(SESSION, 6).with_messages(msgs.clone());
+    turn.update(&called("c1", "aether_stop_agent"), MINUTE).unwrap();
+    turn.update(&called("c2", "aether_stop_agent"), MINUTE).unwrap();
+    assert!(msgs.reported());
+    let first_serial = msgs.current();
+    msgs.received();
+    assert!(msgs.more_to_come(Instant::now()), "sibling call c2 has not arrived at the bridge yet");
+    msgs.received();
+    assert!(!msgs.more_to_come(Instant::now()), "all sibling calls accounted for");
+
+    // Completing the batch starts a fresh message serial for the next tool batch.
+    turn.update(&finished("c1"), MINUTE).unwrap();
+    turn.update(&finished("c2"), MINUTE).unwrap();
+    turn.update(&called("c3", "aether_read_file"), MINUTE).unwrap();
+    assert_ne!(msgs.current(), first_serial);
 }

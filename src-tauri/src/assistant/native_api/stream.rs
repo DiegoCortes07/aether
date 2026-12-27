@@ -405,7 +405,7 @@ impl Parser for Chat {
             if call.id.is_empty() || call.name.is_empty() { return Err(fail("invalid")); }
             calls.push(ToolCall { id: call.id.clone(), name: call.name.clone(), args: arguments(&call.args) });
         }
-        if calls.is_empty() && self.text.trim().is_empty() { return Err(fail("invalid")); }
+        if calls.is_empty() && self.finish.as_deref() != Some("stop") { return Err(fail("invalid")); }
         let mut assistant = json!({"role":"assistant","content": if self.text.is_empty() { Value::Null } else { json!(self.text) }});
         if !calls.is_empty() {
             // The arguments go back as the object they parsed to; anything else goes back empty.
