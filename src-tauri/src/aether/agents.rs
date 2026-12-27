@@ -148,11 +148,17 @@ pub(super) fn activity_detail(e: &AgentEvent) -> Option<String> {
 /// What a stream did, from its events in time order. Cleaning a text redacts it, which costs far more than reading the
 /// event, and a long session has thousands of events of which only the newest tool calls, messages and the calls still
 /// open are reported: the pass over the events keeps the events themselves, and only what survives it is cleaned.
+/// When `detailed` is false (used by `agents::tree`), skip materializing `activity`, `messages`, `at`, and non-latest
+/// `open` tool entries that only `observed()` inspects.
 fn act(events: &[&AgentEvent]) -> Act {
+    act_mode(events, true)
+}
+
+fn act_mode(events: &[&AgentEvent], detailed: bool) -> Act {
     let tool_of = |e: &AgentEvent| clean(e.tool.as_deref().unwrap_or("tool"), 40);
     let mut a = Act { first_ts: events.first().map_or(0, |e| e.ts), ..Act::default() };
-    let mut activity: VecDeque<&AgentEvent> = VecDeque::with_capacity(KEPT_ACTIVITY + 1);
-    let mut messages: VecDeque<&AgentEvent> = VecDeque::with_capacity(KEPT_MESSAGES + 1);
+    let mut activity: VecDeque<&AgentEvent> = if detailed { VecDeque::with_capacity(KEPT_ACTIVITY + 1) } else { VecDeque::new() };
+    let mut messages: VecDeque<&AgentEvent> = if detailed { VecDeque::with_capacity(KEPT_MESSAGES + 1) } else { VecDeque::new() };
     // The tool starts not ended yet, oldest first.
     let mut open: Vec<&AgentEvent> = Vec::new();
     // The newest call that ended, by its two events: the last one does not say what the call was about.
@@ -173,13 +179,15 @@ fn act(events: &[&AgentEvent]) -> Act {
         if e.model.is_some() { model = e.model.as_ref(); }
         if a.label.is_none() { a.label = e.actor.clone(); }
         let tool = e.tool.as_deref().unwrap_or("tool");
-        if matches!(e.kind, Kind::ToolStart | Kind::ToolEnd) {
-            activity.push_back(e);
-            if activity.len() > KEPT_ACTIVITY { activity.pop_front(); }
-        }
-        if e.kind == Kind::Message {
-            messages.push_back(e);
-            if messages.len() > KEPT_MESSAGES { messages.pop_front(); }
+        if detailed {
+            if matches!(e.kind, Kind::ToolStart | Kind::ToolEnd) {
+                activity.push_back(e);
+                if activity.len() > KEPT_ACTIVITY { activity.pop_front(); }
+            }
+            if e.kind == Kind::Message {
+                messages.push_back(e);
+                if messages.len() > KEPT_MESSAGES { messages.pop_front(); }
+            }
         }
         match e.kind {
             Kind::SessionEnd | Kind::SubagentEnd => { a.ended = Some(e.status); open.clear(); }
@@ -227,27 +235,31 @@ fn act(events: &[&AgentEvent]) -> Act {
         }
     }
     a.model = model.cloned();
-    let when = |e: &AgentEvent| e.call_ts.unwrap_or(e.ts);
-    let call = |e: &AgentEvent, ts: u64, ended: bool, ok: Option<bool>| Activity { ts, tool: tool_of(e), detail: activity_detail(e), ended, ok };
-    a.at = match (open.last().copied(), over) {
-        (Some(started), _) => Some(call(started, when(started), false, None)),
-        (None, Some((started, ended))) => Some(call(started, when(ended), true, verdict(ended.status))),
-        (None, None) => None,
-    };
     let keep_from = cmds.len().saturating_sub(SEEN_COMMANDS);
     a.cmds = cmds[keep_from..]
         .iter()
         .map(|(call, raw, status)| Cmd { call: call.map(str::to_owned), raw: raw.map(str::to_owned), status: *status })
         .collect();
-    a.activity = activity.into_iter()
-        .map(|e| Activity { ts: e.ts, tool: tool_of(e), detail: activity_detail(e), ended: e.kind == Kind::ToolEnd, ok: verdict(e.status) })
-        .collect();
-    a.messages = messages.into_iter()
-        .map(|e| Message { ts: e.ts, text: e.text.as_deref().map(|s| clean(s, 2000)).filter(|s| !s.is_empty()) })
-        .collect();
-    a.open = open.into_iter()
-        .map(|e| Open { call: e.call_id.clone(), tool: tool_of(e), detail: clean(tool_detail(e).unwrap_or(""), 120) })
-        .collect();
+    if detailed {
+        let when = |e: &AgentEvent| e.call_ts.unwrap_or(e.ts);
+        let call = |e: &AgentEvent, ts: u64, ended: bool, ok: Option<bool>| Activity { ts, tool: tool_of(e), detail: activity_detail(e), ended, ok };
+        a.at = match (open.last().copied(), over) {
+            (Some(started), _) => Some(call(started, when(started), false, None)),
+            (None, Some((started, ended))) => Some(call(started, when(ended), true, verdict(ended.status))),
+            (None, None) => None,
+        };
+        a.activity = activity.into_iter()
+            .map(|e| Activity { ts: e.ts, tool: tool_of(e), detail: activity_detail(e), ended: e.kind == Kind::ToolEnd, ok: verdict(e.status) })
+            .collect();
+        a.messages = messages.into_iter()
+            .map(|e| Message { ts: e.ts, text: e.text.as_deref().map(|s| clean(s, 2000)).filter(|s| !s.is_empty()) })
+            .collect();
+        a.open = open.into_iter()
+            .map(|e| Open { call: e.call_id.clone(), tool: tool_of(e), detail: clean(tool_detail(e).unwrap_or(""), 120) })
+            .collect();
+    } else if let Some(last_open) = open.last().copied() {
+        a.open.push(Open { call: last_open.call_id.clone(), tool: tool_of(last_open), detail: clean(tool_detail(last_open).unwrap_or(""), 120) });
+    }
     // Two names may clean to the same text: the list still holds each once, capped at `FILES` (`files()` truncates there).
     for detail in edited {
         let file = clean(detail, 140);
@@ -429,7 +441,11 @@ impl<'a> Actors<'a> {
 
     /// What one sub-agent did: its own events, plus the start and end marks its parent's stream carries for it.
     fn act(&self, id: &str) -> Act {
-        let mut a = act(self.own.get(id).map_or(&[][..], Vec::as_slice));
+        self.act_mode(id, true)
+    }
+
+    fn act_mode(&self, id: &str, detailed: bool) -> Act {
+        let mut a = act_mode(self.own.get(id).map_or(&[][..], Vec::as_slice), detailed);
         for m in self.marks.get(id).into_iter().flatten() {
             if m.kind == Kind::SubagentStart { a.first_ts = if a.first_ts == 0 { m.ts } else { a.first_ts.min(m.ts) }; if a.label.is_none() { a.label = m.tool.clone(); } }
             if m.kind == Kind::SubagentEnd { a.ended = Some(m.status); a.last_ts = a.last_ts.max(m.ts); }
@@ -513,19 +529,34 @@ fn sort_by_ts(v: &mut Vec<&AgentEvent>) {
 }
 
 fn events_by_session(events: &[AgentEvent]) -> HashMap<&str, Vec<&AgentEvent>> {
+    events_by_session_filtered(events, |_| true)
+}
+
+fn events_by_session_filtered<'a>(events: &'a [AgentEvent], keep: impl Fn(&str) -> bool) -> HashMap<&'a str, Vec<&'a AgentEvent>> {
     let mut by_session: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
-    for e in events { by_session.entry(e.session_id.as_str()).or_default().push(e); }
+    for e in events {
+        if keep(&e.session_id) {
+            by_session.entry(e.session_id.as_str()).or_default().push(e);
+        }
+    }
     for v in by_session.values_mut() { sort_by_ts(v); }
     by_session
 }
 
 impl<'a> Ctx<'a> {
-    /// The events of every session in time order, the rows by id and who is whose child.
-    fn index(events: &'a [AgentEvent], rows: &'a [assistant::SessionRow], store: &'a dyn Fn(&str) -> Vec<AgentDigestRow>, now: u64, missions: &'a [MissionBrief]) -> Self {
-        let mut by_session = events_by_session(events);
-        let row_map: HashMap<&str, &assistant::SessionRow> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
+    /// The events of every kept session in time order, the rows by id and who is whose child.
+    fn index_filtered(
+        events: &'a [AgentEvent],
+        rows: &'a [assistant::SessionRow],
+        keep: impl Fn(&str) -> bool,
+        store: &'a dyn Fn(&str) -> Vec<AgentDigestRow>,
+        now: u64,
+        missions: &'a [MissionBrief],
+    ) -> Self {
+        let mut by_session = events_by_session_filtered(events, &keep);
+        let row_map: HashMap<&str, &assistant::SessionRow> = rows.iter().filter(|r| keep(&r.id)).map(|r| (r.id.as_str(), r)).collect();
         let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
-        for r in rows {
+        for r in rows.iter().filter(|r| row_map.contains_key(r.id.as_str())) {
             // A sub-agent inside its parent's session (the terminal's `session_rows_with_actors`) is read from its own
             // events, and its parent already lists it among its `actors`: it is not a child session as well.
             if let Some((session, actor)) = assistant::actor_of_row_id(&r.id) {
@@ -589,9 +620,13 @@ impl<'a> Ctx<'a> {
     /// window: it has no sub-agents of itself. Activity of its sub-agents is activity of the session: an orchestrator
     /// that only waits on them is not idle.
     fn session_act(&self, id: &str) -> Act {
+        self.session_act_mode(id, true)
+    }
+
+    fn session_act_mode(&self, id: &str, detailed: bool) -> Act {
         let row = self.rows[id];
         let evs = self.events_of(id);
-        let mut a = act(&own_events(row.parent.is_some(), evs));
+        let mut a = act_mode(&own_events(row.parent.is_some(), evs), detailed);
         // Includes actor activity but excludes replayed lineage and retained
         // metadata. Use the same clock for state, "now" and lastActivityAt.
         a.last_ts = row.last_ts;
@@ -611,7 +646,7 @@ impl<'a> Ctx<'a> {
         let row = self.rows[id];
         let evs = self.events_of(id);
         let is_child = row.parent.is_some();
-        let a = self.session_act(id);
+        let a = self.session_act_mode(id, false);
         let motive = motive(&a, row.project.as_deref(), self.missions, NO_BRIEF);
         let stored = (self.store)(store_key(id));
         let mine: Vec<&AgentDigestRow> = stored.iter().filter(|r| r.pointer.actor_id.is_none()).collect();
@@ -642,7 +677,7 @@ impl<'a> Ctx<'a> {
     /// A child that is its own session (Pi, Antigravity, OpenCode, Claude children carried with a parent link).
     fn child_view(&self, id: &str, depth: usize) -> Value {
         let row = self.rows[id];
-        let a = self.session_act(id);
+        let a = self.session_act_mode(id, false);
         let stored = (self.store)(store_key(id));
         let mine: Vec<&AgentDigestRow> = stored.iter().collect();
         let (st, what) = self.display(row, &a);
@@ -667,7 +702,7 @@ impl<'a> Ctx<'a> {
     fn actors(&self, evs: &[&AgentEvent], stored: &[AgentDigestRow]) -> Vec<Value> {
         let actors = Actors::index(evs);
         actors.ids.iter().map(|&id| {
-            let a = actors.act(id);
+            let a = actors.act_mode(id, false);
             let linked = actors.brief(id);
             let (objective, status) = match &linked { Some(b) => brief_fields(Some(b), NO_LINK), None => (Value::Null, NO_LINK) };
             let mine: Vec<&AgentDigestRow> = stored.iter().filter(|r| r.pointer.actor_id.as_deref().map(normalize_agent_id_ref) == Some(id)).collect();
@@ -912,7 +947,20 @@ pub(super) fn tree(events: &[AgentEvent], store: &dyn Fn(&str) -> Vec<AgentDiges
 pub(super) fn tree_with_waits(events: &[AgentEvent], store: &dyn Fn(&str) -> Vec<AgentDigestRow>, now: u64, q: &Query,
                               waits: &[super::live_wait::Signal]) -> Value {
     let rows = assistant::session_rows(events);
-    let mut ctx = Ctx::index(events, &rows, store, now, q.missions);
+    tree_with_rows_filtered(events, &rows, &|_| true, store, now, q, waits)
+}
+
+/// Same projection as `tree_with_waits`, reusing precomputed `rows` and filtering sessions in place without cloning `AgentEvent`s.
+pub(super) fn tree_with_rows_filtered(
+    events: &[AgentEvent],
+    rows: &[assistant::SessionRow],
+    keep: &dyn Fn(&str) -> bool,
+    store: &dyn Fn(&str) -> Vec<AgentDigestRow>,
+    now: u64,
+    q: &Query,
+    waits: &[super::live_wait::Signal],
+) -> Value {
+    let mut ctx = Ctx::index_filtered(events, rows, keep, store, now, q.missions);
     ctx.waits = waits;
     let child_ids: HashSet<&str> = ctx.children.values().flatten().copied().collect();
     // A child id asks for its orchestrator's subtree; an id nobody observed says so instead of an empty "all clear".
@@ -927,7 +975,7 @@ pub(super) fn tree_with_waits(events: &[AgentEvent], store: &dyn Fn(&str) -> Vec
             session_note = json!("sesión no encontrada en la ventana observada (sin datos, no «sin actividad»)");
         }
     }
-    let mut roots: Vec<&assistant::SessionRow> = rows.iter().filter(|r| !child_ids.contains(r.id.as_str()) && asked.is_none_or(|s| s == r.id)).collect();
+    let mut roots: Vec<&assistant::SessionRow> = rows.iter().filter(|r| ctx.rows.contains_key(r.id.as_str()) && !child_ids.contains(r.id.as_str()) && asked.is_none_or(|s| s == r.id)).collect();
     // A quiet orchestrator may still have the newest active child. Rank
     // families before applying the limit, without changing the parent's state.
     fn priority(ctx: &Ctx<'_>, id: &str, depth: usize) -> (bool, bool, std::cmp::Reverse<u64>) {
@@ -945,8 +993,19 @@ pub(super) fn tree_with_waits(events: &[AgentEvent], store: &dyn Fn(&str) -> Vec
     let mut views: Vec<Value> = roots.iter().take(q.limit).map(|r| ctx.session_view(&r.id, 0)).collect();
     let mut truncated = total > views.len();
     let wrap = |views: &[Value], truncated: bool| json!({"state": "agent_tree", "origin": "local:world", "note": NOTE, "orchestrators": views, "truncated": truncated, "sessionNote": session_note});
-    while views.len() > 1 && wrap(&views, truncated).to_string().len() > q.budget {
+    // Size each orchestrator once in O(K) instead of re-serializing the whole envelope on every pop (O(K^2)).
+    let base_false = wrap(&[], false).to_string().len();
+    let base_true = wrap(&[], true).to_string().len();
+    let mut item_lens: Vec<usize> = views.iter().map(|v| v.to_string().len()).collect();
+    let mut items_total: usize = item_lens.iter().sum();
+    let wrapped_len = |count: usize, total_bytes: usize, trunc: bool| {
+        (if trunc { base_true } else { base_false }) + total_bytes + count.saturating_sub(1)
+    };
+    while views.len() > 1 && wrapped_len(views.len(), items_total, truncated) > q.budget {
         views.pop();
+        if let Some(len) = item_lens.pop() {
+            items_total -= len;
+        }
         truncated = true;
     }
     let full = wrap(&views, truncated);
