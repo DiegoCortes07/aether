@@ -49,6 +49,7 @@ struct Host {
     listings: AtomicU64,
     // Tests that require a particular launched program can make the default listing report it.
     listed_program: Mutex<Option<&'static str>>,
+    spawned_programs: Mutex<std::collections::HashMap<String, String>>,
     input_error: Mutex<Option<TermError>>,
     write_attempts: AtomicU64,
     fail_enter: AtomicBool,
@@ -64,11 +65,12 @@ impl Terminals for Host {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
         self.listings.fetch_add(1, Ordering::SeqCst);
         if let Some(sessions) = self.sessions.lock().unwrap().clone() { return Ok(sessions); }
-        let program = self.listed_program.lock().unwrap().unwrap_or("claude");
+        let program = *self.listed_program.lock().unwrap();
+        let programs = self.spawned_programs.lock().unwrap().clone();
         let idle = self.idle.load(Ordering::SeqCst);
         if idle == 0 { self.active_polls.fetch_add(1, Ordering::SeqCst); }
         Ok(self.spawned.lock().unwrap().iter().map(|(id, cwd)| SessionInfo {
-            id: id.clone(), program: program.into(), title: "t".into(), cwd: cwd.clone(), linked_session_id: Some(format!("radar-{id}")),
+            id: id.clone(), program: program.map(str::to_owned).or_else(|| programs.get(id).cloned()).unwrap_or_else(|| "claude".into()), title: "t".into(), cwd: cwd.clone(), linked_session_id: Some(format!("radar-{id}")),
             started_ms: 2, alive: self.alive.load(Ordering::SeqCst), exit_code: (!self.alive.load(Ordering::SeqCst)).then_some(0),
             idle_ms: Some(idle), agents: vec![],
         }).collect())
@@ -113,6 +115,7 @@ impl Terminals for Host {
         if self.fail_spawn.load(Ordering::SeqCst) { return Err(TermError::new("spawn_failed", "no")); }
         let id = format!("n{}", self.spawned.lock().unwrap().len() + 1);
         self.log.lock().unwrap().push(format!("spawn {program} {cwd}"));
+        self.spawned_programs.lock().unwrap().insert(id.clone(), program.to_owned());
         self.spawned.lock().unwrap().push((id.clone(), cwd.to_owned()));
         Ok(id)
     }
@@ -126,6 +129,7 @@ impl Terminals for Host {
         }
         let id = format!("n{}", self.spawned.lock().unwrap().len() + 1);
         self.launches.lock().unwrap().push(format!("{program} {cwd} {:?}/{:?}/{:?}", o.model, o.effort, o.profile));
+        self.spawned_programs.lock().unwrap().insert(id.clone(), program.to_owned());
         self.spawned.lock().unwrap().push((id.clone(), cwd.to_owned()));
         Ok(id)
     }
@@ -228,7 +232,7 @@ fn rig_with_sink(project_root: bool, observe: impl Fn(&AetherEvent) + Send + Syn
     let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
     let store = Arc::new(EventStore::new(100));
     let assistant = Arc::new(Assistant::new(store.clone(), script.clone() as Arc<dyn Provider>, None, Limits::default()));
-    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), active_polls: AtomicU64::new(0), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), shared_refusal: Mutex::new(None), sessions: Mutex::new(None), listings: AtomicU64::new(0), listed_program: Mutex::new(None), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None), screen: Mutex::new(None) });
+    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), active_polls: AtomicU64::new(0), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), shared_refusal: Mutex::new(None), sessions: Mutex::new(None), listings: AtomicU64::new(0), listed_program: Mutex::new(None), spawned_programs: Mutex::new(Default::default()), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None), screen: Mutex::new(None) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();

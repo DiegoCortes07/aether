@@ -2432,7 +2432,9 @@ impl Aether {
         self.snapshot.refresh();
         let start = std::time::Instant::now();
         loop {
-            if self.snapshot.get().host_observed.is_some() { return true; }
+            let snapshot = self.snapshot.get();
+            // Program discovery is local even when the terminal host is offline.
+            if snapshot.host_observed.is_some() || (snapshot.host_failed && !snapshot.programs.is_empty()) { return true; }
             if start.elapsed() >= timeout { return false; }
             std::thread::sleep(Duration::from_millis(5));
         }

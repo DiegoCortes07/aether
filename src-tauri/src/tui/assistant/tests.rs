@@ -863,14 +863,14 @@ fn the_mirrored_feed_coverage_is_what_aether_reports_in_the_terminal() {
         (StreamKey { source: Source::Claude, session_id: "s2".into(), actor_id: None }, Coverage::Stalled),
     ]));
     let prompt = coverage_prompt(Some(feed.clone()));
-    assert!(prompt.contains(r#""observedStreams":2,"source":"claude","status":"stalled""#), "the worst of the observed claude streams:\n{prompt}");
-    assert!(prompt.contains(r#""observedStreams":0,"source":"codex","status":null"#), "what was not observed stays unknown:\n{prompt}");
+    assert!(prompt.contains(r#""observedStreams":2,"source":"claude","stalledStreams":1,"status":"stalled""#), "the worst of the observed claude streams:\n{prompt}");
+    assert!(prompt.contains(r#""observedStreams":0,"source":"codex","stalledStreams":0,"status":null"#), "what was not observed stays unknown:\n{prompt}");
 }
 
 #[test]
 fn without_a_mirrored_feed_coverage_reads_unknown_never_zero() {
     for prompt in [coverage_prompt(None), coverage_prompt(Some(Arc::default()))] {
-        assert!(prompt.contains(r#""source":"claude","status":null"#), "{prompt}");
+        assert!(prompt.contains(r#""source":"claude","stalledStreams":0,"status":null"#), "{prompt}");
         assert!(!prompt.contains(r#""status":"complete""#), "{prompt}");
     }
 }

@@ -122,7 +122,7 @@ const MISSION_CACHE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct MissionCache {
-    roster: Option<(Instant, (Vec<crate::persistence::MissionBrief>, Vec<crate::persistence::missions::MissionStage>))>,
+    roster: Option<(Instant, u64, (Vec<crate::persistence::MissionBrief>, Vec<crate::persistence::missions::MissionStage>))>,
     comparisons: Option<(Instant, Vec<crate::persistence::missions::MissionComparison>)>,
 }
 
@@ -942,12 +942,13 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     }
 
     pub(in crate::tui) fn mission_roster(&self) -> (Vec<crate::persistence::MissionBrief>, Vec<crate::persistence::missions::MissionStage>) {
+        let revision = self.stage_updates().map_or(0, |updates| updates.revision());
         let mut cache = self.mission_cache.borrow_mut();
-        if let Some((at, ref cached)) = cache.roster {
-            if at.elapsed() < MISSION_CACHE_TTL { return cached.clone(); }
+        if let Some((at, saved_revision, ref cached)) = cache.roster {
+            if revision == saved_revision && at.elapsed() < MISSION_CACHE_TTL { return cached.clone(); }
         }
         let fresh = self.engine.as_ref().and_then(|e| e.live_memory()).map_or_else(Default::default, |m| m.mission_roster());
-        cache.roster = Some((Instant::now(), fresh.clone()));
+        cache.roster = Some((Instant::now(), revision, fresh.clone()));
         fresh
     }
 

@@ -139,11 +139,14 @@ fn merge_and_discard_of_a_folder_mission_are_refused_clearly_and_touch_nothing()
 #[test]
 fn the_settle_notice_says_it_worked_directly_on_the_folder() {
     let b = build(vec![], none());
-    *b.aether.settle.lock().unwrap() = crate::aether::dispatch::watch::Settle { active_ms: 20, idle_ms: 20, max_ms: 60 };
+    *b.aether.settle.lock().unwrap() = crate::aether::dispatch::watch::Settle { active_ms: 20, idle_ms: 20, max_ms: 15_000 };
     let folder = b.project("notas");
     b.seq.replies.lock().unwrap().push_back(call("dispatch_mission", &args(&folder, serde_json::json!({}))));
     b.aether.say("lanza un agente en notas").unwrap();
     b.aether.say("sí").unwrap();
+    // Silence is no longer completion: wait for delivery, then supply an observed exit.
+    assert!(wait_for(|| b.says().iter().any(|s| s.contains("Ya le pasé la tarea"))), "{:?}", b.says());
+    b.host.exited.store(true, Ordering::SeqCst);
     assert!(wait_for(|| b.says().iter().any(|s| s.contains("Trabajó directamente sobre la carpeta"))), "{:?}", b.says());
     let notice = b.says().into_iter().find(|s| s.contains("Trabajó directamente")).unwrap();
     assert!(notice.contains("sin worktree Git ni rama") && notice.contains("nada que integrar ni descartar") && !notice.contains("Rama "), "{notice}");

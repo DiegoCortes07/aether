@@ -48,9 +48,10 @@ pub(crate) struct MissionStage {
 /// Coalesce the latest transition per recovered launch. The roster only
 /// queues metadata; the existing discovery thread owns the disk writes.
 #[derive(Clone, Default)]
-pub(crate) struct StageUpdates(std::sync::Arc<std::sync::Mutex<Vec<MissionStage>>>);
+pub(crate) struct StageUpdates(std::sync::Arc<std::sync::Mutex<Vec<MissionStage>>>, std::sync::Arc<std::sync::atomic::AtomicU64>);
 
 impl StageUpdates {
+    pub(crate) fn revision(&self) -> u64 { self.1.load(std::sync::atomic::Ordering::Acquire) }
     pub(crate) fn observe(&self, saved: &MissionStage, start: u64, phase: Phase, at: u64) {
         if start == 0 || saved.host_started_ms.is_some_and(|known| known != start) || at <= saved.observed_ms { return; }
         let mut pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -71,6 +72,7 @@ impl StageUpdates {
         for stage in batch {
             if memory.mission_stage_save(&stage).is_ok() {
                 self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p != &stage);
+                self.1.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
         }
     }
