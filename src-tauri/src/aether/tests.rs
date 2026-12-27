@@ -2054,6 +2054,12 @@ fn coverage_digest_states_are_scoped_and_never_echo_stream_ids_or_errors() {
     snapshot.lock().unwrap().push((StreamKey{source:Source::Claude,session_id:"other".into(),actor_id:None},Coverage::Limited));
     let mixed=evidence(&r,"agent_status",serde_json::json!({"source":"claude"}));
     assert_eq!(mixed["digestCoverage"]["sources"][0]["status"],"limited");
+    snapshot.lock().unwrap().push((StreamKey{source:Source::Claude,session_id:"slow".into(),actor_id:None},Coverage::Stalled));
+    let mixed=evidence(&r,"agent_status",serde_json::json!({"source":"claude"}));
+    let covered=&mixed["digestCoverage"]["sources"][0];
+    assert_eq!(covered["status"],"stalled");
+    assert_eq!(covered["observedStreams"],3);
+    assert_eq!(covered["stalledStreams"],1);
     let unknown=evidence(&r,"agent_status",serde_json::json!({"source":"claude","sessionId":"unobserved"}));
     assert!(unknown["digestCoverage"]["sources"][0]["status"].is_null());
 }

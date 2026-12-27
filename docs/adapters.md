@@ -87,6 +87,8 @@ Cuando una fuente proporciona el vínculo, la vista muestra el rol, el padre, es
 
 Aether combina observación en vivo, archivos de actividad que cada CLI conserva y, en algunos casos, lecturas de uso. No todas las fuentes se copian ni todas se guardan: los adaptadores aplican límites, filtros y opciones de captura. Los fragmentos recibidos son contenido no confiable, no instrucciones para AETHER. Las rutas e identificadores pueden revelar nombres de proyectos; revisa la salida antes de compartirla. Para leer una transcripción local sin iniciar la aplicación, usa el ejecutable acotado que describe [Historiales locales](history-cli.md), con una raíz que tengas autorización para inspeccionar.
 
+En `source_coverage`, `digestCoverage` describe la lectura de historiales, no la conexión con los agentes. El observador reparte la muestra de hasta 256 flujos entre las fuentes presentes. `status` es el peor caso por fuente; compara `stalledStreams` con `observedStreams` para distinguir un atasco aislado de uno general. Cero flujos en la muestra no descarta sesiones en vivo.
+
 Si la sesión falta o queda «observación perdida»:
 
 1. Comprueba que el programa de origen sigue ejecutándose y que la captura/observador correspondiente está habilitada.

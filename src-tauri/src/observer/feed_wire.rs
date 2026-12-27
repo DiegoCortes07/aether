@@ -6,7 +6,7 @@ use crate::agent_feed::{schedule::{Source, StreamKey}, worker::CoverageSnapshot,
 use serde::{Deserialize, Serialize};
 use std::sync::PoisonError;
 
-/// Most streams one `Status` carries; later ones are dropped (the frame budget never decides this).
+/// Most streams one `Status` carries (the frame budget never decides this).
 pub(crate) const MAX_STREAMS: usize = 256;
 /// Longest session or actor id, in characters, after sanitizing.
 pub(crate) const MAX_ID_CHARS: usize = 128;
@@ -39,12 +39,40 @@ fn status_word(coverage: &Coverage) -> &'static str {
     }
 }
 
+// Scheduler order groups streams by source. Allocate one slot per source per
+// round, redistributing unused slots, then keep each source's original order.
+fn quotas(snapshot: &[(StreamKey, Coverage)]) -> [usize; SOURCES.len()] {
+    if snapshot.len() <= MAX_STREAMS { return [MAX_STREAMS; SOURCES.len()]; }
+    let mut counts = [0; SOURCES.len()];
+    for (key, _) in snapshot {
+        if let Some(i) = SOURCES.iter().position(|(source, _)| *source == key.source) {
+            counts[i] += 1;
+        }
+    }
+    let mut slots = [0; SOURCES.len()];
+    let mut remaining = MAX_STREAMS;
+    while remaining > 0 {
+        let before = remaining;
+        for (slot, count) in slots.iter_mut().zip(counts) {
+            if *slot < count && remaining > 0 {
+                *slot += 1;
+                remaining -= 1;
+            }
+        }
+        if remaining == before { break; }
+    }
+    slots
+}
+
 /// At most `MAX_STREAMS` streams of the five known sources, ids sanitized.
 pub(crate) fn to_wire(snapshot: &[(StreamKey, Coverage)]) -> Vec<FeedStream> {
+    let mut slots = quotas(snapshot);
     snapshot.iter().filter_map(|(key, coverage)| {
-        let (_, name) = SOURCES.iter().find(|(source, _)| *source == key.source)?;
+        let i = SOURCES.iter().position(|(source, _)| *source == key.source)?;
+        if slots[i] == 0 { return None; }
+        slots[i] -= 1;
         Some(FeedStream {
-            source: (*name).to_owned(), session: clean(&key.session_id),
+            source: SOURCES[i].1.to_owned(), session: clean(&key.session_id),
             actor: key.actor_id.as_deref().map(clean), status: status_word(coverage).to_owned(),
         })
     }).take(MAX_STREAMS).collect()
