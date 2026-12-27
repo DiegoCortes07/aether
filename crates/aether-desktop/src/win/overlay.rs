@@ -164,8 +164,14 @@ impl Drop for Font {
     fn drop(&mut self) { unsafe { DeleteObject(self.0); } }
 }
 
-/// The finished bar and where it goes. The bitmap can be wider than the bar.
-fn draw_bar(hud: &Hud, monitor: &Monitor) -> Option<(Canvas, Rect)> {
+/// A console approval must show every character, not a shortened or normalized paraphrase.
+pub(crate) fn review_fits(question: String, monitor: &Monitor) -> bool {
+    if plain(&question, 300) != question { return false; }
+    draw_bar(&Hud::Review(question), monitor).is_some_and(|(_, _, complete)| complete)
+}
+
+/// The finished bar, where it goes and whether all the words fit. The bitmap can be wider than the bar.
+fn draw_bar(hud: &Hud, monitor: &Monitor) -> Option<(Canvas, Rect, bool)> {
     let says = says(hud)?;
     let sizes = Sizes::of(monitor);
     let most = widest(monitor.rect, hud);
@@ -185,7 +191,9 @@ fn draw_bar(hud: &Hud, monitor: &Monitor) -> Option<(Canvas, Rect)> {
         size.cx
     };
     let room = most - sizes.around(measure(says.hint)) - measure(says.lead) - measure(says.tail);
-    let words = format!("{}{}{}", says.lead, cut(&says.body, room, &measure), says.tail);
+    let body = cut(&says.body, room, &measure);
+    let complete = body == says.body && measure(&body) > 0;
+    let words = format!("{}{body}{}", says.lead, says.tail);
     let hint = sizes.words() + measure(&words) + 2 * sizes.gap;
     let width = (hint + measure(says.hint) + sizes.pad).min(most);
     unsafe {
@@ -199,7 +207,7 @@ fn draw_bar(hud: &Hud, monitor: &Monitor) -> Option<(Canvas, Rect)> {
         SelectObject(dc, before);
     }
     finish(canvas.pixels(), most as usize, width, hint - sizes.gap, &sizes, says.tone);
-    Some((canvas, bar(monitor.rect, width, &sizes)))
+    Some((canvas, bar(monitor.rect, width, &sizes), complete))
 }
 
 // ---- The windows ------------------------------------------------------------------------------------------------------------
@@ -266,7 +274,7 @@ impl Panes {
             }
             self.border = Some((*monitor, tone));
         }
-        let (canvas, at) = draw_bar(hud, monitor)?;
+        let (canvas, at, _) = draw_bar(hud, monitor)?;
         self.bar.show(&canvas, at).then_some(())
     }
 }
@@ -417,11 +425,18 @@ mod tests {
     }
 
     #[test]
+    fn a_command_must_fit_in_full_and_without_invisible_changes() {
+        assert!(review_fits("escribir y ejecutar en la consola «dir»".into(), &FULL_HD));
+        assert!(!review_fits("escribir y ejecutar en la consola «echo  dos espacios»".into(), &FULL_HD));
+        assert!(!review_fits("W".repeat(250), &FULL_HD));
+    }
+
+    #[test]
     fn a_long_task_stays_inside_the_monitor_at_any_scale() {
         for (right, scale_percent) in [(1920, 100), (1366, 125), (3840, 200), (800, 200)] {
             let monitor = Monitor { rect: Rect { right, ..FULL_HD.rect }, scale_percent, ..FULL_HD };
             for hud in [Hud::Acting("muy largo ".repeat(40)), Hud::Review("muy largo ".repeat(40)), Hud::Idle] {
-                let (canvas, at) = draw_bar(&hud, &monitor).unwrap();
+                let (canvas, at, _) = draw_bar(&hud, &monitor).unwrap();
                 assert!(at.left >= 0 && at.right <= right && at.width() <= canvas.width && at.height() == canvas.height, "{hud:?} {right}");
             }
         }

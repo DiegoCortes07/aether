@@ -81,6 +81,10 @@ Con «abre una terminal» o «abre el símbolo del sistema», Aether abre **CMD 
 
 La consola arranca en tu carpeta de usuario, sin ejecutar un comando de inicio. Si vuelves a pedir la misma, la trae al frente. Solo reconoce las que abrió durante este control. Si Windows no permite identificar la ventana o si Aether está elevado, avisa y no usa otra en su lugar.
 
+Prueba con «abre CMD, ejecuta ver y dime qué versión aparece». Lee la orden **completa en la barra** y comprueba dónde está el cursor. Confirma con **Ctrl+Alt+Enter** o «sí» escrito; **Esc** cancela. Si no ves la línea o no reconoces el contenido de la consola, no confirmes. Al escribir se añade a lo que ya estuviera en pantalla. No es un entorno aislado: la orden se ejecuta con tus permisos.
+
+Se confirma cada entrada, incluso si es solo texto. Una línea y su Enter final pueden confirmarse juntos; un Enter pedido aparte vuelve a preguntar. No se aceptan varias líneas, pegado, tabulaciones, clics o atajos en esa consola. Si la orden no cabe entera en la barra, no se escribe. La vista previa no se añade al registro de acciones.
+
 **No dejes trabajos largos en esa consola.** Está ligada al control del escritorio: al cerrarlo, también por tiempo agotado, se cierra la consola.
 
 ## Hablarle

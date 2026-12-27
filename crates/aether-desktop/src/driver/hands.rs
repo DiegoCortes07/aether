@@ -308,8 +308,9 @@ impl<'a> Hands<'a> {
         let before = match self.glance(Some(view.monitor)) { Ok(frame) => front(&frame), Err(fault) => return unseeable(fault) };
         // A word that is already waiting may change what is being asked.
         if self.spoken() { return Sent::Break(Break::User); }
-        (self.on_event)(Event::Review(question.clone()));
-        self.desk.hud(&Hud::Review(question));
+        let preview = crate::risk::on_bar(&question, act);
+        (self.on_event)(Event::Review(question));
+        self.desk.hud(&Hud::Review(preview));
         let decision = self.decide();
         // Words are not the approval, but they may take it back.
         let spoke = self.spoken();

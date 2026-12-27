@@ -8,6 +8,9 @@ const MAX_WAIT: u32 = 10_000;
 /// Notches of a `scroll down` that does not say how far.
 const SOME_NOTCHES: u32 = 3;
 
+/// The driver and external agents have exactly the same terminal contract.
+pub(crate) const CONSOLES: &str = r"Terminals: open terminal (CMD), open powershell or open pwsh. Check the prompt. Use type COMMAND\n for one user-reviewed line with Enter; verify output. Never use other terminals or Aether.";
+
 /// Every command, how it is written and what it does. The system prompt and the errors are made from this list alone.
 const FORMS: &[(&str, &str)] = &[
     ("click X Y [right|middle|double|triple]", "press and let go on that point"),
