@@ -26,9 +26,50 @@ fn a_recorded_mission_survives_a_reopen_and_keeps_its_first_row() {
 }
 
 #[test]
+fn stage_checkpoints_survive_reopening_but_not_rebinding_or_forgetting_a_mission() {
+    use crate::aether::mission_card::Phase;
+    let dir = std::env::temp_dir().join(format!("agent-radar-stages-test-{}", uuid::Uuid::new_v4()));
+    let path = dir.join(DB_FILE);
+    let mission = brief("abc123", 100, "Fix the retry");
+    {
+        let memory = Memory::open(&path).unwrap();
+        memory.mission_launch_save(&mission, "original", "codex").unwrap();
+        let (_, stages) = memory.mission_roster();
+        assert_eq!(stages[0].phase, Phase::Launched);
+        assert_eq!(stages[0].host_started_ms, None);
+        memory.mission_stage_save("abc123", 100, "original", 90, Phase::Verifying, 200).unwrap();
+    }
+    let memory = Memory::open(&path).unwrap();
+    memory.mission_launch_save(&brief("abc123", 300, "new task"), "other", "agy").unwrap();
+    for (launch, host, start, at) in [(100, "other", 90, 300), (100, "original", 250, 300),
+        (300, "original", 90, 300), (100, "original", 90, 150)] {
+        memory.mission_stage_save("abc123", launch, host, start, Phase::Working, at).unwrap();
+    }
+    let (briefs, stages) = memory.mission_roster();
+    assert_eq!(briefs, vec![mission]);
+    assert_eq!(stages, vec![missions::MissionStage {
+        id: "abc123".into(), created_ms: 100, hosted: "original".into(), program: "codex".into(),
+        host_started_ms: Some(90), phase: Phase::Verifying, observed_ms: 200,
+    }]);
+    memory.clear().unwrap();
+    assert!(memory.mission_roster().1.is_empty());
+    memory.mission_brief_save(&brief("abc123", 100, "legacy brief")).unwrap();
+    assert!(memory.mission_roster().1.is_empty(), "clearing must remove the checkpoint too");
+    drop(memory);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn only_the_newest_missions_are_kept_newest_first_and_clear_forgets_them() {
     let m = Memory::open_in_memory().unwrap();
-    for i in 0..(MAX_MISSIONS as u64 + 6) { m.mission_brief_save(&brief(&format!("{i:06x}"), 10 + i, "t")).unwrap(); }
+    for i in 0..(MAX_MISSIONS as u64 + 6) {
+        m.mission_launch_save(&brief(&format!("{i:06x}"), 10 + i, "t"), &format!("host-{i}"), "agy").unwrap();
+    }
+    let (_, stages) = m.mission_roster();
+    assert_eq!(stages.len(), MAX_MISSIONS);
+    assert_eq!(stages.last().unwrap().hosted, "host-6");
+    let count: i64 = m.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM aether_mission_stages", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, MAX_MISSIONS as i64);
     let kept = m.mission_briefs();
     assert_eq!(kept.len(), MAX_MISSIONS);
     assert_eq!(kept[0].id, format!("{:06x}", MAX_MISSIONS + 5), "newest first");

@@ -5,6 +5,7 @@
 //! that tie a session to the mission, for as long as the row lasts (the newest `MAX_MISSIONS`), across restarts of
 //! AETHER. The caller passes text that is already redacted and bounded; no handoff path is stored.
 use super::*;
+use crate::aether::mission_card::Phase;
 
 /// Missions kept: the newest ones, more than any view names at once.
 pub(crate) const MAX_MISSIONS: usize = 64;
@@ -29,6 +30,31 @@ pub struct MissionBrief {
     pub objective: String,
     /// Why: the handoff's context. `None` for a task typed straight to the agent, which carries no reason of its own.
     pub why: Option<String>,
+}
+
+/// Last observed stage, solely for the roster. This is not a delivery track,
+/// permission, verification receipt or authority to act on a terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MissionStage {
+    pub id: String,
+    pub created_ms: u64,
+    pub hosted: String,
+    pub program: String,
+    pub host_started_ms: Option<u64>,
+    pub phase: Phase,
+    pub observed_ms: u64,
+}
+
+fn stage_name(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Launched => "launched", Phase::Started => "started", Phase::Working => "working",
+        Phase::Verifying => "verifying", Phase::Ready => "ready",
+    }
+}
+
+fn stage_from(name: &str) -> Option<Phase> {
+    [Phase::Launched, Phase::Started, Phase::Working, Phase::Verifying, Phase::Ready]
+        .into_iter().find(|phase| stage_name(*phase) == name)
 }
 
 /// Explicitly reserved pair of missions comparing the same assignment. `ids[0]` is the stable group key.
@@ -100,17 +126,44 @@ impl Memory {
     /// Records a launched mission. A mission id already recorded keeps its first row; the oldest rows past
     /// `MAX_MISSIONS` go in the same step.
     pub fn mission_brief_save(&self, brief: &MissionBrief) -> Result<(), String> {
+        self.save_mission(brief, None)
+    }
+
+    pub(crate) fn mission_launch_save(&self, brief: &MissionBrief, hosted: &str, program: &str) -> Result<(), String> {
+        self.save_mission(brief, Some((hosted, program)))
+    }
+
+    fn save_mission(&self, brief: &MissionBrief, launch: Option<(&str, &str)>) -> Result<(), String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        tx.execute(
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO aether_mission_briefs (mission_id, created_at, slug, branch, worktree, objective, why) VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![brief.id, brief.created_ms as i64, brief.slug, brief.branch, brief.worktree, brief.objective, brief.why],
         ).map_err(|e| e.to_string())?;
+        if let Some((hosted, program)) = launch.filter(|(id, _)| inserted == 1 && !id.is_empty()) {
+            tx.execute(
+                "INSERT INTO aether_mission_stages (mission_id, created_at, hosted_id, program, phase, observed_at)
+                 VALUES (?1,?2,?3,?4,?5,?2)",
+                params![brief.id, brief.created_ms as i64, hosted, program, stage_name(Phase::Launched)],
+            ).map_err(|e| e.to_string())?;
+        }
         tx.execute(
             "DELETE FROM aether_mission_briefs WHERE mission_id NOT IN (SELECT mission_id FROM aether_mission_briefs ORDER BY created_at DESC, mission_id DESC LIMIT ?1)",
             params![MAX_MISSIONS as i64],
         ).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Only advance the original launch. A late watcher cannot recreate a
+    /// forgotten row, attach a reused terminal, or overwrite a newer sample.
+    pub(crate) fn mission_stage_save(&self, id: &str, created_ms: u64, hosted: &str, host_started_ms: u64,
+        phase: Phase, observed_ms: u64) -> Result<(), String> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE aether_mission_stages SET host_started_at=?4, phase=?5, observed_at=?6
+             WHERE mission_id=?1 AND created_at=?2 AND hosted_id=?3
+             AND (host_started_at IS NULL OR host_started_at=?4) AND observed_at<=?6",
+            params![id, created_ms as i64, hosted, host_started_ms as i64, stage_name(phase), observed_ms as i64],
+        ).map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// Confirmed exchanges for this mission only. Other activity must not crowd them out.
@@ -130,11 +183,47 @@ impl Memory {
         let Ok(mut stmt) = conn.prepare(
             "SELECT mission_id, created_at, slug, branch, worktree, objective, why FROM aether_mission_briefs ORDER BY created_at DESC, mission_id DESC LIMIT ?1",
         ) else { return Vec::new() };
-        stmt.query_map(params![MAX_MISSIONS as i64], |r| Ok(MissionBrief {
-            id: r.get(0)?, created_ms: r.get::<_, i64>(1)?.max(0) as u64, slug: r.get(2)?, branch: r.get(3)?,
-            worktree: r.get(4)?, objective: r.get(5)?, why: r.get(6)?,
-        })).map(|rows| rows.flatten().collect()).unwrap_or_default()
+        stmt.query_map(params![MAX_MISSIONS as i64], read_brief)
+            .map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
+
+    /// One snapshot, including pre-checkpoint briefs, instead of a second
+    /// round trip per UI refresh or a read per agent.
+    pub(crate) fn mission_roster(&self) -> (Vec<MissionBrief>, Vec<MissionStage>) {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT b.mission_id, b.created_at, b.slug, b.branch, b.worktree, b.objective, b.why,
+                    s.hosted_id, s.program, s.host_started_at, s.phase, s.observed_at
+             FROM aether_mission_briefs b LEFT JOIN aether_mission_stages s
+             ON s.mission_id=b.mission_id AND s.created_at=b.created_at
+             ORDER BY b.created_at DESC, b.mission_id DESC LIMIT ?1",
+        ) else { return Default::default() };
+        let Ok(mut rows) = stmt.query(params![MAX_MISSIONS as i64]) else { return Default::default() };
+        let mut briefs = Vec::new();
+        let mut stages = Vec::new();
+        while let Ok(Some(r)) = rows.next() {
+            let Ok(brief) = read_brief(r) else { continue };
+            if let Some(stage) = read_stage(r, &brief) { stages.push(stage); }
+            briefs.push(brief);
+        }
+        (briefs, stages)
+    }
+}
+
+fn read_brief(r: &rusqlite::Row<'_>) -> rusqlite::Result<MissionBrief> {
+    Ok(MissionBrief {
+        id: r.get(0)?, created_ms: r.get::<_, i64>(1)?.max(0) as u64, slug: r.get(2)?, branch: r.get(3)?,
+        worktree: r.get(4)?, objective: r.get(5)?, why: r.get(6)?,
+    })
+}
+
+fn read_stage(r: &rusqlite::Row<'_>, brief: &MissionBrief) -> Option<MissionStage> {
+    let name: String = r.get(10).ok()?;
+    Some(MissionStage {
+        id: brief.id.clone(), created_ms: brief.created_ms, hosted: r.get(7).ok()?, program: r.get(8).ok()?,
+        host_started_ms: r.get::<_, Option<i64>>(9).ok()?.map(|ts| ts.max(0) as u64),
+        phase: stage_from(&name)?, observed_ms: r.get::<_, i64>(11).ok()?.max(0) as u64,
+    })
 }
 
 /// `(mission_id, worktree)` of every recorded mission, newest first: the cheap read for resolving a folder to a mission

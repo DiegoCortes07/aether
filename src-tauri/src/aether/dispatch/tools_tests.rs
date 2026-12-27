@@ -5912,8 +5912,13 @@ fn the_missions_card_follows_its_agent_from_its_launch_to_its_result() {
     let runs = |over: bool| move |now: &Option<Doing>| matches!(now, Some(Doing::Call(call))
         if call.by.is_none() && call.tool == "Bash" && call.on.as_deref() == Some("cargo test") && (call.over, call.failed) == (over, over));
     assert!(doing(&runs(false)), "{:?}", cards.borrow());
+    let stages = r.memory.mission_roster().1;
+    assert_eq!(stages.len(), 1);
+    assert_eq!(stages[0].phase, crate::aether::mission_card::Phase::Verifying);
+    assert_eq!(stages[0].host_started_ms, Some(2));
     session_event(&r, Kind::ToolEnd, |e| (e.tool, e.status, e.call_id) = (Some("Bash".into()), Some(Status::Error), Some("c1".into())));
     assert!(doing(&runs(true)), "{:?}", cards.borrow());
+    assert_eq!(r.memory.mission_roster().1[0].phase, crate::aether::mission_card::Phase::Working);
     // Once its result is told the card says that result, and what it did before does not come back.
     std::thread::sleep(Duration::from_millis(5));
     session_event(&r, Kind::TurnEnd, |_| {});

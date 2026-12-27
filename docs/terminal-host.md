@@ -97,6 +97,8 @@ Una terminal externa puede aparecer en la observación de [adaptadores](adapters
 
 ## Ciclo de vida y recuperación
 
+La ficha local de cada misión conserva también la identidad de su terminal (id, programa e inicio) y la última etapa observada con su hora. El vigilante actualiza la etapa solo al cambiar. El registro no contiene pantalla, tarea ni credenciales adicionales; se borra junto con la ficha al limpiar la memoria o superar el límite de 64 misiones. Es información de presentación, no una autorización para dirigir la terminal, repetir el encargo o integrar una rama.
+
 **Gentle Shell conserva el perfil, el modelo y el esfuerzo elegidos** aunque haya terminales abiertas en otra compilación. Aether comprueba que el host autenticado use el protocolo v2 e informe su compilación. Envía las opciones por esa misma conexión, sin reiniciar el host ni reenviar el inicio si se desconecta. Si el host está ocupado y no acredita compatibilidad, no inicia la sesión ni cierra las existentes.
 
 OpenCode y los modos de permisos siguen exigiendo la compilación actual. Si no se puede compartir el directorio de Cargo, Aether puede reintentar sin compartirlo, con las mismas opciones de Gentle Shell.

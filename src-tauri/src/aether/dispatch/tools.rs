@@ -991,7 +991,9 @@ impl Aether {
         }
         // What it was asked and why outlive this run, so the agent can be explained after AETHER restarts. Bookkeeping:
         // a store that cannot take the row never undoes a launch that already happened.
-        if let Some(memory) = self.assistant.memory() { let _ = memory.mission_brief_save(&brief_of(m, started_ms)); }
+        if let Some(memory) = self.assistant.memory() {
+            let _ = memory.mission_launch_save(&brief_of(m, started_ms), &hosted, &m.program);
+        }
         // The watch starts now, so an observed exit or the cap is always reported, even when the task is
         // held back (a trust prompt in the new folder); silence only counts once the task was actually typed.
         self.spawn_mission_watch(m.clone(), launch, started_ms);
@@ -1043,8 +1045,16 @@ impl Aether {
         let engine = self.me.get().cloned().unwrap_or_default();
         std::thread::spawn(move || {
             let delivery = has_task.then_some(&launch);
+            let host_start = std::cell::Cell::new(None);
             let publish_card = |card: &crate::aether::mission_card::MissionCard, last: &mut crate::aether::mission_card::MissionCard| {
                 if last != card {
+                    // Only transitions, not every poll. Changing conversations
+                    // hides a chat card but does not stop its roster checkpoint.
+                    if last.phase != card.phase {
+                        if let (Some(memory), Some(start)) = (assistant.memory(), host_start.get()) {
+                            let _ = memory.mission_stage_save(&card.id, started_ms, &card.hosted, start, card.phase, now_ms());
+                        }
+                    }
                     let same_chat = engine.upgrade().is_none_or(|a| a.conversation_key() == conversation);
                     if same_chat {
                         if let Some(console) = &console { let _ = console.send(ConsoleMessage::MissionCard { card: card.clone(), launch: false }); }
@@ -1132,7 +1142,9 @@ impl Aether {
                 // A failed probe, a missed entry and a reused/ambiguous ID are all gaps. Only
                 // mission_status's unique launch can supply an exit, a model or a quiet clock.
                 let list = term.list().unwrap_or_default();
-                let mut seen = launch.terminal(&list).cloned();
+                let mut seen = launch.terminal(&list)
+                    .filter(|s| host_start.get().is_none_or(|start| start == s.started_ms)).cloned();
+                if let Some(session) = &seen { host_start.set(Some(session.started_ms)); }
                 // The effective model is said as soon as the session shows it, and again only if that answer changes
                 // (the extension applied the approved model and another one then answered). Once the session's own
                 // events name a model there is nothing better to wait for.
