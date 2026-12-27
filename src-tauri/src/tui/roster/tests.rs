@@ -672,6 +672,24 @@ fn orbit_draws_the_agent_across_both_clickable_rows_without_displacing_the_statu
 }
 
 #[test]
+fn orbit_shows_the_gentle_shell_rose_even_at_rest_regardless_of_provider() {
+    use crate::tui::interface::{self, Interface};
+    interface::set(Interface::Orbit);
+    for (agent, state, status) in [("codex", "idle", "en reposo"), ("claude", "working", "trabajando")] {
+        let lines = tree(&[rose(row("gs", 0, agent, "aether", state, 0))], &HashSet::new());
+        let at = line_id(&lines, "gs");
+        let list = brief(&lines, Some(at), &[], 28, false);
+        let rows: Vec<_> = list.marks.iter().filter(|m| m.line == Some(at)).collect();
+        assert_eq!(rows.len(), 2);
+        assert!(text(rows[0]).starts_with("⢰⣞⠭⢷⡆ gentle-shell"));
+        let second = text(rows[1]);
+        assert!(second.starts_with(&format!("⠲⣌⣿⣡⠖ {status}")));
+        assert!(second.trim_end().ends_with("<1m"));
+        assert!(rows.iter().all(|m| m.spans[0].style.fg == Some(theme::identity("gentle-shell").color)));
+    }
+}
+
+#[test]
 fn orbit_keeps_the_resting_parent_beside_its_name_when_the_child_opens_or_takes_focus() {
     use crate::tui::interface::{self, Interface};
     interface::set(Interface::Orbit);
