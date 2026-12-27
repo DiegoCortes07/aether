@@ -43,7 +43,7 @@ pub(crate) const MAX_LINE: usize = 1 << 20;
 /// calls); the wall clock bounds the rest.
 pub(crate) const CALLS_PER_TURN: u64 = 3;
 /// How often the run looks at the cancel flag and the clock while the model works.
-const POLL: Duration = Duration::from_millis(100);
+const POLL: Duration = Duration::from_millis(25);
 /// How long Codex waits for the bridge to answer `initialize` (its own default is 10 s; the relay starts an executable).
 const STARTUP_TIMEOUT_SECS: u64 = 30;
 

@@ -15,7 +15,7 @@ const REFUSAL_SILENCE_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub(super) struct DispatchWait {
     since: Option<Instant>,
-    in_tool: bool,
+    in_tool: usize,
     pub(super) closed: Option<Brake>,
 }
 
@@ -31,7 +31,7 @@ impl DispatchWait {
     }
 
     pub(super) fn should_stop(&mut self, now: Instant) -> bool {
-        if !self.in_tool && self.closed.is_none() && self.since.is_some_and(|last| now.saturating_duration_since(last) >= REFUSAL_SILENCE_TIMEOUT) {
+        if self.in_tool == 0 && self.closed.is_none() && self.since.is_some_and(|last| now.saturating_duration_since(last) >= REFUSAL_SILENCE_TIMEOUT) {
             self.closed = Some(Brake::RefusalSilence);
         }
         self.closed.is_some()
@@ -45,20 +45,20 @@ impl DispatchWait {
 
     pub(super) fn begin_tool(&mut self, now: Instant) -> bool {
         if self.should_stop(now) { return false; }
-        self.in_tool = true;
+        self.in_tool += 1;
         true
     }
 
     pub(super) fn end_tool(&mut self, now: Instant) -> bool {
-        self.in_tool = false;
+        self.in_tool = self.in_tool.saturating_sub(1);
         self.should_stop(now)
     }
 }
 
 /// How long an acting call waits for the rest of its message: until nothing is heard of it for this long, and never
 /// longer than the cap. Shorter in the tests, which wait for it.
-const MESSAGE_QUIET: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
-const MESSAGE_CAP: Duration = Duration::from_secs(60);
+const MESSAGE_QUIET: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 3 });
+const MESSAGE_CAP: Duration = Duration::from_secs(15);
 /// The same for the calls that still arrive once a question is on screen.
 const SIBLING_QUIET: Duration = Duration::from_secs(2);
 const SIBLING_CAP: Duration = Duration::from_secs(20);
@@ -375,6 +375,20 @@ mod refusal_tests {
                 assert!(!wait.should_stop(later));
             }
         }
+    }
+
+    #[test]
+    fn nested_concurrent_tools_keep_dispatch_wait_open_until_the_last_one_finishes() {
+        let start = Instant::now();
+        let later = start + REFUSAL_SILENCE_TIMEOUT * 2;
+        let mut wait = DispatchWait::default();
+        wait.mission_result(true, start);
+        assert!(wait.begin_tool(start));
+        assert!(wait.begin_tool(start));
+        assert!(!wait.end_tool(later), "one tool is still in flight");
+        assert!(!wait.should_stop(later));
+        assert!(wait.end_tool(later), "last tool ended past refusal silence deadline");
+        assert!(matches!(wait.closed, Some(Brake::RefusalSilence)));
     }
 }
 

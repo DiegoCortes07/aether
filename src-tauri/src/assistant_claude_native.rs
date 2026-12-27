@@ -28,7 +28,7 @@ use std::sync::Mutex;
 /// A stream line longer than this is a protocol error, not something to keep reading.
 pub(crate) const MAX_LINE: usize = 1 << 20;
 /// How often the run looks at the cancel flag and the clock while the model works.
-const POLL: Duration = Duration::from_millis(100);
+const POLL: Duration = Duration::from_millis(25);
 
 /// Every flag but `--mcp-config`, `--model`, `--effort` and `--system-prompt-file`, in order. See `claude --help` (2.1.337) and
 /// the one-shot provider's `ARGS`: the differences are the stream-json input and output, and no `--safe-mode`.
@@ -158,7 +158,9 @@ impl Stream {
         match event["type"].as_str() {
             Some("message_start") => self.message.began(),
             Some("message_stop") => self.message.ended(),
+            Some("message_delta") if event["delta"]["stop_reason"].as_str().is_some_and(|s| !s.is_empty()) => self.message.ended(),
             Some("content_block_start") if block["type"] == "tool_use" && block["name"].as_str().is_some_and(|n| n.starts_with(&Self::prefix())) => self.message.called(),
+            Some("ping") => {}
             _ => self.message.heard(),
         }
     }
@@ -228,8 +230,16 @@ impl Stream {
                 }
             }
         }
-        if calls.is_empty() { return Event::Ignore; }
+        if calls.is_empty() {
+            if message["stop_reason"].as_str().is_some_and(|s| !s.is_empty()) {
+                self.message.ended();
+            }
+            return Event::Ignore;
+        }
         if !calls.iter().all(|b| b["name"].as_str().is_some_and(|name| name.starts_with(&prefix))) { return Event::Fail(tool_use()); }
+        if message["stop_reason"].as_str().is_some_and(|s| !s.is_empty()) {
+            self.message.ended();
+        }
         for b in &calls {
             if let Some(name) = b["name"].as_str() {
                 self.current_tools.push(name.to_owned());
@@ -322,6 +332,25 @@ impl Drop for TempFile {
 /// older one is the leftover of a killed app (it holds a dead turn's token).
 const STALE_CONFIG: Duration = Duration::from_secs(10 * 60);
 
+fn maybe_sweep_stale_configs_async(workspace: PathBuf) {
+    use std::sync::{Mutex as StdMutex, OnceLock};
+    use std::time::Instant;
+    static LAST_SWEEP: OnceLock<StdMutex<Option<Instant>>> = OnceLock::new();
+    let gate = LAST_SWEEP.get_or_init(|| StdMutex::new(None));
+    let should_run = {
+        let mut last = gate.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|t| t.elapsed() >= STALE_CONFIG) {
+            *last = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    };
+    if should_run {
+        let _ = std::thread::Builder::new().name("aether-claude-sweep".into()).spawn(move || sweep_stale_configs(&workspace, STALE_CONFIG));
+    }
+}
+
 /// Removes `aether-mcp-*.json` files in `workspace` last modified more than `older_than` ago. Nothing else is touched and a
 /// file that cannot be removed is left alone.
 fn sweep_stale_configs(workspace: &Path, older_than: Duration) {
@@ -412,7 +441,7 @@ impl ClaudeNativeRunner {
         let content = crate::aether::images::anthropic_blocks(req.prompt, req.images);
         let message = serde_json::json!({"type": "user", "message": {"role": "user", "content": content}});
         std::fs::create_dir_all(&self.workspace).map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para Claude Code"))?;
-        sweep_stale_configs(&self.workspace, STALE_CONFIG);
+        maybe_sweep_stale_configs_async(self.workspace.clone());
         let system = shared_file(&self.workspace, req.system).ok_or_else(|| provider("Radar no pudo preparar las reglas para Claude Code"))?;
         // Dropped after the child (declared first): the config, which holds the turn's token, outlives the process by nothing.
         let config = TempFile::create(&self.workspace.join(format!("aether-mcp-{}.json", uuid::Uuid::new_v4())), req.mcp_config.to_string().as_bytes())

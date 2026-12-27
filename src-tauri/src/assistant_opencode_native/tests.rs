@@ -205,12 +205,12 @@ const dir = process.env.OPENCODE_CONFIG_DIR;
 note({ flags, dir, cwd: process.cwd(), env: ENV, config: JSON.parse(fs.readFileSync(dir + '/opencode.json', 'utf8')),
     providers: fs.existsSync(dir + '/opencode.jsonc') ? JSON.parse(fs.readFileSync(dir + '/opencode.jsonc', 'utf8')) : null,
     opencode: Object.keys(process.env).filter((k) => k.toUpperCase().startsWith('OPENCODE_')).sort() });
-let model = 'other/model', mode = 'build', effort = 'low';
+let model = scenario === 'preconfigured' ? 'opencode-go/some-model' : 'other/model', mode = scenario === 'preconfigured' ? 'radar-native' : 'build', effort = scenario === 'resets' ? 'high' : 'low';
 const out = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
 const update = (sessionId, u) => out({ method: 'session/update', params: { sessionId, update: u } });
 const say = (sid, messageId, text) => update(sid, { sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
 const call = (sid, id, name) => update(sid, { sessionUpdate: 'tool_call', toolCallId: id, name, title: name, kind: 'other', status: 'pending', rawInput: {} });
-const options = () => ({ configOptions: scenario === 'effort'
+const options = () => ({ configOptions: ['effort', 'resets'].includes(scenario)
     ? [{ id: 'model', currentValue: model }, { id: 'mode', currentValue: mode }, { id: 'effort', currentValue: effort, options: [{ value: 'low' }, { value: 'high' }] }]
     : [{ id: 'model', currentValue: model }, { id: 'mode', currentValue: mode }] });
 require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
@@ -229,8 +229,9 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
     else if (method === 'session/set_config_option') {
         if (params.value === 'opencode-go/unknown') return fail(-32602, 'Invalid params: model not found: secret', {});
         if (params.configId === 'model' && scenario !== 'stubborn') model = params.value;
+        if (params.configId === 'model' && scenario === 'resets') effort = 'low';
         if (params.configId === 'mode' && scenario !== 'unruly') mode = params.value;
-        if (params.configId === 'effort' && scenario === 'effort') effort = params.value;
+        if (params.configId === 'effort' && ['effort', 'resets'].includes(scenario)) effort = params.value;
         reply(options());
     }
     else if (method === 'session/delete') reply({});
@@ -464,4 +465,20 @@ fn turn_reports_sibling_calls_to_message_calls_across_batches() {
     turn.update(&finished("c2"), MINUTE).unwrap();
     turn.update(&called("c3", "aether_read_file"), MINUTE).unwrap();
     assert_ne!(msgs.current(), first_serial);
+}
+
+#[test]
+fn already_confirmed_mode_and_model_skip_redundant_set_config_option_rpcs() {
+    let lab = Lab::new("preconfigured");
+    assert_eq!(lab.ask(None).0.unwrap().text, "Respuesta final.");
+    assert_eq!(lab.methods(), ["initialize", "session/new", "session/prompt", "session/delete"]);
+}
+
+#[test]
+fn an_effort_confirmed_for_another_model_is_asked_for_again() {
+    // The session opens at `high`, and choosing the turn's model takes it back to `low`.
+    let lab = Lab::new("resets");
+    let req = NativeRequest { on_step: &|_| {}, system: "SYSTEM RULES", prompt: "Q", mcp_config: relay(), max_turns: 4, idle: MINUTE.into(), model: Some(MODEL), effort: Some("high"), images: &[] };
+    assert_eq!(lab.runner.run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
+    assert!(lab.log().iter().any(|l| l["method"] == "session/set_config_option" && l["params"]["configId"] == "effort" && l["params"]["value"] == "high"));
 }

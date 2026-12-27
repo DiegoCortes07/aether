@@ -22,7 +22,7 @@ pub(crate) struct Pace {
 
 impl Pace {
     /// For a message to an agent that is already running: its input shows text at once, so the watch is short.
-    pub(crate) const MESSAGE: Self = Self { echo: Duration::from_secs(3), settle: Duration::from_millis(300), poll: Duration::from_millis(50) };
+    pub(crate) const MESSAGE: Self = Self { echo: Duration::from_secs(3), settle: Duration::from_millis(300), poll: Duration::from_millis(25) };
 
     /// The pace a run types at: `MESSAGE`. The tests' terminals answer at once or never, and get a watch as short as
     /// that.
@@ -178,15 +178,19 @@ pub(crate) fn beyond_task(before: &[String], rows: &[String], task: &str) -> Vec
 /// every line then counts as new.
 pub(crate) fn screen(term: &dyn Terminals, hosted: &str) -> Vec<String> { term.tail(hosted, SCREEN_LINES).unwrap_or_default() }
 
-/// `text` was just typed into the terminal `hosted`, over the screen `before`: waits until the terminal shows it, at
-/// most `pace.echo`, and then `pace.settle`. True when it showed. The caller presses Enter either way: a screen that
-/// never shows the text (a menu that takes one key) still had the whole watch between its text and its Enter.
-pub(crate) fn settled(term: &dyn Terminals, hosted: &str, before: &[String], text: &str, pace: Pace) -> bool {
+/// `text` was just typed into the terminal `hosted`, over the transcript `before` (and optional rendered screen
+/// `drawn_before`): waits until the terminal shows it in either the transcript tail or the rendered screen, at most
+/// `pace.echo`, and then `pace.settle`. True when it showed. Checking the rendered screen as well avoids waiting out
+/// the full `pace.echo` timeout on TUI inputs that repaint in place.
+pub(crate) fn settled(term: &dyn Terminals, hosted: &str, before: &[String], drawn_before: Option<&[String]>, text: &str, pace: Pace) -> bool {
     let typed = Instant::now();
     let mut shown = false;
+    let mut first_poll = true;
     while !shown && typed.elapsed() < pace.echo {
-        std::thread::sleep(pace.poll);
-        shown = term.tail(hosted, SCREEN_LINES).is_ok_and(|now| echoed(before, &now, text));
+        let wait = if first_poll { first_poll = false; pace.poll.min(Duration::from_millis(15)) } else { pace.poll };
+        std::thread::sleep(wait);
+        shown = term.tail(hosted, SCREEN_LINES).is_ok_and(|now| echoed(before, &now, text))
+            || drawn_before.is_some_and(|old| term.screen(hosted).is_ok_and(|rows| screen_shows(old, &rows, text)));
     }
     std::thread::sleep(pace.settle);
     shown

@@ -105,6 +105,29 @@ fn the_stream_reports_where_a_message_starts_calls_aether_and_ends() {
 }
 
 #[test]
+fn stop_reason_on_message_delta_or_assistant_closes_the_message_and_ping_does_not_keep_it_open() {
+    let event = |event: Value| line(json!({"type": "stream_event", "event": event}));
+    let block = |block: Value| event(json!({"type": "content_block_start", "index": 0, "content_block": block}));
+    let mut s = started();
+    // `message_delta` with a non-empty `stop_reason` closes the message without waiting for `message_stop`.
+    s.feed(&event(json!({"type": "message_start", "message": {"id": "m1"}})));
+    s.feed(&block(json!({"type": "tool_use", "id": "t1", "name": "mcp__aether__echo", "input": {}})));
+    s.feed(&event(json!({"type": "ping"})));
+    s.feed(&event(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}})));
+    let started_wait = Instant::now();
+    s.message.wait_end(|| false);
+    assert!(started_wait.elapsed() < Duration::from_millis(200), "message_delta stop_reason must close wait_end immediately");
+
+    // A complete `assistant` frame with `stop_reason` also closes an open message.
+    s.feed(&event(json!({"type": "message_start", "message": {"id": "m2"}})));
+    s.feed(&block(json!({"type": "tool_use", "id": "t2", "name": "mcp__aether__echo", "input": {}})));
+    s.feed(&line(json!({"type": "assistant", "message": {"id": "m2", "role": "assistant", "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "t2", "name": "mcp__aether__echo", "input": {}}]}})));
+    let started_wait = Instant::now();
+    s.message.wait_end(|| false);
+    assert!(started_wait.elapsed() < Duration::from_millis(200), "assistant stop_reason must close wait_end immediately");
+}
+
+#[test]
 fn the_runner_reports_the_message_on_the_clock_of_its_request() {
     let (runner, dir) = fake("init(); const ev=(event)=>emit({type:'stream_event',event}); ev({type:'message_start'}); ev({type:'content_block_start',index:0,content_block:{type:'tool_use',name:'mcp__aether__echo'}}); ev({type:'message_stop'}); done('listo');");
     let req = request(&config(), 2, Duration::from_secs(20));

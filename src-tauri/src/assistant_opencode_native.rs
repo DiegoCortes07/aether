@@ -164,7 +164,19 @@ fn anchor_files(value: &mut Value, dir: &Path) {
 
 /// The providers the user defined in their global OpenCode config (`dir`), under the key of either config version. Nothing else
 /// of it is taken. `None`: they defined none, or the file does not parse (OpenCode then has no such provider either).
+/// Cached by `(dir, (mtime, len) of opencode.json, (mtime, len) of opencode.jsonc)` so repeated turns avoid re-parsing.
 fn own_providers(dir: &Path) -> Option<Value> {
+    use std::sync::OnceLock;
+    use std::time::SystemTime;
+    type FileStamp = Option<(Option<SystemTime>, u64)>;
+    type Stamp = (PathBuf, FileStamp, FileStamp);
+    static CACHE: OnceLock<Mutex<Option<(Stamp, Option<Value>)>>> = OnceLock::new();
+    let stamp_of = |name: &str| std::fs::metadata(dir.join(name)).ok().map(|m| (m.modified().ok(), m.len()));
+    let stamp: Stamp = (dir.to_path_buf(), stamp_of("opencode.json"), stamp_of("opencode.jsonc"));
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((saved, value)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if *saved == stamp { return value.clone(); }
+    }
     let mut found = serde_json::Map::new();
     for file in ["opencode.json", "opencode.jsonc"] {
         let Some(Value::Object(config)) = std::fs::read_to_string(dir.join(file)).ok().and_then(|text| serde_json::from_str(&plain_json(&text)).ok()) else { continue };
@@ -175,7 +187,9 @@ fn own_providers(dir: &Path) -> Option<Value> {
     }
     let mut providers = Value::Object(found);
     anchor_files(&mut providers, dir);
-    providers.as_object().is_some_and(|p| !p.is_empty()).then_some(providers)
+    let result = providers.as_object().is_some_and(|p| !p.is_empty()).then_some(providers);
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((stamp, result.clone()));
+    result
 }
 
 /// The turn's MCP config as ACP's `mcpServers`: exactly the `aether` relay, anything else is refused.
@@ -197,7 +211,7 @@ struct ConfigDir(PathBuf);
 impl ConfigDir {
     fn create(workspace: &Path, config: &Value, providers: Option<&Value>) -> std::io::Result<Self> {
         std::fs::create_dir_all(workspace)?;
-        sweep_stale(workspace, STALE_CONFIG);
+        maybe_sweep_stale_async(workspace.to_path_buf());
         let dir = workspace.join(format!("{CONFIG_PREFIX}{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir)?;
         let guard = Self(dir);
@@ -211,6 +225,24 @@ impl ConfigDir {
 
 impl Drop for ConfigDir {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+fn maybe_sweep_stale_async(workspace: PathBuf) {
+    use std::sync::OnceLock;
+    static LAST_SWEEP: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    let gate = LAST_SWEEP.get_or_init(|| Mutex::new(None));
+    let should_run = {
+        let mut last = gate.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|t| t.elapsed() >= STALE_CONFIG) {
+            *last = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    };
+    if should_run {
+        let _ = std::thread::Builder::new().name("aether-opencode-sweep".into()).spawn(move || sweep_stale(&workspace, STALE_CONFIG));
+    }
 }
 
 fn sweep_stale(workspace: &Path, older_than: Duration) {
@@ -461,9 +493,11 @@ impl<'a> Acp<'a> {
     }
 
     /// Deletes a session that no later turn will continue. Best effort: the turn is already over.
-    fn forget(&mut self, session: &str) {
+    /// On cancellation (such as an Ask confirmation card), wait briefly so the UI does not stall for 500ms.
+    fn forget(&mut self, session: &str, cancelled: bool) {
         let Ok(id) = self.send("session/delete", json!({"sessionId": session})) else { return };
-        let until = Instant::now() + FORGET_WITHIN;
+        let wait = if cancelled { Duration::from_millis(50) } else { FORGET_WITHIN };
+        let until = Instant::now() + wait;
         while Instant::now() < until {
             match self.child.recv_line(POLL) {
                 Ok(line) if serde_json::from_slice::<Value>(&line).is_ok_and(|v| v["method"].is_null() && v["id"].as_u64() == Some(id)) => return,
@@ -488,6 +522,11 @@ fn supports_effort(options: &Value, effort: &str) -> bool {
         choice["value"].as_str() == Some(effort)
             || choice["options"].as_array().is_some_and(|group| group.iter().any(|item| item["value"].as_str() == Some(effort)))
     })
+}
+
+fn option_confirmed(options: &Value, option: &str, value: &str) -> bool {
+    options.as_array()
+        .is_some_and(|options| options.iter().any(|o| o["id"] == option && o["currentValue"] == value))
 }
 
 pub(crate) struct OpenCodeNativeRunner {
@@ -531,7 +570,9 @@ impl OpenCodeNativeRunner {
         let mut session = None;
         let result = self.converse(&mut acp, req, model, &servers, on_text, chat, &mut session);
         // A failed turn never saves its session, so nothing would resume it.
-        if let Some(session) = session.filter(|_| chat.is_none() || result.is_err()) { acp.forget(&session); }
+        if let Some(session) = session.filter(|_| chat.is_none() || result.is_err()) {
+            acp.forget(&session, cancel.load(Ordering::SeqCst));
+        }
         // The process ends before its config folder goes.
         drop(acp);
         drop(config);
@@ -566,29 +607,35 @@ impl OpenCodeNativeRunner {
                 Ok(params["sessionId"] == id && update["sessionUpdate"] == "agent_message_chunk"
                     && update["content"]["text"].as_str().is_some_and(|text| !text.trim().is_empty()))
             })?;
-            if answer["result"].is_object() { session = Some(id.to_owned()); }
-            else { eprintln!("{}", load_fallback_diagnostic(answer["error"]["code"].as_i64() != Some(-32601))); }
+            if answer["result"].is_object() {
+                session = Some((id.to_owned(), answer));
+            } else {
+                eprintln!("{}", load_fallback_diagnostic(answer["error"]["code"].as_i64() != Some(-32601)));
+            }
         }
-        let session = match session {
-            Some(id) => {
+        let (session, session_answer) = match session {
+            Some((id, answer)) => {
                 if let Some(chat) = chat { chat.observe(&id); }
-                id
+                (id, answer)
             }
             None => {
                 replayed = false;
                 let answer = acp.request("session/new", json!({"cwd": cwd, "mcpServers": servers}), quiet)?;
                 let id = answer["result"]["sessionId"].as_str().filter(|id| id.starts_with("ses_") && NativeSession::valid(id));
-                let id = id.ok_or_else(|| provider("OpenCode no abrió la sesión del turno"))?;
-                if let Some(chat) = chat { chat.observe_created(id); }
-                id.to_owned()
+                let id = id.ok_or_else(|| provider("OpenCode no abrió la sesión del turno"))?.to_owned();
+                if let Some(chat) = chat { chat.observe_created(&id); }
+                (id, answer)
             }
         };
         #[cfg(test)]
         if let Some(start) = probe { eprintln!("chat_live: acp session {}ms", start.elapsed().as_millis()); }
         *opened = Some(session.clone());
-        acp.choose(&session, "mode", AGENT_NAME)?;
-        let options = acp.choose(&session, "model", model)?;
-        if let Some(effort) = req.effort.filter(|effort| supports_effort(&options, effort)) {
+        // Skip redundant `session/set_config_option` round-trips when the session already confirms the exact mode, model or
+        // effort. Each choice may move the others (another model, another effort), so what counts is the last answer.
+        let mut options = session_answer["result"]["configOptions"].clone();
+        if !option_confirmed(&options, "mode", AGENT_NAME) { options = acp.choose(&session, "mode", AGENT_NAME)?; }
+        if !option_confirmed(&options, "model", model) { options = acp.choose(&session, "model", model)?; }
+        if let Some(effort) = req.effort.filter(|effort| supports_effort(&options, effort) && !option_confirmed(&options, "effort", effort)) {
             acp.choose(&session, "effort", effort)?;
         }
         self.await_tools(acp)?;

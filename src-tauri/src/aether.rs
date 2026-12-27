@@ -1396,7 +1396,7 @@ Tools:
 
 /// The tools the model may call in plan mode (aether-tui-terminal-manager S14): the ones that only read. Every other
 /// name, a tool added later included, is refused while plan mode is on.
-const READ_ONLY_TOOLS: [&str; 45] = [
+pub(crate) const READ_ONLY_TOOLS: [&str; 45] = [
     "session_list", "session_read", "source_coverage", "list_dir", "read_file", "search", "terminal_tail", "memory", "audit",
     "project_card", "list_projects", "scan_projects", "agent_status", "last_failure", "agent_tree", "verification_status",
     "conversation_recall", chat_history::TOOL, "memory_status", "memory_projects", "memory_search", "memory_context", "memory_observation", "terminal_agents", mission_question::READ,
@@ -5795,7 +5795,7 @@ impl Aether {
                 // not the agent's startup time. The fixed wall-clock cap also covers unresponsive polling.
                 let left = if question { cap } else { delivery_wait.saturating_sub(readiness) };
                 std::thread::sleep(Duration::from_millis(poll_ms).min(left).min(cap.saturating_sub(started.elapsed())));
-                poll_ms = (poll_ms * 2).min(500);
+                poll_ms = (poll_ms * 2).min(150);
                 let now = std::time::Instant::now();
                 if !question { readiness += now - last_poll; }
                 last_poll = now;
@@ -5835,8 +5835,6 @@ impl Aether {
                     if recovered_owner.as_ref().is_some_and(|previous| previous != &owner) { break; }
                     recovered_owner = Some(owner.clone());
                 }
-                // Quiet means the program said so: no news is not "quiet".
-                if !current.idle_ms.is_some_and(|ms| ms >= 1_500) { continue; }
                 // A process can be quiet for seconds before it draws anything: silence alone is not a screen.
                 if !tail.iter().any(|line| !line.trim().is_empty()) { continue; }
                 if first_task::codex_starting(&current.program, &tail, drawn.as_deref()) { continue; }
@@ -5844,6 +5842,10 @@ impl Aether {
                 // words it differently must not strand the task. What follows the typing settles the rest.
                 let declared = first_task::declares_ready(&current.program, &tail);
                 announced |= declared == Some(true);
+                // Quiet means the program said so: no news is not "quiet". Once a program explicitly declares
+                // itself ready (e.g. Gentle Shell "waiting for input"), a shorter quiet window suffices.
+                let min_idle_ms = if announced { 400 } else { 1_500 };
+                if !current.idle_ms.is_some_and(|ms| ms >= min_idle_ms) { continue; }
                 if declared.is_some() && !announced && readiness < pace.declared { continue; }
                 if cancelled() || started.elapsed() >= cap { break; }
                 // The log first: with no audit row, nothing is typed.

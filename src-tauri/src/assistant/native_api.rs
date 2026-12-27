@@ -419,8 +419,8 @@ pub(crate) fn stream_request(wire: Wire, url: &str, limit: Duration) -> ureq::Re
 
 fn bridge_down() -> AssistantError { AssistantError::new("provider", "No se pudo usar las herramientas de AETHER") }
 
-/// The MCP client side of the bridge: the lock-step lines the CLI would have written to the relay's stdin.
-struct Bridge { client: mcp_bridge::Client, next: u64 }
+/// The MCP client side of the bridge: the lines the CLI would have written to the relay's stdin.
+struct Bridge { client: mcp_bridge::Client, next: u64, list_changed: bool }
 
 impl Bridge {
     /// Connects with the label and token of `config` (`mcp_bridge::mcp_config`) and opens the MCP session.
@@ -429,13 +429,14 @@ impl Bridge {
         let after = |flag: &str| args.iter().position(|a| *a == flag).and_then(|i| args.get(i + 1)).copied();
         let (Some(label), Some(token)) = (after("--pipe"), after("--token")) else { return Err(bridge_down()) };
         let client = mcp_bridge::Client::connect(label, token, wait.min(BRIDGE_CONNECT)).map_err(|_| bridge_down())?;
-        let mut bridge = Self { client, next: 0 };
+        let mut bridge = Self { client, next: 0, list_changed: true };
         bridge.rpc("initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "aether-api-runner", "version": env!("CARGO_PKG_VERSION")}}))?;
         bridge.client.exchange(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string()).map_err(|_| bridge_down())?;
         Ok(bridge)
     }
 
-    /// The `result` of the response to `method`; notifications that come before it are ignored (the next `tools/list` reads the change).
+    /// The `result` of the response to `method`; records `notifications/tools/list_changed` so tool schemas are only
+    /// re-listed when plan mode or the host catalog actually changed.
     fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next += 1;
         let id = self.next;
@@ -443,6 +444,10 @@ impl Bridge {
         let lines = self.client.exchange(&line).map_err(|_| bridge_down())?;
         for text in lines {
             let Ok(message) = serde_json::from_str::<Value>(&text) else { continue };
+            if message.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
+                self.list_changed = true;
+                continue;
+            }
             if message["id"] != json!(id) || message.get("method").is_some() { continue; }
             return if message.get("error").is_some() { Err(bridge_down()) } else { Ok(message["result"].clone()) };
         }
@@ -450,12 +455,21 @@ impl Bridge {
     }
 
     fn tools(&mut self) -> Result<Vec<Value>> {
-        Ok(self.rpc("tools/list", json!({}))?["tools"].as_array().cloned().unwrap_or_default())
+        let tools = self.rpc("tools/list", json!({}))?["tools"].as_array().cloned().unwrap_or_default();
+        self.list_changed = false;
+        Ok(tools)
     }
 
-    /// The text of the tool's result and whether it is an error. A protocol error is the model's to read too.
-    fn call(&mut self, name: &str, args: Value, allow_images: bool) -> Result<ToolResult> {
-        let result = self.rpc("tools/call", json!({"name": name, "arguments": args}))?;
+    /// Checks whether the bridge signaled a tool-list change (via a lightweight `ping` if none was seen yet) and
+    /// re-fetches `tools/list` only when needed.
+    fn refresh_tools(&mut self) -> Result<Option<Vec<Value>>> {
+        if !self.list_changed {
+            let _ = self.rpc("ping", json!({}))?;
+        }
+        if self.list_changed { Ok(Some(self.tools()?)) } else { Ok(None) }
+    }
+
+    fn parse_tool_result(result: &Value, allow_images: bool) -> ToolResult {
         let mut text = Vec::new();
         let mut images = Vec::new();
         if let Some(parts) = result["content"].as_array() {
@@ -473,7 +487,44 @@ impl Bridge {
                 }
             }
         }
-        Ok(ToolResult { text: text.join("\n"), is_error: result["isError"].as_bool().unwrap_or(false), images })
+        ToolResult { text: text.join("\n"), is_error: result["isError"].as_bool().unwrap_or(false), images }
+    }
+
+    /// The text of the tool's result and whether it is an error. A protocol error is the model's to read too.
+    fn call(&mut self, name: &str, args: Value, allow_images: bool) -> Result<ToolResult> {
+        let result = self.rpc("tools/call", json!({"name": name, "arguments": args}))?;
+        Ok(Self::parse_tool_result(&result, allow_images))
+    }
+
+    /// Executes a batch of read-only tool calls in one bridge round-trip (concurrently on the engine side).
+    fn call_batch(&mut self, calls: &[(&str, &Value)], allow_images: bool) -> Result<Vec<ToolResult>> {
+        let mut ids = Vec::with_capacity(calls.len());
+        let mut lines = Vec::with_capacity(calls.len());
+        for &(name, args) in calls {
+            self.next += 1;
+            let id = self.next;
+            ids.push(id);
+            lines.push(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}}).to_string());
+        }
+        let groups = self.client.exchange_batch(&lines).map_err(|_| bridge_down())?;
+        if groups.len() != ids.len() { return Err(bridge_down()); }
+        let mut out = Vec::with_capacity(ids.len());
+        for (id, group) in ids.into_iter().zip(groups) {
+            let mut found = None;
+            for text in group {
+                let Ok(message) = serde_json::from_str::<Value>(&text) else { continue };
+                if message.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
+                    self.list_changed = true;
+                    continue;
+                }
+                if message["id"] != json!(id) || message.get("method").is_some() { continue; }
+                if message.get("error").is_some() { return Err(bridge_down()); }
+                found = Some(Self::parse_tool_result(&message["result"], allow_images));
+                break;
+            }
+            out.push(found.ok_or_else(bridge_down)?);
+        }
+        Ok(out)
     }
 }
 
@@ -528,21 +579,28 @@ impl NativeRunner for ApiNativeRunner {
         let (mut total, mut reported, mut tool_turns) = (Usage::default(), None, 0u32);
         let mut preserved_text = String::new();
         let mut text_only = false;
+        let mut cached_tools: Option<(Vec<Value>, HashSet<String>)> = None;
         loop {
             check()?;
             // Count a batch once, not once per tool or transport retry. A
             // final text-only recovery spends no additional action step.
             if !text_only && tool_turns < req.max_turns { (req.on_step)(tool_turns + 1); }
-            // Listed again for every request: a plan-mode toggle changes what the model may see (S2).
-            let listed = bridge.tools()?;
+            // Re-list only on the first step or after a plan-mode/catalog change (S2), avoiding
+            // serializing and converting the full tool schema catalog on every loop iteration.
+            if cached_tools.is_none() {
+                let listed = bridge.tools()?;
+                cached_tools = Some(self.convert(&listed));
+            } else if let Some(listed) = bridge.refresh_tools()? {
+                cached_tools = Some(self.convert(&listed));
+            }
             idle.renew();
-            let (tools, names) = self.convert(&listed);
+            let (tools, names) = cached_tools.as_ref().expect("tools loaded on first iteration");
             check()?;
             if messages.is_empty() {
-                messages = self.prior_messages(model, history, &names);
+                messages = self.prior_messages(model, history, names);
                 messages.push(json!({"role": "user", "content": self.user_content(model, req.prompt, req.images)}));
             }
-            let mut body = self.body(model, effort, req.system, &tools, &messages);
+            let mut body = self.body(model, effort, req.system, tools, &messages);
             if text_only {
                 body["tool_choice"] = match wire {
                     Wire::Anthropic => json!({"type":"none"}),
@@ -597,16 +655,36 @@ impl NativeRunner for ApiNativeRunner {
             let allow_images = mcp_rpc::supports_screenshot(wire.engine(), model);
             // The whole message is here: a call that asks the user waits for the ones behind it, which queue after its question.
             req.idle.message.complete(reply.calls.iter().filter(|call| call.args.is_some()).count());
-            for ToolCall { id, name, args } in reply.calls {
+            let mut i = 0;
+            while i < reply.calls.len() {
                 // A call that asked the user (S3) or the user's stop sets `cancel`: the calls queued behind it are not made.
                 check()?;
                 idle.renew();
-                let result = match args {
-                    Some(args) => bridge.call(&name, args, allow_images),
+                let is_ro = |c: &ToolCall| c.args.is_some() && crate::aether::READ_ONLY_TOOLS.contains(&c.name.as_str());
+                if is_ro(&reply.calls[i]) {
+                    let mut end = i + 1;
+                    while end < reply.calls.len() && is_ro(&reply.calls[end]) { end += 1; }
+                    if end - i >= 2 {
+                        let batch: Vec<(&str, &Value)> = reply.calls[i..end].iter()
+                            .map(|c| (c.name.as_str(), c.args.as_ref().expect("checked")))
+                            .collect();
+                        let batch_results = bridge.call_batch(&batch, allow_images)?;
+                        idle.renew();
+                        for (call, res) in reply.calls[i..end].iter().zip(batch_results) {
+                            results.push((call.id.clone(), res));
+                        }
+                        i = end;
+                        continue;
+                    }
+                }
+                let call = &reply.calls[i];
+                let result = match &call.args {
+                    Some(args) => bridge.call(&call.name, args.clone(), allow_images),
                     None => Ok(ToolResult { text: BAD_ARGUMENTS.to_owned(), is_error: true, images: Vec::new() }),
                 };
                 idle.renew();
-                results.push((id, result?));
+                results.push((call.id.clone(), result?));
+                i += 1;
             }
             check()?;
             messages.extend(self.results(model, results));

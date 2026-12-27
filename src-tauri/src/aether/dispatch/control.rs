@@ -33,16 +33,17 @@ impl Aether {
     pub(crate) fn profiles(&self) -> Vec<ProfileInfo> {
         let source = self.profile_source.lock().unwrap().clone();
         let live = source();
-        let remembered = self.assistant.memory().map(|m| m.remembered_gentle_profiles()).unwrap_or_default();
+        let mut remembered = self.assistant.memory().map(|m| m.remembered_gentle_profiles()).unwrap_or_default();
         let mut out = live.clone();
-        for p in remembered {
+        for p in &remembered {
             let canonical = crate::terminal::gentle_profiles::canonical_name(&p.name);
             if !out.iter().any(|existing| existing.name == canonical || existing.name == p.name) {
-                out.push(p);
+                out.push(p.clone());
             }
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
-        if !live.is_empty() {
+        remembered.sort_by(|a, b| a.name.cmp(&b.name));
+        if !live.is_empty() && out != remembered {
             if let Some(m) = self.assistant.memory() {
                 let _ = m.remember_gentle_profiles(&out);
             }
@@ -79,8 +80,13 @@ impl Aether {
     /// A profile that is not saved is refused naming the ones that are, before the user is asked anything.
     pub(in crate::aether) fn check_profile(&self, name: Option<&str>) -> Result<(), String> {
         let Some(name) = name else { return Ok(()) };
+        self.check_profile_in(&self.profiles(), Some(name))
+    }
+
+    /// Same check against an already-loaded profile list (avoids re-reading `profiles.json` and SQLite).
+    pub(in crate::aether) fn check_profile_in(&self, saved: &[ProfileInfo], name: Option<&str>) -> Result<(), String> {
+        let Some(name) = name else { return Ok(()) };
         let canonical = crate::terminal::gentle_profiles::canonical_name(name);
-        let saved = self.profiles();
         if saved.iter().any(|p| p.name == canonical || p.name == name) { return Ok(()); }
         Err(if saved.is_empty() { format!("el perfil «{}» no existe: no hay perfiles de Gentle Shell guardados; inicia Gentle Shell sin perfil", clean(name, 60)) }
             else { format!("el perfil «{}» no existe en Gentle Shell; guardados: {}", clean(name, 60), saved.iter().take(12).map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")) })
@@ -300,15 +306,77 @@ impl Aether {
         sorted.sort_by(|a, b| b.alive.cmp(&a.alive).then(b.started_ms.cmp(&a.started_ms)));
         let total_count = sorted.len();
         let capped = total_count > MAX_ROWS;
-        // What a live agent's screen asks the user (S9): a hook-less agent stopped on a permission prompt leaves no event
-        // saying so, only the question on its screen. Every one listed is looked at: a row never calls idle what it did not read.
-        let asking: std::collections::HashMap<String, String> = sorted.iter().filter(|s| s.alive && s.program != crate::terminal::console::PROGRAM_SHELL).take(MAX_ROWS)
-            .filter_map(|s| super::super::screen_prompt::question(&super::super::screen_prompt::lines_now(&*term, s)).map(|q| (s.id.clone(), q)))
+        let visible: Vec<&SessionInfo> = sorted.into_iter().take(MAX_ROWS).collect();
+        // Resolve linked worktrees from pointer files (cached, no git) so parent-repo merge history is queried once per
+        // unique parent repository instead of once per terminal row.
+        let row_missions: Vec<Option<&super::tools::Mission>> = visible.iter()
+            .map(|s| missions.iter().rev().find(|m| m.hosted == s.id))
             .collect();
-        let mut rows: Vec<serde_json::Value> = sorted.into_iter().take(MAX_ROWS).map(|s| {
-            let mission = missions.iter().rev().find(|m| m.hosted == s.id);
+        let row_worktrees: Vec<Option<crate::aether::workspace::WorktreeProject>> = visible.iter().zip(&row_missions)
+            .map(|(s, mission)| {
+                if mission.is_some_and(|m| m.merged.is_some()) { return None; }
+                crate::aether::workspace::worktree_project(std::path::Path::new(&s.cwd))
+            })
+            .collect();
+        let mut unique_parents: Vec<std::path::PathBuf> = Vec::new();
+        for wp in row_worktrees.iter().flatten() {
+            if !unique_parents.contains(&wp.parent) { unique_parents.push(wp.parent.clone()); }
+        }
+        let term_ref = &*term;
+        // Run live-screen question checks, per-parent merge-history reads and per-worktree HEAD probes concurrently so
+        // `terminal_agents` scales with the slowest probe instead of summing up to 12 RPCs + 48 sequential git spawns.
+        let (asking, parent_merges, head_probes) = std::thread::scope(|scope| {
+            let ask_handles: Vec<_> = visible.iter()
+                .filter(|s| s.alive && s.program != crate::terminal::console::PROGRAM_SHELL)
+                .map(|s| scope.spawn(move || {
+                    super::super::screen_prompt::question(&super::super::screen_prompt::lines_now(term_ref, s))
+                        .map(|q| (s.id.clone(), q))
+                }))
+                .collect();
+            let parent_handles: Vec<_> = unique_parents.iter()
+                .map(|parent| scope.spawn(move || (parent.clone(), self.parent_merged_side_tips(parent))))
+                .collect();
+            let probe_handles: Vec<_> = visible.iter().zip(&row_missions).zip(&row_worktrees)
+                .map(|((s, mission), wp)| scope.spawn(move || {
+                    if mission.is_some_and(|m| m.merged.is_some()) { return None; }
+                    let wp = wp.as_ref()?;
+                    let path = std::path::Path::new(&s.cwd);
+                    let wt_tip = self.worktree_branch_tip(path)?;
+                    if mission.is_some_and(|m| m.request.plan.commit_base == wt_tip) { return None; }
+                    Some((wp.parent.clone(), wt_tip))
+                }))
+                .collect();
+            let asking: std::collections::HashMap<String, String> = ask_handles.into_iter()
+                .filter_map(|h| h.join().ok().flatten())
+                .collect();
+            let parent_merges: std::collections::HashMap<std::path::PathBuf, std::collections::HashSet<String>> = parent_handles.into_iter()
+                .filter_map(|h| h.join().ok())
+                .filter_map(|(p, tips)| tips.map(|t| (p, t)))
+                .collect();
+            let head_probes: Vec<Option<(std::path::PathBuf, String)>> = probe_handles.into_iter()
+                .map(|h| h.join().ok().flatten())
+                .collect();
+            (asking, parent_merges, head_probes)
+        });
+        // Only run `git status --porcelain` on worktrees whose tip actually appears as a merged side-branch parent:
+        // active unmerged worktrees skip the expensive working-tree scan completely.
+        let merged_flags: Vec<Option<bool>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = visible.iter().zip(&row_missions).zip(&head_probes).map(|((s, mission), probe)| {
+                let parent_merges = &parent_merges;
+                scope.spawn(move || {
+                    if mission.is_some_and(|m| m.merged.is_some()) { return Some(true); }
+                    let (parent, wt_tip) = probe.as_ref()?;
+                    let tips = parent_merges.get(parent)?;
+                    if !tips.contains(wt_tip) { return Some(false); }
+                    let status_args: Vec<String> = ["status", "--porcelain"].into_iter().map(str::to_owned).collect();
+                    let (st_code, st_out) = self.runner.run("git", &status_args, std::path::Path::new(&s.cwd)).ok()?;
+                    Some(st_code == 0 && st_out.trim().is_empty())
+                })
+            }).collect();
+            handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+        });
+        let mut rows: Vec<serde_json::Value> = visible.into_iter().zip(row_missions).zip(merged_flags).map(|((s, mission), merged)| {
             let active = active_targets.iter().find(|t| t.hosted_id == s.id);
-            let merged = self.worktree_branch_merged(&s.cwd, mission);
             let mut row = serde_json::json!({
                 "target": format!("t-{}", s.id), "id": s.id, "program": s.program, "title": clean(&s.title, 60), "cwd": clean(&s.cwd, 200),
                 "workingDirectory": active.map(|t| clean(&t.cwd, 200)),
@@ -374,41 +442,38 @@ impl Aether {
         ToolOutcome::Result(answer)
     }
 
-    /// Whether a terminal's worktree branch is already merged into its parent repository's HEAD, so AETHER can
-    /// identify stale merged terminals and suggest closing them.
-    ///
-    /// Checks `mission.merged`, or proves the clean worktree's branch tip (`wt_tip`) appears as a merged side-branch
-    /// parent (2nd+ parent) of a merge commit on parent `HEAD`'s `--first-parent` history. This guarantees that a
-    /// freshly branched 0-commit worktree is NEVER falsely flagged even after `main` advances with other merges.
-    fn worktree_branch_merged(&self, cwd: &str, mission: Option<&super::tools::Mission>) -> Option<bool> {
-        if mission.is_some_and(|m| m.merged.is_some()) { return Some(true); }
-        let path = std::path::Path::new(cwd);
-        let wp = crate::aether::workspace::worktree_project(path)?;
-        let rev_args: Vec<String> = ["rev-parse", "--abbrev-ref", "HEAD"].into_iter().map(str::to_owned).collect();
-        let (code, stdout) = self.runner.run("git", &rev_args, path).ok()?;
+    /// Side-branch parent commit OIDs (2nd+ parents) of merge commits on `parent` HEAD's `--first-parent` mainline.
+    /// Read once per unique parent repository so N worktrees do not repeat the same `git rev-list`.
+    fn parent_merged_side_tips(&self, parent: &std::path::Path) -> Option<std::collections::HashSet<String>> {
+        let merge_args: Vec<String> = ["rev-list", "--first-parent", "--merges", "--parents", "-n", "200", "HEAD"]
+            .into_iter().map(str::to_owned).collect();
+        let (m_code, m_out) = self.runner.run("git", &merge_args, parent).ok()?;
+        if m_code != 0 { return None; }
+        Some(m_out.lines().flat_map(|line| line.split_whitespace().skip(2).map(str::to_owned)).collect())
+    }
+
+    /// Reads a linked worktree's branch name and HEAD OID concurrently; returns `None` for detached HEAD or default branches.
+    fn worktree_branch_tip(&self, path: &std::path::Path) -> Option<String> {
+        let (rev_res, head_res) = std::thread::scope(|scope| {
+            let h_branch = scope.spawn(|| {
+                let args: Vec<String> = ["rev-parse", "--abbrev-ref", "HEAD"].into_iter().map(str::to_owned).collect();
+                self.runner.run("git", &args, path).ok()
+            });
+            let h_head = scope.spawn(|| {
+                let args: Vec<String> = ["rev-parse", "HEAD"].into_iter().map(str::to_owned).collect();
+                self.runner.run("git", &args, path).ok()
+            });
+            (h_branch.join().ok().flatten(), h_head.join().ok().flatten())
+        });
+        let (code, stdout) = rev_res?;
         if code != 0 { return None; }
         let branch = stdout.trim();
         if branch.is_empty() || matches!(branch, "HEAD" | "main" | "master") { return None; }
-        // Dirty worktree still has unmerged local edits.
-        let status_args: Vec<String> = ["status", "--porcelain"].into_iter().map(str::to_owned).collect();
-        let (st_code, st_out) = self.runner.run("git", &status_args, path).ok()?;
-        if st_code != 0 || !st_out.trim().is_empty() { return Some(false); }
-        let head_args: Vec<String> = ["rev-parse", "HEAD"].into_iter().map(str::to_owned).collect();
-        let (wt_code, wt_tip) = self.runner.run("git", &head_args, path).ok()?;
+        let (wt_code, wt_tip) = head_res?;
         if wt_code != 0 { return None; }
         let wt_tip = wt_tip.trim();
         if wt_tip.is_empty() { return None; }
-        // If we know the mission's base commit and it has 0 commits beyond base, it was never merged.
-        if mission.is_some_and(|m| m.request.plan.commit_base == wt_tip) { return Some(false); }
-        // Walk merge commits on parent HEAD's first-parent mainline; a side branch merged into main has its tip
-        // recorded as a 2nd+ parent (`parts[2..]`), whereas an unmerged 0-commit branch off an older main commit
-        // only ever sits on the 1st-parent chain.
-        let merge_args: Vec<String> = ["rev-list", "--first-parent", "--merges", "--parents", "-n", "200", "HEAD"]
-            .into_iter().map(str::to_owned).collect();
-        let (m_code, m_out) = self.runner.run("git", &merge_args, &wp.parent).ok()?;
-        if m_code != 0 { return None; }
-        let merged = m_out.lines().any(|line| line.split_whitespace().skip(2).any(|parent| parent == wt_tip));
-        Some(merged)
+        Some(wt_tip.to_owned())
     }
 
     /// The hosted id (without `t-`) of the agent a `target` or `mission` argument names; any terminal of the host counts, alive or not.

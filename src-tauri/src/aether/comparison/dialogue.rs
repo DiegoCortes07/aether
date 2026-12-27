@@ -55,7 +55,8 @@ impl Aether {
         let Ok(programs) = host.programs() else { return Vec::new() };
         let mut choices = Vec::new();
         // The agents with a catalogue, the best for the task first.
-        let available: Vec<String> = router::ranked(task, &self.means(programs)).into_iter().map(|r| r.program)
+        let means = self.means(programs);
+        let available: Vec<String> = router::ranked(task, &means).into_iter().map(|r| r.program)
             .filter(|p| launch::engine_for(p).is_some()).collect();
         let mut suggest = |program: &str, model: &str| {
             let Ok((id, name)) = launch::program_for_model(model) else { return };
@@ -64,7 +65,7 @@ impl Aether {
             if host.preflight_launch(program, &options).is_ok() { choices.push(name.to_owned()); }
         };
         for program in &available {
-            if let Some(name) = self.model_advice(program, task).0 { suggest(program, &name); }
+            if let Some(name) = self.model_advice_with(program, task, &means.profiles, &means.quota).0 { suggest(program, &name); }
         }
         for program in &available {
             for (model, _) in models::choices(program).into_iter().take(5) { suggest(program, model); }

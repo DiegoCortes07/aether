@@ -128,35 +128,49 @@ fn plan_from(
     if !valid_shortid(shortid) { return Err("identificador de misión no válido".into()); }
     let repo = real_path(repo)?;
     if !repo.is_dir() { return Err("esa carpeta no existe".into()); }
-    is_repo_root(runner, &repo)?;
-    let (commit_base, source_branch) = match start {
-        None => {
-            let commit_base = match git(runner, &repo, &["rev-parse", "--verify", "HEAD"]) {
-                Ok((0, out)) if is_commit_id(out.trim()) => out.trim().to_owned(),
-                _ => return Err("ese repositorio no tiene ningún commit todavía".into()),
-            };
-            let source_branch = match git(runner, &repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
-                Ok((0, out)) => out.lines().map(str::trim).rfind(|l| !l.is_empty()).map(str::to_owned),
-                _ => None,
-            };
-            (commit_base, source_branch)
-        }
-        Some((start_branch, target_base)) => {
-            let commit_base = match branch_tip(runner, &repo, start_branch) {
-                Some(tip) if is_commit_id(&tip) => tip,
-                _ => return Err(format!("la rama local «{start_branch}» no existe")),
-            };
-            (commit_base, Some(target_base.to_owned()))
-        }
-    };
+    let branch = format!("aether/{slug}-{shortid}");
+    // Run the independent read-only git checks concurrently so planning takes ~1 subprocess wall time
+    // instead of 4 sequential spawns, while reporting errors in the exact same order.
+    let (root_check, head_check, branch_exists) = std::thread::scope(|scope| {
+        let h_root = scope.spawn(|| is_repo_root(runner, &repo));
+        let h_head = scope.spawn(|| match start {
+            None => std::thread::scope(|inner| {
+                let h_base = inner.spawn(|| git(runner, &repo, &["rev-parse", "--verify", "HEAD"]));
+                let h_sym = inner.spawn(|| git(runner, &repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]));
+                let commit_base = match h_base.join().unwrap_or_else(|_| Err("git falló".into())) {
+                    Ok((0, out)) if is_commit_id(out.trim()) => out.trim().to_owned(),
+                    _ => return Err("ese repositorio no tiene ningún commit todavía".into()),
+                };
+                let source_branch = match h_sym.join().unwrap_or_else(|_| Err("git falló".into())) {
+                    Ok((0, out)) => out.lines().map(str::trim).rfind(|l| !l.is_empty()).map(str::to_owned),
+                    _ => None,
+                };
+                Ok((commit_base, source_branch))
+            }),
+            Some((start_branch, target_base)) => {
+                let commit_base = match branch_tip(runner, &repo, start_branch) {
+                    Some(tip) if is_commit_id(&tip) => tip,
+                    _ => return Err(format!("la rama local «{start_branch}» no existe")),
+                };
+                Ok((commit_base, Some(target_base.to_owned())))
+            }
+        });
+        let h_branch = scope.spawn(|| branch_tip(runner, &repo, &branch).is_some());
+        (
+            h_root.join().unwrap_or_else(|_| Err("esa carpeta no es un repositorio de git".into())),
+            h_head.join().unwrap_or_else(|_| Err("ese repositorio no tiene ningún commit todavía".into())),
+            h_branch.join().unwrap_or(false),
+        )
+    });
+    root_check?;
+    let (commit_base, source_branch) = head_check?;
     let name = repo.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| "carpeta no válida".to_owned())?;
     let parent = repo.parent().ok_or_else(|| "el repositorio no puede estar en la raíz de un disco".to_owned())?;
     let container = parent.join(format!("{name}-worktrees"));
     container_ok(&container)?;
     let path = container.join(slug);
     if exists_at_all(&path) { return Err(format!("ya existe la carpeta de la misión «{slug}»; no la toco")); }
-    let branch = format!("aether/{slug}-{shortid}");
-    if branch_tip(runner, &repo, &branch).is_some() { return Err(format!("ya existe la rama {branch}")); }
+    if branch_exists { return Err(format!("ya existe la rama {branch}")); }
     Ok(Plan { repo, path, branch, slug: slug.to_owned(), commit_base, source_branch })
 }
 
@@ -179,8 +193,12 @@ pub fn create(runner: &dyn Runner, plan: &Plan) -> Result<(), String> {
         Ok((_, out)) => return Err(format!("git worktree add falló: {}", first_line(&out))),
         Err(e) => return Err(e),
     }
-    let head_ok = matches!(git(runner, &plan.path, &["rev-parse", "HEAD"]), Ok((0, out)) if out.trim() == plan.commit_base);
-    if is_repo_root(runner, &plan.path).is_err() || !head_ok {
+    let (head_ok, root_ok) = std::thread::scope(|scope| {
+        let h_head = scope.spawn(|| matches!(git(runner, &plan.path, &["rev-parse", "HEAD"]), Ok((0, out)) if out.trim() == plan.commit_base));
+        let h_root = scope.spawn(|| is_repo_root(runner, &plan.path).is_ok());
+        (h_head.join().unwrap_or(false), h_root.join().unwrap_or(false))
+    });
+    if !root_ok || !head_ok {
         let _ = remove(runner, plan);
         return Err("el worktree creado no quedó como se esperaba; se deshizo".into());
     }
@@ -190,10 +208,7 @@ pub fn create(runner: &dyn Runner, plan: &Plan) -> Result<(), String> {
 /// Revalidate the exact created destination before granting its one-shot spawn scope.
 /// A nearby directory or a forged .git pointer is not a registered mission worktree.
 pub(crate) fn spawn_scope(runner: &dyn Runner, plan: &Plan) -> Result<String, String> {
-    let container = registered(runner, plan)?;
-    let denied = || "el worktree de la misión ya no coincide con el destino aprobado".to_owned();
-    let (code, head) = git(runner, &plan.path, &["rev-parse", "HEAD"])?;
-    if code != 0 || head.trim() != plan.commit_base { return Err(denied()); }
+    let container = verify_registered(runner, plan, Some(&plan.commit_base))?;
     Ok(container.to_string_lossy().into_owned())
 }
 
@@ -201,6 +216,10 @@ pub(crate) fn spawn_scope(runner: &dyn Runner, plan: &Plan) -> Result<String, St
 /// real folder (no link), registered in the repository's `git worktree list`, sharing its git directory and on the
 /// mission's own branch. Returns the container folder. Whatever the worktree's commit is now (`spawn_scope` adds that).
 pub(crate) fn registered(runner: &dyn Runner, plan: &Plan) -> Result<PathBuf, String> {
+    verify_registered(runner, plan, None)
+}
+
+fn verify_registered(runner: &dyn Runner, plan: &Plan, expected_head: Option<&str>) -> Result<PathBuf, String> {
     let denied = || "el worktree de la misión ya no coincide con el destino aprobado".to_owned();
     valid_slug(&plan.slug)?;
     let repo = real_path(&plan.repo)?;
@@ -208,22 +227,47 @@ pub(crate) fn registered(runner: &dyn Runner, plan: &Plan) -> Result<PathBuf, St
     let container = repo.parent().ok_or_else(denied)?.join(format!("{name}-worktrees"));
     if plan.path != container.join(&plan.slug) || !unchanged_path(&plan.path) { return Err(denied()); }
     container_ok(&container)?;
-    is_repo_root(runner, &repo)?;
-    is_repo_root(runner, &plan.path)?;
-    let (code, entries) = git(runner, &repo, &["worktree", "list", "--porcelain", "-z"])?;
     let destination = real_path(&plan.path)?;
+    // Run every independent read-only verification command in parallel so revalidation takes one
+    // subprocess wall time instead of 6-7 sequential git spawns.
+    let common_args = &["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let (repo_root, wt_root, list_out, repo_common, wt_common, branch_out, head_out) = std::thread::scope(|scope| {
+        let h_repo_root = scope.spawn(|| is_repo_root(runner, &repo));
+        let h_wt_root = scope.spawn(|| is_repo_root(runner, &plan.path));
+        let h_list = scope.spawn(|| git(runner, &repo, &["worktree", "list", "--porcelain", "-z"]));
+        let h_repo_common = scope.spawn(|| git(runner, &repo, common_args));
+        let h_wt_common = scope.spawn(|| git(runner, &plan.path, common_args));
+        let h_branch = scope.spawn(|| git(runner, &plan.path, &["symbolic-ref", "--short", "HEAD"]));
+        let h_head = expected_head.map(|_| scope.spawn(|| git(runner, &plan.path, &["rev-parse", "HEAD"])));
+        (
+            h_repo_root.join().unwrap_or_else(|_| Err(denied())),
+            h_wt_root.join().unwrap_or_else(|_| Err(denied())),
+            h_list.join().unwrap_or_else(|_| Err(denied())),
+            h_repo_common.join().unwrap_or_else(|_| Err(denied())),
+            h_wt_common.join().unwrap_or_else(|_| Err(denied())),
+            h_branch.join().unwrap_or_else(|_| Err(denied())),
+            h_head.map(|h| h.join().unwrap_or_else(|_| Err(denied()))),
+        )
+    });
+    repo_root?;
+    wt_root?;
+    let (code, entries) = list_out?;
     if code != 0 || !entries.split('\0').filter_map(|s| s.strip_prefix("worktree "))
         .any(|p| real_path(Path::new(p)).is_ok_and(|p| p == destination)) {
         return Err(denied());
     }
-    let common = |dir: &Path| -> Result<PathBuf, String> {
-        let (code, out) = git(runner, dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let parse_common = |res: Result<(i32, String), String>| -> Result<PathBuf, String> {
+        let (code, out) = res?;
         if code != 0 { return Err(denied()); }
         real_path(Path::new(out.trim()))
     };
-    if common(&repo)? != common(&plan.path)? { return Err(denied()); }
-    let (code, branch) = git(runner, &plan.path, &["symbolic-ref", "--short", "HEAD"])?;
+    if parse_common(repo_common)? != parse_common(wt_common)? { return Err(denied()); }
+    let (code, branch) = branch_out?;
     if code != 0 || branch.trim() != plan.branch { return Err(denied()); }
+    if let (Some(expected), Some(head_res)) = (expected_head, head_out) {
+        let (code, head) = head_res?;
+        if code != 0 || head.trim() != expected { return Err(denied()); }
+    }
     Ok(container)
 }
 
