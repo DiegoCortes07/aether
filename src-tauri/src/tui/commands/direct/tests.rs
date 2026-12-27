@@ -138,7 +138,8 @@ fn integrations_panel_commands_are_read_only_or_confirmed_and_bind_the_exact_roo
 fn merge_and_discard_name_one_mission_and_call_their_typed_only_tools() {
     assert_eq!(ok("merge m1"), Direct::Merge { mission: "m1".into() });
     assert_eq!(ok("discard fix-login"), Direct::Discard { mission: "fix-login".into() });
-    for (line, name) in [("merge", "merge"), ("merge a b", "merge"), ("discard", "discard"), ("discard a b", "discard")] {
+    assert_eq!(ok("discard m1, m2"), Direct::Discard { mission: "m1,m2".into() });
+    for (line, name) in [("merge", "merge"), ("merge a b", "merge"), ("discard", "discard"), ("discard a b", "discard"), ("discard a,,b", "discard")] {
         assert_eq!(usage(line), usage_note(name), "{line:?}");
     }
     let call = |d: Direct| d.call(Some("C:/radar")).map(|c| (c.tool, c.args));

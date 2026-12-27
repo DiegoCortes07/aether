@@ -230,12 +230,35 @@ impl Aether {
         self.ask_op(Op::MergeMission(Box::new(op)), vec![])
     }
 
+    /// This entry is reachable only from run_direct, never from a model's batch_actions.
+    pub(super) fn discard_many(&self, names: &str) -> ToolOutcome {
+        if names.contains(':') { return self.refuse(DISCARD, "resuelve cada fase nocturna por separado"); }
+        let calls: Vec<_> = names.split(',').map(|name| Call {
+            tool: DISCARD.into(), args: serde_json::json!({"mission": name.trim()}),
+        }).collect();
+        let mut seen = std::collections::HashSet::new();
+        self.collect_actions(&calls, |call| {
+            let mission = match self.mission_named(&call.text("mission")) {
+                Ok(m) => m,
+                Err(why) => return self.refuse(DISCARD, &why),
+            };
+            if !seen.insert(mission.request.id.clone()) {
+                return self.refuse(DISCARD, "no repitas la misma misión por id o nombre");
+            }
+            self.prepare_discard(mission)
+        })
+    }
+
     /// `/discard <misión>`: refused while a terminal runs in its worktree; the question says what would be lost, and
     /// losing work (gitignored files that no build makes again included) needs the exact phrase instead of a plain «sí».
     /// Nothing is deleted before the answer.
     pub(super) fn discard_mission(&self, call: &Call) -> ToolOutcome {
         self.state("investigando");
         let m = match self.mission_named(&call.text("mission")) { Ok(m) => m, Err(why) => return self.refuse(DISCARD, &why) };
+        self.prepare_discard(m)
+    }
+
+    fn prepare_discard(&self, m: Mission) -> ToolOutcome {
         if m.discarded {
             return self.refuse(DISCARD, &format!("la misión «{}» ya se descartó", m.request.plan.slug));
         }

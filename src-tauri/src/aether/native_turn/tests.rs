@@ -2077,6 +2077,28 @@ fn a_stop_that_lands_after_the_question_leaves_no_pending_op_no_backlog_no_card_
 }
 
 #[test]
+fn native_batch_asks_once_and_keeps_each_operations_transport() {
+    let r = rig(true);
+    add_root(&r);
+    let actions = json!({"actions": [
+        {"tool":"create_project", "args":new_project(&r, "uno")},
+        {"tool":"create_project", "args":new_project(&r, "dos")}
+    ]});
+    let fake = Fake::new(move |mcp, cancel, _| {
+        assert!(!mcp.call("batch_actions", actions.clone()).1);
+        Err(wait_for_cancel(cancel))
+    });
+    r.aether.native_turn(&input("crea los dos proyectos juntos", ""), &fake).unwrap();
+    assert_eq!(cards(&r), 1);
+    r.aether.say("sí").unwrap();
+    let rows: Vec<_> = r.memory.audit_list_with_transport(100).into_iter()
+        .filter(|(e, _)| e.action_kind == "aether_create_project").collect();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|(_, t)| t == "mcp"), "{rows:?}");
+    assert!(r.aether.question_expires().is_none());
+}
+
+#[test]
 fn a_call_queued_behind_the_question_is_audited_as_mcp_when_it_is_confirmed() {
     let r = rig(true);
     add_root(&r);

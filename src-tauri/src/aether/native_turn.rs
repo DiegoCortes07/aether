@@ -255,6 +255,9 @@ pub(super) struct NativeInput<'a> {
 
 /// The call that made the engine ask the user: the turn ends on its question (the envelope loop's `ToolOutcome::Ask` arm).
 struct Asked {
+    /// Collective request with more calls in the same provider message.
+    /// Hold the first call too; no partial approval is shown while it drains.
+    deferred: bool,
     question: String,
     call: Call,
     /// What the model called after it, in order: `Backlog::after_ask` keeps the acting ones behind the question.
@@ -673,6 +676,15 @@ impl TurnTools {
             let stopped = || self.aether.stop.load(Ordering::SeqCst) || self.cancel.load(Ordering::SeqCst);
             self.idle.message.wait_end(stopped);
             if stopped() { return (STOPPED_RESULT.to_owned(), true); }
+            let at = Instant::now();
+            if self.delegation_only.is_none() && matches!(self.gate, backlog::OwnedToolGate::Normal)
+                && self.idle.message.more_to_come(at) && super::batch::automatic(name) && super::batch::joint(&self.user) {
+                let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+                self.end_after(asked.get_or_insert(Asked {
+                    deferred: true, question: String::new(), call, later: Vec::new(), declared: Vec::new(), at,
+                }));
+                return (ASKED_RESULT.to_owned(), false);
+            }
         }
         // Rows the tool writes read `mcp`; the scope ends with this call, on this (bridge) thread only.
         // Do not hold `self.sources` across tool execution so parallel read-only calls never serialize on it.
@@ -723,7 +735,7 @@ impl TurnTools {
                 // `dispatch_call` already stored the `Pending` and showed the card. The turn is told to stop before the
                 // model can read the result; the answer (a yes, or the phrase typed on the keyboard) is the user's.
                 let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
-                self.end_after(asked.get_or_insert(Asked { question, call, later: Vec::new(), declared: Vec::new(), at: Instant::now() }));
+                self.end_after(asked.get_or_insert(Asked { deferred: false, question, call, later: Vec::new(), declared: Vec::new(), at: Instant::now() }));
                 (ASKED_RESULT.to_owned(), false)
             }
         }
@@ -972,10 +984,29 @@ impl Aether {
             self.close_backlog();
         }
         let asked = asked.filter(|_| !stopped_by_user);
-        if let Some(asked) = asked {
+        if let Some(mut asked) = asked {
             self.clear_offered_options();
             self.record_unanswered(input, started.elapsed());
             if input.delegation_only.is_some() { return NativeOutcome::Done(Ok(asked.question)); }
+            if asked.deferred {
+                if !asked.later.is_empty() {
+                    let mut group = vec![asked.call.clone()];
+                    group.append(&mut asked.later);
+                    let Some(batch) = super::batch::siblings(&group) else {
+                        // Never fall back to an immediate first action and lose the rest.
+                        let names = group.iter().map(|c| super::clean(&c.tool, 40)).collect::<Vec<_>>().join(", ");
+                        return NativeOutcome::Done(Ok(finish(&format!("Estas acciones necesitan decisiones separadas. No ejecuté: {names}."))));
+                    };
+                    asked.call = batch;
+                }
+                let _transport = crate::persistence::transport_scope("mcp");
+                let outcome = self.dispatch_call_with_origin(&asked.call, input.user, input.profile, None, host.budget, None, original);
+                self.track_launch(&asked.call, &outcome, super::unlaunched::Origin::Turn);
+                match outcome {
+                    ToolOutcome::Ask(question) => asked.question = question,
+                    ToolOutcome::Result(text) => return NativeOutcome::Done(Ok(finish(&text))),
+                }
+            }
             // What the model called after the question, and what the turn left, wait behind it instead of being dropped.
             let mut committed = committed;
             if let Some(left) = self.unlaunched_before(&asked.call) {

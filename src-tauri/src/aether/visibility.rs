@@ -52,6 +52,10 @@ impl Aether {
     pub(in crate::aether) fn hide_agent(&self, call: &Call) -> ToolOutcome {
         const TOOL: &str = "hide_agent";
         let (agent, session, memory) = match self.visible_target(TOOL, call) { Ok(t) => t, Err(refused) => return refused };
+        if super::batch::collecting() {
+            let what = format!("Ocultar {} ({session}) sin borrar sus datos", agent.label);
+            return super::batch::visibility(true, vec![session], what);
+        }
         if memory.is_agent_hidden(&session) { return self.said(TOOL, "Ese agente ya estaba oculto; unhide_agent lo vuelve a mostrar"); }
         if let Err(why) = self.audited(&memory, "aether_hide_agent", &session, || memory.hide_agent(&session, crate::collector::now_ms())) {
             return self.refuse(TOOL, &why);
@@ -66,6 +70,10 @@ impl Aether {
         let raw = Self::wanted(call);
         let list = self.assistant.terminals().and_then(|t| t.list().ok()).unwrap_or_default();
         let sessions = match self.flagged_sessions(&raw, &memory, &list) { Ok(s) => s, Err(why) => return self.refuse(TOOL, &why) };
+        if super::batch::collecting() {
+            let what = format!("Volver a mostrar {} sin recuperar datos eliminados", sessions.join(", "));
+            return super::batch::visibility(false, sessions, what);
+        }
         let was_deleted = memory.hidden_agents().iter().any(|h| h.deleted && sessions.contains(&h.session_id));
         let mut shown = false;
         for session in &sessions {
@@ -289,6 +297,24 @@ impl Aether {
     /// Runs `action` with its audit row written first and closed after; with no audit log nothing runs.
     fn audited<T>(&self, memory: &crate::persistence::Memory, kind: &str, target: &str, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         audited(memory, kind, target, action)
+    }
+
+    /// Apply the exact stored IDs on the card, not a fresh expansion of a terminal alias.
+    pub(super) fn apply_visibility(&self, hide: bool, sessions: &[String]) -> Result<String, String> {
+        let memory = self.assistant.memory().ok_or(NO_STORE)?;
+        let mut results = Vec::new();
+        for session in sessions {
+            if hide {
+                if !memory.is_agent_hidden(session) {
+                    self.audited(&memory, "aether_hide_agent", session, || memory.hide_agent(session, crate::collector::now_ms()))?;
+                }
+                results.push(format!("Oculto: {session}"));
+            } else {
+                let shown = self.audited(&memory, "aether_unhide_agent", session, || memory.unhide_agent(session))?;
+                results.push(if shown { format!("Visible: {session}") } else { format!("Ya no estaba oculto: {session}") });
+            }
+        }
+        Ok(results.join("; "))
     }
 
     /// A plain result line for the model, with the tool event the chat shows.

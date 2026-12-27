@@ -2017,6 +2017,10 @@ impl Assistant {
         }
     }
 
+    /// Test-only view of the registry to verify cancelled batches release every token.
+    #[cfg(test)]
+    pub(crate) fn pending_count(&self) -> usize { self.actions.pending_count() }
+
     /// The user clicked "Rechazar".
     pub fn reject_action(&self, token: &str) {
         let memory = self.memory.lock().unwrap().clone();

@@ -72,6 +72,12 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
     let mission = "Mission: its exact id or its unique short name (slug)";
     let hours_since = "Only what happened in the last N hours (0 to 720)";
     let (purpose, required, fields): (&'static str, &'static [&'static str], Vec<(&str, Value)>) = match name {
+        "batch_actions" => ("Prepare independent actions for one explicit approval.", &["actions"], vec![
+            ("actions", list(object(&["tool", "args"], &[
+                ("tool", one_of(super::batch::TOOLS, "Action to prepare; use its ordinary argument schema")),
+                ("args", json!({"type":"object","description":"The full arguments for this action, including its exact target."})),
+            ], "One independent action from the user's request"), "2 to 16 distinct actions, in requested order")),
+        ]),
         // Sessions and evidence.
         "session_list" => ("Lists the recorded agent sessions of one source, newest first.", &[], vec![
             ("source", one_of(SOURCES, "Where the sessions are stored; pi (Gentle Shell) by default")),
@@ -262,7 +268,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("task", text("One short line that names the work, from the user's request; ask for it when it is missing. Not with instruction")),
             ("handoff", object(&["objective"], &[
                 ("objective", text("What is wanted and why, never how")),
-                ("context", text("What helps: the project, where things live, decisions already made")),
+                ("context", text("What helps: checked facts, where things live, decisions already made; separate them from guesses and unexamined points, never unverified diagnoses or line numbers")),
                 ("constraints", text("Only the limits the user gave")),
                 ("format", text("Only the output format the user asked for")),
                 ("plan", text("Only the steps the user spelled out")),
@@ -291,9 +297,13 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         ]),
         "worktrees_integrate_plan" => ("Plans an integration without changing anything.", &["folder"], integration()),
         "worktrees_integrate_apply" => ("Integrates the ready branches after the user confirms.", &["folder"], integration()),
-        "integrate_agent_projects" => ("One confirmed, ordered plan to verify and merge agent work into local main branches. Use folders for the current or named projects; use all_projects only for an explicit request covering every project. If current scope is ambiguous, ask instead of widening it.", &[], vec![
+        "integrate_agent_projects" => ("ONE approval across repos, full verification per local main. For the user's listed worktrees use projects with their exact branches from worktrees_status. For all agent branches in named repos use folders. Never widen ambiguous scope to all_projects.", &[], vec![
             ("all_projects", flag("True only when the user explicitly asked to integrate every project; never use for an unclear current-project request.")),
             ("folders", list(text("Absolute local Git project path."), "The current or explicitly named projects in order. Omit only for an explicit all-projects request.")),
+            ("projects", list(object(&["folder", "branches"], &[
+                ("folder", text("Absolute local Git project path.")),
+                ("branches", list(text("Exact local branch name"), "Nonempty exact list of pending linked-worktree branches to integrate in this repository; may include non-agent branches.")),
+            ], "One explicitly selected repository and its exact branches."), "Explicit per-repository branch scope. Do not combine with folders or all_projects.")),
         ]),
         "agent_integration_status" => ("Current progress or last verified Git integration result in this chat.", &[], vec![]),
         "resolve_worktree_conflicts" => ("Launches an agent to resolve a branch's conflicts.", &["folder", "branch"], [vec![

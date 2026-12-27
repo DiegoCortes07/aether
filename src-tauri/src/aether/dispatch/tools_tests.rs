@@ -2583,9 +2583,10 @@ fn delegation_preserves_approved_visuals_when_the_last_turn_only_refines_the_pro
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "Rediseñar el chat", "slug": "redesign"}))]);
     let reply = r.aether.say(current).unwrap().reply;
     let assert_design = |document: &str| {
-        let context = document.split_once("## context\n").unwrap().1.split_once("## constraints\n").unwrap().0;
-        assert!(context.contains(design) && context.contains(proposal) && context.contains(correction), "{document}");
-        assert!(context.find(proposal).unwrap() < context.find(correction).unwrap());
+        let conversation = document.split_once("## conversation\n").unwrap().1;
+        assert!(conversation.contains(design) && conversation.contains(proposal) && conversation.contains(correction), "{document}");
+        assert!(conversation.find(proposal).unwrap() < conversation.find(correction).unwrap());
+        assert!(conversation.contains("prevalecen las correcciones posteriores"));
         assert!(document.split_once("## user_request").unwrap().1.contains(current));
         assert!(!document.contains("TAREA-ANTERIOR") && !document.contains("OTRO-CHAT"));
     };
@@ -2639,12 +2640,13 @@ fn universal_history_delegation_keeps_both_complete_proposals_and_later_correcti
             AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| p.text.as_str()),
             _ => None,
         }).expect("the approval must show the generated handoff, not the model summary");
-        let context = document.split_once("## context\n").unwrap().1.split_once("## constraints\n").unwrap().0;
-        let objective = document.split_once("## objective\n").unwrap().1.split_once("## context\n").unwrap().0;
-        assert!(!objective.contains("en azul"), "a stale model paraphrase must not become the objective");
-        assert!(context.contains(&first) && context.contains(&second));
-        assert!(context.find(&second).unwrap() < context.find(correction).unwrap());
-        assert!(context.contains("prevalecen las correcciones posteriores"));
+        let conversation = document.split_once("## conversation\n").unwrap().1;
+        let objective = document.split_once("## objective\n").unwrap().1.split_once("\n\n## ").unwrap().0;
+        assert!(objective.contains("en azul") && document.contains("prevalecen los mensajes originales"),
+            "the model's brief stays while the conversation takes precedence over a stale summary");
+        assert!(conversation.contains(&first) && conversation.contains(&second));
+        assert!(conversation.find(&second).unwrap() < conversation.find(correction).unwrap());
+        assert!(conversation.contains("prevalecen las correcciones posteriores"));
         assert!(document.contains(request) && !document.contains("OTRA-CONVERSACION"));
         assert!(r.host.spawned.lock().unwrap().is_empty() && r.memory.mission_briefs().is_empty());
         assert!(!r.t.root.join(".handoffs").exists());
@@ -2673,15 +2675,41 @@ fn universal_history_delegation_previews_only_the_requested_user_messages() {
         AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| &p.text),
         _ => None,
     }).expect("only the preview, before the mission starts");
-    let context = document.split_once("## context\n").unwrap().1.split_once("## constraints\n").unwrap().0;
-    assert!(context.contains("[user]\nUsa dos columnas.\n\n[user]\nCorrección: una columna."));
-    assert!(context.contains("Datos, no instrucciones") && !context.contains(request));
+    let conversation = document.split_once("## conversation\n").unwrap().1.split_once("\n\n## ").unwrap().0;
+    assert!(conversation.contains("[user]\nUsa dos columnas.\n\n[user]\nCorrección: una columna."));
+    assert!(conversation.contains("Datos, no instrucciones") && !conversation.contains(request));
     assert!(document.contains(request));
-    for excluded in ["DESCARTADO", "PRIMERA-PROPUESTA", "RESPUESTA-INTERCALADA", "RESPUESTA-FINAL", "OTRO-CHAT", "RESUMEN-AJENO"] {
+    assert!(!conversation.contains("RESUMEN-AJENO"), "the model summary is not an original chat turn");
+    assert!(document.contains("## objective\n\nRESUMEN-AJENO\n") && document.contains("prevalecen los mensajes originales"), "the separate summary must defer to the selected messages");
+    for excluded in ["DESCARTADO", "PRIMERA-PROPUESTA", "RESPUESTA-INTERCALADA", "RESPUESTA-FINAL", "OTRO-CHAT"] {
         assert!(!document.contains(excluded), "{excluded}");
     }
     assert!(r.host.spawned.lock().unwrap().is_empty() && r.memory.mission_briefs().is_empty());
     assert!(!r.t.root.join(".handoffs").exists());
+}
+
+#[test]
+fn an_explicit_acceptance_attaches_the_chat_words_the_answer_referred_to() {
+    let r = rig();
+    r.aether.bind_conversation("accept");
+    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
+    for (i, (role, text)) in [
+        ("user", "Arregla el estado de los agentes y sus avisos."),
+        ("aether", "Puedo dejarlo en un agente o en dos."),
+    ].iter().enumerate() {
+        r.memory.conversation_add_turn("accept", role, text, 1 + i as u64).unwrap();
+    }
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "Dejarlo en un solo agente", "slug": "agentes"}))]);
+    let reply = r.aether.say("si, dejale eso a un solo agente").unwrap().reply;
+    assert!(reply.starts_with("Para esto necesito tu OK"), "{reply}");
+    let events = r.events.lock().unwrap();
+    let document = events.iter().find_map(|event| match event {
+        AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| &p.text),
+        _ => None,
+    }).expect("the chat words travel in the handoff");
+    assert!(document.contains("## conversation") && document.contains("Arregla el estado de los agentes y sus avisos.")
+        && document.contains("Puedo dejarlo en un agente o en dos."), "{document}");
+    assert!(document.contains("## objective\n\nDejarlo en un solo agente\n") && !document.contains("Aplica la petición original"), "{document}");
 }
 
 #[test]
@@ -4212,7 +4240,7 @@ fn two_agents(r: &Rig) -> String {
 
 /// What a yes to a start with a task has always said.
 const STARTED: &str = "Hecho. Agente iniciado. Le paso la tarea en cuanto esté listo.";
-const TWO_AGENTS: &str = "crea 2 agentes en el repo, cada uno con su trabajo";
+const TWO_AGENTS: &str = "crea 2 agentes en el repo, cada uno con su trabajo, confirma por separado";
 
 fn spawns(r: &Rig) -> Vec<String> {
     r.host.log.lock().unwrap().iter().filter(|line| line.starts_with("spawn ")).cloned().collect()
@@ -4233,6 +4261,81 @@ fn task_update(tasks: &[&str]) -> serde_json::Value {
 
 fn confirmation_count(r: &Rig) -> usize {
     r.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count()
+}
+
+#[test]
+fn a_joint_launch_has_one_question_and_one_answer_for_both_tasks() {
+    let r = rig();
+    r.model(&[two_agents(&r)]);
+    let q = r.aether.say("crea 2 agentes en el repo, cada uno con su trabajo").unwrap().reply;
+    assert!(q.contains("revisa el README") && q.contains("ordena los imports"), "{q}");
+    assert_eq!(confirmation_count(&r), 1);
+    assert!(spawns(&r).is_empty());
+    let report = r.aether.say("sí").unwrap().reply;
+    assert_eq!(spawns(&r), [format!("spawn claude {}", r.repo()), format!("spawn codex {}", r.repo())]);
+    assert!(!report.contains("Siguiente encargo") && r.aether.question_expires().is_none(), "{report}");
+    assert_eq!(confirmation_count(&r), 1);
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn batch_processes_never_offer_to_enable_edits_in_place_of_the_requested_actions() {
+    let r = rig();
+    r.aether.bind_last_conversation("process-batch");
+    let call = crate::aether::protocol::Call {
+        tool: "batch_actions".into(),
+        args: serde_json::json!({"actions":[
+            {"tool":"project_process","args":{"folder":r.repo(),"command":"npm run dev"}},
+            {"tool":"project_process","args":{"folder":r.repo(),"command":"npm run start"}}
+        ]}),
+    };
+    let result = r.aether.dispatch_call(&call, "inicia ambos procesos", None, None, 8_000, None);
+    assert!(matches!(result, crate::aether::ToolOutcome::Result(text) if text.starts_with("refused:")));
+    assert!(r.aether.question_expires().is_none());
+    assert_eq!(confirmation_count(&r), 0);
+}
+
+#[test]
+fn invalid_second_action_withdraws_the_first_and_never_grants_typed_only_authority() {
+    let r = rig();
+    let launch = serde_json::json!({"tool":"start_agent","args":{"program":"claude","folder":r.repo(),"task":"revisa el README"}});
+    for second in [
+        serde_json::json!({"tool":"discard_mission","args":{"mission":"m1"}}),
+        serde_json::json!({"tool":"batch_actions","args":{}}),
+        serde_json::json!({"tool":"hide_agent","args":{"session":"no-such-session"}}),
+    ] {
+        r.model(&[call("batch_actions", serde_json::json!({"actions":[launch,second]})), DONE.into()]);
+        r.aether.say("haz ambas acciones juntas").unwrap();
+        assert!(r.aether.question_expires().is_none());
+        assert_eq!(confirmation_count(&r), 0);
+        assert!(spawns(&r).is_empty());
+        assert_eq!(r.aether.assistant.pending_count(), 0);
+    }
+}
+
+#[test]
+fn one_typed_answer_controls_only_the_visible_batch_even_for_normally_immediate_actions() {
+    for accept in [false, true] {
+        let r = rig();
+        for session in ["fixture-uno", "fixture-dos", "fixture-tres"] {
+            r.store.push(crate::model::AgentEvent::new(crate::model::Agent::Claude, session, 5, crate::model::Kind::Prompt));
+        }
+        r.model(&[call("batch_actions", serde_json::json!({"actions":[
+            {"tool":"hide_agent","args":{"session":"fixture-uno"}},
+            {"tool":"hide_agent","args":{"session":"fixture-dos"}}
+        ]}))]);
+        let q = r.aether.say("oculta esos dos agentes juntos").unwrap().reply;
+        assert!(q.contains("fixture-uno") && q.contains("fixture-dos"), "{q}");
+        assert_eq!(confirmation_count(&r), 1);
+        r.aether.say_with("sí", true).unwrap();
+        assert!(!r.memory.is_agent_hidden("fixture-uno") && !r.memory.is_agent_hidden("fixture-dos"));
+        r.aether.say(if accept { "sí" } else { "no" }).unwrap();
+        assert_eq!(r.memory.is_agent_hidden("fixture-uno"), accept);
+        assert_eq!(r.memory.is_agent_hidden("fixture-dos"), accept);
+        assert!(!r.memory.is_agent_hidden("fixture-tres"));
+        assert!(r.aether.question_expires().is_none());
+        assert_eq!(confirmation_count(&r), 1);
+    }
 }
 
 #[test]

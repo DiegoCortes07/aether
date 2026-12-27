@@ -345,9 +345,8 @@ impl Aether {
         }
         let old = slot.replace(Pending::Selection(Box::new(Selection { backlog_id: id.clone(), view, asked: asked.clone(), catalog, catalogs, request, danger, expires_at: crate::assistant::actions::NO_DEADLINE })));
         drop(slot);
-        if let Some(token) = old.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
         if let Some(old) = &old {
-            old.release_shared_images();
+            self.discard_prepared(old);
             self.note_closed("se reemplazó por otra propuesta", old);
         }
         self.waiting_row(WAITING_CHOICE);

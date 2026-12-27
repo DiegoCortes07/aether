@@ -43,7 +43,7 @@ pub(crate) enum Direct {
     Compare { repo: String, model: String, other_model: String, task: String },
     /// Read the paired diff and evidence for either member of a comparison group.
     Comparison { mission: String },
-    /// S13 `/merge` and `/discard`: one mission by id or slug, through AETHER's typed-only operations.
+    /// Typed-only operations. Discard also accepts a comma-separated list of mission IDs or slugs.
     Merge { mission: String },
     Resolve { mission: String },
     Integrator,
@@ -201,7 +201,8 @@ impl Direct {
             "integrador" => arg.trim().is_empty().then_some(Direct::Integrator),
             "stop-integrator" => only_word(arg).map(|mission| Direct::StopIntegrator { mission }),
             "integrator-prompt" => only_word(arg).map(|mission| Direct::IntegratorPrompt { mission }),
-            "discard" => only_word(arg).map(|mission| Direct::Discard { mission }),
+            "discard" => arg.split(',').map(|name| only_word(name.trim()))
+                .collect::<Option<Vec<_>>>().map(|names| Direct::Discard { mission: names.join(",") }),
             "deliver" => only_word(arg).map(|mission| Direct::Deliver { mission }),
             "recommend" => rest(arg).map(|task| Direct::Recommend { task }),
             "new" => word(arg).and_then(|(program, after)| match word(after) {

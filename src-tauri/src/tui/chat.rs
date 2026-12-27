@@ -2089,6 +2089,8 @@ const NEEDS_YOU: &str = "necesita tu autorización";
 /// A title it already said in words stays as it is.
 fn card_title(title: &str) -> &str {
     match title {
+        "action_batch" => "Acciones en conjunto",
+        "aether_agent_integration" => "Integrar proyectos en main",
         "web_search" => "Buscar en la web",
         "memory_save" | "aether_memory_save" => "Guardar en la memoria",
         "aether_root_add" => "Añadir una carpeta de trabajo",
@@ -2151,6 +2153,8 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
     }
     rows.extend(danger.iter().flat_map(|d| last::wrap(&format!("peligro: {d}"), room)).map(|l| vec![Span::styled(l, loud)]));
     let answer = match (card, danger.is_empty()) {
+        (Card::Ask, true) if matches!(title, "action_batch" | "aether_agent_integration") =>
+            Some("«sí» para aprobar el plan completo · «no» para cancelar".to_owned()),
         (Card::Ask, true) => Some("responde «sí» o «no»".to_owned()),
         (Card::Ask, false) => Some(format!("escribe exactamente {MAX_PHRASE} o «no»")),
         // Open: the selector under these rows is how it is answered (chat-decision-selector S1a). A dangerous card
@@ -2323,7 +2327,14 @@ fn part_rows_as(parts: &[ConfirmPart], room: usize, on: Style, open: Option<bool
             continue;
         }
         if part.kind == PartKind::Action {
-            rows.extend(last::wrap(&part.text, room).into_iter().map(|l| vec![Span::styled(l, on)]));
+            let numbered = part.text.split_once(". ").is_some_and(|(n, _)| n.parse::<usize>().is_ok());
+            if numbered && !rows.is_empty() && !rows.last().is_some_and(Vec::is_empty) {
+                rows.push(Vec::new());
+            }
+            let emphasis = on.add_modifier(Modifier::BOLD);
+            rows.extend(last::wrap(&part.text, room).into_iter().enumerate().map(|(i, line)| {
+                vec![Span::styled(line, if i == 0 { emphasis } else { on })]
+            }));
             continue;
         }
         if part.kind == PartKind::Consequence {

@@ -1089,6 +1089,14 @@ impl PlanTracker {
     /// the launch prepares by itself and the work it gives; in the user's own words, a whole passage that its brief already
     /// repeats, unless it is an order of its own («y luego actualiza la guía…»).
     pub(super) fn attend_call(&mut self, call: &Call) -> Option<String> {
+        if call.tool == super::batch::TOOL {
+            let mut first = None;
+            for item in super::batch::calls(call).ok()? {
+                let attended = self.attend_call(&item);
+                if first.is_none() { first = attended; }
+            }
+            return first;
+        }
         let attended = self.attend_step(call);
         let taken = |s: &PlanStep| if s.listed.is_some() { plan_steps::is_part_of(&s.text, call) } else {
             s.kind == StepKind::Action && s.agents.is_none() && s.was.is_none() && !is_explicit_action_clause(&s.text) && plan_steps::is_given_to(&s.text, call)
@@ -1342,7 +1350,13 @@ pub(super) fn steps_seed(steps: &[PlanStep]) -> String {
 /// The model's own list of what is left, without what `calls` already are: the step of each one, what goes with a launch, and
 /// «lanzar los 3 agentes» once there are three.
 pub(super) fn not_called<'a>(mut declared: Vec<String>, calls: impl IntoIterator<Item = &'a Call>) -> Vec<String> {
-    let calls: Vec<&Call> = calls.into_iter().collect();
+    let mut grouped = Vec::new();
+    let mut calls: Vec<&Call> = calls.into_iter().filter(|call| {
+        if call.tool != super::batch::TOOL { return true; }
+        if let Ok(items) = super::batch::calls(call) { grouped.extend(items); }
+        false
+    }).collect();
+    calls.extend(grouped.iter());
     declared.retain(|step| !calls.iter().any(|call| plan_steps::is_part_of(step, call)) && !is_all_of(step, &calls));
     for call in calls {
         if let Some(i) = declared.iter().position(|step| plan_steps::is_the_call(step, call)) { declared.remove(i); }
@@ -1474,7 +1488,7 @@ impl<'a> PairContinuation<'a> {
     pub(super) fn blocks(&self, call: &Call) -> bool {
         match self {
             Self::Recover(agent) => !READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !agent.matches(call),
-            Self::NoMoreLaunches => LAUNCH_TOOLS.contains(&call.tool.as_str()),
+            Self::NoMoreLaunches => call.tool == super::batch::TOOL || LAUNCH_TOOLS.contains(&call.tool.as_str()),
         }
     }
 }
@@ -1572,7 +1586,7 @@ impl OwnedToolGate {
             Self::ReadOnlyOnly => READ_ONLY_TOOLS.contains(&name),
             Self::PairRecover(agent) => READ_ONLY_TOOLS.contains(&name) || matches!((&agent.route, name),
                 (PairRoute::Start, "start_agent") | (PairRoute::Worktree(_), "dispatch_mission")),
-            Self::PairNoMoreLaunches => !LAUNCH_TOOLS.contains(&name),
+            Self::PairNoMoreLaunches => name != super::batch::TOOL && !LAUNCH_TOOLS.contains(&name),
         }
     }
 
@@ -1585,7 +1599,7 @@ impl OwnedToolGate {
                 .then_some("La acción anterior ya se resolvió; esta continuación solo responde o consulta lo pendiente sin repetir ni iniciar acciones."),
             Self::PairRecover(agent) => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !agent.matches(call))
                 .then_some("Esta continuación solo permite proponer el agente del encargo pendiente; no repitas el ya iniciado ni cambies su alcance."),
-            Self::PairNoMoreLaunches => LAUNCH_TOOLS.contains(&call.tool.as_str())
+            Self::PairNoMoreLaunches => (call.tool == super::batch::TOOL || LAUNCH_TOOLS.contains(&call.tool.as_str()))
                 .then_some("Esta continuación solo permite proponer el agente del encargo pendiente; no repitas el ya iniciado ni cambies su alcance."),
         }
     }
@@ -1953,6 +1967,7 @@ impl Aether {
             Pending::LaunchApproval(approval, _) => format!("launch:{}", approval.id),
             Pending::Selection(s) => format!("launch:{}", s.id()),
             Pending::Action { token, .. } => format!("action:{token}"),
+            Pending::Batch(batch) => format!("batch:{}", batch.id),
             Pending::Op { op, .. } => format!("{}:{}", op.kind(), clean(&op_summary(op), 300)),
         })
     }

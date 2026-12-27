@@ -1045,6 +1045,32 @@ fn discard_is_refused_while_the_agent_runs() {
 }
 
 #[test]
+fn discard_list_needs_one_typed_answer_at_the_highest_risk_and_rechecks_each_tree() {
+    let r = rig();
+    let (a, _, host_a) = dispatched(&r, "da");
+    stopped(&r, "da", &host_a);
+    let (b, _, host_b) = dispatched(&r, "db");
+    stopped(&r, "db", &host_b);
+    std::fs::write(b.join("draft.txt"), "a medias").unwrap();
+    assert!(matches!(discard(&r, "da,da"), Direct::Refused(_)));
+    assert!(matches!(discard(&r, "da,missing"), Direct::Refused(_)));
+    assert!(r.aether.question_expires().is_none());
+    let Direct::Asked(q) = discard(&r, "da,db") else { panic!("expected a single approval") };
+    assert!(q.contains("«da»") && q.contains("«db»") && q.contains("draft.txt") && q.contains(MAX_PHRASE), "{q}");
+    r.aether.say("sí").unwrap();
+    assert!(a.is_dir() && b.is_dir() && r.audit("aether_discard_mission").is_empty());
+    r.aether.say("no").unwrap();
+    assert!(r.aether.question_expires().is_none() && a.is_dir() && b.is_dir());
+    assert!(matches!(discard(&r, "da,db"), Direct::Asked(_)));
+    std::fs::write(a.join("late.txt"), "not shown").unwrap();
+    let report = r.aether.say(MAX_PHRASE).unwrap().reply;
+    assert!(a.join("late.txt").exists() && !b.exists(), "{report}");
+    assert!(report.contains("«da»") && report.contains("«db»"), "{report}");
+    assert!(r.aether.question_expires().is_none());
+    assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
 fn discard_with_nothing_to_lose_takes_a_plain_yes_and_deletes_only_that_missions_worktree_and_branch() {
     let r = rig();
     let (other_tree, other_branch, _) = dispatched(&r, "d3");

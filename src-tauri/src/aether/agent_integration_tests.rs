@@ -159,6 +159,9 @@ fn neither_plan_mode_nor_extra_tool_arguments_can_open_a_batch_confirmation() {
         (false, json!({"folders":[]})),
         (false, json!({"all_projects":true, "folders":[repo]})),
         (false, json!({"all_projects":true, "verify":"none"})),
+        (false, json!({"projects":[]})),
+        (false, json!({"projects":[{"folder":repo, "branches":[]}]})),
+        (false, json!({"projects":[{"folder":repo, "branches":["agent/x"]}], "folders":[repo]})),
     ] {
         let tool = one_call("integrate_agent_projects", args);
         let h = harness(&[&tool, r#"{"say":"No integrado."}"#], &f.root);
@@ -170,6 +173,53 @@ fn neither_plan_mode_nor_extra_tool_arguments_can_open_a_batch_confirmation() {
         assert!(h.aether.background.running().is_empty());
         assert_eq!(git_head(&repo), before);
     }
+}
+
+#[test]
+fn explicit_project_branches_can_include_a_linked_non_agent_branch_without_widening() {
+    let f = temp_repo();
+    let repo = project(&f, "selected", success());
+    let tree = f.root.join("selected-human-tree");
+    git(&repo, &["worktree", "add", "-q", tree.to_str().unwrap(), "feature/private"]);
+    let other = project(&f, "other", success());
+    let second_tree = f.root.join("other-tree");
+    git(&other, &["worktree", "add", "-q", second_tree.to_str().unwrap(), "aether/other-abc123"]);
+    let call = one_call("integrate_agent_projects", json!({"projects":[
+        {"folder":repo, "branches":["feature/private"]},
+        {"folder":other, "branches":["aether/other-abc123"]}
+    ]}));
+    let h = harness(&[&call], &f.root);
+    h.aether.attach();
+    let question = h.aether.say("integra todos esos worktrees de cada proyecto en su base main").unwrap().reply;
+    assert_eq!(cards(&h), 1, "{question}");
+    assert!(question.contains("feature/private") && question.contains("aether/other-abc123"), "{question}");
+    assert!(!repo.join("human.txt").exists() && !other.join("agent.txt").exists());
+    assert!(h.aether.say("sí").unwrap().reply.contains("en segundo plano"));
+    let report = outcome(&h);
+    assert!(report.contains("2/2"), "{report}");
+    assert!(repo.join("human.txt").exists() && !repo.join("agent.txt").exists());
+    assert_integrated(&other);
+    assert!(tree.is_dir() && second_tree.is_dir());
+    assert_eq!(cards(&h), 1);
+}
+
+#[test]
+fn repeated_explicit_repository_roots_are_rejected_without_confirmation() {
+    let f = temp_repo();
+    let repo = project(&f, "duplicate", success());
+    let tree = f.root.join("duplicate-tree");
+    git(&repo, &["worktree", "add", "-q", tree.to_str().unwrap(), "aether/duplicate-abc123"]);
+    let path = repo.to_string_lossy();
+    let call = one_call("integrate_agent_projects", json!({"projects":[
+        {"folder":path, "branches":["aether/duplicate-abc123"]},
+        {"folder":path, "branches":["aether/duplicate-abc123"]}
+    ]}));
+    let h = harness(&[&call, r#"{"say":"No integrado."}"#], &f.root);
+    h.aether.attach();
+    let reply = h.aether.say("Integra estas ramas explícitas").unwrap().reply;
+    assert_eq!(cards(&h), 0, "{reply}");
+    assert!(h.aether.question_expires().is_none());
+    assert!(git(&repo, &["status", "--porcelain"]).is_empty());
 }
 
 fn outcome(h: &Harness) -> String {

@@ -39,11 +39,12 @@ const BESIDE: u16 = INDEX + 4;
 /// Under this width inside the sheet there is no index.
 const INDEX_MIN: u16 = 88;
 /// The sections of a handoff in the order the file has them: its name there and here, and whether it binds the agent.
-const SECTIONS: [(&str, &str, bool); 12] = [
+const SECTIONS: [(&str, &str, bool); 13] = [
     ("objective", "Objetivo", false),
     ("context", "Contexto", false),
     ("project", "Proyecto", false),
     ("related_agents", "Agentes relacionados", false),
+    ("conversation", "Conversación", false),
     ("constraints", "Condiciones", true),
     ("format", "Formato", false),
     ("plan", "Plan", false),
@@ -134,13 +135,40 @@ fn on(colour: ratatui::style::Color) -> Style {
     Style::new().fg(colour).bg(GROUND)
 }
 
+/// The fence a Markdown line opens, optionally followed by a language/info string (`>= 3` markers), and its length.
+fn fence_open(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_end_matches(['\n', '\r']);
+    let ch = trimmed.chars().next()?;
+    if ch != '~' && ch != '`' { return None; }
+    let len = trimmed.chars().take_while(|c| *c == ch).count();
+    (len >= 3 && (ch == '~' || !trimmed[len..].contains('`'))).then_some((ch, len))
+}
+
+fn fence_closes(line: &str, ch: char, min: usize) -> bool {
+    let trimmed = line.trim_end_matches(['\n', '\r']);
+    let len = trimmed.chars().take_while(|c| *c == ch).count();
+    len >= min && trimmed[len..].trim().is_empty()
+}
+
 /// The sections of `text`, each with its place in `SECTIONS` (`None`: the opening paragraph, or a text that is no
 /// handoff). A heading counts only in the order the file writes them, and nothing after the user's request is one: a
-/// line of a brief or of a request that looks like a heading stays where it was written.
+/// line of a brief or of a request that looks like a heading stays where it was written, and so does anything inside a
+/// fenced block (the attached chat's own turns or a code sample).
 fn split(text: &str) -> Vec<(Option<usize>, String)> {
     let Some(body) = text.trim_start().strip_prefix("# AETHER handoff\n") else { return vec![(None, text.to_owned())] };
     let mut parts = vec![(None, String::new())];
+    let mut fence: Option<(char, usize)> = None;
     for line in body.split_inclusive('\n') {
+        if let Some((ch, min)) = fence {
+            if fence_closes(line, ch, min) { fence = None; }
+            parts.last_mut().expect("the opening").1.push_str(line);
+            continue;
+        }
+        if let Some((ch, min)) = fence_open(line) {
+            fence = Some((ch, min));
+            parts.last_mut().expect("the opening").1.push_str(line);
+            continue;
+        }
         let last = parts.iter().rev().find_map(|(at, _)| *at);
         let heading = line.strip_prefix("## ").map(str::trim_end)
             .filter(|_| last.is_none_or(|at: usize| SECTIONS[at].0 != REQUEST))
@@ -411,4 +439,13 @@ fn thumb(buf: &mut Buffer, parts: &Parts, scroll: usize, max: usize) {
     for row in top..top + size {
         buf[(parts.area.right() - 1, parts.text.y + row as u16)].set_symbol("┃");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_labelled_fence_keeps_inner_headings_and_releases_later_sections() {
+    let parts = split("# AETHER handoff\n\n## context\n\n```rust\n## project\n```\n\n## project\n\nActual project\n\n## finish\n\nDone\n");
+    assert_eq!(parts.iter().filter_map(|(at, _)| at.map(|i| SECTIONS[i].0)).collect::<Vec<_>>(), ["context", "project", "finish"]);
+    assert!(parts[0].1.contains("```rust\n## project\n```"));
+    assert!(parts[1].1.contains("Actual project"));
 }

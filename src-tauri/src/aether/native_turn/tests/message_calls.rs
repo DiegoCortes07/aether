@@ -1,5 +1,5 @@
 //! Several calls in one message: an engine that runs a call while it still writes the next ones must not lose them to the
-//! question of the first. Every one of them still asks the user on its own.
+//! question of the first. Independent actions requested together share a card.
 use super::*;
 use crate::aether::turn_progress::MessageCalls;
 
@@ -13,6 +13,31 @@ impl<F: Fn(&MessageCalls, &mut Mcp, &AtomicBool) -> Result<NativeAnswer, Assista
 }
 
 fn pause() { std::thread::sleep(Duration::from_millis(150)); }
+
+#[test]
+fn deferred_mixed_actions_are_shown_together_or_reported_without_partial_execution() {
+    for session in ["radar-1", "unknown-session"] {
+        let r = rig(true);
+        let runner = Streaming(move |message: &MessageCalls, mcp: &mut Mcp, cancel: &AtomicBool| {
+            message.complete(2);
+            mcp.call("hide_agent", json!({"session":session}));
+            mcp.call("delete_agent", json!({"session":"radar-1"}));
+            Err(wait_for_cancel(cancel))
+        });
+        let text = r.aether.native_turn(&input("haz ambas acciones juntas", ""), &runner).unwrap();
+        assert!(!r.memory.is_agent_hidden("radar-1"));
+        if session == "radar-1" {
+            assert_eq!(cards(&r), 1, "{text}");
+            assert!(text.contains("2 acciones") && text.contains("radar-1"), "{text}");
+            r.aether.say("no").unwrap();
+        } else {
+            assert_eq!(cards(&r), 0);
+            assert!(text.contains("hide_agent") && text.contains("delete_agent"), "{text}");
+        }
+        assert!(!r.memory.is_agent_hidden("radar-1"));
+        assert!(r.aether.question_expires().is_none());
+    }
+}
 
 #[test]
 fn a_question_waits_for_the_rest_of_the_message_and_its_other_calls_queue_behind_it() {

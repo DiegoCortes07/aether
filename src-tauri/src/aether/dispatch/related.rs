@@ -39,8 +39,8 @@ impl Aether {
     pub(in crate::aether) fn ground_brief(&self, mut brief: HandoffBrief, plan: &worktree::Plan) -> HandoffBrief {
         brief.project = Some(project_facts(plan));
         let (mut agents, mut unresolved, mut seen) = (Vec::new(), Vec::new(), Vec::new());
-        // The host's terminals: asked once, and only when a claim names no mission.
-        let mut terminals: Option<Vec<SessionInfo>> = None;
+        // The host's terminals: asked once, and only when a claim names a mission or a terminal.
+        let mut terminals: Option<Option<Vec<SessionInfo>>> = None;
         for claim in &brief.related {
             let (said, relation) = (claim.agent.trim(), claim.relation.trim());
             let found = if relation.is_empty() { Err(NO_RELATION) } else { self.known_agent(said, &mut terminals) };
@@ -77,7 +77,7 @@ impl Aether {
 
     /// The agent a claim names, as AETHER's records know it: a mission of this run, else a recorded mission whose
     /// folder still exists, else a terminal of the host or a session AETHER has observed.
-    fn known_agent(&self, said: &str, terminals: &mut Option<Vec<SessionInfo>>) -> Result<Known, &'static str> {
+    fn known_agent(&self, said: &str, terminals: &mut Option<Option<Vec<SessionInfo>>>) -> Result<Known, &'static str> {
         let named = |id: &str, slug: &str| id == said || slug == said;
         // Its terminal names a mission too (`t-…`, as the host lists it): what AETHER recorded of the mission says more
         // than the terminal's label does.
@@ -86,7 +86,10 @@ impl Aether {
             .find(|m| named(&m.request.id, &m.request.plan.slug) || hosts(&m.hosted)).cloned();
         if let Some(mission) = mission {
             // A discarded mission has no branch or folder left to coordinate with.
-            return if mission.discarded { Err(DISCARDED) } else { Ok(run_mission(&mission)) };
+            if mission.discarded { return Err(DISCARDED); }
+            // Live terminals are asked once so a restart or a takeover in the same folder is not missed.
+            let list = terminals.get_or_insert_with(|| self.assistant.terminals().and_then(|host| host.list().ok()));
+            return Ok(run_mission(&mission, list.as_deref()));
         }
         let saved = self.assistant.memory().and_then(|memory| memory.mission_briefs().into_iter().find(|brief| named(&brief.id, &brief.slug)));
         if let Some(saved) = saved.filter(|saved| Path::new(&saved.worktree).is_dir()) {
@@ -99,11 +102,12 @@ impl Aether {
                 name: saved.slug,
             });
         }
-        let list = terminals.get_or_insert_with(|| self.assistant.terminals().and_then(|host| host.list().ok()).unwrap_or_default());
-        let agent = self.resolve_any(said, list).map_err(|_| UNKNOWN)?;
-        // A terminal says whether its agent still runs; of a session with no terminal AETHER cannot tell.
-        let state = agent.hosted.as_ref().and_then(|id| list.iter().find(|terminal| &terminal.id == id))
-            .map(|terminal| if terminal.alive { "en curso" } else { "su terminal ya cerró" });
+        let list = terminals.get_or_insert_with(|| self.assistant.terminals().and_then(|host| host.list().ok()));
+        let available = list.as_deref();
+        let agent = self.resolve_any(said, available.unwrap_or(&[])).map_err(|_| UNKNOWN)?;
+        // A terminal says whether its agent still runs; without the host there is no live state to report.
+        let state = available.and_then(|sessions| agent.hosted.as_ref().and_then(|id| sessions.iter().find(|terminal| &terminal.id == id))
+            .map(|terminal| if terminal.alive { "en curso" } else { "su terminal ya cerró" }));
         let key = match (&agent.hosted, &agent.session) {
             (Some(terminal), _) => format!("t:{terminal}"),
             (None, session) => format!("s:{}", session.as_deref().unwrap_or(said)),
@@ -112,25 +116,59 @@ impl Aether {
     }
 }
 
-/// A mission of this run as its record says it: its agent, its branch and folder, and how far it got.
-fn run_mission(mission: &Mission) -> Known {
+/// A mission of this run as its record says it, contrasted with the live terminals of the host: its agent, its branch
+/// and folder, and how far it got. A live terminal in the same folder that is not the one AETHER recorded as its own is
+/// said as a takeover, never hidden behind a stale settled state.
+fn run_mission(mission: &Mission, terminals: Option<&[SessionInfo]>) -> Known {
     let (request, plan) = (&mission.request, &mission.request.plan);
+    let root = crate::assistant::norm(&plan.path.to_string_lossy());
+    let same_folder = |cwd: &str| {
+        let cwd = crate::assistant::norm(cwd);
+        !cwd.is_empty() && (cwd == root || cwd.starts_with(&format!("{root}/")))
+    };
+    let current = terminals.and_then(|list| (!mission.hosted.is_empty()).then(|| list.iter().find(|s| s.id == mission.hosted)).flatten());
+    let elsewhere = terminals.and_then(|list| list.iter().find(|s| s.alive && s.id != mission.hosted && same_folder(&s.cwd)));
+    let settled = mission.settled.as_deref().map(|why| clean(why, 120)).filter(|why| !why.is_empty());
+    let program = match current {
+        Some(terminal) if request.label.trim().is_empty() => clean(&terminal.program, 40),
+        Some(terminal) if terminal.program != request.program => format!("{} (su terminal actual usa {})", request.label, clean(&terminal.program, 40)),
+        _ => request.label.clone(),
+    };
     let state = if mission.merged.is_some() {
-        Some("ya integrada")
-    } else if mission.settled.is_none() {
-        Some("en curso")
+        Some("ya integrada".to_owned())
+    } else if let Some(other) = elsewhere {
+        Some(format!("otra terminal ({}) trabaja ahora en esa carpeta; el registro de esta misión puede estar desactualizado", clean(&other.program, 40)))
+    } else if let Some(terminal) = current {
+        if terminal.alive {
+            if mission.settled.is_some() {
+                Some("su terminal sigue abierta; la vigilancia de AETHER ya terminó".to_owned())
+            } else {
+                Some("en curso".to_owned())
+            }
+        } else {
+            match settled {
+                Some(why) => Some(format!("{why}; su rama no consta integrada")),
+                None => Some("su terminal ya cerró; su rama no consta integrada".to_owned()),
+            }
+        }
     } else if plan.is_folder() {
-        // A folder mission has no branch to integrate: once it settled there is no state to say.
-        None
+        if mission.settled.is_none() { Some("en curso".to_owned()) } else { None }
+    } else if terminals.is_some() && !mission.hosted.is_empty() {
+        match settled {
+            Some(why) => Some(format!("según el registro de AETHER: {why}; su rama no consta integrada")),
+            None => Some("su terminal ya no aparece en el host; su rama no consta integrada".to_owned()),
+        }
     } else {
-        // No semicolon: the parts of a record are joined with one.
-        Some("terminó y su rama sigue sin integrar")
+        match settled {
+            Some(why) => Some(format!("según el registro de AETHER: {why}; su rama no consta integrada")),
+            None => Some("en curso".to_owned()),
+        }
     };
     let record = [
-        (!request.label.is_empty()).then(|| request.label.clone()),
+        (!program.trim().is_empty()).then_some(program),
         (!plan.is_folder()).then(|| format!("rama `{}`", plan.branch)),
         Some(format!("carpeta `{}`", plan.path.to_string_lossy())),
-        state.map(str::to_owned),
+        state,
     ];
     Known {
         // Its terminal names it too (`t-…`): both ways of naming it are one agent.

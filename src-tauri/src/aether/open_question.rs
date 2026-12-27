@@ -60,6 +60,7 @@ impl Pending {
     pub(super) fn summary(&self) -> String {
         match self {
             Pending::Selection(s) => s.summary(),
+            Pending::Batch(batch) => batch.summary.clone(),
             Pending::LaunchApproval(approval, _) => match &approval.card {
                 AetherEvent::Confirm { what, .. } => what.clone(),
                 _ => String::new(),

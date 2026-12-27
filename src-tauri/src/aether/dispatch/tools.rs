@@ -780,7 +780,8 @@ impl Aether {
         let (mut model, effort, profile) = (call.text("model"), call.text("effort"), call.text("profile"));
         // Where the user chooses the model before confirming (the TUI), a model, effort or profile that cannot be used
         // as asked is not a failed launch: the choice opens with nothing preselected and says why.
-        let choosing = authorization == crate::aether::LaunchAuthorization::Proposal && self.select_launch_model.load(Ordering::SeqCst);
+        let choosing = authorization == crate::aether::LaunchAuthorization::Proposal
+            && self.select_launch_model.load(Ordering::SeqCst) && !crate::aether::batch::collecting();
         let mut note: Option<String> = None;
         // A model with no program says which program serves it ("opus" is Claude Code, "6.2-astra" is Codex, a
         // `provider/model` of Gentle Shell's catalog is Gentle Shell).
@@ -880,7 +881,7 @@ impl Aether {
         let routine = request.shared_images.is_empty() && !request.plan.is_folder() && call.args.get("live_run_id").is_none() && !explicit && danger.is_empty() && crate::assistant::policy::is_task_text(&call.text("task"))
             && self.saved_local_folder(&call.text("repo"))
             && self.mission_repo_allowed(&request.plan.path).is_ok();
-        if authorization == crate::aether::LaunchAuthorization::Proposal && self.select_launch_model.load(Ordering::SeqCst) {
+        if authorization == crate::aether::LaunchAuthorization::Proposal && self.select_launch_model.load(Ordering::SeqCst) && !crate::aether::batch::collecting() {
             return self.stage_launch(crate::aether::launch_selection::Request::Mission(Box::new(request)), danger, epoch);
         }
         // C3: a cap reached stops the launches AETHER would make alone; the user's typed launch only carries the note.
@@ -889,7 +890,7 @@ impl Aether {
         let notes = [budget.exceeded.clone(), budget.notes.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n");
         let notes = (!notes.is_empty()).then_some(notes);
         let op = Op::Dispatch(Box::new(request));
-        if routine && (typed || (settings_allow && budget.exceeded.is_none())) {
+        if routine && !crate::aether::batch::collecting() && (typed || (settings_allow && budget.exceeded.is_none())) {
             self.drop_pending();
             return match self.run_op(&op, typed) {
                 Ok(text) => ToolOutcome::Result(match notes { Some(notes) => format!("{text}\n{notes}"), None => text }),

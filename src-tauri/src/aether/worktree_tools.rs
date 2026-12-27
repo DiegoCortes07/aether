@@ -1087,7 +1087,8 @@ pub(in crate::aether) fn prepare_integrate_op(
         skipped,
         verify_steps,
         build_steps,
-        approved_batch: batch_inputs(plan)?,
+        // Even a single branch can change while other projects are being prepared.
+        approved_batch: if super::batch::collecting() { Some(exact_inputs(plan)?) } else { batch_inputs(plan)? },
         reviewed_tips: Vec::new(),
     };
     Ok((op, danger))
