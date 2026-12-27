@@ -424,12 +424,63 @@ struct SessionNick {
     awaiting_brief: Option<String>,
 }
 
+/// Cached per-session detail models and subagent role maps for one `(events Arc, now_sec, coverage, offset_min)` snapshot.
+#[derive(Default)]
+struct DetailCache {
+    events: Option<Arc<Vec<AgentEvent>>>,
+    now_sec: u64,
+    coverage: Option<Coverage>,
+    offset_min: i32,
+    models: std::collections::HashMap<String, Option<detail::Model>>,
+    roles: std::collections::HashMap<String, Option<std::collections::HashMap<String, String>>>,
+}
+
+impl DetailCache {
+    fn prepare(&mut self, events: &Arc<Vec<AgentEvent>>, now: u64, coverage: Coverage, offset_min: i32) {
+        let now_sec = now / 1_000;
+        let same = self.events.as_ref().is_some_and(|e| Arc::ptr_eq(e, events))
+            && self.now_sec == now_sec
+            && self.coverage == Some(coverage)
+            && self.offset_min == offset_min;
+        if !same {
+            self.models.clear();
+            self.roles.clear();
+            self.events = Some(Arc::clone(events));
+            self.now_sec = now_sec;
+            self.coverage = Some(coverage);
+            self.offset_min = offset_min;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.events = None;
+        self.models.clear();
+        self.roles.clear();
+    }
+}
+
+/// TTL for cached `workspace::worktree_project` disk checks in `Board::rebuild_from`.
+const WORKTREE_LINK_TTL: Duration = Duration::from_secs(60);
+
+fn collect_sub_roles(subs: &[detail::Sub], out: &mut std::collections::HashMap<String, String>) {
+    for sub in subs {
+        out.insert(sub.id.clone(), sub.role.clone());
+        collect_sub_roles(&sub.subs, out);
+    }
+}
+
 /// The panels' state: the cached events, the selection and the text built from them. Rebuilt only when the mirror's
 /// change key or coverage moved, a key changed the selection, or the age bucket turned; never clones the store.
 #[derive(Default)]
 struct Board {
     /// Shared with the file scan so opening Changes never copies the entire radar on a keypress.
     events: Arc<Vec<AgentEvent>>,
+    /// The `Arc<Vec<AgentEvent>>` snapshot that `session_rows` was projected from; non-event rebuilds reuse `session_rows`.
+    session_rows_events: Option<Arc<Vec<AgentEvent>>>,
+    /// Per-session `detail::Model` and subagent role cache for unchanged event snapshots.
+    detail_cache: DetailCache,
+    /// Cached `workspace::worktree_project` disk lookups keyed by path, avoiding repeated `.git` reads on rebuild.
+    worktree_links: std::collections::HashMap<String, (std::time::Instant, Option<String>)>,
     /// Bounded, trusted display associations from this chat engine's remembered missions.
     mission_groups: Vec<(String, String)>,
     /// Mission aliases plus verified local links for this radar snapshot only.
@@ -618,6 +669,8 @@ impl Board {
     fn drop_hidden(&mut self, ids: &[String], now: u64) -> bool {
         if ids.is_empty() { return false; }
         let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        self.session_rows_events = None;
+        self.detail_cache.clear();
         Arc::make_mut(&mut self.events).retain(|e| !ids.contains(e.session_id.as_str()) && !e.parent_session_id.as_deref().is_some_and(|p| ids.contains(p)));
         self.hosted.retain(|s| !ids.contains(radar::host_row_id(s).as_str()));
         self.rebuild(now)
@@ -792,8 +845,27 @@ impl Board {
         }
         // The session model of the detail windows, for the selected session alone (its last message and the engine's
         // reading of its sub-agents included), here where the board already rebuilds on change.
-        let session = self.selected_session().filter(|_| self.selected_terminal().is_none_or(|s| s.alive && self.host_current))
-            .and_then(|id| detail::Model::build(&self.events, rows, id, now, coverage, self.offset_min))
+        self.detail_cache.prepare(&self.events, now, coverage, self.offset_min);
+        let selected_id = self.selected_session()
+            .filter(|_| self.selected_terminal().is_none_or(|s| s.alive && self.host_current))
+            .map(str::to_owned);
+        let built = selected_id.as_deref().and_then(|id| {
+            if let Some(cached) = self.detail_cache.models.get(id) {
+                return cached.clone();
+            }
+            let model = detail::Model::build(&self.events, &self.session_rows, id, now, coverage, self.offset_min);
+            if let Some(m) = &model {
+                let mut roles = std::collections::HashMap::new();
+                collect_sub_roles(&m.subs, &mut roles);
+                self.detail_cache.roles.insert(id.to_owned(), Some(roles));
+            }
+            if self.detail_cache.models.len() >= 32 {
+                self.detail_cache.models.clear();
+            }
+            self.detail_cache.models.insert(id.to_owned(), model.clone());
+            model
+        });
+        let session = built
             .or_else(|| self.selected_terminal().map(|s| detail::Model::hosted(s, self.host_current, detail.clone())));
         // The open window stays open across sessions; its cursor and its scroll belong to one and start again with another.
         if let Some(model) = &session {
@@ -804,7 +876,7 @@ impl Board {
             }
             self.nav.reconcile(model);
         }
-        self.name_satellites(tree, rows, now);
+        self.name_satellites(tree, now);
         (detail, session)
     }
 
@@ -1023,7 +1095,7 @@ impl Board {
     /// The roles are the engine's own reading (`aether::agents::observed`), the one the detail panel shows: taken from
     /// `session` when the session itself is selected, read once for it otherwise. Nothing is read for a session without
     /// sub-agents or a project header.
-    fn name_satellites(&self, tree: &mut [tree::TreeLine], rows: &[crate::assistant::SessionRow], now: u64) {
+    fn name_satellites(&mut self, tree: &mut [tree::TreeLine], now: u64) {
         let Some(at) = self.selection.index().filter(|at| *at < tree.len()) else { return };
         let depth = |line: &tree::TreeLine| match line {
             tree::TreeLine::Session { row, .. } => Some(row.depth),
@@ -1035,7 +1107,14 @@ impl Board {
             return;
         }
         let id = tree[star].id().to_owned();
-        let Some(roles) = detail::subagent_roles(&self.events, rows, &id, now) else { return };
+        if !self.detail_cache.roles.contains_key(&id) {
+            let computed = detail::subagent_roles(&self.events, &self.session_rows, &id, now);
+            if self.detail_cache.roles.len() >= 32 {
+                self.detail_cache.roles.clear();
+            }
+            self.detail_cache.roles.insert(id.clone(), computed);
+        }
+        let Some(roles) = self.detail_cache.roles.get(&id).and_then(|r| r.as_ref()) else { return };
         for line in &mut tree[star + 1..] {
             match line {
                 // A sub-agent inside its parent's session is named by its own id in the engine's reading.
@@ -1088,6 +1167,10 @@ impl Board {
     }
 
     fn rebuild(&mut self, now: u64) -> bool {
+        if self.session_rows_events.as_ref().is_some_and(|e| Arc::ptr_eq(e, &self.events)) {
+            let rows = std::mem::take(&mut self.session_rows);
+            return self.rebuild_from(now, rows);
+        }
         // A sub-agent that lives inside its parent's session (Claude Code) is a row of its own under it, as every other one.
         let rows = crate::assistant::session_rows_with_actors(&self.events);
         self.rebuild_from(now, rows)
@@ -1127,9 +1210,25 @@ impl Board {
             .filter_map(|row| row.project.as_deref())
             .filter(|path| known.insert(tree::project_key(path)));
         // Match the existing bounded Git pointer cache. Never guess from "-worktrees" or spawn Git.
+        let link_now = std::time::Instant::now();
+        if self.worktree_links.len() > 256 {
+            self.worktree_links.retain(|_, (at, _)| link_now.saturating_duration_since(*at) < WORKTREE_LINK_TTL);
+            if self.worktree_links.len() > 256 {
+                self.worktree_links.clear();
+            }
+        }
         for path in paths.take(64) {
-            if let Some(link) = crate::aether::workspace::worktree_project(std::path::Path::new(path)) {
-                self.project_groups.push((path.to_owned(), link.parent.to_string_lossy().into_owned()));
+            let parent = match self.worktree_links.get(path) {
+                Some((at, cached)) if link_now.saturating_duration_since(*at) < WORKTREE_LINK_TTL => cached.clone(),
+                _ => {
+                    let resolved = crate::aether::workspace::worktree_project(std::path::Path::new(path))
+                        .map(|link| link.parent.to_string_lossy().into_owned());
+                    self.worktree_links.insert(path.to_owned(), (link_now, resolved.clone()));
+                    resolved
+                }
+            };
+            if let Some(parent) = parent {
+                self.project_groups.push((path.to_owned(), parent));
             }
         }
         radar.rows = tree::in_active_projects(&radar.rows, &self.project_groups, active);
@@ -1180,6 +1279,7 @@ impl Board {
             }
         }
         self.session_rows = rows;
+        self.session_rows_events = Some(Arc::clone(&self.events));
         let (detail, session) = self.selection_detail(&mut tree, now);
         // A sub-agent is part of its session: the bar counts sessions, and what needs the user wherever it is.
         let sessions = || radar.rows.iter().filter(|r| r.depth == 0);
@@ -4011,10 +4111,19 @@ fn choice_data(board: &Board, panel: Option<&Panel>, command: &str) -> commands:
             Some((brief.id.clone(), commands::clip(&brief.objective, 60), pair.models.join(" / ")))
         }).collect();
     }
-    data.missions = board.mission_briefs.iter().map(|m| (m.slug.clone(), commands::clip(&m.objective, 60))).collect();
-    data.projects = board.new_folders().into_iter().map(|f| f.path).collect();
-    data.programs = Some(board.startable_programs().into_iter().map(|p| p.id).collect());
-    data.profiles = crate::terminal::gentle_profiles::list(&|key| std::env::var(key).ok()).into_iter().map(|p| (p.name, p.active)).collect();
+    let cmd = command.split_whitespace().next().unwrap_or(command);
+    if matches!(cmd, "diff" | "merge" | "resolve" | "discard" | "deliver" | "stop-integrator" | "integrator-prompt") {
+        data.missions = board.mission_briefs.iter().map(|m| (m.slug.clone(), commands::clip(&m.objective, 60))).collect();
+    }
+    if matches!(cmd, "worktrees" | "project" | "mission") {
+        data.projects = board.new_folders().into_iter().map(|f| f.path).collect();
+    }
+    if cmd == "new" {
+        data.programs = Some(board.startable_programs().into_iter().map(|p| p.id).collect());
+    }
+    if cmd == "profile" {
+        data.profiles = crate::terminal::gentle_profiles::list(&|key| std::env::var(key).ok()).into_iter().map(|p| (p.name, p.active)).collect();
+    }
     data
 }
 
