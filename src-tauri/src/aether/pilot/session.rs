@@ -381,13 +381,15 @@ impl Session {
     fn run(&self, goal: &str) -> End {
         let on_event = |event: Event| self.note(&event);
         // «baja», «abre spotify»: no model is faster than none.
-        if let Some(acts) = aether_desktop::instant::plan(goal, &|name| self.body.installed(name)) {
-            if let Some(end) = self.at_once(&acts, &on_event) { return end; }
-        }
+        let hint = if let Some(acts) = aether_desktop::instant::plan(goal, &|name| self.body.installed(name)) {
+            match self.at_once(&acts, &on_event) { Ok(end) => return end, Err(hint) => hint }
+        } else { "" };
         let Some(brain) = &self.brain else {
             return End::Failed("no hay un modelo con visión listo. Míralos con /computer motor.".into());
         };
-        driver::run_with_context(goal, &self.previous_tasks(), &**brain, self.desk(), self.control(), &on_event, &self.limits(TASK))
+        let mut context = self.previous_tasks();
+        context.push_str(hint);
+        driver::run_with_context(goal, &context, &**brain, self.desk(), self.control(), &on_event, &self.limits(TASK))
     }
 
     pub(super) fn limits(&self, time: Duration) -> Limits {
@@ -399,25 +401,28 @@ impl Session {
         self.view().before.iter().map(|(asked, how)| format!("- «{asked}» -> {how}\n")).collect()
     }
 
-    /// The acts of a phrase that needs no model. `None` when one did not work: the model takes it from there.
-    fn at_once(&self, acts: &[Act<Point>], on_event: &dyn Fn(Event)) -> Option<End> {
-        let view = self.desk().look(&Look { monitor: None, region: None, max_width: 160, max_height: 100, quality: 30 }).ok()?.view;
+    /// Return context for a visual fallback, never a second chance to bypass a refusal.
+    fn at_once(&self, acts: &[Act<Point>], on_event: &dyn Fn(Event)) -> Result<End, &'static str> {
+        const UNCERTAIN: &str = "A direct shortcut for this goal was attempted. Its effect is unconfirmed; it may already be visible.";
+        let view = self.desk().look(&Look { monitor: None, region: None, max_width: 160, max_height: 100, quality: 30 }).map_err(|_| "")?.view;
         for act in acts {
             if !self.control().wait_free(HANDS_OFF) {
-                return Some(self.control().stopped().map_or_else(|| End::Limit("Tienes tú el ratón: no hice nada.".into()), End::Stopped));
+                return Ok(self.control().stopped().map_or_else(|| End::Limit("Tienes tú el ratón: no hice nada.".into()), End::Stopped));
             }
             let what = aether_desktop::grammar::describe(act);
             on_event(Event::Acting { what: what.clone() });
-            let done = self.desk().act(act, view.layout, false).ok()?;
+            let done = self.desk().act(act, view.layout, false).map_err(|_| UNCERTAIN)?;
             on_event(Event::Acted { what, window: done.window, status: done.status.clone(), ms: done.ms });
             match done.status {
                 Status::Done => {}
-                Status::Stopped => return Some(End::Stopped(self.control().stopped().unwrap_or(Stop::Halted))),
-                _ => return None,
+                Status::Stopped => return Ok(End::Stopped(self.control().stopped().unwrap_or(Stop::Halted))),
+                Status::Refused(why) => return Ok(End::Failed(why)),
+                Status::Review(_) => return Err("The shortcut was not sent: user review is required."),
+                Status::Failed(_) | Status::Human => return Err(UNCERTAIN),
             }
         }
         // The screen already shows it: nothing to say.
-        Some(End::Done(String::new()))
+        Ok(End::Done(String::new()))
     }
 
     /// Keeps what an event changes: the bar of the chat, the last acts, the audit, and what the user must hear about.

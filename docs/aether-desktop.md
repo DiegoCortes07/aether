@@ -36,6 +36,8 @@ Mientras trabaja, lo que escribas es para él: corrígelo sin más («no, el seg
 
 Puedes referirte a lo anterior («ahora el siguiente»). Los pedidos anteriores sirven de contexto, no se vuelven a ejecutar como parte del nuevo encargo.
 
+Al abrir una aplicación, Aether comprueba que aparezca su ventana y quede al frente. Si no consigue identificarla, interrumpe los pasos que dependían de ella para no escribir en otro programa. Si un atajo falla, el modelo puede mirar qué pasó. Un rechazo de seguridad no se reintenta por esa vía.
+
 En una orden como «abre el bloc, escribe lunes y guarda el archivo», abrir la ventana no basta. Aether pide al modelo un resultado por cada paso que reconoce y comprueba qué acciones llegaron al escritorio. Si solo vio que se abrió el bloc, o se escribió el texto pero falta el guardado, vuelve a mirar antes de continuar. Si sigue sin poder comprobarlo, lo dice en lugar de anunciar que terminó. La interpretación de las imágenes sigue dependiendo del modelo: comprueba el resultado si es importante.
 
 | Quiero | Escribe |

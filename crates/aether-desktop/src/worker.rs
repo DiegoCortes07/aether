@@ -432,6 +432,7 @@ impl Body {
         // Their yes was for the control that was there then. Another one under the same point is another question.
         let from = asked.as_ref().map_or(0, |q| q.done);
         let mut started = None;
+        let mut opened = None;
         let mut moves = true;
         for (i, piece) in pieces(act).iter().enumerate().skip(from) {
             if self.brake.on() { return Err(Status::Stopped); }
@@ -486,10 +487,17 @@ impl Body {
                 self.typed = matches!(act, Act::Type { text } if !text.ends_with('\n'));
                 break;
             }
-            self.perform(&piece.act, &scene, begun).map_err(|why| self.why(why))?;
+            if self.brake.on() { return Err(Status::Stopped); }
+            if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
             if let (Act::Open { app }, None, Some(started)) = (act, &scene.window, &mut started) {
-                self.appear(app, &monitors);
+                let installed = apps::launch_named(app)?;
+                let window = self.appear(app, &installed, begun)?;
+                *landed = format!("{} · {}", window.process, window.title);
+                opened = Some(identity(&window));
                 started.2 = Instant::now();
+            } else {
+                self.perform(&piece.act, &scene, begun).map_err(|why| self.why(why))?;
+                if matches!(act, Act::Open { .. }) { opened = target; }
             }
             match &piece.act {
                 Act::Type { text } if text == "\t" => self.follow(scene.element.as_ref(), &mut moves),
@@ -504,7 +512,11 @@ impl Body {
         let (changed, settled) = self.settle(before, sent, act, &watched);
         if !matches!(act, Act::Move { .. }) {
             // What the act left in front is what the task works on, whether it was clicked or just opened.
-            if let Some(front) = apps::foreground(&capture::monitors()).filter(|w| !risk::forbidden(&w.process, &w.class) || self.ours(w)) { self.target = Some(identity(&front)); }
+            let front = apps::foreground(&capture::monitors()).filter(|w| !risk::forbidden(&w.process, &w.class) || self.ours(w));
+            if opened.is_some() && front.as_ref().map(identity) != opened {
+                return Err(Status::Failed("the app may be open but a different window came forward; inspect before typing or reopening".into()));
+            }
+            if let Some(front) = front { self.target = Some(identity(&front)); }
         }
         Ok((Status::Done, changed, settled))
     }
@@ -518,7 +530,7 @@ impl Body {
             if matches!(act, Act::Focus { .. }) { return Err(Status::Failed("no such console in this session: use open first".into())); }
             if self.brake.on() { return Err(Status::Stopped); }
             if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
-            self.consoles.push(apps::Console::start(shell).map_err(Status::Failed)?);
+            self.consoles.push(apps::Console::start(shell)?);
         }
         let console = self.consoles.iter_mut().find(|c| c.shell == shell).expect("existing or just started");
         let until = Instant::now() + APPEAR;
@@ -660,11 +672,7 @@ impl Body {
                 let sent = self.hands.press(*chord, *times, &|| halt() || away());
                 sent.map_err(|why| if away() && !halt() { "the window changed before the key was sent; check the screen".into() } else { why })
             }
-            Act::Open { app } => match &scene.window {
-                Some(open) => apps::focus(open.hwnd),
-                None => apps::launch(app),
-            },
-            Act::Focus { .. } => match &scene.window {
+            Act::Open { .. } | Act::Focus { .. } => match &scene.window {
                 Some(found) => apps::focus(found.hwnd),
                 None => Err("no such window".into()),
             },
@@ -672,21 +680,24 @@ impl Body {
     }
 
     /// Waits for the first window of a program that was just started, and brings it to the front: Windows often leaves it behind.
-    fn appear(&self, app: &str, before: &[Monitor]) {
-        let known: Vec<isize> = apps::windows(before).iter().map(|w| w.hwnd).collect();
-        let (until, begun) = (Instant::now() + APPEAR, self.brake.abandoned());
-        while Instant::now() < until && !self.brake.on() && !self.watch.human() && self.brake.abandoned() == begun {
+    fn appear(&self, app: &str, installed: &str, begun: u64) -> Result<Window, Status> {
+        let until = Instant::now() + APPEAR;
+        while Instant::now() < until {
             std::thread::sleep(SAMPLE * 2);
-            let monitors = capture::monitors();
-            let front = apps::foreground(&monitors);
-            let open = apps::windows(&monitors);
-            if let Some(window) = apps::running(app, &open) {
-                if front.is_none_or(|w| w.hwnd != window.hwnd) { let _ = apps::focus(window.hwnd); }
-                return;
+            if self.brake.on() { return Err(Status::Stopped); }
+            if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
+            let open = apps::windows(&capture::monitors());
+            if let Some(window) = apps::launched(app, installed, &open) {
+                if window.elevated || risk::forbidden(&window.process, &window.class) {
+                    return Err(Status::Refused("la aplicación abrió una ventana protegida".into()));
+                }
+                if self.brake.on() { return Err(Status::Stopped); }
+                if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
+                apps::focus(window.hwnd).map_err(Status::Failed)?;
+                return Ok(window.clone());
             }
-            // Some programs have a name in the menu that their window does not show.
-            if front.is_some_and(|w| !known.contains(&w.hwnd)) { return; }
         }
+        Err(Status::Failed("Windows accepted the launch but no matching window appeared. Check existing windows before trying anything else.".into()))
     }
 
     /// Whether the screen answered, and whether it was quiet again in time.

@@ -1,6 +1,6 @@
 //! A console the worker starts itself. No PATH lookup, model-supplied arguments, shell integration, inherited RPC pipes,
 //! existing tabs or trust in window titles. Its process handle stays open for the lifetime of the binding.
-use super::{integrity, taken, wide, Handle};
+use super::{integrity, taken, wide, Handle, LaunchError};
 use crate::grammar::plain;
 use crate::Window;
 use std::ptr::{null, null_mut};
@@ -86,10 +86,10 @@ pub(crate) struct Console {
 }
 
 impl Console {
-    pub(crate) fn start(shell: Shell) -> Result<Self, String> {
+    pub(crate) fn start(shell: Shell) -> Result<Self, LaunchError> {
         // Even if Aether itself was started as administrator, never start an elevated command prompt.
         if integrity(unsafe { GetCurrentProcess() }).is_none_or(|level| level >= 0x3000) {
-            return Err("No puedo abrir una consola sin privilegios de administrador desde esta sesión.".into());
+            return Err(LaunchError::Refused("No puedo abrir una consola sin privilegios de administrador desde esta sesión.".into()));
         }
         let system = folder(&FOLDERID_System)?;
         let host = format!(r"{system}\conhost.exe");
@@ -103,7 +103,7 @@ impl Console {
             CreateProcessW(application.as_ptr(), line.as_mut_ptr(), null(), null(), 0, CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT,
                 env.as_ptr().cast(), home.as_ptr(), &startup, &mut info)
         };
-        if started == 0 { return Err(format!("Windows no pudo abrir la consola: {}", std::io::Error::last_os_error())); }
+        if started == 0 { return Err(LaunchError::Failed(format!("Windows no pudo abrir la consola: {}", std::io::Error::last_os_error()))); }
         drop(Handle(info.hThread));
         Ok(Self { shell, process: Handle(info.hProcess), host: Host { pid: info.dwProcessId, hwnd: None } })
     }

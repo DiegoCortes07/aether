@@ -19,6 +19,7 @@ struct Inner {
     ended: AtomicUsize,
     /// The next acts wait for the user's own yes.
     delicate: AtomicBool,
+    next: Mutex<Option<Status>>,
 }
 
 impl Fake {
@@ -32,7 +33,8 @@ impl Desk for Fake {
         Ok(Frame { view, jpeg: vec![0xff, 0xd8, 0xff], foreground: None, changed: true })
     }
     fn act(&self, act: &Act<Point>, _layout: u64, approved: bool) -> Result<Outcome, Fault> {
-        let status = if self.0.delicate.load(Ordering::SeqCst) && !approved { Status::Review("Enviar el mensaje".into()) } else {
+        let status = if let Some(status) = lock(&self.0.next).take() { status }
+        else if self.0.delicate.load(Ordering::SeqCst) && !approved { Status::Review("Enviar el mensaje".into()) } else {
             lock(&self.0.acts).push(aether_desktop::grammar::describe(act));
             Status::Done
         };
@@ -119,6 +121,30 @@ fn a_task_acts_tells_the_user_and_leaves_an_audit_without_titles_or_text() {
         assert!(row.payload.contains("notepad.exe"), "{}", row.payload);
         for secret in ["secret", "clave", "bloc"] { assert!(!row.payload.contains(secret), "{}", row.payload); }
     }
+}
+
+#[test]
+fn a_refused_shortcut_never_becomes_a_second_attempt_by_the_model() {
+    let fake = Fake::default();
+    *lock(&fake.0.next) = Some(Status::Refused("ventana protegida".into()));
+    let script = Script::new(&["type hola\n", "done Pegado\n"]);
+    let (session, said) = session(fake.clone(), Some(script.clone()), None);
+    session.hear("pega", false);
+    until("refusal is reported", || !lock(&said).is_empty());
+    assert!(lock(&said)[0].contains("ventana protegida"));
+    assert!(lock(&script.asked).is_empty() && fake.acts().is_empty());
+}
+
+#[test]
+fn an_uncertain_shortcut_gives_the_model_context_before_it_acts() {
+    let fake = Fake::default();
+    *lock(&fake.0.next) = Some(Status::Failed("no fue posible comprobarlo".into()));
+    let script = Script::new(&["done visible: Se ve el pie de página.\n"]);
+    let (session, said) = session(fake.clone(), Some(script.clone()), None);
+    session.hear("baja", false);
+    until("result is reported", || !lock(&said).is_empty());
+    assert!(lock(&script.asked)[0].contains("unconfirmed"));
+    assert!(lock(&said)[0].contains("pie de página") && fake.acts().is_empty());
 }
 
 #[test]
