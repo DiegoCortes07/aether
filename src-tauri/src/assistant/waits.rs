@@ -35,9 +35,14 @@ impl Waits {
 pub(crate) fn pending(events: &[AgentEvent], session: &str, now: u64) -> Waits {
     let mut own: Vec<&AgentEvent> = events.iter().filter(|e| e.session_id == session && e.actor_id.is_none()).collect();
     own.sort_by_key(|e| e.ts);
+    pending_sorted(&own, now)
+}
+
+/// The mission roster already groups and sorts root events; avoid rescanning the whole board per row.
+pub(crate) fn pending_sorted(own: &[&AgentEvent], now: u64) -> Waits {
     let mut open: Vec<(String, u64)> = Vec::new();
     let mut ends: Vec<u64> = Vec::new();
-    for event in &own {
+    for event in own {
         let Some(id) = event.call_id.as_deref().map(normalize_agent_id) else { continue };
         match event.kind {
             Kind::SubagentStart if !open.iter().any(|(known, _)| *known == id) => open.push((id, event.ts)),

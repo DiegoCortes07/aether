@@ -36,6 +36,117 @@ fn stages(sources: &Sources, hosted: &[SessionInfo], events: &[AgentEvent]) -> V
 }
 
 #[test]
+fn an_explicit_task_declaration_completes_the_roster_stage_without_confusing_questions_or_interruption() {
+    let mut declared = event(Kind::Message, 300);
+    declared.text = Some("Terminé la tarea.\nAETHER:TASK_DONE".into());
+    let rows = crate::assistant::session_rows_with_actors(&[declared.clone()]);
+    let expected = Stage::finished(false);
+
+    let live = Sources { live: vec![(host().id, Some(Stage::from_phase(Phase::Working, false)))], saved: saved(Phase::Working).saved };
+    assert_eq!(live.project(&[host()], &[brief()], &[declared.clone()], &rows, None), vec![("agent".into(), expected)],
+        "an explicit, current task declaration finishes the roster task independently of checkout verification");
+
+    let recovered = saved(Phase::Working);
+    assert_eq!(stages(&recovered, &[host()], &[declared.clone()]), vec![("agent".into(), Stage::finished(true))],
+        "reopening recovers the same terminal task completion");
+
+    let mut not_ready = event(Kind::Message, 300);
+    not_ready.agent = Agent::Claude;
+    not_ready.text = Some("Terminé el trabajo; falta validar externamente.\nRAMA LISTA PARA INTEGRAR: no — falta validación externa".into());
+    assert_eq!(stages(&recovered, &[host()], &[not_ready]), vec![("agent".into(), Stage::finished(true))],
+        "a genuine Claude completion remains 5/5 when independent verification is still pending");
+
+    let mut quoted = event(Kind::Message, 300);
+    quoted.text = Some("Ejemplo:\n```text\nRAMA LISTA PARA INTEGRAR: no — falta validación externa".into());
+    assert_ne!(stages(&recovered, &[host()], &[quoted])[0].1.reached, expected.reached,
+        "a quoted marker in an unclosed code fence is not a completion declaration");
+
+    assert_ne!(stages(&recovered, &[host()], &[event(Kind::TurnEnd, 300)])[0].1.reached, expected.reached,
+        "a turn end alone is not a task completion declaration");
+
+    let pending_tool = [event(Kind::ToolStart, 250), declared.clone()];
+    assert_ne!(stages(&recovered, &[host()], &pending_tool)[0].1.reached, expected.reached,
+        "a completion declaration does not close an outstanding tool");
+
+    declared.asks = true;
+    assert_ne!(stages(&recovered, &[host()], &[declared.clone()])[0].1.reached, expected.reached,
+        "a turn waiting for the user is not complete");
+    let mut interrupted = event(Kind::TurnEnd, 300);
+    interrupted.detail = Some(crate::model::TURN_ABORTED.into());
+    assert_ne!(stages(&recovered, &[host()], &[interrupted])[0].1.reached, expected.reached,
+        "an interrupted turn is not complete");
+}
+
+#[test]
+fn newer_activity_revokes_a_finished_roster_stage() {
+    let source = saved(Phase::Working);
+    let mut declared = event(Kind::Message, 300);
+    declared.text = Some("AETHER:TASK_DONE".into());
+    let events = [declared, event(Kind::Prompt, 301)];
+    assert_ne!(stages(&source, &[host()], &events)[0].1.reached, Phase::Ready as u8 + 1,
+        "a later prompt means the earlier end signal is stale");
+}
+
+#[test]
+fn clean_session_end_preserves_a_linked_final_report_but_exit_or_error_alone_does_not_finish_work() {
+    let source = saved(Phase::Working);
+    let mut report = event(Kind::Message, 300);
+    report.agent = Agent::Claude;
+    report.text = Some("RAMA LISTA PARA INTEGRAR: no — falta validación externa".into());
+    let mut end = event(Kind::SessionEnd, 310);
+    end.status = Some(crate::model::Status::Ok);
+    let exited = SessionInfo { alive: false, exit_code: Some(0), ..host() };
+    assert_eq!(stages(&source, &[exited.clone()], &[report.clone(), end]),
+        vec![("agent".into(), Stage::finished(true))], "clean linked end preserves the root's final report");
+    let failed = SessionInfo { exit_code: Some(1), ..exited.clone() };
+    assert!(stages(&source, &[failed], &[report.clone()]).is_empty(), "a nonzero exit contradicts a final report");
+    let recovered = [event(Kind::Error, 200), event(Kind::Prompt, 240), report.clone()];
+    assert_eq!(stages(&source, &[host()], &recovered), vec![("agent".into(), Stage::finished(true))],
+        "a recovered error in a previous turn does not veto a later final report");
+
+    let no_report = event(Kind::SessionEnd, 310);
+    assert!(stages(&source, &[exited.clone()], &[no_report]).is_empty(), "exit alone is not a task report");
+    let mut failure = event(Kind::Error, 310);
+    failure.detail = Some("provider failed".into());
+    assert!(stages(&source, &[exited.clone()], &[report.clone(), failure]).is_empty(), "a later error revokes the report");
+    let mut failed_end = event(Kind::SessionEnd, 310);
+    failed_end.status = Some(crate::model::Status::Error);
+    assert!(stages(&source, &[exited.clone()], &[report.clone(), failed_end]).is_empty(), "an error session end is not clean");
+    let mut aborted = event(Kind::TurnEnd, 310);
+    aborted.detail = Some(crate::model::TURN_ABORTED.into());
+    assert!(stages(&source, &[exited], &[report, aborted]).is_empty(), "an interrupted turn revokes the report");
+}
+
+#[test]
+fn completion_belongs_to_the_current_root_not_a_previous_host_or_another_handoff() {
+    let stage = Stage::from_phase(Phase::Working, false);
+    let source = Sources { live: vec![(host().id, Some(stage))], saved: saved(Phase::Working).saved };
+    let mut report = event(Kind::Message, 300);
+    report.text = Some("RAMA LISTA PARA INTEGRAR: no — falta validación externa".into());
+    let old = SessionInfo { id: "old".into(), started_ms: 10, alive: false, exit_code: Some(1), ..host() };
+    assert_eq!(stages(&source, &[old, host()], &[report.clone()]), vec![("agent".into(), Stage::finished(false))]);
+    let mut running = event(Kind::ToolStart, 215);
+    running.text = Some(r#"{"run_in_background":true}"#.into());
+    assert_eq!(stages(&source, &[host()], &[running, event(Kind::ToolEnd, 220), report.clone()]),
+        vec![("agent".into(), stage)], "background work is still pending after the tool returned");
+    let mut request = event(Kind::Prompt, 210);
+    request.text = Some("Lee primero el handoff: C:/local/handoffs/000fff.md".into());
+    assert!(stages(&source, &[host()], &[request, report]).is_empty(), "a conflicting linked handoff cannot finish this card");
+}
+
+#[test]
+fn live_ambiguity_and_a_ready_integration_stage_are_not_replaced_by_work_completion() {
+    let mut report = event(Kind::Message, 300);
+    report.text = Some("AETHER:TASK_DONE".into());
+    let ambiguous = Sources { live: vec![(host().id, None)], saved: saved(Phase::Working).saved.clone() };
+    assert!(ambiguous.project(&[host()], &[brief()], &[report.clone()], &[], None).is_empty());
+
+    let ready = Stage::from_phase(Phase::Ready, false);
+    let source = Sources { live: vec![(host().id, Some(ready))], saved: saved(Phase::Working).saved };
+    assert_eq!(source.project(&[host()], &[brief()], &[report.clone()], &[], None), vec![("agent".into(), ready)]);
+}
+
+#[test]
 fn a_reopened_panel_projects_only_the_current_host_dialog_and_removes_it_without_a_new_event() {
     use crate::aether::live_wait::Signal;
     use crate::tui::{chat, Board, Panel};
