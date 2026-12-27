@@ -24,7 +24,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use workspace::Runner;
 
-#[cfg(test)] mod egress; // pure egress policy seam (G-05/G-06); W-02 (web_fetch) drops the cfg when it calls it
+mod egress;
+pub(crate) mod web_fetch;
 #[allow(dead_code)] // the card is only read for the verification command suggestions (P3-6 wires the rest)
 pub(crate) mod project_card; // pure card builder (C-01a)
 mod attention;
