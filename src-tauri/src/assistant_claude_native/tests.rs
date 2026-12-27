@@ -750,6 +750,9 @@ fn a_run_sweeps_the_stale_configs_of_a_killed_app_and_keeps_the_young_ones() {
     std::fs::write(ws.join("aether-mcp-live.json"), "{}").unwrap(); // another run's, in flight
     let (result, _) = run(&runner, &request(&config(), 20, Duration::from_secs(20)), &AtomicBool::new(false));
     result.unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+    // The sweep runs beside the turn, which never waits for it.
+    let swept = Instant::now();
+    while ws.join("aether-mcp-dead.json").exists() && swept.elapsed() < Duration::from_secs(20) { std::thread::sleep(Duration::from_millis(10)); }
     assert!(!ws.join("aether-mcp-dead.json").exists());
     assert!(ws.join("aether-mcp-live.json").exists());
 }

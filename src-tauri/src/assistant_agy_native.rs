@@ -156,7 +156,7 @@ impl StagedGeminiDir {
     fn create(mcp_config: &Value, gemini_source: Option<&Path>) -> Result<Self, AssistantError> {
         validate_aether_only(mcp_config)?;
         let base = std::env::temp_dir();
-        maybe_sweep_stale_dirs_async(base.clone());
+        crate::sweep::in_background("aether-agy-sweep", &base, STALE_AGE, sweep_stale_dirs);
         let path = base.join(format!("{STAGED_PREFIX}{}", uuid::Uuid::new_v4()));
         let config_dir = path.join("config");
         std::fs::create_dir_all(&config_dir)
@@ -238,25 +238,6 @@ fn link_dir_readonly(source: &Path, target: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(source, target)
-    }
-}
-
-/// Runs `sweep_stale_dirs` at most once per `STALE_AGE` on a background thread so scanning `%TEMP%` never blocks turn startup.
-fn maybe_sweep_stale_dirs_async(base: PathBuf) {
-    use std::sync::{Mutex, OnceLock};
-    static LAST_SWEEP: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
-    let gate = LAST_SWEEP.get_or_init(|| Mutex::new(None));
-    let should_run = {
-        let mut last = gate.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_none_or(|t| t.elapsed() >= STALE_AGE) {
-            *last = Some(Instant::now());
-            true
-        } else {
-            false
-        }
-    };
-    if should_run {
-        let _ = std::thread::Builder::new().name("aether-agy-sweep".into()).spawn(move || sweep_stale_dirs(&base));
     }
 }
 

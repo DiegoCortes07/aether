@@ -211,7 +211,7 @@ struct ConfigDir(PathBuf);
 impl ConfigDir {
     fn create(workspace: &Path, config: &Value, providers: Option<&Value>) -> std::io::Result<Self> {
         std::fs::create_dir_all(workspace)?;
-        maybe_sweep_stale_async(workspace.to_path_buf());
+        crate::sweep::in_background("aether-opencode-sweep", workspace, STALE_CONFIG, |workspace| sweep_stale(workspace, STALE_CONFIG));
         let dir = workspace.join(format!("{CONFIG_PREFIX}{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir)?;
         let guard = Self(dir);
@@ -225,24 +225,6 @@ impl ConfigDir {
 
 impl Drop for ConfigDir {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
-}
-
-fn maybe_sweep_stale_async(workspace: PathBuf) {
-    use std::sync::OnceLock;
-    static LAST_SWEEP: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
-    let gate = LAST_SWEEP.get_or_init(|| Mutex::new(None));
-    let should_run = {
-        let mut last = gate.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_none_or(|t| t.elapsed() >= STALE_CONFIG) {
-            *last = Some(Instant::now());
-            true
-        } else {
-            false
-        }
-    };
-    if should_run {
-        let _ = std::thread::Builder::new().name("aether-opencode-sweep".into()).spawn(move || sweep_stale(&workspace, STALE_CONFIG));
-    }
 }
 
 fn sweep_stale(workspace: &Path, older_than: Duration) {

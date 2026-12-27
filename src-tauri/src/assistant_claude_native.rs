@@ -332,25 +332,6 @@ impl Drop for TempFile {
 /// older one is the leftover of a killed app (it holds a dead turn's token).
 const STALE_CONFIG: Duration = Duration::from_secs(10 * 60);
 
-fn maybe_sweep_stale_configs_async(workspace: PathBuf) {
-    use std::sync::{Mutex as StdMutex, OnceLock};
-    use std::time::Instant;
-    static LAST_SWEEP: OnceLock<StdMutex<Option<Instant>>> = OnceLock::new();
-    let gate = LAST_SWEEP.get_or_init(|| StdMutex::new(None));
-    let should_run = {
-        let mut last = gate.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_none_or(|t| t.elapsed() >= STALE_CONFIG) {
-            *last = Some(Instant::now());
-            true
-        } else {
-            false
-        }
-    };
-    if should_run {
-        let _ = std::thread::Builder::new().name("aether-claude-sweep".into()).spawn(move || sweep_stale_configs(&workspace, STALE_CONFIG));
-    }
-}
-
 /// Removes `aether-mcp-*.json` files in `workspace` last modified more than `older_than` ago. Nothing else is touched and a
 /// file that cannot be removed is left alone.
 fn sweep_stale_configs(workspace: &Path, older_than: Duration) {
@@ -441,7 +422,7 @@ impl ClaudeNativeRunner {
         let content = crate::aether::images::anthropic_blocks(req.prompt, req.images);
         let message = serde_json::json!({"type": "user", "message": {"role": "user", "content": content}});
         std::fs::create_dir_all(&self.workspace).map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para Claude Code"))?;
-        maybe_sweep_stale_configs_async(self.workspace.clone());
+        crate::sweep::in_background("aether-claude-sweep", &self.workspace, STALE_CONFIG, |workspace| sweep_stale_configs(workspace, STALE_CONFIG));
         let system = shared_file(&self.workspace, req.system).ok_or_else(|| provider("Radar no pudo preparar las reglas para Claude Code"))?;
         // Dropped after the child (declared first): the config, which holds the turn's token, outlives the process by nothing.
         let config = TempFile::create(&self.workspace.join(format!("aether-mcp-{}.json", uuid::Uuid::new_v4())), req.mcp_config.to_string().as_bytes())
