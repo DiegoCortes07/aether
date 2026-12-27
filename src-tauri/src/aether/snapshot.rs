@@ -88,15 +88,22 @@ impl Snapshot {
                 // Host calls and disk traversal never hold either shared lock.
                 let host = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let term = assistant.terminals().ok_or(())?;
-                    let mut terminals = term.list().map_err(|_| ())?;
+                    let (mut terminals, connected) = term.list_observed().map_err(|_| ())?;
                     let mut programs = term.programs().map_err(|_| ())?;
                     bound_host(&mut terminals, &mut programs);
-                    Ok::<_, ()>((term, terminals, programs))
+                    Ok::<_, ()>((term, terminals, programs, connected))
                 })).unwrap_or(Err(()));
                 let sample = {
                     let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
                     match host {
-                        Ok((term, terminals, programs)) => {
+                        Ok((_, _, programs, Some(false))) => {
+                            // The launch catalog is local. Only a responding host can
+                            // replace the last roster, including with a real empty one.
+                            data.programs = programs;
+                            data.host_failed = true;
+                            None
+                        }
+                        Ok((term, terminals, programs, _)) => {
                             data.waits.retain(|w| terminals.iter().any(|s| w.matches(s)));
                             data.terminals = terminals;
                             data.programs = programs;
@@ -114,6 +121,9 @@ impl Snapshot {
                         reader.read(&assistant, term.as_ref(), &terminals)
                     })).unwrap_or_default();
                     state.data.lock().unwrap_or_else(|e| e.into_inner()).waits = waits;
+                } else {
+                    reader = live_wait::Reader::default();
+                    state.data.lock().unwrap_or_else(|e| e.into_inner()).waits.clear();
                 }
                 let links = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let roots = roots.lock().unwrap_or_else(|e| e.into_inner()).clone();

@@ -147,6 +147,11 @@ pub trait Terminals: Send + Sync {
     /// Whether the host was up the last time `list` asked, as far as this link can tell without asking again (and never
     /// starting one). `None` when it cannot tell, the default.
     fn connected(&self) -> Option<bool> { None }
+    /// The listing and its own probe. Shared hosts that can report a failed probe as
+    /// an empty listing must capture both together: another caller may already be up.
+    fn list_observed(&self) -> Result<(Vec<SessionInfo>, Option<bool>), TermError> {
+        self.list().map(|list| (list, self.connected()))
+    }
     /// Drops an ended terminal and the output it kept (`ACTION_FORGET`). The default host cannot, and says so.
     fn forget(&self, _id: &str) -> Result<(), TermError> {
         Err(TermError::new("forget_unsupported", "Este host no puede olvidar terminales"))

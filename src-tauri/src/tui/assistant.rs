@@ -289,9 +289,12 @@ impl HostTerminals {
 
 impl Terminals for HostTerminals {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
+        self.list_observed().map(|(list, _)| list)
+    }
+    fn list_observed(&self) -> Result<(Vec<SessionInfo>, Option<bool>), TermError> {
         let running = self.link.running();
         self.up.store(if running { HOST_UP } else { HOST_DOWN }, Ordering::SeqCst);
-        if !running { return Ok(vec![]); }
+        if !running { return Ok((vec![], Some(false))); }
         let list = self.link.list()?;
         let mut linked = false;
         if let Some(store) = &self.store {
@@ -301,7 +304,7 @@ impl Terminals for HostTerminals {
         }
         // Linking changes ExpectedOwner synchronously. Never return the pre-link owner;
         // one refresh is enough here (later changes still face the host's guarded write).
-        if linked { self.link.list() } else { Ok(list) }
+        Ok((if linked { self.link.list()? } else { list }, Some(true)))
     }
     /// What the last `list` found; asks nothing.
     fn connected(&self) -> Option<bool> {
@@ -366,16 +369,22 @@ impl HostObservation {
         let keep = latest.clone();
         let all = Arc::new(Mutex::new(Vec::new()));
         let whole = all.clone();
+        let mut had_roster = false;
         std::thread::spawn(move || loop {
             let at = std::time::Instant::now();
-            let snapshot = terminals.list().map(|mut list| {
+            let mut connected = None;
+            let snapshot = terminals.list_observed().map_err(|_| ()).and_then(|(mut list, up)| {
+                // Startup with no host is ordinary. Losing an observed roster is not.
+                if had_roster && up == Some(false) { return Err(()); }
+                connected = up;
                 list.retain(|s| !hidden.internal_terminal(s));
+                had_roster = !list.is_empty();
                 whole.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&list);
                 list.retain(|s| !hidden.flags_terminal(s));
-                list
-            }).map_err(|_| ());
+                Ok(list)
+            });
             let counted = match &snapshot {
-                Ok(list) => HostSeen { connected: terminals.connected(), alive: list.iter().filter(|s| s.alive).count(), ended: list.iter().filter(|s| !s.alive).count() },
+                Ok(list) => HostSeen { connected, alive: list.iter().filter(|s| s.alive).count(), ended: list.iter().filter(|s| !s.alive).count() },
                 Err(()) => HostSeen { connected: Some(false), alive: 0, ended: 0 },
             };
             *record.lock().unwrap_or_else(|e| e.into_inner()) = Some(counted);

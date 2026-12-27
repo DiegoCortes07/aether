@@ -148,13 +148,12 @@ pub(in crate::aether) fn ended_by_host(row: &SessionRow, terminals: &[SessionInf
 /// The terminals of `host`; `None` when it fails to say. A host that misses its short probe reads as one without
 /// terminals, which a loaded machine is enough to cause. Exhausting retries is still not a successful probe.
 fn terminals(host: &dyn Terminals) -> Option<Vec<SessionInfo>> {
-    let mut list = host.list().ok()?;
-    for _ in 0..RETRIES {
-        if host.connected() != Some(false) { return Some(list); }
-        std::thread::sleep(RETRY_GAP);
-        list = host.list().ok()?;
+    for attempt in 0..=RETRIES {
+        if attempt != 0 { std::thread::sleep(RETRY_GAP); }
+        let (list, connected) = host.list_observed().ok()?;
+        if connected != Some(false) { return Some(list); }
     }
-    (host.connected() != Some(false)).then_some(list)
+    None
 }
 
 /// How a worktree looks.
