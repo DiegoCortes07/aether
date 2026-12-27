@@ -165,7 +165,7 @@ pub(crate) fn run_with_message(command: Command, input: &[u8], stop: &AtomicBool
 /// Keep the research credential-file locator in AETHER, not in the CLI child environment.
 #[cfg(any(windows, unix))]
 fn spawn_cli(command: &mut Command) -> Result<std::process::Child, Failure> {
-    command.env_remove("TAVILY_API_KEY_FILE").spawn().map_err(|_| Failure::Io)
+    command.env_remove("TAVILY_API_KEY").env_remove("TAVILY_API_KEY_FILE").spawn().map_err(|_| Failure::Io)
 }
 
 /// Largest line a `PersistentChild` delivers, newline included. The biggest legitimate line is AGY's: its frames are capped by
@@ -538,8 +538,8 @@ mod tests {
         let mut c = Command::new("node"); c.args(["-e", script]); c
     }
     fn research_env_probe() -> Command {
-        let mut command = node("console.log(('TAVILY_API_KEY_FILE' in process.env ? 'present' : 'absent') + ':' + (process.env.AETHER_TEST_KEEP === 'kept' ? 'kept' : 'lost'))");
-        command.env("TAVILY_API_KEY_FILE", "synthetic-path-not-opened").env("AETHER_TEST_KEEP", "kept");
+        let mut command = node("console.log(('TAVILY_API_KEY_FILE' in process.env || 'TAVILY_API_KEY' in process.env ? 'present' : 'absent') + ':' + (process.env.AETHER_TEST_KEEP === 'kept' ? 'kept' : 'lost'))");
+        command.env("TAVILY_API_KEY", "synthetic-test").env("TAVILY_API_KEY_FILE", "synthetic-path-not-opened").env("AETHER_TEST_KEEP", "kept");
         command
     }
 
