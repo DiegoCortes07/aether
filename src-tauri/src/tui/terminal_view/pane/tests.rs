@@ -16,6 +16,8 @@ pub(in crate::tui) struct FakeHost {
     writes: Arc<Mutex<Vec<Vec<u8>>>>,
     /// Writes are answered with the host's `io` error and not recorded.
     refuse: Arc<AtomicBool>,
+    /// A live host can be unreachable for several consecutive list/attach attempts.
+    interrupted: Arc<AtomicBool>,
     /// Writers of handshaken connections, behind one lock each: a pushed event never interleaves with a reply.
     streams: Arc<Mutex<Vec<Arc<Mutex<TcpStream>>>>>,
     stop: Arc<AtomicBool>,
@@ -48,8 +50,10 @@ impl FakeHost {
         let writes: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
         let streams: Arc<Mutex<Vec<Arc<Mutex<TcpStream>>>>> = Arc::default();
         let refuse = Arc::new(AtomicBool::new(false));
+        let interrupted = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let accept = {
+            let interrupted = interrupted.clone();
             let (ops, writes, streams, refuse, stop) = (Arc::clone(&ops), Arc::clone(&writes), Arc::clone(&streams), refuse.clone(), stop.clone());
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
@@ -61,16 +65,21 @@ impl FakeHost {
                     // As the real host does: with Nagle's delay a reply and the event behind it wait for the client's delayed ACK (40 ms on Linux).
                     let _ = stream.set_nodelay(true);
                     let (ops, writes, streams, refuse, sessions, snapshots) = (Arc::clone(&ops), Arc::clone(&writes), Arc::clone(&streams), refuse.clone(), sessions.clone(), snapshots.clone());
-                    std::thread::spawn(move || serve(stream, &streams, &sessions, &snapshots, &ops, &writes, &refuse));
+                    let interrupted = interrupted.clone();
+                    std::thread::spawn(move || serve(stream, &streams, &sessions, &snapshots, &ops, &writes, &refuse, &interrupted));
                 }
             })
         };
-        Self { dir, ops, writes, refuse, streams, stop, accept: Some(accept) }
+        Self { dir, ops, writes, refuse, interrupted, streams, stop, accept: Some(accept) }
     }
 
     /// From now on every write is refused (`true`), as a host that cannot write to the child does, or accepted again.
     pub(in crate::tui) fn refuse_writes(&self, refuse: bool) {
         self.refuse.store(refuse, Ordering::SeqCst);
+    }
+
+    pub(in crate::tui::terminal_view) fn interrupt_observation(&self, interrupted: bool) {
+        self.interrupted.store(interrupted, Ordering::SeqCst);
     }
 
     pub(in crate::tui) fn config(&self) -> ClientConfig {
@@ -128,7 +137,7 @@ impl Drop for FakeHost {
     }
 }
 
-fn serve(stream: TcpStream, streams: &Mutex<Vec<Arc<Mutex<TcpStream>>>>, sessions: &[SessionInfo], snapshots: &HashMap<String, Vec<u8>>, ops: &Mutex<Vec<String>>, writes: &Mutex<Vec<Vec<u8>>>, refuse: &AtomicBool) {
+fn serve(stream: TcpStream, streams: &Mutex<Vec<Arc<Mutex<TcpStream>>>>, sessions: &[SessionInfo], snapshots: &HashMap<String, Vec<u8>>, ops: &Mutex<Vec<String>>, writes: &Mutex<Vec<Vec<u8>>>, refuse: &AtomicBool, interrupted: &AtomicBool) {
     let out = Arc::new(Mutex::new(stream.try_clone().unwrap()));
     let reader = BufReader::new(stream);
     let send = |line: Value| writeln!(out.lock().unwrap(), "{line}").is_ok();
@@ -138,6 +147,10 @@ fn serve(stream: TcpStream, streams: &Mutex<Vec<Arc<Mutex<TcpStream>>>>, session
         let request: Value = serde_json::from_str(&line).unwrap();
         let op = request["op"].as_str().unwrap_or_default().to_owned();
         ops.lock().unwrap().push(op.clone());
+        if matches!(op.as_str(), "list" | "attach") && interrupted.load(Ordering::SeqCst) {
+            if !send(json!({"rid":request["rid"], "ok":false, "error":TermError::timeout()})) { break; }
+            continue;
+        }
         if op == "write" && refuse.load(Ordering::SeqCst) {
             let error = json!({"code":"io", "message":"La terminal no aceptó la solicitud"});
             if !send(json!({"rid":request["rid"], "ok":false, "error":error})) {
@@ -367,6 +380,30 @@ fn every_output_frame_reaches_the_screen_and_input_goes_through_the_worker_witho
     assert!(host.wait(|_| pane.term().exit == Some(Some(7))));
     pane.detach().unwrap().join().unwrap();
     assert_eq!((host.count("attach"), host.count("detach"), host.count("resize")), (1, 1, 2), "{:?}", host.ops());
+    assert!(host.only_views(), "{:?}", host.ops());
+}
+
+#[test]
+fn a_socket_loss_and_repeated_attach_timeouts_do_not_end_the_pane_or_replay_input() {
+    let live = session("same", "codex", true);
+    let host = FakeHost::start(vec![live.clone()], &[("same", b"snapshot")]);
+    let mut pane = Pane::open(&live, (80, 4), host.config());
+    assert!(host.wait(|_| pane.term().parser.screen().contents().contains("snapshot")));
+    pane.send(b"once".to_vec()).unwrap();
+    assert!(host.wait(|_| pane.term().parser.screen().contents().contains("once")));
+    host.interrupt_observation(true);
+    for stream in host.streams.lock().unwrap().iter() {
+        let _ = stream.lock().unwrap().shutdown(std::net::Shutdown::Both);
+    }
+    assert!(host.wait(|h| h.count("attach") >= 3 && pane.term().notice.is_some()), "{:?}", host.ops());
+    assert!(pane.term().exit.is_none());
+    assert!(pane.term().problem.is_none());
+    host.interrupt_observation(false);
+    assert!(host.wait(|_| pane.term().parser.screen().contents() == "snapshot"), "the next snapshot replaces the stale view");
+    host.output("same", b" back");
+    assert!(host.wait(|_| pane.term().parser.screen().contents().contains("snapshot back")));
+    pane.detach().unwrap().join().unwrap();
+    assert_eq!(host.writes(), [b"once".to_vec()]);
     assert!(host.only_views(), "{:?}", host.ops());
 }
 

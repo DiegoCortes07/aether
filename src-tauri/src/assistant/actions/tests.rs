@@ -26,6 +26,7 @@ struct Fake {
     fail_kill: std::sync::atomic::AtomicBool,
     spawn_error: Mutex<Option<TermError>>,
     write_error: Mutex<Option<TermError>>,
+    supports_resume: bool,
 }
 
 impl Terminals for Fake {
@@ -50,6 +51,11 @@ impl Terminals for Fake {
         if let Some(e) = self.spawn_error.lock().unwrap().clone() { return Err(e); }
         self.log.lock().unwrap().push(format!("spawn_launch {program} {cwd} {title} {:?}/{:?}/{:?}", options.model, options.effort, options.profile));
         Ok("new-2".into())
+    }
+    fn resumes(&self) -> bool { self.supports_resume }
+    fn spawn_resume(&self, program: &str, cwd: &str, title: &str, session: &str, _: &LaunchOptions) -> Result<String, TermError> {
+        self.log.lock().unwrap().push(format!("resume {program} {cwd} {title} {session}"));
+        Ok("resumed-1".into())
     }
 }
 
@@ -104,6 +110,43 @@ fn host_owned_native_launch_accepts_text_before_feed_link() {
     assert!(targets(&[s.clone()])[0].owner.is_none(), "a shell prompt is not a native agent");
     s.alive = false;
     assert!(targets(&[s]).is_empty());
+}
+
+#[test]
+fn confirmed_restart_rechecks_frozen_link_and_never_replays_mission_task() {
+    let project = dir();
+    let w = Fake { supports_resume: true, ..Fake::default() };
+    *w.programs.lock().unwrap() = vec![program("claude", "Claude Code", true)];
+    *w.sessions.lock().unwrap() = vec![SessionInfo { cwd: project.clone(), ..session("ended", "claude", Some("session-123"), NOW, false) }];
+    let mem = memory();
+    let reg = Registry::new();
+    let raw = raw("term_restart", "t-ended", "");
+    let issued = reg.issue_with(&raw, &w, &[project.clone()], &switches_on(&mem, &[], true), NOW).unwrap();
+    let Issued::Pending(asked) = issued else { panic!("restart must wait for confirmation") };
+    assert!(w.log().is_empty(), "proposal must not start or send anything");
+    *w.sessions.lock().unwrap() = vec![
+        SessionInfo { cwd: project.clone(), ..session("ended", "claude", Some("session-123"), NOW, false) },
+        SessionInfo { cwd: project.clone(), ..session("other", "claude", Some("session-123"), NOW, true) },
+    ];
+    assert!(reg.execute(&asked.token, &asked.proposal, &w, Some(&mem), NOW + 1).is_err(), "a newly live duplicate blocks restart");
+    assert!(w.log().is_empty(), "no kill, fresh spawn, resume or task replay before/after refusal");
+
+    *w.sessions.lock().unwrap() = vec![SessionInfo { cwd: project.clone(), ..session("ended", "claude", Some("session-123"), NOW, false) }];
+    let issued = reg.issue_with(&raw, &w, &[project.clone()], &switches_on(&mem, &[], true), NOW + 2).unwrap();
+    let Issued::Pending(asked) = issued else { panic!("restart must wait for confirmation") };
+    let original = w.sessions.lock().unwrap()[0].clone();
+    assert!(reg.resumes_terminal(&asked.token, &original));
+    w.sessions.lock().unwrap()[0].started_ms += 1;
+    assert!(!reg.resumes_terminal(&asked.token, &w.sessions.lock().unwrap()[0]));
+    assert!(reg.execute(&asked.token, &asked.proposal, &w, Some(&mem), NOW + 3).is_err(), "a reused host ID is not the same launch");
+    w.sessions.lock().unwrap()[0] = original;
+    let issued = reg.issue_with(&raw, &w, &[project.clone()], &switches_on(&mem, &[], true), NOW + 4).unwrap();
+    let Issued::Pending(asked) = issued else { panic!("restart must wait for confirmation") };
+    assert!(w.log().is_empty());
+    let out = reg.execute(&asked.token, &asked.proposal, &w, Some(&mem), NOW + 5).unwrap();
+    assert_eq!(out.spawned.as_deref(), Some("resumed-1"));
+    assert_eq!(w.log(), [format!("resume claude {project} ended session-123")], "resume only; never deliver the mission task");
+    let _ = std::fs::remove_dir_all(project);
 }
 
 fn session_in(id: &str, cwd: &str) -> SessionInfo {

@@ -661,6 +661,19 @@ fn a_paused_live_mission_keeps_its_status_and_its_recovered_bar() {
 }
 
 #[test]
+fn completed_mission_stage_shows_five_of_five_without_saying_ready_to_join() {
+    let agent = row("m", 0, "claude", "project", "idle", 1);
+    let lines = tree(&[agent], &HashSet::new());
+    let stage = Stage::finished(false);
+    let rows = drawn(&brief(&lines, None, &[("m".into(), stage)], 44, true), 44);
+    assert!(rows.iter().any(|line| line.contains("5/5")), "the completed task reaches the final roster stage: {rows:?}");
+    assert!(rows.iter().any(|line| line.contains("Terminó")), "a wide card names the completed state: {rows:?}");
+    let narrow = drawn(&brief(&lines, None, &[("m".into(), stage)], 23, true), 23);
+    assert!(narrow.iter().any(|line| line.contains("5/5")), "reserve space for the count on a narrow card: {narrow:?}");
+    assert!(rows.iter().all(|line| !line.contains("Listo para unir")), "task completion is not integration readiness: {rows:?}");
+}
+
+#[test]
 fn a_restored_stage_draws_a_bar_before_feed_linking_but_never_over_an_alert_or_as_merge_advice() {
     let stage = Stage::from_phase(crate::aether::mission_card::Phase::Ready, true);
     for state in ["host-alive", "working", "idle"] {
@@ -696,7 +709,7 @@ fn the_designs_list_gives_two_rows_to_who_is_at_something_and_an_icon_to_who_res
         row("r2", 0, "deepseek", "aether", "idle", 900),
     ];
     let lines = tree(&fleet, &HashSet::new());
-    let stages = [("m".to_owned(), Stage { reached: 3, all: 5, recovered: false }), ("j".to_owned(), Stage { reached: 5, all: 5, recovered: false })];
+    let stages = [("m".to_owned(), Stage { reached: 3, all: 5, recovered: false, completed: false }), ("j".to_owned(), Stage { reached: 5, all: 5, recovered: false, completed: false })];
     let list = brief(&lines, None, &stages, 30, true);
     let rows = drawn(&list, 30);
     let under = |name: &str| rows[rows.iter().position(|row| row.contains(name)).unwrap_or_else(|| panic!("{name} in {rows:#?}")) + 1].clone();
@@ -805,7 +818,7 @@ fn orbit_leaves_room_for_the_portrait_and_child_count_in_a_narrow_rail() {
     parent.unread = true;
     let lines = tree(&[parent, row("b", 1, "codex", "atlas", "working", 0)], &HashSet::new());
     let at = line_id(&lines, "a");
-    let stages = [("a".to_owned(), Stage { reached: 3, all: 5, recovered: false })];
+    let stages = [("a".to_owned(), Stage { reached: 3, all: 5, recovered: false, completed: false })];
     for width in 16..=24 {
         for selected in [None, Some(at)] {
             let list = brief(&lines, selected, &stages, width, false);
@@ -832,7 +845,7 @@ fn orbit_marks_both_rows_in_the_margin_without_tinting_the_portrait_or_shortenin
     let mut content = Content {
         tree: lines,
         selected: Some(at),
-        stages: vec![("a".to_owned(), Stage { reached: 3, all: 5, recovered: false })],
+        stages: vec![("a".to_owned(), Stage { reached: 3, all: 5, recovered: false, completed: false })],
         ..Content::default()
     };
     let list = brief(&content.tree, content.selected, &content.stages, 24, true);
@@ -861,7 +874,7 @@ fn orbit_marks_both_rows_in_the_margin_without_tinting_the_portrait_or_shortenin
 #[test]
 fn every_line_of_the_designs_list_is_on_it_once_and_nothing_overlaps_at_any_width() {
     let lines = rail_lines();
-    let stages = [("c".to_owned(), Stage { reached: 2, all: 5, recovered: false })];
+    let stages = [("c".to_owned(), Stage { reached: 2, all: 5, recovered: false, completed: false })];
     for (width, airy) in (16..60).flat_map(|width| [(width, true), (width, false)]) {
         for selected in std::iter::once(None).chain((0..lines.len()).map(Some)) {
             let list = brief(&lines, selected, &stages, width, airy);
@@ -1043,7 +1056,7 @@ fn the_fades_of_the_rail_stay_in_order_under_every_theme() {
 #[test]
 fn mission_stage_progress_keeps_its_count_and_distinct_track_in_default_and_light_themes() {
     let tree = tree(&[row("mission", 0, "claude", "aether", "working", 0)], &HashSet::new());
-    let stage = Stage { reached: 3, all: 5, recovered: false };
+    let stage = Stage { reached: 3, all: 5, recovered: false, completed: false };
     let original = theme::active_theme();
     for palette in ["constelación", "alba"] {
         assert!(theme::preview_theme(palette), "{palette} exists");

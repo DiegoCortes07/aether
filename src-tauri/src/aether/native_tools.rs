@@ -193,7 +193,7 @@ pub(crate) fn turn_rules_str(engine: &str) -> &'static str {
         }
         "openai" => {
             static CACHE: OnceLock<String> = OnceLock::new();
-            CACHE.get_or_init(|| build("Your tools are AETHER's tools from the `aether` MCP server; call them natively.")).as_str()
+            CACHE.get_or_init(|| build("Call only AETHER's tools from the `aether` MCP server, even for Git and project work. Never use Codex's built-in shell, file editing or planning tools, or other servers.")).as_str()
         }
         _ => {
             static CACHE: OnceLock<String> = OnceLock::new();
@@ -569,6 +569,8 @@ mod rule_tests {
         assert!(opencode.contains("aether_<tool>") && !opencode.contains("mcp__aether__"), "{opencode}");
         let codex = turn_rules_for("openai");
         assert!(codex.contains("`aether` MCP server") && !codex.contains("mcp__aether__"), "{codex}");
+        assert!(codex.contains("even for Git") && codex.contains("built-in shell"));
+        assert!(!turn_rules_for("openai-api").contains("built-in shell"));
         let deepseek = turn_rules_for("deepseek");
         assert!(deepseek.contains("exact tool name") && !deepseek.contains("mcp__aether__"), "{deepseek}");
     }

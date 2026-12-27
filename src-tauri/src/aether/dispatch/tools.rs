@@ -1034,7 +1034,7 @@ impl Aether {
         }
         // The watch starts now, so an observed exit or the cap is always reported, even when the task is
         // held back (a trust prompt in the new folder); silence only counts once the task was actually typed.
-        self.spawn_mission_watch(m.clone(), launch, started_ms);
+        self.spawn_mission_watch(m.clone(), launch, started_ms, started_ms);
         let cargo = if degraded { format!("\n- **Aviso:** {}", launch::WITHOUT_SHARED_CARGO) } else { String::new() };
         let web_notice = format!("\n- {}", m.web_policy.effective(self.plan_mode()).notice(&m.program));
         // No task: the agent stays idle for the user to write to; there is nothing to deliver and no delivery row.
@@ -1057,7 +1057,7 @@ impl Aether {
 
     /// Polls the mission's terminal on its own thread until the mission settles, then says the diff. Only "parar
     /// todo" (`mission_epoch`, bumped by `stop_all` alone) ends it early: cancelling an unrelated turn does not.
-    fn spawn_mission_watch(&self, m: MissionRequest, launch: Arc<DeliveryTrack>, started_ms: u64) {
+    pub(in crate::aether) fn spawn_mission_watch(&self, m: MissionRequest, launch: Arc<DeliveryTrack>, started_ms: u64, watch_started_ms: u64) {
         use crate::aether::mission_card::{Doing, Phase};
         let hosted = launch.hosted.clone();
         let has_task = !m.task.is_empty();
@@ -1120,8 +1120,11 @@ impl Aether {
                 let mut stops = user_stops.lock().unwrap();
                 let stopped = stops.remove(&hosted);
                 let mut missions = missions.lock().unwrap();
-                let why = if stopped { watch::describe_user_stop(verdict) } else { why };
-                if let Some(x) = missions.iter_mut().find(|x| x.request.id == m.id) {
+                let mut why = if stopped { watch::describe_user_stop(verdict) } else { why };
+                if !stopped && matches!(verdict, Some(watch::Settled::Interrupted(_))) {
+                    why.push_str(&format!(". Si la sesión admite reanudación, usa /restart t-{hosted} y confirma. No volveré a enviar la tarea"));
+                }
+                if let Some(x) = missions.iter_mut().find(|x| x.request.id == m.id && x.hosted == hosted) {
                     // A stop recorded after the first notice keeps its author.
                     if x.settled.as_deref().is_some_and(|told| told.starts_with(watch::STOPPED_BY_USER)) { return why; }
                     x.settled = Some(why.clone());
@@ -1132,14 +1135,15 @@ impl Aether {
             };
             let tick = || {
                 if let Some(aether) = engine.upgrade() {
-                    if epoch.load(Ordering::SeqCst) == born {
+                    let still_hosted = missions.lock().unwrap().iter().any(|x| x.request.id == m.id && x.hosted == hosted);
+                    if epoch.load(Ordering::SeqCst) == born && still_hosted {
                         aether.comparison_settled(&m.id);
                     }
                     aether.scheduled_tick();
                 }
             };
             let poll = Duration::from_millis((settle.active_ms / 2).clamp(10, 2_000));
-            let mut watch = watch::Watch::new(now_ms(), settle);
+            let mut watch = watch::Watch::new(watch_started_ms, settle);
             let mut told_waiting: Option<String> = None;
             let mut screen_wait = None;
             // Last tree probe, provisional notice and actual result are distinct.
@@ -1195,10 +1199,10 @@ impl Aether {
                 let events = || snapshot.get_or_init(|| assistant.events()).as_slice();
                 let rows = std::cell::OnceCell::new();
                 let sessions = || rows.get_or_init(|| crate::assistant::session_rows(events()));
-                let linked = seen.as_ref().and_then(|s| s.linked_session_id.as_deref());
-                if linked.is_some() && linked != last_linked.as_deref() { last_linked = linked.map(str::to_owned); }
-                let declined = || last_linked.as_deref().is_some_and(|id| watch::declined(events(), id, started_ms));
-                if let Some(id) = linked.filter(|_| told.is_some()) {
+                let linked = seen.as_ref().and_then(|s| s.linked_session_id.clone());
+                if linked.is_some() && linked.as_deref() != last_linked.as_deref() { last_linked = linked.clone(); }
+                let declined = || last_linked.as_deref().is_some_and(|id| watch::declined(events(), id, watch_started_ms));
+                if let Some(id) = linked.as_deref().filter(|_| told.is_some()) {
                     let changed = console.is_some() || assistant.identities(&[id].into()).get(id).is_some_and(|e| e.last_ts > settled_ms);
                     if changed && (watch::resumed(events(), id, settled_ms) || card.phase == Phase::Ready && declined()) {
                         // A redraw is not new work. An actual new turn withdraws
@@ -1229,7 +1233,7 @@ impl Aether {
                 // events name a model there is nothing better to wait for.
                 if !running.as_ref().is_some_and(|seen| seen.answered) {
                     let observe = |session: &SessionInfo| {
-                        let row = linked.and_then(|id| sessions().iter().find(|r| r.id == id));
+                        let row = linked.as_deref().and_then(|id| sessions().iter().find(|r| r.id == id));
                         effective::Observed::from(row.and_then(|r| r.model.clone()), row.and_then(|r| r.effort.clone()), ack(session))
                     };
                     if let Some(now) = seen.as_ref().and_then(observe).filter(|now| running.as_ref() != Some(now)) {
@@ -1309,6 +1313,7 @@ impl Aether {
                     Some(watch::Settled::Idle) => {
                         if paused.is_some_and(|at| now_ms().saturating_sub(at) < settle.idle_ms.min(15_000)) { continue; }
                     }
+                    Some(watch::Settled::Exited(code)) => break (watch::exit_verdict(events(), linked.as_deref(), watch_started_ms, code), declined()),
                     Some(v) => break (v, declined()),
                     None if check_start => {}
                     None => continue,
@@ -1322,7 +1327,7 @@ impl Aether {
                     let row = seen.as_ref().and_then(|s| s.linked_session_id.as_deref())
                         .and_then(|id| sessions().iter().find(|r| r.id == id));
                     let now = now_ms();
-                    let quiet = watch::Quiet::of(row, events(), started_ms, now);
+                    let quiet = watch::Quiet::of(row, events(), watch_started_ms, now);
                     if quiet == watch::Quiet::TurnOver && !watch::current(progress, now) { continue; }
                     if paused.is_some() && quiet != watch::Quiet::TurnOver {
                         paused = Some(now);
@@ -1383,7 +1388,8 @@ impl Aether {
             let quiet = verdict == watch::Settled::TurnOver;
             let failed = crate::aether::deferred_integrate::failure_of(&verdict).is_some();
             if let Some((mark, shown)) = &told {
-                let withdrawn = shown.phase == Phase::Ready && (failed || declined || asks_at_close);
+                let withdrawn = matches!(verdict, watch::Settled::Interrupted(_))
+                    || shown.phase == Phase::Ready && (failed || declined || asks_at_close);
                 if !withdrawn && nothing_new(&m.plan, mark, &result_mark(&read_changes(&m.plan))) {
                     card = shown.clone();
                     publish_card(&card, &mut last_card);
@@ -1391,7 +1397,7 @@ impl Aether {
                     watch.rearm();
                     continue;
                 }
-                if missions.lock().unwrap().iter().find(|x| x.request.id == m.id).is_none_or(|x| x.merged.is_some() || x.discarded) {
+                if missions.lock().unwrap().iter().find(|x| x.request.id == m.id && x.hosted == hosted).is_none_or(|x| x.merged.is_some() || x.discarded) {
                     publish_card(&card, &mut last_card);
                     return;
                 }
@@ -1412,7 +1418,7 @@ impl Aether {
                 return;
             }
             // What the user's typed /merge or /discard already did to it, so the announcement stays true.
-            let (merged, discarded) = missions.lock().unwrap().iter().find(|x| x.request.id == m.id).map(|x| (x.merged.clone(), x.discarded)).unwrap_or_default();
+            let (merged, discarded) = missions.lock().unwrap().iter().find(|x| x.request.id == m.id && x.hosted == hosted).map(|x| (x.merged.clone(), x.discarded)).unwrap_or_default();
             if discarded {
                 card.warning = Some("Descartada con /discard.".into());
                 publish_card(&card, &mut last_card);
@@ -1441,13 +1447,13 @@ impl Aether {
             if asks_at_close { notice.push_str("\nTe dejó una pregunta en su terminal."); }
             // The Bandeja lists a branch that is ready (bandeja S2): the facts this sentence was said from are kept.
             if !matches!(facts, Some(Readiness::Ready { .. })) {
-                if let Some(x) = missions.lock().unwrap().iter_mut().find(|x| x.request.id == m.id) { x.ready = None; }
+                if let Some(x) = missions.lock().unwrap().iter_mut().find(|x| x.request.id == m.id && x.hosted == hosted) { x.ready = None; }
             }
             // What an earlier result warned of no longer holds; a model nobody approved still does.
             card.warning = wrong_model.then(|| ran.clone());
             if let Some(Readiness::Ready { base, ahead, behind }) = facts {
                 let files = read.as_ref().map(|d| d.committed.iter().map(|c| c.path.clone()).chain(d.uncommitted.iter().map(|(p, _)| p.clone())).take(SUMMARY_FILES).collect()).unwrap_or_default();
-                if let Some(x) = missions.lock().unwrap().iter_mut().find(|x| x.request.id == m.id) {
+                if let Some(x) = missions.lock().unwrap().iter_mut().find(|x| x.request.id == m.id && x.hosted == hosted) {
                     x.ready = Some(Ready { base, ahead, behind, files });
                 }
                 card.phase = Phase::Ready;

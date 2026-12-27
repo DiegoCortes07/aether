@@ -126,7 +126,7 @@ Por ejemplo, «deja un agente con el menú» no dibuja ningún plan. Si añades 
 | `/deny` | `/deny <agente>` | Rechaza el permiso pendiente (la tarjeta también acepta **Esc**); pide confirmación. |
 | `/deliver` | `/deliver <misión>` | Reintenta escribir la tarea aprobada si no llegó a escribirse; pide confirmación. No aprueba una tarea nueva. |
 | `/interrupt` | `/interrupt <agente>` | Interrumpe el trabajo del agente; pide confirmación. |
-| `/restart` | `/restart <agente>` | Reinicia el agente en su carpeta y reanuda la sesión; pide confirmación. |
+| `/restart` | `/restart <agente>` | Reinicia el agente en su carpeta y reanuda su sesión enlazada cuando el host lo permite; pide confirmación. Para recuperar una misión interrumpida debe seguir siendo la misma sesión. |
 | `/forget` | `/forget <agente>` | Olvida una terminal ya terminada y su salida guardada; pide confirmación. No es un modo de parar un agente activo. |
 | `/folders` | `/folders` o `/folders forget <carpeta>` | Lista carpetas aprobadas para iniciar agentes sin otra pregunta; `forget` revoca una carpeta aprobada. |
 | `/roots` | `/roots` o `/roots add o remove <ruta>` | Lista raíces de trabajo; añadir o quitar solicita confirmación. Revisa la ruta: cambia dónde pueden operar tareas. |

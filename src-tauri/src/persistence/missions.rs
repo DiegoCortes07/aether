@@ -205,6 +205,25 @@ impl Memory {
         ).map(|_| ()).map_err(|e| e.to_string())
     }
 
+    /// A confirmed resume changes the host, not the mission. Only the old launch can
+    /// hand off its display checkpoint; never insert a missing row or transfer readiness.
+    pub(crate) fn mission_stage_rebind(&self, old: &str, old_start: u64, stage: &MissionStage) -> Result<bool, String> {
+        let Some(start) = stage.host_started_ms else { return Ok(false) };
+        if old.is_empty() || stage.hosted.is_empty() || stage.hosted == old || old_start == 0
+            || start <= old_start || start < stage.created_ms || start > stage.observed_ms {
+            return Ok(false);
+        }
+        self.conn.lock().unwrap().execute(
+            "UPDATE aether_mission_stages SET hosted_id=?5, host_started_at=?6, phase=?7, observed_at=?8
+             WHERE mission_id=?1 AND created_at=?2 AND hosted_id=?3 AND program=?4
+               AND (host_started_at=?9 OR (host_started_at IS NULL AND created_at BETWEEN ?9 AND ?9+30000))
+               AND observed_at<=?8
+               AND NOT EXISTS (SELECT 1 FROM aether_mission_stages WHERE hosted_id=?5)",
+            params![stage.id, stage.created_ms as i64, old, stage.program, stage.hosted, start as i64,
+                stage_name(Phase::Started), stage.observed_ms as i64, old_start as i64],
+        ).map(|changed| changed == 1).map_err(|e| e.to_string())
+    }
+
     /// Confirmed exchanges for this mission only. Other activity must not crowd them out.
     pub(crate) fn confirmed_questions(&self, mission: &str) -> Vec<(u64, String)> {
         let conn = self.conn.lock().unwrap();

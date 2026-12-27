@@ -839,17 +839,25 @@ pub(super) struct Stage {
     pub(super) all: u8,
     /// Display-only: not a freshly checked worktree or advice to merge.
     pub(super) recovered: bool,
+    /// The linked agent declared its task done; independent from verification or integration readiness.
+    pub(super) completed: bool,
 }
 
 impl Stage {
     pub(super) fn from_phase(phase: crate::aether::mission_card::Phase, recovered: bool) -> Self {
         use crate::aether::mission_card::Phase;
-        Self { reached: phase as u8 + 1, all: Phase::Ready as u8 + 1, recovered }
+        Self { reached: phase as u8 + 1, all: Phase::Ready as u8 + 1, recovered, completed: false }
+    }
+
+    /// A current, explicit task declaration completes the roster task without asserting integration readiness.
+    pub(super) fn finished(recovered: bool) -> Self {
+        use crate::aether::mission_card::Phase;
+        Self { reached: Phase::Ready as u8 + 1, all: Phase::Ready as u8 + 1, recovered, completed: true }
     }
 
     /// The last stage: its branch waits to be joined.
     fn ready(self) -> bool {
-        self.reached >= self.all
+        !self.completed && self.reached >= self.all
     }
 
     pub(super) fn share(self) -> f64 {
@@ -884,6 +892,7 @@ pub(super) fn telling(row: &RadarRow, stage: Option<Stage>) -> Telling {
     }
     let works = doing(row) == Doing::Working && !row.done;
     match stage {
+        Some(stage) if stage.completed => Telling::Mission(stage),
         Some(stage) if stage.recovered && matches!(row.state, "working" | "running-tool" | "host-alive" | "idle") => Telling::Mission(stage),
         Some(stage) if stage.recovered => Telling::Resting,
         Some(stage) if stage.ready() && !works => Telling::Done("Listo para unir"),
@@ -1050,15 +1059,21 @@ fn brief_card(family: &Family, telling: &Telling, stage: Option<Stage>, portrait
     let room = width.saturating_sub(indent + GAP + cells(&age));
     let mut second = if portrait.is_some() { vec![Span::styled(feet, brand), blank(1)] } else { vec![blank(2)] };
     let draw_stage = |spans: &mut Vec<Span<'static>>, stage: Stage, room: usize| {
-        let bar = STAGE_BAR.min(room);
+        let count = format!(" {}/{} ", stage.reached, stage.all);
+        let badge = count.len() + 1;
+        let bar = STAGE_BAR.min(if stage.completed && room > badge { room - badge } else { room });
         if bar == 0 { return; }
         let filled = ((bar as f64 * stage.share()).round() as usize).clamp(usize::from(stage.reached > 0), bar);
-        spans.push(Span::styled("━".repeat(filled), Style::new().fg(who.color)));
+        let fill = if stage.completed { theme::EMERALD } else { who.color };
+        spans.push(Span::styled("━".repeat(filled), Style::new().fg(fill)));
         spans.push(Span::styled("━".repeat(bar - filled), Style::new().fg(theme::TRACK)));
-        let count = format!(" {}/{} ", stage.reached, stage.all);
-        if room >= bar + 1 + count.len() {
+        if room >= bar + badge {
             spans.push(blank(1));
-            spans.push(Span::styled(count, Style::new().fg(theme::NEUTRAL).bg(theme::tint(theme::CYAN)).add_modifier(Modifier::BOLD)));
+            let tint = if stage.completed { theme::EMERALD } else { theme::CYAN };
+            spans.push(Span::styled(count, Style::new().fg(theme::NEUTRAL).bg(theme::tint(tint)).add_modifier(Modifier::BOLD)));
+            if stage.completed && room >= bar + badge + wide(" Terminó") {
+                spans.push(Span::styled(" Terminó", Style::new().fg(theme::EMERALD)));
+            }
         }
     };
     match telling {
