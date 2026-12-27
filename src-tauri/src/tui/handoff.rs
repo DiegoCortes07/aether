@@ -135,13 +135,40 @@ fn on(colour: ratatui::style::Color) -> Style {
     Style::new().fg(colour).bg(GROUND)
 }
 
+/// The fence a Markdown line opens, when it is a line of only tildes or backticks (`>= 3`), and how long.
+fn fence_open(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_end_matches(['\n', '\r']);
+    let ch = trimmed.chars().next()?;
+    if ch != '~' && ch != '`' { return None; }
+    let len = trimmed.chars().take_while(|c| *c == ch).count();
+    (len >= 3 && trimmed[len..].trim().is_empty()).then_some((ch, len))
+}
+
+fn fence_closes(line: &str, ch: char, min: usize) -> bool {
+    let trimmed = line.trim_end_matches(['\n', '\r']);
+    let len = trimmed.chars().take_while(|c| *c == ch).count();
+    len >= min && trimmed[len..].trim().is_empty()
+}
+
 /// The sections of `text`, each with its place in `SECTIONS` (`None`: the opening paragraph, or a text that is no
 /// handoff). A heading counts only in the order the file writes them, and nothing after the user's request is one: a
-/// line of a brief or of a request that looks like a heading stays where it was written.
+/// line of a brief or of a request that looks like a heading stays where it was written, and so does anything inside a
+/// fenced block (the attached chat's own turns or a code sample).
 fn split(text: &str) -> Vec<(Option<usize>, String)> {
     let Some(body) = text.trim_start().strip_prefix("# AETHER handoff\n") else { return vec![(None, text.to_owned())] };
     let mut parts = vec![(None, String::new())];
+    let mut fence: Option<(char, usize)> = None;
     for line in body.split_inclusive('\n') {
+        if let Some((ch, min)) = fence {
+            if fence_closes(line, ch, min) { fence = None; }
+            parts.last_mut().expect("the opening").1.push_str(line);
+            continue;
+        }
+        if let Some((ch, min)) = fence_open(line) {
+            fence = Some((ch, min));
+            parts.last_mut().expect("the opening").1.push_str(line);
+            continue;
+        }
         let last = parts.iter().rev().find_map(|(at, _)| *at);
         let heading = line.strip_prefix("## ").map(str::trim_end)
             .filter(|_| last.is_none_or(|at: usize| SECTIONS[at].0 != REQUEST))
