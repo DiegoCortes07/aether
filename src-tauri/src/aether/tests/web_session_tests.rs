@@ -157,3 +157,41 @@ fn fetch_requires_the_exact_public_url_and_a_user_decision_before_dns() {
     assert!(sent.lock().unwrap().is_empty());
     assert!(!r.memory.audit_list(100).iter().any(|row| row.action_kind == "web_fetch"));
 }
+
+#[test]
+fn asking_again_goes_to_the_engine_that_searched_not_to_the_one_selected_since() {
+    let r = rig(&[], none());
+    let quoted = "busca en internet las bases de la hackaton \"hackmas\" de fly.io";
+    let claude = fake(&r, Ok(sample()));
+    r.aether.say(quoted).unwrap();
+    // The user picks another engine: a retry or a variant is still the same search. Only an explicit change moves it.
+    let codex = super::web_research_tests::provider(&r, Ok(sample()));
+    r.aether.assistant.set_openai(codex.clone());
+    r.aether.assistant.set_engine("openai", false, 1).unwrap();
+    for (again, sent) in [("Reintentar búsqueda", quoted.to_owned()), ("Buscar en internet", quoted.to_owned()), ("sin comillas", quoted.replace('"', ""))] {
+        let before = claude.lock().unwrap().len();
+        r.aether.say(again).unwrap();
+        assert_eq!(claude.lock().unwrap()[before..], [sent], "{again}");
+        assert!(codex.calls.lock().unwrap().is_empty(), "{again} changed the provider in silence");
+    }
+    // A new question is asked to the engine selected now.
+    let other = "Busca en internet fuentes públicas sobre volcanes";
+    r.aether.say(other).unwrap();
+    assert_eq!(*codex.calls.lock().unwrap(), [other]);
+}
+
+#[test]
+fn an_accepted_offer_and_its_retry_keep_the_engine_that_made_the_offer() {
+    let r = rig(&[], none());
+    let question = "¿Qué se sabe de la Hackmas de fly.io?";
+    let claude = fake(&r, Ok(sample()));
+    assert!(r.aether.say(question).unwrap().reply.contains("Claude Code"));
+    let codex = super::web_research_tests::provider(&r, Ok(sample()));
+    r.aether.assistant.set_openai(codex.clone());
+    r.aether.assistant.set_engine("openai", false, 1).unwrap();
+    for (step, count) in [("Buscar en internet", 1), ("Reintentar búsqueda", 2)] {
+        r.aether.say(step).unwrap();
+        assert_eq!(*claude.lock().unwrap(), vec![question; count], "{step}");
+    }
+    assert!(codex.calls.lock().unwrap().is_empty());
+}

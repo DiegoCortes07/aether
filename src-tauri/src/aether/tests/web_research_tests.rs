@@ -12,8 +12,8 @@ pub(super) fn sample() -> NativeAnswer {
     ], None).unwrap()
 }
 
-struct SearchProvider {
-    calls: Arc<Mutex<Vec<String>>>,
+pub(super) struct SearchProvider {
+    pub(super) calls: Arc<Mutex<Vec<String>>>,
     result: Result<NativeAnswer, String>,
     ordinary: Arc<Seq>,
 }
@@ -35,7 +35,7 @@ impl Provider for SearchProvider {
     }
 }
 
-fn provider(r: &Rig, result: Result<NativeAnswer, &str>) -> Arc<SearchProvider> {
+pub(super) fn provider(r: &Rig, result: Result<NativeAnswer, &str>) -> Arc<SearchProvider> {
     Arc::new(SearchProvider {
         calls: Arc::new(Mutex::new(Vec::new())),
         result: result.map_err(str::to_owned),

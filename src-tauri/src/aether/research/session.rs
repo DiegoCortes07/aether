@@ -11,13 +11,14 @@ const ASK: &str = "Esperando tu autorización para consultar internet.";
 
 #[derive(Clone)]
 enum Input {
-    Search(String, Choice),
+    /// The whole request, so asking again goes the way it went: to the engine it was made for, not to the one selected now.
+    Search(Request),
     Page(String),
 }
 
 impl Input {
     fn text(&self) -> &str {
-        match self { Self::Search(q, _) | Self::Page(q) => q }
+        match self { Self::Search(request) => &request.query, Self::Page(url) => url }
     }
 }
 
@@ -170,7 +171,7 @@ impl Aether {
             if !followup {
                 s.pending = None;
                 s.offer = request.as_ref().filter(|_| validate_query(user).is_ok())
-                    .map(|r| Input::Search(user.into(), r.choice));
+                    .map(|r| Input::Search(r.clone()));
             }
         });
         let mut state = self.web.lock().unwrap();
@@ -218,7 +219,7 @@ impl Aether {
         let request = Request::new(query, engine);
         if !explicit && settings::load().mode == Mode::Ask {
             let label = self.search_target(&request).label;
-            return self.offer_web(Input::Search(request.query.clone(), request.choice), label, Some(request));
+            return self.offer_web(Input::Search(request.clone()), label, Some(request));
         }
         self.answer_public(request)
     }
@@ -241,11 +242,12 @@ impl Aether {
             if matches!(action, Action::Accept) { s.offer.clone() } else { s.last.clone() }, s.provider.clone()
         ));
         let Some(input) = input else { return NO_QUERY.into(); };
-        let Input::Search(query, choice) = input else {
+        let Input::Search(mut request) = input else {
             if !matches!(action, Action::Accept | Action::Retry) { return "La lectura de una página no usa un buscador.".into(); }
             return self.read_page(input.text()).map_or_else(|why| why, |(_, answer)| answer);
         };
-        let mut request = Request::new(query, engine);
+        // Another provider is an explicit choice: the model selected now writes that answer. Anything else keeps the route.
+        if matches!(action, Action::Exa | Action::Tavily | Action::Switch) { request = Request::new(request.query, engine); }
         request.choice = match action {
             Action::Exa => Choice::Exa,
             Action::Tavily => Choice::Tavily,
@@ -255,9 +257,9 @@ impl Aether {
             Action::Switch => Choice::Exa,
             Action::Unquote => {
                 request.query = request.query.replace(['"', '“', '”', '«', '»'], "");
-                choice
+                request.choice
             }
-            _ => choice,
+            _ => request.choice,
         };
         self.answer_public(request)
     }
@@ -296,7 +298,7 @@ impl Aether {
     fn save_search(&self, request: &Request, label: &str, reply: &Result<String, String>, notice: &str) {
         let choice = match label { "Exa" => Choice::Exa, "Tavily" => Choice::Tavily, _ => Choice::Auto };
         self.web_session(|s| {
-            s.remember(Input::Search(request.query.clone(), choice), label, reply);
+            s.remember(Input::Search(Request { choice, ..request.clone() }), label, reply);
             if !notice.is_empty() && reply.is_ok() {
                 s.note(&format!("{label} · {}", notice.trim()));
             }
@@ -377,7 +379,7 @@ impl Aether {
         request.query = value.to_owned();
         let label = if page { "HTTPS" } else { self.search_target(&request).label };
         if settings::load().mode == Mode::Ask {
-            let input = if page { Input::Page(request.query.clone()) } else { Input::Search(request.query.clone(), request.choice) };
+            let input = if page { Input::Page(request.query.clone()) } else { Input::Search(request.clone()) };
             let prompt = self.offer_web(input, label, (!page).then_some(request));
             self.web.lock().unwrap().note = Some(prompt);
             return ToolOutcome::Result(json!({"status":"needs_confirmation","provider":label,"query":value}).to_string());
