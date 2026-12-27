@@ -211,6 +211,23 @@ fn lookups_are_read_from_a_reply_leniently_and_the_context_lists_only_what_is_of
 }
 
 #[test]
+fn lookup_context_prioritizes_recent_refs_and_reports_incomplete_lists() {
+    let template = Term.list().unwrap().remove(0);
+    let list: Vec<_> = (0..40).map(|i| SessionInfo {
+        id: format!("s{i:02}"), started_ms: i, ..template.clone()
+    }).collect();
+    let folders: Vec<_> = (0..40).map(|i| format!("C:\\repo-{i:02}")).collect();
+    let text = context_section(&folders, &list);
+    assert!(text.contains("- t-s39\n") && text.contains("- t-s08\n") && !text.contains("- t-s07\n"), "{text}");
+    assert!(text.contains("terminals omitted: 8"), "{text}");
+    assert!(text.contains("- C:\\repo-31\n") && text.contains("folders omitted: 8"), "{text}");
+
+    let text = context_section(&["界".repeat(4_000)], &list);
+    assert!(text.contains("folders omitted: 1") && !text.contains('界'), "{text}");
+    assert!(text.contains("- t-s39\n") && text.chars().count() <= super::super::actions::SECTION_CHARS);
+}
+
+#[test]
 fn more_secret_names_are_refused_and_a_name_with_a_stream_marker_is_not_followed() {
     let p = Project::new();
     let names = [".envrc", "prod.tfvars", "terraform.tfstate", "kubeconfig", "oauth_creds.json", "serviceAccountKey.json", "token.txt", "my_api_key.txt", ".pgpass", ".claude.json", ".bash_history", "deploy-token.json"];

@@ -1839,7 +1839,7 @@ impl Assistant {
         let memory = self.memory.lock().unwrap().clone();
         let list = term.as_ref().and_then(|t| t.list().ok()).unwrap_or_default();
         let env = lookups::LookupEnv { folders: actions::eligible_projects(&list, &self.known_projects()), roots: self.roots(), terminals: term.as_deref(), memory: memory.as_deref() };
-        let (text, done) = lookups::run_round(asked, &env);
+        let (text, done) = lookups::run_round_visible(asked, &env, &|s| !self.internal_terminal(s));
         if let Some(m) = &memory {
             for l in &done {
                 let _ = m.audit_insert(&crate::persistence::AuditEntry {
@@ -1864,25 +1864,12 @@ impl Assistant {
     /// with the results appended. At most `MAX_ROUNDS` rounds; the last round tells the model to answer.
     /// Every lookup is returned for the user and written to the audit log.
     fn investigate(&self, reply: &mut ProviderReply, prompt: &str, provider: &dyn Provider, stop: &AtomicBool) -> Result<Vec<lookups::LookupLog>, AssistantError> {
-        let term = self.terminals.lock().unwrap().clone();
-        let memory = self.memory.lock().unwrap().clone();
         let mut log = Vec::new();
         let mut gathered = String::new();
         for round in 1..=lookups::MAX_ROUNDS {
             let asked = lookups::extract_lookups(&reply.response);
             if asked.is_empty() || stop.load(Ordering::SeqCst) { break; }
-            let list = term.as_ref().and_then(|t| t.list().ok()).unwrap_or_default();
-            let env = lookups::LookupEnv { folders: actions::eligible_projects(&list, &self.known_projects()), roots: self.roots(), terminals: term.as_deref(), memory: memory.as_deref() };
-            let (text, done) = lookups::run_round(&asked, &env);
-            if let Some(m) = &memory {
-                for l in &done {
-                    let _ = m.audit_insert(&crate::persistence::AuditEntry {
-                        id: uuid::Uuid::new_v4().to_string(), timestamp: crate::collector::now_ms(), action_kind: "lookup".into(),
-                        target_session: Some(format!("{} {}", l.kind, l.what)), payload: String::new(), approved_by_user: false,
-                        execution_status: if l.ok { "ok".into() } else { "refused".into() },
-                    });
-                }
-            }
+            let (text, done) = self.lookup(&asked);
             log.extend(done);
             gathered.push_str(&format!("<lookup_results round=\"{round}\">\n{}</lookup_results>\n", text.replace("</lookup", "<\\/lookup")));
             let last = round == lookups::MAX_ROUNDS;

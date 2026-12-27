@@ -11,7 +11,7 @@
 pub(crate) mod documents;
 pub(crate) mod local;
 
-use super::actions::{targets, Terminals, MAX_TARGETS_PUBLIC};
+use super::actions::{context_folders, context_rows, targets, Terminals, MAX_TERMINAL_TARGETS, SECTION_CHARS};
 use super::{clean, fmt_utc, is_network_path, norm, redact};
 use crate::persistence::Memory;
 use serde::{Deserialize, Serialize};
@@ -115,15 +115,15 @@ Use only the folders and terminal refs listed in the context. Secret files are n
 
 /// The part of the context that lists what may be looked up (nothing volatile).
 pub fn context_section(folders: &[String], list: &[crate::terminal::protocol::SessionInfo]) -> String {
-    let mut out = String::from("## Lookups you may request (read-only)\n### Folders\n");
-    if folders.is_empty() { out.push_str("(none: no Radar terminal is open in a known folder)\n"); }
-    for f in folders.iter().take(8) { out.push_str(&format!("- {}\n", clean(f, 200))); }
-    out.push_str("### Terminals (terminal_tail target)\n");
-    let t = targets(list);
-    if t.is_empty() { out.push_str("(none)\n"); }
-    for t in t.iter().take(MAX_TARGETS_PUBLIC) { out.push_str(&format!("- {}\n", t.reference)); }
-    out.push('\n');
-    out
+    const HEADER: &str = "## Lookups you may request (read-only)\n### Folders\n";
+    const TERMINALS: &str = "### Terminals (terminal_tail target)\n";
+    const NO_FOLDERS: &str = "(none: no Radar terminal is open in a known folder)\n";
+    let room = SECTION_CHARS - HEADER.len() - TERMINALS.len() - 1;
+    let rows = targets(list).into_iter().rev().map(|t| format!("- {}\n", t.reference));
+    let terminals = context_rows(rows, MAX_TERMINAL_TARGETS, "terminals", room - NO_FOLDERS.len());
+    let folders = if folders.is_empty() { NO_FOLDERS.to_owned() }
+        else { context_folders(folders, room - terminals.chars().count()) };
+    format!("{HEADER}{folders}{TERMINALS}{terminals}\n")
 }
 
 pub(crate) fn secretish(name: &str) -> bool {
@@ -399,10 +399,15 @@ fn search(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
     Ok(if hits.is_empty() { format!("(sin coincidencias en {files} archivos)") } else { hits.join("\n") })
 }
 
-fn terminal_tail(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
+fn terminal_tail(env: &LookupEnv, l: &RawLookup, visible: &dyn Fn(&crate::terminal::protocol::SessionInfo) -> bool) -> Result<String, String> {
     let term = env.terminals.ok_or("no hay conexión con las terminales de Radar")?;
     let list = term.list().map_err(|_| "no se pudo consultar las terminales".to_owned())?;
-    let target = targets(&list).into_iter().take(MAX_TARGETS_PUBLIC).find(|t| t.reference == l.target).ok_or("esa terminal no existe o no está activa")?;
+    // A reference can come from a different listing. Its position in this prompt is not an access check.
+    let target = targets(&list).into_iter().find(|t| t.reference == l.target)
+        .ok_or("esa terminal no existe o no está activa")?;
+    if !list.iter().any(|s| s.alive && s.id == target.hosted_id && visible(s)) {
+        return Err("esa terminal no está disponible para consultas".into());
+    }
     let lines = term.tail(&target.hosted_id, TAIL_LINES).map_err(|_| "no se pudo leer la terminal".to_owned())?;
     Ok(lines.join("\n"))
 }
@@ -427,6 +432,11 @@ fn audit_of(env: &LookupEnv) -> Result<String, String> {
 
 /// Runs one round. Returns the text to hand back to the model and what to show the user.
 pub fn run_round(lookups: &[RawLookup], env: &LookupEnv) -> (String, Vec<LookupLog>) {
+    run_round_visible(lookups, env, &|s| !env.memory.is_some_and(|m| m.internal_terminal(s)))
+}
+
+pub(super) fn run_round_visible(lookups: &[RawLookup], env: &LookupEnv,
+    visible: &dyn Fn(&crate::terminal::protocol::SessionInfo) -> bool) -> (String, Vec<LookupLog>) {
     let mut text = String::new();
     let mut logs = Vec::new();
     for (i, l) in lookups.iter().take(MAX_LOOKUPS_PER_ROUND).enumerate() {
@@ -441,7 +451,7 @@ pub fn run_round(lookups: &[RawLookup], env: &LookupEnv) -> (String, Vec<LookupL
             "list_dir" => list_dir(env, l),
             "read_file" => read_file(env, l),
             "search" => search(env, l),
-            "terminal_tail" => terminal_tail(env, l),
+            "terminal_tail" => terminal_tail(env, l, visible),
             "memory" => memory_of(env, l),
             "audit" => audit_of(env),
             _ => Err("esa consulta no existe".into()),

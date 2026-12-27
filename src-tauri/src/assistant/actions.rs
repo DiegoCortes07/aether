@@ -20,7 +20,7 @@ use std::sync::Mutex;
 pub const TOKEN_TTL_MS: u64 = 60_000;
 pub const MAX_PAYLOAD_CHARS: usize = 2_000;
 const MAX_PENDING: usize = 16;
-const SECTION_CHARS: usize = 3_000;
+pub(super) const SECTION_CHARS: usize = 3_000;
 /// Shared bound for terminal listings and global terminal batches.
 pub const MAX_TERMINAL_TARGETS: usize = 32;
 /// The desktop's original automatic-action window. Targets beyond it always require a user confirmation.

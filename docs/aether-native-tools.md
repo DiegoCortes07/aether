@@ -64,7 +64,9 @@ Siete herramientas condicionales gobiernan los [encargos](aether-workbench.md): 
 
 ## Transporte y aprobación
 
-El contexto de acciones muestra hasta 32 terminales activas, de la más reciente a la más antigua, y avisa si omite terminales, programas o carpetas. El límite de una acción global también es de 32 destinatarios.
+Los contextos de acciones y consultas muestran hasta 32 terminales activas, de la más reciente a la más antigua. Si el límite de entradas o de espacio deja fuera terminales, programas o carpetas, indican cuántos se omitieron. El límite de una acción global también es de 32 destinatarios.
+
+`terminal_tail` acepta la referencia exacta `t-…` de una terminal activa aunque no aparezca en el contexto recortado. Las terminales internas no están disponibles para esta consulta.
 
 En el chat, `message_agent` y `stop_agent` aceptan una referencia exacta aunque no figure en esa lista. Ampliar la lista no amplía los permisos automáticos: fuera de las 12 terminales activas más antiguas o de la ventana de 32 más recientes, AETHER siempre pide confirmación. Al aprobar una detención, vuelve a comprobar que la terminal siga activa y conserve el mismo propietario.
 
