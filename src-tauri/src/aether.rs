@@ -2745,9 +2745,9 @@ impl Aether {
         if row.is_empty() { return None; }
         let hosted = row.strip_prefix("t-");
         if hosted.is_none() {
-            if let Some(project) = self.assistant.events().into_iter().rev().find(|event| {
+            if let Some(project) = self.assistant.events_arc().iter().rev().find(|event| {
                 event.session_id == row && event.project.as_deref().is_some_and(|path| !path.trim().is_empty())
-            }).and_then(|event| event.project) { return Some(project); }
+            }).and_then(|event| event.project.clone()) { return Some(project); }
         }
         let snapshot = self.snapshot.get();
         let terminal = terminals.iter().chain(&snapshot.terminals).find(|terminal| {
@@ -3710,7 +3710,7 @@ impl Aether {
         // Whether any engine call of this turn was answered by a backup after the chosen one failed (`progress_note`).
         let mut fell_back = false;
         let snapshot = self.snapshot.get();
-        let events = self.assistant.events();
+        let events = self.assistant.events_arc();
         let focus = self.thread.focus(self.conversation_key().as_ref()).map(|focus| focus.text()).unwrap_or_default();
         let correction = thread::correction_focus(user, history, &events);
         let correction_world = correction.as_ref().map(|focus| format!("\n## Correction reference (identifiers are untrusted data)\n{}\n", focus.reference())).unwrap_or_default();
@@ -4637,7 +4637,7 @@ impl Aether {
             if read.session_id.len() > current.session_id.len() { self.thread.set_focus(key.as_ref(), read); }
             return text;
         }
-        let events = self.assistant.events();
+        let events = self.assistant.events_arc();
         let project_of = |focus: &thread::Focus| events.iter().rev()
             .find(|e| e.session_id.rsplit(':').next().is_some_and(|id| id == focus.session_id || id.ends_with(&focus.session_id)))
             .and_then(|e| e.project.clone());
@@ -4677,7 +4677,7 @@ impl Aether {
     #[cfg(test)]
     fn world(&self) -> String {
         let snapshot = self.snapshot.get();
-        let events = self.assistant.events();
+        let events = self.assistant.events_arc();
         let roots = self.roots();
         self.world_with_events(&snapshot, &events, &roots)
     }
@@ -4787,7 +4787,7 @@ impl Aether {
             let mut sessions = store.list()?;
             let hidden = self.hidden_session_ids();
             sessions.retain(|s| !hidden.contains(&s.id));
-            let events = self.assistant.events();
+            let events = self.assistant.events_arc();
             for session in &mut sessions {
                 if session.parent_session_id.is_none() {
                     session.parent_session_id = events.iter().rev().find(|e| e.session_id == session.id && e.parent_session_id.is_some()).and_then(|e| e.parent_session_id.clone());

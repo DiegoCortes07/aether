@@ -191,7 +191,7 @@ impl Aether {
         if let Some(id) = row.strip_prefix("t-") {
             return list().iter().find(|s| s.id == id).map(folder).filter(|c| !c.trim().is_empty());
         }
-        let project = self.assistant.events().into_iter().rev().find(|e| e.session_id == row && e.project.as_deref().is_some_and(|p| !p.trim().is_empty())).and_then(|e| e.project);
+        let project = self.assistant.events_arc().iter().rev().find(|e| e.session_id == row && e.project.as_deref().is_some_and(|p| !p.trim().is_empty())).and_then(|e| e.project.clone());
         project.or_else(|| list().iter().find(|s| s.linked_session_id.as_deref() == Some(row)).map(folder).filter(|c| !c.trim().is_empty()))
     }
 
@@ -208,7 +208,7 @@ impl Aether {
         if sessions.is_empty() {
             return Vec::new();
         }
-        let rows = crate::assistant::session_rows(&self.assistant.events());
+        let rows = crate::assistant::session_rows(&self.assistant.events_arc());
         sessions.iter().map(|id| rows.iter().find(|r| r.id == *id).map(|r| r.state)).collect()
     }
 }
