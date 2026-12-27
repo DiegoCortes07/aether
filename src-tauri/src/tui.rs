@@ -1168,7 +1168,7 @@ impl Board {
         let moving = roster::moving(&tree) || (interface::rail() && travellers.iter().any(|(_, going)| *going));
         let selected_host = self.selected_terminal().filter(|_| self.host_current).map(|terminal| terminal.id.clone());
         let stages = if self.host_current {
-            self.stages.project(&self.hosted, &self.mission_briefs, &self.events, &rows, self.stage_updates.as_ref().map(|q| (q, now)))
+            self.stages.project(&self.hosted, &self.mission_briefs, &self.events, &self.session_rows, self.stage_updates.as_ref().map(|q| (q, now)))
         } else { Vec::new() };
         let content = Content { selected_host, header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, stages, filter, observed: true, moving, travel: self.travel.clone(), phase: self.phase };
         self.bucket = now / AGE_BUCKET_MS;
