@@ -28,9 +28,10 @@ const KEY: &str = "Alt+U";
 const HANDED: &str = "▸ Lo que recibirá el agente";
 
 /// The headings AETHER writes in a handoff (`aether::edit::handoff`), as the card says them.
-const SECTIONS: [(&str, &str); 12] = [
+const SECTIONS: [(&str, &str); 13] = [
     ("objective", "Objetivo"), ("context", "Contexto"), ("constraints", "Condiciones"), ("format", "Formato"), ("plan", "Plan"),
-    ("acceptance", "Aceptación"), ("project", "Proyecto"), ("related_agents", "Otros agentes"), ("finish", "Cierre"),
+    ("acceptance", "Aceptación"), ("project", "Proyecto"), ("related_agents", "Otros agentes"), ("conversation", "Conversación"),
+    ("finish", "Cierre"),
     ("files_read", "Archivos leídos"), ("partial_diff", "Diff parcial"), ("user_request", "Tu petición"),
 ];
 
@@ -54,16 +55,44 @@ struct Section<'a> {
     lines: Vec<&'a str>,
 }
 
-/// The sections of `text` that say something, with at most one blank line between two lines of one.
+fn fence_open(line: &str) -> Option<(char, usize)> {
+    let ch = line.chars().next()?;
+    if ch != '~' && ch != '`' { return None; }
+    let len = line.chars().take_while(|c| *c == ch).count();
+    (len >= 3 && line[len..].trim().is_empty()).then_some((ch, len))
+}
+
+fn fence_closes(line: &str, ch: char, min: usize) -> bool {
+    let len = line.chars().take_while(|c| *c == ch).count();
+    len >= min && line[len..].trim().is_empty()
+}
+
+/// The sections of `text` that say something, with at most one blank line between two lines of one. Headings inside a
+/// fenced block (the attached chat's own turns or a code sample) stay in the section they were written in.
 fn sections(text: &str) -> Vec<Section<'_>> {
     let mut all = vec![Section { title: None, lines: Vec::new() }];
+    let mut fence: Option<(char, usize)> = None;
     for line in text.split('\n') {
+        if let Some((ch, min)) = fence {
+            if fence_closes(line, ch, min) { fence = None; }
+            let current = all.last_mut().expect("there is always a section");
+            current.lines.push(if line.trim().is_empty() { "" } else { line });
+            continue;
+        }
+        if let Some((ch, min)) = fence_open(line) {
+            fence = Some((ch, min));
+            let current = all.last_mut().expect("there is always a section");
+            current.lines.push(line);
+            continue;
+        }
         let title = line.strip_prefix("## ").and_then(|name| SECTIONS.iter().find(|(key, _)| *key == name.trim_end()));
+        if let Some((_, title)) = title {
+            all.push(Section { title: Some(title), lines: Vec::new() });
+            continue;
+        }
         let current = all.last_mut().expect("there is always a section");
-        match title {
-            Some((_, title)) => all.push(Section { title: Some(title), lines: Vec::new() }),
-            None if line.trim().is_empty() && current.lines.last().is_none_or(|last| last.is_empty()) => {}
-            None => current.lines.push(if line.trim().is_empty() { "" } else { line }),
+        if !(line.trim().is_empty() && current.lines.last().is_none_or(|last| last.is_empty())) {
+            current.lines.push(if line.trim().is_empty() { "" } else { line });
         }
     }
     for section in &mut all {

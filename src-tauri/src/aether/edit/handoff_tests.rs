@@ -217,7 +217,7 @@ fn every_handoff_tells_the_agent_how_to_leave_its_branch_ready_to_integrate() {
     assert_eq!(finish, FINISH);
     assert!(!finish.contains("aether-worktrees verify") && !finish.contains("scripts/verify.mjs"), "{finish}");
     for part in ["Haz commit de todo tu trabajo en esta rama", "Conventional Commits", "bastan las comprobaciones específicas del cambio",
-        "qué comprobaste", "No integres la rama ni publiques nada", "RAMA LISTA PARA INTEGRAR: sí", "SIN CAMBIOS",
+        "comprueba el resultado que promete", "Explica qué lograste", "qué comprobaste", "No integres la rama ni publiques nada", "RAMA LISTA PARA INTEGRAR: sí", "SIN CAMBIOS",
         "nunca cierres con `RAMA LISTA PARA INTEGRAR: sí`", "nombrando los tests fallidos exactos"] {
         assert!(finish.contains(part), "{part} missing from: {finish}");
     }
@@ -659,6 +659,33 @@ fn documented_examples() {
     let (written, request) = crossing.markdown().split_once("## user_request").expect("the request is attached");
     assert!(!written.contains("facturación") && request.contains("el agente de facturación"), "{}", crossing.markdown());
     assert_eq!(crossing.related_note().map(|note| note.lines().count()), Some(2));
+}
+
+#[test]
+fn the_original_chat_turns_are_a_fenced_data_section_with_precedence_over_the_summary() {
+    let history = "\n[user]\nAplica esto\n\n[aether]\nPropuesta: usa X\n\n[user]\nCorrección: usa Y\n";
+    let built = handoff(HandoffBrief { objective: "Aplicar X".into(), context: "Resumen del modelo".into(), ..Default::default() })
+        .with_user_request("si, dejale eso a un solo agente").unwrap()
+        .with_conversation_history(history).unwrap();
+    let md = built.markdown();
+    assert!(md.contains(FRAME_CONVERSATION));
+    assert!(md.contains(&format!("## conversation\n\n{CONVERSATION_WORDS}\n\n~~~\n{history}\n~~~\n")), "{md}");
+    // The model's own fields stay: the summary does not replace what and why, and precedence is stated.
+    assert!(md.contains("## objective\n\nAplicar X\n\n## context\n\nResumen del modelo\n\n"), "{md}");
+    assert!(md.contains("prevalecen los mensajes originales"));
+    // `context` stays first and `constraints` closes the brief; the conversation data sits after the related agents
+    // and before the protections, and `user_request` stays the bounded closing block.
+    assert!(md.find("## conversation").unwrap() < md.find("## constraints").unwrap());
+    assert!(md.find("## conversation").unwrap() < md.find("## finish").unwrap());
+    assert!(md.find("## user_request").unwrap() > md.find("## finish").unwrap());
+    let tricky = "usa ~~~~ dentro del chat";
+    let fenced = handoff(HandoffBrief { objective: "A".into(), ..Default::default() }).with_conversation_history(tricky).unwrap();
+    assert!(fenced.markdown().contains(&format!("## conversation\n\n{CONVERSATION_WORDS}\n\n~~~~~\n{tricky}\n~~~~~\n")), "{}", fenced.markdown());
+    // Control characters, unredacted secrets and a document past the read limit are refused.
+    assert!(handoff(HandoffBrief { objective: "A".into(), ..Default::default() }).with_conversation_history("line\0break").is_err());
+    assert!(handoff(HandoffBrief { objective: "A".into(), ..Default::default() }).with_conversation_history("password=synthetic-value").is_err());
+    let too_long = "palabra ".repeat(128 * 1024 / 8 + 1);
+    assert!(handoff(HandoffBrief { objective: "A".into(), ..Default::default() }).with_conversation_history(&too_long).is_err());
 }
 
 #[test]

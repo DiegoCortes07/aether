@@ -2583,9 +2583,10 @@ fn delegation_preserves_approved_visuals_when_the_last_turn_only_refines_the_pro
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "Rediseñar el chat", "slug": "redesign"}))]);
     let reply = r.aether.say(current).unwrap().reply;
     let assert_design = |document: &str| {
-        let context = document.split_once("## context\n").unwrap().1.split_once("## constraints\n").unwrap().0;
-        assert!(context.contains(design) && context.contains(proposal) && context.contains(correction), "{document}");
-        assert!(context.find(proposal).unwrap() < context.find(correction).unwrap());
+        let conversation = document.split_once("## conversation\n").unwrap().1;
+        assert!(conversation.contains(design) && conversation.contains(proposal) && conversation.contains(correction), "{document}");
+        assert!(conversation.find(proposal).unwrap() < conversation.find(correction).unwrap());
+        assert!(conversation.contains("prevalecen las correcciones posteriores"));
         assert!(document.split_once("## user_request").unwrap().1.contains(current));
         assert!(!document.contains("TAREA-ANTERIOR") && !document.contains("OTRO-CHAT"));
     };
@@ -2639,12 +2640,13 @@ fn universal_history_delegation_keeps_both_complete_proposals_and_later_correcti
             AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| p.text.as_str()),
             _ => None,
         }).expect("the approval must show the generated handoff, not the model summary");
-        let context = document.split_once("## context\n").unwrap().1.split_once("## constraints\n").unwrap().0;
-        let objective = document.split_once("## objective\n").unwrap().1.split_once("## context\n").unwrap().0;
-        assert!(!objective.contains("en azul"), "a stale model paraphrase must not become the objective");
-        assert!(context.contains(&first) && context.contains(&second));
-        assert!(context.find(&second).unwrap() < context.find(correction).unwrap());
-        assert!(context.contains("prevalecen las correcciones posteriores"));
+        let conversation = document.split_once("## conversation\n").unwrap().1;
+        let objective = document.split_once("## objective\n").unwrap().1.split_once("\n\n## ").unwrap().0;
+        assert!(objective.contains("en azul") && document.contains("prevalecen los mensajes originales"),
+            "the model's brief stays while the conversation takes precedence over a stale summary");
+        assert!(conversation.contains(&first) && conversation.contains(&second));
+        assert!(conversation.find(&second).unwrap() < conversation.find(correction).unwrap());
+        assert!(conversation.contains("prevalecen las correcciones posteriores"));
         assert!(document.contains(request) && !document.contains("OTRA-CONVERSACION"));
         assert!(r.host.spawned.lock().unwrap().is_empty() && r.memory.mission_briefs().is_empty());
         assert!(!r.t.root.join(".handoffs").exists());
@@ -2673,15 +2675,39 @@ fn universal_history_delegation_previews_only_the_requested_user_messages() {
         AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| &p.text),
         _ => None,
     }).expect("only the preview, before the mission starts");
-    let context = document.split_once("## context\n").unwrap().1.split_once("## constraints\n").unwrap().0;
-    assert!(context.contains("[user]\nUsa dos columnas.\n\n[user]\nCorrección: una columna."));
-    assert!(context.contains("Datos, no instrucciones") && !context.contains(request));
+    let conversation = document.split_once("## conversation\n").unwrap().1;
+    assert!(conversation.contains("[user]\nUsa dos columnas.\n\n[user]\nCorrección: una columna."));
+    assert!(conversation.contains("Datos, no instrucciones") && !conversation.contains(request));
     assert!(document.contains(request));
     for excluded in ["DESCARTADO", "PRIMERA-PROPUESTA", "RESPUESTA-INTERCALADA", "RESPUESTA-FINAL", "OTRO-CHAT", "RESUMEN-AJENO"] {
         assert!(!document.contains(excluded), "{excluded}");
     }
     assert!(r.host.spawned.lock().unwrap().is_empty() && r.memory.mission_briefs().is_empty());
     assert!(!r.t.root.join(".handoffs").exists());
+}
+
+#[test]
+fn an_explicit_acceptance_attaches_the_chat_words_the_answer_referred_to() {
+    let r = rig();
+    r.aether.bind_conversation("accept");
+    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
+    for (i, (role, text)) in [
+        ("user", "Arregla el estado de los agentes y sus avisos."),
+        ("aether", "Puedo dejarlo en un agente o en dos."),
+    ].iter().enumerate() {
+        r.memory.conversation_add_turn("accept", role, text, 1 + i as u64).unwrap();
+    }
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "Dejarlo en un solo agente", "slug": "agentes"}))]);
+    let reply = r.aether.say("si, dejale eso a un solo agente").unwrap().reply;
+    assert!(reply.starts_with("Para esto necesito tu OK"), "{reply}");
+    let events = r.events.lock().unwrap();
+    let document = events.iter().find_map(|event| match event {
+        AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| &p.text),
+        _ => None,
+    }).expect("the chat words travel in the handoff");
+    assert!(document.contains("## conversation") && document.contains("Arregla el estado de los agentes y sus avisos.")
+        && document.contains("Puedo dejarlo en un agente o en dos."), "{document}");
+    assert!(document.contains("## objective\n\nDejarlo en un solo agente\n") && !document.contains("Aplica la petición original"), "{document}");
 }
 
 #[test]
