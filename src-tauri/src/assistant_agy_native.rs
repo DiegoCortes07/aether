@@ -344,6 +344,9 @@ struct Turn {
     text: String,
     tools: Vec<String>,
     preserved: String,
+    /// The last words written before a tool. They are the answer only when nothing follows: a model that explains and then
+    /// saves a note must not end as «sin dar una respuesta».
+    before_tools: String,
     batch_open: bool,
     in_flight: HashSet<String>,
 }
@@ -384,6 +387,7 @@ impl Turn {
 
     fn close_step(&mut self) {
         let text = std::mem::take(&mut self.text);
+        if !text.trim().is_empty() { self.before_tools = text.clone(); }
         if !self.tools.iter().all(|tool| crate::aether::native_turn::is_presentation_tool(tool)) {
             self.preserved.clear();
         } else if !text.trim().is_empty() {
@@ -397,7 +401,8 @@ impl Turn {
 
     fn into_answer(mut self) -> String {
         if !self.tools.is_empty() { self.close_step(); }
-        crate::aether::native_turn::merge_presentation_answer(&self.preserved, &self.text)
+        let answer = crate::aether::native_turn::merge_presentation_answer(&self.preserved, &self.text);
+        if answer.is_empty() { self.before_tools.trim().to_owned() } else { answer }
     }
 }
 
@@ -1368,6 +1373,13 @@ rl.on("line", (line) => {
         empty_tail.say(None, "Hay dos caminos.");
         empty_tail.record_tool("offer_options".into(), Some("o1"), 1, &sibling_msgs);
         assert_eq!(empty_tail.into_answer(), "Hay dos caminos.");
+
+        // An answer followed only by an action (a saved note) is still the answer, never «sin dar una respuesta».
+        let mut saved = Turn::default();
+        saved.say(None, "El fallo viene del puerto ocupado.");
+        saved.record_tool("memory_save".into(), Some("m1"), 1, &sibling_msgs);
+        saved.record_tool("memory_save".into(), Some("m2"), 1, &sibling_msgs);
+        assert_eq!(saved.into_answer(), "El fallo viene del puerto ocupado.");
     }
 
     #[test]
