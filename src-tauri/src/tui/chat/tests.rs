@@ -870,6 +870,25 @@ fn card_with_parts(danger: &[&str], question: &str) -> AetherEvent {
     }
 }
 
+#[test]
+fn grouped_action_approval_has_a_human_title_and_legible_narrow_action_rows() {
+    use crate::aether::ConfirmPart;
+
+    assert_eq!(card_title("action_batch"), "Acciones en conjunto");
+    let parts = [
+        ConfirmPart::action("2 acciones solicitadas"),
+        ConfirmPart::action("1. Detener agente alfa en C:\\repos\\alpha"),
+        ConfirmPart::action("2. Ocultar agente beta en C:\\repos\\beta"),
+    ];
+    for room in [8, 18, 40] {
+        let rows = part_rows(&parts, room, base(), None);
+        assert!(rows.iter().all(|row| row.iter().map(Span::width).sum::<usize>() <= room), "room {room}: {rows:?}");
+        let text = rows.into_iter().flatten().map(|span| span.content.to_string()).collect::<String>();
+        let compact = text.split_whitespace().collect::<String>();
+        assert!(compact.contains("2accionessolicitadas") && compact.contains("Deteneragentealfa") && compact.contains("Ocultaragentebeta"), "room {room}: {text}");
+    }
+}
+
 /// chat-prompts-y-estado S1b: what will be done, the prompt that will be sent and the agent's data are blocks of their
 /// own, in that order, each under its label; the one-text form is not drawn beside them.
 #[test]
