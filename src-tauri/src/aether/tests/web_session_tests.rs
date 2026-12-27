@@ -51,6 +51,21 @@ fn show_reuses_evidence_and_unquoting_creates_a_variant_not_a_literal_search() {
 }
 
 #[test]
+fn show_after_a_failed_new_question_never_replays_the_previous_answer() {
+    let r = rig(&[], none());
+    let first = fake(&r, Ok(sample()));
+    assert!(r.aether.say(REQUEST).unwrap().reply.contains("NASA"));
+    let second = fake(&r, Err("private transport details"));
+    let other = "Busca en internet fuentes públicas sobre volcanes";
+    let failure = r.aether.say(other).unwrap().reply;
+    let shown = r.aether.say("muéstrame lo que encontraste").unwrap().reply;
+    assert_eq!(shown, failure);
+    assert!(!shown.contains("NASA") && !shown.contains("private transport details"));
+    assert_eq!(*first.lock().unwrap(), [REQUEST]);
+    assert_eq!(*second.lock().unwrap(), [other]);
+}
+
+#[test]
 fn followups_report_provider_changes_and_recheck_plan_before_sending() {
     let r = rig(&[r#"{"say":"Resultados de Exa."}"#], none());
     let sent = fake(&r, Ok(sample()));

@@ -47,7 +47,7 @@ impl Session {
         self.last = Some(input.clone());
         self.offer = Some(input);
         self.error = result.as_ref().err().cloned();
-        if let Ok(answer) = result { self.answer = Some(answer.clone()); }
+        self.answer = result.as_ref().ok().cloned();
         self.note(&format!("{} · {}", label, if result.is_ok() { "consulta completada" } else { "consulta fallida" }));
     }
 }
@@ -173,6 +173,15 @@ impl Aether {
 
     fn offer_web(&self, input: Input, label: &str, pinned: Option<Request>) -> String {
         let prompt = format!("¿Buscar en internet con {label}? Se enviará «{}». Elige «Buscar en internet» para autorizarlo.", input.text());
+        let pinned = pinned.map(|mut request| {
+            // Auto may resolve differently later; approval applies only to the displayed provider.
+            match label {
+                "Exa" => request.choice = Choice::Exa,
+                "Tavily" => request.choice = Choice::Tavily,
+                _ => {}
+            }
+            request
+        });
         self.web_session(|s| { s.offer = Some(input); s.pending = pinned; s.note(ASK); });
         prompt
     }
@@ -190,7 +199,7 @@ impl Aether {
     pub(super) fn web_action(&self, action: Action, engine: &EngineSnapshot) -> String {
         if matches!(action, Action::Show) {
             return self.web_session(|s| {
-                s.note("Resultados guardados: no se repitió la búsqueda.");
+                s.note("Último intento: no se repitió la búsqueda.");
                 s.answer.clone().or_else(|| s.error.clone()).unwrap_or_else(|| NO_QUERY.into())
             });
         }
