@@ -6009,10 +6009,11 @@ fn an_agent_that_waits_for_its_subagents_is_paused_and_its_end_is_told_once() {
     git(&worktree, &["add", "more.css"]);
     git(&worktree, &["commit", "-q", "-m", "more"]);
     // The watcher can still be reading Git when the second commit lands. Keep the
-    // terminal active until a poll sees it; a fixed sleep can miss that transition.
+    // terminal active until a poll sees it; a fixed sleep can miss that transition. One poll
+    // may be the background discovery's, which reads the same host every two seconds.
     let before = r.host.active_polls.load(Ordering::SeqCst);
     r.host.idle.store(0, Ordering::SeqCst);
-    assert!(wait_for(|| r.host.active_polls.load(Ordering::SeqCst) > before), "no active poll after the second commit");
+    assert!(wait_for(|| r.host.active_polls.load(Ordering::SeqCst) >= before + 3), "no active poll after the second commit");
     r.host.idle.store(5_000, Ordering::SeqCst);
     assert!(wait_for(|| notices(&r, "pausa").len() == 2), "{:?}", r.says());
     assert!(notices(&r, "pausa")[1].contains("Lista para integrar en main: 2 commits, 2 archivos."), "{:?}", notices(&r, "pausa"));
