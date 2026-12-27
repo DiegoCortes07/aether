@@ -149,6 +149,7 @@ fn words(tool: &str) -> Option<Said> {
         "work_alerts" => plain(CHECK, "los avisos de tus agentes"),
         "gentle_profiles" => plain(CHECK, "los perfiles de Gentle Shell"),
         "recommend_agent" => plain(["Comparando", "Comparé", "comparar"], "qué agente conviene"),
+        "batch_actions" => plain(PREPARE, "las acciones del lote"),
         "start_agent" | "dispatch_mission" => said(PREPARE, "el lanzamiento de un agente", "el lanzamiento de un agente en {}", "", Path),
         "aether_dispatch_mission" => plain(LAUNCH, "el agente"),
         "compare_missions" => plain(PREPARE, "la comparación de dos agentes"),
