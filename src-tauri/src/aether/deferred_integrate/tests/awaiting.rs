@@ -439,6 +439,12 @@ fn terminals_that_cannot_be_read_hold_everything_and_a_missed_probe_is_not_belie
     c.host.broken.store(false, Ordering::SeqCst);
     c.host.misses.store(1, Ordering::SeqCst);
     assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["uno".into()]));
+
+    // Exhausting the retries still says nothing about the running agents.
+    c.host.misses.store(4, Ordering::SeqCst);
+    assert_eq!(c.look(), "waiting");
+    assert_eq!(c.waiting_on(), ["uno (no veo su terminal)", "dos (no veo su terminal)"]);
+    assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["uno".into()]));
 }
 
 #[test]

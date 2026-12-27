@@ -1,6 +1,6 @@
 //! When a mission's agent has finished, as far as its terminal tells. Missions run the interactive agent in the
 //! ConPTY host (odd/tasks/aether-dispatch.md, L3), and an interactive agent usually never exits, so "finished" is:
-//! the terminal exited or disappeared, or its session closed its turn and it stayed quiet, or it was quiet for so long
+//! the terminal explicitly exited, or its session closed its turn and it stayed quiet, or it was quiet for so long
 //! that waiting for more says nothing, or the hard lifetime cap passed. A first silence alone is a pause: an agent that
 //! waits for a build or for its sub-agents is quiet too. Pure: snapshots go in, a verdict comes out.
 use crate::assistant::{waits, SessionRow};
@@ -60,7 +60,6 @@ impl Quiet {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Settled {
     Exited(Option<i64>),
-    Gone,
     /// Its session closed its turn and it stayed quiet: what it was asked for is not proved by it.
     TurnOver,
     Idle,
@@ -72,7 +71,6 @@ impl Settled {
         match self {
             Settled::Exited(Some(code)) => format!("el agente terminó (código {code})"),
             Settled::Exited(None) => "el agente terminó".to_owned(),
-            Settled::Gone => "la terminal del agente se cerró".to_owned(),
             Settled::TurnOver => "el agente cerró su turno".to_owned(),
             Settled::Idle => "el agente lleva un buen rato en silencio sin cerrar su turno".to_owned(),
             Settled::TimedOut => "dejé de vigilarla al llegar al tiempo máximo; su agente puede seguir trabajando".to_owned(),
@@ -107,13 +105,13 @@ impl Watch {
     /// Forget the work seen so far: quiet counts again only after new output (the agent was waiting at a question).
     pub fn rearm(&mut self) { self.worked = false; }
 
-    /// One look at the terminal (`None` = it is no longer listed). `Some` once the mission has settled.
+    /// A missed host probe can look exactly like a successful empty listing. Even several
+    /// misses cannot prove an exit. Preserve the watch (including the deadline) across gaps.
     pub fn observe(&mut self, session: Option<&SessionInfo>, now_ms: u64) -> Option<Settled> {
-        let Some(s) = session else { return Some(Settled::Gone) };
-        if !s.alive { return Some(Settled::Exited(s.exit_code)); }
+        if let Some(s) = session.filter(|s| !s.alive) { return Some(Settled::Exited(s.exit_code)); }
         if now_ms.saturating_sub(self.started_ms) > self.settle.max_ms { return Some(Settled::TimedOut); }
         // Quiet means the program said so: a host that does not report idle time never settles by silence.
-        let idle = s.idle_ms?;
+        let idle = session?.idle_ms?;
         if idle < self.settle.active_ms { self.worked = true; }
         (self.worked && idle >= self.settle.idle_ms).then_some(Settled::Idle)
     }

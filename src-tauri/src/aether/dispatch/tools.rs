@@ -977,7 +977,8 @@ impl Aether {
         self.emit_console(AetherEvent::Tool { tool: "term_spawn".into(), ok: true, summary: clean(&format!("{}{} · {}", m.label, launch::describe(&m.launch), m.plan.path.to_string_lossy()), 160) }, Some(program), None);
         let started_ms = now_ms();
         let mission = Mission { request: m.clone(), hosted: hosted.clone(), started_ms, settled: None, failed: None, merged: None, discarded: false, settled_ms: None, ready: None };
-        let delivery = (!m.task.is_empty()).then(|| Arc::new(crate::aether::direct::deliver::Track::new(&mission)));
+        let launch = Arc::new(DeliveryTrack::new(&mission));
+        let delivery = (!m.task.is_empty()).then(|| launch.clone());
         {
             let mut missions = self.missions.lock().unwrap();
             let mut deliveries = self.mission_deliveries.lock().unwrap();
@@ -991,9 +992,9 @@ impl Aether {
         // What it was asked and why outlive this run, so the agent can be explained after AETHER restarts. Bookkeeping:
         // a store that cannot take the row never undoes a launch that already happened.
         if let Some(memory) = self.assistant.memory() { let _ = memory.mission_brief_save(&brief_of(m, started_ms)); }
-        // The watch starts now, so an exit, a closed terminal or the cap is always reported, even when the task is
+        // The watch starts now, so an observed exit or the cap is always reported, even when the task is
         // held back (a trust prompt in the new folder); silence only counts once the task was actually typed.
-        self.spawn_mission_watch(m.clone(), hosted.clone(), delivery.clone(), started_ms);
+        self.spawn_mission_watch(m.clone(), launch, started_ms);
         let cargo = if degraded { format!("\n- **Aviso:** {}", launch::WITHOUT_SHARED_CARGO) } else { String::new() };
         // No task: the agent stays idle for the user to write to; there is nothing to deliver and no delivery row.
         let folder = m.plan.is_folder();
@@ -1015,8 +1016,10 @@ impl Aether {
 
     /// Polls the mission's terminal on its own thread until the mission settles, then says the diff. Only "parar
     /// todo" (`mission_epoch`, bumped by `stop_all` alone) ends it early: cancelling an unrelated turn does not.
-    fn spawn_mission_watch(&self, m: MissionRequest, hosted: String, delivery: Option<Arc<crate::aether::direct::deliver::Track>>, started_ms: u64) {
+    fn spawn_mission_watch(&self, m: MissionRequest, launch: Arc<DeliveryTrack>, started_ms: u64) {
         use crate::aether::mission_card::{Doing, Phase};
+        let hosted = launch.hosted.clone();
+        let has_task = !m.task.is_empty();
         let assistant = self.assistant.clone();
         let sink = self.sink.clone();
         let console = self.console_events.lock().unwrap().clone();
@@ -1034,11 +1037,12 @@ impl Aether {
             chosen_model: approved.model.clone(), chosen_effort: approved.effort.clone(),
             observed_model: None, observed_effort: None, phase: crate::aether::mission_card::Phase::Launched,
             started_ms, age_at_ms: started_ms, subagents: None, commits: None, files: None, waiting: false, warning: None,
-            doing: delivery.is_some().then_some(Doing::Opening),
+            doing: has_task.then_some(Doing::Opening),
         };
         self.emit_console_block(|| ConsoleMessage::MissionCard { card: card.clone(), launch: true });
         let engine = self.me.get().cloned().unwrap_or_default();
         std::thread::spawn(move || {
+            let delivery = has_task.then_some(&launch);
             let publish_card = |card: &crate::aether::mission_card::MissionCard, last: &mut crate::aether::mission_card::MissionCard| {
                 if last != card {
                     let same_chat = engine.upgrade().is_none_or(|a| a.conversation_key() == conversation);
@@ -1050,8 +1054,7 @@ impl Aether {
             };
             let mut last_card = card.clone();
             // What the session itself says it runs on: the model its events name, else what the extension acknowledged.
-            let observe = |list: &[crate::terminal::protocol::SessionInfo]| -> Option<effective::Observed> {
-                let session = list.iter().find(|s| s.id == hosted)?;
+            let observe = |session: &SessionInfo| -> Option<effective::Observed> {
                 let row = session.linked_session_id.as_deref()
                     .and_then(|id| crate::assistant::session_rows(&assistant.events()).into_iter().find(|r| r.id == id));
                 effective::Observed::from(row.as_ref().and_then(|r| r.model.clone()), row.and_then(|r| r.effort.clone()), ack(session))
@@ -1088,9 +1091,9 @@ impl Aether {
             let poll = Duration::from_millis((settle.active_ms / 2).clamp(10, 2_000));
             let mut watch = watch::Watch::new(now_ms(), settle);
             let mut told_waiting: Option<String> = None;
-            // When a long silence last read the tree, and the result the user was last told, with the card that said it.
+            // Last tree probe and last notice (changes, card, whether only a provisional silence).
             let mut calm_read_ms = 0;
-            let mut told: Option<(_, crate::aether::mission_card::MissionCard)> = None;
+            let mut told: Option<(_, crate::aether::mission_card::MissionCard, bool)> = None;
             // When its last result was read (0: never). What the agent did until then is part of that result.
             let mut settled_ms = 0;
             // The call that needed the user's permission, and until when it was seen to.
@@ -1126,13 +1129,15 @@ impl Aether {
                     tick();
                     return;
                 };
-                // A failed listing is not a closed terminal.
-                let Ok(list) = term.list() else { continue };
+                // A failed probe, a missed entry and a reused/ambiguous ID are all gaps. Only
+                // mission_status's unique launch can supply an exit, a model or a quiet clock.
+                let list = term.list().unwrap_or_default();
+                let mut seen = launch.terminal(&list).cloned();
                 // The effective model is said as soon as the session shows it, and again only if that answer changes
                 // (the extension applied the approved model and another one then answered). Once the session's own
                 // events name a model there is nothing better to wait for.
                 if !running.as_ref().is_some_and(|seen| seen.answered) {
-                    if let Some(now) = observe(&list).filter(|now| running.as_ref() != Some(now)) {
+                    if let Some(now) = seen.as_ref().and_then(&observe).filter(|now| running.as_ref() != Some(now)) {
                         let changed = running.as_ref().map(|seen| effective::differs(&approved, seen)) != Some(effective::differs(&approved, &now));
                         let line = effective::sentence(&approved, Some(&now));
                         // The card shows the model; the chat is for one that was not approved.
@@ -1145,8 +1150,7 @@ impl Aether {
                         running = Some(now);
                     }
                 }
-                let mut seen = list.iter().find(|s| s.id == hosted).cloned();
-                if card.waiting && seen.as_ref().is_none_or(|s| !s.alive || s.idle_ms.is_some_and(|ms| ms < 1_000)) {
+                if card.waiting && seen.as_ref().is_some_and(|s| !s.alive || s.idle_ms.is_some_and(|ms| ms < 1_000)) {
                     card.waiting = false;
                 }
                 if console.is_some() {
@@ -1190,7 +1194,7 @@ impl Aether {
                     None => continue,
                 }
                 // Quiet at a question (a permission prompt) is not finished: say so once and keep watching.
-                let waiting = delivery.as_ref().and_then(|track| track.terminal(&list))
+                let waiting = seen.as_ref()
                     .is_some_and(|session| host_waiting(term.as_ref(), session, &crate::assistant::waiting_sessions(&assistant.events())));
                 if !waiting {
                     if check_start { continue; }
@@ -1227,10 +1231,24 @@ impl Aether {
             };
             settled_ms = now_ms();
             card.doing = None;
+            // The clock bounds the observer, not the work. Do not turn a clean, partial commit
+            // into a merge invitation or a ready inbox entry when no result was observed.
+            if verdict == watch::Settled::TimedOut {
+                if told.is_none() {
+                    let why = settle_as(verdict.describe(), true, Some(&verdict));
+                    card.warning = Some(why.clone());
+                    say(format!("Misión «{}» con {}: {why}.", m.plan.slug, clean(&m.label, 40)));
+                    tick();
+                }
+                publish_card(&card, &mut last_card);
+                return;
+            }
             // Told once already: only a result that is not the one the user knows is worth saying.
             let quiet = matches!(verdict, watch::Settled::TurnOver | watch::Settled::Idle);
-            if let Some((mark, shown)) = &told {
-                if nothing_new(&m.plan, mark, &result_mark(&read_changes(&m.plan))) {
+            if let Some((mark, shown, was_idle)) = &told {
+                // A real end after a silence is news even if the commit hasn't changed.
+                let first_end = *was_idle && verdict != watch::Settled::Idle;
+                if !first_end && nothing_new(&m.plan, mark, &result_mark(&read_changes(&m.plan))) {
                     card = shown.clone();
                     publish_card(&card, &mut last_card);
                     if !quiet { return; }
@@ -1242,7 +1260,7 @@ impl Aether {
                     return;
                 }
             }
-            let failed = told.is_none() && crate::aether::deferred_integrate::failure_of(&verdict).is_some();
+            let failed = crate::aether::deferred_integrate::failure_of(&verdict).is_some();
             let why = settle_as(verdict.describe(), failed, Some(&verdict));
             card.waiting = false;
             if card.phase == Phase::Verifying { card.phase = Phase::Working; }
@@ -1272,7 +1290,8 @@ impl Aether {
                 .map(|diff| diff.uncommitted.is_empty());
             let unchanged = read.as_ref().is_ok_and(diff::MissionDiff::is_empty);
             // A mission with no change has nothing to integrate and already said so; one the user merged is past this.
-            let facts = (!unchanged && !merged_already).then(|| readiness_of(&m.plan, &mut card.commits));
+            let ended = verdict != watch::Settled::Idle && !failed && !asks_at_close && !why.starts_with(watch::STOPPED_BY_USER);
+            let facts = (ended && !unchanged && !merged_already).then(|| readiness_of(&m.plan, &mut card.commits));
             let ready = facts.as_ref().map_or_else(String::new, |facts| format!(" {}", facts.sentence(None)));
             let verified = matches!(facts, Some(Readiness::Ready { .. }))
                 && completion_evidence(&m.plan, read.as_ref().ok(), false)["verification"] == "full_passed";
@@ -1294,10 +1313,9 @@ impl Aether {
                 if let Some(x) = missions.lock().unwrap().iter_mut().find(|x| x.request.id == m.id) {
                     x.ready = Some(Ready { base, ahead, behind, files });
                 }
-                if crate::aether::deferred_integrate::failure_of(&verdict).is_none() && !why.starts_with(watch::STOPPED_BY_USER) {
-                    card.phase = Phase::Ready;
-                } else { card.warning = Some(why.clone()); }
+                card.phase = Phase::Ready;
             } else {
+                if card.phase == Phase::Ready { card.phase = Phase::Working; }
                 if card.commits.is_none() && read.as_ref().is_ok_and(|diff| diff.head.as_deref() == Some(m.plan.commit_base.as_str())) {
                     card.commits = Some(0);
                 }
@@ -1308,7 +1326,7 @@ impl Aether {
             tick();
             // Its agent can still be given more work in the same terminal: what comes of it is said too.
             if !quiet || merged_already { return; }
-            told = Some((result_mark(&read), card.clone()));
+            told = Some((result_mark(&read), card.clone(), verdict == watch::Settled::Idle));
             watch.rearm();
             }
         });

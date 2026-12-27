@@ -45,6 +45,7 @@ struct Host {
     /// A host of another build: `spawn_launch` refuses with this only when the start asks for the shared Cargo directory.
     shared_refusal: Mutex<Option<TermError>>,
     sessions: Mutex<Option<Vec<SessionInfo>>>,
+    listings: AtomicU64,
     // Tests that require a particular launched program can make the default listing report it.
     listed_program: Mutex<Option<&'static str>>,
     input_error: Mutex<Option<TermError>>,
@@ -60,6 +61,7 @@ struct Host {
 type Reaction = Box<dyn FnMut(&Host, &[u8]) + Send>;
 impl Terminals for Host {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
+        self.listings.fetch_add(1, Ordering::SeqCst);
         if let Some(sessions) = self.sessions.lock().unwrap().clone() { return Ok(sessions); }
         let program = self.listed_program.lock().unwrap().unwrap_or("claude");
         Ok(self.spawned.lock().unwrap().iter().map(|(id, cwd)| SessionInfo {
@@ -223,7 +225,7 @@ fn rig_with_sink(project_root: bool, observe: impl Fn(&AetherEvent) + Send + Syn
     let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
     let store = Arc::new(EventStore::new(100));
     let assistant = Arc::new(Assistant::new(store.clone(), script.clone() as Arc<dyn Provider>, None, Limits::default()));
-    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), shared_refusal: Mutex::new(None), sessions: Mutex::new(None), listed_program: Mutex::new(None), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None), screen: Mutex::new(None) });
+    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), shared_refusal: Mutex::new(None), sessions: Mutex::new(None), listings: AtomicU64::new(0), listed_program: Mutex::new(None), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None), screen: Mutex::new(None) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
@@ -3546,6 +3548,7 @@ fn cancelled_denied_and_confirmed_launches_are_each_said_to_the_model_and_forget
 
 /// Approves a Gentle Shell mission launched with `model` and returns the reply to the «sí».
 fn dispatch_gentle(r: &Rig, slug: &str, model: &str) -> String {
+    *r.host.listed_program.lock().unwrap() = Some("gentle-shell");
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "gentle-shell", "model": model, "task": "arregla el CSS", "slug": slug}))]);
     let q = r.aether.say("lanza una misión con gentle shell").unwrap().reply;
     assert!(q.starts_with("Para esto necesito tu OK"), "{q}");
@@ -5755,6 +5758,59 @@ fn session_event(r: &Rig, kind: crate::model::Kind, change: impl FnOnce(&mut cra
 fn notices(r: &Rig, slug: &str) -> Vec<String> { r.says().into_iter().filter(|s| s.starts_with(&format!("Misión «{slug}»"))).collect() }
 
 #[test]
+fn a_missing_or_ambiguous_launch_never_announces_a_clean_branch_and_the_watch_recovers() {
+    let r = rig();
+    assert!(dispatch(&r, "visible").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    let worktree = r.t.root.join("proj-worktrees/visible");
+    std::fs::write(worktree.join("first"), "part one").unwrap();
+    git(&worktree, &["add", "first"]);
+    git(&worktree, &["commit", "-q", "-m", "partial"]);
+    let live = r.host.list().unwrap().remove(0);
+    let mut other = live.clone();
+    other.alive = false;
+    other.exit_code = Some(0);
+    other.cwd = "another folder".into();
+    for sample in [vec![], vec![other.clone()], vec![other, live.clone()], vec![live]] {
+        *r.host.sessions.lock().unwrap() = Some(sample);
+        let before = r.host.listings.load(Ordering::SeqCst);
+        assert!(wait_for(|| r.host.listings.load(Ordering::SeqCst) >= before + 3), "watch stopped: {:?}", r.says());
+        assert!(r.aether.missions.lock().unwrap()[0].settled.is_none());
+        assert!(r.aether.inbox_missions().is_empty());
+        assert!(notices(&r, "visible").is_empty(), "{:?}", r.says());
+    }
+    r.host.alive.store(false, Ordering::SeqCst);
+    *r.host.sessions.lock().unwrap() = None;
+    assert!(wait_for(|| !notices(&r, "visible").is_empty()), "{:?}", r.says());
+    let said = notices(&r, "visible");
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains("terminó (código 0). Lista para integrar"), "{said:?}");
+    assert_eq!(r.aether.inbox_missions().len(), 1);
+}
+
+#[test]
+fn silence_alone_cannot_promote_a_partial_commit_or_hide_a_later_exit() {
+    let r = rig();
+    r.aether.attach();
+    assert!(dispatch(&r, "partial").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    let worktree = r.t.root.join("proj-worktrees/partial");
+    std::fs::write(worktree.join("first"), "work in progress").unwrap();
+    git(&worktree, &["add", "first"]);
+    git(&worktree, &["commit", "-q", "-m", "partial"]);
+    session_event(&r, crate::model::Kind::Prompt, |_| {});
+    r.host.idle.store(0, Ordering::SeqCst);
+    let before = r.host.listings.load(Ordering::SeqCst);
+    assert!(wait_for(|| r.host.listings.load(Ordering::SeqCst) >= before + 3));
+    r.host.idle.store(7_000, Ordering::SeqCst);
+    assert!(wait_for(|| notices(&r, "partial").iter().any(|s| s.contains("silencio"))));
+    assert!(!notices(&r, "partial").iter().any(|s| s.contains("Lista para integrar") || s.contains("/merge")));
+    assert!(r.aether.inbox_missions().is_empty());
+    r.host.alive.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| notices(&r, "partial").iter().any(|s| s.contains("terminó (código 0)"))));
+}
+
+#[test]
 fn an_agent_that_waits_for_its_subagents_is_paused_and_its_end_is_told_once() {
     let r = rig();
     // As the app does: the watch goes on after its first notice only while AETHER is open.
@@ -5910,14 +5966,16 @@ fn a_card_reads_on_the_screen_that_a_program_asks_for_the_users_permission() {
     let r = rig();
     r.aether.attach();
     let shown = r.aether.console_events();
-    assert!(dispatch(&r, "pantalla").starts_with("Hecho."));
+    *r.host.listed_program.lock().unwrap() = Some("codex");
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "codex", "task": "arregla el CSS", "slug": "pantalla"}))]);
+    assert!(r.aether.say("lanza una misión con codex").unwrap().reply.starts_with("Para esto necesito tu OK"));
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
     let last = std::cell::RefCell::new(None);
     let doing = |wanted: &dyn Fn(&Option<Doing>) -> bool| wait_for(|| {
         for message in shown.try_iter() { if let ConsoleMessage::MissionCard { card, .. } = message { *last.borrow_mut() = Some(card.doing); } }
         last.borrow().as_ref().is_some_and(wanted)
     });
     assert!(doing(&|now| *now == Some(Doing::Given)), "{last:?}");
-    *r.host.listed_program.lock().unwrap() = Some("codex");
     r.host.idle.store(0, Ordering::SeqCst);
     session_event(&r, Kind::Prompt, |_| {});
     session_event(&r, Kind::ToolStart, |e| (e.tool, e.detail, e.call_id) = (Some("shell".into()), Some("rm -rf target".into()), Some("c1".into())));

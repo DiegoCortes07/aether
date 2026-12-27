@@ -50,11 +50,21 @@ fn what_a_session_says_of_its_quiet_terminal() {
 const S: Settle = Settle { active_ms: 1_000, idle_ms: 10_000, max_ms: 100_000 };
 
 #[test]
-fn an_exited_or_vanished_terminal_settles_at_once() {
+fn a_gap_in_the_host_list_is_not_an_exit_and_does_not_lose_the_real_exit() {
     let mut w = Watch::new(0, S);
-    assert_eq!(w.observe(Some(&term(false, Some(0), Some(0))), 5), Some(Settled::Exited(Some(0))));
+    assert_eq!(w.observe(None, 5), None, "not visible yet");
+    assert_eq!(w.observe(Some(&term(true, Some(0), None)), 10), None);
+    for at in [15, 20, 25, 50_000] { assert_eq!(w.observe(None, at), None); }
+    assert_eq!(w.observe(Some(&term(true, Some(0), None)), 51_000), None);
+    assert_eq!(w.observe(Some(&term(false, Some(0), Some(0))), 52_000), Some(Settled::Exited(Some(0))));
+}
+
+#[test]
+fn losing_contact_is_bounded_but_never_evidence_of_success() {
     let mut w = Watch::new(0, S);
-    assert_eq!(w.observe(None, 5), Some(Settled::Gone));
+    assert_eq!(w.observe(None, S.max_ms), None);
+    assert_eq!(w.observe(None, S.max_ms + 1), Some(Settled::TimedOut));
+    assert_eq!(w.observe(Some(&term(false, None, Some(1))), S.max_ms + 1), Some(Settled::Exited(Some(1))));
 }
 
 #[test]
@@ -81,7 +91,6 @@ fn every_verdict_reads_as_a_sentence() {
     assert!(Settled::Exited(Some(2)).describe().contains("código 2"));
     assert!(Settled::Idle.describe().contains("silencio"));
     assert!(Settled::TimedOut.describe().contains("tiempo máximo"));
-    assert!(Settled::Gone.describe().contains("se cerró"));
 }
 
 #[test]
