@@ -645,7 +645,7 @@ fn orbit_draws_the_agent_across_both_clickable_rows_without_displacing_the_statu
 
     for (agent, head, feet) in [
         ("codex", "⢀⣵⣶⣮⡀", "⠏⣧⠿⣼⠹"),
-        ("agy", "⢀⣤⣿⣤⡀", "⠻⣴⣤⣦⠟"),
+        ("agy", "⢀⣬⣭⣥⡀", "⠻⣼⠿⣧⠟"),
         ("claude", "⢰⡶⣶⢶⡆", "⢻⢷⠿⡾⡟"),
     ] {
         let fleet = [nicked(row("a", 0, agent, "atlas", "working", 2), Some("acceso"), None)];
@@ -668,6 +668,100 @@ fn orbit_draws_the_agent_across_both_clickable_rows_without_displacing_the_statu
                 assert!(first.starts_with(theme::identity(agent).icon), "{first}");
             }
         }
+    }
+}
+
+#[test]
+fn orbit_keeps_the_resting_parent_beside_its_name_when_the_child_opens_or_takes_focus() {
+    use crate::tui::interface::{self, Interface};
+    interface::set(Interface::Orbit);
+    for (agent, head, feet) in [
+        ("agy", "⢀⣬⣭⣥⡀", "⠻⣼⠿⣧⠟"),
+        ("gemini", "⢀⣬⣭⣥⡀", "⠻⣼⠿⣧⠟"),
+        ("codex", "⢀⣵⣶⣮⡀", "⠏⣧⠿⣼⠹"),
+    ] {
+        let fleet = [
+            nicked(row("parent", 0, agent, "atlas", "idle", 1), Some("investigar"), None),
+            role(row("kid", 1, agent, "atlas", "working", 0), "scout"),
+        ];
+        let lines = tree(&fleet, &HashSet::new());
+        let parent = line_id(&lines, "parent");
+        let kid = line_id(&lines, "kid");
+        for selected in [None, Some(parent), Some(kid)] {
+            let list = brief(&lines, selected, &[], 24, false);
+            let rows: Vec<_> = list.marks.iter().filter(|m| m.line == Some(parent)).collect();
+            assert_eq!(rows.len(), 2);
+            assert!(text(rows[0]).starts_with(&format!("{head} investigar")));
+            assert!(text(rows[1]).starts_with(&format!("{feet} en reposo")));
+            assert!(text(rows[1]).trim_end().ends_with("1m"));
+            assert_eq!(text(rows[0]).contains("+1"), selected.is_none());
+            assert_eq!(list.marks.iter().any(|m| m.line == Some(kid)), selected.is_some());
+            if selected == Some(parent) {
+                assert!(list.margin_cursor);
+                assert_eq!(list.selected, Some(rows[0].y..rows[1].y + 1));
+            }
+        }
+    }
+}
+
+#[test]
+fn orbit_leaves_room_for_the_portrait_and_child_count_in_a_narrow_rail() {
+    use crate::tui::interface::{self, Interface};
+    interface::set(Interface::Orbit);
+    let mut parent = nicked(row("a", 0, "codex", "atlas", "running-tool", 0), Some("corregir"), None);
+    parent.unread = true;
+    let lines = tree(&[parent, row("b", 1, "codex", "atlas", "working", 0)], &HashSet::new());
+    let at = line_id(&lines, "a");
+    let stages = [("a".to_owned(), Stage { reached: 3, all: 5 })];
+    for width in 16..=24 {
+        for selected in [None, Some(at)] {
+            let list = brief(&lines, selected, &stages, width, false);
+            let rows: Vec<_> = list.marks.iter().filter(|m| m.line == Some(at)).collect();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|m| m.width() <= width));
+            let (name, status) = (text(rows[0]), text(rows[1]));
+            assert!(name.starts_with("⢀⣵⣶⣮⡀ ") && name.contains(UNREAD), "{name}");
+            assert_eq!(name.contains("+1"), selected.is_none());
+            assert!(status.starts_with("⠏⣧⠿⣼⠹ ━") && status.trim_end().ends_with("<1m"), "{status}");
+        }
+    }
+}
+
+#[test]
+fn orbit_marks_both_rows_in_the_margin_without_tinting_the_portrait_or_shortening_the_hit_area() {
+    use crate::tui::{interface, render_radar, Content};
+    use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+
+    interface::set(interface::Interface::Orbit);
+    let fleet = [nicked(row("a", 0, "codex", "aether", "running-tool", 0), Some("corregir"), None)];
+    let lines = tree(&fleet, &HashSet::new());
+    let at = line_id(&lines, "a");
+    let mut content = Content {
+        tree: lines,
+        selected: Some(at),
+        stages: vec![("a".to_owned(), Stage { reached: 3, all: 5 })],
+        ..Content::default()
+    };
+    let list = brief(&content.tree, content.selected, &content.stages, 24, true);
+    let selected = list.selected.clone().unwrap();
+    assert_eq!(selected.len(), 2);
+    for mark in list.marks.iter().filter(|m| selected.contains(&m.y)) {
+        assert_eq!((mark.line, mark.width()), (Some(at), 24));
+        assert!(mark.spans.iter().all(|s| s.style.bg.is_none()));
+    }
+    let area = Rect::new(0, 0, 26, 10);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    for picked in [true, false] {
+        content.selected = picked.then_some(at);
+        terminal.draw(|frame| { render_radar(frame, area, &content, theme::Halo::Idle, false); }).unwrap();
+        let buf = terminal.backend().buffer();
+        let top = selected.start as u16 + 1;
+        for y in 0..area.height {
+            assert_eq!(buf[(0, y)].symbol() == "▎", picked && (top..top + 2).contains(&y));
+        }
+        assert_eq!(buf[(1, top)].symbol(), "⢀");
+        assert_eq!(buf[(7, top)].symbol(), "c");
+        assert!((7..19).all(|x| buf[(x, top + 1)].symbol() == "━"));
     }
 }
 

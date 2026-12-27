@@ -36,10 +36,34 @@ pub(super) type Sprite = [&'static str; PIXEL_ROWS];
 
 pub(super) const CLAUDE: Sprite = ["............", "..########..", "..#e####e#..", "############", "############", "..########..", "..#.#..#.#..", "..#.#..#.#.."];
 pub(super) const CODEX: Sprite = ["....a..a....", "...######...", ".##########.", ".##e####e##.", ".####mm####.", ".##########.", "..########..", "...##..##..."];
-pub(super) const AGY: Sprite = [".....aa.....", "..########..", ".##########.", ".##e####e##.", ".##########.", ".##########.", ".##########.", ".#.##.##.##."];
+/// Antigravity: a detached halo, two tall eyes and a pair of little thrusters.
+pub(super) const AGY: Sprite = [
+    "....aaaa....",
+    "............",
+    "...######...",
+    "..########..",
+    ".##e####e##.",
+    ".##e####e##.",
+    "..########..",
+    "...aa..aa...",
+];
 pub(super) const DEEPSEEK: Sprite = ["....a.......", "..#######...", ".##e#######.", ".#########a.", ".##########.", "..########..", "...######...", "..##....##.."];
 pub(super) const OPENCODE: Sprite = ["..########..", ".##########.", ".#ee####ee#.", ".#ee####ee#.", ".##########.", ".##mmmmmm##.", ".##########.", "..##....##.."];
 pub(super) const ROSE: Sprite = ["...rrrrrr...", "..rppppppr..", ".rppcccpppr.", ".rpccpccppr.", "..rppcpppr..", "...rrrrrr...", ".gg..ss.gg..", "..gggsggg..."];
+
+/// A two-row portrait for Órbita and short previews. The caller passes the same
+/// display name as the detail panel, so a source override keeps its identity.
+pub(super) fn miniature(name: &str) -> Option<[&'static str; 2]> {
+    match name {
+        "codex" | "openai" => Some(["⢀⣵⣶⣮⡀", "⠏⣧⠿⣼⠹"]),
+        // The inner ten columns of AGY, with the eyes left unlit.
+        "agy" | "gemini" => Some(["⢀⣬⣭⣥⡀", "⠻⣼⠿⣧⠟"]),
+        "claude" => Some(["⢰⡶⣶⢶⡆", "⢻⢷⠿⡾⡟"]),
+        "deepseek" => Some(["⢀⣼⣶⣄⢠", "⠻⣷⠿⠛⠉"]),
+        "opencode" | "opencode-go" => Some(["⣾⢛⠛⡛⣷", "⠻⡖⠒⢲⠟"]),
+        _ => None,
+    }
+}
 
 /// The fixed palette of the `ROSE` sprite.
 pub(super) const ROSE_PALETTE: [(char, (u8, u8, u8)); 5] = [

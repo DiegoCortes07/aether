@@ -103,6 +103,8 @@ pub(super) struct Roster {
     pub(super) height: usize,
     /// The rows of the selected line.
     pub(super) selected: Option<Range<usize>>,
+    /// A compact session uses the empty left margin for focus instead of a background.
+    pub(super) margin_cursor: bool,
 }
 
 /// The first row to draw so that a panel of `height` rows shows the selection: the top while it fits, else scrolled
@@ -876,11 +878,9 @@ pub(super) fn roots(tree: &[TreeLine]) -> impl Iterator<Item = (&RadarRow, Range
 /// Cells of the bar of a mission's stages.
 const STAGE_BAR: usize = 12;
 
-/// The list of the designs (`designs`): two rows for each session that works, waits, failed or finished (its icon and
-/// its name; how it goes and its age) and one row of icons for all the ones that rest, under how many they are. The
-/// same tree lines as `rail`, so the keys, the scroll and a click work on it the same way: a project's name folds it, a
-/// resting session is picked on its icon and then named in place of the count, and the sub-agents of the selected
-/// session are listed under it. `airy` parts the sessions with a blank row.
+/// The list of the designs: two rows per active session and per Órbita portrait, even at rest.
+/// Other resting sessions share an icon strip. The same tree lines as `rail` drive the keys,
+/// scroll and clicks. The selected family opens in place. `airy` parts the sessions with a blank row.
 pub(super) fn brief(tree: &[TreeLine], selected: Option<usize>, stages: &[(String, Stage)], width: usize, airy: bool) -> Roster {
     let mut out = Roster::default();
     let mut y = 0;
@@ -907,10 +907,17 @@ pub(super) fn brief(tree: &[TreeLine], selected: Option<usize>, stages: &[(Strin
                 continue;
             }
         }
-        let told: Vec<(&Family, Telling)> = group.families.iter().map(|family| (family, telling(family.row, stage_of(stages, &family.row.id)))).collect();
-        for (family, telling) in told.iter().filter(|(_, telling)| *telling != Telling::Resting) {
+        let mut resting = Vec::new();
+        for family in &group.families {
+            let telling = telling(family.row, stage_of(stages, &family.row.id));
+            let portrait = orbit_portrait(family.row);
+            if telling == Telling::Resting && portrait.is_none() {
+                resting.push(family);
+                continue;
+            }
             let picked = selected == Some(family.at);
-            let [first, second] = brief_card(family, telling, picked, width);
+            out.margin_cursor |= picked;
+            let [first, second] = brief_card(family, &telling, portrait, picked, width);
             place(&mut out, 0, y, first, Some(family.at));
             place(&mut out, 0, y + 1, second, Some(family.at));
             y += 2;
@@ -922,7 +929,6 @@ pub(super) fn brief(tree: &[TreeLine], selected: Option<usize>, stages: &[(Strin
             }
             y += air;
         }
-        let resting: Vec<&Family> = told.iter().filter(|(_, telling)| *telling == Telling::Resting).map(|(family, _)| *family).collect();
         if resting.is_empty() { continue; }
         // The count, or the one the cursor is on: moving over the icons names them one by one in the same row.
         let on = resting.iter().find(|family| family.open);
@@ -956,21 +962,14 @@ pub(super) fn brief(tree: &[TreeLine], selected: Option<usize>, stages: &[(Strin
 }
 
 /// Órbita's little portraits: ten by eight dots fit in the five cells at the start of each
-/// of the two existing rows. A single ink leaves the eyes and the selection pane transparent.
+/// of the two existing rows. A single ink leaves the eyes transparent.
 fn orbit_portrait(row: &RadarRow) -> Option<[&'static str; 2]> {
     if super::interface::current() != super::interface::Interface::Orbit { return None; }
-    match theme::display_name(&row.agent, row.source.as_deref()) {
-        "codex" | "openai" => Some(["⢀⣵⣶⣮⡀", "⠏⣧⠿⣼⠹"]),
-        "agy" | "gemini" => Some(["⢀⣤⣿⣤⡀", "⠻⣴⣤⣦⠟"]),
-        "claude" => Some(["⢰⡶⣶⢶⡆", "⢻⢷⠿⡾⡟"]),
-        "deepseek" => Some(["⢀⣼⣶⣄⢠", "⠻⣷⠿⠛⠉"]),
-        "opencode" | "opencode-go" => Some(["⣾⢛⠛⡛⣷", "⠻⡖⠒⢲⠟"]),
-        _ => None,
-    }
+    super::sprite::miniature(theme::display_name(&row.agent, row.source.as_deref()))
 }
 
-/// The two rows of a session of `brief` that is not resting.
-fn brief_card(family: &Family, telling: &Telling, picked: bool, width: usize) -> [Vec<Span<'static>>; 2] {
+/// The two rows of a named session in `brief`.
+fn brief_card(family: &Family, telling: &Telling, portrait: Option<[&'static str; 2]>, picked: bool, width: usize) -> [Vec<Span<'static>>; 2] {
     let who = theme::identity_of(&family.row.agent, family.row.source.as_deref());
     let mut marks = Vec::new();
     if family.row.unread { marks.extend([Span::raw(" "), unread()]); }
@@ -979,14 +978,19 @@ fn brief_card(family: &Family, telling: &Telling, picked: bool, width: usize) ->
         marks.extend([Span::raw(" "), kids(&rows, picked)]);
     }
     let age = vec![Span::styled(family.age.clone(), quiet(picked)), blank(END)];
-    // Give the space back to the status before cutting an alert or hiding a child's mark.
-    let portrait = orbit_portrait(family.row).filter(|[head, _]| {
+    // Keep the parent's silhouette stable as the child count gives way to the open
+    // branch. The label and status can shorten; never overwrite the marks or age.
+    let portrait = portrait.filter(|[head, _]| {
+        let indent = wide(head) + 1;
+        if !family.kids.is_empty() || matches!(telling, Telling::Resting) {
+            return width >= indent + 3 + (cells(&marks) + END).max(GAP + cells(&age));
+        }
         let status = match telling {
             Telling::Alert(label, _) | Telling::Done(label) => wide(label),
             Telling::Mission(_) => STAGE_BAR,
             _ => wide(word(family.row.state)),
         };
-        width >= wide(head) + 1 + (status + GAP + cells(&age)).max(NAME_MIN + cells(&marks) + END)
+        width >= indent + (status + GAP + cells(&age)).max(NAME_MIN + cells(&marks) + END)
     });
     let [head, feet] = portrait.unwrap_or([who.icon, " "]);
     let indent = wide(head) + 1;
@@ -995,13 +999,18 @@ fn brief_card(family: &Family, telling: &Telling, picked: bool, width: usize) ->
     let brand = Style::new().fg(who.color);
     let mut first = vec![Span::styled(head, brand), blank(1), Span::styled(cut(&called(family.row), room), Style::new().fg(ink).add_modifier(Modifier::BOLD))];
     first.extend(marks);
+    // Keep the selected name's full click target even without the pane. The age already
+    // anchors the second row at the far edge.
+    if picked {
+        first.push(blank(width.saturating_sub(cells(&first))));
+    }
     let room = width.saturating_sub(indent + GAP + cells(&age));
     let mut second = if portrait.is_some() { vec![Span::styled(feet, brand), blank(1)] } else { vec![blank(2)] };
     match telling {
         Telling::Alert(word, colour) => second.push(Span::styled(cut(word, room), Style::new().fg(*colour).add_modifier(Modifier::BOLD))),
         Telling::Done(word) => second.push(Span::styled(cut(word, room), Style::new().fg(theme::EMERALD))),
         Telling::Working(what) => second.push(Span::styled(cut(what, room), quiet(picked))),
-        Telling::Resting => second.push(Span::styled(word(family.row.state), quiet(picked))),
+        Telling::Resting => second.push(Span::styled(cut(word(family.row.state), room), quiet(picked))),
         Telling::Mission(stage) => {
             let bar = STAGE_BAR.min(room);
             let filled = ((bar as f64 * stage.share()).round() as usize).clamp(usize::from(stage.reached > 0), bar);
@@ -1009,7 +1018,7 @@ fn brief_card(family: &Family, telling: &Telling, picked: bool, width: usize) ->
             second.push(Span::styled("━".repeat(bar - filled), Style::new().fg(theme::TRACK)));
         }
     }
-    [pane(first, picked, width), pane(joined(second, age, width, false), picked, width)]
+    [first, joined(second, age, width, false)]
 }
 
 /// The list of «Riel · Órbita» (bandeja-riel-orbita S9) for an inner width of `width`: one list, the projects as quiet
