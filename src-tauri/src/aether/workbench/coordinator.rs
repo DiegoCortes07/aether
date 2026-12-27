@@ -503,6 +503,7 @@ impl Aether {
         let room = TASK_CHARS.saturating_sub(fixed.chars().count() + constraints.chars().count());
         let task = format!("{}{area_line}{constraints}{closing}", clean_cut(&ask.objective.split_whitespace().collect::<Vec<_>>().join(" "), room));
         let request = MissionRequest {
+            web_policy: crate::aether::mission_web::Policy::No,
             id: mission_id.clone(), plan, program: program.id.clone(), label: program.label.clone(),
             reason: format!("iteración {} del encargo {}", w.iterations + 1, clean(&w.id, 40)), task: crate::aether::dispatch::tools::with_finish(task),
             note: None, launch: options, recommended: None, in_words: true,

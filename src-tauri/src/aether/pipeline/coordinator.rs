@@ -313,6 +313,7 @@ impl Aether {
             WorktreeMode::SharedBranch => self.continued_plan(step, p, missions)?,
         };
         let request = MissionRequest {
+            web_policy: crate::aether::mission_web::Policy::No,
             id: mission_id.to_owned(), plan, program: step.program.clone(), label: info.label,
             reason: format!("paso «{}» del pipeline {}", step.step_id, clean(&p.id, 40)), task: crate::aether::dispatch::tools::with_finish(handoff_task(step, &parents)),
             note: None, launch: options, recommended: None, in_words: true,

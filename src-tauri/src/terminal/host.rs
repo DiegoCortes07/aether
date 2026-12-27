@@ -115,6 +115,8 @@ fn configure_pty_command(mut cmd: CommandBuilder, cwd: &Path, program: &str) -> 
     // A host started with credentials in its environment must not pass them to PTY children.
     cmd.env_remove("ANTHROPIC_API_KEY");
     cmd.env_remove("OPENAI_API_KEY");
+    cmd.env_remove("TAVILY_API_KEY");
+    cmd.env_remove("TAVILY_API_KEY_FILE");
     cmd.env_remove(ORIGINAL_BIN_ENV);
     cmd
 }
@@ -643,6 +645,9 @@ impl Host {
         };
         let options = if chosen { protocol::LaunchOptions::from_request(request)? } else { protocol::LaunchOptions::default() };
         let program = protocol::resolve_program_launch(program_id, resume, &options, &env_lookup)?;
+        if let Some(web) = &options.mission_web {
+            web.0.prepare(program_id).map_err(|_| TermError::spawn_failed())?;
+        }
         self.spawn_resolved(request, chosen, program_id, cwd_text, program)
     }
 
@@ -1152,11 +1157,13 @@ mod tests {
         let mut cmd = CommandBuilder::from_argv(vec!["fixture.exe".into()]);
         cmd.env(anthropic, "synthetic");
         cmd.env(openai, "synthetic");
-        for key in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
+        cmd.env("TAVILY_API_KEY", "synthetic");
+        cmd.env("TAVILY_API_KEY_FILE", "synthetic");
+        for key in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "TAVILY_API_KEY", "TAVILY_API_KEY_FILE"] {
             assert!(cmd.get_env(key) == Some(OsStr::new("synthetic")), "fixture missing {key}");
         }
         let cmd = configure_pty_command(cmd, Path::new("fixture-dir"), "opencode");
-        for key in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", anthropic, openai] {
+        for key in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "TAVILY_API_KEY", "TAVILY_API_KEY_FILE", anthropic, openai] {
             assert!(cmd.get_env(key).is_none(), "{key} present");
         }
     }

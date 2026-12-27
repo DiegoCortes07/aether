@@ -712,8 +712,8 @@ fn agent_web_research_guidance_is_conditional_safe_and_idempotent() {
     let once = with_task_done_instruction("Search the web for public sources about volcanoes".into());
     assert_eq!(once, with_task_done_instruction(once.clone()));
     assert!(once.contains("solo el tema público") && once.contains("cita enlaces reales"));
-    assert!(once.contains("escriba «Investiga …» en el chat de AETHER"));
-    assert!(once.contains("No eludas permisos ni uses shell"));
+    assert!(once.contains("web_search y web_fetch") && once.contains("sin usar shell"));
+    assert!(once.contains("sin usar shell ni otro mecanismo para eludirla"));
 }
 
 #[test]
@@ -726,6 +726,9 @@ fn agent_web_research_handoff_preserves_verbatim_request_and_guidance() {
     assert!(research_handoff.markdown().contains(&format!("\n{request}\n")));
     assert!(research_handoff.markdown().contains("## public_web_research\n\n"));
     assert!(research_handoff.markdown().contains("respeta las aprobaciones y restricciones vigentes"));
+    let hackmas = handoff(HandoffBrief { objective: "Investiga sobre la Hackmas de fly.io".into(), ..Default::default() })
+        .with_user_request("Investiga sobre la Hackmas de fly.io").unwrap();
+    assert!(hackmas.markdown().contains("public_web_research"));
     let local = handoff(HandoffBrief { objective: "Investiga este módulo".into(), ..Default::default() }).with_user_request("Investiga este módulo").unwrap();
     assert!(!local.markdown().contains("public_web_research"));
 }

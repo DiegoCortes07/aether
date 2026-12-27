@@ -144,6 +144,7 @@ fn early_exit_mission(r: &Rig, hosted: &str) -> Arc<direct::deliver::Track> {
     use dispatch::{tools::{Mission, MissionRequest}, worktree::Plan};
     let mission = Mission {
         request: MissionRequest {
+            web_policy: crate::aether::mission_web::Policy::No,
             id: "early-exit".into(), plan: Plan { repo: r.folder.clone(), path: r.folder.clone(), branch: String::new(),
                 slug: "early-exit".into(), commit_base: String::new(), source_branch: None },
             program: "opencode".into(), label: "OpenCode".into(), task: "Hola!".into(), reason: String::new(),
