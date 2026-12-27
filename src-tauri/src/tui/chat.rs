@@ -2107,6 +2107,7 @@ fn card_title(title: &str) -> &str {
         "action_batch" => "Acciones en conjunto",
         "aether_agent_integration" => "Integrar proyectos en main",
         "web_search" => "Buscar en la web",
+        "web_fetch" => "Leer una página web",
         "memory_save" | "aether_memory_save" => "Guardar en la memoria",
         "aether_root_add" => "Añadir una carpeta de trabajo",
         "aether_root_remove" => "Quitar una carpeta de trabajo",

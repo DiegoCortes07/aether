@@ -17,11 +17,12 @@ const WORLD_CHARS: usize = 9_000;
 /// Discovery polls host, links and digests independently of this event ring.
 /// A recently answered poll can still carry a backlog or only old activity.
 pub(super) fn event_pulse(events: &[AgentEvent], now: u64, progress: Option<crate::store::MirrorProgress>) -> String {
+    // Every turn pays for this line. That session_read may hold newer evidence is said under «Observation limits».
     let link = match progress {
-        None => "not reported".to_owned(),
-        Some(p) if !p.live || p.last_ok_ms.is_none_or(|at| now.saturating_sub(at) > crate::store::MIRROR_STALE_MS) => "stale or incomplete".to_owned(),
-        Some(p) if p.behind > 0 => format!("catching up ({} pending)", p.behind),
-        Some(_) => "caught up".to_owned(),
+        None => String::new(),
+        Some(p) if !p.live || p.last_ok_ms.is_none_or(|at| now.saturating_sub(at) > crate::store::MIRROR_STALE_MS) => "Event mirror: stale or incomplete; ".to_owned(),
+        Some(p) if p.behind > 0 => format!("Event mirror: catching up ({} pending); ", p.behind),
+        Some(_) => "Event mirror: caught up; ".to_owned(),
     };
     let own = assistant::inference_sessions(events);
     let newest = events.iter().filter(|e| !own.contains(e.session_id.as_str()) && !assistant::pi_metadata(e))
@@ -30,7 +31,7 @@ pub(super) fn event_pulse(events: &[AgentEvent], now: u64, progress: Option<crat
         let age = if now - ts > 5 * 60_000 { "stale" } else { "recent" };
         format!("{age} · {}", fmt_utc(ts))
     });
-    format!("Agent event mirror: {link}; latest captured activity: {last}. Discovery freshness does not cover sessions. Check session_read for newer evidence.\n\n")
+    format!("{link}Last activity: {last}\n\n")
 }
 
 #[cfg(test)]
@@ -456,7 +457,7 @@ pub(super) fn world_with_waits(w: &WorldInput, waits: &[super::live_wait::Signal
     out.push_str(&if w.programs.is_empty() { "sin datos de programas disponibles en esta instantánea.\n\n".to_owned() }
         else if progs.is_empty() { "(none available)\n\n".to_owned() }
         else { format!("{}\n\n", progs.join(", ")) });
-    out.push_str("## Observation limits\nWorld/Hilo summarize the captured observation window, not lifetime history. Missing observations mean sin datos, not zero activity. Use source_coverage for capabilities and per-harness live coverage, session_list/session_read for retained evidence; external terminal buffers are not attached.\n\n");
+    out.push_str("## Observation limits\nWorld/Hilo summarize the captured observation window, not lifetime history: unobserved means sin datos, not zero activity. source_coverage has capabilities and per-harness live coverage; session_list/session_read, retained or newer evidence; external terminal buffers are not attached.\n\n");
     let rows = if w.events.is_empty() { Vec::new() } else { assistant::session_rows(w.events) };
     let has_gentle = w.events.iter().any(|e| e.source.as_deref() == Some(crate::pi_session::SOURCE));
     out.push_str(&coverage_section_from_rows(has_gentle, &rows));

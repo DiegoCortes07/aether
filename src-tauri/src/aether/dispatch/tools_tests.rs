@@ -2937,7 +2937,7 @@ fn mission_status_says_the_objective_what_the_agent_does_now_and_the_phase_its_g
     let now = crate::collector::now_ms();
     let mut prompt = crate::model::AgentEvent::new(crate::model::Agent::Claude, "s-menu", now, crate::model::Kind::Prompt);
     prompt.project = Some(worktree.to_string_lossy().into_owned());
-    prompt.text = Some(format!("arregla el CSS {}", crate::aether::edit::handoff::FINISH_LINE));
+    prompt.text = Some(r.aether.missions.lock().unwrap()[0].request.task.clone());
     let mut run = prompt.clone();
     (run.kind, run.ts, run.text, run.tool, run.detail, run.call_id) = (crate::model::Kind::ToolStart, now + 1, None, Some("Bash".into()), Some("npm test".into()), Some("c1".into()));
     r.store.push(prompt);
@@ -3527,6 +3527,7 @@ fn the_card_of_a_mission_says_each_fact_on_a_line_of_its_own() {
         Recomendación: perfil opus-sonnet-deepseek: trabajo normal: Opus diseña, Sonnet, Terra o DeepSeek programan\n\
         Si prefieres otro modelo, esfuerzo o perfil, dímelo con palabras en vez de confirmar\n\
         Carpeta: p\n\
+        Web: no. Trabaja solo con material local; no consultes internet.\n\
         Rama: aether/x\n\
         Base: commit deadbee de r; los cambios sin commitear de tu árbol no entran");
     // Any other program says only what was chosen, and one without a task says so.
@@ -3534,7 +3535,7 @@ fn the_card_of_a_mission_says_each_fact_on_a_line_of_its_own() {
     plain.task = String::new();
     let parts = plain.parts();
     assert_eq!(parts.len(), 1, "{parts:?}");
-    assert_eq!(parts[0].text, format!("Crear un worktree aislado y lanzar Codex\nModelo: gpt-6.2-astra\nMotivo: motivo\nCarpeta: p\nRama: aether/x\nBase: commit deadbee de r; los cambios sin commitear de tu árbol no entran\nTarea: {}", crate::aether::NO_TASK));
+    assert_eq!(parts[0].text, format!("Crear un worktree aislado y lanzar Codex\nModelo: gpt-6.2-astra\nMotivo: motivo\nCarpeta: p\nWeb: no. Trabaja solo con material local; no consultes internet.\nRama: aether/x\nBase: commit deadbee de r; los cambios sin commitear de tu árbol no entran\nTarea: {}", crate::aether::NO_TASK));
 }
 
 /// The model of the next turn reads what is open and what just closed about a launch: the agent, the model and the

@@ -39,9 +39,12 @@ fn said(r: &Rig, predicate: impl Fn(&str) -> bool) -> bool {
 
 fn input(r: &Rig) -> Vec<String> { r.writes().into_iter().filter(|w| w.starts_with("n5:")).collect() }
 
+/// What the approved mission types: the task, what it may do on the web and AETHER's closing line.
+fn typed() -> String { format!("{TASK} {} {FINISH_LINE}", crate::aether::mission_web::Policy::Ask.notice("claude")) }
+
 fn delivered(r: &Rig, before: Vec<String>) {
     assert!(wait_for(|| said(r, |s| s == "Ya le pasé la tarea al agente nuevo (claude); aún no veo actividad suya.")), "automatic delivery did not resume");
-    assert_eq!(input(r), [format!("n5:{TASK} {FINISH_LINE}"), "n5:\r".into()]);
+    assert_eq!(input(r), [format!("n5:{}", typed()), "n5:\r".into()]);
     assert_eq!(r.audit("aether_task"), [(true, "ok".into())]);
     assert_eq!(snapshot(&r.t.repo), before);
     assert_eq!(r.model_calls(), 0);
@@ -319,7 +322,7 @@ fn typed_delivery_after_give_up_uses_a_card_yes_and_the_original_bytes() {
     assert_eq!(r.confirms(), cards + 1);
     let event_log = r.events.lock().unwrap();
     assert!(event_log.iter().any(|e| matches!(e, AetherEvent::Confirm { title, parts, .. }
-        if title == "aether_deliver_mission" && parts.iter().any(|p| p.label == "Tarea aprobada" && p.text == format!("{TASK} {FINISH_LINE}")))));
+        if title == "aether_deliver_mission" && parts.iter().any(|p| p.label == "Tarea aprobada" && p.text == typed()))));
     drop(event_log);
     assert!(r.audit("aether_deliver_mission").is_empty());
     assert_eq!(r.aether.say_with("sí", true).unwrap().reply, "Por seguridad, reenviar la tarea de una misión solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».");

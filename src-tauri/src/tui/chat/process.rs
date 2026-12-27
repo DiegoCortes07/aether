@@ -230,6 +230,7 @@ fn words(tool: &str) -> Option<Said> {
         "aether_cloud_integration" => plain(START, "la integración en la nube"),
         // The web, the desktop, live tests and tools of other servers.
         "web_search" => said(FIND, "en la web", "«{}» en la web", "", Words),
+        "web_fetch" => said(READ, "una página web", "{}", "", Words),
         "web_research_intent" => plain(PREPARE, "una búsqueda en la web"),
         "computer_task" => plain(PREPARE, "la tarea en tu escritorio"),
         "computer_live" => plain(START, "la tarea en tu escritorio"),

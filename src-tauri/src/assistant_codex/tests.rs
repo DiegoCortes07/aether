@@ -385,6 +385,16 @@ fn the_quoted_effort_value_survives_a_cmd_shim() {
 }
 
 #[test]
+fn a_401_inside_a_path_or_an_id_is_not_a_missing_login() {
+    for raw in ["boom C:/ws/codex-1a401b2c.json", "request_id req_0401abc failed", "4010 files"] {
+        assert_eq!(provider_error(raw).message, "Codex informó un error", "{raw}");
+    }
+    for raw in ["HTTP 401", "error: 401", "status=401.", "Unauthorized"] {
+        assert_eq!(provider_error(raw).message, "Codex no tiene la sesión iniciada", "{raw}");
+    }
+}
+
+#[test]
 fn a_429_inside_a_path_or_an_id_is_not_a_rate_limit() {
     for raw in ["boom C:/ws/codex-1a429b2c.json", "request_id req_0429abc failed", "4290 files"] {
         assert_eq!(provider_error(raw).message, "Codex informó un error", "{raw}");
