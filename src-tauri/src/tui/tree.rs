@@ -19,14 +19,14 @@
 //!   waiting-permission, error: they are open and doing or needing something); «en reposo» = `idle`. Sub-agents count
 //!   as agents. `ended` never reaches the radar (radar.rs lists live sessions only). A zero part is omitted;
 //!   «1 activo»/«N activos», «en reposo» does not change with the number. Collapsed groups count everything they hide.
-//! - Group = the project path of the row (`SessionRow.project`), except known Aether mission worktrees use their
-//!   in-memory source repository for the header only; a sub-agent stays in the group of its parent even if
+//! - Group = the project path of the row (`SessionRow.project`), except worktrees linked by a mission or Git use
+//!   their source repository for display only; a sub-agent stays in the group of its parent even if
 //!   its own project differs. Rows without a (non-blank) project go under the fixed group «sin proyecto».
 //! - Listed projects (tui-remodel S5). A project is on the radar only while one of its sessions is active
 //!   (`in_active_projects`, with `radar::keeps_project`): the board drops the rows of every other one before the tree is
 //!   built, so the tree, the counts and the keys only ever see listed projects.
-//! - Order: groups by their most recent activity (the smallest age among their rows), ties by first appearance; inside
-//!   a group the radar's own order (newest root first, each sub-agent right under its parent).
+//! - Order: start with radar order, then keep projects and root sessions in place as their ages change.
+//!   Riel can still promote a group or family that needs attention. Children stay under their parent.
 //! - Lines. A session line is the radar text without the project (the header says it) and with the state glyph:
 //!   `❀ gentle-shell · [✻ claude-opus-5-5] · ● trabajando · 5 min` for a Gentle Shell session (rose, then the real
 //!   provider and model, S20 item 1; `theme::provider_tag`), `✻ claude · ● trabajando · 5 min` for any other, and
@@ -45,6 +45,8 @@ use ratatui::style::{Modifier, Style};
 #[cfg(test)]
 use ratatui::text::{Line, Span};
 use std::collections::HashSet;
+
+pub(super) mod order;
 
 #[cfg(test)]
 mod tests;
@@ -272,28 +274,30 @@ impl TreeLine {
     }
 }
 
-/// The group a row belongs to and the name drawn for it: the project path, or none for a blank one.
-fn project_of(row: &RadarRow, missions: &[(String, String)]) -> Option<(String, String)> {
-    let actual = row.project.as_deref()?;
-    // Exact path identity only: no basename heuristic, ancestor adoption or filesystem resolution.
-    // Windows reporters may differ in separator, drive case or verbatim prefix.
-    fn identity(path: &str) -> String {
-        let normalized = crate::assistant::norm(path);
-        normalized.strip_prefix("//?/").unwrap_or(&normalized).to_owned()
-    }
-    let key = identity(actual);
-    let mapped = missions.iter().find(|(worktree, repo)| identity(worktree) == key || identity(repo) == key)
-        .map(|(_, repo)| repo.as_str());
-    let path = mapped.unwrap_or(actual);
-    let name = clean(base_name(path), MAX_FIELD);
-    (!name.is_empty()).then(|| (mapped.map_or_else(|| actual.to_owned(), identity), name))
+/// Windows reporters may differ in separator, drive case or verbatim prefix.
+pub(super) fn project_key(path: &str) -> String {
+    let normalized = crate::assistant::norm(path);
+    normalized.strip_prefix("//?/").unwrap_or(&normalized).to_owned()
 }
 
-/// The radar rows (already in radar order) as the visible tree lines: groups ordered by their newest activity, a
-/// header per group, then its sessions unless the group's header id is in `collapsed`.
+/// Use the same exact, trusted path matches for the header and the radar filter.
+pub(super) fn mapped_project<'a>(actual: &str, groups: &'a [(String, String)]) -> Option<&'a str> {
+    let key = project_key(actual);
+    groups.iter().find(|(worktree, repo)| project_key(worktree) == key || project_key(repo) == key)
+        .map(|(_, repo)| repo.as_str())
+}
+
+fn project_of(row: &RadarRow, missions: &[(String, String)]) -> Option<(String, String)> {
+    let actual = row.project.as_deref()?;
+    let mapped = mapped_project(actual, missions);
+    let path = mapped.unwrap_or(actual);
+    let name = clean(base_name(path), MAX_FIELD);
+    (!name.is_empty()).then(|| (mapped.map_or_else(|| actual.to_owned(), project_key), name))
+}
+
 #[cfg(test)]
 pub(super) fn tree(rows: &[RadarRow], collapsed: &HashSet<String>) -> Vec<TreeLine> {
-    tree_grouped(rows, collapsed, &[])
+    tree_grouped(rows, collapsed, &[], &order::Order::default())
 }
 
 /// The project each row is listed under, as its header id and the name drawn for it: a root session's own, a
@@ -326,8 +330,13 @@ pub(super) fn in_active_projects(rows: &[RadarRow], missions: &[(String, String)
     rows.iter().zip(&projects).filter(|(_, (id, _))| kept.contains(id.as_str())).map(|(row, _)| row.clone()).collect()
 }
 
-/// Trusted mission worktree/source pairs affect headers only, never the session rows.
-pub(super) fn tree_grouped(rows: &[RadarRow], collapsed: &HashSet<String>, missions: &[(String, String)]) -> Vec<TreeLine> {
+/// Membership and ordering affect the display only, never the session rows or working directories.
+pub(super) fn tree_grouped(
+    rows: &[RadarRow],
+    collapsed: &HashSet<String>,
+    missions: &[(String, String)],
+    order: &order::Order,
+) -> Vec<TreeLine> {
     struct Group<'a> {
         id: String,
         name: String,
@@ -344,10 +353,8 @@ pub(super) fn tree_grouped(rows: &[RadarRow], collapsed: &HashSet<String>, missi
         };
         groups[at].rows.push(row);
     }
-    // Classic keeps the original activity ordering; Riel moves projects with attention ahead of other projects.
-    // Stable ties keep the order the groups first appeared in.
     let rail = super::interface::rail();
-    groups.sort_by_key(|g| (rail && !g.rows.iter().any(|row| needs_user(row)), g.rows.iter().map(|r| r.age_ms).min().unwrap_or(u64::MAX)));
+    groups.sort_by_key(|g| (rail && !g.rows.iter().any(|row| needs_user(row)), order.rank(&g.id)));
     let mut lines = Vec::new();
     for g in groups {
         let active = g.rows.iter().filter(|r| is_active(r.state)).count();
@@ -360,14 +367,13 @@ pub(super) fn tree_grouped(rows: &[RadarRow], collapsed: &HashSet<String>, missi
                 if row.depth == 0 || families.is_empty() { families.push(Vec::new()); }
                 families.last_mut().expect("the first tree row starts a family").push(row);
             }
-            // Classic keeps the radar's existing project and session ordering. The display sections and attention
-            // promotion are an explicit Riel behavior, not a change to the shared keyboard/mouse index space.
+            // Move a whole branch together. An attention change may promote it, ordinary work never does.
+            for family in &mut families { order.order_children(family); }
+            families.sort_by_key(|family| (rail && !family.iter().any(|row| needs_user(row)), order.rank(&family[0].id)));
             if !rail {
                 append_families(&mut lines, families);
                 continue;
             }
-            // Keep parent/sub-agent branches contiguous while putting a family that needs the user's attention first.
-            families.sort_by_key(|family| !family.iter().any(|row| needs_user(row)));
             let mut current = Vec::new();
             let mut finished = Vec::new();
             let mut recent = Vec::new();

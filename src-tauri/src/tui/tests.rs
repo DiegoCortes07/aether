@@ -1155,6 +1155,23 @@ mod board_tests {
     }
 
     #[test]
+    fn work_updates_do_not_reshuffle_the_rail_or_its_selection() {
+        interface::set(interface::Interface::Rail);
+        let mut board = two_projects();
+        let before = board.ids.clone();
+        let selected = board.selected_session().unwrap().to_owned();
+        let mut events = two_sessions();
+        let mut update = ev("beta", Kind::Prompt, NOW - 1);
+        update.project = Some("C:\\work\\two".into());
+        events.push(update);
+        board.sync(Some(feed(events, 4, Coverage::Live)), NOW);
+        interface::set(interface::Interface::Classic);
+        assert_eq!(board.ids, before);
+        assert_eq!(board.selected_session(), Some(selected.as_str()));
+        assert_eq!(board.rows.iter().find(|r| r.id == "beta").unwrap().age_ms, 1);
+    }
+
+    #[test]
     fn the_selection_survives_a_refresh_and_a_collapse_by_id() {
         let mut board = two_projects();
         board.act(&Action::Move(keys::Dir::Down), NOW);

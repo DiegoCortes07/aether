@@ -435,6 +435,10 @@ struct Board {
     events: Arc<Vec<AgentEvent>>,
     /// Bounded, trusted display associations from this chat engine's remembered missions.
     mission_groups: Vec<(String, String)>,
+    /// Mission aliases plus verified local links for this radar snapshot only.
+    project_groups: Vec<(String, String)>,
+    /// The last unfiltered order, so activity does not move projects or families.
+    order: tree::order::Order,
     mission_briefs: Vec<crate::persistence::MissionBrief>,
     mission_comparisons: Vec<crate::persistence::missions::MissionComparison>,
     /// Display-only checkpoints and current cards, keyed by original terminal.
@@ -845,11 +849,12 @@ impl Board {
             self.selection.select_id(id, &self.ids);
             return true;
         }
-        let all = tree::tree_grouped(&self.rows, &HashSet::new(), &self.mission_groups);
+        let all = tree::tree_grouped(&self.rows, &HashSet::new(), &self.project_groups, &self.order);
         let Some(target) = all.iter().position(|line| line.id() == id) else { return false };
         let folded = all[..target].iter().rev().find(|line| line.is_header()).is_some_and(|header| self.collapsed.remove(header.id()));
         if folded {
-            self.ids = tree::tree_grouped(&self.rows, &self.collapsed, &self.mission_groups).iter().map(|line| line.id().to_owned()).collect();
+            self.ids = tree::tree_grouped(&self.rows, &self.collapsed, &self.project_groups, &self.order)
+                .iter().map(|line| line.id().to_owned()).collect();
         }
         self.selection.select_id(id, &self.ids);
         true
@@ -1103,7 +1108,23 @@ impl Board {
         // Only the projects with an active session are listed (tui-remodel S5). A hosted terminal that was alive when
         // the host last answered counts, whatever its session does and although the host is not current.
         let alive: HashSet<String> = self.hosted.iter().filter(|s| s.alive).map(radar::host_row_id).collect();
-        radar.rows = tree::in_active_projects(&radar.rows, &self.mission_groups, |row| radar::keeps_project(row) || alive.contains(&row.id));
+        let active = |row: &radar::RadarRow| radar::keeps_project(row) || alive.contains(&row.id);
+        // A hosted session need not be in the chat engine's recent projects. Augment only the
+        // display snapshot, never the engine's mission list, mentions or execution paths.
+        self.project_groups.clone_from(&self.mission_groups);
+        let mut known: HashSet<_> = self.project_groups.iter()
+            .flat_map(|(path, repo)| [tree::project_key(path), tree::project_key(repo)]).collect();
+        let paths = radar.rows.iter().filter(|row| row.depth == 0 && active(row))
+            .filter_map(|row| row.project.as_deref())
+            .filter(|path| known.insert(tree::project_key(path)));
+        // Match the existing bounded Git pointer cache. Never guess from "-worktrees" or spawn Git.
+        for path in paths.take(64) {
+            if let Some(link) = crate::aether::workspace::worktree_project(std::path::Path::new(path)) {
+                self.project_groups.push((path.to_owned(), link.parent.to_string_lossy().into_owned()));
+            }
+        }
+        radar.rows = tree::in_active_projects(&radar.rows, &self.project_groups, active);
+        self.order.observe(&radar.rows, &self.project_groups);
         // The radar filter (terminal-manager S8) keeps every family where a row matches; a project header stays with the
         // sessions it keeps. The telemetry bar still counts the whole radar.
         let needle = radar::fold(self.filter.trim());
@@ -1112,13 +1133,17 @@ impl Board {
         } else {
             // What the host knows of a terminal, and the name this computer gives it.
             let titles = |row: &radar::RadarRow| -> Vec<&str> {
+                let project_name = row.project.as_deref()
+                    .and_then(|path| tree::mapped_project(path, &self.project_groups))
+                    .map(crate::assistant::base_name);
                 self.hosted.iter().filter(|s| radar::host_row_id(s) == row.id)
                     .flat_map(|s| [Some(s.title.as_str()), Some(s.program.as_str()), self.aliases.get(&s.id).map(String::as_str)].into_iter().flatten())
+                    .chain(project_name)
                     .collect()
             };
             radar::filtered(&radar.rows, |row| radar::matches(row, &needle, &titles(row)))
         };
-        let mut tree = tree::tree_grouped(&listed, &self.collapsed, &self.mission_groups);
+        let mut tree = tree::tree_grouped(&listed, &self.collapsed, &self.project_groups, &self.order);
         self.ids = tree.iter().map(|l| l.id().to_owned()).collect();
         self.selection.reconcile(&self.ids);
         // What the user is on is read: the selected line and the terminal attached in a pane (terminal-manager S8).
@@ -1180,7 +1205,7 @@ impl Board {
                 self.hosted.iter().filter(|s| s.alive).map(|s| (radar::host_row_id(s), s)).collect();
             let unfolded;
             let lines = if self.collapsed.is_empty() { &content.tree } else {
-                unfolded = tree::tree_grouped(&self.rows, &HashSet::new(), &self.mission_groups);
+                unfolded = tree::tree_grouped(&self.rows, &HashSet::new(), &self.project_groups, &self.order);
                 &unfolded
             };
             self.switchable.extend(lines.iter().filter(|line| !line.is_header())
@@ -1496,6 +1521,38 @@ mod tests_mission_groups {
         fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { Ok(()) }
         fn cancel(&self) {}
         fn mission_project_groups(&self) -> Vec<(String, String)> { self.0.lock().unwrap().clone() }
+    }
+
+    #[test]
+    fn an_external_worktree_belongs_to_its_project_without_a_mission_or_panel() {
+        let root = std::env::temp_dir().join(format!("aether-radar-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("atlas");
+        let admin = repo.join(".git/worktrees/task");
+        let checkout = root.join("independent-name");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(checkout.join("src")).unwrap();
+        std::fs::write(checkout.join(".git"), format!("gitdir: {}", admin.display())).unwrap();
+        std::fs::write(admin.join("commondir"), "../..").unwrap();
+        std::fs::write(admin.join("gitdir"), checkout.join(".git").to_string_lossy().as_bytes()).unwrap();
+        let now = 100_000;
+        let event = |id: &str, path: &std::path::Path| {
+            let mut e = AgentEvent::new(crate::model::Agent::Claude, id, now, crate::model::Kind::Prompt);
+            e.project = Some(path.to_string_lossy().into_owned());
+            e
+        };
+        let events = vec![event("main", &repo), event("task", &checkout.join("src")), event("other", &root)];
+        let mut board = Board { events: events.into(), coverage: Some(Coverage::Live), ..Board::default() };
+        board.rebuild(now);
+        assert_eq!(board.content().unwrap().tree.iter().filter(|l| l.is_project_header()).count(), 2);
+        board.set_filter(Some("atlas"), now);
+        let tree = &board.content().unwrap().tree;
+        assert_eq!(tree.len(), 3);
+        assert!(matches!(&tree[0], tree::TreeLine::Header { name, sessions: 2, .. } if name == "atlas"));
+        let task = board.rows.iter().find(|row| row.id == "task").unwrap();
+        assert_eq!(task.project.as_deref(), Some(crate::assistant::norm(&checkout.join("src").to_string_lossy()).as_str()));
+        assert!(board.mission_groups.is_empty(), "display metadata is not a mission");
+        assert!(!board.sync_missions(None, now), "an unchanged snapshot must not trigger a rebuild");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
