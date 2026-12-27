@@ -60,6 +60,8 @@ pub(super) fn miniature(name: &str) -> Option<[&'static str; 2]> {
         "agy" | "gemini" => Some(["⢀⣬⣭⣥⡀", "⠻⣼⠿⣧⠟"]),
         "claude" => Some(["⢰⡶⣶⢶⡆", "⢻⢷⠿⡾⡟"]),
         "deepseek" => Some(["⢀⣼⣶⣄⢠", "⠻⣷⠿⠛⠉"]),
+        // Leave a curl unlit inside the bloom so the petals read in one colour.
+        "gentle-shell" => Some(["⢰⣞⠭⢷⡆", "⠲⣌⣿⣡⠖"]),
         "opencode" | "opencode-go" => Some(["⣾⢛⠛⡛⣷", "⠻⡖⠒⢲⠟"]),
         _ => None,
     }
