@@ -755,10 +755,14 @@ impl TurnTools {
     }
 }
 
+// This is guidance for a fresh, isolated attempt, not a translation of the rejected item.
+// The actual capabilities and approvals are still decided by the new turn's bridge.
+const CODEX_TOOL_RECOVERY: &str = "\n[AETHER] Continue the original request. The prior attempt was discarded before any AETHER tool call. Use only the tools on the `aether` MCP server listed for this turn. Do not use built-in commands, plans, file tools or other servers. If a step is unavailable, explain what is missing. Do not claim a step ran without its result.\n";
+
 enum NativeOutcome {
     Done(Result<String, AssistantError>),
-    /// One fresh attempt before any output or call. A rejected window must be reduced too.
-    Retry { sources: response::Sources, reduced: Option<Vec<(String, String)>>, /* its images were refused: it goes on in words */ refused: bool },
+    /// One fresh attempt before any bridge call or accepted output.
+    Retry { sources: response::Sources, reason: RetryReason },
     Continue {
         tool_results: Vec<String>,
         remaining: Vec<backlog::PlanStep>,
@@ -766,6 +770,13 @@ enum NativeOutcome {
         committed: Vec<String>,
         sent_on: Option<usize>,
     },
+}
+
+enum RetryReason {
+    Reconnect,
+    SmallerWindow(Vec<(String, String)>),
+    WithoutImages,
+    CodexToolRejected,
 }
 
 impl Aether {
@@ -960,8 +971,9 @@ impl Aether {
         });
         let binding = binding.as_deref();
         // Whatever happened, the label is released before the turn answers.
+        let current_lease = binding.is_none_or(|chat| chat.lease.ticket.active());
         if let Some(chat) = binding {
-            if !chat.lease.ticket.active() { chat.session.invalidate(); }
+            if !current_lease { chat.session.invalidate(); }
             chat.lease.ticket.revoke();
         }
         bridge_stop.store(true, Ordering::SeqCst);
@@ -1092,17 +1104,35 @@ impl Aether {
         // A model nobody vouches for (`vision`) whose provider may have refused the images: the same turn once more, in words.
         let refused = !input.images.is_empty()
             && matches!(&result, Err(e) if crate::assistant::vision::may_be_about_images(input.engine, input.model.unwrap_or_default(), e));
-        let partial = (reconnect || overflow || refused) && !host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        if (reconnect || overflow || refused) && allow_retry && !stopped_by_user && !ran_out
+        let codex_rejected = current_lease && input.engine == "openai" && matches!(&result, Err(e) if e.code == "tool_use");
+        let retryable = reconnect || overflow || refused || codex_rejected;
+        let partial = retryable && !host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if retryable && allow_retry && !stopped_by_user && !ran_out && closing.is_none()
             && !cancel.load(Ordering::SeqCst) && host.calls.load(Ordering::SeqCst) == 0 && committed.is_empty()
-            && !partial && !host.idle.expired()
+            && (!partial || codex_rejected) && !host.idle.expired()
         {
-            let reduced = turn.filter(|t| overflow && t.results.is_empty()
-                && (!t.history.is_empty() || binding.is_some_and(|chat| chat.session.resume.is_some())))
-                .and_then(|t| context::recovery_history(t.history));
-            if reconnect || refused || reduced.is_some() {
+            let reason = if codex_rejected {
+                // The rejected draft was rolled back above. Replace any live preview too: it must
+                // not prefix the new attempt's deltas, enter the transcript or become a tool input.
+                if partial && input.save_transcript {
+                    self.emit(AetherEvent::Say {
+                        text: "Descarté el borrador de Codex. Reintento con las herramientas de Aether.".into(),
+                        is_final: false,
+                    });
+                }
+                Some(RetryReason::CodexToolRejected)
+            } else if refused {
+                Some(RetryReason::WithoutImages)
+            } else if reconnect {
+                Some(RetryReason::Reconnect)
+            } else {
+                turn.filter(|t| t.results.is_empty()
+                    && (!t.history.is_empty() || binding.is_some_and(|chat| chat.session.resume.is_some())))
+                    .and_then(|t| context::recovery_history(t.history)).map(RetryReason::SmallerWindow)
+            };
+            if let Some(reason) = reason {
                 if let Some(chat) = binding { chat.session.invalidate(); }
-                return NativeOutcome::Retry { sources, reduced, refused };
+                return NativeOutcome::Retry { sources, reason };
             }
         }
         let api_disconnect = matches!(input.engine, "anthropic-api" | "deepseek")
@@ -1288,6 +1318,9 @@ impl Aether {
             Err(e) if !ran_out && host.calls.load(Ordering::SeqCst) == 0 && !matches!(e.code, "cancelled" | "timeout" | "max_turns") => {
                 report_stop(TurnStopReason::from_error(&e));
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
+                if codex_rejected && !allow_retry && !input.continuing && turn.is_some() {
+                    return NativeOutcome::Done(Err(unavailable("Codex intentó usar una herramienta no admitida en el reintento. No se llamó a ninguna herramienta de Aether. Cambia de modelo con /model o de motor con /provider y vuelve a intentarlo.".into())));
+                }
                 NativeOutcome::Done(Err(unavailable(format!("El turno nativo de {} falló antes de llamar a las herramientas de AETHER: {}{}. Revisa la configuración o versión de esa CLI/API, o cambia de motor con /provider.", engine_label(input.engine), e.message.trim_end_matches('.'),
                     if e.detail.as_deref().is_some_and(|d| d.starts_with(BRIDGE_STATUS)) { format!("; {}", bridge_cause(&exe, &reach)) } else { String::new() }))))
             }
@@ -1626,9 +1659,10 @@ impl Aether {
         let mut retried = false;
         let mut reduced_history = None;
         let mut refused_images = false;
+        let mut retry_codex = false;
         let mut attempt = 0;
 
-        // At most one reconnect on the initial step and one continuation after tools.
+        // One shared retry budget on the initial step and one continuation after tools.
         // Neither failure may fall through into the envelope, which would replay the input.
         loop {
             let chain = if continuing && remaining_steps.iter().any(backlog::PlanStep::shown) {
@@ -1656,7 +1690,8 @@ impl Aether {
                 String::new()
             };
             let header = context::turn_header(native.id, &native.model, limit, IDLE_TIMEOUT, max_turns as usize, 1);
-            let recovery = if reduced_history.is_some() { context::RECOVERY } else { "" };
+            let recovery = if reduced_history.is_some() { context::RECOVERY }
+                else if retry_codex && !continuing { CODEX_TOOL_RECOVERY } else { "" };
             let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}{recovery}{header}{active}{schemas}", t.cut);
             let mut binding = if scoped || window.is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }
                 else { self.chat_binding(native.id, &native.model, t.profile) };
@@ -1726,15 +1761,19 @@ impl Aether {
                         else { format!("{}\n\n{reply}", prior_committed.join("\n\n")) }
                     }));
                 }
-                NativeOutcome::Retry { sources: carried, reduced, refused } => {
-                    if refused { (sees, refused_images) = (false, true); }
+                NativeOutcome::Retry { sources: carried, reason } => {
                     if self.stop.load(Ordering::SeqCst) {
                         self.report_turn_stop(TurnStopReason::Cancelled);
                         return Some(Ok(protocol::final_answer(&carried.finish("Me detuve.", false, false))));
                     }
                     sources = carried;
                     retried = true;
-                    reduced_history = reduced;
+                    match reason {
+                        RetryReason::Reconnect => {}
+                        RetryReason::SmallerWindow(history) => reduced_history = Some(history),
+                        RetryReason::WithoutImages => (sees, refused_images) = (false, true),
+                        RetryReason::CodexToolRejected => retry_codex = true,
+                    }
                 }
                 NativeOutcome::Continue { tool_results, remaining, sources: carried, committed, sent_on: again } => {
                     sent_on = again;
