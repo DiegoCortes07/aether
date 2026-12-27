@@ -126,14 +126,26 @@ test('the temp folder is next to the checkout, never inside it, and isolated per
   assert.equal(tempDir(wtB), path.join(path.sep, 'work', 'Aether-worktrees', '.aether-test-temp', 'branch-b'));
 });
 
-test('sccache is used when it is installed and nothing chose a wrapper, and the temp folder is set three ways', () => {
-  const env = environment({ PATH: 'x' }, '/t', () => true);
+test('outside Windows sccache is used when installed, and the temp folder is set three ways', () => {
+  const env = environment({ PATH: 'x' }, '/t', () => true, undefined, 'linux');
   assert.deepEqual([env.TEMP, env.TMP, env.TMPDIR, env.RUSTC_WRAPPER], ['/t', '/t', '/t', 'sccache']);
-  assert.equal(environment({}, '/t', () => false).RUSTC_WRAPPER, undefined, 'not installed: plain rustc');
-  assert.equal(environment({ RUSTC_WRAPPER: 'other' }, '/t', () => true).RUSTC_WRAPPER, 'other', 'a chosen wrapper is kept');
-  const held = environment({ PATH: 'x' }, '/t', () => true, '/sem/slot-0.lock');
+  assert.equal(environment({}, '/t', () => false, undefined, 'linux').RUSTC_WRAPPER, undefined, 'not installed: plain rustc');
+  assert.equal(environment({ RUSTC_WRAPPER: 'other' }, '/t', () => true, undefined, 'linux').RUSTC_WRAPPER, 'other', 'a chosen wrapper is kept');
+  const held = environment({ PATH: 'x' }, '/t', () => true, '/sem/slot-0.lock', 'linux');
   assert.equal(held.AETHER_BUILD_SEMAPHORE_HELD, '/sem/slot-0.lock');
   assert.equal(held.RUSTC_WRAPPER, 'sccache');
+});
+
+test('Windows does not implicitly enable sccache and preserves explicit wrappers and step isolation', () => {
+  const base = Object.freeze({ PATH: 'tools', TEMP: 'original' });
+  const probe = () => { throw new Error('Windows must not probe for an implicit wrapper'); };
+  assert.deepEqual(environment(base, '/t', probe, 'lease', 'win32'), {
+    ...base, TEMP: '/t', TMP: '/t', TMPDIR: '/t', AETHER_BUILD_SEMAPHORE_HELD: 'lease',
+  });
+  for (const wrapper of ['sccache', 'other', '']) {
+    assert.equal(environment({ RUSTC_WRAPPER: wrapper }, '/t', probe, undefined, 'win32').RUSTC_WRAPPER, wrapper);
+  }
+  assert.deepEqual(base, { PATH: 'tools', TEMP: 'original' });
 });
 
 test('semaphoreDir and semaphoreSlots honor environment overrides and platform defaults', () => {
