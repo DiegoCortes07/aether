@@ -335,8 +335,6 @@ fn event_loop() {
     }
 }
 
-/// What one frame of «Riel · Órbita» costs (bandeja-riel-orbita S12) with 1 and 5 busy agents: at rest, and at each
-/// animation frame while they work (`Board::set_phase`, which moves the moons of the orbit and nothing else).
 /// What one piece of a streamed answer costs (chat-design-proposals, proposal 3): the piece applied and the conversation
 /// laid out again, for an answer that is already `kb` long.
 #[test]
@@ -361,6 +359,7 @@ fn while_len(log: &mut chat::Log, text: &str, len: usize) {
     }
 }
 
+/// Cost of redrawing the rail with busy agents, both at rest and when the chat advances the frame.
 #[test]
 #[ignore = "measurement: prints timings, asserts nothing about them"]
 fn rail_frame() {
@@ -369,7 +368,7 @@ fn rail_frame() {
         let now = crate::collector::now_ms();
         let mut board = Board::default();
         board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(fleet(agents, STORE_CAP, now)) }), now);
-        assert!(board.moving(), "the agents work");
+        assert!(board.rows.iter().any(|row| row.state == "working"), "the agents work");
         let (_tx, rx) = channel::<AetherEvent>();
         let panel = Panel::new(Arc::new(Quiet), rx).seeded(&conversation(100));
         let hud = hud_model("observador conectado", &[], None, now);

@@ -367,12 +367,9 @@ struct Content {
     /// A board built this content: an empty radar then means that no session is active (tui-remodel S5), not that
     /// nothing was read.
     observed: bool,
-    /// Something of the radar moves with the animations' frames (`motion.rs`): the dot of a working session's row, or,
-    /// with «Riel · Órbita», the moon of a session at work (running a tool included).
-    moving: bool,
-    /// How far round the moon of each session is (`universe::orbit::Travel`), as the board keeps it.
+    /// Stable orbital positions, shared by the drawing and its click targets.
     travel: universe::orbit::Travel,
-    /// The animation frame the radar draws (`Board::set_phase`); `None` draws every glyph still.
+    /// The current chat frame for live progress and ambient scenery, independent of agent positions.
     phase: Option<u64>,
 }
 
@@ -435,6 +432,10 @@ struct Board {
     events: Arc<Vec<AgentEvent>>,
     /// Bounded, trusted display associations from this chat engine's remembered missions.
     mission_groups: Vec<(String, String)>,
+    /// Mission aliases plus verified local links for this radar snapshot only.
+    project_groups: Vec<(String, String)>,
+    /// The last unfiltered order, so activity does not move projects or families.
+    order: tree::order::Order,
     mission_briefs: Vec<crate::persistence::MissionBrief>,
     mission_comparisons: Vec<crate::persistence::missions::MissionComparison>,
     /// Display-only checkpoints and current cards, keyed by original terminal.
@@ -498,8 +499,7 @@ struct Board {
     motion: motion::Clock,
     /// The animation frame on screen, carried into every content the board builds.
     phase: Option<u64>,
-    /// How far round the moon of each session of the rail is (`universe::orbit::Travel`): noted at every rebuild, so a
-    /// moon goes on from where it was whatever its session did in between.
+    /// Keep each visible session in its assigned place across radar updates.
     travel: universe::orbit::Travel,
 }
 
@@ -655,12 +655,7 @@ impl Board {
         self.content.as_ref()
     }
 
-    /// Whether the radar shows something that moves: a working session's turning dot, or its moon in «Riel · Órbita».
-    fn moving(&self) -> bool {
-        self.content.as_ref().is_some_and(|content| content.moving)
-    }
-
-    /// Puts the radar's animation at `phase`, without building anything again. True when that is a new phase.
+    /// Updates the frame shared by the chat and scenery without rebuilding the radar.
     fn set_phase(&mut self, phase: Option<u64>) -> bool {
         if std::mem::replace(&mut self.phase, phase) == phase {
             return false;
@@ -845,11 +840,12 @@ impl Board {
             self.selection.select_id(id, &self.ids);
             return true;
         }
-        let all = tree::tree_grouped(&self.rows, &HashSet::new(), &self.mission_groups);
+        let all = tree::tree_grouped(&self.rows, &HashSet::new(), &self.project_groups, &self.order);
         let Some(target) = all.iter().position(|line| line.id() == id) else { return false };
         let folded = all[..target].iter().rev().find(|line| line.is_header()).is_some_and(|header| self.collapsed.remove(header.id()));
         if folded {
-            self.ids = tree::tree_grouped(&self.rows, &self.collapsed, &self.mission_groups).iter().map(|line| line.id().to_owned()).collect();
+            self.ids = tree::tree_grouped(&self.rows, &self.collapsed, &self.project_groups, &self.order)
+                .iter().map(|line| line.id().to_owned()).collect();
         }
         self.selection.select_id(id, &self.ids);
         true
@@ -1103,7 +1099,23 @@ impl Board {
         // Only the projects with an active session are listed (tui-remodel S5). A hosted terminal that was alive when
         // the host last answered counts, whatever its session does and although the host is not current.
         let alive: HashSet<String> = self.hosted.iter().filter(|s| s.alive).map(radar::host_row_id).collect();
-        radar.rows = tree::in_active_projects(&radar.rows, &self.mission_groups, |row| radar::keeps_project(row) || alive.contains(&row.id));
+        let active = |row: &radar::RadarRow| radar::keeps_project(row) || alive.contains(&row.id);
+        // A hosted session need not be in the chat engine's recent projects. Augment only the
+        // display snapshot, never the engine's mission list, mentions or execution paths.
+        self.project_groups.clone_from(&self.mission_groups);
+        let mut known: HashSet<_> = self.project_groups.iter()
+            .flat_map(|(path, repo)| [tree::project_key(path), tree::project_key(repo)]).collect();
+        let paths = radar.rows.iter().filter(|row| row.depth == 0 && active(row))
+            .filter_map(|row| row.project.as_deref())
+            .filter(|path| known.insert(tree::project_key(path)));
+        // Match the existing bounded Git pointer cache. Never guess from "-worktrees" or spawn Git.
+        for path in paths.take(64) {
+            if let Some(link) = crate::aether::workspace::worktree_project(std::path::Path::new(path)) {
+                self.project_groups.push((path.to_owned(), link.parent.to_string_lossy().into_owned()));
+            }
+        }
+        radar.rows = tree::in_active_projects(&radar.rows, &self.project_groups, active);
+        self.order.observe(&radar.rows, &self.project_groups);
         // The radar filter (terminal-manager S8) keeps every family where a row matches; a project header stays with the
         // sessions it keeps. The telemetry bar still counts the whole radar.
         let needle = radar::fold(self.filter.trim());
@@ -1112,13 +1124,17 @@ impl Board {
         } else {
             // What the host knows of a terminal, and the name this computer gives it.
             let titles = |row: &radar::RadarRow| -> Vec<&str> {
+                let project_name = row.project.as_deref()
+                    .and_then(|path| tree::mapped_project(path, &self.project_groups))
+                    .map(crate::assistant::base_name);
                 self.hosted.iter().filter(|s| radar::host_row_id(s) == row.id)
                     .flat_map(|s| [Some(s.title.as_str()), Some(s.program.as_str()), self.aliases.get(&s.id).map(String::as_str)].into_iter().flatten())
+                    .chain(project_name)
                     .collect()
             };
             radar::filtered(&radar.rows, |row| radar::matches(row, &needle, &titles(row)))
         };
-        let mut tree = tree::tree_grouped(&listed, &self.collapsed, &self.mission_groups);
+        let mut tree = tree::tree_grouped(&listed, &self.collapsed, &self.project_groups, &self.order);
         self.ids = tree.iter().map(|l| l.id().to_owned()).collect();
         self.selection.reconcile(&self.ids);
         // What the user is on is read: the selected line and the terminal attached in a pane (terminal-manager S8).
@@ -1161,16 +1177,12 @@ impl Board {
         } else { radar.header() };
         let filter = (!needle.is_empty()).then(|| FilterView { query: self.filter.clone(), shown: listed.iter().filter(|r| r.depth == 0).count(), total: stats.sessions });
         let radar_text = self.radar_text(&tree);
-        // The moons of «Riel · Órbita»: who goes round is noted at the clock's frame now (the one on screen may be an
-        // old one after a rest), and a session at work, running a tool included, keeps the frames coming there.
-        let travellers = roster::travellers(&tree);
-        self.travel.note(travellers.iter().map(|(id, going)| (id.as_str(), *going)), self.motion.phase());
-        let moving = roster::moving(&tree) || (interface::rail() && travellers.iter().any(|(_, going)| *going));
+        self.travel.note(roster::orbit_families(&tree).map(|(row, _)| row.id.as_str()));
         let selected_host = self.selected_terminal().filter(|_| self.host_current).map(|terminal| terminal.id.clone());
         let stages = if self.host_current {
             self.stages.project(&self.hosted, &self.mission_briefs, &self.events, &self.session_rows, self.stage_updates.as_ref().map(|q| (q, now)))
         } else { Vec::new() };
-        let content = Content { selected_host, header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, stages, filter, observed: true, moving, travel: self.travel.clone(), phase: self.phase };
+        let content = Content { selected_host, header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, stages, filter, observed: true, travel: self.travel.clone(), phase: self.phase };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.rows = listed;
@@ -1180,7 +1192,7 @@ impl Board {
                 self.hosted.iter().filter(|s| s.alive).map(|s| (radar::host_row_id(s), s)).collect();
             let unfolded;
             let lines = if self.collapsed.is_empty() { &content.tree } else {
-                unfolded = tree::tree_grouped(&self.rows, &HashSet::new(), &self.mission_groups);
+                unfolded = tree::tree_grouped(&self.rows, &HashSet::new(), &self.project_groups, &self.order);
                 &unfolded
             };
             self.switchable.extend(lines.iter().filter(|line| !line.is_header())
@@ -1496,6 +1508,47 @@ mod tests_mission_groups {
         fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { Ok(()) }
         fn cancel(&self) {}
         fn mission_project_groups(&self) -> Vec<(String, String)> { self.0.lock().unwrap().clone() }
+    }
+
+    #[test]
+    fn an_external_worktree_belongs_to_its_project_without_a_mission_or_panel() {
+        let temp = std::env::temp_dir();
+        // On macOS the temporary directory may itself be a symlink. Use the same real parent as Git.
+        #[cfg(unix)]
+        let temp = temp.canonicalize().unwrap();
+        let root = temp.join(format!("aether-radar-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("atlas");
+        let admin = repo.join(".git/worktrees/task");
+        let checkout = root.join("independent-name");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(checkout.join("src")).unwrap();
+        std::fs::write(checkout.join(".git"), format!("gitdir: {}", admin.display())).unwrap();
+        std::fs::write(admin.join("commondir"), "../..").unwrap();
+        std::fs::write(admin.join("gitdir"), checkout.join(".git").to_string_lossy().as_bytes()).unwrap();
+        let now = 100_000;
+        let event = |id: &str, path: &std::path::Path| {
+            let mut e = AgentEvent::new(crate::model::Agent::Claude, id, now, crate::model::Kind::Prompt);
+            e.project = Some(path.to_string_lossy().into_owned());
+            e
+        };
+        let events = vec![event("main", &repo), event("task", &checkout.join("src")), event("other", &root)];
+        let mut board = Board { events: events.into(), coverage: Some(Coverage::Live), ..Board::default() };
+        board.rebuild(now);
+        assert_eq!(board.content().unwrap().tree.iter().filter(|l| l.is_project_header()).count(), 2);
+        board.set_filter(Some("atlas"), now);
+        let tree = &board.content().unwrap().tree;
+        assert_eq!(tree.len(), 3);
+        assert!(matches!(&tree[0], tree::TreeLine::Header { name, sessions: 2, .. } if name == "atlas"));
+        let task = board.rows.iter().find(|row| row.id == "task").unwrap();
+        assert_eq!(task.project.as_deref(), Some(crate::assistant::norm(&checkout.join("src").to_string_lossy()).as_str()));
+        let line = tree.iter().position(|line| line.id() == "task").unwrap();
+        board.act(&Action::Pick { line, fold: false }, now);
+        assert_eq!(board.selected_session(), Some("task"));
+        let caption = orbit_caption(board.content().unwrap(), None, 28);
+        assert_eq!(caption[0].spans[0].content.as_ref(), "atlas", "use the project, not the checkout subfolder");
+        assert!(board.mission_groups.is_empty(), "display metadata is not a mission");
+        assert!(!board.sync_missions(None, now), "an unchanged snapshot must not trigger a rebuild");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2549,7 +2602,7 @@ where
                 let until_idle = tick.saturating_sub(idle_at.elapsed());
                 // Only while something that moves is on screen does the next frame bound the wait; at rest the loop
                 // wakes as it always did.
-                let moving = board.moving() || panel.as_ref().is_some_and(Panel::moving);
+                let moving = panel.as_ref().is_some_and(Panel::moving);
                 let until_frame = if moving { board.motion.until_next() } else { None };
                 let until_update = if panel.as_ref().is_some_and(Panel::busy) {
                     until_frame.map(|wait| wait.min(TURN_POLL))
@@ -4307,7 +4360,7 @@ fn render_agents(frame: &mut Frame, p: &layout::Panels, state: &State, content: 
     let mut top = list.y + u16::try_from(used).unwrap_or(u16::MAX).saturating_add(1);
     if let Some(progress) = panel.and_then(|panel| panel.live_test.progress()) {
         if top < list.y + list.height {
-            frame.render_widget(Paragraph::new(live_row(progress, usize::from(list.width), content.phase.filter(|_| content.moving))), Rect::new(list.x, top, list.width, 1));
+            frame.render_widget(Paragraph::new(live_row(progress, usize::from(list.width), content.phase)), Rect::new(list.x, top, list.width, 1));
             top += 2;
         }
     }
@@ -4435,8 +4488,7 @@ fn orbit_box(area: Rect) -> Rect {
 /// (`orbit_box`), the row of its ornaments under it (`/planet`; blank by default), what the selection says
 /// (`orbit_caption`) and the quotas as thin bars (`Quota::rail_lines`). On a screen without that column (`area` one
 /// row high, over the chat, S14) the quotas are one line of numbers instead. The moons of the orbit (S12) are the
-/// rail's sessions: one goes round, at the animations' frames, only while its agent works, and is still wherever that
-/// left it otherwise (`Content::travel`).
+/// rail's sessions. Each has a fixed click target; only its state marker and colour change as it works.
 fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content, panel: Option<&Panel>) {
     let live = panel.and_then(|p| p.live_test.progress());
     if area.is_empty() {
@@ -4448,10 +4500,10 @@ fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content,
     }
     let moons = roster::moons(&content.tree, content.selected, &content.travel);
     let steps = live.map(|progress| (progress.done, progress.total));
-    let orbit = universe::orbit::lines(universe::ornaments(), &moons, content.phase, steps);
+    let orbit = universe::orbit::lines(universe::ornaments(), &moons, steps);
     let home = orbit_box(area);
     frame.render_widget(Paragraph::new(orbit), home);
-    for (rect, row) in orbit_positions(area, &content.tree, &moons, content.phase) {
+    for (rect, row) in orbit_positions(area, &content.tree, &moons) {
         let (symbol, color) = roster::rail_state(row);
         frame.render_widget(Paragraph::new(symbol).style(Style::new().fg(color).add_modifier(Modifier::BOLD)), rect);
     }
@@ -4492,7 +4544,7 @@ fn orbit_caption(content: &Content, panel: Option<&Panel>, width: usize) -> Vec<
     let quiet = Style::new().fg(theme::MUTED);
     let mut lines = Vec::new();
     if let Some(project) = selected_project(content) {
-        let name = commands::clip(&project, width);
+        let name = commands::clip(project, width);
         let mission = panel.and_then(|p| p.mission_for_host(content.selected_host.as_deref()?));
         let mut spans = Vec::new();
         if let Some(branch) = mission.and_then(|m| m.branch.as_deref()) {
@@ -4529,12 +4581,18 @@ fn orbit_caption(content: &Content, panel: Option<&Panel>, width: usize) -> Vec<
     lines
 }
 
-fn selected_project(content: &Content) -> Option<String> {
-    match content.selected.and_then(|at| content.tree.get(at))? {
-        tree::TreeLine::Header { name, .. } => Some(name.clone()),
-        tree::TreeLine::Section { .. } => None,
-        tree::TreeLine::Session { row, .. } => row.project.as_deref().map(crate::assistant::base_name).map(str::to_owned),
-    }
+/// The enclosing header also names the project of a worktree or a child with a different cwd.
+fn selected_project(content: &Content) -> Option<&str> {
+    let at = content.selected?;
+    let fallback = match content.tree.get(at)? {
+        tree::TreeLine::Header { name, .. } => return Some(name),
+        tree::TreeLine::Section { .. } => return None,
+        tree::TreeLine::Session { row, .. } => row.project.as_deref().map(crate::assistant::base_name),
+    };
+    content.tree[..at].iter().rev().find_map(|line| match line {
+        tree::TreeLine::Header { name, .. } => Some(name.as_str()),
+        _ => None,
+    }).or(fallback)
 }
 
 /// Where the screen shows an agent outside its list, with the id of its row: the moons of the orbit, or what stands for
@@ -4542,13 +4600,13 @@ fn selected_project(content: &Content) -> Option<String> {
 fn agents_drawn(area: Rect, p: &layout::Panels, content: &Content) -> Vec<(Rect, String)> {
     if layout::is_rail(p) && designs::drawn(area).is_some() { return designs::agents_at(area, p, content); }
     if p.quota.height <= 1 { return Vec::new(); }
-    orbit_hit_map(p.quota, &content.tree, content.selected, &content.travel, content.phase)
+    orbit_hit_map(p.quota, &content.tree, content.selected, &content.travel)
 }
 
 /// Only mouse input needs owned IDs. Drawing reuses the moons it just painted and the rows they came from.
-pub(super) fn orbit_hit_map(area: Rect, tree: &[tree::TreeLine], selected: Option<usize>, travel: &universe::orbit::Travel, frame: Option<u64>) -> Vec<(Rect, String)> {
+pub(super) fn orbit_hit_map(area: Rect, tree: &[tree::TreeLine], selected: Option<usize>, travel: &universe::orbit::Travel) -> Vec<(Rect, String)> {
     let moons = roster::moons(tree, selected, travel);
-    orbit_positions(area, tree, &moons, frame).map(|(hit, row)| (hit, row.id.clone())).collect()
+    orbit_positions(area, tree, &moons).map(|(hit, row)| (hit, row.id.clone())).collect()
 }
 
 /// The same visible cell for a satellite's state mark and its click target, in `roster::moons` order.
@@ -4556,11 +4614,10 @@ fn orbit_positions<'a>(
     area: Rect,
     tree: &'a [tree::TreeLine],
     moons: &'a [universe::orbit::Moon],
-    frame: Option<u64>,
 ) -> impl Iterator<Item = (Rect, &'a radar::RadarRow)> {
     let home = orbit_box(area);
     roster::orbit_families(tree).zip(moons).filter_map(move |((row, _), moon)| {
-        let (x, y) = moon.leg.position(frame);
+        let (x, y) = moon.leg.position();
         let hit = Rect::new(home.x.saturating_add(u16::try_from(x).ok()?), home.y.saturating_add(u16::try_from(y / 2).ok()?), 1, 1);
         (hit.x < home.right() && hit.y < area.bottom().min(home.y.saturating_add(universe::orbit::ROWS))).then_some((hit, row))
     })
@@ -4583,12 +4640,12 @@ fn orbit_session(state: &'static str) -> tree::TreeLine {
 fn orbit_hit_map_uses_each_observed_root_sessions_satellite_position() {
     let tree = vec![orbit_session("working")];
     let travel = universe::orbit::Travel::default();
-    let (x, y) = travel.leg("session-1").position(None);
+    let (x, y) = travel.leg("session-1").position();
     // In a column as wide as the orbit the box starts at the column's first cell; in a wider one it is centred, and
     // the moon is hit where it is drawn.
     for (width, left) in [(universe::orbit::COLS, 0), (44, 8)] {
         let area = Rect::new(40, 5, width, universe::orbit::ROWS);
-        let hits = orbit_hit_map(area, &tree, Some(0), &travel, None);
+        let hits = orbit_hit_map(area, &tree, Some(0), &travel);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].1, "session-1");
         assert_eq!(hits[0].0, Rect::new(area.x + left + x as u16, area.y + (y / 2) as u16, 1, 1), "{width} columns");
@@ -5322,12 +5379,6 @@ fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::H
             buf.set_line(inner.x - 1, top + row as u16, &Line::styled("▎", Style::new().fg(theme::CYAN)), 1);
         }
         buf.set_line(inner.x + x, top + row as u16, &Line::from(mark.spans), inner.width - x);
-        // A working session's dot turns with the animations' frame (`motion.rs`): one cell, its style kept.
-        if let (true, Some(phase)) = (mark.turning, content.phase) {
-            if let Some(cell) = (x + 2 < inner.width).then(|| buf.cell_mut((inner.x + x + 2, top + row as u16))).flatten() {
-                cell.set_symbol(motion::spinner(phase));
-            }
-        }
     }
     used
 }

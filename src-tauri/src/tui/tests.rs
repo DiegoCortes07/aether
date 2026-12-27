@@ -1155,6 +1155,23 @@ mod board_tests {
     }
 
     #[test]
+    fn work_updates_do_not_reshuffle_the_rail_or_its_selection() {
+        interface::set(interface::Interface::Rail);
+        let mut board = two_projects();
+        let before = board.ids.clone();
+        let selected = board.selected_session().unwrap().to_owned();
+        let mut events = two_sessions();
+        let mut update = ev("beta", Kind::Prompt, NOW - 1);
+        update.project = Some("C:\\work\\two".into());
+        events.push(update);
+        board.sync(Some(feed(events, 4, Coverage::Live)), NOW);
+        interface::set(interface::Interface::Classic);
+        assert_eq!(board.ids, before);
+        assert_eq!(board.selected_session(), Some(selected.as_str()));
+        assert_eq!(board.rows.iter().find(|r| r.id == "beta").unwrap().age_ms, 1);
+    }
+
+    #[test]
     fn the_selection_survives_a_refresh_and_a_collapse_by_id() {
         let mut board = two_projects();
         board.act(&Action::Move(keys::Dir::Down), NOW);
@@ -7663,11 +7680,11 @@ fn orbit_marks_and_clicks_agree_when_children_and_finished_sessions_are_skipped(
         phase: Some(7),
         ..Content::default()
     };
-    content.travel.note([("busy", true), ("waiting", false)], Some(0));
+    content.travel.note(["busy", "waiting"]);
     let area = Rect::new(0, 0, 44, 50);
     let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
     terminal.draw(|frame| render_right(frame, area, &Quota::empty(), &content, None)).unwrap();
-    let hits = orbit_hit_map(area, &content.tree, content.selected, &content.travel, content.phase);
+    let hits = orbit_hit_map(area, &content.tree, content.selected, &content.travel);
     assert_eq!(hits.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>(), ["busy", "waiting"]);
     for ((rect, _), expected) in hits.iter().zip(["●", "◆"]) {
         assert_eq!(terminal.backend().buffer()[(rect.x, rect.y)].symbol(), expected);
@@ -7919,32 +7936,27 @@ fn with_the_rail_enter_opens_the_hosted_terminal_full_screen_under_one_row_of_ta
     assert!(host.ops().iter().any(|op| op == "resize"), "{:?}", host.ops());
 }
 
-/// bandeja-riel-orbita S12: «La pantalla en reposo no se despierta nunca; la órbita solo se mueve mientras algún agente
-/// trabaja». The right column drawn at two animation frames: with a session at work its moon has moved; with every
-/// session resting the two frames are the same, and the loop is not woken (`Content::moving` is what wakes it).
 #[test]
-fn the_orbit_moves_with_the_animations_frames_only_while_some_agent_works() {
-    let row = |state: &'static str| radar::RadarRow {
-        id: "s".into(), depth: 0, agent: "claude".into(), source: None, project: Some("p".into()), model: None, state, word: radar::state_word(state),
-        age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None,
+fn the_rail_keeps_moons_and_click_targets_still_across_chat_frames_and_agent_states() {
+    let right = |state, phase| {
+        let mut content = Content { tree: vec![orbit_session(state)], phase: Some(phase), ..Content::default() };
+        content.travel.note(["session-1"]);
+        let area = Rect::new(0, 0, 28, 14);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|f| render_right(f, area, &Quota::empty(), &content, None)).unwrap();
+        let hits = orbit_hit_map(area, &content.tree, content.selected, &content.travel);
+        (terminal.backend().buffer().clone(), hits)
     };
-    let right = |state: &'static str, phase: u64| {
-        let tree = tree::tree(&[row(state)], &std::collections::HashSet::new());
-        let moving = roster::moving(&tree);
-        // The board notes who goes round when it reads the sessions: here, at the first frame.
-        let mut travel = universe::orbit::Travel::default();
-        travel.note(roster::travellers(&tree).iter().map(|(id, going)| (id.as_str(), *going)), Some(0));
-        let content = Content { tree, moving, travel, phase: Some(phase), ..Content::default() };
-        let mut terminal = Terminal::new(TestBackend::new(28, 14)).unwrap();
-        terminal.draw(|f| render_right(f, f.area(), &Quota::empty(), &content, None)).unwrap();
-        (moving, terminal.backend().buffer().clone())
-    };
-    let (moving, at_rest) = right("idle", 0);
-    assert!(!moving, "nothing works: the loop does not wake for frames");
-    assert_eq!(right("idle", 400).1, at_rest, "a resting moon does not move when nothing works");
-    let (moving, before) = right("working", 0);
-    assert!(moving);
-    assert_ne!(right("working", 400).1, before, "a working moon goes round");
+    let (working, target) = right("working", 0);
+    assert_eq!(target.len(), 1);
+    for state in ["working", "running-tool", "idle", "waiting-answer", "error"] {
+        let (before, hits) = right(state, 0);
+        assert_eq!(hits, target, "{state} must not relocate the agent");
+        assert_eq!(right(state, 400).0, before, "chat frames must not animate {state}");
+        if matches!(state, "idle" | "waiting-answer" | "error") {
+            assert_ne!(before, working, "{state} must stay visually distinct from work");
+        }
+    }
 }
 
 /// bandeja-riel-orbita S13: «Las pruebas en vivo aparecen como fila del riel; el arco cian muestra los pasos hechos».

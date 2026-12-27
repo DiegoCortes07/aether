@@ -35,7 +35,7 @@ Con menos espacio, la pantalla se dibuja con Riel y, por debajo de 100 columnas,
 - **Cuotas en Órbita.** Bajo el planeta se ve el plan, si se conoce, y una fila por ventana informada: por ejemplo, `5h` y `Sem` (semana). Cada barra indica cuánto queda y muestra el reinicio cuando se conoce. Por debajo del 25 % pasa a ámbar y por debajo del 10 %, a rojo. Si faltan filas, `/usage` abre el informe completo.
 - **Cuotas en Horizonte y Colonia.** Cada proveedor muestra la ventana con menos saldo. El color también avisa si el consumo va demasiado rápido. Una lectura ausente nunca se representa como una cuota agotada.
 - **La luz de Horizonte.** Más fuerte mientras Aether trabaja; el sol avanza con los pasos terminados del plan en curso. Si Aether espera tu respuesta, baja.
-- **Movimiento.** Las escenas solo se mueven mientras hay algo trabajando; con todo en reposo, la pantalla queda quieta.
+- **Agentes en actividad.** Las lunas de Riel y Órbita, las luces de Horizonte y las mascotas de Colonia se mantienen en su sitio mientras trabajan. Consulta el indicador de estado de cada agente en la lista.
 
 ## Teclas y ratón
 

@@ -84,9 +84,6 @@ pub(super) struct Mark {
     pub(super) spans: Vec<Span<'static>>,
     /// The tree line a click on this row picks.
     pub(super) line: Option<usize>,
-    /// The row of a working session: the state glyph two cells in (after the gutter) turns with the animations'
-    /// clock (`motion.rs`, `turns`).
-    pub(super) turning: bool,
 }
 
 impl Mark {
@@ -567,47 +564,40 @@ fn cut_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
     out
 }
 
-/// One project, before it is placed: its rows, the tree line each one carries, whether its dot turns, and the rows
-/// the selection takes.
+/// A project's rows, their tree lines and the range covered by the selection.
 struct Block {
-    rows: Vec<(Vec<Span<'static>>, usize, bool)>,
+    rows: Vec<(Vec<Span<'static>>, usize)>,
     selected: Option<Range<usize>>,
 }
 
 fn block(group: &Project, columns: Columns, width: usize, selected: Option<usize>) -> Block {
     let mut out = Block { rows: Vec::new(), selected: None };
-    let push = |spans: Vec<Span<'static>>, line: usize, turning: bool, out: &mut Block| {
+    let push = |spans: Vec<Span<'static>>, line: usize, out: &mut Block| {
         if selected == Some(line) {
             out.selected = Some(out.rows.len()..out.rows.len() + 1);
         }
-        out.rows.push((spans, line, turning));
+        out.rows.push((spans, line));
     };
     if let Some((at, line)) = group.header {
         if let Some((name, collapsed, sessions)) = heading(line) {
         let picked = selected == Some(at);
-        push(banded(project(name, collapsed.then_some(sessions), group.inside, picked), picked), at, false, &mut out);
+        push(banded(project(name, collapsed.then_some(sessions), group.inside, picked), picked), at, &mut out);
         }
     }
     for family in &group.families {
-        push(session_row(family, columns, width, selected == Some(family.at)), family.at, turns(family.row), &mut out);
+        push(session_row(family, columns, width, selected == Some(family.at)), family.at, &mut out);
         if family.open {
             for (at, kid, last) in &family.kids {
-                push(kid_row(kid, *last, columns, width, selected == Some(*at)), *at, false, &mut out);
+                push(kid_row(kid, *last, columns, width, selected == Some(*at)), *at, &mut out);
             }
         }
     }
     out
 }
 
-/// Whether a session row's state glyph turns (`Mark::turning`): only while the session works. A tool open, a wait, an
-/// error and a rest keep their glyph still, and a sub-agent's row has no state glyph.
-fn turns(row: &RadarRow) -> bool {
-    row.state == "working"
-}
-
-/// The family heads and their line ranges, without building labels, columns or child lists for animation.
+/// The family heads and their line ranges.
 /// As in `projects`, a header or section breaks the family: even an orphan just after it starts a new one.
-fn animation_families(tree: &[TreeLine]) -> impl Iterator<Item = (&RadarRow, Range<usize>)> {
+fn session_families(tree: &[TreeLine]) -> impl Iterator<Item = (&RadarRow, Range<usize>)> {
     let same_family = |prev: &TreeLine, next: &TreeLine| {
         !prev.is_header() && session(next).is_some_and(|(row, _)| row.depth > 0)
     };
@@ -622,7 +612,7 @@ fn animation_families(tree: &[TreeLine]) -> impl Iterator<Item = (&RadarRow, Ran
 
 /// Drawing and hit testing must see the same sessions in the same order.
 pub(super) fn orbit_families(tree: &[TreeLine]) -> impl Iterator<Item = (&RadarRow, Range<usize>)> {
-    animation_families(tree).filter(|(row, _)| !row.done)
+    session_families(tree).filter(|(row, _)| !row.done)
 }
 
 /// The moons of the orbit (bandeja-riel-orbita S12): one per root session of `tree` the rail lists, in its order, with
@@ -639,7 +629,7 @@ pub(super) fn moons(tree: &[TreeLine], selected: Option<usize>, travel: &Travel)
         .collect()
 }
 
-/// What the moon of a root session says its agent does. Running a tool is working: the moon goes on round.
+/// Running a tool is work, so it keeps the same bright marker as a working session.
 fn doing(row: &RadarRow) -> Doing {
     match row.state {
         "error" => Doing::Failed,
@@ -647,17 +637,6 @@ fn doing(row: &RadarRow) -> Doing {
         "working" | "running-tool" => Doing::Working,
         _ => Doing::Idle,
     }
-}
-
-/// The sessions that have a moon (`moons`), in the rail's order: the id of each and whether its moon goes round. What
-/// the board notes in its `Travel` at every reading, and what keeps the loop waking for the orbit's frames.
-pub(super) fn travellers(tree: &[TreeLine]) -> Vec<(String, bool)> {
-    orbit_families(tree).map(|(row, _)| (row.id.clone(), doing(row) == Doing::Working)).collect()
-}
-
-/// Whether the list of `tree` has a row whose glyph turns: what keeps the loop waking for the animations' frames.
-pub(super) fn moving(tree: &[TreeLine]) -> bool {
-    animation_families(tree).any(|(row, _)| turns(row))
 }
 
 /// The narrowest inner width that shows every column of `tree` whole, nothing cut and nothing stretched.
@@ -698,8 +677,8 @@ pub(super) fn roster(tree: &[TreeLine], selected: Option<usize>, width: usize) -
         }
         let x = MARGIN + list * (list_width + GAP_X);
         let rows = block.rows.len();
-        for (row, (spans, line, turning)) in block.rows.into_iter().enumerate() {
-            out.marks.push(Mark { x, y: y + row, spans, line: Some(line), turning });
+        for (row, (spans, line)) in block.rows.into_iter().enumerate() {
+            out.marks.push(Mark { x, y: y + row, spans, line: Some(line) });
         }
         out.height = out.height.max(y + rows);
         y += rows + GAP_Y;
@@ -907,7 +886,7 @@ pub(super) fn brief(tree: &[TreeLine], selected: Option<usize>, stages: &[(Strin
             out.selected = Some(start..y + 1);
         }
         out.height = out.height.max(y + 1);
-        out.marks.push(Mark { x, y, spans, line, turning: false });
+        out.marks.push(Mark { x, y, spans, line });
     };
     for group in projects(tree, selected) {
         if let Some((at, (name, collapsed, sessions))) = group.header.and_then(|(at, line)| Some((at, heading(line)?))) {
@@ -1058,7 +1037,7 @@ pub(super) fn rail(tree: &[TreeLine], selected: Option<usize>, width: usize) -> 
     let mut out = Roster::default();
     let mut y = 0;
     for group in projects(tree, selected) {
-        let mut rows: Vec<(Vec<Span<'static>>, usize, bool)> = Vec::new();
+        let mut rows: Vec<(Vec<Span<'static>>, usize)> = Vec::new();
         if let Some((at, line)) = group.header {
             if let Some((name, collapsed, sessions)) = heading(line) {
             let picked = selected == Some(at);
@@ -1076,7 +1055,7 @@ pub(super) fn rail(tree: &[TreeLine], selected: Option<usize>, width: usize) -> 
                 spans.extend(hairline(line));
                 spans.push(blank(END));
             }
-            rows.push((pane(spans, picked, width), at, false));
+            rows.push((pane(spans, picked, width), at));
             }
         }
         for family in &group.families {
@@ -1094,22 +1073,22 @@ pub(super) fn rail(tree: &[TreeLine], selected: Option<usize>, width: usize) -> 
             top.extend(marks);
             if dots_room > 0 { top.push(Span::raw(" ")); }
             top.extend(dots.into_iter().take(dots_room));
-            rows.push((pane(top, picked, width), family.at, turns(row)));
-            rows.extend(title.map(|title| (title, family.at, false)));
-            rows.push((status, family.at, false));
+            rows.push((pane(top, picked, width), family.at));
+            rows.extend(title.map(|title| (title, family.at)));
+            rows.push((status, family.at));
             if family.open {
                 for (at, kid, last) in &family.kids {
-                    rows.push((rail_kid(kid, *last, selected == Some(*at), width), *at, false));
+                    rows.push((rail_kid(kid, *last, selected == Some(*at), width), *at));
                 }
             }
         }
-        for (row, (spans, line, turning)) in rows.into_iter().enumerate() {
+        for (row, (spans, line)) in rows.into_iter().enumerate() {
             // A card is as many rows as it has something to say: every one of them is the selected line.
             if selected == Some(line) {
                 let start = out.selected.as_ref().map_or(y + row, |rows| rows.start);
                 out.selected = Some(start..y + row + 1);
             }
-            out.marks.push(Mark { x: 0, y: y + row, spans, line: Some(line), turning });
+            out.marks.push(Mark { x: 0, y: y + row, spans, line: Some(line) });
         }
         let taken = out.marks.iter().filter(|mark| mark.y >= y).count();
         out.height = y + taken;

@@ -55,7 +55,7 @@ fn known_mission_worktree_shares_source_header_without_rewriting_sessions() {
         child_of(claude("kid", Some("elsewhere"), Kind::Prompt, 3_000), "mission"),
     ]);
     let mapping = vec![(worktree.to_owned(), PROJECT.to_owned())];
-    let lines = tree_grouped(&rows, &HashSet::new(), &mapping);
+    let lines = tree_grouped(&rows, &HashSet::new(), &mapping, &order::Order::default());
     let headers: Vec<_> = lines.iter().filter(|l| l.is_header()).collect();
     assert_eq!(headers.len(), 1, "source and known worktree must not have duplicate headers");
     assert_eq!(headers[0].id(), header_id(Some(&crate::assistant::norm(PROJECT))));
@@ -64,7 +64,7 @@ fn known_mission_worktree_shares_source_header_without_rewriting_sessions() {
         TreeLine::Session { row, .. } => Some(row.clone()), _ => None,
     }).collect();
     assert_eq!(sessions, rows, "identity, actual project/cwd, state and subagent depth survive grouping");
-    let folded = tree_grouped(&rows, &HashSet::from([header_id(Some(&crate::assistant::norm(PROJECT)))]), &mapping);
+    let folded = tree_grouped(&rows, &HashSet::from([header_id(Some(&crate::assistant::norm(PROJECT)))]), &mapping, &order::Order::default());
     assert_eq!(folded.len(), 1);
     assert!(matches!(folded[0], TreeLine::Header { sessions: 2, active: 2, resting: 1, collapsed: true, .. }));
 }
@@ -80,7 +80,7 @@ fn mission_mapping_does_not_adopt_external_paths_or_unrelated_projects() {
         claude("blank", None, Kind::Prompt, 5_000),
     ]);
     let mapping = vec![(worktree.to_owned(), PROJECT.to_owned())];
-    assert_eq!(tree_grouped(&rows, &HashSet::new(), &mapping), tree(&rows, &HashSet::new()));
+    assert_eq!(tree_grouped(&rows, &HashSet::new(), &mapping, &order::Order::default()), tree(&rows, &HashSet::new()));
 }
 
 #[cfg(windows)]
@@ -91,7 +91,7 @@ fn trusted_windows_paths_match_reporter_spelling_without_rewriting_the_row() {
         claude("mission", Some("\\\\?\\C:\\work\\agent-radar-worktrees\\mission"), Kind::Prompt, 2_000),
     ]);
     let mapping = vec![("C:/work/agent-radar-worktrees/mission".into(), PROJECT.into())];
-    let lines = tree_grouped(&rows, &HashSet::new(), &mapping);
+    let lines = tree_grouped(&rows, &HashSet::new(), &mapping, &order::Order::default());
     assert_eq!(lines.iter().filter(|l| l.is_header()).count(), 1);
     assert_eq!(lines[0].id(), header_id(Some(&crate::assistant::norm(PROJECT))));
     let shown: Vec<_> = lines.iter().filter_map(|l| match l { TreeLine::Session { row, .. } => Some(row), _ => None }).collect();
@@ -141,6 +141,44 @@ fn classic_tree_keeps_project_and_radar_order_without_riel_sections() {
     let grouped = tree(&projects, &HashSet::new());
     let headers: Vec<_> = grouped.iter().filter(|line| line.is_project_header()).map(TreeLine::id).collect();
     assert_eq!(headers, [header_id(Some("newer")).as_str(), header_id(Some("older")).as_str()]);
+}
+
+#[test]
+fn classic_project_headers_keep_their_first_order_when_activity_ages_change() {
+    let rows = rows_of(vec![
+        claude("first", Some("first"), Kind::Prompt, 1_000),
+        claude("second", Some("second"), Kind::Prompt, 2_000),
+    ]);
+    let mut ordered = rows;
+    let mut order = order::Order::default();
+    order.observe(&ordered, &[]);
+    ordered.reverse();
+    ordered[0].age_ms = 1;
+    ordered[1].age_ms = 50_000;
+    order.observe(&ordered, &[]);
+
+    let lines = tree_grouped(&ordered, &HashSet::new(), &[], &order);
+    let headers: Vec<_> = lines.iter().filter(|line| line.is_project_header()).map(TreeLine::id).collect();
+    assert_eq!(headers, [header_id(Some("first")).as_str(), header_id(Some("second")).as_str()]);
+}
+
+#[test]
+fn stable_order_keeps_project_families_and_their_children_together_when_feed_reorders() {
+    let mut rows = rows_of(vec![
+        claude("one", Some("C:/work/repo"), Kind::Prompt, 1_000),
+        child_of(claude("one-child", Some("C:/work/repo"), Kind::Prompt, 1_100), "one"),
+        child_of(claude("grandchild", None, Kind::Prompt, 1_200), "one-child"),
+        child_of(claude("sibling", None, Kind::Prompt, 1_300), "one"),
+        claude("two", Some("C:/work/repo"), Kind::Prompt, 2_000),
+        claude("other", Some("C:/work/other"), Kind::Prompt, 3_000),
+    ]);
+    let mut order = order::Order::default();
+    order.observe(&rows, &[]);
+    rows = [5, 4, 0, 3, 1, 2].into_iter().map(|i| rows[i].clone()).collect();
+    order.observe(&rows, &[]);
+    let lines = tree_grouped(&rows, &HashSet::new(), &[], &order);
+    let sessions: Vec<_> = lines.iter().filter(|line| !line.is_header()).map(TreeLine::id).collect();
+    assert_eq!(sessions, ["one", "one-child", "grandchild", "sibling", "two", "other"]);
 }
 
 #[test]

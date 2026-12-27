@@ -102,7 +102,7 @@ pub(super) fn render(frame: &mut Frame, view: &View) {
     // At least one row is free between the last of the conversation and the box of the composer (`panels`): a light stays
     // in there where the edge goes behind the words of either.
     let (highest, lowest) = (last, i32::from(input_box.y) - i32::from(area.y) - 1);
-    for (agent, (x, y)) in lights(&agents, &world, seconds) {
+    for (agent, (x, y)) in lights(&agents, &world) {
         let y = y.clamp(highest, lowest.max(highest));
         sheet.mark(x, y, if agent.selected { "◉" } else { "●" }, agent.tone(), true);
     }
@@ -114,11 +114,11 @@ pub(super) fn render(frame: &mut Frame, view: &View) {
     render_floating(frame, view);
 }
 
-/// The agents at work as lights that drift along the edge: where each one is, in cells of the screen.
-fn lights<'a>(agents: &'a [Agent<'a>], world: &Horizon, seconds: f64) -> Vec<(&'a Agent<'a>, (i32, i32))> {
+/// The agents at work as stationary lights along the edge, in cells of the screen.
+fn lights<'a>(agents: &'a [Agent<'a>], world: &Horizon) -> Vec<(&'a Agent<'a>, (i32, i32))> {
     let width = f64::from(world.width);
     agents.iter().filter(|agent| agent.works()).take(6).enumerate().map(|(n, agent)| {
-        let x = width * (0.16 + n as f64 * 0.13) + (seconds * 0.35) % (width * 0.08);
+        let x = width * (0.16 + n as f64 * 0.13);
         (agent, (x.floor() as i32, (world.limb(x) / 2.0).floor() as i32 - 2))
     }).collect()
 }

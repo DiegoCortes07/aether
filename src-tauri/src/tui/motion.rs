@@ -1,11 +1,5 @@
-//! The clock of the TUI's few small animations: the spinners of the chat's live rows (a running turn, its tool row, a
-//! running `!` line), the star of the pending task in course, which twinkles on the frames of that same running turn
-//! (`chat::constellation`), the turning dot of a working session on the radar, and, with «Riel · Órbita», the moons of
-//! the orbit (`universe::orbit`, bandeja-riel-orbita S12): a working agent's goes round in about 45 s, every other one
-//! stays still. They move only at these frames, which run only while some session works (the radar's `moving`; with
-//! the rail, running a tool is working too): with all resting or waiting the orbit asks for no frame, and the screen at
-//! rest never wakes for it. Nothing else
-//! animates (the sky of `universe.rs` stays still).
+//! The TUI animation clock drives the chat's live spinners, pending task and arriving messages.
+//! Agent indicators and orbital positions are static. Active radar sessions alone never request frames.
 //!
 //! The cap. One frame lasts `FRAME` (100 ms): the animations run at 10 fps at most, never above the 15 fps maximum
 //! (`MAX_FPS`) the TUI allows them. A frame's phase is a pure function of the time since the clock started
@@ -31,7 +25,7 @@ pub(super) const FRAME: Duration = Duration::from_millis(FRAME_MS);
 pub(super) const MAX_FPS: u64 = 15;
 const _: () = assert!(1000 / FRAME_MS <= MAX_FPS, "the animations would run above their fps cap");
 
-/// The glyphs of a spinner, one cell wide, a quarter turn each: the chat's live rows and a working session's dot.
+/// The chat spinner's glyphs, one cell wide, a quarter turn each.
 pub(super) const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
 /// The spinner glyph of `phase`.

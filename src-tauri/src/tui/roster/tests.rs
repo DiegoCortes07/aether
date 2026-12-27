@@ -437,7 +437,6 @@ fn the_rail_is_one_list_of_marks_icons_names_and_a_dot_per_sub_agent_with_the_cu
     // Its card is two rows: nobody observed a title for it, so it has no row for one.
     assert_eq!(list.selected, Some(mark_of(&list, codex_line).y..mark_of(&list, codex_line).y + 2));
     assert!(mark_of(&list, line_id(&tree, "a")).spans.iter().any(|s| s.content == "×" && s.style.fg == Some(theme::RUBY)));
-    assert!(mark_of(&list, line_id(&tree, "o")).turning && !mark_of(&list, line_id(&tree, "d")).turning);
 }
 
 /// Standing on a sub-agent, or on its session, lists the sub-agents under it as on the radar (each one its own line, so
@@ -467,26 +466,22 @@ fn the_orbit_has_one_moon_per_root_session_with_what_its_agent_does_and_its_bran
     let selected_line = line_id(&tree, "g2");
     let orbit = moons(&tree, Some(selected_line), &Travel::default());
     assert_eq!(orbit.iter().map(|m| m.doing).collect::<Vec<_>>(), [Waiting, Working, Failed, Idle, Working, Working]);
-    let gentle = travellers(&tree).iter().position(|(id, _)| id == "g").unwrap();
+    let gentle = orbit_families(&tree).position(|(row, _)| row.id == "g").unwrap();
     assert_eq!(orbit.iter().enumerate().filter_map(|(i, m)| m.selected.then_some(i)).collect::<Vec<_>>(), [gentle]);
     assert_eq!(orbit[0].colour, theme::identity_of("codex", None).color);
     assert_eq!(orbit[gentle].colour, theme::identity_of("claude", Some("gentle-shell")).color);
     assert!(moons(&tree, None, &Travel::default()).iter().all(|m| !m.selected));
-    // The same sessions, by id, with whether each moon goes round: what the board notes to keep them on their way.
-    let going: Vec<bool> = travellers(&tree).iter().map(|(_, going)| *going).collect();
-    assert_eq!(going, orbit.iter().map(|m| m.doing == Working).collect::<Vec<_>>());
-    // Each moon is as far round as the board noted for its session: the first one listed here went round 70 frames.
-    let ids: Vec<String> = travellers(&tree).into_iter().map(|(id, _)| id).collect();
+    // The board notes only ids: working state cannot change the stable position.
+    let ids: Vec<_> = orbit_families(&tree).map(|(row, _)| row.id.as_str()).collect();
     let mut travel = Travel::default();
-    travel.note(ids.iter().map(|id| (id.as_str(), id == &ids[0])), Some(0));
-    travel.note(ids.iter().map(|id| (id.as_str(), false)), Some(70));
+    travel.note(ids.iter().copied());
     let noted = moons(&tree, None, &travel);
-    assert_eq!(noted.iter().map(|m| m.leg).collect::<Vec<_>>(), ids.iter().map(|id| travel.leg(id)).collect::<Vec<_>>());
-    assert_ne!(noted[0].leg.place(None), Travel::default().leg(&ids[0]).place(None), "it is where its work left it");
+    assert_eq!(noted.iter().map(|m| m.leg).collect::<Vec<_>>(), ids.iter().map(|&id| travel.leg(id)).collect::<Vec<_>>());
+    assert_eq!(noted[0].leg.place(), Travel::default().leg(ids[0]).place());
 }
 
 #[test]
-fn animation_keeps_the_first_session_of_a_section_even_when_its_parent_is_absent() {
+fn the_orbit_keeps_the_first_session_of_a_section_even_when_its_parent_is_absent() {
     let session = |id: &str, depth, state| TreeLine::Session {
         row: row(id, depth, "codex", "aether", state, 0),
         last: depth > 0,
@@ -502,9 +497,7 @@ fn animation_keeps_the_first_session_of_a_section_even_when_its_parent_is_absent
         session("next", 0, "working"),
     ];
 
-    assert!(!moving(&lines[..5]), "neither tools nor children turn the session glyph");
-    assert!(moving(&lines));
-    assert_eq!(travellers(&lines), [("root".into(), true), ("orphan".into(), false), ("next".into(), true)]);
+    assert_eq!(orbit_families(&lines).map(|(row, _)| row.id.as_str()).collect::<Vec<_>>(), ["root", "orphan", "next"]);
     let selected = |at| moons(&lines, Some(at), &Travel::default()).into_iter().map(|moon| moon.selected).collect::<Vec<_>>();
     assert_eq!(selected(2), [false, false, false]);
     assert_eq!(selected(4), [false, true, false]);
@@ -517,10 +510,9 @@ fn the_orbit_and_travel_exclude_finished_families_in_the_same_order() {
     finished.done = true;
     let tree = tree(&[active, finished], &HashSet::new());
     let moons = moons(&tree, None, &Travel::default());
-    let travellers = travellers(&tree);
-    assert_eq!(travellers.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["active"]);
-    assert_eq!(moons.len(), travellers.len());
-    assert_eq!(travellers.iter().map(|(_, going)| *going).collect::<Vec<_>>(), moons.iter().map(|moon| moon.doing == Doing::Working).collect::<Vec<_>>());
+    let ids: Vec<_> = orbit_families(&tree).map(|(row, _)| row.id.as_str()).collect();
+    assert_eq!(ids, ["active"]);
+    assert_eq!(moons.len(), ids.len());
 }
 
 /// `row` with the nickname and the open tool the board gives a root session (panel-agentes-apodos T2).
