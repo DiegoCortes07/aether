@@ -1774,6 +1774,21 @@ fn offer_copy(line: &mut Line<'static>, done: bool) -> Option<(usize, usize)> {
 /// The content of every block of code of `text` that has a header (`code_head`: its fence names a language), in the
 /// order they are drawn, by the fence rules of `markdown_tracked`. Each line loses the indent of its opening fence, as
 /// `/copy código` takes it; a fence left open runs to the end.
+fn named_blocks_count(text: &str) -> usize {
+    let mut count = 0usize;
+    let mut open: Option<bool> = None;
+    for line in text.split('\n') {
+        if let Some(language) = line.trim_start().strip_prefix("```") {
+            match open.take() {
+                Some(true) => count += 1,
+                Some(false) => {}
+                None => open = Some(!language.trim().is_empty()),
+            }
+        }
+    }
+    count + usize::from(open == Some(true))
+}
+
 fn named_blocks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     // The open block: whether it is named, its fence's indent and its lines so far.
@@ -3128,7 +3143,39 @@ struct Shown {
 }
 
 /// `window`, which also notes in `noted` where it drew what a click or a frame looks for.
-fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool, mut noted: Option<&mut Noted>) -> Vec<Line<'static>> {
+fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool, noted: Option<&mut Noted>) -> Vec<Line<'static>> {
+    lay_inner(log, width, height, offset, live_engine, noted, false).0
+}
+
+struct VisibleLay {
+    lines: Vec<Line<'static>>,
+    noted: Noted,
+    total_rows: usize,
+    whole: bool,
+    remaining_entries: usize,
+}
+
+fn lay_visible(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool) -> VisibleLay {
+    let mut noted = Noted::default();
+    let (lines, total_rows, whole, remaining_entries) = lay_inner(log, width, height, offset, live_engine, Some(&mut noted), true);
+    VisibleLay { lines, noted, total_rows, whole, remaining_entries }
+}
+
+fn exceeds_height(log: &Log, width: usize, height: usize) -> bool {
+    if log.entries.is_empty() || height == usize::MAX {
+        return false;
+    }
+    lay_inner(log, width, height.saturating_add(1), 0, false, None, false).0.len() > height
+}
+
+fn visible_rows_count(log: &Log, width: usize, height: usize) -> usize {
+    if log.entries.is_empty() || height == 0 {
+        return 0;
+    }
+    lay_inner(log, width, height, 0, false, None, false).0.len()
+}
+
+fn lay_inner(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool, mut noted: Option<&mut Noted>, check_overflow: bool) -> (Vec<Line<'static>>, usize, bool, usize) {
     #[cfg(test)]
     let _full_layout = (height == usize::MAX).then(super::perf::FullLayout::start).flatten();
     let need = height.saturating_add(offset);
@@ -3137,6 +3184,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
     let signs = !matches!(look, Some(Interface::Horizon | Interface::Colony));
     let mut chunks: Vec<Vec<Line<'static>>> = Vec::new();
     let mut total_rows = 0usize;
+    let mut remaining_entries = 0usize;
     let mut newer: Option<&Entry> = None;
     // Only the newest card can still be open (one question at a time, S14); the ones before it were answered or replaced.
     let open_card = log.entries.iter().rposition(|e| matches!(e, Entry::Confirm { .. }));
@@ -3394,7 +3442,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
             if let Entry::Aether { text, is_final: true } = entry {
                 let heads: Vec<usize> = lines.iter().enumerate().filter(|(_, line)| line.spans.iter().any(|span| span.style == code_label())).map(|(row, _)| row).collect();
                 // The nth header is the nth block only while every one is drawn: none under a folded section.
-                if !heads.is_empty() && heads.len() == named_blocks(text).len() {
+                if !heads.is_empty() && heads.len() == named_blocks_count(text) {
                     noted.codes.extend(heads.into_iter().enumerate().map(|(block, row)| CodeSpot { index, block, up: below - 1 - row }));
                 }
             }
@@ -3405,8 +3453,10 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
         // A choice that is not drawn is no neighbour: the entry over it gets no blank row for it.
         if !merged { newer = Some(entry); }
         // A row of plates is finished before the walk stops at what fits.
-        if total_rows >= need && !owed {
+        let enough = if check_overflow { total_rows > need } else { total_rows >= need };
+        if enough && !owed {
             whole = index == 0;
+            remaining_entries = index;
             break;
         }
     }
@@ -3419,7 +3469,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool,
     }
     let end = out.len().saturating_sub(offset);
     out.drain(end..);
-    out.split_off(out.len().saturating_sub(height))
+    (out.split_off(out.len().saturating_sub(height)), total_rows, whole, remaining_entries)
 }
 
 /// The whole conversation drawn at `width` (`window` with no bound) and what is where in it: the buttons of its open
@@ -3669,9 +3719,10 @@ fn state_pill(panel: &Panel) -> Option<Span<'static>> {
 }
 
 /// Which turn the top row is in and how many there are, oldest first. `None` with fewer than two.
-fn turn_now(questions: &[usize], height: usize, scroll: usize) -> Option<(usize, usize)> {
-    let of = questions.len();
-    (of > 1).then(|| (questions.iter().filter(|up| **up + 1 >= scroll + height).count().max(1), of))
+fn turn_now(questions: &[usize], older: usize, height: usize, scroll: usize) -> Option<(usize, usize)> {
+    let of = older + questions.len();
+    let top = scroll.saturating_add(height);
+    (of > 1).then(|| ((older + questions.iter().filter(|up| **up + 1 >= top).count()).max(1), of))
 }
 
 /// What the footer says while the view is scrolled up: that it is, which turn of the conversation it shows (`turn`) and
@@ -3691,14 +3742,14 @@ fn scrolled_footer(turn: Option<(usize, usize)>, room: usize) -> Vec<Span<'stati
 }
 
 /// Show the viewport in the last column of `body` only when the conversation overflows.
-fn scroll_thumb(buf: &mut Buffer, body: Rect, panel: &Panel) {
-    let (height, hidden) = (usize::from(body.height), panel.max_scroll());
+fn scroll_thumb(buf: &mut Buffer, body: Rect, hidden: usize, scroll_offset: usize) {
+    let height = usize::from(body.height);
     if hidden == 0 || height < 3 || body.width < 4 {
         return;
     }
     let size = (height * height / (height + hidden)).clamp(1, height - 1);
     // Offset 0 is the bottom of the conversation: the thumb sits at the bottom of the track.
-    let top = (hidden - panel.scroll_offset().min(hidden)) * (height - size) / hidden;
+    let top = (hidden - scroll_offset.min(hidden)) * (height - size) / hidden;
     let x = body.x + body.width - 1;
     for row in 0..height {
         let lit = (top..top + size).contains(&row);
@@ -3901,7 +3952,13 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     let talk = height.saturating_sub(reserved);
     panel.set_view(width, talk);
     let live_engine = activity.as_ref().is_some_and(|a| a.step.is_some()) || panel.waiting_step().is_some();
-    let mut lines = lay(panel.log(), width, talk, panel.scroll_offset(), live_engine, None);
+    let visible = lay_visible(panel.log(), width, talk, panel.scroll_offset(), live_engine);
+    let mut lines = visible.lines;
+    let visible_noted = visible.noted;
+    panel.note_draft_rows(visible_noted.draft_rows);
+    if visible.whole {
+        panel.note_total_rows(width, visible.total_rows);
+    }
     // With the newest row in view the tool in course closes the trail, right under it and over the blank row: the place
     // where its finished row will stay (chat-design-proposals, proposal 6). Scrolled up, it is with the live rows.
     let (trail, tool) = if reserved > rows && panel.scroll_offset() == 0 { (tool, Vec::new()) } else { (Vec::new(), tool) };
@@ -3909,24 +3966,29 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // What is painted over the rows of this frame alone. They end `scroll_offset` rows above the newest one.
     let (shown, below) = (lines.len(), panel.scroll_offset());
     let seen = |up: usize| (below + shown).checked_sub(up + 1).filter(|row| *row < shown);
-    if let Some(row) = panel.focused_activity().and_then(|activity| seen(activity.up)) { focus_activity(&mut lines[row], width); }
-    if let Some(row) = panel.focused_detail().and_then(seen) {
+    if let Some(row) = visible_noted.activity.iter().copied().find(|shown| shown.up >= below).and_then(|activity| seen(activity.up)) {
+        focus_activity(&mut lines[row], width);
+    }
+    let focused_detail = panel.log().details.focus
+        .and_then(|id| visible_noted.titles.iter().find(|t| t.id == id).map(|t| t.up))
+        .or_else(|| panel.focused_detail());
+    if let Some(row) = focused_detail.and_then(seen) {
         // Its words alone: an underline from edge to edge reads as a rule.
         for span in lines[row].spans.iter_mut().filter(|span| !span.content.trim().is_empty()) { span.style = span.style.add_modifier(Modifier::UNDERLINED); }
     }
-    let newest = panel.newest();
     // Reuse the spacer above the live row rather than moving the transcript,
     // selection or card when the user scrolls.
     let asks = panel.waiting().is_some() && panel.waiting_step().is_some();
-    let context = newest.pending.filter(|block| asks && seen(block.up).is_none()).and_then(|block| {
+    let pending = visible_noted.newest.pending.or_else(|| asks.then(|| panel.newest().pending).flatten());
+    let context = pending.filter(|block| asks && seen(block.up).is_none()).and_then(|block| {
         let Entry::Tool { tool, waiting: Some(words), .. } = panel.log().entries.get(block.index)? else { return None };
         Some(pending_line(words, tool, "", width.saturating_sub(2 * MARGIN + INDENT)))
     });
-    for spot in panel.code_spots() {
+    for spot in &visible_noted.codes {
         if let Some(row) = seen(spot.up) { offer_copy(&mut lines[row], panel.log().details.copied == Some((spot.index, spot.block))); }
     }
     for (arrival, at) in panel.arriving() {
-        let block = match arrival { Arrival::Answer => newest.answer, Arrival::Card => newest.card, Arrival::Done => newest.done };
+        let block = match arrival { Arrival::Answer => visible_noted.newest.answer, Arrival::Card => visible_noted.newest.card, Arrival::Done => visible_noted.newest.done };
         // A block whose first row is out of view is left as it stays: it is being read already.
         let Some((first, block)) = block.and_then(|block| Some((seen(block.up)?, block))) else { continue };
         let end = (first + block.rows).min(lines.len());
@@ -3972,7 +4034,16 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         let y = |row: usize| text_area.y + row.saturating_sub(start).min(shown) as u16;
         picked_rail(frame.buffer_mut(), text_area, y(rows.start)..y(rows.end), user);
     }
-    scroll_thumb(frame.buffer_mut(), Rect { height: talk as u16, ..body }, panel);
+    let hidden = if let Some(exact) = panel.cached_rendered_len() {
+        exact.saturating_sub(talk)
+    } else if visible.whole {
+        visible.total_rows.saturating_sub(talk)
+    } else if let Some(prev) = panel.last_total_rows(width) {
+        prev.max(visible.total_rows).saturating_sub(talk).max(1)
+    } else {
+        visible.total_rows.saturating_add(visible.remaining_entries.saturating_mul(4)).saturating_sub(talk).max(1)
+    };
+    scroll_thumb(frame.buffer_mut(), Rect { height: talk as u16, ..body }, hidden, below);
 
     if let Some(footer) = footer {
         clear(frame.buffer_mut(), footer);
@@ -3980,7 +4051,12 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         let left = if unseen > 0 {
             vec![theme::pill(format!("↓ {unseen} nuevos"), theme::AMBER)]
         } else if panel.scroll_offset() > 0 {
-            scrolled_footer(turn_now(&panel.turns(), talk, panel.scroll_offset()), usize::from(footer.width).saturating_sub(MARGIN + 1))
+            // All turns outside the layout prefix are above the viewport. Count their
+            // user entries without wrapping every message just to paint the footer.
+            let older = panel.log().entries.iter().take(visible.remaining_entries)
+                .filter(|entry| matches!(entry, Entry::User(_))).count();
+            let turn = turn_now(&visible_noted.questions, older, talk, below);
+            scrolled_footer(turn, usize::from(footer.width).saturating_sub(MARGIN + 1))
         } else {
             Vec::new()
         };
