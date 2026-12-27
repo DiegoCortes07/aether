@@ -2249,6 +2249,49 @@ fn inline_tool_schemas_runner_receives_engine_rules_and_plan_filtered_parameter_
 }
 
 #[test]
+fn agy_disconnect_before_output_reconnects_once_and_read_recovery_synthesizes_after_failure() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let n = attempts.clone();
+    let reconnect_fake = Arc::new(Fake::new(move |_, _, _| {
+        if n.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(AssistantError {
+                detail: Some(crate::assistant_agy_native::DISCONNECTED.into()),
+                ..AssistantError::new("provider", "AGY cerró la conexión antes de responder")
+            })
+        } else {
+            answer("Recuperado tras reconexión.")
+        }
+    }));
+    let (r, env) = engine_rig("agy", every_id(&reconnect_fake));
+    assert_eq!(r.aether.say("hola").unwrap().reply, "Recuperado tras reconexión.");
+    assert_eq!((attempts.load(Ordering::SeqCst), env.asked()), (2, 0));
+
+    // After reading files, AGY failing with tool_use, DISCONNECTED, or NATIVE_MARKUP synthesizes from collected reads.
+    let cases: [fn() -> AssistantError; 3] = [
+        || AssistantError::tool_use("AGY intentó llamar a un servidor MCP fuera de aether", "call_mcp_tool", "mcp"),
+        || AssistantError {
+            detail: Some(crate::assistant_agy_native::DISCONNECTED.into()),
+            ..AssistantError::new("provider", "AGY cerró la conexión antes de responder")
+        },
+        || AssistantError::new(crate::aether::NATIVE_MARKUP, "AGY escribió una llamada de herramienta en vez de una respuesta"),
+    ];
+    for make_err in cases {
+        let folder = Arc::new(Mutex::new(String::new()));
+        let f = folder.clone();
+        let fake = Arc::new(Fake::new(move |mcp, _, _| {
+            let _ = mcp.call("read_file", json!({"folder": f.lock().unwrap().as_str(), "path": "notes.md"}));
+            Err(make_err())
+        }));
+        let (r, env) = engine_rig("agy", every_id(&fake));
+        *folder.lock().unwrap() = r.folder();
+        *env.replies.lock().unwrap() = [r#"{"say":"Las notas dicen FOUND_ME."}"#.to_owned()].into();
+        let reply = r.aether.say("¿Qué dicen las notas?").unwrap().reply;
+        assert!(reply.starts_with("Las notas dicen FOUND_ME.") && reply.contains("Fuentes consultadas"), "{reply}");
+        assert_eq!(env.asked(), 1);
+    }
+}
+
+#[test]
 fn nothing_is_replayed_by_the_envelope_after_a_refused_or_an_effect_free_call() {
     for (tool, args) in [("web_search", json!({"query": "x"})), ("offer_options", json!({"options": ["a"]})), ("web_research_intent", json!({}))] {
         let args = args.clone();

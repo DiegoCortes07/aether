@@ -26,6 +26,13 @@ use std::{
 };
 
 pub(crate) const NATIVE_AGENT_NAME: &str = "radar-native";
+/// Keep the public error stable while distinguishing a dead ACP pipe from policy, credentials,
+/// configuration and explicit provider refusals.
+pub(crate) const DISCONNECTED: &str = "agy_acp_disconnected";
+
+fn disconnected(message: &str) -> AssistantError {
+    AssistantError { detail: Some(DISCONNECTED.into()), ..AssistantError::new("provider", message) }
+}
 /// Hard cap on a single JSON-RPC line from `agy acp` (matches Claude/Codex native runners).
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// Prefix for per-turn staged `--gemini-dir` directories in the system temp dir.
@@ -304,8 +311,8 @@ pub(crate) fn validate_allowed_tool_call(tc: &Value) -> Result<String, Assistant
 
 /// One `tool_call` / `tool_call_update` frame against the allowlist and the call budget. A new call must carry its id and
 /// pass the allowlist; an update must name a call already seen (its progress frames omit the name) and, if it carries a
-/// name or arguments, pass the allowlist again. Anything else fails closed.
-fn check_tool_update(kind: &str, update: &Value, seen_calls: &mut HashSet<String>, max_calls: usize) -> Result<(), AssistantError> {
+/// name or arguments, pass the allowlist again. Anything else fails closed. Returns `Some(tool_name)` for `tool_call`.
+fn check_tool_update(kind: &str, update: &Value, seen_calls: &mut HashSet<String>, max_calls: usize) -> Result<Option<String>, AssistantError> {
     let call_id = update["toolCallId"].as_str().filter(|id| !id.is_empty());
     let names_a_tool = ["name", "toolName", "args", "rawInput"].iter().any(|k| update.get(*k).is_some_and(|v| !v.is_null()));
     if kind == "tool_call_update" {
@@ -313,22 +320,94 @@ fn check_tool_update(kind: &str, update: &Value, seen_calls: &mut HashSet<String
             return Err(AssistantError::tool_use("AGY envió una actualización de una llamada que no fue aprobada", "", "update"));
         }
         if names_a_tool { validate_allowed_tool_call(update)?; }
-        return Ok(());
+        return Ok(None);
     }
     let Some(id) = call_id else {
         return Err(AssistantError::tool_use("AGY anunció una llamada de herramienta sin identificador", "", "call"));
     };
-    validate_allowed_tool_call(update)?;
+    let tool = validate_allowed_tool_call(update)?;
     seen_calls.insert(id.to_owned());
     if seen_calls.len() > max_calls {
         return Err(AssistantError::new("max_turns", "AGY superó el límite de llamadas de herramientas del turno"));
     }
-    Ok(())
+    Ok(Some(tool))
 }
 
-/// The prompt's `stopReason`: only `end_turn` with some text is an answer.
+/// Tracks assistant prose and tool steps within one AGY `session/prompt`, mirroring OpenCode's `Turn`:
+/// intermediate notes before non-presentation tools are dropped from the final answer, while substantive
+/// answers written alongside presentation tools (`offer_options`, `propose_tasks`, `suggest_replies`) are
+/// preserved and merged via `merge_presentation_answer`. Distinct calls are also reported to `MessageCalls`
+/// so sibling actions in one batch queue behind the first confirmation instead of cancelling early.
+#[derive(Default)]
+struct Turn {
+    message: Option<String>,
+    text: String,
+    tools: Vec<String>,
+    preserved: String,
+    batch_open: bool,
+    in_flight: HashSet<String>,
+}
+
+impl Turn {
+    fn say(&mut self, message: Option<&str>, text: &str) -> String {
+        if !self.tools.is_empty() { self.close_step(); }
+        let another = !self.text.is_empty() && message != self.message.as_deref();
+        let piece = if another { format!("\n\n{text}") } else { text.to_owned() };
+        self.message = message.map(str::to_owned);
+        self.text.push_str(&piece);
+        piece
+    }
+
+    fn record_tool(&mut self, tool: String, call_id: Option<&str>, new_calls: usize, messages: &crate::aether::turn_progress::MessageCalls) {
+        self.tools.push(tool);
+        if let Some(id) = call_id.filter(|id| !id.is_empty()) {
+            self.in_flight.insert(id.to_owned());
+        }
+        if new_calls > 0 {
+            if !self.batch_open {
+                messages.complete(new_calls);
+                self.batch_open = true;
+            } else {
+                for _ in 0..new_calls { messages.called(); }
+            }
+        }
+    }
+
+    fn tool_update(&mut self, update: &Value) {
+        if matches!(update["status"].as_str(), Some("completed" | "failed" | "error" | "cancelled")) {
+            if let Some(id) = update["toolCallId"].as_str() {
+                self.in_flight.remove(id);
+                if self.in_flight.is_empty() { self.batch_open = false; }
+            }
+        }
+    }
+
+    fn close_step(&mut self) {
+        let text = std::mem::take(&mut self.text);
+        if !self.tools.iter().all(|tool| crate::aether::native_turn::is_presentation_tool(tool)) {
+            self.preserved.clear();
+        } else if !text.trim().is_empty() {
+            self.preserved = text;
+        }
+        self.tools.clear();
+        self.message = None;
+        self.in_flight.clear();
+        self.batch_open = false;
+    }
+
+    fn into_answer(mut self) -> String {
+        if !self.tools.is_empty() { self.close_step(); }
+        crate::aether::native_turn::merge_presentation_answer(&self.preserved, &self.text)
+    }
+}
+
+/// The prompt's `stopReason`: only `end_turn` with real prose (never printed tool-call markup) is an answer.
 fn finish_answer(stop: Option<&str>, text: &str) -> Result<(), AssistantError> {
     match stop {
+        Some("end_turn") if crate::aether::protocol::printed_native_call(text) => Err(AssistantError::new(
+            crate::aether::NATIVE_MARKUP,
+            "AGY escribió una llamada de herramienta en vez de una respuesta",
+        )),
         Some("end_turn") if !text.trim().is_empty() => Ok(()),
         Some("end_turn") => Err(AssistantError::new("invalid_response", "AGY terminó sin dar una respuesta")),
         Some("cancelled") => Err(AssistantError::new("cancelled", "Cancelado")),
@@ -383,7 +462,7 @@ impl AcpSession {
         let payload = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .map_err(|_| AssistantError::new("provider", "No se pudo codificar la solicitud ACP"))?;
         self.child.write_line(&payload)
-            .map_err(|_| AssistantError::new("provider", "AGY terminó inesperadamente"))?;
+            .map_err(|_| disconnected("AGY terminó inesperadamente"))?;
         Ok(id)
     }
 
@@ -391,7 +470,7 @@ impl AcpSession {
         let payload = serde_json::to_vec(value)
             .map_err(|_| AssistantError::new("provider", "No se pudo codificar la respuesta ACP"))?;
         self.child.write_line(&payload)
-            .map_err(|_| AssistantError::new("provider", "AGY terminó inesperadamente"))
+            .map_err(|_| disconnected("AGY terminó inesperadamente"))
     }
 
     fn cancel(&mut self, session_id: Option<&str>) {
@@ -404,8 +483,8 @@ impl AcpSession {
         &mut self,
         target_id: u64,
         session_id: Option<&str>,
-        mut text_buf: Option<&mut String>,
-        on_text: Option<&dyn Fn(&str)>,
+        mut turn: Option<&mut Turn>,
+        mut on_text: Option<&mut dyn FnMut(&str)>,
         cancel: &AtomicBool,
         idle: &crate::aether::turn_progress::IdleClock,
         hard_deadline: Option<Instant>,
@@ -426,7 +505,7 @@ impl AcpSession {
                 Ok(line) => line,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(AssistantError::new("provider", "AGY cerró la conexión antes de responder"));
+                    return Err(disconnected("AGY cerró la conexión antes de responder"));
                 }
             };
             if line.len() > MAX_LINE_BYTES {
@@ -445,12 +524,14 @@ impl AcpSession {
                         return Err(AssistantError::new("cancelled", "Cancelado"));
                     }
                     match validate_allowed_tool_call(&v["params"]["toolCall"]) {
-                        Ok(_) => {
+                        Ok(tool_name) => {
                             // An approved call is known by its id, so its later `tool_call_update` frames are accepted.
                             // A permission without an id (the shape AGY 1.5.25 sends) is counted on its own, so the budget
                             // holds even if no `tool_call` frame follows.
-                            let over = match v["params"]["toolCall"]["toolCallId"].as_str().filter(|id| !id.is_empty()) {
-                                Some(call_id) => { seen_calls.insert(call_id.to_owned()); seen_calls.len() > max_calls }
+                            let counted_before = seen_calls.len().max(self.anonymous_permissions);
+                            let call_id = v["params"]["toolCall"]["toolCallId"].as_str().filter(|id| !id.is_empty());
+                            let over = match call_id {
+                                Some(id) => { seen_calls.insert(id.to_owned()); seen_calls.len() > max_calls }
                                 None => { self.anonymous_permissions += 1; self.anonymous_permissions > max_calls }
                             };
                             if over {
@@ -464,6 +545,10 @@ impl AcpSession {
                                 return Err(AssistantError::new("protocol", "AGY no ofreció opción de permiso allow en session/request_permission"));
                             };
                             self.send_raw(&json!({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "selected", "optionId": opt}}}))?;
+                            let counted_after = seen_calls.len().max(self.anonymous_permissions);
+                            if let Some(t) = turn.as_deref_mut() {
+                                t.record_tool(tool_name, call_id, counted_after.saturating_sub(counted_before), &idle.message);
+                            }
                             idle.pulse();
                             continue;
                         }
@@ -496,11 +581,26 @@ impl AcpSession {
                 }
                 match update["sessionUpdate"].as_str() {
                     Some(kind @ ("tool_call" | "tool_call_update")) => {
-                        if let Err(err) = check_tool_update(kind, update, seen_calls, max_calls) {
-                            self.cancel(session_id);
-                            return Err(err);
-                        }
+                        let counted_before = seen_calls.len().max(self.anonymous_permissions);
+                        let tool_name = match check_tool_update(kind, update, seen_calls, max_calls) {
+                            Ok(tool_name) => tool_name,
+                            Err(err) => {
+                                self.cancel(session_id);
+                                return Err(err);
+                            }
+                        };
                         if session_id.is_some() && v["params"]["sessionId"].as_str() == session_id {
+                            if let Some(t) = turn.as_deref_mut() {
+                                if kind == "tool_call" {
+                                    let counted_after = seen_calls.len().max(self.anonymous_permissions);
+                                    let call_id = update["toolCallId"].as_str();
+                                    if let Some(name) = tool_name {
+                                        t.record_tool(name, call_id, counted_after.saturating_sub(counted_before), &idle.message);
+                                    }
+                                } else {
+                                    t.tool_update(update);
+                                }
+                            }
                             // The update of a call says how it went, not that the model goes on.
                             if kind == "tool_call" { idle.pulse(); } else { idle.renew(); }
                         }
@@ -513,9 +613,15 @@ impl AcpSession {
                     Some("agent_message_chunk") if session_id.is_some() && v["params"]["sessionId"].as_str() == session_id => {
                         if update["content"]["type"].as_str() == Some("text") {
                             if let Some(text) = update["content"]["text"].as_str() {
-                                if !text.is_empty() { idle.pulse(); }
-                                if let Some(buf) = text_buf.as_deref_mut() { buf.push_str(text); }
-                                if let Some(cb) = on_text { cb(text); }
+                                if !text.is_empty() {
+                                    idle.pulse();
+                                    let piece = if let Some(t) = turn.as_deref_mut() {
+                                        t.say(update["messageId"].as_str(), text)
+                                    } else {
+                                        text.to_owned()
+                                    };
+                                    if let Some(cb) = on_text.as_mut() { cb(&piece); }
+                                }
                             }
                         }
                     }
@@ -625,8 +731,10 @@ impl AgyNativeRunner {
                 "sessionId": sid,
                 "prompt": blocks,
             }))?;
-            let mut text = String::new();
-            let prompt_resp = session.wait_response(prompt_id, Some(&sid), Some(&mut text), Some(on_text), cancel, &req.idle, None, max_calls, &mut seen_calls)?;
+            let mut turn = Turn::default();
+            let mut prose = crate::aether::protocol::SayStreamExtractor::plain();
+            let mut stream_text = |chunk: &str| prose.push(chunk, &mut |piece| on_text(piece));
+            let prompt_resp = session.wait_response(prompt_id, Some(&sid), Some(&mut turn), Some(&mut stream_text), cancel, &req.idle, None, max_calls, &mut seen_calls)?;
 
             // The ordinary one-shot native tool keeps its historical close behavior. A chat session
             // must remain loadable by the next fresh ACP bridge, so do not close it here.
@@ -642,9 +750,10 @@ impl AgyNativeRunner {
                 return Err(provider_error(err["message"].as_str().unwrap_or("")));
             }
             let result = &prompt_resp["result"];
+            let text = turn.into_answer();
             finish_answer(result["stopReason"].as_str(), &text)?;
             let usage = parse_usage(&result["usage"]).or_else(|| parse_usage(&result["_meta"]["usage"]));
-            Ok(NativeAnswer { text: text.trim().to_owned(), model: model.to_owned(), usage })
+            Ok(NativeAnswer { text, model: model.to_owned(), usage })
         };
         drop(staged);
         outcome
@@ -1040,6 +1149,89 @@ rl.on("line", (line) => {
     }
 
     #[test]
+    fn turn_state_clears_pre_tool_notes_preserves_presentation_answers_and_tracks_sibling_calls() {
+        let msgs = crate::aether::turn_progress::MessageCalls::default();
+        let mut t = Turn::default();
+        t.say(Some("m1"), "Voy a revisar los archivos.");
+        t.record_tool("read_file".into(), Some("c1"), 1, &msgs);
+        t.tool_update(&json!({"toolCallId": "c1", "status": "completed"}));
+        t.say(Some("m2"), "La respuesta completa, con sus razones.");
+        t.record_tool("offer_options".into(), Some("c2"), 1, &msgs);
+        t.tool_update(&json!({"toolCallId": "c2", "status": "completed"}));
+        t.say(Some("m3"), "Elige una opción.");
+        assert_eq!(t.into_answer(), "La respuesta completa, con sus razones.");
+
+        // Two sibling calls in the same batch keep more_to_come true after the first bridge receipt.
+        let sibling_msgs = crate::aether::turn_progress::MessageCalls::default();
+        let mut batch = Turn::default();
+        batch.record_tool("stop_agent".into(), Some("s1"), 1, &sibling_msgs);
+        batch.record_tool("stop_agent".into(), Some("s2"), 1, &sibling_msgs);
+        assert!(sibling_msgs.reported());
+        sibling_msgs.received();
+        assert!(sibling_msgs.more_to_come(Instant::now()), "second sibling call has not reached the bridge yet");
+        sibling_msgs.received();
+        assert!(!sibling_msgs.more_to_come(Instant::now()), "both sibling calls arrived");
+
+        // Presentation text with empty post-tool reply is still preserved.
+        let mut empty_tail = Turn::default();
+        empty_tail.say(None, "Hay dos caminos.");
+        empty_tail.record_tool("offer_options".into(), Some("o1"), 1, &sibling_msgs);
+        assert_eq!(empty_tail.into_answer(), "Hay dos caminos.");
+    }
+
+    #[test]
+    fn runner_marks_disconnect_and_rejects_printed_native_markup_without_leaking_deltas() {
+        assert_eq!(finish_answer(Some("end_turn"), "<tool_call>{\"name\":\"dispatch_mission\"}</tool_call>").unwrap_err().code, crate::aether::NATIVE_MARKUP);
+        let ws = std::env::temp_dir().join(format!("aether-agy-parity-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let cut = write_js(&ws, "cut.mjs", r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const out = (v) => console.log(JSON.stringify(v));
+rl.on("line", (line) => {
+  const msg = JSON.parse(line), m = msg.method, i = msg.id;
+  if (m === "initialize") out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1 } });
+  else if (m === "session/new") out({ jsonrpc: "2.0", id: i, result: { sessionId: "s-cut" } });
+  else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
+  else if (m === "session/prompt") process.exit(0);
+});
+"#);
+        let req = NativeRequest {
+            on_step: &|_| {},
+            system: "SYS", prompt: "USER",
+            mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
+            max_turns: 4, idle: Duration::from_secs(10).into(),
+            model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
+        };
+        let err = fake_runner(&ws, &cut).with_gemini_source(ws.join("no-gemini")).run_native(&req, &AtomicBool::new(false), &|_| {}).err().unwrap();
+        assert_eq!((err.code, err.detail.as_deref()), ("provider", Some(DISCONNECTED)));
+
+        let markup = write_js(&ws, "markup.mjs", r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const out = (v) => console.log(JSON.stringify(v));
+rl.on("line", (line) => {
+  const msg = JSON.parse(line), m = msg.method, i = msg.id;
+  if (m === "initialize") out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1 } });
+  else if (m === "session/new") out({ jsonrpc: "2.0", id: i, result: { sessionId: "s-mk" } });
+  else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
+  else if (m === "session/prompt") {
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-mk", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "<tool_" } } } });
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-mk", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "call>{\"name\":\"dispatch_mission\"}</tool_call>" } } } });
+    out({ jsonrpc: "2.0", id: i, result: { stopReason: "end_turn" } });
+  } else if (m === "session/close") { out({ jsonrpc: "2.0", id: i, result: {} }); process.exit(0); }
+});
+"#);
+        let streamed = std::sync::Mutex::new(String::new());
+        let err = fake_runner(&ws, &markup).with_gemini_source(ws.join("no-gemini"))
+            .run_native(&req, &AtomicBool::new(false), &|t| streamed.lock().unwrap().push_str(t)).err().unwrap();
+        assert_eq!(err.code, crate::aether::NATIVE_MARKUP);
+        assert!(!streamed.lock().unwrap().contains("<tool_call>"), "markup must not leak into streamed deltas");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
     fn tool_frames_need_a_known_id_and_the_allowlist() {
         let call = |id: Option<&str>| {
             let mut v = json!({"name": "call_mcp_tool", "args": {"ServerName": "aether", "ToolName": "session_list", "Arguments": {}}});
@@ -1227,6 +1419,89 @@ rl.on("line", (line) => {
             Ok(_) => panic!("the fourth anonymous permission must not be allowed"),
         };
         assert_eq!(err.code, "max_turns");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn turn_state_clears_pre_tool_notes_preserves_presentation_answers_and_tracks_sibling_calls() {
+        let msgs = crate::aether::turn_progress::MessageCalls::default();
+        let mut t = Turn::default();
+        t.say(Some("m1"), "Voy a revisar los archivos.");
+        t.record_tool("read_file".into(), Some("c1"), 1, &msgs);
+        t.tool_update(&json!({"toolCallId": "c1", "status": "completed"}));
+        t.say(Some("m2"), "La respuesta completa, con sus razones.");
+        t.record_tool("offer_options".into(), Some("c2"), 1, &msgs);
+        t.tool_update(&json!({"toolCallId": "c2", "status": "completed"}));
+        t.say(Some("m3"), "Elige una opción.");
+        assert_eq!(t.into_answer(), "La respuesta completa, con sus razones.");
+
+        // Two sibling calls in the same batch keep more_to_come true after the first bridge receipt.
+        let sibling_msgs = crate::aether::turn_progress::MessageCalls::default();
+        let mut batch = Turn::default();
+        batch.record_tool("stop_agent".into(), Some("s1"), 1, &sibling_msgs);
+        batch.record_tool("stop_agent".into(), Some("s2"), 1, &sibling_msgs);
+        assert!(sibling_msgs.reported());
+        sibling_msgs.received();
+        assert!(sibling_msgs.more_to_come(Instant::now()), "second sibling call has not reached the bridge yet");
+        sibling_msgs.received();
+        assert!(!sibling_msgs.more_to_come(Instant::now()), "both sibling calls arrived");
+
+        // Presentation text with empty post-tool reply is still preserved.
+        let mut empty_tail = Turn::default();
+        empty_tail.say(None, "Hay dos caminos.");
+        empty_tail.record_tool("offer_options".into(), Some("o1"), 1, &sibling_msgs);
+        assert_eq!(empty_tail.into_answer(), "Hay dos caminos.");
+    }
+
+    #[test]
+    fn runner_marks_disconnect_and_rejects_printed_native_markup_without_leaking_deltas() {
+        assert_eq!(finish_answer(Some("end_turn"), "<tool_call>{\"name\":\"dispatch_mission\"}</tool_call>").unwrap_err().code, crate::aether::NATIVE_MARKUP);
+        let ws = std::env::temp_dir().join(format!("aether-agy-parity-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let cut = write_js(&ws, "cut.mjs", r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const out = (v) => console.log(JSON.stringify(v));
+rl.on("line", (line) => {
+  const msg = JSON.parse(line), m = msg.method, i = msg.id;
+  if (m === "initialize") out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1 } });
+  else if (m === "session/new") out({ jsonrpc: "2.0", id: i, result: { sessionId: "s-cut" } });
+  else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
+  else if (m === "session/prompt") process.exit(0);
+});
+"#);
+        let req = NativeRequest {
+            on_step: &|_| {},
+            system: "SYS", prompt: "USER",
+            mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
+            max_turns: 4, idle: Duration::from_secs(10).into(),
+            model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
+        };
+        let err = fake_runner(&ws, &cut).with_gemini_source(ws.join("no-gemini")).run_native(&req, &AtomicBool::new(false), &|_| {}).err().unwrap();
+        assert_eq!((err.code, err.detail.as_deref()), ("provider", Some(DISCONNECTED)));
+
+        let markup = write_js(&ws, "markup.mjs", r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const out = (v) => console.log(JSON.stringify(v));
+rl.on("line", (line) => {
+  const msg = JSON.parse(line), m = msg.method, i = msg.id;
+  if (m === "initialize") out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1 } });
+  else if (m === "session/new") out({ jsonrpc: "2.0", id: i, result: { sessionId: "s-mk" } });
+  else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
+  else if (m === "session/prompt") {
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-mk", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "<tool_" } } } });
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-mk", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "call>{\"name\":\"dispatch_mission\"}</tool_call>" } } } });
+    out({ jsonrpc: "2.0", id: i, result: { stopReason: "end_turn" } });
+  } else if (m === "session/close") { out({ jsonrpc: "2.0", id: i, result: {} }); process.exit(0); }
+});
+"#);
+        let streamed = std::sync::Mutex::new(String::new());
+        let err = fake_runner(&ws, &markup).with_gemini_source(ws.join("no-gemini"))
+            .run_native(&req, &AtomicBool::new(false), &|t| streamed.lock().unwrap().push_str(t)).err().unwrap();
+        assert_eq!(err.code, crate::aether::NATIVE_MARKUP);
+        assert!(!streamed.lock().unwrap().contains("<tool_call>"), "markup must not leak into streamed deltas");
         let _ = std::fs::remove_dir_all(&ws);
     }
 
