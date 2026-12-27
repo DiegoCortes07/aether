@@ -606,6 +606,21 @@ fn finished_and_recent_sections_use_real_rows_and_stable_fold_ids() {
     assert!(folded.iter().any(TreeLine::is_project_header), "project attribution stays distinct from sub-sections");
 }
 
+#[test]
+fn a_restored_stage_draws_a_bar_before_feed_linking_but_never_over_an_alert_or_as_merge_advice() {
+    let stage = Stage::from_phase(crate::aether::mission_card::Phase::Ready, true);
+    for state in ["host-alive", "working", "idle"] {
+        let agent = nicked(row("m", 0, "codex", "project", state, 1), Some("mission"), None);
+        assert_eq!(telling(&agent, Some(stage)), Telling::Mission(stage));
+        let lines = tree(&[agent], &HashSet::new());
+        let rows = drawn(&brief(&lines, None, &[("m".into(), stage)], 30, true), 30);
+        assert!(rows.iter().any(|r| r.contains(&"━".repeat(STAGE_BAR))), "{rows:?}");
+        assert!(!rows.iter().any(|r| r.contains("Listo para unir")));
+    }
+    let waiting = row("m", 0, "codex", "project", "waiting-permission", 1);
+    assert!(matches!(telling(&waiting, Some(stage)), Telling::Alert(..)));
+}
+
 /// The list of the designs: two rows for who works, waits or finished, one row of icons for all the ones that rest.
 #[test]
 fn the_designs_list_gives_two_rows_to_who_is_at_something_and_an_icon_to_who_rests() {
@@ -621,7 +636,7 @@ fn the_designs_list_gives_two_rows_to_who_is_at_something_and_an_icon_to_who_res
         row("r2", 0, "deepseek", "aether", "idle", 900),
     ];
     let lines = tree(&fleet, &HashSet::new());
-    let stages = [("m".to_owned(), Stage { reached: 3, all: 5 }), ("j".to_owned(), Stage { reached: 5, all: 5 })];
+    let stages = [("m".to_owned(), Stage { reached: 3, all: 5, recovered: false }), ("j".to_owned(), Stage { reached: 5, all: 5, recovered: false })];
     let list = brief(&lines, None, &stages, 30, true);
     let rows = drawn(&list, 30);
     let under = |name: &str| rows[rows.iter().position(|row| row.contains(name)).unwrap_or_else(|| panic!("{name} in {rows:#?}")) + 1].clone();
@@ -712,7 +727,7 @@ fn orbit_leaves_room_for_the_portrait_and_child_count_in_a_narrow_rail() {
     parent.unread = true;
     let lines = tree(&[parent, row("b", 1, "codex", "atlas", "working", 0)], &HashSet::new());
     let at = line_id(&lines, "a");
-    let stages = [("a".to_owned(), Stage { reached: 3, all: 5 })];
+    let stages = [("a".to_owned(), Stage { reached: 3, all: 5, recovered: false })];
     for width in 16..=24 {
         for selected in [None, Some(at)] {
             let list = brief(&lines, selected, &stages, width, false);
@@ -739,7 +754,7 @@ fn orbit_marks_both_rows_in_the_margin_without_tinting_the_portrait_or_shortenin
     let mut content = Content {
         tree: lines,
         selected: Some(at),
-        stages: vec![("a".to_owned(), Stage { reached: 3, all: 5 })],
+        stages: vec![("a".to_owned(), Stage { reached: 3, all: 5, recovered: false })],
         ..Content::default()
     };
     let list = brief(&content.tree, content.selected, &content.stages, 24, true);
@@ -768,7 +783,7 @@ fn orbit_marks_both_rows_in_the_margin_without_tinting_the_portrait_or_shortenin
 #[test]
 fn every_line_of_the_designs_list_is_on_it_once_and_nothing_overlaps_at_any_width() {
     let lines = rail_lines();
-    let stages = [("c".to_owned(), Stage { reached: 2, all: 5 })];
+    let stages = [("c".to_owned(), Stage { reached: 2, all: 5, recovered: false })];
     for (width, airy) in (16..60).flat_map(|width| [(width, true), (width, false)]) {
         for selected in std::iter::once(None).chain((0..lines.len()).map(Some)) {
             let list = brief(&lines, selected, &stages, width, airy);

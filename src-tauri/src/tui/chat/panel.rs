@@ -902,8 +902,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.engine.as_ref().map_or_else(Vec::new, |engine| engine.mission_project_groups())
     }
 
-    pub(in crate::tui) fn mission_briefs(&self) -> Vec<crate::persistence::MissionBrief> {
-        self.engine.as_ref().and_then(|e| e.live_memory()).map_or_else(Vec::new, |m| m.mission_briefs())
+    pub(in crate::tui) fn mission_roster(&self) -> (Vec<crate::persistence::MissionBrief>, Vec<crate::persistence::missions::MissionStage>) {
+        self.engine.as_ref().and_then(|e| e.live_memory()).map_or_else(Default::default, |m| m.mission_roster())
     }
 
     pub(in crate::tui) fn mission_comparisons(&self) -> Vec<crate::persistence::missions::MissionComparison> {

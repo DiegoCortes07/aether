@@ -97,6 +97,10 @@ Una terminal externa puede aparecer en la observación de [adaptadores](adapters
 
 ## Ciclo de vida y recuperación
 
+Al volver a abrir AETHER, la lista recupera la barra de una misión si el host confirma que sigue viva la misma terminal, con el mismo programa, inicio y carpeta. La barra sigue la actividad nueva (incluido el inicio y fin de una comprobación). Una alerta tiene prioridad. Si el host no responde o la identidad es ambigua, no se muestra una barra recuperada. Un indicador completo recuperado no es una nueva recomendación para integrar.
+
+Las misiones anteriores a este registro se reconocen solo si coinciden carpeta e intervalo de lanzamiento y hay una referencia al handoff o un lanzamiento del asistente en el worktree dedicado. No se deduce una misión por compartir carpeta. Reabrir no repite la tarea, no escribe en la terminal ni restaura autorizaciones.
+
 La ficha local de cada misión conserva también la identidad de su terminal (id, programa e inicio) y la última etapa observada con su hora. El vigilante actualiza la etapa solo al cambiar. El registro no contiene pantalla, tarea ni credenciales adicionales; se borra junto con la ficha al limpiar la memoria o superar el límite de 64 misiones. Es información de presentación, no una autorización para dirigir la terminal, repetir el encargo o integrar una rama.
 
 **Gentle Shell conserva el perfil, el modelo y el esfuerzo elegidos** aunque haya terminales abiertas en otra compilación. Aether comprueba que el host autenticado use el protocolo v2 e informe su compilación. Envía las opciones por esa misma conexión, sin reiniciar el host ni reenviar el inicio si se desconecta. Si el host está ocupado y no acredita compatibilidad, no inicia la sesión ni cierra las existentes.

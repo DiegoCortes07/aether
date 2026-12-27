@@ -56,6 +56,7 @@ mod shortcuts;
 mod quota;
 mod mention;
 mod motion;
+mod mission_stages;
 mod radar;
 mod shell;
 mod search;
@@ -436,8 +437,8 @@ struct Board {
     mission_groups: Vec<(String, String)>,
     mission_briefs: Vec<crate::persistence::MissionBrief>,
     mission_comparisons: Vec<crate::persistence::missions::MissionComparison>,
-    /// How far the missions of the conversation have come, by the terminal each runs in (`Panel::mission_stages`).
-    stages: Vec<(String, roster::Stage)>,
+    /// Display-only checkpoints and current cards, keyed by original terminal.
+    stages: mission_stages::Sources,
     hosted: Vec<crate::terminal::protocol::SessionInfo>,
     host_current: bool,
     host_known: bool,
@@ -557,9 +558,9 @@ impl Board {
             hosted |= self.host_unavailable(now);
         }
         let groups = panel.map_or_else(Vec::new, Panel::mission_project_groups);
-        let briefs = panel.map_or_else(Vec::new, Panel::mission_briefs);
+        let (briefs, saved) = panel.map_or_else(Default::default, Panel::mission_roster);
         let comparisons = panel.map_or_else(Vec::new, Panel::mission_comparisons);
-        let stages = panel.map_or_else(Vec::new, Panel::mission_stages);
+        let stages = mission_stages::Sources { live: panel.map_or_else(Vec::new, Panel::mission_stages), saved };
         if self.mission_groups == groups && self.mission_briefs == briefs && self.mission_comparisons == comparisons && self.stages == stages { return hosted; }
         self.stages = stages;
         self.nicks.retain(|_, nick| !nick.awaiting_brief.as_ref().is_some_and(|id| briefs.iter().any(|b| b.id == *id)));
@@ -1127,7 +1128,7 @@ impl Board {
         self.travel.note(travellers.iter().map(|(id, going)| (id.as_str(), *going)), self.motion.phase());
         let moving = roster::moving(&tree) || (interface::rail() && travellers.iter().any(|(_, going)| *going));
         let selected_host = self.selected_terminal().filter(|_| self.host_current).map(|terminal| terminal.id.clone());
-        let stages = self.stages.iter().filter_map(|(hosted, stage)| self.hosted.iter().find(|s| s.id == *hosted).map(|s| (radar::host_row_id(s), *stage))).collect();
+        let stages = if self.host_current { self.stages.project(&self.hosted, &self.mission_briefs, &self.events, &rows) } else { Vec::new() };
         let content = Content { selected_host, header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, stages, filter, observed: true, moving, travel: self.travel.clone(), phase: self.phase };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));

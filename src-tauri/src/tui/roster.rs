@@ -814,9 +814,16 @@ fn rail_kid(kid: &RadarRow, last: bool, picked: bool, width: usize) -> Vec<Span<
 pub(super) struct Stage {
     pub(super) reached: u8,
     pub(super) all: u8,
+    /// Display-only: not a freshly checked worktree or advice to merge.
+    pub(super) recovered: bool,
 }
 
 impl Stage {
+    pub(super) fn from_phase(phase: crate::aether::mission_card::Phase, recovered: bool) -> Self {
+        use crate::aether::mission_card::Phase;
+        Self { reached: phase as u8 + 1, all: Phase::Ready as u8 + 1, recovered }
+    }
+
     /// The last stage: its branch waits to be joined.
     fn ready(self) -> bool {
         self.reached >= self.all
@@ -847,8 +854,10 @@ pub(super) fn telling(row: &RadarRow, stage: Option<Stage>) -> Telling {
     if let Some(colour) = alert_colour(row.state) { return Telling::Alert(word(row.state), colour); }
     let works = doing(row) == Doing::Working && !row.done;
     match stage {
+        Some(stage) if stage.recovered && matches!(row.state, "working" | "running-tool" | "host-alive" | "idle") => Telling::Mission(stage),
+        Some(stage) if stage.recovered => Telling::Resting,
         Some(stage) if stage.ready() && !works => Telling::Done("Listo para unir"),
-        Some(stage) if works => Telling::Mission(stage),
+        Some(stage) if works || row.state == "host-alive" => Telling::Mission(stage),
         _ if row.done => Telling::Done("Terminó"),
         _ if works => Telling::Working(match row.tool.as_deref() {
             Some(tool) => format!("{} · {}", word(row.state), clean(tool, MAX_FIELD)),
