@@ -609,7 +609,9 @@ impl Handoff {
     pub(in crate::aether) fn with_web_notice(mut self, notice: &'static str) -> Result<Self, String> {
         self.web_notice = Some(notice);
         self.render();
-        if self.markdown.len() > MAX_READ { return Err(too_long()); }
+        if self.markdown.len() > MAX_READ {
+            return Err("el handoff con la política web no cabe en el límite permitido; acota el encargo antes de lanzarlo".into());
+        }
         Ok(self)
     }
 

@@ -393,7 +393,7 @@ mod turn_tests {
         let first = |text: &str| text.lines().position(|l| l.starts_with("Your tools are"));
         assert_eq!(first(&turn), first(&read_only));
         let at = first(&turn).unwrap();
-        let tail = |text: &str| text.lines().skip(at + 1).filter(|l| !l.starts_with("- This private/local turn") && !l.starts_with("- In plan mode, never say")).collect::<Vec<_>>().join("\n");
+        let tail = |text: &str| text.lines().skip(at + 1).filter(|l| !l.starts_with("- Use web_search with the user's exact public question") && !l.starts_with("- In plan mode, never say")).collect::<Vec<_>>().join("\n");
         assert_eq!(tail(&turn), tail(&read_only), "only the opening and the two rules of the chat turn differ");
     }
 }
