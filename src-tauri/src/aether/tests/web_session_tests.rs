@@ -89,6 +89,47 @@ fn followups_report_provider_changes_and_recheck_plan_before_sending() {
 }
 
 #[test]
+fn weak_native_sources_offer_a_choice_without_resending_the_question() {
+    use crate::web_research::{native_evidence, NativeSearch};
+    let question = "¿Qué se sabe de la Hackmas de fly.io?";
+    let r = rig(&[r#"{"say":"El evento de Sprites."}"#], none());
+    let unrelated = native_evidence("No pude confirmar el evento.", vec![
+        ("Blog".into(), "https://fly.io/articles/".into()),
+        ("Hack-mas".into(), "https://community.fly.io/t/123".into()),
+    ], None).unwrap();
+    let primary = fake(&r, Ok(unrelated));
+    let direct = native_evidence("El evento de Sprites.", vec![
+        ("Hack-mas".into(), "https://fly.io/events/".into()),
+    ], None).unwrap();
+    let retried = Arc::new(Mutex::new(Vec::new()));
+    let (calls, answer) = (retried.clone(), direct.clone());
+    *r.aether.test_web_fallback.lock().unwrap() = Some(NativeSearch::new(
+        "Exa", "Exa MCP", move |query, _| {
+            calls.lock().unwrap().push(query.to_owned());
+            Ok(answer.clone())
+        },
+    ));
+    let preview = r.aether.say(question).unwrap().reply;
+    assert!(preview.contains("Claude Code") && primary.lock().unwrap().is_empty());
+    let first = r.aether.say("Buscar en internet").unwrap().reply;
+    assert!(first.contains("Fuentes de Claude Code") && first.contains("https://fly.io/articles/"));
+    assert!(first.contains("Exa") && first.contains("«Cambiar de proveedor»"), "{first}");
+    assert!(r.aether.web_decision().contains("contrastar"));
+    assert_eq!(r.aether.say("muéstrame lo que encontraste").unwrap().reply, first);
+    assert!(retried.lock().unwrap().is_empty());
+    let second = r.aether.say("Cambiar de proveedor").unwrap().reply;
+    assert!(second.contains("Fuentes de Exa") && second.contains("https://fly.io/events/"), "{second}");
+    assert_eq!(*primary.lock().unwrap(), [question]);
+    assert_eq!(*retried.lock().unwrap(), [question]);
+
+    let matched = fake(&r, Ok(direct));
+    assert!(r.aether.say(question).unwrap().reply.contains("¿Buscar en internet"));
+    let third = r.aether.say("Buscar en internet").unwrap().reply;
+    assert!(third.contains("Fuentes de Claude Code") && !third.contains("«Cambiar de proveedor»"), "{third}");
+    assert_eq!(*matched.lock().unwrap(), [question]);
+}
+
+#[test]
 fn fetch_requires_the_exact_public_url_and_a_user_decision_before_dns() {
     let url = "https://fly.io/hackmas/";
     let call = serde_json::json!({"calls":[{"tool":"web_fetch","args":{"url":url}}]}).to_string();

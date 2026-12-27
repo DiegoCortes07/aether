@@ -37,6 +37,13 @@ impl Request {
     }
 }
 
+fn public_domain(part: &str) -> Option<String> {
+    let name = part.trim_matches(['?', '¿', '.', ',', '!', '"']);
+    if !name.contains('.') { return None; }
+    let url = format!("https://{name}/");
+    web_research::citation_url(&url, "\0").then(|| prose::host(&url)).flatten()
+}
+
 fn words(text: &str) -> String {
     fold_ascii(text).split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
 }
@@ -559,10 +566,7 @@ impl Aether {
         }
         // A public domain in a standalone title can propose a lookup, never
         // authorize it by itself. All other paraphrases can use the tools.
-        if public_subject(user) && validate_query(user).is_ok() && user.split_whitespace().any(|part| {
-            let name = part.trim_matches(['?', '¿', '.', ',', '!', '"']);
-            name.contains('.') && web_research::citation_url(&format!("https://{name}/"), "\0")
-        }) {
+        if public_subject(user) && validate_query(user).is_ok() && user.split_whitespace().any(|part| public_domain(part).is_some()) {
             return Some(self.public_question(user.to_owned(), false, engine));
         }
         let explicit = text.starts_with("investiga ") || text.starts_with("research ") || outside(&text);

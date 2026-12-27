@@ -96,6 +96,30 @@ pub(crate) fn web_evidence(query: &str, provider: &str, answer: &NativeAnswer) -
         "excerpt":redact_public(&answer.summary), "sources":sources, "untrusted":true})
 }
 
+/// A successful search can still return a generic index or only third-party
+/// links. This hint never authorizes a search, modifies a query or hides links.
+fn native_coverage_hint(query: &str, answer: &NativeAnswer) -> Option<String> {
+    let reason = if answer.sources.is_empty() {
+        "La búsqueda no incluyó enlaces verificables.".to_owned()
+    } else {
+        let host = query.split_whitespace().find_map(public_domain)?;
+        let compact = |s: &str| words(s).replace(' ', "");
+        let terms: Vec<_> = query.split_whitespace()
+            .filter(|part| public_domain(part).is_none())
+            .map(compact).filter(|term| term.chars().count() >= 5).collect();
+        let matched = answer.sources.iter().any(|source| {
+            if prose::host(&source.url).as_deref() != Some(host.as_str()) { return false; }
+            let path = source.url.split(['?', '#']).next().unwrap_or_default()
+                .splitn(4, '/').nth(3).unwrap_or_default();
+            let (title, path) = (compact(&source.title), compact(path));
+            terms.is_empty() || terms.iter().any(|term| title.contains(term) || path.contains(term))
+        });
+        if matched { return None; }
+        format!("No vi una coincidencia directa con el tema en los títulos o rutas de {host}.")
+    };
+    Some(format!("{reason} Para contrastar la misma consulta con Exa, elige «Cambiar de proveedor».\n\n"))
+}
+
 pub(super) fn failure(label: &str) -> String {
     let next = match label {
         "Exa" => " Comprueba la conexión o configura Tavily.",
@@ -258,12 +282,22 @@ impl Aether {
             }
         }
         if result.as_ref().is_err_and(|e| e == TRANSIENT) { result = Err(failure(target.label)); }
+        if !matches!(target.label, "Exa" | "Tavily") {
+            if let Some(hint) = result.as_ref().ok().and_then(|a| native_coverage_hint(&request.query, a)) {
+                notice = hint;
+            }
+        }
         (target, result, notice)
     }
 
-    fn save_search(&self, request: &Request, label: &str, reply: &Result<String, String>) {
+    fn save_search(&self, request: &Request, label: &str, reply: &Result<String, String>, notice: &str) {
         let choice = match label { "Exa" => Choice::Exa, "Tavily" => Choice::Tavily, _ => Choice::Auto };
-        self.web_session(|s| s.remember(Input::Search(request.query.clone(), choice), label, reply));
+        self.web_session(|s| {
+            s.remember(Input::Search(request.query.clone(), choice), label, reply);
+            if !notice.is_empty() && reply.is_ok() {
+                s.note(&format!("{label} · {}", notice.trim()));
+            }
+        });
     }
 
     pub(super) fn answer_public(&self, request: Request) -> String {
@@ -289,7 +323,7 @@ impl Aether {
             if let Some(why) = self.web_block() { return Err(why); }
             render(evidence, label).ok_or_else(|| failure(label))
         }).map(|answer| format!("{notice}{answer}")).map_err(|why| format!("{notice}{why}"));
-        self.save_search(&request, label, &reply);
+        self.save_search(&request, label, &reply, &notice);
         reply.unwrap_or_else(|why| why)
     }
 
@@ -350,8 +384,9 @@ impl Aether {
         } else {
             let (target, result, notice) = self.lookup(&request);
             let reply = result.as_ref().map_err(|e| e.to_owned()).and_then(|evidence|
-                render(evidence.clone(), target.label).ok_or_else(|| failure(target.label)));
-            self.save_search(&request, target.label, &reply);
+                render(evidence.clone(), target.label).ok_or_else(|| failure(target.label)))
+                .map(|answer| format!("{notice}{answer}"));
+            self.save_search(&request, target.label, &reply, &notice);
             result.map(|answer| (answer, target.label, notice))
         };
         match result {

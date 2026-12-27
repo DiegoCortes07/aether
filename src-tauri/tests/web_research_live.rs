@@ -22,7 +22,11 @@ const DEEPSEEK: &str = "opencode-go/deepseek-v4.1-flash";
 #[ignore = "real subscription and public internet; requires a dedicated empty workspace and explicit consent"]
 fn public_search_through_chat() {
     let setting = |k: &str| std::env::var(k).expect("missing live-test selection");
-    assert_eq!(setting("AETHER_LIVE_CONSENT"), "one-public-web-search");
+    let allow_retry = match setting("AETHER_LIVE_CONSENT").as_str() {
+        "one-public-web-search" => false,
+        "public-web-search-and-offered-retry" => true,
+        _ => panic!("explicit live-test consent required"),
+    };
     let root = std::env::current_dir().unwrap();
     assert_eq!(root.file_name().unwrap(), "aether-public-search");
     assert!(root.starts_with(std::env::temp_dir()) && root.read_dir().unwrap().next().is_none());
@@ -33,11 +37,12 @@ fn public_search_through_chat() {
     let case = setting("AETHER_LIVE_CASE");
     let question = match case.as_str() {
         "hackmas" => "¿Qué se sabe de la Hackmas de fly.io?",
+        "keywords" => "Buscar en internet: Hackmas fly.io",
         "eclipse" => "Busca en internet en qué fecha fue el eclipse solar total de abril de 2024 según NASA",
         _ => panic!("not an approved public test question"),
     };
     let route = setting("AETHER_LIVE_ENGINE");
-    let (engine, adapter, search): (&str, Arc<dyn Provider>, &str) = match route.as_str() {
+    let (engine, adapter, mut search): (&str, Arc<dyn Provider>, &str) = match route.as_str() {
         "agy" => ("agy", Arc::new(AgyProvider::detect()), "Exa"),
         "opencode-go" => ("opencode", OpenCodeProvider::for_engine().with_model(DEEPSEEK).unwrap(), "Exa"),
         "codex" => ("openai", Arc::new(OpenAiProvider::detect()), "OpenAI Codex"),
@@ -72,10 +77,28 @@ fn public_search_through_chat() {
     }
     // Report only the locally generated decision and public source hosts, never
     // raw CLI streams, environment, model output, tokens, or fetch parameters.
-    let rows = calls();
+    let mut rows = calls();
     println!("route={route} case={case} attempts={} decision={}", rows.len(), chat.web_decision());
     assert_eq!(rows.len(), 1, "expected a single public search");
     assert_eq!(rows[0].execution_status, "auto_ok", "search transport did not complete");
+    assert!(rows[0].target_session.as_deref().is_some_and(|s| s.starts_with(match search {
+        "OpenAI Codex" => "Codex CLI", _ => search,
+    })), "wrong primary audit destination");
+    if search != "Exa" && reply.contains("«Cambiar de proveedor»") && reply.contains("Exa") {
+        assert!(reply.contains(&format!("Fuentes de {search} (consulta: "))
+            || reply.contains(&format!("Búsqueda de {search} sin enlaces verificables.")));
+        println!("route={route} primary={search} limited; offered=Exa");
+        assert!(allow_retry, "primary evidence limited; retry requires separate authorization");
+        assert!(say("muéstrame lo que encontraste") == reply, "primary result was lost");
+        assert_eq!(calls().len(), 1, "unapproved automatic switch");
+        reply = say("Cambiar de proveedor");
+        rows = calls();
+        assert_eq!(rows.len(), 2, "expected exactly one user-requested retry");
+        assert!(rows.iter().any(|r| r.execution_status == "auto_ok" &&
+            r.target_session.as_deref().is_some_and(|s| s.starts_with("Exa MCP"))), "no successful Exa retry");
+        search = "Exa";
+        println!("route={route} action=Cambiar de proveedor attempts={} decision={}", rows.len(), chat.web_decision());
+    }
     let footer = format!("\n\nFuentes de {search} (consulta: ");
     let (answer, sources) = reply.rsplit_once(&footer).expect("missing verified sources from the expected route");
     let hosts: Vec<_> = sources.lines().skip(1)
@@ -88,9 +111,20 @@ fn public_search_through_chat() {
     let answer = answer.to_lowercase();
     assert!(answer.len() > 30 && !answer.contains("no devolvió un resumen"));
     match case.as_str() {
-        "hackmas" => assert!(answer.contains("hackmas") && answer.contains("fly"), "answer missed the event"),
+        "hackmas" | "keywords" => {
+            // The event is also styled “Hack-mas”. A generic Fly.io blog index
+            // or a negative answer that repeats the question isn't evidence.
+            let compact = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+            assert!(compact(&answer).contains("hackmas") && answer.contains("fly"), "answer missed the event");
+            assert!(answer.contains("2026") && (answer.contains("sprite")
+                || answer.contains("agente") || answer.contains("agent ")), "no event details in the answer");
+            assert!(sources.lines().any(|l| l.contains("https://fly.io/hackmas/")),
+                "missing first-party event page");
+        }
         "eclipse" => {
-            assert!(answer.contains('8') && (answer.contains("abril") || answer.contains("april")) && answer.contains("2024"));
+            let date = answer.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+            assert!(["8 de abril de 2024", "8 abril 2024", "april 8 2024", "8 april 2024"]
+                .iter().any(|d| format!(" {date} ").contains(&format!(" {d} "))), "wrong eclipse date");
             assert!(hosts.iter().any(|h| *h == "nasa.gov" || h.ends_with(".nasa.gov")), "missing NASA citation");
         }
         _ => unreachable!(),
