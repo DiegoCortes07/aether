@@ -106,9 +106,6 @@ fn render_column(frame: &mut Frame, view: &View) {
     let (orbit, planet, below) = globe(column);
     let agents = agents(content);
     let mut sheet = Sheet::new(frame.buffer_mut(), column);
-    // A live run in course lights the stretch of the orbit of its finished steps (S13).
-    let run = view.panel.and_then(|panel| panel.live_test.progress()).filter(|run| run.total > 0).map_or(0.0, |run| run.done as f64 / run.total as f64);
-    orbit.draw(&mut sheet, theme::mix(tones.bg, tones.faint, 0.75), run, tones.accent);
     planet::draw(&mut sheet, orbit.cx, orbit.cy, planet, 0.0);
     for (agent, angle) in moons(&agents, content) {
         let (symbol, ink) = match (&agent.telling, agent.selected) {
