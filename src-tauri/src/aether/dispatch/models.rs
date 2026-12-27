@@ -194,9 +194,10 @@ pub fn choices(program: &str) -> Vec<(&'static str, Vec<&'static str>)> {
             .map(|m| (*m, launch_models::gentle_shell_efforts_for(m).iter().copied().filter(|e| protocol::validate_effort(e).is_ok()).collect()))
             .collect();
     }
-    let Some(engine) = crate::assistant::actions::launch::engine_for(program) else { return Vec::new() };
+    use crate::assistant::actions::launch;
+    let Some(engine) = launch::engine_for(program) else { return Vec::new() };
     models::names(engine).into_iter()
-        .map(|m| (m, if models::effort_is_in_model(engine) { Vec::new() } else { models::efforts_for(engine, m) }))
+        .map(|m| (m, if models::effort_is_in_model(engine) { Vec::new() } else { launch::efforts_for(engine, m) }))
         .collect()
 }
 

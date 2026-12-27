@@ -4,6 +4,7 @@ use super::{dress, mix, noise, ramp, Sheet};
 use crate::tui::theme::Tones;
 use ratatui::style::Color;
 use std::cell::RefCell;
+use std::f64::consts::{FRAC_PI_4, TAU};
 use std::rc::Rc;
 
 /// How far the planet and its rings lean, and how flat the rings look.
@@ -17,11 +18,14 @@ const RINGS: [(f64, f64, f64); 2] = [(1.38, 1.62, 0.95), (1.69, 1.9, 0.6)];
 const LIGHT: [f64; 3] = [-0.560_224, -0.500_2, 0.660_264];
 /// Steps of a radian the surface turns in.
 const TURN: f64 = 14.0;
+/// Target spacing on the braille grid and angular length of a moon's fading trail in radians.
+const DOT_SPACING: f64 = 2.3;
+const TRAIL_ARC: f64 = 0.44;
 
 /// One pixel: where it is from the centre, its colour and how much of it is covered.
 type Pixel = (i32, i32, Color, f64);
-/// The theme, the radius in hundredths of a pixel and the step of the turn.
-type Key = (&'static str, i64, i64);
+/// The theme, radius in hundredths of a pixel, step of the turn and axes centred between pixels.
+type Key = (&'static str, i64, i64, [bool; 2]);
 
 thread_local! {
     static DRAWN: RefCell<Option<(Key, Rc<Vec<Pixel>>)>> = const { RefCell::new(None) };
@@ -57,16 +61,17 @@ fn sample(u: f64, v: f64, spin: f64, tones: &Tones) -> Option<(Color, f64)> {
     Some((ramp(&tones.planet, light), 1.0))
 }
 
-fn pixels(radius: f64, turn: i64, tones: &Tones) -> Vec<Pixel> {
+fn pixels(radius: f64, turn: i64, tones: &Tones, between: [bool; 2]) -> Vec<Pixel> {
     let reach = (radius * 1.95).ceil() as i32;
     let spin = turn as f64 / TURN;
+    let [dx, dy] = between.map(|split| if split { 0.5 } else { 0.0 });
     let mut out = Vec::new();
     for y in -reach..=reach {
         for x in -reach..=reach {
             let (mut sum, mut solid) = ([0.0; 3], 0.0);
             for (j, i) in (-1..=1).flat_map(|j| (-1..=1).map(move |i| (j, i))) {
-                let at = |cell: i32, step: i32| (f64::from(cell) + f64::from(step) / 3.0) / radius;
-                let Some((Color::Rgb(r, g, b), weight)) = sample(at(x, i), at(y, j), spin, tones) else { continue };
+                let at = |cell: i32, offset: f64, step: i32| (f64::from(cell) + offset + f64::from(step) / 3.0) / radius;
+                let Some((Color::Rgb(r, g, b), weight)) = sample(at(x, dx, i), at(y, dy, j), spin, tones) else { continue };
                 for (sum, channel) in sum.iter_mut().zip([r, g, b]) { *sum += f64::from(channel) * weight; }
                 solid += weight;
             }
@@ -79,26 +84,28 @@ fn pixels(radius: f64, turn: i64, tones: &Tones) -> Vec<Pixel> {
     out
 }
 
-/// The planet, `radius` pixels round the pixel (cx, cy), turned `spin` radians.
+/// The centre is measured from the sheet's corner in half-pixel increments, just like the orbit.
 pub(in crate::tui) fn draw(sheet: &mut Sheet, cx: f64, cy: f64, radius: f64, spin: f64) {
     let (theme, tones) = dress();
     let turn = (spin * TURN).floor() as i64;
-    let key = (theme, (radius * 100.0).round() as i64, turn);
+    // An even column count puts the centre on a pixel boundary, not in the pixel to its right.
+    let between = [cx, cy].map(|at| at.fract() == 0.0);
+    let key = (theme, (radius * 100.0).round() as i64, turn, between);
     let drawn = DRAWN.with_borrow_mut(|drawn| match drawn {
         Some((of, pixels)) if *of == key => Rc::clone(pixels),
         _ => {
-            let fresh = Rc::new(pixels(radius, turn, tones));
+            let fresh = Rc::new(pixels(radius, turn, tones, between));
             *drawn = Some((key, Rc::clone(&fresh)));
             fresh
         }
     });
-    let (cx, cy) = (cx.round() as i32, cy.round() as i32);
+    let (cx, cy) = (cx.floor() as i32, cy.floor() as i32);
     for (x, y, colour, solid) in drawn.iter() { sheet.px(cx + x, cy + y, *colour, *solid); }
 }
 
 /// The angle `turn` (0 to 1) of the way round from the top, clockwise.
 pub(in crate::tui) fn angle(turn: f64) -> f64 {
-    (turn - 0.25) * std::f64::consts::TAU
+    (turn - 0.25) * TAU
 }
 
 /// The circle the moons go round on: its centre and its radius, in pixels.
@@ -106,38 +113,58 @@ pub(in crate::tui) fn angle(turn: f64) -> f64 {
 pub(in crate::tui) struct Orbit {
     pub(in crate::tui) cx: f64,
     pub(in crate::tui) cy: f64,
-    pub(in crate::tui) radius: f64,
+    radius: f64,
+    dots: i32,
 }
 
 impl Orbit {
-    /// The point of it at `angle` radians: 0 at the right, growing downwards.
-    pub(in crate::tui) fn point(self, angle: f64) -> (f64, f64) {
-        (self.cx + angle.cos() * self.radius, self.cy + angle.sin() * self.radius)
+    pub(in crate::tui) fn centered(width: u16, radius: f64) -> Self {
+        let (cx, cy) = (f64::from(width) / 2.0, radius + 1.5);
+        // Keep both edges on the sheet even when the large orbit just fits (40 columns).
+        let radius = radius.min(cx - 0.5);
+        // Sample equal octants halfway through each step so each axis falls between two dots.
+        // Cross the outer grid line one step from the axis:
+        // only that first pair reaches the rim, not a flat run or a lone protruding dot.
+        let octant = (2.0 * radius * FRAC_PI_4 / DOT_SPACING).round().max(1.0) as i32;
+        let dots = 8 * octant;
+        let radius = radius / (TAU / f64::from(dots)).cos();
+        Self { cx, cy, radius, dots }
+    }
+
+    /// The braille position at `angle` radians: 0 at the right, growing downwards.
+    fn point(self, angle: f64) -> (i32, i32) {
+        let (sin, cos) = angle.sin_cos();
+        let dot = |centre: f64, direction: f64| ((centre + direction * self.radius) * 2.0).floor() as i32;
+        (dot(self.cx, cos), dot(self.cy, sin))
     }
 
     /// The cell a moon at `angle` is in, from the sheet's corner. What draws it and what a click is tested against.
     pub(in crate::tui) fn cell(self, angle: f64) -> (i32, i32) {
         let (x, y) = self.point(angle);
-        (x.floor() as i32, (y / 2.0).floor() as i32)
+        (x.div_euclid(2), y.div_euclid(4))
     }
 
-    /// A dot of the braille grid at `angle`.
-    fn dot(self, sheet: &mut Sheet, angle: f64, colour: Color) {
-        let (x, y) = self.point(angle);
-        sheet.dot((x * 2.0).floor() as i32, (y * 2.0).floor() as i32, colour);
+    fn dot(self, sheet: &mut Sheet, index: i32, colour: Color) {
+        let turn = (f64::from(index.rem_euclid(self.dots)) + 0.5) / f64::from(self.dots);
+        let (x, y) = self.point(angle(turn));
+        sheet.dot(x, y, colour);
     }
 
     /// The dotted line of the whole circle, the first `share` of it (from the top round to the right) in `lit`.
     pub(in crate::tui) fn draw(self, sheet: &mut Sheet, colour: Color, share: f64, lit: Color) {
-        let dots = (self.radius * 6.8).round() as i32;
-        for dot in 0..dots {
-            let at = f64::from(dot) / f64::from(dots);
-            self.dot(sheet, angle(at), if at < share { lit } else { colour });
+        for dot in 0..self.dots {
+            let at = f64::from(dot) / f64::from(self.dots);
+            self.dot(sheet, dot, if at < share { lit } else { colour });
         }
     }
 
     /// What a moon at `angle` leaves behind it, in its `colour` and into the `ground`.
     pub(in crate::tui) fn trail(self, sheet: &mut Sheet, angle: f64, colour: Color, ground: Color) {
-        for step in (1..8).rev() { self.dot(sheet, angle - f64::from(step) * 0.055, mix(colour, ground, f64::from(step) / 8.0)); }
+        // Recolour the arc behind the moon instead of drawing a second, out-of-phase dotted line.
+        let head = ((angle / TAU + 0.25) * f64::from(self.dots)).floor() as i32;
+        let span = (TRAIL_ARC * f64::from(self.dots) / TAU).round() as i32;
+        for step in (1..span).rev() {
+            self.dot(sheet, head - step, mix(colour, ground, f64::from(step) / f64::from(span)));
+        }
     }
 }

@@ -665,7 +665,7 @@ impl Aether {
         let model_efforts: serde_json::Map<String, serde_json::Value> = choices.iter().map(|(model, efforts)| ((*model).to_owned(), serde_json::json!(efforts))).collect();
         let orchestrator = leading.map(|p| serde_json::json!({ "profile": p.name, "model": p.orchestrator_model, "effort": p.orchestrator_thinking }));
         let efforts: Vec<&str> = match (engine, &advice.model) {
-            (Some(e), Some(m)) => crate::assistant::models::efforts_for(e, m),
+            (Some(e), Some(m)) => launch::efforts_for(e, m),
             _ if gentle => choices.first().map(|(_, efforts)| efforts.clone()).unwrap_or_default(),
             _ => Vec::new(),
         };

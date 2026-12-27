@@ -19,6 +19,20 @@ pub fn engine_for(program: &str) -> Option<&'static str> {
     ENGINES.iter().find(|(p, _)| *p == program).map(|(_, e)| *e)
 }
 
+/// Claude Code's mode of planning its own dynamic workflows. It is asked for where the effort goes: `claude --effort
+/// ultracode` (2.1.203 or later) starts the session at `xhigh` with the mode on, and a model without `xhigh` cannot take it.
+/// Source: https://code.claude.com/docs/en/model-config, read 2026-12-26.
+pub const ULTRACODE: &str = "ultracode";
+
+/// The efforts a launch of `engine`'s program takes beside `model`, lowest first: the model's own levels and, for Claude
+/// Code, ultracode at the end. Only a launch takes it: `models::efforts_for`, what the chat's own engines send to a
+/// provider, never lists it.
+pub fn efforts_for(engine: &str, model: &str) -> Vec<&'static str> {
+    let mut efforts = models::efforts_for(engine, model);
+    if engine == "claude" && efforts.contains(&"xhigh") && !efforts.contains(&ULTRACODE) { efforts.push(ULTRACODE); }
+    efforts
+}
+
 pub fn label(program: &str) -> &str {
     match program {
         "claude" => "Claude Code",
@@ -145,11 +159,11 @@ fn check_effort(program: &str, engine: Option<&str>, model: Option<&str>, effort
     };
     // Codex without a model is its own default; Claude without one may be any of its models.
     let known = model.or(if engine == "openai" { Some("default") } else { None });
-    match known {
-        Some(m) => models::find_effort(engine, m, effort).map(str::to_owned).ok_or_else(|| bad(models::efforts_for(engine, m).join(", "))),
-        None => models::models_for(engine).iter().find_map(|m| models::find_effort(engine, m.name, effort)).map(str::to_owned)
-            .ok_or_else(|| bad(models::models_for(engine).iter().flat_map(|m| models::efforts_for(engine, m.name)).fold(Vec::new(), |mut all, e| { if !all.contains(&e) { all.push(e); } all }).join(", "))),
-    }
+    let levels = match known {
+        Some(m) => efforts_for(engine, m),
+        None => models::models_for(engine).iter().flat_map(|m| efforts_for(engine, m.name)).fold(Vec::new(), |mut all, e| { if !all.contains(&e) { all.push(e); } all }),
+    };
+    levels.iter().find(|e| e.eq_ignore_ascii_case(effort)).map(|e| (*e).to_owned()).ok_or_else(|| bad(levels.join(", ")))
 }
 
 /// ` con el modelo X, esfuerzo Y y perfil Z`, or nothing when no choice was made.

@@ -64,7 +64,7 @@ fn seam(sheet: &mut Sheet, x: i32, ink: ratatui::style::Color) {
 /// under it.
 fn globe(column: Rect) -> (Orbit, f64, i32) {
     let (radius, planet) = if column.width >= BIG.0 && column.height >= BIG.1 { (20.0, 9.7) } else { (13.0, 6.2) };
-    (Orbit { cx: f64::from(column.width) / 2.0, cy: radius + 1.4, radius }, planet, radius as i32 + 2)
+    (Orbit::centered(column.width, radius), planet, radius as i32 + 2)
 }
 
 /// The moons: every agent that works, waits, failed or finished, and the one the cursor is on. Each with how far round
