@@ -56,7 +56,8 @@ fn comparison_natural_visual_completion_prompts_only_the_selected_merge() {
     *r.aether.handoff_store.lock().unwrap() = Some(store.clone());
     // Production calls attach in observer::backend so the terminal watches can report back.
     r.aether.attach();
-    r.host.idle.store(0, Ordering::SeqCst);
+    // Delivery waits for a quiet input, not an actively printing startup.
+    r.host.idle.store(5_000, Ordering::SeqCst);
     let base = git(&r.t.repo, &["rev-parse", "HEAD"]);
     r.aether.say(REQUEST).unwrap();
     r.aether.say("dale").unwrap();
