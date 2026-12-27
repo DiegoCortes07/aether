@@ -62,7 +62,9 @@ Siete herramientas condicionales gobiernan los [encargos](aether-workbench.md): 
 
 ## Transporte y aprobación
 
-En el chat, `message_agent` puede enviar un mensaje a un agente activo aunque haya más de 12 terminales. Si el destinatario queda fuera de las 12 que ofrece el asistente de escritorio, AETHER siempre pide confirmación. Al aprobar, comprueba que la terminal siga activa y pertenezca al mismo agente.
+El contexto de acciones muestra hasta 32 terminales activas, de la más reciente a la más antigua, y avisa si omite terminales, programas o carpetas. El límite de una acción global también es de 32 destinatarios.
+
+En el chat, `message_agent` y `stop_agent` aceptan una referencia exacta aunque no figure en esa lista. Ampliar la lista no amplía los permisos automáticos: fuera de las 12 terminales activas más antiguas o de la ventana de 32 más recientes, AETHER siempre pide confirmación. Al aprobar una detención, vuelve a comprobar que la terminal siga activa y conserve el mismo propietario.
 
 El registro indica qué motores pueden usar llamadas nativas. Después de resolver `auto`, AETHER comprueba que tenga un adaptador listo para el motor y modelo efectivos:
 

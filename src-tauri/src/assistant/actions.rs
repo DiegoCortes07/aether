@@ -21,10 +21,13 @@ pub const TOKEN_TTL_MS: u64 = 60_000;
 pub const MAX_PAYLOAD_CHARS: usize = 2_000;
 const MAX_PENDING: usize = 16;
 const SECTION_CHARS: usize = 3_000;
-const MAX_TARGETS: usize = 12;
-/// The same cut, for the other modules that offer these refs.
-pub const MAX_TARGETS_PUBLIC: usize = MAX_TARGETS;
-const MAX_PROJECTS: usize = 8;
+/// Shared bound for terminal listings and global terminal batches.
+pub const MAX_TERMINAL_TARGETS: usize = 32;
+/// The desktop's original automatic-action window. Targets beyond it always require a user confirmation.
+const MAX_AUTONOMY_TARGETS: usize = 12;
+/// Kept for lookup callers; presentation uses the shared 32-terminal window.
+pub const MAX_TARGETS_PUBLIC: usize = MAX_TERMINAL_TARGETS;
+const MAX_PROJECTS: usize = 32;
 const AUDIT_PAYLOAD_CHARS: usize = 2_000;
 
 pub mod launch;
@@ -289,6 +292,32 @@ pub fn targets(list: &[SessionInfo]) -> Vec<Target> {
     }).collect()
 }
 
+/// Context rows are complete references, not prose: never cut the middle of an ID or path.
+/// Reserve space for the omission count, including when the character budget runs out first.
+pub(super) fn context_rows(rows: impl ExactSizeIterator<Item = String>, limit: usize, kind: &str, budget: usize) -> String {
+    let mut left = rows.len();
+    if left == 0 { return "(none)\n".into(); }
+    let notice = |count| format!("[context limit: {kind} omitted: {count}]\n");
+    let mut out = String::new();
+    let mut room = budget;
+    for row in rows.take(limit) {
+        let size = row.chars().count();
+        let reserve = if left > 1 { notice(left - 1).len() } else { 0 };
+        if size + reserve > room { break; }
+        out.push_str(&row);
+        room -= size;
+        left -= 1;
+    }
+    if left > 0 { out.push_str(&notice(left)); }
+    out
+}
+
+/// The assistant supplies known projects in descending order of last activity.
+pub(super) fn context_folders(folders: &[String], budget: usize) -> String {
+    let rows = folders.iter().map(|p| format!("- {}\n", clean(p, SECTION_CHARS)));
+    context_rows(rows, MAX_PROJECTS, "folders", budget)
+}
+
 fn base_name(p: &str) -> &str { p.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(p) }
 
 fn label(t: &Target) -> String { format!("{} · {}", clean(&t.agent, 30), clean(base_name(&t.cwd), 60)) }
@@ -393,23 +422,23 @@ pub(crate) fn spawnable(p: &ProgramInfo) -> bool {
 /// The part of the context that tells the model what it may point an action at. Nothing volatile
 /// (no idle times), so a preview and the request that follows it hash the same.
 pub fn context_section(list: &[SessionInfo], programs: &[ProgramInfo], projects: &[String]) -> String {
-    let mut out = String::from("## Controllable terminals and actions (propose only when the user asks; the user approves each one)\n### Terminals hosted by Radar (use the ref as targetSession)\n");
-    let t = targets(list);
-    if t.is_empty() { out.push_str("(none)\n"); }
-    for t in t.iter().take(MAX_TARGETS) {
-        out.push_str(&format!("- {}: {} ({})\n", t.reference, label(t), if t.owner.is_some() { "can receive text and be stopped" } else { "can only be stopped" }));
-    }
-    out.push_str("### Programs term_spawn can start (payload = the id)\n");
-    let progs: Vec<&ProgramInfo> = programs.iter().filter(|p| spawnable(p)).collect();
-    if progs.is_empty() { out.push_str("(none)\n"); }
-    for p in progs { out.push_str(&format!("- {}: {}\n", clean(&p.id, 30), clean(&p.label, 40))); }
-    out.push_str("### Folders term_spawn can start it in (targetSession = the exact path)\n");
-    let eligible = eligible_projects(list, projects);
-    if eligible.is_empty() { out.push_str("(none)\n"); }
-    for p in eligible.iter().take(MAX_PROJECTS) { out.push_str(&format!("- {}\n", clean(p, 200))); }
-    out.push('\n');
-    if out.chars().count() > SECTION_CHARS { out = out.chars().take(SECTION_CHARS).collect::<String>() + "\n\n"; }
-    out
+    const HEADER: &str = "## Controllable terminals and actions (propose only when the user asks; the user approves each one)\n### Terminals hosted by Radar (use the ref as targetSession)\n";
+    const PROGRAMS: &str = "### Programs term_spawn can start (payload = the id)\n";
+    const FOLDERS: &str = "### Folders term_spawn can start it in (targetSession = the exact path)\n";
+    // Leave room for at least a notice in every later section, even with long terminal labels.
+    const RESERVE: usize = 80;
+    let room = SECTION_CHARS - HEADER.len() - PROGRAMS.len() - FOLDERS.len() - 1;
+    let rows = targets(list).into_iter().rev().map(|t| {
+        let capability = if t.owner.is_some() { "can receive text and be stopped" } else { "can only be stopped" };
+        format!("- {}: {} ({capability})\n", t.reference, label(&t))
+    });
+    let terminals = context_rows(rows, MAX_TERMINAL_TARGETS, "terminals", room - 2 * RESERVE);
+    let room = room - terminals.chars().count();
+    let available: Vec<_> = programs.iter().filter(|p| spawnable(p)).collect();
+    let rows = available.iter().map(|p| format!("- {}: {}\n", clean(&p.id, 30), clean(&p.label, 40)));
+    let programs = context_rows(rows, available.len(), "programs", room - RESERVE);
+    let folders = context_folders(&eligible_projects(list, projects), room - programs.chars().count());
+    format!("{HEADER}{terminals}{PROGRAMS}{programs}{FOLDERS}{folders}\n")
 }
 
 /// Added to the prompt when actions are enabled for the request.
@@ -502,6 +531,41 @@ pub enum Issued {
 
 fn invalid(why: &str) -> AssistantError { AssistantError::new("action_invalid", why.to_owned()) }
 
+/// The chat may name a precise live ID not shown in a bounded desktop prompt.
+pub(super) struct TargetContext<'a> {
+    pub chat: bool,
+    pub visible: &'a dyn Fn(&SessionInfo) -> bool,
+}
+
+impl TargetContext<'_> {
+    fn resolve(&self, term: &dyn Terminals, reference: &str) -> Result<(Target, bool), AssistantError> {
+        let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
+        let live = targets(&list);
+        let index = live.iter().position(|t| t.reference == reference)
+            .ok_or_else(|| invalid("La terminal elegida no existe, ya no está activa o no la aloja Radar"))?;
+        let target = &live[index];
+        let Some(session) = list.iter().find(|s| s.id == target.hosted_id && s.alive) else {
+            return Err(invalid("La terminal elegida ya no está activa"));
+        };
+        if !(self.visible)(session) {
+            return Err(invalid("La terminal elegida no está disponible para esta acción"));
+        }
+        // Compute autonomy on the original order, before filtering or reversing the list for display.
+        // Increasing the presentation limit must not authorize more automatic writes or stops.
+        let mut ask_first = index >= MAX_AUTONOMY_TARGETS;
+        if live.len() - index > MAX_TERMINAL_TARGETS && (!self.chat || !ask_first) {
+            let visible: std::collections::HashSet<_> = list.iter().filter(|s| s.alive && (self.visible)(s)).map(|s| &s.id).collect();
+            if live[index + 1..].iter().filter(|t| visible.contains(&t.hosted_id)).count() >= MAX_TERMINAL_TARGETS {
+                if !self.chat {
+                    return Err(invalid("La terminal está fuera de la ventana de acciones del escritorio; elige una de las terminales mostradas"));
+                }
+                ask_first = true;
+            }
+        }
+        Ok((target.clone(), ask_first))
+    }
+}
+
 /// Invisible and direction-changing characters (zero-width, bidi overrides and isolates, BOM): they let
 /// text render differently from the bytes it carries, which would defeat "the user sees what is sent".
 fn is_invisible(c: char) -> bool {
@@ -566,12 +630,13 @@ impl Registry {
 
     /// Validates a model proposal against the live state and issues the token for it.
     pub fn issue_with(&self, raw: &RawProposal, term: &dyn Terminals, known_projects: &[String], auto: &AutoContext, now: u64) -> Result<Issued, AssistantError> {
-        self.issue_in_context(raw, term, known_projects, auto, now, None)
+        let visible = |s: &SessionInfo| !auto.memory.is_some_and(|m| m.internal_terminal(s));
+        self.issue_in_context(raw, term, known_projects, auto, now, TargetContext { chat: false, visible: &visible })
     }
 
-    /// Only interactive chat supplies its recipient visibility rule. Its confirmation remains valid until answered or replaced.
+    /// Interactive chat confirmations remain valid until answered or replaced.
     pub(super) fn issue_in_context(&self, raw: &RawProposal, term: &dyn Terminals, known_projects: &[String],
-        auto: &AutoContext, now: u64, chat_visible: Option<&dyn Fn(&SessionInfo) -> bool>) -> Result<Issued, AssistantError> {
+        auto: &AutoContext, now: u64, context: TargetContext<'_>) -> Result<Issued, AssistantError> {
         let title = clean(&visible(&raw.title), 120);
         let explanation = clean(&visible(&raw.explanation), 600);
         let mut danger: Vec<String> = Vec::new();
@@ -581,19 +646,8 @@ impl Registry {
         let mut remember = None;
         let (proposal, plan, target_label) = match raw.action.as_str() {
             ACTION_WRITE | ACTION_KILL => {
-                let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
-                let unavailable = || invalid("La terminal elegida no existe, ya no está activa o no la aloja Radar");
-                let (index, target) = targets(&list).into_iter().enumerate()
-                    .find(|(_, t)| t.reference == raw.target_session).ok_or_else(unavailable)?;
-                // Chat's terminal_agents lists newest first, not the oldest MAX_TARGETS offered by context_section.
-                // Match the exact live ID, never a position from a previous snapshot.
-                if let Some(visible) = chat_visible {
-                    if !list.iter().any(|s| s.id == target.hosted_id && visible(s)) { return Err(unavailable()); }
-                }
-                if index >= MAX_TARGETS {
-                    if chat_visible.is_none() || raw.action != ACTION_WRITE { return Err(unavailable()); }
-                    ask_first = true;
-                }
+                let (target, needs_confirmation) = context.resolve(term, &raw.target_session)?;
+                ask_first = needs_confirmation;
                 if raw.action == ACTION_KILL {
                     (Proposal { title, target_session: target.reference.clone(), action: raw.action.clone(), payload: String::new(), explanation, launch: LaunchOptions::default() },
                         Plan::Kill { hosted_id: target.hosted_id.clone(), owner: target.owner.clone() }, label(&target))
@@ -627,9 +681,7 @@ impl Registry {
                 if !auto.confirm_only { return Err(invalid("Una tecla solo se pulsa desde un comando que escribiste, siempre con tu confirmación")); }
                 let intent = raw.payload.trim();
                 let (_, bytes) = key_for(intent).ok_or_else(|| invalid("Esa tecla no está permitida: solo approve, deny o interrupt"))?;
-                let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
-                let target = targets(&list).into_iter().take(MAX_TARGETS).find(|t| t.reference == raw.target_session)
-                    .ok_or_else(|| invalid("La terminal elegida no existe, ya no está activa o no la aloja Radar"))?;
+                let (target, _) = context.resolve(term, &raw.target_session)?;
                 let owner = target.owner.clone().ok_or_else(|| invalid("Esa terminal no tiene un agente identificado al que escribirle"))?;
                 // An answer needs a question: the agent's own permission request, as its events show it.
                 if answers_prompt(intent) && !auto.waiting.contains(&owner.session_id) {
@@ -715,7 +767,7 @@ impl Registry {
         if auto.only_sessions.is_some() {
             return Err(invalid("Desde una alerta solo se ejecutan acciones automáticas sobre las sesiones de esa alerta"));
         }
-        self.hold(Stored { proposal, plan, audit_target, expires_at: if chat_visible.is_some() { NO_DEADLINE } else { now.saturating_add(TOKEN_TTL_MS) }, danger, remember }, target_label, screen, now).map(Issued::Pending)
+        self.hold(Stored { proposal, plan, audit_target, expires_at: if context.chat { NO_DEADLINE } else { now.saturating_add(TOKEN_TTL_MS) }, danger, remember }, target_label, screen, now).map(Issued::Pending)
     }
 
     /// Keeps a checked action until the user answers, and returns what the question needs.
@@ -881,7 +933,7 @@ impl Registry {
 
     /// Executes one already user-approved `term_write` target inside a confirmed global broadcast, keeping the exact
     /// payload checks, audit row, owner recheck, echo pacing and Enter submission of a single confirmed write without
-    /// the desktop single-context `MAX_TARGETS` cut.
+    /// the desktop presentation-window cut.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_approved_write(
         &self,
@@ -926,7 +978,7 @@ impl Registry {
     }
 
     /// Executes one already user-approved `term_kill` target inside a confirmed global stop, keeping the exact
-    /// audit row and owner recheck of a single confirmed stop without the desktop single-context `MAX_TARGETS` cut.
+    /// audit row and owner recheck of a single confirmed stop without the desktop presentation-window cut.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_approved_kill(
         &self,

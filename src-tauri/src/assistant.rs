@@ -1935,7 +1935,7 @@ impl Assistant {
         let auto = actions::AutoContext { settings: memory.as_ref().map(|m| m.settings()).unwrap_or_default(), memory: memory.as_deref(), only_sessions: only, waiting: &waiting, roots: &roots, launch_folders: &launch_folders, confirm_only };
         let visible = |session: &crate::terminal::protocol::SessionInfo| !self.internal_terminal(session);
         let issued = self.actions.issue_in_context(raw, &*term, &self.known_projects(), &auto, crate::collector::now_ms(),
-            if chat { Some(&visible) } else { None });
+            actions::TargetContext { chat, visible: &visible });
         match issued {
             Ok(actions::Issued::Pending(p)) => (Some(p), None, None),
             Ok(actions::Issued::Auto(done)) => (None, None, Some(done)),
@@ -2114,10 +2114,11 @@ impl Assistant {
         let mut controls = String::new();
         if req.actions || investigate {
             let term = self.terminals.lock().unwrap().clone();
-            let (list, programs) = match &term {
+            let (mut list, programs) = match &term {
                 Some(t) => (t.list().unwrap_or_default(), t.programs().unwrap_or_default()),
                 None => (vec![], vec![]),
             };
+            list.retain(|s| !self.internal_terminal(s));
             let known = self.known_projects();
             if req.actions { controls.push_str(&actions::context_section(&list, &programs, &known)); }
             if investigate { controls.push_str(&lookups::context_section(&actions::eligible_projects(&list, &known), &list)); }

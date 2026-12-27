@@ -21,7 +21,7 @@ pub(in crate::aether) const MAX_GLOBAL_OPS_PER_WINDOW: usize = 6;
 /// Sliding rate-limit window for confirmed global actions.
 pub(in crate::aether) const GLOBAL_WINDOW_MS: u64 = 60_000;
 /// Upper bound on recipients in a single global batch.
-pub(in crate::aether) const MAX_GLOBAL_TARGETS: usize = 32;
+pub(in crate::aether) const MAX_GLOBAL_TARGETS: usize = crate::assistant::actions::MAX_TERMINAL_TARGETS;
 /// Maximum payload length for `term_write` (matches `assistant::actions::MAX_PAYLOAD_CHARS`).
 const MAX_PAYLOAD_CHARS: usize = 2_000;
 
