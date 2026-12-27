@@ -72,6 +72,12 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
     let mission = "Mission: its exact id or its unique short name (slug)";
     let hours_since = "Only what happened in the last N hours (0 to 720)";
     let (purpose, required, fields): (&'static str, &'static [&'static str], Vec<(&str, Value)>) = match name {
+        "batch_actions" => ("Prepare independent actions for one explicit approval.", &["actions"], vec![
+            ("actions", list(object(&["tool", "args"], &[
+                ("tool", one_of(super::batch::TOOLS, "Action to prepare; use its ordinary argument schema")),
+                ("args", json!({"type":"object","description":"The full arguments for this action, including its exact target."})),
+            ], "One independent action from the user's request"), "2 to 16 distinct actions, in requested order")),
+        ]),
         // Sessions and evidence.
         "session_list" => ("Lists the recorded agent sessions of one source, newest first.", &[], vec![
             ("source", one_of(SOURCES, "Where the sessions are stored; pi (Gentle Shell) by default")),

@@ -78,7 +78,7 @@ impl ProjectPlan {
 
 impl ProjectIntegrationPlan {
     pub(in crate::aether) fn summary(&self) -> String {
-        let mut lines = vec!["integrar en main el trabajo de los agentes, en este orden y con verificación full. Conservaré las ramas y los worktrees. Un solo sí autoriza este plan local, sin publicar:".to_owned(),
+        let mut lines = vec![format!("Destino: main · {} proyectos · verificación full por proyecto\nConservaré las ramas y los worktrees. Sin push.", self.projects.len()),
             Target::consent(self.resolver.as_ref())];
         for (index, project) in self.projects.iter().enumerate() {
             lines.push(format!("{}. {}", index + 1, project.description()));
@@ -87,7 +87,7 @@ impl ProjectIntegrationPlan {
     }
 
     pub(in crate::aether) fn parts(&self) -> Vec<ConfirmPart> {
-        let mut parts = vec![ConfirmPart::action("Integrar en main el trabajo de los agentes en orden, con verificación full. Un solo sí autoriza el plan local. Conservo ramas y worktrees; no publico nada.")];
+        let mut parts = vec![ConfirmPart::action("Verificación full por proyecto. Conservo ramas y worktrees, sin push.")];
         parts.push(ConfirmPart::action(Target::consent(self.resolver.as_ref())));
         for (index, project) in self.projects.iter().enumerate() {
             let label = if project.operation.is_some() { "Proyecto" } else { "Sin integrar" };

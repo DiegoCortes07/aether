@@ -257,7 +257,7 @@ impl Aether {
         let epoch = self.launch_epoch();
         let handoff_only = original.is_some() && !self.turn_edits_frozen();
         match self.prepare_delegation(mission, brief, &mut danger, original, handoff_only, images) {
-            Ok(op) if self.select_launch_model.load(std::sync::atomic::Ordering::SeqCst) => {
+            Ok(op) if self.select_launch_model.load(std::sync::atomic::Ordering::SeqCst) && !super::batch::collecting() => {
                 self.stage_launch(super::launch_selection::Request::Delegation(Box::new(op)), danger, epoch)
             }
             Ok(op) => {
