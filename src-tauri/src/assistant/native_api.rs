@@ -402,19 +402,46 @@ impl Drop for AbandonOnExit {
 
 /// A socket idle limit, never ureq's total-response deadline. The caller
 /// checks cancellation separately; its short poll interval is not a timeout
-/// for slow response headers. Reuse the same pools as the turn advances.
+/// for slow response headers. Reuse the same pools as the turn advances,
+/// including a bounded cache for non-default timeouts so repeated calls keep warm TLS connections.
 pub(crate) fn stream_request(wire: Wire, url: &str, limit: Duration) -> ureq::Request {
     static RADAR: OnceLock<ureq::Agent> = OnceLock::new();
     static STANDARD: OnceLock<ureq::Agent> = OnceLock::new();
+    static CUSTOM: OnceLock<std::sync::Mutex<Vec<((bool, Duration), ureq::Agent)>>> = OnceLock::new();
+    const MAX_CUSTOM_AGENTS: usize = 16;
+
     let radar = matches!(wire, Wire::Anthropic | Wire::Deepseek);
     let build = || {
         let builder = ureq::AgentBuilder::new().redirects(0).max_idle_connections_per_host(4)
             .timeout_connect(limit).timeout_read(limit).timeout_write(limit);
         if radar { builder.user_agent("aether-radar") } else { builder }.build()
     };
-    if limit != crate::aether::turn_progress::IDLE_TIMEOUT { return build().post(url); }
-    let pool = if radar { &RADAR } else { &STANDARD };
-    pool.get_or_init(build).post(url)
+    if limit == crate::aether::turn_progress::IDLE_TIMEOUT {
+        let pool = if radar { &RADAR } else { &STANDARD };
+        return pool.get_or_init(build).post(url);
+    }
+    let key = (radar, limit);
+    let pool = CUSTOM.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    {
+        let mut entries = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = entries.iter().position(|(k, _)| *k == key) {
+            let entry = entries.remove(pos);
+            entries.push(entry);
+            return entries.last().expect("pooled entry").1.post(url);
+        }
+    }
+    let agent = build();
+    let mut entries = pool.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = entries.iter().position(|(k, _)| *k == key) {
+        let entry = entries.remove(pos);
+        entries.push(entry);
+    } else {
+        if entries.len() >= MAX_CUSTOM_AGENTS {
+            entries.remove(0);
+        }
+        entries.push((key, agent));
+    }
+    entries.last().expect("pooled entry").1.post(url)
 }
 
 fn bridge_down() -> AssistantError { AssistantError::new("provider", "No se pudo usar las herramientas de AETHER") }
@@ -442,16 +469,18 @@ impl Bridge {
         let id = self.next;
         let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
         let lines = self.client.exchange(&line).map_err(|_| bridge_down())?;
+        let mut answer: Option<Result<Value>> = None;
         for text in lines {
             let Ok(message) = serde_json::from_str::<Value>(&text) else { continue };
             if message.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
                 self.list_changed = true;
                 continue;
             }
-            if message["id"] != json!(id) || message.get("method").is_some() { continue; }
-            return if message.get("error").is_some() { Err(bridge_down()) } else { Ok(message["result"].clone()) };
+            if answer.is_none() && message["id"] == json!(id) && message.get("method").is_none() {
+                answer = Some(if message.get("error").is_some() { Err(bridge_down()) } else { Ok(message["result"].clone()) });
+            }
         }
-        Err(bridge_down())
+        answer.unwrap_or_else(|| Err(bridge_down()))
     }
 
     fn tools(&mut self) -> Result<Vec<Value>> {
@@ -460,10 +489,11 @@ impl Bridge {
         Ok(tools)
     }
 
-    /// Checks whether the bridge signaled a tool-list change (via a lightweight `ping` if none was seen yet) and
-    /// re-fetches `tools/list` only when needed.
-    fn refresh_tools(&mut self) -> Result<Option<Vec<Value>>> {
-        if !self.list_changed {
+    /// Checks whether the bridge signaled a tool-list change and re-fetches `tools/list` only when needed.
+    /// When `skip_ping` is true (a `tools/call` RPC just ran on the previous iteration and already piggybacked any
+    /// pending `notifications/tools/list_changed`), skips the redundant `ping` IPC round-trip.
+    fn refresh_tools(&mut self, skip_ping: bool) -> Result<Option<Vec<Value>>> {
+        if !self.list_changed && !skip_ping {
             let _ = self.rpc("ping", json!({}))?;
         }
         if self.list_changed { Ok(Some(self.tools()?)) } else { Ok(None) }
@@ -510,19 +540,22 @@ impl Bridge {
         if groups.len() != ids.len() { return Err(bridge_down()); }
         let mut out = Vec::with_capacity(ids.len());
         for (id, group) in ids.into_iter().zip(groups) {
-            let mut found = None;
+            let mut found: Option<Result<ToolResult>> = None;
             for text in group {
                 let Ok(message) = serde_json::from_str::<Value>(&text) else { continue };
                 if message.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
                     self.list_changed = true;
                     continue;
                 }
-                if message["id"] != json!(id) || message.get("method").is_some() { continue; }
-                if message.get("error").is_some() { return Err(bridge_down()); }
-                found = Some(Self::parse_tool_result(&message["result"], allow_images));
-                break;
+                if found.is_none() && message["id"] == json!(id) && message.get("method").is_none() {
+                    found = Some(if message.get("error").is_some() {
+                        Err(bridge_down())
+                    } else {
+                        Ok(Self::parse_tool_result(&message["result"], allow_images))
+                    });
+                }
             }
-            out.push(found.ok_or_else(bridge_down)?);
+            out.push(found.unwrap_or_else(|| Err(bridge_down()))?);
         }
         Ok(out)
     }
@@ -580,6 +613,7 @@ impl NativeRunner for ApiNativeRunner {
         let mut preserved_text = String::new();
         let mut text_only = false;
         let mut cached_tools: Option<(Vec<Value>, HashSet<String>)> = None;
+        let mut ran_tool_rpc = false;
         loop {
             check()?;
             // Count a batch once, not once per tool or transport retry. A
@@ -590,9 +624,10 @@ impl NativeRunner for ApiNativeRunner {
             if cached_tools.is_none() {
                 let listed = bridge.tools()?;
                 cached_tools = Some(self.convert(&listed));
-            } else if let Some(listed) = bridge.refresh_tools()? {
+            } else if let Some(listed) = bridge.refresh_tools(ran_tool_rpc)? {
                 cached_tools = Some(self.convert(&listed));
             }
+            ran_tool_rpc = false;
             idle.renew();
             let (tools, names) = cached_tools.as_ref().expect("tools loaded on first iteration");
             check()?;
@@ -669,6 +704,7 @@ impl NativeRunner for ApiNativeRunner {
                             .map(|c| (c.name.as_str(), c.args.as_ref().expect("checked")))
                             .collect();
                         let batch_results = bridge.call_batch(&batch, allow_images)?;
+                        ran_tool_rpc = true;
                         idle.renew();
                         for (call, res) in reply.calls[i..end].iter().zip(batch_results) {
                             results.push((call.id.clone(), res));
@@ -679,7 +715,11 @@ impl NativeRunner for ApiNativeRunner {
                 }
                 let call = &reply.calls[i];
                 let result = match &call.args {
-                    Some(args) => bridge.call(&call.name, args.clone(), allow_images),
+                    Some(args) => {
+                        let out = bridge.call(&call.name, args.clone(), allow_images);
+                        ran_tool_rpc = true;
+                        out
+                    }
                     None => Ok(ToolResult { text: BAD_ARGUMENTS.to_owned(), is_error: true, images: Vec::new() }),
                 };
                 idle.renew();

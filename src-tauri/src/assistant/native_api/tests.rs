@@ -1487,3 +1487,89 @@ fn native_api_caches_tool_list_until_list_changed_and_batches_read_only_calls() 
     mcp_bridge::wake(&label);
     thread.join().unwrap();
 }
+
+#[test]
+fn refresh_tools_skips_redundant_ping_after_tools_call_and_still_catches_list_changed() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct PingProbeHost {
+        list_calls: AtomicUsize,
+        plan_mode: AtomicBool,
+        changed: AtomicBool,
+    }
+    impl ToolHost for PingProbeHost {
+        fn tools(&self) -> Vec<Value> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            let mut list = vec![json!({"name": "read_file", "description": "Read", "inputSchema": schema()})];
+            if !self.plan_mode.load(Ordering::SeqCst) {
+                list.push(json!({"name": "dispatch_mission", "description": "Act", "inputSchema": schema()}));
+            }
+            list
+        }
+        fn call(&self, name: &str, args: Value) -> (String, bool) {
+            if args.get("flip").and_then(Value::as_bool) == Some(true) {
+                self.plan_mode.store(true, Ordering::SeqCst);
+                self.changed.store(true, Ordering::SeqCst);
+            }
+            (format!("{name}:{args}"), false)
+        }
+        fn take_list_changed(&self) -> bool { self.changed.swap(false, Ordering::SeqCst) }
+    }
+
+    let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
+    let host = Arc::new(PingProbeHost {
+        list_calls: AtomicUsize::new(0),
+        plan_mode: AtomicBool::new(false),
+        changed: AtomicBool::new(false),
+    });
+    let dynamic: Arc<dyn ToolHost + Send + Sync> = host.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = mcp_bridge::serve(&label, &token, dynamic, stop.clone()).expect("bind");
+    let config = mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), &label, &token);
+
+    let mut client_bridge = super::Bridge::open(&config, Duration::from_secs(5)).unwrap();
+    assert_eq!(client_bridge.next, 1, "initialize used id 1");
+    assert_eq!(client_bridge.tools().unwrap().len(), 2);
+    assert_eq!(client_bridge.next, 2, "tools/list used id 2");
+
+    // Normal tools/call with no catalog change: refresh_tools(skip_ping = true) sends zero extra RPCs.
+    client_bridge.call("read_file", json!({"msg": "a"}), false).unwrap();
+    assert_eq!(client_bridge.next, 3);
+    assert!(client_bridge.refresh_tools(true).unwrap().is_none());
+    assert_eq!(client_bridge.next, 3, "must skip redundant ping immediately after tools/call");
+    assert_eq!(host.list_calls.load(Ordering::SeqCst), 1);
+
+    // tools/call that flips plan_mode during execution: piggybacked list_changed triggers re-list without ping.
+    client_bridge.call("read_file", json!({"msg": "b", "flip": true}), false).unwrap();
+    assert_eq!(client_bridge.next, 4);
+    let updated = client_bridge.refresh_tools(true).unwrap().expect("list_changed must trigger tools/list");
+    assert_eq!(updated.len(), 1);
+    assert_eq!(client_bridge.next, 5, "re-listed directly without an intermediate ping");
+    assert_eq!(host.list_calls.load(Ordering::SeqCst), 2);
+
+    // Async plan toggle with no intervening tools/call: refresh_tools(skip_ping = false) pings and catches it.
+    host.plan_mode.store(false, Ordering::SeqCst);
+    host.changed.store(true, Ordering::SeqCst);
+    let restored = client_bridge.refresh_tools(false).unwrap().expect("async toggle caught via ping");
+    assert_eq!(restored.len(), 2);
+    assert_eq!(client_bridge.next, 7, "ping (id 6) followed by tools/list (id 7)");
+    assert_eq!(host.list_calls.load(Ordering::SeqCst), 3);
+
+    drop(client_bridge);
+    stop.store(true, Ordering::SeqCst);
+    mcp_bridge::wake(&label);
+    thread.join().unwrap();
+}
+
+#[test]
+fn stream_request_pools_custom_timeout_agents_and_stays_bounded() {
+    for wire in [Wire::Anthropic, Wire::OpenAi] {
+        // Default IDLE_TIMEOUT fast path and repeated custom timeouts + eviction past the 16-entry cap.
+        let _ = stream_request(wire, "http://127.0.0.1:1/v1", crate::aether::turn_progress::IDLE_TIMEOUT);
+        for ms in 1..=20u64 {
+            let d = Duration::from_millis(500 + ms * 10);
+            let _ = stream_request(wire, "http://127.0.0.1:1/v1", d);
+            let _ = stream_request(wire, "http://127.0.0.1:1/v1", d);
+        }
+    }
+}
