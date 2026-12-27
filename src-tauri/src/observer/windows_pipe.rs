@@ -21,7 +21,8 @@ unsafe extern "system" {
         attributes: *mut SecurityAttributes) -> *mut c_void;
     fn CreateEventW(attributes: *mut SecurityAttributes, manual: i32, initial: i32,
         name: *const u16) -> *mut c_void;
-    fn CreateFileW(name: *const u16, access: u32, share: u32, attributes: *mut SecurityAttributes,
+    fn ResetEvent(event: *mut c_void) -> i32;
+    fn CreateFileW(name: *const u16, access: u32, share: u32, attributes: *mut c_void,
         disposition: u32, flags: u32, template: *mut c_void) -> *mut c_void;
     fn ConnectNamedPipe(pipe: *mut c_void, overlapped: *mut Overlapped) -> i32;
     fn ReadFile(file: *mut c_void, buffer: *mut u8, len: u32, done: *mut u32,
@@ -54,7 +55,7 @@ const MAX_LABEL: usize = 96;
 const PREFIX: &str = "\\\\.\\pipe\\aether-observer-";
 /// Default per-operation (and connect) deadline; callers pass the value they want.
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-const BUFFER: usize = 4096;
+const BUFFER: usize = 65536;
 // Win32 error codes: BROKEN_PIPE, PIPE_NOT_CONNECTED, PIPE_CONNECTED, IO_PENDING, PIPE_BUSY,
 // WAIT_TIMEOUT, IO_INCOMPLETE.
 const BROKEN: i32 = 109;
@@ -78,25 +79,32 @@ fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "observer pipe operation timed out")
 }
 
-/// Runs one overlapped operation to completion or deadline; nothing is pending on return.
-/// The OVERLAPPED is heap-pinned and the event owned for the whole operation. On any wait
-/// failure (deadline included) the operation is cancelled with `CancelIoEx` and drained with
-/// `GetOverlappedResult(wait)` before anything is released. A cancel that loses the race to a
-/// successful completion keeps that result: the bytes were already moved, so reporting
-/// `TimedOut` would silently drop read data or misreport a delivered write.
-/// `Ok` is the byte count; other errors carry the OS code only.
-///
-/// # Safety
-/// `handle` must be a valid overlapped-opened handle, and `start` must begin IO only on the
-/// given OVERLAPPED, referencing only memory that outlives this call.
-unsafe fn run_overlapped(handle: *mut c_void, timeout: Duration,
-    start: impl FnOnce(*mut Overlapped) -> i32) -> io::Result<u32> {
+fn create_manual_event() -> io::Result<OwnedHandle> {
     let event = unsafe { CreateEventW(null_mut(), 1, 0, std::ptr::null()) };
     if event.is_null() { return Err(io::Error::last_os_error()); }
-    let event = unsafe { OwnedHandle::from_raw_handle(event) };
-    let mut overlapped = Box::new(Overlapped { internal: 0, internal_high: 0, offset: 0,
-        offset_high: 0, event: event.as_raw_handle() });
-    let pointer: *mut Overlapped = &mut *overlapped;
+    Ok(unsafe { OwnedHandle::from_raw_handle(event) })
+}
+
+/// Runs one overlapped operation to completion or deadline; nothing is pending on return.
+/// The caller owns a reusable manual-reset `event` that is reset before each operation and
+/// never shared concurrently. On any wait failure (deadline included) the operation is cancelled
+/// with `CancelIoEx` and drained with `GetOverlappedResult(wait)` before the stack `Overlapped`
+/// leaves scope. A cancel that loses the race to a successful completion keeps that result: the
+/// bytes were already moved, so reporting `TimedOut` would silently drop read data or misreport a
+/// delivered write. `Ok` is the byte count; other errors carry the OS code only.
+///
+/// # Safety
+/// `handle` must be a valid overlapped-opened handle, `event` must be a manual-reset event not
+/// concurrently used by another overlapped operation, and `start` must begin IO only on the given
+/// OVERLAPPED, referencing only memory that outlives this call.
+unsafe fn run_overlapped(handle: *mut c_void, event: &OwnedHandle, timeout: Duration,
+    start: impl FnOnce(*mut Overlapped) -> i32) -> io::Result<u32> {
+    if unsafe { ResetEvent(event.as_raw_handle()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut overlapped = Overlapped { internal: 0, internal_high: 0, offset: 0,
+        offset_high: 0, event: event.as_raw_handle() };
+    let pointer: *mut Overlapped = &mut overlapped;
     if start(pointer) == 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(PENDING) { return Err(error); }
@@ -118,11 +126,22 @@ unsafe fn run_overlapped(handle: *mut c_void, timeout: Duration,
 }
 
 /// An owned, connected pipe end with one deadline applied to every read/write. All kernel
-/// IO targets the stream-owned buffer, never the caller's; data is copied after completion.
+/// IO targets stream-owned buffers, never the caller's; data is copied after completion.
+/// Separate read-ahead and write buffers allow header+payload framing to complete in a single
+/// `ReadFile` without corrupting buffered reads on interleaved writes, and a reusable manual-reset
+/// event avoids per-IO `CreateEventW`/`CloseHandle` churn.
 /// A server stream also holds a lease on its endpoint, so the endpoint can tell the connection
 /// is still alive.
 pub(crate) struct PipeStream {
-    handle: OwnedHandle, role: Role, timeout: Duration, buffer: Box<[u8]>, _lease: Option<Arc<()>>,
+    handle: OwnedHandle,
+    role: Role,
+    timeout: Duration,
+    event: OwnedHandle,
+    read_buf: Box<[u8]>,
+    read_pos: usize,
+    read_len: usize,
+    write_buf: Box<[u8]>,
+    _lease: Option<Arc<()>>,
 }
 
 /// Which end of the pipe this stream is; selects the peer-PID query.
@@ -130,8 +149,24 @@ pub(crate) struct PipeStream {
 enum Role { Server, Client }
 
 impl PipeStream {
+    fn try_new(handle: OwnedHandle, role: Role, timeout: Duration) -> io::Result<Self> {
+        let event = create_manual_event()?;
+        Ok(Self {
+            handle,
+            role,
+            timeout,
+            event,
+            read_buf: vec![0; BUFFER].into_boxed_slice(),
+            read_pos: 0,
+            read_len: 0,
+            write_buf: vec![0; BUFFER].into_boxed_slice(),
+            _lease: None,
+        })
+    }
+
+    #[cfg(test)]
     fn new(handle: OwnedHandle, role: Role, timeout: Duration) -> Self {
-        Self { handle, role, timeout, buffer: vec![0; BUFFER].into_boxed_slice(), _lease: None }
+        Self::try_new(handle, role, timeout).expect("create pipe event")
     }
 
     /// The deadline of each read and write from here on.
@@ -187,7 +222,7 @@ impl PipeStream {
                 if raw.is_null() { return Err(io::Error::other("invalid pipe handle")); }
                 let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
                 validate_pipe_metadata(handle.as_handle())?; // Drop closes on rejection.
-                return Ok(Self::new(handle, Role::Client, timeout));
+                return Self::try_new(handle, Role::Client, timeout);
             }
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(BUSY) { return Err(error); }
@@ -206,14 +241,29 @@ impl Read for PipeStream {
     /// Broken/disconnected pipe is EOF (`Ok(0)`). A deadline yields `TimedOut`.
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() { return Ok(0); }
-        let len = out.len().min(BUFFER);
-        let (handle, buffer) = (self.handle.as_raw_handle(), self.buffer.as_mut_ptr());
-        match unsafe { run_overlapped(handle, self.timeout, |o|
-            ReadFile(handle, buffer, len as u32, null_mut(), o)) } {
+        if self.read_pos < self.read_len {
+            let avail = self.read_len - self.read_pos;
+            let n = out.len().min(avail);
+            out[..n].copy_from_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
+            self.read_pos += n;
+            if self.read_pos == self.read_len {
+                self.read_pos = 0;
+                self.read_len = 0;
+            }
+            return Ok(n);
+        }
+        let (handle, buffer) = (self.handle.as_raw_handle(), self.read_buf.as_mut_ptr());
+        match unsafe { run_overlapped(handle, &self.event, self.timeout, |o|
+            ReadFile(handle, buffer, BUFFER as u32, null_mut(), o)) } {
             Ok(done) => {
-                let done = (done as usize).min(len);
-                out[..done].copy_from_slice(&self.buffer[..done]);
-                Ok(done)
+                let done = (done as usize).min(BUFFER);
+                let n = out.len().min(done);
+                out[..n].copy_from_slice(&self.read_buf[..n]);
+                if n < done {
+                    self.read_pos = n;
+                    self.read_len = done;
+                }
+                Ok(n)
             }
             Err(error) if matches!(error.raw_os_error(), Some(BROKEN | NOT_CONNECTED)) => Ok(0),
             Err(error) => Err(error),
@@ -225,9 +275,9 @@ impl Write for PipeStream {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if data.is_empty() { return Ok(0); }
         let len = data.len().min(BUFFER);
-        self.buffer[..len].copy_from_slice(&data[..len]);
-        let (handle, buffer) = (self.handle.as_raw_handle(), self.buffer.as_ptr());
-        let done = unsafe { run_overlapped(handle, self.timeout, |o|
+        self.write_buf[..len].copy_from_slice(&data[..len]);
+        let (handle, buffer) = (self.handle.as_raw_handle(), self.write_buf.as_ptr());
+        let done = unsafe { run_overlapped(handle, &self.event, self.timeout, |o|
             WriteFile(handle, buffer, len as u32, null_mut(), o)) }?;
         Ok((done as usize).min(len))
     }
@@ -240,7 +290,7 @@ impl Write for PipeStream {
 /// the instance; the name disappears once every handle (including a live stream's duplicate)
 /// is closed. Not constructible from an arbitrary handle. `accept` hands out one connection at
 /// a time as a `PipeStream` on a duplicated handle; `reset` makes the instance listen again.
-pub(crate) struct LocalPipeEndpoint { handle: OwnedHandle, lease: Arc<()>, timeout: Duration }
+pub(crate) struct LocalPipeEndpoint { handle: OwnedHandle, event: OwnedHandle, lease: Arc<()>, timeout: Duration }
 
 fn still_open() -> io::Error { io::Error::other("observer pipe connection still open") }
 
@@ -257,11 +307,12 @@ impl LocalPipeEndpoint {
             inherit: 0,
         };
         let raw = unsafe { CreateNamedPipeW(name.as_ptr(), OPEN_MODE, PIPE_MODE, 255,
-            4096, 4096, 0, &mut attributes) };
+            BUFFER as u32, BUFFER as u32, 0, &mut attributes) };
         if raw == INVALID_HANDLE { return Err(io::Error::last_os_error()); }
         if raw.is_null() { return Err(io::Error::other("invalid pipe handle")); }
         let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let endpoint = Self { handle, lease: Arc::new(()), timeout: DEFAULT_TIMEOUT };
+        let event = create_manual_event()?;
+        let endpoint = Self { handle, event, lease: Arc::new(()), timeout: DEFAULT_TIMEOUT };
         endpoint.validate_metadata()?; // Drop closes the handle on rejection.
         Ok(endpoint)
     }
@@ -281,7 +332,7 @@ impl LocalPipeEndpoint {
     pub(crate) fn accept(&mut self, timeout: Duration) -> io::Result<PipeStream> {
         if Arc::strong_count(&self.lease) > 1 { return Err(still_open()); }
         let handle = self.handle.as_raw_handle();
-        match unsafe { run_overlapped(handle, timeout, |o| ConnectNamedPipe(handle, o)) } {
+        match unsafe { run_overlapped(handle, &self.event, timeout, |o| ConnectNamedPipe(handle, o)) } {
             Ok(_) => {}
             Err(error) if error.raw_os_error() == Some(CONNECTED) => {}
             Err(error) => return Err(error),
@@ -293,8 +344,8 @@ impl LocalPipeEndpoint {
             return Err(io::Error::last_os_error());
         }
         if duplicate.is_null() { return Err(io::Error::other("invalid pipe handle")); }
-        let mut stream = PipeStream::new(unsafe { OwnedHandle::from_raw_handle(duplicate) },
-            Role::Server, timeout);
+        let mut stream = PipeStream::try_new(unsafe { OwnedHandle::from_raw_handle(duplicate) },
+            Role::Server, timeout)?;
         stream._lease = Some(Arc::clone(&self.lease));
         Ok(stream)
     }
