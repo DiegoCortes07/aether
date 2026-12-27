@@ -691,3 +691,36 @@ fn thread_local_derived_cache_produces_identical_repaints_across_threads_and_pal
         assert_eq!(h2.join().unwrap(), expected_marte);
     });
 }
+
+#[test]
+fn kept_reuses_capacity_across_frames_and_clears_previous_frame_marks() {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    let area = Rect::new(0, 0, 20, 6);
+    let claro = find("claro").unwrap();
+    let final_ink = Color::Rgb(12, 34, 56);
+    // Frame 1 marks (2, 1) as kept so repaint leaves it untouched.
+    begin_frame(area);
+    keep(2, 1, Some(final_ink), None);
+    let mut frame1 = Buffer::empty(area);
+    frame1[(2, 1)].set_symbol("A").set_fg(final_ink);
+    frame1[(3, 1)].set_symbol("B").set_fg(TEXT);
+    assert_eq!(kept(2, 1, &frame1[(2, 1)]), (true, false));
+    activate(claro);
+    repaint(&mut frame1, Rect::default());
+    // Frame 2 marks nothing; (2, 1) from frame 1 must not stay kept.
+    begin_frame(area);
+    let mut frame2 = Buffer::empty(area);
+    frame2[(2, 1)].set_symbol("A").set_fg(final_ink);
+    assert_eq!(kept(2, 1, &frame2[(2, 1)]), (false, false));
+    // Raw rect inside light theme keeps non-table colors exact and skips light readable_pair override.
+    let raw = Rect::new(4, 2, 5, 2);
+    frame2[(5, 2)].set_symbol("X").set_fg(final_ink).set_bg(Color::Rgb(1, 2, 3));
+    repaint(&mut frame2, raw);
+    activate(0);
+    assert_eq!(frame2[(5, 2)].fg, final_ink);
+    assert_eq!(frame2[(5, 2)].bg, Color::Rgb(1, 2, 3));
+    // Reusing KEPT across frames keeps allocated capacity instead of freeing it every repaint.
+    let cap = KEPT.with_borrow(|k| k.cells.capacity());
+    assert!(cap >= usize::from(area.width) * usize::from(area.height));
+}

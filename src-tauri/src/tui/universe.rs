@@ -30,7 +30,7 @@ pub(super) mod orbit;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::Color;
 
 #[cfg(test)]
 mod tests;
@@ -117,18 +117,55 @@ pub(super) fn strip(width: usize) -> Vec<(usize, &'static str, Color)> {
     stars
 }
 
+/// Cached sparse star coordinates for a `(width, height)` sky rectangle: `star(dx, dy)` is pure and static.
+fn cached_stars(width: u16, height: u16) -> std::rc::Rc<Vec<(u16, u16, &'static str, Color)>> {
+    thread_local! {
+        static SKY_CACHE: std::cell::RefCell<Vec<((u16, u16), std::rc::Rc<Vec<(u16, u16, &'static str, Color)>>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SKY_CACHE.with_borrow_mut(|cache| {
+        if let Some((_, stars)) = cache.iter().find(|(dims, _)| *dims == (width, height)) {
+            return std::rc::Rc::clone(stars);
+        }
+        let mut stars = Vec::with_capacity((usize::from(width) * usize::from(height)) / 24);
+        for dy in 0..height {
+            for dx in 0..width {
+                if let Some((glyph, color)) = star(dx, dy) {
+                    stars.push((dx, dy, glyph, color));
+                }
+            }
+        }
+        let stars = std::rc::Rc::new(stars);
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push(((width, height), std::rc::Rc::clone(&stars)));
+        stars
+    })
+}
+
 /// Night on every cell of `area` and the stars over it. Cells are identified by their offset in `area`, so the sky does not
 /// shift when the panel is resized.
 pub(super) fn paint_sky(buf: &mut Buffer, area: Rect) {
     let area = area.intersection(buf.area);
-    for y in area.y..area.y + area.height {
-        for x in area.x..area.x + area.width {
-            let cell = &mut buf[(x, y)];
-            match star(x - area.x, y - area.y) {
-                Some((glyph, color)) => cell.set_symbol(glyph).set_style(Style::new().fg(color).bg(NIGHT)),
-                None => cell.set_symbol(" ").set_style(Style::new().bg(NIGHT)),
-            };
+    if area.is_empty() { return; }
+    let stride = usize::from(buf.area.width);
+    let x_off = usize::from(area.x - buf.area.x);
+    let w = usize::from(area.width);
+    let y0 = usize::from(area.y - buf.area.y);
+    let y1 = usize::from(area.bottom() - buf.area.y);
+    for row in y0..y1 {
+        let start = row * stride + x_off;
+        for cell in &mut buf.content[start..start + w] {
+            cell.set_symbol(" ");
+            cell.bg = NIGHT;
         }
+    }
+    let stars = cached_stars(area.width, area.height);
+    for &(dx, dy, glyph, color) in stars.iter() {
+        let idx = (y0 + usize::from(dy)) * stride + x_off + usize::from(dx);
+        let cell = &mut buf.content[idx];
+        cell.set_symbol(glyph);
+        cell.fg = color;
     }
 }
 
@@ -223,27 +260,59 @@ pub(super) fn toggle(word: &str) -> Result<String, String> {
     })
 }
 
+/// Cached drawn planet lines by `(width, ornaments)` so classic frames skip rebuilding figure spans every frame.
+fn cached_figure(width: u16, ornaments: Ornaments) -> std::rc::Rc<Vec<ratatui::text::Line<'static>>> {
+    thread_local! {
+        static FIGURE_CACHE: std::cell::RefCell<Vec<((u16, Ornaments), std::rc::Rc<Vec<ratatui::text::Line<'static>>>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    FIGURE_CACHE.with_borrow_mut(|cache| {
+        if let Some((_, lines)) = cache.iter().find(|(k, _)| *k == (width, ornaments)) {
+            return std::rc::Rc::clone(lines);
+        }
+        let lines = std::rc::Rc::new(figure::drawn(width, ornaments));
+        if cache.len() >= 12 {
+            cache.remove(0);
+        }
+        cache.push(((width, ornaments), std::rc::Rc::clone(&lines)));
+        lines
+    })
+}
+
 /// The sky over `area` and, where `layout` gives one, the figure over the sky with the ornaments in use.
 pub(super) fn paint(buf: &mut Buffer, area: Rect) {
     // «Riel · Órbita» has no stars (S8): the chat is the same night as the rest of the sheet.
     if super::interface::rail() {
-        buf.set_style(area.intersection(buf.area), Style::new().bg(NIGHT));
-        for y in area.y..area.y + area.height {
-            for x in area.x..area.x + area.width {
-                if let Some(cell) = buf.cell_mut((x, y)) {
-                    cell.set_symbol(" ");
-                }
+        let area = area.intersection(buf.area);
+        if area.is_empty() { return; }
+        let stride = usize::from(buf.area.width);
+        let x_off = usize::from(area.x - buf.area.x);
+        let w = usize::from(area.width);
+        let y0 = usize::from(area.y - buf.area.y);
+        let y1 = usize::from(area.bottom() - buf.area.y);
+        for row in y0..y1 {
+            let start = row * stride + x_off;
+            for cell in &mut buf.content[start..start + w] {
+                cell.set_symbol(" ");
+                cell.bg = NIGHT;
             }
         }
         return;
     }
     paint_sky(buf, area);
     let Some(rect) = layout(area).figure else { return };
-    for (dy, line) in figure::drawn(rect.width, ornaments()).iter().enumerate() {
+    let clip = rect.intersection(buf.area);
+    if clip.is_empty() { return; }
+    let stride = usize::from(buf.area.width);
+    let lines = cached_figure(rect.width, ornaments());
+    for (dy, line) in lines.iter().enumerate() {
+        let y = rect.y + dy as u16;
+        if y < clip.y || y >= clip.bottom() { continue; }
+        let row_start = usize::from(y - buf.area.y) * stride;
         for (dx, span) in line.spans.iter().enumerate() {
-            let (x, y) = (rect.x + dx as u16, rect.y + dy as u16);
-            if rect.contains((x, y).into()) && buf.area.contains((x, y).into()) {
-                buf[(x, y)].set_symbol(&span.content).set_style(span.style);
+            let x = rect.x + dx as u16;
+            if x >= clip.x && x < clip.right() {
+                let cell = &mut buf.content[row_start + usize::from(x - buf.area.x)];
+                cell.set_symbol(&span.content).set_style(span.style);
             }
         }
     }

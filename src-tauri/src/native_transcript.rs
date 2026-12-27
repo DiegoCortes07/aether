@@ -4,7 +4,7 @@
 use crate::pi_transcript::{entry_is_link, is_stripped_content_key, meta_is_regular, modified_ms, network, regular, resolve_session, safe_id, sanitize, sanitize_content, sanitize_field, sensitive_value};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use crate::session_timeline::{Format, Timeline};
+use crate::session_timeline::{Format, Timeline, TimelineBuilder};
 use std::{collections::{HashMap, HashSet}, fs, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::{Path, PathBuf}, sync::{Arc, LazyLock, Mutex, Weak}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 mod feed;
@@ -25,7 +25,7 @@ const FILTER_NOTE: &str = "filtered retained text: best-effort secret filter; kn
 /// the others (`Aether::session_tool_routed`).
 pub const NO_TIMELINE: &str = "unsupported source argument: this source has no index, search or time window; page it with cursor";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NativeSource { Claude, Codex, Agy }
 impl NativeSource {
     fn parse(s: &str) -> Result<Self, String> {
@@ -182,7 +182,30 @@ fn agy_is_own_inference(path: &Path) -> bool {
     false
 }
 
+const OWN_INFERENCE_CACHE_MAX: usize = 4096;
+static OWN_INFERENCE_CACHE: LazyLock<Mutex<HashMap<(NativeSource, PathBuf), (u64, SystemTime, bool)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
 fn is_own_inference_file(source: NativeSource, path: &Path) -> bool {
+    let stamp = fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    if let Some((len, modified)) = stamp.filter(|(len, _)| *len > 0) {
+        let key = (source, path.to_path_buf());
+        if let Some(&(c_len, c_mod, verdict)) = OWN_INFERENCE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+            if c_len == len && c_mod == modified {
+                return verdict;
+            }
+        }
+        let verdict = match source {
+            NativeSource::Claude => crate::tailer::is_own_inference_transcript(path),
+            NativeSource::Codex => crate::codex_watcher::is_own_inference_rollout(path),
+            NativeSource::Agy => agy_is_own_inference(path),
+        };
+        let mut cache = OWN_INFERENCE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.len() >= OWN_INFERENCE_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(key, (len, modified, verdict));
+        return verdict;
+    }
     match source {
         NativeSource::Claude => crate::tailer::is_own_inference_transcript(path),
         NativeSource::Codex => crate::codex_watcher::is_own_inference_rollout(path),
@@ -720,35 +743,45 @@ impl NativeTranscriptStore {
         };
         let (streamed, stopped) = match resumable.filter(|r| r.resume.matches(&file)) {
             Some(res) if (&file).seek(SeekFrom::Start(res.resume.consumed)).is_ok() => {
-                stream(source, &file, Some(Resumed {
+                stream_timeline(source, format, &file, Some(ResumedTimeline {
                     consumed: res.resume.consumed,
                     calls: res.resume.calls,
                     hash: res.resume.hash,
-                    text: (*res.text).clone(),
+                    builder: (*res.builder).clone(),
+                    filtered_bytes: res.filtered_bytes,
                     malformed: res.malformed,
                 }))?
             }
-            _ => from_start(source, &file)?,
+            _ => timeline_from_start(source, format, &file)?,
         };
-        let (text, malformed, incomplete) = match streamed {
-            Streamed::Ok(res) => res,
-            Streamed::TooLarge => return Ok(Err(json!({"source":source.name(),"sessionId":session_id,"state":"limited","next":null,"eof":false,"warnings":[TOO_LARGE]}))),
+        let (builder, filtered_bytes, malformed, incomplete) = match streamed {
+            TimelineStreamed::Ok(res) => res,
+            TimelineStreamed::TooLarge => return Ok(Err(json!({"source":source.name(),"sessionId":session_id,"state":"limited","next":null,"eof":false,"warnings":[TOO_LARGE]}))),
         };
         let mut notes = Vec::new();
         if malformed > 0 { notes.push(format!("{malformed} malformed record{} omitted", if malformed == 1 { "" } else { "s" })); }
         if incomplete { notes.push("incomplete final record (still being written) not shown".into()); }
-        let timeline = Arc::new(Timeline::parse(format, &text, None));
         let unchanged = version.modified.is_some()
             && file.metadata().ok().map(|m| (m.len(), m.modified().ok())) == Some((version.len, version.modified));
-        if unchanged {
-            let resumable = (stopped.consumed > 0).then(|| ResumableText {
-                text: Arc::new(text),
+        let timeline = if unchanged && stopped.consumed > 0 {
+            let timeline = Arc::new(builder.snapshot());
+            let resumable = Some(ResumableTimeline {
+                builder: Arc::new(builder),
+                filtered_bytes,
                 malformed,
                 resume: feed::Resume { consumed: stopped.consumed, calls: stopped.calls, hash: stopped.hash },
             });
             TIMELINE_CACHE.lock().unwrap_or_else(|p| p.into_inner())
                 .insert(source, version, timeline.clone(), notes.clone(), resumable);
-        }
+            timeline
+        } else {
+            let timeline = Arc::new(builder.into_timeline());
+            if unchanged {
+                TIMELINE_CACHE.lock().unwrap_or_else(|p| p.into_inner())
+                    .insert(source, version, timeline.clone(), notes.clone(), None);
+            }
+            timeline
+        };
         warnings.extend(notes);
         Ok(Ok((timeline, warnings, canonical)))
     }
@@ -816,10 +849,17 @@ const TIMELINE_CACHE_SLOTS: usize = 16;
 const TIMELINE_RESUME_BYTES: usize = 48 * 1024 * 1024;
 
 #[derive(Clone)]
-struct ResumableText {
-    text: Arc<String>,
+struct ResumableTimeline {
+    builder: Arc<TimelineBuilder>,
+    filtered_bytes: usize,
     malformed: usize,
     resume: feed::Resume,
+}
+
+impl ResumableTimeline {
+    fn approx_bytes(&self) -> usize {
+        self.builder.approx_bytes()
+    }
 }
 
 struct CachedTimeline {
@@ -828,7 +868,7 @@ struct CachedTimeline {
     timeline: Arc<Timeline>,
     notes: Vec<String>,
     used: u64,
-    resumable: Option<ResumableText>,
+    resumable: Option<ResumableTimeline>,
 }
 
 #[derive(Default)]
@@ -847,24 +887,24 @@ impl TimelineCache {
         Some((entry.timeline.clone(), entry.notes.clone()))
     }
 
-    fn resumable(&self, source: NativeSource, version: &Version) -> Option<ResumableText> {
+    fn resumable(&self, source: NativeSource, version: &Version) -> Option<ResumableTimeline> {
         let entry = self.entries.get(&version.path)
             .filter(|e| e.source == source && e.version.len < version.len)?;
         entry.resumable.clone()
     }
 
-    fn insert(&mut self, source: NativeSource, version: Version, timeline: Arc<Timeline>, notes: Vec<String>, mut resumable: Option<ResumableText>) {
+    fn insert(&mut self, source: NativeSource, version: Version, timeline: Arc<Timeline>, notes: Vec<String>, mut resumable: Option<ResumableTimeline>) {
         if let Some(old) = self.entries.remove(&version.path) {
-            if let Some(r) = old.resumable { self.resume_bytes = self.resume_bytes.saturating_sub(r.text.len()); }
+            if let Some(r) = old.resumable { self.resume_bytes = self.resume_bytes.saturating_sub(r.approx_bytes()); }
         }
-        if resumable.as_ref().is_some_and(|r| r.text.len() > TIMELINE_RESUME_BYTES) {
+        if resumable.as_ref().is_some_and(|r| r.approx_bytes() > TIMELINE_RESUME_BYTES) {
             resumable = None;
         }
-        let add_bytes = resumable.as_ref().map_or(0, |r| r.text.len());
+        let add_bytes = resumable.as_ref().map_or(0, ResumableTimeline::approx_bytes);
         while self.entries.len() >= TIMELINE_CACHE_SLOTS {
             let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.used).map(|(p, _)| p.clone()) else { break };
             if let Some(old) = self.entries.remove(&oldest) {
-                if let Some(r) = old.resumable { self.resume_bytes = self.resume_bytes.saturating_sub(r.text.len()); }
+                if let Some(r) = old.resumable { self.resume_bytes = self.resume_bytes.saturating_sub(r.approx_bytes()); }
             }
         }
         while self.resume_bytes + add_bytes > TIMELINE_RESUME_BYTES {
@@ -874,7 +914,7 @@ impl TimelineCache {
                 .map(|(p, _)| p.clone()) else { break };
             if let Some(e) = self.entries.get_mut(&oldest_res) {
                 if let Some(r) = e.resumable.take() {
-                    self.resume_bytes = self.resume_bytes.saturating_sub(r.text.len());
+                    self.resume_bytes = self.resume_bytes.saturating_sub(r.approx_bytes());
                 }
             }
         }
@@ -930,6 +970,83 @@ fn from_start(source: NativeSource, mut file: &fs::File) -> Result<(Streamed, St
 pub(super) struct Resumed { pub consumed: u64, pub calls: HashSet<String>, pub hash: feed::PrefixHash, pub text: String, pub malformed: usize }
 /// Where a pass stopped: the bytes up to the end of its last whole line, the call set and the hash of those bytes.
 pub(super) struct Stopped { pub consumed: u64, pub calls: HashSet<String>, pub hash: feed::PrefixHash }
+
+enum TimelineStreamed { Ok((TimelineBuilder, usize, usize, bool)), TooLarge }
+
+struct ResumedTimeline {
+    consumed: u64,
+    calls: HashSet<String>,
+    hash: feed::PrefixHash,
+    builder: TimelineBuilder,
+    filtered_bytes: usize,
+    malformed: usize,
+}
+
+/// Counts exact compact-JSON byte length without allocating an intermediate `String`.
+struct ByteCounter(usize);
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+fn timeline_from_start(source: NativeSource, format: Format, mut file: &fs::File) -> Result<(TimelineStreamed, Stopped), String> {
+    file.seek(SeekFrom::Start(0)).map_err(|_| "source unreadable")?;
+    stream_timeline(source, format, file, None)
+}
+
+/// Streams JSONL directly into a `TimelineBuilder` (optionally resuming from `from.consumed`),
+/// eliminating intermediate JSON serialization + second `serde_json::from_str` and avoiding byte-0 reparse on append.
+fn stream_timeline(source: NativeSource, format: Format, file: impl Read, from: Option<ResumedTimeline>) -> Result<(TimelineStreamed, Stopped), String> {
+    let start = from.as_ref().map_or(0, |r| r.consumed);
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(MAX_RAW_BYTES + 1 - start));
+    let (mut builder, mut filtered_bytes, mut malformed, mut incomplete, mut calls, mut hash) = match from {
+        Some(r) => (r.builder, r.filtered_bytes, r.malformed, false, r.calls, r.hash),
+        None => (TimelineBuilder::new(None), 0usize, 0usize, false, HashSet::new(), feed::PrefixHash::new()),
+    };
+    let mut buf = Vec::new();
+    let mut first = start == 0;
+    let mut raw_read: u64 = start;
+    let mut consumed = start;
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).map_err(|_| "source unreadable")?;
+        if n == 0 { break; }
+        raw_read = raw_read.saturating_add(n as u64);
+        if raw_read > MAX_RAW_BYTES {
+            return Ok((TimelineStreamed::TooLarge, Stopped { consumed: 0, calls: HashSet::new(), hash: feed::PrefixHash::new() }));
+        }
+        let has_nl = buf.ends_with(b"\n");
+        let mut slice: &[u8] = if has_nl { &buf[..buf.len() - 1] } else { &buf[..] };
+        if first {
+            first = false;
+            slice = slice.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(slice);
+        }
+        if !has_nl {
+            if !slice.iter().all(u8::is_ascii_whitespace) { incomplete = true; }
+            break;
+        }
+        consumed = raw_read;
+        hash.update(&buf);
+        let line = slice.strip_suffix(b"\r").unwrap_or(slice);
+        if line.iter().all(u8::is_ascii_whitespace) { continue; }
+        if line.len() > MAX_LINE_BYTES { malformed += 1; continue; }
+        #[cfg(test)]
+        FILTERED_BYTES.with(|c| c.set(c.get() + line.len()));
+        let Ok(raw) = serde_json::from_slice::<Value>(line) else { malformed += 1; continue };
+        let record = match source { NativeSource::Claude => claude(&raw, &mut calls), NativeSource::Codex => codex(&raw, &mut calls), NativeSource::Agy => sanitize(&raw) };
+        let mut counter = ByteCounter(0);
+        let _ = serde_json::to_writer(&mut counter, &record);
+        if filtered_bytes.saturating_add(counter.0 + 1) > MAX_BYTES {
+            return Ok((TimelineStreamed::TooLarge, Stopped { consumed: 0, calls: HashSet::new(), hash: feed::PrefixHash::new() }));
+        }
+        filtered_bytes += counter.0 + 1;
+        builder.push_value(format, &record);
+    }
+    Ok((TimelineStreamed::Ok((builder, filtered_bytes, malformed, incomplete)), Stopped { consumed, calls, hash }))
+}
 
 /// `filtered_jsonl_stream`, optionally continuing a pass over the same file from the end of its last whole line;
 /// `file` must then already be positioned at `from.consumed`.
@@ -1458,6 +1575,29 @@ mod fast_open_tests {
             tl_a_grown.page(&crate::session_timeline::Request::default())["entries"].as_u64(),
             Some(41)
         );
+        // Verify incremental timeline matches a fresh parse from byte 0 (including closing-report marking across appended turns).
+        let extra_turns = format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"2026-12-10T10:01:00Z\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"first say\"}}]}}}}\n\
+             {{\"type\":\"assistant\",\"timestamp\":\"2026-12-10T10:01:05Z\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"final report\"}}]}}}}\n\
+             not-json\n"
+        );
+        fs::OpenOptions::new().append(true).open(&path_a).unwrap().write_all(extra_turns.as_bytes()).unwrap();
+        let (tl_inc, warn_inc) = store.timeline("claude", id_a, None).unwrap().unwrap();
+        let fresh_path = proj.join("cccccccc-0000-4000-8000-000000000033.jsonl");
+        fs::copy(&path_a, &fresh_path).unwrap();
+        let (tl_fresh, warn_fresh) = store.timeline("claude", "cccccccc-0000-4000-8000-000000000033", None).unwrap().unwrap();
+        assert_eq!(warn_inc, warn_fresh);
+        assert_eq!(
+            tl_inc.page(&crate::session_timeline::Request::default()),
+            tl_fresh.page(&crate::session_timeline::Request::default()),
+            "incremental timeline index must match fresh byte-0 parse"
+        );
+        assert_eq!(
+            tl_inc.page(&crate::session_timeline::Request { view: crate::session_timeline::View::Text, ..Default::default() }),
+            tl_fresh.page(&crate::session_timeline::Request { view: crate::session_timeline::View::Text, ..Default::default() }),
+            "incremental timeline text must match fresh byte-0 parse"
+        );
+        let _ = fs::remove_file(&fresh_path);
 
         // 4. Mid-prefix rewrite + append: PrefixHash mismatch forces full re-filter from byte 0.
         let rewritten = format!("{}{}{}", initial_a.replacen("turn 0", "turn X", 1), appended, line(41));

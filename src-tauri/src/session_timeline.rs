@@ -78,6 +78,7 @@ impl Kind {
     }
 }
 
+#[derive(Clone)]
 struct Entry {
     ts: Option<u64>,
     kind: Kind,
@@ -90,9 +91,11 @@ struct Entry {
 }
 
 /// A folder the session ran commands or edited files in.
+#[derive(Clone)]
 struct Dir { path: String, key: String, branch: Option<String>, created: bool, started: bool, commands: usize, edits: usize, commits: usize, first: Option<u64>, last: Option<u64> }
 
 /// The call a later result answers.
+#[derive(Clone)]
 struct Call { label: String, mark: Option<&'static str> }
 
 pub struct Timeline { entries: Vec<Entry>, dirs: Vec<Dir> }
@@ -390,7 +393,7 @@ fn edit_body(input: &Value) -> String {
     input.to_string()
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Builder { entries: Vec<Entry>, dirs: Vec<Dir>, pending: HashMap<String, Call>, cwd: Option<usize>, last_ts: Option<u64> }
 impl Builder {
     /// The known folder `path` is or lies in; a new one when it is in none (`exact`: also when it lies in another).
@@ -710,17 +713,62 @@ impl Builder {
         }
     }
 
-    fn finish(mut self) -> Timeline {
+    fn mark_reports(entries: &mut [Entry]) {
         // The agent's closing words of a turn (the last thing it said before the user spoke again, or at the end).
         let mut closing = true;
-        for entry in self.entries.iter_mut().rev() {
+        for entry in entries.iter_mut().rev() {
             match entry.kind {
                 Kind::Prompt => closing = true,
                 Kind::Say if closing => { entry.mark = Some("report"); closing = false; }
                 _ => {}
             }
         }
+    }
+
+    fn finish(mut self) -> Timeline {
+        Self::mark_reports(&mut self.entries);
         Timeline { entries: self.entries, dirs: self.dirs }
+    }
+
+    fn snapshot(&self) -> Timeline {
+        let mut entries = self.entries.clone();
+        Self::mark_reports(&mut entries);
+        Timeline { entries, dirs: self.dirs.clone() }
+    }
+}
+
+/// Incremental builder for `Timeline` so callers can feed filtered `Value` records directly without
+/// serializing/reparsing JSONL or replaying prior lines on append.
+#[derive(Clone, Default)]
+pub struct TimelineBuilder(Builder);
+
+impl TimelineBuilder {
+    pub fn new(start_cwd: Option<&str>) -> Self {
+        let mut b = Builder::default();
+        if let Some(cwd) = start_cwd { b.enter(cwd); }
+        Self(b)
+    }
+
+    pub fn push_value(&mut self, format: Format, raw: &Value) {
+        match format {
+            Format::Claude => self.0.claude(raw),
+            Format::Codex => self.0.codex(raw),
+            Format::Pi => self.0.pi(raw),
+            Format::Agy => self.0.agy(raw),
+        }
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        let entries: usize = self.0.entries.iter().map(|e| e.head.len() + e.body.len() + 64).sum();
+        entries + self.0.dirs.len() * 128 + self.0.pending.len() * 96
+    }
+
+    pub fn snapshot(&self) -> Timeline {
+        self.0.snapshot()
+    }
+
+    pub fn into_timeline(self) -> Timeline {
+        self.0.finish()
     }
 }
 
@@ -747,13 +795,12 @@ impl Timeline {
     /// `filtered` is a store's filtered JSONL, one record a line; `start_cwd` the folder a session header names, for
     /// the formats whose records do not carry it.
     pub fn parse(format: Format, filtered: &str, start_cwd: Option<&str>) -> Self {
-        let mut b = Builder::default();
-        if let Some(cwd) = start_cwd { b.enter(cwd); }
+        let mut b = TimelineBuilder::new(start_cwd);
         for line in filtered.lines() {
             let Ok(raw) = serde_json::from_str::<Value>(line) else { continue };
-            match format { Format::Claude => b.claude(&raw), Format::Codex => b.codex(&raw), Format::Pi => b.pi(&raw), Format::Agy => b.agy(&raw) }
+            b.push_value(format, &raw);
         }
-        b.finish()
+        b.into_timeline()
     }
 
     fn row(&self, n: usize, label: &str) -> String {

@@ -3553,9 +3553,17 @@ pub(super) fn total_rows(log: &Log, width: usize) -> usize {
 /// through the text drawn over it.
 fn clear(buf: &mut Buffer, area: Rect) {
     let area = area.intersection(buf.area);
-    for y in area.y..area.y + area.height {
-        for x in area.x..area.x + area.width {
-            buf[(x, y)].set_symbol(" ").set_style(base());
+    if area.is_empty() { return; }
+    let style = base();
+    let stride = usize::from(buf.area.width);
+    let x_off = usize::from(area.x - buf.area.x);
+    let w = usize::from(area.width);
+    let y0 = usize::from(area.y - buf.area.y);
+    let y1 = usize::from(area.bottom() - buf.area.y);
+    for row in y0..y1 {
+        let start = row * stride + x_off;
+        for cell in &mut buf.content[start..start + w] {
+            cell.set_symbol(" ").set_style(style);
         }
     }
 }

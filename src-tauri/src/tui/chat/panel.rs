@@ -707,6 +707,55 @@ struct Turn {
     call: RefCell<Option<String>>,
 }
 
+type RenderKey = (usize, Option<crate::tui::interface::Interface>);
+type RenderedEntry = (RenderKey, Rc<Vec<Line<'static>>>, super::Noted);
+
+/// Two-slot MRU cache of the laid-out transcript so toggling between two pane widths
+/// (e.g. terminal attach/detach or zoom) avoids relayout thrashing on every switch.
+#[derive(Default)]
+struct RenderedCache {
+    slots: [Option<RenderedEntry>; 2],
+}
+
+impl RenderedCache {
+    fn is_populated(&self) -> bool {
+        self.slots[0].is_some()
+    }
+
+    fn as_ref(&self) -> Option<&RenderedEntry> {
+        self.slots[0].as_ref()
+    }
+
+    fn get(&self, key: RenderKey) -> Option<&RenderedEntry> {
+        if self.slots[0].as_ref().is_some_and(|e| e.0 == key) {
+            return self.slots[0].as_ref();
+        }
+        if self.slots[1].as_ref().is_some_and(|e| e.0 == key) {
+            return self.slots[1].as_ref();
+        }
+        None
+    }
+
+    fn get_or_insert(
+        &mut self,
+        key: RenderKey,
+        build: impl FnOnce(bool) -> (Vec<Line<'static>>, super::Noted),
+    ) -> &RenderedEntry {
+        if self.slots[0].as_ref().is_some_and(|e| e.0 == key) {
+            return self.slots[0].as_ref().unwrap();
+        }
+        if self.slots[1].as_ref().is_some_and(|e| e.0 == key) {
+            self.slots.swap(0, 1);
+            return self.slots[0].as_ref().unwrap();
+        }
+        let had_prior = self.slots[0].is_some();
+        let (rows, noted) = build(had_prior);
+        self.slots[1] = self.slots[0].take();
+        self.slots[0] = Some((key, Rc::new(rows), noted));
+        self.slots[0].as_ref().unwrap()
+    }
+}
+
 pub(in crate::tui) struct Panel {
     origins: answers::Origins,
     pub(in crate::tui) merges: super::merge::Strip,
@@ -714,10 +763,9 @@ pub(in crate::tui) struct Panel {
     /// What arrived while it was looked at and still settles: since when, and the frame it is drawn at. One of a kind.
     arrivals: Vec<(super::Arrival, Instant, usize)>,
     pub(in crate::tui) live_test: super::super::live_test_view::Viewer,
-    /// The whole conversation as drawn at one width (`rendered_rows`), and where the buttons of its open selector
-    /// (`buttons`) and its newest entries (`newest`) are in it; laid out again only when the log or the width changed.
-    /// The rows of the conversation, for the width and the design they were laid out for.
-    rendered: RefCell<Option<((usize, Option<crate::tui::interface::Interface>), Rc<Vec<Line<'static>>>, super::Noted)>>,
+    /// The whole conversation as drawn at up to two recent `(width, design)` pairs (`rendered_rows`), and where the
+    /// buttons of its open selector (`buttons`) and its newest entries (`newest`) are in it; invalidated when the log changes.
+    rendered: RefCell<RenderedCache>,
     selection_held: Cell<bool>,
     host: Option<assistant::HostObservation>,
     live_hidden: Option<crate::persistence::Hidden>,
@@ -971,7 +1019,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1220,7 +1268,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(super) fn focused_activity(&self) -> Option<super::Shown> {
         self.rendered_rows();
         let below = self.scroll.get();
-        self.rendered.borrow().as_ref().and_then(|(_, _, noted)| noted.activity.iter().copied().find(|shown| shown.up >= below))
+        self.rendered.borrow().get(self.render_key()).and_then(|entry| entry.2.activity.iter().copied().find(|shown| shown.up >= below))
     }
 
     /// Ctrl+O: opens the activity in focus (every call, what it acted on and how long it took; of a finished turn, also
@@ -1234,7 +1282,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.rendered.take();
         let after = self.rendered_rows().len();
         let mut next = if now > 0 { (now + after).saturating_sub(before) } else { 0 };
-        let up = self.rendered.borrow().as_ref().and_then(|(_, _, noted)| noted.activity.iter().find(|a| a.first == shown.first).map(|a| a.up));
+        let up = self.rendered.borrow().get(self.render_key()).and_then(|entry| entry.2.activity.iter().find(|a| a.first == shown.first).map(|a| a.up));
         let height = self.view.get().1;
         if let Some(up) = up.filter(|up| height > 0 && *up >= next + height) { next = up + 1 - height; }
         self.scroll_by(next as isize - now as isize);
@@ -2245,7 +2293,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -2543,9 +2591,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.log.entries.iter().rev().any(|entry| matches!(entry, Entry::Aether { is_final: true, .. }))
     }
 
+    fn render_key(&self) -> RenderKey {
+        (self.view.get().0, crate::tui::interface::design())
+    }
+
     pub(super) fn cached_rendered_len(&self) -> Option<usize> {
-        let of = (self.view.get().0, crate::tui::interface::design());
-        self.rendered.borrow().as_ref().filter(|(drawn, ..)| *drawn == of).map(|(_, rows, _)| rows.len())
+        self.rendered.borrow().get(self.render_key()).map(|entry| entry.1.len())
     }
 
     pub(super) fn last_total_rows(&self, width: usize) -> Option<usize> {
@@ -2563,30 +2614,29 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// Shared bounded layout for logical selection; no layout work on unchanged redraws.
     pub(in crate::tui) fn rendered_rows(&self) -> Rc<Vec<Line<'static>>> {
-        let width = self.view.get().0;
-        // Another design dresses the same conversation in other rows.
-        let of = (width, crate::tui::interface::design());
+        let of = self.render_key();
         let mut cache = self.rendered.borrow_mut();
-        if cache.as_ref().is_none_or(|(drawn, ..)| *drawn != of) {
+        let entry = cache.get_or_insert(of, |had_prior| {
             #[cfg(test)]
-            super::super::perf::layout_panel_miss(cache.is_some());
-            let (rows, noted) = super::laid_out(&self.log, width);
-            self.last_total_rows.set(Some((of, rows.len())));
-            *cache = Some((of, Rc::new(rows), noted));
-        }
-        Rc::clone(&cache.as_ref().unwrap().1)
+            super::super::perf::layout_panel_miss(had_prior);
+            #[cfg(not(test))]
+            let _ = had_prior;
+            super::laid_out(&self.log, of.0)
+        });
+        self.last_total_rows.set(Some((of, entry.1.len())));
+        Rc::clone(&entry.1)
     }
 
     /// Where the newest entries a frame paints over are in those rows.
     pub(super) fn newest(&self) -> super::Newest {
         self.rendered_rows();
-        self.rendered.borrow().as_ref().map(|(_, _, noted)| noted.newest.clone()).unwrap_or_default()
+        self.rendered.borrow().get(self.render_key()).map(|entry| entry.2.newest.clone()).unwrap_or_default()
     }
 
     /// Where each message of the user's starts in those rows, counted from the newest row, the newest first.
     pub(super) fn turns(&self) -> Vec<usize> {
         self.rendered_rows();
-        self.rendered.borrow().as_ref().map(|(_, _, noted)| noted.questions.clone()).unwrap_or_default()
+        self.rendered.borrow().get(self.render_key()).map(|entry| entry.2.questions.clone()).unwrap_or_default()
     }
 
     pub(in crate::tui) fn transcript_top(&self) -> usize {
@@ -2665,8 +2715,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 self.rendered_rows();
                 let now = self.scroll.get();
                 let top = now + self.view.get().1.saturating_sub(1);
-                let target = self.rendered.borrow().as_ref().and_then(|(_, _, noted)| {
-                    let mut starts = noted.questions.iter().copied();
+                let target = self.rendered.borrow().get(self.render_key()).and_then(|entry| {
+                    let mut starts = entry.2.questions.iter().copied();
                     if key == Scroll::PreviousQuestion {
                         starts.find(|&up| up > top)
                     } else {
@@ -2706,7 +2756,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         selection.refresh(rows);
         let (first, last) = selection.transcript_range()?;
         let cache = self.rendered.borrow();
-        let inside = cache.as_ref()?.2.answers.iter().any(|block| {
+        let inside = cache.get(self.render_key())?.2.answers.iter().any(|block| {
             let start = count.saturating_sub(block.up + 1);
             first >= start && last < start + block.rows
         });
@@ -3041,7 +3091,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let Some(area) = self.transcript_area(inner) else { return Vec::new() };
         let (total, top) = (self.rendered_rows().len(), self.transcript_top());
         let cache = self.rendered.borrow();
-        let spots = cache.as_ref().map_or(&[][..], |(_, _, noted)| noted.spots.as_slice());
+        let spots = cache.get(self.render_key()).map_or(&[][..], |entry| entry.2.spots.as_slice());
         // A card's buttons, an answer's options and its suggestions are never mixed up.
         spots.iter().filter(|spot| spot.owner == owner && spot.button < choices.len()).filter_map(|spot| {
             // The spot's row in the drawn conversation, then in the rows the frame showed.
@@ -3168,7 +3218,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let (mut changed, header) = self.poll_events();
         if changed {
             #[cfg(test)]
-            super::super::perf::layout_dirty_poll(self.rendered.get_mut().is_some());
+            super::super::perf::layout_dirty_poll(self.rendered.get_mut().is_populated());
             self.rendered.take();
         }
         changed |= header;
@@ -3217,7 +3267,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         changed |= self.poll_shell();
         if changed {
             #[cfg(test)]
-            super::super::perf::layout_dirty_poll(self.rendered.get_mut().is_some());
+            super::super::perf::layout_dirty_poll(self.rendered.get_mut().is_populated());
             self.rendered.take();
         }
         // Header-only changes do not invalidate the laid-out transcript.
@@ -3466,7 +3516,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                             changed = true;
                         } else {
                             // Do not collapse text someone is already reading in a long live draft.
-                            let draft_rows = self.rendered.get_mut().as_ref().map_or_else(|| self.draft_rows.get(), |(_, _, noted)| noted.draft_rows);
+                            let key = self.render_key();
+                            let draft_rows = self.rendered.get_mut().get(key).map_or_else(|| self.draft_rows.get(), |entry| entry.2.draft_rows);
                             let reading = matches!(event, AetherEvent::Say { is_final: true, .. })
                                 && self.log.draft.is_some()
                                 && (self.selection_held.get() || self.scroll.get() > 0 || draft_rows > self.view.get().1);
@@ -3679,4 +3730,25 @@ impl Drop for Panel {
     fn drop(&mut self) {
         self.shutdown(QUIT_WAIT);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rendered_cache_reuses_two_widths_without_relayout() {
+    let mut cache = RenderedCache::default();
+    let mut builds = 0usize;
+    let k1 = (80, None);
+    let k2 = (44, None);
+    let _ = cache.get_or_insert(k1, |_| { builds += 1; (vec![Line::raw("row")], super::Noted::default()) });
+    let _ = cache.get_or_insert(k2, |_| { builds += 1; (vec![Line::raw("row")], super::Noted::default()) });
+    assert_eq!(builds, 2);
+    // Toggling back and forth between the two widths hits the 2-slot cache with zero rebuilds.
+    let _ = cache.get_or_insert(k1, |_| { builds += 1; (vec![Line::raw("row")], super::Noted::default()) });
+    assert_eq!(cache.as_ref().map(|e| e.0), Some(k1));
+    let _ = cache.get_or_insert(k2, |_| { builds += 1; (vec![Line::raw("row")], super::Noted::default()) });
+    assert_eq!(cache.as_ref().map(|e| e.0), Some(k2));
+    assert_eq!(builds, 2);
+    // Clearing resets both slots.
+    cache = RenderedCache::default();
+    assert!(!cache.is_populated());
 }
