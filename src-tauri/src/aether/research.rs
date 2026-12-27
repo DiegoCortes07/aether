@@ -631,9 +631,14 @@ impl Aether {
         let found = |count| self.stage(stages::Stage::Results { provider: target.label.into(), count });
         let result = target.execute_telling(query, &self.stop, &found);
         if !web_research::active(&self.stop) || self.plan_mode() { return Err(CANCELLED.into()); }
-        // Only a typed transient marker is allowed past the transport.
-        if result.as_ref().is_err_and(|e| web_research::fallback::transient(e)) {
-            return Err(session::TRANSIENT.into());
+        // Only local classifications are allowed past the transport.
+        if let Err(error) = &result {
+            if web_research::fallback::transient(error) { return Err(session::TRANSIENT.into()); }
+            if target.label == "Exa" {
+                if let Some(hint) = web_research::fallback::exa_hint(error) {
+                    return Err(format!("{hint} Puedes usar «Reintentar búsqueda» o «Cambiar de proveedor»."));
+                }
+            }
         }
         result.ok().filter(|answer| !answer.summary.trim().is_empty() || !answer.sources.is_empty())
             .and_then(present).ok_or_else(|| session::failure(target.label))
