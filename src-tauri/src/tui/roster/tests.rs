@@ -4,7 +4,7 @@ use crate::tui::tree::{header_id, section_id, tree, SectionKind};
 use std::collections::HashSet;
 
 fn row(id: &str, depth: usize, agent: &str, project: &str, state: &'static str, age_min: u64) -> RadarRow {
-    RadarRow { id: id.into(), depth, agent: agent.into(), source: None, project: Some(project.into()), model: None, state, word: state_word(state), age_ms: age_min * 60_000, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None }
+    RadarRow { id: id.into(), depth, agent: agent.into(), source: None, project: Some(project.into()), model: None, state, word: state_word(state), age_ms: age_min * 60_000, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None, task: None }
 }
 
 fn rose(mut row: RadarRow) -> RadarRow {
@@ -14,6 +14,11 @@ fn rose(mut row: RadarRow) -> RadarRow {
 
 fn role(mut row: RadarRow, role: &str) -> RadarRow {
     row.role = Some(role.into());
+    row
+}
+
+fn tasked(mut row: RadarRow, task: &str) -> RadarRow {
+    row.task = Some(task.into());
     row
 }
 
@@ -535,11 +540,11 @@ fn rail_rows(fleet: &[RadarRow], selected: Option<usize>) -> Vec<String> {
 #[test]
 fn a_rail_agent_card_shows_its_observed_title_and_state_and_every_row_of_it_selects_the_session() {
     crate::tui::interface::set(crate::tui::interface::Interface::Rail);
-    let agent = nicked(row("task", 0, "claude", "aether", "waiting-permission", 2), Some("migrar tests"), Some("Bash"));
+    let agent = tasked(row("task", 0, "claude", "aether", "waiting-permission", 2), "Migrar tests de autenticación");
     let lines = tree(&[agent], &HashSet::new());
     let list = rail(&lines, Some(1), 24);
     let rows = drawn(&list, 24);
-    assert!(rows.iter().any(|line| line.contains("migrar tests")), "{rows:#?}");
+    assert!(rows.iter().any(|line| line.contains("Migrar tests")), "{rows:#?}");
     assert!(rows.iter().any(|line| line.contains("espera")), "state is words as well as a glyph: {rows:#?}");
     assert_eq!(list.marks.iter().filter(|mark| mark.line == Some(1)).count(), 3, "every card row selects the same stable session id");
     assert_eq!(list.selected, Some(1..4), "the selection range covers the whole card");
@@ -550,6 +555,50 @@ fn a_rail_agent_card_shows_its_observed_title_and_state_and_every_row_of_it_sele
     assert!(rows.iter().all(|line| !line.contains("no observada")), "{rows:#?}");
     assert_eq!(list.marks.iter().filter(|mark| mark.line == Some(1)).count(), 2, "{rows:#?}");
     assert_eq!(list.selected, Some(1..3), "the selection range covers the whole card");
+}
+
+#[test]
+fn a_rail_card_keeps_identity_task_and_status_separate_when_an_agent_has_an_alias() {
+    let mut agent = tasked(row("task", 0, "claude", "aether", "waiting-permission", 2), "Revisar confirmaciones de permisos");
+    agent.alias = Some("rev".into());
+    let rows = rail_rows(&[agent], None);
+    assert!(rows[1].contains("claude «rev»"), "identity stays distinct: {rows:#?}");
+    assert!(!rows[1].contains("Revisar"), "the task is not duplicated on the identity row: {rows:#?}");
+    assert!(rows[2].contains("Revisar confirma"), "task is readable on the narrow rail: {rows:#?}");
+    assert!(rows[3].contains("espera"), "status remains separate: {rows:#?}");
+}
+
+#[test]
+fn the_brief_card_keeps_an_aliased_identity_task_and_status_on_their_existing_rows() {
+    let mut agent = tasked(row("task", 0, "claude", "aether", "working", 2), "Revisar confirmaciones de permisos");
+    agent.alias = Some("rev".into());
+    let lines = tree(&[agent], &HashSet::new());
+    let list = brief(&lines, None, &[], 44, true);
+    let rows = drawn(&list, 44);
+    assert!(rows[1].contains("rev") && rows[1].contains("Revisar confirmaciones"), "alias and task share the first row next to the program icon: {rows:#?}");
+    assert!(rows[2].contains("trabajando"), "status remains on the second row: {rows:#?}");
+}
+
+#[test]
+fn a_selected_resting_session_keeps_its_known_assignment() {
+    crate::tui::interface::set(crate::tui::interface::Interface::Horizon);
+    let mut agent = tasked(row("task", 0, "claude", "aether", "idle", 2), "Revisar confirmaciones");
+    agent.alias = Some("rev".into());
+    let lines = tree(&[agent], &HashSet::new());
+    let list = brief(&lines, Some(1), &[], 44, true);
+    let rows = drawn(&list, 44);
+    assert!(rows.iter().any(|line| line.contains("rev · Revisar confirmaciones") && line.contains("2m")), "{rows:#?}");
+    assert!(list.marks.iter().all(|mark| mark.x + mark.width() <= 44));
+}
+
+#[test]
+fn the_classic_roster_shows_task_beside_identity_without_replacing_status() {
+    let agent = tasked(row("task", 0, "claude", "aether", "working", 2), "Revisar confirmaciones de permisos");
+    let lines = tree(&[agent], &HashSet::new());
+    let width = natural_width(&lines);
+    let rows = drawn(&roster(&lines, None, width), width);
+    assert!(rows[1].contains("claude") && rows[1].contains("Revisar conf"), "{rows:#?}");
+    assert!(rows[1].contains("trabajando"), "task must not replace status: {rows:#?}");
 }
 
 #[test]
@@ -903,7 +952,7 @@ fn the_classic_row_keeps_the_alias_label_and_cuts_the_nickname_before_the_name()
     aliased.alias = Some("rev".into());
     let lines = tree(&[aliased], &HashSet::new());
     let rows = drawn(&roster(&lines, None, natural_width(&lines)), natural_width(&lines));
-    assert_eq!(rows[1], "   ● ✻ claude «rev» ✎  trabajando  <1m");
+    assert_eq!(rows[1], "   ● ✻ claude «rev» · tests ✎  trabajando  <1m");
     let long = nicked(row("l", 0, "claude", "aether", "working", 0), Some("refactorización"), None);
     let narrow = drawn(&roster(&tree(&[long], &HashSet::new()), None, 16), 16);
     assert!(narrow[1].contains("claude·"), "{narrow:#?}");

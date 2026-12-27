@@ -144,6 +144,9 @@ pub(super) struct RadarRow {
     /// The stable nickname of a root session (`nick`; panel-agentes-apodos). `radar_rows` leaves it empty: the board fixes
     /// it once (`Board::rebuild`) and never changes it.
     pub(super) nick: Option<String>,
+    /// A safe, short title for the root session's assigned task, when captured or recorded by Aether.
+    /// Sub-agents and sessions without a known task have none; this never contains a raw prompt or worktree path.
+    pub(super) task: Option<String>,
 }
 
 impl RadarRow {
@@ -290,7 +293,7 @@ pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> R
                 alias: None,
                 done: false,
                 tool: r.open_tools.last().map(|(_, name, _)| clean(name, TOOL_CHARS)),
-                nick: None,
+                nick: None, task: None,
             }
         })
         .collect();
@@ -356,7 +359,7 @@ pub(super) fn reconcile_hosted(radar: &mut Radar, hosted: &[crate::terminal::pro
             project: Some(crate::assistant::norm(cwd)), model: None,
             state: if s.alive { "host-alive" } else { "host-exited" },
             word: state_word(if s.alive { "host-alive" } else { "host-exited" }),
-            age_ms: now.saturating_sub(s.started_ms), open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None,
+            age_ms: now.saturating_sub(s.started_ms), open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None, task: None,
         });
     }
 }

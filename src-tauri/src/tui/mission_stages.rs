@@ -83,7 +83,7 @@ impl Sources {
         }).collect()
     }
 
-    fn bound<'a>(&'a self, s: &SessionInfo, hosted: &[SessionInfo], briefs: &'a [MissionBrief],
+    pub(super) fn bound<'a>(&'a self, s: &SessionInfo, hosted: &[SessionInfo], briefs: &'a [MissionBrief],
         handoff: Option<&str>) -> Option<(&'a MissionBrief, Option<&'a MissionStage>)> {
         let cwd = norm(&s.cwd);
         if cwd.is_empty() { return None; }

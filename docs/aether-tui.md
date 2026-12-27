@@ -25,6 +25,8 @@ Una barra `/` en medio del texto es texto normal. Un signo `!` tecleado al inici
 
 El radar agrupa los agentes por proyecto. Si una misión o los datos de Git vinculan un *worktree* con su repositorio, lo verás bajo el nombre del repositorio. La sesión sigue trabajando en su propia carpeta. Sin ese vínculo, AETHER muestra la carpeta por separado.
 
+Para distinguir dos agentes del mismo proyecto, busca el **encargo** junto a su nombre o debajo de él en Riel. AETHER toma el título del objetivo de la misión o de su nombre corto. Si solo conoce el apodo de la sesión, muestra ese apodo; no atribuye una tarea solo porque dos agentes compartan carpeta. El estado indica qué está haciendo ahora.
+
 Los proyectos y sus agentes conservan el orden mientras trabajan. Una actualización de actividad no los lleva al principio de la lista. En Riel y Órbita, al seleccionar un agente verás el nombre de su proyecto bajo el planeta.
 
 | Tecla (en navegación) | Acción |

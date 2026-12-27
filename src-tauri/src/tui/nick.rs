@@ -24,6 +24,8 @@ mod tests;
 
 /// The most characters a nickname keeps (without the `·N` suffix `disambiguate` adds).
 pub(super) const MAX_CHARS: usize = 14;
+/// The maximum readable task title held by the roster before its layout cuts it to available cells.
+const TASK_CHARS: usize = 72;
 /// Significant words a nickname is made of.
 const WORDS: usize = 2;
 
@@ -90,11 +92,28 @@ pub(super) fn from_text(text: &str) -> Option<String> {
 }
 
 /// Use only leading prose. A path may contain spaces, so do not resume inside it.
-fn mission_prose(text: &str) -> Option<String> {
+fn leading_prose(text: &str) -> String {
     let safe = crate::assistant::clean(&unescaped(text), 480);
-    let prose = safe.split_whitespace().take_while(|w| !w.contains(['/', '\\']) && !w.contains("[redacted"))
-        .collect::<Vec<_>>().join(" ");
-    words(&prose)
+    safe.split_whitespace().take_while(|w| !w.contains(['/', '\\']) && !w.contains("[redacted"))
+        .collect::<Vec<_>>().join(" ")
+}
+
+/// Unlike a nickname, a recorded assignment can keep its casing and the object of the verb.
+fn task_from_text(text: &str) -> Option<String> {
+    let prose = leading_prose(text);
+    let first = prose.split_once(". ").map_or(prose.as_str(), |(sentence, _)| sentence).trim_end_matches('.');
+    first.chars().any(char::is_alphanumeric).then(|| clean(first, TASK_CHARS))
+}
+
+/// The assignment recorded when Aether launched a mission; never use its worktree, branch, or rationale as a title.
+pub(super) fn task_from_brief(brief: &crate::persistence::MissionBrief) -> Option<String> {
+    let objective = brief.objective.trim();
+    (!objective.starts_with(crate::aether::agents::HANDOFF_TASK)).then(|| task_from_text(objective)).flatten()
+        .or_else(|| task_from_text(&brief.slug).map(|slug| slug.replace('-', " ")))
+}
+
+fn mission_prose(text: &str) -> Option<String> {
+    words(&leading_prose(text))
 }
 
 pub(super) fn from_brief(brief: &crate::persistence::MissionBrief) -> Option<String> {
