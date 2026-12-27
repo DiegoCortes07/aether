@@ -10,7 +10,7 @@ fn profile(name: &str) -> ProfileInfo {
     ProfileInfo { name: name.into(), orchestrator_model: Some("claude-bridge/claude-opus-5-5".into()), orchestrator_thinking: None, worker_model: None, active: false }
 }
 
-const KINDS: [Kind; 7] = [Kind::Frontend, Kind::Backend, Kind::Refactor, Kind::Docs, Kind::Search, Kind::Review, Kind::General];
+const KINDS: [Kind; 8] = [Kind::Frontend, Kind::Backend, Kind::Refactor, Kind::Development, Kind::Docs, Kind::Search, Kind::Review, Kind::General];
 
 fn roles() -> Vec<Role> {
     let mut all = vec![Role::Design, Role::Explore, Role::Docs, Role::Review, Role::HighRisk, Role::LongSession];
@@ -104,6 +104,11 @@ fn design_and_exploration_words_change_the_role_otherwise_the_kind_decides() {
     assert_eq!(role("explora el repositorio y dime qué hay", Kind::General), Role::Explore);
     assert_eq!(role("documenta el README", Kind::Docs), Role::Docs);
     assert_eq!(role("arregla el CSS", Kind::Frontend), Role::Code(Kind::Frontend));
+    // In what the task cites they are the name of a document, not the work.
+    for task in ["implementa docs/arquitectura.md", "desarrolla lo que dice la especificación", "implementa el plan «Estrategia de caché» (docs/spec-cache.md)"] {
+        assert_eq!(role(task, Kind::Development), Role::Code(Kind::Development), "{task}");
+    }
+    assert_eq!(role("actualiza docs/arquitectura.md", Kind::Docs), Role::Design, "a document about it is design work, as it was");
 }
 
 #[test]

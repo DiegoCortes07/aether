@@ -76,13 +76,14 @@ fn chain(task: &str) -> Vec<String> {
 
 #[test]
 fn the_order_of_the_agents_changes_with_the_work() {
-    let cases: [(&str, Kind, &[&str]); 7] = [
+    let cases: [(&str, Kind, &[&str]); 8] = [
         ("arregla el CSS de la pantalla", Kind::Frontend, &["claude", "gentle-shell", "codex", "agy", "opencode"]),
         ("implementa el parser en Rust con TDD", Kind::Backend, &["gentle-shell", "claude", "codex", "agy", "opencode"]),
         ("refactor grande del módulo de cuotas", Kind::Refactor, &["gentle-shell", "claude", "codex", "agy", "opencode"]),
         ("documenta el README", Kind::Docs, &["agy", "claude", "gentle-shell", "codex", "opencode"]),
         ("busca dónde se define el host", Kind::Search, &["codex", "claude", "agy", "gentle-shell", "opencode"]),
         ("revisa el diff de esta rama", Kind::Review, &["gentle-shell", "claude", "codex", "agy", "opencode"]),
+        ("arregla el login", Kind::Development, &["claude", "gentle-shell", "codex", "agy", "opencode"]),
         ("hazlo", Kind::General, &["claude", "gentle-shell", "codex", "agy", "opencode"]),
     ];
     for (task, kind, expected) in cases {
@@ -101,6 +102,126 @@ fn review_refactor_and_search_words_decide_their_kind() {
     assert_eq!(classify("investiga cómo se guarda la sesión"), Kind::Search);
     let r = recommend("revisa el diff de esta rama", &all()).unwrap();
     assert!(r.reason.contains("Gentle Shell") && r.reason.contains("revisar un diff"), "{}", r.reason);
+}
+
+/// The mission «implementar-salida-internet» (2026-12-27): recommended as documentation when it was development.
+const INTERNET_ACCESS: &str = "Desarrollar y arreglar en Aether todo lo que detalla el documento «Salida a internet en Aether: problemática y comportamiento deseado» (docs/aether-internet-access.md, en la rama aether/objetivo-documentar-en-el-escritorio-la-e8aa83): la decisión de buscar debe basarse en la intención y no en un filtro cerrado de palabras";
+
+#[test]
+fn a_development_task_that_cites_a_document_is_development_and_gets_no_writing_model() {
+    // As it was sent, and with the rest of its objective, which names the web tools it asks for.
+    let whole = format!("{INTERNET_ACCESS}; herramientas web invocables (web_search y web_fetch) con el mismo contrato para todos los modelos; autorización y herramienta web para agentes nativos por misión; y transparencia cuando una petición pública no sale a internet. El criterio de aceptación está en las secciones 4, 5 y 6 del documento.");
+    for task in [INTERNET_ACCESS, whole.as_str()] {
+        assert_eq!(classify(task), Kind::Development, "{task}");
+        let r = recommend(task, &all()).unwrap();
+        assert!(r.reason.starts_with("Claude Code: el encargo es de desarrollo"), "{}", r.reason);
+        assert_eq!(chain(task), ["claude", "gentle-shell", "codex", "agy", "opencode"], "the agents of any other code, not the best writers");
+        assert_eq!(r.top, recommend("hazlo", &all()).unwrap().top, "and their models");
+        let role = super::models::role(task, r.kind);
+        assert_eq!(role, super::models::Role::Code(Kind::Development));
+        let advice = super::models::advise("gentle-shell", role, &means(&all()).profiles);
+        assert_eq!((advice.profile.as_deref(), advice.brief.as_str()), (Some("opus-sonnet-deepseek"), "para código"));
+    }
+}
+
+#[test]
+fn what_a_task_only_cites_does_not_say_what_kind_of_work_it_is() {
+    for task in [
+        "implementa docs/plan.md", "Desarrolla el documento docs/plan.md", "implementa lo que dice la documentación", "corrige los fallos que describe el README",
+        "arregla lo que está en docs/pendientes.md", "arregla el login según la documentación", "corrige el fallo descrito en el README",
+        "añade el modo nocturno que describe docs/night.md", "ejecuta el plan de docs/plan.md", "lee docs/plan.md y desarrolla lo que pide",
+        "crea el flujo que detalla el documento «Resumen y documentación» (docs/flujo.md)", "arregla el login en la rama aether/documentar-cuotas-a1b2c3",
+        "arregla `/resume`", "implement what docs/plan.md describes", "fix the login as described in the docs", "corrige el renderizado de markdown del chat",
+        "arregla src/aether/dispatch/diff.rs", "corrige los hallazgos de la revisión", "implementa el flujo de docs/flujo.md, con auditoría de fidelidad",
+        "porfa arregla el login segun el readme", "quiero que agregues un modo oscuro segun el readme", "necesito que modifiques el login como dice docs/login.md",
+        "arregla el fallo de arranque, los detalles estan en docs/arranque.md", "arregla el fallo de arranque y no toques el readme",
+        "haz un juego con las reglas que estan en docs/reglas.md", "configura el linter como dice el readme", "ejecuta los pasos del readme",
+        "sigue las instrucciones del README para instalar", "lee docs/plan.md y añade lo que pide", "mira docs/fallo.md y arreglalo",
+    ] {
+        assert_eq!(classify(task), Kind::Development, "{task}");
+    }
+    // The area it works on still says more than «development», wherever it is named.
+    assert_eq!(classify("implementa la pantalla de ajustes que detalla docs/ajustes.md"), Kind::Frontend);
+    assert_eq!(classify("arregla src/tui/chat.rs como dice la documentación"), Kind::Frontend);
+    assert_eq!(classify("implementa con TDD el parser que describe el README"), Kind::Backend);
+    assert_eq!(classify("arregla el fallo de la api, los detalles estan en docs/api.md"), Kind::Backend);
+    assert_eq!(classify("mejora el rendimiento de la tui y la documentacion"), Kind::Frontend);
+    assert_eq!(classify("arregla el scroll de la pagina de documentacion"), Kind::Frontend);
+    assert_eq!(classify("arregla la web, no carga sin internet"), Kind::Frontend);
+    // A verb this does not know does not turn its source into the work.
+    for task in ["me arreglas el login segun el readme", "update the quotas as the README says", "resuelve los comentarios de la revision", "aplica los cambios de la revision"] {
+        assert_eq!(classify(task), Kind::General, "{task}");
+    }
+    // A branch and a quotation are nobody's request to write.
+    assert_eq!(classify("lleva a main la rama aether/documentar-benchmarks-e-indicadores-4dbba9"), Kind::General);
+    assert_eq!(classify("tenemos que mejorar la recomendacion de aether, me aparecia como \"documentacion\", cuando claramente era desarrollo"), Kind::General);
+}
+
+#[test]
+fn a_task_that_asks_for_code_is_no_search_nor_documentation_even_when_it_also_asks_for_them() {
+    for task in [
+        "arregla la búsqueda de archivos", "implementa la búsqueda semántica", "corrige dónde se guarda la sesión", "investiga por qué falla el login y arréglalo",
+        "arregla el login y actualiza el README", "implementa el comando /cuotas y documenta su uso en el README", "quiero que arregles el login y documentes el cambio en docs/login.md",
+        "hay que corregir el login; después resume los cambios", "Arreglar la investigación web de Aether: poder decir «búscalo en internet»",
+        "implementa el resumen de cuotas al terminar cada turno", "arregla el resumen de la sesion, sale vacio", "haz un juego donde los jugadores esquivan bloques",
+        "create a function to find duplicate files", "create a script to search the docs", "optimize the search function",
+    ] {
+        assert_eq!(classify(task), Kind::Development, "{task}");
+    }
+    assert_eq!(classify("añade pruebas al parser y actualiza la documentación"), Kind::Backend);
+    assert_eq!(classify("mejora la pantalla de ajustes y documenta el cambio en el README"), Kind::Frontend);
+    // Work on something that is not known to be code is no quick search either.
+    for task in ["haz que la busqueda ignore los acentos", "quiero que la busqueda ignore los acentos", "mejora la presentacion de los errores en el chat"] {
+        assert_eq!(classify(task), Kind::General, "{task}");
+    }
+    assert_eq!(classify("Investigar y reducir la latencia de los agentes"), Kind::General);
+    assert_eq!(classify("Que AETHER tenga una salida a internet útil. Se quiere que, cuando el usuario pida buscar algo en la web, lo haga"), Kind::General);
+}
+
+#[test]
+fn a_task_that_asks_to_write_is_documentation_whatever_it_writes_about() {
+    for task in [
+        "actualiza docs/aether-tui.md", "actualiza `docs/plan.md`", "añade una sección a docs/plan.md", "corrige las erratas de docs/guia.md", "actualiza el documento docs/plan.md",
+        "añade una sección sobre la API al README", "corrige los errores de la documentación", "arregla el enlace roto en el README", "actualiza los comandos del README",
+        "documenta la TUI en el README", "actualiza la documentación de la interfaz", "Desarrolla la documentación de la API", "documenta cómo implementar un plugin",
+        "documenta el módulo de cuotas y añade ejemplos", "Añadir a Faro documentación clara de benchmarks que demuestren que la solución es válida",
+        "Añadir al proyecto BRISA (equipo-demo) documentación clara de benchmarks", "crea una presentación del proyecto", "update the README",
+        "add a section to docs/plan.md", "explica cómo se implementa el router", "explica qué hace el commit que arregla el login", "resume lo que dice el README",
+        "lee docs/plan.md y dime qué falta", "escribe un informe según docs/plantilla.md", "no implementes nada, solo documenta el plan", "investiga el fallo y actualiza docs/fallos.md",
+        "\"documenta el README\"", "documenta/explica el módulo",
+        "actualiza 'docs/plan.md'", "actualiza el archivo docs/plan.md", "hay que actualizar el archivo README.md", "crea el archivo docs/guia.md con los pasos para instalar aether",
+        "actualiza el estado de docs/roadmap.md", "actualiza el plan docs/plan.md", "mejora la explicacion de docs/router.md", "arregla lo que esta mal en el README",
+        "el readme esta desactualizado, actualizalo", "la documentacion quedo vieja, hay que actualizarla", "el readme tiene erratas, corrigelas",
+        "actualiza el README para agregar los comandos nuevos", "escribe en docs/plan.md un plan para implementar la cola", "documenta el flujo de cuotas en docs/cuotas.md y agrega un diagrama",
+        "lee docs/plan.md y dime que hay que hacer", "resume docs/plan.md y haz una lista de lo que falta", "traduce `README.md` al ingles", "que dice el readme sobre la instalacion",
+        "explica como puedo agregar un comando", "sigue con la documentacion", "aplica las correcciones al README", "porfa documentame el modulo",
+        "Cerrar lo que queda pendiente de la entrega y dejar la documentación exacta",
+    ] {
+        assert_eq!(classify(task), Kind::Docs, "{task}");
+    }
+}
+
+#[test]
+fn looking_for_how_to_build_something_is_still_a_search() {
+    for task in ["busca cómo arreglar el error 0x80", "investiga cómo implementar la cola", "busca información para implementar la cola", "busca en la web qué hacen los demás", "investiga la forma de buscar y arreglar duplicados"] {
+        assert_eq!(classify(task), Kind::Search, "{task}");
+    }
+    assert_eq!(classify("necesito un agente para arreglar el login"), Kind::Development, "what the agent is for is what is asked");
+    // A question asks to know, whatever its verbs do; and «haz una búsqueda» asks for the search.
+    for task in [
+        "investiga como podemos mejorar la latencia", "busca donde hay que cambiar el timeout", "donde puedo cambiar el modelo por defecto",
+        "busca una libreria que ayude a optimizar imagenes", "research the best way to implement a queue", "haz una busqueda en internet de alternativas a stripe",
+        "quiero que hagas una busqueda de librerias de graficos",
+    ] {
+        assert_eq!(classify(task), Kind::Search, "{task}");
+    }
+}
+
+#[test]
+fn a_review_that_is_asked_for_is_a_review_even_with_something_to_mend() {
+    for task in ["haz code review de la rama", "revisame el diff y arregla los fallos", "haz una revision de seguridad siguiendo docs/seguridad.md", "revisa el diff y corrige los errores"] {
+        assert_eq!(classify(task), Kind::Review, "{task}");
+    }
 }
 
 #[test]

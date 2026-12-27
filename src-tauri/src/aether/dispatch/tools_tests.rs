@@ -1575,6 +1575,9 @@ fn recommend_agent_suggests_among_the_programs_the_host_can_start() {
     let docs: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": "documenta el README"}) }, 4_000))).unwrap();
     // Gemini writes best on the boards of the tests, and agy is unavailable here: the next one is recommended, and it says so.
     assert_eq!((docs["program"].as_str(), docs["fallback"].as_bool(), docs["kind"].as_str()), (Some("claude"), Some(true), Some("docs")), "{docs}");
+    // A task that only cites a document is not one to write it.
+    let code: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": "desarrolla lo que detalla docs/plan.md"}) }, 4_000))).unwrap();
+    assert_eq!((code["program"].as_str(), code["fallback"].as_bool(), code["kind"].as_str()), (Some("claude"), Some(false), Some("development")), "{code}");
     // The three best answers, the first one being the program and the model of the recommendation.
     let top = ui["top"].as_array().unwrap();
     assert_eq!(top.iter().map(|p| (p["rank"].as_u64().unwrap(), p["program"].as_str().unwrap(), p["model"].as_str().unwrap())).collect::<Vec<_>>(),

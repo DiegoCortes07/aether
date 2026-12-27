@@ -45,7 +45,7 @@ fn has_closing_single_quote(rest: &str) -> bool {
 
 /// Walks `text` tracking quoted spans (`«»`, `“”`, `‘’`, `"..."`, `'...'` excluding contractions/possessives,
 /// inline `` `...` ``, and fenced ```` ```...``` ```` blocks). Calls `visit(byte_idx, ch, outside)`.
-fn scan_quotes(text: &str, mut visit: impl FnMut(usize, char, bool)) {
+pub(super) fn scan_quotes(text: &str, mut visit: impl FnMut(usize, char, bool)) {
     let mut state: Option<QuoteDelimiter> = None;
     let mut prev: Option<char> = None;
     let mut iter = text.char_indices().peekable();

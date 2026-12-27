@@ -1,19 +1,20 @@
 //! Which agent fits a task. Pure: the task text and what the machine has (`ranking::Means`) go in, a suggestion comes out.
 //! The user always has the last word (ADR-02: "el usuario elige y Aether sugiere").
 //!
-//! The words of the task say what kind of work it is; the agents are then compared by the public results of the model each
-//! would use for it and by the quota they have left (`ranking`). The chains decided on 2026-11-23
+//! What the task asks says what kind of work it is, and what it only names does not (`intent`); the agents are then compared
+//! by the public results of the model each would use for it and by the quota they have left (`ranking`). The chains decided on 2026-11-23
 //! (docs/aether-agent-routing-decisions.md) are the user's order of agents and settle what the results leave nearly even.
 //! Only programs the host can actually start are suggested; when the best one is missing the next one is used, and the
 //! reason says so.
+use super::intent;
 use super::models;
 use super::ranking::{self, Means, Pick};
 use crate::assistant::actions::spawnable;
 use crate::terminal::protocol::ProgramInfo;
 
-/// What kind of work a task is, as far as its words tell.
+/// What kind of work a task is, as far as its words tell. `Development` makes or mends software and names no area of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind { Frontend, Backend, Refactor, Docs, Search, Review, General }
+pub enum Kind { Frontend, Backend, Refactor, Development, Docs, Search, Review, General }
 
 /// A suggested program and why.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,7 +69,7 @@ pub(super) fn order(kind: Kind) -> &'static [&'static str] {
         Kind::Search => &["claude", "agy"],
         Kind::Review => &["gentle-shell", "claude", "agy", "codex"],
         // Not in the decision table: the same rules (Claude first, Gentle Shell second, Codex fourth, OpenCode last).
-        Kind::General => &["claude", "gentle-shell", "agy", "codex", "opencode"],
+        Kind::Development | Kind::General => &["claude", "gentle-shell", "agy", "codex", "opencode"],
     }
 }
 
@@ -96,26 +97,58 @@ pub(crate) fn fold(text: &str) -> String {
     }).collect()
 }
 
-/// The kind with the most matching words. Ties go to the interface first (a TUI in Rust is still a TUI), then to a
+/// Whether `word` belongs to an area of the software: its interface or its backend.
+pub(super) fn names_area(word: &str) -> bool { FRONTEND.contains(&word) || BACKEND.contains(&word) }
+/// Whether `word` belongs to work on code of any kind.
+pub(super) fn names_work(word: &str) -> bool { names_area(word) || names_review(word) || REFACTOR.contains(&word) }
+pub(super) fn names_review(word: &str) -> bool { REVIEW.contains(&word) }
+pub(super) fn names_docs(word: &str) -> bool { DOCS.contains(&word) }
+
+/// The kind of work the task asks for. An area of the software counts wherever it is named, since it says where the work
+/// is; documentation, a search, a review and a refactor are what is done, so they count only where the task asks for them and not
+/// in a path, a branch, a title or what a document says (`intent`). A task that asks to build is never documentation or a
+/// search, however many documents it cites.
+///
+/// The kind with the most words wins. Ties go to the interface first (a TUI in Rust is still a TUI), then to a
 /// review, a refactor and the backend (rigor over speed); documentation and search win only on their own.
 pub fn classify(task: &str) -> Kind {
     let text = fold(task);
-    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let count = |list: &[&str]| words.iter().filter(|w| list.contains(w)).count();
-    let back = count(BACKEND) + BACKEND_PHRASES.iter().filter(|p| text.contains(*p)).count();
-    // Declaration order is the tie-break order. `max_by_key` keeps the last maximum, so it scans the list reversed.
-    let scores = [
-        (Kind::Frontend, count(FRONTEND) + count(FRONTEND_STRONG)),
-        (Kind::Review, count(REVIEW) + count(REVIEW_STRONG)),
-        (Kind::Refactor, count(REFACTOR)),
+    let reading = intent::read(&text);
+    if reading.writes { return Kind::Docs; }
+    let words = &reading.words;
+    let named = |list: &[&str]| words.iter().filter(|w| list.contains(&w.text)).count();
+    let asked = |list: &[&str]| words.iter().filter(|w| w.asks() && list.contains(&w.text)).count();
+    let mentioned = |list: &[&str]| words.iter().filter(|w| w.mentions(reading.reads) && list.contains(&w.text)).count();
+    let changes = reading.changes || intent::wishes(task, &reading);
+    let works = changes || reading.makes;
+    let online = (0..words.len()).filter(|at| intent::is_online(words, *at)).count();
+    let back = named(BACKEND) + BACKEND_PHRASES.iter().filter(|p| text.contains(*p)).count();
+    let by_asked = [
+        (Kind::Frontend, named(FRONTEND) + named(FRONTEND_STRONG) - online),
+        // «corrige lo que salió en la revisión» mends: only a review that is asked for is one.
+        (Kind::Review, if works && !reading.reviews { 0 } else { asked(REVIEW) + asked(REVIEW_STRONG) }),
+        (Kind::Refactor, asked(REFACTOR)),
         (Kind::Backend, back),
-        (Kind::Docs, count(DOCS)),
-        (Kind::Search, count(SEARCH)),
+        (Kind::Docs, if reading.builds || (changes && !reading.texts) { 0 } else { asked(DOCS) }),
+        // «haz un juego donde…» looks for nothing.
+        (Kind::Search, if reading.builds || changes || (works && !reading.studies) { 0 } else { asked(SEARCH) }),
     ];
-    match scores.iter().rev().max_by_key(|(_, n)| *n) {
-        Some((kind, n)) if *n > 0 => *kind,
-        _ => Kind::General,
-    }
+    if let Some(kind) = most(&by_asked) { return kind; }
+    if reading.builds { return Kind::Development; }
+    if works { return Kind::General; }
+    // Nothing is asked in words this knows: what the task mentions is all there is to go by («lee docs/plan.md»).
+    most(&[
+        (Kind::Review, mentioned(REVIEW) + mentioned(REVIEW_STRONG)),
+        (Kind::Refactor, mentioned(REFACTOR)),
+        (Kind::Docs, mentioned(DOCS)),
+        (Kind::Search, mentioned(SEARCH)),
+    ]).unwrap_or(Kind::General)
+}
+
+/// The kind with the highest score, or `None` when every one is zero. The order of the list is the tie-break order.
+fn most(scores: &[(Kind, usize)]) -> Option<Kind> {
+    // `max_by_key` keeps the last maximum, so it scans the list reversed.
+    scores.iter().rev().max_by_key(|(_, n)| *n).filter(|(_, n)| *n > 0).map(|(kind, _)| *kind)
 }
 
 fn why(kind: Kind) -> &'static str {
@@ -123,6 +156,7 @@ fn why(kind: Kind) -> &'static str {
         Kind::Frontend => "el encargo es de interfaz (UI, TUI o frontend)",
         Kind::Backend => "el encargo es de backend riguroso (TDD, Rust, API o pruebas)",
         Kind::Refactor => "el encargo es un refactor grande",
+        Kind::Development => "el encargo es de desarrollo (implementar o corregir código)",
         Kind::Docs => "el encargo es de documentación o presentaciones",
         Kind::Search => "el encargo es una búsqueda rápida",
         Kind::Review => "el encargo es revisar un diff",

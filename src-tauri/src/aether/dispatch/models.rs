@@ -8,6 +8,7 @@
 //! Gentle Shell profiles follow docs/aether-agent-routing-decisions.md: `opus-sonnet-deepseek` by default,
 //! `claude-gemini` for high risk and diff review, `opus-deepseek-fleet` for long sessions and documentation, each with
 //! the derivation by remaining quota the document lists.
+use super::intent;
 use super::router::{fold, Kind};
 use crate::aether::quota::QuotaRemaining;
 use crate::assistant::benchmarks::{self, Board, Measure, Score, Weights};
@@ -29,16 +30,19 @@ const HIGH_RISK: &[&str] = &[
     "persistencia", "persistidos",
 ];
 
-/// The role of a task: design and exploration words first, then what its kind says. A review is a review; backend work
-/// and refactors that name concurrency, persisted data or security are high risk; a refactor is a long session.
+/// The role of a task: design and exploration words first, where the task asks for them («implementa docs/arquitectura.md»
+/// is no design work), then what its kind says. A review is a review; backend work and refactors that name concurrency,
+/// persisted data or security are high risk, wherever they name it; a refactor is a long session.
 pub fn role(task: &str, kind: Kind) -> Role {
     let text = fold(task);
-    let has = |list: &[&str]| text.split(|c: char| !c.is_alphanumeric()).any(|w| list.contains(&w));
-    if has(DESIGN) { return Role::Design; }
-    if has(EXPLORE) { return Role::Explore; }
+    let words = intent::read(&text).words;
+    let asks = |list: &[&str]| words.iter().any(|w| w.asks() && list.contains(&w.text));
+    let names = |list: &[&str]| words.iter().any(|w| list.contains(&w.text));
+    if asks(DESIGN) { return Role::Design; }
+    if asks(EXPLORE) { return Role::Explore; }
     match kind {
         Kind::Review => Role::Review,
-        Kind::Backend | Kind::Refactor if has(HIGH_RISK) => Role::HighRisk,
+        Kind::Backend | Kind::Refactor if names(HIGH_RISK) => Role::HighRisk,
         Kind::Refactor => Role::LongSession,
         Kind::Docs => Role::Docs,
         Kind::Search => Role::Explore,

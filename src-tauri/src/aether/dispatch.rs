@@ -8,6 +8,7 @@ pub(crate) mod diff;
 pub(crate) mod effective;
 pub(crate) mod global;
 pub(crate) mod integrate;
+mod intent;
 pub(crate) mod models;
 pub(crate) mod ranking;
 mod related;
