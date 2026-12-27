@@ -4,6 +4,10 @@ Ask for the group together, for example “oculta todos esos agentes” or “la
 
 For [worktrees in several projects](worktree-batches.md), review each project's branches and local main before approving. A job starting is not a successful verification: use `agent_integration_status` for the per-project outcome.
 
+## Discard multiple missions
+
+Type `/discard m1,m2` with the exact mission IDs or slugs, separated by commas. This is not a model tool. Review the worktree and branch of each mission before confirming. A running agent blocks preparation. A newly changed worktree fails its own recheck, even after the danger phrase. Night phases such as `encargo:F2` still require separate decisions.
+
 ## Tool selection
 
 Use one `batch_actions` call for 2–16 independent actions. Supply the same arguments as for each standalone tool. For example:
