@@ -105,7 +105,7 @@ Antes de lanzar, ajusta la selección en la pantalla de inicio, o cancela con **
 | `/watch [off] [agente]` | Consulta o configura avisos de sesión. |
 | `/alerts` | Lista permisos o errores que requieren atención. |
 | `/stop <agente>` / `/interrupt <agente>` | Pide detener o interrumpir; revisa la sesión y confirma la acción solicitada. |
-| `/restart <agente>` | Inicia otra vez en su carpeta y reanuda la sesión; confirma. |
+| `/restart <agente>` | Inicia otra vez en su carpeta; reanuda su sesión enlazada cuando el host lo permite; confirma. Para una misión interrumpida, solo reanuda esa misma sesión. |
 | `/deliver <misión>` | Reintenta la tarea aprobada solo si no llegó a escribirse y se identifica su terminal original activa. Pide confirmación; no aprueba otra tarea. |
 | `/resolve <misión>` | Solicita resolver conflictos en segundo plano; resolver no integra. |
 | `/diff <misión>` | Busca por nombre (slug) o ID. Muestra los cambios y la verificación disponibles. Una carpeta sin Git o un registro histórico no acreditan un diff actual. |
@@ -113,6 +113,8 @@ Antes de lanzar, ajusta la selección en la pantalla de inicio, o cancela con **
 | `/discard <misión>` | Elimina el worktree y rama de la misión tras confirmación; irreversible para el trabajo no recuperable. |
 
 Al reiniciar AETHER puedes recuperar el chat y ver `/missions` vacío: la lista solo cubre esta ejecución. Antes de repetir el encargo, prueba `/diff <misión>` con el nombre de la misión o su ID exacto. Si se conserva el registro, lo verás como histórico. Ese registro no restaura la terminal ni permite reenviar la tarea, integrar la rama o descartarla.
+
+Si termina la terminal de una misión y el último turno raíz enlazado registra `turn aborted`, AETHER lo marca como interrumpido aunque el proceso salga con código 0 o 1; el código reportado no demuestra la causa. La misión indica `/restart t-<id>` como vía de recuperación manual. La confirmación habitual solo reanuda la misma sesión enlazada si el programa y el host lo permiten y la identidad sigue coincidiendo; no vuelve a enviar la tarea ni inicia una sesión nueva para esa recuperación. Si la evidencia es ambigua o cambió, no inicia nada. Una detención explícita del usuario sigue siendo una detención y no se presenta como recuperación.
 
 Las preguntas de permiso pueden expirar; contesta la tarjeta vigente, no una solicitud histórica. Si un lanzamiento queda esperando una confirmación, resuélvela o revisa `/alerts`; la ausencia de actividad no prueba fallo ni éxito. Si un agente termina, observa el resultado con `/tail`, `/diff` o la vista de misión y comprueba criterios por separado. Usa `/forget` solo para olvidar una terminal terminada; no es una forma de detener una activa.
 

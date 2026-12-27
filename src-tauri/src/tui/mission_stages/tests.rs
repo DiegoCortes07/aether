@@ -245,6 +245,33 @@ fn reopening_with_an_empty_chat_recovers_the_stage_and_follows_new_calls() {
 }
 
 #[test]
+fn confirmed_resume_rebinds_only_the_original_mission_checkpoint() {
+    let memory = Memory::open_in_memory().unwrap();
+    memory.mission_launch_save(&brief(), &host().id, &host().program).unwrap();
+    let previous = saved(Phase::Working).saved.remove(0);
+    memory.mission_stage_save(&previous).unwrap();
+    let resumed = SessionInfo { id: "resumed".into(), started_ms: 400, ..host() };
+    let next = MissionStage { hosted: resumed.id.clone(), host_started_ms: Some(400),
+        observed_ms: 410, phase: Phase::Started, ..previous.clone() };
+    assert!(!memory.mission_stage_rebind("wrong", 90, &next).unwrap());
+    assert!(!memory.mission_stage_rebind(&host().id, 89, &next).unwrap());
+    assert_eq!(memory.mission_roster().1, [previous.clone()]);
+    assert!(memory.mission_stage_rebind(&host().id, 90, &next).unwrap());
+    assert!(!memory.mission_stage_rebind(&host().id, 90, &next).unwrap());
+    memory.mission_stage_save(&MissionStage { phase: Phase::Ready, observed_ms: 500, ..previous }).unwrap();
+    let saved = memory.mission_roster().1;
+    assert_eq!(saved, [next], "a late observation of the old terminal cannot restore stale readiness");
+    let source = Sources { live: vec![], saved };
+    let prior = SessionInfo { alive: false, exit_code: Some(1), ..host() };
+    let mut report = event(Kind::Message, 300);
+    report.text = Some("AETHER:TASK_DONE".into());
+    assert_eq!(stages(&source, &[prior.clone(), resumed.clone()], &[report.clone()]),
+        vec![("agent".into(), Stage::from_phase(Phase::Started, true))], "a past report is not a new completion");
+    report.ts = 510;
+    assert_eq!(stages(&source, &[prior, resumed], &[report]), vec![("agent".into(), Stage::finished(true))]);
+}
+
+#[test]
 fn a_quick_check_without_a_call_id_does_not_leave_a_verifying_checkpoint_after_it_ends() {
     let memory = Memory::open_in_memory().unwrap();
     memory.mission_launch_save(&brief(), &host().id, &host().program).unwrap();

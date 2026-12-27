@@ -212,7 +212,18 @@ fn an_end_from_before_the_batch_was_asked_for_does_not_stop_it() {
 }
 
 #[test]
-fn failure_of_flags_only_nonzero_exit_and_timeout() {
+fn a_linked_abort_blocks_a_waiting_integration_even_on_successful_process_exit() {
+    let (repo, wt) = (Path::new("/tmp/repo"), Path::new("/tmp/wt1"));
+    let item = sample_schedule(repo, vec![expected("m1", "uno", "aether/uno-1", wt)], Mode::Preauthorized);
+    let mut m = mission("m1", "uno", "aether/uno-1", repo, wt);
+    m.failed = failure_of(&Settled::Interrupted(Some(0)));
+    m.settled = m.failed.clone();
+    m.settled_ms = Some(item.created_ms + 1);
+    assert!(matches!(decide(&item, &[m]), Decision::Block(why) if why.contains("turn aborted")));
+}
+
+#[test]
+fn failure_of_flags_nonzero_exit_interruption_and_timeout() {
     assert!(failure_of(&Settled::Exited(Some(1))).is_some());
     assert!(failure_of(&Settled::TimedOut).is_some());
     assert!(failure_of(&Settled::Exited(Some(0))).is_none());

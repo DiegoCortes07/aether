@@ -79,6 +79,8 @@ pub(super) fn declined(events: &[AgentEvent], linked: &str, since: u64) -> bool 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Settled {
     Exited(Option<i64>),
+    /// The linked root explicitly aborted its turn after this watch began.
+    Interrupted(Option<i64>),
     /// Its session closed its turn and it stayed quiet: what it was asked for is not proved by it.
     TurnOver,
     Idle,
@@ -90,6 +92,7 @@ impl Settled {
         match self {
             Settled::Exited(Some(code)) => format!("el agente terminó (código {code})"),
             Settled::Exited(None) => "el agente terminó".to_owned(),
+            Settled::Interrupted(code) => format!("{INTERRUPTED} (código de salida {})", code.map_or_else(|| "desconocido".to_owned(), |c| c.to_string())),
             Settled::TurnOver => "el agente cerró su turno".to_owned(),
             Settled::Idle => "el agente lleva un buen rato en silencio; aún no puedo confirmar el resultado".to_owned(),
             Settled::TimedOut => "dejé de vigilarla al llegar al tiempo máximo; su agente puede seguir trabajando".to_owned(),
@@ -98,6 +101,7 @@ impl Settled {
 }
 
 pub(in crate::aether) const STOPPED_BY_USER: &str = "la detuviste tú";
+pub(in crate::aether) const INTERRUPTED: &str = "el agente interrumpió su turno antes de terminar (turn aborted)";
 pub(super) const HALTED: &str = "vigilancia detenida por «parar todo»";
 /// How a watch that reached its time was told before: saved missions still say it.
 const TIMED_OUT_BEFORE: &str = "se alcanzó el tiempo máximo de vigilancia";
@@ -106,6 +110,24 @@ pub(super) const LOST: &str = "vigilancia interrumpida: sin conexión con las te
 /// Whether a mission's bad end says nothing of its work: the user stopped its agent, or only its watch ended.
 pub(in crate::aether) fn inconclusive(why: &str) -> bool {
     why.starts_with(STOPPED_BY_USER) || why == HALTED || why == LOST || why == TIMED_OUT_BEFORE || why == Settled::TimedOut.describe()
+}
+
+/// The latest meaningful, post-start event from a linked root is an explicit aborted turn.
+/// Child, metadata and session-close records cannot establish that the root stopped mid-turn.
+pub(in crate::aether) fn interrupted_root_turn(events: &[crate::model::AgentEvent], linked: &str, started_ms: u64) -> bool {
+    use crate::model::Kind;
+    if linked.is_empty() { return false; }
+    events.iter().filter(|event| event.session_id == linked && event.ts > started_ms
+        && event.parent_session_id.is_none() && event.actor.is_none() && event.actor_id.is_none()
+        && !matches!(event.kind, Kind::Observation | Kind::SessionStart | Kind::SessionEnd)
+        && !event.id.ends_with(":meta") && !crate::assistant::pi_metadata(event))
+        .max_by_key(|event| event.ts)
+        .is_some_and(|event| event.kind == Kind::TurnEnd && event.detail.as_deref() == Some(crate::model::TURN_ABORTED))
+}
+
+pub(super) fn exit_verdict(events: &[crate::model::AgentEvent], linked: Option<&str>, started_ms: u64, code: Option<i64>) -> Settled {
+    if linked.is_some_and(|id| interrupted_root_turn(events, id, started_ms)) { Settled::Interrupted(code) }
+    else { Settled::Exited(code) }
 }
 
 pub(super) fn describe_user_stop(verdict: Option<&Settled>) -> String {

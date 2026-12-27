@@ -3547,11 +3547,13 @@ impl Aether {
                 Ok(out) => {
                     *ran = true;
                     self.emit(AetherEvent::Tool { tool: proposal.action.clone(), ok: true, summary: clean(&proposal.title, 120) });
+                    let mut msg = format!("Hecho. {}", out.message);
                     // A restarted mission agent runs in a new terminal: the mission follows it.
                     if let (crate::assistant::actions::ACTION_RESTART, Some(new)) = (proposal.action.as_str(), out.spawned.as_deref()) {
-                        self.mission_restarted(&proposal.target_session, new);
+                        if let Err(warning) = self.mission_restarted(&proposal.target_session, new) {
+                            msg.push_str(&format!(" {warning}"));
+                        }
                     }
-                    let mut msg = format!("Hecho. {}", out.message);
                     if proposal.launch.profile.is_some() { msg.push_str(" Perfil solicitado; el arranque no confirma su enlace ni ejecución."); }
                     if let (Some(then), Some(id)) = (then, out.spawned) {
                         match self.deliver_followup(id, then, None) {
@@ -5676,7 +5678,7 @@ impl Aether {
     pub(in crate::aether) fn act_sharing(&self, raw: RawProposal, shared: &[shared_images::Shared]) -> ToolOutcome {
         let n = shared.len();
         let note = format!("Comparte {} como copia temporal mientras dure la misión.", if n == 1 { "1 imagen".to_owned() } else { format!("{n} imágenes") });
-        let outcome = self.act_full(raw, None, vec![], true, Some(&note), shared);
+        let outcome = self.act_full(raw, None, vec![], true, Some(&note), shared, None);
         if matches!(&outcome, ToolOutcome::Result(text) if text.starts_with("refused:")) {
             for s in shared { let _ = std::fs::remove_file(&s.path); }
         }
@@ -5689,13 +5691,20 @@ impl Aether {
 
     /// `act_with`; `note` follows what it does, on the card and in the question (a start with no task says so).
     fn act_noted(&self, raw: RawProposal, then: Option<Followup>, extra_danger: Vec<String>, confirm_only: bool, note: Option<&str>) -> ToolOutcome {
-        self.act_full(raw, then, extra_danger, confirm_only, note, &[])
+        self.act_full(raw, then, extra_danger, confirm_only, note, &[], None)
     }
 
     /// `act_noted`; `shared`: the image copies the message names, listed on the card.
-    fn act_full(&self, raw: RawProposal, then: Option<Followup>, extra_danger: Vec<String>, confirm_only: bool, note: Option<&str>, shared: &[shared_images::Shared]) -> ToolOutcome {
+    fn act_full(&self, raw: RawProposal, then: Option<Followup>, extra_danger: Vec<String>, confirm_only: bool,
+        note: Option<&str>, shared: &[shared_images::Shared], recovery: Option<&crate::terminal::protocol::SessionInfo>) -> ToolOutcome {
         self.state("actuando");
-        let (pending, rejected, auto) = self.assistant.propose_for_chat(&raw, confirm_only || batch::collecting());
+        let (pending, rejected, auto) = self.assistant.propose_for_chat(&raw, confirm_only || recovery.is_some() || batch::collecting());
+        if let (Some(prior), Some(offer)) = (recovery, &pending) {
+            if !self.assistant.resumes_terminal(&offer.token, prior) {
+                self.assistant.withdraw_unshown_action(&offer.token);
+                return self.refuse(&raw.action, "la sesión cambió al preparar la reanudación; no iniciaré una sesión nueva");
+            }
+        }
         if let Some(done) = auto {
             self.emit_console(AetherEvent::Tool { tool: raw.action.clone(), ok: done.status == "ok", summary: clean(&done.target_label, 120) }, stages::opens(&raw.action, &raw.payload), None);
             let mut text = format!("{}: {}", if done.status == "ok" { "done" } else { "failed" }, done.message);

@@ -6,6 +6,47 @@ fn term(alive: bool, idle_ms: Option<u64>, exit_code: Option<i64>) -> SessionInf
 }
 
 #[test]
+fn only_the_latest_post_start_root_turn_abort_marks_an_exit_interrupted() {
+    use crate::model::{Agent, AgentEvent, Kind};
+    let aborted = |session: &str, ts| {
+        let mut event = AgentEvent::new(Agent::Codex, session, ts, Kind::TurnEnd);
+        event.detail = Some(crate::model::TURN_ABORTED.into());
+        event
+    };
+    let progress = |session: &str, ts| AgentEvent::new(Agent::Codex, session, ts, Kind::Prompt);
+    let child = AgentEvent { parent_session_id: Some("root".into()), ..aborted("child", 30) };
+
+    let abort = aborted("root", 20);
+    assert!(super::watch::interrupted_root_turn(&[abort.clone()], "root", 10));
+    for code in [Some(0), Some(1)] {
+        assert_eq!(super::watch::exit_verdict(&[abort.clone()], Some("root"), 10, code), Settled::Interrupted(code));
+    }
+    assert!(crate::aether::deferred_integrate::failure_of(&Settled::Interrupted(Some(0))).is_some(), "an aborted root cannot release a scheduled integration");
+    assert!(!super::watch::inconclusive(&Settled::Interrupted(Some(0)).describe()), "an observed abort is a failure, not lost watch data");
+    assert!(Settled::Interrupted(Some(1)).describe().contains("código de salida 1"));
+    assert_eq!(super::watch::describe_user_stop(Some(&Settled::Interrupted(Some(1)))), super::watch::STOPPED_BY_USER,
+        "an explicit user stop must not be relabeled as recoverable interruption");
+    assert_eq!(super::watch::exit_verdict(&[abort.clone()], Some("root"), 20, Some(0)), Settled::Exited(Some(0)));
+    assert!(!super::watch::interrupted_root_turn(&[aborted("root", 20)], "root", 20), "pre-start boundary is stale");
+    assert!(!super::watch::interrupted_root_turn(&[aborted("other", 20)], "root", 10), "unlinked root is unrelated");
+    assert!(!super::watch::interrupted_root_turn(&[child], "root", 10), "child abort is not root evidence");
+    assert!(!super::watch::interrupted_root_turn(&[aborted("root", 20), progress("root", 21)], "root", 10), "later root progress wins");
+    let mut metadata = aborted("root", 30);
+    metadata.id = "root:meta".into();
+    assert!(super::watch::interrupted_root_turn(&[abort.clone(), metadata], "root", 10), "ignored later metadata preserves the real abort");
+    let mut observation = AgentEvent::new(Agent::Codex, "root", 32, Kind::Observation);
+    observation.detail = Some("not a root turn".into());
+    let mut start = AgentEvent::new(Agent::Codex, "root", 33, Kind::SessionStart);
+    start.detail = Some("new metadata".into());
+    assert!(super::watch::interrupted_root_turn(&[abort.clone(), observation, start], "root", 10),
+        "observation and session-start records do not erase an abort");
+    assert!(super::watch::interrupted_root_turn(&[progress("root", 21), aborted("root", 22)], "root", 10));
+    let mut session_end = AgentEvent::new(Agent::Codex, "root", 30, Kind::SessionEnd);
+    session_end.detail = Some(crate::model::TURN_ABORTED.into());
+    assert!(!super::watch::interrupted_root_turn(&[session_end], "root", 10), "session close is not a turn abort");
+}
+
+#[test]
 fn silence_never_claims_work_or_completion() {
     assert_eq!(Settled::Idle.describe(), "el agente lleva un buen rato en silencio; aún no puedo confirmar el resultado");
     assert_eq!(Settled::TurnOver.describe(), "el agente cerró su turno");

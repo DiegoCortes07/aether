@@ -205,11 +205,64 @@ impl Aether {
 
     /// After a `/restart` of a mission's agent said yes and started `new` (a terminal action, `run_pending`): the mission
     /// follows its agent, so `/missions`, `/discard` and `/merge` name the terminal that runs it now.
-    pub(in crate::aether) fn mission_restarted(&self, target: &str, new: &str) {
-        let Some(old) = target.strip_prefix("t-") else { return };
-        for m in self.missions.lock().unwrap().iter_mut().filter(|m| m.hosted == old) {
-            m.hosted = new.to_owned();
-        }
+    pub(in crate::aether) fn mission_restarted(&self, target: &str, new: &str) -> Result<(), &'static str> {
+        use super::super::dispatch::watch::INTERRUPTED;
+        use super::deliver::{Phase, Track};
+        const UNBOUND: &str = "No pude confirmar el nuevo vínculo de la misión. Revisa la terminal antes de continuar; no reenvié la tarea.";
+        let old = target.strip_prefix("t-").ok_or(UNBOUND)?;
+        let previous = {
+            let mut missions = self.missions.lock().unwrap();
+            let mut linked = missions.iter().filter(|m| m.hosted == old
+                && m.failed.as_deref().is_some_and(|why| why.starts_with(INTERRUPTED)));
+            let Some(previous) = linked.next().cloned() else {
+                // Ordinary typed restarts keep their previous host-rebinding behavior.
+                for m in missions.iter_mut().filter(|m| m.hosted == old) { m.hosted = new.to_owned(); }
+                return Ok(());
+            };
+            if linked.next().is_some() || previous.discarded || previous.merged.is_some() { return Err(UNBOUND); }
+            previous
+        };
+        // Never hold the mission mutex while asking the terminal host.
+        let terminals = self.assistant.terminals().and_then(|t| t.list().ok()).ok_or(UNBOUND)?;
+        let mut old_hosts = terminals.iter().filter(|s| s.id == old);
+        let prior = old_hosts.next().ok_or(UNBOUND)?;
+        if old_hosts.next().is_some() || prior.program != previous.request.program
+            || prior.alive || norm(&prior.cwd) != norm(&previous.request.plan.path.to_string_lossy()) { return Err(UNBOUND); }
+        let linked = prior.linked_session_id.as_deref().filter(|id| !id.is_empty()).ok_or(UNBOUND)?;
+        let mut new_hosts = terminals.iter().filter(|s| s.id == new);
+        let resumed = new_hosts.next().ok_or(UNBOUND)?;
+        if new_hosts.next().is_some() || !resumed.alive || resumed.program != previous.request.program
+            || resumed.started_ms <= prior.started_ms
+            || norm(&resumed.cwd) != norm(&previous.request.plan.path.to_string_lossy())
+            || resumed.linked_session_id.as_deref() != Some(linked)
+            || crate::assistant::actions::hosted_except(&terminals, linked, Some(new)).is_some() { return Err(UNBOUND); }
+        let delivery = {
+            let mut missions = self.missions.lock().unwrap();
+            let current = missions.iter_mut().find(|m| m.request.id == previous.request.id && m.hosted == old
+                && m.started_ms == previous.started_ms && !m.discarded && m.merged.is_none()
+                && m.failed == previous.failed && m.settled_ms == previous.settled_ms).ok_or(UNBOUND)?;
+            let mut deliveries = self.mission_deliveries.lock().unwrap();
+            current.hosted = new.to_owned();
+            current.settled = None;
+            current.failed = None;
+            current.settled_ms = None;
+            current.ready = None;
+            let track = std::sync::Arc::new(Track::new(current));
+            // Never arm another first delivery. Missing evidence cannot establish that no text was sent.
+            let sent = deliveries.get(&previous.request.id).is_some_and(|old| old.sent());
+            track.set(if sent { Phase::Sent } else { Phase::PossiblyWritten });
+            deliveries.insert(previous.request.id.clone(), track.clone());
+            track
+        };
+        let saved = self.assistant.memory().is_some_and(|memory| {
+            memory.mission_stage_rebind(old, prior.started_ms, &crate::persistence::missions::MissionStage {
+                id: previous.request.id.clone(), created_ms: previous.started_ms,
+                hosted: new.to_owned(), program: resumed.program.clone(), host_started_ms: Some(resumed.started_ms),
+                phase: crate::aether::mission_card::Phase::Started, observed_ms: crate::collector::now_ms(),
+            }).unwrap_or(false)
+        });
+        self.spawn_mission_watch(previous.request, delivery, previous.started_ms, resumed.started_ms);
+        if saved { Ok(()) } else { Err("La vigilancia continúa, pero no pude guardar el vínculo de la misión para la próxima apertura.") }
     }
 
     /// `/merge <misión>`: every precondition, then one question. Nothing is written before the yes.

@@ -5902,6 +5902,48 @@ fn a_missing_or_ambiguous_launch_never_announces_a_clean_branch_and_the_watch_re
 }
 
 #[test]
+fn a_zero_exit_after_abort_is_not_success_and_rebinding_does_not_resend_the_task() {
+    let r = rig();
+    r.aether.attach();
+    assert!(dispatch(&r, "interrumpida").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    let writes = r.host.write_attempts.load(Ordering::SeqCst);
+    let started = r.aether.missions.lock().unwrap()[0].started_ms;
+    assert!(wait_for(|| crate::collector::now_ms() > started));
+    session_event(&r, crate::model::Kind::TurnEnd, |e| e.detail = Some(crate::model::TURN_ABORTED.into()));
+    r.host.alive.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| notices(&r, "interrumpida").iter().any(|s| s.contains("/restart t-n1"))));
+    let stopped = r.aether.missions.lock().unwrap()[0].clone();
+    assert!(stopped.failed.as_deref().is_some_and(|why| why.contains("turn aborted") && why.contains("salida 0")));
+    assert!(stopped.ready.is_none());
+    assert_eq!(r.host.spawned.lock().unwrap().len(), 1, "never respawn on an exit notification");
+
+    // Supply the same two host records the confirmed restart returns, without launching a real CLI.
+    let old = r.host.list().unwrap().remove(0);
+    let new = SessionInfo { id: "n2".into(), started_ms: crate::collector::now_ms(), alive: true, exit_code: None, ..old.clone() };
+    r.memory.mission_stage_save(&crate::persistence::missions::MissionStage {
+        id: stopped.request.id, created_ms: started, hosted: old.id.clone(), program: old.program.clone(),
+        host_started_ms: Some(old.started_ms), phase: crate::aether::mission_card::Phase::Working,
+        observed_ms: new.started_ms,
+    }).unwrap();
+    *r.host.sessions.lock().unwrap() = Some(vec![old, new]);
+    r.aether.mission_restarted("t-n1", "n2").unwrap();
+    let tracked = r.aether.missions.lock().unwrap()[0].clone();
+    assert_eq!(tracked.hosted, "n2");
+    assert!(tracked.failed.is_none() && tracked.settled.is_none() && tracked.ready.is_none());
+    assert_eq!(r.memory.mission_roster().1[0].hosted, "n2");
+    {
+        let mut sessions = r.host.sessions.lock().unwrap();
+        let resumed = &mut sessions.as_mut().unwrap()[1];
+        resumed.alive = false;
+        resumed.exit_code = Some(0);
+    }
+    assert!(wait_for(|| r.aether.missions.lock().unwrap()[0].settled.is_some()));
+    assert!(r.aether.missions.lock().unwrap()[0].failed.is_none(), "the previous abort is not part of the new watch");
+    assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), writes);
+}
+
+#[test]
 fn silence_alone_cannot_promote_a_partial_commit_or_hide_a_later_exit() {
     let r = rig();
     r.aether.attach();

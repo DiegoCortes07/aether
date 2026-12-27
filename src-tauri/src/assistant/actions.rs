@@ -68,9 +68,13 @@ pub struct ResumeRequest {
 
 /// The live terminal that already holds `session`, if one does: two processes on one conversation corrupt it.
 pub fn hosted_with<'a>(list: &'a [SessionInfo], session: &str) -> Option<&'a SessionInfo> {
+    hosted_except(list, session, None)
+}
+
+pub(crate) fn hosted_except<'a>(list: &'a [SessionInfo], session: &str, except: Option<&str>) -> Option<&'a SessionInfo> {
     let bare = |id: &str| id.rsplit(':').next().unwrap_or(id).to_ascii_lowercase();
     let wanted = bare(session);
-    list.iter().filter(|s| s.alive).find(|s| {
+    list.iter().filter(|s| s.alive && except != Some(s.id.as_str())).find(|s| {
         s.linked_session_id.as_deref().is_some_and(|id| bare(id) == wanted)
             || s.agents.iter().any(|run| run.running() && run.session_id.as_deref().is_some_and(|id| bare(id) == wanted))
     })
@@ -468,7 +472,7 @@ enum Plan {
     /// One allowlisted key to the owner. `expect`: the screen an answer was proposed for, which must still be there.
     Key { hosted_id: String, owner: ExpectedOwner, bytes: &'static [u8], expect: Option<Vec<String>> },
     /// `stop`: the owner the terminal had when it was proposed, when it still ran (it is stopped first).
-    Restart { hosted_id: String, stop: Option<Option<ExpectedOwner>>, program: String, cwd: String, title: String, launch: LaunchOptions, resume: Option<String> },
+    Restart { hosted_id: String, started_ms: u64, stop: Option<Option<ExpectedOwner>>, program: String, cwd: String, title: String, launch: LaunchOptions, resume: Option<String> },
     /// A session of the program's own store, which must still be closed when the user says yes.
     Resume { program: String, cwd: String, title: String, launch: LaunchOptions, session: String, lock: crate::saved_session::Lock },
     /// An ended terminal, which must still be listed and ended when the user says yes.
@@ -621,10 +625,25 @@ impl super::Assistant {
     pub(crate) fn withdraw_unshown_action(&self, token: &str) {
         self.actions.reject(token, None, crate::collector::now_ms());
     }
+
+    pub(crate) fn resumes_terminal(&self, token: &str, prior: &SessionInfo) -> bool {
+        self.actions.resumes_terminal(token, prior)
+    }
 }
 
 impl Registry {
     pub fn new() -> Self { Self::default() }
+
+    /// An interrupted mission may only get a confirmation for the exact, already-ended
+    /// session we inspected. A new session or a restart that would kill a process is not recovery.
+    fn resumes_terminal(&self, token: &str, prior: &SessionInfo) -> bool {
+        let pending = self.pending.lock().unwrap();
+        matches!(pending.get(token).map(|stored| &stored.plan),
+            Some(Plan::Restart { hosted_id, started_ms, stop: None, program, cwd, resume: Some(id), .. })
+                if !prior.alive && *hosted_id == prior.id && *started_ms == prior.started_ms
+                    && *program == prior.program && crate::assistant::norm(cwd) == crate::assistant::norm(&prior.cwd)
+                    && prior.linked_session_id.as_ref() == Some(id))
+    }
 
     pub fn pending_count(&self) -> usize { self.pending.lock().unwrap().len() }
 
@@ -702,7 +721,11 @@ impl Registry {
                 let programs = term.programs().map_err(|_| invalid("No se pudo consultar los programas disponibles"))?;
                 let program = programs.iter().find(|p| p.id == session.program && spawnable(p))
                     .ok_or_else(|| invalid(&launch::refuse_program(&session.program, &programs)))?;
-                let chosen = launch::validate(&program.id, raw.launch.model.as_deref().unwrap_or(""), raw.launch.effort.as_deref().unwrap_or(""), raw.launch.profile.as_deref().unwrap_or("")).map_err(|why| invalid(&why))?;
+                let mut chosen = launch::validate(&program.id, raw.launch.model.as_deref().unwrap_or(""), raw.launch.effort.as_deref().unwrap_or(""), raw.launch.profile.as_deref().unwrap_or("")).map_err(|why| invalid(&why))?;
+                // Internal restart callers may carry the original session's permission intent; validation still owns
+                // model/profile choices, while serialized proposals cannot supply these skipped fields.
+                chosen.permissions = raw.launch.permissions.clone();
+                chosen.shared_cargo_target = raw.launch.shared_cargo_target;
                 // The terminal's own folder, under the same rule as any start (a restart never runs alone anyway).
                 let (cwd, _) = start_folder(&session.cwd, &list, known_projects, auto.roots, auto.launch_folders)?;
                 if is_network_path(&cwd) || !std::path::Path::new(&cwd).is_dir() { return Err(invalid("La carpeta de esa terminal ya no está disponible en este equipo")); }
@@ -720,7 +743,7 @@ impl Registry {
                 let sentence = format!("{first}volver a iniciar {}{} en {}{then}", clean(&program.label, 40), launch::describe(&chosen), clean(&cwd, 200));
                 let title_kept = Some(clean(&session.title, 60)).filter(|t| !t.is_empty()).unwrap_or_else(|| "Asistente".to_owned());
                 (Proposal { title, target_session: format!("t-{}", session.id), action: raw.action.clone(), payload: program.id.clone(), explanation, launch: chosen.clone() },
-                    Plan::Restart { hosted_id: session.id.clone(), stop, program: program.id.clone(), cwd, title: title_kept, launch: chosen, resume }, sentence)
+                    Plan::Restart { hosted_id: session.id.clone(), started_ms: session.started_ms, stop, program: program.id.clone(), cwd, title: title_kept, launch: chosen, resume }, sentence)
             }
             ACTION_FORGET => {
                 if !auto.confirm_only { return Err(invalid("Una terminal solo se olvida desde un comando que escribiste, siempre con tu confirmación")); }
@@ -1173,13 +1196,28 @@ fn run_detailed(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: ech
             term.write_guarded(hosted_id, bytes, owner).map_err(|_| "El agente ya no acepta la tecla; no se envió".to_owned())?;
             Ok(said("Tecla enviada."))
         }
-        Plan::Restart { hosted_id, stop, program, cwd, title, launch, resume } => {
+        Plan::Restart { hosted_id, started_ms, stop, program, cwd, title, launch, resume } => {
             // Everything the start needs is checked before anything is stopped.
             let programs = term.programs().map_err(|_| "No se pudo consultar los programas disponibles; no se reinició nada".to_owned())?;
-            if !programs.iter().any(|p| p.id == *program && spawnable(p)) { return Err("El programa ya no está disponible; no se reinició nada".into()); }
+            let program_info = programs.iter().find(|p| p.id == *program && spawnable(p)).ok_or("El programa ya no está disponible; no se reinició nada")?;
             if !std::path::Path::new(cwd).is_dir() { return Err("La carpeta del proyecto ya no está disponible; no se reinició nada".into()); }
+            let list = term.list().map_err(|_| "No se pudo consultar las terminales de Radar; no se reinició nada".to_owned())?;
+            let mut hosts = list.iter().filter(|s| s.id == *hosted_id);
+            let prior = hosts.next().ok_or("La terminal ya no está; no se reinició nada")?;
+            if hosts.next().is_some() || prior.started_ms != *started_ms || prior.program != *program || crate::assistant::norm(&prior.cwd) != crate::assistant::norm(cwd)
+                || prior.alive != stop.is_some() { return Err("La terminal cambió desde la confirmación; no se reinició nada".into()); }
+            let latest_resume = prior.linked_session_id.as_deref()
+                .filter(|_| program_info.can_resume && term.resumes())
+                .filter(|r| crate::terminal::protocol::validate_resume_id(r.strip_prefix("agy:").unwrap_or(r)).is_ok());
+            if latest_resume != resume.as_deref() {
+                return Err("La sesión enlazada cambió desde la confirmación; no se reinició nada".into());
+            }
+            if let Some(session) = resume.as_deref() {
+                if hosted_except(&list, session, Some(hosted_id)).is_some() {
+                    return Err("Esa sesión ya tiene otra terminal activa; no se duplicó la reanudación".into());
+                }
+            }
             if let Some(owner) = stop {
-                let list = term.list().map_err(|_| "No se pudo consultar las terminales de Radar; no se reinició nada".to_owned())?;
                 match targets(&list).into_iter().find(|t| t.hosted_id == *hosted_id) {
                     Some(t) if t.owner == *owner => {}
                     _ => return Err("La terminal ya no es la misma o terminó; no se reinició nada".into()),

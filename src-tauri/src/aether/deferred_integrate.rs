@@ -576,7 +576,7 @@ pub(in crate::aether) fn failure_of(verdict: &watch::Settled) -> Option<String> 
         | watch::Settled::Exited(None)
         | watch::Settled::TurnOver
         | watch::Settled::Idle => None,
-        watch::Settled::Exited(Some(_)) | watch::Settled::TimedOut => Some(verdict.describe()),
+        watch::Settled::Exited(Some(_)) | watch::Settled::Interrupted(_) | watch::Settled::TimedOut => Some(verdict.describe()),
     }
 }
 
