@@ -1,7 +1,7 @@
 //! A search-only fallback for selected chat engines without an independent web capability.
 use super::{active, citation_url, native_evidence, source_text, validate_query, NativeAnswer, NativeSearch};
 use serde_json::{json, Value};
-use std::{io::Read, path::PathBuf, sync::atomic::AtomicBool, time::Duration};
+use std::{io::Read, path::PathBuf, sync::atomic::AtomicBool, time::{Duration, Instant}};
 
 const TAVILY_URL: &str = "https://api.tavily.com/search";
 // The advanced tool supplies structured result records. Never parse citations out of free-form text.
@@ -9,26 +9,51 @@ const EXA_TOOL: &str = "web_search_advanced_exa";
 const EXA_URL: &str = "https://mcp.exa.ai/mcp?tools=web_search_advanced_exa";
 const RPC_ID: &str = "aether-web-search";
 const FAILURE: &str = "La búsqueda web alternativa no se pudo completar.";
+const TRANSIENT: &str = "aether-web-search:transient";
 const MAX_BYTES: usize = 1024 * 1024;
+const ATTEMPTS: usize = 3;
+const PROVIDER_BUDGET: Duration = Duration::from_secs(20);
 
+#[derive(Clone)]
 enum Route { TavilyFile(PathBuf), TavilyEnv, Exa }
 
 /// Read configuration presence only; credential material is read only when a search is actually run.
-fn route(file: Option<PathBuf>, env_present: bool) -> Route {
-    if let Some(path) = file { Route::TavilyFile(path) }
-    else if env_present { Route::TavilyEnv }
-    else { Route::Exa }
+fn route(choice: super::settings::Provider, file: Option<PathBuf>, env_present: bool) -> Route {
+    match choice {
+        super::settings::Provider::Exa => Route::Exa,
+        super::settings::Provider::Tavily => file.map(Route::TavilyFile).or_else(|| env_present.then_some(Route::TavilyEnv)).unwrap_or_else(|| Route::TavilyFile(PathBuf::new())),
+        super::settings::Provider::Auto => file.map(Route::TavilyFile)
+            .or_else(|| env_present.then_some(Route::TavilyEnv)).unwrap_or(Route::Exa),
+    }
 }
 
 pub(crate) fn capability() -> NativeSearch {
-    let file = std::env::var_os("TAVILY_API_KEY_FILE").map(PathBuf::from);
-    let route = route(file, std::env::var_os("TAVILY_API_KEY").is_some());
+    configured(super::settings::Provider::Auto)
+}
+
+pub(crate) fn configured(choice: super::settings::Provider) -> NativeSearch {
+    let settings = super::settings::load();
+    let local_only = settings.mode == super::settings::Mode::Local;
+    let legacy_file = std::env::var_os("TAVILY_API_KEY_FILE").map(PathBuf::from);
+    let file = settings.key_file.or(legacy_file);
+    let route = route(choice, file, std::env::var_os("TAVILY_API_KEY").is_some());
     let (label, destination) = match &route {
         Route::Exa => ("Exa", "Exa MCP web_search_advanced_exa"),
         _ => ("Tavily", "Tavily Search"),
     };
-    NativeSearch::new(label, destination, move |query, stop| search(&route, query, stop))
+    NativeSearch::new(label, destination, move |query, stop| {
+        if local_only { return Err("búsqueda desactivada por modo local".into()); }
+        search(&route, query, stop)
+    })
 }
+
+pub(crate) fn tavily_available() -> bool {
+    super::settings::load().key_file.is_some() || std::env::var_os("TAVILY_API_KEY_FILE").is_some()
+        || std::env::var_os("TAVILY_API_KEY").is_some()
+}
+
+/// Only this private sentinel is eligible for automatic provider switching.
+pub(crate) fn transient(error: &str) -> bool { error == TRANSIENT }
 
 /// Preserve first-party search whenever the selected provider has it.
 pub(crate) fn select(native: Option<NativeSearch>, fallback: impl FnOnce() -> NativeSearch) -> NativeSearch {
@@ -42,7 +67,12 @@ fn key(route: &Route) -> Result<String, String> {
             if !path.is_absolute() || path.to_string_lossy().starts_with(r"\\")
                 || !path.is_file() { return Err(FAILURE.into()); }
             let file = std::fs::File::open(path).map_err(|_| FAILURE)?;
-            if !file.metadata().map_err(|_| FAILURE)?.is_file() { return Err(FAILURE.into()); }
+            let metadata = file.metadata().map_err(|_| FAILURE)?;
+            if !metadata.is_file() { return Err(FAILURE.into()); }
+            #[cfg(unix)]
+            if std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o077 != 0 {
+                return Err(FAILURE.into());
+            }
             let mut raw = String::new();
             file.take(515).read_to_string(&mut raw).map_err(|_| FAILURE)?;
             raw
@@ -77,19 +107,39 @@ fn search(route: &Route, query: &str, stop: &AtomicBool) -> Result<NativeAnswer,
 }
 
 fn search_with(query: &str, key: Option<&str>, stop: &AtomicBool,
-    send: impl FnOnce(&str, Option<&str>, &AtomicBool) -> Result<(u16, Vec<u8>), String>) -> Result<NativeAnswer, String> {
+    mut send: impl FnMut(&str, Option<&str>, &AtomicBool) -> Result<(u16, Vec<u8>), String>) -> Result<NativeAnswer, String> {
     if !active(stop) { return Err("cancelled".into()); }
-    let (status, bytes) = send(query, key, stop).map_err(|_| FAILURE)?;
-    if !active(stop) { return Err("cancelled".into()); }
-    if status != 200 || bytes.len() > MAX_BYTES { return Err(FAILURE.into()); }
-    let (summary, sources) = match key {
-        Some(secret) => tavily(&serde_json::from_slice(&bytes).map_err(|_| FAILURE)?, secret)?,
-        None => exa(&response_value(&bytes).ok_or(FAILURE)?)?,
-    };
-    let answer = native_evidence(&summary, sources, key).map_err(|_| FAILURE)?;
-    if answer.sources.is_empty() { return Err(FAILURE.into()); }
-    Ok(answer)
+    let deadline = Instant::now() + PROVIDER_BUDGET;
+    let mut result = Err(FAILURE.to_owned());
+    for attempt in 0..ATTEMPTS {
+        if !active(stop) || super::settings::load().mode == super::settings::Mode::Local {
+            return Err("cancelled".into());
+        }
+        if Instant::now() >= deadline { return Err(TRANSIENT.into()); }
+        match send(query, key, stop) {
+            Ok((status, _bytes)) if is_transient_status(status) => result = Err(TRANSIENT.into()),
+            Ok((status, bytes)) => {
+                if !active(stop) { return Err("cancelled".into()); }
+                if status != 200 || bytes.len() > MAX_BYTES { return Err(FAILURE.into()); }
+                let (summary, sources) = match key {
+                    Some(secret) => tavily(&serde_json::from_slice(&bytes).map_err(|_| FAILURE)?, secret)?,
+                    None => exa(&response_value(&bytes).ok_or(FAILURE)?)?,
+                };
+                let answer = native_evidence(&summary, sources, key).map_err(|_| FAILURE)?;
+                if answer.sources.is_empty() { return Err(FAILURE.into()); }
+                return Ok(answer);
+            }
+            Err(error) if transient(&error) => result = Err(TRANSIENT.into()),
+            Err(_) => return Err(FAILURE.into()),
+        }
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    result
 }
+
+fn is_transient_status(status: u16) -> bool { status == 408 || status == 429 || (500..=599).contains(&status) }
 
 fn payload(query: &str, tavily: bool) -> (&'static str, Value, &'static str) {
     if tavily {
@@ -107,16 +157,21 @@ fn payload(query: &str, tavily: bool) -> (&'static str, Value, &'static str) {
 
 fn post(query: &str, key: Option<&str>, stop: &AtomicBool) -> Result<(u16, Vec<u8>), String> {
     let agent = ureq::AgentBuilder::new().redirects(0).try_proxy_from_env(false)
-        .timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(45)).build();
+        .timeout_connect(Duration::from_secs(3)).timeout(Duration::from_secs(6)).build();
     let (url, body, accept) = payload(query, key.is_some());
     let mut request = agent.post(url).set("Content-Type", "application/json").set("Accept", accept);
     if let Some(key) = key { request = request.set("Authorization", &format!("Bearer {key}")); }
     if !active(stop) { return Err("cancelled".into()); }
-    // A single fixed-host request; redirects, retries, proxies and page fetching are deliberately disabled.
-    let response = request.send_string(&body.to_string()).map_err(|_| FAILURE)?;
+    // Fixed-host request; redirects, proxies and page fetching stay disabled.
+    let response = match request.send_string(&body.to_string()) {
+        Ok(response) => response,
+        Err(ureq::Error::Status(status, _)) if is_transient_status(status) => return Err(TRANSIENT.into()),
+        Err(ureq::Error::Transport(_)) => return Err(TRANSIENT.into()),
+        Err(_) => return Err(FAILURE.into()),
+    };
     let status = response.status();
     let mut bytes = Vec::new();
-    response.into_reader().take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| FAILURE)?;
+    response.into_reader().take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| TRANSIENT)?;
     if !active(stop) || bytes.len() > MAX_BYTES { return Err("cancelled".into()); }
     Ok((status, bytes))
 }
@@ -186,10 +241,12 @@ fn exa(value: &Value) -> Result<(String, Vec<(String, String)>), String> {
 mod tests {
     use super::*;
     #[test]
-    fn route_prefers_configured_tavily_and_uses_exa_only_without_any_tavily_setting() {
-        assert!(matches!(route(Some("keyfile".into()), true), Route::TavilyFile(_)));
-        assert!(matches!(route(None, true), Route::TavilyEnv));
-        assert!(matches!(route(None, false), Route::Exa));
+    fn route_respects_explicit_choice_and_auto_prefers_configured_tavily() {
+        assert!(matches!(route(super::super::settings::Provider::Auto, Some("keyfile".into()), true), Route::TavilyFile(_)));
+        assert!(matches!(route(super::super::settings::Provider::Auto, None, false), Route::Exa));
+        assert!(matches!(route(super::super::settings::Provider::Auto, None, true), Route::TavilyEnv));
+        assert!(matches!(route(super::super::settings::Provider::Exa, Some("keyfile".into()), true), Route::Exa));
+        assert!(matches!(route(super::super::settings::Provider::Tavily, None, false), Route::TavilyFile(_)));
     }
 
     #[test]
@@ -207,7 +264,7 @@ mod tests {
         assert!(valid_key("tvly-secret\nextra").is_err());
         assert_eq!(valid_key("tvly-test-only\r\n").unwrap(), "tvly-test-only");
         assert!(valid_key(&"x".repeat(513)).is_err());
-        assert!(matches!(route(None, true), Route::TavilyEnv));
+        assert!(matches!(route(super::super::settings::Provider::Tavily, None, true), Route::TavilyEnv));
     }
 
     #[test]
@@ -262,6 +319,32 @@ mod tests {
         assert_eq!(body, json!({
             "query":"eclipses","search_depth":"basic","max_results":6,"include_answer":true,"include_raw_content":false
         }));
+    }
+
+    #[test]
+    fn transient_retry_is_bounded_and_does_not_hide_permanent_errors() {
+        let attempts = std::cell::Cell::new(0);
+        let result = search_with("tema", None, &AtomicBool::new(false), |_, _, _| {
+            attempts.set(attempts.get() + 1);
+            Err(TRANSIENT.into())
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts.get(), ATTEMPTS);
+        assert!(transient(TRANSIENT));
+        assert!(!transient("timeout: secret internal diagnostics"));
+        assert!(is_transient_status(429) && is_transient_status(503));
+        assert!(!is_transient_status(401) && !is_transient_status(404));
+    }
+
+    #[test]
+    fn query_validation_accepts_natural_fly_io_questions_and_rejects_addresses_or_credentials() {
+        assert!(super::super::validate_query("¿Qué se sabe de la Hackmas de fly.io?").is_ok());
+        assert!(super::super::validate_query("proyectos de participantes en Hackmas de fly.io").is_ok());
+        assert!(super::super::validate_query("investiga api key: tvly-secret").is_err());
+        assert!(super::super::validate_query("consulta (2001:db8::1), por favor").is_err());
+        assert!(super::super::validate_query("consulta 8.8.8.8,").is_err());
+        assert!(super::super::validate_query(r"lee C:\Users\diego\notes.txt").is_err());
+        assert!(super::super::validate_query("consulta user:password@example.com").is_err());
     }
 
     #[test]

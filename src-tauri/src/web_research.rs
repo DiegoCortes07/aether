@@ -17,6 +17,7 @@ pub(crate) use answer_style;
 pub(crate) mod direct;
 pub(crate) mod fallback;
 pub(crate) mod prose;
+pub(crate) mod settings;
 
 const UNSAFE_QUERY: &str = "Use a short, single-line public topic without secrets or local context.";
 const MAX_QUERY_BYTES: usize = 400;
@@ -156,6 +157,13 @@ pub(crate) fn validate_query(query: &str) -> Result<(), String> {
                         before.len() == 1 && before.as_bytes()[0].is_ascii_alphabetic())
                 })
         })
+        || lower.split_whitespace().any(|word| {
+            let address = word.trim_matches(|ch: char| matches!(ch, '[' | ']' | '(' | ')' | '{' | '}' | ',' | '.' | ';' | '!' | '?' | '\'' | '"'));
+            address.parse::<std::net::Ipv4Addr>().is_ok() || address.parse::<std::net::Ipv6Addr>().is_ok()
+        })
+        || ["password:", "passwd:", "secret:", "token:", "api key:", "api-key:", "private key:"]
+            .iter().any(|label| lower.contains(label))
+        || lower.split_whitespace().any(|word| word.split_once('@').is_some_and(|(user, _)| user.contains(':')))
     {
         return Err(UNSAFE_QUERY.into());
     }
