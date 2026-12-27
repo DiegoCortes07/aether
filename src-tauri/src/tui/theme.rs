@@ -505,11 +505,8 @@ pub(super) fn themed(colour: Color) -> bool {
     SOURCE.contains(&colour) || derived(&PALETTES[0], colour).is_some()
 }
 
-fn derived_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(usize, Color), Color>> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<(usize, Color), Color>>> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
+thread_local! {
+    static DERIVED_CACHE: std::cell::RefCell<std::collections::HashMap<(usize, Color), Color>> = std::cell::RefCell::default();
 }
 
 fn derived_in(cache: &mut std::collections::HashMap<(usize, Color), Color>, index: usize, colour: Color) -> Color {
@@ -554,8 +551,7 @@ fn remap_in(index: usize, colour: Color, exact_only: bool) -> Color {
     if exact_only {
         return colour;
     }
-    let mut cache = derived_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    derived_in(&mut cache, index, colour)
+    DERIVED_CACHE.with_borrow_mut(|cache| derived_in(cache, index, colour))
 }
 
 /// What the scenes painted in this frame, cell by cell: the ink and the ground that are final already.
@@ -613,33 +609,34 @@ pub(super) fn repaint(buf: &mut ratatui::buffer::Buffer, raw: ratatui::layout::R
     let area = buf.area;
     let width = usize::from(area.width.max(1));
     let has_raw = !raw.is_empty();
-    let mut cache = derived_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // Consecutive cells almost always repeat fg/bg; remember the last lookup per `(color, exact_only)`.
     let mut last_fg = (Color::Reset, false, Color::Reset);
     let mut last_bg = (Color::Reset, false, Color::Reset);
-    for (i, cell) in buf.content.iter_mut().enumerate() {
-        let exact_only = has_raw && {
-            let at = ratatui::layout::Position::new(area.x + (i % width) as u16, area.y + (i / width) as u16);
-            raw.contains(at)
-        };
-        let (ink, ground) = kept.as_ref().map_or((None, None), |kept| kept.cells[i]);
-        if cell.fg != Color::Reset && ink != Some(cell.fg) {
-            if cell.fg == last_fg.0 && exact_only == last_fg.1 {
-                cell.fg = last_fg.2;
-            } else {
-                let mapped = remap_with(&mut cache, index, cell.fg, exact_only);
-                last_fg = (cell.fg, exact_only, mapped);
-                cell.fg = mapped;
+    DERIVED_CACHE.with_borrow_mut(|cache| {
+        for (i, cell) in buf.content.iter_mut().enumerate() {
+            let exact_only = has_raw && {
+                let at = ratatui::layout::Position::new(area.x + (i % width) as u16, area.y + (i / width) as u16);
+                raw.contains(at)
+            };
+            let (ink, ground) = kept.as_ref().map_or((None, None), |kept| kept.cells[i]);
+            if cell.fg != Color::Reset && ink != Some(cell.fg) {
+                if cell.fg == last_fg.0 && exact_only == last_fg.1 {
+                    cell.fg = last_fg.2;
+                } else {
+                    let mapped = remap_with(cache, index, cell.fg, exact_only);
+                    last_fg = (cell.fg, exact_only, mapped);
+                    cell.fg = mapped;
+                }
+            }
+            if cell.bg != Color::Reset && ground != Some(cell.bg) {
+                if cell.bg == last_bg.0 && exact_only == last_bg.1 {
+                    cell.bg = last_bg.2;
+                } else {
+                    let mapped = remap_with(cache, index, cell.bg, exact_only);
+                    last_bg = (cell.bg, exact_only, mapped);
+                    cell.bg = mapped;
+                }
             }
         }
-        if cell.bg != Color::Reset && ground != Some(cell.bg) {
-            if cell.bg == last_bg.0 && exact_only == last_bg.1 {
-                cell.bg = last_bg.2;
-            } else {
-                let mapped = remap_with(&mut cache, index, cell.bg, exact_only);
-                last_bg = (cell.bg, exact_only, mapped);
-                cell.bg = mapped;
-            }
-        }
-    }
+    });
 }
