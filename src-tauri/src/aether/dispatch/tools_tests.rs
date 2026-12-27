@@ -37,6 +37,7 @@ struct Host {
     spawned: Mutex<Vec<(String, String)>>,
     alive: AtomicBool,
     idle: AtomicU64,
+    active_polls: AtomicU64,
     fail_spawn: AtomicBool,
     tail: Mutex<Vec<String>>,
     /// Every `spawn_launch` (a start that carried a choice), as `program cwd model/effort/profile`.
@@ -62,10 +63,12 @@ impl Terminals for Host {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
         if let Some(sessions) = self.sessions.lock().unwrap().clone() { return Ok(sessions); }
         let program = self.listed_program.lock().unwrap().unwrap_or("claude");
+        let idle = self.idle.load(Ordering::SeqCst);
+        if idle == 0 { self.active_polls.fetch_add(1, Ordering::SeqCst); }
         Ok(self.spawned.lock().unwrap().iter().map(|(id, cwd)| SessionInfo {
             id: id.clone(), program: program.into(), title: "t".into(), cwd: cwd.clone(), linked_session_id: Some(format!("radar-{id}")),
             started_ms: 2, alive: self.alive.load(Ordering::SeqCst), exit_code: (!self.alive.load(Ordering::SeqCst)).then_some(0),
-            idle_ms: Some(self.idle.load(Ordering::SeqCst)), agents: vec![],
+            idle_ms: Some(idle), agents: vec![],
         }).collect())
     }
     fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> {
@@ -223,7 +226,7 @@ fn rig_with_sink(project_root: bool, observe: impl Fn(&AetherEvent) + Send + Syn
     let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
     let store = Arc::new(EventStore::new(100));
     let assistant = Arc::new(Assistant::new(store.clone(), script.clone() as Arc<dyn Provider>, None, Limits::default()));
-    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), shared_refusal: Mutex::new(None), sessions: Mutex::new(None), listed_program: Mutex::new(None), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None), screen: Mutex::new(None) });
+    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), active_polls: AtomicU64::new(0), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), shared_refusal: Mutex::new(None), sessions: Mutex::new(None), listed_program: Mutex::new(None), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None), screen: Mutex::new(None) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
@@ -5798,8 +5801,11 @@ fn an_agent_that_waits_for_its_subagents_is_paused_and_its_end_is_told_once() {
     std::fs::write(worktree.join("more.css"), "a { color: red }\n").unwrap();
     git(&worktree, &["add", "more.css"]);
     git(&worktree, &["commit", "-q", "-m", "more"]);
+    // The watcher can still be reading Git when the second commit lands. Keep the
+    // terminal active until a poll sees it; a fixed sleep can miss that transition.
+    let before = r.host.active_polls.load(Ordering::SeqCst);
     r.host.idle.store(0, Ordering::SeqCst);
-    std::thread::sleep(Duration::from_millis(1_500));
+    assert!(wait_for(|| r.host.active_polls.load(Ordering::SeqCst) > before), "no active poll after the second commit");
     r.host.idle.store(5_000, Ordering::SeqCst);
     assert!(wait_for(|| notices(&r, "pausa").len() == 2), "{:?}", r.says());
     assert!(notices(&r, "pausa")[1].contains("Lista para integrar en main: 2 commits, 2 archivos."), "{:?}", notices(&r, "pausa"));
