@@ -14,7 +14,7 @@ Aether tiene cinco interfaces y quince temas de color. La interfaz decide dónde
 
 Mientras no elijas un tema, cada diseño trae el suyo: Órbita, `nebulosa`; Horizonte, `medianoche`; Colonia, `marte`. En cuanto eliges uno con `/theme`, ese tema se queda aunque cambies de diseño.
 
-Los quince temas sirven para las cinco interfaces. Prueba `/theme nacar` para aplicar `nácar` sin escribir la tilde.
+Los quince temas sirven para las cinco interfaces. En `/theme`, cada fila muestra el degradado del cielo y los dos colores de acento si hay espacio. Al mover el cursor cambia la vista previa, pero las muestras conservan sus colores para que puedas compararlas. Confirma con Enter o vuelve al tema anterior con Esc. Prueba `/theme nacar` para aplicar `nácar` sin escribir la tilde.
 
 | Fondo | Paletas |
 |---|---|

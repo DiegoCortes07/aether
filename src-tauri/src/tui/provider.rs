@@ -1063,6 +1063,15 @@ impl Picker {
         (!self.choices.is_empty()).then_some(self.command.as_str())
     }
 
+    /// The sky and two accent chips, with one free cell on either side. Names take priority.
+    fn sample_width(&self, width: usize) -> usize {
+        match (self.choice_command(), width) {
+            (Some("theme"), 56..) => 13,
+            (Some("theme"), 30..) => 7,
+            _ => 0,
+        }
+    }
+
     /// The choice under the cursor of the open level; `None` in any other picker and when the search hides every row.
     pub(super) fn cursor_choice(&self) -> Option<&Choice> {
         let step = self.models.as_ref().filter(|m| matches!(m.list, Some((ListKind::Choice { .. }, _))))?;
@@ -1515,6 +1524,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 pub(super) fn modal_area(body: Rect, picker: &Picker) -> Rect {
     let margin = select::PAD + select::EDGE;
     let mut inner = Columns::of(&picker.items(Reason::Whole)).width();
+    inner += picker.sample_width(usize::MAX);
     let mut fit = |cells: usize| inner = inner.max(cells);
     fit(select::cells(&picker.keys()) + 2);
     fit(select::cells(&title(picker)) + 4);
@@ -1536,7 +1546,7 @@ pub(super) fn modal_area(body: Rect, picker: &Picker) -> Rect {
     let inner = usize::from(width.saturating_sub(2));
     let text = select::text_width(inner);
     // A reason too long for its row takes a line of its own under it.
-    let hung = usize::from(picker.columns(inner).2.is_some());
+    let hung = usize::from(picker.columns(inner - picker.sample_width(inner)).2.is_some());
     let lines = 2 + picker.head_lines(text).len() + picker.len() + hung + picker.foot_lines(text).len();
     let height = u16::try_from(lines).unwrap_or(u16::MAX).min(body.height);
     Rect::new(body.x + (body.width - width) / 2, body.y + (body.height - height) / 2, width, height)
@@ -1560,6 +1570,7 @@ fn title(picker: &Picker) -> String {
 /// and the two click mappings read the same plan, so a click lands on what is seen.
 struct Plan {
     inner: Rect,
+    sample: usize,
     head: Vec<Head>,
     foot: Vec<Foot>,
     /// How many rows fit.
@@ -1608,6 +1619,8 @@ fn plan(picker: &Picker, area: Rect) -> Plan {
         *last = purpose_cut(vec![std::mem::take(last)], true, text).remove(0);
     }
     let room = height.saturating_sub(head.len() + foot.len());
+    let sample = picker.sample_width(width);
+    let width = width - sample;
     let (mut items, mut columns, reason) = picker.columns(width);
     let hung = reason.filter(|_| picker.visible().len() < room);
     // In a list that scrolls the window keeps one line per row: the reason stays on its row, cut.
@@ -1616,7 +1629,7 @@ fn plan(picker: &Picker, area: Rect) -> Plan {
         items = picker.items(Reason::Cut(spare + 1));
         columns = Columns::of(&items).fit(width);
     }
-    Plan { inner, head, foot, cap: room.saturating_sub(usize::from(hung.is_some())).max(1), items, columns, hung }
+    Plan { inner, sample, head, foot, cap: room.saturating_sub(usize::from(hung.is_some())).max(1), items, columns, hung }
 }
 
 /// Takes free lines away, the two at the borders first and together. False when there is none left.
@@ -1686,7 +1699,7 @@ fn reason_line(step: &ModelStep, icon: bool, selected: bool, width: usize) -> Li
 fn stage_look(stage: Stage, brand: Color) -> (&'static str, Color, Style) {
     match stage {
         Stage::Passed => ("✓", theme::EMERALD, Style::new().fg(theme::NEUTRAL)),
-        Stage::Open => ("●", brand, Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD)),
+        Stage::Open => ("●", brand, Style::new().fg(theme::TEXT).bg(theme::PILL_BG).add_modifier(Modifier::BOLD)),
         Stage::Ahead => ("○", theme::MUTED, Style::new().fg(theme::MUTED)),
     }
 }
@@ -1706,7 +1719,9 @@ fn path_line(step: &ModelStep, width: usize) -> Line<'static> {
     for (i, (stage, text)) in step.path.iter().enumerate() {
         if i > 0 { out.push(Span::styled(PATH_JOIN, Style::new().fg(theme::FAINT))); }
         let (glyph, ink, style) = stage_look(*stage, step.brand.map_or(theme::NEUTRAL, |(_, ink)| ink));
-        out.push(Span::styled(format!("{glyph} "), Style::new().fg(ink)));
+        let mut marker = Style::new().fg(ink);
+        if *stage == Stage::Open { marker = marker.bg(theme::PILL_BG); }
+        out.push(Span::styled(format!("{glyph} "), marker));
         out.push(Span::styled(if *stage == Stage::Passed { select::clip(text, each) } else { text.clone() }, style));
     }
     Line::from(out)
@@ -1799,6 +1814,15 @@ fn fact_line(line: &str) -> Line<'static> {
     labelled(line, label, Style::new().fg(theme::MUTED), Style::new().fg(theme::NEUTRAL))
 }
 
+/// Use the existing indent for a coloured rail. The launch summary keeps every cell of its text budget.
+fn launch_band(mut line: Line<'static>, rail: Color, ground: Color) -> Line<'static> {
+    line.style = line.style.bg(ground);
+    line.spans.insert(0, Span::raw(" ".repeat(select::PAD - 2)));
+    line.spans.insert(0, Span::styled(" ", Style::new().bg(rail)));
+    line.spans.insert(0, Span::raw(" "));
+    line
+}
+
 /// Dims what is under the modal (S26): every cell of `body` keeps its symbol and loses most of its colour, so the
 /// floating window is the one bright thing on screen.
 pub(super) fn dim_backdrop(buf: &mut Buffer, body: Rect) {
@@ -1864,9 +1888,16 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     };
     let mut lines: Vec<Line> = plan.head.iter().map(|head| match head {
         Head::Gap => Line::default(),
-        Head::Purpose(line) => select::indented(labelled(line, PURPOSE_LABEL, Style::new().fg(accent.unwrap_or(theme::LAVENDER)).add_modifier(Modifier::BOLD), Style::new().fg(theme::TEXT))),
-        Head::Fact(line) => select::indented(fact_line(line)),
-        Head::Risk(line) => select::indented(labelled(line, RISK_LABEL, Style::new().fg(theme::RUBY).add_modifier(Modifier::BOLD), Style::new().fg(theme::AMBER))),
+        Head::Purpose(line) => {
+            let brand = accent.unwrap_or(theme::LAVENDER);
+            let label = Style::new().fg(brand).add_modifier(Modifier::BOLD);
+            launch_band(labelled(line, PURPOSE_LABEL, label, Style::new().fg(theme::TEXT)), brand, theme::USER_BG)
+        }
+        Head::Fact(line) => launch_band(fact_line(line), accent.unwrap_or(theme::LAVENDER), theme::CANVAS),
+        Head::Risk(line) => {
+            let label = Style::new().fg(theme::RUBY).add_modifier(Modifier::BOLD);
+            launch_band(labelled(line, RISK_LABEL, label, Style::new().fg(theme::TEXT)), theme::RUBY, theme::tint(theme::RUBY))
+        }
         Head::Tabs => tabbed(tab_line(picker, tabs_width)),
         Head::Rule => tabbed(rule_line(picker, tabs_width)),
         Head::Warn(line) => select::indented(Line::styled(line.clone(), Style::new().fg(theme::AMBER))),
@@ -1875,10 +1906,17 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
         Head::Search => step.map_or_else(Line::default, |step| select::indented(search_line(step, text))),
     }).collect();
     let shown: Vec<usize> = visible.iter().skip(top).take(plan.cap).copied().collect();
+    let row_width = width - plan.sample;
     let icon = plan.items.iter().any(|item| item.icon.is_some());
     for &i in &shown {
         let item = &plan.items[i];
-        lines.push(select::line(item, &plan.columns, (i == cursor).then(|| item.mark(accent)), width));
+        let mut row = select::line(item, &plan.columns, (i == cursor).then(|| item.mark(accent)), row_width);
+        if picker.choice_command().is_some() {
+            if let Some(mark) = row.spans.iter_mut().find(|span| span.content == ACTUAL && span.style.fg == Some(theme::GOLD)) {
+                mark.style = mark.style.bg(theme::tint(theme::GOLD));
+            }
+        }
+        lines.push(row);
         if let Some(step) = step.filter(|_| plan.hung == Some(i)) { lines.push(reason_line(step, icon, i == cursor, width)); }
     }
     if let Some(step) = step.filter(|step| visible.is_empty() && !step.rows.is_empty()) {
@@ -1897,7 +1935,8 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
         Foot::Note => select::indented(Line::styled(select::clip(current.map_or("", |row| row.note.as_str()), text), quiet)),
         Foot::Efforts => {
             let said = step.zip(current).map(|(step, row)| efforts_text(step.engine, row)).unwrap_or_default();
-            select::indented(labelled(&select::clip(&said, text), EFFORTS_LABEL, quiet, Style::new().fg(theme::NEUTRAL)))
+            let efforts = labelled(&select::clip(&said, text), EFFORTS_LABEL, quiet, Style::new().fg(theme::TEXT));
+            launch_band(efforts, accent.unwrap_or(theme::LAVENDER), theme::CANVAS)
         }
     }));
     let place = (shown.len() < visible.len()).then(|| (visible.iter().position(|&i| i == cursor).map_or(1, |at| at + 1), visible.len()));
@@ -1906,8 +1945,35 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     cast_shadow(frame.buffer_mut(), body, area);
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(lines).block(block).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
-    let rows_from = plan.inner.y + u16::try_from(plan.head.len()).unwrap_or(u16::MAX);
+    let rows_from = plan.inner.y.saturating_add(u16::try_from(plan.head.len()).unwrap_or(u16::MAX));
+    if plan.sample > 0 {
+        if let Some(level) = picker.choices.last() {
+            for (&i, y) in shown.iter().zip(rows_from..plan.inner.bottom()) {
+                let Some(tones) = theme::palette_tones(&level.items[i].label) else { continue };
+                let x = plan.inner.x + row_width as u16 + 1;
+                draw_palette(frame.buffer_mut(), x, y, plan.sample - 2, tones);
+            }
+        }
+    }
     select::thumb(frame.buffer_mut(), area, rows_from, top, shown.len(), visible.len());
+}
+
+/// Paint after the selection bar. Every swatch belongs to its own palette, not the one under the cursor.
+fn draw_palette(buf: &mut Buffer, x: u16, y: u16, width: usize, tones: &theme::Tones) {
+    let chip = if width == 11 { 2 } else { 1 };
+    let sky = width - 2 * chip;
+    for i in 0..width {
+        let colour = if i < sky {
+            super::scene::ramp(&tones.sky, i as f64 / (sky - 1) as f64)
+        } else if i < sky + chip {
+            tones.accent
+        } else {
+            tones.accent2
+        };
+        let at = x + i as u16;
+        buf[(at, y)].set_symbol(" ").set_bg(colour);
+        theme::keep(at, y, None, Some(colour));
+    }
 }
 
 #[cfg(test)]

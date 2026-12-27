@@ -284,6 +284,11 @@ pub(crate) fn theme_names() -> [&'static str; PALETTES.len()] {
     std::array::from_fn(|at| PALETTES[at].name)
 }
 
+/// Compare the canonical names in the theme picker without changing the active theme.
+pub(super) fn palette_tones(name: &str) -> Option<&'static Tones> {
+    PALETTES.iter().find(|p| p.name == name).map(|p| &p.tones)
+}
+
 /// What the scenes of the designs are painted with, in the theme in use. Final colours: a cell painted with them is noted
 /// with `keep`.
 pub(super) fn tones() -> &'static Tones {

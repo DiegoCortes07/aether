@@ -68,7 +68,7 @@ fn mix(a: Color, b: Color, t: f64) -> Color {
 }
 
 /// The colour at `v` (0 to 1) of a ramp of evenly spaced stops.
-fn ramp(stops: &[Color], v: f64) -> Color {
+pub(super) fn ramp(stops: &[Color], v: f64) -> Color {
     let at = v.clamp(0.0, 1.0) * (stops.len() - 1) as f64;
     let stop = (at as usize).min(stops.len() - 2);
     mix(stops[stop], stops[stop + 1], at - stop as f64)

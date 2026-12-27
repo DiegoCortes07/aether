@@ -65,7 +65,7 @@ fn heading(context: &str) -> String {
 }
 
 fn heading_line(text: String) -> Line<'static> {
-    Line::from(Span::styled(text, Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD)))
+    Line::from(Span::styled(text, Style::new().fg(theme::LAVENDER).bg(theme::PILL_BG).add_modifier(Modifier::BOLD)))
 }
 
 /// `text` in lines of at most `width` cells, broken between words (a word wider than a line is cut into pieces).
@@ -110,9 +110,9 @@ fn shortcut_lines(shortcut: &Shortcut, column: usize, width: usize) -> Vec<Line<
         .map(|(i, text)| {
             let lead = if i == 0 {
                 vec![
-                    Span::raw(" ".repeat(INDENT)),
-                    Span::styled(shortcut.keys, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)),
-                    Span::raw(" ".repeat(start - INDENT - keys)),
+                    Span::raw(" ".repeat(INDENT - 1)),
+                    theme::key(shortcut.keys),
+                    Span::raw(" ".repeat(start - INDENT - keys - 1)),
                 ]
             } else {
                 vec![Span::raw(" ".repeat(start))]
