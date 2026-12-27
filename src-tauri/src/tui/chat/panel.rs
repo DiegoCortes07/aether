@@ -258,6 +258,7 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// The missions of this run that wait for the user (bandeja S2): failed, or with a branch ready to integrate. Read
     /// from memory; empty for engines without missions.
     fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> { Vec::new() }
+    fn screen_waits(&self) -> Vec<aether::live_wait::Signal> { Vec::new() }
     /// Current integration progress, as a snapshot; `None` once that chat has no active integration.
     fn agent_integration_progress(&self) -> Option<Vec<aether::agent_integration::Step>> { None }
     /// Persisted, app-local Cloud Integration records. Read once per command, never during draw.
@@ -396,6 +397,7 @@ impl Engine for aether::Aether {
         self.live_memory().map_or_else(Vec::new, |memory| memory.mission_comparisons())
     }
     fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> { aether::Aether::inbox_missions(self) }
+    fn screen_waits(&self) -> Vec<aether::live_wait::Signal> { aether::Aether::screen_waits(self) }
     fn agent_integration_progress(&self) -> Option<Vec<aether::agent_integration::Step>> { self.agent_integration_progress() }
     fn cloud_projects(&self) -> Result<Vec<crate::aether::cloud::Project>, String> { aether::Aether::cloud_projects(self) }
     fn sent_request(&self, hosted: Option<&str>, prompt: Option<&str>) -> Result<aether::SentRequest, String> { aether::Aether::sent_request(self, hosted, prompt) }
@@ -831,6 +833,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// The missions that wait for the user, for the Bandeja (bandeja S2): read from the engine's memory, no git.
     pub(in crate::tui) fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> {
         self.engine.as_ref().map_or_else(Vec::new, |engine| engine.inbox_missions())
+    }
+
+    pub(in crate::tui) fn screen_waits(&self) -> Vec<aether::live_wait::Signal> {
+        self.engine.as_ref().map_or_else(Vec::new, |engine| engine.screen_waits())
     }
 
     /// The user's working roots, read when asked and not before: a thread of «Cambios» does it (`tui::changes`).

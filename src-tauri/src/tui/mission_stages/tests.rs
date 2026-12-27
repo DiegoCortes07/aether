@@ -36,6 +36,42 @@ fn stages(sources: &Sources, hosted: &[SessionInfo], events: &[AgentEvent]) -> V
 }
 
 #[test]
+fn a_reopened_panel_projects_only_the_current_host_dialog_and_removes_it_without_a_new_event() {
+    use crate::aether::live_wait::Signal;
+    use crate::tui::{chat, Board, Panel};
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct Reopened(Mutex<Vec<Signal>>);
+    impl chat::Engine for Reopened {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { panic!("no input") }
+        fn cancel(&self) {}
+        fn screen_waits(&self) -> Vec<Signal> { self.0.lock().unwrap().clone() }
+    }
+    let engine = Arc::new(Reopened::default());
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let panel = Panel::new(engine.clone(), rx);
+    let mut board = Board::default();
+    let host = SessionInfo { idle_ms: Some(30_000), linked_session_id: None, ..host() };
+    let wait = Signal::for_test(&host, &["Allow once   Reject".into()]);
+    let now = 40_000;
+    board.sync_hosted(vec![host.clone()], now);
+    *engine.0.lock().unwrap() = vec![wait.clone()];
+    board.sync_missions(Some(&panel), now);
+    assert_eq!((board.rows[0].state, board.rows[0].word), ("waiting-permission", "permiso · PTY"));
+    assert!(board.events.is_empty());
+    engine.0.lock().unwrap().clear();
+    board.sync_missions(Some(&panel), now);
+    assert_eq!(board.rows[0].state, "host-alive");
+    assert!(!board.finished.marked(&board.rows[0].id));
+    *engine.0.lock().unwrap() = vec![wait];
+    board.sync_missions(Some(&panel), now);
+    board.host_unavailable(now);
+    assert_eq!(board.rows[0].state, "host-stale");
+    board.sync_hosted(vec![SessionInfo { started_ms: 99, ..host }], now);
+    assert_eq!(board.rows[0].state, "host-alive");
+}
+
+#[test]
 fn reopening_with_an_empty_chat_recovers_the_stage_and_follows_new_calls() {
     use crate::tui::{chat, Board, Panel};
     use std::sync::Arc;

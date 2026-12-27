@@ -439,6 +439,7 @@ struct Board {
     mission_comparisons: Vec<crate::persistence::missions::MissionComparison>,
     /// Display-only checkpoints and current cards, keyed by original terminal.
     stages: mission_stages::Sources,
+    screen_waits: Vec<crate::aether::live_wait::Signal>,
     hosted: Vec<crate::terminal::protocol::SessionInfo>,
     host_current: bool,
     host_known: bool,
@@ -561,13 +562,17 @@ impl Board {
         let (briefs, saved) = panel.map_or_else(Default::default, Panel::mission_roster);
         let comparisons = panel.map_or_else(Vec::new, Panel::mission_comparisons);
         let stages = mission_stages::Sources { live: panel.map_or_else(Vec::new, Panel::mission_stages), saved };
-        if self.mission_groups == groups && self.mission_briefs == briefs && self.mission_comparisons == comparisons && self.stages == stages { return hosted; }
+        let mut waits = panel.map_or_else(Vec::new, Panel::screen_waits);
+        waits.retain(|w| self.host_current && self.hosted.iter().any(|s| w.matches(s)));
+        if self.mission_groups == groups && self.mission_briefs == briefs && self.mission_comparisons == comparisons
+            && self.stages == stages && self.screen_waits == waits { return hosted; }
+        self.screen_waits = waits;
         self.stages = stages;
         self.nicks.retain(|_, nick| !nick.awaiting_brief.as_ref().is_some_and(|id| briefs.iter().any(|b| b.id == *id)));
         self.mission_briefs = briefs;
         self.mission_comparisons = comparisons;
         self.mission_groups = groups;
-        self.rebuild(now)
+        self.rebuild(now) || hosted
     }
 
     /// A comparison is bound only through the recorded mission worktree, never a shared project or matching task text.
@@ -1023,6 +1028,9 @@ impl Board {
         self.note_activity(&radar.rows, &rows);
         let events = &self.events;
         self.finished.observe(&radar.rows, now, events, &|id| finished::pending(events, id, now));
+        // Overlay only after observing the real events. Clearing a screen
+        // guess must not arm a turn-end notification or change the feed.
+        if self.host_current { radar::show_waits(&mut radar, &self.hosted, &self.screen_waits); }
         // Only the projects with an active session are listed (tui-remodel S5). A hosted terminal that was alive when
         // the host last answered counts, whatever its session does and although the host is not current.
         let alive: HashSet<String> = self.hosted.iter().filter(|s| s.alive).map(radar::host_row_id).collect();
@@ -1054,7 +1062,7 @@ impl Board {
         for line in &mut tree {
             if let tree::TreeLine::Session { row, .. } = line {
                 row.unread = self.unread.contains(&row.id);
-                row.done = self.finished.marked(&row.id);
+                row.done = !matches!(row.state, "waiting-answer" | "waiting-permission") && self.finished.marked(&row.id);
                 let host = self.hosted.iter().find(|s| radar::host_row_id(s) == row.id);
                 row.alias = host.and_then(|s| self.aliases.get(&s.id)).map(|name| radar::clean(name, settings::ALIAS_CHARS)).filter(|name| !name.is_empty());
                 if let Some(badge) = self.comparison_badge(row) {
@@ -3783,10 +3791,10 @@ fn folder_name(path: &str) -> String {
 fn agent_row(board: &Board, s: &crate::terminal::protocol::SessionInfo, hidden: bool) -> commands::choices::AgentRow {
     let (program, folder) = radar::host_agent(s);
     let id = radar::host_row_id(s);
-    let state = board.rows.iter().find(|r| r.id == id).map(|r| r.state).filter(|_| !hidden);
-    let said = match state {
+    let row = board.rows.iter().find(|r| r.id == id).filter(|_| !hidden);
+    let said = match row {
         _ if !s.alive => "terminó",
-        Some(state) if !state.starts_with("host-") => radar::state_word(state),
+        Some(row) if !row.state.starts_with("host-") => row.word,
         _ => "activo",
     };
     commands::choices::AgentRow {
@@ -3797,7 +3805,7 @@ fn agent_row(board: &Board, s: &crate::terminal::protocol::SessionInfo, hidden: 
         title: radar::clean(&s.title, 120),
         state: if hidden { format!("oculto · {said}") } else { said.to_owned() },
         alive: s.alive,
-        waiting: s.alive && state == Some("waiting-permission"),
+        waiting: s.alive && row.is_some_and(|r| r.state == "waiting-permission"),
         hidden,
         deleted: false,
         hosted: true,

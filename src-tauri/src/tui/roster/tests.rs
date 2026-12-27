@@ -619,6 +619,12 @@ fn a_restored_stage_draws_a_bar_before_feed_linking_but_never_over_an_alert_or_a
     }
     let waiting = row("m", 0, "codex", "project", "waiting-permission", 1);
     assert!(matches!(telling(&waiting, Some(stage)), Telling::Alert(..)));
+    let mut asking = waiting;
+    asking.word = "permiso · PTY";
+    let lines = tree(&[asking], &HashSet::new());
+    let drawn = drawn(&brief(&lines, None, &[("m".into(), stage)], 44, true), 44);
+    assert!(drawn.iter().any(|r| r.contains("permiso · PTY") && r.contains('━')), "{drawn:?}");
+    assert!(!drawn.iter().any(|r| r.contains("Listo para unir")));
 }
 
 /// The list of the designs: two rows for who works, waits or finished, one row of icons for all the ones that rest.

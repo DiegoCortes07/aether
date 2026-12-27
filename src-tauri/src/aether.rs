@@ -4691,14 +4691,17 @@ impl Aether {
         let memory = self.assistant.memory();
         let mut alerts = self.monitor.open_alerts();
         alerts.retain(|a| !a.project.as_deref().is_some_and(|path| self.assistant.internal_folder(path)));
-        let terminals = snapshot.terminals.iter().filter(|s| !self.assistant.internal_terminal(s)).cloned().collect::<Vec<_>>();
+        let terminals = snapshot.terminals.iter().filter(|s| self.assistant.visible_terminal(s)).cloned().collect::<Vec<_>>();
+        let waits: Vec<_> = snapshot.current_waits().iter().filter(|w| terminals.iter().any(|s| w.matches(s))).cloned().collect();
         let audit = memory.as_ref().map(|m| m.audit_list(6)).unwrap_or_default();
         let mem = memory.as_ref().map(|m| m.top_projects(3)).unwrap_or_default();
         let settings = memory.as_ref().map(|m| m.settings()).unwrap_or_default();
         let quota = self.quota_text();
         let budget = memory.as_ref().and_then(|m| m.budget_overview(now).ok()).and_then(|c| crate::persistence::budgets::world_line(&c)).unwrap_or_default();
         let pulse = world::event_pulse(events, now, self.assistant.mirror_progress());
-        format!("{}{pulse}{}{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background.world_text(now), self.integrator_world_missions(), budget, world::world_text(&world::WorldInput { events, terminals: &terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots, audit: &audit, memory: &mem, quota: &quota, now }))
+        let input = world::WorldInput { events, terminals: &terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots, audit: &audit, memory: &mem, quota: &quota, now };
+        format!("{}{pulse}{}{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background.world_text(now),
+            self.integrator_world_missions(), budget, world::world_with_waits(&input, &waits))
     }
 
     pub fn roots(&self) -> Vec<String> { self.assistant.roots() }
@@ -5370,7 +5373,9 @@ impl Aether {
         };
         let events = self.assistant.events();
         let missions = memory.as_ref().map(|m| m.mission_briefs()).unwrap_or_default();
-        let answer = agents::tree(&events, &store, crate::collector::now_ms(), &agents::Query { session: query.0, limit: query.1, budget: budget.saturating_sub(64), missions: &missions });
+        let answer = agents::tree_with_waits(&events, &store, crate::collector::now_ms(), &agents::Query {
+            session: query.0, limit: query.1, budget: budget.saturating_sub(64), missions: &missions,
+        }, &self.screen_waits());
         self.emit(AetherEvent::Tool { tool: call.tool.clone(), ok: true, summary: "agentes y subagentes consultados".into() });
         ToolOutcome::Result(answer.to_string())
     }

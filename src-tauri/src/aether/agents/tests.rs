@@ -36,6 +36,27 @@ fn actor(mut e: AgentEvent, kind: &str, id: &str) -> AgentEvent { e.actor = Some
 fn child_of(mut e: AgentEvent, parent: &str) -> AgentEvent { e.parent_session_id = Some(parent.into()); e }
 fn no_store(_: &str) -> Vec<AgentDigestRow> { vec![] }
 fn query() -> Query<'static> { Query { session: None, limit: 6, budget: 12_000, missions: &[] } }
+
+#[test]
+fn the_tree_reports_an_inferred_host_wait_without_advancing_the_activity_clock() {
+    let events = [prompt(Agent::Codex, "chosen", 7, None), prompt(Agent::Codex, "other", 8, None)];
+    let host = crate::terminal::protocol::SessionInfo {
+        linked_session_id: Some("chosen".into()), id: "first".into(), program: "codex".into(),
+        title: String::new(), cwd: "C:/w/radar".into(), started_ms: T0,
+        alive: true, exit_code: None, idle_ms: Some(30_000), agents: vec![],
+    };
+    let wait = crate::aether::live_wait::Signal::for_test(&host, &["secret command".into(), "Allow? (y/n)".into()]);
+    let base = tree(&events, &no_store, NOW, &query());
+    let view = tree_with_waits(&events, &no_store, NOW, &Query { limit: 1, ..query() }, &[wait]);
+    let row = &view["orchestrators"][0];
+    assert_eq!(row["sessionId"], "chosen");
+    assert_eq!(row["state"], "waiting-permission");
+    assert!(row["now"].as_str().unwrap().contains("heurística PTY"));
+    assert!(row["endedAt"].is_null());
+    assert_eq!(row["lastActivityAt"], base["orchestrators"][1]["lastActivityAt"]);
+    assert!(!view.to_string().contains("secret command"));
+    assert_eq!(base["orchestrators"][0]["sessionId"], "other");
+}
 fn row(session: &str, call: &str, command: &str, exit: Option<i64>, files: &[&str]) -> AgentDigestRow {
     AgentDigestRow {
         id: 1,

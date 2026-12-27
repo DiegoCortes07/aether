@@ -15,6 +15,31 @@ fn ev(session: &str, ts: u64, kind: Kind) -> AgentEvent {
     e
 }
 
+#[test]
+fn live_host_waits_are_explicitly_inferred_even_without_recent_transcript_events() {
+    use crate::aether::live_wait::Signal;
+    let mut e = ev("linked", 5, Kind::Prompt);
+    e.agent = Agent::Codex;
+    let events = [e];
+    let host = crate::terminal::protocol::SessionInfo {
+        linked_session_id: Some("linked".into()), id: "first".into(), program: "codex".into(),
+        title: String::new(), cwd: "C:/w/radar".into(), started_ms: T0,
+        alive: true, exit_code: None, idle_ms: Some(30_000), agents: vec![],
+    };
+    let other = crate::terminal::protocol::SessionInfo { id: "second".into(), linked_session_id: None, ..host.clone() };
+    let waits = [
+        Signal::for_test(&host, &["SECRET selection?".into(), "Enter to select".into()]),
+        Signal::for_test(&other, &["Allow? (y/n)".into()]),
+    ];
+    let terminals = [host, other];
+    let w = WorldInput { terminals: &terminals, ..input(&events) };
+    let text = world_with_waits(&w, &waits);
+    assert!(text.lines().any(|s| s.contains("[id: linked]") && s.contains("waiting-answer (inferred_pty)")), "{text}");
+    assert!(text.lines().any(|s| s.contains("t-second") && s.contains("waiting-permission (inferred_pty)")), "{text}");
+    assert!(!text.contains("SECRET"));
+    assert!(!world_text(&w).contains("inferred_pty"));
+}
+
 fn tool(session: &str, ts: u64, name: &str, detail: &str, call: &str) -> AgentEvent {
     let mut e = ev(session, ts, Kind::ToolStart);
     e.tool = Some(name.into());

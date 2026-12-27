@@ -10,6 +10,18 @@ use std::time::{Duration, Instant};
 pub(crate) enum Need { Permission, Answer }
 
 impl Need {
+    pub(crate) fn state(self) -> &'static str {
+        match self { Self::Permission => "waiting-permission", Self::Answer => "waiting-answer" }
+    }
+
+    pub(crate) fn badge(self) -> &'static str {
+        match self { Self::Permission => "permiso · PTY", Self::Answer => "respuesta · PTY" }
+    }
+
+    pub(super) fn inferred(self) -> &'static str {
+        match self { Self::Permission => "waiting-permission (inferred_pty)", Self::Answer => "waiting-answer (inferred_pty)" }
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self { Self::Permission => "permiso", Self::Answer => "respuesta" }
     }
@@ -98,7 +110,8 @@ pub(crate) struct Signal {
 
 impl Signal {
     pub(crate) fn matches(&self, s: &SessionInfo) -> bool {
-        self.source.hosted == s.id && Source::of(s).as_ref() == Some(&self.source)
+        self.source.hosted == s.id && s.idle_ms.is_none_or(|idle| idle >= pty_wait::MIN_IDLE_MS)
+            && Source::of(s).as_ref() == Some(&self.source)
     }
 
     #[cfg(test)]
@@ -106,6 +119,15 @@ impl Signal {
         let source = Source::of(host).unwrap();
         Self { prompt: detect(&source.agent, rows).unwrap(), source }
     }
+}
+
+/// Only a unique live binding may supplement a transcript. A native wait
+/// remains native. Never project a provider's own terminal onto a Pi session.
+pub(super) fn for_session(waits: &[Signal], row: &crate::assistant::SessionRow) -> Option<Need> {
+    if row.source.as_deref() == Some(crate::pi_session::SOURCE) || row.state == "waiting-permission" { return None; }
+    let mut found = waits.iter().filter(|w| w.source.linked.as_deref() == Some(row.id.as_str()) && w.source.agent == row.agent);
+    let one = found.next()?;
+    found.next().is_none().then_some(one.prompt.need)
 }
 
 // One bounded round-robin batch on the discovery worker. No terminal RPC,
