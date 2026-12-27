@@ -25,8 +25,8 @@
 //! - Listed projects (tui-remodel S5). A project is on the radar only while one of its sessions is active
 //!   (`in_active_projects`, with `radar::keeps_project`): the board drops the rows of every other one before the tree is
 //!   built, so the tree, the counts and the keys only ever see listed projects.
-//! - Order: start with radar order, then keep projects and root sessions in place as their ages change.
-//!   Riel can still promote a group or family that needs attention. Children stay under their parent.
+//! - Order: start with radar order, then keep projects and sessions in place as their ages and states change.
+//!   Children stay under their parent. Only projects have foldable headings.
 //! - Lines. A session line is the radar text without the project (the header says it) and with the state glyph:
 //!   `❀ gentle-shell · [✻ claude-opus-5-5] · ● trabajando · 5 min` for a Gentle Shell session (rose, then the real
 //!   provider and model, S20 item 1; `theme::provider_tag`), `✻ claude · ● trabajando · 5 min` for any other, and
@@ -36,7 +36,7 @@
 //!   gives back `line()` (a header's `line()` has no indent, its spans start after the gutter).
 //! - Ids. A session line's id is its session id; a header's is `header_id(project)`, the project key behind a private
 //!   prefix so it can never equal a session id. The collapsed set holds header ids.
-use super::radar::{age_text, clean, RadarRow, RECENT_REST_MS};
+use super::radar::{age_text, clean, RadarRow};
 use super::theme;
 use crate::assistant::base_name;
 use ratatui::style::Color;
@@ -58,28 +58,10 @@ pub(super) const CURSOR: &str = "❯ ";
 const NO_PROJECT: &str = "sin proyecto";
 /// Prefix of a header id; a control character, so no session id starts with it.
 const HEADER_PREFIX: &str = "\u{1}project:";
-const SECTION_PREFIX: &str = "\u{1}section:";
 
 /// The id of the header of a project (`None`: the «sin proyecto» group).
 pub(super) fn header_id(project: Option<&str>) -> String {
     format!("{HEADER_PREFIX}{}", project.unwrap_or_default())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SectionKind { Finished, Recent }
-
-impl SectionKind {
-    pub(super) fn label(self) -> &'static str {
-        match self { SectionKind::Finished => "Terminados", SectionKind::Recent => "Recientes" }
-    }
-    fn key(self) -> &'static str {
-        match self { SectionKind::Finished => "finished", SectionKind::Recent => "recent" }
-    }
-}
-
-/// A section's stable id is distinct from project headings and session ids.
-pub(super) fn section_id(project_id: &str, kind: SectionKind) -> String {
-    format!("{SECTION_PREFIX}{project_id}:{}", kind.key())
 }
 
 pub(super) fn is_header_id(id: &str) -> bool {
@@ -108,8 +90,6 @@ pub(super) fn needs_user(row: &RadarRow) -> bool {
 pub(super) enum TreeLine {
     /// `sessions`: the root sessions of the group (a sub-agent is part of its session), what a folded constellation says it hides.
     Header { id: String, name: String, collapsed: bool, active: usize, resting: usize, sessions: usize },
-    /// A collapsible display category under a project, containing only real session rows.
-    Section { id: String, project_id: String, kind: SectionKind, collapsed: bool, sessions: usize },
     /// `last`: no later sub-agent of the same parent follows (it closes the branch with `└─`); false for a root session.
     Session { row: RadarRow, last: bool },
 }
@@ -168,25 +148,11 @@ impl TreeLine {
     pub(super) fn id(&self) -> &str {
         match self {
             TreeLine::Header { id, .. } => id,
-            TreeLine::Section { id, .. } => id,
             TreeLine::Session { row, .. } => &row.id,
         }
     }
 
-    /// The project id for either a project header or one of its sections; sessions have no header identity.
-    pub(super) fn project_id(&self) -> Option<&str> {
-        match self {
-            TreeLine::Header { id, .. } => Some(id),
-            TreeLine::Section { project_id, .. } => Some(project_id),
-            TreeLine::Session { .. } => None,
-        }
-    }
-
     pub(super) fn is_header(&self) -> bool {
-        matches!(self, TreeLine::Header { .. } | TreeLine::Section { .. })
-    }
-
-    pub(super) fn is_project_header(&self) -> bool {
         matches!(self, TreeLine::Header { .. })
     }
 
@@ -195,9 +161,6 @@ impl TreeLine {
         match self {
             TreeLine::Header { name, collapsed, active, resting, .. } => {
                 format!("{} {name} ({})", if *collapsed { "▶" } else { "▼" }, counters(*active, *resting))
-            }
-            TreeLine::Section { kind, collapsed, sessions, .. } => {
-                format!("{} {} ({} {})", if *collapsed { "▶" } else { "▼" }, kind.label(), sessions, if *sessions == 1 { "sesión" } else { "sesiones" })
             }
             TreeLine::Session { row, last } => {
                 let (indent, who) = session_parts(row, *last);
@@ -210,9 +173,6 @@ impl TreeLine {
 
     /// The fixed project summary the detail shows while a header is selected; `None` for a session line.
     pub(super) fn summary(&self) -> Option<Vec<String>> {
-        if let TreeLine::Section { kind, sessions, .. } = self {
-            return Some(vec![format!("grupo: {}", kind.label()), format!("sesiones: {sessions}"), "selecciona el encabezado para plegar o desplegar".to_owned()]);
-        }
         let TreeLine::Header { name, active, resting, .. } = self else { return None };
         let mut lines = vec![format!("proyecto: {name}"), format!("sesiones: {}", active + resting)];
         if *active > 0 {
@@ -249,11 +209,6 @@ impl TreeLine {
                     None => spans.push(Span::styled(text, if *active > 0 { Style::new().fg(theme::EMERALD) } else { muted })),
                 }
                 spans.push(Span::styled(")", muted));
-            }
-            TreeLine::Section { kind, collapsed, sessions, .. } => {
-                spans.push(Span::styled(if *collapsed { "▶ " } else { "▼ " }, muted));
-                spans.push(Span::styled(kind.label(), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD)));
-                spans.push(Span::styled(format!(" ({} {})", sessions, if *sessions == 1 { "sesión" } else { "sesiones" }), muted));
             }
             TreeLine::Session { row, last } => {
                 let (indent, who) = session_parts(row, *last);
@@ -353,45 +308,23 @@ pub(super) fn tree_grouped(
         };
         groups[at].rows.push(row);
     }
-    let rail = super::interface::rail();
-    groups.sort_by_key(|g| (rail && !g.rows.iter().any(|row| needs_user(row)), order.rank(&g.id)));
+    groups.sort_by_key(|g| order.rank(&g.id));
     let mut lines = Vec::new();
     for g in groups {
         let active = g.rows.iter().filter(|r| is_active(r.state)).count();
         let project_collapsed = collapsed.contains(&g.id);
         let sessions = g.rows.iter().filter(|r| r.depth == 0).count();
-        lines.push(TreeLine::Header { id: g.id.clone(), name: g.name, collapsed: project_collapsed, active, resting: g.rows.iter().filter(|r| r.state == "idle").count(), sessions });
+        lines.push(TreeLine::Header { id: g.id, name: g.name, collapsed: project_collapsed, active, resting: g.rows.iter().filter(|r| r.state == "idle").count(), sessions });
         if !project_collapsed {
             let mut families: Vec<Vec<&RadarRow>> = Vec::new();
             for row in &g.rows {
                 if row.depth == 0 || families.is_empty() { families.push(Vec::new()); }
                 families.last_mut().expect("the first tree row starts a family").push(row);
             }
-            // Move a whole branch together. An attention change may promote it, ordinary work never does.
+            // The remembered order drives both navigation and drawing. State only affects the card.
             for family in &mut families { order.order_children(family); }
-            families.sort_by_key(|family| (rail && !family.iter().any(|row| needs_user(row)), order.rank(&family[0].id)));
-            if !rail {
-                append_families(&mut lines, families);
-                continue;
-            }
-            let mut current = Vec::new();
-            let mut finished = Vec::new();
-            let mut recent = Vec::new();
-            for family in families {
-                let root = family.first().expect("a tree family has a row");
-                if root.done {
-                    finished.push(family);
-                } else if root.age_ms < RECENT_REST_MS
-                    && family.iter().all(|row| matches!(row.state, "idle" | "interrupted"))
-                {
-                    recent.push(family);
-                } else {
-                    current.push(family);
-                }
-            }
-            append_families(&mut lines, current);
-            append_section(&mut lines, &mut finished, &g.id, SectionKind::Finished, collapsed);
-            append_section(&mut lines, &mut recent, &g.id, SectionKind::Recent, collapsed);
+            families.sort_by_key(|family| order.rank(&family[0].id));
+            append_families(&mut lines, families);
         }
     }
     lines
@@ -403,13 +336,4 @@ fn append_families(lines: &mut Vec<TreeLine>, families: Vec<Vec<&RadarRow>>) {
         let sibling = rows[i + 1..].iter().find(|next| next.depth <= row.depth).is_some_and(|next| next.depth == row.depth);
         lines.push(TreeLine::Session { row: (*row).clone(), last: row.depth > 0 && !sibling });
     }
-}
-
-fn append_section(lines: &mut Vec<TreeLine>, families: &mut Vec<Vec<&RadarRow>>, project_id: &str, kind: SectionKind, collapsed_set: &HashSet<String>) {
-    if families.is_empty() { return; }
-    let id = section_id(project_id, kind);
-    let collapsed = collapsed_set.contains(&id);
-    let sessions = families.len();
-    lines.push(TreeLine::Section { id, project_id: project_id.to_owned(), kind, collapsed, sessions });
-    if !collapsed { append_families(lines, std::mem::take(families)); }
 }

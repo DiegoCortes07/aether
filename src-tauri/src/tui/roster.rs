@@ -348,14 +348,13 @@ struct Project<'a> {
 fn session(line: &TreeLine) -> Option<(&RadarRow, bool)> {
     match line {
         TreeLine::Session { row, last } => Some((row, *last)),
-        TreeLine::Header { .. } | TreeLine::Section { .. } => None,
+        TreeLine::Header { .. } => None,
     }
 }
 
 fn heading(line: &TreeLine) -> Option<(&str, bool, usize)> {
     match line {
         TreeLine::Header { name, collapsed, sessions, .. } => Some((name, *collapsed, *sessions)),
-        TreeLine::Section { kind, collapsed, sessions, .. } => Some((kind.label(), *collapsed, *sessions)),
         TreeLine::Session { .. } => None,
     }
 }
@@ -543,8 +542,8 @@ pub(super) fn rail_state(row: &RadarRow) -> (&'static str, Color) {
 fn rail_card(family: &Family, width: usize, reserved: usize, selected: bool) -> (Vec<Span<'static>>, Option<Vec<Span<'static>>>, Vec<Span<'static>>) {
     let row = family.row;
     let who = theme::identity_of(&row.agent, row.source.as_deref());
-    let brand = Style::new().fg(if is_active(row.state) { who.color } else { theme::MUTED });
-    let title_style = if is_active(row.state) { brand.add_modifier(Modifier::BOLD) } else { quiet(selected) };
+    let brand = Style::new().fg(who.color);
+    let title_style = brand.add_modifier(Modifier::BOLD);
     let cursor = if selected { Span::styled(CURSOR, Style::new().fg(who.color).add_modifier(Modifier::BOLD)) } else { gutter(false) };
     let (symbol, colour) = rail_state(row);
     let state = Span::styled(symbol, Style::new().fg(colour).add_modifier(Modifier::BOLD));
@@ -639,7 +638,7 @@ fn block(group: &Project, columns: Columns, width: usize, selected: Option<usize
 }
 
 /// The family heads and their line ranges.
-/// As in `projects`, a header or section breaks the family: even an orphan just after it starts a new one.
+/// As in `projects`, a project header breaks the family: even an orphan just after it starts a new one.
 fn session_families(tree: &[TreeLine]) -> impl Iterator<Item = (&RadarRow, Range<usize>)> {
     let same_family = |prev: &TreeLine, next: &TreeLine| {
         !prev.is_header() && session(next).is_some_and(|(row, _)| row.depth > 0)
@@ -784,8 +783,21 @@ fn hairline_ink(along: f32) -> Color {
 /// A hairline of the rail, `cells` wide: a rule that fades into the night from its first cell to its last
 /// (`hairline_ink`). Every cell is a mix of two of the theme's colours, so `/theme` recolours it.
 pub(super) fn hairline(cells: usize) -> Vec<Span<'static>> {
-    let last = cells.saturating_sub(1).max(1) as f32;
-    (0..cells).map(|at| Span::styled("─", Style::new().fg(hairline_ink(at as f32 / last)))).collect()
+    thread_local! {
+        static HAIRLINE_CACHE: std::cell::RefCell<std::collections::HashMap<usize, Vec<Span<'static>>>> = std::cell::RefCell::default();
+    }
+    HAIRLINE_CACHE.with_borrow_mut(|cache| {
+        if let Some(spans) = cache.get(&cells) {
+            return spans.clone();
+        }
+        let last = cells.saturating_sub(1).max(1) as f32;
+        let spans: Vec<Span<'static>> = (0..cells).map(|at| Span::styled("─", Style::new().fg(hairline_ink(at as f32 / last)))).collect();
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(cells, spans.clone());
+        spans
+    })
 }
 
 /// The band under the selected row of the rail `along` it (0 at its first cell, 1 at its last): the night with a little
@@ -794,6 +806,40 @@ fn pane_ink(along: f32) -> Color {
     theme::mix(NIGHT, theme::CYAN, PANE_LIGHT * (1.0 - PANE_END * along.clamp(0.0, 1.0)))
 }
 
+/// Precomputed per-column background band colors for `pane` at `width`.
+fn pane_colors(width: usize) -> std::rc::Rc<Vec<Color>> {
+    thread_local! {
+        static PANE_CACHE: std::cell::RefCell<std::collections::HashMap<usize, std::rc::Rc<Vec<Color>>>> = std::cell::RefCell::default();
+    }
+    PANE_CACHE.with_borrow_mut(|cache| {
+        if let Some(colors) = cache.get(&width) {
+            return std::rc::Rc::clone(colors);
+        }
+        let last = width.saturating_sub(1).max(1) as f32;
+        let colors = std::rc::Rc::new((0..width).map(|x| pane_ink(x as f32 / last)).collect());
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(width, std::rc::Rc::clone(&colors));
+        colors
+    })
+}
+
+/// Static 1-byte slices for ASCII so per-cell ASCII panes allocate zero `String`s.
+const ASCII_BYTES: [u8; 128] = {
+    let mut b = [0u8; 128];
+    let mut i = 0;
+    while i < 128 {
+        b[i] = i as u8;
+        i += 1;
+    }
+    b
+};
+const ASCII_TABLE: &str = match std::str::from_utf8(&ASCII_BYTES) {
+    Ok(s) => s,
+    Err(_) => unreachable!(),
+};
+
 /// The selected row of the rail as a pane of glass, not a slab: light comes in at its first cell and dissolves into
 /// the night towards the last of the rail's `width` (`pane_ink`). A cell each, so the band changes under every one;
 /// the text and its colours are the row's own.
@@ -801,20 +847,32 @@ fn pane(spans: Vec<Span<'static>>, selected: bool, width: usize) -> Vec<Span<'st
     if !selected {
         return spans;
     }
-    let mut spans = spans;
-    let used = cells(&spans);
-    if used < width {
-        spans.push(blank(width - used));
-    }
+    let colors = pane_colors(width);
     let last = width.saturating_sub(1).max(1) as f32;
-    let mut out = Vec::new();
+    let band_at = |x: usize| colors.get(x).copied().unwrap_or_else(|| pane_ink(x as f32 / last));
+    let mut out = Vec::with_capacity(width);
     let mut x = 0;
     for span in &spans {
-        for cell in span.styled_graphemes(Style::default()) {
-            let band = pane_ink(x as f32 / last);
-            x += wide(cell.symbol);
-            out.push(Span::styled(cell.symbol.to_owned(), cell.style.bg(band)));
+        let s = span.content.as_ref();
+        if s.is_ascii() {
+            for &b in s.as_bytes() {
+                let sym = &ASCII_TABLE[b as usize..b as usize + 1];
+                let band = band_at(x);
+                x += if b >= 0x20 && b != 0x7f { 1 } else { wide(sym) };
+                out.push(Span::styled(sym, span.style.bg(band)));
+            }
+        } else {
+            for cell in span.styled_graphemes(Style::default()) {
+                let band = band_at(x);
+                x += wide(cell.symbol);
+                out.push(Span::styled(cell.symbol.to_owned(), cell.style.bg(band)));
+            }
         }
+    }
+    while x < width {
+        let band = band_at(x);
+        x += 1;
+        out.push(Span::styled(" ", Style::new().bg(band)));
     }
     out
 }
@@ -839,17 +897,25 @@ pub(super) struct Stage {
     pub(super) all: u8,
     /// Display-only: not a freshly checked worktree or advice to merge.
     pub(super) recovered: bool,
+    /// The linked agent declared its task done; independent from verification or integration readiness.
+    pub(super) completed: bool,
 }
 
 impl Stage {
     pub(super) fn from_phase(phase: crate::aether::mission_card::Phase, recovered: bool) -> Self {
         use crate::aether::mission_card::Phase;
-        Self { reached: phase as u8 + 1, all: Phase::Ready as u8 + 1, recovered }
+        Self { reached: phase as u8 + 1, all: Phase::Ready as u8 + 1, recovered, completed: false }
+    }
+
+    /// A current, explicit task declaration completes the roster task without asserting integration readiness.
+    pub(super) fn finished(recovered: bool) -> Self {
+        use crate::aether::mission_card::Phase;
+        Self { reached: Phase::Ready as u8 + 1, all: Phase::Ready as u8 + 1, recovered, completed: true }
     }
 
     /// The last stage: its branch waits to be joined.
     fn ready(self) -> bool {
-        self.reached >= self.all
+        !self.completed && self.reached >= self.all
     }
 
     pub(super) fn share(self) -> f64 {
@@ -884,6 +950,7 @@ pub(super) fn telling(row: &RadarRow, stage: Option<Stage>) -> Telling {
     }
     let works = doing(row) == Doing::Working && !row.done;
     match stage {
+        Some(stage) if stage.completed => Telling::Mission(stage),
         Some(stage) if stage.recovered && matches!(row.state, "working" | "running-tool" | "host-alive" | "idle") => Telling::Mission(stage),
         Some(stage) if stage.recovered => Telling::Resting,
         Some(stage) if stage.ready() && !works => Telling::Done("Listo para unir"),
@@ -917,20 +984,20 @@ pub(super) fn roots(tree: &[TreeLine]) -> impl Iterator<Item = (&RadarRow, Range
 /// Cells of the bar of a mission's stages.
 const STAGE_BAR: usize = 12;
 
-/// The list of the designs: two rows per active session and per Órbita portrait, even at rest.
-/// Other resting sessions share an icon strip. The same tree lines as `rail` drive the keys,
-/// scroll and clicks. The selected family opens in place. `airy` parts the sessions with a blank row.
+/// The list of the designs: two rows per session, even at rest, in project order.
+/// The same tree lines as `rail` drive the keys, scroll and clicks. The selected family opens in place.
+/// `airy` parts the sessions with a blank row.
 pub(super) fn brief(tree: &[TreeLine], selected: Option<usize>, stages: &[(String, Stage)], width: usize, airy: bool) -> Roster {
     let mut out = Roster::default();
     let mut y = 0;
     let air = usize::from(airy);
-    let place = |out: &mut Roster, x: usize, y: usize, spans: Vec<Span<'static>>, line: Option<usize>| {
-        if line.is_some() && line == selected {
+    let place = |out: &mut Roster, y: usize, spans: Vec<Span<'static>>, line: usize| {
+        if Some(line) == selected {
             let start = out.selected.as_ref().map_or(y, |rows| rows.start);
             out.selected = Some(start..y + 1);
         }
         out.height = out.height.max(y + 1);
-        out.marks.push(Mark { x, y, spans, line });
+        out.marks.push(Mark { x: 0, y, spans, line: Some(line) });
     };
     for group in projects(tree, selected) {
         if let Some((at, (name, collapsed, sessions))) = group.header.and_then(|(at, line)| Some((at, heading(line)?))) {
@@ -939,65 +1006,31 @@ pub(super) fn brief(tree: &[TreeLine], selected: Option<usize>, stages: &[(Strin
             let mark = if collapsed { "▸ " } else { "" };
             let style = if picked { Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD) } else { quiet(false) };
             let name = cut(name, width.saturating_sub(wide(mark) + wide(&suffix) + END));
-            place(&mut out, 0, y, pane(vec![Span::styled(format!("{mark}{name}{suffix}"), style)], picked, width), Some(at));
+            place(&mut out, y, pane(vec![Span::styled(format!("{mark}{name}{suffix}"), style)], picked, width), at);
             y += 1;
             if collapsed || group.families.is_empty() {
                 y += air;
                 continue;
             }
         }
-        let mut resting = Vec::new();
         for family in &group.families {
             let stage = stage_of(stages, &family.row.id);
             let telling = telling(family.row, stage);
             let portrait = orbit_portrait(family.row);
-            if telling == Telling::Resting && portrait.is_none() {
-                resting.push(family);
-                continue;
-            }
             let picked = selected == Some(family.at);
             out.margin_cursor |= picked;
             let [first, second] = brief_card(family, &telling, stage, portrait, picked, width);
-            place(&mut out, 0, y, first, Some(family.at));
-            place(&mut out, 0, y + 1, second, Some(family.at));
+            place(&mut out, y, first, family.at);
+            place(&mut out, y + 1, second, family.at);
             y += 2;
             if family.open {
                 for (at, kid, last) in &family.kids {
-                    place(&mut out, 0, y, rail_kid(kid, *last, selected == Some(*at), width), Some(*at));
+                    place(&mut out, y, rail_kid(kid, *last, selected == Some(*at), width), *at);
                     y += 1;
                 }
             }
             y += air;
         }
-        if resting.is_empty() { continue; }
-        // The count, or the one the cursor is on: moving over the icons names them one by one in the same row.
-        let on = resting.iter().find(|family| family.open);
-        let picked = on.is_some_and(|family| selected == Some(family.at));
-        let named = on.copied().or_else(|| (resting.len() == 1).then_some(resting[0]));
-        let age = named.map(|family| family.age.clone()).unwrap_or_default();
-        let ink = if picked { Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD) } else { quiet(false) };
-        let room = width.saturating_sub(wide(&age) + GAP + END);
-        let title = match named {
-            Some(family) => family.compact_title(room, ink, picked),
-            None => vec![Span::styled(cut(&format!("{} en reposo", resting.len()), room), ink)],
-        };
-        let row = joined(title, vec![Span::styled(age, quiet(picked)), blank(END)], width, false);
-        place(&mut out, 0, y, pane(row, picked, width), on.map(|family| family.at));
-        y += 1;
-        let across = (width / 2).max(1);
-        for (n, family) in resting.iter().enumerate() {
-            let who = theme::identity_of(&family.row.agent, family.row.source.as_deref());
-            let lit = family.open || family.row.unread;
-            let style = Style::new().fg(if lit { who.color } else { theme::mix(NIGHT, who.color, 0.55) });
-            let style = if family.open { style.bg(theme::SELECTED_BG).add_modifier(Modifier::BOLD) } else { style };
-            place(&mut out, n % across * 2, y + n / across, vec![Span::styled(who.icon, style)], Some(family.at));
-        }
-        y += resting.len().div_ceil(across);
-        for (at, kid, last) in on.iter().flat_map(|family| &family.kids) {
-            place(&mut out, 0, y, rail_kid(kid, *last, selected == Some(*at), width), Some(*at));
-            y += 1;
-        }
-        y += air;
     }
     out
 }
@@ -1050,15 +1083,21 @@ fn brief_card(family: &Family, telling: &Telling, stage: Option<Stage>, portrait
     let room = width.saturating_sub(indent + GAP + cells(&age));
     let mut second = if portrait.is_some() { vec![Span::styled(feet, brand), blank(1)] } else { vec![blank(2)] };
     let draw_stage = |spans: &mut Vec<Span<'static>>, stage: Stage, room: usize| {
-        let bar = STAGE_BAR.min(room);
+        let count = format!(" {}/{} ", stage.reached, stage.all);
+        let badge = count.len() + 1;
+        let bar = STAGE_BAR.min(if stage.completed && room > badge { room - badge } else { room });
         if bar == 0 { return; }
         let filled = ((bar as f64 * stage.share()).round() as usize).clamp(usize::from(stage.reached > 0), bar);
-        spans.push(Span::styled("━".repeat(filled), Style::new().fg(who.color)));
+        let fill = if stage.completed { theme::EMERALD } else { who.color };
+        spans.push(Span::styled("━".repeat(filled), Style::new().fg(fill)));
         spans.push(Span::styled("━".repeat(bar - filled), Style::new().fg(theme::TRACK)));
-        let count = format!(" {}/{} ", stage.reached, stage.all);
-        if room >= bar + 1 + count.len() {
+        if room >= bar + badge {
             spans.push(blank(1));
-            spans.push(Span::styled(count, Style::new().fg(theme::NEUTRAL).bg(theme::tint(theme::CYAN)).add_modifier(Modifier::BOLD)));
+            let tint = if stage.completed { theme::EMERALD } else { theme::CYAN };
+            spans.push(Span::styled(count, Style::new().fg(theme::NEUTRAL).bg(theme::tint(tint)).add_modifier(Modifier::BOLD)));
+            if stage.completed && room >= bar + badge + wide(" Terminó") {
+                spans.push(Span::styled(" Terminó", Style::new().fg(theme::EMERALD)));
+            }
         }
     };
     match telling {

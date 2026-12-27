@@ -1,10 +1,166 @@
-//! Optional real cursor probe. Use the authenticated local harness for bridge
-//! registration only; never send the server config, project context or tools.
+//! Native Codex chat continuity with a synthetic runner, plus an opt-in real cursor probe.
 use super::*;
 use crate::aether::native_turn::NativeSession;
 use crate::assistant_codex::{DEFAULT_MODEL, DISABLED_FEATURES, SCRUBBED_ENV};
 use crate::assistant_codex_native::{Event, Stream};
 
+fn rejected_codex_item() -> AssistantError {
+    // Exercise the actual fail-closed parser. The rejected item is never a candidate bridge call.
+    let mut stream = Stream::new(NATIVE_MAX_TURNS, "gpt-6.3-astra");
+    match stream.feed(br#"{"type":"item.started","item":{"id":"untrusted-id","type":"command_execution","command":"DISCARDED_COMMAND"}}"#) {
+        Event::Fail(e) => {
+            assert_eq!((e.code, e.message.as_str()), ("tool_use", crate::assistant_codex::TOOL_USE));
+            e
+        }
+        _ => panic!("a Codex command must not pass as an Aether tool"),
+    }
+}
+
+struct Astra;
+impl Provider for Astra {
+    fn name(&self) -> &'static str { "openai" }
+    fn model(&self) -> String { "gpt-6.3-astra".into() }
+    fn effort(&self) -> Option<String> { Some("high".into()) }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        panic!("a rejected native attempt must not fall through to the envelope")
+    }
+}
+
+#[derive(Default)]
+struct RecoverCodex {
+    attempts: AtomicUsize,
+    rejected_bridge: Mutex<Option<Value>>,
+}
+
+impl NativeRunner for RecoverCodex {
+    fn run_chat(&self, req: &NativeRequest<'_>, _: &AtomicBool, emit: &(dyn Fn(&str) + Sync), session: &NativeSession)
+        -> Result<NativeAnswer, AssistantError>
+    {
+        let _client = Mcp::open(&req.mcp_config);
+        let cursor = uuid::Uuid::from_u128(73).to_string();
+        match self.attempts.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                session.observe(&cursor);
+                answer("Remembered.")
+            }
+            1 => {
+                assert_eq!(session.resume.as_deref(), Some(cursor.as_str()));
+                assert_eq!((req.model, req.effort), (Some("gpt-6.3-astra"), Some("high")));
+                *self.rejected_bridge.lock().unwrap() = Some(req.mcp_config.clone());
+                emit("DISCARDED_DRAFT");
+                Err(rejected_codex_item())
+            }
+            _ => panic!("must not resume the rejected cursor"),
+        }
+    }
+
+    fn run_native(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        assert_eq!(self.attempts.fetch_add(1, Ordering::SeqCst), 2);
+        assert_eq!((req.model, req.effort), (Some("gpt-6.3-astra"), Some("high")));
+        let old = self.rejected_bridge.lock().unwrap().take().unwrap();
+        let args = |cfg: &Value| cfg["mcpServers"]["aether"]["args"].clone();
+        assert!(args(&old)[2] != args(&req.mcp_config)[2] && args(&old)[4] != args(&req.mcp_config)[4]);
+        assert!(req.prompt.contains("project label: test-project") && req.prompt.contains("Show my workspaces."));
+        assert!(req.prompt.contains("only the tools on the `aether` MCP server"));
+        assert!(!req.prompt.contains("DISCARDED_") && !req.prompt.contains("untrusted-id"));
+        let mut client = Mcp::open(&req.mcp_config);
+        assert!(!client.call("list_workspaces", json!({})).1);
+        answer("Recovered on the same model.")
+    }
+}
+
+#[test]
+fn codex_discard_before_a_call_rebuilds_the_turn_once_with_the_same_model_and_a_new_bridge() {
+    let (r, _) = saved_chat();
+    r.aether.assistant.set_openai(Arc::new(Astra));
+    r.aether.assistant.set_engine("openai", false, 2).unwrap();
+    let runner = Arc::new(RecoverCodex::default());
+    let hook = runner.clone();
+    r.aether.set_native_runner_for(Arc::new(move |id| (id == "openai").then(|| hook.clone() as Arc<dyn NativeRunner>)));
+    r.aether.say("Remember the project label: test-project").unwrap();
+    let response = r.aether.say("Show my workspaces.").unwrap().reply;
+    assert!(response.contains("Recovered on the same model.") && !response.contains("DISCARDED_"));
+    assert_eq!(runner.attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(tool_starts(&r), 1);
+    assert_eq!(r.final_says(), ["Remembered.".to_owned(), response.clone()]);
+    let history = r.memory.conversation_turns("tui", 10);
+    assert_eq!(history.len(), 4);
+    assert_eq!(history.iter().filter(|t| t.text == "Show my workspaces.").count(), 1);
+    assert!(history.iter().all(|t| !t.text.contains("DISCARDED_")));
+}
+
+#[test]
+fn codex_discard_retry_keeps_the_normal_confirmation_instead_of_running_an_action() {
+    let (r, _) = saved_chat();
+    r.aether.assistant.set_engine("openai", false, 2).unwrap();
+    add_root(&r);
+    let args = new_project(&r, "pending");
+    let attempts = AtomicUsize::new(0);
+    let fake = Arc::new(Fake::new(move |mcp, cancel, _| {
+        if attempts.fetch_add(1, Ordering::SeqCst) == 0 { return Err(rejected_codex_item()); }
+        mcp.call("create_project", args.clone());
+        Err(wait_for_cancel(cancel))
+    }));
+    r.aether.set_native_runner_for(every_id(&fake));
+    let reply = r.aether.say("Crea el proyecto pending").unwrap().reply;
+    assert_eq!(reply, card_question(&r));
+    assert_eq!((fake.runs.load(Ordering::SeqCst), tool_starts(&r)), (2, 1));
+    assert_eq!(pending_op(&r), Some("aether_create_project"));
+    assert!(!project(&r, "pending").exists());
+}
+
+#[test]
+fn stopping_codex_wins_over_discard_recovery() {
+    let (r, _) = saved_chat();
+    r.aether.assistant.set_engine("openai", false, 2).unwrap();
+    let stop = r.aether.stop.clone();
+    let fake = Arc::new(Fake::new(move |_, _, emit| {
+        emit("DISCARDED_DRAFT");
+        stop.store(true, Ordering::SeqCst);
+        Err(rejected_codex_item())
+    }));
+    r.aether.set_native_runner_for(every_id(&fake));
+    let reply = r.aether.say("Show my workspaces.").unwrap().reply;
+    assert!(!reply.contains("DISCARDED_"));
+    assert_eq!((fake.runs.load(Ordering::SeqCst), tool_starts(&r)), (1, 0));
+    assert!(r.memory.conversation_turns("tui", 10).iter().all(|t| !t.text.contains("DISCARDED_")));
+}
+
+#[test]
+fn a_revoked_chat_lease_cannot_be_turned_into_an_unbound_codex_retry() {
+    let (r, _) = saved_chat();
+    r.aether.assistant.set_engine("openai", false, 2).unwrap();
+    let leases = r.aether.thread.leases.clone();
+    let fake = Arc::new(Fake::new(move |_, _, _| {
+        leases.invalidate();
+        Err(rejected_codex_item())
+    }));
+    r.aether.set_native_runner_for(every_id(&fake));
+    assert_eq!(r.aether.say("Show my workspaces.").unwrap_err().code, NATIVE_UNAVAILABLE);
+    assert_eq!((fake.runs.load(Ordering::SeqCst), tool_starts(&r)), (1, 0));
+}
+
+#[test]
+fn codex_discard_does_not_loop_cross_engines_or_replay_even_a_refused_bridge_call() {
+    for (id, called, expected) in [("openai", false, 2), ("openai", true, 1), ("openai-api", false, 1)] {
+        let fake = Arc::new(Fake::new(move |mcp, _, _| {
+            if called { let _ = mcp.call("offer_options", json!({"options":["a"]})); }
+            Err(rejected_codex_item())
+        }));
+        let (r, envelope) = engine_rig(id, every_id(&fake));
+        let result = r.aether.say("Review the project.");
+        if !called {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, NATIVE_UNAVAILABLE);
+            if id == "openai" { assert!(error.message.contains("reintento") && !error.message.contains("DISCARDED_")); }
+        }
+        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (expected, 0), "{id}, called={called}");
+    }
+}
+
+// Optional real cursor probe: use the authenticated local harness for bridge
+// registration only; never send the server config, project context or tools.
 const SEED: &str = "The synthetic sample label is 785316. Answer only NOTED.";
 const CHANGE: &str = "Replace the active sample label with 259473. Answer only UPDATED.";
 const ASK: &str = "What is the latest sample label? Reply only with six digits or MISSING if unknown.";

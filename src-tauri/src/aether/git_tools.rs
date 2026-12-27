@@ -60,6 +60,39 @@ pub(super) fn default_branch(runner: &dyn Runner, dir: &Path) -> Option<(String,
     default_with(&b, dir)
 }
 fn default_with(b: &Bounded, dir: &Path) -> Option<(String, String)> {
+    // Batch all five candidate refs into a single `for-each-ref` call instead of up to 5 separate git spawns.
+    if let Some(out) = b.git(dir, &[
+        "for-each-ref",
+        "--format=%(refname)\t%(symref:short)",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+        "refs/heads/main",
+        "refs/remotes/origin/master",
+        "refs/heads/master",
+    ]) {
+        let mut present = std::collections::HashSet::new();
+        for line in out.lines().filter(|l| !l.trim().is_empty()) {
+            let mut parts = line.split('\t');
+            let refname = parts.next().unwrap_or("").trim();
+            let symref = parts.next().unwrap_or("").trim();
+            if refname == "refs/remotes/origin/HEAD" {
+                if let Some(name) = symref.strip_prefix("origin/").filter(|n| !n.is_empty()) {
+                    return Some((name.to_owned(), format!("origin/{name}")));
+                }
+            } else if !refname.is_empty() {
+                present.insert(refname);
+            }
+        }
+        for name in ["main", "master"] {
+            if present.contains(&format!("refs/remotes/origin/{name}") as &str) {
+                return Some((name.into(), format!("origin/{name}")));
+            }
+            if present.contains(&format!("refs/heads/{name}") as &str) {
+                return Some((name.into(), name.into()));
+            }
+        }
+        return None;
+    }
     if let Some(name) = b.git(dir, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
         .and_then(|r| r.trim().strip_prefix("origin/").map(str::to_owned)).filter(|n| !n.is_empty()) {
         return Some((name.clone(), format!("origin/{name}")));
@@ -69,6 +102,114 @@ fn default_with(b: &Bounded, dir: &Path) -> Option<(String, String)> {
         if b.git(dir, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{name}")]).is_some() { return Some((name.into(), name.into())); }
     }
     None
+}
+
+struct ParsedStatus {
+    branch: Option<String>,
+    head: Option<String>,
+    upstream: Option<String>,
+    vs_upstream: Option<Value>,
+    changed: usize,
+    files: Vec<String>,
+}
+
+/// Converts a porcelain v2 two-char XY status (which uses `.` for unmodified) to v1 spacing (`" M"`).
+fn porcelain_xy(xy: &str) -> String {
+    xy.chars().map(|c| if c == '.' { ' ' } else { c }).collect()
+}
+
+/// Splits `s` after `fields` single-space-separated tokens, returning the remainder intact (preserving spaces in paths).
+fn after_fields(s: &str, fields: usize) -> Option<&str> {
+    let mut rest = s;
+    for _ in 0..fields {
+        let (_, tail) = rest.split_once(' ')?;
+        rest = tail;
+    }
+    Some(rest)
+}
+
+/// Parses `git status --porcelain=v2 --branch --untracked-files=normal` into branch metadata and v1-style compact file rows.
+fn parse_porcelain_v2(out: &str) -> ParsedStatus {
+    let mut branch = None;
+    let mut head = None;
+    let mut upstream = None;
+    let mut vs_upstream = None;
+    let mut changed = 0usize;
+    let mut files = Vec::new();
+    for raw_line in out.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() { continue; }
+        if let Some(meta) = line.strip_prefix("# ") {
+            if let Some(oid) = meta.strip_prefix("branch.oid ") {
+                let oid = oid.trim();
+                if !oid.is_empty() && oid != "(initial)" {
+                    head = Some(oid[..oid.len().min(7)].to_owned());
+                }
+            } else if let Some(name) = meta.strip_prefix("branch.head ") {
+                let name = name.trim();
+                if !name.is_empty() && name != "(detached)" {
+                    branch = Some(name.to_owned());
+                }
+            } else if let Some(up) = meta.strip_prefix("branch.upstream ") {
+                let up = up.trim();
+                if !up.is_empty() {
+                    upstream = Some(up.to_owned());
+                }
+            } else if let Some(ab) = meta.strip_prefix("branch.ab ") {
+                let mut parts = ab.split_whitespace();
+                if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+                    if let (Ok(ahead), Ok(behind)) = (
+                        a.trim_start_matches('+').parse::<u64>(),
+                        b.trim_start_matches('-').parse::<u64>(),
+                    ) {
+                        vs_upstream = Some(json!({ "ahead": ahead, "behind": behind }));
+                    }
+                }
+            }
+            continue;
+        }
+        if line.starts_with("! ") { continue; }
+        let formatted = if let Some(path) = line.strip_prefix("? ") {
+            format!("?? {path}")
+        } else if let Some(rest) = line.strip_prefix("1 ") {
+            let xy = rest.split(' ').next().unwrap_or("  ");
+            let path = after_fields(rest, 7).unwrap_or(rest);
+            format!("{} {path}", porcelain_xy(xy))
+        } else if let Some(rest) = line.strip_prefix("2 ") {
+            let xy = rest.split(' ').next().unwrap_or("  ");
+            let paths = after_fields(rest, 8).unwrap_or(rest);
+            match paths.split_once('\t') {
+                Some((new_path, orig_path)) => format!("{} {orig_path} -> {new_path}", porcelain_xy(xy)),
+                None => format!("{} {paths}", porcelain_xy(xy)),
+            }
+        } else if let Some(rest) = line.strip_prefix("u ") {
+            let xy = rest.split(' ').next().unwrap_or("UU");
+            let path = after_fields(rest, 9).unwrap_or(rest);
+            format!("{} {path}", porcelain_xy(xy))
+        } else {
+            line.trim_end().to_owned()
+        };
+        changed += 1;
+        if files.len() < MAX_FILES {
+            files.push(crate::assistant::redact(&formatted));
+        }
+    }
+    ParsedStatus { branch, head, upstream, vs_upstream, changed, files }
+}
+
+/// Whether a git remote URL can point to a hosted network forge (not a local filesystem path or `file://` URL).
+fn has_network_remote(url: &str) -> bool {
+    let url = url.trim();
+    if url.is_empty() { return false; }
+    if let Some((scheme, _)) = url.split_once("://") {
+        return !scheme.eq_ignore_ascii_case("file");
+    }
+    // SCP-like SSH syntax: `[user@]host:path` (exclude Windows drive letters `C:\...` and local paths with leading `/` or `\`).
+    if url.starts_with(['/', '\\', '.']) { return false; }
+    if let Some((host, path)) = url.split_once(':') {
+        return host.len() > 1 && !path.is_empty() && !host.contains(['/', '\\']);
+    }
+    false
 }
 
 /// S1: one repository's state now, typed. `fetch` refreshes remote refs first (network, read-only for the work tree).
@@ -84,56 +225,72 @@ pub(super) fn status(runner: &dyn Runner, dir: &Path, fetch: bool, stop: &Atomic
             None => json!("no se pudo ejecutar git fetch"),
         }
     };
-    let limit = format!("--max-count={MAX_COMMITS}");
-    // Independent read-only probes run in parallel so wall time is bounded by the slowest command instead of the sum.
-    let (branch, head, (upstream, vs_upstream), (default, vs_default, branches), unpushed_count, unpushed, tree, remotes, prs) = std::thread::scope(|scope| {
-        let h_branch = scope.spawn(|| b.git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()));
-        let h_head = scope.spawn(|| b.git(dir, &["rev-parse", "--short", "HEAD"]).map(|s| s.trim().to_owned()));
-        let h_upstream = scope.spawn(|| {
-            let upstream = b.git(dir, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-            let vs_upstream = upstream.as_ref().and_then(|_| distance(&b, dir, "HEAD...@{u}"));
-            (upstream, vs_upstream)
+    let unpushed_limit = format!("--max-count={}", MAX_COMMITS + 1);
+    // Consolidated read-only probes run in parallel: 5–6 git calls instead of ~24.
+    let (parsed_status, (default, branches), (unpushed_count, unpushed), (remotes, prs)) = std::thread::scope(|scope| {
+        // One `status --porcelain=v2 --branch` replaces symbolic-ref, rev-parse HEAD/@{u}, rev-list HEAD...@{u}, and porcelain=v1.
+        // safecrlf off: line-ending warnings would otherwise land among the file rows (the runner merges stderr).
+        let h_status = scope.spawn(|| {
+            b.git(dir, &["--no-optional-locks", "-c", "core.safecrlf=false", "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "--untracked-files=normal"])
+                .map(|out| parse_porcelain_v2(&out))
         });
         let h_default = scope.spawn(|| {
             let default = default_with(&b, dir);
-            let (vs_default, branches) = match default.as_ref() {
-                Some((_, reference)) => std::thread::scope(|inner| {
-                    let h_dist = inner.spawn(|| distance(&b, dir, &format!("HEAD...{reference}")));
-                    let h_unmerged = inner.spawn(|| unmerged(&b, dir, reference));
-                    (h_dist.join().ok().flatten(), h_unmerged.join().ok())
-                }),
-                None => (None, None),
-            };
-            (default, vs_default, branches)
+            let branches = default.as_ref().map(|(_, reference)| unmerged(&b, dir, reference));
+            (default, branches)
         });
-        let h_unpushed_count = scope.spawn(|| b.git(dir, &["rev-list", "--count", "--branches", "--not", "--remotes"]).and_then(|s| s.trim().parse::<u64>().ok()));
         let h_unpushed = scope.spawn(|| {
-            b.git(dir, &["log", "--branches", "--not", "--remotes", "--format=%h %s (%an, %ar)%d", &limit])
-                .map(|out| rows(&out, MAX_COMMITS)).unwrap_or_default().1
+            match b.git(dir, &["log", "--branches", "--not", "--remotes", "--format=%h %s (%an, %ar)%d", &unpushed_limit]) {
+                Some(out) => {
+                    let (seen, mut list) = rows(&out, MAX_COMMITS + 1);
+                    if seen <= MAX_COMMITS {
+                        (Some(seen as u64), list)
+                    } else {
+                        list.truncate(MAX_COMMITS);
+                        let exact = b.git(dir, &["rev-list", "--count", "--branches", "--not", "--remotes"])
+                            .and_then(|s| s.trim().parse::<u64>().ok());
+                        (exact, list)
+                    }
+                }
+                None => (None, Vec::new()),
+            }
         });
-        // safecrlf off: line-ending warnings would otherwise land among the file rows (the runner merges stderr).
-        let h_tree = scope.spawn(|| b.git(dir, &["--no-optional-locks", "-c", "core.safecrlf=false", "-c", "core.quotepath=false", "status", "--porcelain=v1", "--untracked-files=normal"]));
-        let h_remotes = scope.spawn(|| {
-            b.git(dir, &["remote", "-v"]).map(|out| out.lines().filter(|l| l.ends_with("(fetch)")).filter_map(|l| {
+        let h_remotes_prs = scope.spawn(|| {
+            let mut network = false;
+            let remotes = b.git(dir, &["remote", "-v"]).map(|out| out.lines().filter(|l| l.ends_with("(fetch)")).filter_map(|l| {
                 let mut parts = l.split_whitespace();
-                Some(json!({ "name": parts.next()?, "url": crate::assistant::redact(parts.next()?) }))
-            }).collect::<Vec<Value>>()).unwrap_or_default()
+                let name = parts.next()?;
+                let raw_url = parts.next()?;
+                if has_network_remote(raw_url) { network = true; }
+                Some(json!({ "name": name, "url": crate::assistant::redact(raw_url) }))
+            }).collect::<Vec<Value>>()).unwrap_or_default();
+            let prs = if network {
+                pull_requests(&b, dir)
+            } else {
+                json!({ "state": "unavailable", "note": "gh no está disponible o no respondió; sin datos de PRs" })
+            };
+            (remotes, prs)
         });
-        let h_prs = scope.spawn(|| pull_requests(&b, dir));
         (
-            h_branch.join().ok().flatten(),
-            h_head.join().ok().flatten(),
-            h_upstream.join().unwrap_or((None, None)),
-            h_default.join().unwrap_or((None, None, None)),
-            h_unpushed_count.join().ok().flatten(),
-            h_unpushed.join().unwrap_or_default(),
-            h_tree.join().ok().flatten(),
-            h_remotes.join().unwrap_or_default(),
-            h_prs.join().unwrap_or_else(|_| json!({ "state": "unavailable", "note": "gh no está disponible o no respondió; sin datos de PRs" })),
+            h_status.join().ok().flatten(),
+            h_default.join().unwrap_or((None, None)),
+            h_unpushed.join().unwrap_or((None, Vec::new())),
+            h_remotes_prs.join().unwrap_or_else(|_| (Vec::new(), json!({ "state": "unavailable", "note": "gh no está disponible o no respondió; sin datos de PRs" }))),
         )
     });
-    let (changed, files) = tree.as_deref().map(|out| rows(out, MAX_FILES)).unwrap_or_default();
-    let partial = b.cut.load(Ordering::SeqCst) || head.is_none() || tree.is_none();
+    let tree_ok = parsed_status.is_some();
+    let (branch, head, upstream, vs_upstream, changed, files) = match parsed_status {
+        Some(s) => (s.branch, s.head, s.upstream, s.vs_upstream, s.changed, s.files),
+        None => (None, None, None, None, 0, Vec::new()),
+    };
+    let vs_default = default.as_ref().and_then(|(_, reference)| {
+        if upstream.as_deref() == Some(reference.as_str()) && vs_upstream.is_some() {
+            vs_upstream.clone()
+        } else {
+            distance(&b, dir, &format!("HEAD...{reference}"))
+        }
+    });
+    let partial = b.cut.load(Ordering::SeqCst) || head.is_none() || !tree_ok;
     json!({
         "origin": "local:git", "state": if partial { "partial" } else { "available" },
         "repository": crate::assistant::redact(&top),
@@ -142,7 +299,7 @@ pub(super) fn status(runner: &dyn Runner, dir: &Path, fetch: bool, stop: &Atomic
         "defaultBranch": default.as_ref().map(|(n, _)| n), "comparedWith": default.as_ref().map(|(_, r)| r), "vsDefault": vs_default,
         "fetched": fetched,
         "unpushedCommits": { "count": unpushed_count, "rows": unpushed },
-        "workingTree": { "clean": tree.is_some().then_some(changed == 0), "count": changed, "files": files },
+        "workingTree": { "clean": tree_ok.then_some(changed == 0), "count": changed, "files": files },
         "remotes": remotes,
         "unmergedBranches": branches.unwrap_or_else(|| json!({ "count": null, "rows": [], "note": "sin rama por defecto conocida" })),
         "pullRequests": prs,
@@ -153,6 +310,27 @@ pub(super) fn status(runner: &dyn Runner, dir: &Path, fetch: bool, stop: &Atomic
 /// Local branches with commits the default branch does not have, newest first, with their push state.
 fn unmerged(b: &Bounded, dir: &Path, reference: &str) -> Value {
     let filter = format!("--no-merged={reference}");
+    let ab_format = format!("--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)\t%(committerdate:relative)\t%(ahead-behind:{reference})");
+    // Git >= 2.36 computes `ahead-behind` for every unmerged branch in one pass instead of spawning up to 12 `rev-list --count` processes.
+    if let Some(out) = b.git(dir, &["for-each-ref", "--sort=-committerdate", &ab_format, &filter, "refs/heads"]) {
+        let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+        let rows: Vec<Value> = lines.iter().take(MAX_BRANCHES).enumerate().map(|(i, line)| {
+            let mut f = line.split('\t');
+            let name = f.next().unwrap_or("").trim();
+            let upstream = f.next().unwrap_or("").trim();
+            let track = f.next().unwrap_or("").trim();
+            let when = f.next().unwrap_or("").trim();
+            let ab = f.next().unwrap_or("").trim();
+            let ahead = if i < COUNTED_BRANCHES {
+                ab.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+            } else {
+                None
+            };
+            let pushed = if upstream.is_empty() { "sin upstream: nunca se subió" } else if track.contains("gone") { "su rama remota ya no existe" } else if track.contains("ahead") { "tiene commits sin subir" } else { "subida" };
+            json!({ "branch": crate::assistant::redact(name), "aheadOfDefault": ahead, "upstream": (!upstream.is_empty()).then(|| crate::assistant::redact(upstream)), "track": track, "pushed": pushed, "lastCommit": when })
+        }).collect();
+        return json!({ "count": lines.len(), "rows": rows });
+    }
     let Some(out) = b.git(dir, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)\t%(committerdate:relative)", &filter, "refs/heads"]) else {
         return json!({ "count": null, "rows": [], "note": "sin datos" });
     };

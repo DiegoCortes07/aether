@@ -742,23 +742,63 @@ fn modified_count(n: usize) -> String {
     if n == 1 { "1 modificado".to_owned() } else { format!("{n} modificados") }
 }
 
+/// Cached Markdown/wrapped layout for `message_rows` so steady frames do not re-parse Markdown on every draw.
+fn cached_message_rows(message: &last::Shown, width: usize) -> std::rc::Rc<Vec<Line<'static>>> {
+    struct Cached {
+        placeholder: bool,
+        width: usize,
+        hash: u64,
+        body: String,
+        rows: std::rc::Rc<Vec<Line<'static>>>,
+    }
+    thread_local! {
+        static MSG_CACHE: std::cell::RefCell<Vec<Cached>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        message.placeholder.hash(&mut h);
+        width.hash(&mut h);
+        message.body.hash(&mut h);
+        h.finish()
+    };
+    MSG_CACHE.with_borrow_mut(|cache| {
+        if let Some(pos) = cache.iter().position(|c| c.hash == hash && c.width == width && c.placeholder == message.placeholder && c.body == message.body) {
+            let found = std::rc::Rc::clone(&cache[pos].rows);
+            if pos + 1 < cache.len() {
+                let entry = cache.remove(pos);
+                cache.push(entry);
+            }
+            return found;
+        }
+        let rows = if message.placeholder {
+            last::wrap(&message.body, width).into_iter().map(|row| Line::from(muted(row))).collect()
+        } else {
+            let mut rows = chat::markdown(&message.body, width, chat::Paper::flush(theme::CANVAS));
+            if let Some(last) = rows.iter_mut().rev().find(|row| row.spans.iter().any(|span| !span.content.trim().is_empty())) {
+                // Don't spend any of the message's columns on a marker: it may end in code or a table.
+                for span in &mut last.spans {
+                    if span.style.fg == Some(theme::TEXT) {
+                        span.style = span.style.fg(theme::CYAN).add_modifier(Modifier::BOLD);
+                    }
+                }
+            }
+            rows
+        };
+        let rows = std::rc::Rc::new(rows);
+        if cache.len() >= 16 {
+            cache.remove(0);
+        }
+        cache.push(Cached { placeholder: message.placeholder, width, hash, body: message.body.clone(), rows: std::rc::Rc::clone(&rows) });
+        rows
+    })
+}
+
 /// The last message as rows of `width` cells (S5): the Markdown look of AETHER's answers (`chat::markdown`: headings and
 /// bullets by level, gold bold, cyan code chips, code slots) drawn flush on the panel's own canvas, so an agent's words
 /// are read the way AETHER's are. A placeholder (no message yet, text not captured) is one muted sentence.
 fn message_rows(message: &last::Shown, width: usize) -> Vec<Line<'static>> {
-    if message.placeholder {
-        return last::wrap(&message.body, width).into_iter().map(|row| Line::from(muted(row))).collect();
-    }
-    let mut rows = chat::markdown(&message.body, width, chat::Paper::flush(theme::CANVAS));
-    if let Some(last) = rows.iter_mut().rev().find(|row| row.spans.iter().any(|span| !span.content.trim().is_empty())) {
-        // Don't spend any of the message's columns on a marker: it may end in code or a table.
-        for span in &mut last.spans {
-            if span.style.fg == Some(theme::TEXT) {
-                span.style = span.style.fg(theme::CYAN).add_modifier(Modifier::BOLD);
-            }
-        }
-    }
-    rows
+    (*cached_message_rows(message, width)).clone()
 }
 
 /// The summary a window of the grid shows under its title, in `width`×`height` cells (two or three rows in the smallest
@@ -806,7 +846,7 @@ fn summary(model: &Model, pane: Pane, width: usize, height: usize) -> Vec<Line<'
         // The end of the message, alone: its age is on the title row (`message_tails`).
         Pane::Message if model.message.placeholder => message_rows(&model.message, width),
         Pane::Message => {
-            let body = message_rows(&model.message, width);
+            let body = cached_message_rows(&model.message, width);
             body[body.len().saturating_sub(height)..].to_vec()
         }
     }
@@ -842,7 +882,8 @@ fn brief(model: &Model, pane: Pane, width: usize) -> Vec<Span<'static>> {
             let mut spans = vec![muted(model.message.head.clone()), dot()];
             let room = width.saturating_sub(spans.iter().map(Span::width).sum()).max(1);
             // Its last line as one row (drawn wide, so it is the whole line), then its end when it does not fit.
-            let last = message_rows(&model.message, LINE_CELLS).into_iter().rev().map(|row| row.spans).find(|row| row.iter().any(|span| !span.content.trim().is_empty()));
+            let body = cached_message_rows(&model.message, LINE_CELLS);
+            let last = body.iter().rev().find(|row| row.spans.iter().any(|span| !span.content.trim().is_empty())).map(|row| row.spans.clone());
             spans.extend(fit_tail(last.unwrap_or_default(), room));
             spans
         }

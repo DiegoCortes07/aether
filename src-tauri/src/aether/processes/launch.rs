@@ -1,5 +1,5 @@
 //! Bind the user's approval to the actual project, executable and script.
-use super::{command::Recipe, Kind, TOOL};
+use super::{command::Recipe, git::Action, Kind, TOOL};
 use crate::aether::{background, clean, cloud_policy, record_turn, Aether, AetherEvent, Call, ConfirmPart, Op, ToolOutcome};
 use crate::opencode_process::ManagedChild;
 use std::{path::PathBuf, sync::atomic::Ordering};
@@ -25,10 +25,16 @@ impl Plan {
         if !project.join(".git").exists() || !folder.starts_with(&project) {
             return Err("El directorio no pertenece al proyecto autorizado.".into());
         }
-        if let Some(why) = cloud_policy::local_execution_refusal(chat, &project, "ejecutar un proceso del proyecto") {
-            return Err(why);
-        }
-        let folder = if recipe.git.is_some() { project.clone() } else { folder };
+        // Keep the Git-only exception exhaustive: a new Git action needs its own policy decision.
+        let folder = match &recipe.git {
+            Some(Action::Switch(_) | Action::Pull) => project.clone(),
+            None => {
+                if let Some(why) = cloud_policy::local_execution_refusal(chat, &project, "ejecutar un proceso del proyecto") {
+                    return Err(why);
+                }
+                folder
+            }
+        };
         let executable = recipe.resolve(&project)?;
         let fingerprint = recipe.fingerprint(&folder)?;
         let git = recipe.git.as_ref().map(|action| super::git::inspect(chat.runner.as_ref(), &project, action)).transpose()?;

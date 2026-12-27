@@ -119,15 +119,15 @@ fn sessions_are_grouped_under_their_project_with_the_counters_of_the_spec() {
 }
 
 #[test]
-fn classic_tree_keeps_project_and_radar_order_without_riel_sections() {
+fn classic_tree_keeps_project_and_radar_order() {
     let mut rows = rows_of(vec![
         claude("finished", Some(PROJECT), Kind::TurnEnd, 60_000),
         claude("recent", Some(PROJECT), Kind::TurnEnd, 120_000),
         claude("active", Some(PROJECT), Kind::Prompt, 1_000),
     ]);
-    rows[0].done = true;
+    rows.iter_mut().find(|row| row.id == "finished").unwrap().done = true;
     let lines = tree(&rows, &HashSet::new());
-    assert!(lines.iter().all(|line| !matches!(line, TreeLine::Section { .. })));
+    assert_eq!(lines.iter().filter(|line| line.is_header()).count(), 1);
     let sessions: Vec<_> = lines.iter().filter_map(|line| match line {
         TreeLine::Session { row, .. } => Some(row.id.as_str()),
         _ => None,
@@ -139,7 +139,7 @@ fn classic_tree_keeps_project_and_radar_order_without_riel_sections() {
         claude("new-active", Some("newer"), Kind::Prompt, 1_000),
     ]);
     let grouped = tree(&projects, &HashSet::new());
-    let headers: Vec<_> = grouped.iter().filter(|line| line.is_project_header()).map(TreeLine::id).collect();
+    let headers: Vec<_> = grouped.iter().filter(|line| line.is_header()).map(TreeLine::id).collect();
     assert_eq!(headers, [header_id(Some("newer")).as_str(), header_id(Some("older")).as_str()]);
 }
 
@@ -158,7 +158,7 @@ fn classic_project_headers_keep_their_first_order_when_activity_ages_change() {
     order.observe(&ordered, &[]);
 
     let lines = tree_grouped(&ordered, &HashSet::new(), &[], &order);
-    let headers: Vec<_> = lines.iter().filter(|line| line.is_project_header()).map(TreeLine::id).collect();
+    let headers: Vec<_> = lines.iter().filter(|line| line.is_header()).map(TreeLine::id).collect();
     assert_eq!(headers, [header_id(Some("first")).as_str(), header_id(Some("second")).as_str()]);
 }
 

@@ -67,7 +67,8 @@ impl Resume {
     pub(super) fn matches(&self, mut file: &fs::File) -> bool {
         if file.seek(SeekFrom::Start(0)).is_err() { return false; }
         let (mut hash, mut left) = (PrefixHash::new(), self.consumed);
-        let mut buf = vec![0u8; 1024 * 1024];
+        let chunk = (self.consumed as usize).clamp(1, 256 * 1024);
+        let mut buf = vec![0u8; chunk];
         while left > 0 {
             let want = left.min(buf.len() as u64) as usize;
             if file.read_exact(&mut buf[..want]).is_err() { return false; }

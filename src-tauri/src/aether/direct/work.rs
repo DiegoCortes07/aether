@@ -59,16 +59,60 @@ impl Aether {
     pub(super) fn restart_agent(&self, call: &Call) -> ToolOutcome {
         let target = call.text("target");
         let list = self.assistant.terminals().and_then(|t| t.list().ok()).unwrap_or_default();
-        let program = target.strip_prefix("t-").and_then(|id| list.iter().find(|s| s.id == id)).map(|s| s.program.clone()).unwrap_or_default();
-        let profile = Some(call.text("profile")).filter(|p| !p.is_empty() && program == GENTLE_SHELL);
+        let terminal = target.strip_prefix("t-").and_then(|id| {
+            let mut found = list.iter().filter(|s| s.id == id);
+            let one = found.next()?;
+            found.next().is_none().then_some(one)
+        });
+        let program = terminal.map(|s| s.program.clone()).unwrap_or_default();
+        let recovering = {
+            let missions = self.missions.lock().unwrap();
+            let mut interrupted = missions.iter().filter(|m| target.strip_prefix("t-") == Some(m.hosted.as_str())
+                && m.failed.as_deref().is_some_and(|why| why.starts_with(crate::aether::dispatch::watch::INTERRUPTED)));
+            let first = interrupted.next().cloned();
+            if interrupted.next().is_some() {
+                drop(missions);
+                return self.refuse(RESTART, "hay más de una misión interrumpida enlazada a esa terminal; no iniciaré otra sesión");
+            }
+            first
+        };
+        let mut launch = recovering.as_ref().map_or_else(LaunchOptions::default, |m| m.request.launch.clone());
+        if let Some(mission) = &recovering {
+            if mission.merged.is_some() || mission.discarded {
+                return self.refuse(RESTART, "la misión interrumpida ya se cerró; no iniciaré otra sesión en su nombre");
+            }
+            let Some(session) = terminal.filter(|s| !s.alive && s.program == mission.request.program
+                && crate::assistant::norm(&s.cwd) == crate::assistant::norm(&mission.request.plan.path.to_string_lossy())) else {
+                return self.refuse(RESTART, "la misión interrumpida ya no tiene su terminal original; no iniciaré una sesión nueva");
+            };
+            let Some(linked) = session.linked_session_id.as_deref().filter(|id| !id.is_empty()) else {
+                return self.refuse(RESTART, "no hay una sesión enlazada que se pueda reanudar; no iniciaré una sesión nueva");
+            };
+            if crate::terminal::protocol::validate_resume_id(linked.strip_prefix("agy:").unwrap_or(linked)).is_err() {
+                return self.refuse(RESTART, "el identificador enlazado no es válido para reanudar; no iniciaré una sesión nueva");
+            }
+            let can_resume = self.assistant.terminals().and_then(|t| t.programs().ok().map(|ps| (t.resumes(), ps)))
+                .is_some_and(|(host_resumes, ps)| host_resumes && ps.iter().any(|p| p.id == session.program && p.can_resume));
+            if !can_resume { return self.refuse(RESTART, "este programa o host no puede reanudar esa sesión; no iniciaré una sesión nueva"); }
+            let events = self.assistant.events();
+            if !crate::aether::dispatch::watch::interrupted_root_turn(&events, linked, mission.started_ms) {
+                return self.refuse(RESTART, "la interrupción de la misión ya no coincide con su último turno; no la reiniciaré");
+            }
+            if crate::assistant::actions::hosted_with(&list, linked).is_some_and(|s| s.id != session.id) {
+                return self.refuse(RESTART, "esa sesión ya tiene otra terminal activa; no duplicaré su reanudación");
+            }
+        }
+        let requested_profile = Some(call.text("profile")).filter(|p| !p.is_empty() && program == GENTLE_SHELL);
+        if requested_profile.is_some() { launch.profile = requested_profile; }
+        let profile = launch.profile.clone();
         if let Err(why) = self.check_profile(profile.as_deref()) {
             return self.refuse(RESTART, &why);
         }
         let raw = RawProposal {
             title: "Reiniciar un agente".into(), target_session: target, action: ACTION_RESTART.into(), payload: program,
-            explanation: EXPLANATION.into(), launch: LaunchOptions { profile, ..LaunchOptions::default() },
+            explanation: EXPLANATION.into(), launch,
         };
-        self.act_with(raw, None, vec![], true)
+        self.act_full(raw, None, vec![], true, None, &[], terminal.filter(|_| recovering.is_some()))
     }
 
     /// `/forget` (and `d` on the radar, terminal-manager S8): an ended terminal leaves the host's list, with the output it

@@ -109,11 +109,11 @@ export function freeRunningBinaries(release) {
 }
 
 // The environment every step runs in: the temp folder below, the held build-semaphore marker (for anti-deadlock
-// re-entrancy) and, when `sccache` is installed and nothing chose a compiler wrapper already, that shared compiler
-// cache, so a new worktree does not recompile every dependency from scratch.
-export function environment(base, temp, onPathFn, heldSlot) {
+// re-entrancy). On Windows, keep compiler caching opt-in: a persistent sccache server
+// can outlive this runner's temporary directory. Explicit compiler wrappers are kept.
+export function environment(base, temp, onPathFn, heldSlot, platform = process.platform) {
   const env = { ...base, TEMP: temp, TMP: temp, TMPDIR: temp };
-  if (!env.RUSTC_WRAPPER && onPathFn('sccache')) env.RUSTC_WRAPPER = 'sccache';
+  if (platform !== 'win32' && !env.RUSTC_WRAPPER && onPathFn('sccache')) env.RUSTC_WRAPPER = 'sccache';
   if (heldSlot) env[SEMAPHORE_HELD_ENV] = heldSlot;
   return env;
 }

@@ -28,6 +28,8 @@ El **motor** responde al chat; el **modelo** es la variante que usa ese motor. N
 
 La ruta nativa de Codex solo acepta llamadas tipadas al puente MCP de AETHER. En Codex Code Mode, reconoce el encuadre `exec` únicamente cuando sus eventos `started` y `completed` coinciden; el encuadre no autoriza comandos. Las llamadas genéricas, comandos y herramientas de otros servidores siguen bloqueados.
 
+Si Codex (`openai`) intenta una herramienta no admitida **antes de llamar a una herramienta de Aether**, el chat descarta ese intento y reintenta una vez con el mismo modelo, el historial local y un puente nuevo. No ejecuta la solicitud rechazada ni omite confirmaciones. Si ya hubo una llamada, no repite el turno. Si vuelve a fallar, puedes cambiar de modelo con `/model` o de motor con `/provider`. Este mecanismo no cambia la API directa (`openai-api`).
+
 Para las últimas cinco filas necesitas además un [modelo y un destino compatibles](aether-openrouter.md). `/key` pide el valor en un campo oculto: no escribas el secreto detrás del alias. Una clave guardada en el almacén del sistema tiene prioridad sobre la variable de entorno. `/key opencode-go` sirve para la consulta de cuota, no para iniciar OpenCode.
 
 ## Qué pasa si un motor no responde

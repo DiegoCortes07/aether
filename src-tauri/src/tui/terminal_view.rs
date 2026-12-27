@@ -25,7 +25,19 @@ const LIMIT: usize = 64 * 1024;
 pub(super) const DETACHED: &str = "Terminal separada; sigue alojada en el host.";
 #[derive(Debug, PartialEq, Eq)]
 enum Command { Input(Vec<u8>), Resize(u16, u16) }
-enum Update { Event(TermEvent), Status(String) }
+enum Update { Event(TermEvent), Status(String), Notice(&'static str) }
+
+const RECONNECTING: &str = "Reconectando con la terminal… La entrada no se reenviará.";
+const RECONNECTED: &str = "Terminal reconectada. Revisa la última entrada.";
+
+/// A live listing can prove a session is gone. Failure to reach the host cannot.
+fn watched_session(client: &TerminalClient, id: &str) -> Result<Option<crate::terminal::protocol::SessionInfo>, crate::terminal::protocol::TermError> {
+    match client.list() {
+        Ok(list) => list.into_iter().find(|s| s.id == id).map(Some).ok_or_else(crate::terminal::protocol::TermError::not_found),
+        Err(e) if e.link_interrupted() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 
 /// Ctrl+], the views' way out, as a letter key or as the control character itself (never a release). No typing uses
 /// it, so it detaches from AETHER's input too while a terminal is attached.
@@ -201,21 +213,43 @@ fn worker(client: TerminalClient, id: String, size: (u16, u16), commands: Receiv
         client.resize(&id, size.0, size.1)?;
         client.attach(&id)?;
         let mut check = Instant::now();
+        let mut reconnecting = false;
+        let mut latest = size;
         while !stop.load(Ordering::SeqCst) && !overflow.load(Ordering::SeqCst) {
-            match commands.recv_timeout(Duration::from_millis(50)) {
-                Ok(Command::Input(bytes)) if session.alive => client.write_bytes(&id, &bytes)?,
-                Ok(Command::Input(_)) => {},
-                Ok(Command::Resize(cols, rows)) => client.resize(&id, cols, rows)?,
+            let sent = match commands.recv_timeout(Duration::from_millis(50)) {
+                Ok(Command::Input(bytes)) if session.alive && !reconnecting => client.write_bytes(&id, &bytes),
+                Ok(Command::Input(_)) => Ok(()),
+                Ok(Command::Resize(cols, rows)) => {
+                    latest = (cols, rows);
+                    if reconnecting { Ok(()) } else { client.resize(&id, cols, rows) }
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {},
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+            };
+            if let Err(error) = sent {
+                if !error.link_interrupted() { return Err(error); }
+                send(&updates, Update::Notice(RECONNECTING), &overflow);
+                reconnecting = true;
             }
             if check.elapsed() >= Duration::from_secs(1) {
-                let list = client.list()?;
-                let current = list.iter().find(|s| s.id == id)
-                    .ok_or_else(crate::terminal::protocol::TermError::not_found)?;
+                let Some(current) = watched_session(&client, &id)? else {
+                    if !reconnecting { send(&updates, Update::Notice(RECONNECTING), &overflow); }
+                    reconnecting = true;
+                    check = Instant::now();
+                    continue;
+                };
                 if !current.alive {
                     send(&updates, Update::Status(format!("Terminal finalizada ({:?}).", current.exit_code)), &overflow);
                     break;
+                }
+                if reconnecting {
+                    if let Err(error) = client.resize(&id, latest.0, latest.1) {
+                        if !error.link_interrupted() { return Err(error); }
+                        check = Instant::now();
+                        continue;
+                    }
+                    send(&updates, Update::Notice(RECONNECTED), &overflow);
+                    reconnecting = false;
                 }
                 check = Instant::now();
             }
@@ -299,6 +333,7 @@ pub(super) fn run_raw(id: &str) -> io::Result<String> {
                     }
                     Ok(Update::Event(TermEvent::Exit { code, .. })) => return Ok(format!("Terminal finalizada ({code:?}).")),
                     Ok(Update::Status(status)) => return Ok(status),
+                    Ok(Update::Notice(text)) => write!(out, "\r\n[Aether: {text}]\r\n")?,
                     Ok(_) => {},
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => return Ok("Terminal desconectada.".into()),

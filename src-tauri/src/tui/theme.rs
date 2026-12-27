@@ -328,6 +328,11 @@ fn active() -> usize {
     return ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Fast check for the default Obsidian theme without constructing `theme_names()`.
+pub(in crate::tui) fn is_default() -> bool {
+    active() == 0
+}
+
 fn activate(index: usize) {
     #[cfg(test)]
     ACTIVE.with(|active| active.set(index));
@@ -563,11 +568,12 @@ fn remap_in(index: usize, colour: Color, exact_only: bool) -> Color {
 struct Kept {
     area: ratatui::layout::Rect,
     cells: Vec<(Option<Color>, Option<Color>)>,
+    active: bool,
 }
 
 impl Kept {
     fn at(&mut self, x: u16, y: u16) -> Option<&mut (Option<Color>, Option<Color>)> {
-        if !self.area.contains(ratatui::layout::Position::new(x, y)) { return None; }
+        if !self.active || !self.area.contains(ratatui::layout::Position::new(x, y)) { return None; }
         let index = usize::from(y - self.area.y) * usize::from(self.area.width) + usize::from(x - self.area.x);
         self.cells.get_mut(index)
     }
@@ -575,13 +581,14 @@ impl Kept {
 
 thread_local! {
     static KEPT: std::cell::RefCell<Kept> = std::cell::RefCell::default();
+    static READABLE_CACHE: std::cell::RefCell<std::collections::HashMap<(usize, Color, Color), (Color, Color)>> = std::cell::RefCell::default();
 }
 
-/// A new frame of `area`: nothing of it is final yet.
+/// A new frame of `area`: nothing of it is final yet. Retains `cells` capacity across frames.
 pub(super) fn begin_frame(area: ratatui::layout::Rect) {
     KEPT.with_borrow_mut(|kept| {
         kept.area = area;
-        kept.cells.clear();
+        kept.active = false;
     });
 }
 
@@ -589,8 +596,15 @@ pub(super) fn begin_frame(area: ratatui::layout::Rect) {
 /// when the frame is done.
 pub(super) fn keep(x: u16, y: u16, ink: Option<Color>, ground: Option<Color>) {
     KEPT.with_borrow_mut(|kept| {
-        // A frame with no scene costs nothing.
-        if kept.cells.is_empty() { kept.cells.resize(kept.area.area() as usize, (None, None)); }
+        // A frame with no scene costs nothing; reuse prior capacity when a scene writes.
+        if !kept.active {
+            let len = kept.area.area() as usize;
+            if kept.cells.len() != len {
+                kept.cells.resize(len, (None, None));
+            }
+            kept.cells.fill((None, None));
+            kept.active = true;
+        }
         if let Some(cell) = kept.at(x, y) { *cell = (ink.or(cell.0), ground.or(cell.1)); }
     });
 }
@@ -636,65 +650,98 @@ fn carries_text(symbol: &str) -> bool {
 /// only the table's own colours change. The default palette leaves the frame as it is.
 pub(super) fn repaint(buf: &mut ratatui::buffer::Buffer, raw: ratatui::layout::Rect) {
     let index = active();
-    let kept = KEPT.with_borrow_mut(std::mem::take);
-    // Only a scene of this very frame counts.
-    let kept = Some(kept).filter(|kept| kept.area == buf.area && kept.cells.len() == buf.content.len());
     if index == 0 {
+        KEPT.with_borrow_mut(|kept| kept.active = false);
         return;
     }
     let area = buf.area;
-    let width = usize::from(area.width.max(1));
-    let has_raw = !raw.is_empty();
+    let width = usize::from(area.width);
+    if width == 0 || buf.content.is_empty() {
+        KEPT.with_borrow_mut(|kept| kept.active = false);
+        return;
+    }
+    let raw_clip = raw.intersection(area);
+    let has_raw = !raw_clip.is_empty();
+    let (raw_y0, raw_y1, raw_x0, raw_x1) = if has_raw {
+        (
+            usize::from(raw_clip.y - area.y),
+            usize::from(raw_clip.bottom() - area.y),
+            usize::from(raw_clip.x - area.x),
+            usize::from(raw_clip.right() - area.x),
+        )
+    } else {
+        (0, 0, 0, 0)
+    };
     // Consecutive cells almost always repeat fg/bg; remember the last lookup per `(color, exact_only)`.
     let mut last_fg = (Color::Reset, false, Color::Reset);
     let mut last_bg = (Color::Reset, false, Color::Reset);
     let tones = &PALETTES[index].tones;
     let mut last_pair = None;
-    DERIVED_CACHE.with_borrow_mut(|cache| {
-        for (i, cell) in buf.content.iter_mut().enumerate() {
-            let exact_only = has_raw && {
-                let at = ratatui::layout::Position::new(area.x + (i % width) as u16, area.y + (i / width) as u16);
-                raw.contains(at)
-            };
-            let (ink, ground) = kept.as_ref().map_or((None, None), |kept| kept.cells[i]);
-            // Clear and unstyled spans inherit the emulator's colours, often white on black. Resolve
-            // each missing half independently; never impose our light defaults on an attached program.
-            let light = tones.light && !exact_only;
-            if light {
-                if cell.bg == Color::Reset { cell.bg = CANVAS; }
-                cell.fg = match cell.fg {
-                    Color::Reset => TEXT,
-                    Color::Cyan => CYAN,
-                    other => other,
-                };
-            }
-            if cell.fg != Color::Reset && ink != Some(cell.fg) {
-                if cell.fg == last_fg.0 && exact_only == last_fg.1 {
-                    cell.fg = last_fg.2;
-                } else {
-                    let mapped = remap_with(cache, index, cell.fg, exact_only);
-                    last_fg = (cell.fg, exact_only, mapped);
-                    cell.fg = mapped;
+    KEPT.with_borrow_mut(|kept| {
+        let kept_cells = (kept.active && kept.area == area && kept.cells.len() == buf.content.len()).then_some(kept.cells.as_slice());
+        DERIVED_CACHE.with_borrow_mut(|cache| {
+            READABLE_CACHE.with_borrow_mut(|readable| {
+                for (row_idx, row) in buf.content.chunks_exact_mut(width).enumerate() {
+                    let in_raw_row = has_raw && row_idx >= raw_y0 && row_idx < raw_y1;
+                    let kept_row = kept_cells.map(|cells| &cells[row_idx * width..(row_idx + 1) * width]);
+                    for (col_idx, cell) in row.iter_mut().enumerate() {
+                        let exact_only = in_raw_row && col_idx >= raw_x0 && col_idx < raw_x1;
+                        let (ink, ground) = kept_row.map_or((None, None), |kr| kr[col_idx]);
+                        // Clear and unstyled spans inherit the emulator's colours, often white on black. Resolve
+                        // each missing half independently; never impose our light defaults on an attached program.
+                        let light = tones.light && !exact_only;
+                        if light {
+                            if cell.bg == Color::Reset { cell.bg = CANVAS; }
+                            cell.fg = match cell.fg {
+                                Color::Reset => TEXT,
+                                Color::Cyan => CYAN,
+                                other => other,
+                            };
+                        }
+                        if cell.fg != Color::Reset && ink != Some(cell.fg) {
+                            if cell.fg == last_fg.0 && exact_only == last_fg.1 {
+                                cell.fg = last_fg.2;
+                            } else {
+                                let mapped = remap_with(cache, index, cell.fg, exact_only);
+                                last_fg = (cell.fg, exact_only, mapped);
+                                cell.fg = mapped;
+                            }
+                        }
+                        if cell.bg != Color::Reset && ground != Some(cell.bg) {
+                            if cell.bg == last_bg.0 && exact_only == last_bg.1 {
+                                cell.bg = last_bg.2;
+                            } else {
+                                let mapped = remap_with(cache, index, cell.bg, exact_only);
+                                last_bg = (cell.bg, exact_only, mapped);
+                                cell.bg = mapped;
+                            }
+                        }
+                        if light && carries_text(cell.symbol()) {
+                            let pair = (cell.fg, cell.bg);
+                            let resolved = match last_pair {
+                                Some((previous, resolved)) if previous == pair => resolved,
+                                _ => {
+                                    let key = (index, pair.0, pair.1);
+                                    if let Some(&cached) = readable.get(&key) {
+                                        cached
+                                    } else {
+                                        if readable.len() >= 2048 {
+                                            readable.clear();
+                                        }
+                                        let computed = readable_pair(pair.0, pair.1, tones);
+                                        readable.insert(key, computed);
+                                        computed
+                                    }
+                                }
+                            };
+                            last_pair = Some((pair, resolved));
+                            (cell.fg, cell.bg) = resolved;
+                        }
+                    }
                 }
-            }
-            if cell.bg != Color::Reset && ground != Some(cell.bg) {
-                if cell.bg == last_bg.0 && exact_only == last_bg.1 {
-                    cell.bg = last_bg.2;
-                } else {
-                    let mapped = remap_with(cache, index, cell.bg, exact_only);
-                    last_bg = (cell.bg, exact_only, mapped);
-                    cell.bg = mapped;
-                }
-            }
-            if light && carries_text(cell.symbol()) {
-                let pair = (cell.fg, cell.bg);
-                let resolved = match last_pair {
-                    Some((previous, resolved)) if previous == pair => resolved,
-                    _ => readable_pair(cell.fg, cell.bg, tones),
-                };
-                last_pair = Some((pair, resolved));
-                (cell.fg, cell.bg) = resolved;
-            }
-        }
+            });
+        });
+        // Only a scene of this very frame counts.
+        kept.active = false;
     });
 }

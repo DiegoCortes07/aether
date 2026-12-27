@@ -228,18 +228,40 @@ impl AgentEvent {
 
     /// A completion declaration comes only from captured root assistant text, never from activity or tool output.
     pub fn declares_task_done(&self) -> bool {
+        self.has_final_report(done_marker)
+    }
+
+    /// A display-only completion never grants verification or integration readiness.
+    pub(crate) fn declares_roster_work_done(&self) -> bool {
+        let report = self.has_final_report(|last| {
+            if done_marker(last) { return true; }
+            if let Some(reason) = last.strip_prefix("RAMA LISTA PARA INTEGRAR: no").and_then(report_reason) {
+                return pending_verification_only(reason);
+            }
+            last.strip_prefix("SIN CAMBIOS").and_then(report_reason).is_some_and(|reason| {
+                let lower = reason.to_lowercase();
+                !["bloque", "interrump", "abort", "falló", "fallaron", "error", "no pude", "sin acceso",
+                    "sin permiso", "pendiente", "no se pudo"].iter().any(|word| lower.contains(word))
+            })
+        });
+        if !report { return false; }
+        let text = self.text.as_deref().unwrap_or_default().trim_end_matches(['\r', '\n']);
+        // A closing marker isn't an answer to the question on the line immediately preceding it.
+        !asks_user(text) && !text.rsplit_once('\n').is_some_and(|(body, _)| asks_user(body))
+    }
+
+    /// Check the same root, truncation and quotation constraints for both contracts.
+    fn has_final_report(&self, accepts: impl FnOnce(&str) -> bool) -> bool {
         if self.kind != Kind::Message || self.asks || self.tool.is_some()
             || self.actor.is_some() || self.actor_id.is_some() || self.parent_session_id.is_some()
         {
             return false;
         }
         let Some(text) = self.text.as_deref() else { return false };
+        let mut lines = text.lines();
+        if !lines.next_back().is_some_and(accepts) { return false; }
         // Codex silently clips at 4,000 characters. At the boundary we cannot prove the marker was last.
         if self.agent == Agent::Codex && text.chars().take(4_000).count() == 4_000 { return false; }
-        let mut lines = text.lines();
-        if !matches!(lines.next_back(), Some("AETHER:TASK_DONE" | "RAMA LISTA PARA INTEGRAR: sí")) {
-            return false;
-        }
         // An example in an unclosed Markdown fence is not an instruction from the assistant.
         let mut fence = None;
         for line in lines {
@@ -297,6 +319,37 @@ impl AgentEvent {
     }
 }
 
+fn done_marker(last: &str) -> bool {
+    matches!(last, "AETHER:TASK_DONE" | "RAMA LISTA PARA INTEGRAR: sí")
+}
+
+fn report_reason(rest: &str) -> Option<&str> {
+    let reason = rest.trim_start_matches([' ', ':', ',', ';', '—', '–', '-']);
+    (reason.len() < rest.len() && !reason.trim().is_empty()).then_some(reason)
+}
+
+/// A `no` report only closes the agent's work when it names verification as the sole pending item.
+fn pending_verification_only(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    // Treat unknown work as still pending, rather than accepting a mixed report just
+    // because it also mentions external tests.
+    let (mut pending, mut verification) = (false, false);
+    for word in lower.split(|c: char| !c.is_alphanumeric()) {
+        match word {
+            "pendiente" | "pendientes" | "falta" | "faltan" => pending = true,
+            "validar" | "validación" | "verificar" | "verificación" | "comprobar" | "comprobaciones"
+            | "pruebas" | "tests" | "compilar" | "compilación" | "build" | "builds" => verification = true,
+            "" | "la" | "el" | "las" | "los" | "y" | "en" | "de" | "del" | "a" | "por" | "una" | "un"
+            | "queda" | "quedan" | "solo" | "ejecutar" | "correr" | "suite" | "binarios" | "release"
+            | "completa" | "completas" | "completo" | "completos" | "externa" | "externas" | "externo"
+            | "externos" | "externamente" | "remota" | "remotas" | "remoto" | "remotos" | "otra" | "otro"
+            | "máquina" | "equipo" | "pc" | "servidor" => {}
+            _ => return false,
+        }
+    }
+    pending && verification
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +370,42 @@ mod tests {
                 assert!(!event.declares_task_done(), "{agent:?}: {text:?}");
             }
         }
+    }
+
+    #[test]
+    fn roster_work_done_requires_a_trusted_closing_report_and_never_changes_task_done_semantics() {
+        let mut event = AgentEvent::new(Agent::Claude, "root", 1, Kind::Message);
+        for (text, work_done, task_done) in [
+            ("RAMA LISTA PARA INTEGRAR: no — falta validación externa", true, false),
+            ("RAMA LISTA PARA INTEGRAR: no — validación remota pendiente", true, false),
+            ("RAMA LISTA PARA INTEGRAR: no — faltan pruebas y compilación en otra máquina", true, false),
+            ("RAMA LISTA PARA INTEGRAR: no — falta validar en otra máquina", true, false),
+            ("RAMA LISTA PARA INTEGRAR: no — pendiente la verificación completa", true, false),
+            ("RAMA LISTA PARA INTEGRAR: no — falta integración", false, false),
+            ("RAMA LISTA PARA INTEGRAR: no — falló la validación externa", false, false),
+            ("RAMA LISTA PARA INTEGRAR: no — falta validación externa y trabajo pendiente", false, false),
+            ("RAMA LISTA PARA INTEGRAR: no — falta validación externa y terminar la implementación", false, false),
+            ("RAMA LISTA PARA INTEGRAR: no — ¿falta validación externa?", false, false),
+            ("RAMA LISTA PARA INTEGRAR: no", false, false),
+            ("SIN CAMBIOS — no hubo archivos que modificar", true, false),
+            ("SIN CAMBIOS", false, false),
+            ("SIN CAMBIOS — bloqueado por falta de acceso", false, false),
+            ("Informe\nSIN CAMBIOS — sin modificaciones necesarias", true, false),
+            ("AETHER:TASK_DONE", true, true),
+            ("RAMA LISTA PARA INTEGRAR: sí", true, true),
+            ("RAMA LISTA PARA INTEGRAR: no — falta validación externa\nSigo trabajando", false, false),
+            ("~~~text\nRAMA LISTA PARA INTEGRAR: no — falta validación externa", false, false),
+        ] {
+            event.text = Some(text.into());
+            assert_eq!(event.declares_roster_work_done(), work_done, "{text:?}");
+            assert_eq!(event.declares_task_done(), task_done, "{text:?}");
+        }
+        event.text = Some("RAMA LISTA PARA INTEGRAR: no — falta validación externa".into());
+        event.asks = true;
+        assert!(!event.declares_roster_work_done(), "a question is not a completed report");
+        event.asks = false;
+        event.text = Some("¿Debo validar externamente?\nRAMA LISTA PARA INTEGRAR: no — falta validación externa".into());
+        assert!(!event.declares_roster_work_done(), "a question in the report is not a completed report");
     }
 
     #[test]

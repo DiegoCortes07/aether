@@ -18,8 +18,6 @@ const RINGS: [(f64, f64, f64); 2] = [(1.38, 1.62, 0.95), (1.69, 1.9, 0.6)];
 const LIGHT: [f64; 3] = [-0.560_224, -0.500_2, 0.660_264];
 /// Steps of a radian the surface turns in.
 const TURN: f64 = 14.0;
-/// Target spacing on the braille grid.
-const DOT_SPACING: f64 = 2.3;
 
 /// One pixel: where it is from the centre, its colour and how much of it is covered.
 type Pixel = (i32, i32, Color, f64);
@@ -107,53 +105,31 @@ pub(in crate::tui) fn angle(turn: f64) -> f64 {
     (turn - 0.25) * TAU
 }
 
-/// The circle the moons go round on: its centre and its radius, in pixels.
+/// The invisible circle used to place and hit-test moons, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::tui) struct Orbit {
     pub(in crate::tui) cx: f64,
     pub(in crate::tui) cy: f64,
     radius: f64,
-    dots: i32,
 }
 
 impl Orbit {
     pub(in crate::tui) fn centered(width: u16, radius: f64) -> Self {
+        const STEP_PIXELS: f64 = 1.15;
         let (cx, cy) = (f64::from(width) / 2.0, radius + 1.5);
         // Keep both edges on the sheet even when the large orbit just fits (40 columns).
         let radius = radius.min(cx - 0.5);
-        // Sample equal octants halfway through each step so each axis falls between two dots.
-        // Cross the outer grid line one step from the axis:
-        // only that first pair reaches the rim, not a flat run or a lone protruding dot.
-        let octant = (2.0 * radius * FRAC_PI_4 / DOT_SPACING).round().max(1.0) as i32;
-        let dots = 8 * octant;
-        let radius = radius / (TAU / f64::from(dots)).cos();
-        Self { cx, cy, radius, dots }
-    }
-
-    /// The braille position at `angle` radians: 0 at the right, growing downwards.
-    fn point(self, angle: f64) -> (i32, i32) {
-        let (sin, cos) = angle.sin_cos();
-        let dot = |centre: f64, direction: f64| ((centre + direction * self.radius) * 2.0).floor() as i32;
-        (dot(self.cx, cos), dot(self.cy, sin))
+        // Keep the old track's radius correction so moons near cell boundaries don't move.
+        let steps_per_octant = (radius * FRAC_PI_4 / STEP_PIXELS).round().max(1.0);
+        let radius = radius / (FRAC_PI_4 / steps_per_octant).cos();
+        Self { cx, cy, radius }
     }
 
     /// The cell a moon at `angle` is in, from the sheet's corner. What draws it and what a click is tested against.
     pub(in crate::tui) fn cell(self, angle: f64) -> (i32, i32) {
-        let (x, y) = self.point(angle);
-        (x.div_euclid(2), y.div_euclid(4))
-    }
-
-    fn dot(self, sheet: &mut Sheet, index: i32, colour: Color) {
-        let turn = (f64::from(index.rem_euclid(self.dots)) + 0.5) / f64::from(self.dots);
-        let (x, y) = self.point(angle(turn));
-        sheet.dot(x, y, colour);
-    }
-
-    /// The dotted line of the whole circle, the first `share` of it (from the top round to the right) in `lit`.
-    pub(in crate::tui) fn draw(self, sheet: &mut Sheet, colour: Color, share: f64, lit: Color) {
-        for dot in 0..self.dots {
-            let at = f64::from(dot) / f64::from(self.dots);
-            self.dot(sheet, dot, if at < share { lit } else { colour });
-        }
+        let (sin, cos) = angle.sin_cos();
+        let x = self.cx + cos * self.radius;
+        let y = self.cy + sin * self.radius;
+        (x.floor() as i32, (y / 2.0).floor() as i32)
     }
 }

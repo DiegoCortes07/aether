@@ -134,18 +134,37 @@ fn remove_unverified_file_effects(value: &mut Value) {
 /// `missions`: what AETHER recorded when it launched each mission (`Memory::mission_briefs`), so a session typed only
 /// «Lee primero el handoff: …» is shown with what it was asked and why instead of the pointer.
 pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selected: Option<&str>, user: &str, now: u64, missions: &[crate::persistence::MissionBrief]) -> String {
+    evidence_with_rows(events, None, snapshot, selected, user, now, missions)
+}
+
+/// Same as `evidence`, reusing a precomputed `assistant::session_rows` projection when the caller already built one.
+pub(super) fn evidence_with_rows(
+    events: &[AgentEvent],
+    precomputed_rows: Option<&[crate::assistant::SessionRow]>,
+    snapshot: &snapshot::Data,
+    selected: Option<&str>,
+    user: &str,
+    now: u64,
+    missions: &[crate::persistence::MissionBrief],
+) -> String {
     let selected = selected.filter(|s| !s.is_empty() && s.len() <= 160 && !s.chars().any(char::is_control));
     let words: HashSet<String> = user.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '.').filter(|s| !s.is_empty()).map(str::to_owned).collect();
-    let projects: HashSet<String> = events.iter().filter_map(|e| e.project.as_deref()).filter(|p| words.contains(&crate::assistant::base_name(p).to_lowercase())).map(|p| p.to_lowercase()).collect();
+    let mut seen_projects: HashSet<&str> = HashSet::new();
+    let projects: HashSet<String> = events.iter()
+        .filter_map(|e| e.project.as_deref())
+        .filter(|p| seen_projects.insert(*p))
+        .filter(|p| words.contains(&crate::assistant::base_name(p).to_lowercase()))
+        .map(|p| p.to_lowercase())
+        .collect();
     let project = (selected.is_none() && projects.len() == 1).then(|| projects.iter().next().unwrap());
     let mut family: HashSet<String> = selected.into_iter().map(str::to_owned).collect();
     if let Some(project) = project {
         family.extend(events.iter().filter(|e| e.project.as_ref().is_some_and(|p| p.to_lowercase() == *project)).take(32).map(|e| e.session_id.clone()));
     }
     let scoped = selected.is_some() || project.is_some();
-    let links: Vec<(&str, &str)> = events.iter().filter_map(|e| e.parent_session_id.as_deref().map(|p| (e.session_id.as_str(), p)))
-        .chain(snapshot.links.iter().map(|(c, p)| (c.as_str(), p.as_str()))).collect();
     if scoped {
+        let links: Vec<(&str, &str)> = events.iter().filter_map(|e| e.parent_session_id.as_deref().map(|p| (e.session_id.as_str(), p)))
+            .chain(snapshot.links.iter().map(|(c, p)| (c.as_str(), p.as_str()))).collect();
         for _ in 0..32 {
             let before = family.len();
             for (child, parent) in &links {
@@ -177,10 +196,18 @@ pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selecte
         Some(SessionSource::One(s)) => Some(s),
         _ => None,
     };
-    // The tree indexes by session id alone; suppress ambiguous identities rather than merging sources.
-    let scoped_events: Vec<AgentEvent> = events.iter().filter(|e| relevant(&e.session_id) && unique_source(&e.session_id).is_some()).cloned().collect();
+    // The tree indexes by session id alone; suppress ambiguous identities without cloning up to 5,000 AgentEvents.
+    let owned_rows;
+    let rows = match precomputed_rows {
+        Some(rows) => rows,
+        None => {
+            owned_rows = crate::assistant::session_rows(events);
+            &owned_rows
+        }
+    };
+    let keep = |id: &str| relevant(id) && unique_source(id).is_some();
     let no_store = |_: &str| Vec::new();
-    let mut tree = agents::tree(&scoped_events, &no_store, now, &agents::Query { session: selected, limit: 4, budget: 7_000, missions });
+    let mut tree = agents::tree_with_rows_filtered(events, rows, &keep, &no_store, now, &agents::Query { session: selected, limit: 4, budget: 7_000, missions }, &[]);
     remove_unverified_file_effects(&mut tree);
     let mut ids = Vec::<(&str, Option<Source>, Option<&str>)>::new();
     for e in events.iter().rev().filter(|e| relevant(&e.session_id)) {
@@ -206,7 +233,9 @@ pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selecte
             actor.is_some_and(|id| e.actor_id.is_none() && matches!(e.kind, Kind::SubagentStart | Kind::SubagentEnd)
                 && e.call_id.as_deref().is_some_and(|call| crate::model::normalize_agent_id(call) == crate::model::normalize_agent_id(id)))
         }).collect();
-        own.sort_by_key(|e| e.ts);
+        if own.windows(2).any(|w| w[0].ts > w[1].ts) {
+            own.sort_by_key(|e| e.ts);
+        }
         let prompt = own.iter().rev().find(|e| e.kind == Kind::Prompt);
         let typed = prompt.and_then(|e| e.text.as_deref().or(e.detail.as_deref()));
         // A pointer to a handoff is not what the agent was asked: the mission's objective is what AETHER recorded.

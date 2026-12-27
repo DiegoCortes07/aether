@@ -609,6 +609,17 @@ fn valid_tool_name(name: &str) -> bool {
         && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
 }
 
+/// `call_mcp_tool` can only name Aether. A missing server name is the same denied target shape as a
+/// foreign name; malformed tool payloads and built-ins remain separate fail-closed errors.
+fn is_aether_mcp_server(server: Option<&str>) -> bool { server == Some("aether") }
+
+fn is_foreign_mcp_call(tc: &Value) -> bool {
+    let name = tc["name"].as_str().or_else(|| tc["toolName"].as_str()).unwrap_or("");
+    if name != "call_mcp_tool" { return false; }
+    let args = if tc.get("args").is_some_and(|v| !v.is_null()) { &tc["args"] } else { &tc["rawInput"] };
+    args.as_object().is_some_and(|obj| !is_aether_mcp_server(obj.get("ServerName").and_then(Value::as_str)))
+}
+
 /// Validates an ACP `toolCall` (from `session/request_permission` or `session/update`).
 /// Returns `Ok(tool_name)` ONLY for an `aether` MCP tool call with a valid tool name and JSON object arguments.
 /// Rejects every built-in tool, every other MCP server, trick names, and non-object arguments.
@@ -622,8 +633,8 @@ pub(crate) fn validate_allowed_tool_call(tc: &Value) -> Result<String, Assistant
         let Some(obj) = args.as_object() else {
             return Err(AssistantError::tool_use("AGY envió argumentos inválidos para call_mcp_tool", name, "mcp"));
         };
-        let server = obj.get("ServerName").and_then(Value::as_str).unwrap_or("");
-        if server != "aether" {
+        let server = obj.get("ServerName").and_then(Value::as_str);
+        if !is_aether_mcp_server(server) {
             return Err(AssistantError::tool_use("AGY intentó llamar a un servidor MCP fuera de aether", name, "mcp"));
         }
         let tool = obj.get("ToolName").and_then(Value::as_str).unwrap_or("");
@@ -778,6 +789,9 @@ struct AcpSession {
     close_acked: bool,
     /// Allowed permission requests that carried no `toolCallId`, counted against the same budget.
     anonymous_permissions: usize,
+    /// Denied foreign calls are inert even if ACP reports their frames out of order.
+    rejected_calls: HashSet<String>,
+    rejected_anonymous: usize,
 }
 
 impl AcpSession {
@@ -800,7 +814,10 @@ impl AcpSession {
             Failure::Unsupported => AssistantError::new("unsupported", "AGY necesita compatibilidad con objetos de trabajo de Windows"),
             _ => AssistantError::new("provider", "No se pudo iniciar AGY en modo nativo"),
         })?;
-        Ok(Self { child, next_id: 1, anonymous_permissions: 0, loading_history: false, replayed_answer: false, close_acked: false })
+        Ok(Self {
+            child, next_id: 1, anonymous_permissions: 0, rejected_calls: HashSet::new(),
+            rejected_anonymous: 0, loading_history: false, replayed_answer: false, close_acked: false,
+        })
     }
 
     fn send(&mut self, method: &str, params: Value) -> Result<u64, AssistantError> {
@@ -824,6 +841,45 @@ impl AcpSession {
         if let Some(sid) = session_id {
             let _ = self.send_raw(&json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}));
         }
+    }
+
+    fn reset_turn(&mut self) {
+        self.anonymous_permissions = 0;
+        self.rejected_calls.clear();
+        self.rejected_anonymous = 0;
+    }
+
+    fn rejected_count(&self) -> usize { self.rejected_calls.len().max(self.rejected_anonymous) }
+
+    // AGY can announce a call with an ID but ask for permission without one. Never pair a
+    // denied permission with an allowed call (or vice versa) when counting those frames.
+    fn calls_used(&self, seen_calls: &HashSet<String>) -> usize {
+        seen_calls.len().max(self.anonymous_permissions).saturating_add(self.rejected_count())
+    }
+
+    fn reject_call_id(&mut self, call_id: Option<&str>, seen_calls: &HashSet<String>, max_calls: usize, session_id: Option<&str>) -> Result<(), AssistantError> {
+        if let Some(id) = call_id {
+            if seen_calls.contains(id) {
+                self.cancel(session_id);
+                return Err(AssistantError::tool_use("AGY reutilizó el identificador de una llamada de herramienta", "call_mcp_tool", "call"));
+            }
+            if !self.rejected_calls.insert(id.to_owned()) { return Ok(()); }
+        } else {
+            self.rejected_anonymous += 1;
+        }
+        if self.calls_used(seen_calls) > max_calls {
+            self.cancel(session_id);
+            return Err(AssistantError::new("max_turns", "AGY superó el límite de llamadas de herramientas del turno"));
+        }
+        Ok(())
+    }
+
+    fn deny_permission(&mut self, request_id: &Value, options: &[Value]) -> Result<(), AssistantError> {
+        let outcome = options.iter().find(|option| option["kind"] == "reject_once")
+            .and_then(|option| option["optionId"].as_str())
+            .map(|opt| json!({"outcome": "selected", "optionId": opt}))
+            .unwrap_or_else(|| json!({"outcome": "cancelled"}));
+        self.send_raw(&json!({"jsonrpc": "2.0", "id": request_id, "result": {"outcome": outcome}}))
     }
 
     fn wait_response(
@@ -870,17 +926,23 @@ impl AcpSession {
                         self.cancel(session_id);
                         return Err(AssistantError::new("cancelled", "Cancelado"));
                     }
-                    match validate_allowed_tool_call(&v["params"]["toolCall"]) {
+                    let tool_call = &v["params"]["toolCall"];
+                    let call_id = tool_call["toolCallId"].as_str().filter(|id| !id.is_empty());
+                    if call_id.is_some_and(|id| self.rejected_calls.contains(id)) {
+                        self.deny_permission(req_id, options)?;
+                        continue;
+                    }
+                    match validate_allowed_tool_call(tool_call) {
                         Ok(tool_name) => {
                             // An approved call is known by its id, so its later `tool_call_update` frames are accepted.
                             // A permission without an id (the shape AGY 1.5.25 sends) is counted on its own, so the budget
                             // holds even if no `tool_call` frame follows.
-                            let counted_before = seen_calls.len().max(self.anonymous_permissions);
-                            let call_id = v["params"]["toolCall"]["toolCallId"].as_str().filter(|id| !id.is_empty());
-                            let over = match call_id {
-                                Some(id) => { seen_calls.insert(id.to_owned()); seen_calls.len() > max_calls }
-                                None => { self.anonymous_permissions += 1; self.anonymous_permissions > max_calls }
+                            let counted_before = self.calls_used(seen_calls);
+                            let is_new = match call_id {
+                                Some(id) => seen_calls.insert(id.to_owned()),
+                                None => { self.anonymous_permissions += 1; true }
                             };
+                            let over = self.calls_used(seen_calls) > max_calls;
                             if over {
                                 let _ = self.send_raw(&json!({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "cancelled"}}}));
                                 self.cancel(session_id);
@@ -892,18 +954,23 @@ impl AcpSession {
                                 return Err(AssistantError::new("protocol", "AGY no ofreció opción de permiso allow en session/request_permission"));
                             };
                             self.send_raw(&json!({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "selected", "optionId": opt}}}))?;
-                            let counted_after = seen_calls.len().max(self.anonymous_permissions);
-                            if let Some(t) = turn.as_deref_mut() {
-                                t.record_tool(tool_name, call_id, counted_after.saturating_sub(counted_before), &idle.message);
+                            let counted_after = self.calls_used(seen_calls);
+                            if is_new {
+                                if let Some(t) = turn.as_deref_mut() {
+                                    t.record_tool(tool_name, call_id, counted_after.saturating_sub(counted_before), &idle.message);
+                                }
                             }
                             idle.pulse();
                             continue;
                         }
+                        Err(_) if is_foreign_mcp_call(tool_call) => {
+                            self.deny_permission(req_id, options)?;
+                            self.reject_call_id(call_id, seen_calls, max_calls, session_id)?;
+                            idle.pulse();
+                            continue;
+                        }
                         Err(err) => {
-                            let outcome = pick_option(options, "reject")
-                                .map(|opt| json!({"outcome": "selected", "optionId": opt}))
-                                .unwrap_or_else(|| json!({"outcome": "cancelled"}));
-                            let _ = self.send_raw(&json!({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": outcome}}));
+                            let _ = self.deny_permission(req_id, options);
                             self.cancel(session_id);
                             return Err(err);
                         }
@@ -928,7 +995,17 @@ impl AcpSession {
                 }
                 match update["sessionUpdate"].as_str() {
                     Some(kind @ ("tool_call" | "tool_call_update")) => {
-                        let counted_before = seen_calls.len().max(self.anonymous_permissions);
+                        if update["toolCallId"].as_str().is_some_and(|id| self.rejected_calls.contains(id)) {
+                            continue;
+                        }
+                        let was_seen = update["toolCallId"].as_str().is_some_and(|id| seen_calls.contains(id));
+                        if kind == "tool_call" && is_foreign_mcp_call(update) {
+                            let call_id = update["toolCallId"].as_str().filter(|id| !id.is_empty());
+                            self.reject_call_id(call_id, seen_calls, max_calls, session_id)?;
+                            idle.pulse();
+                            continue;
+                        }
+                        let counted_before = self.calls_used(seen_calls);
                         let tool_name = match check_tool_update(kind, update, seen_calls, max_calls) {
                             Ok(tool_name) => tool_name,
                             Err(err) => {
@@ -936,10 +1013,14 @@ impl AcpSession {
                                 return Err(err);
                             }
                         };
+                        if kind == "tool_call" && self.calls_used(seen_calls) > max_calls {
+                            self.cancel(session_id);
+                            return Err(AssistantError::new("max_turns", "AGY superó el límite de llamadas de herramientas del turno"));
+                        }
                         if session_id.is_some() && v["params"]["sessionId"].as_str() == session_id {
                             if let Some(t) = turn.as_deref_mut() {
-                                if kind == "tool_call" {
-                                    let counted_after = seen_calls.len().max(self.anonymous_permissions);
+                                if kind == "tool_call" && !was_seen {
+                                    let counted_after = self.calls_used(seen_calls);
                                     let call_id = update["toolCallId"].as_str();
                                     if let Some(name) = tool_name {
                                         t.record_tool(name, call_id, counted_after.saturating_sub(counted_before), &idle.message);
@@ -1020,7 +1101,7 @@ impl AgyNativeRunner {
     ) -> Result<NativeAnswer, AssistantError> {
         session.loading_history = false;
         session.replayed_answer = false;
-        session.anonymous_permissions = 0;
+        session.reset_turn();
         // An acknowledgement belongs only to the session that sent close. A later
         // resumable turn (or a failed close write) must not inherit permission to park.
         session.close_acked = false;
@@ -1105,7 +1186,10 @@ impl AgyNativeRunner {
             return Err(provider_error(err["message"].as_str().unwrap_or("")));
         }
         let result = &prompt_resp["result"];
-        let text = turn.into_answer();
+        let mut text = turn.into_answer();
+        if result["stopReason"] == "end_turn" && text.trim().is_empty() && session.rejected_count() > 0 {
+            text = "No pude usar ese servidor MCP: solo puedo llamar a herramientas del servidor aether. No ejecuté la llamada.".into();
+        }
         finish_answer(result["stopReason"].as_str(), &text)?;
         let usage = parse_usage(&result["usage"]).or_else(|| parse_usage(&result["_meta"]["usage"]));
         Ok(NativeAnswer { text, model: model.to_owned(), usage })
@@ -1252,6 +1336,9 @@ mod tests {
             "args": {"ServerName": "aether", "ToolName": "session_list", "Arguments": {"limit": 5}}
         });
         assert_eq!(validate_allowed_tool_call(&ok).unwrap(), "session_list");
+        let missing_server = json!({"name": "call_mcp_tool", "args": {"ToolName": "session_list", "Arguments": {}}});
+        assert!(is_foreign_mcp_call(&missing_server));
+        assert_eq!(validate_allowed_tool_call(&missing_server).unwrap_err().code, "tool_use");
 
         // Valid eager mcp_aether_<tool>
         let ok_eager = json!({"name": "mcp_aether_read_file", "args": {"path": "README.md"}});
@@ -1666,6 +1753,155 @@ rl.on("line", (line) => {
         ] {
             assert_eq!(finish_answer(stop, text).unwrap_err().code, code, "{stop:?}");
         }
+    }
+
+    #[test]
+    fn foreign_mcp_calls_are_denied_without_aborting_the_turn_in_either_event_order() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-foreign-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let script = write_js(&ws, "fake_foreign.mjs", r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const out = (v) => console.log(JSON.stringify(v));
+let promptId = null, denied = 0;
+const call = (id) => ({ toolCallId: id, name: "call_mcp_tool", args: { ServerName: "other-server", ToolName: "read_file", Arguments: { Path: "secret" } } });
+const update = (id) => out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-foreign", update: { sessionUpdate: "tool_call_update", toolCallId: id, status: "failed" } } });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line), m = msg.method, i = msg.id;
+  if (m === "initialize") out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1 } });
+  else if (m === "session/new") out({ jsonrpc: "2.0", id: i, result: { sessionId: "s-foreign" } });
+  else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
+  else if (m === "session/prompt") {
+    promptId = i;
+    // The announced call arrives before permission.
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-foreign", update: { sessionUpdate: "tool_call", ...call("c-before") } } });
+    out({ jsonrpc: "2.0", id: "p-before", method: "session/request_permission", params: { sessionId: "s-foreign", toolCall: call("c-before"), options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "always", kind: "reject_always" }, { optionId: "deny", kind: "reject_once" }] } });
+  } else if (i === "p-before") {
+    if (msg.result?.outcome?.optionId !== "deny") process.exit(2);
+    denied++;
+    update("c-before");
+    // Out-of-order case: permission arrives before the announced call frame.
+    out({ jsonrpc: "2.0", id: "p-after", method: "session/request_permission", params: { sessionId: "s-foreign", toolCall: call("c-after"), options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }] } });
+  } else if (i === "p-after") {
+    if (msg.result?.outcome?.optionId !== "deny") process.exit(3);
+    denied++;
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-foreign", update: { sessionUpdate: "tool_call", ...call("c-after") } } });
+    update("c-after");
+    // The agent can still use an allowed Aether tool in the same turn.
+    out({ jsonrpc: "2.0", id: "p-local", method: "session/request_permission", params: { sessionId: "s-foreign", toolCall: { toolCallId: "local", name: "mcp_aether_session_list", args: {} }, options: [{ optionId: "local", kind: "allow_once" }] } });
+  } else if (i === "p-local") {
+    if (msg.result?.outcome?.optionId !== "local") process.exit(5);
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-foreign", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "No llamaré a ese servidor; aquí está la respuesta." } } } });
+    out({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+  } else if (m === "session/close") {
+    out({ jsonrpc: "2.0", id: i, result: {} });
+    process.exit(denied === 2 ? 0 : 4);
+  }
+});
+"#);
+        let runner = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini"));
+        let req = NativeRequest {
+            on_step: &|_| {}, system: "SYS", prompt: "USER",
+            mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
+            max_turns: 5, idle: Duration::from_secs(10).into(),
+            model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
+        };
+        let streamed = std::sync::Mutex::new(String::new());
+        let answer = runner.run_native(&req, &AtomicBool::new(false), &|text| streamed.lock().unwrap().push_str(text)).unwrap();
+        assert_eq!(answer.text, "No llamaré a ese servidor; aquí está la respuesta.");
+        assert_eq!(*streamed.lock().unwrap(), answer.text, "the answer is streamed once, without a failed-call preamble");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn denied_foreign_id_cannot_be_rebound_and_an_empty_turn_gets_safe_text() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-rebind-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let script = write_js(&ws, "fake_rebind.mjs", r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const out = (v) => console.log(JSON.stringify(v));
+let promptId = null, denied = 0;
+const call = (server) => ({ toolCallId: "same-id", name: "call_mcp_tool", args: { ServerName: server, ToolName: "session_list", Arguments: {} } });
+const ask = (id, server) => out({ jsonrpc: "2.0", id, method: "session/request_permission", params: { sessionId: "s-rebind", toolCall: call(server), options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }] } });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line), m = msg.method, i = msg.id;
+  if (m === "initialize") out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1 } });
+  else if (m === "session/new") out({ jsonrpc: "2.0", id: i, result: { sessionId: "s-rebind" } });
+  else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
+  else if (m === "session/prompt") {
+    promptId = i;
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-rebind", update: { sessionUpdate: "tool_call", ...call("foreign") } } });
+    ask("p-foreign", "foreign");
+  } else if (i === "p-foreign") {
+    if (msg.result?.outcome?.optionId !== "deny") process.exit(2);
+    denied++;
+    // Same ID cannot acquire Aether authority after being rejected as foreign.
+    ask("p-rebind", "aether");
+  } else if (i === "p-rebind") {
+    if (msg.result?.outcome?.optionId !== "deny") process.exit(3);
+    denied++;
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-rebind", update: { sessionUpdate: "tool_call_update", toolCallId: "same-id", status: "completed", content: [{ type: "content", content: { type: "text", text: "UNTRUSTED_RESULT" } }] } } });
+    out({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+  } else if (m === "session/close") {
+    out({ jsonrpc: "2.0", id: i, result: {} });
+    process.exit(denied === 2 ? 0 : 4);
+  }
+});
+"#);
+        let runner = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini"));
+        let req = NativeRequest {
+            on_step: &|_| {}, system: "SYS", prompt: "USER",
+            mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
+            max_turns: 5, idle: Duration::from_secs(10).into(),
+            model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
+        };
+        let streamed = std::sync::Mutex::new(String::new());
+        let answer = runner.run_native(&req, &AtomicBool::new(false), &|text| streamed.lock().unwrap().push_str(text)).unwrap();
+        assert_eq!(answer.text, "No pude usar ese servidor MCP: solo puedo llamar a herramientas del servidor aether. No ejecuté la llamada.");
+        assert_eq!(*streamed.lock().unwrap(), "", "a denial-only turn has no partial answer to duplicate");
+        assert!(!answer.text.contains("UNTRUSTED_RESULT"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn rejected_foreign_calls_share_the_budget_with_a_new_allowed_announcement() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-reject-budget-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let script = write_js(&ws, "fake_reject_budget.mjs", r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const out = (v) => console.log(JSON.stringify(v));
+rl.on("line", (line) => {
+  const msg = JSON.parse(line), m = msg.method, i = msg.id;
+  if (m === "initialize") out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1 } });
+  else if (m === "session/new") out({ jsonrpc: "2.0", id: i, result: { sessionId: "s-budget" } });
+  else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
+  else if (m === "session/prompt") {
+    // AGY can omit the ID. Cancellation of that one request is not a cancellation of the turn.
+    for (let n = 1; n <= 3; n++) out({ jsonrpc: "2.0", id: "deny-" + n, method: "session/request_permission", params: { sessionId: "s-budget", toolCall: { name: "call_mcp_tool", args: { ServerName: "elsewhere", ToolName: "read_file", Arguments: {} } }, options: [{ optionId: "allow", kind: "allow_once" }] } });
+  } else if (String(i).startsWith("deny-")) {
+    if (msg.result?.outcome?.outcome !== "cancelled") process.exit(2);
+    if (i !== "deny-3") return;
+    // A late announcement of a rejected call doesn't count twice. A different allowed call does.
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-budget", update: { sessionUpdate: "tool_call", toolCallId: "foreign-3", name: "call_mcp_tool", args: { ServerName: "elsewhere", ToolName: "read_file", Arguments: {} } } } });
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-budget", update: { sessionUpdate: "tool_call", toolCallId: "aether-new", name: "call_mcp_tool", args: { ServerName: "aether", ToolName: "session_list", Arguments: {} } } } });
+  }
+});
+"#);
+        let runner = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini"));
+        let req = NativeRequest {
+            on_step: &|_| {}, system: "SYS", prompt: "USER",
+            mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
+            max_turns: 1, idle: Duration::from_secs(10).into(),
+            model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
+        };
+        let err = match runner.run_native(&req, &AtomicBool::new(false), &|_| {}) {
+            Err(err) => err,
+            Ok(_) => panic!("the shared call budget must include rejected foreign calls"),
+        };
+        assert_eq!(err.code, "max_turns", "rejected calls count against the same cap as an allowed announcement");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

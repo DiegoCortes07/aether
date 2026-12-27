@@ -13,6 +13,10 @@ Para usar el programa de forma interactiva necesitas que esté instalado y visib
 
 El flujo es `aether-tui` → `TerminalClient` → RPC JSON por TCP local con token → proceso host → PTY/ConPTY → consola y CLI. El host sirve varias sesiones; la TUI es un cliente, no el proceso terminal. Implementación: `src-tauri/src/terminal/`.
 
+Si se corta el enlace **local** con el host, deja abierta la vista: Aether vuelve a adjuntarla y recupera la pantalla de la misma sesión. Un fallo temporal al consultar la lista o recibir la captura no significa que el agente terminó. Durante la reconexión no se reenvían teclas ni pedidos de lanzamiento. Revisa la última entrada antes de repetirla: el programa puede haberla recibido aunque se haya perdido la respuesta. **Ctrl+]** sigue separando la vista.
+
+El host reintenta las lecturas y esperas del proceso ante errores transitorios. Esto no mantiene abierta una CLI que decide terminar al perder la conexión con su proveedor. Si ya salió, revisa el estado de la misión y, si la sesión lo admite, pide su [reanudación con confirmación](aether-dispatch.md).
+
 El inicio normal de la interfaz crea o se une al host automáticamente; no ejecutes `--terminal-host` como paso de instalación. El flag interno `aether-tui --terminal-host` inicia el proceso servidor y `aether-tui --observer-stop` detiene el observador, **no** el host. No hay un comando público para administrar el host desde una consola externa: usa las acciones de terminales de la TUI para crear, adjuntar, matar una sesión alojada o olvidar una ya terminada. Al cerrar la interfaz desconectas el cliente; el host se apaga cuando no quedan clientes ni procesos activos y vence su timeout de inactividad.
 
 ## Controles del panel y consola

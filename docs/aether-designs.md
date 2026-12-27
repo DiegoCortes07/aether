@@ -34,7 +34,7 @@ Con menos espacio, la pantalla se dibuja con Riel y, por debajo de 100 columnas,
 
 ### Qué significa cada cosa
 
-- **Mascotas en Órbita.** El dibujo del agente ocupa las dos filas de su sesión. Si no hay espacio para el estado, se sustituye por el icono del proveedor. Los agentes en reposo conservan su fila de iconos.
+- **Mascotas en Órbita.** El dibujo del agente ocupa las dos filas de su sesión. Si no hay espacio para el estado, se sustituye por el icono del proveedor. Cada agente conserva su lugar en la lista de su proyecto, incluso en reposo.
 - **Barra o «3 de 5» de un agente.** Las etapas de su misión: lanzada, arrancó, trabajando, verificando y lista. Solo aparece si una misión de esta conversación está enlazada a esa terminal; si no, se dice su estado con palabras.
 - **«Listo para unir».** La misión llegó a su última etapa y el agente ya no trabaja. No une nada: la integración la pides tú.
 - **Cuotas en Órbita.** Bajo el planeta se ve el plan, si se conoce, y una fila por ventana informada: por ejemplo, `5h` y `Sem` (semana). Cada barra indica cuánto queda y muestra el reinicio cuando se conoce. Por debajo del 25 % pasa a ámbar y por debajo del 10 %, a rojo. Si faltan filas, `/usage` abre el informe completo.

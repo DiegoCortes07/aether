@@ -96,8 +96,9 @@ struct Trace {
 }
 
 fn launches_subagent(tool: &str) -> bool {
-    let t = tool.to_lowercase();
-    t == "task" || t == "agent" || t.contains("subagent")
+    tool.eq_ignore_ascii_case("task")
+        || tool.eq_ignore_ascii_case("agent")
+        || tool.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"subagent"))
 }
 
 fn trace(events: &[&AgentEvent]) -> Trace {
@@ -441,6 +442,10 @@ pub fn world_text(w: &WorldInput) -> String {
 }
 
 pub(super) fn world_with_waits(w: &WorldInput, waits: &[super::live_wait::Signal]) -> String {
+    world_with_waits_and_rows(w, waits, None)
+}
+
+pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wait::Signal], precomputed_rows: Option<&[assistant::SessionRow]>) -> String {
     let mut out = format!("## Now\n{}\n\n", fmt_utc(w.now));
     let s = w.settings.effective();
     out.push_str(&format!(
@@ -458,15 +463,22 @@ pub(super) fn world_with_waits(w: &WorldInput, waits: &[super::live_wait::Signal
         else if progs.is_empty() { "(none available)\n\n".to_owned() }
         else { format!("{}\n\n", progs.join(", ")) });
     out.push_str("## Observation limits\nWorld/Hilo summarize the captured observation window, not lifetime history: unobserved means sin datos, not zero activity. source_coverage has capabilities and per-harness live coverage; session_list/session_read, retained or newer evidence; external terminal buffers are not attached.\n\n");
-    let rows = if w.events.is_empty() { Vec::new() } else { assistant::session_rows(w.events) };
+    let owned_rows;
+    let rows: &[assistant::SessionRow] = match precomputed_rows {
+        Some(rows) => rows,
+        None => {
+            owned_rows = if w.events.is_empty() { Vec::new() } else { assistant::session_rows(w.events) };
+            &owned_rows
+        }
+    };
     let has_gentle = w.events.iter().any(|e| e.source.as_deref() == Some(crate::pi_session::SOURCE));
-    out.push_str(&coverage_section_from_rows(has_gentle, &rows));
+    out.push_str(&coverage_section_from_rows(has_gentle, rows));
     out.push_str(w.quota);
     out.push('\n');
     out.push_str("## Agents and sessions\n");
     if w.events.is_empty() {out.push_str("sin datos: no captured agent events in this observation window.\n");}
     else {
-        out.push_str(&session_tree(w.events, &rows, w.now, waits));
+        out.push_str(&session_tree(w.events, rows, w.now, waits));
         if has_gentle {
             out.push_str("Note: source=gentle-shell is the Gentle Shell/Pi harness, whatever its agent says: read those sessions with source \"pi\" (or \"gentle-shell\"), never the native codex or claude store.\n");
         }

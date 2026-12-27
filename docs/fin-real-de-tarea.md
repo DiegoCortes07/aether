@@ -27,6 +27,14 @@ Los cinco arneses de la [matriz de adaptadores](adapters.md) pueden generar un e
 | Orden o edición observada | Se vio actividad; no prueba por sí sola que el cambio esperado se aplicó o se validó. |
 | Espera de hijo o proceso | El turno raíz puede quedar como una pausa/espera, no como finalización. |
 
+## Progreso del roster de misiones
+
+El roster muestra **5/5** en verde y, si hay espacio, **Terminó** cuando la sesión de la misión contiene un informe final del agente principal y la actividad más reciente no lo contradice. Esto indica que el agente terminó su trabajo, **no** que la rama esté lista para integrar. No concede permisos ni da por aprobadas las pruebas pendientes.
+
+Además de `AETHER:TASK_DONE` y `RAMA LISTA PARA INTEGRAR: sí`, el roster reconoce `SIN CAMBIOS` con motivo y `RAMA LISTA PARA INTEGRAR: no` cuando solo queda verificar (por ejemplo, «falta validación externa», «pendiente la verificación completa» o «faltan pruebas y compilación en otra máquina»). Un `no` vacío, un fallo, un bloqueo o una pregunta no son finalización.
+
+La proyección usa la sesión enlazada a la misión y descarta una declaración si luego aparece trabajo, interrupción o error, o si hay herramientas o hijos pendientes. Un fin de sesión limpio posterior no borra un informe final fiable. Un código de salida, silencio o `TurnEnd` por sí solos no prueban finalización. La ambigüedad de una misión activa y una etapa ya lista para integrar se conservan tal como están.
+
 ## Esperas, preguntas y trabajo posterior
 
 Aether conserva las preguntas sin responder y solicitudes de permiso pendientes como bloqueos. Una declaración concurrente con un bloqueo no se eleva a finalización. Asimismo, se registra si el turno que terminó lanzó subagentes o procesos en segundo plano; mientras exista trabajo observado, la vista indica qué espera. La actividad posterior del agente raíz cancela una marca pendiente de finalización. La ventana de notificación tampoco es un compromiso permanente: Aether puede cambiar de estado ante nueva actividad o un resultado de verificación fallido.

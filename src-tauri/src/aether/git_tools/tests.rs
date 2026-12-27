@@ -258,3 +258,39 @@ fn parallel_unmerged_counts_preserve_branch_order_and_counted_cap() {
         }
     }
 }
+
+#[test]
+fn parse_porcelain_v2_and_network_remote_detection_handle_edge_cases() {
+    let sample = "\
+# branch.oid 0123456789abcdef0123456789abcdef01234567
+# branch.head feat/perf
+# branch.upstream origin/feat/perf
+# branch.ab +3 -2
+1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb path with spaces.rs
+2 R. N... 100644 100644 100644 aaaaaaa bbbbbbb R100 new name.rs\told name.rs
+u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict.rs
+? untracked file.txt
+! ignored.log
+";
+    let parsed = parse_porcelain_v2(sample);
+    assert_eq!(parsed.head.as_deref(), Some("0123456"));
+    assert_eq!(parsed.branch.as_deref(), Some("feat/perf"));
+    assert_eq!(parsed.upstream.as_deref(), Some("origin/feat/perf"));
+    assert_eq!(parsed.vs_upstream, Some(serde_json::json!({ "ahead": 3, "behind": 2 })));
+    assert_eq!(parsed.changed, 4);
+    assert_eq!(parsed.files, vec![
+        " M path with spaces.rs",
+        "R  old name.rs -> new name.rs",
+        "UU conflict.rs",
+        "?? untracked file.txt",
+    ]);
+    let detached = parse_porcelain_v2("# branch.oid (initial)\n# branch.head (detached)\n");
+    assert_eq!(detached.head, None);
+    assert_eq!(detached.branch, None);
+    assert!(has_network_remote("https://github.com/org/repo.git"));
+    assert!(has_network_remote("git@github.com:org/repo.git"));
+    assert!(has_network_remote("ssh://git@ghe.internal/org/repo.git"));
+    assert!(!has_network_remote("C:\\Users\\diego\\tmp\\remote.git"));
+    assert!(!has_network_remote("/tmp/remote.git"));
+    assert!(!has_network_remote("file:///tmp/remote.git"));
+}

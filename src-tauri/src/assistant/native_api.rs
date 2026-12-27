@@ -7,8 +7,8 @@
 //! no tool calls. Every call is therefore answered by the engine's `TurnTools` through `Aether::dispatch_call` (S8): plan
 //! mode, confirmations and the audit are unchanged, and this module never executes anything itself.
 //!
-//! One loop, two wire formats: Anthropic Messages (`tool_use` / `tool_result` blocks) and OpenAI-compatible Chat Completions
-//! (`tool_calls` / `tool` messages; OpenAI and DeepSeek). The key, endpoint, HTTP helper and fixed error wording are each
+//! One loop for Anthropic Messages, OpenAI Responses and compatible Chat Completions (including DeepSeek).
+//! The key, endpoint, HTTP helper and fixed error wording are each
 //! provider's own. Fail closed: a name the bridge did not list, a server-side tool or any non-function call ends the run
 //! with `tool_use` before anything is called.
 pub(crate) mod driver;
@@ -136,6 +136,7 @@ impl ApiNativeRunner {
     /// The body of one request: the same model and effort rules as the provider's envelope request, plus `tools`.
     fn body(&self, model: &str, effort: Option<&str>, system: &str, tools: &[Value], messages: &[Value]) -> Value {
         let mut body = match self.wire {
+            Wire::OpenAi => crate::assistant_openai_api::responses::body(model, effort, system, tools, messages),
             Wire::Anthropic => {
                 // At most four breakpoints: last tool, system, completed history
                 // (prior_messages) and the latest user block in this tool loop.
@@ -156,8 +157,8 @@ impl ApiNativeRunner {
                 if let Some(effort) = effort { body["output_config"] = json!({"effort": effort}); }
                 body
             }
-            Wire::OpenAi | Wire::Compat(_) => {
-                // Only a compat row has quirks; OpenAI itself keeps the plain request.
+            Wire::Compat(_) => {
+                // Compatibility rows use their configured request quirks.
                 let quirks = match self.wire {
                     Wire::Compat(id) => crate::assistant::registry::get(id).and_then(|row| row.compat).map_or(Quirks::DEFAULT, |c| c.quirks),
                     _ => Quirks::DEFAULT,
@@ -170,11 +171,6 @@ impl ApiNativeRunner {
                     MaxTokensField::None => {}
                     MaxTokensField::MaxTokens(n) => body["max_tokens"] = json!(n),
                     MaxTokensField::MaxCompletionTokens(n) => body["max_completion_tokens"] = json!(n),
-                }
-                // A local server decides its own limits and has no effort levels: any such field pollutes some models' answers.
-                if self.wire == Wire::OpenAi {
-                    body["max_completion_tokens"] = json!(crate::assistant_openai_api::MAX_COMPLETION_TOKENS);
-                    if let Some(effort) = effort { body["reasoning_effort"] = json!(effort); }
                 }
                 body
             }
@@ -189,7 +185,7 @@ impl ApiNativeRunner {
                 body
             }
         };
-        if !tools.is_empty() {
+        if self.wire != Wire::OpenAi && !tools.is_empty() {
             let mut tools_out = tools.to_vec();
             if self.wire == Wire::Anthropic {
                 if let Some(last) = tools_out.last_mut().and_then(Value::as_object_mut) {
@@ -234,6 +230,9 @@ impl ApiNativeRunner {
                 messages.push(match self.wire {
                     Wire::Anthropic => json!({"role":"assistant", "content":[
                         {"type":"tool_use","name":step.name,"id":id,"input":step.arguments}
+                    ]}),
+                    Wire::OpenAi => json!({"role":"assistant", "output":[
+                        {"type":"function_call","call_id":id,"name":step.name,"arguments":step.arguments.to_string()}
                     ]}),
                     _ => json!({"role":"assistant", "content":null, "tool_calls":[
                         {"type":"function","id":id,"function":{"name":step.name,"arguments":step.arguments.to_string()}}
@@ -292,7 +291,10 @@ impl ApiNativeRunner {
             else { Ok(()) }
         };
         check()?;
-        let (url, key, body) = (self.url.clone(), key.map(str::to_owned), body.to_string());
+        let url = if wire == Wire::OpenAi {
+            crate::assistant_openai_api::responses::endpoint(&self.url)
+        } else { self.url.clone() };
+        let (key, body) = (key.map(str::to_owned), body.to_string());
         let idle = idle.clone();
         let abandoned = Arc::new(AtomicBool::new(false));
         let _abandon_on_exit = AbandonOnExit(abandoned.clone());

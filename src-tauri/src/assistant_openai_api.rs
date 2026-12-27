@@ -1,4 +1,4 @@
-//! Optional direct OpenAI Chat Completions transport. The caller still owns the AETHER protocol and metering.
+//! Optional direct OpenAI transport: Responses for the native runner, Chat Completions for the text envelope.
 use crate::aether::images::ImageInput;
 use crate::assistant::{usage::Usage, valid_model, AssistantError, Limits, Provider, ProviderReply};
 use crate::assistant_deepseek::KeySource;
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 const ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
 mod web_search;
+pub(crate) mod responses;
 /// Room for the reply and for the reasoning these models do before it, which counts against the same limit: 8192 cut
 /// turns short (`finish_reason: "length"`).
 pub(crate) const MAX_COMPLETION_TOKENS: u32 = 32_000;

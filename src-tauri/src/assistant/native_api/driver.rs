@@ -59,7 +59,7 @@ impl ApiBrain {
                 body["max_tokens"] = json!(if thinks { MAX_THINKING_TOKENS } else { MAX_TOKENS });
                 if !thinks { body["thinking"] = json!({"type": "disabled"}); }
             }
-            Wire::OpenAi => body["max_completion_tokens"] = json!(MAX_THINKING_TOKENS),
+            Wire::OpenAi => body["max_output_tokens"] = json!(MAX_THINKING_TOKENS),
             Wire::Deepseek => body["max_tokens"] = json!(if runner.effort.as_deref().is_some_and(|e| e != "none") { MAX_THINKING_TOKENS } else { MAX_TOKENS }),
             Wire::Compat(_) => {}
         }
@@ -133,7 +133,14 @@ mod tests {
         assert_eq!(body["messages"][0]["content"][0]["source"], json!({"type": "base64", "media_type": "image/jpeg", "data": "/9j/"}));
         assert_eq!(body["messages"][1]["role"], "assistant");
         assert!(body.get("tools").is_none());
-        for (wire, model) in [(Wire::OpenAi, "gpt-6.1-terra"), (Wire::Deepseek, "deepseek-flash"), (Wire::Compat("gemini"), "gemini-helium")] {
+        let body = brain(Wire::OpenAi, "gpt-6.1-terra", None).request("rules", &turns());
+        assert_eq!(body["instructions"], "rules");
+        assert_eq!(body["input"][0]["content"][0], json!({"type":"input_image","image_url":"data:image/jpeg;base64,/9j/"}));
+        assert_eq!(body["input"][1]["role"], "assistant");
+        assert_eq!(body["input"].as_array().unwrap().len(), 3);
+        assert_eq!(body["max_output_tokens"], MAX_THINKING_TOKENS);
+        assert!(body.get("tools").is_none() && body.get("tool_choice").is_none() && body.get("max_completion_tokens").is_none());
+        for (wire, model) in [(Wire::Deepseek, "deepseek-flash"), (Wire::Compat("gemini"), "gemini-helium")] {
             let body = brain(wire, model, None).request("rules", &turns());
             // The rules go first, as a message of their own.
             assert_eq!(body["messages"][1]["content"][0]["image_url"]["url"], "data:image/jpeg;base64,/9j/", "{wire:?}");

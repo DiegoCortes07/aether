@@ -1,6 +1,7 @@
 //! Translate only the right pane. Other themes still get their normal repaint.
 use super::{theme, Buffer, Color, Rect, NIGHT};
 
+#[inline]
 pub(in crate::tui) fn ink(colour: Color) -> Color {
     match colour {
         NIGHT => Color::Rgb(0x0d, 0x0f, 0x14),
@@ -16,13 +17,37 @@ pub(in crate::tui) fn ink(colour: Color) -> Color {
 }
 
 pub(in crate::tui) fn finish_chat(buf: &mut Buffer, area: Rect) {
-    if theme::active_theme() != theme::theme_names()[0] { return; }
+    if !theme::is_default() { return; }
     let area = area.intersection(buf.area);
-    for y in area.y..area.bottom() {
-        for x in area.x..area.right() {
-            let cell = &mut buf[(x, y)];
-            cell.fg = ink(cell.fg);
-            cell.bg = ink(cell.bg);
+    if area.is_empty() { return; }
+    let stride = usize::from(buf.area.width);
+    let x_off = usize::from(area.x - buf.area.x);
+    let w = usize::from(area.width);
+    let y0 = usize::from(area.y - buf.area.y);
+    let y1 = usize::from(area.bottom() - buf.area.y);
+    let mut last_fg = (Color::Reset, Color::Reset);
+    let mut last_bg = (Color::Reset, Color::Reset);
+    for row in y0..y1 {
+        let start = row * stride + x_off;
+        for cell in &mut buf.content[start..start + w] {
+            if cell.fg != Color::Reset {
+                if cell.fg == last_fg.0 {
+                    cell.fg = last_fg.1;
+                } else {
+                    let mapped = ink(cell.fg);
+                    last_fg = (cell.fg, mapped);
+                    cell.fg = mapped;
+                }
+            }
+            if cell.bg != Color::Reset {
+                if cell.bg == last_bg.0 {
+                    cell.bg = last_bg.1;
+                } else {
+                    let mapped = ink(cell.bg);
+                    last_bg = (cell.bg, mapped);
+                    cell.bg = mapped;
+                }
+            }
         }
     }
 }

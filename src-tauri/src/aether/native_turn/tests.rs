@@ -2369,7 +2369,7 @@ fn turn_disclosure_marks_shortened_api_history_outside_the_role_prefix() {
     r.aether.assistant.set_engine("openai-api", false, 2).unwrap();
     r.aether.say("What was the last answer?").unwrap();
     let bodies = requests();
-    let messages = bodies[0]["messages"].as_array().unwrap();
+    let messages = bodies[0]["input"].as_array().unwrap();
     let (current, prior) = messages.split_last().unwrap();
     assert!(prior.iter().any(|m| m["role"] == "assistant"));
     assert!(!prior.iter().any(|m| m.to_string().contains("[AETHER cuts:")));
@@ -2398,13 +2398,13 @@ fn universal_history_projects_real_role_and_tool_pairs_on_each_api_wire_without_
         let bodies = requests();
         assert_eq!(bodies.len(), 1);
         let body = &bodies[0];
-        let messages = body["messages"].as_array().unwrap();
-        let messages = &messages[usize::from(id != "anthropic-api")..];
+        let messages = body[if id == "openai-api" { "input" } else { "messages" }].as_array().unwrap();
+        let messages = &messages[usize::from(id == "deepseek")..];
         assert_eq!(messages.len(), 5, "{id}: expected one complete exchange and the new user");
         assert_eq!(messages[0]["role"], "user");
         assert!(messages[0]["content"].to_string().contains("Check the notes."));
-        assert_eq!(messages[1]["role"], "assistant");
         let (call_id, result_id) = if id == "anthropic-api" {
+            assert_eq!(messages[1]["role"], "assistant");
             let call = &messages[1]["content"][0];
             assert_eq!(call["type"], "tool_use");
             assert_eq!(call["name"], "read_file");
@@ -2413,7 +2413,14 @@ fn universal_history_projects_real_role_and_tool_pairs_on_each_api_wire_without_
             assert_eq!(messages[2]["role"], "user");
             assert_eq!(result["type"], "tool_result");
             (&call["id"], &result["tool_use_id"])
+        } else if id == "openai-api" {
+            assert_eq!(messages[1]["type"], "function_call");
+            assert_eq!(messages[1]["name"], "read_file");
+            assert!(messages[1]["arguments"].as_str().unwrap().contains("notes.md"));
+            assert_eq!(messages[2]["type"], "function_call_output");
+            (&messages[1]["call_id"], &messages[2]["call_id"])
         } else {
+            assert_eq!(messages[1]["role"], "assistant");
             let call = &messages[1]["tool_calls"][0];
             assert_eq!(call["function"]["name"], "read_file");
             assert!(call["function"]["arguments"].as_str().unwrap().contains("notes.md"));
@@ -2585,8 +2592,8 @@ fn persistent_media_returns_to_the_original_user_role_and_never_becomes_the_curr
         r.aether.say("What color was it?").unwrap();
         let bodies = requests();
         assert_eq!(bodies.len(), 1);
-        let messages = bodies[0]["messages"].as_array().unwrap();
-        let messages = &messages[usize::from(id != "anthropic-api")..];
+        let messages = bodies[0][if id == "openai-api" { "input" } else { "messages" }].as_array().unwrap();
+        let messages = &messages[usize::from(id == "deepseek")..];
         assert_eq!(messages.len(), 3, "{id}");
         let first = messages[0]["content"].to_string();
         assert!(first.contains("image/png") && first.contains("Check this picture"));

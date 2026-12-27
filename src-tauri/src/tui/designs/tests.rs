@@ -19,7 +19,7 @@ fn content() -> Content {
     let rows = [row("busy", "claude", "working", "paleta"), row("ask", "codex", "waiting-permission", "auditoria"), end, row("calm", "agy", "idle", "limpieza")];
     let mut content = Content {
         tree: tree::tree(&rows, &HashSet::new()),
-        stages: vec![("busy".into(), roster::Stage { reached: 3, all: 5, recovered: false })],
+        stages: vec![("busy".into(), roster::Stage { reached: 3, all: 5, recovered: false, completed: false })],
         observed: true,
         phase: Some(7),
         ..Content::default()
@@ -115,6 +115,22 @@ fn every_design_says_who_works_and_what_is_left_in_every_theme() {
             let screen = cells(&paint(area, &writing(), &content, 1), area);
             for word in ["paleta", "auditoria", "62%", "10%", "❯"] { assert!(screen.contains(word), "{design:?} {theme}: no {word} in\n{screen}"); }
         }
+    }
+}
+
+#[test]
+fn orbit_shows_the_planet_and_agent_moons_without_a_dotted_track() {
+    interface::set(Interface::Orbit);
+    assert!(theme::wear("alba"));
+    let content = content();
+    for (width, height, rows) in [(160, 36, 15), (300, 90, 22)] {
+        let area = Rect::new(0, 0, width, height);
+        let p = panels(area, true, 1).unwrap();
+        let terminal = paint(area, &writing(), &content, 1);
+        let globe = cells(&terminal, Rect { height: rows, ..p.quota });
+        assert!(globe.contains('▀'), "missing planet:\n{globe}");
+        assert!(globe.contains('●') && globe.contains('◆'), "missing agents:\n{globe}");
+        assert!(!globe.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)), "dotted track:\n{globe}");
     }
 }
 

@@ -150,28 +150,30 @@ pub(crate) fn run() -> i32 {
         return 2;
     }
     // The observer is launched or joined BEFORE the alternate screen (see `observer`), so its notice and any failure land on the normal screen.
-    let session = match root::data_root() {
-        Ok(root) => observer::with_wait_notice(observer::WAIT_NOTICE_AFTER, || eprintln!("{}", observer::WAIT_NOTICE), || observer::start_real(&root)),
+    let data_root = match root::data_root() {
+        Ok(root) => root,
         Err(e) => {
             eprintln!("aether-tui: {e}");
             return 1;
         }
     };
-    // The theme the user chose last time (terminal-manager S12); the default when none was saved or the file is unreadable.
-    theme::load_saved();
-    // The planet's heart and name, each only when the settings file turns it on (planet-ornaments).
-    universe::load_saved();
-    // The interface chosen last time (bandeja-riel-orbita S7): «Riel · Órbita» unless the settings file says «clásica».
-    interface::load_saved();
-    layout::columns::load_saved();
-    // The quotas taken off the board last time (`/cuotas`); every one shows when the settings name none.
-    quota::shown::load_saved();
+    let session = observer::with_wait_notice(observer::WAIT_NOTICE_AFTER, || eprintln!("{}", observer::WAIT_NOTICE), || observer::start_real(&data_root));
+    // Read `tui-settings.json` once for all startup loaders instead of 5 separate file opens and JSON parses.
+    settings::with_read_batch(|| {
+        // The theme the user chose last time (terminal-manager S12); the default when none was saved or the file is unreadable.
+        theme::load_saved();
+        // The planet's heart and name, each only when the settings file turns it on (planet-ornaments).
+        universe::load_saved();
+        // The interface chosen last time (bandeja-riel-orbita S7): «Riel · Órbita» unless the settings file says «clásica».
+        interface::load_saved();
+        layout::columns::load_saved();
+        // The quotas taken off the board last time (`/cuotas`); every one shows when the settings name none.
+        quota::shown::load_saved();
+    });
     // «Mientras no estabas» asks the observer of this data root (bandeja-riel-orbita S15).
-    if let Ok(root) = root::data_root() {
-        away::install(crate::observer::cli::label(&root));
-        // The CLI engines start this executable as their tool relay: a copy outlives a build folder someone deletes meanwhile.
-        std::thread::spawn(move || crate::aether::native_turn::keep_bridge_copy(root.as_path()));
-    }
+    away::install(crate::observer::cli::label(&data_root));
+    // The CLI engines start this executable as their tool relay: a copy outlives a build folder someone deletes meanwhile.
+    std::thread::spawn(move || crate::aether::native_turn::keep_bridge_copy(data_root.as_path()));
     let guard = match Guard::enter(Console) {
         Ok(g) => g,
         Err(e) => {
@@ -396,10 +398,11 @@ impl Content {
 
     /// Whether `other` draws the same screen. `tree` also carries the raw ages, which move without the text
     /// moving («<1 min» stays «<1 min»), so they are compared through the text and the identity instead.
+    /// A completion mark can change while the radar text still says «en reposo».
     fn same_screen(&self, other: &Content) -> bool {
         let identity = |c: &Content| c.tree.iter().map(|l| match l {
-            tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth, row.role.clone(), row.unread, row.alias.clone(), row.nick.clone(), row.task.clone()),
-            tree::TreeLine::Header { .. } | tree::TreeLine::Section { .. } => (None, 0, None, false, None, None, None),
+            tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth, row.role.clone(), row.unread, row.done, row.alias.clone(), row.nick.clone(), row.task.clone()),
+            tree::TreeLine::Header { .. } => (None, 0, None, false, false, None, None, None),
         }).collect::<Vec<_>>();
         self.header == other.header
             && self.filter == other.filter
@@ -424,12 +427,63 @@ struct SessionNick {
     awaiting_brief: Option<String>,
 }
 
+/// Cached per-session detail models and subagent role maps for one `(events Arc, now_sec, coverage, offset_min)` snapshot.
+#[derive(Default)]
+struct DetailCache {
+    events: Option<Arc<Vec<AgentEvent>>>,
+    now_sec: u64,
+    coverage: Option<Coverage>,
+    offset_min: i32,
+    models: std::collections::HashMap<String, Option<detail::Model>>,
+    roles: std::collections::HashMap<String, Option<std::collections::HashMap<String, String>>>,
+}
+
+impl DetailCache {
+    fn prepare(&mut self, events: &Arc<Vec<AgentEvent>>, now: u64, coverage: Coverage, offset_min: i32) {
+        let now_sec = now / 1_000;
+        let same = self.events.as_ref().is_some_and(|e| Arc::ptr_eq(e, events))
+            && self.now_sec == now_sec
+            && self.coverage == Some(coverage)
+            && self.offset_min == offset_min;
+        if !same {
+            self.models.clear();
+            self.roles.clear();
+            self.events = Some(Arc::clone(events));
+            self.now_sec = now_sec;
+            self.coverage = Some(coverage);
+            self.offset_min = offset_min;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.events = None;
+        self.models.clear();
+        self.roles.clear();
+    }
+}
+
+/// TTL for cached `workspace::worktree_project` disk checks in `Board::rebuild_from`.
+const WORKTREE_LINK_TTL: Duration = Duration::from_secs(60);
+
+fn collect_sub_roles(subs: &[detail::Sub], out: &mut std::collections::HashMap<String, String>) {
+    for sub in subs {
+        out.insert(sub.id.clone(), sub.role.clone());
+        collect_sub_roles(&sub.subs, out);
+    }
+}
+
 /// The panels' state: the cached events, the selection and the text built from them. Rebuilt only when the mirror's
 /// change key or coverage moved, a key changed the selection, or the age bucket turned; never clones the store.
 #[derive(Default)]
 struct Board {
     /// Shared with the file scan so opening Changes never copies the entire radar on a keypress.
     events: Arc<Vec<AgentEvent>>,
+    /// The `Arc<Vec<AgentEvent>>` snapshot that `session_rows` was projected from; non-event rebuilds reuse `session_rows`.
+    session_rows_events: Option<Arc<Vec<AgentEvent>>>,
+    /// Per-session `detail::Model` and subagent role cache for unchanged event snapshots.
+    detail_cache: DetailCache,
+    /// Cached `workspace::worktree_project` disk lookups keyed by path, avoiding repeated `.git` reads on rebuild.
+    worktree_links: std::collections::HashMap<String, (std::time::Instant, Option<String>)>,
     /// Bounded, trusted display associations from this chat engine's remembered missions.
     mission_groups: Vec<(String, String)>,
     /// Mission aliases plus verified local links for this radar snapshot only.
@@ -618,6 +672,8 @@ impl Board {
     fn drop_hidden(&mut self, ids: &[String], now: u64) -> bool {
         if ids.is_empty() { return false; }
         let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        self.session_rows_events = None;
+        self.detail_cache.clear();
         Arc::make_mut(&mut self.events).retain(|e| !ids.contains(e.session_id.as_str()) && !e.parent_session_id.as_deref().is_some_and(|p| ids.contains(p)));
         self.hosted.retain(|s| !ids.contains(radar::host_row_id(s).as_str()));
         self.rebuild(now)
@@ -792,8 +848,27 @@ impl Board {
         }
         // The session model of the detail windows, for the selected session alone (its last message and the engine's
         // reading of its sub-agents included), here where the board already rebuilds on change.
-        let session = self.selected_session().filter(|_| self.selected_terminal().is_none_or(|s| s.alive && self.host_current))
-            .and_then(|id| detail::Model::build(&self.events, rows, id, now, coverage, self.offset_min))
+        self.detail_cache.prepare(&self.events, now, coverage, self.offset_min);
+        let selected_id = self.selected_session()
+            .filter(|_| self.selected_terminal().is_none_or(|s| s.alive && self.host_current))
+            .map(str::to_owned);
+        let built = selected_id.as_deref().and_then(|id| {
+            if let Some(cached) = self.detail_cache.models.get(id) {
+                return cached.clone();
+            }
+            let model = detail::Model::build(&self.events, &self.session_rows, id, now, coverage, self.offset_min);
+            if let Some(m) = &model {
+                let mut roles = std::collections::HashMap::new();
+                collect_sub_roles(&m.subs, &mut roles);
+                self.detail_cache.roles.insert(id.to_owned(), Some(roles));
+            }
+            if self.detail_cache.models.len() >= 32 {
+                self.detail_cache.models.clear();
+            }
+            self.detail_cache.models.insert(id.to_owned(), model.clone());
+            model
+        });
+        let session = built
             .or_else(|| self.selected_terminal().map(|s| detail::Model::hosted(s, self.host_current, detail.clone())));
         // The open window stays open across sessions; its cursor and its scroll belong to one and start again with another.
         if let Some(model) = &session {
@@ -804,7 +879,7 @@ impl Board {
             }
             self.nav.reconcile(model);
         }
-        self.name_satellites(tree, rows, now);
+        self.name_satellites(tree, now);
         (detail, session)
     }
 
@@ -1023,11 +1098,11 @@ impl Board {
     /// The roles are the engine's own reading (`aether::agents::observed`), the one the detail panel shows: taken from
     /// `session` when the session itself is selected, read once for it otherwise. Nothing is read for a session without
     /// sub-agents or a project header.
-    fn name_satellites(&self, tree: &mut [tree::TreeLine], rows: &[crate::assistant::SessionRow], now: u64) {
+    fn name_satellites(&mut self, tree: &mut [tree::TreeLine], now: u64) {
         let Some(at) = self.selection.index().filter(|at| *at < tree.len()) else { return };
         let depth = |line: &tree::TreeLine| match line {
             tree::TreeLine::Session { row, .. } => Some(row.depth),
-            tree::TreeLine::Header { .. } | tree::TreeLine::Section { .. } => None,
+            tree::TreeLine::Header { .. } => None,
         };
         // The star above the selection; a project header in between means the selection is that header.
         let Some(star) = (0..=at).rev().take_while(|&i| depth(&tree[i]).is_some()).find(|&i| depth(&tree[i]) == Some(0)) else { return };
@@ -1035,7 +1110,14 @@ impl Board {
             return;
         }
         let id = tree[star].id().to_owned();
-        let Some(roles) = detail::subagent_roles(&self.events, rows, &id, now) else { return };
+        if !self.detail_cache.roles.contains_key(&id) {
+            let computed = detail::subagent_roles(&self.events, &self.session_rows, &id, now);
+            if self.detail_cache.roles.len() >= 32 {
+                self.detail_cache.roles.clear();
+            }
+            self.detail_cache.roles.insert(id.clone(), computed);
+        }
+        let Some(roles) = self.detail_cache.roles.get(&id).and_then(|r| r.as_ref()) else { return };
         for line in &mut tree[star + 1..] {
             match line {
                 // A sub-agent inside its parent's session is named by its own id in the engine's reading.
@@ -1088,6 +1170,10 @@ impl Board {
     }
 
     fn rebuild(&mut self, now: u64) -> bool {
+        if self.session_rows_events.as_ref().is_some_and(|e| Arc::ptr_eq(e, &self.events)) {
+            let rows = std::mem::take(&mut self.session_rows);
+            return self.rebuild_from(now, rows);
+        }
         // A sub-agent that lives inside its parent's session (Claude Code) is a row of its own under it, as every other one.
         let rows = crate::assistant::session_rows_with_actors(&self.events);
         self.rebuild_from(now, rows)
@@ -1127,9 +1213,25 @@ impl Board {
             .filter_map(|row| row.project.as_deref())
             .filter(|path| known.insert(tree::project_key(path)));
         // Match the existing bounded Git pointer cache. Never guess from "-worktrees" or spawn Git.
+        let link_now = std::time::Instant::now();
+        if self.worktree_links.len() > 256 {
+            self.worktree_links.retain(|_, (at, _)| link_now.saturating_duration_since(*at) < WORKTREE_LINK_TTL);
+            if self.worktree_links.len() > 256 {
+                self.worktree_links.clear();
+            }
+        }
         for path in paths.take(64) {
-            if let Some(link) = crate::aether::workspace::worktree_project(std::path::Path::new(path)) {
-                self.project_groups.push((path.to_owned(), link.parent.to_string_lossy().into_owned()));
+            let parent = match self.worktree_links.get(path) {
+                Some((at, cached)) if link_now.saturating_duration_since(*at) < WORKTREE_LINK_TTL => cached.clone(),
+                _ => {
+                    let resolved = crate::aether::workspace::worktree_project(std::path::Path::new(path))
+                        .map(|link| link.parent.to_string_lossy().into_owned());
+                    self.worktree_links.insert(path.to_owned(), (link_now, resolved.clone()));
+                    resolved
+                }
+            };
+            if let Some(parent) = parent {
+                self.project_groups.push((path.to_owned(), parent));
             }
         }
         radar.rows = tree::in_active_projects(&radar.rows, &self.project_groups, active);
@@ -1180,6 +1282,7 @@ impl Board {
             }
         }
         self.session_rows = rows;
+        self.session_rows_events = Some(Arc::clone(&self.events));
         let (detail, session) = self.selection_detail(&mut tree, now);
         // A sub-agent is part of its session: the bar counts sessions, and what needs the user wherever it is.
         let sessions = || radar.rows.iter().filter(|r| r.depth == 0);
@@ -1552,7 +1655,7 @@ mod tests_mission_groups {
         let events = vec![event("main", &repo), event("task", &checkout.join("src")), event("other", &root)];
         let mut board = Board { events: events.into(), coverage: Some(Coverage::Live), ..Board::default() };
         board.rebuild(now);
-        assert_eq!(board.content().unwrap().tree.iter().filter(|l| l.is_project_header()).count(), 2);
+        assert_eq!(board.content().unwrap().tree.iter().filter(|l| l.is_header()).count(), 2);
         board.set_filter(Some("atlas"), now);
         let tree = &board.content().unwrap().tree;
         assert_eq!(tree.len(), 3);
@@ -4011,10 +4114,19 @@ fn choice_data(board: &Board, panel: Option<&Panel>, command: &str) -> commands:
             Some((brief.id.clone(), commands::clip(&brief.objective, 60), pair.models.join(" / ")))
         }).collect();
     }
-    data.missions = board.mission_briefs.iter().map(|m| (m.slug.clone(), commands::clip(&m.objective, 60))).collect();
-    data.projects = board.new_folders().into_iter().map(|f| f.path).collect();
-    data.programs = Some(board.startable_programs().into_iter().map(|p| p.id).collect());
-    data.profiles = crate::terminal::gentle_profiles::list(&|key| std::env::var(key).ok()).into_iter().map(|p| (p.name, p.active)).collect();
+    let cmd = command.split_whitespace().next().unwrap_or(command);
+    if matches!(cmd, "diff" | "merge" | "resolve" | "discard" | "deliver" | "stop-integrator" | "integrator-prompt") {
+        data.missions = board.mission_briefs.iter().map(|m| (m.slug.clone(), commands::clip(&m.objective, 60))).collect();
+    }
+    if matches!(cmd, "worktrees" | "project" | "mission") {
+        data.projects = board.new_folders().into_iter().map(|f| f.path).collect();
+    }
+    if cmd == "new" {
+        data.programs = Some(board.startable_programs().into_iter().map(|p| p.id).collect());
+    }
+    if cmd == "profile" {
+        data.profiles = crate::terminal::gentle_profiles::list(&|key| std::env::var(key).ok()).into_iter().map(|p| (p.name, p.active)).collect();
+    }
     data
 }
 
@@ -4416,17 +4528,23 @@ const TRAIL_END: [(&str, f32); 3] = [("╎", 0.35), ("┊", 0.6), ("·", 0.8)];
 /// colour is one of the theme's or a mix of one with the night, so `/theme` recolours them (`theme::repaint`).
 fn render_constellation(buf: &mut ratatui::buffer::Buffer, p: &layout::Panels, lit: Lit) {
     let night = |colour: ratatui::style::Color, t: f32| theme::mix(colour, universe::NIGHT, t);
+    let side_inks = |(colour, depth, star): (ratatui::style::Color, f32, ratatui::style::Color)| {
+        let ink = |fade: f32| if depth + fade == 0.0 { colour } else { night(colour, depth + (1.0 - depth) * fade) };
+        (star, ink(0.0), [ink(TRAIL_END[0].1), ink(TRAIL_END[1].1), ink(TRAIL_END[2].1)])
+    };
     // A line's colour, `fade` of the way into the night, and its star's.
     let (calm, cyan, lavender) = ((theme::FAINT, 0.0, theme::CALM), (theme::CYAN, 0.55, theme::CYAN), (theme::FOCUS, 0.7, night(theme::FOCUS, 0.25)));
     let (left_side, right_side, rule) = match lit {
-        Lit::Nothing => (calm, calm, calm),
-        Lit::Rail => (cyan, calm, calm),
-        Lit::Chat => (lavender, lavender, lavender),
+        Lit::Nothing => (side_inks(calm), side_inks(calm), side_inks(calm)),
+        Lit::Rail => (side_inks(cyan), side_inks(calm), side_inks(calm)),
+        Lit::Chat => (side_inks(lavender), side_inks(lavender), side_inks(lavender)),
     };
-    let ink = |(colour, depth, _): (ratatui::style::Color, f32, ratatui::style::Color), fade: f32| if depth + fade == 0.0 { colour } else { night(colour, depth + (1.0 - depth) * fade) };
+    let area = buf.area;
+    let stride = usize::from(area.width);
     let mut put = |x: u16, y: u16, symbol: &str, colour: ratatui::style::Color| {
-        if let Some(cell) = buf.cell_mut((x, y)) {
-            cell.set_symbol(symbol).set_fg(colour);
+        if x >= area.x && x < area.right() && y >= area.y && y < area.bottom() {
+            let idx = usize::from(y - area.y) * stride + usize::from(x - area.x);
+            buf.content[idx].set_symbol(symbol).set_fg(colour);
         }
     };
     // The trails are the columns right before and right after `p.aether`, whose own first and last columns are the air
@@ -4436,20 +4554,29 @@ fn render_constellation(buf: &mut ratatui::buffer::Buffer, p: &layout::Panels, l
     let bottom = layout::input_box(p.input).bottom();
     let beside_right = p.quota.height > 1;
     let ends = TRAIL_END.len() as u16;
-    for (x, side) in (!p.radar.is_empty()).then_some((left, left_side)).into_iter().chain(beside_right.then_some((right, right_side))) {
-        put(x, top, "✦", side.2);
+    for (x, (star, body, fades)) in (!p.radar.is_empty()).then_some((left, left_side)).into_iter().chain(beside_right.then_some((right, right_side))) {
+        put(x, top, "✦", star);
         for y in top + 1..=bottom {
-            match TRAIL_END.get(usize::from((y + ends).saturating_sub(bottom + 1))).filter(|_| y + ends > bottom) {
-                Some((symbol, fade)) => put(x, y, symbol, ink(side, *fade)),
-                None => put(x, y, "│", ink(side, 0.0)),
+            let tail = usize::from((y + ends).saturating_sub(bottom + 1));
+            if y + ends > bottom && tail < TRAIL_END.len() {
+                put(x, y, TRAIL_END[tail].0, fades[tail]);
+            } else {
+                put(x, y, "│", body);
             }
         }
     }
     // The rule: between the stars, or from the star to the chat's last column, fading out there.
     let last = right.saturating_sub(if beside_right { 1 } else { 2 });
+    let (_, rule_body, rule_fades) = rule;
     for x in left + 1..=last {
-        let fade = if beside_right { None } else { TRAIL_END.get(usize::from((x + ends).saturating_sub(last + 1))).filter(|_| x + ends > last) };
-        put(x, top, "─", ink(rule, fade.map_or(0.0, |(_, fade)| *fade)));
+        if !beside_right && x + ends > last {
+            let tail = usize::from((x + ends).saturating_sub(last + 1));
+            if tail < TRAIL_END.len() {
+                put(x, top, "─", rule_fades[tail]);
+                continue;
+            }
+        }
+        put(x, top, "─", rule_body);
     }
 }
 
@@ -4606,7 +4733,6 @@ fn selected_project(content: &Content) -> Option<&str> {
     let at = content.selected?;
     let fallback = match content.tree.get(at)? {
         tree::TreeLine::Header { name, .. } => return Some(name),
-        tree::TreeLine::Section { .. } => return None,
         tree::TreeLine::Session { row, .. } => row.project.as_deref().map(crate::assistant::base_name),
     };
     content.tree[..at].iter().rev().find_map(|line| match line {
@@ -4758,35 +4884,42 @@ fn wordmark_ink(row: usize, col: usize) -> ratatui::style::Color {
 /// (`WORDMARK_REFLECTION`). It is the row of air over the rail's list, so it is left out when something is written
 /// there (the filter).
 fn wordmark(reflected: bool) -> Vec<Line<'static>> {
-    let width = usize::from(WORDMARK_COLS);
-    let rows = LETTERS[0].1.len();
-    let lit = |row: usize, col: usize| -> bool {
-        let (letter, dx) = (col / 4, col % 4);
-        row < rows && dx < 3 && LETTERS.iter().find(|(c, _)| *c == "AETHER".as_bytes()[letter] as char).is_some_and(|(_, rows)| rows[row].as_bytes()[dx] == b'#')
-    };
-    // The colour of half row `half` at `col`, `None` for the night: the letters' pixel rows, a half row of air, then the
-    // reflection, which reads the letters from their last pixel row up.
-    let pixel = |half: usize, col: usize| {
-        let mirrored = half.checked_sub(rows + 1).filter(|at| *at < WORDMARK_REFLECTION.len());
-        match mirrored {
-            Some(at) => lit(rows - 1 - at, col).then(|| theme::mix(theme::CALM, universe::NIGHT, WORDMARK_REFLECTION[at])),
-            None => lit(half, col).then(|| wordmark_ink(half, col)),
-        }
-    };
-    (0..if reflected { 4 } else { 3 })
-        .map(|line| {
-            Line::from(
-                (0..width)
-                    .map(|col| match (pixel(2 * line, col), pixel(2 * line + 1, col)) {
-                        (Some(top), Some(bottom)) => Span::styled("▀", Style::new().fg(top).bg(bottom)),
-                        (Some(top), None) => Span::styled("▀", Style::new().fg(top)),
-                        (None, Some(bottom)) => Span::styled("▄", Style::new().fg(bottom)),
-                        (None, None) => Span::raw(" "),
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect()
+    static CACHED: std::sync::OnceLock<[Vec<Line<'static>>; 2]> = std::sync::OnceLock::new();
+    let pair = CACHED.get_or_init(|| {
+        let build = |with_reflection: bool| {
+            let width = usize::from(WORDMARK_COLS);
+            let rows = LETTERS[0].1.len();
+            let lit = |row: usize, col: usize| -> bool {
+                let (letter, dx) = (col / 4, col % 4);
+                row < rows && dx < 3 && LETTERS.iter().find(|(c, _)| *c == "AETHER".as_bytes()[letter] as char).is_some_and(|(_, rows)| rows[row].as_bytes()[dx] == b'#')
+            };
+            // The colour of half row `half` at `col`, `None` for the night: the letters' pixel rows, a half row of air, then the
+            // reflection, which reads the letters from their last pixel row up.
+            let pixel = |half: usize, col: usize| {
+                let mirrored = half.checked_sub(rows + 1).filter(|at| *at < WORDMARK_REFLECTION.len());
+                match mirrored {
+                    Some(at) => lit(rows - 1 - at, col).then(|| theme::mix(theme::CALM, universe::NIGHT, WORDMARK_REFLECTION[at])),
+                    None => lit(half, col).then(|| wordmark_ink(half, col)),
+                }
+            };
+            (0..if with_reflection { 4 } else { 3 })
+                .map(|line| {
+                    Line::from(
+                        (0..width)
+                            .map(|col| match (pixel(2 * line, col), pixel(2 * line + 1, col)) {
+                                (Some(top), Some(bottom)) => Span::styled("▀", Style::new().fg(top).bg(bottom)),
+                                (Some(top), None) => Span::styled("▀", Style::new().fg(top)),
+                                (None, Some(bottom)) => Span::styled("▄", Style::new().fg(bottom)),
+                                (None, None) => Span::raw(" "),
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect()
+        };
+        [build(false), build(true)]
+    });
+    pair[usize::from(reflected)].clone()
 }
 
 /// What standing on a session of the rail shows under its rows (bandeja-riel-orbita S9, «al pasar se ve lo esencial»):
@@ -5325,7 +5458,7 @@ const NO_SESSIONS: &str = "sin sesiones activas · n inicia un agente";
 
 /// What the bottom border of the radar counts: the projects and the sessions on it (a sub-agent is part of its session).
 fn radar_count(content: &Content) -> Option<String> {
-    let projects = content.tree.iter().filter(|line| line.is_project_header()).count();
+    let projects = content.tree.iter().filter(|line| line.is_header()).count();
     let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     // Under a filter it counts what the filter leaves on the radar.
     let sessions = content.filter.as_ref().map_or(content.stats.sessions, |filter| filter.shown);

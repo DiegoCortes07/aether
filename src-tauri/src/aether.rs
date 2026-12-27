@@ -941,7 +941,7 @@ fn bound_slot<'a>(out: &'a mut Vec<Bound>, source: &str, session: &str, actor: O
 
 /// Crosses what the events, the terminals and their console runs say about where each actor works with the recognized
 /// folders. A cwd that is not inside one is no tree: nothing here widens what Aether may read.
-fn bind_actors(events: &[crate::model::AgentEvent], terminals: &[crate::terminal::protocol::SessionInfo], recognized: &[PathBuf]) -> Vec<Bound> {
+fn bind_actors<'a>(events: &'a [crate::model::AgentEvent], terminals: &[crate::terminal::protocol::SessionInfo], recognized: &[PathBuf]) -> Vec<Bound> {
     use crate::model::Agent;
     let mut tree_cache: std::collections::HashMap<String, Option<PathBuf>> = std::collections::HashMap::new();
     let mut tree = |raw: &str| -> Option<PathBuf> {
@@ -958,16 +958,47 @@ fn bind_actors(events: &[crate::model::AgentEvent], terminals: &[crate::terminal
         resolved
     };
     let mut out: Vec<Bound> = Vec::new();
-    let mut ordered: Vec<&crate::model::AgentEvent> = events.iter().filter(|e| !e.session_id.is_empty()).collect();
-    ordered.sort_by_key(|e| e.ts);
-    for e in ordered {
-        if out.len() >= 64 { break; }
-        let source = if e.source.as_deref() == Some("gentle-shell") { "pi" } else {
-            match e.agent { Agent::Claude => "claude", Agent::Codex => "codex", Agent::Opencode => "opencode", Agent::Agy => "agy", Agent::Deepseek => "deepseek" }
+    // Fast path when events are already timestamp-ordered: avoid sorting 5,000 refs and resolve `tree(project)` once per slot.
+    let needs_sort = events.windows(2).any(|w| w[0].ts > w[1].ts);
+    let mut index_by_actor: std::collections::HashMap<(&str, Option<&str>), usize> = std::collections::HashMap::new();
+    let mut latest_project: Vec<Option<&str>> = Vec::new();
+    let mut observe = |e: &'a crate::model::AgentEvent| -> bool {
+        if e.session_id.is_empty() { return true; }
+        let bare = thread::bare(&e.session_id);
+        let key = (bare, e.actor_id.as_deref());
+        let idx = if let Some(&idx) = index_by_actor.get(&key) {
+            idx
+        } else {
+            if out.len() >= 64 { return false; }
+            let source = if e.source.as_deref() == Some("gentle-shell") { "pi" } else {
+                match e.agent { Agent::Claude => "claude", Agent::Codex => "codex", Agent::Opencode => "opencode", Agent::Agy => "agy", Agent::Deepseek => "deepseek" }
+            };
+            let idx = out.len();
+            out.push(Bound { focus: thread::Focus { source: source.to_owned(), session_id: bare.to_owned(), actor: e.actor_id.clone() }, trees: Vec::new() });
+            latest_project.push(None);
+            index_by_actor.insert(key, idx);
+            idx
         };
-        let slot = bound_slot(&mut out, source, &e.session_id, e.actor_id.as_deref());
-        // The latest folder an event reported is where the actor works now.
-        if let Some(project) = &e.project { slot.trees = tree(project).into_iter().collect(); }
+        if let Some(project) = e.project.as_deref() {
+            latest_project[idx] = Some(project);
+        }
+        true
+    };
+    if needs_sort {
+        let mut sorted_storage: Vec<&crate::model::AgentEvent> = events.iter().filter(|e| !e.session_id.is_empty()).collect();
+        sorted_storage.sort_by_key(|e| e.ts);
+        for &e in &sorted_storage {
+            if !observe(e) { break; }
+        }
+    } else {
+        for e in events {
+            if !observe(e) { break; }
+        }
+    }
+    for (slot, project) in out.iter_mut().zip(latest_project) {
+        if let Some(project) = project {
+            slot.trees = tree(project).into_iter().collect();
+        }
     }
     for t in terminals {
         let mut seen: Vec<(&str, &str)> = t.linked_session_id.iter().map(|s| (s.as_str(), t.cwd.as_str())).collect();
@@ -3576,11 +3607,13 @@ impl Aether {
                 Ok(out) => {
                     *ran = true;
                     self.emit(AetherEvent::Tool { tool: proposal.action.clone(), ok: true, summary: clean(&proposal.title, 120) });
+                    let mut msg = format!("Hecho. {}", out.message);
                     // A restarted mission agent runs in a new terminal: the mission follows it.
                     if let (crate::assistant::actions::ACTION_RESTART, Some(new)) = (proposal.action.as_str(), out.spawned.as_deref()) {
-                        self.mission_restarted(&proposal.target_session, new);
+                        if let Err(warning) = self.mission_restarted(&proposal.target_session, new) {
+                            msg.push_str(&format!(" {warning}"));
+                        }
                     }
-                    let mut msg = format!("Hecho. {}", out.message);
                     if proposal.launch.profile.is_some() { msg.push_str(" Perfil solicitado; el arranque no confirma su enlace ni ejecución."); }
                     if let (Some(then), Some(id)) = (then, out.spawned) {
                         match self.deliver_followup(id, then, None) {
@@ -3824,10 +3857,15 @@ impl Aether {
             synthesizer.as_ref().map(|s| s as &dyn context::synthesis::Synthesizer)));
         let history = projected.as_deref().unwrap_or_default();
         let continuation = self.continuation_block(&turn_target);
-        let world = observations.map(str::to_owned).unwrap_or_else(|| format!("{}{}{correction_world}{status_world}{focus}{}{}{continuation}{}",
-            self.world_with_events(&snapshot, &events, &roots), self.selected_session_with(session_id, &snapshot, &events),
-            self.project_state.context(user, &roots, &events), turn_target.block(self.thread.destination(self.conversation_key().as_ref()).as_ref()),
-            context::evidence(&events, &snapshot, session_id, user, crate::collector::now_ms(), &missions)));
+        let world = observations.map(str::to_owned).unwrap_or_else(|| {
+            let shared_rows = if events.is_empty() { Vec::new() } else { crate::assistant::session_rows(&events) };
+            format!("{}{}{correction_world}{status_world}{focus}{}{}{continuation}{}",
+                self.world_with_events_and_rows(&snapshot, &events, Some(&shared_rows), &roots),
+                self.selected_session_with(session_id, &snapshot, &events),
+                self.project_state.context(user, &roots, &events),
+                turn_target.block(self.thread.destination(self.conversation_key().as_ref()).as_ref()),
+                context::evidence_with_rows(&events, Some(&shared_rows), &snapshot, session_id, user, crate::collector::now_ms(), &missions))
+        });
         let digest = if observations.is_some() { String::new() } else { self.prior_tool_digest() };
         let cut = cut_note(user, user_limit, self.user_cut.load(Ordering::SeqCst));
         // Overlap reads only for an explicitly named source. Ordinary questions,
@@ -4747,6 +4785,16 @@ impl Aether {
     }
 
     fn world_with_events(&self, snapshot: &snapshot::Data, events: &[crate::model::AgentEvent], roots: &[String]) -> String {
+        self.world_with_events_and_rows(snapshot, events, None, roots)
+    }
+
+    fn world_with_events_and_rows(
+        &self,
+        snapshot: &snapshot::Data,
+        events: &[crate::model::AgentEvent],
+        precomputed_rows: Option<&[crate::assistant::SessionRow]>,
+        roots: &[String],
+    ) -> String {
         let now = crate::collector::now_ms();
         let memory = self.assistant.memory();
         let mut alerts = self.monitor.open_alerts();
@@ -4761,7 +4809,7 @@ impl Aether {
         let pulse = world::event_pulse(events, now, self.assistant.mirror_progress());
         let input = world::WorldInput { events, terminals: &terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots, audit: &audit, memory: &mem, quota: &quota, now };
         format!("{}{pulse}{}{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background.world_text(now),
-            self.integrator_world_missions(), budget, world::world_with_waits(&input, &waits))
+            self.integrator_world_missions(), budget, world::world_with_waits_and_rows(&input, &waits, precomputed_rows))
     }
 
     pub fn roots(&self) -> Vec<String> { self.assistant.roots() }
@@ -5710,7 +5758,7 @@ impl Aether {
     pub(in crate::aether) fn act_sharing(&self, raw: RawProposal, shared: &[shared_images::Shared]) -> ToolOutcome {
         let n = shared.len();
         let note = format!("Comparte {} como copia temporal mientras dure la misión.", if n == 1 { "1 imagen".to_owned() } else { format!("{n} imágenes") });
-        let outcome = self.act_full(raw, None, vec![], true, Some(&note), shared);
+        let outcome = self.act_full(raw, None, vec![], true, Some(&note), shared, None);
         if matches!(&outcome, ToolOutcome::Result(text) if text.starts_with("refused:")) {
             for s in shared { let _ = std::fs::remove_file(&s.path); }
         }
@@ -5723,13 +5771,20 @@ impl Aether {
 
     /// `act_with`; `note` follows what it does, on the card and in the question (a start with no task says so).
     fn act_noted(&self, raw: RawProposal, then: Option<Followup>, extra_danger: Vec<String>, confirm_only: bool, note: Option<&str>) -> ToolOutcome {
-        self.act_full(raw, then, extra_danger, confirm_only, note, &[])
+        self.act_full(raw, then, extra_danger, confirm_only, note, &[], None)
     }
 
     /// `act_noted`; `shared`: the image copies the message names, listed on the card.
-    fn act_full(&self, raw: RawProposal, then: Option<Followup>, extra_danger: Vec<String>, confirm_only: bool, note: Option<&str>, shared: &[shared_images::Shared]) -> ToolOutcome {
+    fn act_full(&self, raw: RawProposal, then: Option<Followup>, extra_danger: Vec<String>, confirm_only: bool,
+        note: Option<&str>, shared: &[shared_images::Shared], recovery: Option<&crate::terminal::protocol::SessionInfo>) -> ToolOutcome {
         self.state("actuando");
-        let (pending, rejected, auto) = self.assistant.propose_for_chat(&raw, confirm_only || batch::collecting());
+        let (pending, rejected, auto) = self.assistant.propose_for_chat(&raw, confirm_only || recovery.is_some() || batch::collecting());
+        if let (Some(prior), Some(offer)) = (recovery, &pending) {
+            if !self.assistant.resumes_terminal(&offer.token, prior) {
+                self.assistant.withdraw_unshown_action(&offer.token);
+                return self.refuse(&raw.action, "la sesión cambió al preparar la reanudación; no iniciaré una sesión nueva");
+            }
+        }
         if let Some(done) = auto {
             self.emit_console(AetherEvent::Tool { tool: raw.action.clone(), ok: done.status == "ok", summary: clean(&done.target_label, 120) }, stages::opens(&raw.action, &raw.payload), None);
             let mut text = format!("{}: {}", if done.status == "ok" { "done" } else { "failed" }, done.message);

@@ -783,7 +783,7 @@ impl Host {
         let host = self.clone();
         let s = session.clone();
         std::thread::spawn(move || {
-            let code = early_code.or_else(|| child.wait().map(|st| st.exit_code() as i64).ok());
+            let code = early_code.or_else(|| wait_for_exit(&mut *child));
             if is_opencode {
                 host.finish_opencode(&s, code, reader_thread, early_code.map(|_| diagnostic_tx));
             } else {
@@ -810,7 +810,7 @@ impl Host {
     fn pump_output(&self, session: &Arc<Session>, mut reader: Box<dyn Read + Send>) {
         let mut buf = vec![0u8; 16 * 1024];
         loop {
-            let n = match reader.read(&mut buf) {
+            let n = match retry_pty_io(|| reader.read(&mut buf)) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
             };
@@ -1000,6 +1000,34 @@ fn answer_trust(session: &Arc<Session>, reply: super::trust::Reply) {
     st.trust_answered = true;
 }
 
+/// Only for blocking reads and exit observation, never for writes: input may already have arrived.
+fn retry_pty_io<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    loop {
+        match op() {
+            Err(e) if matches!(e.kind(), Interrupted | TimedOut | WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Finishing tears down the PTY and the Windows job. Never do that on a transient
+/// wait failure, or when a subsequent status query still sees a running child.
+fn wait_for_exit(child: &mut dyn portable_pty::Child) -> Option<i64> {
+    loop {
+        if let Ok(status) = retry_pty_io(|| child.wait()) {
+            return Some(status.exit_code() as i64);
+        }
+        match retry_pty_io(|| child.try_wait()) {
+            Ok(None) => std::thread::sleep(Duration::from_millis(250)),
+            Ok(Some(status)) => return Some(status.exit_code() as i64),
+            Err(_) => return None,
+        }
+    }
+}
+
 fn observe_opencode_start(child: &mut dyn portable_pty::Child) -> std::io::Result<Option<i64>> {
     // The Windows npm shim can take over half a second just to report a rejected flag.
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1086,6 +1114,18 @@ mod echo_measure;
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn transient_pty_errors_are_neither_exit_nor_end_of_output() {
+        use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock, BrokenPipe};
+        let mut waits = [Err(Interrupted.into()), Err(TimedOut.into()), Ok(0i64)].into_iter();
+        assert_eq!(retry_pty_io(|| waits.next().unwrap()).unwrap(), 0);
+        let mut reads = [Err(WouldBlock.into()), Ok(8usize), Ok(0)].into_iter();
+        assert_eq!(retry_pty_io(|| reads.next().unwrap()).unwrap(), 8);
+        assert_eq!(retry_pty_io(|| reads.next().unwrap()).unwrap(), 0);
+        let mut broken = [Err::<usize, _>(BrokenPipe.into())].into_iter();
+        assert_eq!(retry_pty_io(|| broken.next().unwrap()).unwrap_err().kind(), BrokenPipe);
+    }
 
     fn launch_fixture(program: &str, unix: &str, windows: &str) -> (Arc<Host>, Result<Value, TermError>) {
         let host = Arc::new(Host {

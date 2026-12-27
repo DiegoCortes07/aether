@@ -4,6 +4,33 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use std::sync::Mutex;
 
+#[test]
+fn a_missing_list_reply_does_not_detach_the_raw_view_or_delay_keys_until_recovery() {
+    use super::pane::tests::{session, FakeHost};
+    let host = FakeHost::start(vec![session("same", "codex", true)], &[("same", b"screen")]);
+    let (tx, rx) = mpsc::sync_channel(CAPACITY);
+    let (commands, command_rx) = mpsc::sync_channel(CAPACITY);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let client = TerminalClient::existing(host.config(), view_events("same".into(), tx.clone(), overflow.clone()));
+    let handle = std::thread::spawn(move || worker(client, "same".into(), (80, 24), command_rx, tx, overflow, Arc::new(AtomicBool::new(false))));
+    assert!(matches!(rx.recv_timeout(ARRIVES), Ok(Update::Event(TermEvent::Output { snapshot: true, .. }))));
+    host.interrupt_observation(true);
+    assert!(matches!(rx.recv_timeout(ARRIVES), Ok(Update::Notice(RECONNECTING))));
+    commands.send(Command::Input(b"stale".to_vec())).unwrap();
+    commands.send(Command::Resize(78, 22)).unwrap();
+    let lists = host.count("list");
+    assert!(host.wait(|host| host.count("list") > lists));
+    host.interrupt_observation(false);
+    assert!(matches!(rx.recv_timeout(ARRIVES), Ok(Update::Notice(RECONNECTED))));
+    commands.send(Command::Input(b"fresh".to_vec())).unwrap();
+    assert!(host.wait(|host| host.writes() == [b"fresh".to_vec()]));
+    drop(commands);
+    handle.join().unwrap();
+    assert_eq!(host.writes(), [b"fresh".to_vec()]);
+    assert_eq!(host.count("resize"), 2);
+    assert!(host.only_views());
+}
+
 /// How long a test waits for something that must arrive. Longer than the client's own `REQUEST_TIMEOUT`: on a slow
 /// machine the client's error is what the test reports, never this wait. A passing test does not spend it.
 const ARRIVES: Duration = Duration::from_secs(20);
@@ -317,7 +344,7 @@ fn protocol_view_admission_ignores_foreign_output_and_exit_but_keeps_own_events_
     loop {
         match rx.recv_timeout(Duration::from_secs(3)) {
             Ok(Update::Event(event)) => admitted.push(event),
-            Ok(Update::Status(_)) => panic!("unexpected worker status"),
+            Ok(Update::Status(_) | Update::Notice(_)) => panic!("unexpected worker status"),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => panic!("connection-level disconnect was lost"),
         }
