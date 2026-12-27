@@ -208,7 +208,10 @@ impl Range {
                     let proposal = Self::Proposals(1).matches("aether", &turn.text)
                         || turn.text.contains("┌─") || turn.text.contains("╭─")
                         || turn.text.lines().any(|line| line.starts_with("## "));
-                    if accepts(&reply) && proposal {
+                    // An explicit acceptance of the last answer selects the user turn it answers even when that answer
+                    // was not formatted as a numbered proposal (a question, an offer or plain prose).
+                    let accepted_last = accepts(&reply) && index + 1 == recent.len();
+                    if accepts(&reply) && (proposal || accepted_last) {
                         selected = Some((index, answers));
                     } else if selected.is_some() {
                         break;
@@ -482,6 +485,12 @@ mod tests {
             vec![proposal(), row("user", "Sí"), row("user", "Otra tarea")]] {
             assert!(Range::approved_followup("no solo texto!", &history).is_none());
         }
+        // An explicit acceptance of the last answer selects the user turn it answers even when that answer is plain
+        // prose or a question, not a numbered proposal: «si, dejale eso a un solo agente» after an offer.
+        let offer = [row("user", "Arregla el estado de los agentes y sus avisos."), row("aether", "Puedo repartirlo entre un agente o dos.")];
+        assert!(matches!(Range::approved_followup("si, dejale eso a un solo agente", &offer), Some(Range::ApprovedExchange(1))));
+        assert!(Range::approved_followup("sí", &offer).is_none(), "a bare yes is never reinterpreted");
+        assert!(Range::approved_followup("Añade una estrella.", &offer).is_none(), "a refinement with no acceptance still needs a proposal");
     }
 
     #[test]

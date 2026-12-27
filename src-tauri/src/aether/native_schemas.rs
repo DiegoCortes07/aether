@@ -262,7 +262,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("task", text("One short line that names the work, from the user's request; ask for it when it is missing. Not with instruction")),
             ("handoff", object(&["objective"], &[
                 ("objective", text("What is wanted and why, never how")),
-                ("context", text("What helps: the project, where things live, decisions already made")),
+                ("context", text("What helps: checked facts, where things live, decisions already made; separate them from guesses and unexamined points, never unverified diagnoses or line numbers")),
                 ("constraints", text("Only the limits the user gave")),
                 ("format", text("Only the output format the user asked for")),
                 ("plan", text("Only the steps the user spelled out")),

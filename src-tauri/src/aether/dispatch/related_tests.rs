@@ -92,7 +92,8 @@ fn a_claim_about_a_mission_of_this_run_is_grounded_in_what_aether_recorded_of_it
     assert_eq!(brief.agents, [
         RelatedAgent { said: "cache-de-sesion".into(), name: "cache-de-sesion".into(), record: record(&running, "en curso"),
             objective: Some("Ordenar la caché de sesión".into()), relation: "Ambos tocan src/session.rs".into() },
-        RelatedAgent { said: "1b2c3d".into(), name: "indice".into(), record: record(&settled, "terminó y su rama sigue sin integrar"),
+        RelatedAgent { said: "1b2c3d".into(), name: "indice".into(),
+            record: record(&settled, "según el registro de AETHER: terminó; su rama no consta integrada"),
             objective: Some(crate::assistant::clean(&settled.request.task, 300)), relation: "Usa su índice".into() },
         RelatedAgent { said: "menu".into(), name: "menu".into(), record: record(&merged, "ya integrada"),
             objective: Some("Aclarar el menú".into()), relation: "Mismo módulo".into() },
@@ -157,6 +158,9 @@ fn a_mission_named_by_its_terminal_is_grounded_in_the_missions_own_record() {
     let r = rig();
     let mut hosted = mission(&r, "0a1b2c", "cache-de-sesion", "Ordenar la caché de sesión");
     hosted.hosted = "n7".into();
+    *r.host.sessions.lock().unwrap() = Some(vec![SessionInfo { id: "n7".into(), program: "claude".into(), title: "t".into(),
+        cwd: hosted.request.plan.path.to_string_lossy().into_owned(), linked_session_id: None, started_ms: 2, alive: true,
+        exit_code: None, idle_ms: Some(0), agents: vec![] }]);
     r.aether.missions.lock().unwrap().push(hosted.clone());
     let brief = grounded(&r, vec![claim("t-n7", "Ambos tocan src/session.rs"), claim("cache-de-sesion", "La misma, por su nombre")]);
     assert_eq!(brief.agents, [RelatedAgent { said: "t-n7".into(), name: "cache-de-sesion".into(),
@@ -164,6 +168,41 @@ fn a_mission_named_by_its_terminal_is_grounded_in_the_missions_own_record() {
             format!("carpeta `{}`", hosted.request.plan.path.to_string_lossy()), "en curso".to_owned()],
         objective: Some("Ordenar la caché de sesión".into()), relation: "Ambos tocan src/session.rs".into() }]);
     assert!(brief.unresolved.is_empty());
+}
+
+#[test]
+fn a_mission_restarted_or_taken_over_reports_the_live_terminal_instead_of_the_stale_record() {
+    let r = rig();
+    let mut restarted = mission(&r, "0a1b2c", "cache-de-sesion", "Ordenar la caché de sesión");
+    restarted.hosted = "n7".into();
+    let mut stale = mission(&r, "1b2c3d", "indice", "Reconstruir el índice de búsqueda");
+    stale.request.program = "agy".into();
+    stale.request.label = "Antigravity CLI".into();
+    stale.hosted = "n1".into();
+    stale.settled = Some("el agente terminó (código 0)".into());
+    let other = mission(&r, "2c3d4e", "menu", "Aclarar el menú");
+    r.aether.missions.lock().unwrap().extend([restarted.clone(), stale.clone(), other]);
+    // n7 was restarted and now runs Codex; in the settled mission's folder a different live terminal works now.
+    *r.host.sessions.lock().unwrap() = Some(vec![
+        SessionInfo { id: "n7".into(), program: "codex".into(), title: "t".into(),
+            cwd: restarted.request.plan.path.to_string_lossy().into_owned(), linked_session_id: None, started_ms: 2, alive: true,
+            exit_code: None, idle_ms: Some(0), agents: vec![] },
+        SessionInfo { id: "n2".into(), program: "codex".into(), title: "t".into(),
+            cwd: stale.request.plan.path.to_string_lossy().into_owned(), linked_session_id: None, started_ms: 3, alive: true,
+            exit_code: None, idle_ms: Some(0), agents: vec![] },
+    ]);
+    let brief = grounded(&r, vec![claim("cache-de-sesion", "Ambos tocan src/session.rs"), claim("indice", "Usa su índice")]);
+    let record = |m: &Mission, program: &str, state: &str| vec![program.to_owned(), format!("rama `{}`", m.request.plan.branch),
+        format!("carpeta `{}`", m.request.plan.path.to_string_lossy()), state.to_owned()];
+    assert_eq!(brief.agents, [
+        RelatedAgent { said: "cache-de-sesion".into(), name: "cache-de-sesion".into(),
+            record: record(&restarted, "Claude Code (su terminal actual usa codex)", "en curso"),
+            objective: Some("Ordenar la caché de sesión".into()), relation: "Ambos tocan src/session.rs".into() },
+        RelatedAgent { said: "indice".into(), name: "indice".into(),
+            record: record(&stale, "Antigravity CLI", "otra terminal (codex) trabaja ahora en esa carpeta; el registro de esta misión puede estar desactualizado"),
+            objective: Some("Reconstruir el índice de búsqueda".into()), relation: "Usa su índice".into() },
+    ]);
+    assert!(!brief.agents[1].record.iter().any(|part| part.contains("terminó")), "a live takeover is not hidden behind a stale finished state");
 }
 
 #[test]

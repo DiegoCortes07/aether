@@ -39,11 +39,12 @@ const BESIDE: u16 = INDEX + 4;
 /// Under this width inside the sheet there is no index.
 const INDEX_MIN: u16 = 88;
 /// The sections of a handoff in the order the file has them: its name there and here, and whether it binds the agent.
-const SECTIONS: [(&str, &str, bool); 12] = [
+const SECTIONS: [(&str, &str, bool); 13] = [
     ("objective", "Objetivo", false),
     ("context", "Contexto", false),
     ("project", "Proyecto", false),
     ("related_agents", "Agentes relacionados", false),
+    ("conversation", "Conversación", false),
     ("constraints", "Condiciones", true),
     ("format", "Formato", false),
     ("plan", "Plan", false),

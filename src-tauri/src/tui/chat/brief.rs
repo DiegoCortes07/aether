@@ -28,9 +28,10 @@ const KEY: &str = "Alt+U";
 const HANDED: &str = "▸ Lo que recibirá el agente";
 
 /// The headings AETHER writes in a handoff (`aether::edit::handoff`), as the card says them.
-const SECTIONS: [(&str, &str); 12] = [
+const SECTIONS: [(&str, &str); 13] = [
     ("objective", "Objetivo"), ("context", "Contexto"), ("constraints", "Condiciones"), ("format", "Formato"), ("plan", "Plan"),
-    ("acceptance", "Aceptación"), ("project", "Proyecto"), ("related_agents", "Otros agentes"), ("finish", "Cierre"),
+    ("acceptance", "Aceptación"), ("project", "Proyecto"), ("related_agents", "Otros agentes"), ("conversation", "Conversación"),
+    ("finish", "Cierre"),
     ("files_read", "Archivos leídos"), ("partial_diff", "Diff parcial"), ("user_request", "Tu petición"),
 ];
 
