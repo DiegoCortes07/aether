@@ -159,6 +159,50 @@ fn a_failed_selected_model_does_not_dump_search_results_or_try_another_provider(
     assert_eq!(r.memory.audit_list(100).iter().filter(|row| row.action_kind == "web_search").count(), 1);
 }
 
+/// DeepSeek writes in JSON mode when the prompt says «JSON»; the others may wrap their words too. Only the words are shown.
+#[test]
+fn a_synthesis_written_as_an_envelope_shows_its_words_and_a_heading_of_sources_does_not_hide_a_sentence() {
+    let ask = |written: &str| {
+        let r = rig(&[], none());
+        r.seq.replies.lock().unwrap().push_back(written.into());
+        r.aether.assistant.set_deepseek(r.seq.clone());
+        r.aether.assistant.set_engine("deepseek", false, 1).unwrap();
+        *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new("Exa", "Exa", |_, _| Ok(sample())));
+        r.aether.say(REQUEST).unwrap().reply
+    };
+    for written in [r#"{"say":"El eclipse será total.\nSe verá en España."}"#, "```json\n{\"answer\": \"El eclipse será total.\\nSe verá en España.\"}\n```", "El eclipse será total.\nSe verá en España."] {
+        let reply = ask(written);
+        assert!(reply.starts_with("El eclipse será total.\nSe verá en España.\n\nFuentes de Exa"), "{written}: {reply}");
+    }
+    // A model that calls a tool instead of answering gets neither the call nor the raw results shown.
+    let reply = ask(r#"{"say":"Leo el archivo.","calls":[{"tool":"read_file","args":{"path":"notes.md"}}]}"#);
+    assert!(reply.contains("no pudo redactar") && !reply.contains("read_file"), "{reply}");
+    let reply = ask("Fuentes de la NASA confirman la fecha.\nSources agree on it.\n\n**Referencias:**\n- inventada");
+    assert!(reply.starts_with("Fuentes de la NASA confirman la fecha.\nSources agree on it.\n\nFuentes de Exa") && !reply.contains("inventada"), "{reply}");
+}
+
+/// Under a reply with options, only a question that stands on its own leaves the chat: the rest is about that reply.
+#[test]
+fn a_follow_up_about_the_offered_options_never_becomes_a_public_search() {
+    for about_the_reply in ["investiga la opción 2", "investiga la 2", "busca más opciones", "busca otra solución", "busca la segunda opción", "investiga ambas",
+        "investiga más sobre la primera", "investiga cuál conviene más", "investiga los riesgos de cada una", "busca otra forma de hacerlo", "investiga eso mejor",
+        "investiga a fondo el plan", "busca la causa", "busca el cliente que no pagó", "search for the second one", "look up another option"] {
+        assert!(!research::explicit_followup(about_the_reply), "{about_the_reply}");
+    }
+    for public in ["busca a tibo, sobre los resets que menciono para navidad", "busca noticias de la NASA", "investiga SQLite contra Postgres",
+        "busca en internet la segunda guerra mundial", "buscame a mi"] {
+        assert!(research::explicit_followup(public), "{public}");
+    }
+    let r = rig(&[r#"{"say":"La segunda usa SQLite."}"#], none());
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let record = sent.clone();
+    *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new("Exa", "Exa", move |query, _| { record.lock().unwrap().push(query.to_owned()); Ok(sample()) }));
+    r.aether.assistant.set_engine("agy", false, 1).unwrap();
+    r.aether.record_offered_options(&["Migrar los datos del cliente".into(), "Usar SQLite".into()]);
+    let reply = r.aether.say("investiga la opción que usa los datos del cliente").unwrap().reply;
+    assert!(reply.contains("La segunda usa SQLite") && sent.lock().unwrap().is_empty(), "{reply}");
+}
+
 #[test]
 fn explicit_public_github_identity_preserves_primary_query_and_constructs_a_bounded_follow_up() {
     assert_eq!(research::topic("Investiga https://github.com/example-user"),

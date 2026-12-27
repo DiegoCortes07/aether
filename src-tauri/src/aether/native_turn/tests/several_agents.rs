@@ -115,10 +115,12 @@ fn ordered_handoff_only_keeps_the_users_search_not_a_second_model_action() {
         ));
         let message = |objective| ("message_agent", json!({"target":"t-gs1", "instruction":{"objective":objective}}));
         c.calls(vec![message("Explica el problema con la búsqueda"), message("Comunica otra vez el problema")]);
+        // The chosen model writes the answer from what the search found, with no tools of its own.
+        c.says("El evento reúne proyectos hechos en público.");
         let ask = c.say("Envíale el mensaje a Codex, luego investiga sobre https://fly.io/hackmas/");
         assert!(ask.contains("escribir en"), "{ask}");
         let reply = c.say("sí");
-        assert!(reply.contains("Información sintética del evento") && !reply.contains("Comunica otra vez"), "{reply}");
+        assert!(reply.contains("\n\nEl evento reúne proyectos hechos en público.\n\nFuentes de Exa") && reply.contains("https://fly.io/hackmas/") && !reply.contains("Comunica otra vez") && !reply.contains("\"say\""), "{reply}");
         assert_eq!(searches.lock().unwrap().len(), 1, "only the user-authorized search");
         let query = &searches.lock().unwrap()[0];
         assert!(query.contains("fly.io") && query.contains("hackmas") && !query.contains("Envíale el mensaje"), "{query}");
