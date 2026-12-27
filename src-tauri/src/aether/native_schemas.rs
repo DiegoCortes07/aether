@@ -165,7 +165,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("instruction", instruction("text")),
             ("text", text("Only a short direct answer to what the agent asked")),
         ]),
-        "stop_agent" => ("Stops a running agent.", &[], vec![
+        "stop_agent" => ("Stops one running agent, several (targets), or all live agents (target: \"all\") in a single call and confirmation.", &[], vec![
             ("target", text("One agent: its t-... ref, its terminal id, or its mission's id or slug; or all for every live agent. Not with targets")),
             ("targets", list(text("A t-... ref, a terminal id, or a mission's id or slug; never all"), "Several agents at once, instead of target")),
         ]),
@@ -209,7 +209,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("endLine", whole("Last line of the range, at most 200 after startLine")),
             ("cursor", text("The next value of a ranged read, with only folder and path besides")),
         ]),
-        "search" => ("Searches text in the files of a project.", &["folder", "pattern"], vec![
+        "search" => ("Searches literal text (3-100 chars) in the files of a project.", &["folder", "pattern"], vec![
             ("folder", text("Absolute path of the project")),
             ("pattern", text("Literal text to find, 3 characters or more")),
             ("after", text("Where to continue: the after the previous search names, with the same folder and pattern")),

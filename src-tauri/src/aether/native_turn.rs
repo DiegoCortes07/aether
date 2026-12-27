@@ -201,6 +201,11 @@ pub(crate) trait NativeRunner: Send + Sync {
 
     fn accepts_history(&self, _effort: Option<&str>) -> bool { false }
 
+    /// Whether this runner's MCP client loads tools lazily without exposing JSON parameter schemas to the model
+    /// (e.g. AGY's restricted `radar-native` agent). When `true`, `native_branch` appends a compact schema reference
+    /// built from the turn's exact active catalog.
+    fn inline_tool_schemas(&self) -> bool { false }
+
     fn run_with_history(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), _history: &[HistoryTurn]) -> Result<NativeAnswer, AssistantError> {
         self.run_native(req, cancel, on_text)
     }
@@ -1433,7 +1438,7 @@ impl Aether {
         let limit = t.engine.input_limit(None);
         let budget = context::Budget::for_model(limit, native.id, &native.model, catalogs.len())
             .with_persistent_chat(self.thread.portable.persistent_chat());
-        let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules());
+        let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules_for(native.id));
         let attached = t.engine.images();
         let mut sees = !t.engine.blind(native.id, &native.model);
         let save_transcript = self.thread.portable.saves_transcript(t.engine);
@@ -1470,13 +1475,26 @@ impl Aether {
             let read_only = gate.is_read_only_only() || self.plan.load(Ordering::SeqCst);
             let catalog = TurnTools::catalog(read_only, &catalogs, window.as_ref(), self.pilot_tools());
             let has_image_guide = !image_guide.is_empty();
+            let visible_catalog: Vec<Value> = catalog
+                .into_iter()
+                .filter(|tool| {
+                    tool["name"].as_str().is_some_and(|name| {
+                        (has_image_guide || name != super::image_reading::TOOL) && gate.advertises(name)
+                    })
+                })
+                .collect();
             let active = context::active_tools(
-                catalog.iter().filter_map(|t| t["name"].as_str()).filter(|&n| has_image_guide || n != super::image_reading::TOOL),
+                visible_catalog.iter().filter_map(|t| t["name"].as_str()),
                 &gate,
             );
+            let schemas = if native.runner.inline_tool_schemas() {
+                native_tools::compact_tool_reference(&visible_catalog)
+            } else {
+                String::new()
+            };
             let header = context::turn_header(native.id, &native.model, limit, IDLE_TIMEOUT, max_turns as usize, 1);
             let recovery = if reduced_history.is_some() { context::RECOVERY } else { "" };
-            let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}{recovery}{header}{active}", t.cut);
+            let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}{recovery}{header}{active}{schemas}", t.cut);
             let mut binding = if scoped || window.is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }
                 else { self.chat_binding(native.id, &native.model, t.profile) };
             let local = reduced_history.as_deref().unwrap_or(t.history);

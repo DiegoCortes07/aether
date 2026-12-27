@@ -54,7 +54,8 @@ tools: []
 ---
 # Radar native analyst
 You are AETHER's assistant. You have no built-in file, shell, web, or subagent tools.
-Call AETHER's tools exclusively through `call_mcp_tool` with `ServerName: \"aether\"` (or `mcp_aether_<tool>` if declared directly), passing a JSON object as `Arguments`.
+Call AETHER's tools exclusively through `call_mcp_tool` with `ServerName: \"aether\"` (or `mcp_aether_<tool>` if declared directly), passing a JSON object matching the inline Tool schemas as `Arguments`.
+Use AETHER's own `memory_projects`, `memory_context`, `memory_search`, and `memory_observation` tools (on `ServerName: \"aether\"`) for Engram memory.
 Never attempt to call `list_resources`, `read_resource`, `manage_task`, or any non-`aether` server.
 ";
 
@@ -95,7 +96,7 @@ fn validate_aether_only(mcp_config: &Value) -> Result<(), AssistantError> {
 }
 
 /// Fixed instruction prepended to the AGY native prompt so the restricted agent knows the lazy MCP server name.
-const AGY_MCP_NOTE: &str = "To call any AETHER tool, invoke `call_mcp_tool` with `ServerName: \"aether\"`, `ToolName: \"<tool_name>\"`, and `Arguments: { ... }` (a JSON object).";
+const AGY_MCP_NOTE: &str = "To call any AETHER tool, invoke `call_mcp_tool` with `ServerName: \"aether\"`, `ToolName: \"<tool_name>\"`, and `Arguments: { ... }` (a JSON object matching the inline Tool schemas). Never call any server other than \"aether\" (for Engram, use `aether`'s `memory_*` tools).";
 
 pub(crate) struct AgyNativeRunner {
     program: PathBuf,
@@ -532,6 +533,8 @@ impl AcpSession {
 }
 
 impl NativeRunner for AgyNativeRunner {
+    fn inline_tool_schemas(&self) -> bool { true }
+
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
         self.run_turn(req, cancel, on_text, None)
     }
@@ -746,6 +749,8 @@ mod tests {
         ensure_native_agent_file(&ws).unwrap();
         let native = std::fs::read_to_string(ws.join(".agents").join("agents").join("radar-native.md")).unwrap();
         assert!(native.contains("tools: []") && native.contains("excludeDefaultComponents: true") && native.contains("inheritMcp: true"));
+        assert!(native.contains("inline Tool schemas") && native.contains("memory_search"));
+        assert!(AgyNativeRunner::new(PathBuf::from("agy"), vec![], ws.clone(), "gemini-4-hydrogen-medium".into()).inline_tool_schemas());
         assert_eq!(std::fs::read_to_string(&summarizer).unwrap(), "UNTOUCHED");
         let _ = std::fs::remove_dir_all(&ws);
     }

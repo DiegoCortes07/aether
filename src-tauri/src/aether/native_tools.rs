@@ -146,7 +146,103 @@ pub(crate) fn native_rules() -> String {
 /// `native_rules` for a chat turn, whose tool list holds more than reads outside plan mode: the same text, with an opening
 /// that does not say the session can only read. What the list holds is what the turn allows; whatever acts still asks the user.
 pub(crate) fn turn_rules() -> String {
-    rules_with("Your tools are AETHER's tools (named mcp__aether__<tool>); call them natively. The tools you can see are the ones allowed right now (in plan mode only the ones that read). A call that acts is not run until the user confirms it in the chat: you never confirm for them, and what they must type is theirs to type.\n- This private/local turn cannot browse. Never simulate a web search or use local tools as a substitute for searching the web. A public web request goes through AETHER's isolated native web turn for the selected provider; no model-carried arguments from this turn are used there.\n- In plan mode, never say a change can run without confirmation: describe the plan, because every step that acts asks the user first.\n")
+    turn_rules_for("claude")
+}
+
+/// Engine-specific variant of `turn_rules()` so each native runner tells the model the exact calling convention its
+/// transport exposes instead of Claude's `mcp__aether__<tool>` prefix.
+pub(crate) fn turn_rules_for(engine: &str) -> String {
+    let intro = match engine {
+        "claude" => "Your tools are AETHER's tools (named mcp__aether__<tool>); call them natively.",
+        "agy" => "Your tools are AETHER's tools, exposed through MCP server `aether` (invoke `call_mcp_tool` with `ServerName: \"aether\"`, `ToolName: \"<tool>\"`, and a JSON object `Arguments`, or `mcp_aether_<tool>` if declared directly). Never call any other MCP server (use `aether`'s `memory_*` tools for Engram).",
+        "opencode" => "Your tools are AETHER's tools (named aether_<tool>); call them natively.",
+        "openai" => "Your tools are AETHER's tools from the `aether` MCP server; call them natively.",
+        _ => "Your tools are AETHER's tools; call them natively by their exact tool name.",
+    };
+    let opening = format!(
+        "{intro} The tools you can see are the ones allowed right now (in plan mode only the ones that read). A call that acts is not run until the user confirms it in the chat: you never confirm for them, and what they must type is theirs to type.\n- This private/local turn cannot browse. Never simulate a web search or use local tools as a substitute for searching the web. A public web request goes through AETHER's isolated native web turn for the selected provider; no model-carried arguments from this turn are used there.\n- In plan mode, never say a change can run without confirmation: describe the plan, because every step that acts asks the user first.\n"
+    );
+    rules_with(&opening)
+}
+
+/// Compact, deterministic parameter reference for native runners whose MCP client loads tools lazily without exposing
+/// their JSON parameter schemas (such as AGY's restricted `radar-native` agent). Built directly from the turn's exact
+/// visible catalog so plan mode and tool gates never expose disallowed tools.
+pub(crate) fn compact_tool_reference(tools: &[Value]) -> String {
+    if tools.is_empty() { return String::new(); }
+    let mut out = String::from(
+        "\nTool schemas (required params marked *; pass as a JSON object in Arguments):\n",
+    );
+    for tool in tools {
+        let Some(name) = tool["name"].as_str().filter(|n| !n.is_empty()) else { continue };
+        let schema = &tool["inputSchema"];
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let mut params = Vec::new();
+        if let Some(props) = schema["properties"].as_object() {
+            let mut keys: Vec<&String> = props.keys().collect();
+            keys.sort_by(|a, b| {
+                required.contains(&b.as_str())
+                    .cmp(&required.contains(&a.as_str()))
+                    .then_with(|| a.cmp(b))
+            });
+            for key in keys {
+                let mark = if required.contains(&key.as_str()) { "*" } else { "" };
+                let kind = compact_type(&props[key]);
+                params.push(format!("{key}{mark}:{kind}"));
+            }
+        }
+        let purpose = super::native_schemas::declared(name)
+            .map(|d| d.purpose.to_owned())
+            .unwrap_or_else(|| {
+                let raw = tool["description"].as_str().unwrap_or("").lines().next().unwrap_or("").trim();
+                raw.chars().take(120).collect()
+            });
+        out.push_str("- ");
+        out.push_str(name);
+        out.push('(');
+        out.push_str(&params.join(", "));
+        out.push(')');
+        if !purpose.is_empty() {
+            out.push_str(" — ");
+            out.push_str(&purpose);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn compact_type(schema: &Value) -> String {
+    if let Some(values) = schema["enum"].as_array() {
+        let strs: Vec<&str> = values.iter().filter_map(Value::as_str).collect();
+        if !strs.is_empty() && strs.len() <= 6 {
+            return strs.join("|");
+        }
+    }
+    match schema["type"].as_str() {
+        Some("string") => "str".into(),
+        Some("integer") => "int".into(),
+        Some("number") => "num".into(),
+        Some("boolean") => "bool".into(),
+        Some("array") => format!("{}[]", compact_type(&schema["items"])),
+        Some("object") => {
+            let Some(props) = schema["properties"].as_object().filter(|p| !p.is_empty()) else {
+                return "obj".into();
+            };
+            let req: Vec<&str> = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let mut keys: Vec<&String> = props.keys().collect();
+            keys.sort_by(|a, b| req.contains(&b.as_str()).cmp(&req.contains(&a.as_str())).then_with(|| a.cmp(b)));
+            let fields: Vec<String> = keys.into_iter().map(|k| {
+                if req.contains(&k.as_str()) { format!("{k}*") } else { k.clone() }
+            }).collect();
+            format!("obj{{{}}}", fields.join(","))
+        }
+        _ => "any".into(),
+    }
 }
 
 fn rules_with(intro: &str) -> String {
@@ -412,5 +508,34 @@ mod rule_tests {
         assert_eq!(turn, turn_rules(), "fixed text: no world or user text");
         let system = format!("{}\n{turn}", crate::assistant::INFERENCE_MARKER);
         assert!(system.starts_with(crate::assistant::INFERENCE_MARKER));
+    }
+
+    #[test]
+    fn turn_rules_for_uses_each_engines_own_tool_calling_convention() {
+        assert_eq!(turn_rules_for("claude"), turn_rules());
+        let agy = turn_rules_for("agy");
+        assert!(agy.contains("call_mcp_tool") && agy.contains("ServerName: \"aether\"") && agy.contains("memory_*") && !agy.contains("mcp__aether__"), "{agy}");
+        let opencode = turn_rules_for("opencode");
+        assert!(opencode.contains("aether_<tool>") && !opencode.contains("mcp__aether__"), "{opencode}");
+        let codex = turn_rules_for("openai");
+        assert!(codex.contains("`aether` MCP server") && !codex.contains("mcp__aether__"), "{codex}");
+        let deepseek = turn_rules_for("deepseek");
+        assert!(deepseek.contains("exact tool name") && !deepseek.contains("mcp__aether__"), "{deepseek}");
+    }
+
+    #[test]
+    fn compact_tool_reference_includes_required_params_types_and_respects_plan_catalog() {
+        assert_eq!(compact_tool_reference(&[]), "");
+        let plan_ref = compact_tool_reference(&tools_for(true, ""));
+        assert!(plan_ref.contains("- search(folder*:str, pattern*:str, after:str)"), "{plan_ref}");
+        assert!(plan_ref.contains("3-100 chars"), "{plan_ref}");
+        assert!(plan_ref.contains("- read_file(folder*:str, path*:str,"), "{plan_ref}");
+        assert!(plan_ref.contains("view:index|text"), "{plan_ref}");
+        assert!(!plan_ref.contains("- stop_agent(") && !plan_ref.contains("- create_project("), "plan mode excludes mutating tools");
+
+        let normal_ref = compact_tool_reference(&tools_for(false, ""));
+        assert!(normal_ref.contains("- stop_agent(target:str, targets:str[])") && normal_ref.contains("target: \"all\""), "{normal_ref}");
+        assert!(normal_ref.contains("handoff:obj{objective*,"), "{normal_ref}");
+        assert!(normal_ref.len() < 12_000, "compact reference must stay small: {} bytes", normal_ref.len());
     }
 }
