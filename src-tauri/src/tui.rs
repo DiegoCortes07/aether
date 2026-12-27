@@ -439,6 +439,7 @@ struct Board {
     mission_comparisons: Vec<crate::persistence::missions::MissionComparison>,
     /// Display-only checkpoints and current cards, keyed by original terminal.
     stages: mission_stages::Sources,
+    stage_updates: Option<crate::persistence::missions::StageUpdates>,
     screen_waits: Vec<crate::aether::live_wait::Signal>,
     hosted: Vec<crate::terminal::protocol::SessionInfo>,
     host_current: bool,
@@ -540,8 +541,9 @@ impl Board {
     }
 
     fn sync_missions(&mut self, panel: Option<&Panel>, now: u64) -> bool {
+        self.stage_updates = panel.and_then(Panel::stage_updates);
         let mut hosted = match panel.and_then(Panel::hosted_snapshot) {
-            Some((at, Ok(mut sessions))) => {
+            Some((at, Ok(mut sessions))) if at.elapsed() < std::time::Duration::from_secs(2) => {
                 // The worker filtered this listing when it took it. A hide or /clear may have happened since then;
                 // do not let a queued pre-hide listing reinsert a row the user just removed.
                 if let Some(hidden) = panel.and_then(Panel::live_hidden) {
@@ -551,7 +553,7 @@ impl Board {
                 self.host_seen = Some(at);
                 changed
             },
-            Some((_, Err(()))) => self.host_unavailable(now),
+            Some(_) => self.host_unavailable(now),
             None => false,
         };
         // A stalled request is not evidence that the last process is still alive.
@@ -1136,7 +1138,9 @@ impl Board {
         self.travel.note(travellers.iter().map(|(id, going)| (id.as_str(), *going)), self.motion.phase());
         let moving = roster::moving(&tree) || (interface::rail() && travellers.iter().any(|(_, going)| *going));
         let selected_host = self.selected_terminal().filter(|_| self.host_current).map(|terminal| terminal.id.clone());
-        let stages = if self.host_current { self.stages.project(&self.hosted, &self.mission_briefs, &self.events, &rows) } else { Vec::new() };
+        let stages = if self.host_current {
+            self.stages.project(&self.hosted, &self.mission_briefs, &self.events, &rows, self.stage_updates.as_ref().map(|q| (q, now)))
+        } else { Vec::new() };
         let content = Content { selected_host, header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, stages, filter, observed: true, moving, travel: self.travel.clone(), phase: self.phase };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));

@@ -1,10 +1,10 @@
-//! Read-only roster projection. Reopening the UI never relaunches a watcher
-//! that could deliver a prompt, announce completion or act on a worktree.
+//! Display-only roster projection. Reopening the UI can refresh a checkpoint
+//! but never deliver a prompt, announce completion or act on a worktree.
 use super::{radar::host_row_id, roster::Stage};
 use crate::aether::{agents::handoff_mission, mission_card::Phase};
 use crate::assistant::{self, norm, SessionRow};
 use crate::model::{AgentEvent, Kind};
-use crate::persistence::{missions::MissionStage, MissionBrief};
+use crate::persistence::{missions::{MissionStage, StageUpdates}, MissionBrief};
 use crate::terminal::protocol::SessionInfo;
 use std::collections::HashMap;
 
@@ -23,7 +23,7 @@ impl Sources {
     /// Called on a board rebuild, not on every paint. Index only linked
     /// streams that need recovery, not the whole history once per agent.
     pub(super) fn project(&self, hosted: &[SessionInfo], briefs: &[MissionBrief],
-        events: &[AgentEvent], rows: &[SessionRow]) -> Vec<(String, Stage)> {
+        events: &[AgentEvent], rows: &[SessionRow], recorder: Option<(&StageUpdates, u64)>) -> Vec<(String, Stage)> {
         if hosted.is_empty() || (briefs.is_empty() && self.live.is_empty()) { return vec![]; }
         let mut streams: HashMap<&str, Vec<&AgentEvent>> = hosted.iter()
             .filter(|s| s.alive && !self.live.iter().any(|(id, _)| id == &s.id))
@@ -56,19 +56,26 @@ impl Sources {
             }
             if !s.alive || s.exit_code.is_some() { return None; }
             let row = rows.iter().find(|r| r.id == target);
-            if row.is_some_and(|r| r.ended || r.parent.is_some()) { return None; }
+            if row.is_some_and(|r| r.parent.is_some()) { return None; }
             let mut stream = streams.remove(target.as_str()).unwrap_or_default();
             stream.retain(|e| e.ts >= s.started_ms);
             stream.sort_by_key(|e| e.ts);
             let handoff = stream.iter().rev().filter(|e| e.kind == Kind::Prompt)
                 .find_map(|e| e.text.as_deref().or(e.detail.as_deref()).and_then(handoff_mission));
-            let (phase, at) = self.bound(s, hosted, briefs, handoff)?;
-            let current = phase.recovered(at, row, &stream);
+            let (brief, saved) = self.bound(s, hosted, briefs, handoff)?;
+            let (phase, at) = saved.map_or((Phase::Started, brief.created_ms), |p| (p.phase, p.observed_ms));
+            // A closed transcript cannot advance a stage, nor does it prove
+            // the hosting process exited. Keep the last known checkpoint.
+            let (current, evidence) = phase.recovered(at, row.filter(|r| !r.ended), &stream);
+            if let (Some((updates, now)), Some(prev), Some(ts)) = (recorder, saved, evidence) {
+                if ts <= now { updates.observe(prev, s.started_ms, current, ts); }
+            }
             Some((target, Stage::from_phase(current, true)))
         }).collect()
     }
 
-    fn bound(&self, s: &SessionInfo, hosted: &[SessionInfo], briefs: &[MissionBrief], handoff: Option<&str>) -> Option<(Phase, u64)> {
+    fn bound<'a>(&'a self, s: &SessionInfo, hosted: &[SessionInfo], briefs: &'a [MissionBrief],
+        handoff: Option<&str>) -> Option<(&'a MissionBrief, Option<&'a MissionStage>)> {
         let cwd = norm(&s.cwd);
         if cwd.is_empty() { return None; }
         let mut saved = self.saved.iter().filter(|stage| stage.hosted == s.id);
@@ -78,7 +85,7 @@ impl Sources {
             }
             let brief = briefs.iter().find(|b| b.id == stage.id && b.created_ms == stage.created_ms)?;
             let same_start = stage.host_started_ms.map_or_else(|| just_launched(s, brief), |ts| ts == s.started_ms);
-            return (same_start && norm(&brief.worktree) == cwd).then_some((stage.phase, stage.observed_ms));
+            return (same_start && norm(&brief.worktree) == cwd).then_some((brief, Some(stage)));
         }
         // Pre-checkpoint builds: a linked handoff identifies a mission. If
         // capture was off, require the assistant's spawn title, its actual
@@ -92,7 +99,7 @@ impl Sources {
         let brief = legacy.next()?;
         if hosted.iter().any(|other| other.id != s.id && other.alive && just_launched(other, brief)
             && norm(&other.cwd) == cwd) { return None; }
-        legacy.next().is_none().then_some((Phase::Started, brief.created_ms))
+        legacy.next().is_none().then_some((brief, None))
     }
 }
 

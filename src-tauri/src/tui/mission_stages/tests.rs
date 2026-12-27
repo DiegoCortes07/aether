@@ -32,7 +32,7 @@ fn saved(phase: Phase) -> Sources {
 }
 
 fn stages(sources: &Sources, hosted: &[SessionInfo], events: &[AgentEvent]) -> Vec<(String, Stage)> {
-    sources.project(hosted, &[brief()], events, &crate::assistant::session_rows_with_actors(events))
+    sources.project(hosted, &[brief()], events, &crate::assistant::session_rows_with_actors(events), None)
 }
 
 #[test]
@@ -75,11 +75,12 @@ fn a_reopened_panel_projects_only_the_current_host_dialog_and_removes_it_without
 fn reopening_with_an_empty_chat_recovers_the_stage_and_follows_new_calls() {
     use crate::tui::{chat, Board, Panel};
     use std::sync::Arc;
-    struct Reopened(Arc<Memory>);
+    struct Reopened(Arc<Memory>, StageUpdates);
     impl chat::Engine for Reopened {
         fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { panic!("recovery must not deliver a task") }
         fn cancel(&self) {}
         fn live_memory(&self) -> Option<Arc<Memory>> { Some(self.0.clone()) }
+        fn stage_updates(&self) -> Option<StageUpdates> { Some(self.1.clone()) }
     }
     let dir = std::env::temp_dir().join(format!("aether-stage-{}", uuid::Uuid::new_v4()));
     let path = dir.join("test.db");
@@ -90,7 +91,8 @@ fn reopening_with_an_empty_chat_recovers_the_stage_and_follows_new_calls() {
     }
     let memory = Arc::new(Memory::open(&path).unwrap());
     let (_tx, rx) = std::sync::mpsc::channel();
-    let panel = Panel::new(Arc::new(Reopened(memory.clone())), rx);
+    let updates = StageUpdates::default();
+    let panel = Panel::new(Arc::new(Reopened(memory.clone(), updates.clone())), rx);
     assert!(panel.mission_stages().is_empty());
     let mut board = Board::default();
     let now = 1_000;
@@ -101,9 +103,25 @@ fn reopening_with_an_empty_chat_recovers_the_stage_and_follows_new_calls() {
     board.events = std::sync::Arc::new(vec![event(Kind::ToolStart, 300)]);
     board.rebuild(now);
     assert_eq!(shown(&board)[0].1, Stage::from_phase(Phase::Verifying, true));
+    assert_eq!(memory.mission_roster().1[0].phase, Phase::Working, "drawing never writes SQLite");
+    updates.flush(&memory);
+    // A second process has no old chat or retained events to reconstruct the running check.
+    {
+        let reopened = Arc::new(Memory::open(&path).unwrap());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let empty = Panel::new(Arc::new(Reopened(reopened.clone(), StageUpdates::default())), rx);
+        let mut next = Board::default();
+        next.sync_missions(Some(&empty), now);
+        next.sync_hosted(vec![host()], now);
+        assert_eq!(shown(&next), shown(&board));
+        assert_eq!(reopened.mission_roster().1[0].observed_ms, 300);
+    }
+    board.sync_missions(Some(&panel), now);
     std::sync::Arc::make_mut(&mut board.events).push(event(Kind::ToolEnd, 400));
     board.rebuild(now);
     assert_eq!(shown(&board)[0].1, Stage::from_phase(Phase::Working, true));
+    updates.flush(&memory);
+    assert_eq!(memory.mission_roster().1[0].phase, Phase::Working);
     board.host_unavailable(now);
     assert!(shown(&board).is_empty());
     board.sync_hosted(vec![host()], now);
@@ -116,8 +134,30 @@ fn reopening_with_an_empty_chat_recovers_the_stage_and_follows_new_calls() {
 }
 
 #[test]
+fn a_quick_check_without_a_call_id_does_not_leave_a_verifying_checkpoint_after_it_ends() {
+    let memory = Memory::open_in_memory().unwrap();
+    memory.mission_launch_save(&brief(), &host().id, &host().program).unwrap();
+    memory.mission_stage_save("abc123", 100, "terminal", 90, Phase::Working, 200).unwrap();
+    let updates = StageUpdates::default();
+    let source = saved(Phase::Working);
+    let project = |events: &[AgentEvent]| source.project(&[host()], &[brief()], events,
+        &crate::assistant::session_rows_with_actors(events), Some((&updates, 1_000)));
+    let mut start = event(Kind::ToolStart, 300);
+    start.call_id = None;
+    assert_eq!(project(&[start.clone()])[0].1, Stage::from_phase(Phase::Verifying, true));
+    let mut end = event(Kind::ToolEnd, 400);
+    end.call_id = None;
+    assert_eq!(project(&[start, end])[0].1, Stage::from_phase(Phase::Working, true));
+    updates.flush(&memory);
+    let saved = &memory.mission_roster().1[0];
+    assert_eq!((saved.phase, saved.observed_ms), (Phase::Working, 400));
+}
+
+#[test]
 fn a_stage_follows_the_host_alias_but_not_a_reused_or_ambiguous_target() {
     let source = saved(Phase::Verifying);
+    assert_eq!(stages(&source, &[host()], &[event(Kind::SessionEnd, 350)]),
+        vec![("agent".into(), Stage::from_phase(Phase::Verifying, true))], "the host, not a closed event stream, owns process life");
     let unlinked = SessionInfo { linked_session_id: None, ..host() };
     assert_eq!(stages(&source, &[unlinked], &[]),
         vec![("t-terminal".into(), Stage::from_phase(Phase::Verifying, true))]);
@@ -139,6 +179,8 @@ fn a_stage_follows_the_host_alias_but_not_a_reused_or_ambiguous_target() {
 
 #[test]
 fn chat_wins_and_new_work_revokes_a_previous_ready_stage() {
+    let old = stages(&saved(Phase::Working), &[host()], &[event(Kind::ToolStart, 190)]);
+    assert_eq!(old[0].1, Stage::from_phase(Phase::Working, true), "old replay cannot revert a newer checkpoint");
     let mut source = saved(Phase::Ready);
     let before = stages(&source, &[host()], &[event(Kind::TurnEnd, 190)]);
     assert_eq!(before[0].1, Stage::from_phase(Phase::Ready, true));

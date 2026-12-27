@@ -2391,6 +2391,8 @@ impl Aether {
 
     pub(crate) fn screen_waits(&self) -> Vec<live_wait::Signal> { self.snapshot.waits() }
 
+    pub(crate) fn stage_updates(&self) -> crate::persistence::missions::StageUpdates { self.snapshot.stages.clone() }
+
     /// The engine as an `Arc`, once `attach`ed and while it is alive.
     fn engine(&self) -> Option<Arc<Aether>> {
         self.me.get().and_then(Weak::upgrade)

@@ -45,6 +45,38 @@ pub(crate) struct MissionStage {
     pub observed_ms: u64,
 }
 
+/// Coalesce the latest transition per recovered launch. The roster only
+/// queues metadata; the existing discovery thread owns the disk writes.
+#[derive(Clone, Default)]
+pub(crate) struct StageUpdates(std::sync::Arc<std::sync::Mutex<Vec<MissionStage>>>);
+
+impl StageUpdates {
+    pub(crate) fn observe(&self, saved: &MissionStage, start: u64, phase: Phase, at: u64) {
+        if start == 0 || saved.host_started_ms.is_some_and(|known| known != start) || at <= saved.observed_ms { return; }
+        let mut pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = pending.iter_mut().find(|p| p.id == saved.id && p.created_ms == saved.created_ms
+            && p.hosted == saved.hosted && p.host_started_ms == Some(start)) {
+            // A short check can both start and finish between two flushes.
+            if at >= prev.observed_ms { prev.phase = phase; prev.observed_ms = at; }
+        } else if phase != saved.phase || saved.host_started_ms.is_none() {
+            if pending.len() == MAX_MISSIONS { pending.remove(0); }
+            pending.push(MissionStage { host_started_ms: Some(start), phase, observed_ms: at, ..saved.clone() });
+        }
+    }
+
+    pub(crate) fn flush(&self, memory: &Memory) {
+        // Never hold the queue lock across SQLite. Leave failed or superseded
+        // observations in the bounded queue for the next discovery pass.
+        let batch = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for stage in batch {
+            let Some(start) = stage.host_started_ms else { continue };
+            if memory.mission_stage_save(&stage.id, stage.created_ms, &stage.hosted, start, stage.phase, stage.observed_ms).is_ok() {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p != &stage);
+            }
+        }
+    }
+}
+
 fn stage_name(phase: Phase) -> &'static str {
     match phase {
         Phase::Launched => "launched", Phase::Started => "started", Phase::Working => "working",

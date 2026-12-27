@@ -1,5 +1,6 @@
 //! Owned background discovery. The turn only clones the last bounded publication.
 use super::*;
+use crate::persistence::missions::StageUpdates;
 use crate::terminal::protocol::{ProgramInfo, SessionInfo};
 use std::sync::Condvar;
 use std::thread::JoinHandle;
@@ -71,13 +72,15 @@ struct Shared {
     #[cfg(test)]
     completed: std::sync::atomic::AtomicU64,
 }
-pub(super) struct Snapshot { shared: Arc<Shared>, thread: Option<JoinHandle<()>> }
+pub(super) struct Snapshot { shared: Arc<Shared>, thread: Option<JoinHandle<()>>, pub(super) stages: StageUpdates }
 
 impl Snapshot {
     pub fn new(assistant: Arc<Assistant>, roots: Arc<Mutex<Option<Vec<PathBuf>>>>) -> Self {
         let shared = Arc::new(Shared { data: Mutex::new(Data::default()), control: Mutex::new((false, 0)), wake: Condvar::new(), screens: Default::default(),
             #[cfg(test)] completed: Default::default() });
         let state = shared.clone();
+        let stages = StageUpdates::default();
+        let updates = stages.clone();
         let thread = std::thread::spawn(move || {
             let mut reader = live_wait::Reader::default();
             loop {
@@ -136,6 +139,7 @@ impl Snapshot {
                         Err(_) => data.digests_failed = true,
                     }
                 }
+                if let Some(memory) = assistant.memory() { updates.flush(&memory); }
                 #[cfg(test)]
                 state.completed.fetch_max(generation, std::sync::atomic::Ordering::SeqCst);
                 let control = state.control.lock().unwrap_or_else(|e| e.into_inner());
@@ -145,12 +149,14 @@ impl Snapshot {
                     if control.0 { break; }
                 }
             }
+            // Drop joins this worker. Don't lose a change made during its last sleep.
+            if let Some(memory) = assistant.memory() { updates.flush(&memory); }
         });
-        Self { shared, thread: Some(thread) }
+        Self { shared, thread: Some(thread), stages }
     }
     #[cfg(test)]
     pub fn fixed_for_test(data: Data) -> Self {
-        Self { shared: Arc::new(Shared { data: Mutex::new(data), control: Mutex::new((true, 0)), wake: Condvar::new(), screens: Default::default(), completed: Default::default() }), thread: None }
+        Self { shared: Arc::new(Shared { data: Mutex::new(data), control: Mutex::new((true, 0)), wake: Condvar::new(), screens: Default::default(), completed: Default::default() }), thread: None, stages: StageUpdates::default() }
     }
     pub(super) fn observe_screens(&self) { self.shared.screens.store(true, std::sync::atomic::Ordering::Relaxed); }
     pub(super) fn waits(&self) -> Vec<live_wait::Signal> {

@@ -33,30 +33,32 @@ pub(crate) enum Phase { Launched, Started, Working, Verifying, Ready }
 
 impl Phase {
     /// Continue an observed stage using only the bound terminal's own
-    /// post-launch stream. Old replay must not undo a later checkpoint.
+    /// post-launch stream. Return the event time (not UI time) of the new
+    /// evidence, if any. Old replay must not undo a later checkpoint.
     pub(crate) fn recovered(self, at: u64, row: Option<&crate::assistant::SessionRow>,
-        stream: &[&crate::model::AgentEvent]) -> Self {
+        stream: &[&crate::model::AgentEvent]) -> (Self, Option<u64>) {
         use crate::model::Kind;
         let saved = self.max(Self::Started);
-        let Some(row) = row else { return saved };
-        let changed = stream.iter().any(|e| e.ts > at && matches!(e.kind,
+        let Some(row) = row else { return (saved, None) };
+        let evidence = stream.iter().rev().find(|e| e.ts > at && matches!(e.kind,
             Kind::Prompt | Kind::Message | Kind::Reasoning | Kind::ModelCall | Kind::ToolStart |
-            Kind::ToolEnd | Kind::TurnEnd | Kind::PermissionRequest | Kind::PermissionResolved | Kind::Error));
-        if saved == Self::Ready && !changed { return saved; }
+            Kind::ToolEnd | Kind::TurnEnd | Kind::PermissionRequest | Kind::PermissionResolved | Kind::Error)).map(|e| e.ts);
+        if saved >= Self::Working && evidence.is_none() { return (saved, None); }
         if !matches!(row.state, "waiting-permission" | "waiting-answer") && !row.open_tools.is_empty() {
-            let checking = stream.iter().rev().filter(|e| e.kind == Kind::ToolStart).any(|e| {
+            let checking = row.open_tools.iter().any(|(_, tool, detail)| {
+                super::agents::is_shell(tool) && detail.as_deref().is_some_and(check_command)
+            }) || stream.iter().rev().filter(|e| e.kind == Kind::ToolStart).any(|e| {
                 e.call_id.is_some() && row.open_tools.iter().any(|(id, _, _)| id == &e.call_id)
                     && super::agents::is_shell(e.tool.as_deref().unwrap_or(""))
                     && super::agents::activity_detail(e).as_deref().is_some_and(check_command)
             });
-            if checking { return Self::Verifying; }
+            if checking { return (Self::Verifying, evidence); }
         }
-        if !changed && saved == Self::Verifying { return saved; }
         if saved >= Self::Working || row.model.is_some() || stream.iter().any(|e| matches!(e.kind,
             Kind::Message | Kind::Reasoning | Kind::ModelCall | Kind::ToolStart | Kind::ToolEnd)) {
-            Self::Working
+            (Self::Working, evidence)
         } else {
-            Self::Started
+            (Self::Started, evidence)
         }
     }
 }
