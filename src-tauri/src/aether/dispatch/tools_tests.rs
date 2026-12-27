@@ -2357,6 +2357,21 @@ fn terminal_agents_looks_at_the_screen_of_every_agent_it_lists() {
 }
 
 #[test]
+fn terminal_agents_lists_more_than_twelve_terminals_and_flags_truncation_above_cap() {
+    let r = rig();
+    *r.host.spawned.lock().unwrap() = (1..=15).map(|n| (format!("n{n}"), r.repo())).collect();
+    let fifteen: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 32_000))).unwrap();
+    assert_eq!(fifteen["rows"].as_array().unwrap().len(), 15, "{fifteen}");
+    assert_eq!(fifteen["truncated"], false, "{fifteen}");
+
+    *r.host.spawned.lock().unwrap() = (1..=35).map(|n| (format!("n{n}"), r.repo())).collect();
+    let capped: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 64_000))).unwrap();
+    assert_eq!(capped["rows"].as_array().unwrap().len(), 32, "{capped}");
+    assert_eq!(capped["truncated"], true, "{capped}");
+    assert_eq!(capped["totalCount"], 35, "{capped}");
+}
+
+#[test]
 fn terminal_agents_reports_every_agent_and_the_tail_of_the_one_asked_for() {
     let r = rig();
     let id = running_mission(&r, "estado");
