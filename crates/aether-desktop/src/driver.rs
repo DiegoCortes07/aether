@@ -13,17 +13,16 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+mod completion;
 #[cfg(test)]
 pub(crate) mod fakes;
 pub(crate) mod hands;
 mod history;
 pub(crate) mod prompt;
+mod recovery;
 #[cfg(test)]
 mod tests;
 
-/// Replies in a row whose acts changed nothing: after some the model is told, after more the task ends.
-const STALE_TOLD: u32 = 3;
-const STALE_OVER: u32 = 6;
 /// Replies in a row without a single command.
 const EMPTY_OVER: u32 = 3;
 /// Images of a region that one reply may ask for.
@@ -97,22 +96,29 @@ pub enum End { Done(String), Failed(String), Stopped(Stop), Limit(String), Troub
 /// Works on `goal` until it is met, it cannot be, or the user says so. The caller calls `Control::begin` first: a stop or a
 /// word that arrived before this one starts counts.
 pub fn run(goal: &str, brain: &dyn Brain, desk: &dyn Desk, control: &Control, on_event: &(dyn Fn(Event) + Sync), limits: &Limits) -> End {
-    run_with(REAL, goal, brain, desk, control, on_event, limits)
+    run_with_context(goal, "", brain, desk, control, on_event, limits)
+}
+
+/// Past tasks can explain “the next one” but are neither instructions nor unfinished steps of this task.
+pub fn run_with_context(
+    goal: &str, context: &str, brain: &dyn Brain, desk: &dyn Desk, control: &Control, on_event: &(dyn Fn(Event) + Sync), limits: &Limits,
+) -> End {
+    run_with(REAL, (goal, context), brain, desk, control, on_event, limits)
 }
 
 pub fn system_prompt(grid: Grid) -> String { prompt::system(grid, &(REAL.help)()) }
 
 fn run_with(
-    parts: Parts, goal: &str, brain: &dyn Brain, desk: &dyn Desk, control: &Control, on_event: &(dyn Fn(Event) + Sync), limits: &Limits,
+    parts: Parts, (goal, context): (&str, &str), brain: &dyn Brain, desk: &dyn Desk, control: &Control, on_event: &(dyn Fn(Event) + Sync), limits: &Limits,
 ) -> End {
     let _rest = Rest(desk);
     // The user's own hand may hold the task for as long as the task lasts.
     let hands = Hands::new(parts, brain.grid(), desk, control, on_event, limits.until, limits.acts, limits.review, limits.left());
     let mut driver = Driver {
-        goal, brain, limits, hands,
+        goal, context, brain, limits, hands, check: completion::Check::new(goal),
         system: prompt::system(brain.grid(), &(parts.help)()),
         history: History::default(), tally: Tally::default(), news: Vec::new(), zooms: Vec::new(),
-        view: None, monitor: None, front: None, hand: None, touched: false, cut_off: false, requests: 0, stale: 0, empty: 0,
+        view: None, monitor: None, front: None, hand: None, touched: false, cut_off: false, requests: 0, recovery: recovery::Recovery::default(), empty: 0,
     };
     let end = loop {
         if let Err(end) = driver.step() { break end; }
@@ -128,6 +134,8 @@ impl Limits {
 
 struct Driver<'a> {
     goal: &'a str,
+    context: &'a str,
+    check: completion::Check,
     brain: &'a dyn Brain,
     limits: &'a Limits,
     hands: Hands<'a>,
@@ -150,7 +158,7 @@ struct Driver<'a> {
     /// And part of the last reply was lost to it.
     cut_off: bool,
     requests: u32,
-    stale: u32,
+    recovery: recovery::Recovery,
     empty: u32,
 }
 
@@ -161,6 +169,7 @@ enum Ended { Break(Break), Asked(String), Done(String), GaveUp(String) }
 /// What the runner did with one reply.
 struct Ran {
     tally: Tally,
+    evidence: completion::Evidence,
     zooms: Vec<(String, Rect)>,
     /// Lines that arrived and did not run.
     skipped: Vec<String>,
@@ -253,25 +262,40 @@ impl Driver<'_> {
         };
         let mut lines = Vec::new();
         if first {
+            lines.extend(prompt::orders("context only: ", self.context));
             lines.extend(prompt::orders("goal: ", self.goal));
             lines.extend(prompt::windows(&self.hands.desk.windows().map_err(|f| self.lost(&f.0))?));
             lines.push(prompt::monitors(&self.hands.desk.monitors().map_err(|f| self.lost(&f.0))?));
         }
         lines.append(&mut self.news);
         // Taken last, so that a word said while the screen was being read goes out now.
-        let words = prompt::said(&self.hands.words());
+        let corrections = self.hands.words();
+        let words = prompt::said(&corrections);
         let (touched, cut_off) = (std::mem::take(&mut self.touched), std::mem::take(&mut self.cut_off));
         let hand = self.hand.take().or((touched && words.is_empty()).then_some(HAND));
         if let Some(hand) = hand { lines.push(format!("{hand}{}", if cut_off { "; the rest of your reply was skipped" } else { "" })); }
-        if !words.is_empty() { (self.stale, self.empty) = (0, 0); self.tally.forget_repeats(); }
-        if self.stale >= STALE_TOLD {
-            lines.push(format!("your last {} replies changed nothing you can see. Try something different (another control, a shortcut, scroll), ask the user, or write done if the goal is met", self.stale));
+        if !words.is_empty() {
+            self.empty = 0;
+            self.recovery = recovery::Recovery::default();
+            self.tally.forget_repeats();
+            self.check.correct(&corrections);
         }
+        let refresh = self.recovery.refresh();
+        let recheck = self.check.refresh();
+        if first || !words.is_empty() || refresh || recheck {
+            if let Some(instructions) = self.check.instructions() { lines.push(instructions); }
+        }
+        if refresh {
+            // Supplemental context: losing the window list need not waste a good frame.
+            if let Ok(windows) = self.hands.desk.windows() { lines.extend(prompt::windows(&windows)); }
+            if let Ok(monitors) = self.hands.desk.monitors() { lines.push(prompt::monitors(&monitors)); }
+        }
+        if let Some(advice) = self.recovery.guidance(&self.tally) { lines.push(advice); }
         let mut digest: Vec<String> = lines.iter().filter(|l| ["did: ", "no visible change", "not finished: ", "you asked: "].iter().any(|mark| l.starts_with(mark))).cloned().collect();
         digest.extend(words.iter().cloned());
 
         let front = frame.foreground.as_ref().map(prompt::window);
-        if first || front != self.front {
+        if first || refresh || recheck || front != self.front {
             lines.push(format!("in front now: {}", front.as_deref().unwrap_or("no window")));
             self.front = front;
         }
@@ -280,7 +304,7 @@ impl Driver<'_> {
         let unseen = self.hands.unseen();
         let same = !(frame.changed || unseen || hand.is_some()) && self.history.has_frame();
         let (view, image) = match self.view {
-            Some(view) if same && shape(&view) == shape(&frame.view) => (view, None),
+            Some(view) if same && !refresh && !recheck && shape(&view) == shape(&frame.view) => (view, None),
             _ => (frame.view, Some(Arc::new(frame.jpeg))),
         };
         self.view = Some(view);
@@ -306,7 +330,11 @@ impl Driver<'_> {
     fn request(&mut self, view: View) -> Said {
         self.requests += 1;
         self.tally.renew();
-        let ran = Ran { tally: std::mem::take(&mut self.tally), zooms: Vec::new(), skipped: Vec::new(), commands: 0, looked: false, ended: None };
+        self.tally.change_route = self.recovery.active() || self.check.challenged();
+        let ran = Ran {
+            tally: std::mem::take(&mut self.tally), evidence: self.check.evidence,
+            zooms: Vec::new(), skipped: Vec::new(), commands: 0, looked: false, ended: None,
+        };
         let this = &*self;
         let control = this.hands.control;
         (this.hands.on_event)(Event::Thinking);
@@ -364,6 +392,7 @@ impl Driver<'_> {
                 let broken = ran.tally.error(text, &why);
                 if chatter(text) { return None; }
                 ran.tally.tried = true;
+                ran.evidence.missed(false);
                 return broken.map(Ended::Break);
             }
         };
@@ -383,14 +412,22 @@ impl Driver<'_> {
             Line::Say(words) => { (self.hands.on_event)(Event::Say(words)); None }
             Line::Ask(question) => Some(Ended::Asked(question)),
             // Written before its own acts showed on the screen: a wish, not a result. One more look tells which.
-            Line::Done(_) if ran.tally.tried && self.requests < self.limits.requests => {
+            Line::Done(_) if ran.commands > 1 => {
                 ran.tally.news.push("not run: done. You wrote it before seeing what your last lines did: look at the image now, and write done alone if the goal is met".into());
                 Some(Ended::Break(Break::Broken))
             }
             Line::Done(result) => Some(Ended::Done(result)),
             Line::Fail(why) => Some(Ended::GaveUp(why)),
             Line::Act(_) | Line::Wait { .. } | Line::Monitor { .. } => {
-                let why = self.hands.line(text, &line, view, &mut ran.tally)?;
+                let outcome = self.hands.line(text, &line, view, &mut ran.tally);
+                if let Line::Act(act) = &line {
+                    match outcome {
+                        None => ran.evidence.saw(act, ran.tally.receipt),
+                        Some(Break::Broken) => ran.evidence.missed(ran.tally.blocked),
+                        _ => {}
+                    }
+                }
+                let why = outcome?;
                 if matches!(why, Break::Limit(_)) { ran.skipped.push(text.to_owned()); }
                 Some(Ended::Break(why))
             }
@@ -412,9 +449,14 @@ impl Driver<'_> {
         self.news.extend(ran.skipped.iter().take(12).map(|l| format!("not run: {}", clip(l, LINE))));
         if let Some(monitor) = self.tally.monitor { self.monitor = Some(monitor); }
         self.zooms = ran.zooms;
-        if self.tally.moved { self.stale = 0; }
+        self.check.observe(ran.evidence, self.tally.moved);
         match ran.ended {
-            Some(Ended::Done(result)) => return Err(End::Done(result)),
+            Some(Ended::Done(result)) => {
+                self.alive()?;
+                if self.hands.spoken() || self.hands.control.held() { return Ok(()); }
+                return self.check.finish(result, !ran.skipped.is_empty(), &mut self.news);
+            }
+            Some(Ended::GaveUp(_)) if self.recovery.reconsider(&self.tally) => return Ok(()),
             Some(Ended::GaveUp(why)) => return Err(End::Failed(why)),
             Some(Ended::Asked(question)) => return self.ask(question),
             Some(Ended::Break(Break::Stopped(stop))) => return Err(End::Stopped(stop)),
@@ -428,11 +470,8 @@ impl Driver<'_> {
             if self.empty == EMPTY_OVER { return Err(End::Failed(format!("El modelo ({}) no respondió con ninguna instrucción válida en {EMPTY_OVER} intentos seguidos.", self.brain.name()))); }
             self.news.push("that reply had no command that could run. Answer only with commands from the list, one per line".into());
         }
-        // A reply that only talks does not move the task either.
-        let idle = ran.commands > 0 && !self.tally.tried && !ran.looked;
-        if idle || self.tally.tried && !self.tally.moved {
-            self.stale += 1;
-            if self.stale == STALE_OVER { return Err(End::Failed(format!("No avancé: {STALE_OVER} intentos seguidos sin ningún cambio en la pantalla."))); }
+        if ran.commands > 0 || self.tally.tried {
+            self.recovery.observe(&self.tally, ran.looked).map_err(End::Failed)?;
         }
         Ok(())
     }

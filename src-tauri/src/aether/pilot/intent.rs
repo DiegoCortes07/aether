@@ -54,6 +54,12 @@ const FIND: &[&str] = &["busca", "buscame", "busques", "buscar"];
 const BROWSERS: &[&str] = &["chrome", "edge", "firefox", "brave", "opera"];
 const ACTIONS: &[&str] = &["haz", "hagas", "entra", "entres", "entrar", "busca", "busques", "buscar", "ve", "vayas", "instala", "instales", "cambia", "cambies", "ordena", "ordenes", "arrastra", "copia"];
 const ARTICLES: &[&str] = &["el", "la", "los", "las", "mi", "un", "una", "the"];
+/// Named interactive shells, not arbitrary developer or IDE terminals.
+const TERMINALS: &[&str] = &[
+    "terminal", "windows terminal", "terminal de windows", "terminal de powershell", "terminal de cmd",
+    "consola", "consola de comandos", "consola de powershell", "console",
+    "powershell", "windows powershell", "pwsh", "cmd", "simbolo del sistema", "command prompt",
+];
 /// What may come after the name of a program: another thing to do with it.
 const JOINERS: &[&str] = &["y", "e", "para", "en", "con", "luego", "despues", "and", "then", "por", "porfa", "ahora"];
 
@@ -131,6 +137,16 @@ fn opens(words: &[&str], installed: &dyn Fn(&str) -> bool) -> Option<bool> {
     })
 }
 
+/// A shell at the start of an order. Return the rest even when it rules out the desktop: a fuzzy Start
+/// menu match must not turn «la terminal de mi agente» or «la consola del navegador» into an app.
+fn after_shell<'a, 'b>(words: &'b [&'a str]) -> Option<&'b [&'a str]> {
+    let name = match words { [first, rest @ ..] if ARTICLES.contains(first) || *first == "a" => rest, _ => words };
+    let name = match name { ["nueva" | "nuevo" | "new", rest @ ..] => rest, _ => name };
+    let n = starts_any(name, TERMINALS);
+    if n == 0 { return None; }
+    Some(match &name[n..] { ["nueva" | "nuevo" | "exe", rest @ ..] => rest, rest => rest })
+}
+
 /// Whether the message names one of these programs as the place where to do it: «por whatsapp», «en word».
 fn in_one_of(programs: &[&str], words: &[&str]) -> bool {
     (0..words.len()).any(|at| matches!(words[at], "en" | "por" | "desde" | "a") && {
@@ -176,6 +192,17 @@ pub(super) fn of(text: &str, installed: &dyn Fn(&str) -> bool) -> Option<Wish> {
     if scrolls { return Some(Wish::Do { sure: true }); }
     // What is under the mouse may well be a «boton», but not something that happens «cuando».
     if starts_any(words, HANDS) > 0 && !words.contains(&"cuando") { return Some(Wish::Do { sure: !words.iter().filter(|w| !matches!(**w, "boton" | "icono")).any(about_code) }); }
+    if OPEN.contains(&first) || USE.contains(&first) || first == "ejecuta" {
+        if let Some(rest) = after_shell(&words[1..]) {
+            // A command after «abre una terminal y ejecuta…» can itself name code, a script or tests.
+            let run = matches!(rest, ["y" | "para" | "and" | "then", "ejecuta" | "ejecutar" | "corre" | "correr" | "run", ..]);
+            let own = rest.iter().any(|w| matches!(*w, "agente" | "agentes" | "aether" | "worktree" | "vscode" | "codex" | "claude" | "opencode"));
+            let direct = rest.first().is_none_or(|word| JOINERS.contains(word) && !matches!(*word, "en" | "con"))
+                || starts_any(rest, &["en mi pc", "en mi computador", "en el escritorio", "en la carpeta", "con computer use"]) > 0;
+            if matches!(first, "cierra" | "cierres" | "cerrar") || own || !direct || making && !run { return None; }
+            return Some(Wish::Do { sure: false });
+        }
+    }
     if making { return None; }
     if OPEN.contains(&first) { if let Some(sure) = opens(&words[1..], installed) { return Some(Wish::Do { sure }); } }
     let orders = order(first);
@@ -206,6 +233,32 @@ mod tests {
             "abre la configuracion de windows", "cierra spotify", "haz clic en el boton aceptar", "haz scroll", "haz scroll un poco mas abajo", "busca un hotel usando el mouse", "responde en word los comentarios",
             "abre wsp y mandale un mensaje a mi mama", "anda a youtube", "busca vuelos a santiago en chrome", "con el computer use abre spotify", "usando computer use, abre spotify", "abre la calculadora y suma 12 + 30",
         ] { assert!(matches!(wish(text), Some(Wish::Do { .. })), "{text}: {:?}", wish(text)); }
+    }
+
+    #[test]
+    fn an_explicit_shell_open_is_a_desktop_order_without_an_installed_app_match() {
+        for text in [
+            "abre una terminal", "abre PowerShell", "abre cmd", "abre el símbolo del sistema",
+            "abre una consola y ejecuta el comando", "open a terminal", "launch pwsh",
+            "abre una nueva terminal", "abre la terminal de Windows", "abre una terminal nueva y ejecuta dir",
+            "por favor abre Windows PowerShell", "inicia cmd.exe", "usa la terminal para listar las carpetas",
+            "abre PowerShell y ejecuta python --version", "abre una terminal y corre los tests",
+            "ejecuta PowerShell", "abre la consola de PowerShell", "abre una terminal en la carpeta Descargas",
+        ] {
+            assert_eq!(wish(text), Some(Wish::Do { sure: false }), "{text}");
+        }
+    }
+
+    #[test]
+    fn shell_mentions_alone_do_not_turn_questions_or_ide_requests_into_desktop_orders() {
+        for text in [
+            "cómo abro una terminal", "abre la terminal integrada en vscode", "necesito una consola para desarrollar",
+            "abre la terminal del agente", "abre la terminal en VS Code", "lanza una terminal para el agente",
+            "abre PowerShell en el test e2e", "usa la consola del navegador", "no abras cmd", "cierra la terminal",
+            "abre el navegador en el test e2e", "abre spotify cuando llegue un mensaje",
+        ] {
+            assert_eq!(wish(text), None, "{text}");
+        }
     }
 
     /// What may go on without another card after a task: nothing that could be about a program somebody is writing.
@@ -262,7 +315,7 @@ mod tests {
     #[test]
     fn talk_about_code_and_questions_stay_in_the_chat() {
         for text in [
-            "", "hola", "abre el archivo main.rs", "abre una terminal", "abre claude en este proyecto", "abre codex", "abre notas de la reunion", "abre un PR", "abre la mision de ayer",
+            "", "hola", "abre el archivo main.rs", "abre la terminal de Codex", "abre claude en este proyecto", "abre codex", "abre notas de la reunion", "abre un PR", "abre la mision de ayer",
             "como uso computer use?", "que es computer use", "¿qué puede hacer con mi computador?", "no uses mi computador", "arregla el bug del computer use", "agrega pruebas al computer use",
             "usa el escritorio como carpeta de salida", "usa la pantalla de inicio de sesion como ejemplo", "crea un archivo en mi escritorio", "usa python para el script",
             "escribe un script en python", "escribe una prueba para el parser", "pon el boton en azul", "busca el error en el log", "manda el prompt al agente", "revisa mi equipo de agentes",

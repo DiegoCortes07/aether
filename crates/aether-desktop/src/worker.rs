@@ -239,9 +239,18 @@ fn patience<P>(act: &Act<P>) -> Patience {
     }
 }
 
-/// The act the user was asked about, so that their yes is for that one and no other, and how many of its pieces were done by
-/// then: they are not done twice.
-struct Asked { act: Act<Point>, question: String, done: usize }
+type Target = (isize, u32);
+fn identity(window: &Window) -> Target { (window.hwnd, window.pid) }
+
+/// A yes is for one step, target and question. Earlier steps are not replayed.
+struct Asked { act: Act<Point>, question: String, done: usize, target: Option<Target>, layout: u64 }
+
+impl Asked {
+    fn matches(&self, act: &Act<Point>, layout: u64) -> bool { self.act == *act && self.layout == layout }
+    fn grants(&self, step: usize, target: Option<Target>, question: &str) -> bool {
+        self.done == step && target.is_some() && target == self.target && self.question == question
+    }
+}
 
 /// A part of an act that lands on one control. A Tab or an Enter takes the keyboard to another, so what comes after it is
 /// judged again, on what has the focus by then; and an Enter pressed three times is three of them.
@@ -291,7 +300,9 @@ struct Body {
     given: Vec<(u8, Thumb)>,
     views: u64,
     /// The window the task works on: the last one operated or opened.
-    target: Option<isize>,
+    target: Option<Target>,
+    /// At most one live host per fixed profile, never a terminal found by title.
+    consoles: Vec<apps::Console>,
     typed: bool,
     asked: Option<Asked>,
     /// Where the last wait that saw nothing began, so that one asked in slices misses nothing between them.
@@ -300,7 +311,8 @@ struct Body {
 
 impl Body {
     fn new(brake: Arc<Brake>, watch: Arc<hook::Watch>, looked_at: Arc<AtomicU64>) -> Self {
-        Self { brake, watch, looked_at, eyes: capture::Eyes::new(), hands: input::Hands::default(), probe: element::Probe::new(), given: Vec::new(), views: 0, target: None, typed: false, asked: None, waited: None }
+        Self { brake, watch, looked_at, eyes: capture::Eyes::new(), hands: input::Hands::default(), probe: element::Probe::new(),
+            given: Vec::new(), views: 0, target: None, consoles: Vec::new(), typed: false, asked: None, waited: None }
     }
 
     /// The slow first times happen now, while the user still reads that the session is open.
@@ -331,12 +343,14 @@ impl Body {
         self.hands.release();
     }
 
+    fn ours(&self, window: &Window) -> bool { self.consoles.iter().any(|console| console.owns(window)) }
+
     /// The monitor asked for, else the one where the work is.
     fn monitor(&self, asked: Option<u8>, monitors: &[Monitor]) -> Option<Monitor> {
         let by = |index: u8| monitors.iter().find(|m| m.index == index).copied();
         if asked.is_some() { return asked.and_then(by); }
-        let working = apps::foreground(monitors).filter(|w| !risk::forbidden(&w.process, &w.class)).map(|w| w.monitor)
-            .or_else(|| self.target.and_then(|hwnd| apps::windows(monitors).into_iter().find(|w| w.hwnd == hwnd)).map(|w| w.monitor));
+        let working = apps::foreground(monitors).filter(|w| !risk::forbidden(&w.process, &w.class) || self.ours(w)).map(|w| w.monitor)
+            .or_else(|| self.target.and_then(|id| apps::windows(monitors).into_iter().find(|w| identity(w) == id)).map(|w| w.monitor));
         working.and_then(by).or_else(|| monitors.iter().find(|m| m.primary).copied()).or_else(|| monitors.first().copied())
     }
 
@@ -395,35 +409,69 @@ impl Body {
 
     /// What stands in the way before anything is sent, or how it went.
     fn attempt(&mut self, act: &Act<Point>, layout: u64, approved: bool, landed: &mut String) -> Result<(Status, bool, bool), Status> {
+        let begun = self.brake.abandoned();
+        let asked = self.asked.take().filter(|q| approved && q.matches(act, layout));
+        let changed = || Status::Refused("la acción o su destino cambió desde la confirmación; no se ejecutó".into());
         if self.brake.on() { return Err(Status::Stopped); }
         if self.watch.human() { return Err(Status::Human); }
+        if approved && asked.is_none() { return Err(changed()); }
         apps::desktop_ready().map_err(Status::Failed)?;
         let monitors = capture::monitors();
         if capture::layout(&monitors) != layout { return Err(Status::Failed("the monitors changed: look at the new frame first".into())); }
+        let shell = match act {
+            Act::Open { app } | Act::Focus { window: app } => apps::Shell::named(app),
+            _ => None,
+        };
+        if let Some(shell) = shell {
+            return self.show_console(act, shell, &monitors, begun, landed);
+        }
         let keyboard = matches!(act, Act::Type { .. } | Act::Press { .. });
         // The user answered or corrected from Aether's own window: the work goes back to where it was.
-        if keyboard || approved { self.back_to_target(&monitors); }
+        if keyboard || approved { self.back_to_target(&monitors, asked.as_ref()); }
 
         // Their yes was for the control that was there then. Another one under the same point is another question.
-        let asked = self.asked.take().filter(|asked| approved && asked.act == *act);
-        let (from, granted) = asked.map_or((0, None), |asked| (asked.done, Some(asked.question)));
-        let begun = self.brake.abandoned();
+        let from = asked.as_ref().map_or(0, |q| q.done);
         let mut started = None;
+        let mut opened = None;
         let mut moves = true;
         for (i, piece) in pieces(act).iter().enumerate().skip(from) {
             if self.brake.on() { return Err(Status::Stopped); }
             if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
             let scene = self.scene(&piece.judged, &monitors)?;
+            // For an open/focus request this is the destination, not the app the user is leaving.
+            if matches!(act, Act::Open { .. } | Act::Focus { .. })
+                && scene.window.as_ref().is_some_and(|w| (w.elevated || risk::forbidden(&w.process, &w.class)) && !self.ours(w)) {
+                return Err(Status::Refused("no se puede tomar el control de esa ventana protegida".into()));
+            }
             if let Some(w) = &scene.window { *landed = format!("{} · {}", w.process, w.title); }
-            let verdict = match (risk::judge(&piece.judged, &scene), self.dropped(&piece.act, &monitors)) {
-                (Verdict::Allow, Some(there)) => risk::judge(&piece.judged, &there),
-                (verdict, _) => verdict,
+            let target = scene.window.as_ref().map(identity);
+            let console = keyboard && i == 0 && scene.window.as_ref().is_some_and(|w| self.ours(w));
+            let verdict = if console {
+                risk::console_input(act, &scene)
+            } else {
+                match (risk::judge(&piece.judged, &scene), self.dropped(&piece.act, &monitors)) {
+                    (Verdict::Allow, Some(there)) => risk::judge(&piece.judged, &there),
+                    (verdict, _) => verdict,
+                }
             };
+            // A formerly sensitive act landing on an ordinary control must not become an authorized keystroke either.
+            if approved && i == from && !matches!(&verdict, Verdict::Review(q) if asked.as_ref().is_some_and(|a| a.grants(i, target, q))) {
+                return Err(changed());
+            }
             match verdict {
                 Verdict::Allow => {}
                 Verdict::Refuse(why) => return Err(Status::Refused(if i > 0 { format!("{why}. Lo anterior ya se escribió") } else { why })),
-                Verdict::Review(question) => if granted.as_ref() != Some(&question) {
-                    self.asked = Some(Asked { act: act.clone(), question: question.clone(), done: i });
+                Verdict::Review(question) => if !approved || i != from {
+                    if console {
+                        let index = self.looked_at.load(Ordering::SeqCst) as u8;
+                        let monitor = monitors.iter().find(|m| m.index == index)
+                            .filter(|m| scene.window.as_ref().is_some_and(|w| m.index == w.monitor))
+                            .ok_or_else(|| Status::Failed("look at the console's monitor before typing".into()))?;
+                        if !overlay::review_fits(risk::on_bar(&question, act), monitor) {
+                            return Err(Status::Refused("la orden no se muestra completa y sin cambios en la barra; no se escribió".into()));
+                        }
+                    }
+                    self.asked = Some(Asked { act: act.clone(), question: question.clone(), done: i, target, layout });
                     return Err(Status::Review(question));
                 }
             }
@@ -433,10 +481,23 @@ impl Body {
                 self.waited = None;
                 started = Some((watched, before, Instant::now()));
             }
-            self.perform(&piece.act, &scene, begun).map_err(|why| self.why(why))?;
+            if console {
+                // The reviewed line (including at most one final Enter) is the entire act, not a series of reusable grants.
+                self.perform_console(act, &scene, begun).map_err(|why| self.why(why))?;
+                self.typed = matches!(act, Act::Type { text } if !text.ends_with('\n'));
+                break;
+            }
+            if self.brake.on() { return Err(Status::Stopped); }
+            if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
             if let (Act::Open { app }, None, Some(started)) = (act, &scene.window, &mut started) {
-                self.appear(app, &monitors);
+                let installed = apps::launch_named(app)?;
+                let window = self.appear(app, &installed, begun)?;
+                *landed = format!("{} · {}", window.process, window.title);
+                opened = Some(identity(&window));
                 started.2 = Instant::now();
+            } else {
+                self.perform(&piece.act, &scene, begun).map_err(|why| self.why(why))?;
+                if matches!(act, Act::Open { .. }) { opened = target; }
             }
             match &piece.act {
                 Act::Type { text } if text == "\t" => self.follow(scene.element.as_ref(), &mut moves),
@@ -451,9 +512,53 @@ impl Body {
         let (changed, settled) = self.settle(before, sent, act, &watched);
         if !matches!(act, Act::Move { .. }) {
             // What the act left in front is what the task works on, whether it was clicked or just opened.
-            if let Some(front) = apps::foreground(&capture::monitors()).filter(|w| !risk::forbidden(&w.process, &w.class)) { self.target = Some(front.hwnd); }
+            let front = apps::foreground(&capture::monitors()).filter(|w| !risk::forbidden(&w.process, &w.class) || self.ours(w));
+            if opened.is_some() && front.as_ref().map(identity) != opened {
+                return Err(Status::Failed("the app may be open but a different window came forward; inspect before typing or reopening".into()));
+            }
+            if let Some(front) = front { self.target = Some(identity(&front)); }
         }
         Ok((Status::Done, changed, settled))
+    }
+
+    /// Unlike a Start menu launch, an unrelated new foreground window is not evidence. Keep the handle on timeout so a
+    /// slow host can be found on the next attempt instead of launching a second shell.
+    fn show_console(&mut self, act: &Act<Point>, shell: apps::Shell, monitors: &[Monitor], begun: u64, landed: &mut String) -> Result<(Status, bool, bool), Status> {
+        let before = apps::front();
+        self.consoles.retain(apps::Console::alive);
+        if !self.consoles.iter().any(|c| c.shell == shell) {
+            if matches!(act, Act::Focus { .. }) { return Err(Status::Failed("no such console in this session: use open first".into())); }
+            if self.brake.on() { return Err(Status::Stopped); }
+            if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
+            self.consoles.push(apps::Console::start(shell)?);
+        }
+        let console = self.consoles.iter_mut().find(|c| c.shell == shell).expect("existing or just started");
+        let until = Instant::now() + APPEAR;
+        let window = loop {
+            if self.brake.on() { return Err(Status::Stopped); }
+            if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
+            if !console.alive() || Instant::now() >= until {
+                return Err(Status::Failed("no se pudo identificar la consola de esta sesión; no se usó ninguna otra".into()));
+            }
+            if let Some(window) = apps::windows(monitors).into_iter().find(|w| console.bind(w)) { break window; }
+            std::thread::sleep(SAMPLE * 2);
+        };
+        if self.brake.on() { return Err(Status::Stopped); }
+        if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
+        apps::focus(window.hwnd).map_err(Status::Failed)?;
+        let monitor = monitors.iter().find(|m| m.index == window.monitor).ok_or_else(|| Status::Failed("no monitor".into()))?;
+        let thumb = self.eyes.thumb(monitor).map_err(Status::Failed)?;
+        self.waited = None;
+        let (changed, settled) = self.settle(thumb, Instant::now(), act, monitor);
+        if self.brake.on() { return Err(Status::Stopped); }
+        if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
+        if !apps::foreground(monitors).is_some_and(|w| w.hwnd == window.hwnd && !w.minimized && self.ours(&w)) {
+            return Err(Status::Failed("la consola no quedó en primer plano; vuelve a mirar antes de escribir".into()));
+        }
+        self.target = Some(identity(&window));
+        self.typed = false;
+        *landed = format!("{} · {}", window.process, window.title);
+        Ok((Status::Done, changed || before != window.hwnd, settled))
     }
 
     /// The monitor where the act will show.
@@ -496,9 +601,13 @@ impl Body {
         if self.brake.on() { Status::Stopped } else if error == "halted" || self.watch.human() { Status::Human } else { Status::Failed(error) }
     }
 
-    fn back_to_target(&mut self, monitors: &[Monitor]) {
-        let away = apps::foreground(monitors).is_none_or(|w| risk::forbidden(&w.process, &w.class));
-        if let Some(hwnd) = self.target.filter(|_| away) { let _ = apps::focus(hwnd); }
+    fn back_to_target(&self, monitors: &[Monitor], asked: Option<&Asked>) {
+        let away = apps::foreground(monitors).is_none_or(|w| risk::forbidden(&w.process, &w.class) && !self.ours(&w));
+        let Some(target) = self.target.filter(|_| away) else { return };
+        let Some(window) = apps::windows(monitors).into_iter().find(|w| identity(w) == target) else { return };
+        // Never silently redirect new keyboard input from a protected terminal to this session's shell.
+        if self.ours(&window) && asked.is_none_or(|q| q.target != Some(target)) { return; }
+        let _ = apps::focus(window.hwnd);
     }
 
     fn scene(&self, act: &Act<Point>, monitors: &[Monitor]) -> Result<Scene, Status> {
@@ -525,6 +634,21 @@ impl Body {
         }
     }
 
+    fn perform_console(&mut self, act: &Act<Point>, scene: &Scene, begun: u64) -> Result<(), String> {
+        let w = scene.window.as_ref().ok_or("no console")?;
+        let console = self.consoles.iter().find(|c| c.owns(w)).ok_or("the console closed")?;
+        let halt = || self.brake.on() || self.watch.human() || self.brake.abandoned() != begun;
+        let away = || apps::front() != w.hwnd || !console.alive();
+        let stop = || halt() || away();
+        let sent = match act {
+            Act::Type { text } => self.hands.text(text, &stop).map(|_| ()),
+            Act::Press { chord, times: 1 } => self.hands.press(*chord, 1, &stop),
+            _ => Err("unsupported console input".into()),
+        };
+        if sent.is_err() && away() && !halt() { return Err("the console lost focus; check for partial input before continuing".into()); }
+        sent
+    }
+
     fn perform(&mut self, act: &Act<Point>, scene: &Scene, begun: u64) -> Result<(), String> {
         let (brake, watch) = (self.brake.clone(), self.watch.clone());
         let halt = move || brake.on() || watch.human() || brake.abandoned() != begun;
@@ -539,12 +663,16 @@ impl Body {
                 let written = self.hands.text(text, &|| halt() || away());
                 written.map(|_| ()).map_err(|why| if away() && !halt() { "another window came to the front in the middle of the text: look before you write the rest".into() } else { why })
             }
-            Act::Press { chord, times } => self.hands.press(*chord, *times, &halt),
-            Act::Open { app } => match &scene.window {
-                Some(open) => apps::focus(open.hwnd),
-                None => apps::launch(app),
-            },
-            Act::Focus { .. } => match &scene.window {
+            Act::Press { chord, times } => {
+                // Do not let a late foreground change route a key judged for a regular app into a console.
+                let away = || scene.window.as_ref().is_none_or(|w| {
+                    let front = apps::front();
+                    front != w.hwnd && (*times == 1 || risk::forbidden(&apps::process_of(front), ""))
+                });
+                let sent = self.hands.press(*chord, *times, &|| halt() || away());
+                sent.map_err(|why| if away() && !halt() { "the window changed before the key was sent; check the screen".into() } else { why })
+            }
+            Act::Open { .. } | Act::Focus { .. } => match &scene.window {
                 Some(found) => apps::focus(found.hwnd),
                 None => Err("no such window".into()),
             },
@@ -552,21 +680,24 @@ impl Body {
     }
 
     /// Waits for the first window of a program that was just started, and brings it to the front: Windows often leaves it behind.
-    fn appear(&self, app: &str, before: &[Monitor]) {
-        let known: Vec<isize> = apps::windows(before).iter().map(|w| w.hwnd).collect();
-        let (until, begun) = (Instant::now() + APPEAR, self.brake.abandoned());
-        while Instant::now() < until && !self.brake.on() && !self.watch.human() && self.brake.abandoned() == begun {
+    fn appear(&self, app: &str, installed: &str, begun: u64) -> Result<Window, Status> {
+        let until = Instant::now() + APPEAR;
+        while Instant::now() < until {
             std::thread::sleep(SAMPLE * 2);
-            let monitors = capture::monitors();
-            let front = apps::foreground(&monitors);
-            let open = apps::windows(&monitors);
-            if let Some(window) = apps::running(app, &open) {
-                if front.is_none_or(|w| w.hwnd != window.hwnd) { let _ = apps::focus(window.hwnd); }
-                return;
+            if self.brake.on() { return Err(Status::Stopped); }
+            if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
+            let open = apps::windows(&capture::monitors());
+            if let Some(window) = apps::launched(app, installed, &open) {
+                if window.elevated || risk::forbidden(&window.process, &window.class) {
+                    return Err(Status::Refused("la aplicación abrió una ventana protegida".into()));
+                }
+                if self.brake.on() { return Err(Status::Stopped); }
+                if self.watch.human() || self.brake.abandoned() != begun { return Err(Status::Human); }
+                apps::focus(window.hwnd).map_err(Status::Failed)?;
+                return Ok(window.clone());
             }
-            // Some programs have a name in the menu that their window does not show.
-            if front.is_some_and(|w| !known.contains(&w.hwnd)) { return; }
         }
+        Err(Status::Failed("Windows accepted the launch but no matching window appeared. Check existing windows before trying anything else.".into()))
     }
 
     /// Whether the screen answered, and whether it was quiet again in time.
@@ -592,6 +723,20 @@ mod tests {
     use super::*;
 
     fn write(text: &str) -> Act<Point> { Act::Type { text: text.into() } }
+
+    #[test]
+    fn approval_cannot_follow_a_command_into_another_window_or_a_later_piece() {
+        let asked = Asked { act: write("dir\n"), question: "ejecutar".into(), done: 0, target: Some((12, 34)), layout: 5 };
+        assert!(asked.matches(&write("dir\n"), 5));
+        assert!(!asked.matches(&write("ver\n"), 5));
+        assert!(!asked.matches(&write("dir\n"), 6));
+        assert!(asked.grants(0, Some((12, 34)), "ejecutar"));
+        assert!(!asked.grants(1, Some((12, 34)), "ejecutar"));
+        assert!(!asked.grants(0, Some((13, 34)), "ejecutar"));
+        assert!(!asked.grants(0, Some((12, 35)), "ejecutar"));
+        assert!(!asked.grants(0, None, "ejecutar"));
+        assert!(!asked.grants(0, Some((12, 34)), "otra orden"));
+    }
     /// What is sent, and what the rules are asked about, piece by piece.
     fn cut(act: &Act<Point>) -> Vec<(Act<Point>, Act<Point>)> { pieces(act).into_iter().map(|p| (p.act, p.judged)).collect() }
 

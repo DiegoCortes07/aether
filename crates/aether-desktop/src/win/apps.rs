@@ -1,7 +1,9 @@
 //! Windows and applications: which are open, which has the keyboard, and how to start or bring one forward.
 //!
 //! What the user or the model calls something is only ever compared with names that Windows gave us. It is never handed to the
-//! shell, so a path, an address or a command line can at most fail to be found.
+//! shell, so a path, an address or a command line can at most fail to be found. Dedicated consoles use fixed profiles instead.
+mod console;
+pub(crate) use console::{Console, Shell};
 use super::element::{plain, Apartment, Com};
 use crate::{Monitor, Point, Rect, Window};
 use std::collections::HashSet;
@@ -384,6 +386,11 @@ pub fn find<'a>(name: &str, windows: &'a [Window]) -> Option<&'a Window> { best(
 /// one and wrong for opening an application: a page about Steam is not Steam.
 pub fn running<'a>(name: &str, windows: &'a [Window]) -> Option<&'a Window> { best(name, windows, IS, &browser_for(name)) }
 
+/// A translated menu entry may use another name. A random window that appeared in the meantime is not a match.
+pub(crate) fn launched<'a>(asked: &str, installed: &str, windows: &'a [Window]) -> Option<&'a Window> {
+    running(asked, windows).or_else(|| running(installed, windows))
+}
+
 fn browser_for(name: &str) -> String { if ANY_BROWSER.contains(&bare(&fold(name))) { default_browser() } else { String::new() } }
 
 /// The program Windows opens an https address with; empty when it does not say.
@@ -645,8 +652,21 @@ fn barred(name: &str, id: &str, target: &str, forbidden: &dyn Fn(&str) -> bool) 
     target.into_iter().chain(guesses).chain(by_name).any(|process| forbidden(&process))
 }
 
+/// Never ask a model to work around a protected program or the user's cancellation.
+pub(crate) enum LaunchError { Refused(String), Failed(String) }
+
+impl From<String> for LaunchError {
+    fn from(why: String) -> Self { Self::Failed(why) }
+}
+
+impl From<LaunchError> for crate::Status {
+    fn from(error: LaunchError) -> Self {
+        match error { LaunchError::Refused(why) => Self::Refused(why), LaunchError::Failed(why) => Self::Failed(why) }
+    }
+}
+
 /// The entry always comes from the list, so nothing that was asked for reaches the shell.
-fn start(entry: &Entry) -> Result<(), String> {
+fn start(entry: &Entry) -> Result<(), LaunchError> {
     let file = wide(&entry.id);
     let mut ask = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -659,23 +679,30 @@ fn start(entry: &Entry) -> Result<(), String> {
     if unsafe { ShellExecuteExW(&mut ask) } != 0 { return Ok(()); }
     let code = unsafe { GetLastError() };
     let name = plain(&entry.name, 60);
-    Err(if code == ERROR_CANCELLED { format!("{name} pide permisos de administrador y no se le dieron.") } else { format!("Windows no pudo abrir {name} (error {code}).") })
+    Err(if code == ERROR_CANCELLED { LaunchError::Refused(format!("{name} pide permisos de administrador y no se le dieron.")) }
+        else { LaunchError::Failed(format!("Windows no pudo abrir {name} (error {code}).")) })
 }
 
 /// Starts an installed application by the name in the Start menu. Never a path, a command line or a document.
 pub fn launch(name: &str) -> Result<(), String> {
+    launch_named(name).map(drop).map_err(|error| match error { LaunchError::Refused(why) | LaunchError::Failed(why) => why })
+}
+
+/// The display name helps the worker check which window actually opened.
+pub(crate) fn launch_named(name: &str) -> Result<String, LaunchError> {
     let forbidden = |process: &str| crate::risk::forbidden(process, "");
-    let refusal = |name: &str| Err(format!("{} no se abre: Aether no maneja terminales, el registro de Windows ni gestores de contraseñas.", plain(name, 60)));
+    let refusal = |name: &str| Err(LaunchError::Refused(format!("{} no se abre desde Inicio: es una aplicación protegida.", plain(name, 60))));
     // Said before looking for it, so that a terminal is refused as one whatever it is called here.
     if barred(name, "", "", &forbidden) { return refusal(name); }
     let entry = look_up(name)?;
     if barred(&entry.name, &entry.id, &entry.target, &forbidden) { return refusal(&entry.name); }
     let shown = plain(&entry.name, 60);
-    on_shell(Duration::from_secs(6), move || start(&entry)).unwrap_or_else(|| Err(format!("{shown} no ha terminado de abrirse: puede que Windows esté pidiendo permiso.")))
+    on_shell(Duration::from_secs(6), move || start(&entry).map(|()| entry.name))
+        .unwrap_or_else(|| Err(LaunchError::Failed(format!("{shown} no ha terminado de abrirse: puede que Windows esté pidiendo permiso."))))
 }
 
-/// Whether `launch` would find it. The first call reads the Start menu: about half a second.
-pub fn installed(name: &str) -> bool { look_up(name).is_ok() }
+/// Whether the worker knows this profile or can find the app. The first Start menu lookup takes about half a second.
+pub fn installed(name: &str) -> bool { Shell::named(name).is_some() || look_up(name).is_ok() }
 
 // ---- The desktop ------------------------------------------------------------------------------------------------------------
 
@@ -747,6 +774,15 @@ mod tests {
     }
 
     fn found_in(name: &str, windows: &[Window]) -> Option<String> { best(name, windows, ENOUGH, "chrome.exe").map(|w| w.process.clone()) }
+
+    #[test]
+    fn an_unrelated_foreground_window_is_not_proof_of_a_launch() {
+        let windows = open();
+        assert!(launched("calculadora", "Calculator", &windows).is_none());
+        let found = launched("mi editor", "Bloc de notas", &windows).unwrap();
+        assert_eq!(found.process, "notepad.exe");
+        assert_eq!(launched("spotify", "Spotify Music", &windows).unwrap().process, "spotify.exe");
+    }
 
     #[test]
     fn a_window_is_found_by_what_people_call_its_application() {
@@ -908,7 +944,7 @@ mod tests {
     }
 
     #[test]
-    fn terminals_and_keys_are_turned_away_whatever_leads_to_them() {
+    fn shortcuts_to_terminals_and_keys_stay_barred_even_with_dedicated_console_profiles() {
         let list = ["windowsterminal.exe", "cmd.exe", "powershell.exe", "regedit.exe", "wsl.exe", "bitwarden.exe", "keepassxc.exe"];
         let forbidden = |process: &str| { assert!(process.len() > 4, "a program without a name says nothing"); list.contains(&process) };
         let store = |package: &str| format!("{APPS_FOLDER}{package}");

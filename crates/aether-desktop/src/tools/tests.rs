@@ -30,6 +30,7 @@ fn the_tools_explain_themselves_in_few_words() {
     }
     let text = all[1]["description"].as_str().unwrap();
     assert!(text.contains("click X Y\n") && text.contains("wait MS\n") && text.contains("stop you at any moment"));
+    assert!(text.contains("open terminal") && text.contains(r"type COMMAND\n") && text.contains("Aether"));
     assert!(!text.contains("zoom X1") && !text.contains("ask TEXT"), "what this tool refuses is not offered: {text}");
 }
 

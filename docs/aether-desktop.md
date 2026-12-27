@@ -28,9 +28,19 @@ La **barra de Aether** sobre el escritorio dice la acción de cada momento. El c
 
 Estas filas cambian cuando el modelo vuelve a mirar la pantalla, no durante cada acción. Tampoco tienen animación ni segundos: si la terminal está a la vista, Aether tomaría ese movimiento por un efecto de lo que hizo.
 
+Si se atasca, Aether vuelve a mirar la pantalla, revisa qué ventanas hay abiertas y cambia de estrategia. Frena los clics repetidos y las idas y vueltas entre dos ventanas, aunque una animación siga moviéndose. Si no avanza, te pide un dato o deja la tarea sin terminar. Puedes orientarlo con algo concreto: «es la ventana del monitor 2».
+
 ### Corregirlo y pedirle más
 
 Mientras trabaja, lo que escribas es para él: corrígelo sin más («no, el segundo»). Cuando termina, el chat vuelve a ser el de siempre. Durante dos minutos, una orden que solo puede ser para el computador («abre Spotify», «haz clic en…») sigue sin preguntar; cualquier otra, como «abre el navegador», muestra su tarjeta. Después el control se cierra.
+
+Puedes referirte a lo anterior («ahora el siguiente»). Los pedidos anteriores sirven de contexto, no se vuelven a ejecutar como parte del nuevo encargo.
+
+Si lo que pediste ya está hecho, Aether puede describir lo que ve sin volver a escribir el texto ni tocar otra ventana. Si pediste **ejecutar** una orden, una salida antigua no basta: el texto y el Enter deben llegar a la misma consola, aunque haya que volver a enfocarla.
+
+Al abrir una aplicación, Aether comprueba que aparezca su ventana y quede al frente. Si no consigue identificarla, interrumpe los pasos que dependían de ella para no escribir en otro programa. Si un atajo falla, el modelo puede mirar qué pasó. Un rechazo de seguridad no se reintenta por esa vía.
+
+En una orden como «abre el bloc, escribe lunes y guarda el archivo», abrir la ventana no basta. Aether pide al modelo un resultado por cada paso que reconoce y comprueba qué acciones llegaron al escritorio. Si solo vio que se abrió el bloc, o se escribió el texto pero falta el guardado, vuelve a mirar antes de continuar. Si sigue sin poder comprobarlo, lo dice en lugar de anunciar que terminó. La interpretación de las imágenes sigue dependiendo del modelo: comprueba el resultado si es importante.
 
 | Quiero | Escribe |
 |---|---|
@@ -40,6 +50,8 @@ Mientras trabaja, lo que escribas es para él: corrígelo sin más («no, el seg
 | Terminar | `/computer off` |
 
 Si Aether no reconoce que hablas del computador, empieza por ahí («usa mi computador para…») o termina con «con computer use». Lo que parece una petición sobre código, como «agrega soporte para el mouse», va al chat.
+
+«Abre una terminal», «abre PowerShell» y «abre el símbolo del sistema» también muestran la tarjeta. Si acabas de terminar otra tarea, la nueva orden sigue necesitando tu visto bueno. «¿Cómo abro una terminal?» y «abre la terminal de mi agente» se quedan en el chat.
 
 ## Detener
 
@@ -62,10 +74,22 @@ Nunca opera, aunque se lo pidas:
 
 - campos de contraseña y gestores de contraseñas;
 - ventanas de administrador;
-- terminales y la propia ventana de Aether.
+- la propia ventana de Aether, las terminales que ya tenías abiertas y las de otros agentes.
 
 > [!WARNING]
 > Estas reglas reconocen los controles por su nombre y su tipo. Una aplicación que no describa bien sus botones puede escapar a ellas. No lo dejes solo con algo que no puedas deshacer.
+
+## Abrir una terminal
+
+Con «abre una terminal» o «abre el símbolo del sistema», Aether abre **CMD en una consola nueva y visible**. También puedes pedir «abre PowerShell» (Windows PowerShell) o «abre pwsh» (PowerShell 7 instalado en su carpeta habitual). «Windows Terminal» se interpreta como una petición de consola: usa CMD, no una pestaña de la aplicación Windows Terminal.
+
+La consola arranca en tu carpeta de usuario, sin ejecutar un comando de inicio. Si vuelves a pedir la misma, la trae al frente. Solo reconoce las que abrió durante este control. Si Windows no permite identificar la ventana o si Aether está elevado, avisa y no usa otra en su lugar.
+
+Prueba con «abre CMD, ejecuta ver y dime qué versión aparece». Lee la orden **completa en la barra** y comprueba dónde está el cursor. Confirma con **Ctrl+Alt+Enter** o «sí» escrito; **Esc** cancela. Si no ves la línea o no reconoces el contenido de la consola, no confirmes. Al escribir se añade a lo que ya estuviera en pantalla. No es un entorno aislado: la orden se ejecuta con tus permisos.
+
+Se confirma cada entrada, incluso si es solo texto. Una línea y su Enter final pueden confirmarse juntos; un Enter pedido aparte vuelve a preguntar. No se aceptan varias líneas, pegado, tabulaciones, clics o atajos en esa consola. Si la orden no cabe entera en la barra, no se escribe. La vista previa no se añade al registro de acciones.
+
+**No dejes trabajos largos en esa consola.** Está ligada al control del escritorio: al cerrarlo, también por tiempo agotado, se cierra la consola.
 
 ## Hablarle
 
