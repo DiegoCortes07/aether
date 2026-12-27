@@ -67,6 +67,82 @@ fn isolated_git_chat(command: &str) -> (Rig, TempRepo) {
     })
 }
 
+fn wait_for_git(r: &Rig) {
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    while r.aether.process_indicator().is_some() {
+        assert!(std::time::Instant::now() < until, "Git did not finish");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn selected_files_chat(command: &str, message: Option<&str>) -> (Rig, TempRepo) {
+    let (r, repo) = isolated_git_chat(command);
+    for file in ["one file.txt", "two.txt", "outside.txt"] {
+        std::fs::write(repo.repo.join(file), "new").unwrap();
+    }
+    std::fs::write(repo.repo.join("README.md"), "changed").unwrap();
+    fixture_git(&repo.repo, &["add", "--", "outside.txt"]);
+    let mut args = serde_json::json!({
+        "folder": repo.repo, "command": command, "paths": ["README.md", "one file.txt", "two.txt"]
+    });
+    if let Some(message) = message { args["message"] = message.into(); }
+    *r.seq.replies.lock().unwrap() = [one_call("project_process", args)].into_iter().collect();
+    (r, repo)
+}
+
+#[test]
+fn git_only_stages_only_the_three_selected_paths_after_written_confirmation() {
+    let (r, repo) = selected_files_chat("git add", None);
+    r.memory.cloud_enable_for_test(&repo.repo);
+    let ask = r.aether.say("Prepara README.md, one file.txt y two.txt para el commit").unwrap().reply;
+    assert!(ask.contains("git add") && r.aether.question_expires().is_some(), "{ask}");
+    assert!(r.events().iter().any(|event| matches!(event, AetherEvent::Confirm { parts, .. }
+        if ["one file.txt", "two.txt", "README.md"].iter().all(|path| parts.iter().any(|p| p.text.contains(*path))))));
+    r.aether.say_with("sí", true).unwrap();
+    let staged = || fixture_git(&repo.repo, &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged(), "outside.txt");
+    let start = r.aether.say("sí").unwrap().reply;
+    assert!(start.contains("PID"), "{start}");
+    wait_for_git(&r);
+    assert_eq!(staged().lines().collect::<Vec<_>>(), ["README.md", "one file.txt", "outside.txt", "two.txt"]);
+}
+
+#[test]
+fn git_only_commit_excludes_an_unrelated_staged_file_and_preserves_its_index_entry() {
+    let message = "fix: keep the selection";
+    let (r, repo) = selected_files_chat("git commit", Some(message));
+    r.memory.cloud_enable_for_test(&repo.repo);
+    fixture_git(&repo.repo, &["add", "--", "one file.txt", "two.txt"]);
+    let before = fixture_git(&repo.repo, &["rev-parse", "HEAD"]);
+    let ask = r.aether.say("Haz un commit de README.md, one file.txt y two.txt").unwrap().reply;
+    assert!(ask.contains("git commit") && r.aether.question_expires().is_some(), "{ask}");
+    assert!(r.events().iter().any(|event| matches!(event, AetherEvent::Confirm { parts, .. }
+        if parts.iter().any(|p| p.text.contains(message)))));
+    assert_eq!(fixture_git(&repo.repo, &["rev-parse", "HEAD"]), before);
+    let start = r.aether.say("sí").unwrap().reply;
+    assert!(start.contains("PID"), "{start}");
+    wait_for_git(&r);
+    assert_eq!(fixture_git(&repo.repo, &["log", "-1", "--format=%s"]), message);
+    let committed = fixture_git(&repo.repo, &["diff", "--name-only", "HEAD^", "HEAD"]);
+    assert_eq!(committed.lines().collect::<Vec<_>>(), ["README.md", "one file.txt", "two.txt"]);
+    assert_eq!(fixture_git(&repo.repo, &["diff", "--cached", "--name-only"]), "outside.txt");
+    assert!(r.memory.cloud_git_only(&repo.repo));
+}
+
+#[test]
+fn commit_rejects_changed_contents_even_when_the_status_letters_stay_the_same() {
+    let (r, repo) = selected_files_chat("git commit", Some("fix: only reviewed files"));
+    fixture_git(&repo.repo, &["add", "--", "one file.txt", "two.txt"]);
+    let before = fixture_git(&repo.repo, &["rev-parse", "HEAD"]);
+    r.aether.say("Haz un commit de README.md, one file.txt y two.txt").unwrap();
+    assert!(r.aether.question_expires().is_some());
+    std::fs::write(repo.repo.join("README.md"), "another change").unwrap();
+    let refused = r.aether.say("sí").unwrap().reply;
+    assert!(!refused.contains("PID"), "{refused}");
+    assert!(!r.memory.audit_list(100).iter().any(|a| a.action_kind == "aether_project_process"));
+    assert_eq!(fixture_git(&repo.repo, &["rev-parse", "HEAD"]), before);
+}
+
 #[test]
 fn git_only_switch_requires_written_confirmation_and_changes_the_local_branch() {
     let (r, repo) = isolated_git_chat("git switch target");
@@ -81,11 +157,7 @@ fn git_only_switch_requires_written_confirmation_and_changes_the_local_branch() 
 
     let started = r.aether.say("sí").unwrap().reply;
     assert!(started.contains("PID"), "{started}");
-    let until = std::time::Instant::now() + Duration::from_secs(8);
-    while r.aether.process_indicator().is_some() {
-        assert!(std::time::Instant::now() < until, "git switch did not finish");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_git(&r);
     assert_eq!(fixture_git(&repo.repo, &["branch", "--show-current"]), "target");
     assert!(r.memory.audit_list(100).iter().any(|a| a.action_kind == "aether_project_process"
         && a.approved_by_user && a.execution_status == "ok"));
@@ -203,6 +275,8 @@ fn routine_tools_remain_direct_even_when_the_model_asks_for_a_new_agent() {
     for (message, expected) in [
         ("¿Puedes compilar el proyecto?", "project_process"),
         ("Haz git pull", "project_process"),
+        ("Haz un commit de estos tres archivos", "project_process"),
+        ("Prepara estos archivos para el commit", "project_process"),
         ("Cambia a la rama develop", "project_process"),
         ("Sube la rama a Git sin PR", "publish_branches"),
         ("Lee el archivo notes.md", "read_file"),

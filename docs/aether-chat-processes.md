@@ -32,9 +32,19 @@ No se aceptan cadenas de shell, redirecciones ni rutas arbitrarias de ejecutable
 
 Solo hay una operación de fondo por repositorio a la vez. El proceso sigue vivo aunque termine el turno. Cerrar AETHER detiene los procesos locales del chat. No guarda un registro completo de su salida ni la envía automáticamente al modelo.
 
+## Elegir archivos y crear un commit
+
+Puedes pedirlo en el chat, también en un proyecto `git-only`:
+
+1. «Muéstrame los cambios locales». Elige archivos completos, no carpetas ni comodines.
+2. «Prepara solo README.md, src/app.rs y docs/guía.md». Revisa los archivos de la tarjeta y confirma por escrito. Este paso (`git add`) es necesario para archivos nuevos y opcional para archivos ya registrados.
+3. «Haz un commit solo de esos tres archivos con el mensaje “fix: corrige el inicio”». Comprueba el mensaje y la lista antes de confirmar de nuevo. El commit usa el contenido de esos archivos y deja fuera los demás, aunque ya estuvieran preparados.
+
+Espera el resultado de cada paso. Si el contenido cambia después de la propuesta, pide otra. AETHER no sustituye una selección parcial de un mismo archivo ni permite rutas de secretos, enlaces o archivos ignorados sin registrar. Ninguno de estos pasos publica cambios.
+
 ## Cambiar de rama o traer cambios
 
-Pide «cambia a la rama `feature/ui`» (`git switch feature/ui`) o «trae los cambios de origin» (`git pull`). Son los dos comandos de Git que acepta esta herramienta; para publicar se usa la operación separada de abajo.
+Pide «cambia a la rama `feature/ui`» (`git switch feature/ui`) o «trae los cambios de origin» (`git pull`). Para publicar se usa la operación separada de abajo.
 
 - **Cambiar rama:** debe existir ya como rama local. No se crea una rama ni se sigue una coincidencia remota; se exige un árbol limpio y se confirma el repositorio, la rama y el commit de destino.
 - **Traer cambios:** exige un árbol limpio, una rama adjunta y que `origin` use la misma URL HTTPS de `github.com` para fetch y push, sin reglas Git de reescritura de URL. La confirmación muestra la URL aprobada, la rama y el `HEAD`. Git recibe `--ff-only`; los conflictos o una historia divergente no se integran.

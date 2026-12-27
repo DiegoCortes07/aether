@@ -2,7 +2,10 @@
 use crate::aether::{git_tools::publish::{oid, valid_branch}, workspace::{self, Runner}};
 use std::{path::{Path, PathBuf}, process::{Command, Stdio}};
 
-const INVALID: &str = "Usa `git switch <rama-local>` o `git pull`; no se admiten otras operaciones Git aquí.";
+mod files;
+pub(super) use files::Selection;
+
+const INVALID: &str = "Indica una rama local válida sin opciones adicionales.";
 const DIRTY: &str = "La carpeta de trabajo no está limpia; no cambiaré ramas ni traeré cambios.";
 const DETACHED: &str = "Necesito una rama local activa. No pude verificarla (posible HEAD separado).";
 const OFFLINE: &str = "Modo sin conexión: no se pueden traer cambios de origin.";
@@ -11,11 +14,15 @@ const GITHUB: &str = "Para traer cambios necesito un único `origin` HTTPS de gi
 const REWRITE: &str = "Git tiene reglas de reescritura de URL; no puedo asegurar el destino de origin.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Action { Switch(String), Pull }
+pub(super) enum Action { Switch(String), Pull, Files(Selection) }
 
 impl Action {
     pub(super) fn display(&self) -> String {
-        match self { Self::Switch(branch) => format!("git switch {branch}"), Self::Pull => "git pull --ff-only".into() }
+        match self {
+            Self::Switch(branch) => format!("git switch {branch}"),
+            Self::Pull => "git pull --ff-only".into(),
+            Self::Files(selection) => selection.display(),
+        }
     }
 }
 
@@ -26,6 +33,7 @@ pub(super) struct Snapshot {
     pub(super) head: String,
     pub(super) target_oid: Option<String>,
     pub(super) origin: Option<String>,
+    files: Option<files::Fingerprint>,
 }
 
 fn git(runner: &dyn Runner, root: &Path, args: &[&str]) -> Result<String, String> {
@@ -91,15 +99,21 @@ pub(super) fn inspect(runner: &dyn Runner, root: &Path, action: &Action) -> Resu
     let head = git(runner, root, &["rev-parse", "--verify", "HEAD"])?;
     if !oid(&head) { return Err("No pude confirmar el commit actual.".into()); }
     guard_filters(runner, root)?;
+    if matches!(action, Action::Files(_)) {
+        if let Some(operation) = crate::aether::dispatch::integrate::in_progress(runner, root)? {
+            return Err(format!("Hay {operation} en curso. Termínala antes de continuar."));
+        }
+    }
     let status = git(runner, root, &["status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"])?;
-    if !status.is_empty() { return Err(DIRTY.into()); }
-    let (target_oid, origin) = match action {
+    let (target_oid, origin, files) = match action {
+        Action::Files(selection) => (None, None, Some(selection.inspect(root, &status)?)),
+        _ if !status.is_empty() => return Err(DIRTY.into()),
         Action::Switch(target) => {
             branch_name(runner, root, target)?;
             let local = format!("refs/heads/{target}^{{commit}}");
             let tip = git(runner, root, &["rev-parse", "--verify", &local])?;
             if !oid(&tip) { return Err(INVALID.into()); }
-            (Some(tip), None)
+            (Some(tip), None, None)
         }
         Action::Pull => {
             // A remote credential may come from the user's configured Git session, not
@@ -117,10 +131,10 @@ pub(super) fn inspect(runner: &dyn Runner, root: &Path, action: &Action) -> Resu
             if !github_https(&push) || pushes != [push.as_str()] || fetches != [push.as_str()] {
                 return Err(GITHUB.into());
             }
-            (None, Some(push))
+            (None, Some(push), None)
         }
     };
-    Ok(Snapshot { action: action.clone(), branch, head, target_oid, origin })
+    Ok(Snapshot { action: action.clone(), branch, head, target_oid, origin, files })
 }
 
 impl Snapshot {
@@ -140,11 +154,15 @@ impl Snapshot {
         rows
     }
 
-    /// Build only the two fixed operations, with the approved GitHub URL passed directly for pull.
+    /// Only pull can contact a remote, using the approved GitHub URL directly.
     pub(super) fn command(&self, executable: &Path, root: &Path) -> Result<Command, String> {
         let mut command = Command::new(executable);
         command.current_dir(root).stdin(Stdio::null());
         match &self.action {
+            Action::Files(selection) => {
+                command.args(["-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "submodule.recurse=false"]);
+                selection.configure(&mut command);
+            }
             Action::Switch(branch) => {
                 command.env("GIT_ALLOW_PROTOCOL", "");
                 command.args(["switch", "--no-guess", "--no-overwrite-ignore", "--no-recurse-submodules", "--no-progress", branch]);

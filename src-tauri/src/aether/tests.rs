@@ -3976,7 +3976,9 @@ fn the_rules_tell_aether_to_act_in_the_same_turn_instead_of_asking_where_to_star
         "git switch <existing local branch> or git pull",
         "for push only use publish_branches with pr:false",
         "to push branches and open PRs call publish_branches once with every branch that needs it",
-        "Never commit, stash, discard or move the user's uncommitted work",
+        "Never stash, discard or move the user's uncommitted work",
+        "git commit with paths and message",
+        "Never stage or commit without an explicit request",
         "to run git, read files or act, put the tool (git_status, git, read_file, search, publish_branches, …) in \"calls\"",
     ] {
         assert!(RULES.contains(phrase), "missing: {phrase}");
