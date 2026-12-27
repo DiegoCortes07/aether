@@ -273,6 +273,30 @@ fn only_the_user_opens_it_never_in_plan_mode_and_only_once() {
 }
 
 #[test]
+fn opening_a_terminal_from_chat_enters_the_desktop_request_path() {
+    let b = build(vec![], AutonomySettings::default());
+    let answer = b.aether().pilot_chat("abre una terminal", false).expect("explicit shell request is routed to desktop");
+    assert!(answer.contains("/computer connect"), "without a connected desktop brain, the existing request path explains how to connect: {answer}");
+    assert!(!b.aether().pilot_live(), "routing a request does not open a session or bypass consent");
+
+    let fake = Fake::default();
+    let script = Script::new(&["open terminal\n", "done La consola está abierta.\n"]);
+    let b = ready(&fake, &script);
+    let asked = b.aether().say("abre una terminal").unwrap().reply;
+    assert!(asked.contains("controlar tu ratón y tu teclado") && asked.contains("abre una terminal"), "{asked}");
+    assert_eq!(cards(&b), 1);
+    assert!(lock(&script.asked).is_empty() && fake.acts().is_empty());
+    b.aether().say("okey").unwrap();
+    until("shell task ends", || !fake.acts().is_empty() && !b.aether().pilot_working());
+    assert_eq!(fake.acts(), ["abre terminal"]);
+    assert!(!b.aether().pilot_hears("abre cmd", false), "a short follow-up still needs a card");
+    b.aether().say("abre cmd").unwrap();
+    assert_eq!(cards(&b), 2);
+    b.aether().say("no").unwrap();
+    assert_eq!(fake.acts(), ["abre terminal"]);
+}
+
+#[test]
 fn every_stop_of_the_user_closes_it() {
     let stops: [(&str, fn(&Aether)); 4] = [
         ("off", |a| assert!(a.pilot_command("off").unwrap().contains("cerrado"))),

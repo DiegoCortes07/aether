@@ -41,6 +41,8 @@ Mientras trabaja, lo que escribas es para él: corrígelo sin más («no, el seg
 
 Si Aether no reconoce que hablas del computador, empieza por ahí («usa mi computador para…») o termina con «con computer use». Lo que parece una petición sobre código, como «agrega soporte para el mouse», va al chat.
 
+«Abre una terminal», «abre PowerShell» y «abre el símbolo del sistema» también muestran la tarjeta. Si acabas de terminar otra tarea, la nueva orden sigue necesitando tu visto bueno. «¿Cómo abro una terminal?» y «abre la terminal de mi agente» se quedan en el chat.
+
 ## Detener
 
 | Tecla o comando | Qué hace |
