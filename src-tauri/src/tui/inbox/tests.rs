@@ -274,7 +274,7 @@ fn the_sheet_says_how_many_wait_and_what_the_selected_one_needs() {
     let (inbox, entries) = opened(items);
     let screen = ["Do you want to proceed?".to_owned(), "❯ 1. Yes".to_owned()];
     let text = drawn(&inbox, &entries, Some(&screen), 140, 44);
-    for words in ["Bandeja  3 te esperan", "pide permiso · npm test", "3 min", "Quiere ejecutar", " npm test   en c:/work/rutas", "Do you want to proceed?", "pregunta · git branch -D feat/old", "cuota 5h · queda 3 %", "j k moverte    o abrir su terminal    x descartar", "Esc cerrar"] {
+    for words in ["Bandeja  3 te esperan", "pide permiso · npm test", "3 min", "▌ Quiere ejecutar", " npm test   en c:/work/rutas", "Do you want to proceed?", "pregunta · git branch -D feat/old", "cuota 5h · queda 3 %", "j k moverte    o abrir su terminal    x descartar", "Esc cerrar"] {
         assert!(text.contains(words), "{words:?} in\n{text}");
     }
     assert!(!text.contains("u deshacer"), "nothing to undo yet\n{text}");
@@ -298,6 +298,18 @@ fn nothing_waiting_is_the_planet_and_nada_te_espera() {
     let text = drawn(&inbox, &entries, None, 140, 44);
     assert!(text.contains("Bandeja  nada te espera") && text.contains("Nada te espera."), "{text}");
     assert!(!text.contains("moverte"), "no keys to offer\n{text}");
+}
+
+#[test]
+fn bandeja_card_tints_keep_its_inks_readable_in_the_default_and_light_palettes() {
+    for palette in theme::theme_names() {
+        for accent in [theme::AMBER, theme::RUBY] {
+            let ground = theme::mix(theme::CANVAS, accent, 0.14);
+            for ink in [theme::TEXT, theme::NEUTRAL, accent] {
+                assert!(theme::contrast_under(palette, ink, ground) >= 4.5, "{palette}: {ink:?} on {accent:?} card");
+            }
+        }
+    }
 }
 
 #[test]
