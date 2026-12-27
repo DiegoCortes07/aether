@@ -1318,7 +1318,7 @@ fn a_long_word_wraps_inside_the_width() {
 // ---------- the same look on another panel's background (detail windows, S5) ----------
 
 #[test]
-fn the_markdown_look_is_drawn_flush_on_another_ground_and_only_code_keeps_its_own_colour() {
+fn the_markdown_look_is_drawn_flush_with_a_title_band_and_code_on_its_own_ground() {
     let ground = theme::CANVAS;
     let lines = markdown("# Título\n- **uno** con `código`\n\n```rust\nlet x = 1;\n```\n> cita", 30, Paper::flush(ground));
     let text = plain(&lines);
@@ -1330,7 +1330,8 @@ fn the_markdown_look_is_drawn_flush_on_another_ground_and_only_code_keeps_its_ow
     assert!(lines[3].width() == 30 && lines[4].width() == 30, "the slot spans the width it was given: {text:?}");
     assert!(lines.iter().all(|l| l.width() <= 30), "{text:?}");
     let spans = || lines.iter().flat_map(|l| l.spans.iter());
-    assert!(spans().all(|s| [Some(ground), Some(CODE_BG), Some(CHIP_BG)].contains(&s.style.bg)), "ground, slot or chip, nothing else");
+    assert!(lines[0].spans.iter().all(|s| s.style.bg == Some(theme::PILL_BG)), "the level-one title has its own band");
+    assert!(lines[1..].iter().flat_map(|l| &l.spans).all(|s| [Some(ground), Some(CODE_BG), Some(CHIP_BG)].contains(&s.style.bg)), "ground, slot or chip outside the title, nothing else");
     assert!(spans().any(|s| s.content == "código" && s.style.bg == Some(CHIP_BG)) && spans().any(|s| s.style.bg == Some(CODE_BG)));
     // The colours are the chat's: the heading of level one, the bold and the bullet.
     assert!(lines[0].spans.iter().all(|s| s.style.fg == Some(LAVENDER) && s.style.add_modifier.contains(Modifier::BOLD)));
