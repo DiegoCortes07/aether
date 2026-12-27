@@ -150,28 +150,30 @@ pub(crate) fn run() -> i32 {
         return 2;
     }
     // The observer is launched or joined BEFORE the alternate screen (see `observer`), so its notice and any failure land on the normal screen.
-    let session = match root::data_root() {
-        Ok(root) => observer::with_wait_notice(observer::WAIT_NOTICE_AFTER, || eprintln!("{}", observer::WAIT_NOTICE), || observer::start_real(&root)),
+    let data_root = match root::data_root() {
+        Ok(root) => root,
         Err(e) => {
             eprintln!("aether-tui: {e}");
             return 1;
         }
     };
-    // The theme the user chose last time (terminal-manager S12); the default when none was saved or the file is unreadable.
-    theme::load_saved();
-    // The planet's heart and name, each only when the settings file turns it on (planet-ornaments).
-    universe::load_saved();
-    // The interface chosen last time (bandeja-riel-orbita S7): «Riel · Órbita» unless the settings file says «clásica».
-    interface::load_saved();
-    layout::columns::load_saved();
-    // The quotas taken off the board last time (`/cuotas`); every one shows when the settings name none.
-    quota::shown::load_saved();
+    let session = observer::with_wait_notice(observer::WAIT_NOTICE_AFTER, || eprintln!("{}", observer::WAIT_NOTICE), || observer::start_real(&data_root));
+    // Read `tui-settings.json` once for all startup loaders instead of 5 separate file opens and JSON parses.
+    settings::with_read_batch(|| {
+        // The theme the user chose last time (terminal-manager S12); the default when none was saved or the file is unreadable.
+        theme::load_saved();
+        // The planet's heart and name, each only when the settings file turns it on (planet-ornaments).
+        universe::load_saved();
+        // The interface chosen last time (bandeja-riel-orbita S7): «Riel · Órbita» unless the settings file says «clásica».
+        interface::load_saved();
+        layout::columns::load_saved();
+        // The quotas taken off the board last time (`/cuotas`); every one shows when the settings name none.
+        quota::shown::load_saved();
+    });
     // «Mientras no estabas» asks the observer of this data root (bandeja-riel-orbita S15).
-    if let Ok(root) = root::data_root() {
-        away::install(crate::observer::cli::label(&root));
-        // The CLI engines start this executable as their tool relay: a copy outlives a build folder someone deletes meanwhile.
-        std::thread::spawn(move || crate::aether::native_turn::keep_bridge_copy(root.as_path()));
-    }
+    away::install(crate::observer::cli::label(&data_root));
+    // The CLI engines start this executable as their tool relay: a copy outlives a build folder someone deletes meanwhile.
+    std::thread::spawn(move || crate::aether::native_turn::keep_bridge_copy(data_root.as_path()));
     let guard = match Guard::enter(Console) {
         Ok(g) => g,
         Err(e) => {

@@ -147,3 +147,29 @@ fn odd_aliases_in_the_file_are_left_out_and_never_break_the_theme() {
     assert!(saved_aliases().is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn with_read_batch_reuses_one_read_and_clears_after_scope() {
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(FILE),
+        r#"{"theme":"claro","interface":"clásica","planet":{"heart":true},"hidden_quotas":["q1"],"aliases":{"a1":"uno"}}"#,
+    ).unwrap();
+    with_read_batch(|| {
+        assert_eq!(saved_theme().as_deref(), Some("claro"));
+        // Removing the file mid-batch proves subsequent reads serve from the single batched parse.
+        std::fs::remove_file(dir.join(FILE)).unwrap();
+        assert_eq!(saved_interface().as_deref(), Some("clásica"));
+        assert_eq!(saved_ornaments(["heart", "name"]), [true, false]);
+        assert_eq!(saved_hidden_quotas(), vec!["q1".to_owned()]);
+        assert_eq!(saved_aliases().get("a1").map(String::as_str), Some("uno"));
+        // Writes inside a batch keep the in-memory batch coherent.
+        save_theme("noche").unwrap();
+        assert_eq!(saved_theme().as_deref(), Some("noche"));
+    });
+    // Exiting the batch clears the cached map so subsequent external edits are seen immediately.
+    std::fs::write(dir.join(FILE), r#"{"theme":"constelación"}"#).unwrap();
+    assert_eq!(saved_theme().as_deref(), Some("constelación"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

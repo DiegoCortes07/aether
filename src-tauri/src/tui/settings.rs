@@ -29,9 +29,34 @@ fn root() -> Option<PathBuf> {
     return super::root::data_root().ok().map(|root| root.as_path().to_path_buf());
 }
 
-#[cfg(test)]
 thread_local! {
+    #[cfg(test)]
     static TEST_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static READ_BATCH: std::cell::RefCell<Option<Map<String, Value>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` while reusing a single read+parse of `tui-settings.json` for all `saved_*` queries on this thread.
+pub(super) fn with_read_batch<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Map<String, Value>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            READ_BATCH.with_borrow_mut(|slot| *slot = self.0.take());
+        }
+    }
+    let loaded = root().map(|r| read(&r.join(FILE))).unwrap_or_default();
+    let prev = READ_BATCH.with_borrow_mut(|slot| slot.replace(loaded));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Reads from the active startup batch when present, otherwise opens `tui-settings.json` directly.
+fn with_settings<T>(f: impl FnOnce(&Map<String, Value>) -> T) -> Option<T> {
+    let mut f = Some(f);
+    if let Some(result) = READ_BATCH.with_borrow(|slot| slot.as_ref().map(|s| f.take().unwrap()(s))) {
+        return Some(result);
+    }
+    let root = root()?;
+    Some(f.take().unwrap()(&read(&root.join(FILE))))
 }
 
 /// The root this test thread reads and writes its settings under; `None` is no root at all.
@@ -50,8 +75,7 @@ fn read(path: &Path) -> Map<String, Value> {
 
 /// The saved theme's name, as it was written; `None` when there is no file, no root, no such key, or it is not text.
 pub(super) fn saved_theme() -> Option<String> {
-    let root = root()?;
-    read(&root.join(FILE)).get(THEME).and_then(Value::as_str).map(str::to_owned)
+    with_settings(|s| s.get(THEME).and_then(Value::as_str).map(str::to_owned)).flatten()
 }
 
 /// Saves `name` as the theme, keeping every other key of the file. Fails when there is no data root or the file cannot
@@ -68,8 +92,7 @@ const INTERFACE: &str = "interface";
 
 /// The saved interface's name, as it was written; `None` when there is no file, no root, no such key, or it is not text.
 pub(super) fn saved_interface() -> Option<String> {
-    let root = root()?;
-    read(&root.join(FILE)).get(INTERFACE).and_then(Value::as_str).map(str::to_owned)
+    with_settings(|s| s.get(INTERFACE).and_then(Value::as_str).map(str::to_owned)).flatten()
 }
 
 /// Saves `name` as the interface (`/interfaz`), keeping every other key of the file. Fails, changing nothing, when there
@@ -86,8 +109,7 @@ const COLUMNS: &str = "columns";
 
 /// The saved column preference as raw JSON, left for the layout module to validate.
 pub(super) fn saved_columns() -> Option<Value> {
-    let root = root()?;
-    read(&root.join(FILE)).get(COLUMNS).cloned()
+    with_settings(|s| s.get(COLUMNS).cloned()).flatten()
 }
 
 /// Saves the optional column preference while retaining every unrelated setting.
@@ -122,8 +144,9 @@ const PLANET: &str = "planet";
 /// Whether the settings turn on each of the planet's ornaments `names` (`"heart"`, `"name"`), in their order, from one
 /// read of the file: only `true` does; no file, no root, no such key or any other value leaves it off.
 pub(super) fn saved_ornaments<const N: usize>(names: [&str; N]) -> [bool; N] {
-    let settings = root().map(|root| read(&root.join(FILE))).unwrap_or_default();
-    names.map(|name| settings.get(PLANET).and_then(|planet| planet.get(name)).and_then(Value::as_bool).unwrap_or(false))
+    with_settings(|settings| {
+        names.map(|name| settings.get(PLANET).and_then(|planet| planet.get(name)).and_then(Value::as_bool).unwrap_or(false))
+    }).unwrap_or([false; N])
 }
 
 /// Saves the planet's ornament `name` as `on` (`/planet`), keeping the other ornament and every other key of the file;
@@ -147,9 +170,10 @@ const HIDDEN_QUOTAS: &str = "hidden_quotas";
 /// The ids of the quotas the settings hide, in their order; none when there is no file, no root, no such key or it is
 /// not a list (an entry that is not text, or blank, is left out).
 pub(super) fn saved_hidden_quotas() -> Vec<String> {
-    let settings = root().map(|root| read(&root.join(FILE))).unwrap_or_default();
-    let Some(Value::Array(ids)) = settings.get(HIDDEN_QUOTAS) else { return Vec::new() };
-    ids.iter().filter_map(Value::as_str).map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned).collect()
+    with_settings(|settings| {
+        let Some(Value::Array(ids)) = settings.get(HIDDEN_QUOTAS) else { return Vec::new() };
+        ids.iter().filter_map(Value::as_str).map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned).collect()
+    }).unwrap_or_default()
 }
 
 /// Saves the hidden quotas (`/cuotas`), keeping every other key of the file; an empty list removes the key. Fails,
@@ -185,7 +209,7 @@ fn aliases_of(settings: &Map<String, Value>) -> Aliases {
 /// The saved names; none when there is no file, no root, no such key, or it is not an object (a name that is not
 /// text, or blank, is left out).
 pub(super) fn saved_aliases() -> Aliases {
-    root().map(|root| aliases_of(&read(&root.join(FILE)))).unwrap_or_default()
+    with_settings(aliases_of).unwrap_or_default()
 }
 
 /// Gives terminal `id` the name `name` (kept as `alias_text` says), or takes its name away when `name` is `None` or
@@ -224,5 +248,10 @@ fn update(change: impl FnOnce(&mut Map<String, Value>)) -> io::Result<Map<String
     file.sync_all()?;
     drop(file);
     std::fs::rename(&temporary, &path)?;
+    READ_BATCH.with_borrow_mut(|slot| {
+        if slot.is_some() {
+            *slot = Some(settings.clone());
+        }
+    });
     Ok(settings)
 }
