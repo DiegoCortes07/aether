@@ -593,6 +593,7 @@ fn check_spawn(raw: &RawProposal, term: &dyn Terminals, projects: &[String], roo
         .ok_or_else(|| invalid(&launch::refuse_program(raw.payload.trim(), &programs)))?;
     let mut chosen = launch::validate(&program.id, raw.launch.model.as_deref().unwrap_or(""), raw.launch.effort.as_deref().unwrap_or(""), raw.launch.profile.as_deref().unwrap_or("")).map_err(|why| invalid(&why))?;
     chosen.shared_cargo_target = raw.launch.shared_cargo_target;
+    chosen.mission_web = raw.launch.mission_web.clone();
     let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
     let (cwd, elsewhere) = start_folder(&raw.target_session, &list, projects, roots, approved)?;
     if is_network_path(&cwd) || !std::path::Path::new(&cwd).is_dir() { return Err(unavailable(&cwd)); }

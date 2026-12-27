@@ -8,6 +8,8 @@ use crate::tui::answer_actions::Choice;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::tui) struct Picked {
     pub(in crate::tui) text: String,
+    web_question: Option<String>,
+    web_latest_answer: bool,
     user: bool,
     code: bool,
     details: bool,
@@ -18,7 +20,12 @@ impl Picked {
     /// What can be done with it, in the order it is offered. Nothing that would find nothing to do.
     pub(in crate::tui) fn offers(&self) -> Vec<Choice> {
         if self.user { return vec![Choice::Copy, Choice::Edit]; }
-        let mut offers = vec![Choice::Copy, Choice::Quote, Choice::Regenerate];
+        let mut offers = Vec::new();
+        if self.web_question.is_some() {
+            offers.push(Choice::WebSearch);
+            if self.web_latest_answer { offers.extend([Choice::WebRetry, Choice::WebSwitch]); }
+        }
+        offers.extend([Choice::Copy, Choice::Quote, Choice::Regenerate]);
         if self.code { offers.push(Choice::Code); }
         if self.sections { offers.push(Choice::Expand); }
         if self.details { offers.push(Choice::Details); }
@@ -27,6 +34,25 @@ impl Picked {
 }
 
 impl Panel {
+    fn web_question_at(&self, index: usize) -> Option<String> {
+        if !matches!(self.log.entries.get(index), Some(Entry::Aether { is_final: true, .. })) { return None; }
+        let question = self.log.entries.range(..index).rev().find_map(|entry| match entry {
+            Entry::User(sent) => Some(sent.text.as_str()),
+            _ => None,
+        })?;
+        let question = question.strip_prefix(super::VOICE_MARK).unwrap_or(question);
+        if question.trim().is_empty() || question.contains("[Imagen #") { return None; }
+        Some(question.to_owned())
+    }
+
+    /// A picked answer may act only on the exact user text immediately preceding it. Older answers
+    /// can prefill a fresh explicit query; they never borrow the conversation's latest question.
+    pub(in crate::tui) fn picked_web_question(&self) -> Option<(String, bool)> {
+        let index = self.log.details.picked?;
+        let latest = self.log.entries.iter().rposition(|entry| matches!(entry, Entry::Aether { is_final: true, .. }))?;
+        Some((self.web_question_at(index)?, index == latest))
+    }
+
     /// The messages of the conversation that can be chosen, the newest first.
     fn messages(&self) -> Vec<super::super::Block> {
         self.rendered_rows();
@@ -50,14 +76,18 @@ impl Panel {
 
     fn message_at(&self, index: usize) -> Option<Picked> {
         match self.log.entries.get(index)? {
-            Entry::User(sent) => Some(Picked { text: sent.text.clone(), user: true, code: false, details: false, sections: false }),
-            Entry::Aether { text, is_final: true } => Some(Picked {
-                text: text.clone(),
-                user: false,
-                code: crate::tui::commands::conversation::last_code_block(text).is_some(),
-                details: self.activity_at(index).is_some(),
-                sections: !self.section_ids(index).is_empty(),
-            }),
+            Entry::User(sent) => Some(Picked { text: sent.text.clone(), web_question: None, web_latest_answer: false, user: true, code: false, details: false, sections: false }),
+            Entry::Aether { text, is_final: true } => {
+                let web_question = self.web_question_at(index);
+                let latest = self.log.entries.iter().rposition(|entry| matches!(entry, Entry::Aether { is_final: true, .. })) == Some(index);
+                Some(Picked {
+                    text: text.clone(), web_question, web_latest_answer: latest,
+                    user: false,
+                    code: crate::tui::commands::conversation::last_code_block(text).is_some(),
+                    details: self.activity_at(index).is_some(),
+                    sections: !self.section_ids(index).is_empty(),
+                })
+            }
             _ => None,
         }
     }

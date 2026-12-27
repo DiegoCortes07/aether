@@ -25,6 +25,7 @@ mod process_tests;
 mod web_research_intent_tests;
 mod web_research_answer_tests;
 mod web_research_chat_tests;
+mod web_session_tests;
 mod topic_change_tests;
 mod envelope_salvage_tests;
 mod worktree_read_tests;
@@ -143,6 +144,7 @@ fn early_exit_mission(r: &Rig, hosted: &str) -> Arc<direct::deliver::Track> {
     use dispatch::{tools::{Mission, MissionRequest}, worktree::Plan};
     let mission = Mission {
         request: MissionRequest {
+            web_policy: crate::aether::mission_web::Policy::No,
             id: "early-exit".into(), plan: Plan { repo: r.folder.clone(), path: r.folder.clone(), branch: String::new(),
                 slug: "early-exit".into(), commit_base: String::new(), source_branch: None },
             program: "opencode".into(), label: "OpenCode".into(), task: "Hola!".into(), reason: String::new(),
@@ -1802,20 +1804,20 @@ fn read_anywhere_rejects_junctions_short_secret_aliases_and_device_prefixes() {
     drop(links);
 }
 #[test]
-fn web_research_catalogue_keeps_local_reads_but_offers_no_arbitrary_web_fetch() {
+fn web_catalogue_includes_guarded_tools_but_rejects_unbound_calls() {
     let catalogue: String = RULES.chars().filter(|c| !c.is_whitespace()).collect();
     for tool in ["read_file", "search"] {
         assert!(catalogue.contains(&format!("\"tool\":\"{tool}\"")));
     }
     for tool in ["web_fetch", "web_search"] {
-        assert!(!catalogue.contains(&format!("\"tool\":\"{tool}\"")));
+        assert!(catalogue.contains(&format!("\"tool\":\"{tool}\"")));
     }
     assert!(!RULES.contains(research::INTENT));
     assert!(!RULES.contains("or web_search is available"));
     let r = rig(&[r#"{"say":"ok"}"#], none());
     match r.aether.run_tool(&Call { tool: "web_fetch".into(), args: serde_json::json!({}) }, 12000) {
-        ToolOutcome::Result(text) => assert!(text.starts_with("refused: unknown tool")),
-        _ => panic!("arbitrary fetch must remain absent"),
+        ToolOutcome::Result(text) => assert!(text.starts_with("refused: ")),
+        _ => panic!("unbound fetch must be refused"),
     }
 }
 // These folders are not Git repositories. Avoid discovering the enclosing checkout

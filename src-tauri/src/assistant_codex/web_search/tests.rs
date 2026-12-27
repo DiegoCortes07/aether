@@ -20,6 +20,44 @@ fn stream_with(items: &[Value], tail: Value) -> Vec<u8> {
     events.join("\n").into_bytes()
 }
 
+/// A live subscription can wrap the typed search in a payload-free code-mode
+/// frame. A warning and preliminary commentary are not the final answer.
+#[test]
+fn codex_live_search_requires_a_real_search_inside_balanced_frames() {
+    let frame = |phase, id| json!({"type":phase, "item":{"type":"tool_call","tool":"exec","id":id}});
+    let events = vec![
+        json!({"type":"thread.started"}),
+        json!({"type":"item.completed","item":{"id":"w","type":"error","severity":"warning","message":"private"}}),
+        json!({"type":"turn.started"}),
+        frame("item.started","wrap"),
+        json!({"type":"item.started","item":{"id":"s","type":"web_search","call_id":"call","query":"","action":{"type":"other"}}}),
+        json!({"type":"item.completed","item":{"id":"s","type":"web_search","call_id":"call","query":"eclipse",
+            "action":{"type":"search","query":"eclipse"},"results":[{"title":"NASA","url":"https://science.nasa.gov/eclipses/"}]}}),
+        frame("item.completed","wrap"),
+        json!({"type":"item.completed","item":{"id":"m","type":"agent_message","phase":"final_answer","text":"A total eclipse."}}),
+        json!({"type":"turn.completed"}),
+    ];
+    let parse = |events: &[Value]| parse_stream(events.iter().map(Value::to_string).collect::<Vec<_>>().join("\n").as_bytes());
+    let answer = parse(&events).unwrap();
+    assert_eq!(answer.summary, "A total eclipse.");
+    assert_eq!(answer.sources[0].1, "https://science.nasa.gov/eclipses/");
+    for (i, key, bad) in [
+        (1, "severity", json!("error")), (3, "command", json!("echo")),
+        (3, "id", json!("s")), (3, "tool", json!("shell")), (4, "action", json!({"type":"open_page"})),
+        (5, "action", json!({"type":"other"})), (5, "call_id", json!("another")),
+        (6, "id", json!("different")), (7, "phase", json!("commentary")),
+    ] {
+        let mut malformed = events.clone();
+        malformed[i]["item"][key] = bad;
+        assert!(parse(&malformed).is_err(), "{i}/{key}");
+    }
+    for i in [3, 5, 6] {
+        let mut malformed = events.clone();
+        malformed.remove(i);
+        assert!(parse(&malformed).is_err(), "without event {i}");
+    }
+}
+
 #[test]
 fn search_actions_cannot_be_page_reads_failed_searches_or_an_answer_from_before_the_search() {
     let search = json!({"type":"web_search","id":"s","query":"Marte","action":{"type":"search"}});

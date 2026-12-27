@@ -4,7 +4,7 @@ use super::*;
 use crossterm::event::{KeyCode, KeyModifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Choice { Copy, Quote, Regenerate, Code, Details, Expand, Edit }
+pub(super) enum Choice { Copy, Quote, Regenerate, WebSearch, WebRetry, WebSwitch, Code, Details, Expand, Edit }
 
 /// What a passage dragged over an answer offers: the three that make sense of part of one.
 const PASSAGE: [Choice; 3] = [Choice::Copy, Choice::Quote, Choice::Regenerate];
@@ -17,6 +17,9 @@ impl Choice {
             Choice::Quote => ("❝", "Citar"),
             Choice::Regenerate if full => ("↻", "Regenerar · solo texto"),
             Choice::Regenerate => ("↻", "Regenerar"),
+            Choice::WebSearch => ("◎", "Buscar en internet"),
+            Choice::WebRetry => ("⟳", "Reintentar búsqueda"),
+            Choice::WebSwitch => ("⇄", "Cambiar de proveedor"),
             Choice::Code => ("≡", "Código"),
             Choice::Details => ("▸", "Fuentes y detalles"),
             Choice::Expand => ("↕", "Ampliar"),
@@ -42,7 +45,37 @@ fn actions(area: Rect, offered: &[Choice]) -> Vec<(Rect, String, Choice)> {
         }).collect()
     };
     let wide = |labels: &[(String, Choice)]| labels.iter().map(|(label, _)| Line::from(label.as_str()).width()).sum::<usize>() <= usize::from(area.width);
-    let labels = [labels(true, true), labels(false, true)].into_iter().find(|labels| wide(labels)).unwrap_or_else(|| labels(false, false));
+    let labels = [labels(true, true), labels(false, true)].into_iter().find(|labels| wide(labels)).unwrap_or_else(|| {
+        let mut compact = labels(false, false);
+        if !offered.contains(&Choice::WebSearch) { return compact; }
+        // Reserve every hit target first. A common 120-column window gives
+        // chat only 70 cells; adding web actions must not hide every label.
+        let used: usize = compact.iter().map(|(s, _)| Line::from(s.as_str()).width()).sum();
+        let mut spare = usize::from(area.width).saturating_sub(used);
+        for priority in [Choice::WebSearch, Choice::WebRetry, Choice::WebSwitch, Choice::Details,
+            Choice::Copy, Choice::Quote, Choice::Regenerate, Choice::Code, Choice::Expand]
+        {
+            let Some((label, _)) = compact.iter_mut().find(|(_, choice)| *choice == priority) else { continue };
+            let (_, title) = priority.words(false);
+            let options: &[&str] = match priority {
+                Choice::WebSearch => &[title, "Web"],
+                Choice::WebRetry => &["Reintentar"],
+                Choice::WebSwitch => &["Cambiar"],
+                Choice::Details => &[title, "Fuentes"],
+                _ => &[title],
+            };
+            for &text in options {
+                let cost = Line::from(text).width() + 1;
+                if cost <= spare {
+                    label.push_str(text);
+                    label.push(' ');
+                    spare -= cost;
+                    break;
+                }
+            }
+        }
+        compact
+    });
     let mut x = area.x;
     labels.into_iter().filter_map(|(label, choice)| {
         let width = Line::from(label.as_str()).width() as u16;
@@ -94,6 +127,10 @@ pub(super) fn key(key: crossterm::event::KeyEvent) -> Option<Choice> {
         (KeyCode::Char('y' | 'Y'), KeyModifiers::ALT) => Some(Choice::Copy),
         (KeyCode::Char('c' | 'C'), KeyModifiers::ALT) => Some(Choice::Quote),
         (KeyCode::Char('r' | 'R'), KeyModifiers::ALT) => Some(Choice::Regenerate),
+        // Explicit web decisions are only actions on a chosen answer, never passive key side effects.
+        (KeyCode::Char('w' | 'W'), KeyModifiers::ALT) => Some(Choice::WebSearch),
+        (KeyCode::Char('r' | 'R'), modifiers) if modifiers == KeyModifiers::ALT | KeyModifiers::SHIFT => Some(Choice::WebRetry),
+        (KeyCode::Char('p' | 'P'), modifiers) if modifiers == KeyModifiers::ALT | KeyModifiers::SHIFT => Some(Choice::WebSwitch),
         (KeyCode::Char('o' | 'O'), KeyModifiers::ALT) => Some(Choice::Details),
         (KeyCode::Char('e' | 'E'), KeyModifiers::ALT) => Some(Choice::Edit),
         (KeyCode::Char('y' | 'Y'), modifiers) if modifiers == KeyModifiers::ALT | KeyModifiers::SHIFT => Some(Choice::Code),
@@ -104,6 +141,41 @@ pub(super) fn key(key: crossterm::event::KeyEvent) -> Option<Choice> {
 /// Does `action` with the passage selected, else with the message chosen; false when neither offers it.
 pub(super) fn apply(action: Choice, selected: Option<&mut selection::Selection>, panel: &mut Panel, state: &mut State) -> bool {
     if !free(state) { return false; }
+    if matches!(action, Choice::WebSearch | Choice::WebRetry | Choice::WebSwitch) {
+        // A dragged passage is not a query. Resolve the question immediately before this exact answer,
+        // rather than letting an older answer borrow the conversation's newest user message.
+        if selected.is_some() { return false; }
+        let Some(picked) = panel.picked() else { return false };
+        if !picked.offers().contains(&action) { return false; }
+        let Some((question, is_latest)) = panel.picked_web_question() else { return false };
+        if action == Choice::WebSearch && !is_latest {
+            if !state.text().trim().is_empty() {
+                panel.tell_transient("Vacía el borrador antes de preparar una búsqueda.".into());
+                return true;
+            }
+            state.fill(&format!("Buscar en internet: {question}"));
+            panel.unpick();
+            return true;
+        }
+        if !panel.web_action_ready() {
+            panel.tell_transient("Espera a que termine el turno y responde cualquier pregunta pendiente antes de usar una acción web.".into());
+            return true;
+        }
+        if !is_latest { return false; }
+        let request = match action {
+            Choice::WebSearch => "Buscar en internet",
+            Choice::WebRetry => "Reintentar búsqueda",
+            Choice::WebSwitch => "Cambiar de proveedor",
+            _ => unreachable!(),
+        };
+        match panel.submit(request) {
+            Submit::Sent | Submit::Queued => { panel.unpick(); }
+            Submit::Empty => panel.tell_transient("No hay una consulta web reciente que pueda buscar.".into()),
+            Submit::TooLong => panel.tell_transient("No pude preparar la acción web; vuelve a intentarlo desde la respuesta.".into()),
+            Submit::Unavailable => panel.tell_transient("Abre una sesión de Aether para usar las acciones web.".into()),
+        }
+        return true;
+    }
     let passage = selected.and_then(|selected| Some((panel.selected_response(selected)?, panel.selected_answer(selected))));
     let (text, quote) = match passage {
         Some((response, passage)) if PASSAGE.contains(&action) => (response, passage),
@@ -116,6 +188,7 @@ pub(super) fn apply(action: Choice, selected: Option<&mut selection::Selection>,
     match action {
         Choice::Copy => tell_copy(panel, copy_text(&text, COPY_EMPTY)),
         Choice::Code => tell_copy(panel, copy_text(&commands::conversation::last_code_block(&text).unwrap_or_default(), COPY_EMPTY)),
+        Choice::WebSearch | Choice::WebRetry | Choice::WebSwitch => unreachable!("web actions use the normal submit path above"),
         Choice::Quote => {
             if let Some(quote) = quote {
                 state.set_quote(&quote);
@@ -170,5 +243,49 @@ mod tests {
         assert_eq!(said(60), " ⧉ Copiar  ❝ Citar  ↻ Regenerar · solo texto ");
         assert_eq!(said(40), " ⧉ Copiar  ❝ Citar  ↻ Regenerar ");
         assert_eq!(said(20), " ⧉  ❝  ↻ ");
+    }
+
+    #[test]
+    fn web_labels_survive_the_chat_column_and_keep_their_click_targets() {
+        let choices = [Choice::WebSearch, Choice::WebRetry, Choice::WebSwitch, Choice::Copy,
+            Choice::Quote, Choice::Regenerate, Choice::Code, Choice::Expand, Choice::Details];
+        // Classic 120-column layout leaves 70 columns for the chat.
+        for width in [70, 50, 34] {
+            let area = Rect::new(4, 2, width, 1);
+            let drawn = actions(area, &choices);
+            assert_eq!(drawn.len(), choices.len());
+            assert!(drawn[0].1.contains(if width >= 50 { "Buscar en internet" } else { "Web" }));
+            if width >= 70 {
+                assert!(drawn[1].1.contains("Reintentar") && drawn[2].1.contains("Cambiar"));
+            }
+            assert_ne!(drawn[1].1.trim(), drawn[5].1.trim(), "retry is not regenerate");
+            for (rect, _, choice) in drawn {
+                assert_eq!(hit(area, &choices, Position::new(rect.right() - 1, rect.y)), Some(choice));
+            }
+        }
+    }
+
+    #[test]
+    fn web_controls_are_visible_hit_tested_and_have_distinct_explicit_shortcuts() {
+        let choices = [Choice::WebSearch, Choice::WebRetry, Choice::WebSwitch];
+        let area = Rect::new(0, 0, 100, 1);
+        let drawn = actions(area, &choices);
+        assert_eq!(drawn.iter().map(|(_, _, choice)| *choice).collect::<Vec<_>>(), choices.to_vec());
+        for (rect, label, choice) in drawn {
+            assert!(label.contains(match choice {
+                Choice::WebSearch => "Buscar en internet",
+                Choice::WebRetry => "Reintentar búsqueda",
+                Choice::WebSwitch => "Cambiar de proveedor",
+                _ => unreachable!(),
+            }));
+            assert_eq!(hit(area, &choices, Position::new(rect.x, rect.y)), Some(choice));
+        }
+
+        let key_event = |ch, modifiers| crossterm::event::KeyEvent::new_with_kind(KeyCode::Char(ch), modifiers, crossterm::event::KeyEventKind::Press);
+        assert_eq!(key(key_event('w', KeyModifiers::ALT)), Some(Choice::WebSearch));
+        assert_eq!(key(key_event('r', KeyModifiers::ALT | KeyModifiers::SHIFT)), Some(Choice::WebRetry));
+        assert_eq!(key(key_event('p', KeyModifiers::ALT | KeyModifiers::SHIFT)), Some(Choice::WebSwitch));
+        assert_eq!(key(key_event('r', KeyModifiers::ALT)), Some(Choice::Regenerate));
+        assert_eq!(key(key_event('w', KeyModifiers::CONTROL)), None);
     }
 }

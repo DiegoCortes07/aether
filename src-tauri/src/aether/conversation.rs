@@ -272,6 +272,7 @@ impl Aether {
                 return Err("no se pudo deshacer; no se borró nada".to_owned());
             }
         };
+        self.clear_web();
         let removed_ids: Vec<i64> = removed.iter().map(|turn| turn.id).collect();
         super::continuous::remove_undone_pins(&memory, &bound.current, &removed_ids);
         self.thread.portable.clear(Some(&bound.current));

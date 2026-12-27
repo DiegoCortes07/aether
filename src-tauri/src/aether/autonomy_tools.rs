@@ -207,7 +207,12 @@ impl Aether {
             }
             None => Handoff::build_unrecorded(brief, &project, partial)?,
         };
-        let handoff = if self.cloud_git_only(&project) { handoff.with_git_only() } else { handoff };
+        let handoff = if self.cloud_git_only(&project) {
+            mission.web_policy = super::mission_web::Policy::No;
+            handoff.with_git_only()
+        } else { handoff };
+        mission.web_policy = mission.web_policy.effective(self.plan_mode());
+        let handoff = handoff.with_web_notice(mission.web_policy.notice(&mission.program))?;
         let shared = if images.is_empty() {
             Vec::new()
         } else {

@@ -686,6 +686,12 @@ pub fn programs(env: &dyn Fn(&str) -> Option<String>) -> Vec<ProgramInfo> {
     out
 }
 
+/// Internal capability. The public wrapper keeps LaunchOptions usable via
+/// struct update syntax by other crates without exporting a token constructor.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionWeb(pub(crate) crate::aether::mission_web::LaunchConfig);
+
 /// What a launch may choose besides the program: the model and the reasoning effort. Both are checked before anything is
 /// looked up and each program gets them through its own flags; nothing else of the caller's reaches argv.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -706,10 +712,14 @@ pub struct LaunchOptions {
     #[doc(hidden)]
     #[serde(skip)]
     pub shared_cargo_target: bool,
+    /// Aether-owned, per-mission MCP file. Never accepted from a serialized proposal.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub mission_web: Option<MissionWeb>,
 }
 
 impl LaunchOptions {
-    pub fn is_empty(&self) -> bool { self.model.is_none() && self.effort.is_none() && self.profile.is_none() && self.permissions.is_none() }
+    pub fn is_empty(&self) -> bool { self.model.is_none() && self.effort.is_none() && self.profile.is_none() && self.permissions.is_none() && self.mission_web.is_none() }
 
     /// The `model`, `effort`, `profile` and `permissions` fields of a host request: absent or null is "not chosen", anything but text is a bad request.
     pub fn from_request(request: &serde_json::Value) -> Result<Self, TermError> {
@@ -717,7 +727,15 @@ impl LaunchOptions {
             None | Some(serde_json::Value::Null) => Ok(None),
             Some(value) => value.as_str().map(|s| Some(s.to_string())).ok_or_else(TermError::bad_request),
         };
-        Ok(LaunchOptions { model: field("model")?, effort: field("effort")?, profile: field("profile")?, permissions: field("permissions")?, ..Self::default() })
+        let mission_web = match request.get("missionWeb") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => {
+                let config: crate::aether::mission_web::LaunchConfig = serde_json::from_value(value.clone()).map_err(|_| TermError::bad_request())?;
+                if !config.valid() { return Err(TermError::bad_request()); }
+                Some(MissionWeb(config))
+            }
+        };
+        Ok(LaunchOptions { model: field("model")?, effort: field("effort")?, profile: field("profile")?, permissions: field("permissions")?, mission_web, ..Self::default() })
     }
 }
 
@@ -853,6 +871,9 @@ pub fn resolve_program_launch(
         return Err(TermError::resume_unsupported());
     }
     let options = &with_profile(id, options, env)?;
+    if let Some(config) = &options.mission_web {
+        if !config.0.valid() || resume.is_some() || !matches!(id, PROGRAM_CLAUDE | PROGRAM_CODEX | PROGRAM_OPENCODE) { return Err(TermError::launch_unsupported()); }
+    }
     let mut flags = launch_flags(id, options)?;
     if let Some(mode) = &options.permissions {
         // Only a session that already ran with a mode continues with it: a new one takes the user's own settings.
@@ -911,7 +932,11 @@ pub fn resolve_program_launch(
             // and supports model selection. Preserve the original UI when simply resuming without a model.
             if id == PROGRAM_OPENCODE && (resume.is_none() || options.model.is_some()) { args.insert(0, "mini".into()); }
             args.extend(flags);
-            Ok(ResolvedProgram { argv: launch(target, args, env), env: Vec::new(), linked_session_id: linked_resume.or(seeded), handoff: None })
+            let additions = match &options.mission_web {
+                Some(config) => config.0.configure(id, &mut args, env)?,
+                None => Vec::new(),
+            };
+            Ok(ResolvedProgram { argv: launch(target, args, env), env: additions, linked_session_id: linked_resume.or(seeded), handoff: None })
         }
     }
 }

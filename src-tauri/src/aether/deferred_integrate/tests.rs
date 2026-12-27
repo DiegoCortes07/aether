@@ -26,6 +26,7 @@ fn expected(id: &str, slug: &str, branch: &str, wt: &Path) -> Expected {
 fn mission(id: &str, slug: &str, branch: &str, repo: &Path, wt: &Path) -> Mission {
     Mission {
         request: MissionRequest {
+            web_policy: crate::aether::mission_web::Policy::No,
             id: id.into(),
             plan: Plan {
                 repo: repo.to_path_buf(),
