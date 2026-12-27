@@ -902,9 +902,11 @@ impl Terminals for Echoing {
                 Ok(rows)
             }
         } else {
-            if let Some((text, _)) = self.typed.lock().unwrap().as_ref() {
-                *self.screen_shown_before_enter.lock().unwrap() = true;
-                return Ok(vec![format!("\u{203a} {text}"), "? for shortcuts".into()]);
+            if let Some((text, reads)) = self.typed.lock().unwrap().as_ref() {
+                if self.shows_after.is_some_and(|after| self.tail_unreadable || *reads >= after) {
+                    *self.screen_shown_before_enter.lock().unwrap() = true;
+                    return Ok(vec![format!("\u{203a} {text}"), "? for shortcuts".into()]);
+                }
             }
             let mut rows = if self.codex_older_empty_prompt { vec!["\u{203a}".into()] } else { vec![] };
             rows.extend(self.codex_prior_message.iter().map(|text| format!("\u{203a} {text}")));
@@ -998,6 +1000,19 @@ fn codex_rendered_input_echo_can_submit_when_the_transcript_tail_is_unavailable(
     let out = reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap();
     assert_eq!((out.status, out.message.as_str()), ("ok", "Mensaje enviado."));
     assert_eq!(w.writes(), ["\"mensaje único\"", "\"\\r\""]);
+    assert_eq!(mem.audit_list(5)[0].execution_status, "ok");
+}
+
+#[test]
+fn non_codex_rendered_input_echo_submits_without_waiting_for_tail_timeout() {
+    let w = Echoing { tail_unreadable: true, ..Echoing::new("claude", |t| format!("> {t}"), Some(1)) };
+    let mem = memory();
+    let reg = Registry::new();
+    let issued = reg.issue(&raw("term_write", "t-a1", "mensaje único"), &w, &[], NOW).unwrap();
+    let out = reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap();
+    assert_eq!((out.status, out.message.as_str()), ("ok", "Mensaje enviado."));
+    assert_eq!(w.writes(), ["\"mensaje único\"", "\"\\r\""]);
+    assert_eq!(*w.shown_at_enter.lock().unwrap(), Some(true));
     assert_eq!(mem.audit_list(5)[0].execution_status, "ok");
 }
 

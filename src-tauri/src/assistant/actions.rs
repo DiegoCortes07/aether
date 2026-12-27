@@ -1032,19 +1032,6 @@ fn codex_receipt(term: &dyn Terminals, hosted: &str, before: &[String], text: &s
     }
 }
 
-/// Codex's input can be visible only in the rendered screen while its transcript tail is stale or unreadable.
-fn codex_settled(term: &dyn Terminals, hosted: &str, before: &[String], drawn_before: Option<&[String]>, text: &str, pace: echo::Pace) -> bool {
-    let typed = std::time::Instant::now();
-    let mut shown = false;
-    while !shown && typed.elapsed() < pace.echo {
-        std::thread::sleep(pace.poll);
-        shown = term.tail(hosted, crate::terminal::protocol::MAX_TAIL_LINES).is_ok_and(|now| echo::echoed(before, &now, text))
-            || drawn_before.is_some_and(|old| term.screen(hosted).is_ok_and(|rows| echo::screen_shows(old, &rows, text)));
-    }
-    std::thread::sleep(pace.settle);
-    shown
-}
-
 fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: echo::Pace) -> Result<Done, String> {
     run_detailed(plan, term, waiting, pace).map_err(|e| e.message)
 }
@@ -1059,7 +1046,7 @@ fn run_detailed(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: ech
                 return Err("La terminal ya no pertenece a ese agente o terminó; no se envió nada".into());
             }
             let codex = current.as_ref().is_some_and(|t| t.program == "codex");
-            let codex_before = codex.then(|| term.screen(hosted_id).ok()).flatten();
+            let drawn_before = term.screen(hosted_id).ok();
             let before = echo::screen(term, hosted_id);
             term.write_guarded(hosted_id, text.as_bytes(), owner).map_err(|e| match e.code.as_str() {
                 // Nothing was typed: the Gentle Shell profile this terminal was launched with is not confirmed.
@@ -1067,14 +1054,13 @@ fn run_detailed(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: ech
                 _ => "El agente ya no acepta el mensaje; no se envió".to_owned(),
             })?;
             // Enter in the same burst as the text is read as a line of a paste and sends nothing: it waits for the
-            // input to show the text. Codex also needs its input echo before its one Enter.
-            let echoed = if codex { codex_settled(term, hosted_id, &before, codex_before.as_deref(), text, pace) }
-                else { echo::settled(term, hosted_id, &before, text, pace) };
+            // input to show the text in either transcript tail or rendered screen.
+            let echoed = echo::settled(term, hosted_id, &before, drawn_before.as_deref(), text, pace);
             if codex && !echoed {
                 return Err(RunError::delivery_unconfirmed("No pude confirmar el envío a Codex; el texto pudo quedar en el compositor y no lo reenviaré."));
             }
             term.write_guarded(hosted_id, b"\r", owner).map_err(|_| "El mensaje se escribió pero no se pudo enviar con Enter".to_owned())?;
-            if codex && !codex_before.as_ref().is_some_and(|old| codex_receipt(term, hosted_id, old, text, pace.poll)) {
+            if codex && !drawn_before.as_ref().is_some_and(|old| codex_receipt(term, hosted_id, old, text, pace.poll)) {
                 return Err(RunError::delivery_unconfirmed("Envié Enter a Codex una sola vez, pero no pude confirmar que recibiera el mensaje; no lo reenviaré."));
             }
             Ok(said("Mensaje enviado."))

@@ -849,7 +849,7 @@ impl Host {
                 st.mirror.feed(&chunk);
                 if !st.trust_answer_in_flight && !st.trust_answered
                     && now.saturating_sub(session.started_ms) <= super::trust::STARTUP_WINDOW_MS
-                    && now.saturating_sub(st.trust_checked_ms) >= 250
+                    && now.saturating_sub(st.trust_checked_ms) >= 100
                 {
                     st.trust_checked_ms = now;
                     if let Some(reply) = super::trust::prompt_reply(&session.program, &st.mirror.rows()) {
@@ -968,16 +968,23 @@ fn answer_trust(session: &Arc<Session>, reply: super::trust::Reply) {
         for _ in 0..reply.up { keys.extend_from_slice(b"\x1b[A"); }
         for _ in 0..reply.down { keys.extend_from_slice(b"\x1b[B"); }
         if session.write_input(&keys, None).is_ok() {
-            let ready = |wait: Duration| {
-                std::thread::sleep(wait);
-                let st = session.state.lock().unwrap();
-                st.alive.then(|| super::trust::prompt_reply(&session.program, &st.mirror.rows())).flatten()
-            };
-            let after = match ready(Duration::from_millis(450)) {
-                Some(plain) if !plain.plain_enter() => ready(Duration::from_millis(450)),
-                other => other,
-            };
-            if after.is_some_and(|plain| plain.plain_enter()) {
+            let deadline = Instant::now() + Duration::from_millis(900);
+            let mut confirmed = false;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() { break; }
+                std::thread::sleep(left.min(Duration::from_millis(40)));
+                let after = {
+                    let st = session.state.lock().unwrap();
+                    st.alive.then(|| super::trust::prompt_reply(&session.program, &st.mirror.rows())).flatten()
+                };
+                match after {
+                    Some(plain) if plain.plain_enter() => { confirmed = true; break; }
+                    None => break,
+                    Some(_) => {}
+                }
+            }
+            if confirmed {
                 let _ = session.write_input(b"\r", None);
             }
         }

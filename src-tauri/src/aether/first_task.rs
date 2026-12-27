@@ -116,7 +116,7 @@ impl Pace {
             confirm,
             sustain: confirm / 30,
             quiet: confirm / 30,
-            poll: (confirm / 150).clamp(Duration::from_millis(5), Duration::from_millis(250)),
+            poll: (confirm / 150).clamp(Duration::from_millis(5), Duration::from_millis(50)),
         }
     }
 }
@@ -292,15 +292,24 @@ pub(super) fn submit_checked(
     let typed = Instant::now();
     let mut screen = before.to_vec();
     let mut shown = false;
+    let mut first_poll = true;
     while !shown && typed.elapsed() < pace.echo {
         if stop() { return Delivery::Stopped; }
-        std::thread::sleep(pace.poll);
+        let sleep_for = if first_poll { first_poll = false; pace.poll.min(Duration::from_millis(15)) } else { pace.poll };
+        std::thread::sleep(sleep_for);
         if let Some(code) = opencode_exit(term, launch) { return Delivery::ExitedBeforeSubmit(code); }
         let Some(now) = read() else { continue };
-        shown = drawn().is_some_and(|rows| screen_shows(old, &rows, task))
-            || echoed(before, &now, task)
+        let echoed_tail = echoed(before, &now, task)
             || (launch.program == PROGRAM_AGY && split_prompt_echo(before, &now, task));
-        if !shown && asking(&now) { return Delivery::Question; }
+        let drawn_now = if echoed_tail { None } else { drawn() };
+        shown = echoed_tail || drawn_now.as_ref().is_some_and(|rows| screen_shows(old, rows, task));
+        if !shown {
+            let is_asking = match drawn_now {
+                Some(rows) => asks(&beyond_task(old, &rows, task)),
+                None => asks(&beyond_echo(&now, task)),
+            };
+            if is_asking { return Delivery::Question; }
+        }
         screen = now;
     }
     if !shown { return Delivery::Unechoed; }
@@ -612,7 +621,7 @@ mod tests {
     fn the_pace_follows_the_wait_and_keeps_its_order() {
         let p = Pace::of(Duration::from_secs(60));
         assert_eq!((p.declared, p.confirm, p.echo, p.settle), (Duration::from_secs(20), Duration::from_secs(45), Duration::from_secs(45), Duration::from_millis(300)));
-        assert_eq!((p.sustain, p.quiet, p.poll), (Duration::from_millis(1_500), Duration::from_millis(1_500), Duration::from_millis(250)));
+        assert_eq!((p.sustain, p.quiet, p.poll), (Duration::from_millis(1_500), Duration::from_millis(1_500), Duration::from_millis(50)));
         let quick = Pace::of(Duration::from_millis(1_500));
         assert!(quick.poll < quick.quiet && quick.quiet <= quick.sustain && quick.sustain < quick.echo && quick.echo <= quick.confirm);
     }
