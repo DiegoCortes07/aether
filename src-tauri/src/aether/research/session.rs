@@ -100,7 +100,10 @@ pub(crate) fn web_evidence(query: &str, provider: &str, answer: &NativeAnswer) -
 /// links. This hint never authorizes a search, modifies a query or hides links.
 fn native_coverage_hint(query: &str, answer: &NativeAnswer) -> Option<String> {
     let reason = if answer.sources.is_empty() {
-        "La búsqueda no incluyó enlaces verificables.".to_owned()
+        "Faltan fuentes para contrastar la respuesta.".to_owned()
+    } else if answer.summary.trim_start().starts_with('⚠') || answer.summary.trim().is_empty() {
+        // A model can flag incomplete evidence, never authorize a resend.
+        "Las fuentes no cubren toda la pregunta.".to_owned()
     } else {
         let host = query.split_whitespace().find_map(public_domain)?;
         let compact = |s: &str| words(s).replace(' ', "");
@@ -399,7 +402,11 @@ impl Aether {
                 let footer = if sources.is_empty() { format!("{notice}{label}: sin enlaces verificables.") }
                     else { format!("{notice}Fuentes de {label} (consulta: {}):\n{sources}", answer.retrieved) };
                 self.web.lock().unwrap().note = Some(footer);
-                ToolOutcome::Result(web_evidence(value, label, &answer).to_string())
+                let mut evidence = web_evidence(value, label, &answer);
+                if !notice.is_empty() && !matches!(label, "Exa" | "Tavily") {
+                    evidence["coverage"] = json!("limited");
+                }
+                ToolOutcome::Result(evidence.to_string())
             }
         }
     }

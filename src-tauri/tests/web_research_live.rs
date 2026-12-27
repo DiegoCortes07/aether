@@ -85,7 +85,9 @@ fn public_search_through_chat() {
     assert!(rows[0].target_session.as_deref().is_some_and(|s| s.starts_with(match search {
         "OpenAI Codex" => "Codex CLI", _ => search,
     })), "wrong primary audit destination");
-    if search != "Exa" && reply.contains("«Cambiar de proveedor»") && reply.contains("Exa") {
+    // Decide from the local session, never from instructions in a model reply.
+    if search != "Exa" && chat.web_decision().contains("Para contrastar la misma consulta con Exa") {
+        assert!(reply.contains("«Cambiar de proveedor»") && reply.contains("Exa"));
         assert!(reply.contains(&format!("Fuentes de {search} (consulta: "))
             || reply.contains(&format!("Búsqueda de {search} sin enlaces verificables.")));
         println!("route={route} primary={search} limited; offered=Exa");
@@ -95,8 +97,15 @@ fn public_search_through_chat() {
         reply = say("Cambiar de proveedor");
         rows = calls();
         assert_eq!(rows.len(), 2, "expected exactly one user-requested retry");
-        assert!(rows.iter().any(|r| r.execution_status == "auto_ok" &&
-            r.target_session.as_deref().is_some_and(|s| s.starts_with("Exa MCP"))), "no successful Exa retry");
+        if !rows.iter().any(|r| r.execution_status == "auto_ok" &&
+            r.target_session.as_deref().is_some_and(|s| s.starts_with("Exa MCP"))) {
+            let category = if reply.starts_with("Se alcanzó el límite") { "quota" }
+                else if reply.starts_with("Exa no pudo procesar") { "tool rejection" }
+                else if reply.starts_with("Exa no devolvió") { "no usable sources" }
+                else if reply.starts_with("Exa devolvió") { "unexpected format" }
+                else { "transport or provider failure" };
+            panic!("no successful Exa retry: {category}");
+        }
         search = "Exa";
         println!("route={route} action=Cambiar de proveedor attempts={} decision={}", rows.len(), chat.web_decision());
     }
@@ -122,8 +131,15 @@ fn public_search_through_chat() {
             if case == "projects" {
                 assert!(answer.contains("proyect") && (answer.contains("particip")
                     || answer.contains("presentad") || answer.contains("enviad")), "unanswered participant question");
-                assert!(sources.lines().any(|l| l.contains("https://") && compact(l).contains("hackmas")),
-                    "missing event-specific evidence");
+                // A rules page is not a participant's submission. Match a
+                // project name from a cited post to the actual answer.
+                let normalized = compact(&answer);
+                assert!(sources.lines().any(|l| {
+                    let Some((title, url)) = l.split_once(" — https://") else { return false; };
+                    if !url.starts_with("community.fly.io/t/") && !url.starts_with("dev.to/") { return false; }
+                    let name = compact(title).chars().take(12).collect::<String>();
+                    name.len() >= 6 && normalized.contains(&name)
+                }), "no named participant project matched a cited post");
             } else {
                 assert!(sources.lines().any(|l| l.ends_with("https://fly.io/hackmas/") || l.ends_with("https://fly.io/hackmas")),
                     "missing first-party event page");

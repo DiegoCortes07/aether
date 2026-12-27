@@ -130,6 +130,23 @@ fn weak_native_sources_offer_a_choice_without_resending_the_question() {
 }
 
 #[test]
+fn an_official_page_can_still_leave_the_requested_detail_unanswered() {
+    let query = "proyectos de participantes en la hackmas de fly.io";
+    let r = rig(&[], none());
+    let partial = crate::web_research::native_evidence(
+        "⚠ El resultado explica las bases del evento, no los proyectos presentados.",
+        vec![("Hack-mas".into(), "https://fly.io/hackmas/".into())], None,
+    ).unwrap();
+    let calls = fake(&r, Ok(partial));
+    assert!(r.aether.say(query).unwrap().reply.contains("¿Buscar en internet"));
+    let reply = r.aether.say("Buscar en internet").unwrap().reply;
+    assert!(reply.contains("https://fly.io/hackmas/") && reply.contains("no los proyectos"));
+    assert!(reply.contains("Exa") && reply.contains("«Cambiar de proveedor»"), "{reply}");
+    assert_eq!(*calls.lock().unwrap(), [query]);
+    assert_eq!(r.memory.audit_list(10).iter().filter(|a| a.action_kind == "web_search").count(), 1);
+}
+
+#[test]
 fn fetch_requires_the_exact_public_url_and_a_user_decision_before_dns() {
     let url = "https://fly.io/hackmas/";
     let call = serde_json::json!({"calls":[{"tool":"web_fetch","args":{"url":url}}]}).to_string();

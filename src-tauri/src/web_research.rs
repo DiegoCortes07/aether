@@ -10,7 +10,8 @@ Then go deep: explain what was found with the concrete details the sources give 
 dates, names, versions, places), what those details mean, how the options or versions compare, and where the sources disagree or are out \
 of date. Say which site or publication supports each key fact, by its name and in prose. Close with what the sources leave unanswered. \
 Use short '### ' headings when there is more than one theme and '- ' bullets for lists of facts. Usually 300 to 700 words; shorter only \
-when the evidence is thin, never padded. " };
+when the evidence is thin, never padded. If the sources do not answer the actual question, even if they describe the topic, \
+start with ⚠ and say exactly which information you could not verify. Do not infer that something does not exist from absent results. " };
 }
 pub(crate) use answer_style;
 
