@@ -7,6 +7,7 @@ use crate::assistant::{self, fmt_utc};
 use crate::assistant::actions::{targets, Terminals};
 use crate::model::{AgentEvent, Kind, Status};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use crate::monitor::Alert;
 use crate::persistence::{AuditEntry, AutonomySettings, ProjectMemory};
 use crate::terminal::protocol::{ProgramInfo, SessionInfo};
@@ -163,39 +164,91 @@ struct Node {
     children: Vec<Node>,
 }
 
+fn append_bounded(out: &mut String, chars: &mut usize, budget: usize, write: impl FnOnce(&mut String)) -> bool {
+    let start = out.len();
+    write(out);
+    *chars += out[start..].chars().count();
+    *chars <= budget
+}
+
 impl Node {
     fn any_live(&self) -> bool { self.live || self.children.iter().any(Node::any_live) }
+    fn any_thinking(&self) -> bool { (self.live && self.trace.thinking.is_some()) || self.children.iter().any(Node::any_thinking) }
     fn count(&self) -> usize { 1 + self.children.iter().map(Node::count).sum::<usize>() }
 
     /// Only live nodes of a live tree get their body; everything else is one compact line.
-    fn render(&self, out: &mut String, depth: usize, level: &Level, detailed: bool) {
+    /// Stops early and returns `false` as soon as the accumulated char count exceeds `budget`.
+    fn render_bounded(&self, out: &mut String, chars: &mut usize, budget: usize, depth: usize, level: &Level, detailed: bool) -> bool {
         let pad = "  ".repeat(depth);
         let full = detailed && level.body && self.live;
-        out.push_str(&format!("{pad}- {}\n", if detailed && level.body { &self.head } else { &self.compact_head }));
+        let head = if detailed && level.body { &self.head } else { &self.compact_head };
+        if !append_bounded(out, chars, budget, |s| { let _ = writeln!(s, "{pad}- {head}"); }) {
+            return false;
+        }
         if full {
             let t = &self.trace;
-            if let Some(p) = &t.prompt { out.push_str(&format!("{pad}  prompt: {}\n", cap(p, level.prompt))); }
-            if let Some((_, now)) = t.open.last() { out.push_str(&format!("{pad}  now: {}\n", cap(now, level.now))); }
-            if let Some(th) = t.thinking.as_ref().filter(|_| level.thinking > 0) { out.push_str(&format!("{pad}  thinking: {}\n", cap(th, level.thinking))); }
+            if let Some(p) = &t.prompt {
+                if !append_bounded(out, chars, budget, |s| { let _ = writeln!(s, "{pad}  prompt: {}", cap(p, level.prompt)); }) {
+                    return false;
+                }
+            }
+            if let Some((_, now)) = t.open.last() {
+                if !append_bounded(out, chars, budget, |s| { let _ = writeln!(s, "{pad}  now: {}", cap(now, level.now)); }) {
+                    return false;
+                }
+            }
+            if let Some(th) = t.thinking.as_ref().filter(|_| level.thinking > 0) {
+                if !append_bounded(out, chars, budget, |s| { let _ = writeln!(s, "{pad}  thinking: {}", cap(th, level.thinking)); }) {
+                    return false;
+                }
+            }
             if level.launched.0 > 0 && !t.launched.is_empty() {
                 let skip = t.launched.len().saturating_sub(level.launched.0);
-                let items: Vec<String> = t.launched[skip..].iter().map(|l| cap(l, level.launched.1)).collect();
-                out.push_str(&format!("{pad}  launched subagents: {}\n", items.join("; ")));
+                if !append_bounded(out, chars, budget, |s| {
+                    s.push_str(&pad);
+                    s.push_str("  launched subagents: ");
+                    for (i, l) in t.launched[skip..].iter().enumerate() {
+                        if i > 0 { s.push_str("; "); }
+                        s.push_str(&cap(l, level.launched.1));
+                    }
+                    s.push('\n');
+                }) {
+                    return false;
+                }
             }
             if level.recent.0 > 0 && !t.recent.is_empty() {
                 let skip = t.recent.len().saturating_sub(level.recent.0);
-                let items: Vec<String> = t.recent[skip..].iter().map(|l| cap(l, level.recent.1)).collect();
-                out.push_str(&format!("{pad}  recent: {}\n", items.join(" → ")));
+                if !append_bounded(out, chars, budget, |s| {
+                    s.push_str(&pad);
+                    s.push_str("  recent: ");
+                    for (i, l) in t.recent[skip..].iter().enumerate() {
+                        if i > 0 { s.push_str(" → "); }
+                        s.push_str(&cap(l, level.recent.1));
+                    }
+                    s.push('\n');
+                }) {
+                    return false;
+                }
             }
         }
-        for c in &self.children { c.render(out, depth + 1, level, detailed); }
+        for c in &self.children {
+            if !c.render_bounded(out, chars, budget, depth + 1, level, detailed) {
+                return false;
+            }
+        }
+        true
     }
 }
 
 /// The session tree: orchestrators with their subagents nested, live ones in detail, the rest compact.
 /// Detail shrinks before sessions are dropped; whatever is still cut is counted.
+#[cfg(test)]
 fn session_tree(events: &[AgentEvent], now: u64) -> String {
     let rows = assistant::session_rows(events);
+    session_tree_from_rows(events, &rows, now)
+}
+
+fn session_tree_from_rows(events: &[AgentEvent], rows: &[assistant::SessionRow], now: u64) -> String {
     let ids: HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     let parents: HashMap<&str, &str> = rows.iter().filter_map(|r| r.parent.as_deref().filter(|p| ids.contains(p) && *p != r.id).map(|p| (r.id.as_str(), p))).collect();
     // Depth through known parents; a cycle never settles, so its members stay roots.
@@ -204,7 +257,7 @@ fn session_tree(events: &[AgentEvent], now: u64) -> String {
     let mut by_session: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
     for e in events { by_session.entry(e.session_id.as_str()).or_default().push(e); }
     let mut nodes: HashMap<String, Node> = HashMap::new();
-    for r in &rows {
+    for r in rows {
         let mut evs = by_session.remove(r.id.as_str()).unwrap_or_default();
         evs.sort_by_key(|e| e.ts);
         let own: Vec<&AgentEvent> = evs.iter().copied().filter(|e| e.actor_id.is_none()).collect();
@@ -254,31 +307,75 @@ fn session_tree(events: &[AgentEvent], now: u64) -> String {
     let live_count = rows.iter().filter(|r| live_at(r.last_ts, r.ended)).count();
     let mut out = format!("Session tree ({live_count} live of {total} seen; tags are ID suffixes, NOT names; use full [id: …] as sessionId for session_read)\n");
     let budget = TREE_CHARS.saturating_sub(out.chars().count() + 100);
-    let render = |n: &Node, level: &Level| { let mut s = String::new(); n.render(&mut s, 0, level, n.any_live()); s };
-    for level in &LEVELS {
-        let body: String = roots.iter().map(|n| render(n, level)).collect();
-        if body.chars().count() <= budget { out.push_str(&body); return out; }
+    let any_thinking = roots.iter().any(Node::any_thinking);
+    let mut body = String::new();
+    for (idx, level) in LEVELS.iter().enumerate() {
+        // LEVELS[0..=2] differ only in `thinking`; when no live node has thinking, levels 1 and 2 are identical to 0.
+        if !any_thinking && matches!(idx, 1 | 2) { continue; }
+        body.clear();
+        let mut chars = 0usize;
+        let mut fits = true;
+        for n in &roots {
+            if !n.render_bounded(&mut body, &mut chars, budget, 0, level, n.any_live()) {
+                fits = false;
+                break;
+            }
+        }
+        if fits {
+            out.push_str(&body);
+            return out;
+        }
     }
-    let (mut used, mut hidden) = (0, 0);
+    let (mut used, mut hidden) = (0usize, 0usize);
+    let compact = &LEVELS[LEVELS.len() - 1];
+    let mut block = String::new();
     for n in &roots {
-        let block = render(n, &LEVELS[LEVELS.len() - 1]);
-        let c = block.chars().count();
-        if hidden == 0 && used + c <= budget { used += c; out.push_str(&block); } else { hidden += n.count(); }
+        if hidden > 0 {
+            hidden += n.count();
+            continue;
+        }
+        block.clear();
+        let mut block_chars = 0usize;
+        if n.render_bounded(&mut block, &mut block_chars, budget.saturating_sub(used), 0, compact, n.any_live())
+            && used + block_chars <= budget
+        {
+            used += block_chars;
+            out.push_str(&block);
+        } else {
+            hidden += n.count();
+        }
     }
     out.push_str(&format!("(+{hidden} more sessions not shown: World limit reached; ask session_list for the rest)\n"));
     out
 }
 
 /// Whose quota Gentle Shell sessions use; empty when the window has none. The per-harness matrix lives in source_coverage.
-fn coverage_section(events: &[AgentEvent]) -> String {
-    if !events.iter().any(|e| e.source.as_deref() == Some(crate::pi_session::SOURCE)) { return String::new(); }
-    let agents: Vec<crate::model::Agent> = assistant::session_rows(events).iter()
+fn coverage_section_from_rows(has_gentle: bool, rows: &[assistant::SessionRow]) -> String {
+    if !has_gentle { return String::new(); }
+    let agents: Vec<crate::model::Agent> = rows.iter()
         .filter(|r| r.source.as_deref() == Some(crate::pi_session::SOURCE))
         .filter_map(|r| serde_json::from_value(serde_json::Value::String(r.agent.clone())).ok())
         .collect();
-    format!("{}
+    format!("{}\n\n", super::quota::gentle_shell_quota(&agents))
+}
 
-", super::quota::gentle_shell_quota(&agents))
+/// Same waiting-permission semantics as `assistant::waiting_sessions`, reusing `rows` to avoid
+/// recomputing `inference_sessions` and short-circuiting when no permission request is present.
+fn waiting_sessions_from_rows(events: &[AgentEvent], rows: &[assistant::SessionRow]) -> Vec<String> {
+    if !events.iter().any(|e| e.kind == Kind::PermissionRequest) {
+        return Vec::new();
+    }
+    let visible: HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    let mut last: HashMap<&str, (u64, Kind)> = HashMap::new();
+    for e in events {
+        if !visible.contains(e.session_id.as_str()) { continue; }
+        let entry = last.entry(e.session_id.as_str()).or_insert((e.ts, e.kind));
+        if e.ts >= entry.0 { *entry = (e.ts, e.kind); }
+    }
+    rows.iter()
+        .filter(|r| last.get(r.id.as_str()).is_some_and(|(_, k)| *k == Kind::PermissionRequest))
+        .map(|r| r.id.clone())
+        .collect()
 }
 
 /// The text put in front of the model at every turn.
@@ -300,15 +397,17 @@ pub fn world_text(w: &WorldInput) -> String {
         else if progs.is_empty() { "(none available)\n\n".to_owned() }
         else { format!("{}\n\n", progs.join(", ")) });
     out.push_str("## Observation limits\nWorld/Hilo summarize the captured observation window, not lifetime history. Missing observations mean sin datos, not zero activity. Use source_coverage for capabilities and per-harness live coverage, session_list/session_read for retained evidence; external terminal buffers are not attached.\n\n");
-    out.push_str(&coverage_section(w.events));
+    let rows = if w.events.is_empty() { Vec::new() } else { assistant::session_rows(w.events) };
+    let has_gentle = w.events.iter().any(|e| e.source.as_deref() == Some(crate::pi_session::SOURCE));
+    out.push_str(&coverage_section_from_rows(has_gentle, &rows));
     out.push_str(w.quota);
     out.push('\n');
     out.push_str("## Agents and sessions\n");
-    let waiting = assistant::waiting_sessions(w.events);
+    let waiting = waiting_sessions_from_rows(w.events, &rows);
     if w.events.is_empty() {out.push_str("sin datos: no captured agent events in this observation window.\n");}
     else {
-        out.push_str(&session_tree(w.events, w.now));
-        if w.events.iter().any(|e| e.source.as_deref() == Some(crate::pi_session::SOURCE)) {
+        out.push_str(&session_tree_from_rows(w.events, &rows, w.now));
+        if has_gentle {
             out.push_str("Note: source=gentle-shell is the Gentle Shell/Pi harness, whatever its agent says: read those sessions with source \"pi\" (or \"gentle-shell\"), never the native codex or claude store.\n");
         }
     }
@@ -383,5 +482,42 @@ mod opencode_world_tests {
         let rendered = session_tree(&[p, t, sub], now);
         assert!(rendered.contains("shell node scripts/verify.mjs quick"), "open shell command missing in world tree:\n{rendered}");
         assert!(rendered.contains("opencode:child") || rendered.contains("child"), "subagent missing in world tree:\n{rendered}");
+    }
+
+    #[test]
+    fn world_text_single_pass_matches_waiting_coverage_and_budget_bounds() {
+        let now = 20_000;
+        let mut gs = AgentEvent::new(Agent::Claude, "gs-11111111", now - 2_000, Kind::Prompt);
+        gs.source = Some(crate::pi_session::SOURCE.into());
+        gs.text = Some("revisa permisos".into());
+        let mut perm = AgentEvent::new(Agent::Claude, "gs-11111111", now - 1_000, Kind::PermissionRequest);
+        perm.source = Some(crate::pi_session::SOURCE.into());
+        perm.tool = Some("Bash".into());
+        let mut resolved = AgentEvent::new(Agent::Claude, "done-22222222", now - 1_500, Kind::PermissionRequest);
+        resolved.tool = Some("Bash".into());
+        let after = AgentEvent::new(Agent::Claude, "done-22222222", now - 500, Kind::ToolStart);
+        let mut own = AgentEvent::new(Agent::Claude, "own-33333333", now - 800, Kind::Prompt);
+        own.text = Some(format!("{}\nsummarise", assistant::INFERENCE_MARKER));
+        let own_perm = AgentEvent::new(Agent::Claude, "own-33333333", now - 400, Kind::PermissionRequest);
+
+        let events = vec![gs, perm, resolved, after, own, own_perm];
+        let rows = assistant::session_rows(&events);
+        let mut expected_waiting = assistant::waiting_sessions(&events);
+        expected_waiting.sort();
+        let mut got_waiting = waiting_sessions_from_rows(&events, &rows);
+        got_waiting.sort();
+        assert_eq!(got_waiting, expected_waiting);
+        assert_eq!(got_waiting, vec!["gs-11111111".to_owned()]);
+
+        let input = WorldInput {
+            events: &events, terminals: &[], programs: &[], alerts: &[],
+            settings: AutonomySettings::default(), roots: &[], audit: &[], memory: &[], quota: "", now,
+        };
+        let rendered = world_text(&input);
+        assert!(rendered.contains("Gentle Shell: usa la cuota de Claude Code"), "{rendered}");
+        assert!(rendered.contains("Waiting at their own permission prompt (never type into them): 11111111"), "{rendered}");
+        assert!(rendered.contains("Note: source=gentle-shell is the Gentle Shell/Pi harness"), "{rendered}");
+        assert!(!rendered.contains("own-33333333"), "own inference must stay excluded:\n{rendered}");
+        assert!(rendered.chars().count() <= WORLD_CHARS);
     }
 }
