@@ -38,6 +38,7 @@ fn public_search_through_chat() {
     let question = match case.as_str() {
         "hackmas" => "¿Qué se sabe de la Hackmas de fly.io?",
         "keywords" => "Buscar en internet: Hackmas fly.io",
+        "projects" => "proyectos de participantes en la hackmas de fly.io",
         "eclipse" => "Busca en internet en qué fecha fue el eclipse solar total de abril de 2024 según NASA",
         _ => panic!("not an approved public test question"),
     };
@@ -111,17 +112,29 @@ fn public_search_through_chat() {
     let answer = answer.to_lowercase();
     assert!(answer.len() > 30 && !answer.contains("no devolvió un resumen"));
     match case.as_str() {
-        "hackmas" | "keywords" => {
+        "hackmas" | "keywords" | "projects" => {
             // The event is also styled “Hack-mas”. A generic Fly.io blog index
             // or a negative answer that repeats the question isn't evidence.
             let compact = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
             assert!(compact(&answer).contains("hackmas") && answer.contains("fly"), "answer missed the event");
             assert!(answer.contains("2026") && (answer.contains("sprite")
                 || answer.contains("agente") || answer.contains("agent ")), "no event details in the answer");
-            assert!(sources.lines().any(|l| l.contains("https://fly.io/hackmas/")),
-                "missing first-party event page");
+            if case == "projects" {
+                assert!(answer.contains("proyect") && (answer.contains("particip")
+                    || answer.contains("presentad") || answer.contains("enviad")), "unanswered participant question");
+                assert!(sources.lines().any(|l| l.contains("https://") && compact(l).contains("hackmas")),
+                    "missing event-specific evidence");
+            } else {
+                assert!(sources.lines().any(|l| l.ends_with("https://fly.io/hackmas/") || l.ends_with("https://fly.io/hackmas")),
+                    "missing first-party event page");
+            }
         }
         "eclipse" => {
+            // A memorized date plus transport metadata is not enough when the
+            // model itself reports that it never saw the result.
+            assert!(!["no devolvió resultados visibles", "no devolvió contenido consultable",
+                "no recibí resultados", "no obtuve resultados"]
+                .iter().any(|s| answer.contains(s)), "model reported missing search evidence");
             let date = answer.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
             assert!(["8 de abril de 2024", "8 abril 2024", "april 8 2024", "8 april 2024"]
                 .iter().any(|d| format!(" {date} ").contains(&format!(" {d} "))), "wrong eclipse date");
