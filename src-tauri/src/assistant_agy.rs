@@ -64,6 +64,7 @@ impl AgyProvider {
     /// Native MCP runner over isolated `agy acp`, reusing this provider's binary, workspace and model.
     pub(crate) fn native_runner(&self) -> crate::assistant_agy_native::AgyNativeRunner {
         crate::assistant_agy_native::AgyNativeRunner::new(self.program.clone(), self.prefix.clone(), self.workspace.clone(), self.model.clone())
+            .with_warm_pool(true)
     }
 
     #[cfg(test)]

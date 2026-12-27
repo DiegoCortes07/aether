@@ -11,6 +11,8 @@
 //!   strict fail-closed allowlist: only `call_mcp_tool` targeting `ServerName == "aether"` (or `mcp_aether_<tool>`) with
 //!   a valid lowercase ASCII tool name and a JSON object `Arguments` is permitted. Anything else cancels the session and
 //!   fails closed with `tool_use`.
+use crate::aether::mcp_bridge;
+use crate::aether::mcp_rpc::{self, ToolHost};
 use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner, NativeSession};
 use crate::assistant::{valid_model, AssistantError};
 use crate::assistant_agy::{parse_usage, provider_error, unknown_model};
@@ -21,7 +23,11 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
-    sync::{atomic::{AtomicBool, Ordering}, mpsc::RecvTimeoutError},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::RecvTimeoutError,
+        Arc, Mutex, OnceLock, RwLock,
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -41,6 +47,10 @@ const STAGED_PREFIX: &str = "aether-agy-home-";
 const STALE_AGE: Duration = Duration::from_secs(600);
 /// Call budget multiplier when ACP has no explicit turn marker (matches Codex native runner).
 const CALLS_PER_TURN: usize = 3;
+/// How long an idle warm `agy acp` worker stays alive before being reaped.
+const WARM_IDLE_LIMIT: Duration = Duration::from_secs(60);
+/// Maximum sessions served by one warm `agy acp` worker before recycling.
+const WARM_MAX_SESSIONS: usize = 16;
 
 fn load_fallback_diagnostic(rejected: bool) -> &'static str {
     if rejected {
@@ -111,11 +121,28 @@ pub(crate) struct AgyNativeRunner {
     workspace: PathBuf,
     model: String,
     gemini_source: Option<PathBuf>,
+    pooled: bool,
+    listed: Mutex<Option<Arc<AtomicBool>>>,
+    attached_host: Mutex<Option<Arc<dyn ToolHost + Send + Sync>>>,
 }
 
 impl AgyNativeRunner {
     pub(crate) fn new(program: PathBuf, prefix: Vec<OsString>, workspace: PathBuf, model: String) -> Self {
-        Self { program, prefix, workspace, model, gemini_source: None }
+        Self {
+            program,
+            prefix,
+            workspace,
+            model,
+            gemini_source: None,
+            pooled: false,
+            listed: Mutex::new(None),
+            attached_host: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn with_warm_pool(mut self, pooled: bool) -> Self {
+        self.pooled = pooled;
+        self
     }
 
     #[cfg(test)]
@@ -131,6 +158,214 @@ impl AgyNativeRunner {
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
         Some(PathBuf::from(home).join(".gemini"))
     }
+}
+
+/// Turn-gated `ToolHost` backing a warm `agy acp` worker's persistent `mcp_bridge`.
+/// Fails closed whenever no turn is attached (`active == None`), and drops its read lock
+/// before invoking the active host so parallel read-only tool calls never serialize here.
+struct TurnSlot {
+    active: RwLock<Option<Arc<dyn ToolHost + Send + Sync>>>,
+    listed_ever: AtomicBool,
+    tools_sig: Mutex<Vec<u8>>,
+    in_flight: AtomicU64,
+}
+
+impl TurnSlot {
+    fn new() -> Self {
+        Self {
+            active: RwLock::new(None),
+            listed_ever: AtomicBool::new(false),
+            tools_sig: Mutex::new(Vec::new()),
+            in_flight: AtomicU64::new(0),
+        }
+    }
+
+    fn attach(&self, host: Arc<dyn ToolHost + Send + Sync>) -> SlotGuard<'_> {
+        *self.active.write().unwrap_or_else(|e| e.into_inner()) = Some(host);
+        SlotGuard { slot: self }
+    }
+
+    fn known_tools_sig(&self) -> Vec<u8> {
+        self.tools_sig.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn active_host(&self) -> Option<(Arc<dyn ToolHost + Send + Sync>, TurnDispatch<'_>)> {
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+        let host = active.as_ref()?.clone();
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        Some((host, TurnDispatch(self)))
+    }
+}
+
+struct TurnDispatch<'a>(&'a TurnSlot);
+impl Drop for TurnDispatch<'_> {
+    fn drop(&mut self) { self.0.in_flight.fetch_sub(1, Ordering::AcqRel); }
+}
+
+struct SlotGuard<'a> {
+    slot: &'a TurnSlot,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        *self.slot.active.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+fn tools_signature(tools: &[Value]) -> Vec<u8> {
+    serde_json::to_vec(tools).unwrap_or_default()
+}
+
+impl ToolHost for TurnSlot {
+    fn tools(&self) -> Vec<Value> {
+        let Some((host, _dispatch)) = self.active_host() else { return Vec::new(); };
+        let list = host.tools();
+        if !list.is_empty() {
+            *self.tools_sig.lock().unwrap_or_else(|e| e.into_inner()) = tools_signature(&list);
+            self.listed_ever.store(true, Ordering::Release);
+        }
+        list
+    }
+
+    fn call(&self, name: &str, args: Value) -> (String, bool) {
+        let Some((host, _dispatch)) = self.active_host() else { return ("no active AETHER turn".into(), true); };
+        host.call(name, args)
+    }
+
+    fn call_rich(&self, name: &str, args: Value) -> mcp_rpc::ToolResult {
+        let Some((host, _dispatch)) = self.active_host() else { return mcp_rpc::ToolResult { text: "no active AETHER turn".into(), is_error: true, images: Vec::new() }; };
+        host.call_rich(name, args)
+    }
+
+    fn take_list_changed(&self) -> bool {
+        self.active_host().is_some_and(|(host, _dispatch)| host.take_list_changed())
+    }
+}
+
+type FileStamp = Option<(Option<SystemTime>, u64)>;
+
+fn gemini_auth_stamp(source: Option<&Path>) -> Vec<FileStamp> {
+    let Some(dir) = source else { return Vec::new(); };
+    let stamp = |name: &str| std::fs::metadata(dir.join(name)).ok().map(|m| (m.modified().ok(), m.len()));
+    AUTH_FILES.iter().copied().chain(std::iter::once("settings.json")).map(stamp).collect()
+}
+
+fn bridge_exe_from_config(mcp_config: &Value) -> Option<PathBuf> {
+    let aether = mcp_config.get("mcpServers")?.get("aether")?;
+    let command = aether.get("command")?.as_str().filter(|c| !c.is_empty())?;
+    let args = aether.get("args")?.as_array()?;
+    let is_bridge = args.first().and_then(Value::as_str) == Some(mcp_bridge::FLAG);
+    is_bridge.then(|| PathBuf::from(command))
+}
+
+#[derive(PartialEq, Eq)]
+struct AgyWarmKey {
+    program: PathBuf,
+    prefix: Vec<OsString>,
+    workspace: PathBuf,
+    gemini_source: Option<PathBuf>,
+    auth_stamp: Vec<FileStamp>,
+    bridge_exe: PathBuf,
+}
+
+struct PersistentBridge {
+    label: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for PersistentBridge {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        mcp_bridge::wake(&self.label);
+        if let Some(handle) = self.handle.take() {
+            // Do not block teardown on a host callback that is waiting for a user
+            // confirmation. It owns its captured host and will leave the stopped bridge
+            // loop as soon as that callback returns.
+            if handle.is_finished() { let _ = handle.join(); }
+        }
+    }
+}
+
+struct AgyWarmWorker {
+    key: AgyWarmKey,
+    // Drop order is critical: kill `session` (which kills `agy` and its relay) BEFORE stopping
+    // `_bridge` and BEFORE removing `_staged` (which holds the junction and config file).
+    session: AcpSession,
+    _bridge: PersistentBridge,
+    _staged: StagedGeminiDir,
+    slot: Arc<TurnSlot>,
+    reach: Arc<mcp_bridge::Reach>,
+    init_resp: Value,
+    sessions: usize,
+    idle_since: Instant,
+    generation: u64,
+}
+
+static AGY_WARM_POOL: OnceLock<Arc<Mutex<Option<AgyWarmWorker>>>> = OnceLock::new();
+static AGY_WARM_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn agy_warm_pool() -> &'static Arc<Mutex<Option<AgyWarmWorker>>> {
+    AGY_WARM_POOL.get_or_init(|| Arc::new(Mutex::new(None)))
+}
+
+#[cfg(test)]
+pub(crate) fn clear_warm_pool() {
+    let old = agy_warm_pool().lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(old);
+}
+
+fn take_agy_warm_worker(key: &AgyWarmKey, turn_host: &dyn ToolHost, listed: Option<&Arc<AtomicBool>>) -> Option<AgyWarmWorker> {
+    let mut guard = agy_warm_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let valid_process = guard.as_mut().is_some_and(|w| {
+        w.key == *key
+            && w.idle_since.elapsed() < WARM_IDLE_LIMIT
+            && w.sessions < WARM_MAX_SESSIONS
+            && w.session.child.is_alive()
+            && w.slot.listed_ever.load(Ordering::Acquire)
+            && w.reach.authenticated()
+    });
+    if !valid_process {
+        let old = guard.take();
+        drop(guard);
+        drop(old);
+        return None;
+    }
+    let worker = guard.take()?;
+    drop(guard);
+    // Verify the active tool catalog still matches what AGY already listed on this warm worker
+    // (e.g. toggling `/plan` or extra catalogs changes the tool schema and requires a fresh worker).
+    let prev_listed = listed.map(|f| f.load(Ordering::SeqCst));
+    let current_sig = tools_signature(&turn_host.tools());
+    if !current_sig.is_empty() && current_sig == worker.slot.known_tools_sig() {
+        return Some(worker);
+    }
+    if let (Some(flag), Some(prev)) = (listed, prev_listed) {
+        flag.store(prev, Ordering::SeqCst);
+    }
+    drop(worker);
+    None
+}
+
+fn park_agy_warm_worker(mut worker: AgyWarmWorker) {
+    let generation = AGY_WARM_GEN.fetch_add(1, Ordering::Relaxed);
+    worker.idle_since = Instant::now();
+    worker.generation = generation;
+    let pool = agy_warm_pool().clone();
+    let replaced = {
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.replace(worker)
+    };
+    drop(replaced);
+    let _ = std::thread::Builder::new().name("aether-agy-reaper".into()).spawn(move || {
+        std::thread::sleep(WARM_IDLE_LIMIT);
+        let expired = {
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let should_drop = guard.as_ref().is_some_and(|w| w.generation == generation && w.idle_since.elapsed() >= WARM_IDLE_LIMIT);
+            if should_drop { guard.take() } else { None }
+        };
+        drop(expired);
+    });
 }
 
 /// Writes (or repairs) the restricted `radar-native` agent definition inside the Radar-owned workspace only.
@@ -220,11 +455,108 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+fn create_ntfs_junction(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const INVALID_HANDLE: *mut c_void = -1isize as *mut c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            name: *const u16, access: u32, share: u32, security: *mut c_void,
+            disposition: u32, flags: u32, template: *mut c_void,
+        ) -> *mut c_void;
+        fn DeviceIoControl(
+            device: *mut c_void, code: u32, in_buf: *const c_void, in_size: u32,
+            out_buf: *mut c_void, out_size: u32, returned: *mut u32, overlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    let abs = if source.is_absolute() { source.to_path_buf() } else { std::env::current_dir()?.join(source) };
+    let raw = abs.to_string_lossy();
+    let print = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let substitute = format!(r"\??\{print}");
+    let sub_u16: Vec<u16> = substitute.encode_utf16().collect();
+    let print_u16: Vec<u16> = print.encode_utf16().collect();
+    let sub_bytes = sub_u16.len() * 2;
+    let print_bytes = print_u16.len() * 2;
+    let data_len = 8 + sub_bytes + 2 + print_bytes + 2;
+    if sub_bytes > u16::MAX as usize || print_bytes > u16::MAX as usize || data_len > u16::MAX as usize {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "junction target path too long"));
+    }
+
+    std::fs::create_dir(target)?;
+    let target_w: Vec<u16> = target.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            target_w.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE || handle.is_null() {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(target);
+        return Err(err);
+    }
+
+    let mut buf = Vec::with_capacity(8 + data_len);
+    buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buf.extend_from_slice(&(data_len as u16).to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes()); // Reserved
+    buf.extend_from_slice(&0u16.to_le_bytes()); // SubstituteNameOffset
+    buf.extend_from_slice(&(sub_bytes as u16).to_le_bytes());
+    buf.extend_from_slice(&((sub_bytes + 2) as u16).to_le_bytes()); // PrintNameOffset
+    buf.extend_from_slice(&(print_bytes as u16).to_le_bytes());
+    for unit in &sub_u16 { buf.extend_from_slice(&unit.to_le_bytes()); }
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    for unit in &print_u16 { buf.extend_from_slice(&unit.to_le_bytes()); }
+    buf.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            buf.as_ptr().cast(),
+            buf.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe { CloseHandle(handle); }
+    if ok != 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(target);
+        Err(err)
+    }
+}
+
 fn link_dir_readonly(source: &Path, target: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
+        if create_ntfs_junction(source, target).is_ok() {
+            return Ok(());
+        }
         use std::os::windows::process::CommandExt;
-        // Use a Windows directory junction via mklink /J (requires no elevation, unlike directory symlinks).
+        // Fallback: Windows directory junction via mklink /J (requires no elevation, unlike directory symlinks).
         let status = Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(target)
@@ -436,6 +768,7 @@ struct AcpSession {
     next_id: u64,
     loading_history: bool,
     replayed_answer: bool,
+    close_acked: bool,
     /// Allowed permission requests that carried no `toolCallId`, counted against the same budget.
     anonymous_permissions: usize,
 }
@@ -460,7 +793,7 @@ impl AcpSession {
             Failure::Unsupported => AssistantError::new("unsupported", "AGY necesita compatibilidad con objetos de trabajo de Windows"),
             _ => AssistantError::new("provider", "No se pudo iniciar AGY en modo nativo"),
         })?;
-        Ok(Self { child, next_id: 1, anonymous_permissions: 0, loading_history: false, replayed_answer: false })
+        Ok(Self { child, next_id: 1, anonymous_permissions: 0, loading_history: false, replayed_answer: false, close_acked: false })
     }
 
     fn send(&mut self, method: &str, params: Value) -> Result<u64, AssistantError> {
@@ -648,6 +981,14 @@ impl AcpSession {
 impl NativeRunner for AgyNativeRunner {
     fn inline_tool_schemas(&self) -> bool { true }
 
+    fn watch_listing(&self, listed: &Arc<AtomicBool>) {
+        *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = Some(listed.clone());
+    }
+
+    fn attach_host(&self, host: Arc<dyn ToolHost + Send + Sync>) {
+        *self.attached_host.lock().unwrap_or_else(|e| e.into_inner()) = Some(host);
+    }
+
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
         self.run_turn(req, cancel, on_text, None)
     }
@@ -658,11 +999,216 @@ impl NativeRunner for AgyNativeRunner {
 }
 
 impl AgyNativeRunner {
+    #[allow(clippy::too_many_arguments)]
+    fn converse_initialized(
+        &self,
+        session: &mut AcpSession,
+        init_resp: &Value,
+        req: &NativeRequest<'_>,
+        cancel: &AtomicBool,
+        on_text: &(dyn Fn(&str) + Sync),
+        session_state: Option<&NativeSession>,
+        max_calls: usize,
+        seen_calls: &mut HashSet<String>,
+    ) -> Result<NativeAnswer, AssistantError> {
+        session.loading_history = false;
+        session.replayed_answer = false;
+        session.anonymous_permissions = 0;
+        // An acknowledgement belongs only to the session that sent close. A later
+        // resumable turn (or a failed close write) must not inherit permission to park.
+        session.close_acked = false;
+
+        let load_supported = init_resp["result"]["agentCapabilities"]["loadSession"].as_bool() == Some(true);
+        let resumable = session_state.filter(|_| load_supported);
+        let load_id = resumable.and_then(|state| state.resume.as_deref()).filter(|sid| NativeSession::valid(sid));
+        if !load_supported && session_state.and_then(|state| state.resume.as_deref()).is_some() {
+            eprintln!("{}", load_fallback_diagnostic(false));
+        }
+        let loaded = if let Some(saved_id) = load_id {
+            let load_request = session.send("session/load", json!({
+                "sessionId": saved_id,
+                "cwd": self.workspace.to_string_lossy(),
+                "mcpServers": []
+            }))?;
+            session.loading_history = true;
+            let response = session.wait_response(load_request, Some(saved_id), None, None, cancel, &req.idle, None, max_calls, seen_calls)?;
+            session.loading_history = false;
+            if response.get("error").is_none() && response["result"].is_object() {
+                if let Some(state) = resumable { state.observe(saved_id); }
+                Some(saved_id.to_owned())
+            } else {
+                eprintln!("{}", load_fallback_diagnostic(response["error"]["code"].as_i64() != Some(-32601)));
+                None
+            }
+        } else {
+            None
+        };
+        let recovered = loaded.is_some() && session.replayed_answer;
+        let sid = if let Some(sid) = loaded {
+            sid
+        } else {
+            let new_id = session.send("session/new", json!({"cwd": self.workspace.to_string_lossy(), "mcpServers": []}))?;
+            let new_resp = session.wait_response(new_id, None, None, None, cancel, &req.idle, None, max_calls, seen_calls)?;
+            if let Some(err) = new_resp.get("error") {
+                return Err(provider_error(err["message"].as_str().unwrap_or("")));
+            }
+            let Some(sid) = new_resp["result"]["sessionId"].as_str().map(str::to_owned) else {
+                return Err(AssistantError::new("provider", "AGY no devolvió un sessionId válido"));
+            };
+            if let Some(state) = resumable { state.observe_created(&sid); }
+            sid
+        };
+
+        let model = req.model.filter(|m| valid_model(m)).unwrap_or(&self.model);
+        let set_id = session.send("session/set_model", json!({"sessionId": sid, "modelId": model}))?;
+        let set_resp = session.wait_response(set_id, Some(&sid), None, None, cancel, &req.idle, None, max_calls, seen_calls)?;
+        if let Some(err) = set_resp.get("error") {
+            return Err(unknown_model(err, model).unwrap_or_else(|| provider_error(err["message"].as_str().unwrap_or(""))));
+        }
+
+        let short = resumable.filter(|_| recovered).and_then(|s| s.after_replay.lock().unwrap().take());
+        let combined = format!("{}\n{}\n\n{}", req.system, AGY_MCP_NOTE, short.as_deref().unwrap_or(req.prompt));
+        // ACP image blocks only for an agent that says it takes them (aether-documents-and-images S4); otherwise its
+        // model reads that it cannot see the images.
+        let blocks = if req.images.is_empty() { vec![json!({"type": "text", "text": combined})] }
+            else if crate::aether::images::acp_takes_images(init_resp) { crate::aether::images::acp_blocks(&combined, req.images) }
+            else { vec![json!({"type": "text", "text": crate::aether::images::with_unseen_note(&combined, req.images.len())})] };
+        let prompt_id = session.send("session/prompt", json!({
+            "sessionId": sid,
+            "prompt": blocks,
+        }))?;
+        let mut turn = Turn::default();
+        let mut prose = crate::aether::protocol::SayStreamExtractor::plain();
+        let mut stream_text = |chunk: &str| prose.push(chunk, &mut |piece| on_text(piece));
+        let prompt_resp = session.wait_response(prompt_id, Some(&sid), Some(&mut turn), Some(&mut stream_text), cancel, &req.idle, None, max_calls, seen_calls)?;
+
+        // The ordinary one-shot native tool keeps its historical close behavior. A chat session
+        // must remain loadable by the next fresh ACP bridge, so do not close it here.
+        // On cancel (e.g., an Ask confirmation card or user Esc), skip the 250ms close wait.
+        if resumable.is_none() && !cancel.load(Ordering::SeqCst) {
+            if let Ok(close_id) = session.send("session/close", json!({"sessionId": sid})) {
+                let close_deadline = Instant::now() + Duration::from_millis(250);
+                session.close_acked = session.wait_response(close_id, None, None, None, cancel, &req.idle, Some(close_deadline), max_calls, seen_calls)
+                    .is_ok_and(|response| response.get("error").is_none() && response.get("result").is_some());
+            }
+        }
+
+        if let Some(err) = prompt_resp.get("error") {
+            if crate::assistant::overflow::is_error(err) { return Err(crate::assistant::overflow::error()); }
+            return Err(provider_error(err["message"].as_str().unwrap_or("")));
+        }
+        let result = &prompt_resp["result"];
+        let text = turn.into_answer();
+        finish_answer(result["stopReason"].as_str(), &text)?;
+        let usage = parse_usage(&result["usage"]).or_else(|| parse_usage(&result["_meta"]["usage"]));
+        Ok(NativeAnswer { text, model: model.to_owned(), usage })
+    }
+
+    fn run_turn_warm(
+        &self,
+        req: &NativeRequest<'_>,
+        cancel: &AtomicBool,
+        on_text: &(dyn Fn(&str) + Sync),
+        session_state: Option<&NativeSession>,
+        turn_host: Arc<dyn ToolHost + Send + Sync>,
+        bridge_exe: PathBuf,
+    ) -> Result<NativeAnswer, AssistantError> {
+        let source = self.resolved_gemini_source();
+        let key = AgyWarmKey {
+            program: self.program.clone(),
+            prefix: self.prefix.clone(),
+            workspace: self.workspace.clone(),
+            gemini_source: source.clone(),
+            auth_stamp: gemini_auth_stamp(source.as_deref()),
+            bridge_exe: bridge_exe.clone(),
+        };
+        let max_calls = (req.max_turns as usize).saturating_mul(CALLS_PER_TURN).max(1);
+        let mut seen_calls = HashSet::new();
+        let listed = self.listed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+        let mut worker = if let Some(existing) = take_agy_warm_worker(&key, &*turn_host, listed.as_ref()) {
+            #[cfg(test)]
+            if std::env::var_os("AETHER_PERF_PROVIDER").is_some() { println!("PERF agy reused_worker=true"); }
+            existing
+        } else {
+            let slot = Arc::new(TurnSlot::new());
+            let worker_label = mcp_bridge::new_label();
+            let worker_token = mcp_bridge::new_token();
+            let stop = Arc::new(AtomicBool::new(false));
+            let reach = Arc::new(mcp_bridge::Reach::default());
+            let handle = mcp_bridge::serve_watched(&worker_label, &worker_token, slot.clone(), stop.clone(), reach.clone())
+                .map_err(|_| AssistantError::new("provider", "No se pudo abrir el puente MCP persistente para AGY"))?;
+            let bridge = PersistentBridge { label: worker_label.clone(), stop, handle: Some(handle) };
+            let worker_cfg = mcp_bridge::mcp_config(&bridge_exe, &worker_label, &worker_token);
+            let staged = StagedGeminiDir::create(&worker_cfg, source.as_deref())?;
+            let _arm_init = slot.attach(turn_host.clone());
+            let mut session = AcpSession::spawn(&self.program, &self.prefix, &self.workspace, staged.path())?;
+            let init_id = session.send("initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}))?;
+            let init_resp = session.wait_response(init_id, None, None, None, cancel, &req.idle, None, max_calls, &mut seen_calls)?;
+            if let Some(err) = init_resp.get("error") {
+                return Err(provider_error(err["message"].as_str().unwrap_or("")));
+            }
+            if init_resp.get("result").is_none() {
+                return Err(AssistantError::new("provider", "AGY terminó sin confirmar la inicialización ACP"));
+            }
+            drop(_arm_init);
+            AgyWarmWorker {
+                key,
+                session,
+                _bridge: bridge,
+                _staged: staged,
+                slot,
+                reach,
+                init_resp,
+                sessions: 0,
+                idle_since: Instant::now(),
+                generation: 0,
+            }
+        };
+
+        let outcome = {
+            let _guard = worker.slot.attach(turn_host);
+            self.converse_initialized(
+                &mut worker.session,
+                &worker.init_resp,
+                req,
+                cancel,
+                on_text,
+                session_state,
+                max_calls,
+                &mut seen_calls,
+            )
+        };
+
+        let reusable = outcome.is_ok()
+            && !cancel.load(Ordering::SeqCst)
+            && worker.sessions + 1 < WARM_MAX_SESSIONS
+            && worker.session.close_acked
+            && worker.session.child.is_alive()
+            && worker.slot.in_flight.load(Ordering::Acquire) == 0
+            && worker.slot.listed_ever.load(Ordering::Acquire)
+            && worker.reach.authenticated();
+        if reusable {
+            worker.sessions += 1;
+            park_agy_warm_worker(worker);
+        } else {
+            drop(worker);
+        }
+        outcome
+    }
+
     fn run_turn(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session_state: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
         if cancel.load(Ordering::SeqCst) {
             return Err(AssistantError::new("cancelled", "Cancelado"));
         }
         ensure_native_agent_file(&self.workspace)?;
+        if self.pooled {
+            let host = self.attached_host.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let (Some(turn_host), Some(exe)) = (host, bridge_exe_from_config(&req.mcp_config)) {
+                return self.run_turn_warm(req, cancel, on_text, session_state, turn_host, exe);
+            }
+        }
+
         let staged = StagedGeminiDir::create(&req.mcp_config, self.resolved_gemini_source().as_deref())?;
         let max_calls = (req.max_turns as usize).saturating_mul(CALLS_PER_TURN).max(1);
         let mut seen_calls = HashSet::new();
@@ -678,90 +1224,7 @@ impl AgyNativeRunner {
             if init_resp.get("result").is_none() {
                 return Err(AssistantError::new("provider", "AGY terminó sin confirmar la inicialización ACP"));
             }
-
-            let load_supported = init_resp["result"]["agentCapabilities"]["loadSession"].as_bool() == Some(true);
-            let resumable = session_state.filter(|_| load_supported);
-            let load_id = resumable.and_then(|state| state.resume.as_deref()).filter(|sid| NativeSession::valid(sid));
-            if !load_supported && session_state.and_then(|state| state.resume.as_deref()).is_some() {
-                eprintln!("{}", load_fallback_diagnostic(false));
-            }
-            let loaded = if let Some(saved_id) = load_id {
-                let load_request = session.send("session/load", json!({
-                    "sessionId": saved_id,
-                    "cwd": self.workspace.to_string_lossy(),
-                    "mcpServers": []
-                }))?;
-                session.loading_history = true;
-                let response = session.wait_response(load_request, Some(saved_id), None, None, cancel, &req.idle, None, max_calls, &mut seen_calls)?;
-                session.loading_history = false;
-                if response.get("error").is_none() && response["result"].is_object() {
-                    if let Some(state) = resumable { state.observe(saved_id); }
-                    Some(saved_id.to_owned())
-                } else {
-                    eprintln!("{}", load_fallback_diagnostic(response["error"]["code"].as_i64() != Some(-32601)));
-                    None
-                }
-            } else {
-                None
-            };
-            let recovered = loaded.is_some() && session.replayed_answer;
-            let sid = if let Some(sid) = loaded {
-                sid
-            } else {
-                let new_id = session.send("session/new", json!({"cwd": self.workspace.to_string_lossy(), "mcpServers": []}))?;
-                let new_resp = session.wait_response(new_id, None, None, None, cancel, &req.idle, None, max_calls, &mut seen_calls)?;
-                if let Some(err) = new_resp.get("error") {
-                    return Err(provider_error(err["message"].as_str().unwrap_or("")));
-                }
-                let Some(sid) = new_resp["result"]["sessionId"].as_str().map(str::to_owned) else {
-                    return Err(AssistantError::new("provider", "AGY no devolvió un sessionId válido"));
-                };
-                if let Some(state) = resumable { state.observe_created(&sid); }
-                sid
-            };
-
-            let model = req.model.filter(|m| valid_model(m)).unwrap_or(&self.model);
-            let set_id = session.send("session/set_model", json!({"sessionId": sid, "modelId": model}))?;
-            let set_resp = session.wait_response(set_id, Some(&sid), None, None, cancel, &req.idle, None, max_calls, &mut seen_calls)?;
-            if let Some(err) = set_resp.get("error") {
-                return Err(unknown_model(err, model).unwrap_or_else(|| provider_error(err["message"].as_str().unwrap_or(""))));
-            }
-
-            let short = resumable.filter(|_| recovered).and_then(|s| s.after_replay.lock().unwrap().take());
-            let combined = format!("{}\n{}\n\n{}", req.system, AGY_MCP_NOTE, short.as_deref().unwrap_or(req.prompt));
-            // ACP image blocks only for an agent that says it takes them (aether-documents-and-images S4); otherwise its
-            // model reads that it cannot see the images.
-            let blocks = if req.images.is_empty() { vec![json!({"type": "text", "text": combined})] }
-                else if crate::aether::images::acp_takes_images(&init_resp) { crate::aether::images::acp_blocks(&combined, req.images) }
-                else { vec![json!({"type": "text", "text": crate::aether::images::with_unseen_note(&combined, req.images.len())})] };
-            let prompt_id = session.send("session/prompt", json!({
-                "sessionId": sid,
-                "prompt": blocks,
-            }))?;
-            let mut turn = Turn::default();
-            let mut prose = crate::aether::protocol::SayStreamExtractor::plain();
-            let mut stream_text = |chunk: &str| prose.push(chunk, &mut |piece| on_text(piece));
-            let prompt_resp = session.wait_response(prompt_id, Some(&sid), Some(&mut turn), Some(&mut stream_text), cancel, &req.idle, None, max_calls, &mut seen_calls)?;
-
-            // The ordinary one-shot native tool keeps its historical close behavior. A chat session
-            // must remain loadable by the next fresh ACP bridge, so do not close it here.
-            // On cancel (e.g., an Ask confirmation card or user Esc), skip the 250ms close wait.
-            if resumable.is_none() && !cancel.load(Ordering::SeqCst) {
-                if let Ok(close_id) = session.send("session/close", json!({"sessionId": sid})) {
-                    let close_deadline = Instant::now() + Duration::from_millis(250);
-                    let _ = session.wait_response(close_id, None, None, None, cancel, &req.idle, Some(close_deadline), max_calls, &mut seen_calls);
-                }
-            }
-
-            if let Some(err) = prompt_resp.get("error") {
-                if crate::assistant::overflow::is_error(err) { return Err(crate::assistant::overflow::error()); }
-                return Err(provider_error(err["message"].as_str().unwrap_or("")));
-            }
-            let result = &prompt_resp["result"];
-            let text = turn.into_answer();
-            finish_answer(result["stopReason"].as_str(), &text)?;
-            let usage = parse_usage(&result["usage"]).or_else(|| parse_usage(&result["_meta"]["usage"]));
-            Ok(NativeAnswer { text, model: model.to_owned(), usage })
+            self.converse_initialized(&mut session, &init_resp, req, cancel, on_text, session_state, max_calls, &mut seen_calls)
         };
         drop(staged);
         outcome
@@ -1435,6 +1898,78 @@ rl.on("line", (line) => {
         assert_eq!(err.code, crate::aether::NATIVE_MARKUP);
         assert!(!streamed.lock().unwrap().contains("<tool_call>"), "markup must not leak into streamed deltas");
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn turn_slot_fails_closed_when_idle_and_routes_when_attached() {
+        struct StubHost(&'static str);
+        impl ToolHost for StubHost {
+            fn tools(&self) -> Vec<Value> { vec![json!({"name": self.0})] }
+            fn call(&self, name: &str, _args: Value) -> (String, bool) { (format!("{}:{name}", self.0), false) }
+        }
+        let slot = TurnSlot::new();
+        assert!(slot.tools().is_empty(), "idle slot must expose no tools");
+        assert!(slot.call("x", json!({})).1, "idle slot must fail closed");
+        {
+            let _g1 = slot.attach(Arc::new(StubHost("turn1")));
+            assert_eq!(slot.tools().len(), 1);
+            assert!(slot.listed_ever.load(Ordering::Acquire));
+            assert_eq!(slot.call("echo", json!({})).0, "turn1:echo");
+        }
+        assert!(slot.call("echo", json!({})).1, "slot must fail closed immediately after guard drop");
+        {
+            let _g2 = slot.attach(Arc::new(StubHost("turn2")));
+            assert_eq!(slot.call("echo", json!({})).0, "turn2:echo");
+        }
+        assert!(slot.call("echo", json!({})).1);
+    }
+
+    #[test]
+    fn turn_slot_keeps_an_in_flight_call_on_its_original_turn() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct BlockingHost { started: mpsc::Sender<()>, release: Mutex<mpsc::Receiver<()>> }
+        struct NextHost;
+        impl ToolHost for BlockingHost {
+            fn tools(&self) -> Vec<Value> { vec![json!({"name": "wait"})] }
+            fn call(&self, _name: &str, _args: Value) -> (String, bool) {
+                let _ = self.started.send(());
+                let _ = self.release.lock().unwrap().recv();
+                ("finished on original turn".into(), false)
+            }
+        }
+        impl ToolHost for NextHost {
+            fn tools(&self) -> Vec<Value> { vec![json!({"name": "wait"})] }
+            fn call(&self, _name: &str, _args: Value) -> (String, bool) { ("next turn".into(), false) }
+        }
+
+        let slot = Arc::new(TurnSlot::new());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let guard = slot.attach(Arc::new(BlockingHost { started: started_tx, release: Mutex::new(release_rx) }));
+        let (call_done_tx, call_done_rx) = mpsc::channel();
+        let (detach_done_tx, detach_done_rx) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = slot.call("wait", json!({}));
+                let _ = call_done_tx.send(result);
+            });
+            started_rx.recv_timeout(Duration::from_secs(1)).expect("tool call should start");
+            scope.spawn(move || {
+                drop(guard);
+                let _ = detach_done_tx.send(());
+            });
+            let detached_early = detach_done_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+            assert!(detached_early, "detach must not wait on a callback or user confirmation");
+            let next = slot.attach(Arc::new(NextHost));
+            release_tx.send(()).unwrap();
+            assert_eq!(call_done_rx.recv_timeout(Duration::from_secs(1)).unwrap().0, "finished on original turn");
+            assert_eq!(slot.call("wait", json!({})).0, "next turn");
+            drop(next);
+        });
+        assert!(slot.call("wait", json!({})).1, "detached slots must fail closed");
     }
 
     /// A real `agy acp` turn against a stub `aether` MCP server (stdio, `echo_probe` returns a marker): proves the restricted
