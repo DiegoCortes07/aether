@@ -27,13 +27,13 @@ El radar agrupa los agentes por proyecto. Si una misión o los datos de Git vinc
 
 Para distinguir dos agentes del mismo proyecto, busca el **encargo** junto a su nombre o debajo de él en Riel. AETHER toma el título del objetivo de la misión o de su nombre corto. Si solo conoce el apodo de la sesión, muestra ese apodo; no atribuye una tarea solo porque dos agentes compartan carpeta. El estado indica qué está haciendo ahora.
 
-Los proyectos y sus agentes conservan el orden mientras trabajan. Una actualización de actividad no los lleva al principio de la lista. En Riel y Órbita, al seleccionar un agente verás el nombre de su proyecto bajo el planeta.
+Los proyectos y sus agentes conservan el orden cuando cambia su estado. Si un agente pide permiso, entra en reposo o termina, cambia el indicador de estado en su misma fila. En Riel y Órbita, al seleccionar un agente verás el nombre de su proyecto bajo el planeta.
 
 | Tecla (en navegación) | Acción |
 |---|---|
 | **j/↓**, **k/↑** | Mover la selección |
-| **Enter** | Alterna grupo/proyecto; en Riel abre la terminal alojada del agente. En la interfaz clásica selecciona la fila; usa **o** para abrir terminal. Una sesión observada sin terminal alojada no se adjunta con Enter. |
-| **Tab** o **Espacio** | Plegar o desplegar un grupo |
+| **Enter** | En el encabezado, pliega o despliega el proyecto. Sobre un agente, en Riel abre su terminal alojada. En la interfaz clásica selecciona la fila; usa **o** para abrir terminal. Una sesión observada sin terminal alojada no se adjunta con Enter. |
+| **Tab** o **Espacio** | Plegar o desplegar un proyecto |
 | **f** | Escribir un filtro; **Esc** lo borra |
 | **i** | Enfocar el chat |
 | **m** | Abrir el selector de proveedor |
