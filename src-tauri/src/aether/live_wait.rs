@@ -1,8 +1,10 @@
 //! Ephemeral evidence from the current drawing, not events. A dialog disappearing
 //! cannot grant permission, resolve a hook, prove a turn ended or authorize input.
-use crate::assistant::actions::echo::drawn_end;
+use crate::assistant::actions::{echo::drawn_end, safe_id, Terminals};
 use crate::pty_wait;
+use crate::terminal::protocol::SessionInfo;
 use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Need { Permission, Answer }
@@ -58,6 +60,110 @@ fn answer_dialog(rows: &[String]) -> bool {
         ["chooseanoption", "selectanoption", "typeyouranswer", "enteryouranswer", "eligeunaopción", "escribeturespuesta"]
             .iter().any(|word| s.contains(word))
     })
+}
+
+/// Bind a reading to a particular host process and (for shells) foreground
+/// run. An unlinked host is a valid target for observation, never for typing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Source {
+    pub hosted: String,
+    pub agent: String,
+    pub linked: Option<String>,
+    started: u64,
+    run: Option<(u64, Option<String>)>,
+}
+
+impl Source {
+    fn of(s: &SessionInfo) -> Option<Self> {
+        if !s.alive || !safe_id(&s.id) { return None; }
+        let (agent, linked, run) = if s.program == crate::terminal::console::PROGRAM_SHELL {
+            let r = s.agents.iter().rev().find(|a| a.running())?;
+            (&r.agent, &r.session_id, Some((r.started_ms, r.run_id.clone())))
+        } else {
+            (&s.program, &s.linked_session_id, None)
+        };
+        pty_wait::agent_of(agent)?;
+        Some(Self {
+            hosted: s.id.clone(), agent: agent.clone(), started: s.started_ms, run,
+            linked: linked.clone().filter(|id| !id.is_empty()),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Signal {
+    pub source: Source,
+    pub prompt: Prompt,
+}
+
+impl Signal {
+    pub(crate) fn matches(&self, s: &SessionInfo) -> bool {
+        self.source.hosted == s.id && Source::of(s).as_ref() == Some(&self.source)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(host: &SessionInfo, rows: &[String]) -> Self {
+        let source = Source::of(host).unwrap();
+        Self { prompt: detect(&source.agent, rows).unwrap(), source }
+    }
+}
+
+// One bounded round-robin batch on the discovery worker. No terminal RPC,
+// event-ring clone or dialog parsing on the UI or model turn.
+const PROBES: usize = 8;
+const MAX_AGE: Duration = Duration::from_secs(24);
+
+struct Candidate { source: Source, timed: bool }
+
+fn eligible(terminals: &[SessionInfo], idle: u64) -> Vec<Candidate> {
+    terminals.iter().filter(|s| !s.idle_ms.is_some_and(|ms| ms < idle))
+        .filter(|s| terminals.iter().filter(|t| t.id == s.id).count() == 1)
+        .filter_map(|s| Some(Candidate { source: Source::of(s)?, timed: s.idle_ms.is_some() }))
+        .collect()
+}
+
+struct Sample { signal: Signal, since: Instant, seen: Instant, confirmed: bool }
+
+#[derive(Default)]
+pub(super) struct Reader { samples: Vec<Sample>, next: usize }
+
+impl Reader {
+    pub(super) fn read(&mut self, assistant: &super::Assistant, term: &dyn Terminals, terminals: &[SessionInfo]) -> Vec<Signal> {
+        let idle = pty_wait::idle_ms();
+        let mut candidates = eligible(terminals, idle);
+        let ids = candidates.iter().filter_map(|c| c.source.linked.as_deref()).collect();
+        let latest = assistant.identities(&ids);
+        let now = crate::collector::now_ms();
+        candidates.retain(|c| {
+            let recent = c.source.linked.as_ref().and_then(|id| latest.get(id))
+                .is_some_and(|e| now.saturating_sub(e.last_ts) < idle);
+            !recent && terminals.iter().any(|s| s.id == c.source.hosted && assistant.visible_terminal(s))
+        });
+        self.scan(&candidates, Instant::now(), idle, |id| term.screen(id).ok())
+    }
+
+    fn scan(&mut self, candidates: &[Candidate], now: Instant, idle: u64,
+            mut screen: impl FnMut(&str) -> Option<Vec<String>>) -> Vec<Signal> {
+        self.samples.retain(|s| now.saturating_duration_since(s.seen) <= MAX_AGE
+            && candidates.iter().any(|c| c.source == s.signal.source));
+        let started = Instant::now();
+        for _ in 0..PROBES.min(candidates.len()) {
+            let c = &candidates[self.next % candidates.len()];
+            self.next = (self.next + 1) % candidates.len();
+            let previous = self.samples.iter().position(|s| s.signal.source == c.source).map(|i| self.samples.swap_remove(i));
+            // Never fall back to scrollback. An unavailable screen is not a
+            // current signal, much less a PermissionResolved event.
+            if let Some(prompt) = screen(&c.source.hosted).and_then(|rows| detect(&c.source.agent, &rows)) {
+                let since = previous.filter(|s| s.signal.prompt == prompt).map_or(now, |s| s.since);
+                let confirmed = c.timed || now.saturating_duration_since(since) >= Duration::from_millis(idle);
+                self.samples.push(Sample { signal: Signal { source: c.source.clone(), prompt }, since, seen: now, confirmed });
+            }
+            if started.elapsed() >= Duration::from_millis(250) { break; }
+        }
+        let mut waits: Vec<_> = self.samples.iter().filter(|s| s.confirmed).map(|s| s.signal.clone()).collect();
+        waits.sort_by(|a, b| a.source.hosted.cmp(&b.source.hosted));
+        waits
+    }
 }
 
 #[cfg(test)]

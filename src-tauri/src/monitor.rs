@@ -59,16 +59,20 @@ pub struct Alert {
 }
 
 impl Alert {
-    /// What the alert cannot say by itself, from the harness coverage table: a stalled session of a harness with no live
-    /// permission signal may be waiting on an approval Aether never sees. `None` when nothing needs adding.
+    /// A stalled session without a native hook can be waiting on an approval
+    /// Aether never sees, even when some hosted dialogs can be inferred.
     pub fn detail(&self) -> Option<String> {
         use crate::adapters::capabilities::{for_agent_name, PermissionSignal};
         if self.kind == AlertKind::UnattendedBlock && self.subject == INFERRED_SUBJECT {
             return Some("aprobación pendiente inferido por la terminal (heurística PTY): el agente no la reportó, puede ser un falso positivo".to_owned());
         }
         let caps = for_agent_name(&self.agent, None)?;
-        (self.kind == AlertKind::StalledSession && caps.live_permission_signal == PermissionSignal::None)
-            .then(|| format!("no se puede descartar una aprobación pendiente: {} no tiene señal de permiso en vivo", caps.harness))
+        if self.kind != AlertKind::StalledSession { return None; }
+        match caps.live_permission_signal {
+            PermissionSignal::None => Some(format!("no se puede descartar una aprobación pendiente: {} no tiene señal de permiso en vivo", caps.harness)),
+            PermissionSignal::PtyHeuristic => Some(format!("no se puede descartar una aprobación pendiente: {} solo tiene heurística PTY en terminales alojadas", caps.harness)),
+            _ => None,
+        }
     }
 }
 

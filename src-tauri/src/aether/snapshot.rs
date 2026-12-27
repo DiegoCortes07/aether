@@ -13,6 +13,7 @@ const MAX_LINKS: usize = 512;
 #[derive(Clone, Default)]
 pub(super) struct Data {
     pub terminals: Vec<SessionInfo>,
+    pub waits: Vec<live_wait::Signal>,
     pub programs: Vec<ProgramInfo>,
     pub links: Vec<(String, String)>,
     pub digests: Vec<AgentDigestRow>,
@@ -25,6 +26,10 @@ pub(super) struct Data {
 }
 
 impl Data {
+    pub(super) fn current_waits(&self) -> &[live_wait::Signal] {
+        if self.fresh_host_age().is_some() { &self.waits } else { &[] }
+    }
+
     pub(super) fn fresh_host_age(&self) -> Option<Duration> {
         let age = self.host_observed?.1.elapsed();
         (!self.host_failed && age <= STALE).then_some(age)
@@ -61,6 +66,7 @@ fn bound_host(terminals: &mut Vec<SessionInfo>, programs: &mut Vec<ProgramInfo>)
 
 struct Shared {
     data: Mutex<Data>, control: Mutex<(bool, u64)>, wake: Condvar,
+    screens: std::sync::atomic::AtomicBool,
     /// Newest refresh generation whose pass, started after that request, has published everything.
     #[cfg(test)]
     completed: std::sync::atomic::AtomicU64,
@@ -69,10 +75,11 @@ pub(super) struct Snapshot { shared: Arc<Shared>, thread: Option<JoinHandle<()>>
 
 impl Snapshot {
     pub fn new(assistant: Arc<Assistant>, roots: Arc<Mutex<Option<Vec<PathBuf>>>>) -> Self {
-        let shared = Arc::new(Shared { data: Mutex::new(Data::default()), control: Mutex::new((false, 0)), wake: Condvar::new(),
+        let shared = Arc::new(Shared { data: Mutex::new(Data::default()), control: Mutex::new((false, 0)), wake: Condvar::new(), screens: Default::default(),
             #[cfg(test)] completed: Default::default() });
         let state = shared.clone();
         let thread = std::thread::spawn(move || {
+            let mut reader = live_wait::Reader::default();
             loop {
                 let generation = state.control.lock().unwrap_or_else(|e| e.into_inner()).1;
                 // Host calls and disk traversal never hold either shared lock.
@@ -81,14 +88,29 @@ impl Snapshot {
                     let mut terminals = term.list().map_err(|_| ())?;
                     let mut programs = term.programs().map_err(|_| ())?;
                     bound_host(&mut terminals, &mut programs);
-                    Ok::<_, ()>((terminals, programs))
+                    Ok::<_, ()>((term, terminals, programs))
                 })).unwrap_or(Err(()));
-                {
+                let sample = {
                     let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
                     match host {
-                        Ok((terminals, programs)) => { data.terminals = terminals; data.programs = programs; data.host_observed = Some((crate::collector::now_ms(), Instant::now())); data.host_failed = false; }
-                        Err(()) => data.host_failed = true,
+                        Ok((term, terminals, programs)) => {
+                            data.waits.retain(|w| terminals.iter().any(|s| w.matches(s)));
+                            data.terminals = terminals;
+                            data.programs = programs;
+                            data.host_observed = Some((crate::collector::now_ms(), Instant::now()));
+                            data.host_failed = false;
+                            state.screens.load(std::sync::atomic::Ordering::Relaxed).then(|| (term, data.terminals.clone()))
+                        }
+                        Err(()) => { data.host_failed = true; None }
                     }
+                };
+                // Publish host health first. Screen calls never hold the lock
+                // and a failed probe cannot mark discovery itself unavailable.
+                if let Some((term, terminals)) = sample {
+                    let waits = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        reader.read(&assistant, term.as_ref(), &terminals)
+                    })).unwrap_or_default();
+                    state.data.lock().unwrap_or_else(|e| e.into_inner()).waits = waits;
                 }
                 let links = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let roots = roots.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -128,7 +150,11 @@ impl Snapshot {
     }
     #[cfg(test)]
     pub fn fixed_for_test(data: Data) -> Self {
-        Self { shared: Arc::new(Shared { data: Mutex::new(data), control: Mutex::new((true, 0)), wake: Condvar::new(), completed: Default::default() }), thread: None }
+        Self { shared: Arc::new(Shared { data: Mutex::new(data), control: Mutex::new((true, 0)), wake: Condvar::new(), screens: Default::default(), completed: Default::default() }), thread: None }
+    }
+    pub(super) fn observe_screens(&self) { self.shared.screens.store(true, std::sync::atomic::Ordering::Relaxed); }
+    pub(super) fn waits(&self) -> Vec<live_wait::Signal> {
+        self.shared.data.lock().unwrap_or_else(|e| e.into_inner()).current_waits().to_vec()
     }
     pub fn get(&self) -> Data { self.shared.data.lock().unwrap_or_else(|e| e.into_inner()).clone() }
     #[cfg(test)]

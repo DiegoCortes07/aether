@@ -2385,8 +2385,11 @@ impl Aether {
     /// fixture can still take `Arc::get_mut` and calls it only when it needs those threads.
     pub(crate) fn attach(self: &Arc<Self>) {
         let _ = self.me.set(Arc::downgrade(self));
+        self.snapshot.observe_screens();
         self.look_out();
     }
+
+    pub(crate) fn screen_waits(&self) -> Vec<live_wait::Signal> { self.snapshot.waits() }
 
     /// The engine as an `Arc`, once `attach`ed and while it is alive.
     fn engine(&self) -> Option<Arc<Aether>> {

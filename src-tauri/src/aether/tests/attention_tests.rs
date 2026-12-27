@@ -10,6 +10,48 @@ fn with_events(add: impl FnOnce(&EventStore, &str)) -> Rig {
 }
 
 #[test]
+fn an_unlinked_host_wait_surfaces_once_without_a_draft_or_a_synthetic_event() {
+    let r = with_events(|_, _| {});
+    let now = crate::collector::now_ms();
+    let host = SessionInfo {
+        linked_session_id: None, id: "agent1".into(), program: "agy".into(),
+        title: "not part of the alert".into(), cwd: r.host.cwd.clone(), started_ms: now - 320_000,
+        alive: true, exit_code: None, idle_ms: Some(310_000), agents: vec![],
+    };
+    r.host.extra.lock().unwrap().push(host.clone());
+    *r.host.screen_for.lock().unwrap() = Some(host.id.clone());
+    *r.host.screen.lock().unwrap() = Some(vec!["secret file".into(), "Allow this? (y/n)".into()]);
+    let before = r.aether.assistant.events().len();
+    r.aether.snapshot.observe_screens();
+    assert!(r.aether.freeze_snapshot_for_test(std::time::Duration::from_secs(5)));
+    let wait = r.aether.screen_waits().pop().expect("discovery reads unlinked hosted agents");
+    assert!(wait.matches(&host));
+    let fresh = std::time::Instant::now();
+    let publish = |failed, waits| r.aether.snapshot.set_for_test(snapshot::Data {
+        terminals: vec![host.clone()], waits, host_observed: Some((now, fresh)), host_failed: failed, ..Default::default()
+    });
+    let mut lookout = attention::Lookout::default();
+    publish(true, vec![wait.clone()]);
+    lookout.check(&r.aether, now);
+    assert!(r.says().is_empty());
+    publish(false, vec![wait.clone()]);
+    lookout.check(&r.aether, now);
+    lookout.check(&r.aether, now);
+    assert_eq!(r.says().len(), 1);
+    let line = &r.says()[0];
+    assert!(line.contains("t-agent1") && line.contains("permiso") && line.contains("heurística PTY"), "{line}");
+    assert!(!line.contains("secret") && !line.contains("not part"));
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Suggestions { .. })));
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert_eq!(r.aether.assistant.events().len(), before);
+    publish(false, vec![]);
+    lookout.check(&r.aether, now);
+    publish(false, vec![wait]);
+    lookout.check(&r.aether, now);
+    assert_eq!(r.says().len(), 2);
+}
+
+#[test]
 fn attention_question_surfaces_same_call_with_terminal_suggestion_as_an_editable_draft() {
     let now = crate::collector::now_ms();
     let r = with_events(|store, cwd| {

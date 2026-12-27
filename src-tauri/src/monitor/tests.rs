@@ -257,11 +257,11 @@ fn stalled_alert(agent: Agent, session: &str) -> Alert {
 }
 
 #[test]
-fn a_stalled_alert_of_a_harness_without_permission_signal_cannot_rule_out_a_pending_approval() {
+fn a_screen_heuristic_cannot_rule_out_an_unseen_approval_on_a_stalled_session() {
     for agent in [Agent::Codex, Agent::Opencode, Agent::Agy] {
         let a = stalled_alert(agent, "s");
-        let detail = a.detail().unwrap_or_else(|| panic!("{agent:?} has no live permission signal"));
-        assert_eq!(detail, format!("no se puede descartar una aprobación pendiente: {} no tiene señal de permiso en vivo", a.agent));
+        let detail = a.detail().unwrap_or_else(|| panic!("{agent:?} has no native permission hook"));
+        assert_eq!(detail, format!("no se puede descartar una aprobación pendiente: {} solo tiene heurística PTY en terminales alojadas", a.agent));
     }
 }
 

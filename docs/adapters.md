@@ -9,9 +9,9 @@ Para empezar, abre la vista de agentes del TUI o pregunta a AETHER por `agent_tr
 | harness | permission | turn end | quota | lineage |
 |---|---|---|---|---|
 | claude | hook | sí | oauth | sí |
-| codex | sin señal | sí | app_server | sí |
-| opencode | sin señal | sí | sin datos | sí |
-| agy | sin señal | sí | sin datos | sí |
+| codex | heurística PTY | sí | app_server | sí |
+| opencode | heurística PTY | sí | sin datos | sí |
+| agy | heurística PTY | sí | sin datos | sí |
 | gentle-shell | hook | sí | cuota del proveedor subyacente | sí |
 
 Estas cinco filas se mantienen exactamente en el formato que verifica la prueba de `capabilities.rs`. `pi` es Gentle Shell, no un sexto arnés. La columna `lineage: sí` indica que el adaptador puede transportar relaciones de subagente; **no garantiza** que cada proveedor emita padres, ni que todas las generaciones, anidamientos o mensajes sean visibles.
@@ -48,6 +48,8 @@ El observador conserva una ventana acotada de 5.000 eventos; un cursor viejo pue
 - **Sin señal y sin datos:** estados distintos. El primero describe una señal que el arnés no entrega; el segundo que Aether no cuenta con una lectura de cuota para mostrar.
 
 Codex, OpenCode y AGY no tienen un hook de permiso en esta matriz. En una misión, Aether también lee el diálogo visible en la terminal alojada: puede avisar de un posible permiso o de una pregunta con opciones incluso sin una sesión enlazada ni una herramienta en ejecución. El aviso no copia la pantalla ni responde por ti. Que el diálogo desaparezca no significa que hayas autorizado nada.
+
+La **heurística PTY** solo cubre agentes visibles en el host de terminales de Aether, también al volver a abrir la aplicación. La observación general espera 20 segundos sin actividad de la terminal ni eventos recientes de la sesión enlazada (`AETHER_PTY_WAIT_IDLE_SECS`, entre 5 y 300 segundos). Si el host no indica el tiempo de inactividad, se exige ver el mismo diálogo durante ese intervalo. El vigilante de una misión puede avisar antes, en cuanto detecta un diálogo estable. Los avisos pueden equivocarse: inspecciona la terminal antes de responder. Una pantalla inaccesible, una sesión externa o un diálogo no reconocido no descartan una espera.
 
 ## Cuotas: fuente, alcance y límites
 

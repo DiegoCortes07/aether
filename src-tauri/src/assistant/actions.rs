@@ -227,7 +227,7 @@ pub struct Target {
     pub owner: Option<ExpectedOwner>,
 }
 
-fn safe_id(id: &str) -> bool { !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) }
+pub(crate) fn safe_id(id: &str) -> bool { !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) }
 
 impl super::Assistant {
     pub(crate) fn hide_integrator_folder(&self, path: &str) { self.store.hidden().suppress_integrator(path); }
@@ -236,6 +236,10 @@ impl super::Assistant {
 
     pub(crate) fn internal_terminal(&self, session: &SessionInfo) -> bool {
         self.store.hidden().internal_terminal(session) || self.memory().is_some_and(|m| m.internal_terminal(session))
+    }
+
+    pub(crate) fn visible_terminal(&self, session: &SessionInfo) -> bool {
+        !self.store.hidden().flags_terminal(session) && !self.internal_terminal(session)
     }
 
     pub(crate) fn hide_integrator_session(&self, id: &str) { self.store.hidden().suppress_integrator_session(id); }
