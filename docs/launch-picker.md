@@ -31,11 +31,11 @@ El modelo que pediste, o el recomendado, aparece marcado. Aether valida modelo, 
 
 ## Ultracode en Claude Code
 
-Con Claude Code, la lista de esfuerzos termina en **ultracode**. Elígelo para que Claude planifique por su cuenta workflows con varios subagentes; gasta más cuota que un esfuerzo normal. También puedes pedirlo en el chat: «lanza Claude con Opus en ultracode».
+Con Claude Code, **ultracode** aparece bajo los niveles de esfuerzo, justo antes de «por defecto». Elígelo para que Claude planifique por su cuenta workflows con varios subagentes; gasta más cuota que un esfuerzo normal. Si lo pides en el chat («lanza Claude con Opus en ultracode»), comprueba en la pantalla que está marcado antes de lanzar.
 
 - Aether inicia el agente con `claude --effort ultracode`: la sesión empieza en `xhigh` con el modo activo. Requiere Claude Code 2.1.203 o posterior.
 - Solo aparece en los modelos que admiten `xhigh`. Opus 4.6 y Sonnet 4.6, por ejemplo, no lo ofrecen.
-- Claude informa del nivel, no del modo. Por eso la tarjeta de la misión dice «muy alto (ultracode pedido)». Si desactivaste los workflows en Claude Code, la sesión arranca sin ultracode y Aether no puede saberlo.
+- Claude informa del nivel, no del modo. Por eso la tarjeta de la misión dice «muy alto (ultracode pedido)». Si desactivaste los workflows en Claude Code, la sesión arranca sin ultracode y Aether no puede saberlo. Y si `CLAUDE_CODE_EFFORT_LEVEL` o un límite de esfuerzo imponen otro nivel, Aether avisa de que la sesión no corre en lo aprobado, aunque el modo siga activo.
 - Vale para los agentes que lanzas, no para el `/effort` del chat de Aether.
 
 Dentro de la sesión, `/effort ultracode off` lo apaga (Claude Code 2.1.284 o posterior). Fuente: [configuración de modelos de Claude Code](https://code.claude.com/docs/en/model-config).
