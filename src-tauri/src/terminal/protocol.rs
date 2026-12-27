@@ -76,6 +76,10 @@ impl TermError {
     pub fn unavailable() -> Self { Self::new("unavailable", "No se pudo iniciar el host de terminales") }
     pub fn timeout() -> Self { Self::new("timeout", "El host de terminales no respondió a tiempo") }
     pub fn disconnected() -> Self { Self::new("disconnected", "Se perdió la conexión con el host de terminales") }
+    /// A missing observation is not an exit. Only retry idempotent reads/attachments, never input.
+    pub(crate) fn link_interrupted(&self) -> bool {
+        matches!(self.code.as_str(), "unavailable" | "timeout" | "disconnected")
+    }
     pub fn internal() -> Self { Self::new("internal", "Error inesperado de la terminal") }
 }
 

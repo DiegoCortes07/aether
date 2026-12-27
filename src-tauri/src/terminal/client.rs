@@ -484,6 +484,10 @@ impl Inner {
     }
 
     fn connection(self: &Arc<Self>) -> Result<Arc<Conn>, TermError> {
+        self.connect(self.existing_only)
+    }
+
+    fn connect(self: &Arc<Self>, existing_only: bool) -> Result<Arc<Conn>, TermError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(TermError::disconnected());
         }
@@ -494,15 +498,33 @@ impl Inner {
         if let Some(conn) = self.live_conn() {
             return Ok(conn);
         }
-        let conn = self.connect_or_start()?;
-        *self.conn.lock().unwrap() = Some(conn.clone());
-        // Restore what the user was watching; sessions of a dead host are gone.
+        if self.closed.load(Ordering::SeqCst) { return Err(TermError::disconnected()); }
+        let conn = self.connect_or_start(existing_only)?;
+        // Do not publish a half-restored connection. A timeout restoring the snapshot is not
+        // evidence that the session disappeared: keep its subscription for the next handshake.
         let attached: Vec<String> = self.attached.lock().unwrap().iter().cloned().collect();
         for id in attached {
-            if conn.call("attach", json!({ "id": id }), REQUEST_TIMEOUT).is_err() {
-                self.attached.lock().unwrap().remove(&id);
+            match conn.call("attach", json!({ "id": id }), REQUEST_TIMEOUT) {
+                Ok(_) => {}
+                Err(CallError::Failed(e)) if e.code == "not_found" => {
+                    self.attached.lock().unwrap().remove(&id);
+                }
+                Err(err) => {
+                    conn.mark_dead();
+                    return Err(match err {
+                        CallError::NotSent => TermError::disconnected(),
+                        CallError::Failed(e) => e,
+                    });
+                }
             }
         }
+        let mut slot = self.conn.lock().unwrap();
+        if self.closed.load(Ordering::SeqCst) || conn.dead.load(Ordering::SeqCst) {
+            drop(slot);
+            conn.mark_dead();
+            return Err(TermError::disconnected());
+        }
+        *slot = Some(conn.clone());
         Ok(conn)
     }
 
@@ -553,18 +575,18 @@ impl Inner {
         if self.connection()?.version == PROTOCOL_VERSION { Ok(()) } else { self.ensure_current_host(false).map(|_| ()) }
     }
 
-    fn connect_or_start(self: &Arc<Self>) -> Result<Arc<Conn>, TermError> {
+    fn connect_or_start(self: &Arc<Self>, existing_only: bool) -> Result<Arc<Conn>, TermError> {
         let deadline = Instant::now() + CONNECT_DEADLINE;
         let mut launched: Option<Instant> = None;
         loop {
             if let Some(info) = protocol::read_host_info(&super::host_file(&self.cfg.base_dir)) {
-                match self.open(&info) {
+                match self.open(&info, existing_only) {
                     OpenResult::Connected(conn) => return Ok(conn),
                     OpenResult::Incompatible(err) => return Err(err),
                     OpenResult::Retry => {}
                 }
             }
-            if self.existing_only {
+            if existing_only {
                 return Err(TermError::new("unavailable", "Host de terminales no disponible"));
             }
             if Instant::now() >= deadline || self.closed.load(Ordering::SeqCst) {
@@ -582,7 +604,7 @@ impl Inner {
     /// Never silently reuses a mismatched host and never kills active terminals: an idle one is asked to exit, a busy
     /// one of an older protocol this client understands is joined so its terminals stay in reach (nothing new starts
     /// in it: `ensure_current_host`), and any other is refused.
-    fn open(self: &Arc<Self>, info: &HostInfo) -> OpenResult {
+    fn open(self: &Arc<Self>, info: &HostInfo, existing_only: bool) -> OpenResult {
         let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
         let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else { return OpenResult::Retry };
         let _ = stream.set_nodelay(true);
@@ -603,7 +625,7 @@ impl Inner {
         if info.version != PROTOCOL_VERSION || remote_version != Some(PROTOCOL_VERSION) {
             let reported = remote_version.unwrap_or(info.version);
             let mut active = count_active_terminals(&mut writer, &mut reader);
-            if !self.existing_only && active == Some(0) {
+            if !existing_only && active == Some(0) {
                 if let Some(shut) = handshake_rpc(&mut writer, &mut reader, 2, "shutdown") {
                     if shut.get("ok") == Some(&Value::Bool(true)) {
                         let _ = stream.shutdown(Shutdown::Both);
@@ -658,17 +680,24 @@ impl Inner {
             }
         }
         conn.mark_dead();
-        // Keep watched terminals live across a host restart or a dropped socket.
-        let watching = !self.attached.lock().unwrap().is_empty();
-        if watching && !self.closed.load(Ordering::SeqCst) {
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(300));
-                if let Ok(conn) = self.connection() {
-                    if let Ok(Ok(list)) = conn.call("list", json!({}), REQUEST_TIMEOUT).map(parse::<Vec<SessionInfo>>) {
+        // Only the published reader retries. A connection lost *during* restore has no
+        // reader of its own to supervise retries, or each failed handshake would add one.
+        // Keep the same host and never re-send input, launch a host, or ask one to exit.
+        let watching = || !self.closed.load(Ordering::SeqCst) && !self.attached.lock().unwrap().is_empty();
+        let mut delay = Duration::from_millis(300);
+        while watching() && self.conn.lock().unwrap().as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn)) {
+            std::thread::sleep(delay);
+            if !watching() { break; }
+            match self.connect(true) {
+                Ok(restored) => {
+                    if let Ok(Ok(list)) = restored.call("list", json!({}), REQUEST_TIMEOUT).map(parse::<Vec<SessionInfo>>) {
                         (self.sink)(TermEvent::List(list));
                     }
+                    break;
                 }
-            });
+                Err(e) if e.link_interrupted() => delay = (delay * 2).min(Duration::from_secs(5)),
+                Err(_) => break,
+            }
         }
     }
 }

@@ -245,6 +245,8 @@ fn worker(client: TerminalClient, id: String, size: Option<(u16, u16)>, commands
         // An ended terminal still attaches: its snapshot is what it left on screen.
         client.attach(&id)?;
         let mut check = Instant::now() + ALIVE_EVERY;
+        let mut reconnecting = false;
+        let mut latest = size;
         // A switch can retire this view just after it accepted a paste. Finish the FIFO already
         // admitted, without waiting for new input or letting cursor replies prolong shutdown.
         let mut remaining = QUEUE;
@@ -258,28 +260,54 @@ fn worker(client: TerminalClient, id: String, size: Option<(u16, u16)>, commands
                 commands.recv_timeout(Duration::from_millis(50))
             };
             match command {
-                // A write the host refuses is said, and the attachment goes on: the alive check right after it tells
-                // an ended terminal or a lost host (that one ends the worker) from a refusal the terminal lives through.
+                // Never replay a possibly delivered key or queue a new one across a lost link.
+                Ok(Command::Input(_)) if reconnecting => {
+                    lock(&term).notice = Some(Notice::new(super::RECONNECTING));
+                    dirty.store(true, Ordering::SeqCst);
+                }
                 Ok(Command::Input(bytes)) if alive => {
                     if let Err(error) = client.write_bytes(&id, &bytes) {
+                        reconnecting = error.link_interrupted();
                         lock(&term).notice = Some(Notice::new(format!("{WRITE_FAILED}{}", error.message)));
                         dirty.store(true, Ordering::SeqCst);
                         check = Instant::now();
                     }
                 }
                 // A resize the host refuses changes nothing on screen; the alive check reports a gone terminal.
-                Ok(Command::Resize(cols, rows)) if alive => { let _ = client.resize(&id, cols, rows); }
+                Ok(Command::Resize(cols, rows)) if alive => {
+                    latest = Some((cols, rows));
+                    if !reconnecting && client.resize(&id, cols, rows).is_err_and(|e| e.link_interrupted()) {
+                        reconnecting = true;
+                        lock(&term).notice = Some(Notice::new(super::RECONNECTING));
+                        dirty.store(true, Ordering::SeqCst);
+                    }
+                }
                 // The view refuses input for an ended terminal before it is queued (`Attached::deliver`).
                 Ok(_) => {},
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {},
             }
             if alive && Instant::now() >= check {
-                let list = client.list()?;
-                let current = list.iter().find(|s| s.id == id).ok_or_else(TermError::not_found)?;
+                let Some(current) = super::watched_session(&client, &id)? else {
+                    reconnecting = true;
+                    lock(&term).notice = Some(Notice::new(super::RECONNECTING));
+                    dirty.store(true, Ordering::SeqCst);
+                    check = Instant::now() + ALIVE_EVERY;
+                    continue;
+                };
                 if !current.alive {
                     alive = false;
                     ended(&term, &dirty, current.exit_code);
+                } else if reconnecting {
+                    if let Some((cols, rows)) = latest {
+                        if client.resize(&id, cols, rows).is_err_and(|e| e.link_interrupted()) {
+                            check = Instant::now() + ALIVE_EVERY;
+                            continue;
+                        }
+                    }
+                    lock(&term).notice = Some(Notice::new(super::RECONNECTED));
+                    dirty.store(true, Ordering::SeqCst);
+                    reconnecting = false;
                 }
                 check = Instant::now() + ALIVE_EVERY;
             }
