@@ -34,6 +34,8 @@ Si se atasca, Aether vuelve a mirar la pantalla, revisa qué ventanas hay abiert
 
 Mientras trabaja, lo que escribas es para él: corrígelo sin más («no, el segundo»). Cuando termina, el chat vuelve a ser el de siempre. Durante dos minutos, una orden que solo puede ser para el computador («abre Spotify», «haz clic en…») sigue sin preguntar; cualquier otra, como «abre el navegador», muestra su tarjeta. Después el control se cierra.
 
+Puedes referirte a lo anterior («ahora el siguiente»). Los pedidos anteriores sirven de contexto, no se vuelven a ejecutar como parte del nuevo encargo.
+
 | Quiero | Escribe |
 |---|---|
 | Empezar sin tarjeta | `/computer abre spotify y pon mi lista de favoritos` |

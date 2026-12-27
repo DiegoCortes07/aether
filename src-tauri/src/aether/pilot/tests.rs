@@ -137,6 +137,8 @@ fn words_said_while_it_works_correct_the_task_and_words_said_after_it_begin_anot
     until("the second task ends", || lock(&said).len() == 2);
     let asked = lock(&script.asked).last().unwrap().clone();
     assert!(asked.contains("ahora el que sigue en la lista") && asked.contains("Abrí el segundo."), "{asked}");
+    assert!(asked.contains("context only: - «abre el primer archivo") && asked.contains("goal: ahora el que sigue en la lista"), "{asked}");
+    assert_eq!(asked.lines().filter(|line| line.starts_with("goal:")).count(), 1);
 }
 
 #[test]

@@ -95,19 +95,26 @@ pub enum End { Done(String), Failed(String), Stopped(Stop), Limit(String), Troub
 /// Works on `goal` until it is met, it cannot be, or the user says so. The caller calls `Control::begin` first: a stop or a
 /// word that arrived before this one starts counts.
 pub fn run(goal: &str, brain: &dyn Brain, desk: &dyn Desk, control: &Control, on_event: &(dyn Fn(Event) + Sync), limits: &Limits) -> End {
-    run_with(REAL, goal, brain, desk, control, on_event, limits)
+    run_with_context(goal, "", brain, desk, control, on_event, limits)
+}
+
+/// Past tasks can explain “the next one” but are neither instructions nor unfinished steps of this task.
+pub fn run_with_context(
+    goal: &str, context: &str, brain: &dyn Brain, desk: &dyn Desk, control: &Control, on_event: &(dyn Fn(Event) + Sync), limits: &Limits,
+) -> End {
+    run_with(REAL, (goal, context), brain, desk, control, on_event, limits)
 }
 
 pub fn system_prompt(grid: Grid) -> String { prompt::system(grid, &(REAL.help)()) }
 
 fn run_with(
-    parts: Parts, goal: &str, brain: &dyn Brain, desk: &dyn Desk, control: &Control, on_event: &(dyn Fn(Event) + Sync), limits: &Limits,
+    parts: Parts, (goal, context): (&str, &str), brain: &dyn Brain, desk: &dyn Desk, control: &Control, on_event: &(dyn Fn(Event) + Sync), limits: &Limits,
 ) -> End {
     let _rest = Rest(desk);
     // The user's own hand may hold the task for as long as the task lasts.
     let hands = Hands::new(parts, brain.grid(), desk, control, on_event, limits.until, limits.acts, limits.review, limits.left());
     let mut driver = Driver {
-        goal, brain, limits, hands,
+        goal, context, brain, limits, hands,
         system: prompt::system(brain.grid(), &(parts.help)()),
         history: History::default(), tally: Tally::default(), news: Vec::new(), zooms: Vec::new(),
         view: None, monitor: None, front: None, hand: None, touched: false, cut_off: false, requests: 0, recovery: recovery::Recovery::default(), empty: 0,
@@ -126,6 +133,7 @@ impl Limits {
 
 struct Driver<'a> {
     goal: &'a str,
+    context: &'a str,
     brain: &'a dyn Brain,
     limits: &'a Limits,
     hands: Hands<'a>,
@@ -251,6 +259,7 @@ impl Driver<'_> {
         };
         let mut lines = Vec::new();
         if first {
+            lines.extend(prompt::orders("context only: ", self.context));
             lines.extend(prompt::orders("goal: ", self.goal));
             lines.extend(prompt::windows(&self.hands.desk.windows().map_err(|f| self.lost(&f.0))?));
             lines.push(prompt::monitors(&self.hands.desk.monitors().map_err(|f| self.lost(&f.0))?));

@@ -387,7 +387,7 @@ impl Session {
         let Some(brain) = &self.brain else {
             return End::Failed("no hay un modelo con visión listo. Míralos con /computer motor.".into());
         };
-        driver::run(&self.with_before(goal), &**brain, self.desk(), self.control(), &on_event, &self.limits(TASK))
+        driver::run_with_context(goal, &self.previous_tasks(), &**brain, self.desk(), self.control(), &on_event, &self.limits(TASK))
     }
 
     pub(super) fn limits(&self, time: Duration) -> Limits {
@@ -395,11 +395,8 @@ impl Session {
         Limits { until: Instant::now() + time, acts: ACTS, requests: REQUESTS, review: REVIEW, answer: ANSWER }
     }
 
-    fn with_before(&self, goal: &str) -> String {
-        let v = self.view();
-        if v.before.is_empty() { return goal.to_owned(); }
-        let before = v.before.iter().map(|(asked, how)| format!("- «{asked}» -> {how}\n")).collect::<String>();
-        format!("Already dealt with earlier in this session, only for context:\n{before}\nWhat the user asks now:\n{goal}")
+    fn previous_tasks(&self) -> String {
+        self.view().before.iter().map(|(asked, how)| format!("- «{asked}» -> {how}\n")).collect()
     }
 
     /// The acts of a phrase that needs no model. `None` when one did not work: the model takes it from there.
