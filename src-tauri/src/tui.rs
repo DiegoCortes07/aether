@@ -367,12 +367,9 @@ struct Content {
     /// A board built this content: an empty radar then means that no session is active (tui-remodel S5), not that
     /// nothing was read.
     observed: bool,
-    /// Something of the radar moves with the animations' frames (`motion.rs`): the dot of a working session's row, or,
-    /// with «Riel · Órbita», the moon of a session at work (running a tool included).
-    moving: bool,
-    /// How far round the moon of each session is (`universe::orbit::Travel`), as the board keeps it.
+    /// Stable orbital positions, shared by the drawing and its click targets.
     travel: universe::orbit::Travel,
-    /// The animation frame the radar draws (`Board::set_phase`); `None` draws every glyph still.
+    /// The current chat frame for live progress and ambient scenery, independent of agent positions.
     phase: Option<u64>,
 }
 
@@ -502,8 +499,7 @@ struct Board {
     motion: motion::Clock,
     /// The animation frame on screen, carried into every content the board builds.
     phase: Option<u64>,
-    /// How far round the moon of each session of the rail is (`universe::orbit::Travel`): noted at every rebuild, so a
-    /// moon goes on from where it was whatever its session did in between.
+    /// Keep each visible session in its assigned place across radar updates.
     travel: universe::orbit::Travel,
 }
 
@@ -659,12 +655,7 @@ impl Board {
         self.content.as_ref()
     }
 
-    /// Whether the radar shows something that moves: a working session's turning dot, or its moon in «Riel · Órbita».
-    fn moving(&self) -> bool {
-        self.content.as_ref().is_some_and(|content| content.moving)
-    }
-
-    /// Puts the radar's animation at `phase`, without building anything again. True when that is a new phase.
+    /// Updates the frame shared by the chat and scenery without rebuilding the radar.
     fn set_phase(&mut self, phase: Option<u64>) -> bool {
         if std::mem::replace(&mut self.phase, phase) == phase {
             return false;
@@ -1186,16 +1177,12 @@ impl Board {
         } else { radar.header() };
         let filter = (!needle.is_empty()).then(|| FilterView { query: self.filter.clone(), shown: listed.iter().filter(|r| r.depth == 0).count(), total: stats.sessions });
         let radar_text = self.radar_text(&tree);
-        // The moons of «Riel · Órbita»: who goes round is noted at the clock's frame now (the one on screen may be an
-        // old one after a rest), and a session at work, running a tool included, keeps the frames coming there.
-        let travellers = roster::travellers(&tree);
-        self.travel.note(travellers.iter().map(|(id, going)| (id.as_str(), *going)), self.motion.phase());
-        let moving = roster::moving(&tree) || (interface::rail() && travellers.iter().any(|(_, going)| *going));
+        self.travel.note(roster::orbit_families(&tree).map(|(row, _)| row.id.as_str()));
         let selected_host = self.selected_terminal().filter(|_| self.host_current).map(|terminal| terminal.id.clone());
         let stages = if self.host_current {
             self.stages.project(&self.hosted, &self.mission_briefs, &self.events, &self.session_rows, self.stage_updates.as_ref().map(|q| (q, now)))
         } else { Vec::new() };
-        let content = Content { selected_host, header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, stages, filter, observed: true, moving, travel: self.travel.clone(), phase: self.phase };
+        let content = Content { selected_host, header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, stages, filter, observed: true, travel: self.travel.clone(), phase: self.phase };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.rows = listed;
@@ -2606,7 +2593,7 @@ where
                 let until_idle = tick.saturating_sub(idle_at.elapsed());
                 // Only while something that moves is on screen does the next frame bound the wait; at rest the loop
                 // wakes as it always did.
-                let moving = board.moving() || panel.as_ref().is_some_and(Panel::moving);
+                let moving = panel.as_ref().is_some_and(Panel::moving);
                 let until_frame = if moving { board.motion.until_next() } else { None };
                 let until_update = if panel.as_ref().is_some_and(Panel::busy) {
                     until_frame.map(|wait| wait.min(TURN_POLL))
@@ -4364,7 +4351,7 @@ fn render_agents(frame: &mut Frame, p: &layout::Panels, state: &State, content: 
     let mut top = list.y + u16::try_from(used).unwrap_or(u16::MAX).saturating_add(1);
     if let Some(progress) = panel.and_then(|panel| panel.live_test.progress()) {
         if top < list.y + list.height {
-            frame.render_widget(Paragraph::new(live_row(progress, usize::from(list.width), content.phase.filter(|_| content.moving))), Rect::new(list.x, top, list.width, 1));
+            frame.render_widget(Paragraph::new(live_row(progress, usize::from(list.width), content.phase)), Rect::new(list.x, top, list.width, 1));
             top += 2;
         }
     }
@@ -4492,8 +4479,7 @@ fn orbit_box(area: Rect) -> Rect {
 /// (`orbit_box`), the row of its ornaments under it (`/planet`; blank by default), what the selection says
 /// (`orbit_caption`) and the quotas as thin bars (`Quota::rail_lines`). On a screen without that column (`area` one
 /// row high, over the chat, S14) the quotas are one line of numbers instead. The moons of the orbit (S12) are the
-/// rail's sessions: one goes round, at the animations' frames, only while its agent works, and is still wherever that
-/// left it otherwise (`Content::travel`).
+/// rail's sessions. Each has a fixed click target; only its state marker and colour change as it works.
 fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content, panel: Option<&Panel>) {
     let live = panel.and_then(|p| p.live_test.progress());
     if area.is_empty() {
@@ -4505,10 +4491,10 @@ fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content,
     }
     let moons = roster::moons(&content.tree, content.selected, &content.travel);
     let steps = live.map(|progress| (progress.done, progress.total));
-    let orbit = universe::orbit::lines(universe::ornaments(), &moons, content.phase, steps);
+    let orbit = universe::orbit::lines(universe::ornaments(), &moons, steps);
     let home = orbit_box(area);
     frame.render_widget(Paragraph::new(orbit), home);
-    for (rect, row) in orbit_positions(area, &content.tree, &moons, content.phase) {
+    for (rect, row) in orbit_positions(area, &content.tree, &moons) {
         let (symbol, color) = roster::rail_state(row);
         frame.render_widget(Paragraph::new(symbol).style(Style::new().fg(color).add_modifier(Modifier::BOLD)), rect);
     }
@@ -4599,13 +4585,13 @@ fn selected_project(content: &Content) -> Option<String> {
 fn agents_drawn(area: Rect, p: &layout::Panels, content: &Content) -> Vec<(Rect, String)> {
     if layout::is_rail(p) && designs::drawn(area).is_some() { return designs::agents_at(area, p, content); }
     if p.quota.height <= 1 { return Vec::new(); }
-    orbit_hit_map(p.quota, &content.tree, content.selected, &content.travel, content.phase)
+    orbit_hit_map(p.quota, &content.tree, content.selected, &content.travel)
 }
 
 /// Only mouse input needs owned IDs. Drawing reuses the moons it just painted and the rows they came from.
-pub(super) fn orbit_hit_map(area: Rect, tree: &[tree::TreeLine], selected: Option<usize>, travel: &universe::orbit::Travel, frame: Option<u64>) -> Vec<(Rect, String)> {
+pub(super) fn orbit_hit_map(area: Rect, tree: &[tree::TreeLine], selected: Option<usize>, travel: &universe::orbit::Travel) -> Vec<(Rect, String)> {
     let moons = roster::moons(tree, selected, travel);
-    orbit_positions(area, tree, &moons, frame).map(|(hit, row)| (hit, row.id.clone())).collect()
+    orbit_positions(area, tree, &moons).map(|(hit, row)| (hit, row.id.clone())).collect()
 }
 
 /// The same visible cell for a satellite's state mark and its click target, in `roster::moons` order.
@@ -4613,11 +4599,10 @@ fn orbit_positions<'a>(
     area: Rect,
     tree: &'a [tree::TreeLine],
     moons: &'a [universe::orbit::Moon],
-    frame: Option<u64>,
 ) -> impl Iterator<Item = (Rect, &'a radar::RadarRow)> {
     let home = orbit_box(area);
     roster::orbit_families(tree).zip(moons).filter_map(move |((row, _), moon)| {
-        let (x, y) = moon.leg.position(frame);
+        let (x, y) = moon.leg.position();
         let hit = Rect::new(home.x.saturating_add(u16::try_from(x).ok()?), home.y.saturating_add(u16::try_from(y / 2).ok()?), 1, 1);
         (hit.x < home.right() && hit.y < area.bottom().min(home.y.saturating_add(universe::orbit::ROWS))).then_some((hit, row))
     })
@@ -4640,12 +4625,12 @@ fn orbit_session(state: &'static str) -> tree::TreeLine {
 fn orbit_hit_map_uses_each_observed_root_sessions_satellite_position() {
     let tree = vec![orbit_session("working")];
     let travel = universe::orbit::Travel::default();
-    let (x, y) = travel.leg("session-1").position(None);
+    let (x, y) = travel.leg("session-1").position();
     // In a column as wide as the orbit the box starts at the column's first cell; in a wider one it is centred, and
     // the moon is hit where it is drawn.
     for (width, left) in [(universe::orbit::COLS, 0), (44, 8)] {
         let area = Rect::new(40, 5, width, universe::orbit::ROWS);
-        let hits = orbit_hit_map(area, &tree, Some(0), &travel, None);
+        let hits = orbit_hit_map(area, &tree, Some(0), &travel);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].1, "session-1");
         assert_eq!(hits[0].0, Rect::new(area.x + left + x as u16, area.y + (y / 2) as u16, 1, 1), "{width} columns");
@@ -5379,12 +5364,6 @@ fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::H
             buf.set_line(inner.x - 1, top + row as u16, &Line::styled("▎", Style::new().fg(theme::CYAN)), 1);
         }
         buf.set_line(inner.x + x, top + row as u16, &Line::from(mark.spans), inner.width - x);
-        // A working session's dot turns with the animations' frame (`motion.rs`): one cell, its style kept.
-        if let (true, Some(phase)) = (mark.turning, content.phase) {
-            if let Some(cell) = (x + 2 < inner.width).then(|| buf.cell_mut((inner.x + x + 2, top + row as u16))).flatten() {
-                cell.set_symbol(motion::spinner(phase));
-            }
-        }
     }
     used
 }

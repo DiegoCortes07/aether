@@ -67,16 +67,15 @@ fn globe(column: Rect) -> (Orbit, f64, i32) {
     (Orbit::centered(column.width, radius), planet, radius as i32 + 2)
 }
 
-/// The moons: every agent that works, waits, failed or finished, and the one the cursor is on. Each with how far round
-/// it is. One that works goes round as its rail moon does (`Content::travel`); a finished one rests where its name
-/// puts it.
+/// Each visible agent has the same fixed position as in the rail. Finished sessions, which have no
+/// rail moon, use a stable position derived from their ID.
 fn moons<'a>(agents: &'a [Agent<'a>], content: &Content) -> Vec<(&'a Agent<'a>, f64)> {
     agents.iter().filter(|agent| !agent.rests() || agent.selected).map(|agent| {
         let turn = if agent.row.done {
             let sum = agent.row.id.bytes().fold(7_u32, |sum, byte| sum.wrapping_mul(31).wrapping_add(u32::from(byte)));
             f64::from(sum % 1_000) / 1_000.0
         } else {
-            content.travel.leg(&agent.row.id).turn(content.phase)
+            content.travel.leg(&agent.row.id).turn()
         };
         (agent, planet::angle(turn))
     }).collect()
@@ -110,9 +109,8 @@ fn render_column(frame: &mut Frame, view: &View) {
     // A live run in course lights the stretch of the orbit of its finished steps (S13).
     let run = view.panel.and_then(|panel| panel.live_test.progress()).filter(|run| run.total > 0).map_or(0.0, |run| run.done as f64 / run.total as f64);
     orbit.draw(&mut sheet, theme::mix(tones.bg, tones.faint, 0.75), run, tones.accent);
-    planet::draw(&mut sheet, orbit.cx, orbit.cy, planet, scene::time(content.phase) * 0.06);
+    planet::draw(&mut sheet, orbit.cx, orbit.cy, planet, 0.0);
     for (agent, angle) in moons(&agents, content) {
-        if agent.works() { orbit.trail(&mut sheet, angle, agent.tone(), tones.bg); }
         let (symbol, ink) = match (&agent.telling, agent.selected) {
             (roster::Telling::Alert(..), _) => (if agent.row.state == "error" { "×" } else { "◆" }, agent.said().1),
             (roster::Telling::Done(_), false) => ("●", tones.ok),

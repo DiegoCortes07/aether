@@ -94,7 +94,6 @@ fn render_strip(sheet: &mut Sheet, view: &View) {
     let tones = theme::tones();
     let rows = strip(area);
     let ground = colony::ground(rows);
-    let seconds = scene::time(content.phase);
     let navigating = view.state.focus == Focus::Navigation;
     sheet.lay(&colony::backdrop(area.width, rows));
     let name = theme::mix(tones.text, tones.accent, 0.2);
@@ -104,15 +103,12 @@ fn render_strip(sheet: &mut Sheet, view: &View) {
     let (domes, hidden) = domes(area, &agents);
     let (_, step, tank_step) = spacing(area);
     let words = i32::from(rows);
-    for (n, (cx, agent)) in domes.iter().enumerate() {
-        let (tone, works) = (agent.tone(), agent.works());
+    for (cx, agent) in &domes {
+        let tone = agent.tone();
         let done = matches!(agent.telling, roster::Telling::Done(_));
         colony::dome(sheet, *cx, ground, DOME, tone, !done);
-        // The one that works walks at its door; the one that finished sleeps under its flag; any other stands still.
-        let pace = seconds * 0.7 + n as f64 * 2.0;
-        let walk = if works { (pace.sin() * 1.4).round() as i32 } else { 0 };
-        let hop = i32::from(works && ((seconds * 3.0) as i64 + n as i64) % 2 == 1);
-        scene::mascot(sheet, cx + DOME + walk, ground - MASCOT - hop, &agent.row.agent, agent.row.source.as_deref(), tone, works && pace.cos() < 0.0, done);
+        // Working state is readable in the row, while the mascot remains anchored to its dome.
+        scene::mascot(sheet, cx + DOME, ground - MASCOT, &agent.row.agent, agent.row.source.as_deref(), tone, false, done);
         if done { colony::flag(sheet, *cx, ground, tones.ok); }
         let left = cx - DOME - 1;
         let ink = if agent.selected && navigating { tones.accent } else { tones.text };

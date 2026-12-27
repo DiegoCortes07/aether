@@ -18,9 +18,8 @@ const RINGS: [(f64, f64, f64); 2] = [(1.38, 1.62, 0.95), (1.69, 1.9, 0.6)];
 const LIGHT: [f64; 3] = [-0.560_224, -0.500_2, 0.660_264];
 /// Steps of a radian the surface turns in.
 const TURN: f64 = 14.0;
-/// Target spacing on the braille grid and angular length of a moon's fading trail in radians.
+/// Target spacing on the braille grid.
 const DOT_SPACING: f64 = 2.3;
-const TRAIL_ARC: f64 = 0.44;
 
 /// One pixel: where it is from the centre, its colour and how much of it is covered.
 type Pixel = (i32, i32, Color, f64);
@@ -155,16 +154,6 @@ impl Orbit {
         for dot in 0..self.dots {
             let at = f64::from(dot) / f64::from(self.dots);
             self.dot(sheet, dot, if at < share { lit } else { colour });
-        }
-    }
-
-    /// What a moon at `angle` leaves behind it, in its `colour` and into the `ground`.
-    pub(in crate::tui) fn trail(self, sheet: &mut Sheet, angle: f64, colour: Color, ground: Color) {
-        // Recolour the arc behind the moon instead of drawing a second, out-of-phase dotted line.
-        let head = ((angle / TAU + 0.25) * f64::from(self.dots)).floor() as i32;
-        let span = (TRAIL_ARC * f64::from(self.dots) / TAU).round() as i32;
-        for step in (1..span).rev() {
-            self.dot(sheet, head - step, mix(colour, ground, f64::from(step) / f64::from(span)));
         }
     }
 }

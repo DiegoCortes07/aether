@@ -24,7 +24,7 @@ fn content() -> Content {
         phase: Some(7),
         ..Content::default()
     };
-    content.travel.note([("busy", true), ("ask", false)], Some(0));
+    content.travel.note(["busy", "ask"]);
     content
 }
 
@@ -184,6 +184,13 @@ fn a_click_finds_each_agent_where_the_design_drew_it() {
             assert!(shown.contains(if design == Interface::Orbit { moon } else { name }), "{design:?} {id}: {shown:?}");
         }
         assert_eq!(hits.iter().any(|(_, id)| id == "calm"), design == Interface::Colony, "only a colony has a hut for who rests");
+        let mut later = content;
+        later.phase = Some(400);
+        assert_eq!(agents_at(area, &p, &later), hits, "{design:?}: chat frames cannot move click targets");
+        let after = paint(area, &writing(), &later, 1);
+        for (rect, id) in hits {
+            assert_eq!(cells(&terminal, rect), cells(&after, rect), "{design:?}: {id} must stay put");
+        }
     }
 }
 

@@ -76,28 +76,17 @@ fn cells_with(buf: &Buffer, symbols: &[&str]) -> Vec<(u16, u16, ratatui::style::
 }
 
 #[test]
-fn only_the_rows_of_working_sessions_turn_their_dot() {
+fn working_session_indicators_stay_static_across_chat_frames() {
     let mut board = board_of(fleet(NOW), NOW, Clock::Still);
-    assert!(board.moving(), "a working session is on the radar");
     let mut terminal = Terminal::new(TestBackend::new(200, 40)).unwrap();
-    // Still: the dot of a working session is the plain one of the legend.
     let still = frame(&mut terminal, &board, None);
-    assert!(cells_with(&still, &SPINNER).is_empty());
     let dots = cells_with(&still, &["●"]);
-    let text: String = (0..40).map(|y| (0..200).map(|x| still[(x, y)].symbol()).collect::<String>() + "\n").collect();
-    assert_eq!(dots.len(), 2, "{dots:?}\n{text}");
-    // Moving: the same two cells turn, in the colour of the working state; the tool and the resting rows keep theirs.
+    assert_eq!(dots.len(), 2, "two working sessions have stable indicators");
     assert!(board.set_phase(Some(1)));
     let moving = frame(&mut terminal, &board, None);
-    let turning = cells_with(&moving, &SPINNER);
-    assert_eq!(turning, dots.iter().map(|&(x, y, _)| (x, y, theme::EMERALD)).collect::<Vec<_>>());
-    assert!(turning.iter().all(|&(x, y, _)| moving[(x, y)].symbol() == "◓"));
-    assert_eq!(cells_with(&moving, &["⚙"]), cells_with(&still, &["⚙"]), "the row running a tool does not move");
-    assert_eq!(cells_with(&moving, &["○"]), cells_with(&still, &["○"]), "the resting row does not move");
+    assert_eq!(cells_with(&moving, &["●"]), dots);
+    assert!(cells_with(&moving, &SPINNER).is_empty(), "the live chat spinner remains separate from agent indicators");
     assert!(!board.set_phase(Some(1)), "the same phase is no change");
-    // A radar with no working session has nothing that moves.
-    let idle = board_of(vec![session("i", Kind::TurnEnd, "p-idle", NOW)], NOW, Clock::Still);
-    assert!(!idle.moving());
 }
 
 /// An engine whose turn runs until it is cancelled.
@@ -127,7 +116,7 @@ fn running_panel() -> (Panel, Sender<crate::aether::AetherEvent>) {
 
 #[test]
 fn between_two_phases_only_the_animated_glyphs_are_redrawn() {
-    // Two working sessions on the radar and a running turn in the chat: three glyphs move, nothing else.
+    // Two working sessions on the radar and a running turn in the chat: only the chat star changes.
     let mut board = board_of(fleet(NOW), NOW, Clock::Still);
     let (mut panel, _tx) = running_panel();
     let mut terminal = Terminal::new(TestBackend::new(200, 40)).unwrap();
@@ -139,9 +128,7 @@ fn between_two_phases_only_the_animated_glyphs_are_redrawn() {
     let after = frame(&mut terminal, &board, Some(&panel));
     // What ratatui writes to the console for the second frame: the cells that differ from the first.
     let written = before.diff(&after);
-    assert_eq!(written.len(), 3, "{:?}", written.iter().map(|(x, y, c)| (x, y, c.symbol())).collect::<Vec<_>>());
-    let turned = written.iter().filter(|(x, y, cell)| cell.symbol() == "◓" && before[(*x, *y)].symbol() == "◐");
-    assert_eq!(turned.count(), 2, "only the radar spinners turn");
+    assert_eq!(written.len(), 1, "{:?}", written.iter().map(|(x, y, c)| (x, y, c.symbol())).collect::<Vec<_>>());
     let &(x, y, star) = written.iter().find(|(_, _, cell)| cell.symbol() == "✦").expect("the live star");
     assert_eq!(before[(x, y)].symbol(), "✦");
     assert_eq!(before[(x, y)].fg, crate::tui::chat::ink(theme::LAVENDER));
@@ -152,7 +139,7 @@ fn between_two_phases_only_the_animated_glyphs_are_redrawn() {
 #[test]
 fn the_chat_spinner_turns_with_the_frames_of_the_clock() {
     let (mut panel, tx) = running_panel();
-    // The spinner belongs to the current tool, one phase ahead of the radar.
+    // The spinner belongs to the current tool in the chat.
     tx.send(crate::aether::AetherEvent::ToolStart { tool: "read_file".into(), summary: "notes.md".into() }).unwrap();
     assert!(panel.poll());
     let mut terminal = Terminal::new(TestBackend::new(200, 40)).unwrap();
@@ -202,37 +189,18 @@ fn with_nothing_that_moves_the_loop_waits_for_its_tick_as_before() {
     let (waits, draws) = run(resting, None, Some(at), vec![(Some(500), None), quit.clone()]);
     assert!(waits[0] > FRAME && waits[0] <= TICK, "{waits:?}");
     assert_eq!(draws, 1, "the first frame only");
+    // Working agents alone must not ask for 100 ms frames even on a running clock.
+    let (clock, at) = Clock::fake();
+    let working = board_of(fleet(now), now, clock);
+    let (waits, draws) = run(working, None, Some(at), vec![(Some(500), None), quit.clone()]);
+    assert!(waits[0] > FRAME && waits[0] <= TICK, "{waits:?}");
+    assert_eq!(draws, 1, "agent activity alone does not animate the board");
     // A working session with a still clock (what the other loop tests run with): the tick's wait too.
     let still = board_of(fleet(now), now, Clock::Still);
     let (waits, draws) = run(still, None, None, vec![(None, None), quit]);
     assert!(waits[0] > FRAME && waits[0] <= TICK, "{waits:?}");
     assert_eq!(draws, 1);
     assert!(PANE_TICK < FRAME, "an attached pane already wakes the loop more often than a frame");
-}
-
-#[test]
-fn a_working_session_wakes_the_loop_at_each_frame_and_draws_only_a_new_phase() {
-    let now = crate::collector::now_ms();
-    let (clock, at) = Clock::fake();
-    at.store(30, Ordering::SeqCst);
-    let board = board_of(fleet(now), now, clock);
-    let (waits, draws) = run(
-        board,
-        None,
-        Some(at),
-        vec![
-            // The wait ends with the clock still in frame 0: nothing to draw.
-            (None, None),
-            // The next one ends in frame 1: one frame.
-            (Some(100), None),
-            // The clock jumps two frames meanwhile: one frame, not two.
-            (Some(310), None),
-            (None, Some(scripted_quit())),
-        ],
-    );
-    assert!(waits[0] <= Duration::from_millis(70) && waits[1] <= Duration::from_millis(70), "capped at the start of frame 1: {waits:?}");
-    assert!(waits[2] <= FRAME && waits[3] <= Duration::from_millis(90), "{waits:?}");
-    assert_eq!(draws, 1 + 2, "the first frame, then frames 1 and 3");
 }
 
 #[test]
@@ -257,73 +225,4 @@ fn a_running_turn_wakes_the_loop_for_its_frames() {
     let (waits, draws) = run(board, Some(panel), Some(at), vec![(Some(100), None), (None, Some(scripted_quit()))]);
     assert!(waits[0] <= Duration::from_millis(60), "{waits:?}");
     assert!(draws >= 2, "the frame of phase 1 was drawn: {draws}");
-}
-
-// ---- the moons of «Riel · Órbita» keep their way ----------------------------------------------------------------------
-
-/// «Riel · Órbita» on for this test thread, back to classic when dropped.
-struct Rail;
-impl Rail {
-    fn on() -> Self {
-        crate::tui::interface::set(crate::tui::interface::Interface::Rail);
-        Rail
-    }
-}
-impl Drop for Rail {
-    fn drop(&mut self) {
-        crate::tui::interface::set(crate::tui::interface::Interface::Classic);
-    }
-}
-
-/// The session `s` of project `p` doing `kind` at `ts`.
-fn step_of(kind: Kind, ts: u64) -> AgentEvent {
-    let mut event = AgentEvent::new(Agent::Claude, "s", ts, kind);
-    event.project = Some("p".to_owned());
-    if kind == Kind::ToolStart {
-        event.tool = Some("Bash".into());
-        event.call_id = Some("c".into());
-    }
-    event
-}
-
-/// The orbit of the right column as `board` draws it now.
-fn orbit_of(board: &Board) -> Buffer {
-    let mut terminal = Terminal::new(TestBackend::new(28, 14)).unwrap();
-    terminal.draw(|f| crate::tui::render_right(f, f.area(), &crate::tui::quota::Quota::empty(), board.content().unwrap(), None)).unwrap();
-    terminal.backend().buffer().clone()
-}
-
-/// A session that runs a tool is at work: with the rail its moon goes round, so the loop keeps waking for the frames.
-/// The classic screen draws no orbit and has nothing that moves for it.
-#[test]
-fn with_the_rail_a_session_running_a_tool_keeps_the_frames_coming_for_its_moon() {
-    let events = || vec![step_of(Kind::Prompt, NOW - 2_000), step_of(Kind::ToolStart, NOW - 1_000)];
-    assert!(!board_of(events(), NOW, Clock::Still).moving(), "classic: the row of a tool does not move");
-    let _rail = Rail::on();
-    assert!(board_of(events(), NOW, Clock::Still).moving(), "rail: its moon goes round");
-}
-
-/// The moon of a session never goes back to a starting place: when its agent starts a tool it is where it was, and
-/// when its agent stops it rests where it stopped, and stays there.
-#[test]
-fn the_moon_of_a_session_keeps_its_place_when_it_starts_a_tool_and_rests_where_it_stopped() {
-    let _rail = Rail::on();
-    let mirror = |key: u64, events: Vec<AgentEvent>| Some(Mirror { key: [key, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events) });
-    let (prompt, tool, end) = (step_of(Kind::Prompt, NOW - 3_000), step_of(Kind::ToolStart, NOW - 2_000), step_of(Kind::TurnEnd, NOW - 1_000));
-    let (clock, at) = Clock::fake();
-    let mut board = board_of(vec![prompt.clone()], NOW, clock);
-    // It works for 20 s.
-    at.store(20_000, Ordering::SeqCst);
-    board.set_phase(board.motion.phase());
-    let working = orbit_of(&board);
-    board.sync(mirror(2, vec![prompt.clone(), tool.clone()]), NOW);
-    assert_eq!(orbit_of(&board), working, "it starts a tool: its moon is where it was");
-    // It stops: the moon rests there, not at the place of a session that never worked, and time does not move it.
-    board.sync(mirror(3, vec![prompt, tool, end.clone()]), NOW);
-    let stopped = orbit_of(&board);
-    let (clock, _at) = Clock::fake();
-    assert_ne!(stopped, orbit_of(&board_of(vec![end], NOW, clock)), "it rests where it stopped");
-    at.store(60_000, Ordering::SeqCst);
-    board.set_phase(board.motion.phase());
-    assert_eq!(orbit_of(&board), stopped, "a resting moon is still");
 }

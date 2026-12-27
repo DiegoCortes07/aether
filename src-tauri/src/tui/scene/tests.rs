@@ -157,17 +157,13 @@ fn the_orbit_has_mirrored_arcs_and_even_gaps_at_both_sizes() {
 }
 
 #[test]
-fn the_moon_trail_lights_existing_dots_across_the_top_of_the_orbit() {
+fn live_progress_still_lights_the_orbit_clockwise_from_the_top() {
     let area = Rect::new(0, 0, 28, 16);
     let mut buf = night(area.width, area.height);
     let orbit = planet::Orbit::centered(area.width, 13.0);
     orbit.draw(&mut Sheet::new(&mut buf, area), WHITE, 0.25, BLACK);
-    assert_eq!(buf[(14, 0)].fg, BLACK, "progress starts clockwise");
+    assert_eq!(buf[(14, 0)].fg, BLACK);
     assert_eq!(buf[(13, 0)].fg, WHITE);
-    let before = braille_dots(&buf);
-    orbit.trail(&mut Sheet::new(&mut buf, area), planet::angle(0.01), WHITE, NIGHT);
-    assert_eq!(braille_dots(&buf), before);
-    assert_ne!(buf[(13, 0)].fg, WHITE, "the dot before twelve o'clock fades");
 }
 
 #[test]
