@@ -5664,7 +5664,10 @@ fn a_chosen_message_shows_its_rail_and_its_actions_in_the_loop_and_its_keys_act_
     let (answer, _) = find(&plain, "Va bien.");
     script.extend(click(answer));
     let chosen = run(&script);
-    find(&chosen, "◎ Buscar en internet");
+    let (search, _) = find(&chosen, "◎ Buscar en internet");
+    let mut clicked_search = script.clone();
+    clicked_search.extend(click(search));
+    assert!(shows(&run(&clicked_search), "❯ Buscar en internet: ¿cómo va?"));
     let rail = chosen.backend().buffer().content().iter().filter(|c| c.symbol() == "▎" && c.fg == crate::tui::chat::ink(super::super::LAVENDER)).count();
     assert_eq!(rail, 1, "one row of answer, one cell of rail");
     assert_eq!(reversed(&chosen), 0, "nothing is selected");

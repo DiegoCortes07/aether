@@ -19,6 +19,8 @@ La prueba corre en segundo plano y no bloquea la entrada. No se ejecuta en modo 
 
 Después de elegir una respuesta, la banda de acciones ofrece «Buscar en internet»; Alt+W la activa. Para la respuesta más reciente también ofrece «Reintentar búsqueda» y «Cambiar de proveedor» (Alt+Shift+R y Alt+Shift+P). Si eliges una respuesta anterior, «Buscar en internet» solo prepara `Buscar en internet: <pregunta original>` en el borrador para que lo revises: no lo envía ni adjunta imágenes o contexto de voz. También se pueden enviar los textos exactos de decisión en el chat. Aether vuelve a validar la pregunta más reciente apta antes de actuar; no reenvía texto arbitrario ni cambia de proveedor en silencio.
 
+En columnas estrechas, **◎ Web**, **⟳ Reintentar** y **⇄ Cambiar** abrevian las mismas acciones. Si solo caben los símbolos, **↻** sigue siendo regenerar texto y **⟳** reintenta la búsqueda web.
+
 ## Privacidad
 
 - No pegues una clave en `/web`, `/key` ni en un mensaje. Configura un archivo local protegido por el sistema operativo y pasa solo su ruta absoluta.
