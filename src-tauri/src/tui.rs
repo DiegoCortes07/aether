@@ -4416,17 +4416,23 @@ const TRAIL_END: [(&str, f32); 3] = [("╎", 0.35), ("┊", 0.6), ("·", 0.8)];
 /// colour is one of the theme's or a mix of one with the night, so `/theme` recolours them (`theme::repaint`).
 fn render_constellation(buf: &mut ratatui::buffer::Buffer, p: &layout::Panels, lit: Lit) {
     let night = |colour: ratatui::style::Color, t: f32| theme::mix(colour, universe::NIGHT, t);
+    let side_inks = |(colour, depth, star): (ratatui::style::Color, f32, ratatui::style::Color)| {
+        let ink = |fade: f32| if depth + fade == 0.0 { colour } else { night(colour, depth + (1.0 - depth) * fade) };
+        (star, ink(0.0), [ink(TRAIL_END[0].1), ink(TRAIL_END[1].1), ink(TRAIL_END[2].1)])
+    };
     // A line's colour, `fade` of the way into the night, and its star's.
     let (calm, cyan, lavender) = ((theme::FAINT, 0.0, theme::CALM), (theme::CYAN, 0.55, theme::CYAN), (theme::FOCUS, 0.7, night(theme::FOCUS, 0.25)));
     let (left_side, right_side, rule) = match lit {
-        Lit::Nothing => (calm, calm, calm),
-        Lit::Rail => (cyan, calm, calm),
-        Lit::Chat => (lavender, lavender, lavender),
+        Lit::Nothing => (side_inks(calm), side_inks(calm), side_inks(calm)),
+        Lit::Rail => (side_inks(cyan), side_inks(calm), side_inks(calm)),
+        Lit::Chat => (side_inks(lavender), side_inks(lavender), side_inks(lavender)),
     };
-    let ink = |(colour, depth, _): (ratatui::style::Color, f32, ratatui::style::Color), fade: f32| if depth + fade == 0.0 { colour } else { night(colour, depth + (1.0 - depth) * fade) };
+    let area = buf.area;
+    let stride = usize::from(area.width);
     let mut put = |x: u16, y: u16, symbol: &str, colour: ratatui::style::Color| {
-        if let Some(cell) = buf.cell_mut((x, y)) {
-            cell.set_symbol(symbol).set_fg(colour);
+        if x >= area.x && x < area.right() && y >= area.y && y < area.bottom() {
+            let idx = usize::from(y - area.y) * stride + usize::from(x - area.x);
+            buf.content[idx].set_symbol(symbol).set_fg(colour);
         }
     };
     // The trails are the columns right before and right after `p.aether`, whose own first and last columns are the air
@@ -4436,20 +4442,29 @@ fn render_constellation(buf: &mut ratatui::buffer::Buffer, p: &layout::Panels, l
     let bottom = layout::input_box(p.input).bottom();
     let beside_right = p.quota.height > 1;
     let ends = TRAIL_END.len() as u16;
-    for (x, side) in (!p.radar.is_empty()).then_some((left, left_side)).into_iter().chain(beside_right.then_some((right, right_side))) {
-        put(x, top, "✦", side.2);
+    for (x, (star, body, fades)) in (!p.radar.is_empty()).then_some((left, left_side)).into_iter().chain(beside_right.then_some((right, right_side))) {
+        put(x, top, "✦", star);
         for y in top + 1..=bottom {
-            match TRAIL_END.get(usize::from((y + ends).saturating_sub(bottom + 1))).filter(|_| y + ends > bottom) {
-                Some((symbol, fade)) => put(x, y, symbol, ink(side, *fade)),
-                None => put(x, y, "│", ink(side, 0.0)),
+            let tail = usize::from((y + ends).saturating_sub(bottom + 1));
+            if y + ends > bottom && tail < TRAIL_END.len() {
+                put(x, y, TRAIL_END[tail].0, fades[tail]);
+            } else {
+                put(x, y, "│", body);
             }
         }
     }
     // The rule: between the stars, or from the star to the chat's last column, fading out there.
     let last = right.saturating_sub(if beside_right { 1 } else { 2 });
+    let (_, rule_body, rule_fades) = rule;
     for x in left + 1..=last {
-        let fade = if beside_right { None } else { TRAIL_END.get(usize::from((x + ends).saturating_sub(last + 1))).filter(|_| x + ends > last) };
-        put(x, top, "─", ink(rule, fade.map_or(0.0, |(_, fade)| *fade)));
+        if !beside_right && x + ends > last {
+            let tail = usize::from((x + ends).saturating_sub(last + 1));
+            if tail < TRAIL_END.len() {
+                put(x, top, "─", rule_fades[tail]);
+                continue;
+            }
+        }
+        put(x, top, "─", rule_body);
     }
 }
 
@@ -4758,35 +4773,42 @@ fn wordmark_ink(row: usize, col: usize) -> ratatui::style::Color {
 /// (`WORDMARK_REFLECTION`). It is the row of air over the rail's list, so it is left out when something is written
 /// there (the filter).
 fn wordmark(reflected: bool) -> Vec<Line<'static>> {
-    let width = usize::from(WORDMARK_COLS);
-    let rows = LETTERS[0].1.len();
-    let lit = |row: usize, col: usize| -> bool {
-        let (letter, dx) = (col / 4, col % 4);
-        row < rows && dx < 3 && LETTERS.iter().find(|(c, _)| *c == "AETHER".as_bytes()[letter] as char).is_some_and(|(_, rows)| rows[row].as_bytes()[dx] == b'#')
-    };
-    // The colour of half row `half` at `col`, `None` for the night: the letters' pixel rows, a half row of air, then the
-    // reflection, which reads the letters from their last pixel row up.
-    let pixel = |half: usize, col: usize| {
-        let mirrored = half.checked_sub(rows + 1).filter(|at| *at < WORDMARK_REFLECTION.len());
-        match mirrored {
-            Some(at) => lit(rows - 1 - at, col).then(|| theme::mix(theme::CALM, universe::NIGHT, WORDMARK_REFLECTION[at])),
-            None => lit(half, col).then(|| wordmark_ink(half, col)),
-        }
-    };
-    (0..if reflected { 4 } else { 3 })
-        .map(|line| {
-            Line::from(
-                (0..width)
-                    .map(|col| match (pixel(2 * line, col), pixel(2 * line + 1, col)) {
-                        (Some(top), Some(bottom)) => Span::styled("▀", Style::new().fg(top).bg(bottom)),
-                        (Some(top), None) => Span::styled("▀", Style::new().fg(top)),
-                        (None, Some(bottom)) => Span::styled("▄", Style::new().fg(bottom)),
-                        (None, None) => Span::raw(" "),
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect()
+    static CACHED: std::sync::OnceLock<[Vec<Line<'static>>; 2]> = std::sync::OnceLock::new();
+    let pair = CACHED.get_or_init(|| {
+        let build = |with_reflection: bool| {
+            let width = usize::from(WORDMARK_COLS);
+            let rows = LETTERS[0].1.len();
+            let lit = |row: usize, col: usize| -> bool {
+                let (letter, dx) = (col / 4, col % 4);
+                row < rows && dx < 3 && LETTERS.iter().find(|(c, _)| *c == "AETHER".as_bytes()[letter] as char).is_some_and(|(_, rows)| rows[row].as_bytes()[dx] == b'#')
+            };
+            // The colour of half row `half` at `col`, `None` for the night: the letters' pixel rows, a half row of air, then the
+            // reflection, which reads the letters from their last pixel row up.
+            let pixel = |half: usize, col: usize| {
+                let mirrored = half.checked_sub(rows + 1).filter(|at| *at < WORDMARK_REFLECTION.len());
+                match mirrored {
+                    Some(at) => lit(rows - 1 - at, col).then(|| theme::mix(theme::CALM, universe::NIGHT, WORDMARK_REFLECTION[at])),
+                    None => lit(half, col).then(|| wordmark_ink(half, col)),
+                }
+            };
+            (0..if with_reflection { 4 } else { 3 })
+                .map(|line| {
+                    Line::from(
+                        (0..width)
+                            .map(|col| match (pixel(2 * line, col), pixel(2 * line + 1, col)) {
+                                (Some(top), Some(bottom)) => Span::styled("▀", Style::new().fg(top).bg(bottom)),
+                                (Some(top), None) => Span::styled("▀", Style::new().fg(top)),
+                                (None, Some(bottom)) => Span::styled("▄", Style::new().fg(bottom)),
+                                (None, None) => Span::raw(" "),
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect()
+        };
+        [build(false), build(true)]
+    });
+    pair[usize::from(reflected)].clone()
 }
 
 /// What standing on a session of the rail shows under its rows (bandeja-riel-orbita S9, «al pasar se ve lo esencial»):

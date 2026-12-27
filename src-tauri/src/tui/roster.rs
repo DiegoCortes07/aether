@@ -784,8 +784,21 @@ fn hairline_ink(along: f32) -> Color {
 /// A hairline of the rail, `cells` wide: a rule that fades into the night from its first cell to its last
 /// (`hairline_ink`). Every cell is a mix of two of the theme's colours, so `/theme` recolours it.
 pub(super) fn hairline(cells: usize) -> Vec<Span<'static>> {
-    let last = cells.saturating_sub(1).max(1) as f32;
-    (0..cells).map(|at| Span::styled("─", Style::new().fg(hairline_ink(at as f32 / last)))).collect()
+    thread_local! {
+        static HAIRLINE_CACHE: std::cell::RefCell<std::collections::HashMap<usize, Vec<Span<'static>>>> = std::cell::RefCell::default();
+    }
+    HAIRLINE_CACHE.with_borrow_mut(|cache| {
+        if let Some(spans) = cache.get(&cells) {
+            return spans.clone();
+        }
+        let last = cells.saturating_sub(1).max(1) as f32;
+        let spans: Vec<Span<'static>> = (0..cells).map(|at| Span::styled("─", Style::new().fg(hairline_ink(at as f32 / last)))).collect();
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(cells, spans.clone());
+        spans
+    })
 }
 
 /// The band under the selected row of the rail `along` it (0 at its first cell, 1 at its last): the night with a little
@@ -794,6 +807,40 @@ fn pane_ink(along: f32) -> Color {
     theme::mix(NIGHT, theme::CYAN, PANE_LIGHT * (1.0 - PANE_END * along.clamp(0.0, 1.0)))
 }
 
+/// Precomputed per-column background band colors for `pane` at `width`.
+fn pane_colors(width: usize) -> std::rc::Rc<Vec<Color>> {
+    thread_local! {
+        static PANE_CACHE: std::cell::RefCell<std::collections::HashMap<usize, std::rc::Rc<Vec<Color>>>> = std::cell::RefCell::default();
+    }
+    PANE_CACHE.with_borrow_mut(|cache| {
+        if let Some(colors) = cache.get(&width) {
+            return std::rc::Rc::clone(colors);
+        }
+        let last = width.saturating_sub(1).max(1) as f32;
+        let colors = std::rc::Rc::new((0..width).map(|x| pane_ink(x as f32 / last)).collect());
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(width, std::rc::Rc::clone(&colors));
+        colors
+    })
+}
+
+/// Static 1-byte slices for ASCII so per-cell ASCII panes allocate zero `String`s.
+const ASCII_BYTES: [u8; 128] = {
+    let mut b = [0u8; 128];
+    let mut i = 0;
+    while i < 128 {
+        b[i] = i as u8;
+        i += 1;
+    }
+    b
+};
+const ASCII_TABLE: &str = match std::str::from_utf8(&ASCII_BYTES) {
+    Ok(s) => s,
+    Err(_) => unreachable!(),
+};
+
 /// The selected row of the rail as a pane of glass, not a slab: light comes in at its first cell and dissolves into
 /// the night towards the last of the rail's `width` (`pane_ink`). A cell each, so the band changes under every one;
 /// the text and its colours are the row's own.
@@ -801,20 +848,32 @@ fn pane(spans: Vec<Span<'static>>, selected: bool, width: usize) -> Vec<Span<'st
     if !selected {
         return spans;
     }
-    let mut spans = spans;
-    let used = cells(&spans);
-    if used < width {
-        spans.push(blank(width - used));
-    }
+    let colors = pane_colors(width);
     let last = width.saturating_sub(1).max(1) as f32;
-    let mut out = Vec::new();
+    let band_at = |x: usize| colors.get(x).copied().unwrap_or_else(|| pane_ink(x as f32 / last));
+    let mut out = Vec::with_capacity(width);
     let mut x = 0;
     for span in &spans {
-        for cell in span.styled_graphemes(Style::default()) {
-            let band = pane_ink(x as f32 / last);
-            x += wide(cell.symbol);
-            out.push(Span::styled(cell.symbol.to_owned(), cell.style.bg(band)));
+        let s = span.content.as_ref();
+        if s.is_ascii() {
+            for &b in s.as_bytes() {
+                let sym = &ASCII_TABLE[b as usize..b as usize + 1];
+                let band = band_at(x);
+                x += if b >= 0x20 && b != 0x7f { 1 } else { wide(sym) };
+                out.push(Span::styled(sym, span.style.bg(band)));
+            }
+        } else {
+            for cell in span.styled_graphemes(Style::default()) {
+                let band = band_at(x);
+                x += wide(cell.symbol);
+                out.push(Span::styled(cell.symbol.to_owned(), cell.style.bg(band)));
+            }
         }
+    }
+    while x < width {
+        let band = band_at(x);
+        x += 1;
+        out.push(Span::styled(" ", Style::new().bg(band)));
     }
     out
 }

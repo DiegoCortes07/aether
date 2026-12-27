@@ -162,22 +162,46 @@ impl Travel {
     }
 }
 
+/// Static base grid (orbit track + medium planet without live arc or moons), built once per process.
+fn base_pixels() -> &'static Vec<Vec<Option<Color>>> {
+    static BASE: OnceLock<Vec<Vec<Option<Color>>>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let (cols, rows) = (usize::from(COLS), 2 * usize::from(ROWS));
+        let mut px = vec![vec![None; cols]; rows];
+        for &(x, y) in path() {
+            px[y][x] = Some(TRACK);
+        }
+        let (left, top) = PLANET_AT;
+        for (dy, row) in figure::MEDIUM.iter().enumerate() {
+            for (dx, ch) in row.chars().enumerate() {
+                if let Some(colour) = (!matches!(ch, 'y' | '*')).then(|| figure::colour(ch)).flatten() {
+                    px[top + dy][left + dx] = Some(colour);
+                }
+            }
+        }
+        px
+    })
+}
+
 /// The box's pixels: the orbit in `TRACK`, the planet over it (its sparkles left out), then the static `moons`; `None` is the night. While a
 /// live run goes on, `steps` (finished, all) lights the stretch of the orbit of its finished steps in cyan, from the
 /// top round to the right (bandeja-riel-orbita S13).
 pub(in crate::tui) fn pixels(moons: &[Moon], steps: Option<(usize, usize)>) -> Vec<Vec<Option<Color>>> {
-    let (cols, rows) = (usize::from(COLS), 2 * usize::from(ROWS));
-    let mut px = vec![vec![None; cols]; rows];
+    let mut px = base_pixels().clone();
     let path = path();
-    let done = steps.filter(|(_, total)| *total > 0).map_or(0.0, |(done, total)| done as f32 / total as f32) * path.len() as f32;
-    for (n, &(x, y)) in path.iter().enumerate() {
-        px[y][x] = Some(if (n as f32) < done { ARC } else { TRACK });
-    }
-    let (left, top) = PLANET_AT;
-    for (dy, row) in figure::MEDIUM.iter().enumerate() {
-        for (dx, ch) in row.chars().enumerate() {
-            if let Some(colour) = (!matches!(ch, 'y' | '*')).then(|| figure::colour(ch)).flatten() {
-                px[top + dy][left + dx] = Some(colour);
+    if let Some((done, total)) = steps.filter(|(_, total)| *total > 0) {
+        let arc_end = (done as f32 / total as f32) * path.len() as f32;
+        for (n, &(x, y)) in path.iter().enumerate() {
+            if (n as f32) < arc_end {
+                px[y][x] = Some(ARC);
+            }
+        }
+        let (left, top) = PLANET_AT;
+        for (dy, row) in figure::MEDIUM.iter().enumerate() {
+            for (dx, ch) in row.chars().enumerate() {
+                if let Some(colour) = (!matches!(ch, 'y' | '*')).then(|| figure::colour(ch)).flatten() {
+                    px[top + dy][left + dx] = Some(colour);
+                }
             }
         }
     }
@@ -247,9 +271,21 @@ pub(in crate::tui) fn half_blocks(px: &[Vec<Option<Color>>]) -> Vec<Line<'static
 }
 
 /// The orbit's rows (`ROWS`) with static `moons` and the live run's `steps`, then the row of words of
-/// `ornaments` (blank when both are off).
+/// `ornaments` (blank when both are off). Cached per thread when inputs are unchanged.
 pub(in crate::tui) fn lines(ornaments: Ornaments, moons: &[Moon], steps: Option<(usize, usize)>) -> Vec<Line<'static>> {
-    let mut out = half_blocks(&pixels(moons, steps));
-    out.push(figure::words(COLS, ornaments));
-    out
+    type CacheEntry = (Ornaments, Vec<Moon>, Option<(usize, usize)>, Vec<Line<'static>>);
+    thread_local! {
+        static ORBIT_CACHE: std::cell::RefCell<Option<CacheEntry>> = const { std::cell::RefCell::new(None) };
+    }
+    ORBIT_CACHE.with_borrow_mut(|slot| {
+        if let Some((c_orn, c_moons, c_steps, lines)) = slot.as_ref() {
+            if *c_orn == ornaments && *c_steps == steps && c_moons.as_slice() == moons {
+                return lines.clone();
+            }
+        }
+        let mut out = half_blocks(&pixels(moons, steps));
+        out.push(figure::words(COLS, ornaments));
+        *slot = Some((ornaments, moons.to_vec(), steps, out.clone()));
+        out
+    })
 }
