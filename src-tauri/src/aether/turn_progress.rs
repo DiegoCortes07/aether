@@ -1,5 +1,6 @@
 //! The provider, bridge and watchdog share the same inactivity window. Do not
 //! renew it on a poll, a retry timer, stderr noise or an untrusted keep-alive.
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use super::TurnStopReason;
@@ -130,12 +131,20 @@ impl MessageCalls {
     }
 }
 
+#[derive(Debug)]
+struct ClockState {
+    origin: Instant,
+    limit: Duration,
+    limit_ns: u64,
+    /// Elapsed nanoseconds since `origin` of the latest renewal (monotonic, never decreases).
+    last_ns: AtomicU64,
+    /// `0` before the model's first sign; otherwise `elapsed_ns + 1` since `origin`.
+    heard_ns_plus_one: AtomicU64,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct IdleClock {
-    limit: Duration,
-    last: Arc<Mutex<Instant>>,
-    /// When the model last gave a sign of its own: a piece of its text or of its reasoning, or a call. Never which.
-    heard: Arc<Mutex<Option<Instant>>>,
+    state: Arc<ClockState>,
     /// Travels with the clock: the provider that renews it is the one that knows where a message starts and ends.
     pub(crate) message: Arc<MessageCalls>,
 }
@@ -149,7 +158,17 @@ thread_local! {
 
 impl From<Duration> for IdleClock {
     fn from(limit: Duration) -> Self {
-        Self { limit, last: Arc::new(Mutex::new(Instant::now())), heard: Arc::default(), message: Arc::default() }
+        let limit_ns = limit.as_nanos().min((u64::MAX - 1) as u128) as u64;
+        Self {
+            state: Arc::new(ClockState {
+                origin: Instant::now(),
+                limit,
+                limit_ns,
+                last_ns: AtomicU64::new(0),
+                heard_ns_plus_one: AtomicU64::new(0),
+            }),
+            message: Arc::default(),
+        }
     }
 }
 
@@ -167,29 +186,59 @@ impl IdleClock {
         ENVELOPE.with(|slot| slot.borrow().clone())
     }
 
-    pub(crate) fn limit(&self) -> Duration { self.limit }
+    pub(crate) fn limit(&self) -> Duration { self.state.limit }
+
+    fn now_ns(&self) -> u64 {
+        Instant::now()
+            .saturating_duration_since(self.state.origin)
+            .as_nanos()
+            .min((u64::MAX - 1) as u128) as u64
+    }
+
+    fn renew_at(&self, now: u64) {
+        let mut cur = self.state.last_ns.load(Ordering::Acquire);
+        loop {
+            // A late event cannot revive an already expired turn.
+            if now.saturating_sub(cur) >= self.state.limit_ns { return; }
+            if now <= cur { return; }
+            match self.state.last_ns.compare_exchange_weak(cur, now, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
 
     /// The model gave a sign of working on the turn.
     pub(crate) fn pulse(&self) {
-        self.renew();
-        *self.heard.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        let now = self.now_ns();
+        self.renew_at(now);
+        self.state.heard_ns_plus_one.fetch_max(now.saturating_add(1), Ordering::AcqRel);
     }
 
     /// The last sign the model gave; `None` before the first one.
-    pub(crate) fn heard(&self) -> Option<Instant> { *self.heard.lock().unwrap_or_else(|e| e.into_inner()) }
+    pub(crate) fn heard(&self) -> Option<Instant> {
+        let raw = self.state.heard_ns_plus_one.load(Ordering::Acquire);
+        (raw != 0).then(|| self.state.origin + Duration::from_nanos(raw - 1))
+    }
 
     /// The turn goes on, by a step of AETHER or of the program that carries it: it says nothing of the model.
     pub(crate) fn renew(&self) {
-        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        // A late event cannot revive an already expired turn.
-        if last.elapsed() < self.limit { *last = Instant::now(); }
+        self.renew_at(self.now_ns());
     }
 
     pub(crate) fn remaining(&self) -> Duration {
-        self.limit.saturating_sub(self.last.lock().unwrap_or_else(|e| e.into_inner()).elapsed())
+        let last_ns = self.state.last_ns.load(Ordering::Acquire);
+        let elapsed_since_origin = Instant::now().saturating_duration_since(self.state.origin);
+        let elapsed_since_last = elapsed_since_origin.saturating_sub(Duration::from_nanos(last_ns));
+        self.state.limit.saturating_sub(elapsed_since_last)
     }
 
     pub(crate) fn expired(&self) -> bool { self.remaining().is_zero() }
+
+    #[cfg(test)]
+    fn last(&self) -> Instant {
+        self.state.origin + Duration::from_nanos(self.state.last_ns.load(Ordering::Acquire))
+    }
 
     pub(super) fn begin_tool(&self) -> ToolActivity<'_> {
         self.renew();
@@ -329,16 +378,61 @@ mod clock_tests {
     #[test]
     fn a_step_of_aether_renews_the_clock_and_only_the_model_gives_signs() {
         let idle = IdleClock::from(Duration::from_secs(90));
-        let left = |idle: &IdleClock| *idle.last.lock().unwrap();
-        let began = left(&idle);
+        let began = idle.last();
         std::thread::sleep(Duration::from_millis(20));
         idle.renew();
-        assert!(left(&idle) > began && idle.heard().is_none());
+        assert!(idle.last() > began && idle.heard().is_none());
         drop(idle.begin_tool());
         assert!(idle.heard().is_none(), "what AETHER answered a call is no sign either");
         let before = Instant::now();
         idle.clone().pulse();
-        assert!(left(&idle) >= before && idle.heard().is_some_and(|at| at >= before), "one clock, whoever holds it");
+        assert!(idle.last() >= before && idle.heard().is_some_and(|at| at >= before), "one clock, whoever holds it");
+    }
+
+    #[test]
+    fn idle_clock_cannot_be_revived_after_expiry_and_zero_limit_starts_expired() {
+        let zero = IdleClock::from(Duration::ZERO);
+        assert!(zero.expired());
+        assert_eq!(zero.remaining(), Duration::ZERO);
+        zero.renew();
+        assert!(zero.expired());
+
+        let short = IdleClock::from(Duration::from_millis(30));
+        assert!(!short.expired());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(short.expired());
+        let expired_last = short.last();
+        short.renew();
+        short.pulse();
+        assert!(short.expired(), "a late renew or pulse must never revive an expired clock");
+        assert_eq!(short.last(), expired_last);
+    }
+
+    #[test]
+    fn idle_clock_stays_monotonic_under_concurrent_renew_and_pulse() {
+        let idle = IdleClock::from(Duration::from_secs(30));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let clock = idle.clone();
+                scope.spawn(move || {
+                    let mut prev_last = clock.last();
+                    let mut prev_heard = clock.heard();
+                    for i in 0..200 {
+                        if i % 2 == 0 { clock.pulse(); } else { clock.renew(); }
+                        let cur_last = clock.last();
+                        let cur_heard = clock.heard();
+                        assert!(cur_last >= prev_last, "last timestamp regressed");
+                        if let (Some(a), Some(b)) = (prev_heard, cur_heard) {
+                            assert!(b >= a, "heard timestamp regressed");
+                        }
+                        prev_last = cur_last;
+                        prev_heard = cur_heard;
+                    }
+                });
+            }
+        });
+        assert!(!idle.expired());
+        assert!(idle.heard().is_some());
     }
 }
 
