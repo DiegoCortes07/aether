@@ -4251,6 +4251,23 @@ fn a_joint_launch_has_one_question_and_one_answer_for_both_tasks() {
 }
 
 #[test]
+fn batch_processes_never_offer_to_enable_edits_in_place_of_the_requested_actions() {
+    let r = rig();
+    r.aether.bind_last_conversation("process-batch");
+    let call = crate::aether::protocol::Call {
+        tool: "batch_actions".into(),
+        args: serde_json::json!({"actions":[
+            {"tool":"project_process","args":{"folder":r.repo(),"command":"npm run dev"}},
+            {"tool":"project_process","args":{"folder":r.repo(),"command":"npm run start"}}
+        ]}),
+    };
+    let result = r.aether.dispatch_call(&call, "inicia ambos procesos", None, None, 8_000, None);
+    assert!(matches!(result, crate::aether::ToolOutcome::Result(text) if text.starts_with("refused:")));
+    assert!(r.aether.question_expires().is_none());
+    assert_eq!(confirmation_count(&r), 0);
+}
+
+#[test]
 fn invalid_second_action_withdraws_the_first_and_never_grants_typed_only_authority() {
     let r = rig();
     let launch = serde_json::json!({"tool":"start_agent","args":{"program":"claude","folder":r.repo(),"task":"revisa el README"}});

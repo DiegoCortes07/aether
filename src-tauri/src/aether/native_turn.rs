@@ -989,11 +989,15 @@ impl Aether {
             self.record_unanswered(input, started.elapsed());
             if input.delegation_only.is_some() { return NativeOutcome::Done(Ok(asked.question)); }
             if asked.deferred {
-                let count = asked.later.iter().take_while(|c| c.tool == asked.call.tool).count();
-                if count > 0 {
+                if !asked.later.is_empty() {
                     let mut group = vec![asked.call.clone()];
-                    group.extend(asked.later.drain(..count));
-                    if let Some(batch) = super::batch::siblings(&group) { asked.call = batch; }
+                    group.append(&mut asked.later);
+                    let Some(batch) = super::batch::siblings(&group) else {
+                        // Never fall back to an immediate first action and lose the rest.
+                        let names = group.iter().map(|c| super::clean(&c.tool, 40)).collect::<Vec<_>>().join(", ");
+                        return NativeOutcome::Done(Ok(finish(&format!("Estas acciones necesitan decisiones separadas. No ejecuté: {names}."))));
+                    };
+                    asked.call = batch;
                 }
                 let _transport = crate::persistence::transport_scope("mcp");
                 let outcome = self.dispatch_call_with_origin(&asked.call, input.user, input.profile, None, host.budget, None, original);

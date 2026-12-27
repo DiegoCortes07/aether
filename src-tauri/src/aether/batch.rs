@@ -35,6 +35,33 @@ struct Item {
     job: Job,
 }
 
+// A tool may ask for a prerequisite instead of preparing the requested effect
+// (notably EditsOn for project_process). Never substitute that permission.
+impl Job {
+    fn answers(&self, tool: &str) -> bool {
+        match self {
+            Self::Visibility { hide, .. } => tool == if *hide { "hide_agent" } else { "unhide_agent" },
+            Self::Pending(Pending::Action { proposal, .. }) => matches!((tool, proposal.action.as_str()),
+                ("message_agent", "term_write") | ("stop_agent", "term_kill") | ("start_agent", "term_spawn")),
+            Self::Pending(Pending::Op { op, .. }) => matches!((tool, op),
+                ("dispatch_mission", Op::Dispatch(_) | Op::Delegate(_))
+                | ("discard_mission", Op::DiscardMission(_))
+                | ("ask_mission_agent", Op::MissionQuestion(_))
+                | ("stop_agent" | "message_agent", Op::GlobalAgents(_))
+                | ("delete_agent", Op::DeleteAgent(_))
+                | ("project_process", Op::Process(_))
+                | ("dispatch_pipeline" | "pipeline_resume" | "pipeline_cancel", Op::Pipeline(_))
+                | ("create_project", Op::CreateProject { .. })
+                | ("create_github_repo", Op::CreateRepo { .. })
+                | ("push_initial", Op::PushInitial { .. })
+                | ("worktrees_integrate_apply", Op::IntegrateWorktrees(_))
+                | ("resolve_worktree_conflicts", Op::ResolveConflicts(_))
+                | ("publish_branches", Op::Publish(_))),
+            _ => false,
+        }
+    }
+}
+
 impl Batch {
     pub(super) fn pending(&self) -> impl Iterator<Item = &Pending> {
         self.items.iter().filter_map(|item| match &item.job {
@@ -111,7 +138,7 @@ pub(super) fn joint(user: &str) -> bool {
 
 pub(super) fn siblings(group: &[Call]) -> Option<Call> {
     let name = group.first()?.tool.as_str();
-    if group.len() < 2 || !automatic(name) || group.iter().any(|c| c.tool != name) { return None; }
+    if group.len() < 2 || !automatic(name) || group.iter().any(|c| !automatic(&c.tool)) { return None; }
     let actions: Vec<_> = group.iter().map(|c| serde_json::json!({"tool": c.tool, "args": c.args})).collect();
     Some(Call { tool: TOOL.into(), args: serde_json::json!({"actions": actions}) })
 }
@@ -146,13 +173,15 @@ impl Aether {
         for (i, call) in calls.iter().enumerate() {
             if self.stop.load(Ordering::SeqCst) || self.plan_mode() { return self.refuse(TOOL, "lote cancelado"); }
             let result = plan(call);
-            let prepared = COLLECT.with_borrow(|rows| rows.as_ref().is_some_and(|v| v.len() == i + 1));
+            let prepared = COLLECT.with_borrow(|rows| rows.as_ref()
+                .is_some_and(|v| v.len() == i + 1 && v[i].job.answers(&call.tool)));
             if !prepared || !matches!(result, ToolOutcome::Ask(_)) {
                 let why = match result {
                     ToolOutcome::Result(text) => text,
                     ToolOutcome::Ask(_) => "esta acción necesita una decisión independiente".into(),
                 };
-                return self.refuse(TOOL, &format!("Acción {}: {why}. No inicié el lote.", i + 1));
+                let skipped = calls.iter().map(|c| c.tool.as_str()).collect::<Vec<_>>().join(", ");
+                return self.refuse(TOOL, &format!("Acción {}: {why}. Lote sin ejecutar: {skipped}.", i + 1));
             }
         }
         let mut danger = Vec::new();

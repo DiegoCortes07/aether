@@ -1352,8 +1352,8 @@ Tools:
 {\"tool\":\"unhide_agent\",\"args\":{\"session\":\"id de sesión oculto, según hidden_agents\"}}
 {\"tool\":\"hidden_agents\",\"args\":{}}   (solo lectura: agentes ocultos o borrados y cuándo)
 {\"tool\":\"delete_agent\",\"args\":{\"session\":\"session id | t-... | mission id or slug\"}}   (olvida lo guardado por Radar y detiene su terminal si es interno; no borra archivos de otras herramientas; Radar pide confirmación)
-{\"tool\":\"batch_actions\",\"args\":{\"actions\":[{\"tool\":\"hide_agent\",\"args\":{\"session\":\"id1\"}},{\"tool\":\"hide_agent\",\"args\":{\"session\":\"id2\"}}]}} (one typed decision on 2–16 independent actions, each with its normal arguments)
-- batch_actions: When the user requests a group, resolve every target first and propose the whole set ONCE, not one call per item. Use for stop_agent, message_agent, hide_agent, unhide_agent, delete_agent, start_agent, dispatch_mission, ask_mission_agent, project_process, create_project, create_github_repo, push_initial, dispatch_pipeline, pipeline_resume, pipeline_cancel, worktrees_integrate_apply, resolve_worktree_conflicts or publish_branches. Prefer a single targets list for identical messages/stops and integrate_agent_projects for main. Never group dependent steps or separate decisions, nest batches or retry a cancelled item. Only the user can approve.
+{\"tool\":\"batch_actions\",\"args\":{\"actions\":[{\"tool\":\"hide_agent\",\"args\":{\"session\":\"id1\"}},{\"tool\":\"hide_agent\",\"args\":{\"session\":\"id2\"}}]}}
+- batch_actions: ONE proposal for 2–16 independent actions requested together (launch, stop, hide, delete, etc.). Resolve targets first. No nesting, dependent steps or separate decisions.
 {\"tool\":\"terminal_agents\",\"args\":{\"target\":\"optional: t-..., terminal id, mission id or slug\",\"lines\":40}}   (read-only: every agent of the terminal host with program, folder, alive or exit code, linked session and mission; with target also the last lines of its output, masked and untrusted)
 {\"tool\":\"live_test_status\",\"args\":{}} (schema)
 {\"tool\":\"project_card\",\"args\":{\"path\":\"absolute path of a project under a working root or seen in sessions\"}}
@@ -1375,12 +1375,12 @@ Tools:
 {\"tool\":\"publish_branches\",\"args\":{\"folder\":\"absolute path of the repository\",\"branches\":[\"local branch\"],\"pr\":true,\"base\":\"optional, default branch\",\"title\":\"optional, one branch only\",\"body\":\"optional\"}}   (pushes the listed local branches to origin, never forced, and opens one PR per branch into base; Radar asks the user once and its answer reports every push and PR URL; it never commits uncommitted files)
 {\"tool\":\"worktrees_status\",\"args\":{\"folder\":\"absolute repo path\",\"base\":\"optional base branch\"}} (read-only: every worktree and local branch vs base: merged, ahead, diverged, uncommitted count, notes)
 {\"tool\":\"worktrees_integrate_plan\",\"args\":{\"folder\":\"absolute repo path\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"only\":[\"optional branch list\"],\"all_branches\":false,\"keep\":false,\"discard_ignored\":false,\"rebuild\":false}} (read-only dry-run: safe integration, cleanup and optional build steps; no Git writes)
-{\"tool\":\"worktrees_integrate_apply\",\"args\":{\"folder\":\"absolute repo path\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"only\":[\"optional branch list\"],\"all_branches\":false,\"keep\":false,\"discard_ignored\":false,\"rebuild\":false}} (Radar ALWAYS asks the user first. Integrates ready branches into base, safely cleans merged worktrees/branches, runs project build steps if rebuild:true. Never pushes or discards uncommitted work)
-{\"tool\":\"resolve_worktree_conflicts\",\"args\":{\"folder\":\"absolute repo path\",\"branch\":\"local branch with real merge conflicts against base\",\"base\":\"optional base branch\",\"program\":\"optional agent program\",\"model\":\"optional\",\"effort\":\"optional\",\"profile\":\"optional, Gentle Shell only\"}} (real conflicts only. Radar ALWAYS asks first. Merge in a new isolated worktree and branch from the source; leave markers only there; launch an isolated agent with a handoff to resolve and verify. Original and base untouched)
+{\"tool\":\"worktrees_integrate_apply\",\"args\":{\"folder\":\"absolute repo path\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"only\":[\"optional branch list\"],\"all_branches\":false,\"keep\":false,\"discard_ignored\":false,\"rebuild\":false}} (always asks; integrates, cleans safely, builds if rebuild:true. Never pushes or discards uncommitted work)
+{\"tool\":\"resolve_worktree_conflicts\",\"args\":{\"folder\":\"absolute repo path\",\"branch\":\"conflicting branch\",\"base\":\"optional\",\"program\":\"optional\",\"model\":\"optional\",\"effort\":\"optional\",\"profile\":\"Gentle Shell only\"}} (confirm isolated merge and agent handoff to resolve and verify real conflicts; source and base untouched)
 {\"tool\":\"integrate_agent_projects\",\"args\":{\"folders\":[\"absolute repo paths in order\"]}} (or projects with exact branches per folder for selected worktrees; for all projects pass only all_projects:true)
 {\"tool\":\"agent_integration_status\",\"args\":{}} (progress or outcome)
 - Merge all agent work into main: ONE integrate_agent_projects. Use current/named folders in order; ask if unclear. all_projects only if explicit. One typed yes covers isolated conflict subagent, full checks and local background merges. Keep branches/worktrees. Results: agent_integration_status.
-- For selected worktrees across projects into each main (e.g. «integra todos esos worktrees de cada proyecto en su base main»), use worktrees_status to resolve the referenced list, then ONE integrate_agent_projects with projects:[{folder,branches:[exact names]},…] INSTEAD of folders. Never call apply once per repository. If ambiguous, ask; never widen «esos» to every project. Report the verified result for each project.
+- Selected worktrees into each main: worktrees_status, then one confirmed batch via integrate_agent_projects with projects:[{folder,branches:[names]},…] instead of folders. Report each project.
 - Other manual branches/base: worktrees_status or worktrees_integrate_plan before worktrees_integrate_apply. If combinedVerification, check the combined result once before advancing. Never push and never discard uncommitted user work.
 - Manual base conflicts: offer resolve_worktree_conflicts. Source conflicts may need the whole batch. A recommendation is not a selected resolver: name the agent on confirmation, otherwise say selection is pending.
 {\"tool\":\"schedule_worktree_integration\",\"args\":{\"branches\":[\"branch, or mission id or slug; omit it for every pending one\"],\"wait_for\":[\"optional: other work to wait for, not integrated\"],\"repo\":\"optional absolute path of the repository\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"rebuild\":false,\"mode\":\"optional: confirm_when_ready (default)|preauthorized\"}}   (waits until nobody works on those branches, then integrates them in one batch and, with rebuild:true, runs the build steps; confirm_when_ready asks then without a deadline; preauthorized asks once, now. Never pushes)
@@ -2530,7 +2530,7 @@ impl Aether {
 
     fn speak_turn(&self, text: &str, is_final: bool, save_transcript: bool) {
         // Save and multi-project approvals must display every approved item, not a speech excerpt.
-        let save_confirmation = matches!(&*self.pending.lock().unwrap(), Some(Pending::Op { op: Op::MemorySave { .. } | Op::AgentIntegration(_), .. }));
+        let save_confirmation = matches!(&*self.pending.lock().unwrap(), Some(Pending::Batch(_) | Pending::Op { op: Op::MemorySave { .. } | Op::AgentIntegration(_), .. }));
         let text: String = text.trim().chars().take(if save_confirmation { 45_000 } else { 2_000 }).collect();
         self.publish_turn_say(text, is_final, save_transcript);
     }
@@ -2671,14 +2671,17 @@ impl Aether {
         m.set_settings(&s, crate::collector::now_ms())?;
         if !on {
             let mut slot = self.pending.lock().unwrap();
-            let cleared = if matches!(&*slot, Some(Pending::Op { op: Op::Edit(_) | Op::Run(_) | Op::Process(_), .. })) {
-                *slot = None;
-                true
-            } else {
-                false
+            let needs_edits = |p: &Pending| matches!(p, Pending::Op { op: Op::Edit(_) | Op::Run(_) | Op::Process(_), .. });
+            let clear = match slot.as_ref() {
+                Some(Pending::Batch(b)) => b.pending().any(needs_edits),
+                other => other.is_some_and(needs_edits),
             };
+            let cleared = if clear { slot.take() } else { None };
             drop(slot);
-            if cleared { self.close_backlog(); }
+            if let Some(pending) = cleared {
+                self.discard_prepared(&pending);
+                self.close_backlog();
+            }
         }
         Ok(s)
     }
@@ -3436,7 +3439,13 @@ impl Aether {
                 let mut ran = false;
                 // A result the request needed is for the model to read: the chat gets the answer made from it.
                 let instead = backlog.as_ref().filter(|b| b.is_means()).and_then(|_| carry_on::said_instead(&pending));
+                let batch = matches!(pending, Pending::Batch(_));
                 let mut initial_reply = self.run_pending(pending, confirmation, now, &mut ran);
+                if batch {
+                    // Keep the outcome of each item, not just a speech-sized excerpt.
+                    self.publish_turn_say(initial_reply.clone(), true, save_transcript);
+                    already_spoken = true;
+                }
                 if let Some(short) = instead.filter(|_| ran) { evidence = Some(std::mem::replace(&mut initial_reply, short.to_owned())); }
                 resolved = Some((ran, expired, confirmed));
                 let escalate_project = checked_project.filter(|checked| self.delegation_reason.lock().unwrap().as_ref()
