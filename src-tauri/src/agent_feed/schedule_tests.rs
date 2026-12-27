@@ -597,6 +597,31 @@ fn a_long_native_record_can_span_ticks_without_moving_the_durable_cursor_mid_lin
 }
 
 #[test]
+fn a_full_shared_carry_budget_does_not_stall_an_unchanged_native_stream() {
+    let memory = Memory::open_in_memory().unwrap();
+    let mut scheduler = Scheduler::new();
+    // The first 16 unfinished lines fill 8 MiB. The 17th fits by itself;
+    // the 18th exceeds even a stream's own allowance.
+    let sessions: Vec<_> = (0..18).map(|i| session(Source::Claude, &format!("s-{i:02}"), NOW)).collect();
+    let lister = FakeLister::new(&sessions);
+    let streams: Vec<_> = sessions.iter().map(|s| {
+        let len = if s.id == "s-17" { 512 * 1024 + 1 } else { 512 * 1024 };
+        (key(Source::Claude, &s.id, None), vec![" ".repeat(len), "{}\n".into()])
+    }).collect();
+    let readers = FakeFactory::new(FakeReader::new(&streams), empty_reader());
+    let opts = TickOptions { max_sessions: 20, max_pages: 1 };
+    let first = tick(&mut scheduler, &memory, &lister, &readers, NOW, &opts);
+    assert_eq!((first.partial, first.stalled), (17, 1));
+    let second = tick(&mut scheduler, &memory, &lister, &readers, NOW + 1, &opts);
+    assert_eq!((second.complete, second.partial, second.streams_skipped_unchanged), (16, 1, 1));
+    let third = tick(&mut scheduler, &memory, &lister, &readers, NOW + 2, &opts);
+    assert_eq!((third.streams_fed, third.complete), (1, 1));
+    let retried = key(Source::Claude, "s-16", None);
+    assert_eq!(readers.claude.cursors_for(&retried), vec![None, None, Some(json!({"page":1}))]);
+    assert!(memory.agent_feed_cursor_get(Source::Claude, "s-16", None).unwrap().is_none());
+}
+
+#[test]
 fn a_rewritten_transcript_discards_the_unfinished_record_on_stale_cursor() {
     let memory = Memory::open_in_memory().unwrap();
     let mut scheduler = Scheduler::new();

@@ -20,7 +20,6 @@ pub const LISTING_UNAVAILABLE: &str = "Agent feed listing unavailable";
 const MAX_LIST_LIMIT: usize = 50;
 
 // Keep the usual page/time budget even for large JSONL tool results.
-const MAX_PARTIAL_BYTES: usize = 512 * 1024;
 const MAX_IN_FLIGHT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IDLE_MS: u64 = 10 * 60 * 1_000;
 
@@ -240,14 +239,13 @@ impl Scheduler {
             }
             let mut pending = self.pending.remove(&key);
             if let Some(part) = &pending { in_flight -= part.text.len(); }
-            let carry_limit = match key.source {
-                Source::Claude | Source::Codex | Source::Agy =>
-                    MAX_PARTIAL_BYTES.min(MAX_IN_FLIGHT_BYTES.saturating_sub(in_flight)),
-                _ => 0,
+            let available = match key.source {
+                Source::Claude | Source::Codex | Source::Agy => Some(MAX_IN_FLIGHT_BYTES.saturating_sub(in_flight)),
+                _ => None,
             };
             let outcome = feed_pages(
                 memory, readers.reader(key.source), key.source, &key.session_id,
-                key.actor_id.as_deref(), now_ms, policy, opts.max_pages, &mut pending, carry_limit,
+                key.actor_id.as_deref(), now_ms, policy, opts.max_pages, &mut pending, available,
             );
             if let Some(part) = pending {
                 in_flight += part.text.len();

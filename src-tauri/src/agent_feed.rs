@@ -78,7 +78,7 @@ fn misaligned_prefix(page: &Value) -> Option<Aligned<'_>> {
 pub enum Coverage {
     /// The reader reached end of data and every complete line was handled.
     Complete,
-    /// The page budget ran out before end of data, after making progress.
+    /// More data remains; another pass can progress without a change to the file.
     Partial,
     /// The reader reported a limited state (e.g. retained file over its read limit).
     Limited,
@@ -112,6 +112,8 @@ fn extractor(source: Source, session_id: &str, actor_id: Option<&str>) -> Extrac
 /// The reader's wording for a cursor that no longer matches the retained content.
 fn stale_cursor(error: &str) -> bool { matches!(error, "invalid or stale cursor" | "invalid read cursor") }
 
+const MAX_PARTIAL_BYTES: usize = 512 * 1024;
+
 // Only the scheduler can keep an unfinished filtered record across passes.
 // It must never reach SQLite, status, logs, or a different stream.
 struct PartialLine {
@@ -140,13 +142,13 @@ pub fn feed_once(
     memory: &Memory, reader: &dyn PageReader, source: Source, session_id: &str, actor_id: Option<&str>,
     now_ms: u64, policy: AgentDigestPolicy, max_pages: usize,
 ) -> FeedOutcome {
-    feed_pages(memory, reader, source, session_id, actor_id, now_ms, policy, max_pages, &mut None, 0)
+    feed_pages(memory, reader, source, session_id, actor_id, now_ms, policy, max_pages, &mut None, None)
 }
 
 fn feed_pages(
     memory: &Memory, reader: &dyn PageReader, source: Source, session_id: &str, actor_id: Option<&str>,
     now_ms: u64, policy: AgentDigestPolicy, max_pages: usize,
-    pending: &mut Option<PartialLine>, carry_limit: usize,
+    pending: &mut Option<PartialLine>, available: Option<usize>,
 ) -> FeedOutcome {
     let mut out = FeedOutcome { records_accepted: 0, records_rejected: 0, lines_seen: 0, pages_read: 0,
         reached_eof: false, coverage: Coverage::Partial };
@@ -178,10 +180,16 @@ fn feed_pages(
     loop {
         if out.pages_read >= max_pages {
             if !carry.is_empty() {
-                if let Some(cursor) = cursor.filter(|_| carry.len() <= carry_limit) {
-                    *pending = Some(PartialLine { cursor, line, text: carry.into_boxed_str(), seen_ms: now_ms });
-                } else if !advanced {
-                    out.coverage = Coverage::Stalled;
+                match (cursor, available) {
+                    (Some(cursor), Some(space)) if carry.len() <= MAX_PARTIAL_BYTES => {
+                        // If other streams fill the budget, drop this fragment and
+                        // retry from the aligned cursor next tick, without a file edit.
+                        if carry.len() <= space {
+                            *pending = Some(PartialLine { cursor, line, text: carry.into_boxed_str(), seen_ms: now_ms });
+                        }
+                    }
+                    _ if !advanced => out.coverage = Coverage::Stalled,
+                    _ => {}
                 }
             }
             return out;
