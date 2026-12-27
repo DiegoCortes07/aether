@@ -2,7 +2,7 @@
 //! Pure: files are read from a fixed list of names (manifests and README, each capped), git goes through the
 //! injected `Runner`, and everything that reaches the card is redacted. No database, no clock, no network.
 use super::workspace::Runner;
-use crate::assistant::lookups::{secret_dir, secretish, skip_dir};
+use crate::assistant::lookups::{secret_dir, secretish_component, skip_dir};
 use crate::assistant::redact;
 use std::io::Read;
 use std::path::Path;
@@ -285,15 +285,19 @@ fn plain_kind(path: &Path) -> Option<bool> {
 }
 
 /// A name worth showing: not build noise, not a secret folder and not credential-like.
-fn listable(name: &str) -> bool {
-    !(secretish(name) || secret_dir(name) || name.contains(':') || skip_dir(name))
+fn listable(name: &str, is_dir: bool) -> bool {
+    !(secretish_component(name, || !is_dir) || secret_dir(name) || name.contains(':') || skip_dir(name))
 }
 
 /// The listable names of one folder, folders first and then files, each group in case-insensitive order.
 fn children(dir: &Path) -> Vec<(String, bool)> {
     let Ok(read) = std::fs::read_dir(dir) else { return vec![] };
     let mut out: Vec<(String, bool)> = read.take(MAX_SCANNED).flatten()
-        .filter_map(|e| { let name = e.file_name().to_string_lossy().into_owned(); listable(&name).then_some(())?; Some((name, plain_kind(&e.path())?)) })
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let is_dir = plain_kind(&e.path())?;
+            listable(&name, is_dir).then_some((name, is_dir))
+        })
         .collect();
     out.sort_by(|a, b| (!a.1, a.0.to_lowercase()).cmp(&(!b.1, b.0.to_lowercase())));
     out

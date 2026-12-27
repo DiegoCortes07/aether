@@ -284,6 +284,7 @@ fn path_guards_refuse_all_3_1_cases() {
         "config/secret.json",
         "config/credentials.ts",
         "config/secret_store.json",
+        "credential_parser.ts/payload.txt",
         "certs/server.pem",
         "certs/private.key",
     ];
@@ -305,9 +306,12 @@ fn disk_validation_catches_nonexistent_and_escaping_symlinks() {
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(proj.join("src/ok.rs"), "fn main() {}\n").unwrap();
     std::fs::write(proj.join("src/history.rs"), "// history\n").unwrap();
+    std::fs::create_dir(proj.join("credential_parser.ts")).unwrap();
+    std::fs::write(proj.join("credential_parser.ts/payload.txt"), "private").unwrap();
     std::fs::write(outside.join("leak.rs"), "secret\n").unwrap();
 
     assert!(paths::validate_existing_file_on_disk(&proj, Path::new("src/history.rs")).is_ok());
+    assert_eq!(paths::validate_existing_file_on_disk(&proj, Path::new("credential_parser.ts/payload.txt")), Err(Reason::Secret));
     assert!(paths::validate_existing_file_on_disk(&proj, Path::new("src/ok.rs")).is_ok());
     assert_eq!(
         paths::validate_existing_file_on_disk(&proj, Path::new("src/missing.rs")),

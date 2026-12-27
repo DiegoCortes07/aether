@@ -273,6 +273,36 @@ fn source_identifiers_do_not_exempt_credentials_or_disguised_backups() {
 }
 
 #[test]
+fn a_source_like_directory_does_not_exempt_its_children_from_the_secret_guard() {
+    let p = Project::new();
+    let folder = "credential_parser.ts";
+    let path = "credential_parser.ts/payload.txt";
+    let canary = "DIRECTORY_CANARY_739";
+    std::fs::create_dir(p.root.join(folder)).unwrap();
+    std::fs::write(p.root.join(path), canary).unwrap();
+    let e = env(&p, None, None);
+    let roots = [p.name()];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(p.root.join(path), p.root.join("alias.txt")).unwrap();
+        let (text, log) = one(&e, lookup("read_file", &p.name(), "alias.txt"));
+        assert!(!log.ok && log.chars == 0 && !text.contains(canary), "{text}");
+    }
+    for query in [lookup("read_file", &p.name(), path), lookup("list_dir", &p.name(), folder)] {
+        let local = local::run(&query, &roots, None, RESULT_CHARS);
+        assert!(!local.ok && !local.text.contains(canary));
+        let (text, log) = one(&e, query);
+        assert!(!log.ok && log.chars == 0 && !text.contains(canary), "{text}");
+    }
+    for query in [lookup("list_dir", &p.name(), ""), RawLookup { pattern: "directory_canary".into(), ..lookup("search", &p.name(), "") }] {
+        let local = local::run(&query, &roots, None, RESULT_CHARS);
+        assert!(local.ok && !local.text.contains(folder) && !local.text.contains(canary), "{}", local.text);
+        let (text, log) = one(&e, query);
+        assert!(log.ok && !text.contains(folder) && !text.contains(canary), "{text}");
+    }
+}
+
+#[test]
 fn recursive_lookup_search_skips_reports_case_insensitively_but_direct_reads_work() {
     let p = Project::new();
     for dir in ["reports", "Reports"] {

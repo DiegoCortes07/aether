@@ -1,7 +1,7 @@
 //! Write-path guards (§3.1) and category escalation rules (§3.2).
 
 use super::Reason;
-use crate::assistant::lookups::{denied_anywhere, secret_dir, secretish, too_broad};
+use crate::assistant::lookups::{denied_anywhere, secret_dir, secretish_component, too_broad};
 use crate::platform_paths::{is_aether_data_path, is_unix_system_path};
 use std::path::{Component, Path, PathBuf, Prefix};
 
@@ -131,7 +131,8 @@ pub(crate) fn classify_write_path(project: &Path, target: &Path) -> PathGuard {
     }
 
     let mut has_normal = false;
-    for comp in rel.components() {
+    let mut parts = rel.components();
+    while let Some(comp) = parts.next() {
         match comp {
             Component::Normal(os_name) => {
                 has_normal = true;
@@ -142,7 +143,7 @@ pub(crate) fn classify_write_path(project: &Path, target: &Path) -> PathGuard {
                 if name.contains(':') || is_8_3_short_name(&name) || is_windows_device_name(&name) {
                     return PathGuard::Refuse(Reason::Path);
                 }
-                if secret_dir(&name) || secretish(&name) {
+                if secret_dir(&name) || secretish_component(&name, || parts.as_path().as_os_str().is_empty()) {
                     return PathGuard::Refuse(Reason::Secret);
                 }
             }
@@ -307,10 +308,11 @@ pub(crate) fn validate_existing_file_with_rel(
     if denied_anywhere(inside) {
         return Err(Reason::Secret);
     }
-    for comp in inside.components() {
+    let mut parts = inside.components();
+    while let Some(comp) = parts.next() {
         if let Component::Normal(n) = comp {
             let s = n.to_string_lossy();
-            if secret_dir(&s) || secretish(&s) {
+            if secret_dir(&s) || secretish_component(&s, || parts.as_path().as_os_str().is_empty()) {
                 return Err(Reason::Secret);
             }
         }

@@ -21,7 +21,9 @@ Si pides un archivo o una búsqueda documental concreta y hay varios proyectos c
 
 Se conservan los filtros de credenciales y rutas, el enmascaramiento y la auditoría. La lectura por rango o cursor sigue limitada a proyectos reconocidos. Las lecturas locales ordinarias fuera de proyecto mantienen su política y su aviso propios. Las acciones, los escaneos y las confirmaciones conservan sus permisos independientes.
 
-Las búsquedas recursivas omiten los directorios `reports/` (también `Reports/`) para que los informes históricos no consuman el presupuesto destinado al código. Puedes pedir un archivo concreto dentro de esos directorios con `read_file`. El filtro de nombres distingue módulos como `chat_history.rs`, `tokenizer.ts` o `password_reset.py` de configuraciones privadas como `.env`, `credentials.json` o `secrets.py`.
+Las búsquedas recursivas omiten los directorios `reports/` (también `Reports/`) para que los informes históricos no consuman el presupuesto destinado al código. Puedes pedir un archivo concreto dentro de esos directorios con `read_file`.
+
+El filtro de nombres distingue módulos como `chat_history.rs`, `tokenizer.ts` o `password_reset.py` de configuraciones privadas como `.env`, `credentials.json` o `secrets.py`. La excepción para código solo se aplica al archivo, nunca a las carpetas de su ruta.
 
 ## Catálogo base
 
