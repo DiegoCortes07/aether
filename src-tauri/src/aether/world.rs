@@ -13,6 +13,23 @@ use crate::terminal::protocol::{ProgramInfo, SessionInfo};
 
 const WORLD_CHARS: usize = 9_000;
 
+/// Discovery polls host, links and digests independently of this event ring.
+/// A recently answered poll can still carry a backlog or only old activity.
+pub(super) fn event_pulse(events: &[AgentEvent], now: u64, progress: Option<crate::store::MirrorProgress>) -> String {
+    let link = match progress {
+        None => "not reported".to_owned(),
+        Some(p) if !p.live || p.last_ok_ms.is_none_or(|at| now.saturating_sub(at) > crate::store::MIRROR_STALE_MS) => "stale or incomplete".to_owned(),
+        Some(p) if p.behind > 0 => format!("catching up ({} pending)", p.behind),
+        Some(_) => "caught up".to_owned(),
+    };
+    let newest = events.iter().map(|e| e.ts).filter(|at| *at <= now).max();
+    let last = newest.map_or_else(|| "sin datos".to_owned(), |ts| {
+        let age = if now - ts > 5 * 60_000 { "stale" } else { "recent" };
+        format!("{age} · {}", fmt_utc(ts))
+    });
+    format!("Agent event mirror: {link}; latest captured activity: {last}. Discovery freshness does not cover sessions. Check session_read for newer evidence.\n\n")
+}
+
 #[cfg(test)]
 #[path = "world_tests.rs"]
 mod world_tests;

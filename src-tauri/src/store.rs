@@ -42,11 +42,22 @@ pub struct PageLimitError;
 
 struct State {
     events: VecDeque<AgentEvent>,
+    mirror: Option<MirrorProgress>,
     epoch: String,
     sequence: u64,
     // Identity outlives the event ring and live-window refresh, but is bounded.
     projects: HashMap<(crate::model::Agent, String), (String, u64)>,
 }
+
+/// Transport health of a mirrored ring only. An empty poll does not advance agent clocks.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MirrorProgress {
+    pub last_ok_ms: Option<u64>,
+    pub live: bool,
+    pub behind: u64,
+}
+
+pub(crate) const MIRROR_STALE_MS: u64 = 15_000;
 
 impl State {
     fn cursor(&self, sequence: u64) -> EventCursor {
@@ -77,11 +88,20 @@ impl EventStore {
             hidden: Hidden::default(),
             state: Mutex::new(State {
                 events: VecDeque::with_capacity(cap),
+                mirror: None,
                 epoch: uuid::Uuid::new_v4().to_string(),
                 sequence: 0,
                 projects: HashMap::new(),
             }),
         }
+    }
+
+    pub(crate) fn note_mirror(&self, progress: MirrorProgress) {
+        self.state.lock().unwrap().mirror = Some(progress);
+    }
+
+    pub(crate) fn mirror_progress(&self) -> Option<MirrorProgress> {
+        self.state.lock().unwrap().mirror
     }
 
     pub fn push(&self, mut event: AgentEvent) {
@@ -155,6 +175,7 @@ impl EventStore {
     pub fn clear(&self) {
         let mut state = self.state.lock().unwrap();
         state.events.clear();
+        state.mirror = None;
         state.projects.clear();
         state.epoch = uuid::Uuid::new_v4().to_string();
         state.sequence = 0;

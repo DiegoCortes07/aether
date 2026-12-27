@@ -1733,6 +1733,8 @@ impl Assistant {
     /// The events in memory, oldest first.
     pub fn events(&self) -> Vec<AgentEvent> { self.store.snapshot() }
 
+    pub(crate) fn mirror_progress(&self) -> Option<crate::store::MirrorProgress> { self.store.mirror_progress() }
+
     /// Who each session of `ids` is, the hidden ones included (`EventStore::identities`).
     pub(crate) fn identities(&self, ids: &HashSet<&str>) -> HashMap<String, crate::store::Identity> { self.store.identities(ids) }
 

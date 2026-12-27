@@ -38,6 +38,8 @@ Si el estado no se actualiza, primero vuelve a consultar el estado/conexión des
 
 El observador conserva una ventana acotada de 5.000 eventos; un cursor viejo puede dar `gap` por `retentionLoss`, `epochMismatch` o `futureCursor`. Reiniciar el observador corrige una instancia detenida o antigua, pero **no** reconstruye eventos omitidos o nunca capturados. Para una sesión pasada consulta el archivo original con [la CLI de historial](history-cli.md), si todavía existe y tienes permiso de leerlo; no afirmes que se recuperó un tramo en vivo perdido. `captureEnabled: false` o fallos de escritura señalan falta de persistencia/captura, no una transcripción vacía del agente.
 
+**Actualizando** indica que al último sondeo aún le faltaban eventos. El cliente sigue leyendo desde el cursor recibido, incluso cuando una página llega recortada por tamaño. Si la transferencia se corta, vuelve a pedir menos eventos desde ese mismo cursor. World distingue el estado de esa conexión de la hora de la última actividad capturada. Si han pasado más de cinco minutos sin actividad nueva, la marca como antigua: una conexión reciente o un host actualizado no demuestran que todas las transcripciones estén al día.
+
 ### Cómo interpretar una señal
 
 - **Permiso en vivo:** `hook` significa que Aether recibe un evento explícito en los caminos cubiertos por ese hook. En Gentle Shell/Pi cubre los avisos que la extensión de Pi comunica; no cualquier aprobación solicitada por otra ruta. `sin señal` significa que Aether no tiene un evento nativo en vivo para esa petición. No equivale a «no hay permisos pendientes».

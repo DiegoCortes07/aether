@@ -31,6 +31,23 @@ fn prompt(session: &str, ts: u64, text: &str) -> AgentEvent {
 
 fn gentle(mut e: AgentEvent) -> AgentEvent { e.source = Some("gentle-shell".into()); e }
 
+#[test]
+fn event_freshness_is_not_the_age_of_host_discovery_or_of_an_empty_poll() {
+    use crate::store::MirrorProgress;
+    let live = MirrorProgress { live: true, last_ok_ms: Some(NOW), behind: 0 };
+    let old = [ev("older", 0, Kind::Prompt)];
+    let pulse = event_pulse(&old, NOW, Some(live));
+    assert!(pulse.contains("mirror: caught up") && pulse.contains("stale") && pulse.contains(&fmt_utc(T0)), "{pulse}");
+    let latest = [ev("now", 599_000, Kind::Prompt), ev("older", 0, Kind::Prompt)];
+    let recent = event_pulse(&latest, NOW, Some(live));
+    assert!(recent.contains(&fmt_utc(NOW - 1_000)) && recent.contains("recent"), "{recent}");
+    for lost in [MirrorProgress { live: false, ..live }, MirrorProgress { last_ok_ms: Some(T0), ..live }] {
+        assert!(event_pulse(&latest, NOW, Some(lost)).contains("mirror: stale"));
+    }
+    assert!(event_pulse(&latest, NOW, Some(MirrorProgress { behind: 9, ..live })).contains("9 pending"));
+    assert!(event_pulse(&[], NOW, None).contains("sin datos"));
+}
+
 /// Gentle Shell orchestrator (agent claude) that ran bash and launched a subagent, its child Pi
 /// session, and a native Claude session whose `Task` subagent is an actor inside the session.
 fn scenario() -> Vec<AgentEvent> {
