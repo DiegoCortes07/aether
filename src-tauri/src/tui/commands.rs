@@ -83,7 +83,7 @@ pub(crate) const COMMANDS: [Command; 83] = [
     Command { name: "diff", usage: "/diff <misión>", about: "cambios, verificación o historial; admite encargo:F1@SHA", takes_args: true },
     Command { name: "merge", usage: "/merge <misión>", about: "muestra la revisión y pide confirmación para integrar sin push; admite encargo:F1,F3", takes_args: true },
     Command { name: "resolve", usage: "/resolve <misión>", about: "resuelve conflictos en segundo plano (pide confirmación)", takes_args: true },
-    Command { name: "discard", usage: "/discard <misión>[,<misión>…]", about: "borra los worktrees y ramas indicados (pide confirmación conjunta); encargo:F2 va por separado", takes_args: true },
+    Command { name: "discard", usage: "/discard <misión>[,<misión>…]", about: "borra el worktree y la rama de cada misión (pide confirmación); encargo:F2 va aparte", takes_args: true },
     Command { name: "recommend", usage: "/recommend <tarea>", about: "recomienda agente, modelo, esfuerzo y perfil para una tarea", takes_args: true },
     Command { name: "approve", usage: "/approve <agente>", about: "aprueba el permiso que pide un agente: pulsa Enter (pide confirmación)", takes_args: true },
     Command { name: "deny", usage: "/deny <agente>", about: "rechaza el permiso que pide un agente: pulsa Esc (pide confirmación)", takes_args: true },

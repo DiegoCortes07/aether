@@ -167,6 +167,7 @@ fn words(tool: &str) -> Option<Said> {
         "aether_message_agents" => plain(WRITE, "a tus agentes"),
         "agent_key" | "term_key" => plain(["Pulsando", "Pulsé", "pulsar"], "una tecla en la terminal de un agente"),
         "ask_mission_agent" => said(["Preguntando", "Pregunté", "preguntar"], "a un agente", "al agente de {}", "", Words),
+        "batch_actions" => plain(PREPARE, "varias acciones en conjunto"),
         "hide_agent" | "aether_hide_agent" => plain(["Ocultando", "Oculté", "ocultar"], "un agente"),
         "unhide_agent" | "aether_unhide_agent" => plain(["Mostrando", "Volví a mostrar", "mostrar"], "un agente"),
         "delete_agent" | "aether_delete_agent" => plain(DELETE, "un agente"),
