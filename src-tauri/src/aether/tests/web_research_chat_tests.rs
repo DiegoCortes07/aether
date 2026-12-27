@@ -41,11 +41,18 @@ fn native_search_accepts_natural_public_requests_without_a_fixed_command() {
     ] {
         let r = rig(&[], none());
         let calls = fake(&r, Ok(sample()));
-        let reply = r.aether.say(request).unwrap().reply;
+        let reply = accept_public_offer(&r, request);
         assert!(reply.contains("El próximo eclipse"), "{request}: {reply}");
         assert_eq!(calls.lock().unwrap().as_slice(), [request]);
         assert!(r.aether.question_expires().is_none() && r.prompts().is_empty());
     }
+}
+
+fn accept_public_offer(r: &Rig, request: &str) -> String {
+    let reply = r.aether.say(request).unwrap().reply;
+    if reply.contains("¿Buscar en internet") {
+        r.aether.say("Buscar en internet").unwrap().reply
+    } else { reply }
 }
 
 #[test]
@@ -59,7 +66,7 @@ fn a_public_link_contributes_only_its_checked_host_and_optional_slug() {
     ] {
         let r = rig(&[], none());
         let calls = fake(&r, Ok(sample()));
-        let reply = r.aether.say(request).unwrap().reply;
+        let reply = accept_public_offer(&r, request);
         assert!(reply.contains("El próximo eclipse"), "{request}: {reply}");
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "{request}");
@@ -202,7 +209,7 @@ fn voice_plan_and_selected_agent_context_cannot_trigger_public_search() {
     r.aether.say_with(REQUEST, true).unwrap();
     r.aether.say_scoped("¿Quién es Jane Goodall?", false, Some("radar-1")).unwrap();
     r.aether.set_plan_mode(true);
-    r.aether.say(REQUEST).unwrap();
+    assert!(r.aether.say(REQUEST).unwrap().reply.contains("modo plan"));
     assert!(calls.lock().unwrap().is_empty() && r.aether.question_expires().is_none());
     assert!(!r.memory.audit_list(100).iter().any(|row| row.action_kind == "web_search"));
 }

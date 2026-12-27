@@ -578,7 +578,7 @@ impl mcp_rpc::ToolHost for TurnTools {
                     };
                 }
                 let queued = self.delegation_only.is_none() && !super::READ_ONLY_TOOLS.contains(&name)
-                    && !is_presentation_tool(name) && !matches!(name, research::INTENT | research::TOOL);
+                    && !is_presentation_tool(name) && !matches!(name, research::INTENT | research::TOOL | research::FETCH);
                 if queued { asked.later.push(Call { tool: name.to_owned(), args }); }
                 self.end_after(asked);
                 return if queued { (QUEUED_RESULT.to_owned(), false) } else { (WAITING_RESULT.to_owned(), true) };
@@ -636,7 +636,7 @@ impl TurnTools {
         }
         match name {
             // Count a fabricated call against the normal budget without dispatching or storing its payload.
-            research::INTENT | research::TOOL => return (format!("refused: unknown tool {name}"), true),
+            research::INTENT => return (format!("refused: unknown tool {name}"), true),
             OFFER_OPTIONS => return self.offer_options(&args),
             SUGGEST_REPLIES => return self.suggest_replies(&args),
             PROPOSE_TASKS => return self.propose_tasks(&args),
