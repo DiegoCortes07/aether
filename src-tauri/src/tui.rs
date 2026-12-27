@@ -1512,7 +1512,11 @@ mod tests_mission_groups {
 
     #[test]
     fn an_external_worktree_belongs_to_its_project_without_a_mission_or_panel() {
-        let root = std::env::temp_dir().join(format!("aether-radar-{}", uuid::Uuid::new_v4()));
+        let temp = std::env::temp_dir();
+        // On macOS the temporary directory may itself be a symlink. Use the same real parent as Git.
+        #[cfg(unix)]
+        let temp = temp.canonicalize().unwrap();
+        let root = temp.join(format!("aether-radar-{}", uuid::Uuid::new_v4()));
         let repo = root.join("atlas");
         let admin = repo.join(".git/worktrees/task");
         let checkout = root.join("independent-name");
@@ -1537,6 +1541,11 @@ mod tests_mission_groups {
         assert!(matches!(&tree[0], tree::TreeLine::Header { name, sessions: 2, .. } if name == "atlas"));
         let task = board.rows.iter().find(|row| row.id == "task").unwrap();
         assert_eq!(task.project.as_deref(), Some(crate::assistant::norm(&checkout.join("src").to_string_lossy()).as_str()));
+        let line = tree.iter().position(|line| line.id() == "task").unwrap();
+        board.act(&Action::Pick { line, fold: false }, now);
+        assert_eq!(board.selected_session(), Some("task"));
+        let caption = orbit_caption(board.content().unwrap(), None, 28);
+        assert_eq!(caption[0].spans[0].content.as_ref(), "atlas", "use the project, not the checkout subfolder");
         assert!(board.mission_groups.is_empty(), "display metadata is not a mission");
         assert!(!board.sync_missions(None, now), "an unchanged snapshot must not trigger a rebuild");
         std::fs::remove_dir_all(root).unwrap();
@@ -4535,7 +4544,7 @@ fn orbit_caption(content: &Content, panel: Option<&Panel>, width: usize) -> Vec<
     let quiet = Style::new().fg(theme::MUTED);
     let mut lines = Vec::new();
     if let Some(project) = selected_project(content) {
-        let name = commands::clip(&project, width);
+        let name = commands::clip(project, width);
         let mission = panel.and_then(|p| p.mission_for_host(content.selected_host.as_deref()?));
         let mut spans = Vec::new();
         if let Some(branch) = mission.and_then(|m| m.branch.as_deref()) {
@@ -4572,12 +4581,18 @@ fn orbit_caption(content: &Content, panel: Option<&Panel>, width: usize) -> Vec<
     lines
 }
 
-fn selected_project(content: &Content) -> Option<String> {
-    match content.selected.and_then(|at| content.tree.get(at))? {
-        tree::TreeLine::Header { name, .. } => Some(name.clone()),
-        tree::TreeLine::Section { .. } => None,
-        tree::TreeLine::Session { row, .. } => row.project.as_deref().map(crate::assistant::base_name).map(str::to_owned),
-    }
+/// The enclosing header also names the project of a worktree or a child with a different cwd.
+fn selected_project(content: &Content) -> Option<&str> {
+    let at = content.selected?;
+    let fallback = match content.tree.get(at)? {
+        tree::TreeLine::Header { name, .. } => return Some(name),
+        tree::TreeLine::Section { .. } => return None,
+        tree::TreeLine::Session { row, .. } => row.project.as_deref().map(crate::assistant::base_name),
+    };
+    content.tree[..at].iter().rev().find_map(|line| match line {
+        tree::TreeLine::Header { name, .. } => Some(name.as_str()),
+        _ => None,
+    }).or(fallback)
 }
 
 /// Where the screen shows an agent outside its list, with the id of its row: the moons of the orbit, or what stands for
