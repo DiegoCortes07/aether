@@ -211,6 +211,23 @@ fn lookups_are_read_from_a_reply_leniently_and_the_context_lists_only_what_is_of
 }
 
 #[test]
+fn lookup_context_prioritizes_recent_refs_and_reports_incomplete_lists() {
+    let template = Term.list().unwrap().remove(0);
+    let list: Vec<_> = (0..40).map(|i| SessionInfo {
+        id: format!("s{i:02}"), started_ms: i, ..template.clone()
+    }).collect();
+    let folders: Vec<_> = (0..40).map(|i| format!("C:\\repo-{i:02}")).collect();
+    let text = context_section(&folders, &list);
+    assert!(text.contains("- t-s39\n") && text.contains("- t-s08\n") && !text.contains("- t-s07\n"), "{text}");
+    assert!(text.contains("terminals omitted: 8"), "{text}");
+    assert!(text.contains("- C:\\repo-31\n") && text.contains("folders omitted: 8"), "{text}");
+
+    let text = context_section(&["界".repeat(4_000)], &list);
+    assert!(text.contains("folders omitted: 1") && !text.contains('界'), "{text}");
+    assert!(text.contains("- t-s39\n") && text.chars().count() <= super::super::actions::SECTION_CHARS);
+}
+
+#[test]
 fn more_secret_names_are_refused_and_a_name_with_a_stream_marker_is_not_followed() {
     let p = Project::new();
     let names = [".envrc", "prod.tfvars", "terraform.tfstate", "kubeconfig", "oauth_creds.json", "serviceAccountKey.json", "token.txt", "my_api_key.txt", ".pgpass", ".claude.json", ".bash_history", "deploy-token.json"];
@@ -227,10 +244,85 @@ fn more_secret_names_are_refused_and_a_name_with_a_stream_marker_is_not_followed
     let (found, _) = one(&e, { let mut l = lookup("search", &p.name(), ""); l.pattern = "needle_token".into(); l });
     for n in names { assert!(!listing.lines().any(|l| l == n), "{n} listed"); }
     assert!(!found.contains("hidden") && !found.contains("cfg"), "{found}");
-    // Ordinary names that merely resemble them are still readable.
-    std::fs::write(p.root.join("tokenizer.rs"), "// lexer\n").unwrap();
-    assert!(!one(&e, lookup("read_file", &p.name(), "tokenizer.rs")).1.ok, "a name starting with token is refused: better safe");
     assert!(one(&e, lookup("read_file", &p.name(), "README.md")).1.ok);
+}
+
+#[test]
+fn source_identifiers_do_not_exempt_credentials_or_disguised_backups() {
+    let p = Project::new();
+    let e = env(&p, None, None);
+    let code = ["history.rs", "chat_history.rs", "history_window.rs", "secret.rs", "secret_service.rs",
+        "tokenizer.rs", "token_count.rs", "tokenizer.ts", "password_reset.py", "secret_scanner.rs", "credential_parser.ts"];
+    let private = ["credentials.ts", "private_key.js", "prod.secrets.js", "secrets.py", ".env.ts", ".env.ts.bak",
+        "credentials.ts.bak", "Access_Token.json", "token_dump.txt", "secret_store.json", "clientSecret.json",
+        ".python_history", "auth.json", "token.json.old", "settings.local.json", "config/secret.json", "tokenizer_secrets.js"];
+    std::fs::create_dir(p.root.join("config")).unwrap();
+    for n in code {
+        std::fs::write(p.root.join(n), "// module_marker source\n").unwrap();
+        assert!(one(&e, lookup("read_file", &p.name(), n)).1.ok, "{n} is ordinary source");
+    }
+    for n in private {
+        std::fs::write(p.root.join(n), "module_marker hidden\n").unwrap();
+        let (text, log) = one(&e, lookup("read_file", &p.name(), n));
+        assert!(!log.ok && !text.contains("module_marker hidden"), "{n}: {text}");
+    }
+    let (listing, _) = one(&e, lookup("list_dir", &p.name(), ""));
+    let (found, _) = one(&e, RawLookup { pattern: "module_marker".into(), ..lookup("search", &p.name(), "") });
+    for n in code { assert!(listing.contains(n) && found.contains(n), "{n}: {listing} {found}"); }
+    assert!(!found.contains("module_marker hidden"), "{found}");
+}
+
+#[test]
+fn a_source_like_directory_does_not_exempt_its_children_from_the_secret_guard() {
+    let p = Project::new();
+    let folder = "credential_parser.ts";
+    let path = "credential_parser.ts/payload.txt";
+    let canary = "DIRECTORY_CANARY_739";
+    std::fs::create_dir(p.root.join(folder)).unwrap();
+    std::fs::write(p.root.join(path), canary).unwrap();
+    let e = env(&p, None, None);
+    let roots = [p.name()];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(p.root.join(path), p.root.join("alias.txt")).unwrap();
+        let (text, log) = one(&e, lookup("read_file", &p.name(), "alias.txt"));
+        assert!(!log.ok && log.chars == 0 && !text.contains(canary), "{text}");
+    }
+    for query in [lookup("read_file", &p.name(), path), lookup("list_dir", &p.name(), folder)] {
+        let local = local::run(&query, &roots, None, RESULT_CHARS);
+        assert!(!local.ok && !local.text.contains(canary));
+        let (text, log) = one(&e, query);
+        assert!(!log.ok && log.chars == 0 && !text.contains(canary), "{text}");
+    }
+    for query in [lookup("list_dir", &p.name(), ""), RawLookup { pattern: "directory_canary".into(), ..lookup("search", &p.name(), "") }] {
+        let local = local::run(&query, &roots, None, RESULT_CHARS);
+        assert!(local.ok && !local.text.contains(folder) && !local.text.contains(canary), "{}", local.text);
+        let (text, log) = one(&e, query);
+        assert!(log.ok && !text.contains(folder) && !text.contains(canary), "{text}");
+    }
+}
+
+#[test]
+fn recursive_lookup_search_skips_reports_case_insensitively_but_direct_reads_work() {
+    let p = Project::new();
+    for dir in ["reports", "Reports"] {
+        std::fs::create_dir_all(p.root.join(dir)).unwrap();
+        std::fs::write(p.root.join(dir).join("old.log"), "REPORT_NEEDLE historical\n").unwrap();
+    }
+    std::fs::write(p.root.join("history.rs"), "REPORT_NEEDLE source\n").unwrap();
+    let e = env(&p, None, None);
+    let mut search = lookup("search", &p.name(), "");
+    search.pattern = "REPORT_NEEDLE".into();
+    let local = local::run(&search, &[p.name()], None, RESULT_CHARS);
+    let (found, _) = one(&e, search);
+    assert!(found.contains("history.rs"), "{found}");
+    assert!(!found.contains("reports/") && !found.contains("Reports/"), "{found}");
+    assert!(local.ok && local.text.contains("history.rs"), "{}", local.text);
+    assert!(!local.text.contains("reports/") && !local.text.contains("Reports/"), "{}", local.text);
+    for dir in ["reports", "Reports"] {
+        let (text, log) = one(&e, lookup("read_file", &p.name(), &format!("{dir}/old.log")));
+        assert!(log.ok && text.contains("REPORT_NEEDLE historical"), "{dir}: {text}");
+    }
 }
 
 #[test]

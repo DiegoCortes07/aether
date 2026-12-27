@@ -575,6 +575,42 @@ fn global_broadcast_handles_more_than_max_targets_without_truncation() {
 }
 
 #[test]
+fn a_single_stop_and_tail_use_the_exact_live_reference_on_a_crowded_host() {
+    use crate::assistant::lookups::RawLookup;
+    let mut sessions: Vec<_> = (0..40).map(|i| live_session(&format!("s{i}"), "claude", r"C:\work\repo", i)).collect();
+    sessions.push(live_session("internal", "codex", r"C:\work\integrator", 41));
+    let r = rig(sessions);
+    r.memory.attach_hidden(&r.store.hidden());
+    r.assistant.hide_integrator_folder(r"C:\work\integrator");
+    for i in 1..=14 { r.memory.hide_agent(&format!("sess-s{i}"), 1).unwrap(); }
+    let mut settings = AutonomySettings::default();
+    settings.enabled = true;
+    settings.auto_kill = true;
+    r.memory.set_settings(&settings, 10).unwrap();
+
+    let tail = |target: &str| r.assistant.lookup(&[RawLookup {
+        kind: "terminal_tail".into(), target: target.into(), ..Default::default()
+    }]);
+    for id in ["s0", "s39", "internal"] {
+        r.host.tails.lock().unwrap().insert(id.into(), vec![format!("output of {id}")]);
+    }
+    for id in ["s0", "s39"] {
+        let (text, log) = tail(&format!("t-{id}"));
+        assert!(log[0].ok && text.contains(&format!("output of {id}")), "{text}");
+    }
+    let (text, log) = tail("t-internal");
+    assert!(!log[0].ok && !text.contains("output of internal"), "{text}");
+
+    r.model(&[call_json("stop_agent", serde_json::json!({ "target": "t-s39" })), r#"{"say":"Listo."}"#.into()]);
+    r.aether.say("detén el agente t-s39").unwrap();
+    assert_eq!(r.confirms().len(), 1);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    r.aether.say("sí").unwrap();
+    assert_eq!(*r.host.log.lock().unwrap(), ["kill s39"]);
+    assert!(!tail("t-s39").1[0].ok);
+}
+
+#[test]
 fn global_stop_agents_always_confirms_excludes_internal_and_stops_all_live_with_per_agent_report() {
     let r = rig(vec![
         live_session("a1", "claude", r"C:\work\repo-a", 1),

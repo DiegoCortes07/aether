@@ -11,7 +11,7 @@
 pub(crate) mod documents;
 pub(crate) mod local;
 
-use super::actions::{targets, Terminals, MAX_TARGETS_PUBLIC};
+use super::actions::{context_folders, context_rows, targets, Terminals, MAX_TERMINAL_TARGETS, SECTION_CHARS};
 use super::{clean, fmt_utc, is_network_path, norm, redact};
 use crate::persistence::Memory;
 use serde::{Deserialize, Serialize};
@@ -115,28 +115,60 @@ Use only the folders and terminal refs listed in the context. Secret files are n
 
 /// The part of the context that lists what may be looked up (nothing volatile).
 pub fn context_section(folders: &[String], list: &[crate::terminal::protocol::SessionInfo]) -> String {
-    let mut out = String::from("## Lookups you may request (read-only)\n### Folders\n");
-    if folders.is_empty() { out.push_str("(none: no Radar terminal is open in a known folder)\n"); }
-    for f in folders.iter().take(8) { out.push_str(&format!("- {}\n", clean(f, 200))); }
-    out.push_str("### Terminals (terminal_tail target)\n");
-    let t = targets(list);
-    if t.is_empty() { out.push_str("(none)\n"); }
-    for t in t.iter().take(MAX_TARGETS_PUBLIC) { out.push_str(&format!("- {}\n", t.reference)); }
-    out.push('\n');
-    out
+    const HEADER: &str = "## Lookups you may request (read-only)\n### Folders\n";
+    const TERMINALS: &str = "### Terminals (terminal_tail target)\n";
+    const NO_FOLDERS: &str = "(none: no Radar terminal is open in a known folder)\n";
+    let room = SECTION_CHARS - HEADER.len() - TERMINALS.len() - 1;
+    let rows = targets(list).into_iter().rev().map(|t| format!("- {}\n", t.reference));
+    let terminals = context_rows(rows, MAX_TERMINAL_TARGETS, "terminals", room - NO_FOLDERS.len());
+    let folders = if folders.is_empty() { NO_FOLDERS.to_owned() }
+        else { context_folders(folders, room - terminals.chars().count()) };
+    format!("{HEADER}{folders}{TERMINALS}{terminals}\n")
 }
 
-pub(crate) fn secretish(name: &str) -> bool {
+/// A bare name can denote a directory. Only callers that identify a file leaf may relax this rule.
+pub(crate) fn secretish(name: &str) -> bool { secretish_component(name, || false) }
+
+pub(crate) fn secretish_component(name: &str, is_file: impl FnOnce() -> bool) -> bool {
     let n = name.to_lowercase();
-    n == ".env" || n.starts_with(".env.") || n.ends_with(".env")
+    // Never waive key material, environment files, access settings or identities based on the extension.
+    if n == ".env" || n.starts_with(".env.") || n.starts_with(".env-") || n.ends_with(".env") || n.starts_with(".envrc")
         || [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk", ".gpg", ".asc"].iter().any(|e| n.ends_with(e))
-        || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credential", "secret", "password", "passwd", "private_key", "privatekey", "apikey", "api_key", "api-key", "_token", "-token", ".token", "oauth_creds", "serviceaccount", "service-account", "service_account", "kubeconfig", "tfstate", "history"].iter().any(|k| n.contains(k))
-        || n.starts_with("token") || n.ends_with(".tfvars") || n.ends_with(".tfvars.json") || n.starts_with(".envrc")
+        || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "private_key", "privatekey", "private-key", "apikey", "api_key", "api-key", "oauth_creds", "serviceaccount", "service-account", "service_account", "kubeconfig", "tfstate"].iter().any(|k| n.contains(k))
+        || n.ends_with(".tfvars") || n.ends_with(".tfvars.json")
         || [".npmrc", ".netrc", ".pypirc", ".git-credentials", ".htpasswd", ".dockercfg", "auth.json", ".claude.json", ".pgpass", ".vault-token", ".dev.vars", "hosts.yml", ".s3cfg", ".boto", "settings.local.json"].contains(&n.as_str())
+    {
+        return true;
+    }
+
+    // Preserve the conservative rule for data, directories and backups. Only a simple source
+    // filename can disambiguate a code identifier such as tokenizer, history or password_reset.
+    let sensitive = n.starts_with("token") || ["credential", "secret", "password", "passwd", "_token", "-token", ".token"]
+        .iter().any(|k| n.contains(k));
+    if !sensitive && !n.contains("history") { return false; }
+    let Some((stem, ext)) = n.rsplit_once('.') else { return true };
+    if stem.contains('.') || !matches!(ext, "rs" | "go" | "py" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs"
+        | "java" | "kt" | "swift" | "c" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "vue" | "svelte") {
+        return true;
+    }
+    if !is_file() { return true; }
+    if !sensitive || matches!(stem, "tokenizer" | "tokeniser" | "tokenize" | "tokenizer_tests") {
+        return false;
+    }
+    // Single-noun compiled modules include Aether's own tui/secret.rs.
+    if matches!(ext, "rs" | "go" | "java" | "kt" | "swift" | "cs") && matches!(stem, "secret" | "credential" | "password" | "token") {
+        return false;
+    }
+    // For ambiguous names require a code role, not merely a source suffix (secrets.py,
+    // credentials.ts and token_dump.js can be real private configuration).
+    let Some((_, role)) = stem.rsplit_once(['_', '-']) else { return true };
+    !matches!(role, "parser" | "scanner" | "validator" | "validation" | "reset" | "manager" | "helper" | "handler"
+        | "provider" | "service" | "counter" | "count" | "usage" | "lexer" | "tests")
 }
 
 const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".gcloud", ".gemini", ".claude", ".config", ".terraform", ".password-store", "appdata", ".codex", ".gentle-shell"];
-pub(crate) const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", ".next", ".venv", "__pycache__"];
+const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", ".next", ".venv", "__pycache__", "reports"];
+pub(crate) fn skip_dir(name: &str) -> bool { SKIP_DIRS.iter().any(|dir| name.eq_ignore_ascii_case(dir)) }
 
 pub(crate) fn secret_dir(name: &str) -> bool { SECRET_DIRS.contains(&name.to_lowercase().as_str()) }
 
@@ -173,6 +205,26 @@ pub(crate) fn too_broad(root: &Path) -> bool {
         .any(|home| home.starts_with(root))
 }
 
+fn check_components(relative: &Path, full: &Path) -> Result<(), String> {
+    let mut parts = relative.components();
+    while let Some(part) = parts.next() {
+        match part {
+            Component::Normal(n) => {
+                let name = n.to_string_lossy();
+                // "name:stream" is a Windows alternate data stream: another way to name the same file.
+                if name.contains(':') { return Err("los nombres con ':' no se consultan".into()); }
+                let file_leaf = || parts.as_path().as_os_str().is_empty() && full.symlink_metadata().is_ok_and(|m| m.is_file());
+                if secret_dir(&name) || secretish_component(&name, file_leaf) {
+                    return Err("ese archivo o carpeta puede contener secretos y no se consulta".into());
+                }
+            }
+            Component::CurDir => {}
+            _ => return Err("solo se permiten rutas relativas dentro de la carpeta".into()),
+        }
+    }
+    Ok(())
+}
+
 /// `rel` inside the folder `project`, resolved on disk and guaranteed to stay inside it.
 pub(crate) fn resolve(env: &LookupEnv, project: &str, rel: &str) -> Result<(PathBuf, PathBuf), String> {
     let wanted = norm(project);
@@ -191,30 +243,15 @@ pub(crate) fn resolve(env: &LookupEnv, project: &str, rel: &str) -> Result<(Path
     if too_broad(&root) { return Err("esa carpeta es demasiado amplia (tu carpeta personal o la raíz de un disco): abre una terminal dentro de un proyecto".into()); }
     if crate::platform_paths::is_unix_system_path(&root) { return Err("esa carpeta es del sistema: abre una terminal dentro de un proyecto".into()); }
     let rel_path = Path::new(rel);
-    for c in rel_path.components() {
-        match c {
-            Component::Normal(n) => {
-                let n = n.to_string_lossy();
-                // "name:stream" is a Windows alternate data stream: another way to name the same file.
-                if n.contains(':') { return Err("los nombres con ':' no se consultan".into()); }
-                if secret_dir(&n) || secretish(&n) { return Err("ese archivo o carpeta puede contener secretos y no se consulta".into()); }
-            }
-            Component::CurDir => {}
-            _ => return Err("solo se permiten rutas relativas dentro de la carpeta".into()),
-        }
-    }
-    if agent_data_path(&root.join(rel_path)) { return Err("ese archivo o carpeta puede contener secretos y no se consulta".into()); }
-    let full = root.join(rel_path).canonicalize().map_err(|_| "no existe".to_owned())?;
+    let candidate = root.join(rel_path);
+    check_components(rel_path, &candidate)?;
+    if agent_data_path(&candidate) { return Err("ese archivo o carpeta puede contener secretos y no se consulta".into()); }
+    let full = candidate.canonicalize().map_err(|_| "no existe".to_owned())?;
     if !full.starts_with(&root) { return Err("la ruta sale de la carpeta".into()); }
     if agent_data_path(&full) { return Err("ese archivo o carpeta puede contener secretos y no se consulta".into()); }
     // A symlink may have pointed, from inside the folder, at something secret.
     if let Ok(inside) = full.strip_prefix(&root) {
-        for c in inside.components() {
-            if let Component::Normal(n) = c {
-                let n = n.to_string_lossy();
-                if secret_dir(&n) || secretish(&n) { return Err("ese archivo o carpeta puede contener secretos y no se consulta".into()); }
-            }
-        }
+        check_components(inside, &full)?;
     }
     Ok((root, full))
 }
@@ -315,8 +352,9 @@ fn list_dir(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            if secret_dir(&name) || secretish(&name) || agent_data_path(&e.path()) { return None; }
-            Some(if e.file_type().map(|t| t.is_dir()).unwrap_or(false) { format!("{name}/") } else { name })
+            let kind = e.file_type().ok()?;
+            if secret_dir(&name) || secretish_component(&name, || kind.is_file()) || agent_data_path(&e.path()) { return None; }
+            Some(if kind.is_dir() { format!("{name}/") } else { name })
         })
         .collect();
     names.sort();
@@ -349,10 +387,10 @@ fn search(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
         for e in entries {
             let name = e.file_name().to_string_lossy().into_owned();
             let Ok(ft) = e.file_type() else { continue };
-            if ft.is_symlink() || secret_dir(&name) || secretish(&name) || agent_data_path(&e.path()) { continue; }
+            if ft.is_symlink() || secret_dir(&name) || secretish_component(&name, || ft.is_file()) || agent_data_path(&e.path()) { continue; }
             let path = e.path();
             if ft.is_dir() {
-                if !SKIP_DIRS.contains(&name.as_str()) { stack.push(path); }
+                if !skip_dir(&name) { stack.push(path); }
                 continue;
             }
             if files >= SEARCH_FILES { break 'walk; }
@@ -371,10 +409,15 @@ fn search(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
     Ok(if hits.is_empty() { format!("(sin coincidencias en {files} archivos)") } else { hits.join("\n") })
 }
 
-fn terminal_tail(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
+fn terminal_tail(env: &LookupEnv, l: &RawLookup, visible: &dyn Fn(&crate::terminal::protocol::SessionInfo) -> bool) -> Result<String, String> {
     let term = env.terminals.ok_or("no hay conexión con las terminales de Radar")?;
     let list = term.list().map_err(|_| "no se pudo consultar las terminales".to_owned())?;
-    let target = targets(&list).into_iter().take(MAX_TARGETS_PUBLIC).find(|t| t.reference == l.target).ok_or("esa terminal no existe o no está activa")?;
+    // A reference can come from a different listing. Its position in this prompt is not an access check.
+    let target = targets(&list).into_iter().find(|t| t.reference == l.target)
+        .ok_or("esa terminal no existe o no está activa")?;
+    if !list.iter().any(|s| s.alive && s.id == target.hosted_id && visible(s)) {
+        return Err("esa terminal no está disponible para consultas".into());
+    }
     let lines = term.tail(&target.hosted_id, TAIL_LINES).map_err(|_| "no se pudo leer la terminal".to_owned())?;
     Ok(lines.join("\n"))
 }
@@ -399,6 +442,11 @@ fn audit_of(env: &LookupEnv) -> Result<String, String> {
 
 /// Runs one round. Returns the text to hand back to the model and what to show the user.
 pub fn run_round(lookups: &[RawLookup], env: &LookupEnv) -> (String, Vec<LookupLog>) {
+    run_round_visible(lookups, env, &|s| !env.memory.is_some_and(|m| m.internal_terminal(s)))
+}
+
+pub(super) fn run_round_visible(lookups: &[RawLookup], env: &LookupEnv,
+    visible: &dyn Fn(&crate::terminal::protocol::SessionInfo) -> bool) -> (String, Vec<LookupLog>) {
     let mut text = String::new();
     let mut logs = Vec::new();
     for (i, l) in lookups.iter().take(MAX_LOOKUPS_PER_ROUND).enumerate() {
@@ -413,7 +461,7 @@ pub fn run_round(lookups: &[RawLookup], env: &LookupEnv) -> (String, Vec<LookupL
             "list_dir" => list_dir(env, l),
             "read_file" => read_file(env, l),
             "search" => search(env, l),
-            "terminal_tail" => terminal_tail(env, l),
+            "terminal_tail" => terminal_tail(env, l, visible),
             "memory" => memory_of(env, l),
             "audit" => audit_of(env),
             _ => Err("esa consulta no existe".into()),

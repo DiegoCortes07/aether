@@ -24,11 +24,14 @@ pub(super) fn permitted(path: &Path, internal: bool) -> bool {
     }
     #[cfg(unix)]
     if crate::terminal::sys::is_remote_path(path) {return false;}
-    for (i,name) in normalized.split('/').enumerate() {
+    let mut parts = normalized.split('/').enumerate().peekable();
+    while let Some((i,name)) = parts.next() {
         if name.is_empty() || name=="." {continue;}
         if i==0 && name.len()==2 && name.as_bytes()[0].is_ascii_alphabetic() && name.ends_with(':') {continue;}
         if name==".." || name.contains(':') || name.trim_end_matches(['.',' '])!=name
-            || secretish(name) || secret_dir(name) {return false;}
+            || secret_dir(name) || secretish_component(name, || {
+                parts.peek().is_none() && path.symlink_metadata().is_ok_and(|m| m.is_file())
+            }) {return false;}
     }
     !agent_data_path(Path::new(text))
 }
@@ -169,7 +172,7 @@ impl Reader<'_> {
             let shown=slashes(&rel);
             if folder {
                 let name=path.file_name().unwrap_or_default().to_string_lossy();
-                if !SKIP_DIRS.contains(&name.as_ref()) {
+                if !skip_dir(&name) {
                     if depth>=SEARCH_DEPTH {walk.deep+=1;} else if !self.visit(&path,depth+1,walk)? {return Ok(false);}
                 }
                 walk.last=Some((rel,usize::MAX));

@@ -21,6 +21,10 @@ Si pides un archivo o una búsqueda documental concreta y hay varios proyectos c
 
 Se conservan los filtros de credenciales y rutas, el enmascaramiento y la auditoría. La lectura por rango o cursor sigue limitada a proyectos reconocidos. Las lecturas locales ordinarias fuera de proyecto mantienen su política y su aviso propios. Las acciones, los escaneos y las confirmaciones conservan sus permisos independientes.
 
+Las búsquedas recursivas omiten los directorios `reports/` (también `Reports/`) para que los informes históricos no consuman el presupuesto destinado al código. Puedes pedir un archivo concreto dentro de esos directorios con `read_file`.
+
+El filtro de nombres distingue módulos como `chat_history.rs`, `tokenizer.ts` o `password_reset.py` de configuraciones privadas como `.env`, `credentials.json` o `secrets.py`. La excepción para código solo se aplica al archivo, nunca a las carpetas de su ruta.
+
 ## Catálogo base
 
 | Tarea | Nombres exactos |
@@ -62,7 +66,11 @@ Siete herramientas condicionales gobiernan los [encargos](aether-workbench.md): 
 
 ## Transporte y aprobación
 
-En el chat, `message_agent` puede enviar un mensaje a un agente activo aunque haya más de 12 terminales. Si el destinatario queda fuera de las 12 que ofrece el asistente de escritorio, AETHER siempre pide confirmación. Al aprobar, comprueba que la terminal siga activa y pertenezca al mismo agente.
+Los contextos de acciones y consultas muestran hasta 32 terminales activas, de la más reciente a la más antigua. Si el límite de entradas o de espacio deja fuera terminales, programas o carpetas, indican cuántos se omitieron. El límite de una acción global también es de 32 destinatarios.
+
+`terminal_tail` acepta la referencia exacta `t-…` de una terminal activa aunque no aparezca en el contexto recortado. Las terminales internas no están disponibles para esta consulta.
+
+En el chat, `message_agent` y `stop_agent` aceptan una referencia exacta aunque no figure en esa lista. Ampliar la lista no amplía los permisos automáticos: fuera de las 12 terminales activas más antiguas o de la ventana de 32 más recientes, AETHER siempre pide confirmación. Al aprobar una detención, vuelve a comprobar que la terminal siga activa y conserve el mismo propietario.
 
 El registro indica qué motores pueden usar llamadas nativas. Después de resolver `auto`, AETHER comprueba que tenga un adaptador listo para el motor y modelo efectivos:
 

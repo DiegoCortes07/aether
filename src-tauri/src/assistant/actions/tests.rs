@@ -13,7 +13,7 @@ fn aether_confirmation_token_has_no_deadline_but_regular_tokens_keep_the_ttl() {
     let mem = memory();
     let ctx = AutoContext { settings: AutonomySettings::default(), memory: Some(&mem), only_sessions: None, waiting: &[], roots: &[], launch_folders: &[], confirm_only: true };
     let reg = Registry::new();
-    let Issued::Pending(asked) = reg.issue_in_context(&raw("term_write", "t-launch-1", "hola"), &w, &[], &ctx, NOW, Some(&|_| true)).unwrap() else { panic!("expected confirmation") };
+    let Issued::Pending(asked) = reg.issue_in_context(&raw("term_write", "t-launch-1", "hola"), &w, &[], &ctx, NOW, TargetContext { chat: true, visible: &|_| true }).unwrap() else { panic!("expected confirmation") };
     assert_eq!(asked.expires_at, NO_DEADLINE);
     assert!(reg.execute(&asked.token, &asked.proposal, &w, Some(&mem), NOW + TOKEN_TTL_MS + 1).is_ok());
 }
@@ -179,6 +179,70 @@ fn the_context_names_what_can_be_targeted_without_anything_that_changes_by_the_s
     assert!(text.contains("- C:\\work\\alpha"));
     assert!(!text.contains("1234"), "the idle time would make every preview stale");
     assert!(!text.contains("dead") && !text.contains("bad id"));
+}
+
+#[test]
+fn context_targets_are_newest_first_and_complete_rows_report_omissions() {
+    let sessions: Vec<_> = (0..40).map(|i| session(&format!("s{i:02}"), "gentle-shell", Some(&format!("owner-{i}")), i, true)).collect();
+    let text = context_section(&sessions, &[], &[]);
+    assert!(text.contains("- t-s39:"), "newest terminal is presented: {text}");
+    assert!(text.contains("- t-s08:"), "the last of the 32-terminal presentation window is present: {text}");
+    assert!(!text.contains("- t-s07:"), "older terminal is outside the window: {text}");
+    assert!(text.contains("terminals omitted: 8"), "terminal truncation is explicit: {text}");
+    assert!(text.chars().count() <= SECTION_CHARS, "whole action section stays bounded");
+}
+
+#[test]
+fn context_keeps_recent_projects_and_marks_count_and_character_cuts() {
+    let mut sessions: Vec<_> = (0..40).map(|i| {
+        let mut s = session(&format!("s{i:02}"), "gentle-shell", None, i, false);
+        s.cwd = format!("C:\\work\\project-{i:02}");
+        s
+    }).collect();
+    // Assistant::known_projects returns the most recently active projects first.
+    let projects: Vec<_> = sessions.iter().rev().map(|s| s.cwd.clone()).collect();
+    let text = context_section(&sessions, &[], &projects);
+    assert!(text.contains("- C:\\work\\project-39") && !text.contains("- C:\\work\\project-07"), "{text}");
+    assert!(text.contains("folders omitted: 8"), "{text}");
+
+    sessions[39].cwd = format!("C:\\work\\{}", "長".repeat(SECTION_CHARS));
+    let text = context_section(&sessions, &[], &[sessions[39].cwd.clone()]);
+    assert!(text.chars().count() <= SECTION_CHARS && !text.contains('長'), "{text}");
+    assert!(text.contains("folders omitted: 1"), "{text}");
+}
+
+#[test]
+fn exact_chat_actions_outside_the_newest_32_still_require_confirmation() {
+    let w = Fake::default();
+    *w.sessions.lock().unwrap() = (0..40).map(|i| session(&format!("s{i:02}"), "gentle-shell", Some(&format!("owner-{i}")), i, true)).collect();
+    let reg = Registry::new();
+    let mem = memory();
+    let ctx = switches_on(&mem, &[], false);
+    let propose = |action, payload| reg.issue_in_context(&raw(action, "t-s00", payload), &w, &[], &ctx, NOW,
+        TargetContext { chat: true, visible: &|_| true });
+    let err = reg.issue_with(&raw(ACTION_KILL, "t-s00", ""), &w, &[], &ctx, NOW).unwrap_err();
+    assert!(err.message.contains("fuera de la ventana") && !err.message.contains("no existe"), "{err:?}");
+    assert!(matches!(propose(ACTION_WRITE, "hola"), Ok(Issued::Pending(_))));
+    let Issued::Pending(kill) = propose(ACTION_KILL, "").unwrap() else { panic!("must ask even with auto_kill") };
+    assert!(w.log().is_empty());
+    reg.execute(&kill.token, &kill.proposal, &w, Some(&mem), NOW + 1).unwrap();
+    assert_eq!(w.log(), ["kill s00"]);
+}
+
+#[test]
+fn typed_keys_resolve_exact_chat_targets_and_check_visibility() {
+    let w = Fake::default();
+    *w.sessions.lock().unwrap() = (0..40).map(|i| session(&format!("s{i:02}"), "gentle-shell", Some(&format!("owner-{i}")), i, true)).collect();
+    let reg = Registry::new();
+    let mem = memory();
+    let ctx = switches_on(&mem, &[], true);
+    let propose = |target| reg.issue_in_context(&raw(ACTION_KEY, target, "interrupt"), &w, &[], &ctx, NOW,
+        TargetContext { chat: true, visible: &|s| s.id != "s39" });
+    assert!(propose("t-s39").is_err());
+    let Issued::Pending(asked) = propose("t-s00").unwrap() else { panic!("typed keys always ask") };
+    assert!(w.log().is_empty());
+    reg.execute(&asked.token, &asked.proposal, &w, Some(&mem), NOW + 1).unwrap();
+    assert_eq!(w.log(), [format!("write s00 {:?} owner-0/None", "\x1b")]);
 }
 
 #[test]
@@ -507,35 +571,41 @@ fn a_message_is_one_line_and_never_opens_the_agents_shell_mode() {
 }
 
 #[test]
-fn only_the_terminals_the_context_listed_can_be_targeted() {
+fn desktop_actions_accept_targets_in_the_32_terminal_window_only() {
     let w = Fake::default();
-    *w.sessions.lock().unwrap() = (0..MAX_TARGETS as u64 + 3).map(|i| session(&format!("s{i:02}"), "gentle-shell", Some(&format!("radar-{i}")), i, true)).collect();
+    *w.sessions.lock().unwrap() = (0..MAX_TERMINAL_TARGETS as u64 + 3).map(|i| session(&format!("s{i:02}"), "gentle-shell", Some(&format!("radar-{i}")), i, true)).collect();
     let reg = Registry::new();
-    assert!(reg.issue(&raw("term_write", "t-s11", "hola"), &w, &[], NOW).is_ok());
-    assert_eq!(reg.issue(&raw("term_write", "t-s12", "hola"), &w, &[], NOW).unwrap_err().code, "action_invalid", "listed 12, so the 13th is not offered");
+    assert!(reg.issue(&raw("term_write", "t-s34", "hola"), &w, &[], NOW).is_ok(), "newest terminal is within the presentation window");
+    let outside = reg.issue(&raw("term_write", "t-s02", "hola"), &w, &[], NOW).unwrap_err();
+    assert!(outside.message.contains("fuera de la ventana") && !outside.message.contains("no existe"), "{outside:?}");
 }
 
 #[test]
-fn chat_can_confirm_a_message_to_a_live_agent_beyond_the_desktop_window() {
+fn the_expanded_window_never_auto_stops_or_auto_writes_to_the_new_recipients() {
     let w = Fake::default();
     *w.sessions.lock().unwrap() = (0..14).map(|i| session(&format!("s{i}"), "gentle-shell", Some(&format!("owner-{i}")), i, true)).collect();
     let reg = Registry::new();
     let mem = memory();
     let ctx = switches_on(&mem, &[], false);
     let visible = |s: &SessionInfo| s.id != "s12";
-    let propose = |action, target| reg.issue_in_context(&raw(action, target, "pasa los tests"), &w, &[], &ctx, NOW, Some(&visible));
+    let propose = |action, target| reg.issue_in_context(&raw(action, target, "pasa los tests"), &w, &[], &ctx, NOW,
+        TargetContext { chat: true, visible: &visible });
     assert!(propose(ACTION_WRITE, "t-s12").is_err(), "internal recipient");
-    assert!(propose(ACTION_KILL, "t-s13").is_err(), "no expansion of kill scope");
-    let Issued::Pending(ask) = propose(ACTION_WRITE, "t-s13").unwrap() else { panic!("must ask even with auto_message") };
+    assert!(propose(ACTION_KILL, "t-s12").is_err(), "internal recipient");
+    let Issued::Pending(kill) = propose(ACTION_KILL, "t-s13").unwrap() else { panic!("must ask even with auto_kill") };
     assert!(w.log().is_empty());
+    reg.execute(&kill.token, &kill.proposal, &w, Some(&mem), NOW + 1).unwrap();
+    assert!(w.log().contains(&"kill s13".to_owned()));
+    let Issued::Pending(ask) = propose(ACTION_WRITE, "t-s13").unwrap() else { panic!("must ask even with auto_message") };
+    assert_eq!(w.log().len(), 1, "the write is still pending");
     w.sessions.lock().unwrap()[0].alive = false;
     assert!(propose(ACTION_WRITE, "t-s0").is_err(), "closed in this turn");
     let result = reg.execute(&ask.token, &ask.proposal, &w, Some(&mem), NOW + 1).unwrap();
     assert_eq!(result.status, "ok");
-    assert_eq!(w.log(), [r#"write s13 "pasa los tests" owner-13/None"#, r#"write s13 "\r" owner-13/None"#]);
+    assert_eq!(w.log(), ["kill s13", r#"write s13 "pasa los tests" owner-13/None"#, r#"write s13 "\r" owner-13/None"#]);
     let audit = mem.audit_list(10);
-    assert_eq!(audit.len(), 1);
-    assert!(audit[0].approved_by_user && audit[0].execution_status == "ok");
+    assert_eq!(audit.len(), 2);
+    assert!(audit.iter().all(|row| row.approved_by_user && row.execution_status == "ok"));
 }
 
 #[test]
