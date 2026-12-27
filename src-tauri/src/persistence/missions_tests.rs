@@ -1,4 +1,4 @@
-use super::missions::{MissionComparison, MAX_MISSION_COMPARISONS, MAX_MISSIONS};
+use super::missions::{MissionComparison, MissionStage, MAX_MISSION_COMPARISONS, MAX_MISSIONS};
 use super::*;
 
 fn brief(id: &str, created_ms: u64, objective: &str) -> MissionBrief {
@@ -31,27 +31,35 @@ fn stage_checkpoints_survive_reopening_but_not_rebinding_or_forgetting_a_mission
     let dir = std::env::temp_dir().join(format!("agent-radar-stages-test-{}", uuid::Uuid::new_v4()));
     let path = dir.join(DB_FILE);
     let mission = brief("abc123", 100, "Fix the retry");
+    let reading = MissionStage {
+        id: "abc123".into(), created_ms: 100, hosted: "original".into(), program: "codex".into(),
+        host_started_ms: Some(90), phase: Phase::Verifying, observed_ms: 200,
+    };
     {
         let memory = Memory::open(&path).unwrap();
         memory.mission_launch_save(&mission, "original", "codex").unwrap();
         let (_, stages) = memory.mission_roster();
         assert_eq!(stages[0].phase, Phase::Launched);
         assert_eq!(stages[0].host_started_ms, None);
-        memory.mission_stage_save("abc123", 100, "original", 90, Phase::Verifying, 200).unwrap();
+        memory.mission_stage_save(&reading).unwrap();
     }
     let memory = Memory::open(&path).unwrap();
     memory.mission_launch_save(&brief("abc123", 300, "new task"), "other", "agy").unwrap();
-    for (launch, host, start, at) in [(100, "other", 90, 300), (100, "original", 250, 300),
-        (300, "original", 90, 300), (100, "original", 90, 150)] {
-        memory.mission_stage_save("abc123", launch, host, start, Phase::Working, at).unwrap();
+    let newer = MissionStage { phase: Phase::Working, observed_ms: 300, ..reading.clone() };
+    for wrong in [
+        MissionStage { hosted: "other".into(), ..newer.clone() },
+        MissionStage { program: "agy".into(), ..newer.clone() },
+        MissionStage { host_started_ms: Some(250), ..newer.clone() },
+        MissionStage { created_ms: 300, ..newer.clone() },
+        MissionStage { observed_ms: 150, ..newer },
+    ] {
+        memory.mission_stage_save(&wrong).unwrap();
     }
     let (briefs, stages) = memory.mission_roster();
     assert_eq!(briefs, vec![mission]);
-    assert_eq!(stages, vec![missions::MissionStage {
-        id: "abc123".into(), created_ms: 100, hosted: "original".into(), program: "codex".into(),
-        host_started_ms: Some(90), phase: Phase::Verifying, observed_ms: 200,
-    }]);
+    assert_eq!(stages, vec![reading.clone()]);
     memory.clear().unwrap();
+    memory.mission_stage_save(&reading).unwrap();
     assert!(memory.mission_roster().1.is_empty());
     memory.mission_brief_save(&brief("abc123", 100, "legacy brief")).unwrap();
     assert!(memory.mission_roster().1.is_empty(), "clearing must remove the checkpoint too");

@@ -607,6 +607,17 @@ fn finished_and_recent_sections_use_real_rows_and_stable_fold_ids() {
 }
 
 #[test]
+fn a_paused_live_mission_keeps_its_status_and_its_recovered_bar() {
+    let stage = Stage::from_phase(crate::aether::mission_card::Phase::Working, true);
+    for state in ["interrupted", "error"] {
+        let agent = row("m", 0, "codex", "project", state, 1);
+        let lines = tree(&[agent], &HashSet::new());
+        let rows = drawn(&brief(&lines, None, &[("m".into(), stage)], 44, true), 44);
+        assert!(rows.iter().any(|r| r.contains(word(state)) && r.contains('━')), "{rows:?}");
+    }
+}
+
+#[test]
 fn a_restored_stage_draws_a_bar_before_feed_linking_but_never_over_an_alert_or_as_merge_advice() {
     let stage = Stage::from_phase(crate::aether::mission_card::Phase::Ready, true);
     for state in ["host-alive", "working", "idle"] {

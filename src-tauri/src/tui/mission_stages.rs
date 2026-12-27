@@ -67,8 +67,17 @@ impl Sources {
             // A closed transcript cannot advance a stage, nor does it prove
             // the hosting process exited. Keep the last known checkpoint.
             let (current, evidence) = phase.recovered(at, row.filter(|r| !r.ended), &stream);
-            if let (Some((updates, now)), Some(prev), Some(ts)) = (recorder, saved, evidence) {
-                if ts <= now { updates.observe(prev, s.started_ms, current, ts); }
+            if let (Some((updates, now)), Some(ts)) = (recorder, evidence) {
+                // An older launch can earn its first durable checkpoint only
+                // from the exact handoff in the linked post-launch stream.
+                // A title match alone remains a transient display hint.
+                let legacy = (saved.is_none() && handoff == Some(brief.id.as_str())).then(|| MissionStage {
+                    id: brief.id.clone(), created_ms: brief.created_ms, hosted: s.id.clone(),
+                    program: s.program.clone(), host_started_ms: None, phase, observed_ms: at,
+                });
+                if let Some(prev) = saved.or(legacy.as_ref()).filter(|_| ts <= now) {
+                    updates.observe(prev, s.started_ms, current, ts);
+                }
             }
             Some((target, Stage::from_phase(current, true)))
         }).collect()

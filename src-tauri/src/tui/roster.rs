@@ -856,6 +856,9 @@ fn row_word(row: &RadarRow) -> &'static str {
 
 pub(super) fn telling(row: &RadarRow, stage: Option<Stage>) -> Telling {
     if let Some(colour) = alert_colour(row.state) { return Telling::Alert(row_word(row), colour); }
+    if row.state == "interrupted" && stage.is_some_and(|s| s.recovered) {
+        return Telling::Alert(row_word(row), theme::MUTED);
+    }
     let works = doing(row) == Doing::Working && !row.done;
     match stage {
         Some(stage) if stage.recovered && matches!(row.state, "working" | "running-tool" | "host-alive" | "idle") => Telling::Mission(stage),
@@ -1031,7 +1034,7 @@ fn brief_card(family: &Family, telling: &Telling, stage: Option<Stage>, portrait
         Telling::Alert(word, colour) => {
             second.push(Span::styled(cut(word, room), Style::new().fg(*colour).add_modifier(Modifier::BOLD)));
             let left = room.saturating_sub(wide(word) + 1);
-            if let Some(stage) = stage.filter(|_| left >= 5 && matches!(family.row.state, "waiting-permission" | "waiting-answer")) {
+            if let Some(stage) = stage.filter(|s| left >= 5 && (s.recovered || matches!(family.row.state, "waiting-permission" | "waiting-answer"))) {
                 second.push(blank(1));
                 draw_stage(&mut second, stage, left);
             }

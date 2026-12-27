@@ -101,7 +101,7 @@ Al volver a abrir AETHER, la lista recupera la barra de una misión si el host c
 
 Si el host deja de responder, la lista conserva los agentes observados como datos sin confirmar, sin atribuirles avisos de pantalla actuales. Cada consulta distingue una desconexión de una lista vacía confirmada, aunque otra consulta simultánea ya haya recuperado la conexión.
 
-Las misiones anteriores a este registro se reconocen solo si coinciden carpeta e intervalo de lanzamiento y hay una referencia al handoff o un lanzamiento del asistente en el worktree dedicado. No se deduce una misión por compartir carpeta. Reabrir no repite la tarea, no escribe en la terminal ni restaura autorizaciones.
+Las misiones anteriores a este registro se reconocen solo si coinciden carpeta e intervalo de lanzamiento y hay una referencia al handoff o un lanzamiento del asistente en el worktree dedicado. Solo se guarda el primer registro de una misión anterior si la sesión enlazada muestra el handoff exacto. El título por sí solo no crea un vínculo permanente. Reabrir no repite la tarea, no escribe en la terminal ni restaura autorizaciones.
 
 La ficha local de cada misión conserva también la identidad de su terminal (id, programa e inicio) y la última etapa observada con su hora. El vigilante actualiza la etapa solo al cambiar. Tras una reapertura, si aparecen eventos nuevos de esa misma misión, AETHER guarda los cambios de etapa en segundo plano y al cerrar normalmente. Así, otra reapertura puede recuperar la etapa aunque esos eventos ya no estén en memoria.
 

@@ -1043,7 +1043,11 @@ impl Aether {
                     // hides a chat card but does not stop its roster checkpoint.
                     if last.phase != card.phase {
                         if let (Some(memory), Some(start)) = (assistant.memory(), host_start.get()) {
-                            let _ = memory.mission_stage_save(&card.id, started_ms, &card.hosted, start, card.phase, now_ms());
+                            let _ = memory.mission_stage_save(&crate::persistence::missions::MissionStage {
+                                id: card.id.clone(), created_ms: started_ms, hosted: card.hosted.clone(),
+                                program: m.program.clone(), host_started_ms: Some(start),
+                                phase: card.phase, observed_ms: now_ms(),
+                            });
                         }
                     }
                     let same_chat = engine.upgrade().is_none_or(|a| a.conversation_key() == conversation);

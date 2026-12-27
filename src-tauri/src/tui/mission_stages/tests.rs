@@ -87,7 +87,7 @@ fn reopening_with_an_empty_chat_recovers_the_stage_and_follows_new_calls() {
     {
         let memory = Memory::open(&path).unwrap();
         memory.mission_launch_save(&brief(), &host().id, &host().program).unwrap();
-        memory.mission_stage_save("abc123", 100, "terminal", 90, Phase::Working, 200).unwrap();
+        memory.mission_stage_save(&saved(Phase::Working).saved[0]).unwrap();
     }
     let memory = Arc::new(Memory::open(&path).unwrap());
     let (_tx, rx) = std::sync::mpsc::channel();
@@ -137,7 +137,7 @@ fn reopening_with_an_empty_chat_recovers_the_stage_and_follows_new_calls() {
 fn a_quick_check_without_a_call_id_does_not_leave_a_verifying_checkpoint_after_it_ends() {
     let memory = Memory::open_in_memory().unwrap();
     memory.mission_launch_save(&brief(), &host().id, &host().program).unwrap();
-    memory.mission_stage_save("abc123", 100, "terminal", 90, Phase::Working, 200).unwrap();
+    memory.mission_stage_save(&saved(Phase::Working).saved[0]).unwrap();
     let updates = StageUpdates::default();
     let source = saved(Phase::Working);
     let project = |events: &[AgentEvent]| source.project(&[host()], &[brief()], events,
@@ -191,6 +191,39 @@ fn chat_wins_and_new_work_revokes_a_previous_ready_stage() {
     assert_eq!(stages(&source, &[host()], &[]), vec![("agent".into(), current)]);
     source.live[0].1 = None;
     assert!(stages(&source, &[host()], &[]).is_empty(), "conflicting chat cards must not fall back");
+}
+
+#[test]
+fn an_observed_legacy_handoff_survives_another_reopen_after_its_events_roll_out() {
+    let memory = Memory::open_in_memory().unwrap();
+    memory.mission_brief_save(&brief()).unwrap();
+    let updates = StageUpdates::default();
+    let project = |events: &[AgentEvent]| Sources::default().project(&[host()], &[brief()], events,
+        &crate::assistant::session_rows_with_actors(events), Some((&updates, 1_000)));
+    let check = event(Kind::ToolStart, 300);
+    let verifying = Stage::from_phase(Phase::Verifying, true);
+    assert_eq!(project(&[check.clone()])[0].1, verifying);
+    updates.flush(&memory);
+    assert!(memory.mission_roster().1.is_empty(), "a title is not a permanent binding");
+
+    let mut prompt = event(Kind::Prompt, 200);
+    prompt.text = Some("Lee primero el handoff: C:/local/handoffs/abc123.md".into());
+    let observed = vec![prompt, check];
+    assert_eq!(project(&observed)[0].1, verifying);
+    updates.flush(&memory);
+    let reopened = Sources { live: vec![], saved: memory.mission_roster().1 };
+    let mut expected = saved(Phase::Verifying).saved;
+    expected[0].observed_ms = 300;
+    assert_eq!(reopened.saved, expected);
+    let renamed = SessionInfo { title: "renamed".into(), ..host() };
+    assert_eq!(stages(&reopened, &[renamed], &[])[0].1, verifying);
+
+    // A still-queued reading cannot attach itself to a later use of this mission id.
+    let _ = project(&observed);
+    memory.clear().unwrap();
+    memory.mission_brief_save(&MissionBrief { created_ms: 500, ..brief() }).unwrap();
+    updates.flush(&memory);
+    assert!(memory.mission_roster().1.is_empty());
 }
 
 #[test]

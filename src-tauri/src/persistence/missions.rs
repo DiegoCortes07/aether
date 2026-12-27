@@ -69,8 +69,7 @@ impl StageUpdates {
         // observations in the bounded queue for the next discovery pass.
         let batch = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for stage in batch {
-            let Some(start) = stage.host_started_ms else { continue };
-            if memory.mission_stage_save(&stage.id, stage.created_ms, &stage.hosted, start, stage.phase, stage.observed_ms).is_ok() {
+            if memory.mission_stage_save(&stage).is_ok() {
                 self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p != &stage);
             }
         }
@@ -186,15 +185,21 @@ impl Memory {
         tx.commit().map_err(|e| e.to_string())
     }
 
-    /// Only advance the original launch. A late watcher cannot recreate a
-    /// forgotten row, attach a reused terminal, or overwrite a newer sample.
-    pub(crate) fn mission_stage_save(&self, id: &str, created_ms: u64, hosted: &str, host_started_ms: u64,
-        phase: Phase, observed_ms: u64) -> Result<(), String> {
+    /// Only an existing brief can acquire a checkpoint (including a live
+    /// pre-checkpoint handoff). Recheck identity and age in the same write:
+    /// a delayed sample must not resurrect a cleared or rebound launch.
+    pub(crate) fn mission_stage_save(&self, stage: &MissionStage) -> Result<(), String> {
+        let Some(start) = stage.host_started_ms.filter(|&ts| ts != 0) else { return Ok(()) };
         self.conn.lock().unwrap().execute(
-            "UPDATE aether_mission_stages SET host_started_at=?4, phase=?5, observed_at=?6
-             WHERE mission_id=?1 AND created_at=?2 AND hosted_id=?3
-             AND (host_started_at IS NULL OR host_started_at=?4) AND observed_at<=?6",
-            params![id, created_ms as i64, hosted, host_started_ms as i64, stage_name(phase), observed_ms as i64],
+            "INSERT INTO aether_mission_stages (mission_id, created_at, hosted_id, program, host_started_at, phase, observed_at)
+             SELECT mission_id, created_at, ?3, ?4, ?5, ?6, ?7 FROM aether_mission_briefs
+             WHERE mission_id=?1 AND created_at=?2 AND created_at<=?7
+             ON CONFLICT(mission_id) DO UPDATE SET
+               host_started_at=excluded.host_started_at, phase=excluded.phase, observed_at=excluded.observed_at
+             WHERE created_at=excluded.created_at AND hosted_id=excluded.hosted_id AND program=excluded.program
+               AND (host_started_at IS NULL OR host_started_at=excluded.host_started_at) AND observed_at<=excluded.observed_at",
+            params![stage.id, stage.created_ms as i64, stage.hosted, stage.program,
+                start as i64, stage_name(stage.phase), stage.observed_ms as i64],
         ).map(|_| ()).map_err(|e| e.to_string())
     }
 
