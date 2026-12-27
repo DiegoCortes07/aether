@@ -1192,3 +1192,31 @@ fn the_held_overview_takes_its_windows_back_and_closes_on_the_last_back() {
     assert!(board.window(Win::Back, size(120, 40)));
     assert!(!board.content().unwrap().sheet_open(), "a window opened by its number alone closes on Esc");
 }
+
+#[test]
+fn a_blocked_agent_state_has_a_high_contrast_status_chip_in_default_and_light_themes() {
+    let mut session = model(&board_of(quiet())).clone();
+    session.state = "waiting-permission";
+    let original = theme::active_theme();
+    for palette in ["constelación", "alba"] {
+        assert!(theme::preview_theme(palette), "{palette} exists");
+        let status = header(&session, 80).remove(1);
+        let state = status.spans.iter().find(|span| span.content == radar::state_word("waiting-permission")).unwrap();
+        assert_eq!(state.style.fg, Some(theme::NEUTRAL), "status text stays readable on its tint in {palette}");
+        assert_eq!(state.style.bg, Some(theme::tint(theme::AMBER)), "the blocked state has a semantic amber ground in {palette}");
+        assert!(state.style.add_modifier.contains(Modifier::BOLD), "the blockage reads before secondary detail");
+    }
+    assert!(theme::preview_theme(original));
+}
+
+#[test]
+fn the_latest_message_line_has_weight_without_losing_text_or_promoting_placeholders() {
+    let message = last::Shown { head: "hace <1 min".into(), body: "Progreso anterior\nÚltimo avance".into(), placeholder: false };
+    let rows = message_rows(&message, 40);
+    let last = rows.last().unwrap();
+    assert_eq!(last.spans[0].content, "Último avance");
+    assert_eq!(last.spans[0].style.fg, Some(theme::CYAN));
+    assert!(last.spans[0].style.add_modifier.contains(Modifier::BOLD));
+    let placeholder = last::Shown { body: "Todavía sin mensaje".into(), placeholder: true, ..message };
+    assert!(!message_rows(&placeholder, 40).iter().any(|line| line.spans.iter().any(|span| span.style.add_modifier.contains(Modifier::BOLD))));
+}

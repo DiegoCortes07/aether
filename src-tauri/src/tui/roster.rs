@@ -1019,6 +1019,11 @@ fn brief_card(family: &Family, telling: &Telling, stage: Option<Stage>, portrait
         let filled = ((bar as f64 * stage.share()).round() as usize).clamp(usize::from(stage.reached > 0), bar);
         spans.push(Span::styled("━".repeat(filled), Style::new().fg(who.color)));
         spans.push(Span::styled("━".repeat(bar - filled), Style::new().fg(theme::TRACK)));
+        let count = format!(" {}/{} ", stage.reached, stage.all);
+        if room >= bar + 1 + count.len() {
+            spans.push(blank(1));
+            spans.push(Span::styled(count, Style::new().fg(theme::NEUTRAL).bg(theme::tint(theme::CYAN)).add_modifier(Modifier::BOLD)));
+        }
     };
     match telling {
         Telling::Alert(word, colour) => {

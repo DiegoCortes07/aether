@@ -520,8 +520,14 @@ fn header(model: &Model, width: usize) -> Vec<Line<'static>> {
     });
     let with_effort = model.effort.as_ref().map(|effort| who.iter().cloned().chain([dot(), muted(format!("esfuerzo {effort}"))]).collect::<Vec<_>>());
     let (_, colour) = theme::state_glyph(model.state);
+    let blocked = matches!(model.state, "waiting-permission" | "waiting-answer" | "error");
     let state = |age: Option<String>| {
-        let mut row = vec![Span::styled(radar::state_word(model.state), Style::new().fg(colour))];
+        let style = if blocked {
+            Style::new().fg(theme::NEUTRAL).bg(theme::tint(colour)).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(colour).add_modifier(Modifier::BOLD)
+        };
+        let mut row = vec![Span::styled(radar::state_word(model.state), style)];
         row.extend(age.into_iter().flat_map(|age| [dot(), muted(age)]));
         if !model.live {
             row.extend([dot(), Span::styled("no en vivo", Style::new().fg(theme::AMBER))]);
@@ -743,7 +749,16 @@ fn message_rows(message: &last::Shown, width: usize) -> Vec<Line<'static>> {
     if message.placeholder {
         return last::wrap(&message.body, width).into_iter().map(|row| Line::from(muted(row))).collect();
     }
-    chat::markdown(&message.body, width, chat::Paper::flush(theme::CANVAS))
+    let mut rows = chat::markdown(&message.body, width, chat::Paper::flush(theme::CANVAS));
+    if let Some(last) = rows.iter_mut().rev().find(|row| row.spans.iter().any(|span| !span.content.trim().is_empty())) {
+        // Don't spend any of the message's columns on a marker: it may end in code or a table.
+        for span in &mut last.spans {
+            if span.style.fg == Some(theme::TEXT) {
+                span.style = span.style.fg(theme::CYAN).add_modifier(Modifier::BOLD);
+            }
+        }
+    }
+    rows
 }
 
 /// The summary a window of the grid shows under its title, in `width`×`height` cells (two or three rows in the smallest
