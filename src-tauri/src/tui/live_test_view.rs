@@ -157,12 +157,15 @@ impl Viewer {
         let mut rows = snapshot.summary.lines().map(text_row);
         let target = rows.next().unwrap_or_default();
         let status = rows.next().unwrap_or_default();
+        let mut status_line = Vec::new();
+        if status.starts_with("Current:") && status.chars().count() + 12 <= usize::from(body.width) {
+            status_line.push(theme::badge("EN CURSO", theme::CYAN));
+            status_line.push(Span::raw("  "));
+        }
+        status_line.push(Span::styled(status, Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD)));
         let mut lines = vec![
             Line::from(Span::styled(target, Style::new().fg(theme::MUTED))),
-            Line::from(Span::styled(
-                status,
-                Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD),
-            )),
+            Line::from(status_line),
         ];
         let steps: Vec<_> = rows.collect();
         let running = |line: &str| {
@@ -181,12 +184,12 @@ impl Viewer {
             };
             let start = active.map_or(0, |idx| idx.saturating_sub(shown.saturating_sub(1)));
             lines.extend(steps.iter().skip(start).take(shown).map(|line| {
-                let color = if running(line) {
-                    theme::CYAN
+                let step_style = if running(line) {
+                    Style::new().fg(theme::CYAN).bg(theme::PILL_BG).add_modifier(Modifier::BOLD)
                 } else {
-                    theme::TEXT
+                    Style::new().fg(theme::TEXT)
                 };
-                Line::from(Span::styled(line.clone(), Style::new().fg(color)))
+                Line::from(Span::styled(line.clone(), step_style))
             }));
             let omitted = steps.len().saturating_sub(shown);
             if omitted > 0 && shown < budget {
@@ -237,15 +240,16 @@ impl Viewer {
         let tab = Span::styled(" ▷ pruebas ", Style::new().fg(theme::CYAN).bg(night).add_modifier(Modifier::BOLD));
         frame.render_widget(Paragraph::new(Line::from(vec![Span::raw(" "), tab])), strip);
         let back = Line::from(vec![
-            Span::styled("/live close", Style::new().fg(theme::NEUTRAL)),
-            Span::styled(" vuelve   ", Style::new().fg(theme::FAINT)),
+            Span::styled("/live close", Style::new().fg(theme::CYAN).bg(theme::PILL_BG).add_modifier(Modifier::BOLD)),
+            Span::styled(" vuelve   ", Style::new().fg(theme::NEUTRAL)),
             Span::styled("✦ AETHER", Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD)),
             Span::raw(" "),
         ]);
         frame.render_widget(Paragraph::new(back).right_aligned(), strip);
 
-        const LEFT: u16 = 36;
-        let left = Rect::new(area.x + 2, area.y + 2, LEFT, area.height.saturating_sub(3));
+        // Give the captured screen the extra columns on smaller terminals.
+        let sidebar = (area.width / 3).clamp(26, 36);
+        let left = Rect::new(area.x + 2, area.y + 2, sidebar, area.height.saturating_sub(3));
         let mut lines = vec![Line::from(Span::styled("▷ Pruebas en vivo", Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)))];
         let Some(snapshot) = &self.snapshot else {
             lines.push(Line::from(Span::styled("Sin ejecución de pruebas en vivo.", Style::new().fg(theme::MUTED))));
@@ -268,10 +272,10 @@ impl Viewer {
             Span::styled(format!("Paso {at} de {total}"), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD)),
             Span::styled(word, Style::new().fg(colour)),
         ]));
-        let lit = (usize::from(LEFT) * done).checked_div(total).unwrap_or(0);
+        let lit = (usize::from(sidebar) * done).checked_div(total).unwrap_or(0);
         lines.push(Line::from(vec![
             Span::styled("━".repeat(lit), Style::new().fg(theme::CYAN)),
-            Span::styled("─".repeat(usize::from(LEFT) - lit), Style::new().fg(theme::FAINT)),
+            Span::styled("─".repeat(usize::from(sidebar) - lit), Style::new().fg(theme::FAINT)),
         ]));
         lines.push(Line::default());
         let room = usize::from(left.height).saturating_sub(lines.len());
@@ -283,7 +287,7 @@ impl Viewer {
                 failed if failed.starts_with("Failed") => ("✕", theme::RUBY, Style::new().fg(theme::NEUTRAL)),
                 _ => ("✓", theme::EMERALD, Style::new().fg(theme::NEUTRAL)),
             };
-            let label: String = label.chars().take(usize::from(LEFT) - 2).collect();
+            let label = super::select::clip(label, usize::from(sidebar) - 2);
             lines.push(Line::from(vec![Span::styled(mark, Style::new().fg(colour)), Span::raw(" "), Span::styled(label, text)]));
         }
         if lines.len() + 1 < usize::from(left.height) && !notes.is_empty() {
@@ -293,11 +297,11 @@ impl Viewer {
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), left);
 
         // The screen under test, the protagonist: its rows and spaces as they are.
-        let screen = Rect::new(left.x + LEFT + 4, area.y + 2, area.width.saturating_sub(LEFT + 8), area.height.saturating_sub(3));
+        let screen = Rect::new(left.right() + 4, area.y + 2, area.width.saturating_sub(sidebar + 8), area.height.saturating_sub(3));
         let block = ratatui::widgets::Block::bordered()
             .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(Style::new().fg(theme::FAINT))
-            .title(Span::styled(" pantalla en vivo ", Style::new().fg(theme::MUTED)));
+            .border_style(Style::new().fg(theme::BORDER))
+            .title(Span::styled(" pantalla en vivo ", Style::new().fg(theme::CYAN).bg(theme::PILL_BG).add_modifier(Modifier::BOLD)));
         let inner = block.inner(screen);
         frame.render_widget(block, screen);
         let body: Vec<Line> = if !snapshot.screen.is_empty() {
@@ -553,6 +557,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(screen.contains("Current: 2/3"));
+            assert!(screen.contains("EN CURSO"));
             assert!(screen.contains("2. [Running] help"));
             assert!(screen.contains("  │ actual row │"));
         }

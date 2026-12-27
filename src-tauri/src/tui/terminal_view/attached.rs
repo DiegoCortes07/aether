@@ -699,9 +699,10 @@ impl Attached {
         let outers = frames(area, count, bare);
         if bare && count == 2 {
             let x = outers[0].x + outers[0].width;
+            let ink = hosted.iter().find(|s| s.id == self.panes[self.focused].id).and_then(tab_ink);
             for y in outers[0].y..outers[0].y + outers[0].height {
                 if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
-                    cell.set_symbol("│").set_style(Style::new().fg(theme::FAINT));
+                    cell.set_symbol("│").set_style(Style::new().fg(ink.unwrap_or(theme::FAINT)));
                 }
             }
         }
@@ -710,7 +711,8 @@ impl Attached {
             let halo = if i == self.focused && self.focus == Focus::Terminal { theme::Halo::Cyan } else { theme::Halo::Idle };
             let pane = &mut self.panes[i];
             if !bare {
-                frame.render_widget(pane_block(pane, halo, self.aliases.get(&pane.id).map(String::as_str)), outer);
+                let ink = hosted.iter().find(|s| s.id == pane.id).and_then(tab_ink);
+                frame.render_widget(pane_block(pane, halo, self.aliases.get(&pane.id).map(String::as_str), ink), outer);
             }
             if !roomy((inner.width, inner.height)) {
                 frame.render_widget(too_small(), inner);
@@ -798,15 +800,19 @@ impl Attached {
             }
         }
         for (number, id, program) in &names {
-            let style = match self.panes.iter().position(|p| p.id == *id) {
-                Some(i) if i == self.focused => Style::new().fg(theme::CANVAS).bg(theme::CYAN).add_modifier(Modifier::BOLD),
-                Some(_) => Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD),
-                None => Style::new().fg(theme::MUTED),
+            let attached = self.panes.iter().position(|p| p.id == *id);
+            let ink = number.and_then(|n| tab_ink(&hosted[n - 1]));
+            let style = match attached {
+                Some(i) if i == self.focused => Style::new().fg(theme::CANVAS).bg(ink.unwrap_or(theme::CYAN)).add_modifier(Modifier::BOLD),
+                Some(_) => Style::new().fg(ink.unwrap_or(theme::LAVENDER)).add_modifier(Modifier::BOLD),
+                None => Style::new().fg(ink.unwrap_or(theme::MUTED)),
             };
             let name = self.aliases.get(*id).map_or(*program, String::as_str);
-            let label = match number {
-                Some(number) => format!(" {number}:{name} "),
-                None => format!(" {name} "),
+            let label = match (number, attached) {
+                (Some(number), Some(i)) if i == self.focused => format!(" ▶ {number}:{name} "),
+                (Some(number), Some(_)) => format!(" ◆ {number}:{name} "),
+                (Some(number), None) => format!(" {number}:{name} "),
+                (None, _) => format!(" {name} "),
             };
             spans.push(Span::styled(label, style));
             spans.push(Span::raw(" "));
@@ -864,20 +870,28 @@ impl Attached {
     }
 }
 
+/// Like the radar, follow the active run in a shell and the program in a direct terminal.
+/// The raw pane only remaps exact theme tokens, so its chrome needs the final brand ink.
+fn tab_ink(session: &SessionInfo) -> Option<ratatui::style::Color> {
+    let (agent, _) = crate::tui::radar::host_agent(session);
+    theme::brand_tone(agent)
+}
+
 /// A pane's frame: the panel of the theme in the halo's colour, titled with a dot in the terminal's state colour (vivo,
 /// finalizado, desconectada, as the status bar says them) and the name this computer gives it, else its program.
-fn pane_block(pane: &Pane, halo: theme::Halo, alias: Option<&str>) -> ratatui::widgets::Block<'static> {
+fn pane_block(pane: &Pane, halo: theme::Halo, alias: Option<&str>, ink: Option<ratatui::style::Color>) -> ratatui::widgets::Block<'static> {
     let term = pane.term();
     let state = match (term.exit, &term.problem) {
         (Some(_), _) => theme::AMBER,
         (None, Some(_)) => theme::RUBY,
         (None, None) => theme::EMERALD,
     };
-    let name = if halo == theme::Halo::Idle { theme::NEUTRAL } else { halo.color() };
+    let name = ink.unwrap_or_else(|| if halo == theme::Halo::Idle { theme::NEUTRAL } else { halo.color() });
+    let border = ink.unwrap_or_else(|| halo.color());
     // `theme::panel`'s rounded frame, with a title of two colours.
     ratatui::widgets::Block::bordered()
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::new().fg(halo.color()))
+        .border_style(Style::new().fg(border).add_modifier(if halo == theme::Halo::Idle { Modifier::empty() } else { Modifier::BOLD }))
         .title(Line::from(vec![
         Span::styled(" ● ", Style::new().fg(state)),
         Span::styled(format!("{} ", alias.unwrap_or(&pane.program)), Style::new().fg(name).add_modifier(Modifier::BOLD)),

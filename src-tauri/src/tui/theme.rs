@@ -115,9 +115,13 @@ pub(super) fn identity_ink(key: &str) -> Color {
 
 /// The colour of `key` in the theme in use, final: what a scene (`tones`) paints an agent with.
 pub(super) fn agent_tone(key: &str) -> Color {
+    brand_tone(key).unwrap_or_else(|| tones().accent)
+}
+
+/// A plain shell has no agent colour; keep the focus or idle colour of its terminal.
+pub(super) fn brand_tone(key: &str) -> Option<Color> {
     let own = identity(key).color;
-    let tones = tones();
-    BRANDS.iter().position(|brand| *brand == own).map_or(tones.accent, |at| tones.agents[at])
+    BRANDS.iter().position(|brand| *brand == own).map(|at| tones().agents[at])
 }
 
 /// The identity of a session: its source when that is Gentle Shell, else its agent.
