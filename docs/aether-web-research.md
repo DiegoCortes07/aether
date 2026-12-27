@@ -6,7 +6,7 @@ Escribe una pregunta pública o elige **Buscar en internet** en una respuesta. A
 |---|---|
 | «busca en internet proyectos de participantes sobre la hackaton de Hackmas fly.io» | Una solicitud explícita autoriza esa búsqueda. |
 | «proyectos de participantes en la hackmas de fly.io» o «¿Qué se sabe de la Hackmas de fly.io?» | Se propone la consulta. Elige **Buscar en internet** para enviarla. En modo **siempre** no hace falta este paso. |
-| «muéstrame lo que encontraste» | Se muestra el último resultado disponible, sin otra solicitud. |
+| «muéstrame lo que encontraste» | Se muestra el resultado o el error de la última consulta, sin repetirla. |
 | «quita las comillas y busca otra vez» | Se revalida la variante sin comillas del tema anterior. |
 | «búscalo en Exa», «busca lo mismo en Tavily», «cambia de proveedor» | Se conserva la pregunta y se elige otra ruta. Si no hay alternativa, Aether lo explica. |
 | «Reintentar búsqueda» | Se reutilizan la última consulta y su ruta. No reenvía el historial. |
@@ -54,6 +54,15 @@ Los enlaces proceden de los resultados estructurados de la herramienta, no del t
 
 «Envíale el mensaje a Codex, luego investiga sobre https://fly.io/hackmas/» conserva **la confirmación del mensaje**. Solo después de enviarlo se consulta la parte pública, sin reenviar el mensaje al buscador. Si cancelas o dejas el envío pendiente no hay búsqueda. Cambiar el modelo no redirige el encargo: se conserva el proveedor elegido al prepararlo.
 
-Para que investigue un agente dentro de su tarea, consulta [búsqueda delegada](aether-agent-web-search.md). Sus permisos no cambian. La búsqueda del chat tampoco es una herramienta del [servidor MCP de AETHER](aether-native-tools.md).
+Para que investigue un agente dentro de su tarea, consulta [búsqueda delegada](aether-agent-web-search.md). Sus permisos no cambian. El [catálogo de herramientas del chat](aether-native-tools.md) ofrece `web_search` y `web_fetch` con la misma política que las consultas escritas. Una misión interactiva no hereda el permiso del chat.
+
+## Comprobación con cuentas reales
+
+La [prueba de integración](../src-tauri/tests/web_research_live.rs) está desactivada por defecto. Usa el chat de producción, no dobles de prueba. Necesita autorización para la máquina, la sesión de cada CLI y el consumo de cuota. No se deben copiar claves al proyecto ni ejecutarla desde una carpeta con datos del usuario.
+
+1. En la máquina autorizada, prepara el ejecutable con `cargo test --manifest-path src-tauri/Cargo.toml --test web_research_live --no-run --locked`. Usa la configuración web automática sin clave de Tavily: AGY y OpenCode Go consultan Exa y redactan con el modelo seleccionado. Codex y Claude usan sus búsquedas nativas.
+2. Para cada combinación crea una carpeta vacía `aether-public-search` en un directorio temporal nuevo. Esa carpeta será el directorio de ejecución. Define `AGENT_RADAR_ASSISTANT_DIR` y `AGENT_RADAR_ASSISTANT_OPENCODE_DIR` como rutas absolutas a sus subcarpetas aún inexistentes `cli` y `oc`. No cambies el perfil de usuario ni guardes estas variables de forma persistente.
+3. Solo para ese proceso, define `AETHER_LIVE_CONSENT=one-public-web-search`, `AETHER_LIVE_ENGINE` (`agy`, `opencode-go`, `codex` o `claude`) y `AETHER_LIVE_CASE` (`eclipse` o `hackmas`). Ejecuta el binario de prueba con `--ignored --exact public_search_through_chat --nocapture`.
+4. Comprueba por separado los ocho resultados. La prueba exige una búsqueda auditada, respuesta sobre el tema, enlaces HTTPS de la ruta esperada y un seguimiento sin repetir la búsqueda. El caso de control exige la fecha del eclipse y una fuente de NASA. Una respuesta sin referencias no cuenta como éxito. Elimina el directorio temporal de la prueba al terminar.
 
 Código: [límite entre chat y búsqueda](../src-tauri/src/aether/research.rs), [fuentes y privacidad](../src-tauri/src/web_research.rs), [Codex](../src-tauri/src/assistant_codex/web_search.rs), [Claude Code](../src-tauri/src/assistant_claude/web_search.rs) y [API directas](../src-tauri/src/web_research/direct.rs).
