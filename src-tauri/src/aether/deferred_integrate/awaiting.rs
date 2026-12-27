@@ -1,5 +1,5 @@
-//! Who still works on what a deferred integration waits for, as far as it can be seen. The watch of a mission ends at
-//! its first long silence and dies with the run that launched it, and an agent may be silent through a long command or
+//! Who still works on what a deferred integration waits for, as far as it can be seen. The watch of a mission
+//! dies with the run that launched it, and an agent may be silent through a long command or
 //! wait for one it left in the background. So a branch is finished when nothing says otherwise any more: no terminal
 //! or session at work in its worktree, nobody waiting for the user, nothing left running and nothing uncommitted.
 use super::{DeferredIntegration, Expected};

@@ -1,13 +1,11 @@
-//! When a mission's agent has finished, as far as its terminal tells. Missions run the interactive agent in the
-//! ConPTY host (odd/tasks/aether-dispatch.md, L3), and an interactive agent usually never exits, so "finished" is:
-//! the terminal explicitly exited, or its session closed its turn and it stayed quiet, or it was quiet for so long
-//! that waiting for more says nothing, or the hard lifetime cap passed. A first silence alone is a pause: an agent that
-//! waits for a build or for its sub-agents is quiet too. Pure: snapshots go in, a verdict comes out.
+//! An interactive agent may close a turn without exiting. Only a real exit or
+//! a closed, quiet turn is a result. Idle is a provisional notice; TimedOut
+//! bounds observation, not the work. Pure: snapshots go in, a verdict comes out.
 use crate::assistant::{waits, SessionRow};
-use crate::model::AgentEvent;
+use crate::model::{AgentEvent, Kind};
 use crate::terminal::protocol::SessionInfo;
 
-/// How many times `Settle::idle_ms` a silence lasts before it ends the watch by itself (10 min, 30 min and 2 h with the
+/// How many times `Settle::idle_ms` a silence lasts before it is worth reporting (10 min, 30 min and 2 h with the
 /// default two minutes): with committed work and a clean tree, with nothing known, and with work left running.
 const CALM: u64 = 5;
 const STILL: u64 = 15;
@@ -39,14 +37,17 @@ pub(super) enum Quiet {
 }
 
 impl Quiet {
-    pub(super) fn of(row: Option<&SessionRow>, events: &[AgentEvent], now: u64) -> Self {
+    pub(super) fn of(row: Option<&SessionRow>, events: &[AgentEvent], since: u64, now: u64) -> Self {
         let Some(row) = row else { return Quiet::Unknown };
         if waits::pending(events, &row.id, now).any() { return Quiet::LeftRunning; }
         if !row.open_tools.is_empty() || crate::aether::changes::in_turn(row) || matches!(row.state, "error" | "interrupted") { return Quiet::Unknown; }
+        if !events.iter().any(|e| e.session_id == row.id && e.ts >= since && e.kind == Kind::TurnEnd && e.actor_id.is_none()) {
+            return Quiet::Unknown;
+        }
         Quiet::TurnOver
     }
 
-    /// Whether a silence of `idle_ms` ends the watch. `calm` (committed work and a clean tree) is asked only when it decides.
+    /// Whether a silence of `idle_ms` merits a notice. `calm` (committed work and a clean tree) is asked only when it decides.
     pub(super) fn settles(self, idle_ms: u64, settle: Settle, calm: impl FnOnce() -> bool) -> Option<Settled> {
         let past = |times: u64| idle_ms >= settle.idle_ms.saturating_mul(times);
         match self {
@@ -55,6 +56,24 @@ impl Quiet {
             Quiet::Unknown => (past(STILL) || past(CALM) && calm()).then_some(Settled::Idle),
         }
     }
+}
+
+/// An older closed turn may be visible while the mirror is still catching up
+/// with a later prompt. A local event store has no transport to wait for.
+pub(super) fn current(progress: Option<crate::store::MirrorProgress>, now: u64) -> bool {
+    progress.is_none_or(|p| p.live && p.behind == 0
+        && p.last_ok_ms.is_some_and(|at| now.saturating_sub(at) <= crate::store::MIRROR_STALE_MS))
+}
+
+pub(super) fn resumed(events: &[AgentEvent], linked: &str, after: u64) -> bool {
+    events.iter().any(|e| e.session_id == linked && e.ts > after && e.actor_id.is_none()
+        && matches!(e.kind, Kind::Prompt | Kind::ToolStart | Kind::ModelCall | Kind::PermissionRequest))
+}
+
+/// A clean Git tree cannot override the root agent's own closing declaration.
+pub(super) fn declined(events: &[AgentEvent], linked: &str, since: u64) -> bool {
+    events.iter().filter(|e| e.session_id == linked && e.ts >= since && e.actor_id.is_none() && e.kind == Kind::Message)
+        .max_by_key(|e| e.ts).is_some_and(|e| e.declares_not_ready().is_some())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +91,7 @@ impl Settled {
             Settled::Exited(Some(code)) => format!("el agente terminó (código {code})"),
             Settled::Exited(None) => "el agente terminó".to_owned(),
             Settled::TurnOver => "el agente cerró su turno".to_owned(),
-            Settled::Idle => "el agente lleva un buen rato en silencio sin cerrar su turno".to_owned(),
+            Settled::Idle => "el agente lleva un buen rato en silencio; aún no puedo confirmar el resultado".to_owned(),
             Settled::TimedOut => "dejé de vigilarla al llegar al tiempo máximo; su agente puede seguir trabajando".to_owned(),
         }
     }
@@ -104,6 +123,9 @@ impl Watch {
 
     /// Forget the work seen so far: quiet counts again only after new output (the agent was waiting at a question).
     pub fn rearm(&mut self) { self.worked = false; }
+
+    /// A linked prompt can arrive between two samples of a quiet terminal.
+    pub(super) fn saw_work(&mut self) { self.worked = true; }
 
     /// A missed host probe can look exactly like a successful empty listing. Even several
     /// misses cannot prove an exit. Preserve the watch (including the deadline) across gaps.

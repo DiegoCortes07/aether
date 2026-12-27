@@ -1054,12 +1054,6 @@ impl Aether {
                 }
             };
             let mut last_card = card.clone();
-            // What the session itself says it runs on: the model its events name, else what the extension acknowledged.
-            let observe = |session: &SessionInfo| -> Option<effective::Observed> {
-                let row = session.linked_session_id.as_deref()
-                    .and_then(|id| crate::assistant::session_rows(&assistant.events()).into_iter().find(|r| r.id == id));
-                effective::Observed::from(row.as_ref().and_then(|r| r.model.clone()), row.and_then(|r| r.effort.clone()), ack(session))
-            };
             let mut running: Option<effective::Observed> = None;
             let say = |text: String| {
                 if let Some(mem) = assistant.memory() { let _ = record_turn(&mem, conversation.as_ref(), "aether", &text, now_ms()); }
@@ -1093,16 +1087,18 @@ impl Aether {
             let mut watch = watch::Watch::new(now_ms(), settle);
             let mut told_waiting: Option<String> = None;
             let mut screen_wait = None;
-            // Last tree probe and last notice (changes, card, whether only a provisional silence).
+            // Last tree probe, provisional notice and actual result are distinct.
             let mut calm_read_ms = 0;
-            let mut told: Option<(_, crate::aether::mission_card::MissionCard, bool)> = None;
+            let mut paused = None;
+            let mut last_linked = None;
+            let mut told: Option<(_, crate::aether::mission_card::MissionCard)> = None;
             // When its last result was read (0: never). What the agent did until then is part of that result.
             let mut settled_ms = 0;
             // The call that needed the user's permission, and until when it was seen to.
             let mut held: Option<(u64, u64)> = None;
             loop {
             let mut asks_at_close = false;
-            let verdict = loop {
+            let (verdict, declined) = loop {
                 // The user knows how it ended: from here on this only looks for an agent that is given more work. Nobody
                 // follows it after that, so its card stops saying what it does.
                 if told.is_some() && (epoch.load(Ordering::SeqCst) != born || engine.upgrade().is_none() || assistant.terminals().is_none()) {
@@ -1137,11 +1133,51 @@ impl Aether {
                 let mut seen = launch.terminal(&list)
                     .filter(|s| host_start.get().is_none_or(|start| start == s.started_ms)).cloned();
                 if let Some(session) = &seen { host_start.set(Some(session.started_ms)); }
+                // One consistent snapshot for model, activity, questions and the
+                // verdict. No history read at all when the poll doesn't need one.
+                let progress = assistant.mirror_progress();
+                let snapshot = std::cell::OnceCell::new();
+                let events = || snapshot.get_or_init(|| assistant.events()).as_slice();
+                let rows = std::cell::OnceCell::new();
+                let sessions = || rows.get_or_init(|| crate::assistant::session_rows(events()));
+                let linked = seen.as_ref().and_then(|s| s.linked_session_id.as_deref());
+                if linked.is_some() && linked != last_linked.as_deref() { last_linked = linked.map(str::to_owned); }
+                let declined = || last_linked.as_deref().is_some_and(|id| watch::declined(events(), id, started_ms));
+                if let Some(id) = linked.filter(|_| told.is_some()) {
+                    let changed = console.is_some() || assistant.identities(&[id].into()).get(id).is_some_and(|e| e.last_ts > settled_ms);
+                    if changed && (watch::resumed(events(), id, settled_ms) || card.phase == Phase::Ready && declined()) {
+                        // A redraw is not new work. An actual new turn withdraws
+                        // the old invitation, even before the first file changes.
+                        let mut all = missions.lock().unwrap();
+                        if let Some(x) = all.iter_mut().find(|x| x.request.id == m.id && x.hosted == hosted
+                            && x.merged.is_none() && !x.discarded && x.failed.is_none()
+                            && !x.settled.as_deref().is_some_and(|why| why.starts_with(watch::STOPPED_BY_USER))) {
+                            x.ready = None;
+                            x.settled = None;
+                            x.settled_ms = None;
+                            told = None;
+                            card.phase = Phase::Working;
+                            card.warning = None;
+                            card.files = None;
+                            card.commits = None;
+                            card.clean = None;
+                            watch.saw_work();
+                        }
+                    }
+                }
+                if seen.as_ref().is_some_and(|s| s.alive && s.idle_ms.is_some_and(|ms| ms < settle.active_ms))
+                    && paused.take().is_some() && card.warning.as_ref() == Some(&watch::Settled::Idle.describe()) {
+                    card.warning = None;
+                }
                 // The effective model is said as soon as the session shows it, and again only if that answer changes
                 // (the extension applied the approved model and another one then answered). Once the session's own
                 // events name a model there is nothing better to wait for.
                 if !running.as_ref().is_some_and(|seen| seen.answered) {
-                    if let Some(now) = seen.as_ref().and_then(&observe).filter(|now| running.as_ref() != Some(now)) {
+                    let observe = |session: &SessionInfo| {
+                        let row = linked.and_then(|id| sessions().iter().find(|r| r.id == id));
+                        effective::Observed::from(row.and_then(|r| r.model.clone()), row.and_then(|r| r.effort.clone()), ack(session))
+                    };
+                    if let Some(now) = seen.as_ref().and_then(observe).filter(|now| running.as_ref() != Some(now)) {
                         let changed = running.as_ref().map(|seen| effective::differs(&approved, seen)) != Some(effective::differs(&approved, &now));
                         let line = effective::sentence(&approved, Some(&now));
                         // The card shows the model; the chat is for one that was not approved.
@@ -1154,6 +1190,7 @@ impl Aether {
                         running = Some(now);
                     }
                 }
+                if seen.as_ref().is_some_and(|s| !s.alive) { asks_at_close = card.waiting || screen_wait.is_some(); }
                 if seen.as_ref().is_some_and(|s| !s.alive || s.idle_ms.is_some_and(|ms| ms < 1_000)) {
                     card.waiting = false;
                     screen_wait = None;
@@ -1165,14 +1202,12 @@ impl Aether {
                     if let Some(session) = seen.as_ref().filter(|s| s.alive) {
                         card.phase = card.phase.max(Phase::Started);
                         if let Some(linked) = session.linked_session_id.as_deref() {
-                            let events = assistant.events();
-                            let rows = crate::assistant::session_rows(&events);
-                            if let Some(activity) = agents::observed(&events, &rows, linked, now_ms()) {
+                            if let Some(activity) = agents::observed(events(), sessions(), linked, now_ms()) {
                                 card.observe(&activity, settled_ms);
                                 // A call that needs the user's permission did not begin, long before the silence that makes a
                                 // question of it. Not every program says when it was given, but its screen moves again.
                                 let still = session.idle_ms.is_none_or(|ms| ms >= 1_000);
-                                hook = asked_ms(&events, linked).is_some_and(|at| still || now_ms().saturating_sub(at) < 2_000);
+                                hook = asked_ms(events(), linked).is_some_and(|at| still || now_ms().saturating_sub(at) < 2_000);
                             }
                         }
                     }
@@ -1216,31 +1251,49 @@ impl Aether {
                         }
                         continue;
                     }
-                    Some(watch::Settled::Idle) => {}
-                    Some(v) => break v,
+                    Some(watch::Settled::Idle) => {
+                        if paused.is_some_and(|at| now_ms().saturating_sub(at) < settle.idle_ms.min(15_000)) { continue; }
+                    }
+                    Some(v) => break (v, declined()),
                     None if check_start => {}
                     None => continue,
                 }
                 // Quiet at a question (a permission prompt) is not finished: say so once and keep watching.
                 let waiting = seen.as_ref()
-                    .is_some_and(|session| host_waiting(term.as_ref(), session, &crate::assistant::waiting_sessions(&assistant.events())));
+                    .is_some_and(|session| host_waiting(term.as_ref(), session, &crate::assistant::waiting_sessions(events())));
                 if !waiting {
                     if check_start { continue; }
                     // The first silence is a pause unless the session itself closed its turn.
-                    let events = assistant.events();
                     let row = seen.as_ref().and_then(|s| s.linked_session_id.as_deref())
-                        .and_then(|id| crate::assistant::session_rows(&events).into_iter().find(|r| r.id == id));
+                        .and_then(|id| sessions().iter().find(|r| r.id == id));
                     let now = now_ms();
+                    let quiet = watch::Quiet::of(row, events(), started_ms, now);
+                    if quiet == watch::Quiet::TurnOver && !watch::current(progress, now) { continue; }
+                    if paused.is_some() && quiet != watch::Quiet::TurnOver {
+                        paused = Some(now);
+                        continue;
+                    }
                     let calm = || {
                         if now.saturating_sub(calm_read_ms) < settle.idle_ms / 2 { return false; }
                         calm_read_ms = now;
                         read_changes(&m.plan).is_ok_and(|d| !d.truncated && d.uncommitted.is_empty() && !d.committed.is_empty())
                     };
                     let idle = seen.as_ref().and_then(|s| s.idle_ms).unwrap_or_default();
-                    match watch::Quiet::of(row.as_ref(), &events, now).settles(idle, settle, calm) {
+                    match quiet.settles(idle, settle, calm) {
+                        Some(watch::Settled::Idle) => {
+                            // A pause must neither release a deferred integration nor
+                            // disarm the watch: TurnEnd can arrive without more PTY output.
+                            paused = Some(now);
+                            let why = watch::Settled::Idle.describe();
+                            card.warning = Some(why.clone());
+                            publish_card(&card, &mut last_card);
+                            say(format!("Misión «{}» con {}: {why}. Sigo pendiente de su resultado.", m.plan.slug, clean(&m.label, 40)));
+                            continue;
+                        }
                         Some(verdict) => {
+                            paused = None;
                             asks_at_close = row.is_some_and(|r| r.state == "waiting-answer");
-                            break verdict;
+                            break (verdict, declined());
                         }
                         None => continue,
                     }
@@ -1272,11 +1325,11 @@ impl Aether {
                 return;
             }
             // Told once already: only a result that is not the one the user knows is worth saying.
-            let quiet = matches!(verdict, watch::Settled::TurnOver | watch::Settled::Idle);
-            if let Some((mark, shown, was_idle)) = &told {
-                // A real end after a silence is news even if the commit hasn't changed.
-                let first_end = *was_idle && verdict != watch::Settled::Idle;
-                if !first_end && nothing_new(&m.plan, mark, &result_mark(&read_changes(&m.plan))) {
+            let quiet = verdict == watch::Settled::TurnOver;
+            let failed = crate::aether::deferred_integrate::failure_of(&verdict).is_some();
+            if let Some((mark, shown)) = &told {
+                let withdrawn = shown.phase == Phase::Ready && (failed || declined || asks_at_close);
+                if !withdrawn && nothing_new(&m.plan, mark, &result_mark(&read_changes(&m.plan))) {
                     card = shown.clone();
                     publish_card(&card, &mut last_card);
                     if !quiet { return; }
@@ -1288,8 +1341,9 @@ impl Aether {
                     return;
                 }
             }
-            let failed = crate::aether::deferred_integrate::failure_of(&verdict).is_some();
-            let why = settle_as(verdict.describe(), failed, Some(&verdict));
+            let mut why = verdict.describe();
+            if declined { why.push_str(". El agente indicó que la rama no está lista para integrar"); }
+            let why = settle_as(why, failed, Some(&verdict));
             card.waiting = false;
             if card.phase == Phase::Verifying { card.phase = Phase::Working; }
             if m.plan.is_folder() {
@@ -1318,7 +1372,7 @@ impl Aether {
                 .map(|diff| diff.uncommitted.is_empty());
             let unchanged = read.as_ref().is_ok_and(diff::MissionDiff::is_empty);
             // A mission with no change has nothing to integrate and already said so; one the user merged is past this.
-            let ended = verdict != watch::Settled::Idle && !failed && !asks_at_close && !why.starts_with(watch::STOPPED_BY_USER);
+            let ended = !failed && !declined && !asks_at_close && !why.starts_with(watch::STOPPED_BY_USER);
             let facts = (ended && !unchanged && !merged_already).then(|| readiness_of(&m.plan, &mut card.commits));
             let ready = facts.as_ref().map_or_else(String::new, |facts| format!(" {}", facts.sentence(None)));
             let verified = matches!(facts, Some(Readiness::Ready { .. }))
@@ -1354,7 +1408,7 @@ impl Aether {
             tick();
             // Its agent can still be given more work in the same terminal: what comes of it is said too.
             if !quiet || merged_already { return; }
-            told = Some((result_mark(&read), card.clone(), verdict == watch::Settled::Idle));
+            told = Some((result_mark(&read), card.clone()));
             watch.rearm();
             }
         });

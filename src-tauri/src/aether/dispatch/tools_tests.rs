@@ -5806,8 +5806,52 @@ fn silence_alone_cannot_promote_a_partial_commit_or_hide_a_later_exit() {
     assert!(wait_for(|| notices(&r, "partial").iter().any(|s| s.contains("silencio"))));
     assert!(!notices(&r, "partial").iter().any(|s| s.contains("Lista para integrar") || s.contains("/merge")));
     assert!(r.aether.inbox_missions().is_empty());
+    assert!(r.aether.missions.lock().unwrap()[0].settled_ms.is_none(), "silence must not release a deferred batch");
     r.host.alive.store(false, Ordering::SeqCst);
     assert!(wait_for(|| notices(&r, "partial").iter().any(|s| s.contains("terminó (código 0)"))));
+}
+
+#[test]
+fn a_delayed_turn_end_after_silence_needs_no_more_screen_output_and_new_work_withdraws_readiness() {
+    use crate::model::Kind;
+    let r = rig();
+    r.aether.attach();
+    assert!(dispatch(&r, "delay").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    let worktree = r.t.root.join("proj-worktrees/delay");
+    std::fs::write(worktree.join("first"), "work in progress").unwrap();
+    git(&worktree, &["add", "first"]);
+    git(&worktree, &["commit", "-q", "-m", "partial"]);
+    session_event(&r, Kind::Prompt, |_| {});
+    r.host.idle.store(0, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(150));
+    r.host.idle.store(7_000, Ordering::SeqCst);
+    assert!(wait_for(|| notices(&r, "delay").len() == 1));
+    assert!(notices(&r, "delay")[0].contains("silencio"));
+    let pulse = |behind| r.store.note_mirror(crate::store::MirrorProgress {
+        last_ok_ms: Some(crate::collector::now_ms()), live: true, behind,
+    });
+    pulse(2);
+    session_event(&r, Kind::TurnEnd, |_| {});
+    std::thread::sleep(Duration::from_millis(550));
+    assert_eq!(notices(&r, "delay").len(), 1, "the observer still has newer events");
+    pulse(0);
+    assert!(wait_for(|| !r.aether.inbox_missions().is_empty()));
+    assert!(wait_for(|| notices(&r, "delay").len() == 2));
+    assert!(notices(&r, "delay")[1].contains("Lista para integrar"));
+    r.host.idle.store(0, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(5));
+    session_event(&r, Kind::Prompt, |_| {});
+    assert!(wait_for(|| r.aether.inbox_missions().is_empty()));
+    assert!(r.aether.missions.lock().unwrap()[0].settled.is_none());
+    session_event(&r, Kind::Message, |e| e.text = Some("RAMA LISTA PARA INTEGRAR: no — falta validar".into()));
+    session_event(&r, Kind::TurnEnd, |_| {});
+    r.host.idle.store(7_000, Ordering::SeqCst);
+    assert!(wait_for(|| notices(&r, "delay").len() == 3));
+    let last = &notices(&r, "delay")[2];
+    assert!(last.contains("no está lista") && !last.contains("/merge"), "{last}");
+    assert!(r.aether.inbox_missions().is_empty());
+    r.host.alive.store(false, Ordering::SeqCst);
 }
 
 #[test]

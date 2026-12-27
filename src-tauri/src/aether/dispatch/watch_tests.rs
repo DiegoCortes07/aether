@@ -7,7 +7,7 @@ fn term(alive: bool, idle_ms: Option<u64>, exit_code: Option<i64>) -> SessionInf
 
 #[test]
 fn silence_never_claims_work_or_completion() {
-    assert_eq!(Settled::Idle.describe(), "el agente lleva un buen rato en silencio sin cerrar su turno");
+    assert_eq!(Settled::Idle.describe(), "el agente lleva un buen rato en silencio; aún no puedo confirmar el resultado");
     assert_eq!(Settled::TurnOver.describe(), "el agente cerró su turno");
 }
 
@@ -32,10 +32,12 @@ fn what_a_session_says_of_its_quiet_terminal() {
     use crate::model::{Agent, AgentEvent, Kind};
     let quiet = |events: &[AgentEvent]| {
         let rows = crate::assistant::session_rows(events);
-        Quiet::of(rows.iter().find(|r| r.id == "s"), events, 1_000)
+        Quiet::of(rows.iter().find(|r| r.id == "s"), events, 2, 1_000)
     };
     let event = |ts, kind| AgentEvent::new(Agent::Claude, "s", ts, kind);
     assert_eq!(quiet(&[]), Quiet::Unknown, "no session");
+    assert_eq!(quiet(&[event(1, Kind::TurnEnd)]), Quiet::Unknown, "a closed turn from before this launch");
+    assert_eq!(quiet(&[event(2, Kind::SessionEnd)]), Quiet::Unknown, "session loss alone is not a successful turn");
     assert_eq!(quiet(&[event(1, Kind::Prompt)]), Quiet::Unknown, "an open turn");
     let mut tool = event(2, Kind::ToolStart);
     tool.tool = Some("Bash".into());
