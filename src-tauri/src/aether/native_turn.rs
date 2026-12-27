@@ -201,6 +201,11 @@ pub(crate) trait NativeRunner: Send + Sync {
 
     fn accepts_history(&self, _effort: Option<&str>) -> bool { false }
 
+    /// Whether this runner's MCP client loads tools lazily without exposing JSON parameter schemas to the model
+    /// (e.g. AGY's restricted `radar-native` agent). When `true`, `native_branch` appends a compact schema reference
+    /// built from the turn's exact active catalog.
+    fn inline_tool_schemas(&self) -> bool { false }
+
     fn run_with_history(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), _history: &[HistoryTurn]) -> Result<NativeAnswer, AssistantError> {
         self.run_native(req, cancel, on_text)
     }
@@ -807,7 +812,7 @@ impl Aether {
             unrun: input.unrun.clone(),
             tool_log: Mutex::new(ToolLog {
                 notes: Vec::new(),
-                answer_reads: ((input.engine == "openai" || (input.engine == "opencode" && !input.continuing))
+                answer_reads: ((input.engine == "openai" || (matches!(input.engine, "opencode" | "agy") && !input.continuing))
                     && input.delegation_only.is_none() && input.images.is_empty()).then(Vec::new),
             }),
         });
@@ -1011,7 +1016,9 @@ impl Aether {
         let claude_disconnect = input.engine == "claude" && matches!(&result, Err(e) if e.code == "network");
         let opencode_disconnect = input.engine == "opencode"
             && matches!(&result, Err(e) if e.detail.as_deref() == Some(crate::assistant_opencode_native::DISCONNECTED));
-        let reconnect = claude_disconnect || opencode_disconnect;
+        let agy_disconnect = input.engine == "agy"
+            && matches!(&result, Err(e) if e.detail.as_deref() == Some(crate::assistant_agy_native::DISCONNECTED));
+        let reconnect = claude_disconnect || opencode_disconnect || agy_disconnect;
         let overflow = matches!(&result, Err(e) if e.code == "context_overflow" && e.detail.is_none());
         // A model nobody vouches for (`vision`) whose provider may have refused the images: the same turn once more, in words.
         let refused = !input.images.is_empty()
@@ -1042,6 +1049,7 @@ impl Aether {
         let synthesis = match &result {
             Err(e) if input.engine == "openai" && e.code == "tool_use" => Some("openai"),
             Err(e) if opencode_disconnect || (input.engine == "opencode" && e.code == super::NATIVE_MARKUP) => Some("opencode"),
+            Err(e) if agy_disconnect || (input.engine == "agy" && matches!(e.code, "tool_use" | super::NATIVE_MARKUP)) => Some("agy"),
             _ => None,
         };
         if let Some(engine) = synthesis.filter(|_| closing.is_none() && !stopped_by_user && !ran_out && !sources.is_empty()) {
@@ -1051,7 +1059,7 @@ impl Aether {
                 if self.stop.load(Ordering::SeqCst) {
                     return NativeOutcome::Done(Ok(close(Brake::Stop)));
                 }
-                if answer.is_none() && opencode_disconnect {
+                if answer.is_none() && (opencode_disconnect || agy_disconnect) {
                     if let Err(e) = &result { self.record_engine_failure(input.engine, input.model.unwrap_or(""), e); }
                     return NativeOutcome::Done(Ok(close(Brake::Disconnect)));
                 }
@@ -1180,7 +1188,7 @@ impl Aether {
             Err(_) if ran_out && (has_draft || !sources.is_empty()) => NativeOutcome::Done(Ok(close(Brake::Idle))),
             Err(e) if e.code == "max_turns" && (has_draft || !sources.is_empty()) => NativeOutcome::Done(Ok(close(Brake::Checkpoint))),
             Err(e) if e.code == "cancelled" && !ran_out => NativeOutcome::Done(Ok(close(Brake::Stop))),
-            Err(e) if opencode_disconnect && has_draft => {
+            Err(e) if (opencode_disconnect || agy_disconnect) && has_draft => {
                 self.record_engine_failure(input.engine, input.model.unwrap_or(""), &e);
                 NativeOutcome::Done(Ok(close(Brake::Disconnect)))
             }
@@ -1194,6 +1202,11 @@ impl Aether {
                     else if opencode_disconnect {
                         if !allow_retry && !input.continuing && turn.is_some() {
                             "OpenCode se desconectó. AETHER reintentó el turno sin éxito.".into()
+                        } else { format!("{}.", e.message) }
+                    }
+                    else if agy_disconnect {
+                        if !allow_retry && !input.continuing && turn.is_some() {
+                            "Antigravity se desconectó. AETHER reintentó el turno sin éxito.".into()
                         } else { format!("{}.", e.message) }
                     }
                     else if partial { "La respuesta de Claude Code quedó incompleta al perder la conexión. No se repitió el texto ya recibido.".into() }
@@ -1216,7 +1229,8 @@ impl Aether {
                     if has_draft { return NativeOutcome::Done(Ok(close(Brake::Disconnect))); }
                     report_stop(TurnStopReason::Disconnected);
                     let cause = if claude_disconnect { "Claude Code perdió la conexión." }
-                        else if opencode_disconnect { "OpenCode terminó sin completar el turno." } else { &e.message };
+                        else if opencode_disconnect { "OpenCode terminó sin completar el turno." }
+                        else if agy_disconnect { "Antigravity terminó sin completar el turno." } else { &e.message };
                     let msg = format!("{cause} Ya se llamaron herramientas; revisa los resultados antes de repetir una acción.");
                     return NativeOutcome::Done(Ok(finish(&sources.finish(&msg, false, false))));
                 }
@@ -1433,7 +1447,7 @@ impl Aether {
         let limit = t.engine.input_limit(None);
         let budget = context::Budget::for_model(limit, native.id, &native.model, catalogs.len())
             .with_persistent_chat(self.thread.portable.persistent_chat());
-        let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules());
+        let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules_for(native.id));
         let attached = t.engine.images();
         let mut sees = !t.engine.blind(native.id, &native.model);
         let save_transcript = self.thread.portable.saves_transcript(t.engine);
@@ -1470,13 +1484,26 @@ impl Aether {
             let read_only = gate.is_read_only_only() || self.plan.load(Ordering::SeqCst);
             let catalog = TurnTools::catalog(read_only, &catalogs, window.as_ref(), self.pilot_tools());
             let has_image_guide = !image_guide.is_empty();
+            let visible_catalog: Vec<Value> = catalog
+                .into_iter()
+                .filter(|tool| {
+                    tool["name"].as_str().is_some_and(|name| {
+                        (has_image_guide || name != super::image_reading::TOOL) && gate.advertises(name)
+                    })
+                })
+                .collect();
             let active = context::active_tools(
-                catalog.iter().filter_map(|t| t["name"].as_str()).filter(|&n| has_image_guide || n != super::image_reading::TOOL),
+                visible_catalog.iter().filter_map(|t| t["name"].as_str()),
                 &gate,
             );
+            let schemas = if native.runner.inline_tool_schemas() {
+                native_tools::compact_tool_reference(&visible_catalog)
+            } else {
+                String::new()
+            };
             let header = context::turn_header(native.id, &native.model, limit, IDLE_TIMEOUT, max_turns as usize, 1);
             let recovery = if reduced_history.is_some() { context::RECOVERY } else { "" };
-            let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}{recovery}{header}{active}", t.cut);
+            let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}{recovery}{header}{active}{schemas}", t.cut);
             let mut binding = if scoped || window.is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }
                 else { self.chat_binding(native.id, &native.model, t.profile) };
             let local = reduced_history.as_deref().unwrap_or(t.history);

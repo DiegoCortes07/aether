@@ -266,11 +266,23 @@ struct Turn<'a> {
     /// An answer written beside tools that only present it (`offer_options`…): what follows may just point at them.
     preserved: String,
     compaction_failed: bool,
+    messages: Option<Arc<crate::aether::turn_progress::MessageCalls>>,
+    batch_open: bool,
+    in_flight: HashSet<String>,
 }
 
 impl<'a> Turn<'a> {
     fn new(session: &'a str, max_calls: usize) -> Self {
-        Self { session, max_calls, calls: 0, known: HashSet::new(), message: None, text: String::new(), tools: Vec::new(), preserved: String::new(), compaction_failed: false }
+        Self {
+            session, max_calls, calls: 0, known: HashSet::new(), message: None, text: String::new(),
+            tools: Vec::new(), preserved: String::new(), compaction_failed: false,
+            messages: None, batch_open: false, in_flight: HashSet::new(),
+        }
+    }
+
+    fn with_messages(mut self, messages: Arc<crate::aether::turn_progress::MessageCalls>) -> Self {
+        self.messages = Some(messages);
+        self
     }
 
     /// One `session/update`: the text to show now, if it brought any. `left` is the time the turn still has.
@@ -278,7 +290,15 @@ impl<'a> Turn<'a> {
         let update = &params["update"];
         match update["sessionUpdate"].as_str() {
             Some("tool_call") => self.tool_call(update).map(|()| None),
-            Some("tool_call_update") if update["toolCallId"].as_str().is_some_and(|id| self.known.contains(id)) => Ok(None),
+            Some("tool_call_update") if update["toolCallId"].as_str().is_some_and(|id| self.known.contains(id)) => {
+                if matches!(update["status"].as_str(), Some("completed" | "failed" | "error" | "cancelled")) {
+                    if let Some(id) = update["toolCallId"].as_str() {
+                        self.in_flight.remove(id);
+                        if self.in_flight.is_empty() { self.batch_open = false; }
+                    }
+                }
+                Ok(None)
+            }
             Some("tool_call_update") => Err(tool_use("", "update")),
             Some("agent_message_chunk") if params["sessionId"].as_str() == Some(self.session) && update["content"]["type"] == "text" =>
                 Ok(update["content"]["text"].as_str().filter(|text| !text.is_empty()).map(|text| self.say(update["messageId"].as_str(), text))),
@@ -290,10 +310,21 @@ impl<'a> Turn<'a> {
     fn tool_call(&mut self, call: &Value) -> Result<(), AssistantError> {
         let name = call["name"].as_str().unwrap_or("");
         let (Some(tool), Some(id)) = (own_tool(name), call["toolCallId"].as_str().filter(|id| !id.is_empty())) else { return Err(tool_use(name, "call")) };
-        self.known.insert(id.to_owned());
+        let is_new = self.known.insert(id.to_owned());
         self.tools.push(tool.to_owned());
         self.calls += 1;
         if self.calls > self.max_calls { return Err(AssistantError::new("max_turns", "OpenCode superó el límite de llamadas de herramientas del turno")); }
+        if is_new {
+            self.in_flight.insert(id.to_owned());
+            if let Some(messages) = &self.messages {
+                if !self.batch_open {
+                    messages.complete(1);
+                    self.batch_open = true;
+                } else {
+                    messages.called();
+                }
+            }
+        }
         Ok(())
     }
 
@@ -312,6 +343,9 @@ impl<'a> Turn<'a> {
         if !self.tools.iter().all(|tool| is_presentation_tool(tool)) { self.preserved.clear(); }
         else if !text.trim().is_empty() { self.preserved = text; }
         self.tools.clear();
+        self.message = None;
+        self.in_flight.clear();
+        self.batch_open = false;
     }
 
     /// OpenCode retries and compacts by itself. Waiting is useless when the next attempt falls after the end of the turn.
@@ -415,12 +449,13 @@ impl<'a> Acp<'a> {
         }
     }
 
-    /// Sets one option of the session and checks that OpenCode confirms it.
-    fn choose(&mut self, session: &str, option: &str, value: &str) -> Result<(), AssistantError> {
+    /// Sets one option of the session, checks that OpenCode confirms it, and returns the updated `configOptions`.
+    fn choose(&mut self, session: &str, option: &str, value: &str) -> Result<Value, AssistantError> {
         let answer = self.request("session/set_config_option", json!({"sessionId": session, "configId": option, "value": value}), &mut |_| Ok(false))?;
-        let confirmed = answer["result"]["configOptions"].as_array()
+        let options = &answer["result"]["configOptions"];
+        let confirmed = options.as_array()
             .is_some_and(|options| options.iter().any(|o| o["id"] == option && o["currentValue"] == value));
-        if confirmed { return Ok(()); }
+        if confirmed { return Ok(options.clone()); }
         Err(provider(if option == "model" { format!("OpenCode no tiene disponible el modelo `{value}`: elige otro con /model") }
             else { "OpenCode no aplicó la configuración aislada del turno, así que no se envió la consulta".to_owned() }))
     }
@@ -437,6 +472,22 @@ impl<'a> Acp<'a> {
             }
         }
     }
+}
+
+/// Whether the session's `configOptions` (returned after selecting the model) expose an `"effort"` selector that
+/// accepts `effort`. Models without reasoning effort (such as `opencode-go/deepseek-v4.1-flash`) omit `"effort"` or
+/// offer a narrower list; skipping an unsupported saved effort avoids aborting the turn.
+fn supports_effort(options: &Value, effort: &str) -> bool {
+    let Some(entry) = options.as_array().and_then(|list| list.iter().find(|o| o["id"] == "effort")) else {
+        return false;
+    };
+    let Some(choices) = entry.get("options").and_then(Value::as_array).filter(|list| !list.is_empty()) else {
+        return true;
+    };
+    choices.iter().any(|choice| {
+        choice["value"].as_str() == Some(effort)
+            || choice["options"].as_array().is_some_and(|group| group.iter().any(|item| item["value"].as_str() == Some(effort)))
+    })
 }
 
 pub(crate) struct OpenCodeNativeRunner {
@@ -536,8 +587,10 @@ impl OpenCodeNativeRunner {
         if let Some(start) = probe { eprintln!("chat_live: acp session {}ms", start.elapsed().as_millis()); }
         *opened = Some(session.clone());
         acp.choose(&session, "mode", AGENT_NAME)?;
-        acp.choose(&session, "model", model)?;
-        if let Some(effort) = req.effort { acp.choose(&session, "effort", effort)?; }
+        let options = acp.choose(&session, "model", model)?;
+        if let Some(effort) = req.effort.filter(|effort| supports_effort(&options, effort)) {
+            acp.choose(&session, "effort", effort)?;
+        }
         self.await_tools(acp)?;
 
         let short = chat.filter(|_| replayed).and_then(|chat| chat.after_replay.lock().unwrap_or_else(|e| e.into_inner()).take());
@@ -546,7 +599,8 @@ impl OpenCodeNativeRunner {
         let blocks = if req.images.is_empty() { vec![json!({"type": "text", "text": prompt})] }
             else if images::acp_takes_images(&hello) { images::acp_blocks(prompt, req.images) }
             else { vec![json!({"type": "text", "text": images::with_unseen_note(prompt, req.images.len())})] };
-        let mut turn = Turn::new(&session, (req.max_turns as usize).saturating_mul(CALLS_PER_TURN as usize).max(1));
+        let mut turn = Turn::new(&session, (req.max_turns as usize).saturating_mul(CALLS_PER_TURN as usize).max(1))
+            .with_messages(req.idle.message.clone());
         let mut prose = crate::aether::protocol::SayStreamExtractor::plain();
         #[cfg(test)]
         if let Some(start) = probe { eprintln!("chat_live: acp ready {}ms", start.elapsed().as_millis()); }

@@ -346,7 +346,7 @@ impl ApiNativeRunner {
             _ => return self.request(key, body, cancel, idle, on_text),
         };
         let exposed = AtomicBool::new(false);
-        let max_retries = if self.wire == Wire::Anthropic { 2 } else { 1 };
+        let max_retries = 2;
         let mut retries = 0;
         let checked_idle = idle.clone();
         let check = || {
@@ -543,7 +543,12 @@ impl NativeRunner for ApiNativeRunner {
                 messages.push(json!({"role": "user", "content": self.user_content(model, req.prompt, req.images)}));
             }
             let mut body = self.body(model, effort, req.system, &tools, &messages);
-            if text_only { body["tool_choice"] = json!({"type":"none"}); }
+            if text_only {
+                body["tool_choice"] = match wire {
+                    Wire::Anthropic => json!({"type":"none"}),
+                    _ => json!("none"),
+                };
+            }
             let reply = self.request_with_retry(key.as_deref(), &body, cancel, idle, on_text)?;
             sum(&mut total, &reply.usage);
             reported = reply.model.clone().or(reported);
@@ -551,18 +556,28 @@ impl NativeRunner for ApiNativeRunner {
             self.report_call(model, &reply.usage);
             if reply.calls.is_empty() {
                 let text = crate::aether::native_turn::merge_presentation_answer(&preserved_text, &reply.text);
-                if wire == Wire::Anthropic && text.is_empty() {
-                    if tool_turns == 0 {
-                        return Err(AssistantError::new("invalid", "Anthropic terminó el turno sin texto. Reformula tu pregunta e inténtalo de nuevo."));
+                if text.is_empty() {
+                    match wire {
+                        Wire::Anthropic | Wire::Deepseek => {
+                            let label = if wire == Wire::Anthropic { "Anthropic" } else { "DeepSeek" };
+                            if tool_turns == 0 {
+                                return Err(if wire == Wire::Anthropic {
+                                    AssistantError::new("invalid", "Anthropic terminó el turno sin texto. Reformula tu pregunta e inténtalo de nuevo.")
+                                } else {
+                                    wire.fail("invalid")
+                                });
+                            }
+                            if text_only {
+                                return Err(AssistantError::new("invalid", format!("{label} terminó el turno sin texto. Pide un resumen de los pasos realizados antes de repetir la acción.")));
+                            }
+                            // Keep the tool results intact, not the silent assistant message. Ask once
+                            // for a final answer while the shared idle window remains live, never for another action.
+                            messages.push(json!({"role":"user","content":"Continúa con la respuesta final en texto para el usuario, basándote en los resultados disponibles. No repitas acciones ni inventes resultados."}));
+                            text_only = true;
+                            continue;
+                        }
+                        _ => return Err(wire.fail("invalid")),
                     }
-                    if text_only {
-                        return Err(AssistantError::new("invalid", "Anthropic terminó el turno sin texto. Pide un resumen de los pasos realizados antes de repetir la acción."));
-                    }
-                    // Keep the tool results intact, not the silent assistant message. Ask once
-                    // for a final answer while the shared idle window remains live, never for another action.
-                    messages.push(json!({"role":"user","content":"Continúa con la respuesta final en texto para el usuario, basándote en los resultados disponibles. No repitas acciones ni inventes resultados."}));
-                    text_only = true;
-                    continue;
                 }
                 total.elapsed_ms = Some(started.elapsed().as_millis() as u64);
                 return Ok(NativeAnswer { text, model: reported.unwrap_or_else(|| model.to_owned()), usage: Some(total) });
