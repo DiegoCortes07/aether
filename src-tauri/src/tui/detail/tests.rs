@@ -121,6 +121,14 @@ fn the_agent_peek_keeps_the_age_and_model_visible_beside_a_long_project() {
     assert!(full.iter().any(|row| row == "corregir-simetria-y-esp…"));
     assert!(full.iter().any(|row| row == "gpt-6.3-astra"));
     assert!(full.iter().any(|row| row == "Enter terminal o detalle"));
+    // Opening a branch can leave just enough rows for the portrait and the facts.
+    let tight = draw(8);
+    assert!(tight.iter().any(|row| row.contains("codex") && row.contains('▀')), "{tight:#?}");
+    assert!(tight.iter().any(|row| row == "gpt-6.3-astra"));
+    let mini = draw(6);
+    assert!(mini[1].starts_with("⢀⣵⣶⣮⡀ ") && mini[1].contains("codex"), "{mini:#?}");
+    assert_eq!(mini[2], "⠏⣧⠿⣼⠹ <1 min");
+    assert_eq!(mini[5], "gpt-6.3-astra");
     let short = draw(5);
     assert!(short.iter().any(|row| row.contains("codex") && row.ends_with("<1 min")), "{short:#?}");
     assert!(short.iter().any(|row| row == "ejecutando herramienta"));

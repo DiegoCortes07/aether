@@ -448,13 +448,15 @@ pub(super) fn peek_header(model: &Model, width: usize, height: usize) -> Vec<Lin
         }
     }
 
-    // Nest the two labels between the four rows of pixels. In a narrow rail stack
-    // them below the sprite; in a short one give the space back to the facts.
-    let beside = sprite::COLS + 1 + name.width().max(age.width()) <= width;
-    let portrait = width >= sprite::COLS && height >= model.mascot.len() + 2 + usize::from(!beside) + facts.len();
+    // Opening a branch takes rows from the preview. Drop the blank lines before
+    // dropping the portrait; keep the facts even when only text fits.
+    let label_width = name.width().max(age.width());
+    let beside = sprite::COLS + 1 + label_width <= width;
+    let needed = model.mascot.len() + usize::from(!beside) + facts.len();
+    let portrait = width >= sprite::COLS && height >= needed;
     let mut lines = Vec::new();
     if portrait {
-        lines.push(Line::raw(""));
+        if height > needed + 1 { lines.push(Line::raw("")); }
         for (i, mut row) in model.mascot.iter().cloned().enumerate() {
             if beside && (1..=2).contains(&i) {
                 row.spans.push(Span::raw(" "));
@@ -462,10 +464,19 @@ pub(super) fn peek_header(model: &Model, width: usize, height: usize) -> Vec<Lin
             }
             lines.push(row);
         }
-        lines.push(Line::raw(""));
-    }
-    if !portrait || !beside {
-        lines.push(spread(vec![name], vec![age], width));
+        if height > needed { lines.push(Line::raw("")); }
+        if !beside { lines.push(spread(vec![name], vec![age], width)); }
+    } else {
+        let mini = sprite::miniature(&model.name).filter(|[head, _]| {
+            height >= facts.len() + 2 && Span::raw(*head).width() + 1 + label_width <= width
+        });
+        if let Some([head, feet]) = mini {
+            let ink = Style::new().fg(model.who.color);
+            lines.push(Line::from(vec![Span::styled(head, ink), Span::raw(" "), name]));
+            lines.push(Line::from(vec![Span::styled(feet, ink), Span::raw(" "), age]));
+        } else {
+            lines.push(spread(vec![name], vec![age], width));
+        }
     }
     lines.extend(facts);
     lines

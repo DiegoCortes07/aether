@@ -76,6 +76,19 @@ fn the_sprite_follows_the_source_then_the_agent_with_its_aliases() {
 }
 
 #[test]
+fn antigravity_has_a_floating_halo_and_two_dark_eyes() {
+    let lines = mascot("agy", None);
+    assert_eq!(lines, mascot("gemini", None));
+    let ink = palette(Kind::Agy, theme::identity("agy").color);
+    for x in 4..8 {
+        assert_eq!(cell(&lines, 0, x), ("▀".into(), ink('a'), None));
+    }
+    for x in [3, 8] {
+        assert_eq!(cell(&lines, 2, x), ("▀".into(), ink('e'), ink('e')));
+    }
+}
+
+#[test]
 fn the_palette_shades_the_brand_colour_towards_white_and_black() {
     let pal = palette(Kind::Claude, Color::Rgb(244, 140, 95));
     assert_eq!(pal('#'), Some(Color::Rgb(244, 140, 95)));
