@@ -1,6 +1,6 @@
 # Diseños y temas
 
-Aether tiene cinco interfaces y once temas de color. La interfaz decide dónde va cada cosa; el tema, los colores. Se eligen por separado, se guardan y valen para el siguiente arranque.
+Aether tiene cinco interfaces y quince temas de color. La interfaz decide dónde va cada cosa; el tema, los colores. Se eligen por separado, se guardan y valen para el siguiente arranque.
 
 ## Elegir
 
@@ -14,7 +14,12 @@ Aether tiene cinco interfaces y once temas de color. La interfaz decide dónde v
 
 Mientras no elijas un tema, cada diseño trae el suyo: Órbita, `nebulosa`; Horizonte, `medianoche`; Colonia, `marte`. En cuanto eliges uno con `/theme`, ese tema se queda aunque cambies de diseño.
 
-Los temas de los diseños son `nebulosa`, `medianoche`, `eclipse`, `aurora`, `marte`, `cobalto`, `selene` y `alba`, este último claro. Los otros tres, `constelación`, `alto-contraste` y `claro`, son los de antes. Todos sirven para las cinco interfaces.
+Los quince temas sirven para las cinco interfaces. Prueba `/theme nacar` para aplicar `nácar` sin escribir la tilde.
+
+| Fondo | Paletas |
+|---|---|
+| Claro | `claro`, `selene`, `alba`, `nácar` (vidrio marino y mora), `duna` (marfil, índigo y óxido) |
+| Oscuro | `constelación`, `alto-contraste`, `nebulosa`, `medianoche`, `eclipse`, `aurora`, `marte`, `cobalto`, `manglar` (verde profundo, nectarina y menta), `prisma` (ciruela, coral y azul hielo) |
 
 ## Los tres diseños
 

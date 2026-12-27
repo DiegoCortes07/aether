@@ -281,7 +281,7 @@ const SOURCE: [Color; 35] = {
 };
 
 /// The names `/theme` takes, the default first.
-pub(crate) fn theme_names() -> [&'static str; 11] {
+pub(crate) fn theme_names() -> [&'static str; PALETTES.len()] {
     std::array::from_fn(|at| PALETTES[at].name)
 }
 

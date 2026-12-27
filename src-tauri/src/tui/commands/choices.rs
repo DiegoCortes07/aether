@@ -326,6 +326,10 @@ fn theme_about(name: &str) -> &'static str {
         "cobalto" => "azul pleno y amarillo",
         "selene" => "claro, gris frío y ultramar",
         "alba" => "claro y cálido, rosa y ciruela",
+        "nácar" => "claro, vidrio marino y mora",
+        "duna" => "claro, marfil cálido, índigo y óxido",
+        "manglar" => "oscuro, verde de manglar, nectarina y menta",
+        "prisma" => "oscuro, ciruela, coral e hielo",
         _ => "tema",
     }
 }

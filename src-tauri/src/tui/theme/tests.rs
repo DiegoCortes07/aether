@@ -229,8 +229,11 @@ pub(super) fn under(name: &str, colour: Color) -> Color {
     remap_in(find(name).unwrap(), colour, false)
 }
 
-/// The palettes of the visual prototype.
-const DRESSED: [&str; 8] = ["nebulosa", "medianoche", "eclipse", "aurora", "marte", "cobalto", "selene", "alba"];
+/// The palettes built from semantic inks, in selector order.
+const DRESSED: [&str; 12] = [
+    "nebulosa", "medianoche", "eclipse", "aurora", "marte", "cobalto", "selene", "alba",
+    "nácar", "duna", "manglar", "prisma",
+];
 
 #[test]
 fn the_terminals_three_themes_come_first_and_the_default_one_is_the_palette_as_it_was() {
@@ -516,7 +519,7 @@ fn set_theme_takes_a_name_however_it_is_written_applies_it_and_saves_it() {
     }
     // An unknown name changes nothing, on screen or in the file, and says which there are.
     set_theme("claro").unwrap();
-    assert_eq!(set_theme("rosa"), Err("No hay ningún tema «rosa». Temas: constelación, alto-contraste, claro, nebulosa, medianoche, eclipse, aurora, marte, cobalto, selene, alba.".to_owned()));
+    assert_eq!(set_theme("rosa"), Err(format!("No hay ningún tema «rosa». Temas: {}.", theme_names().join(", "))));
     assert_eq!(active_theme(), "claro");
     assert_eq!(super::super::settings::saved_theme().as_deref(), Some("claro"));
     // The next start reads it back.
@@ -524,6 +527,24 @@ fn set_theme_takes_a_name_however_it_is_written_applies_it_and_saves_it() {
     load_saved();
     assert_eq!(active_theme(), "claro");
     activate(0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn new_themes_can_be_previewed_and_restored_by_name() {
+    let dir = settings_root();
+    for (typed, name, light) in [("NACAR", "nácar", true), ("duna", "duna", true), ("manglar", "manglar", false), ("prisma", "prisma", false)] {
+        let saved = super::super::settings::saved_theme();
+        assert!(preview_theme(typed));
+        assert_eq!((active_theme(), tones().light), (name, light));
+        assert_eq!(super::super::settings::saved_theme(), saved);
+        assert_eq!(set_theme(typed), Ok(Applied { name, saved: true }));
+        activate(0);
+        load_saved();
+        assert_eq!(active_theme(), name);
+    }
+    activate(0);
+    choose(false);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
