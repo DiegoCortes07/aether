@@ -1,6 +1,6 @@
 use super::*;
 use crate::tui::radar::state_word;
-use crate::tui::tree::{header_id, section_id, tree, SectionKind};
+use crate::tui::tree::{header_id, order::Order, tree, tree_grouped};
 use std::collections::HashSet;
 
 fn row(id: &str, depth: usize, agent: &str, project: &str, state: &'static str, age_min: u64) -> RadarRow {
@@ -472,10 +472,10 @@ fn the_orbit_has_one_moon_per_root_session_with_what_its_agent_does_and_its_bran
     let tree = rail_lines();
     let selected_line = line_id(&tree, "g2");
     let orbit = moons(&tree, Some(selected_line), &Travel::default());
-    assert_eq!(orbit.iter().map(|m| m.doing).collect::<Vec<_>>(), [Waiting, Working, Failed, Idle, Working, Working]);
+    assert_eq!(orbit.iter().map(|m| m.doing).collect::<Vec<_>>(), [Working, Working, Waiting, Failed, Idle, Working]);
     let gentle = orbit_families(&tree).position(|(row, _)| row.id == "g").unwrap();
     assert_eq!(orbit.iter().enumerate().filter_map(|(i, m)| m.selected.then_some(i)).collect::<Vec<_>>(), [gentle]);
-    assert_eq!(orbit[0].colour, theme::identity_of("codex", None).color);
+    assert_eq!(orbit[2].colour, theme::identity_of("codex", None).color);
     assert_eq!(orbit[gentle].colour, theme::identity_of("claude", Some("gentle-shell")).color);
     assert!(moons(&tree, None, &Travel::default()).iter().all(|m| !m.selected));
     // The board notes only ids: working state cannot change the stable position.
@@ -488,17 +488,15 @@ fn the_orbit_has_one_moon_per_root_session_with_what_its_agent_does_and_its_bran
 }
 
 #[test]
-fn the_orbit_keeps_the_first_session_of_a_section_even_when_its_parent_is_absent() {
+fn the_orbit_keeps_the_first_session_of_a_project_even_when_its_parent_is_absent() {
     let session = |id: &str, depth, state| TreeLine::Session {
         row: row(id, depth, "codex", "aether", state, 0),
         last: depth > 0,
     };
-    let project_id = header_id(Some("aether"));
-    let kind = SectionKind::Recent;
     let lines = [
         session("root", 0, "running-tool"),
         session("child", 1, "working"),
-        TreeLine::Section { id: section_id(&project_id, kind), project_id, kind, collapsed: false, sessions: 2 },
+        TreeLine::Header { id: header_id(Some("aether")), name: "aether".into(), collapsed: false, active: 2, resting: 1, sessions: 1 },
         session("orphan", 1, "idle"),
         session("nested", 2, "working"),
         session("next", 0, "working"),
@@ -602,7 +600,7 @@ fn the_classic_roster_shows_task_beside_identity_without_replacing_status() {
 }
 
 #[test]
-fn attention_families_move_first_without_detaching_their_subagents() {
+fn alerts_keep_their_place_and_their_subagents() {
     crate::tui::interface::set(crate::tui::interface::Interface::Rail);
     let rows = vec![
         row("quiet", 0, "claude", "aether", "working", 0),
@@ -612,41 +610,68 @@ fn attention_families_move_first_without_detaching_their_subagents() {
     ];
     let lines = tree(&rows, &HashSet::new());
     let ids: Vec<&str> = lines.iter().filter_map(|line| match line { TreeLine::Session { row, .. } => Some(row.id.as_str()), _ => None }).collect();
-    assert_eq!(ids, ["attention", "attention-kid", "quiet", "quiet-kid"], "the tree order is the keyboard and visual order");
+    assert_eq!(ids, ["quiet", "quiet-kid", "attention", "attention-kid"], "the tree order is the keyboard and visual order");
     let visible = rail(&lines, None, 24);
-    assert!(mark_of(&visible, 1).y < mark_of(&visible, 3).y, "attention is raised in both keyboard and visual order");
+    assert!(mark_of(&visible, 1).y < mark_of(&visible, 3).y);
+    assert_eq!(style_of(mark_of(&visible, 3), "◆").fg, Some(theme::AMBER));
     let expanded = rail(&lines, Some(3), 24);
-    let quiet_rows: Vec<usize> = expanded.marks.iter().filter(|mark| mark.line == Some(3)).map(|mark| mark.y).collect();
+    let parent_rows: Vec<usize> = expanded.marks.iter().filter(|mark| mark.line == Some(3)).map(|mark| mark.y).collect();
     let child = mark_of(&expanded, 4).y;
-    assert_eq!(Some(child), quiet_rows.last().map(|row| row + 1), "the opened sub-agent stays under every row of its parent card");
+    assert_eq!(Some(child), parent_rows.last().map(|row| row + 1), "the opened sub-agent stays under every row of its parent card");
 }
 
 #[test]
-fn finished_and_recent_sections_use_real_rows_and_stable_fold_ids() {
+fn finishing_or_resting_updates_the_rail_in_place_even_when_the_feed_reorders() {
     crate::tui::interface::set(crate::tui::interface::Interface::Rail);
-    let mut finished = row("finished", 0, "claude", "aether", "idle", 1);
-    finished.done = true;
-    let recent = row("recent", 0, "codex", "aether", "interrupted", 2);
-    let active = row("active", 0, "agy", "aether", "working", 0);
-    let rows = vec![finished.clone(), recent.clone(), active.clone()];
+    let mut rows = [
+        row("finished", 0, "claude", "aether", "working", 0),
+        row("recent", 0, "codex", "aether", "working", 0),
+        row("active", 0, "agy", "aether", "working", 0),
+        row("other", 0, "claude", "atlas", "working", 0),
+    ];
+    let mut order = Order::default();
+    order.observe(&rows, &[]);
+    let before = tree_grouped(&rows, &HashSet::new(), &[], &order);
+    let original = rail(&before, Some(1), 24);
+    assert_eq!(style_of(mark_of(&original, 1), "●").fg, Some(theme::CYAN));
+
+    rows[0] = row("finished", 0, "claude", "aether", "idle", 1);
+    rows[0].done = true;
+    rows[1] = row("recent", 0, "codex", "aether", "interrupted", 2);
+    rows[3] = row("other", 0, "claude", "atlas", "waiting-permission", 1);
+    rows.reverse();
+    order.observe(&rows, &[]);
     let project = header_id(Some("aether"));
-    let lines = tree(&rows, &HashSet::new());
-    let cards = rail(&lines, None, 24);
+    let atlas = header_id(Some("atlas"));
+    let lines = tree_grouped(&rows, &HashSet::new(), &[], &order);
+    assert_eq!(lines.iter().map(TreeLine::id).collect::<Vec<_>>(), [project.as_str(), "finished", "recent", "active", atlas.as_str(), "other"]);
+    let cards = rail(&lines, Some(1), 24);
+    assert_eq!(cards.selected, original.selected);
+    let icon = theme::identity("claude").icon;
+    assert_eq!(style_of(mark_of(&cards, 1), icon), style_of(mark_of(&original, 1), icon));
     for (id, glyph, colour) in [("active", "●", theme::CYAN), ("finished", "✓", theme::EMERALD), ("recent", "○", theme::MUTED)] {
         let mark = mark_of(&cards, line_id(&lines, id));
+        assert_eq!(mark.y, mark_of(&original, line_id(&before, id)).y);
         assert!(mark.spans.iter().any(|span| span.content == glyph && span.style.fg == Some(colour)), "{id}: {}", text(mark));
     }
-    assert!(lines.iter().any(|line| matches!(line, TreeLine::Section { kind: SectionKind::Finished, .. })));
-    assert!(lines.iter().any(|line| matches!(line, TreeLine::Section { kind: SectionKind::Recent, .. })));
-    assert!(lines.iter().any(|line| line.id() == finished.id));
-    assert!(lines.iter().any(|line| line.id() == recent.id));
-    assert!(lines.iter().any(|line| line.id() == active.id));
-    let finished_id = section_id(&project, SectionKind::Finished);
-    let folded = tree(&rows, &[finished_id.clone()].into());
-    assert!(folded.iter().any(|line| line.id() == finished_id && line.is_header()));
-    assert!(!folded.iter().any(|line| line.id() == finished.id), "folding one section hides only its real sessions");
-    assert!(folded.iter().any(|line| line.id() == recent.id), "recent sessions remain visible");
-    assert!(folded.iter().any(TreeLine::is_project_header), "project attribution stays distinct from sub-sections");
+    let folded = tree_grouped(&rows, &HashSet::from([project.clone()]), &[], &order);
+    assert_eq!(folded.iter().map(TreeLine::id).collect::<Vec<_>>(), [project.as_str(), atlas.as_str(), "other"]);
+}
+
+#[test]
+fn a_completion_mark_alone_redraws_an_already_idle_card() {
+    use crate::tui::{interface, Content};
+    interface::set(interface::Interface::Rail);
+    let frame = |done| {
+        let mut agent = row("agent", 0, "claude", "aether", "idle", 1);
+        agent.done = done;
+        let tree = tree(&[agent], &HashSet::new());
+        Content { radar: tree.iter().map(TreeLine::line).collect(), tree, ..Content::default() }
+    };
+    let idle = frame(false);
+    let finished = frame(true);
+    assert_eq!(idle.radar, finished.radar);
+    assert!(!idle.same_screen(&finished), "the status colour changed without a change in radar text");
 }
 
 #[test]
@@ -681,19 +706,18 @@ fn a_restored_stage_draws_a_bar_before_feed_linking_but_never_over_an_alert_or_a
     assert!(!drawn.iter().any(|r| r.contains("Listo para unir")));
 }
 
-/// The list of the designs: two rows for who works, waits or finished, one row of icons for all the ones that rest.
 #[test]
-fn the_designs_list_gives_two_rows_to_who_is_at_something_and_an_icon_to_who_rests() {
-    crate::tui::interface::set(crate::tui::interface::Interface::Rail);
+fn the_designs_list_keeps_resting_and_finished_cards_in_project_order() {
+    crate::tui::interface::set(crate::tui::interface::Interface::Horizon);
     let mut finished = nicked(row("e", 0, "opencode", "aether", "idle", 1), Some("sprites"), None);
     finished.done = true;
     let fleet = [
         nicked(row("w", 0, "claude", "aether", "working", 2), Some("migrar"), Some("Bash")),
         nicked(row("m", 0, "codex", "aether", "working", 3), Some("paleta"), None),
         nicked(row("j", 0, "claude", "aether", "idle", 900), Some("temas"), None),
+        nicked(row("r1", 0, "agy", "aether", "idle", 1), Some("notas"), None),
         finished,
-        row("r1", 0, "agy", "aether", "idle", 900),
-        row("r2", 0, "deepseek", "aether", "idle", 900),
+        nicked(row("r2", 0, "deepseek", "aether", "idle", 900), Some("datos"), None),
     ];
     let lines = tree(&fleet, &HashSet::new());
     let stages = [("m".to_owned(), Stage { reached: 3, all: 5, recovered: false }), ("j".to_owned(), Stage { reached: 5, all: 5, recovered: false })];
@@ -704,14 +728,13 @@ fn the_designs_list_gives_two_rows_to_who_is_at_something_and_an_icon_to_who_res
     assert!(under("paleta").contains(&"━".repeat(12)), "a mission shows its stages: {rows:#?}");
     assert!(under("temas").contains("Listo para unir"), "{rows:#?}");
     assert!(under("sprites").contains("Terminó"), "{rows:#?}");
-    assert!(under("2 en reposo").contains(theme::identity("agy").icon), "{rows:#?}");
+    assert!(under("notas").contains("en reposo") && under("datos").contains("en reposo"), "{rows:#?}");
     assert!(!rows.iter().any(|row| row.contains("migrar") && row.contains("claude")), "one name each: {rows:#?}");
-    // The cursor on a resting session names it in place of the count, on the row over its icon.
     let calm = line_id(&lines, "r1");
-    let list = brief(&lines, Some(calm), &stages, 30, true);
-    let rows = drawn(&list, 30);
-    assert!(!rows.iter().any(|row| row.contains("en reposo")), "{rows:#?}");
-    assert_eq!(list.selected.as_ref().map(ExactSizeIterator::len), Some(2), "{rows:#?}");
+    let y = mark_of(&list, calm).y;
+    assert!(y < mark_of(&list, line_id(&lines, "e")).y);
+    let selected = brief(&lines, Some(calm), &stages, 30, true);
+    assert_eq!(selected.selected, Some(y..y + 2));
 }
 
 #[test]

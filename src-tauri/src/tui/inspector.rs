@@ -109,10 +109,6 @@ fn general_lines(
             lines.push(fact("Sesiones", sessions.to_string()));
             lines.push(fact("Activas", active.to_string()));
         }
-        Some(TreeLine::Section { kind, sessions, .. }) => {
-            lines.push(fact("Grupo", kind.label().to_owned()));
-            lines.push(fact("Sesiones", sessions.to_string()));
-        }
         Some(TreeLine::Session { row, .. }) => {
             lines.push(fact(
                 "Proyecto",

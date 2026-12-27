@@ -396,10 +396,11 @@ impl Content {
 
     /// Whether `other` draws the same screen. `tree` also carries the raw ages, which move without the text
     /// moving («<1 min» stays «<1 min»), so they are compared through the text and the identity instead.
+    /// A completion mark can change while the radar text still says «en reposo».
     fn same_screen(&self, other: &Content) -> bool {
         let identity = |c: &Content| c.tree.iter().map(|l| match l {
-            tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth, row.role.clone(), row.unread, row.alias.clone(), row.nick.clone(), row.task.clone()),
-            tree::TreeLine::Header { .. } | tree::TreeLine::Section { .. } => (None, 0, None, false, None, None, None),
+            tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth, row.role.clone(), row.unread, row.done, row.alias.clone(), row.nick.clone(), row.task.clone()),
+            tree::TreeLine::Header { .. } => (None, 0, None, false, false, None, None, None),
         }).collect::<Vec<_>>();
         self.header == other.header
             && self.filter == other.filter
@@ -1027,7 +1028,7 @@ impl Board {
         let Some(at) = self.selection.index().filter(|at| *at < tree.len()) else { return };
         let depth = |line: &tree::TreeLine| match line {
             tree::TreeLine::Session { row, .. } => Some(row.depth),
-            tree::TreeLine::Header { .. } | tree::TreeLine::Section { .. } => None,
+            tree::TreeLine::Header { .. } => None,
         };
         // The star above the selection; a project header in between means the selection is that header.
         let Some(star) = (0..=at).rev().take_while(|&i| depth(&tree[i]).is_some()).find(|&i| depth(&tree[i]) == Some(0)) else { return };
@@ -1552,7 +1553,7 @@ mod tests_mission_groups {
         let events = vec![event("main", &repo), event("task", &checkout.join("src")), event("other", &root)];
         let mut board = Board { events: events.into(), coverage: Some(Coverage::Live), ..Board::default() };
         board.rebuild(now);
-        assert_eq!(board.content().unwrap().tree.iter().filter(|l| l.is_project_header()).count(), 2);
+        assert_eq!(board.content().unwrap().tree.iter().filter(|l| l.is_header()).count(), 2);
         board.set_filter(Some("atlas"), now);
         let tree = &board.content().unwrap().tree;
         assert_eq!(tree.len(), 3);
@@ -4606,7 +4607,6 @@ fn selected_project(content: &Content) -> Option<&str> {
     let at = content.selected?;
     let fallback = match content.tree.get(at)? {
         tree::TreeLine::Header { name, .. } => return Some(name),
-        tree::TreeLine::Section { .. } => return None,
         tree::TreeLine::Session { row, .. } => row.project.as_deref().map(crate::assistant::base_name),
     };
     content.tree[..at].iter().rev().find_map(|line| match line {
@@ -5325,7 +5325,7 @@ const NO_SESSIONS: &str = "sin sesiones activas · n inicia un agente";
 
 /// What the bottom border of the radar counts: the projects and the sessions on it (a sub-agent is part of its session).
 fn radar_count(content: &Content) -> Option<String> {
-    let projects = content.tree.iter().filter(|line| line.is_project_header()).count();
+    let projects = content.tree.iter().filter(|line| line.is_header()).count();
     let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     // Under a filter it counts what the filter leaves on the radar.
     let sessions = content.filter.as_ref().map_or(content.stats.sessions, |filter| filter.shown);
