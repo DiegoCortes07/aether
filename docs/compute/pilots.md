@@ -25,6 +25,19 @@ Los pasos siguientes son **pilotos separados**, no consecuencias de descargar o 
 | E4 · Gestión de Google | ¿Funcionan cortes independientes y contabilidad real? | **No activado.** Preparación local y proveedor simulado. La prueba de aprovisionamiento, apagado y facturación requiere un permiso y un presupuesto propios. |
 | E5 · PC | ¿Cuál es el punto de partida de recursos y terminales? | Solo existen [observaciones pasivas](measurements.md). Cualquier medición activa o compilación local requiere autorización específica. No se sustituyen mediciones por estimaciones. |
 
+## Antigravity alojado: alternativa para E1, no activada
+
+El operador informó que, desde la CLI 1.6.0, `agy --remote-agent` inicia un agente alojado y `agy agentview --remote-agent` permite observarlo incluso si el PC estuvo apagado. También señaló compatibilidad con Ultra. **No se verificaron el contrato de la CLI, la cobertura del plan, los cargos ni la continuidad.** Estos nombres identifican la propuesta; no son pasos para ejecutar al registrar un equipo.
+
+Esto podría sustituir el servidor dedicado **para el agente**, no la validación de Windows y Linux. Es un destino distinto de la [VM Linux con Codex](continuity.md), del observador local de Antigravity y de [Aether Cloud Integration](../cloud-integration.md). No hereda permisos de ninguno, no se activa al agotar cuota y no autoriza una publicación.
+
+Antes de decidir si se integra:
+
+1. **Contrato sin cuenta.** Identificar, en documentación o ayuda suministrada por el operador, la versión exacta, los campos de inicio, la salida estructurada por ID y las operaciones de observar, detener y recuperar. Si la vista solo es interactiva, tratarla como vista humana, no como una API estable.
+2. **Permiso y coste.** Aclarar qué archivos, historial, instrucciones y servicios recibiría el proveedor; si requiere instalar una aplicación, publicar una rama o darle escritura en el repositorio. Mantener el envío bloqueado si no se puede acotar. Un plan de suscripción no demuestra cuota disponible ni gasto máximo.
+3. **Prueba aparte y autorizada.** Con una tarea inocua y sin secretos, identificar una única ejecución, desconectar el cliente y volver por el mismo ID. Probar también respuesta perdida, petición de permiso, cancelación y cuota agotada. Una búsqueda vacía no justifica otro envío; esperar e informar, sin cambiar de cuenta.
+4. **Retorno.** Exigir la base exacta y revisar los cambios en una copia aislada antes de ofrecerlos. Una vista que diga «terminado» no demuestra qué commit cambió ni sustituye las pruebas de las dos plataformas.
+
 ## Qué probar ante cortes
 
 Usa material desechable en el entorno autorizado. No provoques pérdidas de datos ni cortes en cuentas de uso habitual. Conserva las diferencias observadas: estas son **expectativas**, no resultados ya obtenidos.

@@ -4,6 +4,8 @@
 
 [Provider findings](cloud-integration-research.md) · [Profile](cloud-profile.md) · [Local policy](cloud-local-policy.md) · [Chat](cloud-chat.md) · [Panel](cloud-panel.md) · [Runner](cloud-runner.md)
 
+Hosted agents are a separate question from this validation workflow. See the [unverified Antigravity pilot proposal](compute/pilots.md#antigravity-alojado-alternativa-para-e1-no-activada) for the permission, identity and recovery checks that would be needed.
+
 ## Before connecting
 
 1. Have a maintainer review the [Aether recipe](../.aether/cloud.json), [workflow](../.github/workflows/aether-cloud.yml) and [runner](../.github/aether-cloud/runner.mjs). They must be installed through the repository's own approval process on its **protected default control branch**. A topic branch alone cannot bootstrap this workflow. The trusted recipe, including its commands, must match the one approved locally.
