@@ -292,8 +292,16 @@ fn conversational_capability_questions_answer_without_demanding_a_public_query()
 
 #[test]
 fn local_work_mentioning_internet_or_paths_is_not_hijacked_as_an_invalid_web_query() {
+    // A named local file takes the direct-read path, not the ordinary chat.
+    // The fixture has no such file; the truthful local diagnostic must win over web validation.
+    let r = rig(&[], none());
+    let calls = fake(&r, Ok(sample()));
+    let reply = r.aether.say("Investiga por qué falla src/aether/research.rs").unwrap().reply;
+    assert_eq!(reply, "No pude consultar contenido en `src/aether/research.rs`. Comprueba la ruta y vuelve a intentarlo.");
+    assert!(calls.lock().unwrap().is_empty() && r.prompts().is_empty());
+    assert!(!r.memory.audit_list(100).iter().any(|row| row.action_kind == "web_search"));
+
     for request in [
-        "Investiga por qué falla src/aether/research.rs",
         "revisa por qué falla la salida a internet con opencode/deepseek",
         "implementa un botón para buscar en internet en src/tui/answer_actions.rs",
         "¿por qué no tienes salida a internet?",
