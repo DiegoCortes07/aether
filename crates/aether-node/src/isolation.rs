@@ -16,6 +16,11 @@ use std::{
 
 pub(crate) const HELPER: &str = "/usr/local/bin/aether-node";
 
+/// Services inherit the host's umask, which is group-writable (`0002`) on Debian 13. The supervisor only writes
+/// private state. Build steps use the umask of the hosted runners, so the same commit behaves alike in both places.
+pub(crate) const SUPERVISOR_UMASK: &str = "--property=UMask=0077";
+pub(crate) const STEP_UMASK: &str = "--property=UMask=0022";
+
 fn admin_protected(uid: u32, mode: u32) -> bool {
     uid == 0 && mode & 0o022 == 0
 }

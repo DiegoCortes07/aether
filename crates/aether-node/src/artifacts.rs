@@ -5,7 +5,7 @@ use serde::Serialize;
 use super::checkout::{MAX_OUTPUT as MAX_FILE, OutputStamp, RELEASE_OUTPUTS as FILES};
 use std::collections::BTreeMap;
 use serde_json::{json, Value};
-use std::{fs::{self, OpenOptions}, io::{Read, Seek, SeekFrom}, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{fs::{self, OpenOptions}, io::{Read, Seek, SeekFrom}, os::unix::fs::OpenOptionsExt};
 
 const CHUNK: usize = 640 * 1024;
 #[derive(Serialize)]

@@ -835,7 +835,7 @@ impl Backend for SystemdBackend {
             "--property=KillMode=control-group", "--property=Restart=no", "--property=NoNewPrivileges=yes",
             "--property=ProtectSystem=strict", "--property=ProtectHome=read-only", "--property=PrivateTmp=yes",
             "--property=PrivateDevices=yes", "--property=IPAddressDeny=any", "--property=TimeoutStopSec=300s",
-            runtime_arg.as_str(), workdir_arg.as_str(), writable_arg.as_str(), exe_text, "exec", "--run", run, "--attempt", attempt_text.as_str()],
+            isolation::SUPERVISOR_UMASK, runtime_arg.as_str(), workdir_arg.as_str(), writable_arg.as_str(), exe_text, "exec", "--run", run, "--attempt", attempt_text.as_str()],
             &[("PATH", "/usr/bin:/bin"), ("HOME", home.as_str()), ("XDG_RUNTIME_DIR", runtime.as_str())], Duration::from_secs(10), 256)
             .map_err(|_| "systemd-run unavailable")?;
         if status.status.success() { Ok(()) } else { Err("systemd refused the bounded unit".into()) }
@@ -912,7 +912,7 @@ impl Backend for SystemdBackend {
                 .args(["--property=KillMode=control-group", "--property=Restart=no", "--property=NoNewPrivileges=yes",
                     "--property=ProtectSystem=strict", "--property=ProtectHome=tmpfs", "--property=PrivateTmp=yes",
                     "--property=PrivateDevices=yes", "--property=PrivateNetwork=yes", "--property=IPAddressDeny=any"])
-                .arg(family_property)
+                .args([isolation::STEP_UMASK, family_property])
                 .args(["--property=ProtectProc=invisible", "--property=ProcSubset=pid", "--property=TimeoutStopSec=300s"])
                 .args(allow_property)
                 .arg(format!("--property=BindsTo={wrapper}"))
@@ -1427,7 +1427,7 @@ pub fn cli(args: &[String], input: impl Read, output: impl Write) -> i32 {
     }
 }
 
-fn serve_unavailable(mut input: impl Read, mut output: impl Write) -> i32 {
+fn serve_unavailable(input: impl Read, mut output: impl Write) -> i32 {
     let mut limited = Vec::new();
     let _ = input.take((MAX_REQUEST_BYTES + 1) as u64).read_to_end(&mut limited);
     let _ = serde_json::to_writer(&mut output, &failure(0, "error", "node_policy_unavailable"));
