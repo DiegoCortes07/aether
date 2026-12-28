@@ -11,6 +11,15 @@ use crate::aether::workspace::{is_repo_root, real_path, unchanged_path, Runner};
 /// Longest slug: it ends up in a folder name and a branch name.
 pub const SLUG_MAX: usize = 40;
 
+/// Why a mission works directly on a folder instead of an isolated Git worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderReason {
+    /// The folder is not a Git repository and is not inside one.
+    NoGit,
+    /// The folder is a non-bare Git repository (or inside one) whose `HEAD` has no commits yet.
+    NoCommits,
+}
+
 /// Where a mission will work, decided before anything exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
@@ -22,23 +31,85 @@ pub struct Plan {
     /// The branch the repository had checked out when the mission was planned (`commit_base` is its tip then); `None`
     /// on a detached `HEAD`. `/merge` integrates only into this branch.
     pub source_branch: Option<String>,
+    /// Why this mission works directly on the folder instead of an isolated worktree (`None` for worktree missions).
+    pub folder_reason: Option<FolderReason>,
 }
 
 impl Plan {
     /// A mission that works directly on an authorized folder that is not a Git repository (`isolation: "folder"`): the
     /// folder is both `repo` and `path`, and there is no branch or base commit (both empty).
     pub fn folder(path: PathBuf, slug: &str) -> Plan {
-        Plan { repo: path.clone(), path, branch: String::new(), slug: slug.to_owned(), commit_base: String::new(), source_branch: None }
+        Self::folder_with_reason(path, slug, FolderReason::NoGit)
+    }
+
+    /// A mission that works directly on an authorized folder for the given `reason` (`NoGit` or `NoCommits`).
+    pub fn folder_with_reason(path: PathBuf, slug: &str, reason: FolderReason) -> Plan {
+        Plan {
+            repo: path.clone(),
+            path,
+            branch: String::new(),
+            slug: slug.to_owned(),
+            commit_base: String::new(),
+            source_branch: None,
+            folder_reason: Some(reason),
+        }
     }
 
     /// Whether this is a folder mission: no worktree, no branch, nothing to merge or discard.
     pub fn is_folder(&self) -> bool { self.branch.is_empty() }
+
+    /// The reason this mission works directly on the folder, defaulting to `NoGit` for legacy folder plans.
+    pub(crate) fn resolved_folder_reason(&self) -> Option<FolderReason> {
+        self.is_folder().then(|| self.folder_reason.unwrap_or(FolderReason::NoGit))
+    }
+
+    /// Honest warning for a folder mission (`NoGit` vs `NoCommits`), or `None` for worktree missions.
+    pub(crate) fn folder_notice(&self) -> Option<&'static str> {
+        self.resolved_folder_reason().map(super::tools::folder_notice)
+    }
 }
 
 /// The nearest folder at or above `folder` that holds a `.git` entry or is itself a bare repository (a repository, or
 /// inside one), read from the file system: a folder mission never runs git.
 pub fn git_ancestor(folder: &Path) -> Option<PathBuf> {
     folder.ancestors().find(|dir| exists_at_all(&dir.join(".git")) || looks_bare(dir)).map(Path::to_path_buf)
+}
+
+/// Classifies whether `dir` must run directly in-folder instead of an isolated Git worktree.
+/// - Returns `Some(FolderReason::NoGit)` with zero `git` commands when no Git ancestor exists.
+/// - Returns `None` with zero `git` commands for bare repositories or paths inside `.git`.
+/// - Returns `Some(FolderReason::NoCommits)` only when `dir` is inside a valid non-bare Git repository
+///   whose `HEAD` is unborn and the repository has no commits on any ref (`rev-list --all --max-count=1`
+///   succeeds with empty output).
+/// - Returns `None` for normal Git repositories with commits (including unborn orphan branches in repos
+///   that already have commits), invalid/unreadable `.git` entries, or any Git error (fail closed).
+pub(crate) fn folder_reason(runner: &dyn Runner, dir: &Path) -> Option<FolderReason> {
+    let real = real_path(dir).ok()?;
+    if !real.is_dir() { return None; }
+    let Some(repo) = git_ancestor(&real) else { return Some(FolderReason::NoGit); };
+    if looks_bare(&repo) || real.components().any(|c| c.as_os_str() == ".git") { return None; }
+    let repo = real_path(&repo).ok()?;
+    let is_root = matches!(
+        readonly_git(runner, &repo, &["rev-parse", "--show-toplevel"]),
+        Ok((0, out)) if out.lines().next().map(str::trim).filter(|s| !s.is_empty())
+            .and_then(|top| real_path(Path::new(top)).ok())
+            .is_some_and(|top| top == repo)
+    );
+    if !is_root { return None; }
+    match readonly_git(runner, &repo, &["rev-parse", "--verify", "HEAD"]) {
+        Ok((0, _)) => None,
+        Ok((code, _)) if code != 0 => match readonly_git(runner, &repo, &["rev-list", "--all", "--max-count=1"]) {
+            Ok((0, out)) if out.trim().is_empty() => Some(FolderReason::NoCommits),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Read-only inspection of a folder's Git state using `SystemRunner`.
+/// Runs zero `git` commands when `git_ancestor(dir).is_none()`, and returns `None` if `dir` does not exist.
+pub(crate) fn inspect_folder_git_state(dir: &Path) -> Option<FolderReason> {
+    folder_reason(&crate::aether::workspace::SystemRunner, dir)
 }
 
 /// A bare repository has no `.git` entry: its own `HEAD` file with `objects/` and `refs/` beside it.
@@ -77,6 +148,10 @@ pub(super) fn is_commit_id(id: &str) -> bool { matches!(id.len(), 40 | 64) && id
 
 pub(super) fn git(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
     runner.run("git", &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), dir)
+}
+
+fn readonly_git(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
+    runner.run_readonly_git(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), dir)
 }
 
 pub(super) fn first_line(s: &str) -> String { s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(160).collect() }
@@ -171,7 +246,7 @@ fn plan_from(
     let path = container.join(slug);
     if exists_at_all(&path) { return Err(format!("ya existe la carpeta de la misión «{slug}»; no la toco")); }
     if branch_exists { return Err(format!("ya existe la rama {branch}")); }
-    Ok(Plan { repo, path, branch, slug: slug.to_owned(), commit_base, source_branch })
+    Ok(Plan { repo, path, branch, slug: slug.to_owned(), commit_base, source_branch, folder_reason: None })
 }
 
 /// `git worktree add -b <branch> <path> <commit_base>`, after checking again that nothing appeared in between.

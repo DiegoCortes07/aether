@@ -280,3 +280,101 @@ fn a_permission_question_is_reported_as_data_not_answered() {
     assert!(err.unwrap_err().contains("¿Elegir plan B?"));
     assert_eq!(sent, ["texto"]);
 }
+
+#[test]
+fn failure_prioritizes_permission_prompts_over_quota_and_transient_errors() {
+    use super::super::execution::FailureClass;
+
+    let prompt_with_quota = failure(&json!({
+        "type": "control_request",
+        "request": {"question": "Quota 429 mencionada en pregunta de permiso"}
+    }));
+    assert!(prompt_with_quota.starts_with(BLOCK));
+    assert_eq!(
+        FailureClass::classify_error(&prompt_with_quota, false, false),
+        (FailureClass::AuthOrPermission, false)
+    );
+
+    let approval_with_quota = failure(&json!({
+        "type": "approval.requested",
+        "detail": "rate limit 429"
+    }));
+    assert_eq!(approval_with_quota, BLOCK);
+    assert_eq!(
+        FailureClass::classify_error(&approval_with_quota, false, false),
+        (FailureClass::AuthOrPermission, false)
+    );
+
+    let quota_err = failure(&json!({
+        "type": "error",
+        "message": "rate limit 429 exceeded"
+    }));
+    assert_eq!(
+        FailureClass::classify_error(&quota_err, false, false),
+        (FailureClass::QuotaExhausted, true)
+    );
+
+    let transient_err = failure(&json!({
+        "type": "error",
+        "message": "HTTP 503 connection reset"
+    }));
+    assert_eq!(
+        FailureClass::classify_error(&transient_err, false, false),
+        (FailureClass::TransientInfra, false)
+    );
+}
+
+#[test]
+fn local_step_driver_rejects_remote_node_fail_closed() {
+    use super::super::execution::{
+        ExecutionTarget, FailureClass, LocalStepDriver, StepDriver, StepRequest,
+    };
+
+    fn must_not_run(
+        _: &Executor,
+        _: &Path,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&[String; 2]>,
+        _: bool,
+        _: u64,
+        _: &dyn Fn() -> bool,
+        _: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+    ) -> Result<String, String> {
+        panic!("remote target must fail closed before invoking local turn");
+    }
+
+    let driver = LocalStepDriver { turn: must_not_run };
+    let exec = Executor {
+        program: "claude".into(),
+        model: None,
+        profile: None,
+    };
+    let remote = ExecutionTarget::RemoteNode {
+        node_id: "worker-2".into(),
+        endpoint_ref: "ssh://worker-2".into(),
+    };
+    let mut noop = |_: &str, _: &str| Ok(());
+    let err = driver
+        .execute(
+            &StepRequest {
+                approval_sha: "sha",
+                owner: "local:1",
+                epoch: 1,
+                target: &remote,
+                executor: &exec,
+                cwd: Path::new("."),
+                brief: "brief",
+                resume: None,
+                images: None,
+                read_only: true,
+                deadline_ms: 1000,
+            },
+            &|| false,
+            &mut noop,
+        )
+        .unwrap_err();
+    assert_eq!(err.class, FailureClass::ProviderUnavailable);
+    assert!(!err.global_executor_fault);
+    assert!(err.detail.contains("Compute 3.1"));
+}

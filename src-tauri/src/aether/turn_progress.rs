@@ -31,6 +31,12 @@ impl DispatchWait {
         }
     }
 
+    /// An immutable user-input refusal cannot be fixed by retrying the tool in this turn:
+    /// clear any pending refusal-silence deadline without tripping `Brake::RepeatedRefusal`.
+    pub(super) fn note_non_retryable(&mut self) {
+        self.since = None;
+    }
+
     pub(super) fn should_stop(&mut self, now: Instant) -> bool {
         if self.in_tool == 0 && self.closed.is_none() && self.since.is_some_and(|last| now.saturating_duration_since(last) >= REFUSAL_SILENCE_TIMEOUT) {
             self.closed = Some(Brake::RefusalSilence);
@@ -258,9 +264,18 @@ impl Drop for ToolActivity<'_> {
 pub(super) struct Draft {
     text: String,
     clipped: bool,
+    closed_for_question: bool,
 }
 
 impl Draft {
+    /// Called under the draft lock. A question can only close the stream
+    /// before this whole delta or after it has reached the chat.
+    pub(super) fn stream(&mut self, text: &str, emit: impl FnOnce()) {
+        if self.closed_for_question { return; }
+        self.push(text);
+        emit();
+    }
+
     pub(super) fn append_interrupted(&mut self, visible: Draft) {
         self.push(&visible.text);
         self.clipped |= visible.clipped;
@@ -299,8 +314,75 @@ impl Draft {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// The same filter for a streamed preview and the validated speech of a tool call.
+pub(crate) fn answer_before_question(text: &str) -> Option<String> {
+    let text = super::response::sanitize_answer(&super::protocol::final_answer(text));
+    super::backlog::is_substantive_pre_ask_answer(&text).then_some(text)
+}
+
+/// The dispatcher shows the picker/card *inside* the tool, before it returns
+/// Ask. Only that call may close its visible answer; a refused or successful
+/// tool must not turn an intermediate draft into a claim of completion.
+pub(super) enum BeforeAsk {
+    Stream(Arc<Mutex<Draft>>),
+    Speech(String),
+    Published(String),
+}
+
+thread_local! {
+    static BEFORE_ASK: std::cell::Cell<Option<BeforeAsk>> = const { std::cell::Cell::new(None) };
+}
+
+impl BeforeAsk {
+    /// As with the call hint, keep this on the synchronous dispatch thread.
+    /// Restore the outer scope even if the tool unwinds.
+    pub(super) fn during<T>(source: Option<Self>, dispatch: impl FnOnce() -> T) -> (T, Option<String>) {
+        struct Restore(Option<BeforeAsk>);
+        impl Drop for Restore {
+            fn drop(&mut self) { BEFORE_ASK.set(self.0.take()); }
+        }
+        let _restore = Restore(BEFORE_ASK.replace(source));
+        let result = dispatch();
+        let published = match BEFORE_ASK.take() {
+            Some(Self::Published(text)) => Some(text),
+            _ => None,
+        };
+        (result, published)
+    }
+
+    pub(super) fn publish(aether: &super::Aether) {
+        let text = match BEFORE_ASK.take() {
+            Some(Self::Stream(draft)) => {
+                let mut draft = draft.lock().unwrap_or_else(|e| e.into_inner());
+                // Stop accepting deltas before releasing the lock. The final
+                // Say itself may call out to a sink and must not hold it.
+                draft.closed_for_question = true;
+                draft.render(crate::assistant::Limits::default().output_bytes)
+            }
+            Some(Self::Speech(text)) => text,
+            other => {
+                BEFORE_ASK.set(other);
+                return;
+            }
+        };
+        if !super::backlog::is_substantive_pre_ask_answer(&text) { return; }
+        aether.publish_turn_say(text.clone(), true, true);
+        BEFORE_ASK.set(Some(Self::Published(text)));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Brake { Stop, Idle, Checkpoint, Loop, Disconnect, RefusalSilence, RepeatedRefusal }
+
+impl Brake {
+    /// Only user cancellation, inactivity timeout, or step-limit checkpoints may suggest resuming a file read.
+    pub(super) fn allows_file_continuation(&self) -> bool {
+        match self {
+            Self::Stop | Self::Idle | Self::Checkpoint => true,
+            Self::Loop | Self::Disconnect | Self::RefusalSilence | Self::RepeatedRefusal => false,
+        }
+    }
+}
 
 pub(super) const WARNING: &str = "[AETHER: No new evidence in three repetitions; change approach or synthesize what is verified.]";
 pub(super) const CLOSE: &str = "[AETHER: No more tools. Give the user one summary of verified results, pending work and sources. Do not claim unfinished actions.]";
@@ -484,6 +566,47 @@ mod refusal_tests {
         assert!(wait.end_tool(later), "last tool ended past refusal silence deadline");
         assert!(matches!(wait.closed, Some(Brake::RefusalSilence)));
     }
+
+    #[test]
+    fn brake_allows_file_continuation_only_for_interruption_and_limits() {
+        assert!(Brake::Stop.allows_file_continuation());
+        assert!(Brake::Idle.allows_file_continuation());
+        assert!(Brake::Checkpoint.allows_file_continuation());
+        assert!(!Brake::Loop.allows_file_continuation());
+        assert!(!Brake::Disconnect.allows_file_continuation());
+        assert!(!Brake::RefusalSilence.allows_file_continuation());
+        assert!(!Brake::RepeatedRefusal.allows_file_continuation());
+    }
+
+    #[test]
+    fn dispatch_wait_note_non_retryable_clears_silence_without_tripping_repeated_refusal() {
+        let start = Instant::now();
+        let later = start + REFUSAL_SILENCE_TIMEOUT * 2;
+
+        // Repeated non-retryable refusals never trip RepeatedRefusal or RefusalSilence.
+        let mut fresh = DispatchWait::default();
+        fresh.note_non_retryable();
+        fresh.note_non_retryable();
+        assert_eq!(fresh.since, None);
+        assert_eq!(fresh.closed, None);
+        assert!(!fresh.should_stop(later));
+        assert_eq!(fresh.closed, None);
+
+        // A non-retryable refusal after a retryable one clears the silence timer without closing.
+        let mut wait = DispatchWait::default();
+        wait.mission_result(true, start);
+        assert!(wait.since.is_some());
+        wait.note_non_retryable();
+        assert_eq!(wait.since, None);
+        assert_eq!(wait.closed, None);
+        assert!(!wait.should_stop(later));
+        assert_eq!(wait.closed, None);
+
+        // A subsequent retryable refusal starts a fresh single-refusal window rather than immediately closing.
+        wait.mission_result(true, later);
+        assert!(wait.since.is_some());
+        assert_eq!(wait.closed, None);
+    }
 }
 
 impl super::Aether {
@@ -506,7 +629,7 @@ impl super::Aether {
         self.report_turn_stop(cause);
         let progress = !draft.is_empty() || !sources.is_empty() || !pending.is_empty()
             || matches!(reason, Brake::Loop | Brake::Checkpoint | Brake::RefusalSilence | Brake::RepeatedRefusal);
-        let mut head = self.stop_notice(sources, opening, limit);
+        let mut head = self.stop_notice_for(sources, opening, limit, reason.allows_file_continuation());
         let mut tail = String::new();
         if progress {
             if !draft.is_empty() {

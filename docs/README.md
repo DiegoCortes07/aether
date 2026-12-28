@@ -38,7 +38,7 @@ Los ejemplos que empiezan por `aether` o `aether-tui` se ejecutan en la terminal
 | Motor, modelo, esfuerzo, credenciales y gasto | [Todos los motores y el orden de `auto`](aether-providers.md) · [Asistente de proyecto](assistant.md) |
 | API con cuenta propia | [Anthropic](aether-anthropic-api.md) · [OpenAI](aether-openai-api.md) · [OpenRouter, Groq, Kimi, Z.ai y Gemini](aether-openrouter.md) |
 | Servidor en el equipo | [Motor local compatible](aether-local-engine.md) |
-| Datos que recibe el modelo | [Imágenes y lectores](aether-images.md) · [PDF, Word y hojas de cálculo](aether-documents.md) · [Investigación web](aether-web-research.md) |
+| Datos que recibe el modelo | [Imágenes y lectores](aether-images.md) · [PDF, Word y hojas de cálculo](aether-documents.md) · [Investigación web](aether-web-research.md) · [Salida a internet: diagnóstico y diseño](aether-internet-access.md) |
 | Acciones permitidas | [Modo plan, autonomía y ediciones pequeñas](aether-autonomy.md) · [Catálogo de herramientas nativas](aether-native-tools.md) |
 | Integraciones opcionales | [Servidores MCP](aether-mcp.md) · [Control del computador en tiempo real](aether-desktop.md) · [Control de una sola ventana en Windows](aether-computer-use.md) · [Diseño y visión de Computer Use](computer-use-en-aether.md) |
 

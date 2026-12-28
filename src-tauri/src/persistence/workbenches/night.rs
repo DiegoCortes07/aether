@@ -2,7 +2,10 @@
 //! revision checks across connections, journal projections and audit before spawn.
 //! Only the daemon holding the exclusive lock may reconcile orphaned launches.
 use super::{audit, load_in, unavailable, Memory, Status, Transaction, Workbench, NOT_FOUND};
-use crate::aether::workbench::night::{Attempt, Night};
+use crate::aether::workbench::{
+    night::{is_open_track, Attempt, FailureClass, GoalState, Night, TurnState},
+    Area, MAX_PLAN_ITEMS,
+};
 use rusqlite::{params, TransactionBehavior};
 
 mod rows;
@@ -13,6 +16,14 @@ const STOP_ALL: &str = "detenido por «parar todo»";
 const INVALID: &str = "transición nocturna no válida";
 const UNCERTAIN: &str = "intento interrumpido sin confirmación; no se relanzará";
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReconcileFact {
+    CleanUnstarted,
+    CleanAt { head: String },
+    Uncertain { reason: String },
+}
+
 pub(super) fn initialize(tx: &Transaction, w: &Workbench, n: &Night) -> Result<(), String> {
     if w.status != Status::PendingApproval
         || n.revision != 0
@@ -20,6 +31,10 @@ pub(super) fn initialize(tx: &Transaction, w: &Workbench, n: &Night) -> Result<(
         || !n.attempts.is_empty()
         || !n.candidates.is_empty()
         || !n.findings.is_empty()
+        || !n.round_reviews.is_empty()
+        || n.return_requested_ms.is_some()
+        || !n.grant.target.is_local()
+        || (n.grant.max_ideas > 0 && n.tracks.len() > n.grant.idea_cap() as usize)
         || n.tracks.iter().any(|t| t.last.is_some())
     {
         return Err(INVALID.into());
@@ -41,6 +56,12 @@ fn valid_progress(old: &Attempt, a: &Attempt) -> bool {
     updated.delivery = a.delivery.clone();
     updated.ended_ms = a.ended_ms;
     updated.cursor = a.cursor;
+    updated.turn_state = a.turn_state;
+    updated.failure_class = a.failure_class;
+    updated.goal_state = a.goal_state;
+    updated.verification_state = a.verification_state;
+    updated.verified_items = a.verified_items.clone();
+    updated.pending_verifications = a.pending_verifications.clone();
     if old.head.is_none() {
         updated.head = a.head.clone();
     }
@@ -55,6 +76,11 @@ fn valid_progress(old: &Attempt, a: &Attempt) -> bool {
         && match a.state.as_str() {
             "launching" => old.state == "launching",
             "running" | "ok" | "failed" | "timed_out" | "uncertain" | "blocked" => true,
+            "ended_with_pending" => a.turn_state == Some(TurnState::EndedWithPending),
+            "interrupted_clean" => {
+                a.failure_class == Some(FailureClass::InterruptedClean)
+                    && (a.head.is_none() || a.head.as_deref() == Some(a.base.as_str()))
+            }
             _ => false,
         }
 }
@@ -87,6 +113,12 @@ fn decision(before: &Workbench, w: &Workbench, n: &Night) -> Result<(), String> 
                     || !matches!(new.stage.as_str(), "accepted" | "rejected")
                     || chosen.is_some()
                 {
+                    return Err(INVALID.into());
+                }
+                if new.stage == "accepted" && (n.grant.cloud || n.base_moved) {
+                    return Err(INVALID.into());
+                }
+                if new.stage == "rejected" && t.last.as_ref() == Some(&c.id) {
                     return Err(INVALID.into());
                 }
                 // A candidate-only decision is supported on the current tip.
@@ -122,15 +154,33 @@ fn decision(before: &Workbench, w: &Workbench, n: &Night) -> Result<(), String> 
     Ok(())
 }
 
-fn history(old: &Night, n: &Night) -> Result<(), String> {
+fn history(old: &Night, n: &Night, w: &Workbench) -> Result<(), String> {
     if n.tracks.len() < old.tracks.len()
         || n.attempts.len() < old.attempts.len()
         || n.candidates.len() < old.candidates.len()
         || n.findings.len() < old.findings.len()
+        || n.round_reviews.len() < old.round_reviews.len()
+        || n.round < old.round
+        || n.epoch < old.epoch
+        || !n.round_reviews.starts_with(&old.round_reviews)
+        || (old.return_requested_ms.is_some() && n.return_requested_ms != old.return_requested_ms)
         || !n.incidents.starts_with(&old.incidents)
         || (old.base_moved && !n.base_moved)
     {
         return Err(INVALID.into());
+    }
+    let new_reviews = &n.round_reviews[old.round_reviews.len()..];
+    for r in new_reviews {
+        if (r.mode != "deterministic_fallback"
+            || !r.added_tracks.is_empty()
+            || r.track_verdicts.iter().any(|v| v.action == "refine"))
+            && !n
+                .attempts
+                .iter()
+                .any(|a| a.id == r.attempt && a.role == "supervise" && a.track == "S0")
+        {
+            return Err(INVALID.into());
+        }
     }
     for (t, next) in old.tracks.iter().zip(&n.tracks) {
         // The engine re-inspects Git even for closed tracks. If a reviewed
@@ -143,15 +193,65 @@ fn history(old: &Night, n: &Night) -> Result<(), String> {
                     .iter()
                     .any(|c| c.id == *id && c.stage == "rejected")
         });
+        let refined = t.budget.checked_add(1) == Some(next.budget)
+            && is_open_track(&t.status)
+            && next.budget <= n.grant.max_iterations
+            && n.grant.mode != "variantes"
+            && new_reviews.iter().any(|r| {
+                r.track_verdicts
+                    .iter()
+                    .any(|v| v.track == t.id && v.action == "refine")
+            });
         if t.id != next.id
-            || t.budget != next.budget
+            || t.origin != next.origin
+            || (t.budget != next.budget && !refined)
             || t.category != next.category
             || t.title != next.title
             || (t.spec.is_some() && t.spec != next.spec)
             || (t.last.is_some() && next.last.is_none() && !revoked)
-            || (!matches!(t.status.as_str(), "pending" | "active") && t != next && !revoked)
+            || (matches!(next.status.as_str(), "accepted" | "rejected") && next.status != t.status)
+            || (!is_open_track(&t.status) && t != next && !revoked)
         {
             return Err(INVALID.into());
+        }
+    }
+    let new_tracks = &n.tracks[old.tracks.len()..];
+    if !new_tracks.is_empty() {
+        let cap = n.grant.idea_cap().min(MAX_PLAN_ITEMS as u32) as usize;
+        if n.tracks.len() > cap {
+            return Err(INVALID.into());
+        }
+        let discovery_seed = n.grant.kind == "descubrimiento" && old.tracks.is_empty();
+        for nt in new_tracks {
+            let area = match nt.category.as_str() {
+                "performance" => {
+                    if n.grant.benchmark.is_none() {
+                        return Err(INVALID.into());
+                    }
+                    Area::Rendimiento
+                }
+                "visual" => Area::Diseno,
+                "feature" | "goal" => Area::Features,
+                _ => return Err(INVALID.into()),
+            };
+            if nt.status != "pending"
+                || nt.last.is_some()
+                || nt.passes != 0
+                || nt.fixes != 0
+                || nt.budget != 1
+                || !w.limits.allows_area(area)
+            {
+                return Err(INVALID.into());
+            }
+            let by_discovery = discovery_seed && nt.id.starts_with('P');
+            let by_supervisor = nt.origin == "supervisor_proposed"
+                && nt.id.starts_with('X')
+                && new_reviews
+                    .iter()
+                    .any(|r| r.added_tracks.iter().any(|id| id == &nt.id));
+            if !by_discovery && !by_supervisor {
+                return Err(INVALID.into());
+            }
         }
     }
     for (a, next) in old.attempts.iter().zip(&n.attempts) {
@@ -168,9 +268,18 @@ fn history(old: &Night, n: &Night) -> Result<(), String> {
         }
     }
     for (i, c) in n.candidates.iter().enumerate() {
+        if old.candidates.get(i) == Some(c) {
+            continue;
+        }
         if !matches!(
             c.stage.as_str(),
-            "delivered" | "verified" | "reviewed" | "no_gain" | "rejected"
+            "delivered"
+                | "implemented_pending_verification"
+                | "verified"
+                | "partial"
+                | "reviewed"
+                | "no_gain"
+                | "rejected"
         ) || !n
             .attempts
             .iter()
@@ -184,9 +293,6 @@ fn history(old: &Night, n: &Night) -> Result<(), String> {
             return Err(INVALID.into());
         }
         if let Some(prev) = old.candidates.get(i) {
-            if prev == c {
-                continue;
-            }
             if prev.stage == "reviewed" && c.stage == "rejected" {
                 let mut expected = prev.clone();
                 expected.stage = c.stage.clone();
@@ -207,21 +313,38 @@ fn history(old: &Night, n: &Night) -> Result<(), String> {
                     (prev.stage.as_str(), c.stage.as_str()),
                     (
                         "delivered",
-                        "delivered" | "verified" | "no_gain" | "rejected"
-                    ) | ("verified", "verified" | "reviewed" | "no_gain" | "rejected")
+                        "delivered"
+                            | "implemented_pending_verification"
+                            | "verified"
+                            | "partial"
+                            | "no_gain"
+                            | "rejected"
+                    ) | (
+                        "implemented_pending_verification",
+                        "implemented_pending_verification"
+                            | "verified"
+                            | "partial"
+                            | "no_gain"
+                            | "rejected"
+                    ) | ("partial", "partial" | "verified" | "no_gain" | "rejected")
+                        | ("verified", "verified" | "reviewed" | "no_gain" | "rejected")
                 )
             {
                 return Err(INVALID.into());
             }
         }
     }
-    for t in &n.tracks {
+    for (i, t) in n.tracks.iter().enumerate() {
         if let Some(last) = &t.last {
-            if !n
-                .candidates
-                .iter()
-                .any(|c| &c.id == last && c.track == t.id && c.stage == "reviewed")
-            {
+            let already_accepted = old.tracks.get(i).is_some_and(|ot| {
+                ot.id == t.id && ot.status == "accepted" && ot.last.as_ref() == Some(last)
+            });
+            if !n.candidates.iter().any(|c| {
+                &c.id == last
+                    && c.track == t.id
+                    && (c.stage == "reviewed"
+                        || (already_accepted && t.status == "accepted" && c.stage == "accepted"))
+            }) {
                 return Err(INVALID.into());
             }
         }
@@ -310,9 +433,35 @@ fn transition(before: &Workbench, w: &Workbench, n: &Night) -> Result<&'static s
             return Ok("night_integration_intent");
         }
         decision(before, w, n)?;
+        if old.integration.is_some() {
+            integration(before, w, old, n)?;
+        }
         return Ok("night_decision");
     }
-    if n.integration.is_some()
+    if before.status == Status::Paused
+        && w.status == Status::Paused
+        && !old.attempts.iter().any(pending)
+    {
+        if n.integration != old.integration {
+            if integration(before, w, old, n)? {
+                return Ok("night_integration_intent");
+            }
+            return Err(INVALID.into());
+        }
+        if decision(before, w, n).is_ok() {
+            integration(before, w, old, n)?;
+            return Ok("night_decision");
+        }
+    }
+    if before.status == Status::Paused
+        && w.status == Status::Running
+        && (old.integration.is_some()
+            || old.tracks.iter().any(|t| t.status == "accepted")
+            || old.candidates.iter().any(|c| c.stage == "accepted"))
+    {
+        return Err(INVALID.into());
+    }
+    if n.integration != old.integration
         || old.grant != n.grant
         || before.repo != w.repo
         || before.base_branch != w.base_branch
@@ -328,7 +477,7 @@ fn transition(before: &Workbench, w: &Workbench, n: &Night) -> Result<&'static s
     {
         return Err(INVALID.into());
     }
-    history(old, n)?;
+    history(old, n, w)?;
     match &n.attempts[old.attempts.len()..] {
         [] => Ok("night_update"),
         [a] if before.status == Status::Running
@@ -339,10 +488,9 @@ fn transition(before: &Workbench, w: &Workbench, n: &Night) -> Result<&'static s
             && (n
                 .tracks
                 .iter()
-                .any(|t| t.id == a.track && matches!(t.status.as_str(), "active" | "pending"))
-                || (n.grant.kind == "descubrimiento"
-                    && a.track == "D0"
-                    && n.tracks.is_empty())) =>
+                .any(|t| t.id == a.track && is_open_track(&t.status))
+                || (n.grant.kind == "descubrimiento" && a.track == "D0" && n.tracks.is_empty())
+                || (a.role == "supervise" && a.track == "S0")) =>
         {
             Ok("night_reserve")
         }
@@ -425,8 +573,10 @@ impl Memory {
         let n = next.night.as_mut().ok_or(INVALID)?;
         let intent = n.integration.take().ok_or(INVALID)?;
         let commit = intent["commit"].as_str().ok_or(INVALID)?;
+        let can_decide = before.status.is_final()
+            || (before.status == Status::Paused && !n.attempts.iter().any(pending));
         if before != *w
-            || !before.status.is_final()
+            || !can_decide
             || n.grant.cloud
             || n.base_moved
             || n.tracks.iter().any(|t| t.status == "accepted")
@@ -472,36 +622,126 @@ impl Memory {
         Ok(next)
     }
 
-    /// Requires the daemon lock. Never infer that an unanswered launch was safe to repeat.
-    pub(crate) fn night_recover(&self, now: u64) -> Result<(), String> {
+    /// Requires the daemon lock. Reconciles orphaned launches using caller-provided
+    /// Git facts without blindly assuming success.
+    pub(crate) fn night_recover_reconciled(
+        &self,
+        now: u64,
+        probe: impl Fn(&Workbench, &Attempt) -> ReconcileFact,
+    ) -> Result<(), String> {
         for mut w in self.workbenches_active()? {
-            let Some(n) = &mut w.night else {
+            let Some(idx) = w
+                .night
+                .as_ref()
+                .and_then(|n| n.attempts.iter().position(pending))
+            else {
                 continue;
             };
-            let Some(a) = n.attempts.iter_mut().find(|a| pending(a)) else {
-                continue;
+            let fact = {
+                let a = &w.night.as_ref().unwrap().attempts[idx];
+                probe(&w, a)
             };
-            a.state = "uncertain".into();
-            a.ended_ms = now;
-            a.detail = UNCERTAIN.into();
-            n.incidents
-                .push(format!("{} · {}: {UNCERTAIN}", a.track, a.id));
-            if let Some(t) = n.tracks.iter_mut().find(|t| t.id == a.track) {
-                t.status = if t.last.is_some() {
-                    "partial"
-                } else {
-                    "blocked"
+            let mut finish_summary: Option<String> = None;
+            {
+                let n = w.night.as_mut().unwrap();
+                let a = &mut n.attempts[idx];
+                match fact {
+                    ReconcileFact::CleanUnstarted => {
+                        a.state = "interrupted_clean".into();
+                        a.turn_state = Some(TurnState::Interrupted);
+                        a.failure_class = Some(FailureClass::InterruptedClean);
+                        a.delivery = "failed".into();
+                        a.ended_ms = now;
+                        a.detail =
+                            "intento interrumpido sin cambios en Git; seguro para reintentar"
+                                .into();
+                        n.incidents.push(format!(
+                            "{} · {}: interrumpido limpio sin cambios",
+                            a.track, a.id
+                        ));
+                        if let Some(t) = n.tracks.iter_mut().find(|t| t.id == a.track) {
+                            let has_progress = t.last.is_some() || t.latest_candidate.is_some();
+                            t.status = if has_progress {
+                                "incomplete"
+                            } else {
+                                "pending"
+                            }
+                            .into();
+                            t.goal_state = if has_progress {
+                                GoalState::Incomplete
+                            } else {
+                                GoalState::Pending
+                            };
+                            t.reason = "intento previo interrumpido sin cambios".into();
+                        }
+                    }
+                    ReconcileFact::CleanAt { head } => {
+                        if a.head.is_none() {
+                            a.head = Some(head.clone());
+                        }
+                        a.state = "uncertain".into();
+                        a.turn_state = Some(TurnState::Uncertain);
+                        a.failure_class = Some(FailureClass::Uncertain);
+                        a.ended_ms = now;
+                        a.detail = format!("{UNCERTAIN} (HEAD observado: {head})");
+                        n.incidents
+                            .push(format!("{} · {}: {UNCERTAIN} ({head})", a.track, a.id));
+                        if let Some(t) = n.tracks.iter_mut().find(|t| t.id == a.track) {
+                            t.status = "partial".into();
+                            t.goal_state = GoalState::Incomplete;
+                            t.reason = a.detail.clone();
+                            t.ended_ms = now;
+                        } else if a.track == "D0" {
+                            finish_summary = Some(UNCERTAIN.into());
+                        }
+                    }
+                    ReconcileFact::Uncertain { reason } => {
+                        let detail = if reason.is_empty() {
+                            UNCERTAIN.to_owned()
+                        } else {
+                            reason
+                        };
+                        a.state = "uncertain".into();
+                        a.turn_state = Some(TurnState::Uncertain);
+                        a.failure_class = Some(FailureClass::Uncertain);
+                        a.ended_ms = now;
+                        a.detail = detail.clone();
+                        n.incidents
+                            .push(format!("{} · {}: {detail}", a.track, a.id));
+                        if let Some(t) = n.tracks.iter_mut().find(|t| t.id == a.track) {
+                            t.status = if t.last.is_some() {
+                                "partial"
+                            } else {
+                                "blocked"
+                            }
+                            .into();
+                            t.goal_state = if t.last.is_some() {
+                                GoalState::Incomplete
+                            } else {
+                                GoalState::Blocked
+                            };
+                            t.reason = detail;
+                            t.ended_ms = now;
+                        } else if a.track == "D0" {
+                            finish_summary = Some(detail);
+                        }
+                    }
                 }
-                .into();
-                t.reason = UNCERTAIN.into();
-                t.ended_ms = now;
-            } else if a.track == "D0" {
+            }
+            if let Some(summary) = finish_summary {
                 w.status = Status::Finished;
-                w.summary = Some(UNCERTAIN.into());
+                w.summary = Some(summary);
             }
             w.in_flight = None;
             self.night_save(&mut w, now)?;
         }
         Ok(())
+    }
+
+    /// Requires the daemon lock. Never infer that an unanswered launch was safe to repeat.
+    pub(crate) fn night_recover(&self, now: u64) -> Result<(), String> {
+        self.night_recover_reconciled(now, |_, _| ReconcileFact::Uncertain {
+            reason: UNCERTAIN.into(),
+        })
     }
 }

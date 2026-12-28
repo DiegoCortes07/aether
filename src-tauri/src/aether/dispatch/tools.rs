@@ -33,9 +33,29 @@ const NO_PROGRAMS: &str = "no se pudo consultar los programas disponibles del ho
 
 /// What a folder mission's card and status say about it: nothing isolates it from the folder's contents.
 pub(crate) const FOLDER_NOTICE: &str = "Sin worktree Git: el agente trabaja directamente sobre esta carpeta (sin rama aislada)";
+/// What a folder mission says when the folder is a Git repository whose `HEAD` has no commits yet.
+pub(crate) const NO_COMMITS_NOTICE: &str = "Repositorio Git sin commits todavía: no se puede crear worktree ni rama; el agente trabaja directamente sobre esta carpeta";
+
+/// Honest notice explaining why a launch works directly in a folder without an isolated Git worktree.
+pub(crate) fn folder_notice(reason: worktree::FolderReason) -> &'static str {
+    match reason {
+        worktree::FolderReason::NoGit => FOLDER_NOTICE,
+        worktree::FolderReason::NoCommits => NO_COMMITS_NOTICE,
+    }
+}
 
 /// Where an agent with no branch of its own works, as its launch screen says it.
-pub(in crate::aether) fn folder_place(path: &str) -> String { format!("directo en {}, sin rama aparte", clean(path, 200)) }
+pub(in crate::aether) fn folder_place(path: &str) -> String { folder_place_for(path, None) }
+
+/// Where an agent working directly in a folder runs, distinguishing normal Git repos from `NoGit` / `NoCommits`.
+pub(crate) fn folder_place_for(folder: &str, reason: Option<worktree::FolderReason>) -> String {
+    let path = clean(folder, 200);
+    match reason {
+        None => format!("directo en {path}, sin rama aparte"),
+        Some(worktree::FolderReason::NoGit) => format!("directo en {path} (carpeta sin Git, sin rama aislada)"),
+        Some(worktree::FolderReason::NoCommits) => format!("directo en {path} (repositorio Git sin commits todavía; trabaja directo en la carpeta sin rama aislada)"),
+    }
+}
 
 pub(in crate::aether) struct PlannedMission {
     pub request: MissionRequest,
@@ -111,7 +131,12 @@ pub(super) fn phase(m: &Mission, session: Option<&str>, git: &Result<diff::Missi
         Some("ended_result_unobserved") => "su sesión terminó; resultado no observado",
         Some(_) => "sin eventos recientes de su sesión; no se sabe si terminó",
     };
-    if m.request.plan.is_folder() { return format!("{agent}; sin worktree Git: trabaja directamente sobre la carpeta, no hay rama ni diff que leer"); }
+    if let Some(reason) = m.request.plan.resolved_folder_reason() {
+        return match reason {
+            worktree::FolderReason::NoGit => format!("{agent}; sin worktree Git: trabaja directamente sobre la carpeta, no hay rama ni diff que leer"),
+            worktree::FolderReason::NoCommits => format!("{agent}; repositorio Git sin commits todavía: trabaja directamente sobre la carpeta, no hay rama ni diff que leer"),
+        };
+    }
     let git = match git {
         Err(_) => "Git: sin datos",
         Ok(d) if d.is_empty() => "Git: sin commits ni cambios todavía",
@@ -136,7 +161,10 @@ impl MissionRequest {
     pub fn summary(&self) -> String {
         let task = if self.task.is_empty() { crate::aether::NO_TASK.to_owned() } else { format!("con la tarea «{}»", clean(&self.task, crate::aether::FIRST_TASK_CHARS)) };
         let said = format!("{} {task}", self.plan_text());
-        if self.plan.is_folder() { format!("{said}. {FOLDER_NOTICE}") } else { said }
+        match self.plan.folder_notice() {
+            Some(notice) => format!("{said}. {notice}"),
+            None => said,
+        }
     }
 
     /// The plan for the card: the decision on its first line, then one line for each fact, as `Name: value`: what was
@@ -148,8 +176,8 @@ impl MissionRequest {
         lines.extend(launch::card_lines(&self.launch, &label, &self.reason, self.recommended.as_ref(), self.in_words));
         lines.push(format!("Carpeta: {path}"));
         lines.push(self.web_policy.notice(&self.program).to_owned());
-        if folder {
-            lines.push(FOLDER_NOTICE.to_owned());
+        if let Some(notice) = self.plan.folder_notice() {
+            lines.push(notice.to_owned());
         } else {
             lines.push(format!("Rama: {}", self.plan.branch));
             lines.push(format!("Base: commit {} de {}; los cambios sin commitear de tu árbol no entran", short(&self.plan.commit_base), clean(&self.plan.repo.to_string_lossy(), 200)));
@@ -159,7 +187,9 @@ impl MissionRequest {
 
     /// Where the agent will work, in the one line its launch screen has for it (`launch_selection::Facts`).
     pub fn place_text(&self) -> String {
-        if self.plan.is_folder() { return folder_place(&self.plan.path.to_string_lossy()); }
+        if let Some(reason) = self.plan.resolved_folder_reason() {
+            return folder_place_for(&self.plan.path.to_string_lossy(), Some(reason));
+        }
         format!(
             "rama y carpeta propias ({}) desde {} de {}; tus cambios sin commitear no entran",
             self.plan.branch, short(&self.plan.commit_base), clean(&self.plan.repo.to_string_lossy(), 200),
@@ -330,20 +360,22 @@ impl Aether {
         }
     }
 
-    /// `isolation: "folder"`: the folder the agent will work in directly. It passes the rules every local folder tool uses
-    /// (guarded, inside a saved root) and is not a Git repository nor inside one; read from the file system, so no git runs.
-    fn folder_mission_folder(&self, folder: &str) -> Result<std::path::PathBuf, String> {
-        if !self.saved_local_folder(folder) {
+    /// `isolation: "folder"` (or automatic folder resolution for non-Git / 0-commit repos): the folder the agent will
+    /// work in directly. It passes the rules every local folder tool uses (guarded, inside a saved root) and is either
+    /// not a Git repository (zero git commands) or a non-bare Git repository without commits yet.
+    fn folder_mission_folder(&self, folder: &str) -> Result<(std::path::PathBuf, worktree::FolderReason), String> {
+        if !self.guarded_root_folder(folder) {
             return Err("esa carpeta no está dentro de tus raíces de trabajo o no es una carpeta local permitida; añádela con add_root o elige otra".into());
         }
         let real = workspace::real_path(Path::new(folder.trim()))?;
-        if let Some(repo) = worktree::git_ancestor(&real) {
-            return Err(format!(
-                "esa carpeta es un repositorio Git o está dentro de uno ({}): isolation «folder» es solo para carpetas sin Git; usa el modo normal (sin isolation) para trabajar en un worktree aislado",
-                clean(&repo.to_string_lossy(), 200),
-            ));
+        if let Some(reason) = worktree::folder_reason(self.runner.as_ref(), &real) {
+            return Ok((real, reason));
         }
-        Ok(real)
+        let repo = worktree::git_ancestor(&real).unwrap_or_else(|| real.clone());
+        Err(format!(
+            "esa carpeta es un repositorio Git o está dentro de uno ({}): isolation «folder» es solo para carpetas sin Git o repositorios sin commits todavía; usa el modo normal (sin isolation) para trabajar en un worktree aislado",
+            clean(&repo.to_string_lossy(), 200),
+        ))
     }
 
     /// The commit a mission of this run is unchanged from: `folder` is its worktree and it holds no commit and no diff
@@ -725,9 +757,6 @@ impl Aether {
         const TOOL: &str = "dispatch_mission";
         // An explicit "no task" leaves the task empty: nothing is invented, nothing is typed, and it is always asked.
         let explicit = match self.explicit_no_task(TOOL, call) { Ok(explicit) => explicit, Err(refused) => return Err(refused) };
-        if user_request.is_some() && !explicit && !matches!(call.text("isolation").trim(), "" | "worktree") {
-            return Err(self.refuse(TOOL, "el handoff de la petición requiere un worktree Git aislado"));
-        }
         let brief = if !explicit && authorization == crate::aether::LaunchAuthorization::Proposal && (user_request.is_some() || self.turn_edits_frozen()) {
             if user_request.is_some() && !self.turn_edits_frozen() && call.args.get("handoff").is_none() {
                 let task = call.text("task");
@@ -739,21 +768,26 @@ impl Aether {
                 }
             }
         } else { None };
-        let (task, danger) = if explicit {
-            (String::new(), Vec::new())
+        let isolation = call.text("isolation");
+        let raw_first = if explicit {
+            String::new()
         } else {
             // With a handoff the agent is told to read it and the task is never typed: it only names the mission (its
             // agent, its slug). So it is the objective when the model sent none, and it is cut, never refused, when long.
-            let first = match &brief {
+            match &brief {
                 Some(brief) => {
                     let task = crate::assistant::actions::clean_message(&call.text("task"));
                     let task = if task.is_empty() { crate::assistant::actions::clean_message(&brief.objective) } else { task };
                     task.chars().take(crate::aether::FIRST_TASK_CHARS).collect::<String>()
                 }
                 None => call.text("task"),
-            };
+            }
+        };
+        let (task, danger) = if explicit {
+            (String::new(), Vec::new())
+        } else {
             // Only a mission with a branch of its own: one that works on a folder keeps the check of any typed message.
-            let checked = if matches!(call.text("isolation").trim(), "" | "worktree") { self.isolated_first_task(TOOL, &first) } else { self.first_task(TOOL, &first) };
+            let checked = if matches!(isolation.trim(), "" | "worktree") { self.isolated_first_task(TOOL, &raw_first) } else { self.first_task(TOOL, &raw_first) };
             match checked {
                 Ok((task, danger, _)) => (task, danger),
                 Err(refused) => return Err(refused),
@@ -766,10 +800,31 @@ impl Aether {
         }
         let repo = Path::new(repo_arg.trim());
         if let Err(why) = self.mission_repo_allowed(repo) { return Err(self.refuse(TOOL, &format!("{why}; elige un repositorio dentro de una raíz o añade la carpeta con add_root"))); }
-        let folder = match call.text("isolation").trim() {
-            "" | "worktree" => None,
-            "folder" => match self.folder_mission_folder(repo_arg) { Ok(path) => Some(path), Err(why) => return Err(self.refuse(TOOL, &why)) },
-            other => return Err(self.refuse(TOOL, &format!("isolation «{}» no existe: usa \"folder\" (carpeta sin Git, sin worktree) o déjalo vacío para el worktree aislado", clean(other, 20)))),
+        let folder = match isolation.trim() {
+            "" | "worktree" => {
+                if !self.thread.portable.has_selection() && self.guarded_root_folder(repo_arg) {
+                    workspace::real_path(repo).ok().and_then(|real| {
+                        worktree::folder_reason(self.runner.as_ref(), &real).map(|reason| (real, reason))
+                    })
+                } else {
+                    None
+                }
+            }
+            "folder" => match self.folder_mission_folder(repo_arg) {
+                Ok(found) => Some(found),
+                Err(why) => return Err(self.refuse(TOOL, &why)),
+            },
+            other => return Err(self.refuse(TOOL, &format!("isolation «{}» no existe: usa \"folder\" (carpeta sin Git o sin commits, sin worktree) o déjalo vacío para el worktree aislado", clean(other, 20)))),
+        };
+        // Security invariant: any mission that resolved to in-folder execution (even when `isolation` was omitted or
+        // `"worktree"`) must pass `first_task` (`policy::danger`), never the relaxed isolated-branch check.
+        let (task, danger) = if !explicit && folder.is_some() && matches!(isolation.trim(), "" | "worktree") {
+            match self.first_task(TOOL, &raw_first) {
+                Ok((task, danger, _)) => (task, danger),
+                Err(refused) => return Err(refused),
+            }
+        } else {
+            (task, danger)
         };
         let Some(term) = self.assistant.terminals() else { return Err(self.refuse(TOOL, NO_HOST)) };
         if let Some(why) = term.spawn_refusal() { return Err(self.refuse(TOOL, &format!("{why}: reinicia aether-tui e inténtalo de nuevo"))); }
@@ -809,14 +864,15 @@ impl Aether {
         let slug = if named_slug { requested_slug } else { worktree::slugify(&task) };
         let id = new_shortid();
         let planned = match &folder {
-            Some(path) => worktree::valid_slug(&slug).map(|()| worktree::Plan::folder(path.clone(), &slug)),
+            Some((path, reason)) => worktree::valid_slug(&slug).map(|()| worktree::Plan::folder_with_reason(path.clone(), &slug, *reason)),
             None => worktree::plan(&*self.runner, repo, &slug, &id),
         };
         let plan = match planned { Ok(p) => p, Err(why) => return Err(self.refuse(TOOL, &plan_refusal(&why, named_slug))) };
+        let is_folder = plan.is_folder();
         let recommended = self.recommended_launch_with(&pick.program, &task, pick.kind, &means.profiles, &means.quota);
         // A mission typed straight into the agent ends with how to leave its branch ready to integrate (a handoff carries
         // the same in its own section). It is part of the task the card shows, so what is approved is what is typed.
-        let task = match (brief.is_some(), folder.is_some()) {
+        let task = match (brief.is_some(), is_folder) {
             (true, _) => task,
             (false, false) if !task.is_empty() && self.cloud_git_only(&plan.repo) => {
                 // On the same line: the agent's terminal reads a line feed as the end of the message.
@@ -827,6 +883,14 @@ impl Aether {
                 with_finish(task)
             }
             (false, false) => with_finish(task),
+            (false, true) if !task.is_empty() && self.cloud_git_only(&plan.repo) => {
+                // On the same line: the agent's terminal reads a line feed as the end of the message.
+                let task = format!("{task} {}", crate::aether::edit::handoff::FOLDER_GIT_ONLY_INSTRUCTION);
+                if task.chars().count() > crate::aether::FIRST_TASK_CHARS {
+                    return Err(self.refuse(TOOL, "Use a handoff to include the Git-only project policy."));
+                }
+                crate::aether::edit::handoff::with_task_done_instruction(task)
+            }
             (false, true) => crate::aether::edit::handoff::with_task_done_instruction(task),
         };
         let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note, recommended, in_words: !choosing, motive: None, shared_images: Vec::new(), web_policy: crate::aether::mission_web::Policy::No };
@@ -921,8 +985,14 @@ impl Aether {
             term.preflight_launch(&m.program, &m.launch).map_err(|e| launch::spawn_error(&m.program, &e))?;
         }
         if m.plan.is_folder() {
-            // Nothing to create: the agent starts in the folder itself, checked again now (it may have become a repository).
-            self.folder_mission_folder(&m.plan.path.to_string_lossy())?;
+            // Nothing to create: the agent starts in the folder itself, checked again now (it may have gained commits
+            // or changed Git state since proposal).
+            let (_, current_reason) = self.folder_mission_folder(&m.plan.path.to_string_lossy())?;
+            if let Some(expected) = m.plan.folder_reason {
+                if current_reason != expected {
+                    return Err("el estado Git de la carpeta cambió desde la propuesta; vuelve a pedir el lanzamiento".into());
+                }
+            }
             return self.launch_mission_in_worktree(m, false);
         }
         self.stage(Stage::Worktree(clean(&m.plan.slug, 60)));
@@ -1038,11 +1108,10 @@ impl Aether {
         let cargo = if degraded { format!("\n- **Aviso:** {}", launch::WITHOUT_SHARED_CARGO) } else { String::new() };
         let web_notice = format!("\n- {}", m.web_policy.effective(self.plan_mode()).notice(&m.program));
         // No task: the agent stays idle for the user to write to; there is nothing to deliver and no delivery row.
-        let folder = m.plan.is_folder();
         // One sentence for what was done and a line for each fact: a paragraph with paths in it is not read.
         let path = m.plan.path.to_string_lossy();
-        let placed = if folder {
-            format!("Lancé {}{} directamente en la carpeta `{path}`.\n\n- {FOLDER_NOTICE}.", m.label, launch::describe(&m.launch))
+        let placed = if let Some(notice) = m.plan.folder_notice() {
+            format!("Lancé {}{} directamente en la carpeta `{path}`.\n\n- {notice}.", m.label, launch::describe(&m.launch))
         } else {
             format!("Creé el worktree «{}» y lancé {}{}.\n\n- **Carpeta:** `{path}`\n- **Rama:** `{}`; tu árbol y tus terminales no se tocan.", m.plan.slug, m.label, launch::describe(&m.launch), m.plan.branch)
         };
@@ -1407,11 +1476,15 @@ impl Aether {
             let why = settle_as(why, failed, Some(&verdict));
             card.waiting = false;
             if card.phase == Phase::Verifying { card.phase = Phase::Working; }
-            if m.plan.is_folder() {
+            if let Some(reason) = m.plan.resolved_folder_reason() {
                 card.warning = Some(why.clone());
                 publish_card(&card, &mut last_card);
+                let detail = match reason {
+                    worktree::FolderReason::NoGit => "sin worktree Git ni rama",
+                    worktree::FolderReason::NoCommits => "repositorio Git sin commits todavía, sin worktree ni rama",
+                };
                 say(format!(
-                    "Misión «{}» con {}: {why}. Trabajó directamente sobre la carpeta {} (sin worktree Git ni rama): sus cambios están ahí, no hay nada que integrar ni descartar.",
+                    "Misión «{}» con {}: {why}. Trabajó directamente sobre la carpeta {} ({detail}): sus cambios están ahí, no hay nada que integrar ni descartar.",
                     m.plan.slug, clean(&m.label, 40), m.plan.path.to_string_lossy(),
                 ));
                 tick();
@@ -1578,9 +1651,10 @@ impl Aether {
             let session = agents::mission_session(&events, &brief, &m.request.task, linked, now);
             // A discarded mission has no worktree left to read.
             let folder = m.request.plan.is_folder();
-            let (state, diff) = if folder {
+            let folder_notice = m.request.plan.folder_notice();
+            let (state, diff) = if let Some(notice) = folder_notice {
                 (m.settled.clone().unwrap_or_else(|| "terminal iniciada; este estado no confirma entrega ni ejecución".into()),
-                    format!("{FOLDER_NOTICE}: AETHER no lee un diff porque no hay rama ni worktree; los cambios caen directo en la carpeta."))
+                    format!("{notice}: AETHER no lee un diff porque no hay rama ni worktree; los cambios caen directo en la carpeta."))
             } else if m.discarded {
                 ("descartada con /discard: su worktree y su rama se borraron".to_owned(), "La misión se descartó: ya no hay worktree que leer.".to_owned())
             } else {
@@ -1600,7 +1674,7 @@ impl Aether {
             };
             let mut row = serde_json::json!({
                 "isolation": if folder { "folder" } else { "worktree" },
-                "isolationNote": folder.then_some(FOLDER_NOTICE), "folder": folder.then_some(path),
+                "isolationNote": folder_notice, "folder": folder.then_some(path),
                 "mission": m.request.id, "slug": m.request.plan.slug, "agent": m.request.label,
                 "terminal": (!m.hosted.is_empty()).then(|| format!("t-{}", m.hosted)),
                 "resolves": resolves, "resolution": resolution,

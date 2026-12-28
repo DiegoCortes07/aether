@@ -135,6 +135,7 @@ impl TestRepo {
             slug: "fixture".into(),
             commit_base: crate::aether::dispatch::worktree_tests::git(root, &["rev-parse", "HEAD"]),
             source_branch: Some("main".into()),
+            folder_reason: None,
         }
     }
     fn receipt(&self, commit: &str, level: &str, passed: bool, dirty: bool, complete: bool) {

@@ -51,7 +51,7 @@ pub(crate) fn configured(choice: super::settings::Provider) -> NativeSearch {
     let local_only = settings.mode == super::settings::Mode::Local;
     let legacy_file = std::env::var_os("TAVILY_API_KEY_FILE").map(PathBuf::from);
     let file = settings.key_file.or(legacy_file);
-    let route = route(choice, file, std::env::var_os("TAVILY_API_KEY").is_some());
+    let route = route(choice, file, std::env::var_os("TAVILY_API_KEY").is_some_and(|v| !v.is_empty()));
     let (label, destination) = match &route {
         Route::Exa => ("Exa", "Exa MCP web_search_advanced_exa"),
         _ => ("Tavily", "Tavily Search"),
@@ -64,7 +64,7 @@ pub(crate) fn configured(choice: super::settings::Provider) -> NativeSearch {
 
 pub(crate) fn tavily_available() -> bool {
     super::settings::load().key_file.is_some() || std::env::var_os("TAVILY_API_KEY_FILE").is_some()
-        || std::env::var_os("TAVILY_API_KEY").is_some()
+        || std::env::var_os("TAVILY_API_KEY").is_some_and(|v| !v.is_empty())
 }
 
 /// Only this private sentinel is eligible for automatic provider switching.
@@ -80,7 +80,9 @@ fn key(route: &Route) -> Result<String, String> {
         Route::TavilyFile(path) => {
             // Never interpret a relative path against a project or read a device/pipe as a key.
             if !path.is_absolute() || path.to_string_lossy().starts_with(r"\\")
-                || !path.is_file() { return Err(FAILURE.into()); }
+                || std::fs::symlink_metadata(path).map_or(true, |m| m.file_type().is_symlink() || !m.is_file()) {
+                return Err(FAILURE.into());
+            }
             let file = std::fs::File::open(path).map_err(|_| FAILURE)?;
             let metadata = file.metadata().map_err(|_| FAILURE)?;
             if !metadata.is_file() { return Err(FAILURE.into()); }

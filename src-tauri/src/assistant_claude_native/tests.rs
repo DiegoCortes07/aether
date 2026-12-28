@@ -211,7 +211,8 @@ fn a_result_with_permission_denials_fails_closed_and_so_does_one_without_a_check
 #[test]
 fn a_line_over_the_bound_is_a_protocol_error_and_one_at_the_bound_is_read() {
     let big = vec![b'a'; MAX_LINE + 1];
-    assert_eq!(fail(started().feed(&big)).code, "provider");
+    let e = fail(started().feed(&big));
+    assert_eq!((e.code, e.detail.as_deref()), ("provider", None));
     let base = json!({"type": "rate_limit_event"}).to_string();
     let padded = format!("{base}{}", " ".repeat(MAX_LINE - base.len()));
     assert_eq!(padded.len(), MAX_LINE);
@@ -589,13 +590,19 @@ fn a_foreign_tool_use_stops_the_cli_with_tool_use_and_so_do_foreign_init_tools()
 fn a_cli_that_ends_without_a_result_or_never_starts_is_a_plain_provider_error() {
     let (runner, dir) = fake("init(); process.exit(1);");
     let (result, _) = run(&runner, &request(&config(), 20, Duration::from_secs(20)), &AtomicBool::new(false));
-    assert_eq!(result.err().map(|e| e.code), Some("provider"));
+    let e = result.err().unwrap();
+    assert_eq!((e.code, e.detail.as_deref()), ("provider", Some(DISCONNECTED)));
+    assert_gone(&dir);
+    let (runner, dir) = fake("process.exit(0);");
+    let (result, _) = run(&runner, &request(&config(), 20, Duration::from_secs(20)), &AtomicBool::new(false));
+    let e = result.err().unwrap();
+    assert_eq!((e.code, e.detail.as_deref()), ("provider", Some(DISCONNECTED)));
     assert_gone(&dir);
     let dir = Tmp::new();
     let runner = ClaudeNativeRunner::with("aether-no-such-program-xyz", &[], &dir.0.join("workspace"), "test-model");
     let (result, _) = run(&runner, &request(&config(), 20, Duration::from_secs(20)), &AtomicBool::new(false));
     let e = result.err().unwrap();
-    assert_eq!((e.code, e.message.as_str()), ("provider", "No se pudo iniciar Claude Code"));
+    assert_eq!((e.code, e.message.as_str(), e.detail.as_deref()), ("provider", "No se pudo iniciar Claude Code", None));
     // Even a failed start leaves no config file behind.
     let leftovers = std::fs::read_dir(dir.0.join("workspace")).map(|d| d.flatten().filter(|f| f.file_name().to_string_lossy().starts_with("aether-mcp-")).count()).unwrap_or(0);
     assert_eq!(leftovers, 0);

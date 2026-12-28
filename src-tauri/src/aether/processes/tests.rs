@@ -23,14 +23,30 @@ fn server_and_build_recipes_are_argv_not_shell_strings() {
 }
 
 #[test]
-fn git_recipes_accept_only_local_switch_and_fast_forward_pull_forms() {
-    for input in ["git switch feature/topic", "git pull"] {
+fn git_command_strings_do_not_accept_file_lists_or_extra_options() {
+    for input in ["git switch feature/topic", "git pull", "git merge feature/topic"] {
         assert_eq!(Recipe::parse(input).unwrap().kind, Kind::Git, "{input}");
     }
-    for input in ["git push", "git push --force", "git checkout -b new", "git switch --detach main",
+    for input in ["git merge --abort", "git merge a b", "git merge refs/heads/topic", "git merge topic;git",
+                  "git add .", "git commit -am all", "git push", "git push --force", "git checkout -b new", "git switch --detach main",
                   "git switch ../other", "git pull --rebase", "git pull origin main", "git -C ../other pull",
                   "git reset --hard", "git fetch https://evil.example/repo", "git switch main; git pull"] {
         assert!(Recipe::parse(input).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn file_arguments_cannot_be_attached_to_unrelated_processes_or_used_as_flags() {
+    use serde_json::json;
+    for args in [
+        json!({"command":"git pull", "paths":["one"]}),
+        json!({"command":"git switch main", "message":"test"}),
+        json!({"command":"node server.js", "paths":["one"]}),
+        json!({"command":"git add", "paths":["one"], "force":true}),
+        json!({"command":"git commit", "message":"all"}),
+        json!({"command":"git add", "paths":[]}),
+    ] {
+        assert!(Recipe::from_args(&args).is_err(), "{args}");
     }
 }
 

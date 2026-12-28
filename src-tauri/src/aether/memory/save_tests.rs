@@ -53,7 +53,8 @@ fn memory_save_chat_shows_full_snapshot_and_never_runs_from_model_or_automatic_m
     let outcome = r.aether.say("guarda el hallazgo").unwrap();
     let snapshot = SaveRequest::new("proj-a", "decision", "Use bounded writes", a["content"].as_str().unwrap(), Some("save/approval")).unwrap().snapshot();
     assert!(outcome.reply.contains(&serde_json::to_string_pretty(&snapshot).unwrap()));
-    assert!(r.says().iter().any(|s| s == &outcome.reply));
+    // What the model said is told apart from the question (46a1190d): together they are the whole reply.
+    assert_eq!(r.says().join("\n\n"), outcome.reply);
     assert!(w.writes.lock().unwrap().is_empty());
     r.aether.say("sí").unwrap(); assert_eq!(w.writes.lock().unwrap().len(), 1);
 }

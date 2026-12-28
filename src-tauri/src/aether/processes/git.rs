@@ -2,20 +2,29 @@
 use crate::aether::{git_tools::publish::{oid, valid_branch}, workspace::{self, Runner}};
 use std::{path::{Path, PathBuf}, process::{Command, Stdio}};
 
-const INVALID: &str = "Usa `git switch <rama-local>` o `git pull`; no se admiten otras operaciones Git aquí.";
-const DIRTY: &str = "La carpeta de trabajo no está limpia; no cambiaré ramas ni traeré cambios.";
+mod files;
+mod merge;
+pub(super) use files::Selection;
+
+const INVALID: &str = "Indica una rama local válida sin opciones adicionales.";
+const DIRTY: &str = "La carpeta de trabajo no está limpia. Guarda los cambios antes de cambiar de rama, actualizarla o fusionar.";
 const DETACHED: &str = "Necesito una rama local activa. No pude verificarla (posible HEAD separado).";
 const OFFLINE: &str = "Modo sin conexión: no se pueden traer cambios de origin.";
-const FILTERS: &str = "No puedo cambiar de rama ni traer cambios con filtros ejecutables de Git activos en el repositorio, tu usuario o el sistema.";
+const FILTERS: &str = "No puedo hacer esta operación con filtros ejecutables de Git activos en el repositorio, tu usuario o el sistema.";
 const GITHUB: &str = "Para traer cambios necesito un único `origin` HTTPS de github.com, igual en lectura y subida.";
 const REWRITE: &str = "Git tiene reglas de reescritura de URL; no puedo asegurar el destino de origin.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Action { Switch(String), Pull }
+pub(super) enum Action { Switch(String), Pull, Files(Selection), Merge(String) }
 
 impl Action {
     pub(super) fn display(&self) -> String {
-        match self { Self::Switch(branch) => format!("git switch {branch}"), Self::Pull => "git pull --ff-only".into() }
+        match self {
+            Self::Switch(branch) => format!("git switch {branch}"),
+            Self::Pull => "git pull --ff-only".into(),
+            Self::Files(selection) => selection.display(),
+            Self::Merge(source) => format!("git merge {source}"),
+        }
     }
 }
 
@@ -26,6 +35,7 @@ pub(super) struct Snapshot {
     pub(super) head: String,
     pub(super) target_oid: Option<String>,
     pub(super) origin: Option<String>,
+    files: Option<files::Fingerprint>,
 }
 
 fn git(runner: &dyn Runner, root: &Path, args: &[&str]) -> Result<String, String> {
@@ -85,21 +95,42 @@ fn guard_filters(runner: &dyn Runner, root: &Path) -> Result<(), String> {
 pub(super) fn inspect(runner: &dyn Runner, root: &Path, action: &Action) -> Result<Snapshot, String> {
     workspace::is_repo_root(runner, root)?;
     if matches!(action, Action::Pull) && crate::offline::enabled() { return Err(OFFLINE.into()); }
-    let branch = git(runner, root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).map_err(|_| DETACHED)?;
+    let branch = if matches!(action, Action::Files(_) | Action::Merge(_)) {
+        let reference = git(runner, root, &["symbolic-ref", "--quiet", "HEAD"]).map_err(|_| DETACHED)?;
+        reference.strip_prefix("refs/heads/").ok_or(DETACHED)?.to_owned()
+    } else {
+        git(runner, root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).map_err(|_| DETACHED)?
+    };
     if branch.is_empty() { return Err(DETACHED.into()); }
     branch_name(runner, root, &branch)?;
     let head = git(runner, root, &["rev-parse", "--verify", "HEAD"])?;
     if !oid(&head) { return Err("No pude confirmar el commit actual.".into()); }
     guard_filters(runner, root)?;
+    if matches!(action, Action::Files(_) | Action::Merge(_)) {
+        if let Some(operation) = crate::aether::dispatch::integrate::in_progress(runner, root)? {
+            return Err(format!("Hay {operation} en curso. Resuelve esa operación antes de continuar."));
+        }
+        // Never invoke a configured signing program, or silently override requested signing.
+        if matches!(action, Action::Merge(_)) || matches!(action, Action::Files(files) if files.is_commit()) {
+            let args = ["config", "--bool", "--get", "commit.gpgsign"].map(str::to_owned);
+            match runner.run("git", &args, root) {
+                Ok((1, output)) if output.is_empty() => {}
+                Ok((0, output)) if output.trim() == "false" => {}
+                _ => return Err("No puedo confirmar que se permita crear commits sin firma en este repositorio.".into()),
+            }
+        }
+    }
     let status = git(runner, root, &["status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"])?;
-    if !status.is_empty() { return Err(DIRTY.into()); }
-    let (target_oid, origin) = match action {
+    let (target_oid, origin, files) = match action {
+        Action::Files(selection) => (None, None, Some(selection.inspect(root, &status)?)),
+        _ if !status.is_empty() => return Err(DIRTY.into()),
+        Action::Merge(source) => (Some(merge::inspect(runner, root, &branch, source)?), None, None),
         Action::Switch(target) => {
             branch_name(runner, root, target)?;
             let local = format!("refs/heads/{target}^{{commit}}");
             let tip = git(runner, root, &["rev-parse", "--verify", &local])?;
             if !oid(&tip) { return Err(INVALID.into()); }
-            (Some(tip), None)
+            (Some(tip), None, None)
         }
         Action::Pull => {
             // A remote credential may come from the user's configured Git session, not
@@ -117,13 +148,18 @@ pub(super) fn inspect(runner: &dyn Runner, root: &Path, action: &Action) -> Resu
             if !github_https(&push) || pushes != [push.as_str()] || fetches != [push.as_str()] {
                 return Err(GITHUB.into());
             }
-            (None, Some(push))
+            (None, Some(push), None)
         }
     };
-    Ok(Snapshot { action: action.clone(), branch, head, target_oid, origin })
+    Ok(Snapshot { action: action.clone(), branch, head, target_oid, origin, files })
 }
 
 impl Snapshot {
+    /// Only after typed approval and admission: merge-tree can write Git objects.
+    pub(super) fn check_merge(&self, runner: &dyn Runner, root: &Path) -> Result<(), String> {
+        merge::preflight(runner, root, &self.head, self.target_oid.as_deref().ok_or(INVALID)?)
+    }
+
     pub(super) fn details(&self, root: &Path) -> Vec<(String, String)> {
         let mut rows = vec![
             ("Repositorio".into(), root.display().to_string()),
@@ -133,6 +169,10 @@ impl Snapshot {
         if let (Action::Switch(target), Some(tip)) = (&self.action, &self.target_oid) {
             rows.push(("Destino local".into(), format!("{target} · {tip:.12}")));
         }
+        if let (Action::Merge(source), Some(tip)) = (&self.action, &self.target_oid) {
+            rows.push(("Fusionar desde".into(), format!("{source} · {tip:.12}")));
+            rows.push(("En la rama local".into(), self.branch.clone()));
+        }
         if let Some(origin) = &self.origin {
             rows.push(("Origen aprobado".into(), origin.clone()));
             rows.push(("Autenticación".into(), "configuración Git HTTPS local; sin prompts interactivos".into()));
@@ -140,11 +180,18 @@ impl Snapshot {
         rows
     }
 
-    /// Build only the two fixed operations, with the approved GitHub URL passed directly for pull.
+    /// Only pull can contact a remote, using the approved GitHub URL directly.
     pub(super) fn command(&self, executable: &Path, root: &Path) -> Result<Command, String> {
         let mut command = Command::new(executable);
         command.current_dir(root).stdin(Stdio::null());
+        if matches!(&self.action, Action::Files(_) | Action::Merge(_)) {
+            command.args(["-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "submodule.recurse=false"]);
+        }
         match &self.action {
+            Action::Files(selection) => selection.configure(&mut command),
+            Action::Merge(source) => {
+                merge::configure(&mut command, &self.branch, source, self.target_oid.as_deref().ok_or(INVALID)?);
+            }
             Action::Switch(branch) => {
                 command.env("GIT_ALLOW_PROTOCOL", "");
                 command.args(["switch", "--no-guess", "--no-overwrite-ignore", "--no-recurse-submodules", "--no-progress", branch]);

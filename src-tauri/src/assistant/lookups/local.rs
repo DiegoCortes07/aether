@@ -107,6 +107,9 @@ impl Reader<'_> {
             if size>super::documents::DOCUMENT_BYTES {return Err(super::documents::too_large(kind,size));}
             return super::documents::extract(kind,bytes).map(|text|(text,0));
         }
+        if bytes.starts_with(&[0xFF, 0xFE]) {
+            return decode_utf16le_bom(&bytes).map(|text| (text, size)).ok_or_else(|| NOT_TEXT.into());
+        }
         if looks_binary(&bytes) {return Err(NOT_TEXT.into());}
         Ok((String::from_utf8_lossy(&bytes).into_owned(),size))
     }

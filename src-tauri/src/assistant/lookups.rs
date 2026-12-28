@@ -326,6 +326,24 @@ pub(crate) fn page(text: &str, line: u64, offset: u64, bytes: u64, max_bytes: us
 
 fn looks_binary(bytes: &[u8]) -> bool { bytes.iter().take(1024).any(|b| *b == 0) }
 
+/// Decodes UTF-16LE text with a leading BOM (`0xFF, 0xFE`) at byte offset 0 into valid UTF-8.
+/// Rejects odd byte lengths, unpaired surrogates, and embedded NUL (`0x0000`) code units.
+fn decode_utf16le_bom(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xFE || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units = bytes[2..].chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+    let mut out = String::with_capacity((bytes.len() - 2) / 2);
+    for decoded in char::decode_utf16(units) {
+        let ch = decoded.ok()?;
+        if ch == '\0' {
+            return None;
+        }
+        out.push(ch);
+    }
+    Some(out)
+}
+
 /// The text of the first `limit` bytes of a file. A document (PDF, Word, spreadsheet) is extracted whole when
 /// `documents` holds, and refused with `DOCUMENT` when it does not (a search does not open every document it walks).
 /// The flag says whether the text came from a document.
@@ -340,6 +358,9 @@ fn read_text(path: &Path, limit: u64, documents: bool) -> Result<(String, bool),
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         if size > documents::DOCUMENT_BYTES { return Err(documents::too_large(kind, size)); }
         return documents::extract(kind, documents::read_rest(bytes, &mut file).map_err(|_| unread())?).map(|text| (text, true));
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return decode_utf16le_bom(&bytes).map(|text| (text, false)).ok_or_else(|| NOT_TEXT.into());
     }
     if looks_binary(&bytes) { return Err(NOT_TEXT.into()); }
     Ok((String::from_utf8_lossy(&bytes).into_owned(), false))

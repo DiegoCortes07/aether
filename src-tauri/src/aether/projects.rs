@@ -2,11 +2,16 @@
 use super::{Aether, Call, ToolOutcome, project_card, workspace::Runner};
 use crate::assistant::lookups::{self, LookupEnv};
 use serde_json::{Value, json};
-use std::{collections::{BTreeSet, VecDeque}, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime}};
+use std::{collections::{BTreeSet, VecDeque}, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}}, time::{Duration, Instant, SystemTime}};
 const LIMIT: Duration = Duration::from_secs(2);
+const MAX_IN_FLIGHT: usize = 4;
 const FILES: &[&str] = &["package.json", "Cargo.toml", "pyproject.toml", "go.mod", "README.md"];
 #[derive(Default)]
-pub(super) struct State { busy: AtomicBool, cache: Mutex<VecDeque<Entry>> }
+pub(super) struct State { in_flight: AtomicUsize, cache: Mutex<VecDeque<Entry>> }
+struct InFlightGuard(Arc<State>);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) { self.0.in_flight.fetch_sub(1, Ordering::SeqCst); }
+}
 struct Entry { path: PathBuf, head: String, stamps: Vec<Option<(u64,SystemTime)>>, card: project_card::ProjectCard }
 
 /// Folder names, titles and spoken clues use different separators (e.g. "same-call" vs "Same Call").
@@ -16,6 +21,17 @@ pub(super) fn clue(text: &str) -> String {
 }
 
 impl State {
+    fn try_acquire(self: &Arc<Self>) -> Option<InFlightGuard> {
+        let mut current = self.in_flight.load(Ordering::SeqCst);
+        loop {
+            if current >= MAX_IN_FLIGHT { return None; }
+            match self.in_flight.compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(InFlightGuard(Arc::clone(self))),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     pub(super) fn title_hints(&self, query: &str) -> BTreeSet<String> {
         let mut titles = BTreeSet::new();
         if query.is_empty() { return titles; }
@@ -105,29 +121,29 @@ impl Aether {
         }
     }
     fn project_job(&self, requested: String, scan: bool, access: Access) -> Value {
-        if self.stop.load(Ordering::SeqCst) || self.projects.busy.swap(true,Ordering::SeqCst) { return missing("partial"); }
-        let state=self.projects.clone();let runner=self.runner.clone();let stop=self.stop.clone();
-        let deadline=Instant::now()+LIMIT;
-        let (sender,receiver)=std::sync::mpsc::sync_channel(1);
-        let reset=state.clone();
-        let started=std::thread::Builder::new().name("aether-project-query".into()).spawn(move || {
-            struct Release(Arc<State>);
-            impl Drop for Release {fn drop(&mut self){self.0.busy.store(false,Ordering::SeqCst);}}
-            let _release=Release(state.clone());
-            let value=match guarded(&requested,&access,scan) {
-                Ok(path) if !expired(deadline,&stop) => {
-                    if scan { scan_once(&path,deadline,&stop) }
-                    else { card(&state,&path,DeadlineRunner{runner,deadline,stop:stop.clone()}) }
+        if self.stop.load(Ordering::SeqCst) { return missing("partial"); }
+        let Some(guard) = self.projects.try_acquire() else { return missing("partial"); };
+        let state = self.projects.clone();
+        let runner = self.runner.clone();
+        let stop = self.stop.clone();
+        let deadline = Instant::now() + LIMIT;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let started = std::thread::Builder::new().name("aether-project-query".into()).spawn(move || {
+            let guard = guard;
+            let value = match guarded(&requested, &access, scan) {
+                Ok(path) if !expired(deadline, &stop) => {
+                    if scan { scan_once(&path, deadline, &stop) }
+                    else { card(&state, &path, DeadlineRunner { runner, deadline, stop: stop.clone() }) }
                 },
                 Ok(_) => missing("partial"),
                 Err(Refusal::SeenOnly) => json!({"origin":"local:project","state":"refused","note":SEEN_ONLY_NOTE}),
                 Err(Refusal::Denied) => missing("refused"),
             };
-            drop(_release);
-            let _=sender.send(value);
+            drop(guard);
+            let _ = sender.send(value);
         });
-        if started.is_err() {reset.busy.store(false,Ordering::SeqCst);return missing("partial");}
-        receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or_else(|_|missing("partial"))
+        if started.is_err() { return missing("partial"); }
+        receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or_else(|_| missing("partial"))
     }
 }
 fn plain(path: &Path) -> bool {
@@ -233,4 +249,117 @@ fn scan_once(base: &Path, deadline: Instant, stop: &AtomicBool) -> Value {
     }
     projects.sort();json!({"origin":"local:project","state":if partial {"partial"} else {"available"},"projects":projects,
         "truncated":partial,"note":if partial {"sin datos: recorrido limitado o cancelado"} else {"una pasada explícita; no es un inventario completo"}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assistant::{Assistant, AssistantError, Limits, Provider, ProviderReply};
+    use crate::monitor::Monitor;
+    use crate::store::EventStore;
+    use std::sync::Barrier;
+
+    struct DummyProvider;
+    impl Provider for DummyProvider {
+        fn name(&self) -> &'static str { "test" }
+        fn model(&self) -> String { "test".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            Ok(ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "test".into(), usage: None })
+        }
+    }
+
+    struct TempRoot(PathBuf);
+    impl TempRoot {
+        fn new() -> Self {
+            let root = std::env::current_dir().unwrap().join(".tmp").join(format!("aether-projects-conc-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+    }
+    impl Drop for TempRoot {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn test_aether(runner: Arc<dyn Runner>) -> Arc<Aether> {
+        let store = Arc::new(EventStore::new(10));
+        let assistant = Arc::new(Assistant::new(store, Arc::new(DummyProvider), None, Limits::default()));
+        let monitor = Arc::new(Monitor::new(Arc::new(|_| {})));
+        Aether::with(assistant, monitor, Arc::new(|_| {}), runner, Duration::from_secs(5))
+    }
+
+    #[test]
+    fn state_allows_up_to_max_in_flight_acquisitions_and_releases_on_drop() {
+        let state = Arc::new(State::default());
+        let mut guards = Vec::new();
+        for expected in 1..=MAX_IN_FLIGHT {
+            guards.push(state.try_acquire().expect("slot below MAX_IN_FLIGHT must be acquired"));
+            assert_eq!(state.in_flight.load(Ordering::SeqCst), expected);
+        }
+        assert!(state.try_acquire().is_none(), "exceeding MAX_IN_FLIGHT must be rejected");
+        assert_eq!(state.in_flight.load(Ordering::SeqCst), MAX_IN_FLIGHT);
+
+        drop(guards.pop());
+        assert_eq!(state.in_flight.load(Ordering::SeqCst), MAX_IN_FLIGHT - 1);
+        let replacement = state.try_acquire().expect("slot freed on drop must be reusable");
+        assert_eq!(state.in_flight.load(Ordering::SeqCst), MAX_IN_FLIGHT);
+
+        drop(replacement);
+        drop(guards);
+        assert_eq!(state.in_flight.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn project_job_runs_up_to_max_in_flight_cards_concurrently_and_bounds_excess() {
+        struct BarrierRunner(Arc<Barrier>);
+        impl Runner for BarrierRunner {
+            fn run(&self, _: &str, args: &[String], _: &Path) -> Result<(i32, String), String> {
+                if args.first().map(String::as_str) == Some("rev-parse") {
+                    self.0.wait();
+                }
+                Ok((128, "fatal: not a git repository".into()))
+            }
+        }
+
+        let root = TempRoot::new();
+        let root_str = root.0.to_string_lossy().into_owned();
+        let mut dirs = Vec::new();
+        for i in 0..MAX_IN_FLIGHT {
+            let dir = root.0.join(format!("proj-{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"proj-{i}\"\n")).unwrap();
+            dirs.push(dir.to_string_lossy().into_owned());
+        }
+
+        let aether = test_aether(Arc::new(BarrierRunner(Arc::new(Barrier::new(MAX_IN_FLIGHT)))));
+        // All MAX_IN_FLIGHT calls must enter the barrier simultaneously and complete as available.
+        let results: Vec<Value> = std::thread::scope(|scope| {
+            let handles: Vec<_> = dirs.iter().map(|dir| {
+                let aether = &aether;
+                let root_str = &root_str;
+                scope.spawn(move || {
+                    aether.project_job(dir.clone(), false, Access { roots: vec![root_str.clone()], seen: vec![] })
+                })
+            }).collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (i, value) in results.iter().enumerate() {
+            assert_eq!(value["state"], "available", "slot {i} returned unexpected result: {value}");
+        }
+        assert_eq!(aether.projects.in_flight.load(Ordering::SeqCst), 0);
+
+        // Saturating all MAX_IN_FLIGHT slots bounds any additional call cleanly with partial.
+        let held: Vec<_> = (0..MAX_IN_FLIGHT).map(|_| aether.projects.try_acquire().unwrap()).collect();
+        let bounded = aether.project_job(dirs[0].clone(), false, Access { roots: vec![root_str.clone()], seen: vec![] });
+        assert_eq!(bounded["state"], "partial");
+        assert_eq!(aether.projects.in_flight.load(Ordering::SeqCst), MAX_IN_FLIGHT);
+        drop(held);
+        assert_eq!(aether.projects.in_flight.load(Ordering::SeqCst), 0);
+
+        // Cancellation flag still short-circuits without consuming a slot.
+        aether.stop.store(true, Ordering::SeqCst);
+        let stopped = aether.project_job(dirs[0].clone(), false, Access { roots: vec![root_str], seen: vec![] });
+        assert_eq!(stopped["state"], "partial");
+        assert_eq!(aether.projects.in_flight.load(Ordering::SeqCst), 0);
+    }
 }

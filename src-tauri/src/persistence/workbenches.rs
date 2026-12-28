@@ -6,6 +6,7 @@
 use rusqlite::{params, OptionalExtension, Transaction};
 
 mod night;
+pub(crate) use night::ReconcileFact;
 use super::Memory;
 use crate::aether::workbench::{self as wb, Area, Entry, EntryKind, Status, Workbench};
 

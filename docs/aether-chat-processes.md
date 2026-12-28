@@ -32,9 +32,21 @@ No se aceptan cadenas de shell, redirecciones ni rutas arbitrarias de ejecutable
 
 Solo hay una operación de fondo por repositorio a la vez. El proceso sigue vivo aunque termine el turno. Cerrar AETHER detiene los procesos locales del chat. No guarda un registro completo de su salida ni la envía automáticamente al modelo.
 
+## Elegir archivos y crear un commit
+
+Puedes pedirlo en el chat, también en un proyecto `git-only`:
+
+1. «Muéstrame los cambios locales». Elige archivos completos, no carpetas ni comodines.
+2. «Prepara solo README.md, src/app.rs y docs/guía.md». Revisa los archivos de la tarjeta y confirma por escrito. Este paso (`git add`) es necesario para archivos nuevos y opcional para archivos ya registrados.
+3. «Haz un commit solo de esos tres archivos con el mensaje “fix: corrige el inicio”». Comprueba el mensaje y la lista antes de confirmar de nuevo. El commit usa el contenido de esos archivos y deja fuera los demás, aunque ya estuvieran preparados.
+
+Espera el resultado de cada paso. Si el contenido cambia después de la propuesta, pide otra. AETHER no sustituye una selección parcial de un mismo archivo ni permite rutas de secretos, enlaces o archivos ignorados sin registrar. Ninguno de estos pasos publica cambios.
+
+Selecciona hasta 32 archivos por operación y usa un mensaje de una línea. El chat no ejecuta hooks ni programas de firma. Si Git exige firmar los commits, AETHER no ofrece crear un commit ni fusionar ramas por esta vía.
+
 ## Cambiar de rama o traer cambios
 
-Pide «cambia a la rama `feature/ui`» (`git switch feature/ui`) o «trae los cambios de origin» (`git pull`). Son los dos comandos de Git que acepta esta herramienta; para publicar se usa la operación separada de abajo.
+Pide «cambia a la rama `feature/ui`» (`git switch feature/ui`) o «trae los cambios de origin» (`git pull`). Para publicar se usa la operación separada de abajo.
 
 - **Cambiar rama:** debe existir ya como rama local. No se crea una rama ni se sigue una coincidencia remota; se exige un árbol limpio y se confirma el repositorio, la rama y el commit de destino.
 - **Traer cambios:** exige un árbol limpio, una rama adjunta y que `origin` use la misma URL HTTPS de `github.com` para fetch y push, sin reglas Git de reescritura de URL. La confirmación muestra la URL aprobada, la rama y el `HEAD`. Git recibe `--ff-only`; los conflictos o una historia divergente no se integran.
@@ -43,6 +55,14 @@ Pide «cambia a la rama `feature/ui`» (`git switch feature/ui`) o «trae los ca
 Un cambio de rama, `HEAD`, árbol de trabajo o destino invalida la confirmación. No se hace `stash` ni se actualizan submódulos. En `/processes` puedes ver el estado de la operación, pero no la salida de autenticación de Git.
 
 **Si Git usa filtros ejecutables** (`clean`, `smudge` o `process`, incluidos los de Git LFS), AETHER no propone ni inicia el cambio de rama o la actualización. Comprueba la configuración del repositorio, del usuario y del sistema, tanto al preparar la operación como al confirmarla. Para traer cambios también rechaza asistentes de credenciales definidos por el propio repositorio. La aprobación de una operación de Git no autoriza a ejecutar esos programas.
+
+## Fusionar ramas locales
+
+Para incorporar dos ramas a `main`, pide «Fusiona la rama interfaz y luego la rama informes en main». Si estás en otra rama, confirma primero el cambio a `main`. El árbol debe estar limpio.
+
+Revisa la rama de origen y el destino con sus commits en cada tarjeta. Confirma por escrito una fusión a la vez y espera su resultado antes de continuar. Si cambia alguna de las dos ramas, pide otra propuesta. Si Git detecta conflictos en la comprobación previa, AETHER no inicia la fusión.
+
+La operación manual (`git merge <rama-local>`) permite un avance rápido o un commit de fusión, también en proyectos `git-only`. No publica, no elimina ramas ni ejecuta las pruebas del proyecto. La integración gestionada de misiones y worktrees conserva su propio flujo.
 
 ## Publicar ramas
 

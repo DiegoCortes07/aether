@@ -83,7 +83,7 @@ pub(crate) const COMMANDS: [Command; 84] = [
     Command { name: "diff", usage: "/diff <misión>", about: "cambios, verificación o historial; admite encargo:F1@SHA", takes_args: true },
     Command { name: "merge", usage: "/merge <misión>", about: "muestra la revisión y pide confirmación para integrar sin push; admite encargo:F1,F3", takes_args: true },
     Command { name: "resolve", usage: "/resolve <misión>", about: "resuelve conflictos en segundo plano (pide confirmación)", takes_args: true },
-    Command { name: "discard", usage: "/discard <misión>[,<misión>…]", about: "borra worktrees y ramas (pide confirmación conjunta); encargo:F2 aparte", takes_args: true },
+    Command { name: "discard", usage: "/discard <misión>[,<misión>…]", about: "borra worktrees y ramas (pide confirmación conjunta); admite encargo:F1,F2", takes_args: true },
     Command { name: "recommend", usage: "/recommend <tarea>", about: "recomienda agente, modelo, esfuerzo y perfil para una tarea", takes_args: true },
     Command { name: "approve", usage: "/approve <agente>", about: "aprueba el permiso que pide un agente: pulsa Enter (pide confirmación)", takes_args: true },
     Command { name: "deny", usage: "/deny <agente>", about: "rechaza el permiso que pide un agente: pulsa Esc (pide confirmación)", takes_args: true },
@@ -99,7 +99,7 @@ pub(crate) const COMMANDS: [Command; 84] = [
     // After `status`, `send` and `stop`: `/s`, `/se` and `/st` still complete to `/status`, `/send` and `/status`.
     Command { name: "setup", usage: "/setup", about: "diagnóstico del entorno y cómo configurar proveedor, claves y raíces", takes_args: false },
     Command { name: "watch", usage: "/watch [off] [agente]", about: "avisa cuando un agente termina, pide permiso o queda en reposo", takes_args: true },
-    Command { name: "web", usage: "/web [modo|proveedor|clave-archivo|sin-clave|probar]", about: "búsqueda web: modo preguntar, siempre o local; proveedor auto, exa o tavily", takes_args: true },
+    Command { name: "web", usage: "/web [modo|proveedor|clave-archivo|sin-clave|probar]", about: "búsqueda web: modo auto, preguntar, siempre o local; proveedor auto, exa o tavily", takes_args: true },
     Command { name: "alerts", usage: "/alerts", about: "sesiones que te necesitan ahora: permisos y errores", takes_args: false },
     // After `alerts`, so `/al` still completes to `/alerts` as it did before `/alias` existed.
     Command { name: "alias", usage: "/alias <agente> [nombre]", about: "pone nombre a una terminal en este equipo; sin nombre, se lo quita", takes_args: true },

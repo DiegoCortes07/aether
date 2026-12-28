@@ -24,8 +24,8 @@ fn one_of(values: &[&str], about: &str) -> Value { json!({"type": "string", "enu
 fn whole(about: &str) -> Value { json!({"type": "integer", "description": about}) }
 fn flag(about: &str) -> Value { json!({"type": "boolean", "description": about}) }
 fn list(of: Value, about: &str) -> Value { json!({"type": "array", "items": of, "description": about}) }
-/// A value whose shape depends on the source: it is copied from a previous answer, never written.
-fn opaque(about: &str) -> Value { json!({"description": about}) }
+/// An opaque cursor object whose fields depend on the source: copied unchanged from `next`, never hand-written.
+fn opaque(about: &str) -> Value { json!({"type": "object", "additionalProperties": true, "description": about}) }
 fn object(required: &[&str], fields: &[(&str, Value)], about: &str) -> Value {
     json!({"type": "object", "properties": map(fields), "required": required, "description": about})
 }
@@ -33,13 +33,16 @@ fn map(fields: &[(&str, Value)]) -> Map<String, Value> { fields.iter().map(|(nam
 
 /// The brief for an agent, in place of a raw text.
 fn instruction(instead_of: &str) -> Value {
+    instruction_brief(&format!("What to ask the agent for. Use it instead of {instead_of}, never both"))
+}
+fn instruction_brief(about: &str) -> Value {
     object(&[], &[
         ("objective", text("The concrete outcome wanted; required unless verbatim is given")),
         ("context", text("What helps the agent: the project, where things live, decisions already made")),
         ("constraints", text("Only the limits the user gave")),
         ("format", text("Only the output format the user asked for")),
         ("verbatim", text("The exact words the user quoted to be sent as they are; alone, without the other fields")),
-    ], &format!("What to ask the agent for. Use it instead of {instead_of}, never both"))
+    ], about)
 }
 
 fn launch(program: &str) -> Vec<(&'static str, Value)> {
@@ -72,11 +75,11 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
     let mission = "Mission: its exact id or its unique short name (slug)";
     let hours_since = "Only what happened in the last N hours (0 to 720)";
     let (purpose, required, fields): (&'static str, &'static [&'static str], Vec<(&str, Value)>) = match name {
-        "web_search" => ("Request public evidence in any language; never send local context.", &["query"], vec![
-            ("query", text("The complete public question copied verbatim from the current user message, at most 400 bytes")),
+        "web_search" => ("Search public internet evidence in any language; prefers provider-native search with automatic fallback. Never send secrets or local context.", &["query"], vec![
+            ("query", text("Clean, self-contained public search query (at most 400 bytes). Fix typos and resolve conversation references; never include secrets, local files or private paths")),
         ]),
-        "web_fetch" => ("Read a public HTTPS page named by the user, subject to web policy.", &["url"], vec![
-            ("url", text("Exact public HTTPS page URL supplied this turn, without credentials, query or fragment")),
+        "web_fetch" => ("Read a public HTTPS page from the user message or from a web_search result in this turn, subject to web policy.", &["url"], vec![
+            ("url", text("Public HTTPS page URL from this turn or from a web_search result in this turn, without credentials, query or fragment")),
         ]),
         "batch_actions" => ("Prepare independent actions for one explicit approval.", &["actions"], vec![
             ("actions", list(object(&["tool", "args"], &[
@@ -174,8 +177,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("target", text("One agent: its t-... ref, its terminal id, or its mission's id or slug; or all for every live agent. Not with targets")),
             ("targets", list(text("A t-... ref, a terminal id, or a mission's id or slug; never all"), "Several agents at once, instead of target")),
             ("include_waiting", flag("With all or targets: also the agents that are asking the user something; false by default")),
-            ("instruction", instruction("text")),
-            ("text", text("Only a short direct answer to what the agent asked")),
+            ("instruction", instruction_brief("Required for tasks, instructions, or follow-ups. Use instead of text, never both")),
+            ("text", text("ONLY for a short direct confirmation or reply to what the agent asked (e.g. sí/no/ok); never for tasks or follow-ups, and never with instruction")),
         ]),
         "stop_agent" => ("Stops one running agent, several (targets), or all live agents (target: \"all\") in a single call and confirmation.", &[], vec![
             ("target", text("One agent: its t-... ref, its terminal id, or its mission's id or slug; or all for every live agent. Not with targets")),
@@ -186,7 +189,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         "hidden_agents" => ("Lists the agents the user hid or deleted.", &[], vec![]),
         "terminal_agents" => ("Lists the agents of the terminal host.", &[], vec![
             ("target", text("Also read the end of this agent's output: its t-... ref, its terminal id, or its mission's id or slug")),
-            ("lines", whole("With target: lines of output, 1 to 120; 40 by default")),
+            ("mission", text("Optional mission id or slug alias for target to also read the end of its output")),
+            ("lines", whole("With target or mission: lines of output, 1 to 120; 40 by default")),
         ]),
         "live_test_status" => ("Reads the state of the live test in progress: what was tried, what failed and what is left.", &[], vec![
             ("run_id", whole("A live test by its id, a positive integer; omit it for the latest one")),
@@ -208,8 +212,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("args", list(text("One argument, without shell quoting"), "The command as separate arguments, starting with the subcommand, e.g. log, --oneline, -n, 20")),
         ]),
         "list_dir" => ("Lists a folder of a project.", &["folder"], vec![
-            ("folder", text("Absolute path of the project")),
-            ("path", text("Folder to list, relative to the project; empty or omitted for its root")),
+            ("folder", text("Absolute path of the project directory (not a file path; use read_file for files)")),
+            ("path", text("Directory to list, relative to the project (not a file path); empty or omitted for its root")),
             ("skip", whole("Entries to skip: the skip a cut listing names")),
         ]),
         "read_file" => ("Reads a file of a project.", &["folder", "path"], vec![
@@ -218,12 +222,12 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("line", whole("Start a few lines before this one; not with startLine, endLine or cursor")),
             ("offset", whole("Where to continue a cut read: the offset it names; not with startLine, endLine or cursor")),
             ("startLine", whole("First line of an exact range; needs endLine, and only folder and path besides")),
-            ("endLine", whole("Last line of the range, at most 200 after startLine")),
+            ("endLine", whole("Last line of the range, at most 199 after startLine (200 lines inclusive).")),
             ("cursor", text("The next value of a ranged read, with only folder and path besides")),
         ]),
         "search" => ("Searches literal text (3-100 chars) in the files of a project.", &["folder", "pattern"], vec![
-            ("folder", text("Absolute path of the project")),
-            ("pattern", text("Literal text to find, 3 characters or more")),
+            ("folder", text("Absolute path of a project directory (not a file path; use read_file for files)")),
+            ("pattern", json!({"type": "string", "minLength": 3, "maxLength": 100, "description": "Literal text to find, 3 to 100 characters"})),
             ("after", text("Where to continue: the after the previous search names, with the same folder and pattern")),
         ]),
         "terminal_tail" => ("Reads the last lines of an agent's terminal.", &["target"], vec![("target", text("The terminal's t-... ref, as World or terminal_agents gives it"))]),
@@ -269,8 +273,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("task", text("The user's request; always given, except with the live_run_id of a live test to correct")),
             ("program", text("Keep to this program when the user named one: claude, codex, opencode, agy or gentle-shell")),
         ]),
-        "dispatch_mission" => ("Launches an agent on its own branch and worktree.", &["repo"], [vec![
-            ("repo", text("Absolute path of the git repository, under a working root")),
+        "dispatch_mission" => ("Launches an agent in an isolated worktree (Git with commits) or directly in the folder with a warning (no Git or no commits yet).", &["repo"], [vec![
+            ("repo", text("Absolute path under a working root: a Git repository (with or without commits yet) or a folder without Git")),
             ("task", text("One short line that names the work, from the user's request; ask for it when it is missing. Not with instruction")),
             ("handoff", object(&["objective"], &[
                 ("objective", text("What is wanted and why, never how")),
@@ -286,7 +290,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ], "The brief the agent reads first")),
             ("instruction", instruction("task")),
             ("no_task", flag("Only when the user explicitly asked for a mission with no task; then omit task")),
-            ("isolation", one_of(&["worktree", "folder"], "worktree (default): its own branch; folder: a folder without git")),
+            ("isolation", one_of(&["worktree", "folder"], "worktree (default): own branch/worktree for Git repos with commits; folder: direct in folder for folders without Git or Git repos without commits yet (Aether warns honestly and launches with picker and normal confirmation instead of refusing)")),
             ("slug", text("Short name of the mission: a-z, 0-9 and dashes; if it is taken, ask the user")),
         ], launch("Agent program: claude, codex, opencode, agy or gentle-shell; omit it for the recommended one, or the one that serves the model")].concat()),
         "mission_status" => ("Reads the state of a mission.", &[], vec![("mission", text("Mission: its id or its short name (slug); omit it for the latest five"))]),
@@ -341,9 +345,11 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
                 ("new", text("Text that replaces it")),
             ], "One replacement"), "Replacements in that file, at most 20 changed lines in all")),
         ]),
-        "project_process" => ("Proposes a supervised server, build, branch switch or fast-forward pull in this chat. Requires typed confirmation; no agent.", &["folder", "command"], vec![
+        "project_process" => ("Proposes a supervised server, build or Git operation in chat. Requires typed confirmation; no agent.", &["folder", "command"], vec![
             ("folder", text("Absolute working directory in the allowed Git project; use the folder containing the script or manifest")),
-            ("command", text("One supported command, e.g. npm run dev, npm run build, node server.js, cargo build --release or python -m http.server 8000. For Git: git switch <existing local branch> or git pull (current branch, HTTPS GitHub origin, fast-forward only). Use publish_branches for pushes. No shell expressions.")),
+            ("command", text("One supported command, e.g. npm run dev, node server.js, cargo build --release. For Git: git switch <existing local branch>, git pull (fast-forward from HTTPS GitHub origin), git add, git commit or git merge <local-branch> into the current clean branch. One source at a time. No shell or extra flags. Use publish_branches for pushes.")),
+            ("paths", list(text("Literal repository-relative file path"), "Required only for git add and git commit. Select whole files; stage new files first. Other staged files stay out of this commit.")),
+            ("message", text("Single-line commit message, required only for git commit")),
         ]),
         "run_command" => ("Proposes a check in a project; the user confirms it.", &["folder", "command"], vec![
             ("folder", text(REPOSITORY)),
@@ -352,4 +358,70 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         _ => return None,
     };
     Some(Declared { purpose, properties: map(&fields), required })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_and_list_dir_schemas_enforce_pattern_bounds_and_directory_targets() {
+        let search = declared("search").expect("search schema");
+        let pattern = &search.properties["pattern"];
+        assert_eq!(pattern["type"], "string");
+        assert_eq!(pattern["minLength"], 3);
+        assert_eq!(pattern["maxLength"], 100);
+        assert!(pattern["description"].as_str().unwrap().contains("3 to 100"));
+        assert!(search.properties["folder"]["description"].as_str().unwrap().contains("directory"));
+        assert!(search.properties["folder"]["description"].as_str().unwrap().contains("read_file"));
+
+        let list_dir = declared("list_dir").expect("list_dir schema");
+        assert!(list_dir.properties["folder"]["description"].as_str().unwrap().contains("directory"));
+        assert!(list_dir.properties["path"]["description"].as_str().unwrap().contains("not a file path"));
+    }
+
+    #[test]
+    fn read_file_end_line_documents_inclusive_200_line_span() {
+        let read_file = declared("read_file").expect("read_file schema");
+        let desc = read_file.properties["endLine"]["description"].as_str().unwrap();
+        assert!(desc.contains("199"), "expected 199 offset in endLine description: {desc}");
+        assert!(desc.contains("200 lines inclusive"), "expected inclusive 200-line bound: {desc}");
+        assert!(!desc.contains("at most 200 after"), "off-by-one prose must be gone: {desc}");
+    }
+
+    #[test]
+    fn dispatch_mission_schema_covers_git_non_git_and_no_commit_folders() {
+        let dispatch = declared("dispatch_mission").expect("dispatch_mission schema");
+        assert!(dispatch.purpose.contains("no Git") && dispatch.purpose.contains("no commits yet"), "{}", dispatch.purpose);
+        let repo_desc = dispatch.properties["repo"]["description"].as_str().unwrap();
+        assert!(repo_desc.contains("without commits yet") && repo_desc.contains("without Git"), "{repo_desc}");
+        let iso = &dispatch.properties["isolation"];
+        assert_eq!(iso["enum"], json!(["worktree", "folder"]));
+        let iso_desc = iso["description"].as_str().unwrap();
+        assert!(iso_desc.contains("without Git") && iso_desc.contains("without commits yet"), "{iso_desc}");
+    }
+
+    #[test]
+    fn message_agent_distinguishes_instruction_from_short_direct_text() {
+        let msg = declared("message_agent").expect("message_agent schema");
+        let inst_desc = msg.properties["instruction"]["description"].as_str().unwrap();
+        assert!(inst_desc.contains("tasks") && inst_desc.contains("follow-ups") && inst_desc.contains("never both"), "{inst_desc}");
+        let text_desc = msg.properties["text"]["description"].as_str().unwrap();
+        assert!(text_desc.contains("ONLY") && text_desc.contains("never with instruction"), "{text_desc}");
+    }
+
+    #[test]
+    fn terminal_agents_exposes_mission_alias_and_cursors_declare_object_type() {
+        let term = declared("terminal_agents").expect("terminal_agents schema");
+        assert_eq!(term.properties["mission"]["type"], "string");
+        assert_eq!(term.properties["target"]["type"], "string");
+        assert_eq!(term.properties["lines"]["type"], "integer");
+
+        for tool in ["session_list", "session_read"] {
+            let schema = declared(tool).unwrap_or_else(|| panic!("{tool} schema"));
+            let cursor = &schema.properties["cursor"];
+            assert_eq!(cursor["type"], "object", "{tool}.cursor must be an object, not a string");
+            assert_eq!(cursor["additionalProperties"], true);
+        }
+    }
 }

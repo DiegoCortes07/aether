@@ -10,8 +10,8 @@ pub(super) fn prompt(role: &str) -> String {
     };
     format!(
         "{}\n{visual}",
-        r#"Solo lectura. Contrasta independientemente el texto original literal del encargo (no solo el resumen), contrato, diff y pruebas del SHA. En original copia literalmente el título de la pista. verdict: faithful, shell (cascarón), simulation o divergent. Aporta una prueba por cada C1..Cn con archivo:línea real relativo desde 1. Usa findings: [] si no hay defectos; cada criterio fallido exige blocker. kind: technical, fidelity o visual; severity: blocker o warning. Devuelve un único objeto JSON sin Markdown:
-{"proof":[{"criterion":"C1","citation":"ruta:1","evidence":"comportamiento observado","passed":true}],"fidelity":{"original":"título literal","verdict":"faithful","citation":"ruta:1","evidence":"contraste con la petición original"},"findings":[{"criterion":"C1","kind":"technical","severity":"warning","citation":"ruta:1","evidence":"defecto reproducible","suggestion":"corrección concreta"}]}"#
+        r#"Solo lectura. Contrasta independientemente el texto original literal del encargo (no solo el resumen), contrato, diff y pruebas del SHA. En original copia literalmente el título de la pista. verdict: faithful, shell (cascarón), simulation o divergent. Aporta una prueba por cada C1..Cn con archivo:línea real relativo desde 1. Usa findings: [] si no hay defectos; cada criterio fallido exige blocker. kind: technical, fidelity o visual; severity: blocker o warning. Opcionalmente declara "pending_verifications", "pending_items", "design_improvements" y "goal_state" ("met"|"implemented_pending_verification"|"incomplete") si falta una verificación final o detectas pendientes o mejoras de diseño. Devuelve un único objeto JSON sin Markdown:
+{"proof":[{"criterion":"C1","citation":"ruta:1","evidence":"comportamiento observado","passed":true}],"fidelity":{"original":"título literal","verdict":"faithful","citation":"ruta:1","evidence":"contraste con la petición original"},"findings":[{"criterion":"C1","kind":"technical","severity":"warning","citation":"ruta:1","evidence":"defecto reproducible","suggestion":"corrección concreta"}],"pending_verifications":["qué falta comprobar"],"pending_items":["qué quedó pendiente"],"design_improvements":["mejora de diseño detectada"],"goal_state":"met|implemented_pending_verification|incomplete"}"#
     )
 }
 
@@ -22,6 +22,14 @@ struct Review {
     fidelity: Fidelity,
     visual: Option<Visual>,
     findings: Vec<Issue>,
+    #[serde(default)]
+    pending_verifications: Vec<String>,
+    #[serde(default)]
+    pending_items: Vec<String>,
+    #[serde(default)]
+    design_improvements: Vec<String>,
+    #[serde(default)]
+    goal_state: Option<GoalState>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,18 +71,45 @@ struct Issue {
     suggestion: String,
 }
 
+pub(crate) struct ReviewReport {
+    pub findings: Vec<Finding>,
+    pub pending_verifications: Vec<String>,
+    pub pending_items: Vec<String>,
+    pub design_improvements: Vec<String>,
+    pub goal_state: Option<GoalState>,
+}
+
 pub(crate) fn review(
     t: &Track,
     candidate: &str,
     root: &Path,
     reply: &str,
 ) -> Result<Vec<Finding>, String> {
+    review_detailed(t, candidate, root, reply).map(|r| r.findings)
+}
+
+pub(crate) fn review_detailed(
+    t: &Track,
+    candidate: &str,
+    root: &Path,
+    reply: &str,
+) -> Result<ReviewReport, String> {
     let Review {
         proof,
         fidelity,
         visual,
         mut findings,
+        pending_verifications,
+        pending_items,
+        design_improvements,
+        goal_state,
     } = parse(reply)?;
+    if !opt_list(&pending_verifications)
+        || !opt_list(&pending_items)
+        || !opt_list(&design_improvements)
+    {
+        return Err("Pendientes o mejoras de diseño vacíos o excesivos.".into());
+    }
     let mut seen = HashSet::new();
     if !text(candidate)
         || proof.is_empty()
@@ -134,7 +169,11 @@ pub(crate) fn review(
         {
             return Err("Documenta el fallo visual como bloqueante.".into());
         }
-    } else if t.category == "visual" {
+    } else if t.category == "visual"
+        && !pending_verifications
+            .iter()
+            .any(|s| s.to_lowercase().contains("visual"))
+    {
         return Err("Verificación visual pendiente: falta la rúbrica.".into());
     }
     let mut result = vec![];
@@ -178,5 +217,11 @@ pub(crate) fn review(
             resolved_by: None,
         });
     }
-    Ok(result)
+    Ok(ReviewReport {
+        findings: result,
+        pending_verifications,
+        pending_items,
+        design_improvements,
+        goal_state,
+    })
 }

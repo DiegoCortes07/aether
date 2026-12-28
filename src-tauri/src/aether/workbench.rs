@@ -110,16 +110,19 @@ pub struct Limits {
     /// applies to the readings AETHER has and lets an agent without readings run.
     #[serde(default)]
     pub quota_chosen: bool,
+    /// The user asked AETHER to work until they return (no fixed hour cap; closed via `workbench_return` or limits).
+    #[serde(default)]
+    pub until_return: bool,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { yolo: false, max_iterations: Some(DEFAULT_ITERATIONS), areas: BTreeSet::new(), quota_spend: None, quota_ceiling: Some(DEFAULT_QUOTA_CEILING), max_hours: None, quota_chosen: false }
+        Limits { yolo: false, max_iterations: Some(DEFAULT_ITERATIONS), areas: BTreeSet::new(), quota_spend: None, quota_ceiling: Some(DEFAULT_QUOTA_CEILING), max_hours: None, quota_chosen: false, until_return: false }
     }
 }
 
 impl Limits {
-    pub fn yolo() -> Self { Limits { yolo: true, max_iterations: None, areas: BTreeSet::new(), quota_spend: None, quota_ceiling: None, max_hours: None, quota_chosen: false } }
+    pub fn yolo() -> Self { Limits { yolo: true, max_iterations: None, areas: BTreeSet::new(), quota_spend: None, quota_ceiling: None, max_hours: None, quota_chosen: false, until_return: false } }
     pub fn has_quota_cap(&self) -> bool { !self.yolo && (self.quota_spend.is_some() || self.quota_ceiling.is_some()) }
     pub fn allows_area(&self, area: Area) -> bool { self.yolo || self.areas.is_empty() || self.areas.contains(&area) }
 }
@@ -147,6 +150,13 @@ fn starts_any(w: &str, stems: &[&str]) -> bool { stems.iter().any(|s| w.starts_w
 
 const ITERATION_STEMS: [&str; 10] = ["iteracion", "agente", "vuelta", "ronda", "mision", "ciclo", "iteration", "agent", "round", "intento"];
 const HOUR_STEMS: [&str; 3] = ["hora", "hour", "hr"];
+const UNTIL_RETURN_PHRASES: [&str; 5] = [
+    "hasta que yo vuelva",
+    "hasta que vuelva",
+    "hasta volver",
+    "until i return",
+    "until return",
+];
 const YOLO_PHRASES: [&str; 6] = ["yolo", "no importa nada", "sin restricciones", "no limits", "without limits", "sin ningun limite"];
 const YOLO_OFF_PHRASES: [&str; 6] = ["sin yolo", "quita el yolo", "quitar yolo", "desactiva el yolo", "desactiva yolo", "modo normal"];
 /// Words of a clause that make its percent a ceiling of use («sin pasarte del 70%», «máximo 70% de uso»).
@@ -206,17 +216,28 @@ pub fn parse_limits(text: &str, base: &Limits) -> Result<Limits, String> {
         }
     }
 
-    // Hours: «durante 8 horas», «toda la noche».
-    if joined.contains("toda la noche") || joined.contains("all night") || joined.contains("overnight") {
-        out.max_hours = Some(NIGHT_HOURS);
+    // Horizon / hours: «hasta que yo vuelva», «durante 8 horas», «toda la noche».
+    if UNTIL_RETURN_PHRASES.iter().any(|p| joined.contains(p)) {
+        out.until_return = true;
+        out.max_hours = None;
         understood = true;
     }
-    if joined.contains("sin limite de tiempo") || joined.contains("sin limite de horas") { out.max_hours = None; understood = true; }
+    if joined.contains("toda la noche") || joined.contains("all night") || joined.contains("overnight") {
+        out.max_hours = Some(NIGHT_HOURS);
+        out.until_return = false;
+        understood = true;
+    }
+    if joined.contains("sin limite de tiempo") || joined.contains("sin limite de horas") {
+        out.max_hours = None;
+        out.until_return = false;
+        understood = true;
+    }
     for (i, w) in tokens.iter().enumerate() {
         let Some(n) = number_word(w) else { continue };
-        if !tokens.get(i + 1).is_some_and(|t| starts_any(t, &HOUR_STEMS)) { continue; }
+        if !tokens.get(i + 1).is_some_and(|t| t == "h" || starts_any(t, &HOUR_STEMS)) { continue; }
         if n == 0 || n > MAX_HOURS { return Err(format!("las horas deben ir de 1 a {MAX_HOURS}")); }
         out.max_hours = Some(n);
+        out.until_return = false;
         understood = true;
         break;
     }
@@ -250,7 +271,7 @@ pub fn parse_limits(text: &str, base: &Limits) -> Result<Limits, String> {
 }
 
 /// How the user changes the limits, said in every card that shows them.
-pub const HOW_TO_CHOOSE: &str = "puedes elegir, por ejemplo: «10 iteraciones», «solo rendimiento y documentación», «no gastes el 20% de las cuotas», «sin pasarte del 70% de uso», «durante 8 horas» o «modo YOLO»";
+pub const HOW_TO_CHOOSE: &str = "puedes elegir, por ejemplo: «10 iteraciones», «solo rendimiento y documentación», «no gastes el 20% de las cuotas», «sin pasarte del 70% de uso», «durante 8 horas», «hasta que yo vuelva» o «modo YOLO»";
 
 /// The limits in the user's words, one line.
 pub fn describe(l: &Limits) -> String {
@@ -267,7 +288,11 @@ pub fn describe(l: &Limits) -> String {
         quota.push(if l.quota_chosen { format!("no pasar del {c} % de uso en ninguna suscripción") } else { format!("no pasar del {c} % de uso en las suscripciones que puedo leer (por defecto)") });
     }
     let quota = if quota.is_empty() { "sin tope de cuota".to_owned() } else { quota.join(" y ") };
-    let hours = match l.max_hours { Some(h) => format!("durante como mucho {h} h"), None => "sin tope de horas".to_owned() };
+    let hours = if l.until_return {
+        "hasta que vuelvas (sin tope de horas)".to_owned()
+    } else {
+        match l.max_hours { Some(h) => format!("durante como mucho {h} h"), None => "sin tope de horas".to_owned() }
+    };
     format!("{iterations} · {areas} · {quota} · {hours}")
 }
 
@@ -511,10 +536,10 @@ impl Workbench {
                 a.detail="Cancelado; no se acredita ni se relanza el intento".into();
                 a.delivery="failed".into();
             }
-            for t in n.tracks.iter_mut().filter(|t|matches!(t.status.as_str(),"active"|"pending")){
-                t.status="partial".into();
-                t.ended_ms=crate::collector::now_ms();
-                t.reason="Cancelado por el usuario".into();
+            for t in n.tracks.iter_mut().filter(|t| t.open()) {
+                t.status = "partial".into();
+                t.ended_ms = crate::collector::now_ms();
+                t.reason = "Cancelado por el usuario".into();
             }
         }
         self.status = Status::Cancelled;

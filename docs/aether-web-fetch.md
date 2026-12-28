@@ -12,6 +12,7 @@
 
 ## Límites
 
+- Solo se admiten URLs HTTPS literales del mensaje del usuario o procedentes de las fuentes estructuradas de `web_search` en ese mismo turno (hasta 2 páginas por turno).
 - La validación de propuesta no resuelve nombres ni inicia solicitudes.
 - Las redirecciones se rechazan en vez de seguirlas; cada destino tendría que pasar la política de salida de nuevo.
 - No se procesan archivos, páginas binarias ni contenido de más de 256 KiB.

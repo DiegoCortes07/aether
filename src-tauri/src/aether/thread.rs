@@ -140,6 +140,19 @@ impl Continuation {
     fn worktree(&self) -> &PathBuf { match self { Self::File { worktree, .. } => worktree } }
 }
 
+/// A stored continuation tagged with the conversation turn sequence in which it was set or refreshed.
+#[derive(Clone, Debug)]
+struct StoredContinuation {
+    continuation: Continuation,
+    touched_turn: u64,
+}
+
+#[derive(Default)]
+struct ContinuationState {
+    entries: HashMap<String, StoredContinuation>,
+    turn_seq: HashMap<String, u64>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) portable: super::portable::State,
@@ -152,8 +165,9 @@ pub(super) struct State {
     volatile: Mutex<HashMap<String, super::continuous::ContinuousMemory>>,
     focus: Mutex<HashMap<String, Focus>>,
     destination: Mutex<HashMap<String, Destination>>,
-    /// At most one per conversation, only while the destination it belongs to is the thread's. Never persisted.
-    continuation: Mutex<HashMap<String, Continuation>>,
+    /// At most one per conversation, only while the destination it belongs to is the thread's,
+    /// together with the conversation's monotonic turn counter. Never persisted.
+    continuation: Mutex<ContinuationState>,
     /// Short-lived chat-only model choices keyed by conversation and provider; bounded, evictable and never persisted.
     model_overrides: Mutex<HashMap<(String, String), String>>,
 }
@@ -237,41 +251,93 @@ impl State {
     pub(super) fn destination(&self, conversation: Option<&String>) -> Option<Destination> {
         self.destination.lock().unwrap().get(&key(conversation)).cloned()
     }
+    pub(super) fn begin_turn(&self, conversation: Option<&String>) -> u64 {
+        let mut state = self.continuation.lock().unwrap();
+        let seq = state.turn_seq.entry(key(conversation)).or_insert(0);
+        *seq = seq.saturating_add(1);
+        *seq
+    }
+    pub(super) fn current_turn(&self, conversation: Option<&String>) -> u64 {
+        self.continuation.lock().unwrap().turn_seq.get(&key(conversation)).copied().unwrap_or(0)
+    }
     pub(super) fn set_destination(&self, conversation: Option<&String>, destination: Destination) {
+        let chat = key(conversation);
         let mut held = self.continuation.lock().unwrap();
-        if held.get(&key(conversation)).is_some_and(|c| *c.worktree() != destination.worktree) { held.remove(&key(conversation)); }
-        self.destination.lock().unwrap().insert(key(conversation), destination);
+        if held.entries.get(&chat).is_some_and(|c| *c.continuation.worktree() != destination.worktree) {
+            held.entries.remove(&chat);
+        }
+        self.destination.lock().unwrap().insert(chat, destination);
     }
     pub(super) fn drop_destination(&self, conversation: Option<&String>) {
-        self.continuation.lock().unwrap().remove(&key(conversation));
-        self.destination.lock().unwrap().remove(&key(conversation));
+        let chat = key(conversation);
+        self.continuation.lock().unwrap().entries.remove(&chat);
+        self.destination.lock().unwrap().remove(&chat);
     }
     pub(super) fn continuation(&self, conversation: Option<&String>) -> Option<Continuation> {
-        self.continuation.lock().unwrap().get(&key(conversation)).cloned()
+        self.continuation.lock().unwrap().entries.get(&key(conversation)).map(|entry| entry.continuation.clone())
+    }
+    /// Returns the stored continuation only if it was set or updated in the conversation's current turn.
+    pub(super) fn continuation_for_current_turn(&self, conversation: Option<&String>) -> Option<Continuation> {
+        let chat = key(conversation);
+        let state = self.continuation.lock().unwrap();
+        let current = state.turn_seq.get(&chat).copied().unwrap_or(0);
+        state.entries.get(&chat)
+            .filter(|entry| entry.touched_turn == current)
+            .map(|entry| entry.continuation.clone())
+    }
+    /// Returns `true` only when a continuation exists and was touched in the current or immediately preceding turn.
+    pub(super) fn continuation_is_fresh(&self, conversation: Option<&String>) -> bool {
+        let chat = key(conversation);
+        let state = self.continuation.lock().unwrap();
+        let current = state.turn_seq.get(&chat).copied().unwrap_or(0);
+        state.entries.get(&chat)
+            .is_some_and(|entry| current.saturating_sub(entry.touched_turn) <= 1)
     }
     /// Kept only for the thread's own destination: a reference to another worktree is refused.
     pub(super) fn set_continuation(&self, conversation: Option<&String>, continuation: Continuation) {
-        let own = self.destination.lock().unwrap().get(&key(conversation)).is_some_and(|d| d.worktree == *continuation.worktree());
-        if own { self.continuation.lock().unwrap().insert(key(conversation), continuation); }
+        let chat = key(conversation);
+        let own = self.destination.lock().unwrap().get(&chat).is_some_and(|d| d.worktree == *continuation.worktree());
+        if own {
+            let mut state = self.continuation.lock().unwrap();
+            let touched_turn = state.turn_seq.get(&chat).copied().unwrap_or(0);
+            state.entries.insert(chat, StoredContinuation { continuation, touched_turn });
+        }
     }
     pub(super) fn clear_continuation(&self, conversation: Option<&String>) {
-        self.continuation.lock().unwrap().remove(&key(conversation));
+        self.continuation.lock().unwrap().entries.remove(&key(conversation));
     }
     /// "Olvida lo que hablamos": the turns kept here, the focus and the destination go with the stored ones.
     pub(super) fn clear(&self, conversation: Option<&String>) {
+        let chat = key(conversation);
         self.portable.clear(conversation);
         self.leases.invalidate();
         self.clear_model_overrides(conversation);
-        self.turns.lock().unwrap().remove(&key(conversation));
-        self.volatile.lock().unwrap().remove(&key(conversation));
-        self.focus.lock().unwrap().remove(&key(conversation));
+        self.turns.lock().unwrap().remove(&chat);
+        self.volatile.lock().unwrap().remove(&chat);
+        self.focus.lock().unwrap().remove(&chat);
+        self.continuation.lock().unwrap().turn_seq.remove(&chat);
         self.drop_destination(conversation);
     }
 }
 
 #[cfg(test)]
 mod model_override_tests {
-    use super::State;
+    use super::{Continuation, Destination, State};
+
+    fn sample_destination(tree: &str) -> Destination {
+        Destination { worktree: tree.into(), label: "repo".into(), actor: None }
+    }
+
+    fn sample_continuation(tree: &str, cursor: &str) -> Continuation {
+        Continuation::File {
+            worktree: tree.into(),
+            rel_path: "src/lib.rs".into(),
+            requested_start: 1,
+            requested_end: 200,
+            cursor: cursor.into(),
+            reason: "page_budget".into(),
+        }
+    }
 
     #[test]
     fn model_override_is_isolated_by_conversation_and_provider() {
@@ -284,6 +350,77 @@ mod model_override_tests {
         assert_eq!(state.model_override(second.as_ref(), "deepseek"), None);
         state.set_model_override(first.as_ref(), "deepseek", None);
         assert_eq!(state.model_override(first.as_ref(), "deepseek"), None);
+    }
+
+    #[test]
+    fn continuation_for_current_turn_tracks_turn_sequence() {
+        let state = State::default();
+        let chat = Some("chat-a".to_owned());
+        let other = Some("chat-b".to_owned());
+        state.set_destination(chat.as_ref(), sample_destination("/repo"));
+
+        // Before `begin_turn`, both current turn and stamped turn are 0.
+        assert_eq!(state.current_turn(chat.as_ref()), 0);
+        let initial = sample_continuation("/repo", "cursor-0");
+        state.set_continuation(chat.as_ref(), initial.clone());
+        assert_eq!(state.continuation_for_current_turn(chat.as_ref()), Some(initial.clone()));
+        assert_eq!(state.continuation(chat.as_ref()), Some(initial));
+
+        // Advancing to a new turn hides the old continuation from current-turn stop hints
+        // while keeping it available for explicit multi-turn continuation prompts.
+        assert_eq!(state.begin_turn(chat.as_ref()), 1);
+        assert_eq!(state.current_turn(chat.as_ref()), 1);
+        assert_eq!(state.current_turn(other.as_ref()), 0);
+        assert_eq!(state.continuation_for_current_turn(chat.as_ref()), None);
+        assert!(state.continuation(chat.as_ref()).is_some());
+
+        // Updating the continuation in turn 1 stamps it for turn 1.
+        let turn1 = sample_continuation("/repo", "cursor-1");
+        state.set_continuation(chat.as_ref(), turn1.clone());
+        assert_eq!(state.continuation_for_current_turn(chat.as_ref()), Some(turn1));
+
+        // Advancing to turn 2 makes turn 1's continuation no longer current until updated again.
+        assert_eq!(state.begin_turn(chat.as_ref()), 2);
+        assert_eq!(state.continuation_for_current_turn(chat.as_ref()), None);
+        let turn2 = sample_continuation("/repo", "cursor-2");
+        state.set_continuation(chat.as_ref(), turn2.clone());
+        assert_eq!(state.continuation_for_current_turn(chat.as_ref()), Some(turn2));
+
+        state.clear_continuation(chat.as_ref());
+        assert_eq!(state.continuation_for_current_turn(chat.as_ref()), None);
+        assert_eq!(state.continuation(chat.as_ref()), None);
+        assert_eq!(state.current_turn(chat.as_ref()), 2);
+    }
+
+    #[test]
+    fn continuation_is_fresh_only_for_current_and_previous_turn() {
+        let state = State::default();
+        let chat = Some("chat-fresh".to_owned());
+        state.set_destination(chat.as_ref(), sample_destination("/repo"));
+        assert!(!state.continuation_is_fresh(chat.as_ref()));
+
+        assert_eq!(state.begin_turn(chat.as_ref()), 1);
+        state.set_continuation(chat.as_ref(), sample_continuation("/repo", "cursor-n"));
+        assert!(state.continuation_is_fresh(chat.as_ref()), "fresh in turn N");
+
+        assert_eq!(state.begin_turn(chat.as_ref()), 2);
+        assert!(state.continuation_is_fresh(chat.as_ref()), "still fresh in turn N+1");
+        assert_eq!(state.continuation_for_current_turn(chat.as_ref()), None);
+
+        assert_eq!(state.begin_turn(chat.as_ref()), 3);
+        assert!(!state.continuation_is_fresh(chat.as_ref()), "stale in turn N+2");
+
+        assert_eq!(state.begin_turn(chat.as_ref()), 4);
+        assert!(!state.continuation_is_fresh(chat.as_ref()), "stale in turn N+3");
+
+        // Touching the continuation in turn 4 makes it fresh again.
+        state.set_continuation(chat.as_ref(), sample_continuation("/repo", "cursor-4"));
+        assert!(state.continuation_is_fresh(chat.as_ref()));
+        assert!(state.continuation_for_current_turn(chat.as_ref()).is_some());
+
+        state.clear(chat.as_ref());
+        assert_eq!(state.current_turn(chat.as_ref()), 0);
+        assert!(!state.continuation_is_fresh(chat.as_ref()));
     }
 }
 

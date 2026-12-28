@@ -89,6 +89,7 @@ impl Terminals for Host {
         self.screen.lock().unwrap().clone().ok_or_else(TermError::bad_request)
     }
     fn spawn(&self, program: &str, cwd: &str, _: &str) -> Result<String, TermError> { self.log.lock().unwrap().push(format!("spawn {program} {cwd}")); Ok("n".into()) }
+    fn spawn_launch(&self, program: &str, cwd: &str, title: &str, _: &crate::terminal::protocol::LaunchOptions) -> Result<String, TermError> { self.spawn(program, cwd, title) }
 }
 
 pub(super) struct Rig {
@@ -145,8 +146,7 @@ fn early_exit_mission(r: &Rig, hosted: &str) -> Arc<direct::deliver::Track> {
     let mission = Mission {
         request: MissionRequest {
             web_policy: crate::aether::mission_web::Policy::No,
-            id: "early-exit".into(), plan: Plan { repo: r.folder.clone(), path: r.folder.clone(), branch: String::new(),
-                slug: "early-exit".into(), commit_base: String::new(), source_branch: None },
+            id: "early-exit".into(), plan: Plan::folder(r.folder.clone(), "early-exit"),
             program: "opencode".into(), label: "OpenCode".into(), task: "Hola!".into(), reason: String::new(),
             note: None, launch: Default::default(), recommended: None, in_words: false, motive: None, shared_images: Vec::new(),
         },
@@ -3978,7 +3978,10 @@ fn the_rules_tell_aether_to_act_in_the_same_turn_instead_of_asking_where_to_star
         "git switch <existing local branch> or git pull",
         "for push only use publish_branches with pr:false",
         "to push branches and open PRs call publish_branches once with every branch that needs it",
-        "Never commit, stash, discard or move the user's uncommitted work",
+        "Never stash, discard or move the user's uncommitted work",
+        "git commit with paths and message",
+        "git merge <local-branch>",
+        "Never stage or commit without an explicit request",
         "to run git, read files or act, put the tool (git_status, git, read_file, search, publish_branches, …) in \"calls\"",
     ] {
         assert!(RULES.contains(phrase), "missing: {phrase}");
@@ -4955,8 +4958,8 @@ fn agent_status_tool_rejects_unknown_source_and_invalid_identity() {
     seed(&r.memory, evidence_row(Source::Claude, "session-a", None, 0, 10, "cargo test", Some(0), &[]));
     let secret = "sk-syntheticCredential987654321";
     for (tool, args) in [
-        ("agent_status", serde_json::json!({"source":"shell"})),
-        ("last_failure", serde_json::json!({"source":"shell"})),
+        ("agent_status", serde_json::json!({"source":"telnet"})),
+        ("last_failure", serde_json::json!({"source":"telnet"})),
         ("agent_status", serde_json::json!({"source":7})),
         ("agent_status", serde_json::json!({"sessionId":secret})),
         ("last_failure", serde_json::json!({"actorId":secret})),
@@ -4968,7 +4971,7 @@ fn agent_status_tool_rejects_unknown_source_and_invalid_identity() {
         assert!(refused["reason"].as_str().is_some_and(|why| !why.trim().is_empty()), "a fixed sentence says why");
         assert!(refused.get("rows").is_none(), "a refusal carries no rows");
         let text = refused.to_string();
-        for leaked in [secret, "sk-s", "session.jsonl", "C:/private", "shell", "many"] {
+        for leaked in [secret, "sk-s", "session.jsonl", "C:/private", "telnet", "many"] {
             assert!(!text.contains(leaked), "the refusal echoed the rejected value ({leaked}): {text}");
         }
     }
