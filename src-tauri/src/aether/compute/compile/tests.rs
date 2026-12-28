@@ -174,3 +174,29 @@ fn resources_is_device_wide_and_never_schedules_work() {
     assert!(command(&mut db, &repo, &project, "recursos full", || 1).is_err());
     assert!(help().contains("/compilar recursos"));
 }
+
+#[test]
+fn choosing_the_publication_branch_never_changes_the_run_sha_or_the_protected_controller() {
+    let dir = Temp(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+    std::fs::create_dir(&dir.0).unwrap();
+    let mut db = Store::open(&dir.0).unwrap();
+    let project = db.project("app").unwrap();
+    let repo = Checkout::new(&Local("org/app"), &dir.0);
+    let call = |db: &mut Store, args: &str| command(db, &repo, &project, args, || 1000);
+    for bad in [
+        "full en github desde", "full en github desde missing", "release en github desde topic",
+        "full en lab desde topic", "full en github desde topic extra", "full topic en github desde topic",
+    ] {
+        assert!(call(&mut db, bad).is_err(), "{bad}");
+    }
+    assert!(db.list(None).unwrap().is_empty());
+    assert!(help().contains("desde <rama>"));
+    for prefix in ["full".to_owned(), format!("full {COMMIT}")] {
+        let card = call(&mut db, &format!("{prefix} en github desde topic")).unwrap();
+        assert!(card.contains("origin/topic") && card.contains(COMMIT) && card.contains(MAIN));
+        let r = db.list(Some(&project)).unwrap().into_iter().find(|r| r.phase == Phase::Proposed).unwrap();
+        assert_eq!(r.plan.run.source_sha, COMMIT);
+        assert_eq!(github::source(&r).unwrap().branch, "topic");
+        call(&mut db, &format!("cancelar {} {}", r.id(), r.challenge())).unwrap();
+    }
+}

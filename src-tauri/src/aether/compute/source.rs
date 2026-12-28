@@ -11,6 +11,7 @@ const ORIGIN: &str = "refs/remotes/origin/";
 const ORIGIN_ERROR: &str = "se necesita un único origin de github.com sin credenciales en la URL";
 const CONTROL_ERROR: &str = "no encuentro la rama predeterminada de origin en la copia local; actualiza sus referencias fuera de Compute";
 const UNPUBLISHED: &str = "no encuentro el commit en una rama publicada de origin. No se publicará ni se creará ninguna rama";
+const NO_BRANCH: &str = "esa rama de origin no es válida o no contiene el commit en las referencias locales; indica solo el nombre, sin origin/. No se eligió otra rama";
 
 pub(super) fn sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -95,7 +96,17 @@ impl<'a> Checkout<'a> {
     }
 
     pub fn github(&self, commit: &str) -> Result<GithubSource, String> {
+        self.github_from(commit, None)
+    }
+
+    /// A branch is evidence of publication, never the revision to execute.
+    /// Compare it to validated tracking refs; never use it to build a Git command.
+    pub fn github_from(&self, commit: &str, branch_hint: Option<&str>) -> Result<GithubSource, String> {
         if !sha(commit) { return Err(UNPUBLISHED.into()); }
+        if branch_hint.is_some_and(|name| name == "HEAD" || name.starts_with("refs/")
+            || name.starts_with("origin/") || !cloud::source_branch(name)) {
+            return Err(NO_BRANCH.into());
+        }
         let slug = self.slug()?;
         let default_ref = self.git(&["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]).ok_or(CONTROL_ERROR)?;
         let default = default_ref.strip_prefix(ORIGIN).filter(|b| cloud::source_branch(b)).ok_or(CONTROL_ERROR)?;
@@ -104,7 +115,12 @@ impl<'a> Checkout<'a> {
             .ok_or(UNPUBLISHED)?;
         let (branch, tip) = refs.lines().filter_map(|line| line.strip_prefix(ORIGIN)?.split_once(':'))
             .filter(|(name, tip)| *name != "HEAD" && cloud::source_branch(name) && sha(tip))
-            .min_by_key(|(name, tip)| (*tip != commit, *name != default)).ok_or(UNPUBLISHED)?;
+            .filter(|(name, _)| branch_hint.is_none_or(|requested| requested == *name))
+            .min_by_key(|(name, tip)| (*tip != commit, *name != default))
+            .ok_or(if branch_hint.is_some() { NO_BRANCH } else { UNPUBLISHED })?;
+        if branch == default && tip != control {
+            return Err("la referencia de control cambió durante la propuesta; vuelve a prepararla".into());
+        }
         let base = self.git(&["merge-base", commit, &control]).filter(|b| sha(b));
         let source = GithubSource { slug, default: default.into(), control, branch: branch.into(), tip: tip.into(), base };
         source.validate()?;

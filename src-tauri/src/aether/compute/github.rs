@@ -29,7 +29,7 @@ const CONTROL_FILES: [(&str, &str); 4] = [
 ];
 const MISMATCH: &str = "GitHub no devolvió datos completos de la cuenta, el destino y el flujo aprobados";
 const CONTROL: &str = "el flujo de Compute no está activo o no coincide con esta versión en la rama predeterminada protegida; revisa su instalación antes de confirmar";
-const MOVED: &str = "el commit o la referencia publicada ya no coincide; no se enviará nada";
+const MOVED: &str = "el commit o la referencia publicada ya no coincide; no se enviará nada. Revisa origin y prepara otra propuesta, por ejemplo /compilar full <SHA> en github desde <rama>";
 const ACCOUNT: &str = "la sesión de gh no coincide con la cuenta autorizada";
 const GATE: &str = "indica tu usuario de gh y confirma «sin-pago» o «bloqueo-cero»; el saldo disponible no autoriza cargos";
 const EXPIRED: &str = "la propuesta cambió, venció o ya se envió; consulta su estado";

@@ -64,6 +64,9 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
     let key = r.challenge();
     let mut out = format!("{} · {} · {id}\nGitHub Actions · {} · proyecto {:.12}\nCommit {} en origin/{}\nControl {} en origin/{}\nHuella: {key}",
         run.recipe.name, phase(r,now), src.slug, run.project, run.source_sha, src.branch, src.control, src.default);
+    if src.tip != run.source_sha {
+        let _ = write!(out, "\nPunta de origin/{} en la propuesta: {}. Solo se prueba el commit indicado.", src.branch, src.tip);
+    }
     if r.phase == Phase::Proposed && r.plan.expires_ms > now {
         out.push_str("\nWindows y Linux x64 · pruebas completas y release · 150 min por sistema + preparación (10 min).\nSolo GitHub cubre los dos sistemas. Usará el commit ya publicado; no se envían cambios locales ni se crean ramas.");
         let _ = write!(out, "\nÚltima duración medida, sin cola ni descarga: {}",

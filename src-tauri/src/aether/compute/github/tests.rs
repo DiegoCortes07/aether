@@ -284,3 +284,32 @@ fn cancel_binds_identity_before_calling_and_lost_reply_is_not_proof_of_stop() {
     assert_eq!(api.writes(), 1);
     assert!(api.calls.lock().unwrap().last().unwrap().iter().any(|a| a.ends_with("actions/runs/101/cancel")));
 }
+
+#[test]
+fn a_selected_containing_branch_needs_both_the_exact_live_tip_and_an_ancestor_witness() {
+    let temp = Temp(std::env::temp_dir().join(format!("compute-branch-{}", uuid::Uuid::new_v4())));
+    fs::create_dir(&temp.0).unwrap();
+    let mut db = Store::open(&temp.0).unwrap();
+    let project = db.project("project").unwrap();
+    let candidate = "a".repeat(40);
+    let src = GithubSource {
+        slug: "team/project".into(), default: "main".into(), control: "b".repeat(40),
+        branch: "stable/next".into(), tip: "c".repeat(40), base: None,
+    };
+    let draft = propose(&mut db, &project, &candidate, &src, 100).unwrap();
+    for (tip, base, permitted) in [
+        (&src.control, &candidate, false), (&src.tip, &src.control, false), (&src.tip, &candidate, true),
+    ] {
+        let mut responses = ready("unused");
+        responses[4] = json!({"name":src.branch, "sha":tip}).to_string();
+        responses.insert(5, json!({"status":"ahead", "base":base}).to_string());
+        let api = Api::with(responses);
+        let observed = preflight_check(&api, &db, &draft, draft.challenge(), "alice", "sin-pago", || 200);
+        assert_eq!(observed.is_ok(), permitted);
+        assert_eq!(api.writes(), 0);
+        assert!(api.calls.lock().unwrap().iter().flatten().any(|s| s.ends_with("/branches/stable/next")));
+        if let Ok(card) = observed {
+            assert!(card.contains(&candidate) && card.contains(&src.tip) && card.contains("stable/next"));
+        }
+    }
+}

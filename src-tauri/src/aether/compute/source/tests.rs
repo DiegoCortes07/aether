@@ -96,3 +96,31 @@ fn a_saved_route_never_opens_a_different_host_or_arbitrary_api_path() {
         assert!(changed.validate().is_err());
     }
 }
+
+#[test]
+fn an_explicit_published_branch_must_itself_contain_the_candidate_and_never_becomes_a_git_argument() {
+    let git = Local {
+        refs: format!("refs/remotes/origin/also:{SHA}\nrefs/remotes/origin/stable/next:{CONTROL}\nrefs/remotes/origin/main:{CONTROL}"),
+        ..Local::default()
+    };
+    let repo = Checkout::new(&git, Path::new("."));
+    assert_eq!(repo.github(SHA).unwrap().branch, "also");
+    let source = repo.github_from(SHA, Some("stable/next")).unwrap();
+    assert_eq!(source.branch, "stable/next");
+    assert_eq!(source.tip, CONTROL);
+    assert_eq!(source.default, "main");
+    assert_eq!(source.control, CONTROL);
+    for name in ["HEAD", "--all", "refs/heads/also", "origin/also", "missing", "Stable/next", "also..main"] {
+        assert!(repo.github_from(SHA, Some(name)).is_err(), "{name}");
+    }
+    assert!(git.calls.lock().unwrap().iter().flatten().all(|arg| !arg.contains("stable/next")
+        && !matches!(arg.as_str(), "push" | "fetch" | "checkout")));
+}
+
+#[test]
+fn a_default_branch_that_moved_during_selection_is_not_a_coherent_proposal() {
+    let git = Local { refs: format!("refs/remotes/origin/main:{SHA}"), ..Local::default() };
+    let repo = Checkout::new(&git, Path::new("."));
+    assert!(repo.github_from(SHA, Some("main")).is_err());
+    assert!(repo.github(SHA).is_err());
+}

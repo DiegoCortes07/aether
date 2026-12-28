@@ -16,7 +16,7 @@ mod absence;
 pub(super) use absence::absence;
 pub(super) mod analysis;
 
-const HELP: &str = "Trabajos de este proyecto · /compilar full [SHA completo] [en github] prepara Windows y Linux.\n/compilar full|release [SHA completo] en <equipo> propone una receta Linux.\n/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella> · entrega <id>\n/compilar comprobar <id> <huella> <usuario> equipo consulta por SSH la preparación de una propuesta Linux, sin compilar.\n/compilar comprobar <id> <huella> <usuario-gh> <sin-pago|bloqueo-cero> inspecciona una propuesta GitHub (solo lectura, no la inicia).\n/compilar archivos <id> comprueba las copias locales sin conectarse.\n/compilar recursos resume mediciones anteriores de este PC, sin distinguir proyectos. Con <id> muestra las mediciones de ese trabajo sin conectarse.\n/compilar avisar <id> prepara un aviso de fallos nuevos para la misión local; pide confirmación.\n/compilar destinos [full|release] compara equipos sin conectarse.";
+const HELP: &str = "Trabajos de este proyecto · /compilar full [SHA completo] [en github [desde <rama>]] prepara Windows y Linux.\n/compilar full|release [SHA completo] en <equipo> propone una receta Linux.\n/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella> · entrega <id>\n/compilar comprobar <id> <huella> <usuario> equipo consulta por SSH la preparación de una propuesta Linux, sin compilar.\n/compilar comprobar <id> <huella> <usuario-gh> <sin-pago|bloqueo-cero> inspecciona una propuesta GitHub (solo lectura, no la inicia).\n/compilar archivos <id> comprueba las copias locales sin conectarse.\n/compilar recursos resume mediciones anteriores de este PC, sin distinguir proyectos. Con <id> muestra las mediciones de ese trabajo sin conectarse.\n/compilar avisar <id> prepara un aviso de fallos nuevos para la misión local; pide confirmación.\n/compilar destinos [full|release] compara equipos sin conectarse.";
 const FOLDER: &str = "selecciona un proyecto en el radar o escribe /compilar @\"ruta absoluta del proyecto\" full";
 const LOCAL: &str = "Compute no ejecuta pruebas en este PC ni lo usa como alternativa; conserva el flujo local habitual para una petición explícita";
 const ORIGIN: &str = "el origin actual no coincide con el destino de la solicitud; no se accedió a GitHub";
@@ -57,18 +57,20 @@ pub(super) fn command(
         ["destinos", level] => return super::placement::summary(db, project, level, now()),
         ["aquí" | "aqui"] | ["full", "aquí" | "aqui"] => return Err(LOCAL.into()),
         [level @ ("full" | "release"), tail @ ..] => {
-            let (explicit, target) = match tail {
-                [] => (None, "github"),
-                [sha] => (Some(*sha), "github"),
-                ["en", target] => (None, *target),
-                [sha, "en", target] => (Some(*sha), *target),
+            let (explicit, target, branch_hint) = match tail {
+                [] => (None, "github", None),
+                [sha] => (Some(*sha), "github", None),
+                ["en", target] => (None, *target, None),
+                [sha, "en", target] => (Some(*sha), *target, None),
+                ["en", "github", "desde", branch] => (None, "github", Some(*branch)),
+                [sha, "en", "github", "desde", branch] => (Some(*sha), "github", Some(*branch)),
                 _ => return Err(HELP.into()),
             };
             if matches!(target, "aquí" | "aqui" | "pc" | "local") { return Err(LOCAL.into()); }
             let commit = repo.select(explicit)?;
             let r = if target == github::DESTINATION {
                 if *level != "full" { return Err("en GitHub usa full: incluye pruebas y release".into()); }
-                let src = repo.github(&commit)?;
+                let src = repo.github_from(&commit, branch_hint)?;
                 github::propose(db,project,&commit,&src,now())?
             } else {
                 node::propose(db,project,&commit,level,target,now())?
