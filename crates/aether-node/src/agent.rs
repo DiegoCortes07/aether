@@ -11,7 +11,7 @@ mod state;
 mod tests;
 use state::{StatusRecord, valid_identity, write_status};
 use aether_run::{agent::AgentSpec, sha256, Approval};
-use super::{Backend, SystemdBackend};
+use super::{control, Backend, SystemdBackend};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -21,7 +21,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_AGENT_BYTES: usize = 128 * 1024;
@@ -359,10 +359,7 @@ impl AgentNode {
         drop(guard);
         if record.state == "ended" { return status_response(rid, record); }
         let unit = unit_name(run, attempt);
-        let _ = Command::new("/usr/bin/timeout")
-            .args(["10s", "/usr/bin/systemctl", "--user", "stop", &unit])
-            .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home())
-            .env("XDG_RUNTIME_DIR", runtime_dir()).output();
+        let _ = manager_command("/usr/bin/systemctl", &["--user", "stop", &unit], 10);
         // Only observed inactivity of the exact worker can close the attempt.
         self.status(rid, run, attempt, epoch, digest)
     }
@@ -604,10 +601,22 @@ fn has_explicit_quota_signal(path: &Path) -> bool {
     })
 }
 
+fn version_line_matches(bytes: &[u8], expected: &str) -> bool {
+    let line = bytes.strip_suffix(b"\r\n").or_else(|| bytes.strip_suffix(b"\n")).unwrap_or(bytes);
+    !expected.is_empty() && safe_text(expected, 128) && line == expected.as_bytes()
+}
+
 fn codex_version_matches(policy: &AgentPolicy) -> bool {
-    let Ok(output) = Command::new("/usr/bin/timeout").args(["5s"]).arg(&policy.codex_path).arg("--version")
-        .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home()).output() else { return false; };
-    output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == policy.codex_version
+    let Ok(output) = control::run(&policy.codex_path, &["--version"],
+        &[("PATH", "/usr/bin:/bin"), ("HOME", &home())], Duration::from_secs(5), 130)
+        else { return false; };
+    output.status.success() && version_line_matches(&output.stdout, &policy.codex_version)
+}
+
+fn manager_command(path: &str, args: &[&str], seconds: u64) -> Result<control::Output, control::Failure> {
+    control::run(Path::new(path), args,
+        &[("PATH", "/usr/bin:/bin"), ("HOME", &home()), ("XDG_RUNTIME_DIR", &runtime_dir())],
+        Duration::from_secs(seconds), 256)
 }
 
 fn agent_systemd_persistent() -> bool {
@@ -619,36 +628,39 @@ fn agent_systemd_persistent() -> bool {
         return false;
     }
     let uid = unsafe { libc::geteuid() }.to_string();
-    let linger = Command::new("/usr/bin/timeout")
-        .args(["5s", "/usr/bin/loginctl", "show-user", &uid, "--property=Linger", "--value"])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .output();
-    let manager = Command::new("/usr/bin/timeout")
-        .args(["5s", "/usr/bin/systemctl", "--user", "is-system-running"])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", home())
-        .env("XDG_RUNTIME_DIR", runtime_dir())
-        .output();
-    matches!(linger, Ok(output) if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "yes")
+    let linger = control::run(Path::new("/usr/bin/loginctl"), &["show-user", &uid, "--property=Linger", "--value"],
+        &[("PATH", "/usr/bin:/bin")], Duration::from_secs(5), 128);
+    let manager = manager_command("/usr/bin/systemctl", &["--user", "is-system-running"], 5);
+    matches!(linger, Ok(output) if output.status.success() && output.stdout == b"yes\n")
         && matches!(manager, Ok(output) if output.status.success())
 }
 
+fn unit_launch_args(unit: &str, seconds: u64, exe: &Path, run: &str, attempt: u32, epoch: u64)
+    -> Result<Vec<String>, String>
+{
+    if !valid_run(run) || attempt != 1 || epoch != 1 || unit != unit_name(run, attempt)
+        || seconds == 0 || !exe.is_absolute()
+    {
+        return Err("invalid agent unit identity".into());
+    }
+    let exe = exe.to_str().ok_or("invalid agent executable")?;
+    Ok(vec![
+        "--user".into(), "--quiet".into(), "--collect".into(), format!("--unit={unit}"),
+        "--property=KillMode=control-group".into(), "--property=Restart=no".into(),
+        "--property=NoNewPrivileges=yes".into(), "--property=UMask=0077".into(),
+        "--property=ProtectSystem=full".into(), "--property=PrivateTmp=yes".into(),
+        "--property=PrivateDevices=yes".into(), format!("--property=LimitFSIZE={MAX_LOG_BYTES}"),
+        format!("--property=RuntimeMaxSec={seconds}s"), exe.into(), "agent-exec".into(),
+        "--run".into(), run.into(), "--attempt".into(), "1".into(), "--epoch".into(), "1".into(),
+    ])
+}
+
 fn start_unit(unit: &str, seconds: u64, exe: &Path, run: &str, attempt: u32, epoch: u64) -> Result<(), String> {
-    if !valid_run(run) || attempt != 1 || seconds == 0 || !exe.is_absolute() { return Err("invalid agent unit identity".into()); }
-    let status = Command::new("/usr/bin/timeout")
-        .args(["10s", "/usr/bin/systemd-run"])
-        .args(["--user", "--quiet", "--collect"])
-        .arg(format!("--unit={unit}"))
-        .args(["--property=KillMode=control-group", "--property=Restart=no", "--property=NoNewPrivileges=yes",
-            "--property=UMask=0077", "--property=ProtectSystem=full", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes"])
-        .arg(format!("--property=LimitFSIZE={MAX_LOG_BYTES}"))
-        .arg(format!("--property=RuntimeMaxSec={seconds}s"))
-        .arg(exe).args(["agent-exec", "--run", run, "--attempt", "1", "--epoch"]).arg(epoch.to_string())
-        .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home()).env("XDG_RUNTIME_DIR", runtime_dir())
-        .status().map_err(|_| "systemd-run unavailable")?;
-    if status.success() { Ok(()) } else { Err("systemd refused the bounded agent unit".into()) }
+    let args = unit_launch_args(unit, seconds, exe, run, attempt, epoch)?;
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let reply = manager_command("/usr/bin/systemd-run", &args, 10)
+        .map_err(|_| "systemd-run unavailable")?;
+    if reply.status.success() { Ok(()) } else { Err("systemd refused the bounded agent unit".into()) }
 }
 
 fn status_response(rid: u64, record: StatusRecord) -> Value {

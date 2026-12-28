@@ -304,3 +304,28 @@ fn result_operations_are_versioned_and_never_export_a_quota_wait() {
     assert!(!dir.join("result").exists() && !dir.join("result.pending").exists());
     assert_eq!(f.request("agent_status", &digest)["result"]["state"], "waiting");
 }
+
+#[test]
+fn only_one_exact_bounded_version_line_can_match_the_agent_profile() {
+    let version = "codex 0.1.2";
+    assert!(version_line_matches(b"codex 0.1.2\n", version));
+    assert!(version_line_matches(b"codex 0.1.2\r\n", version));
+    assert!(!version_line_matches(b"codex 0.1.3", version));
+    assert!(!version_line_matches(b"codex 0.1.2\n\n", version));
+    assert!(!version_line_matches(b"codex 0.1.2\nmore", version));
+    assert!(!version_line_matches(b"codex \xff", "codex \u{fffd}"));
+    assert!(!version_line_matches(&[b'a'; 129], &"a".repeat(129)));
+}
+
+#[test]
+fn mismatched_unit_names_and_epochs_are_rejected_before_any_external_operation() {
+    let run = "a".repeat(32);
+    let bin = Path::new("/nonexistent/aether-node");
+    assert_eq!(unit_launch_args("other.service", 20, bin, &run, 1, 1).unwrap_err(), "invalid agent unit identity");
+    assert_eq!(unit_launch_args(&unit_name(&run, 1), 20, bin, &run, 1, 2).unwrap_err(), "invalid agent unit identity");
+    let args = unit_launch_args(&unit_name(&run, 1), 20, bin, &run, 1, 1).unwrap();
+    assert!(args.iter().any(|v| v == "--property=RuntimeMaxSec=20s"));
+    assert!(args.iter().any(|v| v == "--property=KillMode=control-group"));
+    assert!(args.iter().any(|v| v == "--property=Restart=no"));
+    assert!(args.iter().any(|v| v == &format!("--property=LimitFSIZE={MAX_LOG_BYTES}")));
+}
