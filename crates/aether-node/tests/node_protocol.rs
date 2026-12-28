@@ -912,6 +912,17 @@ fn receive_is_bound_to_a_completed_release_and_resumes_at_the_requested_byte() {
     for (name,offset,epoch) in [("../spec.json",0,1),("aether-tui",6,1),("aether-tui",0,2)] {
         assert_eq!(send(name,offset,epoch)["ok"],false);
     }
+    let file = attempt.join("evidence/aether-tui");
+    fs::hard_link(&file, root.join("other-output")).unwrap();
+    assert_eq!(send("aether-tui", 0, 1)["ok"], false);
+    fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(root.join("other-output"), &file).unwrap();
+    assert_eq!(send("aether-tui", 0, 1)["ok"], false);
+    fs::remove_file(&file).unwrap();
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let fifo = CString::new(file.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert_eq!(send("aether-tui", 0, 1)["ok"], false);
     fs::remove_dir_all(root).unwrap();
 }
 

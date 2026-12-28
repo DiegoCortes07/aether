@@ -31,3 +31,7 @@ Después de la recogida, `/llevar parche <id> <huella del paquete>` vuelve a com
 ## Consultar lo retenido sin conexión
 
 `/llevar archivos <id>` identifica el proyecto con Git local, igual que las demás órdenes de la carpeta. El inventario solo lee la oferta y los bloques que ya existen en el almacenamiento privado: no crea una copia de resultados, no contacta al nodo ni recorre el contenido del checkout. Revalida la oferta contra la identidad y el cierre correspondiente; para una copia completa, vuelve a comprobar tamaño y SHA-256 del paquete. Una oferta ausente indica el siguiente paso remoto `/llevar resultado <id>` o `/llevar parcial <id>`; una copia completa ofrece el siguiente paso local `/llevar parche <id> <huella>`. Los fragmentos válidos se cuentan como parciales, nunca como prueba del paquete final. Una huella inválida o datos incompletos no se muestran como cero ni habilitan exportación. El inventario no implica aprobación, integración, verificación del código ni disponibilidad remota.
+
+## Recolección de binarios Linux
+
+Al cerrar una receta `release`, el nodo vuelve a comprobar los cinco nombres fijos de salida con descriptores sin seguimiento de enlaces y límites de bytes. Los binarios que superan 128 MiB permanecen en el nodo: el recibo conserva su tamaño, pero no les atribuye una huella ni los ofrece como descarga. Cargo puede enlazar legítimamente un binario de `target/release` con `target/release/deps`; esa relación no invalida el archivo por sí sola. La ruta y los bytes sí deben permanecer estables durante la copia.

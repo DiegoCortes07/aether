@@ -1,11 +1,11 @@
 //! Read-only, fixed-name result transfer for approved release attempts.
-use super::private_state::safe_directory_chain;
+use super::private_state::{private_regular, safe_directory_chain, same_file_state};
 use super::{Backend, Node, Receipt, Identity, owner_matches_policy, receipt_matches, read_json, lock, valid_run_id, lower_hex};
 use serde::Serialize;
 use super::checkout::{MAX_OUTPUT as MAX_FILE, OutputStamp, RELEASE_OUTPUTS as FILES};
 use std::collections::BTreeMap;
 use serde_json::{json, Value};
-use std::{fs::{self, OpenOptions}, io::{Read, Seek, SeekFrom}, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::Path};
+use std::{fs::{self, OpenOptions}, io::{Read, Seek, SeekFrom}, os::unix::fs::OpenOptionsExt, path::Path};
 
 const CHUNK: usize = 640 * 1024;
 #[derive(Serialize)]
@@ -32,16 +32,24 @@ pub(super) fn receive<B: Backend>(node: &Node<B>, rid: u64, run: &str, attempt: 
         return fail("artifact_manifest_invalid");
     };
     let path = root.join(file);
-    if !safe_regular_chain(&node.state_dir, &path) { return fail("artifact_unavailable"); }
-    let mut input = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path) { Ok(f) => f, Err(_) => return fail("artifact_unavailable") };
-    let before = match input.metadata() { Ok(m) if m.is_file() && m.nlink() == 1 && m.uid() == unsafe { libc::geteuid() } && m.len() > 0 && m.len() == stamp.bytes && m.mode() & 0o077 == 0 => m, _ => return fail("artifact_rejected") };
-    let linked = match fs::symlink_metadata(&path) { Ok(m) if m.is_file() && !m.file_type().is_symlink() && m.dev() == before.dev() && m.ino() == before.ino() => true, _ => false };
-    if !linked || !safe_directory_chain(&node.state_dir, &root) { return fail("artifact_changed"); }
+    let mut input = match OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(&path) {
+        Ok(f) => f, Err(_) => return fail("artifact_unavailable"),
+    };
+    let before = match input.metadata() {
+        Ok(m) if private_regular(&m) && m.len() > 0 && m.len() == stamp.bytes => m,
+        _ => return fail("artifact_rejected"),
+    };
     if offset > before.len() { return fail("invalid_offset"); }
     let take = (before.len() - offset).min(CHUNK as u64) as usize;
     if input.seek(SeekFrom::Start(offset)).is_err() { return fail("artifact_unavailable"); }
     let mut data = vec![0; take];
-    if input.read_exact(&mut data).is_err() || input.metadata().map(|m| m.len()).ok() != Some(before.len()) { return fail("artifact_changed"); }
+    if input.read_exact(&mut data).is_err()
+        || !input.metadata().is_ok_and(|m| same_file_state(&before, &m))
+        || !fs::symlink_metadata(&path).is_ok_and(|m| same_file_state(&before, &m))
+        || !safe_directory_chain(&node.state_dir, &root) {
+        return fail("artifact_changed");
+    }
     let chunk_sha = aether_run::sha256(&data);
     let reply = ChunkReply { run, attempt, epoch, spec_sha, file, offset, total_bytes: before.len(), sha256: whole_sha.clone(),
         chunk_bytes: data.len(), chunk_sha256: chunk_sha, data_b64: b64(&data) };
@@ -50,12 +58,6 @@ pub(super) fn receive<B: Backend>(node: &Node<B>, rid: u64, run: &str, attempt: 
     json!({"rid":rid,"ok":true,"result":result})
 }
 
-fn safe_regular_chain(root: &Path, target: &Path) -> bool {
-    let Ok(root_meta) = fs::symlink_metadata(root) else { return false };
-    if !root_meta.is_dir() || root_meta.file_type().is_symlink() { return false; }
-    let Ok(meta) = fs::symlink_metadata(target) else { return false };
-    meta.is_file() && !meta.file_type().is_symlink() && meta.nlink() == 1
-}
 fn b64(bytes: &[u8]) -> String { const A: &[u8;64]=b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; let mut s=String::with_capacity(bytes.len().div_ceil(3)*4); for c in bytes.chunks(3) { let a=c[0]; let b=*c.get(1).unwrap_or(&0); let d=*c.get(2).unwrap_or(&0); s.push(A[(a>>2) as usize] as char); s.push(A[(((a&3)<<4)|(b>>4)) as usize] as char); s.push(if c.len()>1 {A[(((b&15)<<2)|(d>>6)) as usize] as char} else {'='}); s.push(if c.len()>2 {A[(d&63) as usize] as char} else {'='}); } s }
 
 #[cfg(test)]

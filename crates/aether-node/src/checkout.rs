@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
@@ -279,40 +279,109 @@ fn release_relative(name: &str) -> PathBuf {
 }
 
 pub fn collect_release_outputs(checkout: &Path, evidence: &Path) -> Result<(), String> {
+    use crate::private_state::{private_regular, same_file_state};
+    let checkout_meta = fs::symlink_metadata(checkout).map_err(|_| "checkout unavailable")?;
+    if !checkout_meta.is_dir() || checkout_meta.uid() != unsafe { libc::geteuid() } {
+        return Err("checkout directory is unsafe".into());
+    }
     let root = fs::canonicalize(checkout).map_err(|_| "checkout unavailable")?;
     let evidence_meta = fs::symlink_metadata(evidence).map_err(|_| "evidence directory unavailable")?;
     if !evidence_meta.is_dir() || evidence_meta.file_type().is_symlink() || evidence_meta.uid() != unsafe { libc::geteuid() }
         || evidence_meta.mode() & 0o077 != 0 { return Err("evidence directory is unsafe".into()); }
     let mut stamps = BTreeMap::new();
     for name in RELEASE_OUTPUTS {
-        let source = checkout.join(release_relative(name));
-        reject_symlink_components(&root, &source)?;
-        let meta = fs::symlink_metadata(&source).map_err(|_| "required release output missing")?;
-        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 {
-            return Err("required release output is not a bounded regular file".into());
-        }
-        let canonical = fs::canonicalize(&source).map_err(|_| "release output unavailable")?;
-        if !canonical.starts_with(&root) { return Err("release output escapes checkout".into()); }
-        if meta.len() > MAX_OUTPUT {
-            stamps.insert(name,OutputStamp { bytes:meta.len(), sha256:None });
+        let source = root.join(release_relative(name));
+        let (input, before) = open_release_source(&root, &source)?;
+        if before.len() > MAX_OUTPUT {
+            verify_release_source(&root, &source, &input, &before)?;
+            verify_evidence_directory(evidence, &evidence_meta)?;
+            stamps.insert(name, OutputStamp { bytes: before.len(), sha256: None });
             continue;
         }
+        verify_evidence_directory(evidence, &evidence_meta)?;
         let destination = evidence.join(name);
-        let input = File::open(&source).map_err(|_| "release output unavailable")?;
-        let mut output = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&destination).map_err(|_| "release evidence destination already exists")?;
-        let copied_bytes = io::copy(&mut input.take(MAX_OUTPUT + 1), &mut output).map_err(|_| "release output copy failed")?;
-        if copied_bytes != meta.len() || copied_bytes > MAX_OUTPUT { return Err("release output exceeded copy limit".into()); }
+        // Reuse one bounded buffer for the independent readback. The source
+        // may be hard-linked to Cargo's deps/, but never to the private copy.
+        let length = usize::try_from(before.len()).map_err(|_| "release output exceeds copy limit")?;
+        let mut bytes = vec![0; length];
+        (&input).read_exact(&mut bytes).map_err(|_| "release output copy failed")?;
+        verify_release_source(&root, &source, &input, &before)?;
+        let digest = aether_run::sha256(&bytes);
+        let mut output = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600)
+            .open(&destination).map_err(|_| "release evidence destination already exists")?;
+        output.write_all(&bytes).map_err(|_| "release output copy failed")?;
         output.sync_all().map_err(|_| "release evidence sync failed")?;
-        let original = fs::read(&source).map_err(|_| "release output unavailable")?;
-        let copied = fs::read(&destination).map_err(|_| "release evidence unavailable")?;
-        let digest = aether_run::sha256(&original);
-        if digest != aether_run::sha256(&copied) { return Err("release output changed during copy".into()); }
-        stamps.insert(name,OutputStamp { bytes:copied_bytes, sha256:Some(digest) });
+        let output_before = output.metadata().map_err(|_| "release evidence unavailable")?;
+        if !private_regular(&output_before) || output_before.len() != before.len() {
+            return Err("release evidence file is unsafe".into());
+        }
+        output.seek(SeekFrom::Start(0)).map_err(|_| "release evidence unavailable")?;
+        output.read_exact(&mut bytes).map_err(|_| "release evidence unavailable")?;
+        let output_after = output.metadata().map_err(|_| "release evidence unavailable")?;
+        let output_path = fs::symlink_metadata(&destination).map_err(|_| "release evidence unavailable")?;
+        if aether_run::sha256(&bytes) != digest
+            || !same_file_state(&output_before, &output_after)
+            || !same_file_state(&output_before, &output_path)
+            || verify_evidence_directory(evidence, &evidence_meta).is_err() {
+            return Err("release output changed during copy".into());
+        }
+        verify_release_source(&root, &source, &input, &before)?;
+        stamps.insert(name, OutputStamp { bytes: before.len(), sha256: Some(digest) });
     }
     // Pin the bytes once, before the terminal receipt. A later chunk must
     // not establish a new digest for files modified after the sandbox exited.
+    verify_evidence_directory(evidence, &evidence_meta)?;
+    let current = fs::symlink_metadata(checkout).map_err(|_| "checkout unavailable")?;
+    if !current.is_dir() || current.dev() != checkout_meta.dev() || current.ino() != checkout_meta.ino() {
+        return Err("checkout directory changed".into());
+    }
     super::write_json_atomic(evidence,"outputs.json",&stamps)?;
+    verify_evidence_directory(evidence, &evidence_meta)?;
     File::open(evidence).and_then(|file| file.sync_all()).map_err(|_| "evidence directory sync failed".into())
+}
+
+fn open_release_source(root: &Path, source: &Path) -> Result<(File, fs::Metadata), String> {
+    reject_symlink_components(root, source)?;
+    let file = OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(source).map_err(|_| "release output unavailable")?;
+    let metadata = file.metadata().map_err(|_| "release output unavailable")?;
+    let path_metadata = fs::symlink_metadata(source).map_err(|_| "release output unavailable")?;
+    let canonical = fs::canonicalize(source).map_err(|_| "release output unavailable")?;
+    if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.len() == 0 || !canonical.starts_with(root)
+        || !same_release_file(&metadata, &path_metadata) {
+        return Err("required release output is not a bounded regular file".into());
+    }
+    Ok((file, metadata))
+}
+
+fn verify_release_source(root: &Path, source: &Path, file: &File, before: &fs::Metadata) -> Result<(), String> {
+    reject_symlink_components(root, source)?;
+    let after = file.metadata().map_err(|_| "release output unavailable")?;
+    let path_metadata = fs::symlink_metadata(source).map_err(|_| "release output unavailable")?;
+    let canonical = fs::canonicalize(source).map_err(|_| "release output unavailable")?;
+    if !canonical.starts_with(root) || !same_release_file(before, &after) || !same_release_file(before, &path_metadata) {
+        return Err("release output changed during collection".into());
+    }
+    Ok(())
+}
+
+fn same_release_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    left.is_file() && right.is_file() && !right.file_type().is_symlink()
+        && left.dev() == right.dev() && left.ino() == right.ino() && left.uid() == right.uid()
+        && left.mode() == right.mode() && left.len() == right.len() && left.nlink() == right.nlink()
+        && left.mtime() == right.mtime() && left.mtime_nsec() == right.mtime_nsec()
+        && left.ctime() == right.ctime() && left.ctime_nsec() == right.ctime_nsec()
+}
+
+fn verify_evidence_directory(path: &Path, original: &fs::Metadata) -> Result<(), String> {
+    let current = fs::symlink_metadata(path).map_err(|_| "evidence directory unavailable")?;
+    if !current.is_dir() || current.file_type().is_symlink() || current.uid() != unsafe { libc::geteuid() }
+        || current.mode() & 0o077 != 0 || current.dev() != original.dev() || current.ino() != original.ino() {
+        return Err("evidence directory is unsafe".into());
+    }
+    Ok(())
 }
 
 fn reject_symlink_components(root: &Path, path: &Path) -> Result<(), String> {

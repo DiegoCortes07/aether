@@ -99,6 +99,62 @@ fn release_output_copy_is_fixed_allowlist_only_and_independent() {
 }
 
 #[test]
+fn release_collection_accepts_cargo_hardlinks_and_keeps_oversize_outputs_unmaterialized() {
+    let root = root();
+    let checkout = root.join("checkout");
+    let evidence = root.join("evidence");
+    fs::create_dir(&checkout).unwrap();
+    fs::create_dir(&evidence).unwrap();
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&evidence, fs::Permissions::from_mode(0o700)).unwrap(); }
+    let release = checkout.join("src-tauri/target/release");
+    let deps = release.join("deps");
+    fs::create_dir_all(&deps).unwrap();
+    fs::create_dir_all(checkout.join("crates/aether-worktrees/target/release")).unwrap();
+    let hardlinked = release.join("aether-tui");
+    fs::write(&hardlinked, b"linked cargo artifact").unwrap();
+    fs::hard_link(&hardlinked, deps.join("aether_tui-hash")).unwrap();
+    for name in RELEASE_OUTPUTS.iter().skip(1).take(3) { fs::write(release.join(name), b"small output").unwrap(); }
+    let oversized = checkout.join("crates/aether-worktrees/target/release/aether-worktrees");
+    fs::File::create(&oversized).unwrap().set_len(128 * 1024 * 1024 + 1).unwrap();
+
+    let linked_root = root.join("linked-checkout");
+    symlink(&checkout, &linked_root).unwrap();
+    assert!(collect_release_outputs(&linked_root, &evidence).is_err());
+    assert_eq!(fs::read_dir(&evidence).unwrap().count(), 0);
+    collect_release_outputs(&checkout, &evidence).unwrap();
+    assert_eq!(fs::read(evidence.join("aether-tui")).unwrap(), b"linked cargo artifact");
+    assert!(!evidence.join("aether-worktrees").exists());
+    let stamps: serde_json::Value = serde_json::from_slice(&fs::read(evidence.join("outputs.json")).unwrap()).unwrap();
+    assert_eq!(stamps["aether-worktrees"]["bytes"], 128 * 1024 * 1024 + 1);
+    assert!(stamps["aether-worktrees"]["sha256"].is_null());
+    assert_eq!(stamps["aether-tui"]["sha256"], aether_run::sha256(b"linked cargo artifact"));
+    fs::write(deps.join("aether_tui-hash"), b"modified later").unwrap();
+    assert_eq!(fs::read(evidence.join("aether-tui")).unwrap(), b"linked cargo artifact");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn release_collection_rejects_special_file_outputs_without_reading_them() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let root = root();
+    let checkout = root.join("checkout");
+    let evidence = root.join("evidence");
+    fs::create_dir(&checkout).unwrap();
+    fs::create_dir(&evidence).unwrap();
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&evidence, fs::Permissions::from_mode(0o700)).unwrap(); }
+    let release = checkout.join("src-tauri/target/release");
+    fs::create_dir_all(&release).unwrap();
+    fs::create_dir_all(checkout.join("crates/aether-worktrees/target/release")).unwrap();
+    fs::write(release.join("aether-tui"), b"fixture").unwrap();
+    let fifo = release.join("aether-observer");
+    let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    assert!(collect_release_outputs(&checkout, &evidence).is_err());
+    assert!(!evidence.join("aether-observer").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn missing_or_symlink_release_output_fails_closed() {
     let root = root();
     let checkout = root.join("checkout");
