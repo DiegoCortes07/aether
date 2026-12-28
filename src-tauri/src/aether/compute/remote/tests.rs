@@ -5,6 +5,12 @@ use std::{cell::Cell, fs, path::PathBuf};
 pub(crate) struct Temp(pub PathBuf);
 impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
+fn codex() -> machines::Agents {
+    [("codex".to_owned(), machines::AgentProfile {
+        session_alias:"work".into(),codex_version:"codex-cli 1.2".into(),model:"pinned".into(),
+    })].into()
+}
+
 pub(crate) fn fixture(role: Role) -> (Temp, Store, String) {
     fixture_for(role, "aether-remote-test")
 }
@@ -27,12 +33,11 @@ pub(crate) fn fixture_with_trust(role: Role, location: &str, trust: MachineTrust
     let key = temp.0.join("identity reference");
     machines::begin_pairing(&store.conn, "lab", "lab.invalid", "builder",22,trust,
         &pin, key.to_str(),1).unwrap();
-    let info = machines::AgentProfile { session_alias:"work".into(),codex_version:"codex-cli 1.2".into(),model:"pinned".into() };
     machines::record_verified_probe(&store.conn,"lab",&Probe {
         state_id: "a".repeat(64), boot_id: "b".repeat(64),
         host_key:pin, role:Some(role), projects:vec![project.clone()], linux:true, x64:true, systemd_persistent:true,
         memory_mib:15900, tools:["node","cargo","aether-node","rustc","git","npm","codex"].into_iter().map(String::from).collect(),
-    },(role == Role::Agent).then_some(&info),None,2).unwrap();
+    },&if role == Role::Agent { codex() } else { machines::Agents::new() },None,2).unwrap();
     machines::set_grant(&store.conn,"lab",&project,role,true,0,3).unwrap();
     (temp,store,project)
 }
@@ -78,7 +83,7 @@ fn add_build_alias(db: &Store, projects: &[String], alias: &str, user: &str, fil
                 .map(String::from)
                 .collect(),
         },
-        None,
+        &machines::Agents::new(),
         None,
         now + 1,
     )
@@ -159,11 +164,6 @@ fn immutable_attempt_target_keeps_alias_slot_occupied_after_pin_and_role_rotatio
         11,
     )
     .unwrap();
-    let profile = machines::AgentProfile {
-        session_alias: "work".into(),
-        codex_version: "codex-cli 1.2".into(),
-        model: "pinned".into(),
-    };
     machines::record_verified_probe(
         &db.conn,
         "lab",
@@ -179,7 +179,7 @@ fn immutable_attempt_target_keeps_alias_slot_occupied_after_pin_and_role_rotatio
             memory_mib: 15_900,
             tools: ["git", "codex"].into_iter().map(String::from).collect(),
         },
-        Some(&profile),
+        &codex(),
         Some(pairing.revision),
         12,
     )

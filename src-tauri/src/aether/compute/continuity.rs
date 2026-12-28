@@ -8,7 +8,7 @@ use super::{
     store::{Observation, Outcome, Phase, Record, Store},
 };
 use crate::assistant::policy::{content_danger, Danger};
-use aether_run::{agent::{AgentSpec, PROFILE_CODEX, VERSION}, sha256};
+use aether_run::{agent::{profiles, AgentSpec, PROFILE_ANTIGRAVITY, PROFILE_GENTLE_SHELL, VERSION}, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt::Write;
@@ -21,7 +21,7 @@ pub(super) mod suspension;
 mod tests;
 
 pub(super) const HELP: &str = concat!(
-    "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n",
+    "/llevar [@\"ruta del proyecto\"] <equipo> <codex|claude|antigravity|gentle-shell> [SHA completo] -- <resumen sin secretos>\n",
     "/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n",
     "/llevar comprobar <id> <huella> <usuario> <alias-sesión> sin-pago (consulta por SSH sin enviar el resumen)\n",
     "/llevar suspender <id> <huella de pausa> (solo al agotar cuota)\n",
@@ -30,8 +30,16 @@ pub(super) const HELP: &str = concat!(
     "/llevar continuar <id-suspendido> <SHA local completo> -- <nuevo resumen> (propuesta, no importa cambios)\n",
     "Sesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.",
 );
-const INVALID: &str = "esa solicitud no corresponde a una sesión de Codex con estos permisos";
-const RECIPE: &str = "codex-agent";
+const INVALID: &str = "esa solicitud no corresponde a una sesión de agente con estos permisos";
+
+/// The id of an agent, also by the name people use for it.
+pub(super) fn agent_id(word: &str) -> Option<&'static str> {
+    match word {
+        "antigravity" => Some(PROFILE_ANTIGRAVITY),
+        "gentle" | "gentleshell" => Some(PROFILE_GENTLE_SHELL),
+        id => profiles().find(|profile| *profile == id),
+    }
+}
 
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,7 +58,7 @@ fn workspace(repo: &Checkout<'_>) -> String {
 fn route(r: &Record) -> Result<(Route,String),String> {
     let saved: Route = serde_json::from_value(r.plan.route.clone()).map_err(|_| INVALID)?;
     let spec = AgentSpec {
-        version: VERSION, run: r.plan.run.clone(), profile: PROFILE_CODEX.into(), summary:saved.summary.clone(),
+        version: VERSION, run: r.plan.run.clone(), profile: r.agent().ok_or(INVALID)?.into(), summary:saved.summary.clone(),
     };
     spec.validate().map_err(|_| INVALID)?;
     let wire = remote::encode(&spec)?;
@@ -75,7 +83,7 @@ pub(super) fn result_target(r: &Record) -> Result<Target, String> {
     if r.phase != Phase::Ended || r.stop_requested || r.outcome != Some(Outcome::Passed)
         || r.handle.as_deref() != Some(r.id())
         || r.receipt.as_ref() != Some(&expected) {
-        return Err("solo se recoge un encargo de Codex terminado correctamente y confirmado".into());
+        return Err("solo se recoge un encargo terminado correctamente y confirmado".into());
     }
     Ok(target)
 }
@@ -94,20 +102,23 @@ fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, args:&str, now:u64) 
         return Err("escribe una tarea acotada, sin secretos ni instrucciones de alto riesgo".into());
     }
     db.writable()?;
-    let (machine, commit, previous) = match words.as_slice() {
-        [machine, "codex"] => ((*machine).to_owned(), repo.select(None)?, None),
-        [machine, "codex", sha] => ((*machine).to_owned(), repo.select(Some(*sha))?, None),
+    let (machine, profile, commit, previous) = match words.as_slice() {
         ["continuar", id, sha] => {
             let commit = repo.select(Some(*sha))?;
             let prior = continuation::review(db, repo, project, id, &commit)?;
-            (prior.0.machine.clone(), commit, Some(prior))
+            let profile = db.lookup(project, id)?.agent().ok_or(INVALID)?;
+            (prior.0.machine.clone(), profile, commit, Some(prior))
+        }
+        [machine, agent, commit @ ..] if commit.len() < 2 => {
+            let profile = agent_id(agent).ok_or(HELP)?;
+            ((*machine).to_owned(), profile, repo.select(commit.first().copied())?, None)
         }
         _ => return Err(HELP.into()),
     };
     machines::initialize(&db.conn)?;
     let expires = now.saturating_add(remote::EXPIRY);
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let spec = AgentSpec::new(&id, project, &commit, &machine, PROFILE_CODEX, summary,
+    let spec = AgentSpec::new(&id, project, &commit, &machine, profile, summary,
         expires.saturating_add(4 * 60 * 60 * 1000))
         .map_err(|_| "usa un resumen de hasta 4096 bytes sin secretos ni caracteres de control")?;
     let target = Target::bind(&db.conn,&spec.run,Role::Agent,&remote::encode(&spec)?)?;
@@ -170,7 +181,17 @@ fn update(db:&mut Store, r:&Record, reply:&Value, digest:&str, start:bool, now:u
     }
 }
 
-fn state(r:&Record, now:u64) -> &'static str {
+fn state(r:&Record, now:u64) -> String {
+    match (r.phase, r.outcome) {
+        (Phase::Ended, Some(Outcome::Passed)) if !super::loss::closed_by_user(r) =>
+            format!("{} terminó · no demuestra pruebas ni integración", r.agent_name()),
+        (Phase::Ended, Some(Outcome::Failed)) =>
+            format!("{} falló · revisa el equipo; no se reintentará", r.agent_name()),
+        _ => fixed_state(r, now).into(),
+    }
+}
+
+fn fixed_state(r:&Record, now:u64) -> &'static str {
     let reason = r.receipt.as_ref().and_then(|v| v["reason"].as_str());
     match r.phase {
         Phase::Proposed if now >= r.plan.expires_ms => "propuesta vencida; no se envió",
@@ -182,14 +203,12 @@ fn state(r:&Record, now:u64) -> &'static str {
         Phase::Active => "aceptado por el equipo · sin resultado final",
         Phase::Ended if super::loss::closed_by_user(r) => "seguimiento cerrado localmente, sin resultado",
         Phase::Ended => match r.outcome {
-            Some(Outcome::Passed) => "Codex terminó · no demuestra pruebas ni integración",
             Some(Outcome::Incomplete) if reason == Some("quota_checkpoint") && r.stop_requested =>
                 "el nodo registró la suspensión antes de la cancelación · recogida deshabilitada",
             Some(Outcome::Incomplete) if reason == Some("quota_checkpoint") =>
                 "suspendido por cuota · trabajo parcial, sin validar · no se reanudará",
             Some(Outcome::Cancelled) if reason == Some("quota_stopped_by_user") => "espera por cuota cerrada por ti",
             Some(Outcome::Cancelled) => "cancelado",
-            Some(Outcome::Failed) => "Codex falló · revisa el equipo; no se reintentará",
             Some(Outcome::Refused) if reason == Some("other_registry") => super::controller::OTHER,
             Some(Outcome::Refused) if reason == Some("state_changed") => super::controller::STATE,
             Some(Outcome::Refused) if reason == Some("clock_doubtful") => super::controller::CLOCK,
@@ -209,8 +228,8 @@ fn show(db:&Store,r:&Record,now:u64) -> Result<String,String> {
     let info = target.profile.as_ref().ok_or(INVALID)?;
     let id = r.id();
     let key = r.challenge();
-    let mut out = format!("Codex · {id} · {}\n{}\n{}\nProyecto: {} · commit: {}",
-        state(r,now), target.describe(),info.describe(),r.plan.run.project,r.plan.run.source_sha);
+    let mut out = format!("{} · {id} · {}\n{}\n{}\nProyecto: {} · commit: {}",
+        r.agent_name(), state(r,now), target.describe(),info.describe(r.agent().ok_or(INVALID)?),r.plan.run.project,r.plan.run.source_sha);
     if let Some(origin) = &saved.continuation {
         let _ = write!(out, "\nContinuación de {} · árbol revisado: {}\nSolo el resumen nuevo. No se transfiere el código ni la conversación anterior.", origin.predecessor, origin.tree);
     }

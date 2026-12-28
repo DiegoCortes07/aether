@@ -1,6 +1,6 @@
 # Contrato de devolución de cambios
 
-Un resultado de Codex es un **cambio de árbol**, no una orden para fusionar ni una ruta elegida por el agente. La oferta v1 de `aether_run::bundle::Bundle` relaciona `run`, `attempt`, `epoch`, `spec_sha`, `project` y `base` con el encargo exacto. El origen aprobado puede ser un commit privado. No implica que el agente haya pasado pruebas.
+El resultado de un agente es un **cambio de árbol**, no una orden para fusionar ni una ruta elegida por el agente. La oferta v1 de `aether_run::bundle::Bundle` relaciona `run`, `attempt`, `epoch`, `spec_sha`, `project` y `base` con el encargo exacto. El origen aprobado puede ser un commit privado. No implica que el agente haya pasado pruebas.
 
 - Con cambios: `commit` es un commit de un solo padre (`base`). Se cuenta cada ruta cambiada, sin agrupar renombres. `sha256` y `bytes` identifican el paquete; la lista de nombres se calcula al inspeccionarlo, no se acepta una lista remota como autoridad.
 - Sin cambios: se exige `commit == base`, cero archivos, cero bytes y el SHA-256 de la secuencia vacía. Un archivo cortado no cumple el contrato.

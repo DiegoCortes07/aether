@@ -1,4 +1,4 @@
-//! Two explicit steps: read a sealed Codex offer, then receive exactly that
+//! Two explicit steps: read a sealed offer of an agent, then receive exactly that
 //! pack. No checkout, merge, published ref, command from the reply or auto-retry.
 use super::{
     continuity::{self, Query},
@@ -48,7 +48,7 @@ impl Kind {
     fn label(self, text: String) -> String {
         match self {
             Self::Completed => text,
-            Self::Checkpoint => format!("Suspensión por cuota · trabajo parcial sin validar. No reanuda Codex.\n{text}"),
+            Self::Checkpoint => format!("Suspensión por cuota · trabajo parcial sin validar. No reanuda al agente.\n{text}"),
         }
     }
 
@@ -120,8 +120,8 @@ pub(super) fn checkpoint_for_commit(
     Ok((sha256(&encode(&b)?), tree))
 }
 
-fn preview(b: &Bundle, machine: &str, kind: Kind) -> Result<String, String> {
-    let header = format!("Resultado de Codex · {} · {machine}\nProyecto: {}\nBase aprobada: {}",
+fn preview(b: &Bundle, agent: &str, machine: &str, kind: Kind) -> Result<String, String> {
+    let header = format!("Resultado de {agent} · {} · {machine}\nProyecto: {}\nBase aprobada: {}",
         b.run, b.project, b.base);
     if b.files == 0 {
         return Ok(format!("{header}\nEl equipo informa: sin cambios. Esto no demuestra que se cumpliera el encargo."));
@@ -157,7 +157,7 @@ pub(super) fn command(
     let b = offer(&dir.join("offer.json"), r, &target.wire_sha, matches!(action, Action::Preview | Action::Partial), ||
         continuity::query(db, r, Query::Offer(kind), now, request))?;
     let key = match action {
-        Action::Preview | Action::Partial => return Ok(kind.label(preview(&b, &target.machine, kind)?)),
+        Action::Preview | Action::Partial => return Ok(kind.label(preview(&b, r.agent_name(), &target.machine, kind)?)),
         Action::Collect(key) | Action::Patch(key) => key,
     };
     if b.files == 0 || key != kind.key(&b)? { return Err(NEED_OFFER.into()); }

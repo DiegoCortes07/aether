@@ -1,6 +1,6 @@
 # Actividad durable del agente
 
-El nodo conserva un registro local de transiciones tipadas del intento de Codex. No contiene texto de conversación, salida del proceso, rutas de sesión ni credenciales. `agent_status` conserva su contrato existente; la consulta de actividad es una operación v1 separada y no se anuncia en `hello.caps` para mantener la compatibilidad del cliente.
+El nodo conserva un registro local de transiciones tipadas del intento de un agente. No contiene texto de conversación, salida del proceso, rutas de sesión ni credenciales. `agent_status` conserva su contrato existente; la consulta de actividad es una operación v1 separada y no se anuncia en `hello.caps` para mantener la compatibilidad del cliente.
 
 ## Solicitud
 

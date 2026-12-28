@@ -12,7 +12,7 @@ Los avisos se conservan en `runs.db`. Cada fila incluye el proyecto y la orden p
 
 ## Qué significa cada aviso
 
-La bandeja usa frases fijas basadas en estados tipados del registro. Una espera por cuota del agente Codex aparece como espera, no como finalización; una espera repetida no duplica el aviso. Un trabajo incierto se describe como pendiente de revisar. Los registros incompletos se indican explícitamente como no validados, nunca como éxito.
+La bandeja usa frases fijas basadas en estados tipados del registro. Una espera por cuota de un agente aparece como espera, no como finalización; una espera repetida no duplica el aviso. Un trabajo incierto se describe como pendiente de revisar. Los registros incompletos se indican explícitamente como no validados, nunca como éxito.
 
 No se muestran texto de tareas, registros, recibos, rutas, credenciales ni contenido recibido de otra máquina. Los avisos son una copia local breve; no ejecutan órdenes, no reintentan trabajos y no envían alertas externas.
 

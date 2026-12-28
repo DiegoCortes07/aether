@@ -32,7 +32,7 @@ pub(super) fn inspect(db: &Store, repo: &Checkout<'_>, bundle: &Bundle, pack: &P
     let record = db.lookup(&bundle.project, &bundle.run)?;
     let target = super::results::retained_target(db, &record, pack).map_err(|_| format!("{INVALID}: identidad de la copia retenida"))?;
     bundle.check(&record.plan.run, &target.wire_sha).map_err(|_| INVALID)?;
-    if record.plan.run.recipe.name != "codex-agent" { return Err(INVALID.into()); }
+    if record.agent().is_none() { return Err(INVALID.into()); }
     let selected_root = ensure_project(db, repo, &bundle.project, &bundle.base)?;
 
     let pack_bytes = read_pack(db, pack, bundle).map_err(|_| format!("{INVALID}: lectura y sello del paquete"))?;

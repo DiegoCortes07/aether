@@ -68,7 +68,7 @@ queried; a Google VM remains in the user's Google account.
 - `/equipos baja <alias>`: show a local inventory and the exact pinned command
   `/equipos baja <alias> confirmar <revisión> <huella>`. It includes the last
   verified role, declared projects and local grants, unresolved jobs, confirmed
-  Codex results, and whether a local key reference exists (never the path).
+  agent results, and whether a local key reference exists (never the path).
   Confirmation rejects offered, active or uncertain work for the target and
   rechecks the revision and fingerprint. It retires the local registry only;
   VM/account/billing state, credentials, work directories, mirrors and retained
@@ -89,11 +89,11 @@ reported as unknown and is never automatically retried.
 
 `/equipos proyecto` devuelve el identificador local de 64 caracteres que el administrador debe permitir en el nodo. Selecciona la sesión del proyecto o antepón `@"ruta absoluta"` después de `/equipos`. No se envía la ruta. La orden de confirmación de un permiso incluye las revisiones del equipo y del permiso. Si la ficha cambió o se revocó el acceso, pide otra vista previa. Una consulta al nodo no equivale a conceder permiso.
 
-## Cuenta dedicada para Codex
+## Cuenta dedicada para agentes
 
-La cuenta Linux de compilación no debe tener sesiones, credenciales de modelos ni red. Para un agente hace falta **otra cuenta del sistema** en un equipo de confianza. La sonda de esta última debe declarar `role: agent`, red del modelo habilitada, gasto de máquinas deshabilitado, Git, Codex y el nodo. Se guardan el nombre público asignado por el operador a la sesión, la versión de Codex y el modelo, nunca las credenciales. El alias es una etiqueta, no demuestra que haya saldo o una sesión válida.
+La cuenta Linux de compilación no debe tener sesiones, credenciales de modelos ni red. Para un agente hace falta **otra cuenta del sistema** en un equipo de confianza. La sonda de esta última debe declarar `role: agent`, red del modelo habilitada, gasto de máquinas deshabilitado, Git, el nodo y al menos un agente: Codex, Claude, Antigravity o Gentle Shell. De cada uno se guardan el nombre público asignado por el operador a la sesión, la versión y el modelo, nunca las credenciales. El alias es una etiqueta, no demuestra que haya saldo o una sesión válida.
 
-Comprueba esos tres datos en `/equipos ver <alias>` antes de conceder `agent` al proyecto. Si cambian durante otra sonda, se retira ese permiso; debes volver a revisar la cuenta y concederlo. Una sonda no concede permisos ni inicia una conversación. El equipo compara los mismos tres datos al recibir el encargo.
+Comprueba esos tres datos en `/equipos ver <alias>` antes de conceder `agent` al proyecto. Si otra sonda describe otra sesión u otro modelo para un agente ya conocido, se retira ese permiso; debes volver a revisar la cuenta y concederlo. Añadir un agente o actualizar su versión no lo retira: cada encargo muestra ambos antes de confirmar. Una sonda no concede permisos ni inicia una conversación. El equipo compara los mismos tres datos al recibir el encargo.
 
 ## Enviar código sin publicar ramas
 

@@ -165,6 +165,6 @@ fn an_unreadable_section_cannot_hide_other_actionable_sections_or_suggest_all_cl
     db.conn.execute_batch("ALTER TABLE runs RENAME TO deliberately_unavailable").unwrap();
     let view = super::overview(&db, Some(&project), 80, false, "Local data");
     assert!(view.contains("Local data") && view.contains("Compilaciones: estado desconocido"));
-    assert!(view.contains("Transferencias: estado desconocido") && view.contains("Codex: estado desconocido"));
+    assert!(view.contains("Transferencias: estado desconocido") && view.contains("Agentes: estado desconocido"));
     assert!(!view.contains("Sin compilaciones pendientes") && !view.contains("deliberately_unavailable"));
 }

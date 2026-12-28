@@ -16,8 +16,8 @@ fn frozen_target(record: &Record) -> Result<Option<Target>, String> {
     }
     let target = match record.plan.run.recipe.name.as_str() {
         "full" | "release" => node::bound_target(record)?,
-        "codex-agent" => continuity::bound_target(record)?,
         "source-pack" => upload::bound_target(record)?,
+        _ if record.agent().is_some() => continuity::bound_target(record)?,
         _ => return Err(INVALID.into()),
     };
     if !machines::alias_ok(&target.machine)

@@ -4,7 +4,7 @@ use super::{
     machines::{self, Machine, MachineTrust, Role},
     store::{Observation, Phase, Record, Store},
 };
-use aether_run::{sha256, Approval, ApprovalBinding, Run};
+use aether_run::{agent::{profile_name, recipe_profile, PROFILE_CODEX}, sha256, Approval, ApprovalBinding, Run};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -94,7 +94,7 @@ impl Target {
         let (min, tools): (u64,&[&str]) = match role {
             // Allow for memory reserved by the kernel on 16 GiB / 4 GiB machines.
             Role::Build => (14 * 1024, &["node","npm","git","cargo","rustc","aether-node"]),
-            Role::Agent => (3500, &["git","codex"]),
+            Role::Agent => (3500, &["git"]),
         };
         if !machine.memory_mib.is_some_and(|m| m >= min) {
             return Err(format!("memoria insuficiente para este perfil: mínimo {min} MiB disponibles para el sistema"));
@@ -105,7 +105,7 @@ impl Target {
             }
         }
         let profile = match role {
-            Role::Agent => Some(machines::agent_profile(db,&machine.id)?.ok_or(NOT_READY)?),
+            Role::Agent => Some(Self::agent(&machine, machines::agents(db,&machine.id)?, run)?),
             Role::Build => None,
         };
         if !machine.state_id.as_deref().is_some_and(machines::valid_state_id) {
@@ -118,6 +118,33 @@ impl Target {
             role, profile, manual_window, machine:machine.id, user:machine.user, host:machine.host, port:machine.port,
             fingerprint:machine.fingerprint, trust:machine.trust, identity,
             machine_revision:machine.revision, grant_revision:rev, wire_sha:sha256(wire.as_bytes()),
+        })
+    }
+
+    fn agent(machine: &Machine, mut agents: machines::Agents, run: &Run) -> Result<machines::AgentProfile, String> {
+        let wanted = match recipe_profile(&run.recipe.name) {
+            Some(profile) => profile.to_owned(),
+            // An upload only needs the account; it names one of its agents, Codex if there is one.
+            None if agents.contains_key(PROFILE_CODEX) => PROFILE_CODEX.into(),
+            None => agents.keys().next().ok_or(NOT_READY)?.clone(),
+        };
+        let ready = machine.tools.contains(&wanted);
+        agents.remove(&wanted).filter(|_| ready).ok_or_else(|| {
+            let name = |id: &str| profile_name(id).unwrap_or("ese agente").to_owned();
+            let others: Vec<_> = agents.keys().map(|id| name(id)).collect();
+            let others = if others.is_empty() { "ninguno".into() } else { others.join(", ") };
+            format!("el equipo no confirmó {}; agentes listos en {}: {others}", name(&wanted), machine.id)
+        })
+    }
+
+    /// An open run is followed while its account and model are the approved ones,
+    /// even if its program changed version or did not answer the last probe.
+    fn same_agent(&self, db: &Connection, run: &Run) -> Result<bool, String> {
+        let Some(mine) = &self.profile else { return Ok(false) };
+        let known = machines::known_agents(db, &self.machine, false)?;
+        Ok(match recipe_profile(&run.recipe.name) {
+            Some(profile) => known.get(profile).is_some_and(|info| info.same_session(mine)),
+            None => known.values().any(|info| info.same_session(mine)),
         })
     }
 
@@ -136,7 +163,7 @@ impl Target {
                 return Err("Cambió el registro local respecto del aprobado. No se contactó al equipo.".into());
             }
         }
-        if self.role == Role::Agent && (self.profile.is_none() || machines::agent_profile(db,&m.id)? != self.profile) {
+        if self.role == Role::Agent && !self.same_agent(db, run)? {
             return Err(CHANGED.into());
         }
         Ok(m)
@@ -191,10 +218,10 @@ impl Target {
         if Self::bind(db,run,self.role,wire)? != *self { return Err(CHANGED.into()); }
         // A quota hold or an ambiguous acknowledgement is still a writer.
         // This is in the same IMMEDIATE transaction as the single offer.
-        if run.recipe.name == "codex-agent" {
+        if recipe_profile(&run.recipe.name).is_some() {
             let busy: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM runs WHERE project_id=?1 AND recipe='codex-agent'
-                    AND state IN ('offered','active','uncertain'))",
+                &format!("SELECT EXISTS(SELECT 1 FROM runs r WHERE r.project_id=?1 AND {}
+                    AND r.state IN ('offered','active','uncertain'))", super::store::AGENT_FILTER),
                 [&run.project], |row| row.get(0))
                 .map_err(|_| "no se pudo comprobar la titularidad del encargo")?;
             if busy {

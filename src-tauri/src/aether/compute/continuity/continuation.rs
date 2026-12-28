@@ -1,4 +1,4 @@
-//! A new Codex proposal can reference one explicitly suspended predecessor.
+//! A new proposal for the same agent can reference one explicitly suspended predecessor.
 //! Neither reviewing a checkpoint nor preparing a proposal starts an agent.
 use super::{remote::Target, suspension, Checkout, Record, Route, Store};
 use rusqlite::{params, Connection, OptionalExtension};

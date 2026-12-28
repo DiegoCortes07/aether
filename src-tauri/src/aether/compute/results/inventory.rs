@@ -1,4 +1,4 @@
-//! Read-only view of one locally retained Codex result.
+//! Read-only view of one locally retained agent result.
 use super::*;
 use std::{fs, io::ErrorKind};
 

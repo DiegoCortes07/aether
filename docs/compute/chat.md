@@ -53,7 +53,7 @@ Con ambos resultados de GitHub completos, `/compilar entrega <id>` muestra un [r
 
 - `/equipos`: equipos, identidad SSH y permisos. `/equipos enviar ayuda`: envío independiente de un commit a un equipo autorizado. No pegues claves privadas en el chat.
 - `/gasto`: límites de máquinas. Se distingue de `/cost` (modelos) y `/budget` (sus topes).
-- [`/llevar` y `/ausencia`](continuity.md): encargo nuevo de Codex y último estado conocido. La orden opcional `/llevar comprobar …` consulta el equipo antes de enviar el resumen. No alquila equipos, no migra una sesión ni sustituye a `/llevar confirmar …`.
+- [`/llevar` y `/ausencia`](continuity.md): encargo nuevo a un agente y último estado conocido. La orden opcional `/llevar comprobar …` consulta el equipo antes de enviar el resumen. No alquila equipos, no migra una sesión ni sustituye a `/llevar confirmar …`.
 
 `/comp` sigue completando `/compact` y `/computer` conserva su función.
 

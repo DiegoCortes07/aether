@@ -170,6 +170,15 @@ fn partial_receipts_survive_a_disconnect_but_cannot_move_to_another_attempt() {
 }
 
 #[test]
+fn the_history_of_agents_covers_every_agent_of_the_contract() {
+    for profile in aether_run::agent::profiles() {
+        let recipe = aether_run::agent::recipe_name(profile).unwrap();
+        assert!(AGENT_FILTER.contains(&format!("'{recipe}'")), "{profile}");
+    }
+    assert_eq!(AGENT_FILTER.matches('\'').count(), 2 * aether_run::agent::profiles().count());
+}
+
+#[test]
 fn other_work_does_not_displace_compilation_history_or_fake_its_route() {
     let dir = Fixture::new();
     let mut db = dir.open();

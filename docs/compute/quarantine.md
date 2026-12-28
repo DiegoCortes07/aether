@@ -19,7 +19,7 @@ El paquete se conserva con el nombre Git derivado de su SHA-1 interno, dentro de
 
 ## Exportar un resultado como parche privado
 
-Usa `/llevar parche <id> <huella del paquete>` para preparar un archivo local revisable a partir de un paquete Codex ya recibido. No integra el cambio: no modifica el checkout, el índice, las ramas ni referencias Git.
+Usa `/llevar parche <id> <huella del paquete>` para preparar un archivo local revisable a partir del paquete de un agente ya recibido. No integra el cambio: no modifica el checkout, el índice, las ramas ni referencias Git.
 
 ## Qué hace
 

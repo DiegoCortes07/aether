@@ -126,6 +126,15 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), String> {
            machine_id TEXT PRIMARY KEY REFERENCES compute_machines,
            session_alias TEXT NOT NULL, model TEXT NOT NULL, codex_version TEXT NOT NULL
          ) STRICT;
+         CREATE TABLE IF NOT EXISTS compute_machine_agents (
+           machine_id TEXT NOT NULL REFERENCES compute_machines ON DELETE RESTRICT,
+           profile TEXT NOT NULL, session_alias TEXT NOT NULL, model TEXT NOT NULL, version TEXT NOT NULL,
+           available INTEGER NOT NULL CHECK(available IN (0,1)),
+           PRIMARY KEY(machine_id,profile)
+         ) STRICT;
+         -- The first registry knew only Codex. Its row stays there for an older Aether.
+         INSERT OR IGNORE INTO compute_machine_agents(machine_id,profile,session_alias,model,version,available)
+           SELECT machine_id,'codex',session_alias,model,codex_version,1 FROM compute_machine_agent_profiles;
          CREATE TABLE IF NOT EXISTS compute_machine_projects (
            machine_id TEXT NOT NULL REFERENCES compute_machines ON DELETE RESTRICT,
            project_key TEXT NOT NULL CHECK(length(project_key)=64),
@@ -359,29 +368,50 @@ pub(super) struct AgentProfile {
 }
 
 impl AgentProfile {
-    pub fn describe(&self) -> String {
-        format!("Codex · sesión {} · modelo {} · versión {} · red del modelo habilitada",
-            self.session_alias,self.model,self.codex_version)
+    pub fn describe(&self, profile: &str) -> String {
+        format!("{} · sesión {} · modelo {} · versión {} · red del modelo habilitada",
+            aether_run::agent::profile_name(profile).unwrap_or(profile),self.session_alias,self.model,self.codex_version)
+    }
+
+    /// The account and model someone authorized. Programs update themselves, so
+    /// only a start compares the exact version.
+    pub fn same_session(&self, other: &Self) -> bool {
+        self.session_alias == other.session_alias && self.model == other.model
     }
 }
 
-pub(super) fn agent_profile(db: &Connection, id: &str) -> Result<Option<AgentProfile>,String> {
-    db.query_row(
-        "SELECT session_alias,codex_version,model FROM compute_machine_agent_profiles WHERE machine_id=?1",
-        [id], |r| Ok(AgentProfile { session_alias:r.get(0)?,codex_version:r.get(1)?,model:r.get(2)? })
-    ).optional().map_err(sql)
+/// The agents of one account, by the id Aether gives each program.
+pub(super) type Agents = std::collections::BTreeMap<String, AgentProfile>;
+
+/// The agents that answered the last probe.
+pub(super) fn agents(db: &Connection, id: &str) -> Result<Agents, String> { known_agents(db, id, true) }
+
+/// Also those that answered an earlier probe, so an open run is not lost while its program updates.
+pub(super) fn known_agents(db: &Connection, id: &str, only_available: bool) -> Result<Agents, String> {
+    let current: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='compute_machine_agents')", [], |r| r.get(0),
+    ).map_err(sql)?;
+    let query = if current {
+        "SELECT profile,session_alias,version,model FROM compute_machine_agents WHERE machine_id=?1 AND available>=?2"
+    } else {
+        "SELECT 'codex',session_alias,codex_version,model FROM compute_machine_agent_profiles WHERE machine_id=?1 AND ?2>=0"
+    };
+    let mut stmt = db.prepare(query).map_err(sql)?;
+    let rows = stmt.query_map(params![id, only_available], |r| Ok((r.get(0)?,
+        AgentProfile { session_alias:r.get(1)?, codex_version:r.get(2)?, model:r.get(3)? }))).map_err(sql)?;
+    rows.collect::<Result<_, _>>().map_err(sql)
 }
 
 /// Record a host-key-authenticated probe. A mismatch is persisted as `blocked` before an error is returned.
 pub(crate) fn record_probe(db: &Connection, id: &str, probe: &Probe, now_ms: u64) -> Result<Machine, String> {
-    record_verified_probe(db,id,probe,None,None,now_ms)
+    record_verified_probe(db,id,probe,&Agents::new(),None,now_ms)
 }
 
 pub(super) fn record_verified_probe(
-    db: &Connection, id: &str, probe: &Probe, profile: Option<&AgentProfile>,
+    db: &Connection, id: &str, probe: &Probe, agents: &Agents,
     expected_revision: Option<u64>, now_ms: u64,
 ) -> Result<Machine, String> {
-    if profile.is_some() && probe.role != Some(Role::Agent) { return Err(fail("unexpected agent profile")); }
+    if !agents.is_empty() && probe.role != Some(Role::Agent) { return Err(fail("unexpected agent profile")); }
     valid_tools(&probe.tools)?;
     valid_projects(&probe.projects)?;
     if !valid_state_id(&probe.state_id) || !valid_state_id(&probe.boot_id) {
@@ -420,14 +450,18 @@ pub(super) fn record_verified_probe(
     }
     // Never silently carry an authorization to another account/model. The
     // confirmation card uses the machine revision captured before SSH.
-    if agent_profile(&tx,id)?.as_ref() != profile {
+    // An added agent or a new version keeps it: every start is confirmed with both.
+    let known = known_agents(&tx, id, false)?;
+    if agents.iter().any(|(profile, info)| known.get(profile).is_some_and(|old| !old.same_session(info))) {
         tx.execute("UPDATE compute_machine_grants SET agent=0,revision=revision+1,changed_ms=?2
             WHERE machine_id=?1 AND agent=1",params![id,now_ms]).map_err(sql)?;
-        tx.execute("DELETE FROM compute_machine_agent_profiles WHERE machine_id=?1", [id]).map_err(sql)?;
-        if let Some(info) = profile {
-            tx.execute("INSERT INTO compute_machine_agent_profiles(machine_id,session_alias,model,codex_version)
-                VALUES(?1,?2,?3,?4)",params![id,info.session_alias,info.model,info.codex_version]).map_err(sql)?;
-        }
+    }
+    tx.execute("UPDATE compute_machine_agents SET available=0 WHERE machine_id=?1", [id]).map_err(sql)?;
+    for (profile, info) in agents {
+        tx.execute("INSERT INTO compute_machine_agents(machine_id,profile,session_alias,model,version,available)
+            VALUES(?1,?2,?3,?4,?5,1) ON CONFLICT(machine_id,profile) DO UPDATE SET session_alias=excluded.session_alias,
+            model=excluded.model,version=excluded.version,available=1",
+            params![id,profile,info.session_alias,info.model,info.codex_version]).map_err(sql)?;
     }
     let tools = serde_json::to_string(&probe.tools).map_err(|e| e.to_string())?;
     tx.execute("UPDATE compute_machines SET observed_fingerprint=?2,linux=?3,x64=?4,systemd_persistent=?5,
@@ -463,6 +497,7 @@ pub(crate) fn confirm_new_pin(db: &Connection, id: &str, expected_revision: u64,
     if current.state != "blocked" { return Err(fail("only a blocked machine can receive a replacement pin")); }
     // A changed host identity invalidates every old authorization for this machine.
     tx.execute("DELETE FROM compute_machine_agent_profiles WHERE machine_id=?1", [id]).map_err(sql)?;
+    tx.execute("DELETE FROM compute_machine_agents WHERE machine_id=?1", [id]).map_err(sql)?;
     tx.execute("UPDATE compute_machine_grants SET build=0,agent=0,revision=revision+1,changed_ms=?2 WHERE machine_id=?1",
         params![id, now_ms]).map_err(sql)?;
     tx.execute("DELETE FROM compute_machine_roles WHERE machine_id=?1", [id]).map_err(sql)?;
