@@ -87,6 +87,12 @@ export function suiteEvidence(commit, report, observed) {
   return { status: passed ? 'passed' : 'failed', failed_tests: passed || report.failedTests.length ? report.failedTests : null };
 }
 
+// Missing runner facts must not make two failed jobs appear comparable.
+export function observedImage(env) {
+  const tag = value => typeof value === 'string' && /^[a-z0-9._+-]{1,80}$/i.test(value) ? value : null;
+  return { image: tag(env.ImageOS), image_version: tag(env.ImageVersion) };
+}
+
 function baseReceipt(input) {
   return {
     schema: 'aether.compute-evidence/v1', control_sha: input.control, commit: input.commit,
@@ -213,7 +219,7 @@ function main(action) {
   const receipt = readReceipt();
   if (action === 'setup') {
     receipt.checked_commit = gitHead(candidate);
-    const versions = {};
+    const versions = observedImage(process.env);
     for (const [name, program, args] of [['node', process.execPath, ['--version']], ['npm', process.platform === 'win32' ? 'npm.cmd' : 'npm', ['--version']], ['rustc', 'rustc', ['--version']], ['cargo', 'cargo', ['--version']]]) {
       const result = spawnSync(program, args, { encoding: 'utf8', maxBuffer: 4096, windowsHide: true, shell: program.endsWith('.cmd') });
       versions[name] = result.status === 0 ? result.stdout.trim() : `unavailable (${result.error?.message ?? result.status})`;

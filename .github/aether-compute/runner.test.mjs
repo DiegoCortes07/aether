@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isExecutableImage, validateDispatch, suiteEvidence, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine } from './runner.mjs';
+import { observedImage, isExecutableImage, validateDispatch, suiteEvidence, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine } from './runner.mjs';
 
 const commit = 'a'.repeat(40);
 
@@ -29,6 +29,12 @@ test('dispatch rejects malformed optional run, attempt, spec digest, and control
   }
   assert.throws(() => validateDispatch({ commit, specSha: 'e'.repeat(63) }), /spec_sha must be 64/);
   assert.throws(() => validateDispatch({ commit, control: 'f'.repeat(8) }), /control must be a full 40/);
+});
+
+test('comparison identity only includes observed public runner image fields', () => {
+  assert.deepEqual(observedImage({ ImageOS: 'ubuntu24', ImageVersion: '20261227.1', RUNNER_NAME: 'private' }),
+    { image: 'ubuntu24', image_version: '20261227.1' });
+  assert.deepEqual(observedImage({ ImageOS: 'bad\nimage' }), { image: null, image_version: null });
 });
 
 test('a foreign, dirty or filtered report never certifies the requested suite', () => {

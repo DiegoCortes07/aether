@@ -58,3 +58,7 @@ Los campos de pruebas y compilación no se combinan: compilar bien no convierte 
 - El flujo manual usa commits que GitHub puede descargar; un commit no publicado falla al descargar.
 - Una plataforma fallida o ausente sigue siendo fallida o desconocida, nunca aprobada por la otra plataforma.
 - Los resultados externos aún deben observarse en Actions antes de afirmar que un candidato pasó.
+
+## Comparación de pruebas
+
+Compute registra `ImageOS`, `ImageVersion` y las versiones observadas de Node, npm, Cargo y Rust. No registra el nombre de la máquina. Al leer el recibo busca una ejecución del ancestro común con la rama de control, en el mismo proyecto, repositorio y plataforma, con igual receta, controlador y versiones observadas. No compara listas incompletas o modificadas al filtrarlas, ni atribuye fallos de recursos al autor del cambio. Si falta la base, propone pedirla por separado: no se repiten pruebas ni se consume cuota automáticamente. Una diferencia es orientativa: no demuestra causalidad ni descarta intermitencia.
