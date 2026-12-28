@@ -1,0 +1,235 @@
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct TestFolder(std::path::PathBuf);
+
+impl TestFolder {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "aether-compute-evidence-{}-{}",
+            std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TestFolder {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+fn expected() -> ExpectedIdentity {
+    ExpectedIdentity {
+        run: "0123456789abcdef0123456789abcdef".into(),
+        attempt: "1".into(),
+        spec_sha: "a".repeat(64),
+        commit: "b".repeat(40),
+        control_sha: "c".repeat(40),
+        platform: Platform::LinuxX64,
+        provider_run_id: "123456789".into(),
+        provider_run_attempt: "1".into(),
+    }
+}
+
+fn make_archive(folder: &TestFolder, receipt: Value, entries: &[(&str, &[u8])]) -> std::path::PathBuf {
+    let path = folder.0.join("artifact.zip");
+    let file = File::create(&path).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file(RECEIPT_NAME, options).unwrap();
+    zip.write_all(receipt.to_string().as_bytes()).unwrap();
+    for (name, bytes) in entries {
+        zip.start_file(*name, options).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
+    path
+}
+
+fn receipt(expected: &ExpectedIdentity, outputs: &[(&str, &[u8])]) -> Value {
+    let output_rows: Vec<Value> = outputs.iter().map(|(name, bytes)| serde_json::json!({
+        "name": name,
+        "bytes": bytes.len(),
+        "sha256": aether_run::sha256(bytes),
+    })).collect();
+    let smoke_rows: Vec<Value> = outputs.iter().map(|(name, bytes)| serde_json::json!({
+        "name": name,
+        "command": "--compute-smoke",
+        "status": "passed",
+        "sha256": aether_run::sha256(bytes),
+    })).collect();
+    serde_json::json!({
+        "schema": "aether.compute-evidence/v1",
+        "run": expected.run,
+        "attempt": expected.attempt,
+        "spec_sha": expected.spec_sha,
+        "commit": expected.commit,
+        "checked_commit": expected.commit,
+        "control_sha": expected.control_sha,
+        "platform": expected.platform.id(),
+        "provider_run_id": expected.provider_run_id,
+        "provider_run_attempt": expected.provider_run_attempt,
+        "dependencies": "passed",
+        "suite": { "status": "passed", "command": "node scripts/verify.mjs full", "failed_tests": [] },
+        "build": { "status": "passed", "command": "node scripts/verify.mjs release" },
+        "smoke_tests": smoke_rows,
+        "outputs": output_rows,
+        "failures": [],
+        "future_field": { "kept": true }
+    })
+}
+
+fn github_digest(path: &Path) -> String {
+    let mut file = File::open(path).unwrap();
+    format!("sha256:{}", digest_reader(&mut file).unwrap())
+}
+
+fn validate(path: &Path, expected: &ExpectedIdentity, destination: Option<&Path>) -> Result<ValidatedEvidence, EvidenceError> {
+    validate_artifact(path, &github_digest(path), expected, destination)
+}
+
+#[test]
+fn validates_exact_identity_hashes_and_new_per_file_smoke() {
+    let folder = TestFolder::new();
+    let expected = expected();
+    let output = b"safe bytes, never executed";
+    let receipt = receipt(&expected, &[("aether-tui", output)]);
+    let path = make_archive(&folder, receipt, &[("aether-tui", output)]);
+    let destination = folder.0.join("accepted");
+
+    let checked = validate(&path, &expected, Some(&destination)).unwrap();
+    assert_eq!(checked.platform, Platform::LinuxX64);
+    assert_eq!(checked.outputs[0].smoke, CheckStatus::Passed);
+    assert_eq!(checked.outputs[0].tested_on, Some(Platform::LinuxX64));
+    assert_eq!(checked.missing_outputs.len(), 4);
+    assert!(!checked.all_outputs_present);
+    assert_eq!(fs::read(destination.join("aether-tui")).unwrap(), output);
+}
+
+#[test]
+fn rejects_outer_digest_mismatch_before_acceptance() {
+    let folder = TestFolder::new();
+    let expected = expected();
+    let path = make_archive(&folder, receipt(&expected, &[]), &[]);
+    assert!(matches!(validate_artifact(&path, "sha256:0000", &expected, None), Err(EvidenceError::DigestMismatch)));
+}
+
+#[test]
+fn rejects_receipt_bound_to_another_commit() {
+    let folder = TestFolder::new();
+    let expected = expected();
+    let mut value = receipt(&expected, &[]);
+    value["checked_commit"] = serde_json::json!("d".repeat(40));
+    let path = make_archive(&folder, value, &[]);
+    assert!(matches!(validate(&path, &expected, None), Err(EvidenceError::IdentityMismatch)));
+}
+
+#[test]
+fn rejects_zip_traversal_and_unexpected_names() {
+    let folder = TestFolder::new();
+    let expected = expected();
+    let output = b"x";
+    let receipt = receipt(&expected, &[("aether-tui", output)]);
+    let path = make_archive(&folder, receipt, &[("../aether-tui", output)]);
+    assert!(matches!(validate(&path, &expected, None), Err(EvidenceError::InvalidZip)));
+}
+
+#[test]
+fn rejects_duplicate_central_directory_names_before_receipt_use() {
+    let folder = TestFolder::new();
+    let path = folder.0.join("duplicate.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file(RECEIPT_NAME, options).unwrap();
+    zip.write_all(receipt(&expected(), &[]).to_string().as_bytes()).unwrap();
+    for name in ["aether-tui", "aether-dup"] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(b"bytes").unwrap();
+    }
+    zip.finish().unwrap();
+    // The safe ZIP writer refuses duplicate filenames. Simulate an external
+    // sender by changing both matching, equal-length local and central names.
+    let mut bytes = fs::read(&path).unwrap();
+    for i in 0..=bytes.len() - 10 {
+        if &bytes[i..i + 10] == b"aether-dup" { bytes[i..i + 10].copy_from_slice(b"aether-tui"); }
+    }
+    fs::write(&path, bytes).unwrap();
+    assert!(matches!(validate(&path, &expected(), None), Err(EvidenceError::InvalidZip)));
+}
+
+#[test]
+fn keeps_partial_failure_partial_and_never_calls_format_only_a_smoke_pass() {
+    let folder = TestFolder::new();
+    let expected = expected();
+    let output = b"header only";
+    let mut value = receipt(&expected, &[("aether-tui", output)]);
+    value["suite"]["status"] = serde_json::json!("failed");
+    value["suite"]["failed_tests"] = serde_json::json!(["tests::one", "tests::two"]);
+    value["build"]["status"] = serde_json::json!("not_run");
+    value["smoke_tests"][0]["command"] = serde_json::json!("inspect-executable-header");
+    let path = make_archive(&folder, value, &[("aether-tui", output)]);
+
+    let checked = validate(&path, &expected, None).unwrap();
+    assert_eq!(checked.suite, CheckStatus::Failed);
+    assert_eq!(checked.build, CheckStatus::NotRun);
+    assert_eq!(checked.outputs[0].smoke, CheckStatus::FormatOnly);
+    assert_eq!(checked.outputs[0].tested_on, None);
+    assert_eq!(checked.failed_tests, Some(vec!["tests::one".into(), "tests::two".into()]));
+    assert_eq!(checked.missing_outputs.len(), 4);
+    assert!(!checked.all_outputs_present);
+}
+
+#[test]
+fn preserves_null_failed_tests_and_accepts_large_provider_ids() {
+    let folder = TestFolder::new();
+    let mut identity = expected();
+    identity.provider_run_id = "4294967296".into();
+    let mut value = receipt(&identity, &[]);
+    value["suite"]["failed_tests"] = Value::Null;
+    value["future_field"] = serde_json::json!({ "unsafe_log": "not retained" });
+    let path = make_archive(&folder, value, &[]);
+    let checked = validate(&path, &identity, None).unwrap();
+    assert_eq!(checked.failed_tests, None);
+    assert!(checked.versions.is_null());
+    assert!(checked.step_times_ms.is_null());
+}
+
+#[test]
+fn strips_control_characters_from_reported_test_names() {
+    let folder = TestFolder::new();
+    let expected = expected();
+    let mut value = receipt(&expected, &[]);
+    value["suite"]["failed_tests"] = serde_json::json!(["tests::bad\nname"]);
+    value["failures"] = serde_json::json!([{"step":"full_suite", "exit_code":1, "log_tail":"ENOSPC: no space left on device"}]);
+    let path = make_archive(&folder, value, &[]);
+    let checked = validate(&path, &expected, None).unwrap();
+    assert_eq!(checked.failed_tests, Some(vec!["tests::badname".into()]));
+    assert!(!checked.failed_tests_complete);
+    assert_eq!(checked.failures[0].kind, FailureKind::Infrastructure);
+}
+
+#[test]
+fn does_not_overwrite_a_destination_that_already_exists() {
+    let folder = TestFolder::new();
+    let expected = expected();
+    let path = make_archive(&folder, receipt(&expected, &[]), &[]);
+    let destination = folder.0.join("already-here");
+    fs::create_dir(&destination).unwrap();
+    assert!(matches!(validate(&path, &expected, Some(&destination)), Err(EvidenceError::Destination)));
+}
+
+#[test]
+fn windows_runtime_proof_is_tied_to_the_exact_exe() {
+    let folder = TestFolder::new();
+    let mut expected = expected();
+    expected.platform = Platform::WindowsX64;
+    let files = [("aether-tui.exe", b"windows".as_slice())];
+    let path = make_archive(&folder, receipt(&expected, &files), &files);
+    let row = validate(&path, &expected, None).unwrap();
+    assert_eq!(row.outputs[0].tested_on, Some(Platform::WindowsX64));
+    assert_eq!(serde_json::to_value(&row.outputs[0]).unwrap()["tested_on"], "windows-x64");
+    expected.platform = Platform::LinuxX64;
+    assert_eq!(validate(&path, &expected, None).unwrap_err(), EvidenceError::IdentityMismatch);
+}
