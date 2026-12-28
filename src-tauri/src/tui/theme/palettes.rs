@@ -188,11 +188,13 @@ const fn accents(values: [u32; 5]) -> Accents {
 const fn daylight(name: &'static str, ink: [u32; 14], light: Light, ramps: Ramps) -> Palette {
     let mut palette = dressed(name, true, ink, ramps, LIGHT_AGENTS);
     let (gold, veils, fills) = (hex(light.gold), accents(light.veils), accents(light.fills));
-    // SELECTED_BG; CALM, which only ever draws; STRONG and GOLD
+    // SELECTED_BG; CALM, which only ever draws; STRONG and GOLD; BRIGHT_STAR, which in the tone of the text would pass
+    // for a letter.
     palette.colours[12] = veils.accent;
     palette.colours[18] = fills.accent;
     palette.colours[22] = gold;
     palette.colours[34] = gold;
+    palette.colours[32] = palette.tones.accent;
     palette.tones.fills = fills;
     palette.tones.agent_fills = hexes(LIGHT_FILLS);
     palette.tones.day = Some(Day { halo: hexes(light.halo), logo: hexes(light.logo), veils });

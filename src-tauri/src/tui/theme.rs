@@ -425,15 +425,24 @@ fn channels(colour: Color) -> Option<[f32; 3]> {
     Some([f32::from(r), f32::from(g), f32::from(b)])
 }
 
-/// What a cell does with a colour. A palette has one tone for the three but by day (`Tones::day`).
+/// What a cell does with a colour. A palette has one tone for all of it but by day (`Tones::day`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Part {
     /// It writes with it: a word, the stroke of a frame, a mark beside a word.
     Ink,
-    /// It draws with it: a bar, a column, a pixel.
+    /// It draws with it: a bar, a column.
     Fill,
+    /// It is a pixel of a picture: a mascot, the small planet, the name (`pictured`).
+    Pixel,
     /// It is what a word stands on.
     Ground,
+}
+
+impl Part {
+    /// Whether by day it takes the livelier tones (`Tones::fills`).
+    fn lively(self) -> bool {
+        matches!(self, Part::Fill | Part::Pixel)
+    }
 }
 
 /// The accent a colour of `SOURCE` is, of the ones in `accents`: the halo, the keys and AETHER's own hue are all «here».
@@ -450,17 +459,22 @@ fn accent_of(accents: &Accents, source: Color) -> Option<Color> {
 
 /// What the entry `at` of `SOURCE` is in `palette` for `part`.
 fn dyed(palette: &Palette, at: usize, part: Part) -> Color {
-    let fill = (part == Part::Fill && palette.tones.day.is_some()).then(|| accent_of(&palette.tones.fills, SOURCE[at])).flatten();
+    let fill = (part.lively() && palette.tones.day.is_some()).then(|| accent_of(&palette.tones.fills, SOURCE[at])).flatten();
     fill.unwrap_or(palette.colours[at])
 }
 
-/// How much of `accent` there is in `colour`, when it is a blend of it over the canvas: measured along the channel where
-/// the two are farthest apart, which says it best.
+/// How much of `accent` there is in `colour`, when it is a blend of it over the canvas.
 fn share_of(accent: Color, colour: Color) -> Option<f32> {
-    let (c, base, accent) = (channels(colour)?, channels(CANVAS)?, channels(accent)?);
-    let widest = (0..3).max_by(|a, b| (accent[*a] - base[*a]).abs().total_cmp(&(accent[*b] - base[*b]).abs()))?;
-    let t = (c[widest] - base[widest]) / (accent[widest] - base[widest]);
-    (0..3).all(|k| (base[k] + (accent[k] - base[k]) * t - c[k]).abs() <= 1.0).then_some(t)
+    share_between(CANVAS, accent, colour)
+}
+
+/// How far `colour` is on the way from `base` to `to`, when it is a blend of the two: measured along the channel where
+/// they are farthest apart, which says it best.
+fn share_between(base: Color, to: Color, colour: Color) -> Option<f32> {
+    let (c, base, to) = (channels(colour)?, channels(base)?, channels(to)?);
+    let widest = (0..3).max_by(|a, b| (to[*a] - base[*a]).abs().total_cmp(&(to[*b] - base[*b]).abs()))?;
+    let t = (c[widest] - base[widest]) / (to[widest] - base[widest]);
+    (0..3).all(|k| (base[k] + (to[k] - base[k]) * t - c[k]).abs() <= 1.0).then_some(t)
 }
 
 /// By day, the ground a thin blend of an accent over the night is: the clean tint `veils` has for that accent, because an
@@ -479,12 +493,22 @@ fn veiled(veils: &Accents, dye: impl Fn(Color) -> Option<Color>, colour: Color) 
     })
 }
 
-/// By day, a part of a mascot drawn out of a scene: its eyes as they are, and its light and its dark part as the ones of
-/// the tone its body takes.
-fn of_a_mascot(palette: &Palette, colour: Color) -> Option<Color> {
+/// By day, a pixel of the pictures that are drawn out of the scenes, in the colours of the night. The small planet and its
+/// orbit take the tones of the big one (`universe::by_day`); the name goes through the three of the theme, its lit edge
+/// too, which at night starts in white and goes half the way (`wordmark_ink`); and a mascot keeps its eyes and has the
+/// light and the dark part of the tone its body takes.
+fn pictured(palette: &Palette, colour: Color) -> Option<Color> {
+    use super::universe::{by_day, BRIGHT_STAR, RING};
+    let tones = &palette.tones;
+    let day = tones.day.as_ref()?;
+    if let Some(own) = by_day(colour, tones) { return Some(own); }
+    let edge = || share_between(BRIGHT_STAR, RING, colour).map(|t| t * 2.0);
+    if let Some(along) = share_between(LAVENDER, RING, colour).or_else(edge).filter(|t| (0.0..=1.0).contains(t)) {
+        return Some(super::scene::ramp(&day.logo, f64::from(along)));
+    }
     let (r, g, b) = super::sprite::EYE;
     if colour == Color::Rgb(r, g, b) { return Some(colour); }
-    BRANDS.iter().zip(palette.tones.agent_fills).find_map(|(brand, fill)| {
+    BRANDS.iter().zip(tones.agent_fills).find_map(|(brand, fill)| {
         let at = super::sprite::shades(*brand, false).iter().position(|shade| *shade == colour)?;
         Some(super::sprite::shades(fill, true)[at])
     })
@@ -496,12 +520,14 @@ fn of_a_mascot(palette: &Palette, colour: Color) -> Option<Color> {
 /// from; those pairs are dark neighbours in every palette too, so the colour it gets is of the same kind (light on
 /// «claro»). By day a thin blend of an accent is a tint of its own unless it writes (`veiled`).
 fn derived(palette: &Palette, colour: Color, part: Part) -> Option<Color> {
+    // A picture may be made of the table's colours too, and says first what they are in it.
+    if part == Part::Pixel {
+        let known = || SOURCE.iter().position(|source| *source == colour).map(|at| dyed(palette, at, part));
+        if let Some(pixel) = pictured(palette, colour).or_else(known) { return Some(pixel); }
+    }
     if let Some(agent) = dressed_brand(palette, colour, part) { return Some(agent); }
     let dye = |source: Color| SOURCE.iter().position(|known| *known == source).map(|at| dyed(palette, at, part));
     let day = palette.tones.day.as_ref();
-    if day.is_some() && part == Part::Fill {
-        if let Some(own) = of_a_mascot(palette, colour) { return Some(own); }
-    }
     let veils = day.filter(|_| part != Part::Ink).map(|day| &day.veils);
     // The name of a code block's language: nearly all of an accent, and by day an accent has no contrast to spare.
     if day.is_some() && colour == mix(super::chat::CODE_BG, LAVENDER, 0.85) { return dye(LAVENDER); }
@@ -569,13 +595,13 @@ fn derived(palette: &Palette, colour: Color, part: Part) -> Option<Color> {
 /// Antigravity's are the tints of `FOCUS`: they cannot be told apart, but nothing draws with a thinned `FOCUS`, so in a
 /// drawing they are the agent's.
 fn dressed_brand(palette: &Palette, colour: Color, part: Part) -> Option<Color> {
-    let own = if part == Part::Fill { &palette.tones.agent_fills } else { &palette.tones.agents };
+    let own = if part.lively() { &palette.tones.agent_fills } else { &palette.tones.agents };
     if let Some(at) = BRANDS.iter().position(|brand| *brand == colour) {
         let halo = palette.colours[SOURCE.iter().position(|source| *source == FOCUS)?];
         return if palette.dresses_agents { Some(own[at]) } else { (at == AGY).then_some(halo) };
     }
     if !palette.dresses_agents { return None; }
-    let told_apart = |at: usize| at != AGY || (part == Part::Fill && palette.tones.day.is_some());
+    let told_apart = |at: usize| at != AGY || (part.lively() && palette.tones.day.is_some());
     BRANDS.iter().enumerate().filter(|(at, _)| told_apart(*at)).find_map(|(at, brand)| {
         // Under a tenth everything is canvas, and any reading of it is as good.
         let t = share_of(*brand, colour).filter(|t| (0.1..1.0).contains(t))?;
@@ -628,6 +654,9 @@ fn remap_with(cache: &mut Derived, index: usize, colour: Color, part: Part, exac
     if index == 0 || colour == Color::Reset {
         return colour;
     }
+    if part == Part::Pixel {
+        return derived_in(cache, index, colour, part);
+    }
     if let Some(at) = SOURCE.iter().position(|source| *source == colour) {
         return dyed(&PALETTES[index], at, part);
     }
@@ -671,7 +700,7 @@ impl Kept {
     }
 }
 
-/// An ink, its ground and whether it is a moon of a scene's.
+/// An ink, its ground and whether it draws a shape (`is_shape`).
 type Pair = (Color, Color, bool);
 
 thread_local! {
@@ -720,9 +749,14 @@ fn relative_light(colour: Color) -> Option<f64> {
     Some(0.2126 * linear[r as usize] + 0.7152 * linear[g as usize] + 0.0722 * linear[b as usize])
 }
 
-/// The contrast a word needs (WCAG AA), and the one that is enough for a shape that is no word: a moon.
+/// The contrast a word needs (WCAG AA), and the one that by day is enough for a shape (`is_shape`).
 const WORD: f64 = 4.5;
 const SHAPE: f64 = 3.0;
+
+/// Whether a glyph is seen and not read: a moon, a star, the icon of an agent (`identity`).
+fn is_shape(symbol: &str) -> bool {
+    matches!(symbol, "●" | "◉" | "○" | "✦" | "⋆" | "✻" | "⬡" | "❀" | "ϟ" | "◈" | "◇")
+}
 
 /// A badge can reverse the two colours and a scene can supply just the background. Only the final pair
 /// knows which ink will read, at a contrast of `least`. Preserve the hue first, then try the palette's own dark and
@@ -814,27 +848,28 @@ pub(super) fn repaint(buf: &mut ratatui::buffer::Buffer, raw: ratatui::layout::R
                                 other => other,
                             };
                         }
-                        // By day what is drawn and what is written part ways. A cell of pixels is drawn on both sides.
+                        // By day what is drawn and what is written part ways. A cell of pixels is drawn on both sides,
+                        // but half a cell in LAVENDER is one of the columns of a running turn (`chat::breathing_mark`).
                         let by_day = tones.day.is_some() && !exact_only;
                         let drawing = by_day && draws(cell);
-                        let pixels = drawing && matches!(cell.symbol(), "▀" | "▄");
-                        let moon = by_day && ink == Some(cell.fg) && matches!(cell.symbol(), "●" | "◉");
+                        let pixels = drawing && (cell.symbol() == "▀" || cell.symbol() == "▄" && cell.fg != LAVENDER);
                         if cell.fg != Color::Reset && ink != Some(cell.fg) {
-                            let asked = (cell.fg, if drawing { Part::Fill } else { Part::Ink }, exact_only);
+                            let part = if pixels { Part::Pixel } else if drawing { Part::Fill } else { Part::Ink };
+                            let asked = (cell.fg, part, exact_only);
                             if asked != last_fg.0 {
                                 last_fg = (asked, remap_with(cache, index, asked.0, asked.1, exact_only));
                             }
                             cell.fg = last_fg.1;
                         }
                         if cell.bg != Color::Reset && ground != Some(cell.bg) {
-                            let asked = (cell.bg, if pixels { Part::Fill } else { Part::Ground }, exact_only);
+                            let asked = (cell.bg, if pixels { Part::Pixel } else { Part::Ground }, exact_only);
                             if asked != last_bg.0 {
                                 last_bg = (asked, remap_with(cache, index, asked.0, asked.1, exact_only));
                             }
                             cell.bg = last_bg.1;
                         }
                         if light && carries_text(cell.symbol()) {
-                            let pair: Pair = (cell.fg, cell.bg, moon);
+                            let pair: Pair = (cell.fg, cell.bg, by_day && is_shape(cell.symbol()));
                             let resolved = match last_pair {
                                 Some((previous, resolved)) if previous == pair => resolved,
                                 _ => {
@@ -845,7 +880,7 @@ pub(super) fn repaint(buf: &mut ratatui::buffer::Buffer, raw: ratatui::layout::R
                                         if readable.len() >= 2048 {
                                             readable.clear();
                                         }
-                                        let computed = readable_pair(pair.0, pair.1, if moon { SHAPE } else { WORD }, tones);
+                                        let computed = readable_pair(pair.0, pair.1, if pair.2 { SHAPE } else { WORD }, tones);
                                         readable.insert(key, computed);
                                         computed
                                     }

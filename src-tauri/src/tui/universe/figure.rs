@@ -23,7 +23,8 @@
 //! text rows: the medium one at half size without its outer halo), over the same row of words. The ornaments never
 //! change a box's size. `drawn` gives the rows of each box. `.` is transparent: the cell shows the night colour, never
 //! the terminal's own background. `BODY` and `RING` keep their values: the theme table (`theme::SOURCE`) maps them, so
-//! `/theme` recolours the planet's body, the letters, the ring's front arc and the heart; the other tones are kept.
+//! `/theme` recolours the planet's body, the letters, the ring's front arc and the heart; the other tones are kept, but
+//! for a theme with a day of its own, where every part is one of its planet's tones (`by_day`).
 //!
 //! The font: cap height 6 pixels, x-height 4 (the last four rows), one transparent column between letters; `N` is 4
 //! wide, `i` and `l` 1, the rest 3. The `s` is one unbroken stroke: its two bars joined through the middle column
@@ -33,6 +34,7 @@
 //! one as background; top transparent + bottom opaque is `▄`; top opaque + bottom transparent is `▀` over the night;
 //! both transparent is a space over the night.
 use super::{Ornaments, NIGHT};
+use crate::tui::theme::{mix, Tones};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -193,6 +195,30 @@ pub(super) fn bare(sprite: &[&str]) -> Vec<Line<'static>> {
 
 pub(super) fn colour(ch: char) -> Option<Color> {
     PALETTE.iter().find(|(c, _)| *c == ch).map(|(_, colour)| *colour)
+}
+
+/// What a colour of the figure is by day in `tones`, `None` for any other: the body goes from its light to its shadow in
+/// the tones of the big planet (`scene::planet`), the far half of the ring is paler than the near one, and what glows at
+/// night is the sky.
+pub(super) fn by_day(colour: Color, tones: &Tones) -> Option<Color> {
+    let [near, far] = tones.day?.halo;
+    let (part, _) = *PALETTE.iter().find(|(_, own)| *own == colour)?;
+    let ([dark, shadow, body, light, core], ring) = (tones.planet, tones.fills.accent2);
+    Some(match part {
+        'w' => core,
+        'h' => mix(light, body, 0.35),
+        // Deeper than the big one's: the pixel letters are written in it.
+        'p' => mix(body, shadow, 0.65),
+        's' => mix(shadow, dark, 0.15),
+        'd' => mix(shadow, dark, 0.75),
+        'r' => ring,
+        'q' => mix(tones.bg, ring, 0.5),
+        'k' => mix(ring, Color::Rgb(255, 255, 255), 0.7),
+        'G' => mix(near, far, 0.45),
+        '*' => near,
+        // `g` and `y`.
+        _ => far,
+    })
 }
 
 /// The sprite as `rows / 2` lines of `cols` half-block cells over the night.

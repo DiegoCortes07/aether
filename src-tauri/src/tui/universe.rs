@@ -196,6 +196,13 @@ pub(super) fn quiet_planet() -> Vec<ratatui::text::Line<'static>> {
     figure::bare(&figure::MEDIUM)
 }
 
+/// What a colour of the planet or of its orbit is by day in `tones`, `None` for any other (`theme`): the orbit is a line
+/// on a pale sky as it is one on the night.
+pub(super) fn by_day(colour: Color, tones: &super::theme::Tones) -> Option<Color> {
+    if colour == orbit::TRACK { return tones.day.map(|_| tones.line); }
+    figure::by_day(colour, tones)
+}
+
 /// The small planet without its sparkles, over whatever is under it: AETHER's face in the Bandeja's preview.
 pub(super) fn small_planet() -> Vec<ratatui::text::Line<'static>> {
     figure::bare(&figure::SMALL)
