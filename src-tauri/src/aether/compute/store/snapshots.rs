@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn private_dir(path: &Path) -> Result<(), String> {
+pub(in crate::aether::compute) fn private_dir(path: &Path) -> Result<(), String> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

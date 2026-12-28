@@ -184,7 +184,7 @@ fn b64_value(byte: u8) -> Option<u8> {
     })
 }
 
-fn b64_decode(text: &str) -> Option<Vec<u8>> {
+pub(super) fn b64_decode(text: &str) -> Option<Vec<u8>> {
     if text.is_empty() || text.len() % 4 != 0 { return None; }
     let bytes = text.as_bytes();
     let padding = bytes.iter().rev().take_while(|b| **b == b'=').count();

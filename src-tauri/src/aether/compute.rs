@@ -12,6 +12,7 @@ mod source;
 mod spending;
 mod ssh;
 mod store;
+mod transfers;
 
 use super::{workspace, Aether};
 use crate::collector::now_ms;

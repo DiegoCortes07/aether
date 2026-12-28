@@ -3,7 +3,7 @@
 use super::{
     evidence::{CheckStatus, FailureKind, Platform},
     github::{self, Remote, Request},
-    node, remote::Action, source::Checkout, ssh,
+    node, remote::Action, source::Checkout, ssh, transfers,
     store::{Outcome, Phase, Record, Store},
 };
 
@@ -88,6 +88,10 @@ pub(super) fn command(
                     ("confirmar",[key,user,"equipo"]) if *user == target.user => {
                         repo.select(Some(&r.plan.run.source_sha))?;
                         Action::Start(key)
+                    }
+                    ("recoger",[key] | [key,"linux" | "linux-x64" | "todos"]) => {
+                        transfers::collect(db,&r,key,now())?;
+                        return cards::show(db,&r,now());
                     }
                     ("actualizar",[]) => Action::Status,
                     ("cancelar",[key]) => Action::Stop(key),

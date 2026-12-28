@@ -16,4 +16,4 @@ This describes local behavior only. No VM, account, key, cloud API, network sess
 
 ## Operation/state gate
 
-The SSH adapter rechecks the selected registry state against the requested operation. `pairing` permits only `hello` and `probe`, so a newly added machine can complete its bootstrap probe. `active` permits all protocol v1 operations. `paused` permits `hello`, `probe`, `status`, and `cancel`, but not `start`. `blocked`, `removing`, and `removed` reject transport; a blocked entry requires the parent's explicit pin-change flow before it can probe again.
+The SSH adapter rechecks the selected registry state against the requested operation. `pairing` permits only `hello` and `probe`, so a newly added machine can complete its bootstrap probe. `active` permits all protocol v1 operations. `paused` permits `hello`, `probe`, `status`, `recv` for an authorized finished attempt, and `cancel`, but not `start`. `blocked`, `removing`, and `removed` reject transport; a blocked entry requires the parent's explicit pin-change flow before it can probe again.

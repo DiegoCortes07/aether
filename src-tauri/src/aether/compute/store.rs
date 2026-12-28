@@ -9,6 +9,7 @@ use std::{fs, path::{Path, PathBuf}, time::Duration};
 #[cfg(test)]
 mod tests;
 mod snapshots;
+pub(super) use snapshots::private_dir;
 mod transitions;
 
 const APPLICATION: i64 = 1_097_159_278;

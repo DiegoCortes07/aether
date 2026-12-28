@@ -56,7 +56,7 @@ pub(super) fn list(db: &Store, project: &str, now: u64) -> Result<String, String
 
 pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
     let run = &r.plan.run;
-    if run.destination != github::DESTINATION { return linux_card(r,now); }
+    if run.destination != github::DESTINATION { return linux_card(db,r,now); }
     let src = github::source(r)?;
     let id = r.id();
     let key = r.challenge();
@@ -123,7 +123,7 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
     Ok(out)
 }
 
-fn linux_card(r: &Record, now: u64) -> Result<String,String> {
+fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
     let run = &r.plan.run;
     let target = node::target(r)?;
     let id = r.id();
@@ -156,6 +156,10 @@ fn linux_card(r: &Record, now: u64) -> Result<String,String> {
     }
     if r.outcome == Some(Outcome::Passed) {
         out.push_str("\nSolo acredita esta receta en Linux. No prueba Windows ni la ejecución de los binarios.");
+        if run.recipe.name == "release" {
+            if let Some(summary) = transfers::saved(db,r)? { let _ = write!(out,"\n{summary}"); }
+            let _ = write!(out,"\nPara traer o comprobar las cinco copias (hasta 128 MiB por archivo):\n/compilar recoger {id} {key} linux");
+        }
     }
     Ok(out)
 }
