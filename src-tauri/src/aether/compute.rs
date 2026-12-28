@@ -1,5 +1,6 @@
 //! User-initiated Compute. Merely opening the TUI must not contact an executor.
 mod author;
+mod briefing;
 mod compile;
 mod continuity;
 mod delivery;
@@ -111,18 +112,23 @@ impl Aether {
             "ausencia" => {
                 let (folder, args) = compile::folder_prefix(args, selected)?;
                 let inbox = args.split_whitespace().next() == Some("avisos");
-                if !inbox && !args.is_empty() { return Err("usa /ausencia [@\"ruta del proyecto\"] [avisos]".into()); }
+                let report = args.trim() == "informe";
+                if !inbox && !report && !args.is_empty() {
+                    return Err("usa /ausencia [@\"ruta del proyecto\"] [informe | avisos]".into());
+                }
                 let project = if let Some(folder) = folder {
                     let path = self.compute_folder(folder)?;
                     let repo = Checkout::new(self.runner.as_ref(), &path);
                     Some(db.project(&repo.project_key()?)?)
                 } else { None };
-                if inbox {
+                if report {
+                    briefing::summary(&db, project.as_deref(), now_ms())?
+                } else if inbox {
                     notices::command(&mut db, project.as_deref(), args["avisos".len()..].trim_start())?
                 } else {
                     let summary = continuity::absence(&db, project.as_deref(), now_ms())?;
                     let unread = notices::unread(&db, project.as_deref())?;
-                    format!("{summary}\nAvisos de Compute sin leer: {unread} · /ausencia avisos")
+                    format!("{summary}\nAvisos de Compute sin leer: {unread} · /ausencia avisos · /ausencia informe")
                 }
             }
             _ => return Err("orden de Compute desconocida".into()),
