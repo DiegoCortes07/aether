@@ -1,21 +1,33 @@
-# Aether Compute 3.0 · Plataforma personal de cómputo distribuido
+# Aether Compute 3.1 · Plataforma personal de cómputo distribuido
 
-**Propuesta para decidir · 27 de diciembre de 2026 · Sin autorización de ejecución.** La decisión inmediata es si merece la pena medir el coste y el resultado de compilar fuera, no si se aprueban las 43 unidades. Este documento no cambia Aether, no contrata recursos y no concede permisos.
+**Propuesta para decidir · 27 de diciembre de 2026 · Sin autorización de ejecución.** Si quieres aprovechar tus créditos de Google Cloud, empezaría por una compilación Linux en una máquina temporal de **Google Compute Engine**. No necesitas Hugging Face. Antes de gastar, hay que comprobar qué cubre el crédito y cuánto podría quedar a tu cargo. El plan no modifica Aether ni autoriza accesos, transferencias o alquileres.
 
-> **Procedencia.** Se recuperaron las secciones 1–30, el resumen, diez referencias técnicas y los anexos A–C. Esta edición reúne esas piezas, incorpora las correcciones y completa T13 y T14. [El anexo C](#anexo-c) distingue el material recuperado de la edición de cierre y detalla los seis problemas graves. La versión 2.2 se conserva aparte.
+> **Qué cambia en 3.1.** Google pasa a ser la primera nube de alquiler. Una máquina creada por ti permite probar la idea antes de construir el alquiler automático. Se añaden el control de créditos y una ruta de datos y entrenamiento sin Hugging Face. La [procedencia y los cambios](#anexo-c) distinguen esta propuesta de la revisión de 3.0, conservada en Git (`34640c03`). La 2.2 se conserva aparte.
 >
 > **Alcance de la evidencia.** Las rutas, líneas, medidas y consultas externas heredadas corresponden al estudio sobre `a75488a6`, no a una nueva ejecución. El cierre contrasta los cambios hasta `156275cf` con material local. Los enlaces y precios son referencias históricas: antes de gastar habría que confirmar tarifa, región, cuenta y condiciones. No se consultó internet ni se probaron proveedores en este cierre.
 
-[Índice](#indice) · [Costes](#s13) · [Ejemplos](#s25) · [Fases](#s26) · [Preguntas](#s30) · [Cobertura](#anexo-a) · [Recuperación y revisión](#anexo-c)
+[Encargo para el agente](#encargo-agente) · [Índice](#indice) · [¿Me sirven los créditos?](#creditos) · [Piloto de dos horas](#piloto-google) · [Costes](#s13) · [Ejemplos](#s25) · [Fases](#s26) · [Preguntas](#s30) · [Cobertura](#anexo-a) · [Recuperación y revisión](#anexo-c)
 
 ## Resumen para decidir
 
 **Conclusión.** La propuesta es viable sobre el papel si Aether se limita a dirigir: lanzar, limitar, vigilar, recoger y comparar trabajos que ejecutan herramientas ya existentes. El agente deja de ser el centro y pasa a ser una de las clases de trabajo, junto con compilar, probar, entrenar o procesar datos. Los objetivos originales se conservan: ver desde el PC los agentes de otra máquina, lanzarlos allí, darles tareas y apagar el PC.
 
+**Tres decisiones distintas:**
+
+| Si quieres… | Primera opción | Cuándo parar |
+|---|---|---|
+| Saber si el beneficio te sirve | Revisar el saldo aplicado y los cargos cubiertos, sin encender nada | Si exiges cero cargos y no hay bloqueo efectivo del proveedor, no alquilar |
+| Liberar tu PC mientras compilas o usas agentes | Una VM Linux por horas, primero manual y luego gestionada si se justifica | Si no mejora el resultado o complica la recuperación y la factura, conservar el método actual |
+| Obtener y probar el `.exe` de Windows | Mantener el recorrido independiente de GitHub Actions o un equipo Windows autorizado | Una prueba Linux no certifica el binario de Windows |
+
+**¿Y con 300 USD de crédito?** Si se confirman para ese proyecto, probaría primero una sola VM por horas, no un servidor encendido todo el día. [Comparación con 40 y con 300 USD](#escenario-300), sin sumar las asignaciones.
+
+**No hay que hacer las tres cosas.** Para decidir sobre Google basta empezar por el [piloto](#piloto-google); ni una cuenta de Hugging Face ni publicar la rama son requisitos de ese piloto.
+
 **La arquitectura en cinco líneas.**
 
 1. Cada trabajo es una **ejecución** aprobada, con código fijado, límites y uno o varios intentos.
-2. El primer destino es **GitHub Actions**, donde ya hay flujos para compilar y probar Aether en Windows y Linux sin usar tu PC. No exige ningún servidor.
+2. **Google Compute Engine** aporta una máquina Linux temporal para trabajos que necesitan un sistema completo. **GitHub Actions** sigue siendo el primer ejecutor integrado para validar commits publicados en Windows y Linux, sin administrar un servidor.
 3. En cada máquina Linux propia hay un programa pequeño, `aether-node`, que se usa por SSH. **No hace falta un proceso permanente de coordinación de Aether**: systemd sostiene el trabajo y el disco de esa máquina guarda su estado.
 4. El PC lleva el registro: máquinas, topes, gasto e historial. Si se apaga, solo continúa lo que otro destino ya aceptó y puede resolver sin nuevas decisiones.
 5. Si no activas Compute, la meta es cero procesos, preguntas o configuración adicionales. Habrá que medirlo.
@@ -24,18 +36,18 @@
 
 | Fase | Al terminarla puedes | Unidades |
 |---|---|---|
-| 0. Pruebas sin construir | Saber si los cinco CLI funcionan en un servidor y cuánto se gana compilando fuera. Si la prueba funciona, podrás abrir un Aether por `ssh` y comprobar si sus agentes siguen al apagar el PC | 0 |
+| 0. Pruebas sin construir | Saber si un crédito sirve para una compilación Linux corta; medir Actions y, por separado, los cinco CLI y la continuidad con el PC apagado | 0 |
 | 1. Base local | Validar cualquier commit en GitHub e integrar y recuperar misiones con más seguridad | 4 |
 | 2A. Compilar en GitHub Actions | Decir «compila esta rama fuera» y recibir el `.exe` con la evidencia de pruebas, o los errores | 4 |
-| 2B. Compilar en tus máquinas | Hacer lo mismo en un servidor propio, también con cambios sin confirmar | 9 |
+| 2B. Compilar por SSH | Usar un servidor propio o una VM Linux que ya aprovisionaste, incluso con cambios sin publicar; aún administras tú el alquiler | 9 |
 | 3. Ver y manejar agentes remotos | Abrir desde la lista del PC la terminal de un agente que vive en otra máquina | 4 |
 | 4. Lanzar allí y apagar el PC | Dejar agentes, series y trabajos nocturnos en tus máquinas, con aviso al terminar | 5 |
-| 5. Alquilar | Usar Hugging Face Jobs, y Google si hace falta, con topes, hora de fin y barrido de olvidos | 5 |
+| 5. Alquilar | Pedir una VM de Google con topes, crédito estimado, hora de fin y limpieza; añadir Hugging Face Jobs solo si conviene | 5 en el inventario, incluida la opción |
 | 6. Datos y GPU | Entrenar con puntos de control, comparar y continuar en otra GPU | 7 |
 | 7. Automatización | Que un guion o un agente encadene trabajos dentro de un límite; flujos declarativos solo si hacen falta | 5 |
 | 8. Amplitud | Servicios, más nubes, Windows y macOS propios, conversación nativa… | Cada pieza, con su condición |
 
-**Tamaño.** Los rangos son una estimación por tamaño de unidad, no una medida. El primer resultado útil (fase 1 y tramo 2A) son 8 unidades y entre 3.500 y 12.300 líneas cambiadas. La **primera versión funcional** (fases 1 a 4) son 26 unidades y entre 15.800 y 50.700. Las fases 1 a 7 suman 43 unidades y entre 25.500 y 82.600. La base estudiada tenía unas 408.000 líneas de Rust. La revisión adelantó el primer resultado y, a la vez, aumentó el total: varias piezas estaban calculadas por debajo de su coste.
+**Tamaño de referencia de 3.0.** Los rangos son una estimación por tamaño de unidad, no una medida. El primer resultado útil (fase 1 y tramo 2A) son 8 unidades y entre 3.500 y 12.300 líneas cambiadas. La **primera versión funcional** (fases 1 a 4) son 26 unidades y entre 15.800 y 50.700. Las fases 1 a 7 suman 43 unidades y entre 25.500 y 82.600. La base estudiada tenía unas 408.000 líneas de Rust. La revisión adelantó el primer resultado y, a la vez, aumentó el total: varias piezas estaban calculadas por debajo de su coste. Las 43 unidades conservan sus identificadores para comparar versiones. No son requisitos para probar Google. Falta estimar la ampliación de créditos y almacenamiento de 3.1, y descontar las opciones que no se construyan.
 
 **Plazos.** No se dan fechas, porque lo que limita el ritmo es validar cada unidad en otra máquina y esa duración aún no se ha medido. Sí hay esperas conocidas: dos semanas en la prueba E3, dos semanas de uso al cerrar la fase 1, que pueden coincidir con ellas, y un mes de uso después de la fase 4.
 
@@ -52,9 +64,35 @@
 | Privacidad en un mercado de GPU barata | No existe: el dueño del equipo puede leer lo que ejecutas |
 | Un motor de flujos propio, adaptadores para cinco nubes, escalado y relevo automáticos | Complejidad sin uso actual. Cada uno tiene una condición que lo abre |
 
-**Recomendación.** Considerar primero E0, la prueba de GitHub Actions con un commit ya publicado, y autorizar por separado cada prueba útil de la fase 0. Si no hay una rama apta, publicarla sería otra decisión. No se presupone acceso a GitHub ni al servidor. Si dos semanas de GitHub Actions, un Aether abierto por `ssh` y las herramientas de Claude y Codex cubren lo que necesitas, construir la fase 1 y parar ahí. Si queda trabajo manual repetido, priorizar 2A: automatiza la compilación sin comprar ni alquilar un servidor, aunque Actions puede consumir minutos de pago.
+**Recomendación.** Primero contrasta el beneficio con Cloud Billing (P4). Si el gasto potencial te parece aceptable, decide si autorizas una sola VM de prueba, dos horas como máximo y sin sesiones de agentes. Compara el tiempo total, la memoria que libera en tu PC, el coste bruto, el descuento realmente aplicado y los recursos que quedan. Si basta el manejo manual, no construyas todavía el alquiler automático.
 
-**Qué hace falta para decidir.** Para E0 hay que confirmar visibilidad del repositorio (P15), referencia apta, presupuesto y permiso específico de T23.1–T23.2. Para el conjunto de la fase 0, las ocho preguntas de la sección 30.1 son: qué equipos tienes, si has usado la prueba de Google, si el repositorio es público o privado, si aceptas sesiones de tus CLI en un servidor, qué cuentas trabajarán allí, si autorizas una medida en tu PC, qué validará el código y qué resultado de la prueba E3 te bastaría.
+**Qué hace falta para decidir.** El piloto es una variante acotada de E2, no un permiso para E1, E3 ni E4. Para E0, independiente, confirma la visibilidad del repositorio (P15), una referencia ya publicada, el coste y los permisos de T23.1–T23.2. Si no hay rama apta, publicarla sería otra decisión. Las [ocho preguntas iniciales](#s30) cubren el resto de la fase 0. Si dos semanas de uso con las herramientas actuales resuelven el problema, detente ahí.
+
+<a id="encargo-agente"></a>
+
+## Encargo inicial para el agente de desarrollo
+
+**Texto para enviar junto con este documento si se decide iniciar el desarrollo:**
+
+> Lee primero el `AGENTS.md` de la rama asignada y comprueba el estado actual del repositorio. Usa Aether Compute 3.1 como diseño, no como descripción de funciones existentes. **El primer entregable es C1, no las 43 unidades.** Contrasta el flujo actual de validación con [26.4](#s26), [27.2](#s27) y [T23.10](#t23); reutiliza lo que ya haga el repositorio. Si C1 ya se cumple, muestra la evidencia y evita duplicarlo.
+>
+> El objetivo de C1 es poder pedir manualmente la validación de un commit exacto en Windows y Linux. Rechaza un SHA abreviado; comprueba que el origen validado sea el solicitado. Por sistema, distingue las pruebas del código de las del ejecutable, conserva resultados y artefactos disponibles e identifica los fallos previos solo si hay evidencia de referencia. No presentes una plataforma omitida como aprobada. Respeta el límite de 150 minutos y resuelve P16 antes de imponer una nueva versión de Rust al proyecto.
+>
+> Limita los cambios a C1 y su documentación. Trabaja en la rama asignada, sin publicar, integrar ni disparar flujos. No ejecutes pruebas ni compilaciones en el PC del usuario. Entrega archivos afectados, commit o cambios pendientes, comprobaciones efectivamente realizadas y pasos de validación externa. Si falta una decisión, identifica qué bloquea y qué se puede entregar sin asumirla.
+
+**Por qué C1 si el objetivo es Google.** C1 permite comprobar cada cambio posterior del propio Aether. No sustituye el [piloto de Compute Engine](#piloto-google), que puede evaluarse sin construir C1. Son decisiones independientes: el agente puede trabajar en el primer entregable sin iniciar sesión en Google, crear máquinas, gastar créditos ni transferir código.
+
+**Mapa para los siguientes encargos, no autorización para ejecutarlos:**
+
+| Hito | Resultado que debe poder demostrarse | Qué no desbloquea por sí solo |
+|---|---|---|
+| Base y 2A | Recuperar el resultado de una validación del SHA correcto; E0 es la prueba separada de Actions | Publicación automática de ramas |
+| 2B y fases 3–4 | Usar un Linux ya autorizado por SSH, recuperar resultados y dejar tareas aceptadas con el PC apagado | Propiedad o permiso de borrado sobre la VM |
+| C27 y C28 | Con un proveedor simulado, rechazar una doble reserva y distinguir crédito aplicado, pendiente y vencido (T7.3, T13.6, T23.9) | Facturación real ni acceso a ninguna cuenta |
+| C31 y C30 | Tras E4, crear una sola VM por solicitud, recuperar el resultado, apagar y conciliar los recursos; después comparar destinos | Alquilar sin permiso o sustituir Google por otra nube |
+| C35, C32–C34 | Recuperar un entrenamiento real desde un punto verificado sin C29 | Más cuota, otro proveedor o gasto adicional |
+
+Los importes de 40 y 300 USD son **escenarios**, no valores predeterminados que deban programarse. Ninguna credencial, proyecto de facturación o asignación personal debe quedar en el código, en ejemplos de prueba reales ni en el repositorio.
 
 ## Cómo leer este documento
 
@@ -276,7 +314,7 @@ C1, C2, C3 y C4 forman la fase 1 y sirven aunque el resto se aplace.
 
 ## 3. Diferencias respecto a Aether Compute 2.2
 
-La versión 3.0 conserva casi todas las garantías de 2.2 y cambia su base: la unidad pasa del agente al trabajo, el estado se guarda en la máquina que ejecuta y ninguna necesita un servicio de Aether siempre encendido. Se retiran la sincronización continua de copias y la configuración extensa por proyecto. «§» remite al plan 2.2; el anexo B lo recorre entero.
+La versión 3.1 conserva casi todas las garantías de 2.2 y cambia su base: la unidad pasa del agente al trabajo, el estado se guarda en la máquina que ejecuta y ninguna necesita un servicio de Aether siempre encendido. Se retiran la sincronización continua de copias y la configuración extensa por proyecto. «§» remite al plan 2.2; el anexo B lo recorre entero.
 
 ### 3.1 Qué aportó 2.2 y se conserva
 
@@ -290,7 +328,7 @@ La versión 3.0 conserva casi todas las garantías de 2.2 y cambia su base: la u
 
 ### 3.2 Qué cambia y por qué
 
-| Plan 2.2 | Plan 3.0 | Motivo |
+| Plan 2.2 | Plan 3.1 | Motivo |
 |---|---|---|
 | El agente es el centro | El trabajo es la base y el agente, una de sus clases | Compilar o entrenar necesitan los mismos límites, estados y reintentos |
 | Un trabajador persistente de Aether en cada servidor (§4) | `aether-node`, el programa de cada máquina, se inicia por SSH o por systemd y termina al acabar | Hay menos que instalar y proteger |
@@ -299,7 +337,7 @@ La versión 3.0 conserva casi todas las garantías de 2.2 y cambia su base: la u
 | Tablas nuevas en la base existente (§3) | Archivo nuevo, `runs.db` | Se puede volver a la versión anterior |
 | Traspaso en siete pasos (§6) | «Continuar allí»: se cierra el turno y otro intento parte de él | Un único escritor, sin protocolo propio |
 | Continuidad en las últimas fases (P6 y P7) | Apagar el PC entra en la fase 4 | Es un objetivo original y no exige alquilar |
-| Compute Engine, Actions y Colab a la vez (P4) | GitHub Actions abre la fase 2; Hugging Face Jobs, la 5; Google llega después, si hace falta | Actions no exige servidor; Hugging Face Jobs tiene saldo prepagado y límite de tiempo |
+| Compute Engine, Actions y Colab a la vez (P4) | Probar Google manualmente desde E2. Actions abre 2A; Google es el primer alquiler gestionado en la fase 5 | Permite contrastar créditos sin construir la gestión de máquinas ni sustituir las pruebas de Windows |
 | Corrección automática en una fase propia (P3) | El error llega al agente en la fase 2; el ciclo completo es un guion (fase 7) | Un motor de flujos solo se construye si dos casos reales no caben en un guion |
 
 El mayor cambio es prescindir del trabajador persistente. El plan 2.2 ya preguntaba qué delegar en un gestor de procesos (§10). Casi todo: systemd mantiene y limita el proceso; Aether decide, vigila y recoge.
@@ -354,18 +392,18 @@ La arquitectura tiene una pieza propia pequeña y se apoya en lo que ya existe. 
     ▼              ▼                 ▼
 ┌─────────┐  ┌───────────┐   ┌──────────────────────────┐
 │ GitHub  │  │ taller    │   │ Alquiler con hora de fin │
-│ Actions │  │ Linux     │   │  Hugging Face Jobs       │
-│ Windows │  │ aether-   │   │  Google Compute Engine   │
+│ Actions │  │ Linux     │   │  Google Compute Engine   │
+│ Windows │  │ aether-   │   │  Hugging Face Jobs       │
 │ y Linux │  │ node      │   │  RunPod                  │
 └─────────┘  └─────┬─────┘   └────────────┬─────────────┘
                    │                      │
                    └──────────┬───────────┘
                               ▼
-        ALMACÉN DE DATOS (bucket de Hugging Face, B2 o R2)
+        ALMACÉN DE DATOS (Cloud Storage, Hugging Face, B2 o R2)
         los datos grandes no pasan por el PC
 ```
 
-Los destinos tienen dos formas. Un **ejecutor** acepta un trabajo completo y devuelve un resultado: GitHub Actions y Hugging Face Jobs. Un **proveedor de máquinas** entrega un equipo que hay que preparar, vigilar y borrar: Google Compute Engine. Son dos contratos distintos porque exigen cosas distintas; mezclarlos obligaría a rehacerlos al añadir el tercero.
+Los destinos tienen dos formas. Un **ejecutor** acepta un trabajo completo y devuelve un resultado: GitHub Actions y Hugging Face Jobs. Un **proveedor de máquinas** entrega un equipo que hay que preparar, vigilar y borrar: Google Compute Engine. Son dos contratos distintos porque exigen cosas distintas; mezclarlos obligaría a rehacerlos al añadir el tercero. Elegir Google primero no convierte una máquina en un ejecutor ni hace obligatorio implementar otro proveedor.
 
 ### 4.2 Dentro de una máquina propia
 
@@ -679,7 +717,7 @@ El host de terminales exige hoy la misma versión de protocolo (`src-tauri/src/t
 
 ## 7. Modelo de datos
 
-Las ejecuciones se guardarán en un archivo SQLite nuevo, `runs.db`. En el PC es un índice de lo que consta en las máquinas; en la máquina responsable de un plan entregado, el mismo esquema guarda ese plan. Llegará a tener 23 tablas, pero cada unidad de trabajo añade solo las suyas: la primera, siete. `radar_memory.db` no cambia. El SQL está en T7. Todo es propuesta.
+Las ejecuciones se guardarán en un archivo SQLite nuevo, `runs.db`. En el PC es un índice de lo que consta en las máquinas; en la máquina responsable de un plan entregado, el mismo esquema guarda ese plan. La base de 3.0 prevé 23 tablas; cada unidad añade solo las suyas y la primera añade siete. La extensión de créditos de C28 (T7.3) está pendiente de diseño físico y no entra en ese recuento. `radar_memory.db` no cambia. El SQL está en T7. Todo es propuesta.
 
 ### 7.1 Por qué un archivo aparte
 
@@ -699,7 +737,7 @@ La base actual (`src-tauri/src/persistence.rs:88`) no lleva número de versión 
 | C24, entrega del plan | `plans` | Planes entregados y su responsable |
 | C26, series y horarios | `schedules` | Horarios |
 | C28, dinero | `rentals`, `charges` | Recursos de pago, con su reserva, y cargos |
-| C29, Hugging Face Jobs | `stores` | Almacenes |
+| C27, interfaz común | `stores` | Almacenes declarados; cada adaptador habilita los que sabe usar |
 | C34, modelos | `data_versions`, `data_places` | Versiones y dónde hay copias |
 | C36, catálogo de datos | `moves` | Traslados |
 | C42, motor de flujos | `workflow_nodes` | Pasos de un flujo |
@@ -913,15 +951,24 @@ Para dejar libre el PC se pone `pc` en el último grupo. En el repositorio de Ae
 2. **Destino.** La máquina que elijas o, si no dices nada, la habitual. Si no pasa los filtros, Aether lo explica y enseña las que sí; no la sustituye.
 3. **¿Aquí o fuera?** La tarjeta muestra la última duración medida en cada sitio, o «sin medir». Decides tú.
 
+**Qué significa «Google primero».** No cambia la máquina que elegiste ni obliga a sacar datos del PC. Solo ordena las propuestas del grupo de alquiler cuando no expresaste otra preferencia. Primero se exige compatibilidad, confianza, permiso para los datos, capacidad real, plazo y presupuesto. Si Google no pasa, se explica el motivo; no se contrata otra nube, otra región ni una GPU por sustitución silenciosa.
+
+| Trabajo | Primera configuración que comparar | Qué justifica subir o cambiar |
+|---|---|---|
+| Agente interactivo | Linux pequeño, sin GPU, durante una sesión | Memoria medida, CLI compatible y autorización para alojar esa sesión |
+| Compilar y probar en Linux | 4 vCPU, 16 GB, disco de 100 GiB | Comparar con 8 vCPU y 32 GB solo si mejora el coste por resultado o evita falta de memoria |
+| Probar un binario de Windows | Ejecutor Windows autorizado | Una VM Linux más grande no resuelve el requisito |
+| Entrenar | Una GPU que cumpla la memoria mínima | Solo tras confirmar cuota, capacidad, tarifa, cobertura y recuperación de un punto de control |
+
 **Colocación completa, fase 5 (C30).** Tras los mismos filtros:
 
 1. **Grupo.** El primero que conserve alguna máquina.
 2. **Cribas.** En cada criterio siguen las que no se alejan del mejor valor más de un 15 %, o de 30 segundos si es más. Si el mejor coste es cero, solo siguen las de coste cero. Sin historial, la criba de tiempo se omite y se indica.
-3. **Empates.** Gana el PC; después, la que tenga la copia preparada o los datos; después, una propia; por último, el identificador menor.
+3. **Empates.** Gana el PC; después, la que tenga la copia preparada o los datos; después, una propia; entre nubes equivalentes, la preferida (Google si no se indicó otra); por último, el identificador menor.
 
 Así, una ventaja menor de 30 segundos o del 15 % deja el trabajo en el PC. Ejemplo inventado, con tres máquinas en un mismo grupo: `nube-1` tardaría 28 min por 0,14 USD; `nube-2`, 40 min; `taller`, 31 min por 0 USD adicionales. El límite de tiempo, 28 × 1,15 = 32,2 min, excluye a `nube-2`; entre las otras dos, el coste decide por `taller`.
 
-Pasar a un grupo de pago solo genera una propuesta, salvo que la política lo permita dentro de un tope (sección 13.8). La petición guarda las máquinas autorizadas; cualquier otra se niega a empezar.
+Pasar a un grupo de pago solo genera una propuesta, salvo que la política lo permita dentro de un tope (sección 13.8). La petición guarda las máquinas autorizadas; cualquier otra se niega a empezar. El coste usado para descartar ofertas es bruto; el posible descuento se muestra por separado.
 
 ### 9.4 Admisión
 
@@ -1002,7 +1049,7 @@ Todo es propuesta, salvo lo que cita código. C13, C14 y similares son unidades 
 | Commit ya publicado, a GitHub Actions | Ya está en GitHub | C7, 2 |
 | Cambios sin confirmar, a GitHub Actions | Rama temporal con permiso propio; borrarla no borra su contenido (sección 17.4) | C17, 2 |
 | Resultados | Por SSH; se reanudan y se comprueban con SHA-256 | C14, 2 |
-| Entradas declaradas y datos en Hugging Face | Espacio de almacenamiento propio (*bucket*) | C29, 5 |
+| Entradas declaradas y almacén | Contrato común; Cloud Storage con Google o espacio privado del ejecutor opcional | C27 y C31 o C29, fase 5 |
 | Datos en otros almacenes | `rclone` o `restic`, solo si un caso lo exige | C35, 6 |
 | Dependencias y cachés | No viajan: se crean en cada máquina | C15, 2 |
 | Secretos | Solo por referencia (sección 12.3) | C12, 2 |
@@ -1067,7 +1114,7 @@ La instantánea nunca entra en tu historial: el único padre del resultado es tu
 
 `bring` vuelve sola, `offer` espera a que la pidas y `never` no vuelve. Si falta una salida obligatoria, el resultado es `failed`. El recibo, el final del registro y los commits de un agente son siempre obligatorios, y una máquina alquilada solo se borra cuando están en un almacén. Lo no declarado se muestra y se pierde al borrar una máquina alquilada; la tarjeta lo advierte antes. Los nombres recibidos se validan con las reglas de Windows (sección 12.7), porque Git no lo hace al recibir.
 
-Las entradas (`inputs`) llegan con C29; hasta entonces, la receta que las use se rechaza con un mensaje claro. Llevarán siempre una versión exacta (T6.3).
+C27 define `inputs`, sus versiones exactas y cómo declarar un almacén. C31 aporta la ruta de Google y C29, la de Hugging Face. Si el destino no admite una entrada, su forma de copia o su montaje, se rechaza antes del alquiler (T6.3). Una compilación por SSH sin entradas externas no necesita un almacén.
 
 ### 10.5 Por qué no baja nada grande sin pedirlo
 
@@ -1082,6 +1129,7 @@ El piloto de Actions ya rechaza archivos fuera de la lista aprobada (`src-tauri/
 
 | Situación | Herramienta | Motivo |
 |---|---|---|
+| Ya están en Google Cloud Storage o van a quedarse allí | `gcs` | Copia de una versión concreta; comprobar huella, permisos, ubicación y coste de salida antes de moverla |
 | Están o pueden estar en Hugging Face | `hf` | [Solo sube los fragmentos nuevos](https://huggingface.co/docs/hub/xet/deduplication) |
 | Nacen en el PC, cambian o son muchos archivos | `restic` | Cifra, no repite fragmentos y [retoma copias interrumpidas](https://restic.readthedocs.io/en/stable/faq.html) |
 | Pocos archivos fijos | `rclone` | Archivos normales. [No reanuda subidas](https://github.com/rclone/rclone/issues/87) |
@@ -1101,6 +1149,7 @@ Tu velocidad real es la pregunta P22. Los bytes que faltan cuentan al elegir má
 
 **Recomendación (pregunta P21), con precios del 27-12-2026:**
 
+- **En Google:** para compilar basta recoger directamente por SSH. Para datos que deban sobrevivir a la VM, comparar un almacén privado de Cloud Storage en una ubicación compatible con el trabajo con la copia local. Facturar almacenamiento, operaciones y tráfico por separado; nunca dar por incluida la retención.
 - **Hasta 100 GB y con Hugging Face Jobs:** su espacio privado, [incluido en la cuenta gratuita](https://huggingface.co/docs/hub/storage-limits).
 - **Más datos o varias nubes:** [Backblaze B2](https://www.backblaze.com/cloud-storage/pricing) hasta unas cuatro lecturas completas al mes, y [Cloudflare R2](https://developers.cloudflare.com/r2/pricing/) si se lee más. Por 100 GB, B2 cuesta 0,63 USD al mes con hasta tres lecturas y 1,63 con cuatro; R2, 1,67 en el supuesto de T13.4.
 
@@ -1136,7 +1185,7 @@ El entorno normal será el nativo, con las versiones que ya declara el proyecto;
 | Clase | Cuándo conviene | Límite | Llega |
 |---|---|---|---|
 | `native` | Por defecto. Necesario en Windows y macOS y para probar terminal o escritorio | Las bibliotecas del sistema son las de la máquina | Fase 2 |
-| `container` | Nubes que solo aceptan imágenes, o Linux con dependencias difíciles. Imagen fijada por su huella | No prueba un `.exe` ni aísla código ajeno (sección 12.4) | Fase 5, con Hugging Face Jobs (C29) |
+| `container` | Nubes que solo aceptan imágenes, o Linux con dependencias difíciles. Imagen fijada por su huella | No prueba un `.exe` ni aísla código ajeno (sección 12.4) | Fase 5, contrato C27; solo en adaptadores que lo anuncien, como C29 |
 | `devcontainer` | El proyecto ya tiene `devcontainer.json` | [Una de sus órdenes se ejecuta fuera del contenedor](https://containers.dev/implementors/json_reference/) | Fase 8, si un proyecto real lo trae |
 | `nix` | El proyecto ya tiene `flake.nix` | Sin Windows nativo | Igual que la anterior |
 
@@ -1330,7 +1379,7 @@ Si no contesta, el 4 y el 5 quedan «pendiente», nunca «hecho», y solo tú pu
 
 ## 13. Gestión de costes
 
-Aether limitará lo que autoriza. El corte de tiempo lo debe imponer el proveedor. Un saldo prepagado solo limita los conceptos que cubre si no hay recarga ni crédito; el importe de la factura no está garantizado. Por eso no habrá alquiler automático sin ese corte. El permiso llega en la fase 2 y el resto, en la fase 5 con C28, la unidad de dinero. Hasta entonces, un repositorio privado solo usará GitHub Actions sin método de pago o con un presupuesto de GitHub que detenga el uso. Todo es propuesta, salvo lo que cita código. Los precios, del 27-12-2026 y sin impuestos, están en T13.
+Aether limitará lo que autoriza. El corte de tiempo lo debe imponer el proveedor. Un saldo prepagado solo limita los conceptos que cubre si no hay recarga ni crédito; el importe de la factura no está garantizado. Por eso no habrá alquiler automático sin ese corte. El permiso llega en la fase 2 y el resto, en la fase 5 con C28, la unidad de dinero. Hasta entonces, un repositorio privado solo usará GitHub Actions sin método de pago o con un presupuesto de GitHub que detenga el uso. Todo es propuesta, salvo lo que cita código. Los precios heredados, sin impuestos, están en T13. Para usar un crédito de Google, empieza por [13.11](#creditos).
 
 ### 13.1 Situación actual
 
@@ -1370,8 +1419,8 @@ Para una máquina con estado se programa detener, no destruir (T14.3): si termin
 
 Antes de llamar al proveedor, una sola transacción comprueba los topes de la política aprobada y apunta la reserva (T7.3).
 
-- **Topes iniciales (propuesta):** 10 USD por plan, 12 por día y 60 por mes, con las máquinas fijas incluidas (pregunta P5). Sin un tope global en la moneda del proveedor no se alquila.
-- **Reserva abierta:** cuenta entera en todos los periodos hasta que consta que ya no existen la máquina, su disco ni su dirección. Después cuenta lo mayor entre lo estimado y lo facturado.
+- **Ejemplo de topes brutos, no valores autorizados:** 10 USD por plan, 12 por día y 60 por mes, con las máquinas fijas incluidas (pregunta P5). Sin un tope global en la moneda del proveedor no se alquila.
+- **Reserva abierta:** cuenta entera en todos los periodos hasta que consta que ya no existen la máquina, su disco ni su dirección. Después cuenta lo mayor entre lo estimado y lo facturado antes de descuentos.
 - **Plan entregado:** reserva completo su importe. Las series y pruebas cortas comparten el tope de su plan.
 - **Tope superado:** se bloquea el gasto nuevo; nunca se borran datos.
 
@@ -1398,7 +1447,7 @@ En un equipo propio se detiene el trabajo, no el equipo. El barrido borra solo l
 | RunPod | Sí, normalmente en unos 90 s | Saldo prepagado, sin recarga automática | Al salir puede desaparecer; tras un corte, conciliar antes de borrar |
 | Hetzner | No | Ninguno | Cobra hasta borrarlo: solo servidor fijo |
 
-Las fuentes y los ajustes están en T13.2. Si el saldo no cubre la reserva, no se alquila. Sin corte del proveedor no hay alquiler automático ni se muestra un máximo garantizado; esta regla no es configurable.
+Las fuentes y los ajustes están en T13.2. Si se exige prepago, el saldo debe cubrir la reserva. Un crédito promocional de Cloud no demuestra que exista ese bloqueo. Sin corte del proveedor no hay alquiler automático ni se muestra un máximo garantizado; esta regla no es configurable.
 
 ### 13.7 Lo que pagarás aunque no alquiles nada
 
@@ -1413,9 +1462,9 @@ Las fuentes y los ajustes están en T13.2. Si el saldo no cubre la reserva, no s
 
 La ronda supone 75 minutos en Windows y 76 en Linux, hasta que E0 (prueba en GitHub) los mida. Con tres a cinco rondas por unidad, las fases 1 a 4 costarían de 94 a 157 USD, sin descontar lo incluido.
 
-El coste mensual de cada máquina fija se pide en el alta y aparece en `/gasto`; sus trabajos muestran «0 USD adicionales». El servidor de Google exigiría subir el tope mensual de 60 USD.
+El coste mensual de cada máquina fija se pide en el alta y aparece en `/gasto`. Solo se muestran «0 USD adicionales» si ejecutar el trabajo no cambia lo que se paga. Una VM de Google por horas sigue teniendo coste aunque la administre el usuario. Mantener encendido todo el mes el servidor de 16 GB del ejemplo excedería el tope mensual ilustrativo de 60 USD incluso si hubiese créditos.
 
-Un disco retenido caduca a las 72 horas (propuesta), salvo que guarde resultados sin recoger: entonces Aether avisa y no lo borra. Un precio ausente o con más de 7 días impide alquilar (propuesta). Cada moneda tiene su tope, sin conversiones.
+A las 72 horas se revisa el disco retenido. Si falta recoger resultados, Aether avisa y no lo borra; la fecha no garantiza el fin del cobro. Un precio ausente o con más de 7 días impide alquilar (propuesta). Cada moneda tiene su tope, sin conversiones.
 
 ### 13.8 Confirmaciones y política de autonomía
 
@@ -1426,7 +1475,7 @@ Un disco retenido caduca a las 72 horas (propuesta), salvo que guarde resultados
 | 2. Tarjeta Sí/No | Alquilar, enviar un proyecto a un destino nuevo, añadir o quitar una máquina |
 | 3. Tarjeta «Autorizar» | Perder resultados, subir un tope, ampliar la política, crear un recurso permanente |
 
-Las dos tarjetas existen hoy (`src-tauri/src/tui/chat/selector.rs:45`, `:51`). La de alquiler mostrará oferta, precio con su fecha, ventana, coste estimado, importe reservado, hora de fin, lo que seguirá cobrándose y qué datos salen del PC. Con un agente llevará dos líneas: «Máquinas», con su máximo, y «Modelos», con el tope que declares de esa cuenta o «sin tope conocido». Sin declararlo, un agente autónomo con clave de API no empieza en una máquina alquilada.
+Las dos tarjetas existen hoy (`src-tauri/src/tui/chat/selector.rs:45`, `:51`). La de alquiler mostrará oferta, precio con su fecha, ventana, coste estimado, importe reservado, hora de fin, lo que seguirá cobrándose y qué datos salen del PC. Con un agente llevará dos líneas: «Máquinas», con su máximo, y «Modelos», con el tope que declares de esa cuenta o «sin tope conocido». Sin declararlo, un agente autónomo con clave de API no empieza en una máquina alquilada. En Google también se muestran el crédito estimado, su fecha de consulta, los conceptos excluidos y el importe que se arriesga si el descuento no llega. Aceptar la tarjeta nunca aplica un beneficio pendiente.
 
 La política es el archivo `compute.json` (T6.9). Un cambio solo vale tras confirmarlo; un proyecto puede restringirla, nunca ampliarla, y ningún agente puede aplicarla a través de Aether. Sin tarjeta solo se admiten cuentas sin sesiones, claves ni secretos (sección 12.8); al principio, todo alquiler la pide (pregunta P6). `/autonomy stop` también impedirá iniciar trabajos y alquileres, y enumerará lo que sigue en marcha.
 
@@ -1444,6 +1493,66 @@ Cada importe se guardará como estimado, facturado o desconocido. La diferencia 
 | Dos peticiones no reservan el mismo dinero, y los reintentos no lo amplían | Coste de los modelos | Lo que gaste un programa con una clave sin tope |
 
 El tope de una clave de API se fija en la cuenta de su proveedor y tampoco es inmediato, como [advierte OpenAI](https://developers.openai.com/api/docs/guides/spend-limits).
+
+<a id="creditos"></a>
+
+### 13.11 ¿Me sirven los créditos de Google AI Ultra?
+
+**Para probarlo, sí; para prometer una factura de cero, no.** El beneficio que interesa es el que aparece en Google Developer Program como «créditos mensuales de IA generativa y Cloud». Su descripción incluye «any Google Cloud product». Eso justifica evaluar Compute Engine antes de contratar otro servicio. No prueba que una máquina concreta, su disco, una GPU o todo el tráfico estén cubiertos. Tampoco significa que una suscripción pague por sí sola cualquier consumo de modelos, GitHub, Hugging Face o RunPod.
+
+**Lo que cambia la decisión en este caso:**
+
+| Lo que se ve | Qué cuenta para el plan |
+|---|---|
+| Una asignación ya aplicada, con «$» y un vencimiento | Solo su saldo restante confirmado en la moneda de facturación, para el proyecto y conceptos elegibles |
+| Otra asignación con «$», pendiente de aplicar y con otro vencimiento | Cero disponible hasta que el titular la aplique y figure en la cuenta correcta |
+| Un crédito adicional anunciado por 300 USD | Verificar origen, saldo remanente, restricciones y vencimiento propios. Comprobar que no sea otra vista de una concesión ya registrada |
+| La palabra «mensuales» y dos fechas de caducidad | Registrar cada concesión por separado. No multiplicar el saldo por doce, extrapolar una renovación, sumar pesos y dólares ni suponer que se acumulan |
+
+El beneficio mensual no debe confundirse con la prueba gratuita de Google Cloud. Si los 300 USD provienen de esa prueba, se aplican sus propias condiciones: confirmar fecha real de fin, restricciones de GPU y qué sucede al agotarse o pasar a pago. No proponer un cambio de modalidad para desbloquear recursos automáticamente. No se presupone que los beneficios se puedan combinar ni quién decide cuál se descuenta primero. **La cuenta del proveedor es la fuente del descuento efectivo.** Aether no almacena los datos privados de esa cuenta en el repositorio.
+
+**Antes de lanzar, elige qué riesgo aceptas:**
+
+| Preferencia | Conducta de Aether |
+|---|---|
+| «No acepto ningún cargo a mi medio de pago» | No iniciar si el proveedor no demuestra un bloqueo de todos los cargos posibles, incluidos los que siguen tras apagar. En esta propuesta no se ha demostrado para Google |
+| «Solo si se estima cubierto» | Exigir saldo reciente y aplicable para toda la reserva, incluido margen y retención. Mostrar que aun así existe riesgo y exigir aceptación del importe bruto. Si falta información, bloquear |
+| «Prefiero usar créditos, pero acepto pagar hasta mi tope» | Mostrar la parte cubierta estimada y pedir autorización sobre el bruto. Lo incierto se trata como no cubierto, nunca como gratuito |
+
+Los topes por plan, día y mes se comprueban **antes del descuento**. Un aviso de presupuesto no detiene la factura. Una VM apagada puede conservar disco, instantáneas o una IP de pago; los datos retenidos para recuperar un resultado no se borran por agotar el saldo.
+
+**Ejemplo de uso, no saldo observado.** Imagina una sola asignación confirmada de 40 USD. Puedes apartar 5 USD por prudencia y distribuir los otros 35 entre compilaciones (20), agentes (10) y una prueba de GPU (5), sin reservar ninguna máquina. Es un reparto de prioridades, no permisos. Si la GPU no tiene cuota o no conviene, se deja sin usar. El momento de ampliar una partida es antes de autorizar el siguiente trabajo.
+
+Otra posibilidad con los mismos 40 USD, **en lugar de ese reparto**, sería usar 4 vCPU y 16 GB durante 4 h al día, 30 días. Con los precios de T23.1, si se libera la IPv4 al finalizar cada sesión pero se conserva el disco todo el mes:
+
+| Concepto | Cálculo ilustrativo en USD |
+|---|---:|
+| CPU y dirección, 120 horas | 120 × (0,134 + 0,005) = 16,68 |
+| Disco de 100 GiB, mes entero | 100 × 0,10 = 10,00 |
+| Coste bruto estimado | **26,68** |
+| Previsión con margen del 10 %, redondeada hacia arriba | **29,35** |
+| Holgura sobre los 35 planificables | **5,65** |
+
+No incluye salida de datos, impuestos ni servicios adicionales. No se descuentan dos veces el disco ni los 5 apartados. No es un plan de 30 días preaprobado: cada sesión necesita su ventana, sus topes y un saldo vigente. Si solo se cubre la CPU, el cálculo del posible pago cambia aunque el coste bruto sea idéntico.
+
+<a id="escenario-300"></a>
+
+#### Si se confirman 300 USD para Compute Engine
+
+Esta comparación usa **solo** esa asignación, suponiendo que los 300 USD siguen disponibles y que cubren CPU, dirección y disco. No cuenta con las asignaciones anteriores. Los 90 días sirven para comparar dos patrones de uso, **no** son una fecha de vencimiento atribuida al crédito.
+
+| Uso de la misma VM de 4 vCPU y 16 GB | Bruto ilustrativo | Lectura práctica |
+|---|---:|---|
+| Una prueba de dos horas y borrado inmediato | 0,31 USD | Comprobar primero qué cargos cubre realmente. Reservar también la posible retención (T23.1) |
+| Dos semanas, 24 h al día | 51,31 USD | Solo si E1 y E3 necesitan continuidad real; no es el coste de probar una compilación |
+| 4 h al día durante 90 días, conservando el disco | 80,04 USD | 360 h × 0,139 + tres mensualidades de disco de 10. Con margen: 88,05 USD |
+| 24 h al día durante 90 días, disco prorrateado | 329,83 USD | 2.160 h × (0,139 + 10/730). Supera los 300 incluso antes del margen |
+
+Son **alternativas**, no partidas que se suman. La proyección de 4 h diarias redondea el disco a tres meses completos por prudencia; al cotizar se usa el tiempo facturable real. Ninguna cifra incluye tráfico adicional, impuestos, almacenamiento externo ni uso de modelos. Si caduca antes, se acorta la proyección. Si el titular usa el mismo saldo para otros proyectos, se descuenta ese consumo antes de proponer otro trabajo.
+
+**Recomendación:** piloto → comprobar factura y limpieza → sesiones bajo demanda → medir si merece la pena mantener un entorno. Si el crédito desapareciera mañana, ¿seguiría compensando esa rutina a precio bruto? Si no, suspender nuevas reservas al perder cobertura y revisar los recursos que siguen cobrando. No convertir el saldo inicial en un gasto mensual permanente.
+
+**Al acercarse el vencimiento**, proponer un aviso a siete días y otro a un día con saldo, fecha y trabajos útiles ya solicitados que quepan. Sin trabajo pendiente, solo informar. No inventar una tarea, iniciar una VM, renovar, reintentar ni cambiar de proveedor para «aprovechar» el saldo. La regla técnica y los ejemplos de conciliación están en T13.6.
 
 [Volver al índice](#indice)
 
@@ -1700,6 +1809,8 @@ Solo dirá «Ya puedes apagar este PC» cuando cada máquina haya confirmado que
 
 **Gasto** (`/gasto`, C28). Muestra máquinas (ahora, hoy, mes, topes y coste mensual de las fijas), modelos en línea aparte y lo que quizá siga cobrando. **Detener todo lo alquilado** pide parar cada trabajo, guarda sus resultados y borra las máquinas. Si algo se perdería, lo enumera y exige «Autorizar». Lo que el proveedor no confirme queda como «Liberación pendiente», con su precio por hora.
 
+**En Google, la primera pantalla responde «¿qué me puede costar?».** Por asignación muestra moneda, estado, saldo comunicado y a qué hora, compromisos aún no reflejados, disponible estimado y caducidad. Por trabajo separa bruto estimado, reserva, descuento previsto, importe que podría pagar el usuario y, cuando consten, bruto facturado, crédito aplicado y cargo neto. «Sin confirmar» es distinto de cero. `/equipos` identifica quién creó la VM, quién puede borrarla, hora del corte y recursos que siguen cobrando. El chat y la interfaz de terminal usan los mismos datos que `/gasto`, no una estimación del modelo.
+
 ### 15.6 Las siete herramientas del chat
 
 El modelo rellena campos; el código valida, calcula y escribe la tarjeta. Un esquema describe una llamada y nunca la autoriza, como hoy (`src-tauri/src/aether/native_schemas.rs:5`). Si falta un dato, el chat pregunta una sola cosa. Cada herramienta crece con su fase y C40 completa lo que falte.
@@ -1863,7 +1974,7 @@ El fallo de un CLI no detiene el plan: el selector lo marcará «solo en el PC»
 
 ## 17. Compilación remota
 
-Compilar fuera será una ejecución normal de clase `task`: el código exacto va a otra máquina, allí se compila y se prueba, y al PC vuelven el recibo y los archivos pedidos. El primer destino será GitHub Actions, que no exige tener un servidor y es el único con Windows hasta la fase 8. Para una sola compilación con el PC libre, la ventaja de tiempo será pequeña o nula. El valor está en liberar sus 16 GB de memoria, no esperar turno y validar varias ramas a la vez.
+Compilar fuera será una ejecución normal de clase `task`: el código exacto va a otra máquina, allí se compila y se prueba, y al PC vuelven el recibo y los archivos pedidos. El primer ejecutor integrado será GitHub Actions, que no exige tener un servidor y es el único con Windows hasta la fase 8. Para una sola compilación con el PC libre, la ventaja de tiempo será pequeña o nula. El valor está en liberar sus 16 GB de memoria, no esperar turno y validar varias ramas a la vez.
 
 Hoy ya hay dos flujos que trabajan fuera del PC. `ci.yml` prueba Windows y Linux en cada pull request (`.github/workflows/ci.yml:3-6`). `release.yml`, lanzado a mano sin marcar la casilla de publicar, prueba, compila y deja los ejecutables para descargar (`.github/workflows/release.yml:7-12,84-90`). Lo que no está validado es el piloto `aether-cloud.yml`, que se lanza desde Aether (`docs/cloud-integration.md:3`). Lo demás es propuesta.
 
@@ -1873,9 +1984,10 @@ Hoy ya hay dos flujos que trabajan fuera del PC. `ci.yml` prueba Windows y Linux
 |---|---|---|
 | GitHub Actions, Windows y Linux | Tramo 2A: C7 (ejecutor) y C8 (`/compilar`). Lo abre E0, que lanza a mano los flujos actuales | Un commit ya publicado en GitHub |
 | Máquina Linux propia, por SSH | Tramo 2B: C9 a C16 y C17. Lo abren las pruebas E1 a E3 | Un equipo dado de alta |
-| Hugging Face Jobs con CPU, Linux | Fase 5: C29. Puede seguir al tramo 2A con C9 (supervisor), C27 y C28 (topes de dinero) | Saldo prepagado |
+| Google Compute Engine, Linux por SSH | E2 manual; en 2B se puede registrar una VM ya creada. C31 automatiza su ciclo tras E4 y C28 | Proyecto, acceso autorizado, precio y límite de tiempo; crédito solo si se confirma |
+| Alternativa: Hugging Face Jobs con CPU, Linux | Fase 5: C29. Puede seguir al tramo 2A con C9 (supervisor), C27 y C28 (topes de dinero) | Saldo prepagado |
 
-El recorrido es igual en los tres:
+El recorrido es el mismo en los destinos compatibles:
 
 1. **Pedir.** Con `/compilar` o una frase en el chat. La tarjeta muestra receta, destino, límites y última duración medida.
 2. **Fijar el código.** Un commit; en una máquina propia, también los cambios sin confirmar.
@@ -1894,6 +2006,7 @@ Una receta sirve para cualquier lenguaje, porque sus pasos son órdenes. La dete
 |---|---|---|
 | GitHub Actions | Windows y Linux | [14 GB de disco](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). Repositorio público: 4 procesadores y 16 GB de memoria; privado: 2 y 8 GB (27-12-2026) |
 | Máquina propia | Linux | Para publicar, glibc 2.35 como máximo (`.github/workflows/release.yml:92-97`) |
+| Google Compute Engine | Linux x64 | Punto de partida: 4 vCPU, 16 GB de memoria y 100 GiB de disco; comparar desde cero y con caché |
 | Hugging Face Jobs | Linux | [8 procesadores, 32 GB de memoria y 50 GB de disco](https://huggingface.co/docs/hub/jobs-pricing) (27-12-2026); velocidad sin medir |
 | El PC | Windows | Memoria y turno |
 | Windows propio y Apple | El suyo | Fase 8 |
@@ -1985,7 +2098,7 @@ La receta completa, la firma de los ejecutables (pregunta P17) y las licencias e
 
 ## 18. Machine Learning y cargas GPU
 
-Aether no entrenará modelos. Elegirá la máquina, limitará el gasto, comprobará los puntos de control y conservará el resultado; entrenar, guardar el estado y buscar hiperparámetros lo harán las herramientas que ya existen. El primer destino será Hugging Face Jobs con un bucket, su almacén de archivos, privado y de la misma cuenta. La fase 6 no empieza hasta que haya un entrenamiento real que sirva de prueba.
+Aether no entrenará modelos. Elegirá la máquina, limitará el gasto, comprobará los puntos de control y conservará el resultado; entrenar, guardar el estado y buscar hiperparámetros lo harán las herramientas que ya existen. Se evaluará primero una VM de Google con una GPU y almacenamiento privado independiente de la máquina. El entrenamiento y la recuperación no requieren una cuenta de Hugging Face. La fase 6 no empieza hasta que haya un entrenamiento real que sirva de prueba.
 
 Hoy no existe nada de esto. La única carga de GPU del código es la voz local con CUDA (`src-tauri/src/voice/whisper.rs:1`), y los modelos locales se consumen, pero no se despliegan (`src-tauri/src/assistant_local.rs:1-6`).
 
@@ -2047,9 +2160,9 @@ Varias GPU en una máquina no exigen nada nuevo: es una orden de `torchrun` en l
 
 | Orden | Proveedor | Por qué | Tope en dinero |
 |---|---|---|---|
-| 1 | Hugging Face Jobs (C29) | Corta a la hora fijada y [monta el bucket](https://huggingface.co/docs/hub/jobs-configuration) con los puntos | Saldo prepagado, sin recarga automática |
-| 2, si un caso lo exige | RunPod (C37) | GPU de 24 GB más baratas; antes hace falta C35 (almacén general) | Igual |
-| 3 | Google (C31) | Máquina completa con disco; la GPU exige cuota | Ninguno |
+| 1 | Google Compute Engine (C31) | GPU solo con cuota, disponibilidad, precio y almacenamiento comprobados. Comparar coste por entrenamiento recuperable | Ninguno demostrado; un crédito no bloquea cobros |
+| 2, opcional | Hugging Face Jobs (C29) | [Monta su almacén](https://huggingface.co/docs/hub/jobs-configuration) con los puntos y evita administrar la VM | Saldo prepagado sin recarga, si se confirma el bloqueo |
+| 3, si aporta una mejora | RunPod (C37) | Comparar GPU, preparación, volumen y salida; necesita C35 | Verificar prepago, recarga y cargos del volumen |
 | Sin adaptador | Modal | Incluye un crédito mensual, útil para probar a mano | Sin comprobar |
 
 Los precios están en T13. **Se comparan por coste hasta terminar, no por hora**, con la velocidad de la prueba corta. Sin ella, Aether muestra las ofertas y no declara ninguna más económica.
@@ -2077,7 +2190,7 @@ El cierre seguirá este orden: última métrica, exportación, subida, verificac
 
 Faltan datos que decidirían el diseño: qué biblioteca se usa, cuánto ocupa un punto, cuánto dura el trabajo y dónde están los datos. Tampoco habría con qué probar una reanudación.
 
-Conviene hacer a mano el primer entrenamiento, con Hugging Face Jobs o con el crédito mensual de Modal. La fase se abre cuando exista uno que ya funcione en una sola GPU, con su duración, el tamaño de sus datos y una métrica (preguntas P19 y P20). Antes debe estar C29, que a su vez exige los topes de dinero.
+La fase se abre con un entrenamiento manual reproducible en una sola GPU: duración, tamaño de datos, métrica y un punto recuperado (P19 y P20). Sirve un equipo disponible o una VM de Google autorizada. Para automatizar la ruta de Google se necesitan C28, C31 y el almacén comprobado de C35; C32 valida los puntos. C29 es una alternativa, no una dependencia.
 
 [Volver al índice](#indice)
 
@@ -2201,7 +2314,7 @@ Los encargos nocturnos, las cadenas (`/pipelines`) y la comparación de dos mode
 
 ## 20. Tecnologías existentes que conviene reutilizar
 
-Aether se apoyará en OpenSSH, systemd y Git para trabajar en tus otras máquinas; en GitHub Actions y Hugging Face Jobs, para hacerlo sin tener ninguna; y en las herramientas de cada proyecto, para compilar o entrenar. Ningún gestor de clústeres o de nubes sirve como base; dstack es el único que convendría conectar más adelante. Quien trabaje solo en local no instalará ni arrancará nada nuevo. Licencias, compatibilidad y costes están en T20.
+Aether se apoyará en OpenSSH, systemd y Git para trabajar en tus otras máquinas; en GitHub Actions para validar sin servidor y en Google Compute Engine para alquilarlo; y en las herramientas de cada proyecto, para compilar o entrenar. Ningún gestor de clústeres o de nubes sirve como base; dstack es el único que convendría conectar más adelante. Quien trabaje solo en local no instalará ni arrancará nada nuevo. Licencias, compatibilidad y costes están en T20.
 
 ### 20.1 Reglas para adoptar una herramienta (propuesta)
 
@@ -2230,8 +2343,8 @@ El tramo 2A de la sección 26 usa GitHub Actions y el 2B, máquinas propias.
 | Instalar versiones de lenguajes | rustup, uv o mise, si el proyecto las declara | Tramo 2B |
 | Llegar a un equipo detrás de un router | Tailscale o WireGuard, con instrucciones y sin código en Aether | Tramo 2B |
 | Avisar con el PC apagado | ntfy (pregunta P14) | Fase 4 |
-| Alquilar por minutos, con CPU o GPU | Hugging Face Jobs y su almacén | Fase 5 |
-| Alquilar una máquina con disco | Google Compute Engine, mediante `gcloud` | Fase 5, cuando haga falta |
+| Alquilar una máquina con disco, CPU o GPU | Google Compute Engine; Cloud Storage si los datos deben sobrevivir | Piloto manual en fase 0, alta por SSH en 2B, alquiler por Aether en fase 5 |
+| Ejecutar por minutos sin administrar una máquina | Hugging Face Jobs y su almacén | Opción de la fase 5 |
 | Entrenar | PyTorch, TensorFlow o lo que use el proyecto | Fase 6 |
 | Datos en otro almacén, GPU en otro proveedor, búsqueda de parámetros | rclone y restic; RunPod; Optuna | Fase 6, solo si un caso lo exige |
 | Más nubes y clústeres | dstack | Fase 8 |
@@ -2353,7 +2466,7 @@ Probabilidad (P) e impacto (I) son juicios: alto (A), medio (M) o bajo (B). Los 
 | 5 | El camino local y el remoto se separan con el tiempo | A/M | Entrega y criterio de final compartidos | Una función escrita dos veces | C6, C18 |
 | 6 | Empeora el uso en un solo PC | M/A | Límite fijo de procesos, memoria y arranque (sección 24.1) | Medidas peores que las iniciales | E5 |
 | 7 | No hay dónde validar: el repositorio prohíbe compilar y probar en el PC (`AGENTS.md:9`) | A/A | Validar en GitHub un commit exacto, antes que nada | Ramas terminadas que esperan | E0, C1 |
-| 8 | No tienes una máquina Linux con systemd | M/M | El tramo 2A y Hugging Face Jobs no la necesitan | Respuesta a P1 | C7, C29 |
+| 8 | No tienes una máquina Linux con systemd | M/M | Probar con una VM de Google temporal si se autoriza el coste; Actions no necesita servidor propio | Respuesta a P1 y P4 | C7, C11, C31 |
 | 9 | El inicio de sesión de un CLI caduca o falla sin nadie delante | M/A | Admitir solo los CLI que superen la prueba; aviso | Fallos antes de 48 horas | E1, C21 |
 | 10 | Se pierde una máquina, propia o alquilada, con trabajo sin recoger | M/A | Recibo, final del registro y commits a salvo antes de borrar | Días sin traer resultados | C13, C14, C24, C28 |
 | 11 | Un CLI, un proveedor o un nodo cambia de versión. RunPod fijó la retirada de su API v1 para el [15-11-2026](https://docs.runpod.io/api-reference-v2/migrate-from-v1.md); `claude -p`, sin terminal, tendrá [otro modo por defecto](https://code.claude.com/docs/en/headless.md) | A/M | Versiones probadas y acordadas al conectar; lo desconocido no cuenta como éxito | Respuestas ilegibles | C10, C21, C27 |
@@ -2378,9 +2491,10 @@ Probabilidad (P) e impacto (I) son juicios: alto (A), medio (M) o bajo (B). Los 
 | Servidor alquilado por meses, de 16 GB, para compilar Aether | [59,49 EUR en Hetzner](https://www.hetzner.com/cloud/regular-performance/); unos 111 USD en Google con [`e2-standard-4`](https://cloud.google.com/products/compute/pricing/general-purpose), disco de 100 GiB e IPv4 | Solo para agentes bastan 4 GB: unos 31 USD en Google con `e2-medium` y 30 GiB |
 | Validar una unidad en GitHub | 0 en un repositorio público. En uno privado, unos 1,21 USD por validación en los dos sistemas: de 94 a 157 USD para las 26 unidades de la primera versión, con 3 a 5 validaciones cada una (estimación que E0 corregirá) | El plan gratuito [incluye 12 USD al mes](https://docs.github.com/en/billing/reference/product-usage-included) |
 | Suscripciones y claves de los modelos | Las que ya pagas | Más máquinas no dan más cuota |
+| Crédito de Cloud pendiente, agotado, vencido o no aplicable | Hasta el bruto de la ejecución y los residuos que sigan cobrando | Separar saldo, reserva y cargo final. Sin cobertura confirmada, no usar el descuento para decidir |
 | Saldo prepagado de Hugging Face o RunPod | Lo que cargues | El primero [caduca](https://huggingface.co/docs/hub/billing) y el segundo [no se devuelve](https://docs.runpod.io/accounts-billing/billing.md) |
 
-El coste mensual de cada máquina fija figura en su ficha y en `/gasto`; compilar en ella cuesta «0 USD adicionales». El coste de la fase 0 está en T23.
+El coste mensual de cada máquina fija figura en su ficha y en `/gasto`; «0 USD adicionales» solo vale si el trabajo no amplía el gasto. El coste de la fase 0 está en T23.
 
 Lo que sigue cobrándose con todo apagado está en la sección 13.7. Otros costes no se ven de antemano:
 
@@ -2462,7 +2576,7 @@ T6.10 fija los ejemplos que deben compartir cliente y nodo. Para cada operación
 |---|---|---|
 | E0 · GitHub | ¿Se puede validar y recuperar el ejecutable sin servidor? Distinguir el SHA de origen del candidato combinado por el piloto | T23.2 |
 | E1 · Cinco CLI | ¿Cuáles reciben el encargo, conservan sesión y dejan resultado con el PC apagado? | T23.3 |
-| E2 · Compilación en servidor | ¿Caben código, memoria y disco? ¿Qué cambia entre caché fría y caliente? | T23.4 |
+| E2 · Compilación en servidor | ¿Cabe en una VM pequeña? ¿Cuánto cuesta liberarla y qué crédito se aplicó realmente? Separar caché fría y caliente | [Piloto](#piloto-google) y T23.4 |
 | E3 · Dos semanas | ¿Qué faltó usando las herramientas existentes? Si nada, no construir el sistema distribuido | T23.5 |
 | E4 · Google | ¿Qué queda cobrando después de detener, borrar o perder el contacto? | T23.6 |
 | E5 · Referencia local | ¿Cuánto cuesta hoy el uso sin Compute? Si no se autoriza, registrar «sin medida», no una mejora | T23.7 |
@@ -2616,7 +2730,11 @@ La persona escribe `/ausencia`. Aether enumera qué seguirá y qué se detendrá
 
 ### 25.4 Entrenamiento nocturno con tope de 10 USD
 
-**Fase 6 (C32 a C34) sobre Hugging Face Jobs (C29, fase 5).** «Entrena este modelo durante la noche con una GPU de al menos 24 GB, guarda cada 15 minutos, no gastes más de 10 dólares, conserva el modelo, apaga la máquina y avísame».
+**Fase 6.** «Entrena este modelo durante la noche con una GPU de al menos 24 GB, guarda cada 15 minutos, no gastes más de 10 dólares, conserva el modelo, apaga la máquina y avísame».
+
+**Primera opción: Google (C31, C35, C32–C34).** ¿Los 10 USD son un límite de lo que Aether puede autorizar o exiges que la factura nunca lo supere? En el segundo caso se descarta Google si no ofrece el bloqueo. En el primero, se compara una GPU disponible con la memoria pedida, se comprueba el almacén privado y se reserva el bruto, aunque se espere cubrirlo con créditos. Si falla la prueba corta, se detiene la VM; si el punto de control no se ha copiado, no se borra el único disco. [Coste y recorrido](#t25).
+
+**Alternativa opcional: Hugging Face Jobs (C29).** Si se prefiere un ejecutor que gestione el contenedor, el ejemplo siguiente muestra cómo cambia la cuenta. No se puede pagar con el crédito de Google.
 
 Aether muestra las ofertas y la persona elige la [L4, a 0,80 USD por hora](https://huggingface.co/docs/hub/jobs-pricing). La A10G cuesta 1,00: solo compensa si es más de 1,25 veces más rápida con ese programa, y aún no se ha medido. RunPod tiene ofertas más baratas, pero exige construir otro adaptador (C37); T25.4 compara las cinco opciones por lo que costaría terminar.
 
@@ -2643,7 +2761,7 @@ Si el primer paso registrado no es posterior al guardado, el programa ignoró el
 
 ### 25.6 Veinte experimentos comparados
 
-**Fase 6 para lanzarlos y compararlos (C26, C33 y C29); fase 7 para encadenarlo todo con un guion (C39).**
+**Fase 6 para lanzarlos y compararlos (C26, C33 y el destino elegido); fase 7 para encadenarlo todo con un guion (C39).** El ejemplo con C29 es alternativo: el presupuesto de Google no se transfiere al cambiar de nube.
 
 1. Claude prepara el script y una prueba sin GPU comprueba que funciona. Hasta aquí no se alquila nada.
 2. La persona revisa los cambios y aprueba una sola tarjeta para los 20 experimentos, de cuatro en cuatro, con 1,75 USD como máximo cada uno.
@@ -2658,7 +2776,7 @@ Un formato declarativo (C41 y C42) solo se construirá si el guion resulta insuf
 
 ### 25.7 Procesar 100 GB fuera y traer solo el informe
 
-**Fase 5 si caben en Hugging Face (C29); fase 6 para otros almacenes (C35 y C36).** Son 41.233 archivos en el PC, unos 62 GB comprimidos, con 20 Mbps de subida.
+**Mover los datos antes de alquilar.** En Google, C31 permite la copia básica y C35–C36 añaden reanudación y catálogo. El cálculo siguiente usa la alternativa de Hugging Face (C29). Son 41.233 archivos en el PC, unos 62 GB comprimidos, con 20 Mbps de subida.
 
 Un agente escribe el programa sin leer los datos y lo prueba con el 1 % de los archivos. Después Aether compara: 1,4 horas en el PC; fuera, unas 8 horas de subida y 2 de proceso, por menos de 0,10 USD. **Recomienda el PC** y lo explica.
 
@@ -2700,6 +2818,8 @@ Se puede volver a la versión anterior: `project.json` y `radar_memory.db` no ca
 
 El primer resultado útil llega pronto: ocho unidades de trabajo bastan para pedir `/compilar` y recibir el ejecutable de GitHub Actions, sin servidor. La primera versión funcional, con agentes que siguen con el PC apagado, son las fases 1 a 4: 26 unidades. Cada fase deja algo utilizable y permite parar sin perder lo hecho.
 
+**Cómo leer las cifras en 3.1.** La tabla conserva las 43 unidades y estimaciones del diseño de 3.0 para poder compararlo. Los identificadores indican responsabilidades, no el orden de construcción. C29 y C37 son opcionales. Hay que volver a estimar C27, C28, C31 y C35 antes de comprometer un calendario: el control de asignaciones y el almacenamiento de Google no estaban incluidos con este alcance.
+
 ### 26.1 Resumen
 
 | Fase | Qué puedes hacer al terminar | Unidades | Líneas (estimación) |
@@ -2733,11 +2853,11 @@ Son 26 unidades y entre 15.800 y 50.700 líneas (estimación). La revisión del 
 
 ### 26.3 Fase 0. Pruebas sin construir
 
-Los pasos y el coste están en T23. Cada prueba pide tu autorización.
+Los pasos y el coste están en T23. Cada prueba pide tu autorización. Para decidir si los créditos sirven, empezar por [P4 y el piloto breve de E2](#piloto-google); no esperar a integrar el resto.
 
 **Qué obtienes sin escribir código.** Usar desde el PC un Aether instalado en el servidor, dar tareas a sus agentes y apagar el PC. Faltarán la lista única, compilar con una orden y los avisos.
 
-**Qué abre cada una.** E0 (validar en GitHub) abre el tramo 2A. E1 (los cinco CLI en un servidor), E2 (compilar allí) y la conclusión de E3 (dos semanas de uso real) abren el 2B. La fase 3 exige además que un CLI conserve su sesión y que falte la lista única o uses los otros tres CLI. E4 (Google) precede a C31, y E5 (medidas del PC), a C2. La fase 1 no espera a E1, E2 ni E3.
+**Qué abre cada una.** E0 (validar en GitHub) abre el tramo 2A. E1 (los cinco CLI en un servidor), E2 (compilar allí) y la conclusión de E3 (dos semanas de uso real) abren el 2B. La fase 3 exige además que un CLI conserve su sesión y que falte la lista única o uses los otros tres CLI. E4 (Google) precede a C31, y E5 (medidas del PC), a C2. La fase 1 no espera a E1, E2 ni E3. La comprobación de cobertura precede a cualquier propuesta de gasto en Google. Un piloto manual de E2 no sustituye E1, E3 ni E4.
 
 ### 26.4 Fase 1. Base local
 
@@ -2824,32 +2944,32 @@ OpenCode queda en modo interactivo, porque los turnos autónomos actuales no lo 
 
 ### 26.8 Fase 5. Alquilar
 
-C27, C28 y C29 pueden ir justo después del tramo 2A y de C9, porque Hugging Face Jobs no necesita máquina propia ni canal SSH. Compilar allí exige diez unidades, 6.900–21.400 líneas: C3, C4, C5, C6, C7, C8, C9, C27, C28 y C29. C30 y C31 necesitan además el tramo 2B. Qué va primero lo decides tú (P31).
+**Orden recomendado: C27 → C28 → C31 → C30.** Primero el contrato y la reserva, después un destino explícito de Google y solo entonces la comparación automática. El alta segura y la transferencia de 2B se reutilizan; C31 requiere además E4. No hace falta crear primero una cuenta en otra nube. Si la VM manual de 2B resuelve el problema, se puede posponer toda la fase.
 
 | Unidad | Contenido | Comparable | Aceptación |
 |---|---|---|---|
-| C27, M. Proveedores | Interfaces internas, registro de proveedores y proveedor falso | `aether/cloud/operations.rs`, `aether/cloud/state.rs` (534) | Crear y perder la respuesta no crea dos máquinas |
-| C28, L. Dinero | Topes, reservas, hasta tres apagados, búsqueda de olvidadas, `/gasto` y «Detener todo lo alquilado» | `persistence/budgets.rs`, `persistence/usage_ledger.rs`, `tui/chat/usage_card.rs` (1.902) | Peticiones simultáneas nunca superan el tope; sin precio no se crea nada |
-| C29, M. Hugging Face Jobs | Primero CPU y contenedor, después GPU; código y resultados en tu espacio privado | `aether/cloud/github.rs`, `.github/aether-cloud/runner.mjs` (470) | Límite de tiempo y de espera siempre, un único intento, y el proveedor lo corta |
+| C27, M. Proveedores | Interfaces internas, registro, entradas, almacenes y proveedor falso | `aether/cloud/operations.rs`, `aether/cloud/state.rs` (534) | Crear y perder la respuesta no crea dos máquinas |
+| C28, L. Dinero | Topes brutos, reservas de dinero y créditos, hasta tres apagados, búsqueda de olvidadas, `/gasto` y «Detener todo lo alquilado» | `persistence/budgets.rs`, `persistence/usage_ledger.rs`, `tui/chat/usage_card.rs` (1.902) | Peticiones simultáneas no superan el tope ni reservan dos veces el mismo saldo; sin precio no se crea nada |
+| C31, M en 3.0. Google | Aprovisionamiento bajo demanda con fin obligatorio, identidad verificable y copia básica a Cloud Storage cuando haga falta | `aether/cloud/github.rs`, `aether/cloud/operations.rs` (438) | E4 desde Aether; ni duplicados ni recursos cobrando sin explicación. Recuperar antes de borrar |
 | C30, M. Colocación | Grupos de máquinas, criterios, paso a la nube y reparto por memoria | `aether/dispatch/ranking.rs`, `aether/dispatch/router.rs`, con pruebas (897) | Dos trabajos que no caben juntos esperan y dicen por qué |
-| C31, M. Google | Máquinas con hora de fin | `aether/cloud/github.rs`, `aether/cloud/operations.rs` (438) | Los pasos de E4 desde Aether; al terminar no queda disco ni dirección |
+| C29, M. Hugging Face Jobs, opcional | Primero CPU y contenedor; GPU si aporta valor | `aether/cloud/github.rs`, `.github/aether-cloud/runner.mjs` (470) | Un único intento; espera y ejecución limitadas por el proveedor. Puede omitirse sin bloquear Google |
 
-C31 se abre cuando necesites una máquina alquilada con disco, por ejemplo para agentes.
+**Cuándo añadir C29.** Si evita administrar una VM para un trabajo corto o mejora el coste total medido. Puede construirse con C9, C7 y C28 y sus dependencias sin esperar a C31. Si no hay un caso concreto, no se construye.
 
-**Puerta de salida.** Diez alquileres pequeños con menos del 10 % de diferencia entre cálculo y factura, y ninguno olvidado.
+**Puerta de salida.** En diez alquileres pequeños autorizados, comparar estimación y tarifa bruta facturada (objetivo: diferencia inferior al 10 %). Comprobar por separado créditos aplicados y neto, sin duplicar descuentos ni dejar recursos olvidados. Una factura pendiente no demuestra cobertura. No crear diez trabajos solo para completar la muestra.
 
 **Si se para aquí.** Se alquila con tope, sin reanudar entrenamientos.
 
 ### 26.9 Fase 6. Datos y GPU
 
-No empieza sin un entrenamiento real que sirva de prueba (P19). Las cuatro últimas unidades esperan, además, a que un caso exija otro almacén u otro proveedor.
+No empieza sin un entrenamiento real que sirva de prueba (P19). Para reanudar en otro equipo se adelanta C35 a C32. El catálogo completo, RunPod y la búsqueda automática esperan a que un caso los necesite.
 
 | Unidad | Contenido | Comparable | Aceptación |
 |---|---|---|---|
 | C32, L. Puntos de control | Detección, subida, conservación y reanudación | `aether/edit/checkpoint.rs`, `aether/edit/handoff.rs`, con pruebas (2.696) | Uno a medias no se ofrece; se reanuda en otra máquina |
 | C33, M. GPU y métricas | Sonda, compatibilidad, parada temprana y comparación | `aether/comparison.rs`, `aether/comparison/` (1.309) | Se descarta una máquina con menos VRAM de la declarada |
 | C34, M. Entrenamiento | Recetas, ayudante de Python, prueba corta y registro de modelos | `persistence/response_benchmarks.rs`, con pruebas (927) | Un error de datos aparece antes de pagar horas |
-| C35, M. Motores de datos | `rclone` y `restic` | `verify/exec.rs` (672) | Cinco cortes en 10 GB repiten como máximo el 10 % (T23.8) |
+| C35, M. Motores de datos | Copia verificable y reanudable sobre el almacén elegido, incluidos Google, `rclone` y `restic` según el caso | `verify/exec.rs` (672) | Cinco cortes en 10 GB repiten como máximo el 10 % (T23.8) |
 | C36, M. Catálogo | Versiones, caché, coste de mover y privacidad | `persistence/live_journal.rs`, `persistence/live_tests.rs` (836) | Aether no transfiere datos `restricted` fuera de las máquinas autorizadas |
 | C37, M. RunPod | Trabajo sin SSH que deja todo en un almacén | `aether/cloud/github.rs`, `aether/cloud/operations.rs` (438) | Termine con 0 o con 1, se ejecuta una vez y nada sigue cobrando |
 | C38, S. Optuna | Búsqueda de parámetros sobre una serie | `.github/aether-cloud/runner.mjs` (297) | Reiniciar no repite las terminadas |
@@ -2899,7 +3019,8 @@ Rutas principales, no todas las aristas. Cada flecha significa «habilita parte 
 contrato ─► datos ┤                                             ├─► elección ─► agentes ─► entrega
     │             └─► canal SSH ─► alta ─► permisos y entornos ─┘
     ├─► supervisor ────┘
-    └─► proveedores ─► reserva ─► Jobs ─► puntos de control ─► entrenamiento
+    └─► proveedores ─► reserva ─► Google u otro destino autorizado
+                     almacén verificable + supervisor ─► puntos de control ─► entrenamiento
 ```
 
 ### 27.2 Dependencias completas
@@ -2913,13 +3034,14 @@ En cada celda se lee «unidad: requisitos directos». El guion significa que no 
 | 2B | C9: C5 · C10: C6, C9 · C11: C10 · C12: C11 · C13: C3, C10 · C14: C10 · C15: C9, C11 · C16: C12, C15, C8 · C17: C13, C7 |
 | 3 | C18: — · C19: C2, C11 · C20: C19 · C21: C12, C19 |
 | 4 | C22: C12, C16 · C23: C13, C20, C21, C22, C18 · C24: C22, C23 · C25: C23 · C26: C8, C24 |
-| 5 | C27: C5 · C28: C6, C8, C27 · C29: C9, C7, C28 · C30: C16, C28 · C31: C11, C28 |
-| 6 | C32: C9, C29 · C33: C11, C8 · C34: C32, C33 · C35: C14 · C36: C35, C30 · C37: C28, C35, C32 · C38: C26, C33 |
+| 5 | C27: C5 · C28: C6, C8, C27 · C31: C12, C14, C28 · C30: C16, C28 · C29 opcional: C9, C7, C28 |
+| 6 | C32: C9, C35 · C33: C11, C8 · C34: C32, C33 · C35: C14, C27 · C36: C35, C30 · C37: C28, C35, C32 · C38: C26, C33 |
 | 7 | C39: C22, C26 · C40: C24, C28, C39 · C41: C39 · C42: C24, C41 · C43: C42 |
 
 - E0 abre 2A. E5 aporta la referencia antes del cambio de host (C2). El servidor propio se habilita tras E1, E2 y la conclusión de E3; si no aporta valor, se detiene esa ruta.
 - La fase 3 necesita además al menos un CLI viable. La fase 4 exige demostrar entrega, recuperación y control con el PC apagado, no solo que una terminal se vea a distancia.
-- Se pueden adelantar C27, C28 y C29 tras 2A y el supervisor C9, sin desplegar SSH. El cierre mínimo de dependencias de código para Jobs comprende las diez unidades de 26.8, **no** la experiencia completa de las fases anteriores. Google exige además alta y E4. El orden respecto de agentes se decide en P31.
+- Para Google se unen el acceso seguro y la copia de 2B con C27 y C28. C31 incorpora la gestión de la máquina, tras E4. C30 usa el adaptador disponible; puede desarrollar su lógica con el proveedor falso. No es necesario ejecutar C29 ni C37. Un proveedor real exige además consentimiento específico para cuenta, operación y destino.
+- C35 comprueba la copia sobre un almacén declarado por C27. Para entrenar en la nube, añadir al camino de C32–C34 **un** destino compatible, no todos. En Google es C31 con su almacén; una máquina propia puede usar otro almacén autorizado.
 - Entrenamiento exige un caso real. En automatización, C39 y C40 no requieren construir el motor de flujos. C41, C42 y C43 solo se abren con los dos casos de 26.10.
 
 ### 27.3 Camino crítico
@@ -2932,7 +3054,8 @@ Estas son cadenas, no el coste total de llegar al resultado: faltan ramas parale
 | Elegir máquina propia | C5 → C9 → C10 → C11 → C12 → C16 | 5.700 a 16.500 |
 | Entregar un plan, por número de unidades | C3 → C4 → C6 → C10 → C11 → C12 → C16 → C22 → C23 → C24 | 6.900 a 21.400 |
 | Entregar un plan, por tamaño | C5 → C9 → C10 → C11 → C12 → C21 → C23 → C24 | 9.800 a 27.000 |
-| Ejecutar en Hugging Face Jobs | C5 → C6 → C7 → C8 → C28 → C29 | 4.600 a 14.000 |
+| Alquilar en Google | C5 → C27 → C28 → C31, más la rama de SSH y copia y la prueba E4 | Por estimar con crédito y almacenamiento |
+| Ejecutar en Hugging Face Jobs (opcional) | C5 → C6 → C7 → C8 → C28 → C29 | 4.600 a 14.000 |
 
 ### 27.4 Qué puede avanzar en paralelo
 
@@ -3053,7 +3176,7 @@ Posponer no es olvidar: cada pieza tiene una condición que la abre y se dice co
 
 ### 29.3 Por dónde se cortaría si hubiera que elegir
 
-El orden de valor es este: fase 1, tramo 2A (compilar con GitHub Actions), tramo 2B (máquinas propias) y fases 3 y 4 (agentes remotos). Cada corte deja algo que funciona. El alquiler con Hugging Face Jobs puede adelantarse justo después del tramo 2A, porque no necesita ninguna máquina propia. La fase 6 no debería empezar sin un entrenamiento real, ni la segunda mitad de la fase 7 sin dos flujos que la justifiquen.
+La primera decisión es si compensa Google por horas. Basta una prueba acotada de E2 para decidir si seguir investigando. Si se implementa, conservar la fase 1, 2A para validar en GitHub, 2B para equipos propios o una VM ya creada, y 3–4 para los agentes. Después, si se repite la administración manual, automatizar Google con C27, C28 y C31. No añadir Jobs o RunPod sin una ventaja medida, ni empezar la fase 6 sin un entrenamiento real o la segunda mitad de la 7 sin dos flujos que la justifiquen.
 
 [Volver al índice](#indice)
 
@@ -3069,9 +3192,9 @@ Cada pregunta trae una recomendación. Las del primer grupo son las que hacen fa
 
 | N.º | Pregunta | Recomendación | Qué cambia según la respuesta |
 |---|---|---|---|
-| P1 | ¿Qué equipos tienes, con qué sistema, cuánta memoria y cuáles pueden quedarse encendidos? | Usar uno propio con Linux, o en el que puedas instalarlo. Para compilar Aether, 16 GB; solo para agentes, 4 GB. Si no hay ninguno, una máquina de nube encendida las dos semanas de la prueba (coste en T23) | Sin máquina, solo se puede avanzar con GitHub Actions, que ya cubre el tramo 2A |
-| P4 | Si la primera máquina es de Google, ¿has sido antes cliente de pago o has gastado la prueba gratuita? | Si no la has usado, gastarla en la fase 0: 300 USD durante 90 días cubren las pruebas sin factura. No sirve para GPU mientras la cuenta sea de prueba | El coste de la fase 0 |
-| P15 | ¿El repositorio de Aether es público o privado en GitHub? | Dato necesario para la primera prueba | En uno privado, la máquina de Windows es menor y consume minutos incluidos o de pago |
+| P1 | ¿Qué equipos tienes, con qué sistema, cuánta memoria y cuáles pueden quedarse encendidos? | Usar uno propio con Linux, o en el que puedas instalarlo. Para compilar Aether, 16 GB; solo para agentes, 4 GB. Si no lo hay, evaluar una VM por horas antes de plantear dos semanas completas (T23) | Sin máquina, solo se puede avanzar con GitHub Actions, que ya cubre el tramo 2A |
+| P4 | ¿Qué asignación de Cloud está aplicada, en qué moneda, a qué proyecto, hasta cuándo y para qué cargos? | Contrastar cada una con Cloud Billing. Confirmar renovación, compatibilidad y si se admite algún cargo no cubierto. Si se exige cero y no hay bloqueo, no alquilar | Viabilidad del piloto y gasto máximo aceptable |
+| P15 | ¿El repositorio de Aether es público o privado en GitHub? | Dato necesario para E0, no para el piloto privado por SSH | En uno privado, la máquina de Windows es menor y consume minutos incluidos o de pago |
 | P12 | ¿Aceptas que un servidor propio guarde sesiones de tus CLI y código en claro? | Sí, en un equipo de tu plena confianza y en una cuenta distinta de la que compila. En la misma cuenta, cualquier dependencia que se ejecute al compilar podría leer esas sesiones | Sin ello no puede alojar agentes con el PC apagado |
 | P29 | ¿Qué cuentas trabajarán en el servidor, y cuáles sin nadie delante? | Empezar con una sola, en una sola máquina. Para Codex sin navegador hay que activar el código de dispositivo en ChatGPT; si Antigravity no conserva la sesión sin escritorio, dejarlo en el PC | Qué se prueba en E1 |
 | P27 | ¿Autorizas medir en tu PC una batería completa y una compilación final (prueba E5)? | Sí, una sola vez; `AGENTS.md` exige una petición expresa | Sin ella, la comparación usa tiempos deducidos de fechas de archivos |
@@ -3082,7 +3205,7 @@ Cada pregunta trae una recomendación. Las del primer grupo son las que hacen fa
 
 | N.º | Pregunta | Recomendación |
 |---|---|---|
-| P31 | Después de compilar con GitHub Actions, ¿qué va primero: tus propias máquinas y los agentes remotos, o el alquiler? | Tus máquinas y los agentes, que son tus objetivos originales. El alquiler con Hugging Face Jobs puede adelantarse si no tienes ningún equipo Linux |
+| P31 | ¿Basta una VM de Google creada por ti o quieres que Aether la gestione? | Probarla manualmente antes de automatizar. Si compensa, Google primero; conservar SSH y Actions. Jobs solo ante una ventaja medible |
 | P2 | ¿Hay o habrá un equipo tuyo siempre encendido? | Sí, aunque sea modesto. Con él, las noches no cuestan alquiler |
 | P24 | ¿Aceptas «Continuar allí» con una sesión nueva y un resumen, en lugar de la conversación original, en la primera versión? | Sí; la conversación nativa se añade por CLI cuando su prueba pase |
 | P25 | ¿Aceptas empezar la automatización con guiones y dejar las noches y cadenas actuales como están hasta que dos flujos reales justifiquen un motor nuevo? | Sí; evita mantener dos motores |
@@ -3112,7 +3235,7 @@ Cada pregunta trae una recomendación. Las del primer grupo son las que hacen fa
 
 | N.º | Pregunta | Recomendación |
 |---|---|---|
-| P5 | ¿Qué topes quieres por plan, día y mes, y en qué moneda? | 10, 12 y 60 USD para empezar, con el coste mensual de las máquinas fijas incluido |
+| P5 | ¿Qué topes brutos aceptas por plan, día y mes, en qué moneda y cuánto saldo quieres apartar? | Empezar sin permiso de gasto. Distinguir cero cargos, cobertura estimada y pago aceptado (13.11). Los ejemplos de 10, 12 y 60 USD no se activan solos |
 | P6 | ¿Desde qué importe quieres ver siempre una tarjeta? | Todo alquiler al principio; más adelante, 5 USD |
 | P7 | Si tus equipos están ocupados, ¿cuánto se espera antes de proponer un alquiler? | 30 minutos, y siempre como propuesta |
 | P8 | Si una GPU se pierde de noche, ¿puede Aether alquilar otra dentro del mismo tope? | Desactivado al principio. Permitirlo después solo si la receta lo admite, hay un punto de control comprobado y una máquina propia encendida guarda una clave limitada del proveedor |
@@ -3123,7 +3246,7 @@ Cada pregunta trae una recomendación. Las del primer grupo son las que hacen fa
 |---|---|---|
 | P19 | ¿Qué entrenamiento real y con qué datos servirá para aceptar la fase 6? | Sin uno, no empezar esa fase |
 | P20 | ¿Qué usas para entrenar? | Si no hay preferencia, Trainer de Hugging Face y el marcador `DONE.json` |
-| P21 | ¿Qué almacén de datos quieres primero? | Hasta 100 GB y con Hugging Face Jobs, su espacio privado incluido. Con más datos o varias nubes, Backblaze B2 hasta unas cuatro lecturas completas al mes y Cloudflare R2 si se lee más |
+| P21 | ¿Dónde deben quedar los datos y cuánto tiempo? | SSH para recoger una compilación. Para reanudar en Google, comparar Cloud Storage privado con otra copia autorizada. Usar el almacén de Jobs solo si se elige ese ejecutor |
 | P22 | ¿Qué velocidad de subida tienes en casa? | Medirla: decide si enviar 100 GB tiene sentido |
 | P23 | ¿Tienes algún conjunto de más de 10 GB que quieras procesar fuera? | Si no, dejar los motores de datos para cuando aparezca |
 
@@ -3161,7 +3284,7 @@ Una máquina dice en `caps`, dentro de la respuesta a `hello`, qué campos opcio
 | `agent` | Recetas `agent` y encargos | C23, agente remoto |
 | `plan` | Recibir y continuar un plan | C24, entrega del plan |
 | `schedule` | Horarios y series | C26, series y horarios |
-| `inputs`, `container` | Entradas y `env.image` | C29, Hugging Face Jobs |
+| `inputs`, `container` | Entradas y `env.image` | C27 declara las capacidades; cada destino indica cuáles admite. Una VM sin contenedor puede aceptar `inputs` |
 | `checkpoint` | Puntos de control y reanudación | C32, puntos de control |
 | `gpu` | `needs.gpu`, métricas y parada temprana | C33, GPU y métricas |
 | `trial` | Prueba corta | C34, recetas de entrenamiento |
@@ -3199,8 +3322,8 @@ Una máquina dice en `caps`, dentro de la respuesta a `hello`, qué campos opcio
 | `not_before_ms` | Hora antes de la cual no puede empezar |
 | `priority` | `interactive`, `normal` o `background` |
 | `equipment` (C23) | Instrucciones, skills y comandos aprobados para un agente: `path` y `sha` de cada archivo |
-| `inputs` (C29) | Entradas resueltas a una versión exacta, con tamaño y huella |
-| `store` (C29) | Almacén al que van salidas y puntos de control. Con `null` se quedan en la máquina |
+| `inputs` (C27) | Entradas resueltas a una versión exacta, con tamaño y huella |
+| `store` (C27) | Almacén al que van salidas y puntos de control. Con `null` se quedan en la máquina |
 
 `owner` y `epoch` no están en `spec.json`, porque cambian durante la vida de la ejecución; se transmiten al iniciar o delegar y se guardan en `owner.json` con el nombre de la unidad, `boot_id`, `spec_sha`, `resume_from` y `used`.
 
@@ -3242,8 +3365,8 @@ Las claves del contrato 1 están en la sección 6.3. Estas llegan después, como
 | `each` | C26 | En `kind: array`: `list` (parámetros de cada elemento) o `grid` (valores que se combinan), `allowFailed`, y `open` si admite elementos nuevos | Error en una serie |
 | `limits.runs`, `.parallel` | C26 | Ejecuciones hijas que pueden crearse y cuántas a la vez | Error en una serie |
 | `place` | C30, colocación completa | `groups`, `prefer` y `spill` (sección 9.2) | Los del proyecto o del usuario |
-| `inputs[]` | C29 | `name`, `ref` y `mode` (`copy` o `mount`). Sin `ref`, la da la petición | Sin entradas |
-| `env.image` | C29 | Imagen con su huella, con `env.kind: container` | Error en esa clase |
+| `inputs[]` | C27 | `name`, `ref` y `mode` (`copy` o `mount`). Sin `ref`, la da la petición | Sin entradas |
+| `env.image` | C27 | Imagen con su huella, con `env.kind: container` | Error en esa clase |
 | `checkpoint` | C32 | `detector`, `everySecs`, `keepLast`, `keepBest`, `graceSecs` y `resume`, que vale `auto` (cualquier GPU compatible) o `same` (solo la misma) | No se reanuda solo |
 | `needs.gpu` | C33 | `count`, `vendor`, `memoryClassGb`, `precision` y `cuda` (versión mínima) | Sin GPU |
 | `metrics` | C33 | `select`: `name` y `goal` (`min` o `max`) | Sin comparación |
@@ -3251,7 +3374,7 @@ Las claves del contrato 1 están en la sección 6.3. Estas llegan después, como
 | `trial` | C34 | Prueba corta antes de un alquiler: `params` y `timeSecs` que sustituyen a los normales | Sin prueba; obligatoria en un alquiler largo con GPU (sección 11.5) |
 | `delegated` | C39, puerta para agentes | Límites para pedir trabajos: `recipes`, `place`, `runs`, `parallel`, `timeSecs`, `cost` | Solo puede proponer |
 
-- `ref` admite `path:<ruta>`, `run:<ejecución>/<salida>`, `ds:<nombre>@<versión>`, `hf://…@<commit>` y `s3://…` (sección 10.4).
+- `ref` admite `path:<ruta>`, `run:<ejecución>/<salida>`, `ds:<nombre>@<versión>`, `gs://…` con generación fijada, `hf://…@<commit>` y `s3://…` (sección 10.4). Para Google se propone `kind: gcs`, disposición `files` y copia verificada por tamaño y huella. Una ruta sin versión resuelta o un montaje no admitido no son entradas válidas.
 - En un agente, `limits.timeSecs` no cuenta la espera entre encargos ni la espera a una persona o a la cuota. La hora de fin de una máquina alquilada sigue corriendo.
 - Una prueba corta es una ejecución hija y gasta dentro del mismo tope.
 - Quedan para la fase 8 `env.file` (devcontainer y Nix) y las claves de los servicios: `kind: service`, `ports`, `health` y `restart`. También `members`, varios procesos coordinados en varias máquinas. Solo un servicio en una máquina propia podrá llevar `timeSecs: null`.
@@ -3286,7 +3409,7 @@ Las claves del contrato 1 están en la sección 6.3. Estas llegan después, como
 | `AETHER_DEADLINE` | Hora de fin en milisegundos, siempre anterior al corte del proveedor | C9 |
 | `AETHER_STOP_FILE` | Ruta de `stop`: si existe, hay que guardar y salir | C9 |
 | `AETHER_ONLY_TESTS` | Ruta de un JSON con las pruebas que deben repetirse; sin definir en la ejecución normal. Si el programa la ignora, se repite el paso entero | C9 |
-| `AETHER_INPUT_<NOMBRE>` | Ruta local de cada entrada | C29 |
+| `AETHER_INPUT_<NOMBRE>` | Ruta local de cada entrada | C27 |
 | `AETHER_CHECKPOINTS`, `AETHER_CHECKPOINT_EVERY_SECS` | Ruta de `ckpt/` e intervalo pedido | C32 |
 | `AETHER_RESUME_FROM` | Punto de control que debe cargar; sin definir si empieza de cero | C32 |
 
@@ -3564,7 +3687,7 @@ Un recibo `lost` o `refused` escrito por `serve` o `tick` usa el mismo formato, 
 | `run:<id>` | Un flujo o unos límites delegados que ya se aprobaron |
 | `schedule:<id>` | Un horario aprobado por su huella |
 
-**Permiso.** El primero corresponde al trabajo del ejemplo, en una máquina propia. El segundo es el de un trabajo de dos horas en Hugging Face Jobs con una GPU L4, a [0,80 USD por hora](https://huggingface.co/docs/hub/jobs-configuration) el 27-12-2026 y con un margen del 10 %. Los 8.100 segundos de máquina incluyen 15 minutos adicionales a las dos horas activas: 2,25 × 0,80 × 1,10 = 1,98 USD.
+**Permiso.** El primero corresponde al trabajo del ejemplo, en una máquina propia. El segundo ilustra el adaptador opcional de C29: un trabajo de dos horas en Hugging Face Jobs con una GPU L4, a [0,80 USD por hora](https://huggingface.co/docs/hub/jobs-configuration) el 27-12-2026 y con un margen del 10 %. Los 8.100 segundos de máquina incluyen 15 minutos adicionales a las dos horas activas: 2,25 × 0,80 × 1,10 = 1,98 USD.
 
 ```json
 {"permit":1,"run":"6f0c2b7e-8a41-4c1d-9e55-0b7a3f21c9d4","policy_sha":"sha256:…",
@@ -3628,7 +3751,9 @@ La máquina calcula lo que queda como `deadline_ms − now_ms`, con la hora que 
 {"policy":1,
  "default_machine":{"prj_aether":"mch_taller"},
  "without_card":{"machines":["mch_taller"],"rent":{"currency":"USD","max_micro":0}},
- "rent":{"providers":["hf"],"max_live":1,"max_hours":12,"interruptible":false},
+ "rent":{"providers":["gce"],"max_live":1,"max_hours":12,"interruptible":false,
+         "credits":{"mode":"covered_estimate","max_age_secs":3600,"buffer_micro":5000000,
+                    "currency":"USD","require_hard_cap":true}},
  "limits":[{"scope":"plan","period":"total","currency":"USD","max_micro":10000000},
            {"scope":"global","period":"day","currency":"USD","max_micro":12000000},
            {"scope":"global","period":"month","currency":"USD","max_micro":60000000}],
@@ -3643,8 +3768,12 @@ La máquina calcula lo que queda como `deadline_ms − now_ms`, con la hora que 
 | `limits[].scope` | `global`, `plan` (cada plan o ejecución raíz), `plan:<id>` o `project:<id>` |
 | `limits[].period` | `day` (últimas 24 horas), `month` (mes natural) o `total` |
 | `without_card.machines` | Solo cuentas sin sesiones, claves ni secretos (sección 13.8) |
+| `rent.providers` | Lista de adaptadores permitidos. `gce` es Compute Engine. Para el ejemplo opcional de Jobs hay que aprobar `hf` aparte |
+| `rent.credits.mode` | `off`: no imputar créditos; `prefer`: estimarlos sin reducir el bruto; `covered_estimate`: exigir cobertura estimada completa |
+| `max_age_secs`, `buffer_micro`, `currency` | Antigüedad máxima de la lectura y cantidad apartada una sola vez por presupuesto en esa moneda. Una hora y 5 USD son ejemplos, no una garantía de actualidad |
+| `require_hard_cap` | Si es verdadero, exigir bloqueo externo de todo cargo no cubierto. Ni el corte de tiempo ni el margen lo sustituyen |
 
-Sin ningún tope `global` en la moneda del alquiler no se puede reservar dinero.
+Sin ningún tope `global` en la moneda del alquiler no se puede reservar dinero. En este ejemplo conservador, **Google está seleccionado pero no se lanzaría**: falta demostrar el bloqueo externo. Cambiar esta exigencia requiere otra aprobación. En ausencia de política aprobada no se concede permiso de alquiler. La política no contiene credenciales, saldos ni concesiones futuras.
 
 ### T6.10 Casos de prueba compartidos
 
@@ -3677,7 +3806,7 @@ Este apartado contiene el SQL de `runs.db`, separado por la unidad de trabajo qu
 - Las columnas con JSON se llaman `body`, `caps`, `rules`, `marks` o `resources`, o llevan un comentario.
 - Estados, clases y motivos son texto que valida Rust. SQL solo contiene reglas que no cambiarán: un único intento vivo, un final con resultado y dinero no negativo.
 - Un paso solo hace referencia a tablas de C6 (base de ejecuciones) o de unidades de las que la suya depende (sección 27). Por eso dos pasos independientes se pueden aplicar en cualquier orden.
-- Si una unidad necesita antes una tabla que aquí figura en otra, la crea la primera que se integre, con la misma definición, y el paso de la otra no la repite. Es el caso de `stores`, que usan Hugging Face Jobs (C29), los puntos de control (C32) y los motores de copia (C35), y de `data_versions` y `data_places`, que usan las recetas de entrenamiento (C34) y el catálogo (C36).
+- Si una unidad necesita antes una tabla que aquí figura en otra, la crea la primera que se integre, con la misma definición, y el paso de la otra no la repite. Es el caso de `stores`, que declara C27 y usan Google (C31), Hugging Face Jobs (C29), los puntos de control (C32) y los motores de copia (C35), y de `data_versions` y `data_places`, que usan las recetas de entrenamiento (C34) y el catálogo (C36).
 - Aether crea `project_id` la primera vez que un proyecto se usa en una ejecución. No lo deduce del nombre ni de la ruta: dos proyectos con el mismo nombre no comparten permisos ni historial.
 
 **Versión.** `user_version` vale 100 × compatibilidad + paso. El número de paso se asigna al integrar cada unidad, en el orden real, así que aquí no figura. Añadir tablas, o columnas opcionales, solo sube el paso.
@@ -3910,9 +4039,9 @@ CREATE TABLE charges(                  -- solo se añade; nunca se corrige una f
   CHECK((basis='unknown') = (amount_micro IS NULL))) STRICT;
 CREATE INDEX charges_time ON charges(currency, at_ms);
 
--- C29: almacenes
+-- C27: almacenes compartidos por los adaptadores
 CREATE TABLE stores(
-  store_id TEXT PRIMARY KEY, kind TEXT NOT NULL,  -- hf_bucket y, con C35, s3 o restic
+  store_id TEXT PRIMARY KEY, kind TEXT NOT NULL,  -- gcs, hf_bucket y, con C35, s3 o restic
   url TEXT NOT NULL, region TEXT, trust TEXT NOT NULL,
   max_data_class TEXT NOT NULL, grant_kind TEXT NOT NULL, secret_ref TEXT,
   created_ms INTEGER NOT NULL) STRICT;
@@ -3957,7 +4086,7 @@ CREATE TABLE workflow_nodes(
 
 ### T7.3 Reserva de dinero
 
-La reserva es una sola instrucción dentro de `BEGIN IMMEDIATE`. Los topes se leen, en esa misma transacción, del último documento de política aprobado (`run_specs` con `doc='policy'`, sección T6.9), de modo que no existe una segunda copia que pueda discrepar. Si inserta cero filas, no se llama al proveedor.
+La parte bruta de la reserva es una sola instrucción dentro de `BEGIN IMMEDIATE`. Los topes se leen, en esa misma transacción, del último documento de política aprobado (`run_specs` con `doc='policy'`, sección T6.9), de modo que no existe una segunda copia que pueda discrepar. Si inserta cero filas, no se llama al proveedor. El SQL siguiente no descuenta promociones ni implementa el registro de créditos de 3.1. Si se usa ese registro, la misma transacción debe comprobar y anotar también el compromiso descrito al final de T7.3 antes de confirmar.
 
 ```sql
 WITH policy(body) AS (
@@ -4003,6 +4132,16 @@ AND NOT EXISTS(SELECT 1 FROM caps c
 - **Entrega de un plan.** El PC reserva entero lo que el plan puede gastar, con una fila `kind='plan'` cuyo máximo es la suma de los permisos de sus ejecuciones. En la misma transacción, las filas que esas ejecuciones ya tuvieran pasan al `plan_id` del plan. Si no cabe en los topes, se deshace todo y el plan no se envía. Mientras el plan está abierto solo cuenta esa fila; al cerrarse, pasa a `gone` con coste 0 y cuentan los alquileres que el responsable comunicó con `plan.get`.
 - **Responsable.** Reserva con la misma instrucción en su propio `runs.db`, con la política que llegó dentro del plan. No puede superar el permiso de cada ejecución, que el PC ya apartó, y no necesita consultarlo.
 - **Recurso permanente**, como un almacén: una fila por mes natural. La renovación se apunta siempre, aunque supere un tope, porque ese gasto existe; lo que queda bloqueado es el gasto nuevo.
+
+**Extensión de C28 para 3.1, pendiente de diseño físico.** No confundir los tres hechos siguientes con un solo saldo mutable. El esquema histórico y las comprobaciones de T7.4 no incluyen esta extensión.
+
+| Registro lógico | Identidad e información mínima |
+|---|---|
+| Concesión y lectura | Proveedor, alias de facturación, identificador estable de concesión y de lectura, moneda, vigencia, restricciones de proyecto y concepto, origen, saldo restante, fecha de consulta y fecha hasta la que incorpora cargos |
+| Compromiso | Una imputación única por reserva, concesión y concepto, con importe, vigencia y estado. Una nueva lectura no crea otra concesión. Una repetición de la misma operación no crea otro compromiso |
+| Liquidación | Referencia de cargo y revisión, bruto, descuento efectivamente aplicado y neto en la moneda indicada. Separar cargos ajenos y ajustes; no imputar un descuento agregado a un trabajo sin evidencia |
+
+El escritor de las reservas serializa también los compromisos. Si otra ejecución consumió el disponible entre la vista previa y la confirmación, recalcula o revierte **ambas** anotaciones y no crea la máquina. La vista previa nunca aparta dinero. Un plan entregado solo puede subdividir lo que ya quedó reservado; el responsable no vuelve a descontarlo ni presupone un nuevo mes de créditos. Si no puede comprobar una condición exigida al arrancar, espera. Véase T13.6.
 
 ### T7.4 Comprobaciones realizadas
 
@@ -4283,7 +4422,7 @@ El adaptador traduce las acciones al contrato: en un trabajo sin máquina admini
 | [RunPod](https://www.runpod.io/pricing) | Usar la oferta concreta y sumar prueba, disco y almacenamiento, no una tarifa media de GPU | T25.4 compara velocidades mínimas y una reanudación. Una oferta interrumpible se calcula con trabajo perdido |
 | Almacén para 100 GB durante un mes | [B2](https://www.backblaze.com/cloud-storage/pricing): 0,63 hasta tres lecturas completas, 1,63 con cuatro y 2,63 con cinco. [R2](https://developers.cloudflare.com/r2/pricing/): 1,67 en este ejemplo | B2 hasta cuatro lecturas, R2 desde la quinta. Recalcular solicitudes, franquicias compartidas, salida del origen y unidades GB/GiB antes de elegir |
 
-En el ejemplo de T25.4 la prueba de 15 minutos cuesta 0,20. Diez horas de L4 añaden 8,00. La reserva con un 10 % de margen es 9,02; no se deben cargar los 0,20 otra vez. Un importe de ejemplo no es un límite del proveedor.
+En la alternativa de Hugging Face de T25.4 la prueba de 15 minutos cuesta 0,20. Diez horas de L4 añaden 8,00. La reserva con un 10 % de margen es 9,02; no se deben cargar los 0,20 otra vez. Un importe de ejemplo no es un límite del proveedor.
 
 ### T13.5 Restos que hay que buscar
 
@@ -4298,6 +4437,19 @@ Recurso que sobrevive al trabajo, con 730 horas por mes cuando corresponde:
 | Resultados, cachés y puntos de control | Depende de retención, lecturas y región | Mostrar fecha de próxima revisión y último ejemplar recuperable; no caduca la única copia por ahorrar |
 
 Las 72 horas marcan una revisión, no garantizan el borrado. Si quedan datos o el PC sigue apagado, la cuenta puede seguir creciendo. El aviso y el cálculo mensual deben reflejarlo incluso si se superó el tope.
+
+### T13.6 Crédito promocional: cómo decidir sin contar dos veces el saldo
+
+**Entrada.** Empezar con una lectura manual fechada que aporte el titular. Una consulta automática de solo lectura sería opcional, con permiso específico y tras demostrar qué datos ofrece y con qué retraso. No se presupone una API de saldo instantáneo ni que el extractor de facturación identifique el crédito de cada ejecución. Aplicar un beneficio, vincular proyectos o cambiar el medio de pago queda fuera de Aether.
+
+1. **Descomponer la oferta.** Separar máquina, GPU si se cobra aparte, disco activo y retenido, IP, salida, operaciones, almacenamiento externo y demás conceptos aplicables. No sumar GPU dos veces si la máquina ya la incluye. Una tarifa desconocida bloquea el alquiler automático; cobertura desconocida implica cero descuento estimable para esa línea.
+2. **Filtrar por cargo.** Solo considerar una asignación aplicada en la cuenta vinculada al proyecto, vigente para el intervalo facturable, la moneda, el servicio y la unidad tarifaria concretos. Verificar las posibles exclusiones de región y uso. Si el fin o la retención cruzan la caducidad, separar los intervalos demostrables o descartar la cobertura incierta. No convertir monedas para aprobar. Sin evidencia de acumulación, no sumar concesiones que podrían cubrir el mismo consumo.
+3. **Calcular el disponible conservador.** Partir del saldo restante comunicado, no del importe original. Restar compromisos y consumos aún no reflejados, incluidos otros usos conocidos de la cuenta; aplicar una vez el colchón del presupuesto y no bajar de cero. Si la lectura está vencida, carece de un corte conciliable o no se puede acotar el consumo compartido, mostrar «sin confirmar» y no contar con él. Una fecha reciente no corrige por sí sola el retraso de facturación.
+4. **Comparar con la reserva bruta.** Estimar la cobertura por concepto sin asignar dos veces el mismo saldo ni el mismo cargo. Para planificar puede darse prioridad a lo que vence antes, pero el proveedor decide la imputación real. Mostrar tanto el neto previsto como la exposición sin descuento. Resolver el modo de T6.9 y los topes de T7.3; nunca reducir `money.max_micro` consumido porque se espera un descuento.
+5. **Revalidar y reservar juntos.** Al aprobar y justo antes de crear, comprobar identidad, precio, validez y plazo. Si cambia la decisión, detenerse y actualizar la propuesta, sin ampliar el permiso. Una respuesta perdida mantiene el compromiso y pasa a conciliación (T13.3). Un intento cancelado solo devuelve lo que se demuestra no consumido.
+6. **Cerrar en dos tiempos.** Confirmar el cese de recursos no equivale a liquidar la factura. Mantener el consumo pendiente hasta identificar qué incluye el nuevo saldo; sustituir estimación por cargo observado, sin deducirlo otra vez de un saldo que ya lo incorpora. Una renovación solo existe al observar otra concesión. Un ajuste tardío actualiza el historial y puede impedir nuevos trabajos, nunca borra resultados.
+
+**Ejemplo de conciliación, sin colchón.** Se leen 10 USD disponibles y se apartan 3 para una ejecución. Otra de 8 no cabe en modo de cobertura completa. Se confirma un coste de 2 con descuento de 2: mientras la lectura siga siendo la inicial y ya no haya otros cargos pendientes, quedan 8 planificables. Al llegar un saldo de 8 que incluye ese descuento, siguen siendo 8, no 6. Si la factura no aclara qué incluye, el saldo no se da por conciliado.
 
 [Volver al índice](#indice)
 
@@ -4565,7 +4717,9 @@ En un repositorio privado hay una segunda incógnita, la memoria: 8 GB pueden no
 
 **Máquina Linux propia.** Para compilar Aether se recomiendan 16 GB; con 4 GB solo sirve para agentes. Si su glibc, la biblioteca de C del sistema, es posterior a la 2.35, lo compilado vale para usarlo, no para publicarlo: `release.yml` rechaza ese caso (`.github/workflows/release.yml:130-132`). Compilar ejecuta código de las dependencias, así que se hace en una cuenta sin sesiones de los CLI ni secretos (sección 12.4).
 
-**Hugging Face Jobs con CPU.** Lo añade C29 (Hugging Face Jobs), solo para Linux:
+**Google Compute Engine, Linux.** En E2 y 2B el titular prepara la VM, establece su fin y asume su limpieza. Se trata como nube conocida, no como equipo doméstico gratuito. El acceso por SSH no permite crear, reiniciar ni borrar recursos. En C31 Aether prepara la misma ejecución sobre una VM gestionada, después de reservar el coste y confirmar el corte. El código puede viajar por el canal autorizado sin publicar una rama. El recorrido completo de prueba está en [T23.1](#piloto-google).
+
+**Alternativa: Hugging Face Jobs con CPU.** Lo añade C29 (Hugging Face Jobs), solo para Linux:
 
 - **Entorno.** Una imagen propia con Ubuntu 22.04, que lleva glibc 2.35, Rust, Node y las herramientas de compilación, fijada por versión. Puede guardarse en un [repositorio privado de imágenes de la cuenta](https://huggingface.co/docs/hub/jobs-images).
 - **Código.** Un archivo de Git con el commit y su historial, en el bucket privado de la cuenta, que es su almacén de archivos y se monta como una carpeta.
@@ -4600,6 +4754,7 @@ Un cambio sin confirmar se guarda en `refs/aether/in/<id>`, dentro del repositor
 |---|---|---|
 | Máquina propia | `aether-node exec`, allí mismo | En la carpeta del intento, 14 días por defecto |
 | GitHub Actions | El PC, con lo que recoge | En GitHub, 14 días |
+| Google Compute Engine | `aether-node` por SSH, en la VM | Recibo y resultados recogidos antes de borrar; almacén separado si se requiere |
 | Hugging Face Jobs | `aether-node exec`, dentro del trabajo | En el bucket |
 
 Al recoger de GitHub, C7:
@@ -4756,7 +4911,7 @@ La de Linux cambia `needs.os`, quita `.exe` de las rutas e instala antes `zsh`, 
 
 ## T18. Detalle de entrenamiento y GPU
 
-Este apartado completa la sección 18 y conserva su numeración: T18.4 detalla la 18.4. Los precios de las GPU están en T13 y el significado exacto de cada clave, en T6.3. Todo es propuesta. Corresponde a las unidades C32 (puntos de control), C33 (GPU y métricas) y C34 (recetas de entrenamiento), sobre C29 (Hugging Face Jobs).
+Este apartado completa la sección 18 y conserva su numeración: T18.4 detalla la 18.4. Los precios de las GPU están en T13 y el significado exacto de cada clave, en T6.3. Todo es propuesta. Corresponde a las unidades C32 (puntos de control), C33 (GPU y métricas) y C34 (recetas de entrenamiento), con C35 para copiar y comprobar; Google (C31) es el primer destino de nube y Jobs (C29) una alternativa.
 
 ### T18.1 Ejemplo de campos y plantillas
 
@@ -4797,10 +4952,10 @@ El programa usa el contrato de T6.4: guarda en `AETHER_CHECKPOINTS`, carga `AETH
 
 Aether nunca abrirá el contenido de un punto: la documentación de `torch.load` advierte de que [no deben cargarse datos de origen no confiable](https://docs.pytorch.org/docs/2.16/generated/torch.load.html).
 
-**Dos etapas.**
+**Antes y después de C32.**
 
-1. **Con C29.** El programa escribe directamente en el bucket montado, como [recomienda Hugging Face](https://huggingface.co/docs/hub/jobs-training), porque el disco del trabajo se descarta al terminar. Para seguir, el usuario lanza otro trabajo con el mismo bucket. Aether no comprueba los puntos.
-2. **Con C32.** El programa escribe en el disco del trabajo y el supervisor sube cada punto completo y lo comprueba. A partir de ahí la reanudación puede ser automática.
+1. **Sin C32.** En Google el programa guarda en disco y se copia cada punto completo al almacén independiente. Hay que comprobar manualmente que otra máquina puede leerlo antes de retirar la primera. **Alternativa con C29.** El programa escribe directamente en el bucket montado, como [recomienda Hugging Face](https://huggingface.co/docs/hub/jobs-training), porque el disco del trabajo se descarta al terminar. Para seguir, el usuario lanza otro trabajo con el mismo bucket. Aether no comprueba los puntos.
+2. **Con C32 y C35.** El programa escribe en el disco del trabajo y el supervisor sube cada punto completo y lo comprueba. A partir de ahí la reanudación puede ser automática.
 
 **Subida y conservación, con C32.** Al detectar un punto completo, el supervisor:
 
@@ -4879,7 +5034,9 @@ En una máquina basta una orden en la receta: `torchrun --standalone --nproc-per
 | Lambda | No encontrado | No estudiado | Con [dstack](https://dstack.ai/docs/concepts/backends/), fase 8 |
 | Vast.ai | [No figura al crear la instancia](https://docs.vast.ai/api-reference/instances/create-instance.md) | No estudiado | Con dstack, fase 8; solo material que podría ser público |
 
-**Hugging Face Jobs (C29).**
+**Google Compute Engine (C31).** Antes del intento corto, comprobar la cuota del modelo de GPU en esa zona, la disponibilidad y los cargos que cubre cada concesión. Una GPU concedida no implica descuento, y un descuento no concede cuota. Guardar en una ubicación privada que sobreviva a la VM. Sin permiso para restaurar allí o sin prueba de lectura del punto recibido, no anunciar reanudación. Un error de cuota no habilita otro proveedor.
+
+**Hugging Face Jobs (C29, opcional).**
 
 - `--timeout` empieza a contar al arrancar el intento, con la descarga de la imagen incluida. La espera de la GPU va aparte y puede durar 24 horas por defecto.
 - Aether calcula los dos límites para que `--scheduling-timeout` más `--timeout` no pase de `deadline_ms`. Si vence la espera, el resultado es `no_capacity`.
@@ -4944,7 +5101,9 @@ Con el PC apagado, un responsable disponible puede completar los pasos 6 a 8. Si
 | Tamaño de un punto de control | Fijar el intervalo y cuántos se conservan |
 | Métrica y objetivo | `metrics.select` y `stopWhen` |
 
-Para obtenerlos sin escribir código en Aether, el usuario puede lanzarlo a mano en Hugging Face Jobs. Es una acción de pago, que decide y ejecuta él. Los nombres en mayúsculas son ejemplos:
+La primera prueba puede hacerse en una VM de Google con cuota de GPU, copiando un punto completo al almacén y comprobando una reanudación sin el disco original. No presupone créditos utilizables ni autoriza el gasto.
+
+Como alternativa, el usuario puede lanzarlo a mano en Hugging Face Jobs. Es una acción de pago, que decide y ejecuta él. Los nombres en mayúsculas son ejemplos:
 
 ```bash
 hf buckets create CUENTA/experimentos --private
@@ -5237,14 +5396,15 @@ La columna «Windows» indica si la herramienta funciona en el PC que da las ór
 | sccache ([Apache-2.0](https://github.com/mozilla/sccache)) | Caché de compilación en máquinas vacías | PC y máquina | Un proceso local. [No guarda el enlazado](https://raw.githubusercontent.com/mozilla/sccache/main/README.md) | Solo como caché. Aether la activa en los pasos cuyo programa es `cargo` (`crates/aether-worktrees/src/verify.rs:354-355`); `verify.mjs` no la activa en Windows (`scripts/verify.mjs:116`) | C15, fase 2 |
 | Tailscale ([BSD-3 en el cliente](https://github.com/tailscale/tailscale)) o [WireGuard](https://www.wireguard.com/install/) | Llegar a equipos detrás de un router | PC y máquina | Tailscale es [gratuito para uso personal](https://tailscale.com/pricing), pero depende de su servicio | Instrucciones en el alta; sin código en Aether | C11, fase 2 |
 | ntfy ([Apache-2.0 y GPL-2.0](https://github.com/binwiederhier/ntfy)) | Aviso al teléfono con el PC apagado | No necesita nada en Windows | Gratuito, pero [quien conozca el nombre del tema puede leerlo](https://docs.ntfy.sh/publish/) | El nombre es largo, aleatorio y secreto (pregunta P14) | C24, fase 4 |
-| `hf` ([Apache-2.0](https://github.com/huggingface/huggingface_hub)), Hugging Face Jobs y sus *buckets* (almacenes) | Ejecutar un trabajo por minutos, con CPU o GPU, y guardar sus datos | PC; el trabajo corre en un contenedor Linux | [Saldo positivo](https://huggingface.co/docs/hub/jobs-pricing) en la cuenta | Primer alquiler. El almacén se [monta con escritura](https://huggingface.co/docs/hub/jobs-configuration) dentro del trabajo | C29, fase 5; puntos de control, C32, fase 6 |
-| `gcloud` (licencia sin confirmar) | Crear, buscar y borrar máquinas de Google | [PC](https://docs.cloud.google.com/sdk/docs/install) | Una instalación con Python incluido | Cuando se necesite una máquina alquilada con disco | C31, fase 5 |
-| Docker Engine ([Apache-2.0](https://github.com/moby/moby)) y Podman ([Apache-2.0](https://github.com/podman-container-tools/podman)) | Entorno en contenedor en una máquina tuya | PC y máquina, mediante [WSL 2](https://podman.io/docs/installation) | Memoria y una máquina virtual en Windows; Docker Desktop tiene [condiciones propias](https://docs.docker.com/subscription-billing/desktop-license/) | Opción de la receta, nunca obligatoria. En Hugging Face Jobs el contenedor lo administra el proveedor | `env.image`, C29; en máquinas tuyas, cuando un proyecto lo exija |
+| `hf` ([Apache-2.0](https://github.com/huggingface/huggingface_hub)), Hugging Face Jobs y sus *buckets* (almacenes) | Ejecutar un trabajo por minutos, con CPU o GPU, y guardar sus datos | PC; el trabajo corre en un contenedor Linux | [Saldo positivo](https://huggingface.co/docs/hub/jobs-pricing) en la cuenta | Ejecutor opcional. El almacén se [monta con escritura](https://huggingface.co/docs/hub/jobs-configuration) dentro del trabajo | C29, fase 5; puntos de control, C32, fase 6 |
+| `gcloud` (licencia sin confirmar) | Crear, buscar y borrar máquinas de Google | [PC](https://docs.cloud.google.com/sdk/docs/install) | Una instalación con Python incluido | Primer proveedor de máquinas gestionado; el piloto manual no exige integrar esta herramienta | C31, fase 5 |
+| Google Cloud Storage | Conservar entradas versionadas, puntos y resultados fuera de la VM | Proyecto y ubicación aprobados | Permisos mínimos por trabajo; precio y cobertura por confirmar | No hace falta para recoger por SSH; no se elimina al apagar la VM | Copia básica C31; recuperación verificable C35 y C32 |
+| Docker Engine ([Apache-2.0](https://github.com/moby/moby)) y Podman ([Apache-2.0](https://github.com/podman-container-tools/podman)) | Entorno en contenedor en una máquina tuya | PC y máquina, mediante [WSL 2](https://podman.io/docs/installation) | Memoria y una máquina virtual en Windows; Docker Desktop tiene [condiciones propias](https://docs.docker.com/subscription-billing/desktop-license/) | Opción de la receta, nunca obligatoria. En Hugging Face Jobs el contenedor lo administra el proveedor | `env.image`, contrato C27; ejecución en C29; en máquinas tuyas, cuando un proyecto lo exija |
 | Dev Containers CLI ([MIT](https://github.com/devcontainers/cli)) y Nix ([LGPL-2.1](https://github.com/NixOS/nix)) | Entornos que el proyecto ya describe | Nix [no incluye Windows](https://nix.dev/manual/nix/latest/installation/supported-platforms) | Contenedores o un almacén de paquetes | Opción de la receta | Cuando un proyecto ya los use |
 | PyTorch ([tipo BSD-3](https://raw.githubusercontent.com/pytorch/pytorch/main/LICENSE)), TensorFlow ([Apache-2.0](https://api.github.com/repos/tensorflow/tensorflow/license)), CUDA y ROCm (licencias sin confirmar) | Entrenar | El modo distribuido de PyTorch es un [prototipo en Windows](https://docs.pytorch.org/docs/2.16/distributed.html) | Los aporta el entorno del proyecto | Se orquestan con recetas (sección 18) | C33 y C34, fase 6 |
-| rclone ([MIT](https://github.com/rclone/rclone)) | Copiar archivos grandes a un almacén S3 | [PC y máquina](https://rclone.org/downloads/) | Un proceso por orden | Motor externo, si un caso exige un almacén distinto del de Hugging Face | C35, fase 6 |
+| rclone ([MIT](https://github.com/rclone/rclone)) | Copiar archivos grandes a un almacén S3 | [PC y máquina](https://rclone.org/downloads/) | Un proceso por orden | Motor externo, para destinos compatibles con el motor elegido | C35, fase 6 |
 | restic ([BSD-2](https://github.com/restic/restic)) | Datos que nacen en el PC, sin repetir y cifrados | PC y máquina | Un proceso por orden y contraseñas que custodiar | Motor externo, con un repositorio y una contraseña por conjunto de datos | C35, fase 6 |
-| RunPod, por su API v2 | GPU por horas con [hora de parada](https://docs.runpod.io/pods/pod-lifecycle.md) | PC; el trabajo corre en contenedores Linux | Cuenta con saldo; [el volumen de una máquina detenida se cobra](https://docs.runpod.io/pods/pricing) | Por adaptador, si Hugging Face no basta. Reinicia el contenedor al terminar salvo que se pida lo contrario; el adaptador lo desactiva siempre | C37, fase 6 |
+| RunPod, por su API v2 | GPU por horas con [hora de parada](https://docs.runpod.io/pods/pod-lifecycle.md) | PC; el trabajo corre en contenedores Linux | Cuenta con saldo; [el volumen de una máquina detenida se cobra](https://docs.runpod.io/pods/pricing) | Por adaptador, si aporta una ventaja medida frente a los destinos disponibles. Reinicia el contenedor al terminar salvo que se pida lo contrario; el adaptador lo desactiva siempre | C37, fase 6 |
 | Optuna ([MIT](https://github.com/optuna/optuna)) | Proponer combinaciones de parámetros | Sin confirmar | Un proceso de Python mientras dura la búsqueda | Proceso aparte que propone los elementos de una serie | C38, fase 6 |
 | dstack ([MPL-2.0](https://github.com/dstackai/dstack)) | Más nubes y clústeres con un solo adaptador | PC: cliente sí, [servidor en WSL 2](https://dstack.ai/docs/installation/). Máquina: [solo Linux](https://dstack.ai/docs/concepts/fleets/) | Servidor permanente de [1 CPU y 1 GB como mínimo](https://dstack.ai/docs/guides/server-deployment/) | Por adaptador, desde el cuarto destino de alquiler (T20.5) | Fase 8 |
 | Slurm ([GPL-2.0](https://raw.githubusercontent.com/SchedMD/slurm/master/COPYING)) y Kubernetes ([Apache-2.0](https://api.github.com/repos/kubernetes/kubernetes/license), igual que [k3s](https://github.com/k3s-io/k3s)) | Usar un clúster que ya exista | Slurm [no menciona Windows](https://slurm.schedmd.com/platforms.html); Kubernetes, solo [Windows Server](https://kubernetes.io/docs/concepts/windows/intro/) | Administrar un clúster | Con un caso real y primero mediante dstack; no como base | Fase 8 |
@@ -5325,7 +5485,7 @@ Google, Hugging Face Jobs y RunPod cortan el cómputo a una hora o tras un tiemp
 
 ## T23. Pruebas de la fase 0 y matriz de cortes
 
-Este apartado completa las secciones 23 y 26. Contiene los pasos exactos de las seis pruebas de la fase 0, con su coste y el permiso que piden, y todos los casos de corte que debe superar cada unidad. Ninguna de estas pruebas se ha ejecutado. Los precios se leyeron el 27-12-2026, son de Iowa en el caso de Google y no incluyen impuestos.
+Este apartado completa las secciones 23 y 26. Contiene los pasos exactos de las seis pruebas de la fase 0, con su coste y el permiso que piden, y todos los casos de corte que debe superar cada unidad. Ninguna de estas pruebas se ha ejecutado. Los precios proceden del estudio anterior, son de Iowa en el caso de Google y no incluyen impuestos.
 
 ### T23.1 Coste y permiso de cada prueba
 
@@ -5333,25 +5493,46 @@ Este apartado completa las secciones 23 y 26. Contiene los pasos exactos de las 
 |---|---|---|
 | E0. Validar en GitHub | Usar una rama publicada apta y lanzar dos flujos; publicar otra solo con permiso separado. El piloto crea además una rama `aether-cloud/<lote>` | Repositorio público: 0. Privado: 3,45 USD si todos los trabajos agotan su límite de tiempo |
 | E1. Los cinco CLI en un servidor | Entrar por SSH en una máquina concreta, instalar programas y dejar sesiones de tus cuentas | El del servidor, compartido con E2 y E3 |
-| E2. Compilar en ese servidor | Copiar el código a la máquina y compilarlo. Opcional: enviarlo a Hugging Face y gastar en una ejecución | 0 en el servidor; 0,06 USD en Hugging Face |
+| E2. Compilar en ese servidor | Autorizar el destino, la transferencia de código y la compilación. El piloto corto no abarca las tres vueltas ni otra nube | Coste del servidor por tiempo y recursos. Piloto de Google abajo; Jobs opcional, 0,06 USD en el ejemplo |
 | E3. Dos semanas de uso real | Usar esa máquina para tareas de verdad | El del servidor |
 | E4. Máquina de Google con hora de fin | Crear y borrar tres máquinas pequeñas | 1 USD de presupuesto propuesto, no de garantía de factura; se esperan unos céntimos |
 | E5. Medidas del PC | Una compilación y una batería completa en tu PC, que `AGENTS.md:11` solo permite con una petición expresa (pregunta P27) | 0 |
 
 El cálculo de E0 suma los límites de los trabajos: 90 y 120 minutos en Windows a 0,010 USD, y 90, 120 y 15 en Linux a 0,006 ([precio por minuto](https://docs.github.com/en/billing/reference/actions-runner-pricing)). El plan gratuito [incluye 12 USD al mes](https://docs.github.com/en/billing/concepts/product-billing/github-actions) y, sin método de pago, el uso se bloquea al agotarlos.
 
-**El servidor de E1 a E3, dos semanas (336 horas):**
+**Si E1–E3 necesitan un servidor continuo:** dos semanas (336 horas). El piloto corto no requiere contratar esas dos semanas.
 
 | Opción | Sirve para | Coste |
 |---|---|---|
 | Equipo propio con Linux | Agentes; con 16 GB o más, también compilar Aether | 0, más la electricidad |
-| Google `e2-medium`, 4 GB, disco de 30 GiB | Solo agentes. E2 se hace entonces en GitHub Actions | 14,32 USD |
+| Google `e2-medium`, 4 GB, disco de 30 GiB | Solo agentes. Para E2 elegir otra máquina | 14,32 USD |
 | Google `e2-standard-4`, 16 GB, disco de 100 GiB | Agentes y compilar | 51,31 USD |
-| Cualquiera de las dos con la prueba gratuita de Google | Igual | 0 |
 
-Las dos filas de Google suman la máquina ([0,0335 y 0,1340 USD por hora](https://cloud.google.com/products/compute/pricing/general-purpose)), la dirección IPv4 ([0,005 USD por hora](https://cloud.google.com/vpc/network-pricing)) y el disco ([0,10 USD por GiB y mes](https://cloud.google.com/compute/disks-image-pricing)). No incluyen el tráfico de salida, que aquí es pequeño. Según el estudio anterior, la prueba gratuita daba [300 USD durante 90 días](https://docs.cloud.google.com/free/docs/free-cloud-features) a quien nunca ha sido cliente de pago (pregunta P4); no admite GPU.
+Las dos filas de Google suman la máquina ([0,0335 y 0,1340 USD por hora](https://cloud.google.com/products/compute/pricing/general-purpose)), la dirección IPv4 ([0,005 USD por hora](https://cloud.google.com/vpc/network-pricing)) y el disco ([0,10 USD por GiB y mes](https://cloud.google.com/compute/disks-image-pricing)). No incluyen tráfico adicional ni impuestos. Se muestran importes brutos: una concesión de 300 USD y los créditos mensuales del programa de desarrolladores se comprueban por separado (13.11).
 
-**Escenarios de coste de la fase 0.** Con un equipo propio y un repositorio público, 1,06 USD de presupuesto estimado, sin electricidad. Con el servidor de 16 GB y un repositorio privado, 55,82 USD, de los que 3,45 caben en lo que ya incluye GitHub. Los turnos de los agentes consumen además tus suscripciones.
+**Escenarios, no un paquete obligatorio.** Con el servidor de 16 GB continuo y E0 privado serían 51,31 + 3,45 = 54,76 USD brutos. E4 añadiría hasta 1 USD de presupuesto propuesto; la variante de Jobs, 0,06. Los descuentos de Google no financian los otros proveedores. Los turnos de los agentes pueden consumir además suscripciones o API.
+
+<a id="piloto-google"></a>
+
+#### Piloto de Google: una compilación, una VM, dos horas
+
+**Paso 0: sin recursos.** El titular revisa en Cloud Billing la vinculación entre proyecto y cuenta, el origen de cada concesión, su estado, saldo, moneda, fecha de corte, caducidad y reglas de combinación o renovación. Comprueba los conceptos cubiertos, incluidos CPU, disco, IP, red y posibles exclusiones. Confirma región, disponibilidad, cuota, precio actual, permisos y qué ocurre al acabarse los créditos. Si no puede verificarlo, no se anuncia una prueba gratuita. No hace falta dar a Aether acceso a facturación ni compartir capturas con identificadores.
+
+1. **Decidir el riesgo.** Acordar destino, proyecto, zona, operación, sesión autorizada, código que puede salir y máximo bruto aceptado. Separar permiso de lectura de facturación, creación, conexión, transferencia y eliminación. Si se exige cero cargos y no hay bloqueo externo comprobado, parar aquí.
+2. **Preparar una máquina temporal.** Propuesta: una VM Linux x64, 4 vCPU, 16 GB, 100 GiB, sin GPU, modelos, secretos de producción ni sesiones de agentes. El titular la crea manualmente, verifica identidad y programa un corte en el proveedor. Dos horas desde la creación **incluyen** preparación, compilación y recogida. Si no puede asegurar el corte y reservar tiempo para recuperar, no iniciar. No reencender ni ampliar sin otro permiso.
+3. **Ejecutar solo la vuelta en frío de T23.4 que quepa.** Fijar el SHA, comprobarlo en destino y preservar la historia necesaria para calcular la versión. Usar una copia autorizada sin publicar una rama. Si no cabe todo, registrar hasta qué paso se llegó, sin presentar una compilación parcial como validación. No ejecutar E5 en el PC por defecto.
+4. **Recoger y cerrar.** Guardar resultado, registro, tiempos, memoria y huellas. Detener el cómputo aunque falle la copia. El titular confirma la recuperación y elimina únicamente los recursos de prueba autorizados. Revisar VM, discos, IP, instantáneas y objetos por separado. Si falta una salida, conservar la única copia y avisar de su coste. Una VM registrada por SSH no pasa a ser propiedad de Aether.
+5. **Decidir con la factura.** Anotar bruto, descuento aplicado por concepto, neto pendiente o confirmado, tiempo total y recursos restantes. Si aún no hay liquidación, marcar «pendiente», no «costó cero». Solo repetir si el trabajo fue útil, no hay residuos sin resolver y se acepta el coste observado. El piloto no valida Windows ni autoriza E3 o E4.
+
+**Orden de magnitud en Iowa, no cotización.** Con los importes anteriores y un mes de 730 h:
+
+| Partida | Cálculo ilustrativo |
+|---|---:|
+| Máquina, IPv4 y disco durante 2 h | 2 × (0,134 + 0,005 + 10/730) ≈ 0,3054 USD |
+| Si la recuperación exige otras 72 h de disco | 72 × 10/730 ≈ 0,9863 USD adicionales |
+| Previsión con recuperación y margen del 10 % | (0,3054 + 0,9863) × 1,10 ≈ 1,4209 → **1,43 USD** |
+
+Sin retención, la primera fila son unos **0,31 USD**. Los 1,43 USD son una reserva de ejemplo, no una garantía, un cargo ni un permiso. Recalcular tolerancia de apagado, mínimos de facturación, moneda, salida de datos, impuestos y demás cargos reales antes de pedir autorización. Las 72 h son una revisión, no un borrado automático de resultados.
 
 ### T23.2 E0. Validar en GitHub lo que ya existe
 
@@ -5398,9 +5579,11 @@ WantedBy=default.target
 
 ### T23.4 E2. Compilar Aether a mano
 
+**E2 completo.** Para el piloto anterior se toma solo la primera vuelta; las repeticiones y comparaciones requieren su propia ventana.
+
 1. En el servidor, con una cuenta distinta de la de los agentes, clonar el commit exacto con su historia completa, porque la versión se calcula contando commits (`src-tauri/build.rs:37`).
 2. Ejecutar `npm ci`, `node scripts/verify.mjs full` y `node scripts/verify.mjs release` tres veces: en frío, sin cambios y tras cambiar una línea. Anotar tiempo, memoria máxima y disco máximo.
-3. Opcional: repetir la primera vuelta en Hugging Face Jobs, con 8 procesadores, 32 GB y [50 GB de disco a 0,03 USD por hora](https://huggingface.co/docs/hub/jobs-pricing). Exige saldo positivo en la cuenta y envía el código a un espacio privado de Hugging Face, que hay que borrar al terminar.
+3. Solo si se autoriza la alternativa de pago: repetir la primera vuelta en Hugging Face Jobs, con 8 procesadores, 32 GB y [50 GB de disco a 0,03 USD por hora](https://huggingface.co/docs/hub/jobs-pricing). Exige saldo positivo en la cuenta y envía el código a un espacio privado de Hugging Face, que hay que borrar al terminar.
 4. Comparar con E0 para el mismo commit y, si autorizas E5, con el PC.
 
 La orden siguiente sale de la [documentación](https://huggingface.co/docs/hub/jobs-configuration) y no se ha ejecutado. `IMAGEN` es una imagen con Rust y Node 24, y `compilar.sh`, un guion que copia el código al disco local y ejecuta el paso 2. Sin `--timeout` el trabajo se cortaría a los 30 minutos.
@@ -5430,7 +5613,7 @@ hf jobs run --flavor cpu-upgrade --timeout 2h -v ./copia-aether:/src IMAGEN -- b
 
 ### T23.6 E4. Una máquina de Google con hora de fin
 
-Solo hace falta antes de C31 (Google Compute Engine). Las tres máquinas son desechables y no contienen resultados de usuario; la acción de borrado anticipado se estudia aquí, no se propone para ejecuciones con estado.
+Es una prueba distinta del piloto de compilación: no se ejecuta como consecuencia de E2. Solo hace falta antes de C31 (Google Compute Engine). Las tres máquinas son desechables y no contienen resultados de usuario; la acción de borrado anticipado se estudia aquí, no se propone para ejecuciones con estado.
 
 1. Leer el precio del día y calcular la ventana de la sección 13.
 2. Crear una máquina pequeña con [`--termination-time` y `--instance-termination-action`](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime), a 30 minutos y con la acción `DELETE`. No apagarla desde dentro ni desde el PC, para que solo actúe el proveedor.
@@ -5468,6 +5651,11 @@ Cada fila se repite cortando en todos los puntos indicados. Los archivos `receip
 | Crear un alquiler (C28) | Respuesta perdida; búsqueda vacía una vez; dos veces antes del plazo | No se crea otra máquina hasta probar la ausencia: dos búsquedas vacías, pasado el plazo. La reserva sigue abierta |
 | Apagar un alquiler (C28, C29, C31) | Se anulan por turnos todos los mecanismos menos uno: supervisor, temporizador del sistema y corte del proveedor | El que queda actúa. Un borrado sin confirmar mantiene la reserva |
 | Borrar una máquina (C28, C31) | Omitir o cortar por separado el recibo, final del registro, commits del agente y cada salida obligatoria; corromper una huella; simular desaparición externa | Cualquier falta bloquea el borrado automático. Si el proveedor ya la retiró, buscar el recibo y distinguir ausencia confirmada de almacén inaccesible antes de decidir `lost` o `uncertain` |
+| Cobertura de Google (C28) | Asignación pendiente, repetida, caducada durante la retención, expresada en otra moneda, de otro proyecto o con GPU excluida | Sin cobertura para esos conceptos. Sin sumar por defecto los 300 USD con otro saldo. En modo estricto no se crea nada |
+| Contención y retraso (C28) | Dos planes de 3 y 8 contra un saldo de 10 sin colchón; después, una lectura que ya refleja el descuento y una factura repetida | Solo uno se aprueba en modo de cobertura completa; el cargo y el descuento se registran una sola vez |
+| Saldo desconocido o agotado (C28) | Lectura vieja, gasto externo, renovación prometida o crédito que vence con el PC apagado | No se amplía el permiso ni se crea otra VM; se informa del riesgo y se conservan los resultados |
+| Protección y cancelación (C28, C31) | Se exige cero cargos sin bloqueo real, se cancela durante la creación o se pierde la respuesta al borrar | En el primer caso no se crea; en los otros se concilia la identidad y se mantiene la reserva mientras falte confirmación |
+| Ruta sin Jobs (C31, C35, C32) | Con C29 desactivado, subir un punto completo, cortar una segunda subida y restaurar en otra VM | Sin cuenta de Hugging Face se recupera el último punto válido; nunca se ofrece el parcial |
 | Contenedor alquilado (C29, C37) | El programa termina con 0 y con 1; el proveedor vuelve a arrancar el contenedor | Los pasos se ejecutan una sola vez |
 | Series y horarios (C26) | Muerte del motor a mitad; nodo actualizado a mitad; dos disparos de la misma cita; máquina apagada a la hora | Las hijas que ya constan no se repiten. Una cita se lanza una vez |
 | Datos grandes (C35, motores de datos) | Cinco cortes al transferir 10 GB | Con `restic`, o con `rclone` y muchos archivos, se repite como máximo el 10 % de los bytes (propuesta). Con `rclone`, un archivo a medias empieza de nuevo (sección 10.6) |
@@ -5541,9 +5729,9 @@ Las rutas son relativas a `src-tauri/src/`. `worktrees/` equivale a `crates/aeth
 | C26, series y horarios | Nuevo; `aether/workbench/night/entry.rs` como ejemplo de tarjeta | Un horario cuya receta cambió se detiene y lo dice |
 | C27, interfaces de proveedor | Nuevo; `aether/cloud/operations.rs` como referencia | Un código de error desconocido se trata como resultado desconocido |
 | C28, dinero | `persistence/budgets.rs`, `persistence/spend.rs`, `persistence/usage_ledger.rs`, `aether.rs`, `aether/consequences.rs`, `aether/native_schemas.rs`, `tui/commands.rs`, `tui/commands/direct.rs` | Las hijas de una serie, y la prueba corta, cuentan en el plan de su ejecución raíz. «Detener todo lo alquilado» enseña antes lo que se perdería |
-| C29, Hugging Face Jobs | Nuevo | Si no hay máquina a tiempo, `--scheduling-timeout` lo termina y se muestra `no_capacity` |
+| C29, Hugging Face Jobs (opcional) | Nuevo | Si no hay máquina a tiempo, `--scheduling-timeout` lo termina y se muestra `no_capacity` |
 | C30, colocación completa | `aether/dispatch/ranking.rs` y `aether/dispatch/router.rs` como referencia | El orden en que llegan las máquinas no cambia la elegida. Dos trabajos que no caben juntos esperan y dicen por qué |
-| C31, Google | Nuevo | El temporizador de apagado se instala como root al crear la máquina. Volver a encender fija otra hora dentro del mismo permiso. Se usa el nivel de red estándar |
+| C31, Google | Nuevo | Corte del proveedor y temporizador independiente. Reencender exige una nueva hora dentro del permiso. Confirmar zona, precio, identidad, recursos restantes y descuento real por separado |
 | C32 a C34, puntos de control, GPU y recetas | Nuevo; `aether/comparison.rs` | Un valor `NaN` detiene si la receta lo pide |
 | C35 y C36, motores y catálogo | Nuevo | El permiso temporal caduca. Con la contraseña de un conjunto no se puede listar otro |
 | C37 y C38, RunPod y Optuna | Nuevo | Sin almacén no se alquila en RunPod. Aether borra lo que `stopAt` deje detenido y comprueba que nada cobra |
@@ -5568,6 +5756,7 @@ Los ejemplos usan estos destinos:
 | `taller` | Código y copia preparada; ni sesiones ni secretos | Compilaciones, pruebas y guiones |
 | `taller-agentes` | Sesiones oficiales de los CLI | Agentes |
 | `taller-planes` | Planes, claves de proveedor con permisos limitados y nombre del canal de avisos | Las decisiones, con el PC apagado |
+| Google Compute Engine | Disco de trabajo; resultados en destino autorizado. Revisar IP, copias y objetos al apagar | Compilación, agentes o entrenamiento, según receta y permisos |
 | GitHub Actions, Hugging Face Jobs, RunPod | Nada después de borrar cada trabajo, salvo lo que quede en el almacén | Un trabajo por alquiler |
 
 Los tres primeros son cuentas del mismo equipo Linux (decisión D26) y comparten la memoria.
@@ -5658,7 +5847,13 @@ Codex recibe `notas::busca_por_etiqueta` y `notas::orden`. Si las cinco ya falla
 
 ### T25.4 Entrenamiento nocturno con tope de 10 USD
 
-La receta declara lo que el programa sabe hacer:
+**Ruta principal, Google, sin C29.** Se autoriza una sola VM de Google con L4 compatible, su almacén y un tope bruto de 10 USD para el plan. Se usa un entorno Linux nativo fijado y una entrada de Cloud Storage con generación y huella verificadas. No basta con cambiar una URL en la receta de contenedor de otra nube.
+
+1. C28 y C31 comprueban precio, posibilidad de corte, cuota y cobertura. Si no hay garantía externa y se exige cero cargos, no se alquila. Con aceptación del riesgo bruto, las 9,5 h de 13.3 **incluyen** preparación, 15 minutos de prueba, trabajo y recogida. La reserva ilustrativa de 8,67 USD ya incluye el margen y el disco de recuperación. Añadir almacenamiento externo, tráfico y otros conceptos aplicables antes de decidir si el plan todavía cabe.
+2. Una única prueba corta comprueba métricas, memoria y escritura. C35 transfiere el punto completo; C32 confirma su huella y que se puede recuperar. Si no se puede, no se prolonga el intento largo. Un segundo intento no obtiene otros 10 USD.
+3. Al acercarse la hora de corte, guardar el mejor punto y el último completo, comprobante y registros. Detener, comprobar la recuperación y retirar VM, IP y disco temporales solo cuando sea seguro. El almacén persistente no se borra junto con la VM: se informa de su coste. Al recibir la factura, contrastar descuento previsto y aplicado.
+
+**Alternativa de contenedor con Jobs.** La receta, los cinco precios comparados y el horario siguientes corresponden a esta alternativa y a su comparación con RunPod, no a una tarifa de Google. La receta declara lo que el programa sabe hacer:
 
 ```json
 {"recipe":1,"name":"entrenar","title":"Entrenar el modelo","kind":"task","source":"project",
@@ -5691,7 +5886,7 @@ La receta declara lo que el programa sabe hacer:
 
 La última columna compara solo el precio por hora, sin los costes fijos. Con estos datos, RunPod saldría más barato casi siempre. No va primero por lo que exige: otro adaptador (C37), un almacén general (C35) y otra cuenta con saldo. Si los entrenamientos se vuelven habituales, esa diferencia es el motivo para construirlo.
 
-**Horario**, sin esperas de GPU:
+**Horario de la alternativa con Jobs**, sin esperas de GPU:
 
 | Hora | Unidad | Qué ocurre |
 |---|---|---|
@@ -5745,6 +5940,8 @@ Lo consumido, tal como lo recibe el segundo intento:
 | El primer paso es el 1 | El programa ignoró el punto: se detiene |
 
 ### T25.6 Veinte experimentos comparados
+
+En Google se conserva el tope común, se valida el coste por prueba y se limita la concurrencia a la cuota y al permiso. La rejilla puede ejecutarse en serie. Los importes, credenciales y recetas que siguen son de la variante opcional de Jobs; no son requisitos de una serie en Google.
 
 `experimento` es la receta `entrenar` de T25.4 con tres parámetros más (`lr`, `batch` y `dropout`), los datos como entrada sin `ref` y sin `trial`: cada alquiler es corto y el programa ya se probó sin GPU. Hay tres formas de hacerlo, y cada una necesita más piezas que la anterior.
 
@@ -5882,11 +6079,11 @@ En `humo`, `needs` y `limits` cambian solo las claves escritas: se conservan el 
 | Duración máxima de los experimentos | 20 / 4 × 100 min | 8 h 20 min, sin esperas de GPU |
 | Tiempo del sobre | 20 × 6.000 + 1.800 | 121.800 s |
 
-**Antes de lanzarlo hay que cambiar `compute.json` a mano** (pregunta P5): los topes por plan, de 10 a 40 USD, y por día, de 12 a 40; `max_live`, de 1 a 4; y `rent.providers`, que debe incluir `hf`. El saldo prepagado debe cubrir los 37 USD.
+**Para esa variante de Jobs se necesitaría aprobar otra política** (pregunta P5): los topes por plan, de 10 a 40 USD, y por día, de 12 a 40; `max_live`, de 1 a 4; y `rent.providers`, que debe incluir `hf`. Comprobar por separado el prepago de 37 USD, el bloqueo de sobregiro y el resto de la política de financiación; no usar créditos de Google.
 
 ### T25.7 Procesar 100 GB fuera y traer solo el informe
 
-Los datos son 41.233 archivos que suman 100 GB. La persona pide hacerlo fuera aunque el PC termine antes.
+Los datos son 41.233 archivos que suman 100 GB. La persona pide hacerlo fuera aunque el PC termine antes. Para Google, cotizar primero subida, ubicación, operaciones, copia y conservación de los objetos, disco de trabajo y salida del informe. No mantener una VM encendida durante la transferencia inicial. Si no hay precio comparable o permiso para los datos, no se alquila. La tabla ilustra la alternativa de Jobs, no una comparación ya medida con Google.
 
 | Concepto | En el PC | En Hugging Face Jobs |
 |---|---|---|
@@ -5897,7 +6094,7 @@ Los datos son 41.233 archivos que suman 100 GB. La persona pide hacerlo fuera au
 
 La recomendación cambia si el proceso en el PC dura más que la subida, si los mismos datos se usan varias veces o si ya están en la nube.
 
-**Con C29 (fase 5):**
+**Alternativa con C29 (fase 5):**
 
 1. El agente escribe dos programas: uno agrupa los datos en partes comprimidas de 1 GB y otro los procesa parte por parte. Los prueba con el 1 % de los archivos. Las partes exigen 62 GB libres en el PC.
 2. Aether sube las partes a un prefijo nuevo del bucket. Tras un corte, [solo se envían los archivos que faltan](https://huggingface.co/docs/hub/storage-buckets). Como un bucket no guarda versiones, Aether anota nombre, tamaño y huella de cada parte.
@@ -5943,22 +6140,22 @@ El archivo completo está en T6.9. Cada fase usa más claves:
 | 5 (C28) | `rent`, `limits` | Permite reservar dinero, con proveedores, máximo de alquileres y topes |
 | 5 (C30) | `place.groups`, `place.spill` | `[["pc","own"],["cloud"]]` y 30 minutos: propone alquilar cuando nada propio cumple o la espera se alarga |
 
-**Un trabajo que cambia de sitio.** A las 14:00 se envía a `taller` una compilación que pide 12 GB:
+**Un trabajo que cambia de sitio.** A las 14:00 se envía a `taller` una compilación que pide 12 GB. Al vencer la espera se propone Google. Con la política estricta de T6.9, si no se demuestra bloqueo de cargos, se sigue esperando. Esta secuencia supone una política distinta y expresamente aprobada que acepta el riesgo bruto del ejemplo de T23.1:
 
 | Hora | Qué ocurre | Qué se ve |
 |---|---|---|
 | 14:00 | `taller` la acepta y la deja en su cola | «Espera memoria en taller: pide 12 GB y hay 4» |
-| 14:30 | Se cumple `waitSecs`. Aether pide ofertas a Hugging Face Jobs | «Esperar unos 50 min, 0 USD» o «Alquilar ahora, máximo 0,07 USD» |
+| 14:30 | Se cumple `waitSecs`. Se compara esperar con una VM de Google de 16 GB | «Esperar unos 50 min» o «Google, hasta 2 h; reserva prevista 1,43 USD; descuento sin confirmar» |
 | 14:31 | La persona elige alquilar. Aether pide a `taller` que la retire | «Cancelación pedida, sin confirmar» |
 | 14:31 | `taller` escribe un recibo `refused`, con `reason: withdrawn` | — |
-| 14:32 | Con ese recibo leído, se reserva el dinero y se envía al destino nuevo | «Envío sin confirmar en Hugging Face Jobs» y después «En marcha» |
+| 14:32 | Con el recibo de retirada, se revalidan oferta y permiso, se reserva y se pide una sola VM | «Creación sin confirmar en Google» y, tras verificar identidad y arranque del trabajo, «En marcha» |
 
-- Los 0,07 USD son dos horas de `cpu-upgrade` con el margen del 10 %.
+- Los 1,43 USD contemplan la posible retención del disco de recuperación de T23.1. Si el coste cambia y ya no cabe en la autorización, no se crea nada.
 - Si `taller` ya había empezado, contesta con su estado y no se alquila nada.
 - Si `taller` no responde, no se envía a otro sitio: podría estar en marcha.
 - Un dato desconocido de una máquina no cumple el requisito; Aether propone volver a medirlo.
 - Si el proveedor no tiene capacidad o supera el precio aprobado, la ejecución vuelve a esperar a las propias.
-- Si no se confirma el borrado de una máquina alquilada, aparece «Liberación pendiente: puede seguir costando 0,73 USD por hora». Aether la comprueba al abrir y cada hora.
+- Si no se confirma el borrado de una máquina alquilada, aparece «Liberación pendiente» con la tarifa de lo que siga activo o «precio sin confirmar». Aether la comprueba al abrir y cada hora.
 
 ### T25.9 Un solo PC después de actualizar Aether
 
@@ -5990,7 +6187,7 @@ Las 215 viñetas y pasos numerados de los apartados 1 a 14 de la petición, sus 
 | Ya existe | Funciona hoy; se cita archivo y línea. Casi siempre, solo en este PC |
 | En el diseño previo | Lo cubría el plan 2.2 o su primer diseño detallado y se conserva |
 | Cambio de arquitectura | Obliga a cambiar una estructura actual o del diseño previo |
-| Primera versión | Se añade o se redefine en 3.0 y llega en las fases 1 a 4 |
+| Primera versión | Se añade o se redefine en 3.1 y llega en las fases 1 a 4 |
 | Posterior | Llega en las fases 5 a 8 |
 | Solo preparar | Se deja un punto de extensión, no necesariamente un campo admitido hoy |
 | No conviene o no es viable | Se descarta y se explica por qué |
@@ -6011,7 +6208,7 @@ Cada fila tiene un solo estado, el que más ayuda a decidir. Una petición con r
 | Compilar y probar en macOS | Posterior | Fase 8 | Exige un equipo Apple |
 | Ejecutar scripts | Primera versión | C5, C9, fase 2 | La orden es una lista de argumentos |
 | Procesamiento masivo de datos | Posterior | C35, C36, fase 6 | Necesita almacén y transferencias reanudables |
-| Entrenar modelos | Posterior | C29, C32 a C34 y C37, fases 5 y 6 | Detalle en A.3 |
+| Entrenar modelos | Posterior | C32–C35 y destino compatible, fases 5 y 6 | Detalle en A.3 |
 | Ajustar modelos (fine-tuning) | Posterior | C34, fase 6 | Receta de entrenamiento con un modelo de partida |
 | Usar un modelo servido en este PC | Ya existe | `src-tauri/src/assistant_local.rs:1-15` | Compatible con la API de OpenAI; Ollama por defecto |
 | Inferencia por lotes en otra máquina | Posterior | C34, fase 6 | Tarea o serie con informe |
@@ -6075,7 +6272,7 @@ Cada fila tiene un solo estado, el que más ayuda a decidir. Una petición con r
 | Entrenar desde cero un modelo de lenguaje grande | No conviene o no es viable | Sección 18 | Excede un presupuesto personal; conviene ajustar uno existente |
 | Ajuste de modelos (fine-tuning) | Posterior | C34, fase 6 | Con prueba corta previa |
 | Entrenar con CPU | Primera versión | C9, fase 2 | Tarea normal, sin puntos de control gestionados |
-| Entrenar con GPU | Posterior | C29, C33, C34 y C37, fases 5 y 6 | Espera a un entrenamiento real que sirva de prueba |
+| Entrenar con GPU | Posterior | C32–C35 y un destino con GPU, fases 5 y 6 | Espera a un entrenamiento real que sirva de prueba |
 | Varias GPU en una máquina | Posterior | C33, fase 6 | Clave `count`; el reparto lo hace el framework |
 | Varias máquinas de un mismo proveedor | Solo preparar | Extensión futura de T6.3 | Fase 8, si un modelo no cabe en una máquina |
 | Repartir un modelo entre equipos de casa y la nube | No conviene o no es viable | Sección 18 | La red doméstica es el cuello de botella |
@@ -6084,7 +6281,7 @@ Cada fila tiene un solo estado, el que más ayuda a decidir. Una petición con r
 | Lista o rejilla de valores | Primera versión | C26, fase 4 | En equipos propios, todavía sin tabla de métricas |
 | Búsqueda adaptativa | Posterior | C38, fase 6 | La decide Optuna |
 | Experimentos en paralelo en equipos propios | Primera versión | C26, fase 4 | Tantos como quepan |
-| Experimentos en paralelo en máquinas alquiladas | Posterior | C28, C29, C37, fases 5 y 6 | Tope común y tope por experimento |
+| Experimentos en paralelo en máquinas alquiladas | Posterior | C28 y C31, C29 o C37, fases 5 y 6 | Tope común y tope por experimento |
 | Conjuntos de datos | Posterior | C35, C36, fase 6 | Nombre, versión, lugares y permisos |
 | Modelos y versiones | Posterior | C34, fase 6 | Con código, datos y métrica de origen |
 | Puntos de control | Posterior | C32, fase 6 | El programa los escribe; Aether los sube y comprueba |
@@ -6167,7 +6364,7 @@ Cada fila tiene un solo estado, el que más ayuda a decidir. Una petición con r
 | Servidores propios | En el diseño previo | C11, fase 2 | Primer destino previsto |
 | Servidores dedicados | En el diseño previo | C12, fase 2 | Como uno propio, con su nivel de confianza |
 | VPS | En el diseño previo | C11, fase 2 | El que ya esté contratado |
-| Google Cloud | En el diseño previo | C31, fase 5 | Con hora de fin; creada a mano, desde la fase 2 |
+| Google Cloud | En el diseño previo | E2, C11 y C31 | Piloto manual en fase 0, registro en 2B y primer alquiler automatizado en fase 5 |
 | AWS | Posterior | Fase 8 | Mediante dstack |
 | Microsoft Azure | Posterior | Fase 8 | Mediante dstack |
 | Hetzner como servidor fijo | Primera versión | C11, fase 2 | Por SSH, como cualquier VPS |
@@ -6175,9 +6372,9 @@ Cada fila tiene un solo estado, el que más ayuda a decidir. Una petición con r
 | DigitalOcean | Posterior | Fase 8 | Mediante dstack; como VPS, desde la fase 2 |
 | RunPod | Posterior | C37, fase 6 | El proveedor detiene a la hora fijada; Aether borra el pod |
 | Vast.ai | Posterior | Fase 8 | Mediante dstack; solo material que podría ser público |
-| Hugging Face Jobs | Posterior | C29, fase 5 | Ejecutor: sin máquina que administrar |
+| Hugging Face Jobs | Posterior | C29, fase 5 | Ejecutor opcional: sin máquina que administrar |
 | Lambda y otros | Posterior | Fase 8 | Mediante dstack |
-| Máquinas por horas | En el diseño previo | C27 a C31, fase 5 | Reserva previa y hasta tres apagados, según el destino |
+| Máquinas por horas | En el diseño previo | C27, C28 y el adaptador elegido, fase 5 | Reserva previa y hasta tres apagados, según el destino |
 | Añadir un proveedor como extensión | Cambio de arquitectura | C27, fase 5 | Adaptador interno; proceso externo solo en fase 8 |
 | Separar administrar lo existente de crear lo nuevo | En el diseño previo | C11 y C31, fases 2 y 5 | El alta por SSH no usa el contrato de proveedor |
 | No suponer las mismas garantías en todos | Posterior | C27, fase 5 | Cada adaptador declara `caps`, `hard_stop` y `max_trust` |
@@ -6186,12 +6383,12 @@ Cada fila tiene un solo estado, el que más ayuda a decidir. Una petición con r
 
 | Capacidad | Estado | Dónde | Nota breve |
 |---|---|---|---|
-| Contenedores | Posterior | C29, C37, fases 5 y 6 | En Jobs desde la fase 5; no son obligatorios en máquinas propias |
+| Contenedores | Posterior | C27 y destino compatible, fases 5 y 6 | En Jobs desde la fase 5; no son obligatorios en máquinas propias |
 | Entornos virtuales de Python | Primera versión | C15, fase 2 | Con uv y el archivo de bloqueo |
 | Versiones de lenguajes | Primera versión | C15, fase 2 | Las que declara el proyecto, con mise o rustup |
 | Dependencias bloqueadas | Primera versión | C15, fase 2 | Huellas aparte en el recibo; no cambian `env_id` |
 | Toolchains de compilación | Primera versión | C15, fase 2 | C15 creará `rust-toolchain.toml` para Aether |
-| Imágenes reutilizables | Posterior | C29, C37, fases 5 y 6 | Fijadas por huella, no por etiqueta |
+| Imágenes reutilizables | Posterior | C27 y destino compatible, fases 5 y 6 | Fijadas por huella, no por etiqueta |
 | Compatibilidad entre controladores y aceleradores | Posterior | C33, fase 6 | El controlador pertenece a la máquina, no a la imagen |
 | Lista permitida para los agentes nocturnos | Ya existe | `src-tauri/src/aether/workbench/night/drivers.rs:197-228` | Los demás agentes heredan casi todo el entorno |
 | Lista permitida para toda ejecución | Primera versión | C2, C9, fases 1 y 2 | Los secretos se piden por nombre |
@@ -6244,7 +6441,7 @@ Cada fila tiene un solo estado, el que más ayuda a decidir. Una petición con r
 | Seguir con el PC apagado | Cambio de arquitectura | C9, C24, fases 2 y 4 | Ejecución suelta, fase 2; planes y agentes, fase 4 |
 | Relevo automático del coordinador | No conviene o no es viable | Sección 29 | Puede haber dos al mando; se reconstruye preguntando |
 | Reinicio inesperado de una máquina | En el diseño previo | C9, C10, fase 2 | Sin recibo, el intento es `lost` |
-| Interrupción de un proveedor | Posterior | C27 a C31, fase 5 | Se confirma con el proveedor antes de sustituir la máquina |
+| Interrupción de un proveedor | Posterior | C27, C28 y el adaptador elegido, fase 5 | Se confirma con el proveedor antes de sustituir la máquina |
 | Máquinas interrumpibles | Posterior | C32, fase 6 | Solo con trabajos repetibles o puntos de control |
 | Reintentos configurables | Primera versión | C5, C8, fase 2 | Por clase de fallo, sin renovar el presupuesto |
 | Puntos de control | Posterior | C32, fase 6 | Extensión opcional del contrato |
@@ -6298,6 +6495,8 @@ Cada fila tiene un solo estado, el que más ayuda a decidir. Una petición con r
 
 ### A.10 Control de gastos y escalado automático
 
+**Ampliación de 3.1.** La reserva de presupuesto de C28 incluye ahora el seguimiento separado de concesiones, vencimientos, cobertura estimada y cargo neto (13.11 y T13.6). Es una extensión del diseño, no otra capacidad de la petición original ni una función ya disponible. El recuento de A.15 conserva el inventario original.
+
 | Capacidad | Estado | Dónde | Nota breve |
 |---|---|---|---|
 | Tope de consumo de IA por misión | Ya existe | `src-tauri/src/persistence/budgets.rs:28-36` | Se mide tras gastar; no detiene una factura |
@@ -6306,14 +6505,14 @@ Cada fila tiene un solo estado, el que más ayuda a decidir. Una petición con r
 | Presupuestos diario y mensual | Posterior | C28, fase 5 | Propuesta: 12 USD al día y 60 al mes |
 | Presupuesto global | En el diseño previo | C28, fase 5 | En la misma tabla |
 | Estimar antes de ejecutar | Posterior | C28, fase 5 | Con el máximo y lo que seguirá cobrándose |
-| Comparar precios | Posterior | C28, C31, C29, C37, fases 5 y 6 | Solo proveedores conectados |
+| Comparar precios | Posterior | C28 y adaptadores habilitados, fases 5 y 6 | Solo proveedores conectados |
 | Nivel de aviso del consumo de IA | Ya existe | `src-tauri/src/persistence/budgets.rs:83-93` | Avisa al 80 %; exceso al 100 % |
 | Alertas de gasto en máquinas | Posterior | C28, fase 5 | Sobre reserva y gasto calculado |
 | Límites de tiempo | Primera versión | C9, fase 2 | Los aplica la máquina, también sin el PC |
 | Límites de recursos | Primera versión | C9, C16, fase 2 | Memoria y CPU con systemd; sin límite general de VRAM |
 | Confirmar lo que cuesta dinero | En el diseño previo | C28, fase 5 | Al principio, todo alquiler pide tarjeta |
 | Apagado automático | En el diseño previo | C28, C31, fase 5 | Hasta tres apagados, según el destino |
-| Crear una máquina para un trabajo aprobado | En el diseño previo | C31, fase 5 | Reserva el máximo antes |
+| Crear una máquina para un trabajo aprobado | En el diseño previo | C31, fase 5 | Reserva el bruto antes, incluso con créditos |
 | Escalado automático sin una persona | Solo preparar | Reserva previa y hora de fin, C28 | Espera a tres meses de gasto previsto y facturado coincidentes |
 | Eliminar recursos temporales | En el diseño previo | C28, C31, fase 5 | Solo lo creado por Aether, con los resultados comprobados |
 | Detectar máquinas ociosas | Posterior | C28, fase 5 | Encendida y sin trabajo |
@@ -6345,7 +6544,7 @@ Cada fila tiene un solo estado, el que más ayuda a decidir. Una petición con r
 | B2. Encontrar una GPU compatible | Posterior | C33, fase 6 | Filtros y prueba corta |
 | B3. Preparar el entorno | Primera versión | C15, fase 2 | La parte de GPU, en la fase 6 |
 | B4. Sincronizar los datos | Posterior | C35, C36, fase 6 | Una subida al almacén |
-| B5. Experimentos en paralelo | Posterior | C26, C29, C37, fases 4, 5 y 6 | En CPU propia, desde la fase 4 |
+| B5. Experimentos en paralelo | Posterior | C26 y destinos compatibles, fases 4, 5 y 6 | En CPU propia, desde la fase 4 |
 | B6. Comparar resultados | Posterior | C33, fase 6 | Métrica, tiempo y coste |
 | B7. Elegir el mejor | Posterior | C41, C42, fase 7 | Paso `select`, con regla fija |
 | B8. Traer lo necesario | En el diseño previo | C14, fase 2 | Como en cualquier trabajo |
@@ -6400,8 +6599,8 @@ Cada fila tiene un solo estado, el que más ayuda a decidir. Una petición con r
 |---|---|---|---|
 | 1. «Compila Aether en la máquina más potente…» | Primera versión | C8, C7, fase 2 | La más rápida que sirva para Windows, no la mayor |
 | 2. «Ejecuta las pruebas de todos los agentes…» | Primera versión | C8, C26, fases 2 y 4 | Una a una, fase 2; en serie, fase 4 |
-| 3. «Entrena este modelo durante la noche…» | Posterior | C29 y C32 a C34, fases 5 y 6 | Ejemplo 25.4 |
-| 4. «Busca la opción más económica…» | Posterior | C28, C29, C37, fases 5 y 6 | Coste total, no solo por hora |
+| 3. «Entrena este modelo durante la noche…» | Posterior | C32–C35 y un destino compatible, fases 5 y 6 | Ejemplo 25.4 |
+| 4. «Busca la opción más económica…» | Posterior | C28 y adaptadores habilitados, fases 5 y 6 | Coste total, no solo por hora |
 | 5. «Ejecuta estos 20 experimentos…» · lanzarlos | Primera versión | C26, fase 4 | Con CPU propia |
 | 5. «…y compárame los resultados» | Posterior | C33, fase 6 | Ejemplo 25.6 |
 | 6. «Procesa estos 100 GB…» | Posterior | C35, C36, fase 6 | Ejemplo 25.7 |
@@ -6424,14 +6623,14 @@ Cada fila tiene un solo estado, el que más ayuda a decidir. Una petición con r
 | Una sola máquina | Ya existe | `crates/aether-worktrees/src/verify.rs:287-338` | La fase 2 añade registro y tiempos |
 | Dos equipos | En el diseño previo | C10, C11, fase 2 | Uno dirige y otro ejecuta |
 | Un grupo pequeño de equipos propios | Primera versión | C11, C16, fase 2 | Lista común que muestra las diferencias |
-| Equipos propios y nube | En el diseño previo | C27 a C31, fase 5 | GitHub Actions entra antes, en la fase 2 |
-| Varios servidores con GPU | Posterior | C29, C33, C34 y C37, fases 5 y 6 | Un trabajo por servidor |
+| Equipos propios y nube | En el diseño previo | C27, C28, C30 y un proveedor, fase 5 | GitHub Actions entra antes, en la fase 2 |
+| Varios servidores con GPU | Posterior | C33, C34 y destinos compatibles, fases 5 y 6 | Un trabajo por servidor |
 | Decenas de trabajos a la vez | Primera versión | C16, C26, fases 2 y 4 | Sin medir; cada máquina gestiona su cola |
-| Varios proveedores a la vez | Posterior | C29, C37, fases 5 y 6; dstack, fase 8 | Cada trabajo corre en uno solo |
+| Varios proveedores a la vez | Posterior | C27 y al menos dos adaptadores, fases 5 y 6; dstack, fase 8 | Cada trabajo corre en uno solo |
 | Componentes independientes, contratos y adaptadores | Cambio de arquitectura | C5, C9, C27, fases 2 y 5 | Recetas, carpeta del intento y dos interfaces internas |
 | Kubernetes, Nomad o Ray como base | No conviene o no es viable | Secciones 20 y 21 | Exigen servicios permanentes; no conocen ramas, sesiones ni topes |
 | Slurm y Kubernetes como destino existente | Posterior | Fase 8 | Primero mediante dstack, con acceso real a uno |
-| Docker | Posterior | C29, C37, fases 5 y 6 | Entorno opcional, nunca obligatorio |
+| Docker | Posterior | C27 y destino compatible, fases 5 y 6 | Entorno opcional, nunca obligatorio |
 | BuildKit administrado por Aether | No conviene o no es viable | Sección 20 | `docker build` ya lo usa |
 | Caché remota de compilación compartida | No conviene o no es viable | Sección 17 | Basta la copia preparada; sccache, en máquinas vacías |
 | Separar el motor de la interfaz | Solo preparar | Funciones comunes de entrega y final, C18 | Espera a una de las condiciones de la sección 4.7 |
@@ -6470,7 +6669,7 @@ Las 370 filas son capacidades o matices, no 370 entregas independientes. La clas
 
 ## Anexo B. Correspondencia con el plan 2.2
 
-Casi todo el contenido de 2.2 tiene un lugar en 3.0. Se retiran la sincronización continua, la pantalla de nueve pestañas y las plantillas; se aplazan Colab y el traslado del coordinador. La sección 3 explica los motivos. «§» indica el apartado de 2.2; «Secciones», las de este documento.
+Casi todo el contenido de 2.2 tiene un lugar en 3.1. Se retiran la sincronización continua, la pantalla de nueve pestañas y las plantillas; se aplazan Colab y el traslado del coordinador. La sección 3 explica los motivos. «§» indica el apartado de 2.2; «Secciones», las de este documento.
 
 ### B.1 Requisitos y diseño
 
@@ -6511,7 +6710,7 @@ Casi todo el contenido de 2.2 tiene un lugar en 3.0. Se retiran la sincronizaci�
 
 **Cambia**
 
-| Contenido de 2.2 | Qué ocurre en 3.0 | Secciones |
+| Contenido de 2.2 | Qué ocurre en 3.1 | Secciones |
 |---|---|---|
 | §1 y §3. Vincular un proyecto con o sin Git | No hay copias que vincular. Sin Git, Aether ofrece crear un repositorio local (pregunta P30) | 10.2, 10.3 |
 | §1. Detectar, copiar configuración o personalizar | Las recetas se detectan o se escriben, y el entorno se comprueba sin instalar nada | 6.3, 11.2 |
@@ -6532,7 +6731,7 @@ Casi todo el contenido de 2.2 tiene un lugar en 3.0. Se retiran la sincronizaci�
 
 ### B.2 Fases
 
-| Fase de 2.2 | Equivalente en 3.0 |
+| Fase de 2.2 | Equivalente en 3.1 |
 |---|---|
 | P0 Riesgo técnico | Fase 0, sin Colab |
 | P1 Proyecto único y selector | Fases 1 y 4, sin registro de copias |
@@ -6547,7 +6746,7 @@ Casi todo el contenido de 2.2 tiene un lugar en 3.0. Se retiran la sincronizaci�
 
 Son los once casos de §8. Solo cambia una parte del cuarto.
 
-| N.º | Caso de 2.2 | Cómo se cumple en 3.0 | Secciones |
+| N.º | Caso de 2.2 | Cómo se cumple en 3.1 | Secciones |
 |---|---|---|---|
 | 1 | Dos proyectos con el mismo nombre y varios agentes | Permisos y copias se separan por identificador; cada secreto llega solo a su paso | 7.2, 12.3 |
 | 2 | Monorepo con tres módulos | Una receta por módulo, con su `cwd`; un guion las encadena | 6.3, 19 |
@@ -6582,6 +6781,8 @@ Son los once casos de §8. Solo cambia una parte del cuarto.
 
 ## Anexo C. Resultado de la revisión independiente
 
+**Alcance histórico.** C.1–C.5 describen la recuperación y la revisión de 3.0. Las decisiones posteriores de 3.1 se identifican en C.6; no se atribuyen a esos revisores.
+
 Según los tres informes recuperados, la primera redacción completa pasó por nueve revisores que no la habían escrito. Todos son agentes de IA, cada uno con un encargo distinto y con la instrucción de buscar errores, no de confirmar el diseño. No consta una aprobación humana del conjunto. La revisión fue estática: leyeron el código, abrieron páginas oficiales y simularon reglas en pequeño. Nadie compiló Aether, usó un servidor ni contrató nada.
 
 El recuento del primer borrador fue de 130 observaciones: 6 graves, 80 importantes y 44 menores.
@@ -6614,7 +6815,7 @@ El recuento del primer borrador fue de 130 observaciones: 6 graves, 80 important
 1. **GitHub Actions pasa de última pieza de la fase 2 a primera.** El plan anterior exigía siete unidades y un servidor antes de compilar nada fuera, cuando `ci.yml` y `release.yml` ya compilan y prueban Aether en Windows y Linux.
 2. **La fase 1 queda en cuatro mejoras que sirven aunque Compute no se construya.** Los tipos comunes y la base nueva se abren en la fase 2.
 3. **El primer contrato solo contiene lo que usa compilar.** Entrenamiento, series, horarios y flujos quedan como borrador hasta su unidad.
-4. **El primer proveedor de pago es Hugging Face Jobs, no Google.** Tiene saldo prepagado y límite de tiempo propio, y no deja máquinas ni discos olvidados.
+4. **En 3.0 se priorizó Hugging Face Jobs** por su prepago y corte de tiempo. **Decisión sustituida en 3.1:** se prioriza Google para medir el valor de los créditos disponibles; se mantiene Jobs como alternativa.
 5. **La cola de compilaciones del PC no se toca.** La admisión por cantidades vive solo en las máquinas remotas.
 6. **El motor de flujos deja de ser un hecho.** Primero, un guion que pide trabajos; el motor, solo si dos flujos reales lo necesitan.
 7. **Menos piezas propias:** Git por SSH para mover código, temporizadores de systemd para los horarios y dos tablas para el dinero.
@@ -6652,6 +6853,17 @@ El archivo más reciente que ya estaba ensamblado como borrador no incluía las 
 
 **Segunda lectura independiente de este cierre.** Se contrastaron los seis problemas graves con el texto reunido. Se ampliaron los casos de corte de T23, se distinguió lo que una terminal puede leer de lo que Aether puede enviar y se corrigió el ejemplo de sustitución de GPU de 25.5. Se aclaró también qué puede hacer el responsable sin el PC y qué significa que el proveedor confirme una eliminación. Fue una lectura del diseño, no una prueba en máquinas reales.
 
-El recuento de 130 describe la revisión del primer borrador. **No es una certificación de esta edición ni equivale a 130 pruebas superadas.** Las comprobaciones históricas que se citan en la referencia no se repitieron. Los casos de C.1 son condiciones de aceptación para una futura implementación. El siguiente paso es decidir si vale la pena E0, no iniciar recursos ni aprobar en bloque la hoja de ruta.
+El recuento de 130 describe la revisión del primer borrador. **No es una certificación de esta edición ni equivale a 130 pruebas superadas.** Las comprobaciones históricas que se citan en la referencia no se repitieron. Los casos de C.1 son condiciones de aceptación para una futura implementación.
+
+### C.6 Qué cambia en 3.1 y qué falta demostrar
+
+| Decisión nueva | Qué la justifica | Evidencia que aún falta |
+|---|---|---|
+| Evaluar primero Google en E2; mantener E0 para Windows y Linux | Interesa usar créditos de Cloud ya disponibles antes de contratar otro servicio | Cobertura real por concepto, coste neto, tiempo y limpieza del piloto |
+| Separar concesiones, topes brutos y facturación | Un saldo pendiente, el beneficio mensual y una posible promoción de 300 USD no son una sola bolsa | Vigencia, combinabilidad, moneda, exclusiones, retrasos y protección frente a cobros |
+| Separar entradas y recuperación de C29 | La ruta por SSH y Cloud Storage no necesita Jobs | Copia verificable, reinicio desde un punto íntegro y ausencia de recursos duplicados |
+| Conservar los identificadores de las unidades y revisar su orden | Permite comparar sin perder trabajo del borrador | Reestimar las ampliaciones de crédito, ciclo de vida y almacenamiento |
+
+La referencia de 3.0 es el archivo `docs/Aether_Compute_3.0.md` en `34640c03701e5d04e206429e7294119a301ef65e`. En esta edición no se consultaron cuentas ni precios en línea, no se ejecutó ningún piloto y no se añadió funcionalidad. La próxima decisión es **comprobar P4 y valorar una sola prueba**, no autorizar todas las fases.
 
 [Volver al índice](#indice)
