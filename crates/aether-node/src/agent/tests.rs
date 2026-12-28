@@ -1,0 +1,179 @@
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+fn policy() -> AgentPolicy {
+    AgentPolicy {
+        version: VERSION,
+        machine: "codex-lab".into(),
+        session_alias: "operator-session".into(),
+        codex_version: "codex 0.1.2".into(),
+        codex_path: PathBuf::from("/usr/local/bin/codex"),
+        codex_home: Some(PathBuf::from("/home/agent/.codex")),
+        model: "gpt-6-sol".into(),
+        network: true,
+        spending: false,
+        projects: BTreeMap::from([("a".repeat(64), ProjectPolicy { source_bare: PathBuf::from("/srv/repos/project.git") })]),
+    }
+}
+
+#[test]
+fn policy_requires_codex_alias_model_network_and_no_spending() {
+    assert!(policy().validate().is_ok());
+    let mut invalid = policy(); invalid.network = false; assert!(invalid.validate().is_err());
+    let mut invalid = policy(); invalid.spending = true; assert!(invalid.validate().is_err());
+    let mut invalid = policy(); invalid.session_alias = "../session".into(); assert!(invalid.validate().is_err());
+    let mut invalid = policy(); invalid.codex_path = PathBuf::from("codex"); assert!(invalid.validate().is_err());
+}
+
+#[test]
+fn protocol_is_strict_and_only_agent_operations_are_accepted() {
+    let hello = br#"{"op":"hello","v":1,"rid":7}"#;
+    assert!(matches!(serde_json::from_slice::<Request>(hello), Ok(Request::Hello { rid: 7, .. })));
+    let unknown = br#"{"op":"agent_start","v":1,"rid":7,"run":"x","attempt":1,"epoch":1,"spec_sha":"x","spec":"x","approval":{},"session_alias":"operator-session","codex_version":"codex 0.1.2","model":"gpt-6-sol","argv":["codex","exec"]}"#;
+    assert!(serde_json::from_slice::<Request>(unknown).is_err());
+    let build_start = br#"{"op":"start","v":1,"rid":7}"#;
+    assert!(serde_json::from_slice::<Request>(build_start).is_err());
+}
+
+#[test]
+fn status_and_cancel_bind_the_exact_attempt_identity() {
+    let status = br#"{"op":"agent_status","v":1,"rid":7,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":3,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+    let cancel = br#"{"op":"agent_cancel","v":1,"rid":7,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":3,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+    assert!(matches!(serde_json::from_slice::<Request>(status), Ok(Request::Status { .. })));
+    assert!(matches!(serde_json::from_slice::<Request>(cancel), Ok(Request::Cancel { .. })));
+    let missing_digest = br#"{"op":"agent_status","v":1,"rid":7,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":3}"#;
+    let extra_field = br#"{"op":"agent_cancel","v":1,"rid":7,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":3,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","resume":true}"#;
+    assert!(serde_json::from_slice::<Request>(missing_digest).is_err());
+    assert!(serde_json::from_slice::<Request>(extra_field).is_err());
+}
+
+#[test]
+fn explicit_cancel_ends_quota_wait_without_reporting_success() {
+    let mut status = StatusRecord {
+        version: 1,
+        run: "0123456789abcdef0123456789abcdef".into(),
+        attempt: 1,
+        epoch: 2,
+        spec_sha: "a".repeat(64),
+        state: "waiting".into(),
+        reason: Some("quota".into()),
+        quota_until_ms: None,
+        exit_code: Some(1),
+    };
+    stop_waiting_quota(&mut status);
+    assert_eq!(status.state, "ended");
+    assert_eq!(status.reason.as_deref(), Some("quota_stopped_by_user"));
+    assert_eq!(status.exit_code, Some(1));
+}
+
+const RUN: &str = "0123456789abcdef0123456789abcdef";
+
+struct Fixture(AgentNode);
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("aether-agent-{name}-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_private_dir(&root.join("runs")).unwrap();
+        ensure_private_dir(&root.join("cancelled")).unwrap();
+        Self(AgentNode { policy: policy(), root })
+    }
+
+    fn prepare(&self) -> (String, Request) {
+        let spec = AgentSpec::new(RUN, &"a".repeat(64), &"b".repeat(40),
+            "codex-lab", "codex", "Fix parser", now_ms() + 60_000).unwrap();
+        let wire = serde_json::to_string(&spec).unwrap();
+        let digest = sha256(wire.as_bytes());
+        let approval = spec.approval(wire.as_bytes(), now_ms() + 50_000).unwrap();
+        (digest.clone(), Request::Start {
+            v: 1, rid: 1, run: RUN.into(), attempt: 1, epoch: 1, spec_sha: digest, spec: wire, approval,
+            session_alias: self.0.policy.session_alias.clone(),
+            codex_version: self.0.policy.codex_version.clone(), model: self.0.policy.model.clone(),
+        })
+    }
+
+    fn seed_wait(&self, start: &Request) {
+        let Request::Start { spec, approval, .. } = start else { panic!("expected start") };
+        let parsed = AgentSpec::parse(spec.as_bytes()).unwrap();
+        let mut status = self.0.publish(&parsed, spec, approval).unwrap();
+        let dir = self.0.run_dir(RUN, 1);
+        status.state = "running".into();
+        write_status(&dir, &status).unwrap();
+        status.state = "waiting".into();
+        status.reason = Some("quota".into());
+        status.exit_code = Some(1);
+        write_status(&dir, &status).unwrap();
+    }
+
+    fn request(&self, op: &str, digest: &str) -> Value {
+        let wire = json!({"v":1,"op":op,"rid":3,"run":RUN,"attempt":1,"epoch":1,"spec_sha":digest});
+        self.0.handle(serde_json::from_value(wire).unwrap())
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0.root);
+    }
+}
+
+#[test]
+fn exact_duplicate_and_quota_pause_are_durable_until_explicit_cancel() {
+    let f = Fixture::new("quota");
+    let (sha, start) = f.prepare();
+    f.seed_wait(&start);
+    assert_eq!(f.0.handle(start)["result"]["state"], "waiting");
+    assert_eq!(f.request("agent_status", &sha)["result"]["reason"], "quota");
+    assert!(f.0.unresolved_exists());
+    assert_eq!(f.request("agent_cancel", &"0".repeat(64))["ok"], false);
+    for op in ["agent_cancel", "agent_status", "agent_cancel"] {
+        let result = f.request(op, &sha);
+        assert_eq!(result["result"]["state"], "ended");
+        assert_eq!(result["result"]["reason"], "quota_stopped_by_user");
+        assert_eq!(result["result"]["exit_code"], 1);
+    }
+    assert!(!f.0.unresolved_exists());
+}
+
+#[test]
+fn early_cancel_is_a_durable_fence_even_when_start_arrives_late() {
+    let f = Fixture::new("early");
+    let (sha, start) = f.prepare();
+    assert_eq!(f.request("agent_cancel", &sha)["result"]["reason"], "cancelled");
+    assert_eq!(f.0.handle(start)["result"]["reason"], "cancelled");
+    assert_eq!(f.request("agent_status", &sha)["result"]["state"], "ended");
+    assert_eq!(f.request("agent_status", &"0".repeat(64))["ok"], false);
+    assert!(!f.0.run_dir(RUN, 1).exists());
+}
+
+#[test]
+fn damaged_owner_spec_status_or_changed_profile_cannot_authorize_a_transition() {
+    for name in ["owner.json", "spec.json", "status.json", "profile"] {
+        let mut f = Fixture::new(name);
+        let (sha, start) = f.prepare();
+        f.seed_wait(&start);
+        let dir = f.0.run_dir(RUN, 1);
+        if name == "profile" {
+            f.0.policy.model = "changed".into();
+        } else {
+            let mut value: Value = super::super::read_json(&dir.join(name)).unwrap();
+            value["run"] = json!("e".repeat(32));
+            super::super::replace_json_atomic(&dir, name, &value).unwrap();
+        }
+        assert_eq!(f.request("agent_status", &sha)["ok"], false);
+        assert_eq!(f.request("agent_cancel", &sha)["ok"], false);
+        assert_eq!(f.0.handle(start)["ok"], false);
+    }
+}
+
+#[test]
+fn a_second_request_in_the_same_ssh_frame_is_never_dispatched() {
+    let f = Fixture::new("framing");
+    let mut out = Vec::new();
+    let line = "{\"v\":1,\"rid\":1,\"op\":\"hello\"}\n";
+    assert_eq!(serve(&f.0, line.as_bytes(), &mut out), 0);
+    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap()["ok"], true);
+    out.clear();
+    serve(&f.0, line.repeat(2).as_bytes(), &mut out);
+    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap()["ok"], false);
+}

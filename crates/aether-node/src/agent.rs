@@ -1,0 +1,568 @@
+//! Separate, trusted-user Codex agent supervisor and v1 SSH protocol.
+//!
+//! This module has its own policy and state roots. It never imports the build
+//! policy, reads a Codex session file, or resumes an existing conversation.
+
+mod state;
+#[cfg(test)]
+mod tests;
+use state::{StatusRecord, valid_identity, write_status};
+use aether_run::{agent::AgentSpec, sha256, Approval};
+use super::{Backend, SystemdBackend};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const MAX_AGENT_BYTES: usize = 128 * 1024;
+const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
+const VERSION: u8 = 1;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ProjectPolicy {
+    /// A pre-provisioned local bare repository. No remote is fetched by the node.
+    pub source_bare: PathBuf,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AgentPolicy {
+    pub version: u8,
+    pub machine: String,
+    /// An operator-chosen display label only; it is not a Codex session id.
+    pub session_alias: String,
+    /// Exact version text approved by the operator during manual provisioning.
+    pub codex_version: String,
+    pub codex_path: PathBuf,
+    pub codex_home: Option<PathBuf>,
+    pub model: String,
+    /// Explicitly required: Codex needs its approved model service network.
+    pub network: bool,
+    /// Always false in this role; API-key billing is not permitted.
+    pub spending: bool,
+    pub projects: BTreeMap<String, ProjectPolicy>,
+}
+
+impl AgentPolicy {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != VERSION { return Err("unsupported agent policy version".into()); }
+        if !machine_id(&self.machine) { return Err("invalid agent machine id".into()); }
+        if !label(&self.session_alias) { return Err("session_alias must be an operator label, not a session path or id".into()); }
+        if !safe_text(&self.codex_version, 128) || self.codex_version.is_empty() { return Err("codex_version must be exact nonempty version text".into()); }
+        if !self.codex_path.is_absolute() { return Err("codex_path must be absolute".into()); }
+        if self.codex_home.as_ref().is_some_and(|p| !p.is_absolute()) { return Err("codex_home must be absolute".into()); }
+        if !safe_text(&self.model, 128) || self.model.is_empty() { return Err("model must be explicit".into()); }
+        if !self.network || self.spending { return Err("agent policy requires network=true and spending=false".into()); }
+        if self.projects.is_empty() || self.projects.len() > 128 { return Err("agent policy must allow 1 to 128 projects".into()); }
+        for (id, project) in &self.projects {
+            if !lower_hex(id, 64) || !project.source_bare.is_absolute() { return Err("invalid agent project policy".into()); }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", deny_unknown_fields)]
+enum Request {
+    #[serde(rename = "hello")]
+    Hello { v: u8, rid: u64 },
+    #[serde(rename = "probe")]
+    Probe { v: u8, rid: u64 },
+    #[serde(rename = "agent_start")]
+    Start { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval, session_alias: String, codex_version: String, model: String },
+    #[serde(rename = "agent_status")]
+    Status { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
+    #[serde(rename = "agent_cancel")]
+    Cancel { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
+}
+
+impl Request {
+    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Cancel { rid, .. } => *rid } }
+    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Cancel { v, .. } => *v } }
+}
+
+struct AgentNode { policy: AgentPolicy, root: PathBuf }
+
+impl AgentNode {
+    fn new(policy: AgentPolicy, root: PathBuf) -> Result<Self, String> {
+        policy.validate()?;
+        if unsafe { libc::geteuid() } == 0 { return Err("the agent role cannot run as root".into()); }
+        ensure_private_dir(&root)?;
+        ensure_private_dir(&root.join("runs"))?;
+        ensure_private_dir(&root.join("cancelled"))?;
+        Ok(Self { policy, root })
+    }
+
+    fn handle(&self, request: Request) -> Value {
+        let rid = request.rid();
+        if request.version() != VERSION {
+            return failure(rid, "denied", "unsupported_version");
+        }
+        match request {
+            Request::Hello { .. } => json!({
+                "rid": rid,
+                "ok": true,
+                "result": {
+                    "use": 1,
+                    "min": 1,
+                    "max": 1,
+                    "machine": self.policy.machine,
+                    "caps": ["hello", "probe", "agent_start", "agent_status", "agent_cancel"]
+                }
+            }),
+            Request::Probe { .. } => {
+                if !codex_version_matches(&self.policy) {
+                    return failure(rid, "denied", "codex_version_mismatch");
+                }
+                if !Path::new("/usr/bin/git").is_file() || std::env::current_exe().is_err() {
+                    return failure(rid, "denied", "required_tool_unavailable");
+                }
+                json!({
+                    "rid": rid,
+                    "ok": true,
+                    "result": {
+                        "role": "agent",
+                        "machine": self.policy.machine,
+                        "projects": self.policy.projects.keys().collect::<Vec<_>>(),
+                        "linux": cfg!(target_os = "linux"),
+                        "arch": if cfg!(target_arch = "x86_64") { "x64" } else { std::env::consts::ARCH },
+                        "systemd_persistent": agent_systemd_persistent(),
+                        "memory_mib": super::memory_mib(),
+                        "tools": ["aether-node", "codex", "git"],
+                        "codex_version": self.policy.codex_version,
+                        "session_alias": self.policy.session_alias,
+                        "model": self.policy.model,
+                        "network": self.policy.network,
+                        "spending": self.policy.spending
+                    }
+                })
+            },
+            Request::Start {
+                run,
+                attempt,
+                epoch,
+                spec_sha,
+                spec,
+                approval,
+                session_alias,
+                codex_version,
+                model,
+                ..
+            } => self.start(rid, run, attempt, epoch, spec_sha, spec, approval, session_alias, codex_version, model),
+            Request::Status { run, attempt, epoch, spec_sha, .. } => {
+                self.status(rid, &run, attempt, epoch, &spec_sha)
+            }
+            Request::Cancel { run, attempt, epoch, spec_sha, .. } => {
+                self.cancel(rid, &run, attempt, epoch, &spec_sha)
+            }
+        }
+    }
+
+    // Replays return the exact saved attempt, even if the worker is busy or
+    // the start acknowledgement was lost. No duplicate can recreate a unit.
+    fn existing(&self, rid: u64, run: &str, digest: &str) -> Option<Value> {
+        match self.fence(run, digest, false) {
+            Ok(Some(status)) => return Some(status_response(rid, status)),
+            Err(_) => return Some(failure(rid, "conflict", "cancel_fence_mismatch")),
+            Ok(None) => {}
+        }
+        if matches!(self.root.join("runs").join(run).try_exists(), Ok(false)) { return None; }
+        Some(match self.checked(run, Some(digest), false) {
+            Ok((status, _)) => status_response(rid, status),
+            Err(_) => failure(rid, "conflict", "attempt_identity_mismatch"),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start(&self, rid: u64, run: String, attempt: u32, epoch: u64, digest: String,
+        frozen: String, approval: Approval, session_alias: String, codex_version: String, model: String) -> Value
+    {
+        if !valid_identity(&run, attempt, epoch, &digest) || sha256(frozen.as_bytes()) != digest {
+            return failure(rid, "denied", "invalid_identity_or_digest");
+        }
+        if session_alias != self.policy.session_alias || codex_version != self.policy.codex_version
+            || model != self.policy.model
+        {
+            return failure(rid, "denied", "agent_profile_changed");
+        }
+        let Ok(spec) = AgentSpec::parse(frozen.as_bytes()) else {
+            return failure(rid, "denied", "invalid_agent_spec");
+        };
+        if spec.run.id != run || spec.run.destination != self.policy.machine {
+            return failure(rid, "denied", "agent_identity_mismatch");
+        }
+        let Some(project) = self.policy.projects.get(&spec.run.project) else {
+            return failure(rid, "denied", "project_not_allowed");
+        };
+        {
+            let Ok(_guard) = self.guard() else { return failure(rid, "error", "state_busy"); };
+            if let Some(result) = self.existing(rid, &run, &digest) { return result; }
+        }
+        let Ok(binding) = spec.approval_binding() else {
+            return failure(rid, "denied", "invalid_approval_binding");
+        };
+        if !approval.matches(frozen.as_bytes(), &binding, now_ms()) {
+            return failure(rid, "denied", "approval_missing_mismatched_or_expired");
+        }
+        if !agent_systemd_persistent() || !codex_version_matches(&self.policy) {
+            return failure(rid, "denied", "agent_unavailable");
+        }
+        if SystemdBackend.validate_source(&project.source_bare, &spec.run.source_sha).is_err() {
+            return failure(rid, "denied", "commit_not_available_locally");
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return failure(rid, "error", "node_executable_unavailable");
+        };
+        let Ok(guard) = self.guard() else { return failure(rid, "error", "state_busy"); };
+        if let Some(result) = self.existing(rid, &run, &digest) { return result; }
+        if self.unresolved_exists() { return failure(rid, "refused", "agent_worker_busy"); }
+        let now = now_ms();
+        let seconds = (spec.run.permit.deadline_ms.saturating_sub(now) / 1000)
+            .min(spec.run.permit.limits.time_secs);
+        if now == 0 || seconds == 0 || !approval.matches(frozen.as_bytes(), &binding, now) {
+            return failure(rid, "denied", "permit_expired");
+        }
+        let Ok(mut status) = self.publish(&spec, &frozen, &approval) else {
+            return failure(rid, "error", "attempt_publish_uncertain");
+        };
+        drop(guard);
+        if start_unit(&unit_name(&run, attempt), seconds, &exe, &run, attempt, epoch).is_err() {
+            // A timeout can race a successful start. Do not overwrite newer durable state.
+            status.state = "uncertain".into();
+            status.reason = Some("launch_uncertain".into());
+        }
+        status_response(rid, status)
+    }
+
+    fn status(&self, rid: u64, run: &str, attempt: u32, epoch: u64, digest: &str) -> Value {
+        if !valid_identity(run, attempt, epoch, digest) {
+            return failure(rid, "denied", "invalid_identity");
+        }
+        let Ok(guard) = self.guard() else { return failure(rid, "error", "state_busy"); };
+        match self.fence(run, digest, false) {
+            Ok(Some(saved)) => return status_response(rid, saved),
+            Err(_) => return failure(rid, "conflict", "cancel_fence_mismatch"),
+            Ok(None) => {}
+        }
+        let Ok((mut record, _)) = self.checked(run, Some(digest), false) else {
+            return failure(rid, "conflict", "attempt_identity_mismatch");
+        };
+        drop(guard);
+        if matches!(record.state.as_str(), "accepted" | "running" | "stopping") {
+            match super::systemd_state(&unit_name(run, attempt)) {
+                Ok(super::UnitState::Active) => {}
+                Ok(super::UnitState::Inactive) if record.state == "stopping" => {
+                    let Ok(_guard) = self.guard() else { return failure(rid, "error", "state_busy"); };
+                    let Ok((mut latest, _)) = self.checked(run, Some(digest), false) else {
+                        return failure(rid, "conflict", "attempt_identity_mismatch");
+                    };
+                    if latest.state == "stopping" {
+                        latest.state = "ended".into();
+                        latest.reason = Some("cancelled".into());
+                        if write_status(&self.run_dir(run, 1), &latest).is_err() {
+                            return failure(rid, "error", "cancel_state_unavailable");
+                        }
+                    }
+                    return status_response(rid, latest);
+                }
+                Ok(super::UnitState::Inactive) | Err(_) => {
+                    record.state = "uncertain".into();
+                    record.reason = Some("worker_status_unavailable".into());
+                }
+            }
+        }
+        status_response(rid, record)
+    }
+
+    fn cancel(&self, rid: u64, run: &str, attempt: u32, epoch: u64, digest: &str) -> Value {
+        if !valid_identity(run, attempt, epoch, digest) {
+            return failure(rid, "denied", "invalid_identity");
+        }
+        let Ok(guard) = self.guard() else { return failure(rid, "error", "state_busy"); };
+        if !self.run_dir(run, attempt).try_exists().unwrap_or(true) {
+            return match self.fence(run, digest, true) {
+                Ok(Some(saved)) => status_response(rid, saved),
+                _ => failure(rid, "error", "cancel_state_unavailable"),
+            };
+        }
+        let Ok((mut record, _)) = self.checked(run, Some(digest), false) else {
+            return failure(rid, "conflict", "attempt_identity_mismatch");
+        };
+        match record.state.as_str() {
+            "ended" => return status_response(rid, record),
+            "waiting" => stop_waiting_quota(&mut record),
+            "accepted" => {
+                // A worker must acquire this lock and persist running before any action.
+                record.state = "ended".into();
+                record.reason = Some("cancelled".into());
+            }
+            _ => record.state = "stopping".into(),
+        }
+        if write_status(&self.run_dir(run, attempt), &record).is_err() {
+            return failure(rid, "error", "cancel_state_unavailable");
+        }
+        drop(guard);
+        if record.state == "ended" { return status_response(rid, record); }
+        let unit = unit_name(run, attempt);
+        let _ = Command::new("/usr/bin/timeout")
+            .args(["10s", "/usr/bin/systemctl", "--user", "stop", &unit])
+            .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home())
+            .env("XDG_RUNTIME_DIR", runtime_dir()).output();
+        // Only observed inactivity of the exact worker can close the attempt.
+        self.status(rid, run, attempt, epoch, digest)
+    }
+}
+
+/// Entrypoint for the trusted account's forced SSH command and fixed systemd worker.
+/// `args` includes the first verb (`agent-serve` or `agent-exec`).
+pub fn cli(args: &[String], input: impl Read, output: impl Write) -> i32 {
+    match args {
+        [verb] if verb == "agent-serve" => match load() {
+            Ok((policy, root)) => match AgentNode::new(policy, root) {
+                Ok(node) => serve(&node, input, output),
+                Err(_) => 2,
+            },
+            Err(_) => serve_unavailable(input, output),
+        },
+        [verb, run_flag, run, attempt_flag, attempt, epoch_flag, epoch]
+            if verb == "agent-exec" && run_flag == "--run" && attempt_flag == "--attempt" && epoch_flag == "--epoch" => {
+                let (policy, root) = match load() { Ok(values) => values, Err(_) => return 2 };
+                let attempt = match attempt.parse::<u32>() { Ok(value) if value == 1 => value, _ => return 2 };
+                let epoch = match epoch.parse::<u64>() { Ok(value) if value > 0 => value, _ => return 2 };
+                exec_attempt(policy, root, run, attempt, epoch).unwrap_or(2)
+            }
+        _ => 2,
+    }
+}
+
+fn serve(node: &AgentNode, input: impl Read, mut output: impl Write) -> i32 {
+    // One object per forced-command SSH session; the client closes stdin.
+    let mut bytes = Vec::new();
+    if input.take(MAX_AGENT_BYTES as u64 + 1).read_to_end(&mut bytes).is_err() { return 2; }
+    let response = if bytes.len() > MAX_AGENT_BYTES {
+        failure(0, "error", "request_too_large")
+    } else {
+        match serde_json::from_slice::<Request>(&bytes) {
+            Ok(request) => node.handle(request),
+            Err(_) => failure(0, "error", "invalid_request"),
+        }
+    };
+    if serde_json::to_writer(&mut output, &response).is_err()
+        || output.write_all(b"\n").is_err() || output.flush().is_err()
+    {
+        return 2;
+    }
+    0
+}
+
+fn serve_unavailable(_input: impl Read, mut output: impl Write) -> i32 {
+    let _ = serde_json::to_writer(&mut output, &failure(0, "error", "agent_policy_unavailable"));
+    let _ = output.write_all(b"\n");
+    let _ = output.flush();
+    2
+}
+
+fn load() -> Result<(AgentPolicy, PathBuf), String> {
+    if unsafe { libc::geteuid() } == 0 { return Err("the agent role cannot run as root".into()); }
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("home unavailable")?);
+    if home.parent() != Some(Path::new("/home"))
+        || !home.as_os_str().as_encoded_bytes().iter().all(|c| c.is_ascii_alphanumeric() || b"/_.-".contains(c))
+    {
+        return Err("dedicated agent home required".into());
+    }
+    for path in [&home, &home.join(".config")] {
+        let meta = fs::symlink_metadata(path).map_err(|_| "agent home unavailable")?;
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+            return Err("unsafe agent home".into());
+        }
+    }
+    if home.join(".config/aether-node").try_exists().unwrap_or(true)
+        || home.join(".local/state/aether-node").try_exists().unwrap_or(true)
+    {
+        return Err("build and agent roles cannot share an account".into());
+    }
+    let config_dir = home.join(".config/aether-node-agent");
+    let metadata = fs::symlink_metadata(&config_dir).map_err(|_| "agent policy directory unavailable")?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() || metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        return Err("unsafe agent policy directory".into());
+    }
+    let config_path = config_dir.join("policy.json");
+    let metadata = fs::symlink_metadata(&config_path).map_err(|_| "agent policy unavailable")?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 || metadata.len() > MAX_AGENT_BYTES as u64 {
+        return Err("unsafe agent policy file".into());
+    }
+    let text = fs::read_to_string(config_path).map_err(|_| "agent policy unreadable")?;
+    let policy: AgentPolicy = serde_json::from_str(&text).map_err(|_| "invalid agent policy")?;
+    policy.validate()?;
+    let local = home.join(".local");
+    super::ensure_owned_dir(&local).map_err(|_| "agent state unavailable")?;
+    let state = local.join("state");
+    super::ensure_owned_dir(&state).map_err(|_| "agent state unavailable")?;
+    let root = state.join("aether-node-agent");
+    Ok((policy, root))
+}
+
+fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epoch: u64)
+    -> Result<i32, String>
+{
+    if !valid_run(run) || attempt != 1 || epoch != 1 {
+        return Err("invalid agent attempt identity".into());
+    }
+    let node = AgentNode::new(policy, root)?;
+    let dir = node.run_dir(run, attempt);
+    let checkout = dir.join("checkout");
+    let guard = node.guard()?;
+    let (mut status, spec) = node.checked(run, None, true)?;
+    if status.state != "accepted" || checkout.try_exists().unwrap_or(true) {
+        return Err("duplicate or stopped agent".into());
+    }
+    status.state = "running".into();
+    write_status(&dir, &status)?;
+    drop(guard);
+    let project = node.policy.projects.get(&spec.run.project).ok_or("agent project no longer allowed")?;
+    SystemdBackend.validate_source(&project.source_bare, &spec.run.source_sha)?;
+    ensure_private_dir(&checkout)?;
+    SystemdBackend.materialize(&project.source_bare, &spec.run.source_sha, &checkout)?;
+
+    // No shell, resume/session selector, account material, SSH agent or API
+    // key inherited from the initiating client. Auth stays on the trusted VM.
+    let log_path = dir.join("agent.log");
+    let log = OpenOptions::new().create_new(true).write(true).mode(0o600)
+        .open(&log_path).map_err(|_| "agent log unavailable")?;
+    let mut command = Command::new(&node.policy.codex_path);
+    command.args(["exec", "--json", "--sandbox", "workspace-write", "--model", &node.policy.model, "-"])
+        .current_dir(&checkout)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home())
+        .env("LANG", "C.UTF-8")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::null());
+    if let Some(codex_home) = &node.policy.codex_home { command.env("CODEX_HOME", codex_home); }
+    if !codex_version_matches(&node.policy) { return Err("Codex version changed".into()); }
+    let guard = node.guard()?;
+    // Re-load the policy and permit after the checkout, and serialize the
+    // actual launch with stop. A stale unit cannot consume a newer grant.
+    let (policy, root) = load()?;
+    if root != node.root { return Err("agent state root changed".into()); }
+    let current = AgentNode::new(policy, root)?;
+    let (ready, _) = current.checked(run, Some(&status.spec_sha), true)?;
+    if ready.state != "running" { return Err("agent stopped before launch".into()); }
+    let mut child = command.spawn().map_err(|_| "Codex CLI unavailable")?;
+    let delivered = child.stdin.take().is_some_and(|mut stdin| {
+        stdin.write_all(spec.summary.as_bytes()).and_then(|_| stdin.flush()).is_ok()
+    });
+    drop(guard);
+    if !delivered {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Codex task delivery uncertain".into());
+    }
+    let exit = child.wait().map_err(|_| "Codex supervisor lost")?;
+    let quota = exit.code().is_some_and(|code| code != 0) && has_explicit_quota_signal(&log_path);
+    let _guard = node.guard()?;
+    let (mut latest, _) = node.checked(run, Some(&status.spec_sha), false)?;
+    if latest.state == "running" {
+        latest.state = if quota { "waiting" } else { "ended" }.into();
+        latest.reason = Some(if quota { "quota" } else if exit.success() { "completed" } else { "agent_failed" }.into());
+        latest.exit_code = exit.code();
+        write_status(&dir, &latest)?;
+    }
+    Ok(exit.code().unwrap_or(1))
+}
+
+fn has_explicit_quota_signal(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else { return false; };
+    let Ok(metadata) = file.metadata() else { return false; };
+    let size = metadata.len().min(1024 * 1024) as usize;
+    if metadata.len() > size as u64 && file.seek(SeekFrom::End(-(size as i64))).is_err() {
+        return false;
+    }
+    let mut tail = vec![0; size];
+    if file.read_exact(&mut tail).is_err() { return false; }
+    tail.split(|byte| *byte == b'\n').any(|line| serde_json::from_slice::<Value>(line).ok().is_some_and(|value| {
+        value.pointer("/error/code").and_then(Value::as_str).is_some_and(|code| matches!(code, "quota_exceeded" | "rate_limit_exceeded" | "usage_limit_reached" | "insufficient_quota"))
+    }))
+}
+
+fn codex_version_matches(policy: &AgentPolicy) -> bool {
+    let Ok(output) = Command::new("/usr/bin/timeout").args(["5s"]).arg(&policy.codex_path).arg("--version")
+        .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home()).output() else { return false; };
+    output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == policy.codex_version
+}
+
+fn agent_systemd_persistent() -> bool {
+    if !cfg!(target_os = "linux") || !cfg!(target_arch = "x86_64")
+        || unsafe { libc::geteuid() } == 0
+        || !["/usr/bin/git", "/usr/bin/loginctl", "/usr/bin/systemctl", "/usr/bin/systemd-run", "/usr/bin/timeout"]
+            .iter().all(|path| Path::new(path).is_file())
+    {
+        return false;
+    }
+    let uid = unsafe { libc::geteuid() }.to_string();
+    let linger = Command::new("/usr/bin/timeout")
+        .args(["5s", "/usr/bin/loginctl", "show-user", &uid, "--property=Linger", "--value"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output();
+    let manager = Command::new("/usr/bin/timeout")
+        .args(["5s", "/usr/bin/systemctl", "--user", "is-system-running"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home())
+        .env("XDG_RUNTIME_DIR", runtime_dir())
+        .output();
+    matches!(linger, Ok(output) if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "yes")
+        && matches!(manager, Ok(output) if output.status.success())
+}
+
+fn start_unit(unit: &str, seconds: u64, exe: &Path, run: &str, attempt: u32, epoch: u64) -> Result<(), String> {
+    if !valid_run(run) || attempt != 1 || seconds == 0 || !exe.is_absolute() { return Err("invalid agent unit identity".into()); }
+    let status = Command::new("/usr/bin/timeout")
+        .args(["10s", "/usr/bin/systemd-run"])
+        .args(["--user", "--quiet", "--collect"])
+        .arg(format!("--unit={unit}"))
+        .args(["--property=KillMode=control-group", "--property=Restart=no", "--property=NoNewPrivileges=yes",
+            "--property=UMask=0077", "--property=ProtectSystem=full", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes"])
+        .arg(format!("--property=LimitFSIZE={MAX_LOG_BYTES}"))
+        .arg(format!("--property=RuntimeMaxSec={seconds}s"))
+        .arg(exe).args(["agent-exec", "--run", run, "--attempt", "1", "--epoch"]).arg(epoch.to_string())
+        .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home()).env("XDG_RUNTIME_DIR", runtime_dir())
+        .status().map_err(|_| "systemd-run unavailable")?;
+    if status.success() { Ok(()) } else { Err("systemd refused the bounded agent unit".into()) }
+}
+
+fn status_response(rid: u64, record: StatusRecord) -> Value {
+    json!({"rid":rid,"ok":true,"result":{
+        "run":record.run,"attempt":record.attempt,"epoch":record.epoch,"spec_sha":record.spec_sha,
+        "state":record.state,"reason":record.reason,"quota_until_ms":record.quota_until_ms,
+        "exit_code":record.exit_code
+    }})
+}
+
+fn stop_waiting_quota(status: &mut StatusRecord) {
+    status.state = "ended".into();
+    status.reason = Some("quota_stopped_by_user".into());
+}
+fn failure(rid: u64, code: &str, reason: &str) -> Value { json!({"rid":rid,"ok":false,"error":{"code":code,"reason":reason}}) }
+fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_millis().min(u64::MAX as u128) as u64).unwrap_or(0) }
+fn unit_name(run: &str, attempt: u32) -> String { format!("aether-agent-{run}-{attempt}.service") }
+fn valid_run(run: &str) -> bool { super::valid_run_id(run) }
+fn machine_id(id: &str) -> bool { (1..=32).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-') && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) && id.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric) }
+fn label(value: &str) -> bool { !value.is_empty() && value.len() <= 64 && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) }
+fn safe_text(value: &str, max: usize) -> bool { value.len() <= max && !value.chars().any(char::is_control) }
+fn lower_hex(value: &str, len: usize) -> bool { value.len() == len && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) }
+fn home() -> String { super::home_dir() }
+fn runtime_dir() -> String { super::runtime_dir() }
+fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    super::ensure_private_dir(path).map_err(|_| "unsafe or unavailable agent state directory".into())
+}

@@ -1,7 +1,9 @@
 //! Per-user Linux node protocol and durable attempt coordinator.
 //!
-//! The only runnable recipes are fixed `node scripts/verify.mjs full|release` invocations.
+//! The build role runs only fixed `node scripts/verify.mjs full|release` recipes.
+//! A separate account and policy supervise single-turn Codex tasks.
 
+pub mod agent;
 pub mod checkout;
 mod artifacts;
 
@@ -892,6 +894,9 @@ pub fn serve_stdio<B: Backend>(node: &Node<B>, input: impl Read, mut output: imp
 /// CLI entry. Public only so the tiny binary wrapper stays testable and does no argument interpretation.
 pub fn cli(args: &[String], input: impl Read, output: impl Write) -> i32 {
     match args {
+        [command, ..] if matches!(command.as_str(), "agent-serve" | "agent-exec") => {
+            agent::cli(args, input, output)
+        }
         [command] if command == "serve" => {
             let node = load_config().and_then(|config| state_dir().and_then(|state| Node::new(config, state, SystemdBackend).map_err(|_| String::from("state unavailable"))));
             match node {
