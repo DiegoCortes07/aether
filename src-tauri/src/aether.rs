@@ -3972,7 +3972,7 @@ impl Aether {
         // TUI context is volatile, untrusted, and belongs only to this dynamic world block. It never enters user text,
         // transcript history, or the stable cache prefix, and is budgeted together with the world by fit_prompt.
         if let Some(view) = view.filter(|_| observations.is_none()) {
-            if view.error.is_some() { self.mark_local_read_taint(); }
+            if view.error.is_some() || view.banner.is_some() { self.mark_local_read_taint(); }
             view.prepend(&mut world);
         }
         let digest = if observations.is_some() { String::new() } else { self.prior_tool_digest() };

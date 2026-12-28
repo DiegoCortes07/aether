@@ -29,6 +29,7 @@ fn chat_view_includes_only_an_error_the_last_frame_actually_showed() {
     assert!(error.contains("Falló la carga") && !error.contains("secret-value") && !error.contains("privado"));
     assert!(panel.chat_view("Investiga el error de la API").is_none());
     assert!(panel.chat_view("¿Qué opinas del error?").is_none());
+    assert!(panel.chat_view("En mi script ya no sale el error").is_none());
     assert_eq!(panel.submit(question), Submit::Sent);
     wait_idle(&mut panel);
     assert_eq!(heard.0.lock().unwrap().as_slice(), &[(question.to_owned(), Some(error.to_owned()))]);
@@ -39,6 +40,24 @@ fn chat_view_includes_only_an_error_the_last_frame_actually_showed() {
     assert!(panel.chat_view(question).unwrap().error.is_none(), "no offscreen error");
     panel.log.clear();
     assert!(panel.chat_view(question).is_none());
+}
+
+#[test]
+fn only_a_complete_current_diagnostic_banner_can_accompany_a_question() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let question = "¿Puedes ver el aviso que aparece?";
+    panel.note = Some("No pude importar: token=secret-value".into());
+    let _ = drawn(140, 54, &panel);
+    let banner = panel.chat_view(question).unwrap().banner.unwrap();
+    assert!(banner.contains("No pude importar") && !banner.contains("secret-value"), "{banner}");
+    panel.note = Some("No pude abrir el proyecto nuevo.".into());
+    assert!(panel.chat_view(question).unwrap().banner.is_none(), "changed since the last frame");
+    panel.note = Some("Archivo privado abierto".into());
+    let _ = drawn(140, 54, &panel);
+    assert!(panel.chat_view(question).unwrap().banner.is_none(), "not a diagnostic");
+    panel.note = Some(format!("Error: {}", "no mostrado ".repeat(30)));
+    let _ = drawn(48, 18, &panel);
+    assert!(panel.chat_view(question).unwrap().banner.is_none(), "clipped banner");
 }
 
 #[test]

@@ -394,7 +394,7 @@ pub(super) struct Log {
     resend: bool,
     /// The rows of the entries as the last frames laid them out (`Laid`).
     laid: RefCell<Laid>,
-    /// Only coordinates from the last chat frame, never a copy of its rendered text.
+    /// Only coordinates and a change marker from the last frame, never a copy of its text.
     last_view: std::cell::Cell<Option<ChatFrame>>,
 }
 
@@ -403,6 +403,21 @@ struct ChatFrame {
     pushed: usize,
     offset: usize,
     error: Option<usize>,
+    banner: Option<u64>,
+}
+
+impl ChatFrame {
+    /// The header also holds ordinary status and command results. Recognize short local
+    /// diagnostics only. A changed note must be painted again before it can be quoted.
+    fn banner_key(text: &str) -> Option<u64> {
+        if text.len() > 640 || text.chars().any(char::is_control) { return None; }
+        let lower = text.trim_start().to_lowercase();
+        if !["no pude ", "no se pudo ", "error:", "error al ", "falló ", "failed to "]
+            .iter().any(|start| lower.starts_with(start)) { return None; }
+        let mut marker = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut marker);
+        Some(marker.finish())
+    }
 }
 
 /// The rows of the entries as they were last laid out (`entry_lines`), kept between frames. An entry draws the same rows
@@ -3924,6 +3939,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // The voice line (voz-windows D4): one line like the state pill, only while the voice is on.
     let voice = panel.voice_label();
     let mut head = Vec::new();
+    let mut banner = None;
     if parts.figure.is_some() {
         if let Some(pill) = pill {
             head.push(Line::from(vec![margin(), pill]));
@@ -3935,7 +3951,11 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
             // Leave room for the heading and at least one task or overflow count when work is pending.
             let reserve = if pending.is_empty() { 0 } else { 2 };
             let room = head_height.saturating_sub(head.len() + reserve);
-            head.extend(last::wrap(text, head_width).into_iter().take(room).map(|l| Line::from(vec![margin(), Span::styled(l, note)])));
+            let wrapped = last::wrap(text, head_width);
+            if head_width >= 2 && !wrapped.is_empty() && wrapped.len() <= room {
+                banner = ChatFrame::banner_key(text);
+            }
+            head.extend(wrapped.into_iter().take(room).map(|l| Line::from(vec![margin(), Span::styled(l, note)])));
         }
         let room = head_height.saturating_sub(head.len());
         head.extend(constellation::lines(sky, head_width, room).into_iter().map(|mut line| {
@@ -3964,6 +3984,9 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
                 spans.push(Span::styled(" · ", quiet));
             }
             spans.push(Span::styled(text.to_owned(), note));
+            if head_height > 0 && MARGIN + spans.iter().map(|s| cells(&s.content)).sum::<usize>() <= usize::from(parts.head.width) {
+                banner = ChatFrame::banner_key(text);
+            }
         }
         if !spans.is_empty() {
             spans.insert(0, margin());
@@ -4054,7 +4077,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         let error = visible_noted.errors.iter()
             .find(|block| seen(block.up).is_some_and(|row| row + block.rows <= shown))
             .map(|block| block.index);
-        panel.log().last_view.set(Some(ChatFrame { pushed: panel.log().pushed(), offset: below, error }));
+        panel.log().last_view.set(Some(ChatFrame { pushed: panel.log().pushed(), offset: below, error, banner }));
     }
     if let Some(row) = visible_noted.activity.iter().copied().find(|shown| shown.up >= below).and_then(|activity| seen(activity.up)) {
         focus_activity(&mut lines[row], width);
