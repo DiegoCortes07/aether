@@ -452,12 +452,13 @@ fn bridge_down() -> AssistantError { AssistantError::new("provider", "No se pudo
 struct Bridge { client: mcp_bridge::Client, next: u64, list_changed: bool }
 
 impl Bridge {
-    /// Connects with the label and token of `config` (`mcp_bridge::mcp_config`) and opens the MCP session.
+    /// Loads the owner-private short-lived token handoff in `config` and opens the MCP session.
     fn open(config: &Value, wait: Duration) -> Result<Self> {
         let args: Vec<&str> = config["mcpServers"][SERVER_NAME]["args"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
         let after = |flag: &str| args.iter().position(|a| *a == flag).and_then(|i| args.get(i + 1)).copied();
-        let (Some(label), Some(token)) = (after("--pipe"), after("--token")) else { return Err(bridge_down()) };
-        let client = mcp_bridge::Client::connect(label, token, wait.min(BRIDGE_CONNECT)).map_err(|_| bridge_down())?;
+        let (Some(label), Some(token_file)) = (after("--pipe"), after("--token-file")) else { return Err(bridge_down()) };
+        let token = mcp_bridge::read_token_file(std::path::Path::new(token_file)).map_err(|_| bridge_down())?;
+        let client = mcp_bridge::Client::connect(label, &token, wait.min(BRIDGE_CONNECT)).map_err(|_| bridge_down())?;
         let mut bridge = Self { client, next: 0, list_changed: true };
         bridge.rpc("initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "aether-api-runner", "version": env!("CARGO_PKG_VERSION")}}))?;
         bridge.client.exchange(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string()).map_err(|_| bridge_down())?;

@@ -16,7 +16,7 @@ const SAVED: &str = "ses_saved001";
 const MODEL: &str = "opencode-go/some-model";
 const MINUTE: Duration = Duration::from_secs(60);
 
-fn relay() -> Value { json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "label", "--token", "turn-secret"]}}}) }
+fn relay() -> Value { json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "label", "--token-file", "/private/aether-mcp-token-0123456789abcdef0123456789abcdef"]}}}) }
 fn update(update: Value) -> Value { json!({"sessionId": SESSION, "update": update}) }
 fn said(message: &str, text: &str) -> Value { update(json!({"sessionUpdate": "agent_message_chunk", "messageId": message, "content": {"type": "text", "text": text}})) }
 fn called(id: &str, name: &str) -> Value { update(json!({"sessionUpdate": "tool_call", "toolCallId": id, "name": name, "title": name, "kind": "other", "status": "pending", "rawInput": {}})) }
@@ -41,7 +41,7 @@ fn the_isolated_config_leaves_only_aethers_tools_and_server() {
         {"action": "skill.use", "resource": "*", "effect": "deny"}, {"action": "plugin.use", "resource": "*", "effect": "deny"}]));
     assert_eq!((&config["default_agent"], &config["model"], &config["agents"][AGENT_NAME]["system"]), (&json!(AGENT_NAME), &json!(MODEL), &json!("SYSTEM RULES")));
     assert_eq!((&config["update"], &config["share"], &config["automations"]), (&json!("disable"), &json!("disabled"), &json!(false)));
-    assert!(config.get("mcp").is_none() && !config.to_string().contains("--token"), "the relay and its token travel in the session, never on disk");
+    assert!(config.get("mcp").is_none() && !config.to_string().contains("turn-secret"), "the bridge handoff is provided per session, never persisted in provider config");
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn a_turn_gives_opencode_the_users_providers_in_a_file_of_their_own() {
 
 #[test]
 fn the_session_gets_exactly_the_turns_relay() {
-    assert_eq!(session_servers(&relay()).unwrap(), json!([{"name": "aether", "command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "label", "--token", "turn-secret"], "env": []}]));
+    assert_eq!(session_servers(&relay()).unwrap(), json!([{"name": "aether", "command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "label", "--token-file", "/private/aether-mcp-token-0123456789abcdef0123456789abcdef"], "env": []}]));
     for bad in [
         json!({}),
         json!({"mcpServers": {}}),
@@ -487,22 +487,25 @@ fn an_effort_confirmed_for_another_model_is_asked_for_again() {
 fn warm_pool_reuses_initialized_acp_worker_with_fresh_mcp_servers_and_invalidates_on_system_change() {
     let mut lab = Lab::new("preconfigured");
     lab.runner = lab.runner.with_warm_pool(true);
-    let relay_with = |tok: &str| json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "p", "--token", tok]}}});
-    let r1 = NativeRequest { on_step: &|_| {}, system: "SYS-A", prompt: "Q1", mcp_config: relay_with("TOK-1"), max_turns: 4, idle: MINUTE.into(), model: Some(MODEL), effort: None, images: &[] };
-    let r2 = NativeRequest { on_step: &|_| {}, system: "SYS-A", prompt: "Q2", mcp_config: relay_with("TOK-2"), max_turns: 4, idle: MINUTE.into(), model: Some(MODEL), effort: None, images: &[] };
-    let r3 = NativeRequest { on_step: &|_| {}, system: "SYS-A", prompt: "Q3", mcp_config: relay_with("TOK-3"), max_turns: 4, idle: MINUTE.into(), model: Some("opencode-go/another-model"), effort: None, images: &[] };
-    let r4 = NativeRequest { on_step: &|_| {}, system: "SYS-B", prompt: "Q4", mcp_config: relay_with("TOK-4"), max_turns: 4, idle: MINUTE.into(), model: Some(MODEL), effort: None, images: &[] };
+    let relay_with = |nonce: &str| json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "p", "--token-file", format!("/private/aether-mcp-token-{nonce}")]}}});
+    let r1 = NativeRequest { on_step: &|_| {}, system: "SYS-A", prompt: "Q1", mcp_config: relay_with("0123456789abcdef0123456789abcdef"), max_turns: 4, idle: MINUTE.into(), model: Some(MODEL), effort: None, images: &[] };
+    let r2 = NativeRequest { on_step: &|_| {}, system: "SYS-A", prompt: "Q2", mcp_config: relay_with("fedcba9876543210fedcba9876543210"), max_turns: 4, idle: MINUTE.into(), model: Some(MODEL), effort: None, images: &[] };
+    let r3 = NativeRequest { on_step: &|_| {}, system: "SYS-A", prompt: "Q3", mcp_config: relay_with("00112233445566778899aabbccddeeff"), max_turns: 4, idle: MINUTE.into(), model: Some("opencode-go/another-model"), effort: None, images: &[] };
+    let r4 = NativeRequest { on_step: &|_| {}, system: "SYS-B", prompt: "Q4", mcp_config: relay_with("ffeeddccbbaa99887766554433221100"), max_turns: 4, idle: MINUTE.into(), model: Some(MODEL), effort: None, images: &[] };
 
     assert_eq!(lab.runner.run_native(&r1, &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
     assert_eq!(lab.runner.run_native(&r2, &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
-    // Two turns with matching system rules must initialize only once and pass each turn's fresh token.
+    // Two turns with matching system rules initialize once and pass each fresh private handoff path.
     let methods_after_two = lab.methods();
     assert_eq!(methods_after_two.iter().filter(|m| m.as_str() == "initialize").count(), 1, "warm turn skips initialize: {methods_after_two:?}");
-    let tokens: Vec<String> = lab.log().into_iter()
+    let handoffs: Vec<String> = lab.log().into_iter()
         .filter(|l| l["method"] == "session/new")
         .filter_map(|l| l["params"]["mcpServers"][0]["args"].as_array().and_then(|a| a.last()).and_then(|v| v.as_str()).map(str::to_owned))
         .collect();
-    assert_eq!(tokens, ["TOK-1", "TOK-2"]);
+    assert_eq!(handoffs, [
+        "/private/aether-mcp-token-0123456789abcdef0123456789abcdef",
+        "/private/aether-mcp-token-fedcba9876543210fedcba9876543210",
+    ]);
 
     // Changing the configured model must invalidate the warm worker and spawn a fresh initialized ACP process.
     assert_eq!(lab.runner.run_native(&r3, &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");

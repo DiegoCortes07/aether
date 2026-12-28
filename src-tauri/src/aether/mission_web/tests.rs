@@ -34,11 +34,14 @@ fn mission_web_intent_recognizes_public_research_but_not_local_work_or_unrelated
 #[test]
 fn mission_web_launch_config_is_typed_and_cannot_accept_a_command_or_file() {
     let token = mcp_bridge::new_token();
-    let config = LaunchConfig::Bridge { label: mcp_bridge::new_label(), token: token.clone() };
+    let secret = mcp_bridge::SecretFile::create(&token).unwrap();
+    let config = LaunchConfig::Bridge { label: mcp_bridge::new_label(), token_file: secret.path().to_owned() };
     assert!(config.valid());
     assert!(!format!("{config:?}").contains(&token));
+    assert!(!serde_json::to_string(&config).unwrap().contains(&token));
     assert!(serde_json::from_str::<LaunchConfig>(r#"{"kind":"bridge","configPath":"../../outside.json"}"#).is_err());
-    assert!(!LaunchConfig::Bridge { label: "../command".into(), token }.valid());
+    assert!(!LaunchConfig::Bridge { label: "../command".into(), token_file: secret.path().to_owned() }.valid());
+    assert!(!LaunchConfig::Bridge { label: mcp_bridge::new_label(), token_file: std::path::PathBuf::from("\\\\server\\share\\token") }.valid());
     let mut args = Vec::new();
     let none = |_: &str| None;
     let env = config.configure("opencode", &mut args, &none).unwrap();

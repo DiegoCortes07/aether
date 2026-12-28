@@ -818,6 +818,10 @@ impl Aether {
             return NativeOutcome::Done(Err(unavailable(format!("No pude iniciar el turno nativo de {}: {}. Recompila aether-tui y reinicia AETHER; mientras tanto puedes usar un motor por API con /provider.", engine_label(input.engine), missing_exe(&exe)))));
         }
         let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
+        let secret = match mcp_bridge::SecretFile::create(&token) {
+            Ok(secret) => secret,
+            Err(_) => return NativeOutcome::Done(Err(unavailable("No pude preparar el secreto privado del puente MCP; no se inició el proveedor.".into()))),
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let initial_plan = if !input.remaining_steps.is_empty() {
             backlog::PlanTracker::from_steps(input.remaining_steps.clone())
@@ -893,7 +897,7 @@ impl Aether {
         let request = NativeRequest {
             system: input.system,
             prompt: input.prompt,
-            mcp_config: mcp_bridge::mcp_config(&exe, &label, &token),
+            mcp_config: mcp_bridge::mcp_config(&exe, &label, secret.path()),
             max_turns,
             on_step: &report,
             idle: host.idle.clone(),
