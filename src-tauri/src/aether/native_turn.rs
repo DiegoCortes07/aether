@@ -100,9 +100,8 @@ fn looks_like_options_pointer(text: &str) -> bool {
 const ASKED_RESULT: &str = "Se preguntó al usuario y está esperando su respuesta. La respuesta es del usuario, no de ti: no la supongas ni la pidas por tu cuenta. Termina tu turno ahora, sin llamar a ninguna otra herramienta ni escribir nada más.";
 /// What the model reads for a call it makes after the user stopped the turn.
 const STOPPED_RESULT: &str = "el usuario detuvo el turno: esta llamada no se ejecutó. Termina tu turno sin llamar a nada más.";
-/// What the model reads for a call the envelope loop would have skipped as a page already read this turn (the envelope says
-/// it once for the whole step: «Repeated session_read pages or ranged read_file calls were skipped»).
-const REPEATED_READ_RESULT: &str = "not run: that page was already read this turn (same session page or same file range): asking again returns the same thing. Use what you have or ask for something different.";
+/// The envelope loop reports repeated reads once per step; native tools need one result per call.
+const REPEATED_READ_RESULT: &str = "not run: that page was already read this turn (same session page or identical file read). Use the previous result, request a specific missing range, or answer.";
 /// The envelope's synthesis idea (`synthesis_only`) once this many calls in a row were skipped.
 const ANSWER_NOW_AFTER: usize = 3;
 const ANSWER_NOW: &str = " [AETHER: no new evidence came back: answer now with what you have.]";

@@ -637,3 +637,72 @@ fn a_request_for_one_agent_is_answered_as_before_whatever_its_brief_counts() {
         });
     }
 }
+
+mod repeated_plain_reads {
+    use super::*;
+
+    fn fixture(c: &Case) -> String {
+        let folder = c.rig.project("");
+        let root = std::path::Path::new(&folder);
+        std::fs::write(root.join("roster.md"), "Ficha de los agentes.\nSegunda línea.\n").unwrap();
+        std::fs::write(root.join("other.md"), "Otra ficha.\n").unwrap();
+        folder
+    }
+
+    fn plain(folder: &str, path: &str) -> (&'static str, Value) {
+        ("read_file", json!({"folder": folder, "path": path}))
+    }
+
+    fn dispatched(c: &Case) -> Vec<bool> {
+        c.rig.sent().iter().filter_map(|event| match event {
+            AetherEvent::Tool { tool, ok, .. } if tool == "read_file" => Some(*ok),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn seven_calls_skip_only_the_nonconsecutive_repeat_and_reset_next_turn() {
+        both(asks_first(), |c| {
+            let folder = fixture(c);
+            let first = plain(&folder, "roster.md");
+            let missing = plain(&folder, "not-yet.md");
+            c.calls(vec![first.clone(), missing.clone()]);
+            c.calls(vec![
+                missing,
+                ("read_file", json!({"folder": folder, "path": "roster.md", "startLine": 2, "endLine": 2})),
+                ("read_file", json!({"folder": folder, "path": "roster.md", "line": 2})),
+                plain(&folder, "other.md"),
+                first.clone(),
+            ]);
+            c.says("Terminé la comparación de los siete agentes.");
+            let reply = c.say("¿Qué observas sobre el trabajo de los siete agentes de Codex?");
+            assert!(reply.contains("Terminé la comparación de los siete agentes."), "native={}: {reply}", c.native);
+            assert_eq!(dispatched(c), [true, false, false, true, true, true], "native={}", c.native);
+            assert_eq!(c.rig.aether().take_skips().already_read, 1);
+            c.over();
+
+            c.calls(vec![first]).says("Revisé la ficha de nuevo.");
+            let reply = c.say("¿Qué observas ahora?");
+            assert!(reply.contains("Revisé la ficha de nuevo."), "native={}: {reply}", c.native);
+            assert_eq!(dispatched(c), [true, false, false, true, true, true, true], "native={}", c.native);
+            assert_eq!(c.rig.aether().take_skips().already_read, 0);
+            c.over();
+        });
+    }
+
+    #[test]
+    fn the_same_plain_read_is_fresh_after_an_action() {
+        both(alone(), |c| {
+            let folder = fixture(c);
+            let read = plain(&folder, "roster.md");
+            c.calls(vec![read.clone()]).calls(vec![c.launch("app-web")]);
+            c.calls(vec![read.clone(), read]).says("Comprobé la ficha después del inicio.");
+            let reply = c.say("Lanza un agente en app-web para que proponga mejoras.");
+            assert!(reply.contains("Comprobé la ficha después del inicio."), "native={}: {reply}", c.native);
+            assert_eq!(c.started(), ["app-web"]);
+            assert_eq!(dispatched(c), [true, true], "native={}", c.native);
+            assert_eq!(c.rig.aether().take_skips().already_read, 1);
+            c.over();
+        });
+    }
+}

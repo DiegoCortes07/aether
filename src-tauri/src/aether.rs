@@ -4598,7 +4598,7 @@ impl Aether {
             }
             if warning_due { results.push(format!("{}\n", turn_progress::WARNING)); }
             if !new_calls && activity.closing.is_none() {
-                results.push(if git_skipped { "[Git calls that already failed this turn were skipped; no new evidence was retrieved.]\n" } else if session_skipped { "[Sessions that no store had this turn were skipped; no new evidence was retrieved.]\n" } else if brake_skipped { "[Session pages over the per-session limit were skipped; no new evidence was retrieved.]\n" } else if target_skipped { "[Calls for an agent that already had its own were skipped.]\n" } else { "[Repeated session_read pages or ranged read_file calls were skipped; no new evidence was retrieved.]\n" }.into());
+                results.push(if git_skipped { "[Git calls that already failed this turn were skipped; no new evidence was retrieved.]\n" } else if session_skipped { "[Sessions that no store had this turn were skipped; no new evidence was retrieved.]\n" } else if brake_skipped { "[Session pages over the per-session limit were skipped; no new evidence was retrieved.]\n" } else if target_skipped { "[Calls for an agent that already had its own were skipped.]\n" } else { "[Repeated session_read pages or identical read_file calls were skipped; no new evidence was retrieved.]\n" }.into());
                 // Give a different search or page a chance. Repeated blocked
                 // steps can never constitute evidence that work was completed.
                 if brake_warned {
