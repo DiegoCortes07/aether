@@ -218,12 +218,29 @@ fn the_answer_now_call_takes_neither_salvage_nor_conversion() {
 fn a_salvaged_envelope_keeps_the_per_step_call_cap() {
     let r = rig(&[], none());
     let folder = r.folder.to_string_lossy().replace("\\", "/");
+    let calls: Vec<_> = (1..=9).map(|i| {
+        let path = format!("note-{i}.md");
+        std::fs::write(r.folder.join(&path), format!("evidence {i}")).unwrap();
+        json!({"tool": "read_file", "args": {"folder": folder, "path": path}})
+    }).collect();
+    let envelope = json!({"say": "", "calls": calls}).to_string();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([fenced(&envelope), r#"{"say":"Listo."}"#.to_owned()]);
+    r.aether.say("¿qué dicen las notas?").unwrap();
+    let started = r.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::ToolStart { .. })).count();
+    assert_eq!(started, 6, "the cap of a step");
+    assert!(r.prompts()[1].contains("only the first 6 calls of a step run"), "{}", r.prompts()[1]);
+}
+
+#[test]
+fn a_salvaged_envelope_deduplicates_reads_without_losing_the_call_cap_warning() {
+    let r = rig(&[], none());
+    let folder = r.folder.to_string_lossy().replace("\\", "/");
     let read = json!({"tool": "read_file", "args": {"folder": folder, "path": "notes.md"}});
     let envelope = json!({"say": "", "calls": vec![read; 9]}).to_string();
     *r.seq.replies.lock().unwrap() = VecDeque::from([fenced(&envelope), r#"{"say":"Listo."}"#.to_owned()]);
     r.aether.say("¿qué dicen las notas?").unwrap();
     let started = r.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::ToolStart { .. })).count();
-    assert_eq!(started, 6, "the cap of a step");
+    assert_eq!(started, 1, "identical reads are not dispatched repeatedly");
     assert!(r.prompts()[1].contains("change approach or synthesize"), "only the next reply can act on the warning");
     assert!(r.prompts()[1].contains("only the first 6 calls of a step run"), "{}", r.prompts()[1]);
 }

@@ -184,9 +184,9 @@ impl Selection {
                 comp.layout.scroll_for_drag(to);
             }
             let next = comp.layout.point_at(to);
-            return std::mem::replace(&mut self.head, to) != to
-                || std::mem::replace(&mut comp.head, next) != next
-                || comp.layout.scroll() != prev_scroll;
+            let screen_moved = std::mem::replace(&mut self.head, to) != to;
+            let logical_moved = std::mem::replace(&mut comp.head, next) != next;
+            return screen_moved || logical_moved || comp.layout.scroll() != prev_scroll;
         }
         if self.logical.as_ref().is_some_and(|log| !log.valid) { return false; }
         let to = match self.bounds {

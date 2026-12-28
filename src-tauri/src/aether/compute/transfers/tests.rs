@@ -268,7 +268,11 @@ fn malformed_part_names_never_shift_offsets_or_become_cleanup_candidates() {
     let (_tmp,mut db,project) = fixture(Role::Build);
     let r = release(&mut db, &project);
     let dir = directory(&db,&r).unwrap();
-    fs::create_dir_all(&dir).unwrap();
+    let mut current = db.dir.clone();
+    for part in dir.strip_prefix(&db.dir).unwrap().components() {
+        current.push(part.as_os_str());
+        super::super::store::private_dir(&current).unwrap();
+    }
     for suffix in ["part", "00.part", "+0.part", "1.part", "18446744073709551615.part"] {
         let path = dir.join(format!(".{}.{suffix}", FILES[0]));
         fs::write(&path, b"untrusted").unwrap();

@@ -689,7 +689,9 @@ impl Mcp {
     fn open_unlisted(config: &Value) -> Self {
         let args: Vec<&str> = config["mcpServers"]["aether"]["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
         assert_eq!(args[..2], [mcp_bridge::FLAG, "--pipe"]);
-        let client = mcp_bridge::Client::connect(args[2], args[4], Duration::from_secs(5)).expect("the bridge accepts the turn's token");
+        assert_eq!(args[3], "--token-file");
+        let token = mcp_bridge::read_token_file(std::path::Path::new(args[4])).expect("read private bridge handoff");
+        let client = mcp_bridge::Client::connect(args[2], &token, Duration::from_secs(5)).expect("the bridge accepts the turn's token");
         let mut mcp = Self { client, next: 0 };
         assert_eq!(mcp.rpc("initialize", json!({"protocolVersion": "2025-06-18"})).len(), 1);
         mcp
