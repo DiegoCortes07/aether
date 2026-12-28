@@ -470,7 +470,10 @@ fn fresh_continuation_rechecks_reviewed_tree_and_consumes_one_predecessor_even_a
     let confirmation = |view: &str| view.lines().find_map(|line|
         line.split_once("/llevar confirmar ").map(|(_, rest)| format!("confirmar {rest}"))).unwrap();
     let first = confirmation(&preview);
-    let second = confirmation(&propose(&mut db, &local).unwrap());
+    // One open proposal per commit: the rival window needs its own commit of the same reviewed tree.
+    assert!(propose(&mut db, &local).unwrap_err().contains("ya hay una solicitud"));
+    let twin = git(&pc.0, &["commit-tree", &format!("{local}^{{tree}}"), "-p", &before, "-m", "reviewed again"]);
+    let second = confirmation(&propose(&mut db, &twin).unwrap());
     assert_ne!(first, second);
     let id = first.split_whitespace().nth(1).unwrap();
     let pack = db.dir.join("checkpoints").join(prior.id()).join("result.pack");
