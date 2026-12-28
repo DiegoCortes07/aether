@@ -155,11 +155,16 @@ impl Client<'_> {
     }
 
     fn repository(&self, launching: bool) -> Result<u64, String> {
-        let repo = self.get("", "{id,full_name,default_branch,private,archived,disabled}")?;
+        let repo = self.get("", "{id,full_name,default_branch,private,visibility,archived,disabled}")?;
         if !repo["full_name"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(&self.src.slug))
-            || (launching && (repo["default_branch"] != self.src.default || !repo["private"].is_boolean()
+            || (launching && (repo["default_branch"] != self.src.default
                 || repo["archived"] != false || repo["disabled"] != false)) {
             return Err(MISMATCH.into());
+        }
+        // The billing declaration does not authorize public or enterprise-wide
+        // logs. Keep recovery and cancellation available for an existing run.
+        if launching && (repo["private"] != true || repo["visibility"] != "private") {
+            return Err("GitHub no confirmó un repositorio privado; no se inició la validación".into());
         }
         number(&repo, "id")
     }

@@ -51,7 +51,7 @@ pub(super) fn fixture() -> (Temp, Store, Record) {
 
 pub(super) fn user() -> String { json!({"login":"alice","id":31}).to_string() }
 pub(super) fn repository() -> String {
-    json!({"id":42,"full_name":"team/project","default_branch":"main","archived":false,"disabled":false,"private":true}).to_string()
+    json!({"id":42,"full_name":"team/project","default_branch":"main","archived":false,"disabled":false,"private":true,"visibility":"private"}).to_string()
 }
 pub(super) fn ready(reply: &str) -> Vec<String> {
     let mut result = vec![user(), repository(),
@@ -74,6 +74,29 @@ fn no_login_or_budget_confirmation_means_no_account_access() {
     assert!(launch(&api, &mut store, &p, "bad", "alice", "sin-pago", || 200).is_err());
     assert!(launch(&api, &mut store, &p, p.challenge(), "alice", "sin-pago", || p.plan.expires_ms).is_err());
     assert!(api.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn only_confirmed_private_repositories_can_issue_a_new_dispatch() {
+    let (_tmp, mut store, draft) = fixture();
+    for (flag, visibility) in [
+        (json!(false), json!("public")), (json!(true), json!("internal")),
+        (json!(true), Value::Null), (Value::Null, json!("private")),
+        (json!("true"), json!("private")),
+    ] {
+        let mut repo: Value = serde_json::from_str(&repository()).unwrap();
+        repo["private"] = flag;
+        repo["visibility"] = visibility;
+        let api = Api::with(vec![user(), repo.to_string()]);
+        let error = launch(&api, &mut store, &draft, draft.challenge(), "alice", "sin-pago", || 200)
+            .err().expect("a paid-use declaration is not consent to public logs or artifacts");
+        assert!(error.contains("privado"));
+        assert_eq!(api.writes(), 0);
+        let retained = store.lookup(&draft.plan.run.project, draft.id()).unwrap();
+        assert_eq!(retained.phase, Phase::Proposed);
+        assert_eq!(retained.revision, draft.revision);
+        assert!(retained.account.is_none());
+    }
 }
 
 #[test]

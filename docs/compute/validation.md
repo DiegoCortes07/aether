@@ -4,7 +4,7 @@ El flujo `Aether Compute validation` valida un commit publicado y exacto en ejec
 
 ## Ejecución
 
-1. En GitHub, abre **Actions → Aether Compute validation → Run workflow** desde la rama predeterminada protegida.
+1. Comprueba que el repositorio sea privado y que no puedas incurrir en cargos (incluido el almacenamiento; [condiciones](actions.md)). El evento de GitHub debe indicar tanto `private: true` como `visibility: private`; en caso contrario se omiten los trabajos, lo que no equivale a superar las pruebas. En GitHub, abre **Actions → Aether Compute validation → Run workflow** desde la rama predeterminada protegida.
 2. Indica `commit` con los 40 caracteres hexadecimales de un commit ya publicado. Un SHA abreviado se rechaza antes de descargar el candidato.
 3. Opcionalmente indica `run` (32 hex minúsculos), `attempt` (entero positivo, por defecto `1`), `spec_sha` (64 hex minúsculos) y `control` (SHA completo de esta revisión confiable). Si `control` está presente debe coincidir con `github.sha`.
 4. Espera ambos trabajos; el fallo de una plataforma no cancela la otra. Cada trabajo tiene un límite de 150 minutos.

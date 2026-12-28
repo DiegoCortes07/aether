@@ -67,7 +67,7 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
         let _ = write!(out, "\nÚltima duración medida, sin cola ni descarga: {}",
             analysis::last(db,r).unwrap_or_else(|| "sin datos".into()));
         out.push_str("\nArchivos sin firmar por sistema: aether-tui, aether-observer, agent-radar-history, aether-agy-statusline y aether-worktrees. No se ejecutan en este PC.");
-        out.push_str("\nCargo autorizado: 0 USD. Consume cuota y almacenamiento. No puedo verificar la facturación. Confirma solo sin medio de pago (sin-pago) o con bloqueo efectivo a cero, también para almacenamiento (bloqueo-cero). Una alerta no basta.");
+        out.push_str("\nSolo repositorio privado confirmado por GitHub y commit publicado. Cargo autorizado: 0 USD. Consume cuota y almacenamiento. No puedo verificar la facturación. Confirma solo sin medio de pago (sin-pago) o con bloqueo efectivo a cero, también para almacenamiento (bloqueo-cero). Una alerta no basta.");
         let _ = write!(out, "\nAutorizas una ejecución y su consulta con tu sesión de gh. No pegues tokens. Válida {} s:\n/compilar confirmar {id} {key} <usuario-gh> <sin-pago|bloqueo-cero>",
             (r.plan.expires_ms - now).div_ceil(1000));
     }

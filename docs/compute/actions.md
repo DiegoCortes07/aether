@@ -2,7 +2,9 @@
 
 Compute separa la propuesta local de la ejecución. Al proponer no accede a GitHub ni intenta iniciar sesión. Para que funcione el envío, el propietario debe haber integrado el [flujo manual](validation.md) y su controlador en la rama predeterminada protegida y publicado el commit por su cuenta.
 
-La autorización se refiere a **un proyecto, un destino y una petición**. Elige la cuenta con la que ya usas `gh` y confirma la huella de la propuesta en los próximos 15 minutos. Compute usa la sesión guardada de `gh` para github.com, no tokens de variables de entorno ni un inicio de sesión interactivo. Nunca pegues un token. La declaración adicional se aplica incluso si no se conoce la visibilidad del repositorio:
+La autorización se refiere a **un proyecto, un destino y una petición**. Elige la cuenta con la que ya usas `gh` y confirma la huella de la propuesta en los próximos 15 minutos. Compute usa la sesión guardada de `gh` para github.com, no tokens de variables de entorno ni un inicio de sesión interactivo. Nunca pegues un token. La propuesta es local y todavía no conoce la visibilidad. Al confirmar, GitHub debe identificar el destino como **privado** (`private: true` y `visibility: private`). No se envía una ejecución nueva si es público, interno o no se puede comprobar. El flujo también exige un evento de repositorio privado antes de reservar un ejecutor. La autorización no cubre cambiar la visibilidad después ni publicar ramas.
+
+Además debes declarar una de estas condiciones:
 
 - `sin-pago`: la cuenta responsable de la facturación no tiene un medio de pago que permita cargos.
 - `bloqueo-cero`: configuraste y comprobaste que GitHub detenga el uso antes de cobrar, incluido el almacenamiento. Una alerta de presupuesto no sirve.
