@@ -132,13 +132,11 @@ pub fn copy_regular_tree(source: &Path, target: &Path, max_entries: usize) -> Re
     fs::set_permissions(target, fs::Permissions::from_mode(0o700)).map_err(|_| "copy destination unavailable")?;
     let mut entries = 0usize;
     let mut bytes = 0u64;
-    if let Err(error) = copy_dir(source, target, &mut entries, &mut bytes, max_entries) {
-        return Err(error);
-    }
-    Ok(())
+    copy_dir(source, target, &mut entries, &mut bytes, max_entries, 0)
 }
 
-fn copy_dir(source: &Path, target: &Path, entries: &mut usize, bytes: &mut u64, limit: usize) -> Result<(), String> {
+fn copy_dir(source: &Path, target: &Path, entries: &mut usize, bytes: &mut u64, limit: usize, depth: usize) -> Result<(), String> {
+    if depth > MAX_TREE_DEPTH { return Err("source object tree exceeds depth limit".into()); }
     for entry in fs::read_dir(source).map_err(|_| "source directory unreadable")? {
         let entry = entry.map_err(|_| "source directory unreadable")?;
         *entries = entries.checked_add(1).ok_or("copy entry count overflow")?;
@@ -150,14 +148,20 @@ fn copy_dir(source: &Path, target: &Path, entries: &mut usize, bytes: &mut u64, 
         if meta.is_dir() {
             fs::create_dir(&to).map_err(|_| "destination directory unavailable")?;
             fs::set_permissions(&to, fs::Permissions::from_mode(0o700)).map_err(|_| "destination directory unavailable")?;
-            copy_dir(&from, &to, entries, bytes, limit)?;
+            copy_dir(&from, &to, entries, bytes, limit, depth + 1)?;
         } else if meta.is_file() {
             if bytes.checked_add(meta.len()).ok_or("source size overflow")? > MAX_OBJECT_BYTES { return Err("source object store exceeds 8 GiB".into()); }
-            let mut input = File::open(&from).map_err(|_| "source file unavailable")?;
+            let input = OpenOptions::new().read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&from).map_err(|_| "source file unavailable")?;
+            let opened = input.metadata().map_err(|_| "source file unavailable")?;
+            if !opened.is_file() || opened.dev() != meta.dev() || opened.ino() != meta.ino()
+                || opened.len() != meta.len() {
+                return Err("source object changed before copy".into());
+            }
             let mut output = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&to).map_err(|_| "destination file unavailable")?;
-            let remaining = MAX_OBJECT_BYTES - *bytes;
-            let copied = io::copy(&mut input.take(remaining + 1), &mut output).map_err(|_| "source file copy failed")?;
-            if copied > remaining { return Err("source object store exceeds 8 GiB".into()); }
+            let copied = io::copy(&mut input.take(meta.len() + 1), &mut output).map_err(|_| "source file copy failed")?;
+            if copied != meta.len() { return Err("source object size changed during copy".into()); }
             *bytes = bytes.checked_add(copied).ok_or("source size overflow")?;
             output.sync_all().map_err(|_| "destination file sync failed")?;
         } else {
@@ -177,23 +181,45 @@ pub fn materialize(repo: &Path, commit: &str, checkout: &Path) -> Result<(), Str
     }
     let git_dir = init_detached(checkout, commit)?;
     copy_history(repo, commit, &git_dir.join("objects"))?;
-    let tree = git_tree(checkout, commit)?;
-    for record in tree.split(|byte| *byte == 0).filter(|record| !record.is_empty()) {
-        let tab = record.iter().position(|byte| *byte == b'\t').ok_or("invalid git tree record")?;
-        // ls-tree -r -z writes MODE SP TYPE SP OID TAB PATH NUL, not MODE TAB PATH.
-        let header = std::str::from_utf8(&record[..tab]).map_err(|_| "invalid git header")?;
-        let mut fields = header.split(' ');
-        if !matches!(fields.next(),Some("100644" | "100755")) || fields.next() != Some("blob")
-            || !fields.next().is_some_and(|oid| is_lower_hex(oid,40)) || fields.next().is_some() {
-            return Err("commit contains symlink, submodule, or non-regular file".into());
-        }
-    }
+    check_tree(&git_tree(checkout, commit)?)?;
     git(checkout, &["checkout", "--detach", "--force", commit])?;
     let head = git(checkout, &["rev-parse", "HEAD"])?;
     if String::from_utf8_lossy(&head).trim() != commit { return Err("checkout HEAD does not match approved commit".into()); }
     reject_checkout_entries(checkout)?;
     let status = git(checkout, &["status", "--porcelain", "--untracked-files=all"])?;
     if !status.is_empty() { return Err("fresh checkout is not clean".into()); }
+    Ok(())
+}
+
+/// Check uncompressed, per-path size before writing any working-tree files.
+/// A pack might store a single blob behind thousands of different paths.
+fn check_tree(tree: &[u8]) -> Result<(), String> {
+    if tree.is_empty() { return Ok(()); }
+    let records = tree.strip_suffix(&[0]).ok_or("truncated git tree")?;
+    let mut total = 0u64;
+    for (i, record) in records.split(|b| *b == 0).enumerate() {
+        if i >= MAX_CHECKOUT_ENTRIES { return Err("source checkout exceeds entry limit".into()); }
+        let tab = record.iter().position(|b| *b == b'\t').ok_or("invalid git tree record")?;
+        // ls-tree -r -l -z: mode, type, id, padded size, TAB, raw path, NUL.
+        let header = std::str::from_utf8(&record[..tab]).map_err(|_| "invalid git header")?;
+        let mut fields = header.split_ascii_whitespace();
+        if !matches!(fields.next(), Some("100644" | "100755")) || fields.next() != Some("blob")
+            || !fields.next().is_some_and(|oid| is_lower_hex(oid, 40)) {
+            return Err("commit contains symlink, submodule, or non-regular file".into());
+        }
+        let bytes = fields.next().and_then(|s| s.parse::<u64>().ok()).ok_or("invalid git blob size")?;
+        total = total.checked_add(bytes).ok_or("checkout byte count overflow")?;
+        if fields.next().is_some() || bytes > source_guard::MAX_SOURCE_FILE_BYTES
+            || total > source_guard::MAX_SOURCE_BYTES {
+            return Err("expanded checkout exceeds source limit".into());
+        }
+        for (depth, component) in record[tab + 1..].split(|b| *b == b'/').enumerate() {
+            if depth > MAX_TREE_DEPTH || component.is_empty() || component == b"." || component == b".."
+                || component.eq_ignore_ascii_case(b".git") {
+                return Err("unsafe or excessively deep git path".into());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -306,7 +332,7 @@ fn git(checkout: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 }
 
 fn git_tree(checkout: &Path, commit: &str) -> Result<Vec<u8>, String> {
-    git_output(checkout, &["ls-tree", "-r", "-z", commit], MAX_TREE_OUTPUT)
+    git_output(checkout, &["ls-tree", "-r", "-l", "-z", commit], MAX_TREE_OUTPUT)
 }
 
 fn git_output(checkout: &Path, args: &[&str], max_output: u64) -> Result<Vec<u8>, String> {

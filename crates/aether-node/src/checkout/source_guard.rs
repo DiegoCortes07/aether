@@ -6,8 +6,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const MAX_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_SOURCE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
+pub(super) const MAX_SOURCE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SNAPSHOT_METADATA_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

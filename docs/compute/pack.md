@@ -9,3 +9,14 @@ Git is invoked without a shell through a fixed local operation. The pack is gene
 Tests use temporary local repositories and assert identical bytes for repeated packaging, full-history versus ancestor-excluding commit counts, refusal of unsafe history, and unchanged checkout state. They are authored here but are not run on the user's development PC under the repository's local-work policy; remote validation remains pending.
 
 The [separate transfer command](equipos.md#enviar-código-sin-publicar-ramas) regenerates this package after consent and checks its digest, length and commit count before contacting a pinned account. The node must opt into [isolated imports](incoming.md); no build or agent starts as a consequence of receipt.
+
+## Receiving on Linux
+
+A bounded upload does not bound the size of an expanded working tree. During
+preparation the node isolates only the approved commit and its reachable
+history (for an incremental import, only the declared base is taken from
+the mirror). Before writing worktree files it checks the raw tree listing:
+regular blobs only, at most 64 MiB each, 512 MiB across paths, one million
+entries and at most 128 nested directories. A repeated blob counts once for
+each path. Exceeding a limit prevents checkout; it does not authorize a
+different commit or a retry on the PC.

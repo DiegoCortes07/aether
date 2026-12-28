@@ -247,8 +247,8 @@ fn finish_import(root: &Path, mirror: &Path, stage: &Path, pack_path: &Path, sta
         if path_present(pack_path)? { check_regular(pack_path)?; fs::remove_file(pack_path).map_err(|_| UPLOAD_ERROR)?; super::sync_dir(stage)?; }
         return Ok(());
     }
-    check_regular(pack_path)?;
-    let bytes = fs::read(pack_path).map_err(|_| UPLOAD_ERROR)?;
+    let bytes = crate::private_state::read_private(pack_path, MAX_PACK as usize)
+        .map_err(|_| UPLOAD_ERROR)?;
     if bytes.len() as u64 != state.bytes || aether_run::sha256(&bytes) != state.sha256 || bytes.get(..4) != Some(&b"PACK"[..]) {
         return Err(UPLOAD_ERROR.into());
     }
@@ -273,7 +273,8 @@ fn finish_import(root: &Path, mirror: &Path, stage: &Path, pack_path: &Path, sta
         fs::set_permissions(&templates, fs::Permissions::from_mode(0o700)).map_err(|_| UPLOAD_ERROR)?;
     }
     git_ok(None, &["init", "--bare", "--quiet", "--template", templates.to_str().ok_or(UPLOAD_ERROR)?, repo.to_str().ok_or(UPLOAD_ERROR)?], None)?;
-    let input = File::open(pack_path).map_err(|_| UPLOAD_ERROR)?;
+    let input = index_input(&repo, &bytes)?;
+    drop(bytes);
     git_ok(Some(&repo), &["index-pack", "--strict", "--stdin", "--threads=1"], Some(input))?;
     git_ok(Some(&repo), &["cat-file", "-e", &format!("{}^{{commit}}", state.commit)], None)?;
     if let Some(base) = &state.base {
@@ -298,6 +299,21 @@ fn finish_import(root: &Path, mirror: &Path, stage: &Path, pack_path: &Path, sta
     fs::remove_file(pack_path).map_err(|_| UPLOAD_ERROR)?;
     super::sync_dir(stage)?;
     Ok(())
+}
+
+/// Do not open the upload path again after checking its digest. Feed Git
+/// from a private unnamed file created inside this fresh staging repository.
+fn index_input(repo: &Path, bytes: &[u8]) -> Result<File, String> {
+    use std::io::Seek;
+    let path = repo.join(".aether-index-input");
+    let mut input = OpenOptions::new().create_new(true).mode(0o600)
+        .read(true).write(true).open(&path).map_err(|_| UPLOAD_ERROR)?;
+    fs::remove_file(path).map_err(|_| UPLOAD_ERROR)?;
+    if input.metadata().map_err(|_| UPLOAD_ERROR)?.nlink() != 0 {
+        return Err(UPLOAD_ERROR.into());
+    }
+    input.write_all(bytes).and_then(|_| input.rewind()).map_err(|_| UPLOAD_ERROR)?;
+    Ok(input)
 }
 
 fn validate_mirror(mirror: &Path) -> Result<(), String> {

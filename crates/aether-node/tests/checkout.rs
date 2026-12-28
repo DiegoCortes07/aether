@@ -53,6 +53,9 @@ fn source_tree_symlink_and_entry_overflow_fail_closed() {
     fs::write(bounded_source.join("one"), b"1").unwrap();
     fs::write(bounded_source.join("two"), b"2").unwrap();
     assert!(copy_regular_tree(&bounded_source, &root.join("bounded-target"), 1).is_err());
+    let deep = root.join("deep");
+    fs::create_dir_all(deep.join("d/".repeat(130))).unwrap();
+    assert!(copy_regular_tree(&deep, &root.join("deep-copy"), MAX_CHECKOUT_ENTRIES).is_err());
     fs::remove_dir_all(root).unwrap();
 }
 

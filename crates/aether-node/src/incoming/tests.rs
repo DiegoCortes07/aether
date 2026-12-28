@@ -164,6 +164,21 @@ fn complete_pack_is_quarantined_and_resolves_without_changing_mirror() {
 }
 
 #[test]
+fn indexing_uses_only_verified_bytes_even_if_the_upload_name_is_replaced() {
+    use std::io::Read;
+    let temp = Temp::new("sealed");
+    let name = temp.0.join(".aether-index-input");
+    let mut file = index_input(&temp.0, b"PACK-approved").unwrap();
+    assert!(!name.exists());
+    fs::write(&name, b"replacement").unwrap();
+    let mut observed = Vec::new();
+    file.read_to_end(&mut observed).unwrap();
+    assert_eq!(observed, b"PACK-approved");
+    assert!(index_input(&temp.0, b"other").is_err());
+    assert_eq!(fs::read(name).unwrap(), b"replacement");
+}
+
+#[test]
 fn incremental_pack_uses_only_mirror_objects_and_requires_an_ancestor_base() {
     let temp = Temp::new("base");
     let source = temp.0.join("source");
