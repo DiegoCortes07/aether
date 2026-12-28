@@ -167,6 +167,8 @@ pub enum UnitState { Active, Inactive }
 
 /// Narrow OS seam; implementations may only materialize an approved local commit and run the fixed recipe.
 pub trait Backend {
+    /// The production gate uses the kernel UUID; test backends need no host /proc access.
+    fn boot_identity(&self) -> Result<String, String> { kernel_boot_identity() }
     fn systemd_persistent(&self) -> bool { false }
     fn validate_environment(&self, _: &str) -> Result<(), String> { Ok(()) }
     fn validate_recipe_environment(&self, run: &Run) -> Result<(), String> {
@@ -237,11 +239,11 @@ impl<B: Backend> Node<B> {
         let rid = request.rid();
         if request.version() != VERSION { return Response::Denied { rid, reason: "unsupported_version".into() }; }
         match request {
-            Request::Hello { .. } => match remote_facts(&self.state_dir, true) {
+            Request::Hello { .. } => match remote_facts(&self.state_dir, true, self.backend.boot_identity()) {
                 Ok((state_id, boot_id, now_ms)) => Response::Hello { rid, machine: self.config.machine.clone(), state_id, boot_id, now_ms },
                 Err(_) => Response::Denied { rid, reason: "state_changed".into() },
             },
-            Request::Probe { .. } => match remote_facts(&self.state_dir, false) {
+            Request::Probe { .. } => match remote_facts(&self.state_dir, false, self.backend.boot_identity()) {
                 Ok((state_id, boot_id, now_ms)) => Response::Probe { rid, projects: self.config.projects.keys().cloned().collect(), systemd_persistent: self.backend.systemd_persistent(), memory_mib: memory_mib(), tools: available_tools(), machine: self.config.machine.clone(), state_id, boot_id, now_ms },
                 Err(_) => Response::Denied { rid, reason: "state_changed".into() },
             },
@@ -1157,12 +1159,18 @@ fn state_id(root: &Path, create: bool) -> Result<String, String> {
     read_id(&path).map_err(|_| "state identity unavailable".into())
 }
 
-fn remote_facts(root: &Path, create: bool) -> Result<(String, String, u64), String> {
-    let id = state_id(root, create)?;
-    let now = clock_ms().ok_or("clock unavailable")?;
+fn kernel_boot_identity() -> Result<String, String> {
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|_| "boot identity unavailable")?;
     let normalized: String = boot.trim().bytes().filter(|byte| *byte != b'-').map(char::from).collect();
     if !lower_hex(&normalized, 32) { return Err("boot identity unavailable".into()); }
+    Ok(normalized)
+}
+
+fn remote_facts(root: &Path, create: bool, boot: Result<String, String>) -> Result<(String, String, u64), String> {
+    let normalized = boot?;
+    if !lower_hex(&normalized, 32) { return Err("boot identity unavailable".into()); }
+    let id = state_id(root, create)?;
+    let now = clock_ms().ok_or("clock unavailable")?;
     let boot_id = aether_run::sha256(format!("aether-node-boot-v1:{normalized}:{id}").as_bytes());
     Ok((id, boot_id, now))
 }

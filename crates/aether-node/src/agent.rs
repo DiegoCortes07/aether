@@ -114,7 +114,11 @@ impl Request {
         | Self::Suspend { v, .. } | Self::CheckpointOffer { v, .. } | Self::CheckpointChunk { v, .. } => *v } }
 }
 
-struct AgentNode { policy: AgentPolicy, root: PathBuf }
+struct AgentNode {
+    policy: AgentPolicy,
+    root: PathBuf,
+    read_boot: fn() -> Result<String, String>,
+}
 
 impl AgentNode {
     fn new(policy: AgentPolicy, root: PathBuf) -> Result<Self, String> {
@@ -123,7 +127,12 @@ impl AgentNode {
         ensure_private_dir(&root)?;
         ensure_private_dir(&root.join("runs"))?;
         ensure_private_dir(&root.join("cancelled"))?;
-        Ok(Self { policy, root })
+        Ok(Self { policy, root, read_boot: super::kernel_boot_identity })
+    }
+
+    #[cfg(test)]
+    fn fixture(policy: AgentPolicy, root: PathBuf) -> Self {
+        Self { policy, root, read_boot: || Ok("d".repeat(32)) }
     }
 
     fn handle(&self, request: Request) -> Value {
@@ -141,7 +150,7 @@ impl AgentNode {
                     Err(_) => failure(rid, "denied", "import_rejected"),
                 }
             }
-            Request::Hello { .. } => match super::remote_facts(&self.root, true) {
+            Request::Hello { .. } => match super::remote_facts(&self.root, true, (self.read_boot)()) {
                 Ok((state_id, boot_id, now_ms)) => json!({
                     "rid": rid, "ok": true,
                     "result": {
@@ -159,7 +168,7 @@ impl AgentNode {
                 if !Path::new("/usr/bin/git").is_file() || std::env::current_exe().is_err() {
                     return failure(rid, "denied", "required_tool_unavailable");
                 }
-                let Ok((state_id, boot_id, now_ms)) = super::remote_facts(&self.root, false) else {
+                let Ok((state_id, boot_id, now_ms)) = super::remote_facts(&self.root, false, (self.read_boot)()) else {
                     return failure(rid, "denied", "state_changed");
                 };
                 json!({

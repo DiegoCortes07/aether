@@ -7,6 +7,7 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 struct FakeBackend { starts: Cell<u32>, cancels: Cell<u32>, active: Cell<bool>, viable: Cell<bool>, environment_ready: Cell<bool>, capacity_ready: Cell<bool>, idle_timeout: Cell<bool>, state_dir: PathBuf }
 impl Backend for FakeBackend {
+    fn boot_identity(&self) -> Result<String, String> { Ok("b".repeat(32)) }
     fn systemd_persistent(&self) -> bool { self.viable.get() }
     fn validate_environment(&self, _project: &str) -> Result<(), String> { if self.environment_ready.get() { Ok(()) } else { Err("toolchain fingerprint is missing".into()) } }
     fn validate_target_space(&self, _path: &Path) -> Result<(), String> { if self.capacity_ready.get() { Ok(()) } else { Err("target volume has less than 40 GiB free".into()) } }
@@ -231,6 +232,9 @@ fn probe_reports_build_capabilities_and_machine_identity() {
         assert_eq!(result[key], hello["result"][key]);
     }
     assert!(result["now_ms"].as_u64().unwrap() > 0);
+    let state = result["state_id"].as_str().unwrap();
+    let expected = aether_run::sha256(format!("aether-node-boot-v1:{}:{state}", "b".repeat(32)).as_bytes());
+    assert_eq!(result["boot_id"], expected);
     assert_eq!(result["role"], "build");
     assert_eq!(result["machine"], "machine-1");
     assert_eq!(result["systemd_persistent"], true);

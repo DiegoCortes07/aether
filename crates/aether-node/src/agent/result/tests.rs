@@ -231,7 +231,7 @@ impl Fixture {
         let mut policy = policy();
         policy.projects.get_mut(&project).unwrap().source_bare = self.bare.clone();
         policy.projects.get_mut(&project).unwrap().allow_import = false;
-        let node = AgentNode { policy, root: self.root.join("state") };
+        let node = AgentNode::fixture(policy, self.root.join("state"));
         ensure_private_dir(&node.root).unwrap();
         ensure_private_dir(&node.root.join("runs")).unwrap();
         ensure_private_dir(&node.root.join("cancelled")).unwrap();

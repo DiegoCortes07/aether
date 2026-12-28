@@ -110,7 +110,7 @@ impl Fixture {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         ensure_private_dir(&root.join("runs")).unwrap();
         ensure_private_dir(&root.join("cancelled")).unwrap();
-        Self(AgentNode { policy: policy(), root })
+        Self(AgentNode::fixture(policy(), root))
     }
 
     fn prepare(&self) -> (String, Request) {
@@ -260,6 +260,15 @@ fn a_second_request_in_the_same_ssh_frame_is_never_dispatched() {
     out.clear();
     serve(&f.0, line.repeat(2).as_bytes(), &mut out);
     assert_eq!(serde_json::from_slice::<Value>(&out).unwrap()["ok"], false);
+}
+
+#[test]
+fn no_agent_hello_when_the_kernel_boot_identity_is_missing_or_invalid() {
+    let mut f = Fixture::new("boot-missing");
+    f.0.read_boot = || Err("kernel identity unavailable".into());
+    assert_eq!(f.0.handle(Request::Hello { v: 1, rid: 7 })["ok"], false);
+    f.0.read_boot = || Ok("X".repeat(32));
+    assert_eq!(f.0.handle(Request::Hello { v: 1, rid: 8 })["ok"], false);
 }
 
 #[test]

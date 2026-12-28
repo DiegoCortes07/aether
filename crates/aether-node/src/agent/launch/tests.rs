@@ -21,8 +21,8 @@ impl Fixture {
         crate::ensure_private_dir(&root.join("runs")).unwrap();
         crate::ensure_private_dir(&root.join("cancelled")).unwrap();
         let project = "a".repeat(64);
-        let node = AgentNode {
-            policy: AgentPolicy {
+        let node = AgentNode::fixture(
+            AgentPolicy {
                 version: 1, machine: "codex-lab".into(), session_alias: "operator-session".into(),
                 codex_version: "codex 1.2.3".into(), codex_path: PathBuf::from("/usr/local/bin/codex"),
                 codex_home: None, model: "approved-model".into(), network: true, spending: false,
@@ -31,7 +31,7 @@ impl Fixture {
                 })]),
             },
             root,
-        };
+        );
         let spec = AgentSpec::new(RUN, &project, &"b".repeat(40), "codex-lab", "codex", "Do a bounded task", now_ms() + 60_000).unwrap();
         let wire = serde_json::to_string(&spec).unwrap();
         let digest = crate::sha256(wire.as_bytes());

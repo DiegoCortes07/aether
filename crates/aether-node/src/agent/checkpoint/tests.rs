@@ -25,7 +25,7 @@ impl Fixture {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         crate::ensure_private_dir(&root.join("runs")).unwrap();
         crate::ensure_private_dir(&root.join("cancelled")).unwrap();
-        let node = AgentNode { policy: policy(), root };
+        let node = AgentNode::fixture(policy(), root);
         let spec = AgentSpec::new(RUN, SHA, &"b".repeat(40), "codex-lab", "codex", "bounded checkpoint", now_ms() + 60_000).unwrap();
         let wire = serde_json::to_string(&spec).unwrap();
         let digest = aether_run::sha256(wire.as_bytes());
