@@ -263,6 +263,7 @@ impl Drop for ToolActivity<'_> {
 #[derive(Clone, Default)]
 pub(super) struct Draft {
     text: String,
+    conclusion: String,
     clipped: bool,
     closed_for_question: bool,
 }
@@ -281,14 +282,13 @@ impl Draft {
         self.clipped |= visible.clipped;
     }
 
-    /// The final provider frame may repeat the entire visible stream or carry
-    /// its own synthesis. Do not duplicate streamed text on either path.
+    /// Keep the validated synthesis independently of the streaming buffer:
+    /// even an already-streamed conclusion may be beyond the final render cut.
     pub(super) fn conclude(&mut self, summary: &str) {
         let summary = summary.trim();
-        if summary.is_empty() || self.text.contains(summary) { return; }
+        if summary.is_empty() { return; }
         if summary.contains(self.text.trim()) { self.text.clear(); }
-        if !self.is_empty() { self.push("\n\n"); }
-        self.push(summary);
+        self.conclusion = super::response::sanitize_answer(&super::protocol::final_answer(summary));
     }
 
     pub(super) fn push(&mut self, text: &str) {
@@ -302,15 +302,34 @@ impl Draft {
         if self.text.ends_with(text) { self.text.truncate(self.text.len() - text.len()); }
     }
 
-    pub(super) fn is_empty(&self) -> bool { self.text.trim().is_empty() }
+    pub(super) fn is_empty(&self) -> bool { self.text.trim().is_empty() && self.conclusion.is_empty() }
 
     fn render(&self, room: usize) -> String {
-        let clean = super::protocol::final_answer(&self.text);
-        let clean = super::response::sanitize_answer(&clean);
-        if !self.clipped && clean.len() <= room { return clean; }
+        fn prefix(text: &str, room: usize) -> &str {
+            &text[..text.floor_char_boundary(room.min(text.len()))]
+        }
+
+        let clean = super::response::sanitize_answer(&super::protocol::final_answer(&self.text));
+        let conclusion = self.conclusion.as_str();
+        let streamed = !conclusion.is_empty() && clean.contains(conclusion);
+        let separator = if clean.is_empty() || conclusion.is_empty() || streamed { "" } else { "\n\n" };
+        let added = if streamed { "" } else { conclusion };
+        if !self.clipped && clean.len() + separator.len() + added.len() <= room {
+            return format!("{clean}{separator}{added}");
+        }
+
+        // Prefer the synthesis. Put the omission marker where progress was
+        // dropped, not after a complete answer. Don't splice streamed prose.
+        const CUT: &str = "\n[Avance recortado]\n\n";
+        if !conclusion.is_empty() && conclusion.len() + CUT.len() <= room {
+            let before = clean.split_once(conclusion).map_or(clean.as_str(), |(before, _)| before);
+            let progress = prefix(before, room - CUT.len() - conclusion.len()).trim_end();
+            return format!("{progress}{CUT}{conclusion}");
+        }
+        let text = if conclusion.is_empty() { clean.as_str() } else { conclusion };
         let notice = "\n[Avance recortado: el final supera el límite de la respuesta.]";
-        let end = clean.floor_char_boundary(room.saturating_sub(notice.len()).min(clean.len()));
-        format!("{}{notice}", &clean[..end])
+        let notice = if room < notice.len() { prefix("\n[Avance recortado]", room) } else { notice };
+        format!("{}{notice}", prefix(text, room - notice.len()))
     }
 }
 
@@ -407,6 +426,11 @@ pub(super) fn action(name: &str, args: &serde_json::Value) -> u64 {
     fingerprint((name, args.to_string()))
 }
 
+pub(super) fn outcome_fingerprint(text: &str, failed: bool) -> u64 {
+    // Refusal diagnostics, elapsed times and retry counters can vary even when the same command keeps failing.
+    if failed || text.starts_with("refused: ") || text.starts_with("not run:") { 0 } else { fingerprint(text) }
+}
+
 impl Progress {
     /// Warn first. Only trying to start the same cycle again suppresses
     /// dispatch; a different approach is allowed and gets a fresh window.
@@ -419,11 +443,11 @@ impl Progress {
     }
 
     pub(super) fn observe(&mut self, action: u64, text: &str, failed: bool) -> bool {
+        self.observe_fingerprint(action, outcome_fingerprint(text, failed))
+    }
+
+    pub(super) fn observe_fingerprint(&mut self, action: u64, outcome: u64) -> bool {
         self.warned = None;
-        // Refusal diagnostics, elapsed times and retry counters can vary even
-        // when the same command keeps failing.
-        let failure = failed || text.starts_with("refused: ") || text.starts_with("not run:");
-        let outcome = if failure { 0 } else { fingerprint(text) };
         if self.recent.len() == 12 { self.recent.remove(0); }
         self.recent.push((action, outcome));
         let n = self.recent.len();

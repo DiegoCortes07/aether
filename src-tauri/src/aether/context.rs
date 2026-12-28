@@ -85,7 +85,7 @@ pub(super) const TOOL_RESULTS_BYTES: usize = BUDGETED_CALLS_PER_STEP * TOOL_RESU
 const TOOL_CLIP: &str = "\n[tool output truncated: middle omitted]\n";
 
 /// Limit the rendered bytes (after delimiter escaping), keeping more room for recent evidence.
-/// Both callers leave room for the marker. LF and tabs preserve multiline/indented output.
+/// Callers leave room for the marker. LF and tabs preserve multiline/indented output.
 pub(super) fn tool_text(text: &str, max: usize) -> String { tool_text_flagged(text, max).0 }
 
 /// `tool_text`, also saying whether the middle was cut: one result clipped before the model saw it.
@@ -95,10 +95,15 @@ pub(super) fn tool_text_flagged(text: &str, max: usize) -> (String, bool) {
     // Removing controls can join a closing tag; escape only after normalization.
     let text = block(&text, "tool_results");
     if text.len() <= max { return (text, false); }
-    let available = max - TOOL_CLIP.len();
-    let head = text.floor_char_boundary(available / 4);
+    (clip_tool_middle(&text, max, TOOL_CLIP, 1, 4), true)
+}
+
+/// Cut an already escaped excerpt. The marker separates the two surviving spans.
+fn clip_tool_middle(text: &str, max: usize, marker: &str, head_parts: usize, parts: usize) -> String {
+    let available = max - marker.len();
+    let head = text.floor_char_boundary(available * head_parts / parts);
     let tail = text.ceil_char_boundary(text.len() - (available - head));
-    (format!("{}{TOOL_CLIP}{}", &text[..head], &text[tail..]), true)
+    format!("{}{marker}{}", &text[..head], &text[tail..])
 }
 
 pub(super) fn event_source(event: &AgentEvent) -> Option<Source> {
@@ -351,16 +356,18 @@ pub(super) fn results_budget(input_limit: usize) -> usize {
     if input_limit >= crate::assistant::engine::DEEPSEEK_INPUT_BYTES { 4 * TOOL_RESULTS_BYTES } else { TOOL_RESULTS_BYTES }
 }
 
-/// What a shortened result keeps of its start, and how it says so.
-const STUB_BYTES: usize = 700;
-const SHORTENED: &str = "\n[older result shortened to fit the context: only its start is kept; call the tool again if you need the rest]\n";
+const STUB_BYTES: usize = 800;
+const SHORTENED: &str = "\n[older result shortened to fit the context: middle omitted]\n";
 
-/// Shortens the oldest result that is still whole; `false` when every one already is. A result a turn paid for is
-/// kept as its start (which names the call and how it went) before any is dropped whole.
+/// Shrink the oldest envelope that exceeds the stub budget. Keep the call and
+/// opening evidence, plus the ending (for example, a status or page cursor).
+/// Detect completed stubs by size alone, not by trusting markers in tool data.
 pub(super) fn shorten_oldest(results: &mut [String]) -> bool {
-    let Some(result) = results.iter_mut().find(|r| r.len() > STUB_BYTES + SHORTENED.len() && !r.ends_with(SHORTENED)) else { return false };
-    result.truncate(result.floor_char_boundary(STUB_BYTES));
-    result.push_str(SHORTENED);
+    let Some(result) = results.iter_mut().find(|r| r.len() > STUB_BYTES) else { return false };
+    let mut excerpt = clip_tool_middle(result, STUB_BYTES - 1, SHORTENED, 2, 3);
+    // Preserve separation from the next envelope even for an unterminated result.
+    if !excerpt.ends_with('\n') { excerpt.push('\n'); }
+    *result = excerpt;
     true
 }
 

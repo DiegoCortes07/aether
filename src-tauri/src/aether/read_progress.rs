@@ -1,7 +1,9 @@
-//! One model turn's completed transcript reads. Page size changes the budget, not the starting page.
+//! One model turn's completed transcript pages and local file reads.
 use super::{Aether, Call};
+use crate::assistant::lookups::local::{self, FileStamp};
 use crate::pi_transcript::Cursor;
 use serde_json::Value;
+use std::collections::HashMap;
 
 pub(super) fn bare_session_id(id: &str) -> &str {
     id.rsplit(':').next().unwrap_or(id)
@@ -27,7 +29,11 @@ struct Page {
 }
 
 #[derive(Default)]
-pub(super) struct ReadProgress(Vec<Page>, Vec<String>);
+pub(super) struct ReadProgress {
+    pages: Vec<Page>,
+    ranged: Vec<String>,
+    plain: HashMap<String, (FileStamp, u64)>,
+}
 
 impl Page {
     fn from_call(call: &Call) -> Option<Self> {
@@ -61,22 +67,53 @@ fn ranged_key(call: &Call) -> Option<String> {
 
 impl ReadProgress {
     pub(super) fn already_read(&self, call: &Call) -> bool {
-        ranged_key(call).is_some_and(|key| self.1.contains(&key)) || Page::from_call(call).is_some_and(|page| self.0.contains(&page))
+        if let Some(key) = ranged_key(call) { return self.ranged.contains(&key); }
+        Page::from_call(call).is_some_and(|page| self.pages.contains(&page))
     }
 
-    /// Only a returned page establishes progress. Validation errors and unavailable stores are retryable.
+    pub(super) fn plain_candidate(&self, call: &Call) -> bool {
+        call.tool == "read_file" && !local::is_ranged(&call.args) && self.plain.contains_key(&call.args.to_string())
+    }
+
+    pub(super) fn revalidate_plain(call: &Call, aether: &Aether) -> Option<FileStamp> {
+        local::validated_stamp(&call.text("folder"), &call.text("path"), &aether.known_projects())
+    }
+
+    /// A changed or unknown file is dispatched normally; only an unchanged read reuses its outcome fingerprint.
+    pub(super) fn unchanged_plain(&mut self, call: &Call, current: Option<&FileStamp>) -> Option<u64> {
+        let key = call.args.to_string();
+        let (previous, outcome) = self.plain.get(&key)?;
+        if current == Some(previous) { return Some(*outcome); }
+        self.plain.remove(&key);
+        None
+    }
+
+    pub(super) fn record_plain(&mut self, call: &Call, stamp: Option<FileStamp>, text: &str) {
+        if let Some(stamp) = stamp {
+            self.plain.insert(call.args.to_string(), (stamp, super::turn_progress::outcome_fingerprint(text, false)));
+        } else if self.plain_candidate(call) {
+            self.plain.remove(&call.args.to_string());
+        }
+    }
+
+    /// Validation errors and unavailable reads are retryable unless the cursor itself is invalid.
     pub(super) fn record(&mut self, call: &Call, encoded: &str) {
         if let Some(key) = ranged_key(call) {
             // A page, or a refusal that retrying cannot change (a stale or invalid cursor); other refusals are retryable.
             let result = serde_json::from_str::<Value>(encoded).unwrap_or(Value::Null);
             let settled = result["state"] == "ok" || matches!(result["reason"].as_str(), Some("stale_cursor" | "invalid_cursor"));
-            if settled && !self.1.contains(&key) { self.1.push(key); }
+            if settled && !self.ranged.contains(&key) { self.ranged.push(key); }
             return;
+        }
+        // A non-read action can change plain file contents, even if it fails after making some changes.
+        if !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !super::research::is_web_tool(&call.tool)
+            && !encoded.starts_with("refused: ") {
+            self.plain.clear();
         }
         let Some(page) = Page::from_call(call) else { return };
         let Ok(result) = serde_json::from_str::<Value>(encoded) else { return };
         if (result["content"].is_string() || result["rows"].is_array()) && result["state"] != "unavailable" {
-            self.0.push(page);
+            self.pages.push(page);
         }
     }
 }

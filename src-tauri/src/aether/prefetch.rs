@@ -616,7 +616,8 @@ pub(super) fn harness_seeds(events: &[AgentEvent], harness: Option<&str>) -> Vec
     }
     if newest.is_empty() { return Vec::new(); }
     newest.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut out = vec![Call { tool: "agent_tree".into(), args: json!({"limit": 6}) }];
+    // Use the full bounded inventory before spending calls on individual timelines.
+    let mut out = vec![Call { tool: "agent_tree".into(), args: json!({"limit": super::agents::MAX_LIMIT}) }];
     for (_, src, id) in newest.into_iter().take(2) {
         out.extend(session_read_calls(src, id));
     }
@@ -1261,6 +1262,43 @@ mod tests {
         assert!(shaped.contains(&r#"read_file "src-tauri/src/assistant_agy.rs""#.to_owned()), "{shaped:?}");
         assert!(!shaped.iter().any(|s| s.contains("assistant_agy_tests.rs")), "skips test files: {shaped:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn broad_codex_status_seeds_a_tree_with_all_seven_observed_sessions() {
+        use crate::aether::{agents, context, parse_tree_args};
+        use crate::model::Kind;
+
+        let question = "¿Cómo van los 7 agentes de Codex?";
+        let ids = ["cx-1", "cx-2", "cx-3", "cx-4", "cx-5", "cx-6", "cx-7"];
+        let events: Vec<_> = ids.iter().enumerate().map(|(i, &id)| {
+            AgentEvent::new(Agent::Codex, id, 100 + i as u64, Kind::Prompt)
+        }).collect();
+        let target = TurnTarget { target: CodeTarget::Unresolved, recognized: vec![], roots: vec![], pointed: Default::default(), said: question.into() };
+        assert!(explicit_source(question));
+        let calls = seeds(question, &target, &events);
+        let tools: Vec<_> = calls.iter().map(|call| call.tool.as_str()).collect();
+        assert_eq!(tools, ["agent_tree", "session_read", "session_read", "session_read", "session_read"]);
+        let details: Vec<_> = calls[1..].iter().map(|call| {
+            (call.args["source"].as_str(), call.args["sessionId"].as_str(), call.args["view"].as_str())
+        }).collect();
+        assert_eq!(details, [
+            (Some("codex"), Some("cx-7"), Some("index")),
+            (Some("codex"), Some("cx-7"), Some("text")),
+            (Some("codex"), Some("cx-6"), Some("index")),
+            (Some("codex"), Some("cx-6"), Some("text")),
+        ]);
+
+        // Project the actual seeded tree with the stage-zero budget, without opening transcript stores.
+        let (session, limit) = parse_tree_args(&calls[0].args).unwrap();
+        let tree = agents::tree(&events, &|_| Vec::new(), 200, &agents::Query {
+            session, limit, budget: context::TOOL_RESULT_BYTES - 128 - 64, missions: &[],
+        });
+        let mut observed: Vec<_> = tree["orchestrators"].as_array().unwrap().iter()
+            .map(|row| row["sessionId"].as_str().unwrap()).collect();
+        observed.sort_unstable();
+        assert_eq!(observed, ids, "the seeded tree must include the oldest Codex session too");
+        assert_eq!(tree["truncated"], false);
     }
 
     #[test]

@@ -809,7 +809,7 @@ fn an_action_that_did_not_work_stays_among_what_is_left() {
     let mut guards = super::Guardrails::default();
     let launch = Call { tool: "start_agent".into(), args: json!({"program": "claude", "folder": "C:/repos/app", "task": "Mejora el menú"}) };
     for (text, made) in [("refused: no se pudo", 0), ("failed: no pude abrir la terminal", 0), ("done: Claude Code · app", 1)] {
-        guards.record(&launch, text);
+        guards.record(&launch, text, None);
         assert_eq!(guards.made.len(), made, "{text}");
     }
 }
@@ -3334,7 +3334,7 @@ fn three_skips_in_a_row_add_the_answer_now_line_and_a_dispatched_call_resets_the
 }
 
 #[test]
-fn a_varied_disciplined_run_dispatches_every_call_as_before() {
+fn a_varied_run_dispatches_every_distinct_call_and_skips_only_the_unchanged_file() {
     let r = rig(true);
     let folder = r.folder();
     let out = Arc::new(Mutex::new(Vec::new()));
@@ -3343,6 +3343,7 @@ fn a_varied_disciplined_run_dispatches_every_call_as_before() {
         for (tool, args) in [
             ("read_file", json!({"folder": folder, "path": "notes.md"})),
             ("read_file", json!({"folder": folder, "path": "notes.md"})),
+            ("read_file", json!({"folder": folder, "path": "notes.md", "line": 1})),
             ("read_file", page(&folder, 1)),
             ("read_file", page(&folder, 2)),
             ("git_status", json!({"folder": folder})),
@@ -3353,8 +3354,14 @@ fn a_varied_disciplined_run_dispatches_every_call_as_before() {
     });
     r.aether.native_turn(&input("revisa", ""), &fake).unwrap();
     let out = out.lock().unwrap().clone();
-    assert!(out.iter().all(|t| !t.contains("not run") && !t.contains("already read")), "{out:?}");
-    assert_eq!(tool_starts(&r), 7, "every call was dispatched");
+    assert_eq!(out.len(), 8);
+    assert!(out[0].contains("FOUND_ME") && out[2].contains("FOUND_ME"));
+    for (i, text) in out.iter().enumerate() {
+        assert_eq!(text.contains("not run"), i == 1, "{out:?}");
+        assert_eq!(text.contains("already read"), i == 1, "{out:?}");
+    }
+    assert_eq!(tool_starts(&r), 7, "every distinct call was dispatched");
+    assert_eq!(r.aether.take_skips().already_read, 1);
 }
 
 #[test]
@@ -3523,7 +3530,10 @@ fn native_no_progress_warns_then_reserves_a_tool_free_close_only_if_the_loop_con
             answer("Summary of notes.")
         });
         let reply = r.aether.native_turn(&input("lee", ""), &fake).unwrap();
-        assert_eq!(tool_starts(&r), if persist { 3 } else { 4 });
+        let starts = tool_starts(&r);
+        let skips = r.aether.take_skips().already_read;
+        assert_eq!(starts + skips as usize, if persist { 3 } else { 4 });
+        assert_eq!((starts, skips), (if persist { 1 } else { 2 }, 2));
         assert!(reply.contains("Summary of notes.") && reply.contains("Fuentes consultadas"), "{reply}");
         assert_eq!(reply.contains("sin progreso"), persist, "{reply}");
     }
@@ -3545,7 +3555,10 @@ fn native_no_progress_never_saves_a_draft_rejected_for_untrusted_tool_use() {
     assert!(reply.contains("Fuentes consultadas") && reply.contains("sin progreso"), "{reply}");
     assert!(!reply.contains("REJECTED_TOOL_DRAFT"), "{reply}");
     said_with_the_web_offer(&r, &reply);
-    assert_eq!(tool_starts(&r), 3);
+    let starts = tool_starts(&r);
+    let skips = r.aether.take_skips().already_read;
+    assert_eq!(starts + skips as usize, 3);
+    assert_eq!((starts, skips), (1, 2));
 }
 
 #[test]

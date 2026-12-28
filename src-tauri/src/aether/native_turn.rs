@@ -100,9 +100,8 @@ fn looks_like_options_pointer(text: &str) -> bool {
 const ASKED_RESULT: &str = "Se preguntó al usuario y está esperando su respuesta. La respuesta es del usuario, no de ti: no la supongas ni la pidas por tu cuenta. Termina tu turno ahora, sin llamar a ninguna otra herramienta ni escribir nada más.";
 /// What the model reads for a call it makes after the user stopped the turn.
 const STOPPED_RESULT: &str = "el usuario detuvo el turno: esta llamada no se ejecutó. Termina tu turno sin llamar a nada más.";
-/// What the model reads for a call the envelope loop would have skipped as a page already read this turn (the envelope says
-/// it once for the whole step: «Repeated session_read pages or ranged read_file calls were skipped»).
-const REPEATED_READ_RESULT: &str = "not run: that page was already read this turn (same session page or same file range): asking again returns the same thing. Use what you have or ask for something different.";
+/// The envelope loop reports repeated reads once per step; native tools need one result per call.
+const REPEATED_READ_RESULT: &str = "not run: that page was already read this turn (same session page or identical file read). Use the previous result, request a specific missing range, or answer.";
 /// The envelope's synthesis idea (`synthesis_only`) once this many calls in a row were skipped.
 const ANSWER_NOW_AFTER: usize = 3;
 const ANSWER_NOW: &str = " [AETHER: no new evidence came back: answer now with what you have.]";
@@ -303,9 +302,13 @@ struct Guardrails {
 
 impl Guardrails {
     /// Why the envelope loop would skip this call, in its words as a tool result; `None` when it runs.
-    fn skip(&mut self, call: &Call, aether: &Aether) -> Option<String> {
+    fn skip(&mut self, call: &Call, aether: &Aether, validation: Option<Option<&crate::assistant::lookups::local::FileStamp>>, observation: &mut Option<u64>) -> Option<String> {
         let why = if self.plan.repeats(call) {
             format!("{} -> not run: {}", super::clean(&call.tool, 30), backlog::REPEATED_TARGET)
+        } else if let Some(previous) = validation.and_then(|stamp| self.reads.unchanged_plain(call, stamp)) {
+            *observation = Some(previous);
+            aether.skipped(|t| t.already_read += 1);
+            "not run: that file page was already read this turn and has not changed. Use what you have or ask for something different.".into()
         } else if self.reads.already_read(call) {
             aether.skipped(|t| t.already_read += 1);
             REPEATED_READ_RESULT.to_owned()
@@ -327,12 +330,13 @@ impl Guardrails {
     }
 
     /// What a dispatched call returned, remembered the way the envelope loop remembers it.
-    fn record(&mut self, call: &Call, text: &str) -> Option<String> {
+    fn record(&mut self, call: &Call, text: &str, stamp: Option<crate::assistant::lookups::local::FileStamp>) -> Option<String> {
         let refused = text.starts_with("refused: ");
         // One that did not work is still to be done.
         if !refused && !text.starts_with("failed: ") && !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !research::is_web_tool(&call.tool) { self.made.push(call.clone()); }
         let attended = if refused { self.plan.refuse(call); None } else { self.plan.attend_call(call) };
         self.reads.record(call, text);
+        self.reads.record_plain(call, stamp, text);
         self.failed_git.record(call, text);
         self.missing_sessions.record(call, text);
         self.page_brake.record(call, text);
@@ -615,7 +619,8 @@ impl mcp_rpc::ToolHost for TurnTools {
         if let Some(limit) = self.call_limit {
             self.aether.emit_console_block(|| ConsoleMessage::EngineStep(EngineStep::Calls(before + 1, limit)));
         }
-        let (mut text, failed) = self.dispatch(name, args);
+        let mut observation = None;
+        let (mut text, failed) = self.dispatch(name, args, &mut observation);
         if self.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).end_tool(Instant::now()) {
             self.cancel.store(true, Ordering::SeqCst);
         }
@@ -625,7 +630,10 @@ impl mcp_rpc::ToolHost for TurnTools {
             if left == 0 {
                 progress.closing = Some(Brake::Checkpoint);
                 text.push_str(&format!(" {}", turn_progress::CLOSE));
-            } else if progress.observe(action, &text, failed) {
+            } else if match observation {
+                Some(outcome) => progress.observe_fingerprint(action, outcome),
+                None => progress.observe(action, &text, failed),
+            } {
                 text.push_str(&format!(" {}", turn_progress::WARNING));
             }
             if let Some(note) = page_brake::left_note(left, "calls") { text.push_str(&format!(" {note}")); }
@@ -641,7 +649,7 @@ impl TurnTools {
         if !self.idle.message.more_to_come(asked.at) { self.cancel.store(true, Ordering::SeqCst); }
     }
 
-    fn dispatch(&self, name: &str, args: Value) -> (String, bool) {
+    fn dispatch(&self, name: &str, args: Value, observation: &mut Option<u64>) -> (String, bool) {
         if matches!(self.gate, backlog::OwnedToolGate::LocalSources(_)) && !self.gate.advertises(name) {
             return ("refused: Solo se permiten lecturas de las fuentes solicitadas.".into(), true);
         }
@@ -696,7 +704,14 @@ impl TurnTools {
         }
         // What the envelope loop would skip is not dispatched (no audit row, no card). A skipped read is no effect, and a skip
         // can only follow a dispatched call, which already counted in `calls`: the fallback rule (never replay) is unchanged.
-        if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner()).skip(&call, &self.aether) { return (skipped, false); }
+        let plain_candidate = !self.aether.web_tainted() && self.delegation_only.is_none()
+            && self.guards.lock().unwrap_or_else(|e| e.into_inner()).reads.plain_candidate(&call);
+        // Do not hold the guard lock across file validation; check against the records still held after it returns.
+        let validation = plain_candidate.then(|| read_progress::ReadProgress::revalidate_plain(&call, &self.aether));
+        if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner())
+            .skip(&call, &self.aether, validation.as_ref().map(Option::as_ref), observation) {
+            return (skipped, false);
+        }
         if !non_mutating {
             // The user can only answer once the turn ends: ask when the message is whole.
             let stopped = || self.aether.stop.load(Ordering::SeqCst) || self.cancel.load(Ordering::SeqCst);
@@ -717,8 +732,9 @@ impl TurnTools {
         // Do not hold `self.sources` across tool execution so parallel read-only calls never serialize on it.
         let _transport = crate::persistence::transport_scope("mcp");
         let mut call_sources = response::Sources::default();
+        let mut stamp = None;
         let (outcome, published) = BeforeAsk::during(self.before_ask(), || {
-            self.aether.dispatch_call_with_origin(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut call_sources), self.original.as_deref())
+            self.aether.dispatch_call_with_stamp(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut call_sources), self.original.as_deref(), Some(&mut stamp))
         });
         if let Some(answer) = published {
             self.committed_answers.lock().unwrap_or_else(|e| e.into_inner()).push(answer);
@@ -729,7 +745,7 @@ impl TurnTools {
             ToolOutcome::Result(text) => {
                 let (attended, left) = {
                     let mut guards = self.guards.lock().unwrap_or_else(|e| e.into_inner());
-                    (guards.record(&call, &text), if guards.plan.agents_left() > 0 { guards.plan.labels() } else { Vec::new() })
+                    (guards.record(&call, &text, stamp), if guards.plan.agents_left() > 0 { guards.plan.labels() } else { Vec::new() })
                 };
                 if let Some(label) = attended { self.aether.emit_console_block(|| super::ConsoleMessage::StepAttended(label)); }
                 // Some of several agents are at work: the user sees how many are left.

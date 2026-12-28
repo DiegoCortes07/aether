@@ -42,7 +42,7 @@ impl Cuts {
     pub fn note(&self) -> String {
         let mut parts = Vec::new();
         if self.older { parts.push("history: older messages omitted"); }
-        if self.tails { parts.push("history: message tails shortened"); }
+        if self.tails { parts.push("history: message tails shortened or middles omitted"); }
         if self.memory { parts.push("conversation_memory: tail omitted"); }
         if self.recall { parts.push("recall: originals not included"); }
         if self.world { parts.push("world: part or all omitted"); }
@@ -52,7 +52,7 @@ impl Cuts {
         if parts.is_empty() { return String::new(); }
         parts.push("use chat_history for saved messages only");
         if self.results || self.shortened || self.middle {
-            parts.push("re-read missing ranges if allowed");
+            parts.push("use retained evidence first; read only a specific missing range if needed and permitted");
         }
         format!("\n[AETHER cuts: {}.]\n", parts.join("; "))
     }
