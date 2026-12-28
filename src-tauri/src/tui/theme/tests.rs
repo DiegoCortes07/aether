@@ -578,6 +578,10 @@ fn only_the_themes_made_from_a_planet_have_a_livelier_tone_to_draw_with() {
             assert!(seen >= 3.0 && seen < AA && read >= AA, "{name}: {fill:?} {seen:.2}, {ink:?} {read:.2}");
         }
         assert!(luminance(t.sky[5]) > luminance(t.bg), "{name}: its sun is light, not ink");
+        // An accent gave up some contrast for its colour. What is read for long did not.
+        for ground in [t.bg, t.plate] {
+            assert!(contrast(t.text, ground) >= 15.0, "{name}: plain text on {ground:?}: {:.2}", contrast(t.text, ground));
+        }
     }
 }
 
