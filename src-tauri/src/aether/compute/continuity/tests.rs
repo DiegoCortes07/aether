@@ -111,7 +111,13 @@ fn ambiguous_ack_cannot_claim_success_or_restart_and_only_exact_status_recovers(
     let query = format!("actualizar {}",draft.id());
     let done = |_: &Path, _: &Machine, r: &Value| Ok(reply(r,"ended",Some("completed"),Some(0)));
     command(&mut db,&repo,&p,&query,||4,&done,||Ok(())).unwrap();
-    assert_eq!(db.lookup(&p,draft.id()).unwrap().outcome,Some(Outcome::Passed));
+    let mut saved = db.lookup(&p, draft.id()).unwrap();
+    assert_eq!(saved.outcome,Some(Outcome::Passed));
+    let target = result_target(&saved).unwrap();
+    assert_eq!(target.wire_sha, draft.plan.route["target"]["wire_sha"]);
+    assert_ne!(target.wire_sha, saved.digest, "wire spec is not the PC storage envelope");
+    saved.receipt.as_mut().unwrap()["spec_sha"] = json!(saved.digest);
+    assert!(result_target(&saved).is_err());
 }
 
 #[test]

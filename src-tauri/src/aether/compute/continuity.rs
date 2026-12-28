@@ -46,6 +46,21 @@ fn route(r: &Record) -> Result<(Route,String),String> {
     Ok((saved,wire))
 }
 
+/// Recover only the destination, never expose the summary to the result flow.
+/// The wire hash binds the node request, not the PC's larger stored plan.
+pub(super) fn result_target(r: &Record) -> Result<Target, String> {
+    let (saved, _) = route(r)?;
+    let target = saved.target;
+    let account = sha256(remote::encode(&target)?.as_bytes());
+    let expected = json!({"state":"ended","reason":"completed","exit_code":0,"attempt":1,"spec_sha":target.wire_sha});
+    if r.phase != Phase::Ended || r.stop_requested || r.outcome != Some(Outcome::Passed)
+        || r.handle.as_deref() != Some(r.id()) || r.account.as_ref() != Some(&account)
+        || r.receipt.as_ref() != Some(&expected) {
+        return Err("solo se recoge un encargo de Codex terminado correctamente y confirmado".into());
+    }
+    Ok(target)
+}
+
 fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, args:&str, now:u64) -> Result<Record,String> {
     let (prefix, summary) = args.split_once(" -- ").ok_or(HELP)?;
     let words: Vec<_> = prefix.split_whitespace().collect();
