@@ -1122,3 +1122,437 @@ Plazos iniciales (propuesta); los demás están en la sección 7.4:
 Cada proyecto y cada conjunto de datos lleva una clase: `public`, `private` o `restricted`; sin marca es `private`. La sección 12.4 fija a qué máquinas puede ir cada una (preguntas P9 y P10). El proveedor del modelo de un agente también recibe los datos que este lee. Una salida hereda la clase más estricta de sus entradas y solo una persona puede rebajarla.
 
 [Volver al índice](#indice)
+
+---
+
+<a id="s11"></a>
+
+## 11. Gestión de entornos
+
+El entorno normal será el nativo, con las versiones que ya declara el proyecto; un contenedor es una opción, no un requisito. Aether comprobará el entorno antes de ejecutar, instalará solo lo aprobado y guardará por separado lo pedido y lo encontrado. La garantía es «mismas herramientas», no «mismos bytes» en el resultado. Todo es propuesta y corresponde a la unidad C15, de la fase 2, salvo donde se indica otra.
+
+### 11.1 Clases de entorno
+
+| Clase | Cuándo conviene | Límite | Llega |
+|---|---|---|---|
+| `native` | Por defecto. Necesario en Windows y macOS y para probar terminal o escritorio | Las bibliotecas del sistema son las de la máquina | Fase 2 |
+| `container` | Nubes que solo aceptan imágenes, o Linux con dependencias difíciles. Imagen fijada por su huella | No prueba un `.exe` ni aísla código ajeno (sección 12.4) | Fase 5, con Hugging Face Jobs (C29) |
+| `devcontainer` | El proyecto ya tiene `devcontainer.json` | [Una de sus órdenes se ejecuta fuera del contenedor](https://containers.dev/implementors/json_reference/) | Fase 8, si un proyecto real lo trae |
+| `nix` | El proyecto ya tiene `flake.nix` | Sin Windows nativo | Igual que la anterior |
+
+Los archivos de bloqueo (`Cargo.lock`, `package-lock.json`, `uv.lock`) mandan en las dependencias, y los pasos impiden cambiarlos, con `--locked` o `npm ci`. Un entorno virtual de Python se crea en cada máquina y nunca se copia.
+
+**Docker no conviene** para programas de Windows o macOS (como el ejecutable de Aether), para probar un terminal, con poca memoria ni cuando el proyecto ya fija sus versiones.
+
+### 11.2 Ciclo de comprobar y preparar
+
+1. **Comprobar (`probe`).** Órdenes de solo lectura, solo para las herramientas que pide la receta.
+2. **Mostrar** qué falta y cuánto se descargará, si se conoce.
+3. **Preparar (`prepare`).** En una máquina dada de alta se instala, sin privilegios de administrador, lo que declara la receta; aprobar la ejecución lo autoriza. En el PC se pregunta siempre. Visual Studio, Xcode y los paquetes del sistema no se instalan: el intento falla con la clase `needs_user` y la orden que debes ejecutar.
+4. **Comprobar otra vez.** Una diferencia es un fallo de clase `environment` y no se envía al agente como error de su código.
+5. **Registrar** lo pedido y lo encontrado en el recibo (T6.8).
+
+La primera preparación se hace antes de aprobar una noche o un alquiler, con el usuario delante. Las variables pasan por una lista permitida, como en el verificador actual (`src-tauri/src/verify/exec.rs:48-54`). Las dependencias ejecutan código ajeno al compilar, así que la cuenta que compila no debe guardar sesiones ni secretos (sección 12.4).
+
+### 11.3 Lo pedido y lo observado
+
+| | `env_id` | `env_seen` |
+|---|---|---|
+| Qué es | Huella de lo que se pidió | Lista de lo que se encontró |
+| Contenido | Clase, sistema, arquitectura, versiones, imagen y nombres de variables | Versión exacta de herramientas, compilador de C, libc, sistema y controlador de GPU |
+| Para qué sirve | Buscar una copia preparada y comparar tiempos | Explicar por qué algo falla solo en una máquina |
+
+Si la receta pide `stable`, `env_id` no cambia aunque la herramienta se actualice. El recibo indicará «entorno no fijado», y la copia preparada se tratará como vacía si lo encontrado difiere de la última vez. Aether está hoy en ese caso: el piloto de Actions ejecuta `rustup default stable` (`.aether/cloud.json:16`, `:39`). La unidad C1, de la fase 1, creará [`rust-toolchain.toml`](https://rust-lang.github.io/rustup/overrides.html) si aceptas fijar la versión (pregunta P16).
+
+Los archivos de bloqueo se anotan aparte: dentro de `env_id`, cada dependencia nueva empezaría con una copia vacía. Las versiones del entorno son las del repositorio; no hace falta otro catálogo.
+
+### 11.4 Persistente o efímero
+
+| | Copia preparada | Entorno limpio |
+|---|---|---|
+| Dónde | Máquinas propias | Máquinas alquiladas, código ajeno y versiones que se publican |
+| Clave | Proyecto, confianza, plataforma y `env_id` | Ninguna |
+| Qué conserva | Código, `target`, `node_modules` y lo que indique `keep` | Nada, salvo `sccache` si compensa |
+| Uso | Un trabajo a la vez | Una por intento |
+
+`target` no se copia entre máquinas: Cargo decide qué recompilar [por las fechas de modificación](https://doc.rust-lang.org/nightly/nightly-rustc/cargo/compiler/fingerprint/index.html), y una fecha falsa puede ocultar un cambio.
+
+Si la receta lo pide en `recheck`, las pruebas que fallan en una copia preparada, y solo esas, se repiten una vez en una copia limpia, dentro del mismo intento. Si pasan, el veredicto es `passed_flaky` (sección 8.3).
+
+### 11.5 Controladores y GPU
+
+El controlador pertenece a la máquina; CUDA y las bibliotecas, al entorno. Un contenedor [también necesita el controlador instalado](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Aether nunca instala controladores: desde C33, en la fase 6, comprueba la compatibilidad antes de pagar, prueba la GPU al encender y exige una prueba corta del propio programa antes de un alquiler largo (sección 18.4). Por ejemplo, NVIDIA pide [controlador 525 o posterior con CUDA 12 y 580 o posterior con CUDA 13](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html).
+
+[Volver al índice](#indice)
+
+---
+
+<a id="s12"></a>
+
+## 12. Estrategia de seguridad
+
+Una máquina recién añadida no podrá ver nada: cada proyecto, dato y secreto se concede aparte. Dentro de una misma cuenta del sistema no hay separación entre trabajos. Por eso cada máquina dada de alta será una cuenta: un equipo que compile y aloje agentes tendrá dos. Todo es propuesta, salvo lo que cita código.
+
+### 12.1 Qué se protege y de quién
+
+Se protegen el código, las sesiones y claves, el dinero (sección 13), el PC frente a los archivos que vuelven y tus decisiones frente a textos hostiles. El PC es el punto más sensible: quien controle su sesión controla todas las máquinas.
+
+### 12.2 Punto de partida en el código actual
+
+Se reutilizan el entorno por lista permitida (`src-tauri/src/verify/exec.rs:50-54`) y la comprobación exacta de las descargas (`src-tauri/src/aether/cloud/evidence.rs:89-111`).
+
+C2 (host de terminales, fase 1) cerrará tres huecos:
+
+- El host hereda casi todo el entorno del PC (`src-tauri/src/terminal/client.rs:816-833`) y solo retira a cada terminal tres claves (`src-tauri/src/terminal/host.rs:115-120`). Se ampliará esa lista; la consola conservará su entorno.
+- `host.json` guarda la clave del host con los permisos por defecto (`src-tauri/src/terminal/protocol.rs:109-116`).
+- La clave del puente MCP viaja en los argumentos del proceso (`src-tauri/src/aether/mcp_bridge.rs:123-129`), visibles a menudo para otros usuarios.
+
+C21 (preparación de los cinco CLI) aplicará la lista estricta a los agentes autónomos y remotos.
+
+### 12.3 Los seis mecanismos
+
+| Mecanismo | Regla |
+|---|---|
+| 1. Clave SSH por origen y destino | Se crea en el origen y solo admite órdenes de Aether. Si cambia la huella del servidor, la máquina pasa a `blocked` |
+| 2. Permiso por máquina y proyecto | Compilar, alojar agentes, publicar ramas temporales o dirigir planes. Sin permiso, denegado |
+| 3. Clase de datos | `public`, `private` o `restricted`; sin marca, `private` (pregunta P9) |
+| 4. Entorno y secretos | Solo variables permitidas; la petición nombra los secretos, sin su valor |
+| 5. Límites | Vale el más estricto entre proyecto, máquina, petición y trabajo padre |
+| 6. Recibo y auditoría | Todo intento acaba en un recibo; toda acción se anota antes |
+
+El PC comprueba los mecanismos 2, 3 y 5 antes de enviar, y la máquina los repite con las reglas que recibió en el alta o desde «Permisos» (sección 6.9). Eso detecta errores y limita al responsable de un plan; no protege de quien tenga la clave. Todo viaja cifrado por SSH y Aether no escucha en la red de la máquina.
+
+**Clave SSH.** La máquina la acepta con `restrict` y una orden forzada, sin reenvío de puertos (T6.5). El PC usa solo esa clave y su propio archivo de huellas: `-F none -o IdentitiesOnly=yes -o ForwardAgent=no -o StrictHostKeyChecking=yes`. Esto evita errores y terminales libres. No contiene a quien robe la clave: puede ejecutar código con esa cuenta y salir a otros equipos.
+
+**Huella del servidor.** En un equipo propio la confirmas en el alta. En Google se lee por la API si se activan los [atributos de invitado antes del primer arranque](https://docs.cloud.google.com/solutions/connecting-securely). Sin un canal seguro para leerla, como en RunPod, Aether no usa SSH.
+
+**Secretos.** El valor viaja por la entrada estándar de `aether-node recv`, que lo deja en memoria (`$XDG_RUNTIME_DIR/aether/<run>/`, modo `0600`). El supervisor lo lee al empezar el paso y lo borra; lo no usado dura 10 minutos. Si un plan entregado debe repetir ese paso, el secreto queda en la cuenta responsable y la tarjeta lo dice. En una nube no se usan los metadatos, que [puede leer cualquier proceso](https://docs.cloud.google.com/compute/docs/metadata/overview), y la máquina se crea sin cuenta de servicio.
+
+### 12.4 Confianza de la máquina y del código
+
+El nivel se asigna a cada oferta, no a la marca:
+
+| | Propia (`own`) | Nube conocida (`known_cloud`) | Mercado (`market`, fase 8) |
+|---|---|---|---|
+| Datos máximos | `private`; `restricted` si nombras la máquina | `private`, con permiso (P10) | `public` |
+| Código ajeno | En una cuenta sin sesiones ni secretos | En máquina temporal sin secretos | Igual |
+| Agentes | Sí | Con suscripción, solo con disco persistente; si no, clave de API | Nunca |
+| Claves | Las necesarias | Con tope y caducidad | Ninguna |
+
+**Una máquina es una cuenta.** «Código ajeno» incluye las dependencias que se ejecutan al instalar o compilar. Una dependencia comprometida podría leer las sesiones de su cuenta. Por eso un equipo puede darse de alta varias veces, con una orden de administrador por cuenta y sin `sudo`:
+
+| Cuenta de ejemplo | Para qué | Qué no guarda |
+|---|---|---|
+| `taller` | Compilar y probar | Sesiones, claves ni secretos |
+| `taller-agentes` | Agentes, con sus sesiones | Claves que gasten, publiquen o abran otras máquinas |
+| `taller-planes` | Dirigir planes con el PC apagado | Sesiones; nunca ejecuta agentes ni trabajos |
+
+El código sin revisar irá a GitHub Actions, con permiso de solo lectura (`.github/workflows/aether-cloud.yml:82-91`), hasta que haya aislamiento en contenedor.
+
+**El proveedor del modelo es otro destino.** Los agentes y el chat le envían lo que leen. Un proyecto `restricted` no admite agentes, ni que el chat lea sus registros, sin autorización expresa que nombre al proveedor. Un conjunto de datos `restricted` nunca comparte repositorio de `restic`.
+
+**Historial y ramas.** La primera entrega lleva todo el historial, también los archivos borrados. La tarjeta lo dice, y las rutas sensibles se buscan en todo él, sin garantía de encontrarlas. Publicar una rama temporal exige permiso y se avisa cada vez (P11). Borrarla no borra su contenido: [sus commits siguen accesibles](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository). En un repositorio público queda publicada para siempre.
+
+### 12.5 Qué concede dar de alta una máquina
+
+Concede leer su inventario y su salud y proponerla como destino; ningún proyecto, dato, sesión ni secreto, ni entrar en otras máquinas o en el PC. Dirigir planes es un permiso aparte, que da acceso a las máquinas de ese plan con una clave para cada una. Impedir la suspensión o apagar el equipo exige otro permiso, dado en el alta.
+
+Ningún agente, receta o archivo de un repositorio podrá, a través de Aether, añadir una máquina ni ampliar un permiso. Un agente con terminal puede hacer todo lo que permita su cuenta del sistema, también en el PC (12.11).
+
+### 12.6 Sesiones de los CLI
+
+Iniciarás sesión con la orden oficial, en el servidor. Aether no copiará, guardará ni repartirá sesiones: Anthropic [lo prohíbe a terceros](https://code.claude.com/docs/en/legal-and-compliance), y OpenAI limita `auth.json` a [infraestructura privada de confianza](https://learn.chatgpt.com/docs/auth/ci-cd-auth). En máquinas temporales solo habrá claves de API con tope; para Claude es prudencia de Aether, no una prohibición (sección 16.2).
+
+Cualquier proceso de la cuenta puede leer la sesión, también lo que un agente compile allí. Aceptar ese riesgo es condición para alojar agentes (P12).
+
+### 12.7 Lo que vuelve
+
+Todo entra en cuarentena, con tamaño y SHA-256, que demuestra que llegó íntegro, no que su origen sea honesto. Antes de crear nada, cada componente de la ruta se comprueba con las reglas de Windows. Se rechazan rutas absolutas, `..`, `\`, `:`, enlaces, caracteres de control, nombres reservados, punto o espacio final, nombres que solo difieran en mayúsculas y nombres no pedidos. Después se comprueba que la ruta final sigue dentro de la cuarentena. El código viaja por Git, con objetos comprobados y tamaño máximo (sección 10.2).
+
+- Aether no ejecuta ni carga nada de lo recibido, y cada resultado muestra su máquina, commit y receta.
+- Una rama remota no se compila ni se prueba en el PC sin pedirlo.
+
+### 12.8 Instrucciones hostiles en archivos, registros y resultados
+
+Aether no siempre detectará un texto malicioso, así que limita lo que puede provocar:
+
+1. **Plan fijo.** Se aprueba antes de leer resultados, y el texto no crea pasos.
+2. **Texto marcado.** Los registros llegan recortados, sin los secretos conocidos y marcados `untrusted`, como hoy el historial (`src-tauri/src/aether/chat_history.rs:72`).
+3. **Tarjeta mientras el texto siga presente.** Toda acción pide tarjeta mientras el texto remoto leído, o una respuesta posterior, siga en el historial que recibe el modelo, hoy de 12 turnos (`src-tauri/src/aether.rs:147`). Una conversación nueva lo termina.
+4. **Agentes sin permisos propios.** La puerta `aether_run` (C39, fase 7) empieza sin nada delegado: el agente propone y no gasta (P13).
+5. **Configuración ejecutable.** `.claude/`, `.mcp.json`, `.codex/`, `.opencode/`, `opencode.json`, `AGENTS.md`, `CLAUDE.md`, `.husky/`, `.envrc`, `package.json`, `.cargo/config.toml`, los flujos de CI y las recetas se comparan con la versión aprobada; si difieren, se pregunta. Es una ayuda, no una barrera.
+
+**Aprobar una receta autoriza cualquier código de ese proyecto en esa máquina**, porque los guiones y las pruebas salen del commit. Sin tarjeta solo se admite en cuentas sin sesiones, claves ni secretos, y una ejecución con `secrets` siempre la pide.
+
+Sin nadie delante, `claude -p` [ejecuta los hooks del proyecto y conecta los servidores de `.mcp.json` sin preguntar](https://code.claude.com/docs/en/headless). Anuncia que dejará de hacerlo y de usar la suscripción, así que C21 fijará la versión de cada CLI.
+
+Nunca serán automáticos: subir un tope, cambiar la política, añadir una máquina o un proveedor, conceder secretos, borrar resultados sin recoger, integrar ni publicar una versión.
+
+### 12.9 Auditoría
+
+Hoy, si la acción no puede anotarse, no se ejecuta (`src-tauri/src/aether.rs:6195-6213`). `run_events` guardará dos años quién hizo cada aprobación, envío, publicación, cambio de permiso, uso de un secreto (solo su nombre), integración y borrado. No prueba nada frente a quien controle el PC o una máquina que mienta.
+
+### 12.10 Revocar y rotar
+
+**Baja de una máquina:**
+
+1. Pasarla a `removing`: deja de recibir trabajo.
+2. Mostrar qué proyectos, sesiones, secretos y datos tuvo.
+3. Retirar de las demás máquinas las claves que esta tenía, y cambiar el tema de avisos y los permisos de almacenes.
+4. Recoger lo pendiente y detener sus trabajos o, si no contesta, ofrecer darlos por perdidos.
+5. Quitar su clave y comprobar que ya no permite entrar.
+6. Si es alquilada, borrarla y confirmarlo con el proveedor.
+7. Listar lo que debes rotar y las sesiones que debes cerrar desde tu cuenta.
+
+Si no contesta, el 4 y el 5 quedan «pendiente», nunca «hecho», y solo tú puedes terminar la baja. Ante un robo, el 3 y el 7 van justo después del 1.
+
+**Rotación.** En una baja, ante una sospecha o si un secreto aparece en un registro, se crea otra clave y se confirma que la antigua falla.
+
+**Pérdida del PC.** Las claves SSH no se copian: se crean otras. Conserva otra vía de acceso para retirar las antiguas.
+
+### 12.11 Lo que la primera versión no protege
+
+| Límite | Consecuencia | Qué lo mejora |
+|---|---|---|
+| Trabajos en la misma cuenta | Uno puede leer sesiones, alterar `authorized_keys` o falsificar su recibo | Cuentas separadas; contenedor, en la fase 8 o antes de alojar código sin revisar |
+| Agente con terminal | Puede inventar una aprobación o cambiar un plan guardado en su cuenta. En el PC corre con tu usuario, junto a la política, `runs.db` y las claves SSH | Dirigir planes desde otra cuenta; en el PC, nada todavía |
+| Salida de red libre | Un programa puede enviar fuera lo que lea | Salida controlada, fase 8 |
+| Claves dentro del trabajo | El programa puede copiarlas | Un intermediario, cuando código ajeno necesite una API |
+| Máquina que miente | Inventario o resultados falsos | Reconstruir en una de confianza lo que se publica |
+
+[Volver al índice](#indice)
+
+---
+
+<a id="s13"></a>
+
+## 13. Gestión de costes
+
+Aether limitará lo que autoriza. El corte de tiempo lo debe imponer el proveedor. Un saldo prepagado solo limita los conceptos que cubre si no hay recarga ni crédito; el importe de la factura no está garantizado. Por eso no habrá alquiler automático sin ese corte. El permiso llega en la fase 2 y el resto, en la fase 5 con C28, la unidad de dinero. Hasta entonces, un repositorio privado solo usará GitHub Actions sin método de pago o con un presupuesto de GitHub que detenga el uso. Todo es propuesta, salvo lo que cita código. Los precios, del 27-12-2026 y sin impuestos, están en T13.
+
+### 13.1 Situación actual
+
+Los presupuestos actuales miden después de gastar y, sin precio conocido, responden que todo está en orden (`src-tauri/src/persistence/budgets.rs:83-92`). Al alquilar se aplicará la regla contraria: sin precio, no hay máquina.
+
+### 13.2 El permiso
+
+El permiso viaja completo dentro de la petición y no se renueva. Fija el tiempo activo, el tiempo de máquina alquilada, la hora a partir de la cual nada puede seguir en marcha y el importe máximo (T6.9). La máquina solo puede reducirlo, y lo aplica aunque el PC esté apagado o el proveedor tarde en publicar el gasto. Pertenece a la ejecución: cada intento recibe lo que consumieron los anteriores y dispone solo del resto.
+
+Con el PC apagado no se alquila una máquina de sustitución. Permitirlo será una opción de C37 (RunPod, fase 6) y exigirá guardar en una máquina propia una clave capaz de gastar (pregunta P8).
+
+### 13.3 La ventana, con un ejemplo
+
+La ventana es el tiempo máximo de máquina que cabe en el tope:
+
+```
+ventana = (tope / 1,10 − coste fijo) / precio por hora
+reserva = (tiempo pedido × precio por hora + coste fijo) × 1,10
+```
+
+El 10 % es un margen propuesto, sin medir. Ejemplo con un tope de 10 USD y una `g2-standard-4` de Google en Iowa, con disco de 100 GiB:
+
+| Concepto | Importe |
+|---|---|
+| [Máquina con GPU L4](https://cloud.google.com/products/compute/pricing/accelerator-optimized) | 0,706832 USD/h |
+| [IPv4 en uso](https://cloud.google.com/vpc/network-pricing) | 0,005000 USD/h |
+| [Disco](https://cloud.google.com/compute/disks-image-pricing), 100 × 0,000136986 | 0,013699 USD/h |
+| **Precio por hora** | **0,725531 USD/h** |
+| Salida de resultados, con el nivel de red estándar | 0 hasta 200 GiB al mes |
+| **Coste fijo:** disco retenido 72 h | **0,986299 USD** |
+
+La ventana es (10 / 1,10 − 0,986299) / 0,725531 = **11,17 horas (redondear hacia abajo al programar el corte)**. Si la máquina se necesita 9,5 horas, el coste estimado es 7,88 USD y se reservan 8,67. En Hugging Face Jobs, sin coste fijo, el mismo tope da 11,36 horas de una L4.
+
+Para una máquina con estado se programa detener, no destruir (T14.3): si termina antes de su hora con el PC apagado, queda detenida y el disco sigue cobrándose hasta que se concilie y se borre el disco. La tarjeta y `/ausencia` lo dicen.
+
+### 13.4 Reservas y topes
+
+Antes de llamar al proveedor, una sola transacción comprueba los topes de la política aprobada y apunta la reserva (T7.3).
+
+- **Topes iniciales (propuesta):** 10 USD por plan, 12 por día y 60 por mes, con las máquinas fijas incluidas (pregunta P5). Sin un tope global en la moneda del proveedor no se alquila.
+- **Reserva abierta:** cuenta entera en todos los periodos hasta que consta que ya no existen la máquina, su disco ni su dirección. Después cuenta lo mayor entre lo estimado y lo facturado.
+- **Plan entregado:** reserva completo su importe. Las series y pruebas cortas comparten el tope de su plan.
+- **Tope superado:** se bloquea el gasto nuevo; nunca se borran datos.
+
+### 13.5 Hasta tres apagados, según el destino, y un barrido
+
+| Mecanismo | Dónde existe | Cuándo no basta |
+|---|---|---|
+| Supervisor del intento | Donde corre `aether-node` | Muere el supervisor |
+| Temporizador del sistema, instalado como administrador | Google | Sistema bloqueado |
+| Corte del proveedor | Destinos con `hard_stop: provider` | El disco puede seguir cobrándose |
+| Barrido por etiqueta, al abrir Aether y cada hora mientras quede algo alquilado | El PC | El PC sigue apagado |
+
+En un equipo propio se detiene el trabajo, no el equipo. El barrido borra solo lo que creó Aether y con los resultados comprobados; por lo desconocido pregunta. `/gasto` ofrecerá «Detener todo lo alquilado», con la lista de lo que se perdería, y `/equipos`, «apagar y borrar».
+
+### 13.6 Qué garantiza cada proveedor
+
+| Destino | Corte de tiempo | Tope en dinero del proveedor | Al terminar |
+|---|---|---|---|
+| GitHub Actions | Sí, 6 h por trabajo como máximo | Presupuesto que detiene el uso | Nada que borrar |
+| Hugging Face Jobs | Sí, con un solo intento y espera limitada | Saldo prepagado, sin recarga automática | El disco se descarta |
+| Google Compute Engine | Sí, con hasta 30 s de retraso | Ninguno | Borrar, o detener y pagar el disco |
+| RunPod | Sí, normalmente en unos 90 s | Saldo prepagado, sin recarga automática | Se borra solo; tras el corte, lo borra Aether |
+| Hetzner | No | Ninguno | Cobra hasta borrarlo: solo servidor fijo |
+
+Las fuentes y los ajustes están en T13.2. Si el saldo no cubre la reserva, no se alquila. Sin corte del proveedor no hay alquiler automático ni se muestra un máximo garantizado; esta regla no es configurable.
+
+### 13.7 Lo que pagarás aunque no alquiles nada
+
+| Concepto | Al mes |
+|---|---|
+| Equipo tuyo encendido | Vatios × 0,73 = kWh; Aether no lo mide |
+| Servidor de 16 GB, para compilar | [59,49 EUR en Hetzner](https://www.hetzner.com/cloud/regular-performance/); unos 111 USD en Google |
+| Servidor de 4 GB, solo para agentes | 16,99 EUR en Hetzner; unos 31 USD en Google |
+| Validar Compute en GitHub | 0 en un repositorio público; en uno privado, unos 1,21 USD por ronda, con 12 USD mensuales incluidos en la hipótesis de T13 |
+| Suscripciones de modelos | Las que ya tienes |
+| Restos de un alquiler | 10 USD por un disco de Google de 100 GiB; otros, en T13.5 |
+
+La ronda supone 75 minutos en Windows y 76 en Linux, hasta que E0 (prueba en GitHub) los mida. Con tres a cinco rondas por unidad, las fases 1 a 4 costarían de 94 a 157 USD, sin descontar lo incluido.
+
+El coste mensual de cada máquina fija se pide en el alta y aparece en `/gasto`; sus trabajos muestran «0 USD adicionales». El servidor de Google exigiría subir el tope mensual de 60 USD.
+
+Un disco retenido caduca a las 72 horas (propuesta), salvo que guarde resultados sin recoger: entonces Aether avisa y no lo borra. Un precio ausente o con más de 7 días impide alquilar (propuesta). Cada moneda tiene su tope, sin conversiones.
+
+### 13.8 Confirmaciones y política de autonomía
+
+| Nivel | Ejemplos |
+|---|---|
+| 0. Se hace y se anota | Consultar, estimar, cancelar lo propio, lanzar una receta aprobada en una cuenta autorizada |
+| 1. Se hace y se avisa | Otro intento dentro del mismo permiso |
+| 2. Tarjeta Sí/No | Alquilar, enviar un proyecto a un destino nuevo, añadir o quitar una máquina |
+| 3. Tarjeta «Autorizar» | Perder resultados, subir un tope, ampliar la política, crear un recurso permanente |
+
+Las dos tarjetas existen hoy (`src-tauri/src/tui/chat/selector.rs:45`, `:51`). La de alquiler mostrará oferta, precio con su fecha, ventana, coste estimado, importe reservado, hora de fin, lo que seguirá cobrándose y qué datos salen del PC. Con un agente llevará dos líneas: «Máquinas», con su máximo, y «Modelos», con el tope que declares de esa cuenta o «sin tope conocido». Sin declararlo, un agente autónomo con clave de API no empieza en una máquina alquilada.
+
+La política es el archivo `compute.json` (T6.9). Un cambio solo vale tras confirmarlo; un proyecto puede restringirla, nunca ampliarla, y ningún agente puede aplicarla a través de Aether. Sin tarjeta solo se admiten cuentas sin sesiones, claves ni secretos (sección 12.8); al principio, todo alquiler la pide (pregunta P6). `/autonomy stop` también impedirá iniciar trabajos y alquileres, y enumerará lo que sigue en marcha.
+
+### 13.9 Historial
+
+Cada importe se guardará como estimado, facturado o desconocido. La diferencia corregirá el margen del 10 %.
+
+### 13.10 Lo garantizado, lo estimado y lo que no se controla
+
+| Garantizado | Estimado | No controlable por Aether |
+|---|---|---|
+| El proveedor aplica el corte con su tolerancia, si lo ofrece | Coste total antes de lanzar | Factura final, impuestos y descuentos |
+| El saldo limita el consumo cubierto si el proveedor bloquea el sobregiro | Duración del trabajo | Recursos creados fuera de Aether |
+| No se alquila sin precio, reserva y tope libre | Tráfico de salida | Cambios de precio y errores del proveedor |
+| Dos peticiones no reservan el mismo dinero, y los reintentos no lo amplían | Coste de los modelos | Lo que gaste un programa con una clave sin tope |
+
+El tope de una clave de API se fija en la cuenta de su proveedor y tampoco es inmediato, como [advierte OpenAI](https://developers.openai.com/api/docs/guides/spend-limits).
+
+[Volver al índice](#indice)
+
+---
+
+<a id="s14"></a>
+
+## 14. Recuperación frente a fallos
+
+Un trabajo entregado a otra máquina seguirá aunque se cierre Aether, se apague el PC o se corte la red, porque su estado está en el disco de la máquina que lo ejecuta. Si muere el proceso o la máquina, solo se conserva lo guardado: el último punto de control o nada. Aether dirá cuál de los casos ocurrió y nunca tomará la falta de respuesta como un final. Todo es propuesta, salvo lo que cita código.
+
+### 14.1 Reconectar no es recuperar
+
+| Texto en pantalla | Condición para mostrarlo |
+|---|---|
+| «Reconectado: el proceso nunca se detuvo» | Mismo intento, unidad del sistema, `boot_id` (identificador de arranque) y hora de arranque |
+| «Reanudado desde las 03:45: se perdieron 12 min» | Intento nuevo que cargó un punto de control comprobado |
+| «Reiniciado desde cero: se perdieron 3 h 10 min» | Intento nuevo sin punto de control |
+| «Conversación reabierta en un proceso nuevo» | El CLI retomó su sesión, pero el proceso anterior terminó |
+
+Los textos para lo incierto, como «Sin contacto desde las 02:14: no se sabe si sigue», están en la sección 8.6.
+
+### 14.2 Reconciliación
+
+Al abrir Aether o recuperar el enlace, el PC consulta los intentos sin final, pregunta por los desconocidos y compara los alquileres con el proveedor. Para un plan entregado **consulta al responsable, no lo sustituye**. En la máquina responsable, un temporizador de usuario llama a `aether-node tick` al arrancar y cada dos minutos mientras haya planes abiertos; también se concilia al terminar una unidad. No hace falta que el PC vuelva para despertar el plan.
+
+Primero se busca el recibo. Si no está, se distinguen tres casos: no llegó a empezar, sigue en curso o se interrumpió. Un cerrojo libre no basta para elegir. La tabla T14.1 especifica las pruebas y la acción en cada caso.
+
+**Cambiar de máquina.** Antes de cambiar, exigir un final comprobado o la retirada confirmada del intento anterior. Si el contacto nunca vuelve, las salidas excepcionales de T8.3 son limitadas: vencer el permiso no lo amplía y declarar una pérdida exige aceptar el riesgo. Nunca se repiten efectos externos automáticamente.
+
+Hoy los intentos nocturnos pueden quedar en `uncertain` (`src-tauri/src/persistence/workbenches/night.rs:475-506`) y las cadenas en pausa (`src-tauri/src/persistence/pipelines.rs:211-217`). C4 corrige otra ventana: la misión se guarda después de lanzar y el error se ignora (`src-tauri/src/aether/dispatch/tools.rs:1030-1034`).
+
+### 14.3 Qué se salva
+
+Un corte del enlace retrasa la vista; un reinicio acaba con procesos, no necesariamente con archivos. El final de una máquina de pago no demuestra el final del trabajo. Antes de ordenar un borrado automático se comprueban en otro lugar las salidas obligatorias, los commits del agente, el final del registro y el recibo, incluso si el usuario no pidió ningún archivo. Si el proveedor corta antes, se buscan primero esas pruebas. T14.2–T14.4 explican las pérdidas, los cobros pendientes y la recuperación sin el PC.
+
+### 14.4 Reintentos por clase
+
+Solo reintenta Aether; los reintentos de otras herramientas se desactivan porque ocultarían repeticiones y coste. Un reintento es un intento nuevo. `retry.max` cuenta los reintentos adicionales al primer intento, y todos comparten el tiempo y el dinero del mismo permiso.
+
+| Causa | Regla |
+|---|---|
+| Red, máquina perdida o interrupción (`infrastructure`, `lost`, `preempted`) | Hasta `retry.max`, con espera creciente, si `effects` es `none` o `idempotent` |
+| No hay capacidad | Esperar o probar la siguiente oferta autorizada; no consume reintentos |
+| Memoria o disco insuficientes | No repetir en las mismas condiciones: liberar espacio o proponer otra máquina |
+| Entorno roto (`environment`) | Una repetición en copia limpia, dentro del mismo intento, si la receta la pide en `recheck`; después, preguntar |
+| El programa terminó con error (`code`) | No se crea otro intento. `recheck` puede repetir en copia limpia o en la revisión base para saber si el fallo es inestable o ya existía |
+| El tiempo o el dinero restante no alcanza para otro intento | No reintentar; la ejecución queda en `waiting` y pregunta |
+| Límite de tiempo o dinero agotado | Nunca |
+| Sesión, cuota o permiso de una herramienta (`needs_user`) | Esperar; no consume reintentos |
+| `effects: external` | Nunca sin preguntar: pudo enviar, publicar o borrar algo |
+
+Los agentes y las órdenes libres usan `external` por defecto. Reabrir una conversación no repite el último turno: antes se muestran los cambios encontrados en la copia de trabajo.
+
+### 14.5 Duplicados
+
+El identificador y el intento se guardan antes de enviar, con `synchronous=FULL`. La máquina crea la carpeta de forma exclusiva: si recibe la misma petición, concilia el arranque según T14.1; si cambia el contenido, responde `conflict`. Para crear una máquina, primero se guarda una etiqueta única y, tras una respuesta perdida, se busca antes de repetir.
+
+La promesa es limitada: **un solo intento vigente en el registro y un solo resultado aceptado**. Puede haber dos procesos durante un corte, como también advierte [Kubernetes para sus trabajos](https://kubernetes.io/docs/concepts/workloads/controllers/job/). Un resultado tardío se conserva y se muestra, pero no sustituye al vigente. El motor nocturno ya descarta lo que llega fuera de plazo o tras una pausa (`src-tauri/src/aether/workbench/night/engine.rs:252-276`).
+
+### 14.6 Cancelar y pausar
+
+Cancelar seguirá este orden:
+
+1. Guardar `desired: stop` y enviar `cancel` a la máquina.
+2. Crear el archivo `stop` y avisar al proceso con la señal de su sistema.
+3. Esperar `stop_grace_s`.
+4. Cerrar el grupo completo: el [grupo de control de systemd](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html) en Linux o el objeto de trabajo de Windows, como ya hace Aether (`src-tauri/src/aether/child_process.rs:43-64`).
+5. Comprobar que no queda ningún proceso, conservar las salidas parciales y escribir el recibo.
+6. Si es alquilada, comprobar fuera de ella los resultados, detener o borrar según T14.3 y cerrar el gasto solo al confirmar que no quedan recursos facturables.
+
+Hasta que consta el paso 5 se muestra «Cancelación pedida, sin confirmar».
+
+| Nivel de pausa | Qué hace | Disponibilidad |
+|---|---|---|
+| 1. Plan | No inicia pasos nuevos; termina el actual | Siempre |
+| 2. Congelar | Detiene el proceso y mantiene memoria y máquina; el coste continúa | Posterior |
+| 3. Parar con punto de control | Guarda, termina como `suspended` y libera la máquina; después reanuda en otro intento | Solo si el programa lo admite |
+| 4. Punto de control transparente | Guarda el proceso desde fuera | No previsto; [CRIU no admite procesos con dispositivos físicos abiertos](https://criu.org/What_cannot_be_checkpointed) |
+
+### 14.7 Trabajos abandonados
+
+- **Sin actividad.** Si la receta fija `idleSecs`, un proceso sin salida, CPU ni GPU durante ese tiempo se detiene y acaba en `timed_out`. Si no lo fija, a los 15 minutos se avisa con «Parece detenido» y no se detiene.
+- **Terminado, pero cobrando.** El aviso indica el importe diario y cómo liberar lo que queda.
+- **Alquilado y a la espera de una persona.** Al vencer `on_wait_user_s`, guarda, el intento acaba en `suspended`, se intenta liberar el cómputo y se conserva la pregunta; el disco puede seguir cobrándose.
+
+### 14.8 Relojes
+
+Hoy el plazo nocturno se compara con la hora del sistema (`src-tauri/src/aether/workbench/night/schedule.rs:36-39`), que puede saltar. El supervisor medirá los límites con el reloj de arranque [`CLOCK_BOOTTIME`](https://man7.org/linux/man-pages/man2/clock_gettime.2.html), que sigue contando durante una suspensión: un equipo suspendido también consume su permiso y su tiempo activo. En un agente, la espera entre encargos no consume tiempo activo, pero sí acerca la hora de fin.
+
+Cada 30 segundos (propuesta) guardará en `state.json` el tiempo consumido, el reloj de arranque y la hora real. Tras un reinicio sumará el intervalo real si la hora está sincronizada; si no, marcará «reloj dudoso» (`doubtful` en el recibo) y pedirá una decisión, sin renovar el tiempo. La hora de corte del proveedor actúa en cualquier caso.
+
+### 14.9 Puntos únicos de fallo
+
+| Pieza | Si falla | Mitigación | Lo que queda sin cubrir |
+|---|---|---|---|
+| PC | No se aprueba ni se empieza nada fuera de los planes entregados | Copia de `runs.db`; acceso SSH alternativo | La gestión, hasta reponerlo |
+| Máquina responsable del plan | Se detienen los pasos siguientes | Estado en disco; traslado confirmado por el usuario | No hay relevo automático |
+| Un único servidor siempre encendido | Paran los agentes, horarios y planes que aloja | Copia de resultados fuera de él | Nada continúa hasta que vuelva |
+| Cuenta de nube, GitHub o modelo | No se crea, valida o continúa | Otro destino autorizado de antemano | Bloqueo de la propia cuenta |
+| Almacén de datos | No entran datos ni salen puntos de control | Reintento; copia local mientras quepa | Pérdida si solo existía esa copia |
+| Contraseña de restic | La copia no puede abrirse | Guardarla en dos lugares | Sin contraseña no hay recuperación |
+
+Con dos equipos y la red cortada, un relevo automático podría dejar a ambos al mando. Trasladar un plan exigirá confirmar que el responsable anterior está detenido.
+
+### 14.10 Copiar y restaurar `runs.db`
+
+Aplicar la retención de 7.6: copia diaria local, siete generaciones, y copia adicional fuera del PC solo cifrada con una clave que no esté allí. No se copian claves SSH ni sesiones. `VACUUM INTO` produce [una instantánea coherente](https://www.sqlite.org/lang_vacuum.html), pero puede interrumpirse: usar un nombre temporal, comprobar integridad y publicar mediante renombrado.
+
+1. Abrir sin enviar órdenes. Excluir al PC antiguo, emitir otra identidad de registro y renovar las claves y autorizaciones en los destinos. Una copia antigua no prueba que una orden siga pendiente.
+2. Leer recibos y planes de cada máquina; preguntar por recursos y reservas a cada proveedor. Mantener en duda lo que no tenga prueba y bloquear nuevo gasto que dependa de ello.
+3. Revalidar permisos y topes con la persona. Antes de volver a mandar, conciliar la autoridad de cada ejecución y elevar su `epoch` por encima del observado. No desplazar a un responsable aún activo (T14.4).
+
+Sin copia solo se reconstruye lo que los otros destinos conserven. No se infieren permisos, saldos ni aprobaciones del hecho de encontrar archivos.
+
+[Volver al índice](#indice)
