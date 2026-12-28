@@ -1,6 +1,7 @@
 //! Provider-neutral, version-1 run contract. This crate validates decisions; it does not dispatch work.
 
 pub mod agent;
+pub mod bundle;
 
 use serde::{Deserialize, Serialize};
 
