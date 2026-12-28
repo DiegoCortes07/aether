@@ -22,6 +22,8 @@ Selecciona el mismo proyecto que al [autorizar el equipo](equipos.md). No hace f
 
 Al terminar `release` con éxito, usa `/compilar recoger <id> <huella> linux` para [recibir las cinco copias](transfers.md). Repite la misma orden tras un corte. No vuelve a compilar.
 
+Con ambos resultados de GitHub completos, `/compilar entrega <id>` muestra un [resumen para validación externa](delivery.md) del HEAD limpio actual. No consulta al proveedor, no integra el código y no sustituye la decisión del operador.
+
 ## Otras órdenes
 
 - `/equipos`: equipos, identidad SSH y permisos. No pegues claves privadas en el chat.

@@ -1,0 +1,114 @@
+use super::*;
+use super::super::{evidence::Platform, store::Record};
+use crate::aether::workspace::Runner;
+use serde_json::{json, Value};
+use std::{fs, path::{Path, PathBuf}, sync::Mutex};
+
+const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PROTECTED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+struct Temp(PathBuf);
+impl Drop for Temp {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+struct Local { dirty: bool, control: String, calls: Mutex<Vec<Vec<String>>> }
+impl Runner for Local {
+    fn run(&self, _: &str, _: &[String], _: &Path) -> Result<(i32, String), String> {
+        panic!("delivery summary must not run general commands")
+    }
+    fn run_readonly_git(&self, args: &[String], _: &Path) -> Result<(i32, String), String> {
+        self.calls.lock().unwrap().push(args.to_vec());
+        let command = args.join(" ");
+        let value = if command.contains("status ") {
+            if self.dirty { " M local" } else { "" }
+        } else if command.contains("config ") { "git@github.com:team/project.git" }
+        else if command.contains("symbolic-ref ") { "refs/remotes/origin/main" }
+        else if command.contains("for-each-ref ") { "refs/remotes/origin/topic:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+        else if command.contains("merge-base ") || command.contains("refs/remotes/origin/main") { &self.control }
+        else if command.contains("rev-parse ") { HEAD }
+        else { panic!("unexpected read-only Git command: {command}") };
+        Ok((0, value.into()))
+    }
+}
+
+fn fixture(dirty: bool) -> (Temp, Store, Local, String, Record) {
+    let temp = Temp(std::env::temp_dir().join(format!("compute-delivery-{}", uuid::Uuid::new_v4())));
+    fs::create_dir(&temp.0).unwrap();
+    let mut db = Store::open(&temp.0).unwrap();
+    let project = db.project("delivery-test-project").unwrap();
+    let control = PROTECTED.to_owned();
+    let source = super::super::source::GithubSource {
+        slug: "team/project".into(), default: "main".into(), control: control.clone(),
+        branch: "topic".into(), tip: HEAD.into(), base: Some(control.clone()),
+    };
+    let draft = github::propose(&mut db, &project, HEAD, &source, 100).unwrap();
+    let offer = db.claim(&draft, draft.challenge(), "alice:31:42:99:sin-pago", 101).unwrap();
+    let active = db.observe(&offer, super::super::store::Observation::Active("56789123456"), 102).unwrap();
+    (temp, db, Local { dirty, control, calls: Mutex::default() }, project, active)
+}
+
+fn passing_receipt(record: &Record) -> Value {
+    let part = |platform: Platform, id: u64| json!({
+        "platform": platform, "job": "success",
+        "artifact": {"id":id,"digest":format!("sha256:{}", "c".repeat(64)),"bytes":1024,"expired":false},
+        "evidence": {
+            "platform":platform,"run":record.id(),"attempt":"1","commit":HEAD,
+            "suite":"passed","build":"passed","dependencies":"passed",
+            "outputs":platform.output_names().map(|name| json!({"name":name,"bytes":10,
+                "sha256":"d".repeat(64),"smoke":"passed","tested_on":platform})).collect::<Vec<_>>(),
+            "missing_outputs":[],"all_outputs_present":true,"failed_tests":[],"failed_tests_complete":true,
+            "failures":[],"versions":{},"step_times_ms":{"total":1000},"destination":null
+        }
+    });
+    json!({"state":"success","prepare":"success",
+        "parts":[part(Platform::WindowsX64,101),part(Platform::LinuxX64,202)]})
+}
+
+#[test]
+fn missing_receipt_is_not_exported_as_delivery_evidence() {
+    let (_temp, db, runner, project, record) = fixture(false);
+    let repo = Checkout::new(&runner, Path::new("."));
+    assert!(summary(&db, &repo, &project, record.id()).unwrap_err().contains("falta el recibo local"));
+    assert!(runner.calls.lock().unwrap().iter().all(|args| !args.iter().any(|a| a == "push" || a == "fetch")));
+}
+
+#[test]
+fn dirty_or_rebound_local_candidate_fails_closed_before_receipt_rendering() {
+    let (_temp, db, runner, project, record) = fixture(true);
+    let repo = Checkout::new(&runner, Path::new("."));
+    assert!(summary(&db, &repo, &project, record.id()).unwrap_err().contains("copia esté limpia"));
+    assert_eq!(db.lookup(&project, record.id()).unwrap().handle.as_deref(), Some("56789123456"));
+}
+
+#[test]
+fn a_foreign_project_is_rejected_before_any_receipt_is_read() {
+    let (_temp, db, runner, project, record) = fixture(false);
+    let repo = Checkout::new(&runner, Path::new("."));
+    assert!(summary(&db, &repo, "foreign-project", record.id()).is_err());
+}
+
+#[test]
+fn complete_saved_pair_exports_both_receipts_and_all_smoke_facts() {
+    let (_temp, mut db, runner, project, active) = fixture(false);
+    let receipt = passing_receipt(&active);
+    let ended = db.observe(&active, super::super::store::Observation::Finished(Outcome::Passed, &receipt), 103).unwrap();
+    let repo = Checkout::new(&runner, Path::new("."));
+    let handoff = super::super::compile::command(&mut db, &repo, &project,
+        &format!("entrega {}", ended.id()), || 104).unwrap();
+    assert!(handoff.contains("windows-x64 · trabajo aprobado"));
+    assert!(handoff.contains("linux-x64 · trabajo aprobado"));
+    assert!(handoff.contains("smoke ejecutado y aprobado"));
+    assert!(handoff.contains("no autoriza integrar"));
+}
+
+#[test]
+fn duplicate_binary_is_not_proof_of_a_complete_distribution() {
+    let (_temp, mut db, runner, project, active) = fixture(false);
+    let mut receipt = passing_receipt(&active);
+    let first = receipt["parts"][0]["evidence"]["outputs"][0].clone();
+    receipt["parts"][0]["evidence"]["outputs"][1] = first;
+    let ended = db.observe(&active, super::super::store::Observation::Finished(Outcome::Passed, &receipt), 103).unwrap();
+    let repo = Checkout::new(&runner, Path::new("."));
+    assert!(summary(&db, &repo, &project, ended.id()).is_err());
+}

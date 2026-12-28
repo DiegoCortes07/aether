@@ -12,7 +12,7 @@ mod tests;
 mod cards;
 mod analysis;
 
-const HELP: &str = "Trabajos de este proyecto · /compilar full [SHA completo] [en github] prepara Windows y Linux.\n/compilar full|release [SHA completo] en <equipo> propone una receta Linux.\n/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella>";
+const HELP: &str = "Trabajos de este proyecto · /compilar full [SHA completo] [en github] prepara Windows y Linux.\n/compilar full|release [SHA completo] en <equipo> propone una receta Linux.\n/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella> · entrega <id>";
 const FOLDER: &str = "selecciona un proyecto en el radar o escribe /compilar @\"ruta absoluta del proyecto\" full";
 const LOCAL: &str = "Compute no ejecuta pruebas en este PC ni lo usa como alternativa; conserva el flujo local habitual para una petición explícita";
 const ORIGIN: &str = "el origin actual no coincide con el destino de la solicitud; no se accedió a GitHub";
@@ -67,6 +67,7 @@ pub(super) fn command(
             };
             (r, String::new())
         }
+        ["entrega", id] => return super::delivery::summary(db, repo, project, id),
         ["ver", id] => (db.lookup(project,id)?, String::new()),
         ["cerrar", id, challenge] => {
             let r = db.lookup(project,id)?;

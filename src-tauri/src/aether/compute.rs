@@ -1,5 +1,6 @@
 //! User-initiated Compute. Merely opening the TUI must not contact an executor.
 mod compile;
+mod delivery;
 mod download;
 mod equipos;
 mod evidence;

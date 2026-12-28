@@ -55,7 +55,7 @@ impl Platform {
         }
     }
 
-    fn output_names(self) -> impl Iterator<Item = String> {
+    pub(super) fn output_names(self) -> impl Iterator<Item = String> {
         let suffix = if self == Self::WindowsX64 { ".exe" } else { "" };
         BINARIES.into_iter().map(move |name| format!("{name}{suffix}"))
     }

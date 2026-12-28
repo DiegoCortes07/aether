@@ -37,7 +37,7 @@ pub(super) const PREVIEW_MS: u64 = 15 * 60 * 1000;
 // Normalize checkout line endings but do not forgive any other change to the control code.
 fn contents(text: &str) -> String { text.replace("\r\n", "\n").trim_end_matches('\n').to_owned() }
 
-fn control_digest() -> String {
+pub(super) fn control_digest() -> String {
     let files: String = CONTROL_FILES.iter().map(|(_, text)| sha256(contents(text).as_bytes())).collect();
     sha256(files.as_bytes())
 }
@@ -120,6 +120,11 @@ impl Account {
         Ok(Self { login: login.to_string(), user: positive(user)?, repo: positive(repo)?,
             workflow: positive(workflow)?, guard: guard.to_string() })
     }
+}
+
+pub(super) fn saved_actor(raw: &str) -> Result<(String, String), String> {
+    let actor = Account::parse(raw)?;
+    Ok((actor.login, actor.guard))
 }
 
 struct Client<'a> {
