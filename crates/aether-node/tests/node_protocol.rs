@@ -346,6 +346,63 @@ fn confirmed_permit_timeout_is_terminal_without_a_success_exit_code() {
 }
 
 #[test]
+fn storage_inventory_requires_a_sealed_terminal_attempt_and_returns_only_typed_local_facts() {
+    let (node, root, run) = setup();
+    let spec = serde_json::to_string(&run).unwrap();
+    let spec_sha = aether_run::sha256(spec.as_bytes());
+    let approval = Approval::bind(spec.as_bytes(), ApprovalBinding {
+        project: run.project.clone(), source_sha: run.source_sha.clone(), destination: run.destination.clone(),
+        recipe_sha: aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap()), limits: run.permit.limits.clone(),
+    }, u64::MAX).unwrap();
+    assert!(matches!(node.handle(start(&run, approval)), Response::Accepted { .. }));
+
+    let premature = node.handle(Request::Storage {
+        v: 1, rid: 31, run: run.id.clone(), attempt: 1, epoch: run.epoch, spec_sha: spec_sha.clone(),
+    }).to_value();
+    assert_eq!(premature["ok"], false);
+    assert_eq!(premature["error"]["reason"], "attempt_not_terminal");
+
+    assert_eq!(node.exec_attempt(&run.id, 1).unwrap(), 0);
+    let reply = node.handle(Request::Storage {
+        v: 1, rid: 32, run: run.id.clone(), attempt: 1, epoch: run.epoch, spec_sha: spec_sha.clone(),
+    }).to_value();
+    assert_eq!(reply["rid"], 32);
+    assert_eq!(reply["ok"], true);
+    let result = &reply["result"];
+    assert_eq!(result["run"], run.id);
+    assert_eq!(result["spec_sha"], spec_sha);
+    assert_eq!(result["recipe"], "full");
+    assert_eq!(result["disk_floor"], "met");
+    assert_eq!(result["checkout"], "present");
+    // exec_attempt creates the private output sink, even for the silent fake.
+    assert_eq!(result["log_bytes"], 0);
+    assert!(result["release_files"].is_null());
+    assert!(result.get("path").is_none() && result.get("log").is_none());
+
+    let wrong = node.handle(Request::Storage {
+        v: 1, rid: 33, run: run.id.clone(), attempt: 1, epoch: run.epoch, spec_sha: "f".repeat(64),
+    }).to_value();
+    assert_eq!(wrong["ok"], false);
+    assert_eq!(wrong["error"]["reason"], "attempt_identity_mismatch");
+
+    let dir = root.join("state/runs").join(&run.id).join("1");
+    fs::hard_link(dir.join("output.log"), dir.join("second")).unwrap();
+    fs::rename(dir.join("checkout"), dir.join("original")).unwrap();
+    std::os::unix::fs::symlink(dir.join("original"), dir.join("checkout")).unwrap();
+    node.backend().capacity_ready.set(false);
+    let unsafe_paths = node.handle(Request::Storage {
+        v: 1, rid: 34, run: run.id.clone(), attempt: 1, epoch: run.epoch, spec_sha,
+    }).to_value();
+    assert_eq!(unsafe_paths["result"]["disk_floor"], "not_confirmed");
+    assert_eq!(unsafe_paths["result"]["checkout"], "unknown");
+    assert!(unsafe_paths["result"]["log_bytes"].is_null());
+    assert_eq!(node.backend().starts.get(), 1);
+    assert!(dir.join("original").is_dir());
+    drop(node);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn mismatched_idle_limits_are_refused_and_legacy_none_remains_valid() {
     let (node, root, mut run) = setup();
     run.recipe.limits.idle_secs = Some(900);
@@ -376,6 +433,7 @@ fn probe_reports_build_capabilities_and_machine_identity() {
     assert_eq!(before_hello["error"]["reason"], "state_changed");
     let hello = node.handle(Request::Hello { v: 1, rid: 8 }).to_value();
     assert_eq!(hello["ok"], true);
+    assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|cap| cap == "storage"));
     let value = node.handle(Request::Probe { v: 1, rid: 9 }).to_value();
     let result = &value["result"];
     for key in ["state_id", "boot_id"] {

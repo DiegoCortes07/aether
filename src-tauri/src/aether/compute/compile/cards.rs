@@ -290,6 +290,9 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
         }
         if let Some(code) = receipt["exit_code"].as_i64() { let _ = write!(out,"\nCódigo de salida: {code}."); }
     }
+    if super::storage::available(r, &target) {
+        let _ = write!(out, "\nConsultar el almacenamiento del intento por SSH, sin borrar: /compilar espacio {id} {key} {} equipo", target.user);
+    }
     if r.outcome == Some(Outcome::Passed) {
         out.push_str("\nSolo acredita esta receta en Linux. No prueba Windows ni la ejecución de los binarios.");
         if run.recipe.name == "release" {

@@ -12,11 +12,24 @@ mod tests;
 mod cards;
 pub(super) mod resources;
 mod preflight;
+mod storage;
 mod absence;
 pub(super) use absence::absence;
 pub(super) mod analysis;
 
-const HELP: &str = "Trabajos de este proyecto · /compilar full [SHA completo] [en github [desde <rama>]] prepara Windows y Linux.\n/compilar full|release [SHA completo] en <equipo> propone una receta Linux.\n/compilar buscar <SHA completo> [página] localiza trabajos anteriores del proyecto; no requiere que el objeto siga local.\n/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella> · entrega <id>\n/compilar comprobar <id> <huella> <usuario> equipo consulta por SSH la preparación de una propuesta Linux, sin compilar.\n/compilar comprobar <id> <huella> <usuario-gh> <sin-pago|bloqueo-cero> inspecciona una propuesta GitHub (solo lectura, no la inicia).\n/compilar archivos <id> comprueba las copias locales sin conectarse.\n/compilar recursos resume mediciones anteriores de este PC, sin distinguir proyectos. Con <id> muestra las mediciones de ese trabajo sin conectarse.\n/compilar avisar <id> prepara un aviso de fallos nuevos para la misión local; pide confirmación.\n/compilar destinos [full|release] compara equipos sin conectarse.";
+const HELP: &str = concat!(
+    "Trabajos de este proyecto · /compilar full [SHA completo] [en github [desde <rama>]] prepara Windows y Linux.\n",
+    "/compilar full|release [SHA completo] en <equipo> propone una receta Linux.\n",
+    "/compilar buscar <SHA completo> [página] localiza trabajos anteriores del proyecto; no requiere que el objeto siga local.\n",
+    "/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella> · entrega <id>\n",
+    "/compilar comprobar <id> <huella> <usuario> equipo consulta por SSH la preparación de una propuesta Linux, sin compilar.\n",
+    "/compilar comprobar <id> <huella> <usuario-gh> <sin-pago|bloqueo-cero> inspecciona una propuesta GitHub (solo lectura, no la inicia).\n",
+    "/compilar espacio <id> <huella> <usuario> equipo consulta por SSH el almacenamiento de un intento Linux terminado. No borra nada.\n",
+    "/compilar archivos <id> comprueba las copias locales sin conectarse.\n",
+    "/compilar recursos resume mediciones anteriores de este PC, sin distinguir proyectos. Con <id> muestra las mediciones de ese trabajo sin conectarse.\n",
+    "/compilar avisar <id> prepara un aviso de fallos nuevos para la misión local; pide confirmación.\n",
+    "/compilar destinos [full|release] compara equipos sin conectarse."
+);
 const FOLDER: &str = "selecciona un proyecto en el radar o escribe /compilar @\"ruta absoluta del proyecto\" full";
 const LOCAL: &str = "Compute no ejecuta pruebas en este PC ni lo usa como alternativa; conserva el flujo local habitual para una petición explícita";
 const ORIGIN: &str = "el origin actual no coincide con el destino de la solicitud; no se accedió a GitHub";
@@ -99,6 +112,9 @@ pub(super) fn command(
             }
             if let Some(target) = linux {
                 let action = match args {
+                    ("espacio",[key,user,"equipo"]) if *user == target.user => {
+                        return storage::inspect(db, &r, key, now(), &ssh::request);
+                    }
                     ("comprobar",[key,user,"equipo"]) if *user == target.user => {
                         repo.select(Some(&r.plan.run.source_sha))?;
                         return preflight::inspect(db, &r, key, now, &ssh::request);

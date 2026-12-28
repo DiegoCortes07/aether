@@ -1,0 +1,7 @@
+# Consulta de almacenamiento de un equipo Linux
+
+`/compilar espacio <id> <huella> <usuario> equipo` solicita un inventario de solo lectura para una compilación Linux ya terminada. El nombre de usuario debe coincidir con el usuario del equipo registrado; la huella confirma la revisión local de la ejecución. La consulta usa el alias, la clave de host y la referencia de identidad SSH ya vinculados: no descubre credenciales ni cambia permisos.
+
+La respuesta distingue el umbral de 40 GiB de espacio libre confirmado de una observación que no pudo confirmarlo. También indica si el checkout se detectó, no estaba presente o quedó desconocido, y el tamaño del registro de salida solo cuando puede obtenerse de metadatos privados seguros. Para una compilación `release`, muestra tamaños de manifiesto de cinco binarios fijos y si se observó una copia privada del tamaño esperado. Esos tamaños no vuelven a verificar el contenido ni el hash del artefacto. Si el archivo superaba los 128 MiB, el nodo registró el tamaño sin copiarlo ni calcular su huella. El único ejemplar podría seguir en la copia de trabajo: no la descartes basándote en este inventario.
+
+La consulta no inicia una compilación, no descarga resultados, no muestra rutas o registros, y no borra nada. “Copia presente” no es una garantía de integridad ni una recomendación de borrado. Si el resultado es desconocido, revisa el estado y la configuración local del nodo antes de actuar; no repitas una operación de compilación para resolver una consulta de inventario.

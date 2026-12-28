@@ -54,6 +54,7 @@ fn compile_presents_a_local_card_and_only_its_project_can_confirm_or_cancel() {
     assert!(!call(&mut db, &two, "").unwrap().contains(id));
     assert!(call(&mut db, &two, &format!("ver {id}")).is_err());
     assert!(call(&mut db, &two, &format!("archivos {id}")).is_err());
+    assert!(call(&mut db, &one, &format!("espacio {id} {} builder equipo", r.challenge())).is_err());
     let retained = call(&mut db, &one, &format!("archivos {id}")).unwrap();
     assert!(retained.contains("sin recibo local") && retained.contains("windows-x64") && retained.contains("linux-x64"));
     assert!(call(&mut db, &one, &format!("confirmar {id} bad alice sin-pago")).is_err());
@@ -162,13 +163,19 @@ fn explicit_linux_recipes_are_proposals_for_the_named_ssh_user_not_github_or_loc
         for text in ["Linux x64","lab.invalid","150 min","no se envía código",COMMIT,&confirm] {
             assert!(card.contains(text),"missing {text}");
         }
+        assert!(help().contains("/compilar espacio <id> <huella> <usuario> equipo"));
+        assert!(!card.contains("/compilar espacio"));
         for bad in ["wrong equipo","builder sin-pago","alice sin-pago","builder equipo extra"] {
+            assert!(call(&mut db,&format!("espacio {} {} {bad}",r.id(),r.challenge())).is_err());
             assert!(call(&mut db,&format!("confirmar {} {} {bad}",r.id(),r.challenge())).is_err());
             assert!(call(&mut db,&format!("comprobar {} {} {bad}",r.id(),r.challenge())).is_err());
         }
         assert!(call(&mut db,&format!("ver {}",r.id())).unwrap().contains(&confirm));
         assert!(call(&mut db,&format!("cancelar {} {}",r.id(),r.challenge())).unwrap().contains("cancelada"));
         assert_eq!(db.lookup(&project,r.id()).unwrap().outcome,Some(Outcome::Cancelled));
+        // Cancelled locally, so there also cannot be any remote checkout to inspect.
+        assert!(call(&mut db,&format!("espacio {} {} builder equipo",r.id(),r.challenge())).is_err());
+        assert!(!call(&mut db,&format!("ver {}",r.id())).unwrap().contains("/compilar espacio"));
     }
 }
 
