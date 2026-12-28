@@ -113,6 +113,8 @@ mod tests {
     }
 }
 
+mod setup;
+
 use super::{machines,ssh,store::{Phase,Store}};
 use serde_json::{json,Value};
 use std::path::Path;
@@ -232,6 +234,7 @@ fn command_with_transport(store:&mut Store,project:Option<&str>,args:&str,now:u6
         "listar"=>list(store),
         "ver"=>detail(store,w.get(1).ok_or("Falta alias")?),
         "probar"=>probe(store,&w,now,t),
+        "preparar"=>setup::command(store,project,&w),
         "permiso"=>permission(store,project,&w,now),
         "pausar"|"reanudar"=>state_change(store,&w,now),
         "baja"=>remove(store,&w,now),
@@ -437,4 +440,4 @@ fn replace_pin(s: &mut Store, w: &[String], now: u64) -> Result<String, String> 
     Ok(format!("Nuevo pin guardado localmente ({new_fingerprint}); permisos revocados. Repite la comprobación de identidad antes de otorgar permisos. No se conectó."))
 }
 
-const HELP:&str="/equipos | proyecto | instantanea [crear <huella>] | enviar ayuda | ver <alias> | agregar <alias> <usuario> <host> <puerto> <own|google> ssh-ed25519 <base64> <\"ruta absoluta de identidad\"> | probar <alias> [confirmar <usuario> <host> <puerto> <huella> <\"ruta\">] | permiso <alias> <build|agent> <conceder|revocar> [confirmar <usuario> <host> <puerto> <huella> <proyecto> <rev-equipo> <rev-permiso>] | pausar|reanudar <alias> [confirmar <revisión> <huella>] | baja <alias> [confirmar <revisión> <huella>] | pin <alias> ssh-ed25519 <base64> confirmar <revisión> <huella-anterior> <huella-nueva>";
+const HELP:&str="/equipos | proyecto | instantanea [crear <huella>] | enviar ayuda | ver <alias> | agregar <alias> <usuario> <host> <puerto> <own|google> ssh-ed25519 <base64> <\"ruta absoluta de identidad\"> | probar <alias> [confirmar <usuario> <host> <puerto> <huella> <\"ruta\">] | preparar <alias> <build|agent> | permiso <alias> <build|agent> <conceder|revocar> [confirmar <usuario> <host> <puerto> <huella> <proyecto> <rev-equipo> <rev-permiso>] | pausar|reanudar <alias> [confirmar <revisión> <huella>] | baja <alias> [confirmar <revisión> <huella>] | pin <alias> ssh-ed25519 <base64> confirmar <revisión> <huella-anterior> <huella-nueva>";

@@ -28,6 +28,11 @@ queried; a Google VM remains in the user's Google account.
    fingerprint, and identity-file reference. Only the matching typed
    confirmation sends the v1 `hello` and `probe` requests. Probe can activate a
    compatible pinned machine, but never grants an ACL.
+   Before that connection, `/equipos preparar lab build` or
+   `/equipos preparar lab agent` shows a local, role-specific policy preview
+   for the selected project. It does not write configuration, connect, probe,
+   grant permission, or prepare a cloud resource. See
+   [offline manual setup](manual-setup.md).
 5. Read `/equipos ver lab`. To grant a project, first obtain its 64-character
    lowercase hexadecimal project key through the product's project identity
    surface. Use `/equipos permiso lab build conceder` or `agent conceder` and
@@ -40,6 +45,9 @@ queried; a Google VM remains in the user's Google account.
 - `/equipos` or `/equipos listar`: list local machines and state.
 - `/equipos <alias>` or `/equipos ver <alias>`: show trust, pin, probe facts,
   remote project declarations, role and local grants.
+- `/equipos preparar <alias> <build|agent>`: render an offline policy preview
+  for the selected project. Placeholders are intentionally not ready to use;
+  the operator must manually provision and review the separate account.
 - `/equipos pausar <alias>` and `/equipos reanudar <alias>`: show a revision- and
   pin-bound confirmation before changing local eligibility.
 - `/equipos permiso <alias> <build|agent> <conceder|revocar>`: show the explicit
