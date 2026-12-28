@@ -34,7 +34,7 @@ Cada invocación `serve` acepta un único documento JSON, máximo 1 MiB, con cla
 
 Todas incluyen `v: 1`. `spec` es un string con los bytes JSON de `aether_run::Run` tal como los congela el cliente. `spec_sha` es SHA-256 hexadecimal minúsculo de los bytes UTF-8 de ese string. `approval` conserva el JSON de `aether_run::Approval`; su `binding` debe coincidir con proyecto, SHA completo de commit, destino, huella de receta y límites del permiso. El cliente calcula `recipeSha` con `aether_run::sha256(&serde_json::to_vec(&run.recipe)?)` para compartir la serialización del contrato.
 
-`run` debe ser 32 hex minúsculas, `commit`/`source_sha` 40 hex minúsculas y `epoch` debe coincidir con el dueño guardado. `project` debe ser un ID permitido de 64 hex minúsculas y `destination` la identidad exacta de la máquina. El nodo admite únicamente `attempt: 1`, sin reintentos, gasto ni efectos externos.
+`run` debe ser 32 hex minúsculas, `commit`/`source_sha` 40 hex minúsculas y `epoch` debe coincidir con el dueño guardado. `project` debe ser un ID permitido de 64 hex minúsculas y `destination` la identidad exacta de la máquina. El nodo admite únicamente `attempt: 1`, sin reintentos, gasto ni efectos externos. El límite de inactividad se admite solo cuando receta y permiso coinciden exactamente en `idleSecs: 900`; el formato legado con ambos valores ausentes conserva el comportamiento anterior.
 
 ## Inicio y recuperación
 
@@ -71,6 +71,6 @@ Si el ejecutor midió la receta completa con un reloj monótono, el recibo y la 
 
 ## Progreso durante el trabajo
 
-Una respuesta explícita `status` puede incluir `result.progress` si el intento conserva metadata de la misma identidad. Es opcional y compatible con nodos anteriores. Solo incluye un paso fijo, bytes del registro retenido, si alcanzó el límite y, cuando puede medirse con seguridad, segundos desde la última salida. No incluye salida del proceso, rutas ni errores. La falta de datos o el silencio no cambian el estado ni detienen el trabajo. Consulta [progreso Linux](progress.md).
+Una respuesta explícita `status` puede incluir `result.progress` si el intento conserva metadata de la misma identidad. Es opcional y compatible con nodos anteriores. Solo incluye un paso fijo, bytes del registro retenido, si alcanzó el límite y, cuando puede medirse con seguridad, segundos desde la última salida. No incluye salida del proceso, rutas ni errores. La falta de datos no permite declarar inactividad. Con el límite exacto de 900 segundos, solo el nodo puede detener un paso si observa durante todo ese intervalo tanto cero bytes nuevos (aunque el registro ya esté lleno) como CPU sin avance en la unidad systemd hija exacta; un dato desconocido reinicia la ventana. Antes de registrar `timed_out`, vuelve a muestrear y exige confirmar que la unidad terminó. Un paso que sigue usando CPU no se detiene por ser silencioso. El límite de tiempo total y el permiso de 9000 segundos no cambian. Consulta [progreso Linux](progress.md).
 
 Las consultas y operaciones de control del gestor de servicios también son acotadas; un estado inválido o sin respuesta permanece incierto y nunca libera la plaza. Consulta [control Linux](control.md).

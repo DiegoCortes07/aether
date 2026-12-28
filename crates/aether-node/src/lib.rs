@@ -9,6 +9,7 @@ pub mod incoming;
 mod artifacts;
 pub(crate) mod control;
 mod isolation;
+mod idle;
 mod readiness;
 mod progress;
 pub use progress::Snapshot as BuildProgress;
@@ -172,9 +173,21 @@ pub trait Backend {
     fn unit_state(&self, unit: &str) -> Result<UnitState, String>;
     fn start(&self, unit: &str, seconds: u64, exe: &Path, run: &str, attempt: u32, workdir: &Path) -> Result<(), String>;
     fn cancel(&self, unit: &str, grace_s: u32) -> Result<(), String>;
-    fn run_recipe(&self, _: &Run, _: u32, _: &Path, _: u64, _: File) -> Result<std::process::ExitStatus, String> {
+    fn run_recipe(&self, _: &Run, _: u32, _: &Path, _: u64, _: File) -> Result<RecipeOutcome, String> {
         Err("recipe execution unavailable".into())
     }
+}
+
+/// Terminal result of a fixed recipe. Inactivity is distinct from an exit
+/// code so it cannot be mistaken for a failed test or successful build.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecipeOutcome {
+    Exited(std::process::ExitStatus),
+    IdleTimedOut,
+}
+
+fn idle_limit_allowed(recipe: &aether_run::Recipe, permit: &aether_run::Permit) -> bool {
+    matches!((recipe.limits.idle_secs, permit.limits.idle_secs), (None, None) | (Some(900), Some(900)))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -243,7 +256,7 @@ impl<B: Backend> Node<B> {
             || run.permit.retries.infrastructure != 0 || run.permit.retries.code != 0
             || run.recipe.retry.infrastructure != 0 || run.recipe.retry.code != 0
             || run.recipe.recheck.is_some() || !run.recipe.outputs.is_empty()
-            || run.recipe.limits.idle_secs.is_some() || run.permit.limits.idle_secs.is_some()
+            || !idle_limit_allowed(&run.recipe, &run.permit)
             || run.recipe.limits.recheck_secs.is_some() || run.permit.limits.recheck_secs.is_some()
         { return Response::Denied { rid, reason: "node_disallows_retries_effects_and_unsupported_limits".into() }; }
         let project = match self.config.projects.get(&run.project) { Some(p) => p, None => return Response::Denied { rid, reason: "project_not_allowed".into() } };
@@ -478,7 +491,8 @@ impl<B: Backend> Node<B> {
 fn receipt_matches(receipt: &Receipt, owner: &Identity) -> bool {
     receipt.version == 1 && receipt.run == owner.run && receipt.attempt == owner.attempt
         && receipt.epoch == owner.epoch && receipt.spec_sha == owner.spec_sha
-        && matches!(receipt.outcome.as_str(), "ok" | "failed" | "refused" | "lost")
+        && (matches!(receipt.outcome.as_str(), "ok" | "failed" | "refused" | "lost")
+            || (receipt.outcome == "timed_out" && receipt.exit_code.is_none()))
 }
 
 fn owner_matches_policy(dir: &Path, owner: &Identity, config: &Config) -> bool {
@@ -512,6 +526,7 @@ impl<B: Backend> Node<B> {
         let run_spec: Run = serde_json::from_slice(&spec_bytes).map_err(|_| "saved spec invalid".to_owned())?;
         let project = self.config.projects.get(&identity.project).ok_or_else(|| "project no longer allowed".to_owned())?;
         fixed_recipe(&run_spec, project)?;
+        if !idle_limit_allowed(&run_spec.recipe, &run_spec.permit) { return Err("saved idle limit is unsupported".into()); }
         if run_spec.id != run || run_spec.epoch != identity.epoch || run_spec.source_sha != identity.commit || run_spec.destination != identity.destination
             || identity.destination != self.config.machine || run_spec.project != identity.project {
             return Err("saved spec no longer matches attempt identity".into());
@@ -537,10 +552,10 @@ impl<B: Backend> Node<B> {
         // Measure only the worker's recipe. Offer, queue and later polling
         // latency are not evidence of time spent compiling.
         let started = std::time::Instant::now();
-        let status = self.backend.run_recipe(&run_spec, attempt, &dir.join("checkout"), remaining, output)?;
+        let result = self.backend.run_recipe(&run_spec, attempt, &dir.join("checkout"), remaining, output)?;
         let elapsed = started.elapsed().as_nanos().div_ceil(1_000_000_000);
         let active_secs = u64::try_from(elapsed).ok().filter(|s| *s > 0 && *s <= remaining);
-        let code = status.code();
+        let code = match result { RecipeOutcome::Exited(status) => status.code(), RecipeOutcome::IdleTimedOut => None };
         let _guard = worker_lock(&self.state_dir.join("serve.lock"))?;
         let desired_stop = match read_json::<State>(&dir.join("state.json")) {
             Ok(state) if state.version == 1 && state.desired == "stop" => true,
@@ -548,7 +563,11 @@ impl<B: Backend> Node<B> {
             _ => return Err("attempt state became unreadable".into()),
         };
         let receipt = Receipt { version: 1, run: identity.run.clone(), attempt: identity.attempt, epoch: identity.epoch,
-            outcome: (if desired_stop { "refused" } else if status.success() { "ok" } else { "failed" }).into(), exit_code: code, active_secs,
+            outcome: (if desired_stop { "refused" } else { match result {
+                RecipeOutcome::IdleTimedOut => "timed_out",
+                RecipeOutcome::Exited(status) if status.success() => "ok",
+                RecipeOutcome::Exited(_) => "failed",
+            }}).into(), exit_code: code, active_secs,
             at_ms: now_ms(), spec_sha: identity.spec_sha.clone() };
         write_json_atomic(&dir, "receipt.json", &receipt)?;
         let state = State { version: 1, state: "ended".into(), desired: if desired_stop { "stop" } else { "run" }.into(), at_ms: now_ms() };
@@ -685,9 +704,11 @@ impl Backend for SystemdBackend {
         Ok(())
     }
 
-    fn run_recipe(&self, run: &Run, attempt: u32, checkout: &Path, seconds: u64, output: File) -> Result<std::process::ExitStatus, String> {
-        use std::os::unix::process::ExitStatusExt;
+    fn run_recipe(&self, run: &Run, attempt: u32, checkout: &Path, seconds: u64, output: File) -> Result<RecipeOutcome, String> {
         use std::time::{Duration, Instant};
+        if !matches!(run.recipe.name.as_str(), "full" | "release") || !idle_limit_allowed(&run.recipe, &run.permit) {
+            return Err("unsupported fixed recipe or idle limit".into());
+        }
         let attempt_dir = checkout.parent().ok_or("attempt parent unavailable")?;
         let home = attempt_dir.join("home");
         fs::create_dir(&home).map_err(|_| "attempt home must be fresh")?;
@@ -709,12 +730,13 @@ impl Backend for SystemdBackend {
         }
         let unit = format!("aether-node-job-{}-{}", run.id, attempt);
         let wrapper = unit_name(&run.id, attempt);
-        let budget = Arc::new(Mutex::new(BoundedLog { file: output, remaining: run.permit.limits.log_mb.min(run.recipe.limits.log_mb) as u64 * 1024 * 1024 }));
+        let budget = Arc::new(Mutex::new(BoundedLog { file: output, remaining: run.permit.limits.log_mb.min(run.recipe.limits.log_mb) as u64 * 1024 * 1024, total: 0 }));
+        let idle_enabled = run.recipe.limits.idle_secs == Some(900) && run.permit.limits.idle_secs == Some(900);
         let spec_sha = sha256(&serde_json::to_vec(run).map_err(|_| "run serialization failed")?);
         let deadline = Instant::now() + Duration::from_secs(seconds);
         let full_verify = run.recipe.name == "full";
         let supervisor_netns = if full_verify { Some(isolation::namespace_id()?) } else { None };
-        let run_step = |step: &str, child_unit: &str, program: &str, args: &[&str]| -> Result<std::process::ExitStatus, String> {
+        let run_step = |step: &str, child_unit: &str, program: &str, args: &[&str]| -> Result<RecipeOutcome, String> {
             let left = deadline.saturating_duration_since(Instant::now()).as_secs();
             if left == 0 { return Err("build permit expired during offline preparation".into()); }
             let _ = progress::begin(attempt_dir, &run.id, attempt, run.epoch, &spec_sha, &run.recipe.name, step);
@@ -735,6 +757,7 @@ impl Backend for SystemdBackend {
                 .arg(format!("--property=BindsTo={wrapper}"))
                 .arg(format!("--property=After={wrapper}"))
                 .arg(format!("--property=RuntimeMaxSec={step_runtime}s"))
+                .args(idle_enabled.then_some("--property=CPUAccounting=yes"))
                 .arg(format!("--property=WorkingDirectory={}", checkout.display()))
                 // ProtectHome=tmpfs hides the supervisor and its queue. Only
                 // these fresh directories are rebound into the child namespace.
@@ -761,34 +784,73 @@ impl Backend for SystemdBackend {
             let stderr = child.stderr.take().ok_or("systemd error output unavailable")?;
             let out_reader = std::thread::spawn({ let sink = Arc::clone(&budget); move || drain_log(stdout, sink) });
             let err_reader = std::thread::spawn({ let sink = Arc::clone(&budget); move || drain_log(stderr, sink) });
-            let status = child.wait().map_err(|_| "systemd build service failed")?;
+            let mut tracker = idle::IdleTracker::new(900);
+            let mut stop = idle::Stop::NotSent;
+            let mut sampled_at = Instant::now();
+            let step_started = Instant::now();
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => {}
+                    Err(_) => {
+                        let _ = stop_and_confirm_child(child_unit);
+                        let _ = child.wait();
+                        let _ = out_reader.join(); let _ = err_reader.join();
+                        return Err("systemd build service failed".into());
+                    }
+                }
+                if idle_enabled && stop == idle::Stop::NotSent && sampled_at.elapsed() >= Duration::from_secs(30) {
+                    sampled_at = Instant::now();
+                    let total = budget.lock().ok().map(|log| log.total);
+                    let cpu = idle::cpu_sample(child_unit);
+                    let now = step_started.elapsed().as_secs();
+                    if tracker.sample(now, total, cpu) == idle::Decision::TimedOut {
+                        // Recheck after a short quiet interval before asking systemd to stop this exact child unit.
+                        std::thread::sleep(Duration::from_secs(2));
+                        let total_again = budget.lock().ok().map(|log| log.total);
+                        let cpu_again = idle::cpu_sample(child_unit);
+                        if tracker.sample(step_started.elapsed().as_secs(), total_again, cpu_again) == idle::Decision::TimedOut
+                        {
+                            // Final check before requesting a stop. After a stop is issued
+                            // --wait may return zero, which is not proof of recipe success.
+                            if let Ok(Some(status)) = child.try_wait() { break status; }
+                            stop = stop_and_confirm_child(child_unit);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            };
             let _ = out_reader.join(); let _ = err_reader.join();
-            Ok(status)
+            stop.conclude(status)
         };
         if full_verify {
             let netns = supervisor_netns.as_deref().ok_or("network namespace unavailable")?;
-            let status = run_step("full_loopback_probe", &format!("{unit}-{FULL_PROBE}.service"),
+            let outcome = run_step("full_loopback_probe", &format!("{unit}-{FULL_PROBE}.service"),
                 isolation::HELPER,
                 &["__internal-loopback-probe", "--supervisor-netns", netns])?;
-            if !status.success() { return Ok(status); }
-            let status = run_step("npm_install", &format!("{unit}-{NPM_INSTALL}.service"), "/usr/bin/npm", &["ci", "--ignore-scripts", "--offline", "--no-audit", "--no-fund"])?;
-            if !status.success() { return Ok(status); }
+            let RecipeOutcome::Exited(status) = outcome else { return Ok(outcome); };
+            if !status.success() { return Ok(RecipeOutcome::Exited(status)); }
+            let outcome = run_step("npm_install", &format!("{unit}-{NPM_INSTALL}.service"), "/usr/bin/npm", &["ci", "--ignore-scripts", "--offline", "--no-audit", "--no-fund"])?;
+            let RecipeOutcome::Exited(status) = outcome else { return Ok(outcome); };
+            if !status.success() { return Ok(RecipeOutcome::Exited(status)); }
         }
         for (index, manifest) in FETCH_MANIFESTS.iter().enumerate() {
             let step = format!("cargo_fetch_{index}");
-            let status = run_step(&step, &format!("{unit}-cargo-{index}.service"), "/usr/bin/cargo", &["fetch", "--locked", "--offline", "--manifest-path", manifest])?;
-            if !status.success() { return Ok(status); }
+            let outcome = run_step(&step, &format!("{unit}-cargo-{index}.service"), "/usr/bin/cargo", &["fetch", "--locked", "--offline", "--manifest-path", manifest])?;
+            let RecipeOutcome::Exited(status) = outcome else { return Ok(outcome); };
+            if !status.success() { return Ok(RecipeOutcome::Exited(status)); }
         }
         let lockfiles = ["src-tauri/Cargo.lock", "crates/aether-desktop/Cargo.lock", "crates/aether-run/Cargo.lock", "crates/aether-worktrees/Cargo.lock", "crates/aether-node/Cargo.lock"];
         let lock_digest: Vec<_> = lockfiles.iter().map(|path| checkout.join(path)).map(|path| fs::read(&path).map(|bytes| sha256(&bytes)).map_err(|_| "Cargo lockfile unavailable")).collect::<Result<_, _>>()?;
         let terminal_unit = job_unit(&wrapper)?;
         let verify_step = if full_verify { "verify_full" } else { "verify_release" };
-        let status = if full_verify {
+        let outcome = if full_verify {
             let netns = supervisor_netns.as_deref().ok_or("network namespace unavailable")?;
             run_step(verify_step, &terminal_unit, isolation::HELPER, &["__internal-full-verify", "--supervisor-netns", netns])?
         } else {
             run_step(verify_step, &terminal_unit, "/usr/bin/node", &["scripts/verify.mjs", &run.recipe.name])?
         };
+        let RecipeOutcome::Exited(status) = outcome else { return Ok(outcome); };
         if status.success() && lockfiles.iter().zip(lock_digest).any(|(path, digest)| fs::read(checkout.join(path)).map_or(true, |bytes| sha256(&bytes) != digest)) {
             return Ok(std::process::ExitStatus::from_raw(256));
         }
@@ -798,18 +860,19 @@ impl Backend for SystemdBackend {
             }
         }
         if let Ok(log) = budget.lock() { let _ = log.file.sync_all(); }
-        Ok(status)
+        Ok(RecipeOutcome::Exited(status))
     }
 }
 
-struct BoundedLog { file: File, remaining: u64 }
+struct BoundedLog { file: File, remaining: u64, total: u64 }
 fn drain_log(mut input: impl Read, budget: Arc<Mutex<BoundedLog>>) {
     let mut buffer = [0u8; 8192];
     loop {
         let size = match input.read(&mut buffer) { Ok(0) | Err(_) => break, Ok(n) => n };
         if let Ok(mut sink) = budget.lock() {
-            let write_size = (size as u64).min(sink.remaining) as usize;
-            if write_size > 0 { let _ = sink.file.write_all(&buffer[..write_size]); sink.remaining -= write_size as u64; }
+            let sink = &mut *sink;
+            let write_size = idle::account_output(&mut sink.total, &mut sink.remaining, size);
+            if write_size > 0 { let _ = sink.file.write_all(&buffer[..write_size]); }
         }
     }
 }
@@ -871,6 +934,27 @@ fn systemd_state(unit: &str) -> Result<UnitState, String> {
         .map_err(|_| "systemd status unavailable")?;
     control::parse_unit_state(output.status.success(), &output.stdout).map_err(|_| "systemd state unknown".into())
 }
+
+/// Stops only the exact generated child service and requires positive inactive
+/// confirmation before the caller may persist an inactivity timeout.
+fn stop_and_confirm_child(unit: &str) -> idle::Stop {
+    if !unit.starts_with("aether-node-job-") || !unit.ends_with(".service")
+        || !unit.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')) { return idle::Stop::NotSent; }
+    let home = home_dir();
+    let runtime = runtime_dir();
+    let env = [("PATH", "/usr/bin:/bin"), ("HOME", home.as_str()), ("XDG_RUNTIME_DIR", runtime.as_str())];
+    if !matches!(systemd_state(unit), Ok(UnitState::Active)) { return idle::Stop::NotSent; }
+    let stopped = control::run(Path::new("/usr/bin/systemctl"), &["--user", "stop", "--no-block", unit], &env,
+        Duration::from_secs(5), 256).is_ok_and(|output| output.status.success());
+    if !stopped { return idle::Stop::Unknown; }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if matches!(systemd_state(unit), Ok(UnitState::Inactive)) { return idle::Stop::Confirmed; }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    idle::Stop::Unknown
+}
+
 fn valid_run_id(value: &str) -> bool { lower_hex(value, 32) }
 fn lower_hex(value: &str, len: usize) -> bool { value.len() == len && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
 fn valid_machine_id(value: &str) -> bool { !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') }

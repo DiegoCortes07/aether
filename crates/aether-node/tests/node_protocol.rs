@@ -5,7 +5,7 @@ use std::{cell::Cell, fs::{self, OpenOptions, Permissions}, io::Cursor, os::unix
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-struct FakeBackend { starts: Cell<u32>, cancels: Cell<u32>, active: Cell<bool>, viable: Cell<bool>, environment_ready: Cell<bool>, capacity_ready: Cell<bool>, state_dir: PathBuf }
+struct FakeBackend { starts: Cell<u32>, cancels: Cell<u32>, active: Cell<bool>, viable: Cell<bool>, environment_ready: Cell<bool>, capacity_ready: Cell<bool>, idle_timeout: Cell<bool>, state_dir: PathBuf }
 impl Backend for FakeBackend {
     fn systemd_persistent(&self) -> bool { self.viable.get() }
     fn validate_environment(&self, _project: &str) -> Result<(), String> { if self.environment_ready.get() { Ok(()) } else { Err("toolchain fingerprint is missing".into()) } }
@@ -18,17 +18,18 @@ impl Backend for FakeBackend {
         self.starts.set(self.starts.get() + 1); self.active.set(true); Ok(())
     }
     fn run_recipe(&self, run: &Run, attempt: u32, checkout: &Path, seconds: u64, _: fs::File)
-        -> Result<std::process::ExitStatus, String>
+        -> Result<aether_node::RecipeOutcome, String>
     {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(run.recipe.name, "full");
         assert_eq!(attempt, 1);
-        assert_eq!(seconds, 600);
+        assert_eq!(seconds, run.permit.limits.time_secs.min(run.recipe.limits.time_secs));
         assert!(lock_is_available(&self.state_dir));
         let state: serde_json::Value = serde_json::from_slice(
             &fs::read(checkout.parent().unwrap().join("state.json")).unwrap()).unwrap();
         assert_eq!(state["state"], "running");
-        Ok(std::process::ExitStatus::from_raw(0))
+        if self.idle_timeout.get() { return Ok(aether_node::RecipeOutcome::IdleTimedOut); }
+        Ok(aether_node::RecipeOutcome::Exited(std::process::ExitStatus::from_raw(0)))
     }
     fn cancel(&self, _unit: &str, _grace_s: u32) -> Result<(), String> {
         assert!(lock_is_available(&self.state_dir), "cancel callback must not run while the serve lock is held");
@@ -69,7 +70,7 @@ fn setup() -> (Node<FakeBackend>, PathBuf, Run) {
     let config = Config { version: 1, machine: "machine-1".into(), projects: [
         (project, policy.clone()), ("c".repeat(64), policy)].into_iter().collect() };
     let state_dir = root.join("state");
-    let node = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), environment_ready: Cell::new(true), capacity_ready: Cell::new(true), state_dir }).unwrap();
+    let node = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), environment_ready: Cell::new(true), capacity_ready: Cell::new(true), idle_timeout: Cell::new(false), state_dir }).unwrap();
     (node, root, run)
 }
 
@@ -77,6 +78,63 @@ fn start(run: &Run, approval: Approval) -> Request {
     let spec = serde_json::to_string(run).unwrap();
     Request::Start { v: 1, rid: 1, run: run.id.clone(), attempt: 1, epoch: 1,
         spec_sha: aether_run::sha256(spec.as_bytes()), spec, approval }
+}
+
+#[test]
+fn confirmed_idle_timeout_is_a_terminal_non_test_receipt_and_replays_exactly() {
+    let (node, root, mut run) = setup();
+    run.recipe.limits.idle_secs = Some(900);
+    run.permit.limits.idle_secs = Some(900);
+    run.recipe.limits.time_secs = 9_000;
+    run.permit.limits.time_secs = 9_000;
+    node.backend().idle_timeout.set(true);
+    let recipe_sha = aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap());
+    let approval = Approval::bind(serde_json::to_string(&run).unwrap().as_bytes(), ApprovalBinding {
+        project: run.project.clone(), source_sha: run.source_sha.clone(), destination: run.destination.clone(),
+        recipe_sha, limits: run.permit.limits.clone(),
+    }, u64::MAX).unwrap();
+    assert!(matches!(node.handle(start(&run, approval)), Response::Accepted { .. }));
+
+    assert_eq!(node.exec_attempt(&run.id, 1).unwrap(), 1);
+    let first = node.handle(Request::Status { v: 1, rid: 2, run: run.id.clone(), attempt: 1, epoch: 1 }).to_value();
+    let second = node.handle(Request::Status { v: 1, rid: 3, run: run.id.clone(), attempt: 1, epoch: 1 }).to_value();
+    for reply in [&first, &second] {
+        assert_eq!(reply["result"]["state"], "ended");
+        assert_eq!(reply["result"]["outcome"], "timed_out");
+        assert_eq!(reply["result"].get("exit_code"), Some(&serde_json::Value::Null));
+    }
+    let receipt: serde_json::Value = serde_json::from_slice(&fs::read(root.join("state/runs").join(&run.id).join("1/receipt.json")).unwrap()).unwrap();
+    assert_eq!(receipt["outcome"], "timed_out");
+    assert_eq!(receipt.get("exit_code"), Some(&serde_json::Value::Null));
+    let mut forged = receipt;
+    forged["exit_code"] = serde_json::json!(0);
+    fs::write(root.join("state/runs").join(&run.id).join("1/receipt.json"), forged.to_string()).unwrap();
+    assert!(matches!(node.handle(Request::Status { v: 1, rid: 4, run: run.id.clone(), attempt: 1, epoch: 1 }), Response::Conflict { .. }));
+    drop(node); let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn mismatched_idle_limits_are_refused_and_legacy_none_remains_valid() {
+    let (node, root, mut run) = setup();
+    run.recipe.limits.idle_secs = Some(900);
+    run.recipe.limits.time_secs = 9_000;
+    run.permit.limits.time_secs = 9_000;
+    let recipe_sha = aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap());
+    let approval = Approval::bind(serde_json::to_string(&run).unwrap().as_bytes(), ApprovalBinding {
+        project: run.project.clone(), source_sha: run.source_sha.clone(), destination: run.destination.clone(),
+        recipe_sha, limits: run.permit.limits.clone(),
+    }, u64::MAX).unwrap();
+    assert!(matches!(node.handle(start(&run, approval)), Response::Denied { .. }));
+    drop(node); let _ = fs::remove_dir_all(root);
+
+    let (legacy, root, run) = setup();
+    let recipe_sha = aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap());
+    let approval = Approval::bind(serde_json::to_string(&run).unwrap().as_bytes(), ApprovalBinding {
+        project: run.project.clone(), source_sha: run.source_sha.clone(), destination: run.destination.clone(),
+        recipe_sha, limits: run.permit.limits.clone(),
+    }, u64::MAX).unwrap();
+    assert!(matches!(legacy.handle(start(&run, approval)), Response::Accepted { .. }));
+    drop(legacy); let _ = fs::remove_dir_all(root);
 }
 
 #[test]

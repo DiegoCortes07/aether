@@ -13,8 +13,10 @@
 
 El nodo publica un sidecar privado con la identidad exacta de run, attempt, epoch y spec. Una lectura ausente, no regular, demasiado grande, malformada o con identidad distinta se descarta. El PC vuelve a comprobar identidad y valores permitidos antes de guardar la observación tipada.
 
-## Límites
+## Supervisión acotada de inactividad
 
-- Los detalles solo llegan durante una petición explícita de estado. No hay sondeo, temporizador, proceso auxiliar ni cancelación por inactividad.
-- El resumen local no muestra bytes de salida, rutas, mensajes de error ni contenido del proyecto.
-- Nodos anteriores y registros sin metadata conservan el estado anterior sin detalle; el silencio o un dato desconocido nunca convierten un trabajo en fallido.
+Solo una receta `full` o `release` con `idleSecs: 900` coincidente en receta y permiso habilita esta protección. El nodo cuenta todos los bytes drenados, incluso después del tope de `output.log`, y consulta `CPUAccounting`, `CPUUsageNSec` y `ActiveState` de la unidad hija exacta mediante el ejecutor de control acotado. No inspecciona procesos por PID ni interpreta silencio como falta de CPU.
+
+La unidad solo se detiene tras 900 segundos con muestras positivas consecutivas de cero bytes nuevos y cero avance de CPU. Un fallo, muestra incompleta o unidad que deja de estar activa reinicia la ventana. Antes de crear un recibo, el nodo reevalúa y exige que systemd confirme que esa unidad quedó inactiva. Solo entonces registra `timed_out` con `exit_code: null`; no lo presenta como prueba fallida ni como compilación exitosa. Una cancelación confirmada por el estado protegido gana la carrera y conserva su resultado `refused`. El límite total de 9000 segundos permanece vigente. Que `systemd-run` salga con cero tras recibir una orden de parada no equivale a superar la receta: si se desconoce el resultado de la parada, no se emite un éxito.
+
+Los detalles de progreso siguen llegando únicamente durante una consulta explícita. El resumen local no muestra bytes de salida, rutas, mensajes de error ni contenido del proyecto. Nodos legados con `idleSecs` ausente en ambos lugares conservan el comportamiento previo; límites ausentes o distintos entre receta y permiso se rechazan.
