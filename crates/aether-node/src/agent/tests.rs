@@ -217,3 +217,30 @@ fn imports_require_an_agent_project_grant_and_do_not_grant_large_agent_commands(
     assert_eq!(serve(&fixture.0, padded.as_bytes(), &mut result), 0);
     assert_eq!(serde_json::from_slice::<Value>(&result).unwrap(), failure(0, "error", "request_too_large"));
 }
+
+#[test]
+fn result_operations_are_versioned_and_never_export_a_quota_wait() {
+    let f = Fixture::new("result-denied");
+    let (digest, start) = f.prepare();
+    f.seed_wait(&start);
+    let hello = f.0.handle(Request::Hello { v: 1, rid: 4 });
+    for op in ["agent_result", "agent_recv"] {
+        assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|v| v == op));
+        let mut request = json!({"v":1,"op":op,"rid":7,"run":RUN,"attempt":1,"epoch":1,"spec_sha":digest});
+        if op == "agent_recv" {
+            request["sha256"] = json!("a".repeat(64));
+            request["offset"] = json!(0);
+        }
+        let invoke = |value: &Value| f.0.handle(serde_json::from_value(value.clone()).unwrap());
+        assert_eq!(invoke(&request), failure(7,"denied","agent_result_unavailable"));
+        request["epoch"] = json!(2);
+        assert_eq!(invoke(&request), failure(7,"denied","agent_result_unavailable"));
+        request["v"] = json!(0);
+        assert_eq!(invoke(&request), failure(7,"denied","unsupported_version"));
+        request["path"] = json!("not-a-path-API");
+        assert!(serde_json::from_value::<Request>(request).is_err());
+    }
+    let dir = f.0.run_dir(RUN, 1);
+    assert!(!dir.join("result").exists() && !dir.join("result.pending").exists());
+    assert_eq!(f.request("agent_status", &digest)["result"]["state"], "waiting");
+}

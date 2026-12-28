@@ -36,7 +36,8 @@ home. No browser login, cloud resource, or account is created by Aether.
 Each forced command accepts one bounded JSON v1 request and EOF. A probe reports role `agent`,
 allowlisted projects, `aether-node`, `codex`, and `git`, exact Codex version,
 operator session alias, explicit model/network policy, and `spending: false`.
-The agent endpoint supports `agent_start`, `agent_status`, and `agent_cancel`;
+The agent endpoint supports `agent_start`, `agent_status`, `agent_cancel`,
+`agent_result` and `agent_recv` ([sealed results](agent-result.md));
 each control request binds the same run, epoch, attempt 1, and spec digest.
 
 `agent_start` requires the matching session alias, Codex version, and model,

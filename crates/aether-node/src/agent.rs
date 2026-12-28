@@ -3,6 +3,7 @@
 //! This module has its own policy and state roots. It never imports the build
 //! policy, reads a Codex session file, or resumes an existing conversation.
 
+mod result;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -85,13 +86,19 @@ enum Request {
     Start { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval, session_alias: String, codex_version: String, model: String },
     #[serde(rename = "agent_status")]
     Status { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
+    #[serde(rename = "agent_result")]
+    ResultOffer { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
+    #[serde(rename = "agent_recv")]
+    ResultChunk { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, sha256: String, offset: u64 },
     #[serde(rename = "agent_cancel")]
     Cancel { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
 }
 
 impl Request {
-    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Put { rid, .. } | Self::Cancel { rid, .. } => *rid } }
-    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Put { v, .. } | Self::Cancel { v, .. } => *v } }
+    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Put { rid, .. } | Self::Cancel { rid, .. }
+        | Self::ResultOffer { rid, .. } | Self::ResultChunk { rid, .. } => *rid } }
+    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Put { v, .. } | Self::Cancel { v, .. }
+        | Self::ResultOffer { v, .. } | Self::ResultChunk { v, .. } => *v } }
 }
 
 struct AgentNode { policy: AgentPolicy, root: PathBuf }
@@ -129,7 +136,7 @@ impl AgentNode {
                     "min": 1,
                     "max": 1,
                     "machine": self.policy.machine,
-                    "caps": ["hello", "probe", "agent_start", "agent_status", "agent_cancel", "put"]
+                    "caps": ["hello", "probe", "agent_start", "agent_status", "agent_cancel", "agent_result", "agent_recv", "put"]
                 }
             }),
             Request::Probe { .. } => {
@@ -173,6 +180,18 @@ impl AgentNode {
             } => self.start(rid, run, attempt, epoch, spec_sha, spec, approval, session_alias, codex_version, model),
             Request::Status { run, attempt, epoch, spec_sha, .. } => {
                 self.status(rid, &run, attempt, epoch, &spec_sha)
+            }
+            Request::ResultOffer { run, attempt, epoch, spec_sha, .. } => {
+                match result::offer(self, &run, attempt, epoch, &spec_sha) {
+                    Ok(bundle) => json!({"ok":true,"rid":rid,"result":bundle}),
+                    Err(_) => failure(rid, "denied", "agent_result_unavailable"),
+                }
+            }
+            Request::ResultChunk { run, attempt, epoch, spec_sha, sha256, offset, .. } => {
+                match result::chunk(self, &run, attempt, epoch, &spec_sha, &sha256, offset) {
+                    Ok(chunk) => json!({"ok":true,"rid":rid,"result":chunk}),
+                    Err(_) => failure(rid, "denied", "agent_result_unavailable"),
+                }
             }
             Request::Cancel { run, attempt, epoch, spec_sha, .. } => {
                 self.cancel(rid, &run, attempt, epoch, &spec_sha)
