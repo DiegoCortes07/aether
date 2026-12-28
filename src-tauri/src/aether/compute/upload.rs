@@ -272,7 +272,7 @@ pub(super) fn command(
     let path = db.dir.join(format!(".upload-{}.lock",r.id()));
     let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(path).map_err(|_| "no se pudo bloquear el envío")?;
-    lock.try_lock().map_err(|_| "otra ventana está enviando este paquete")?;
+    let _lock = super::private::Lock::hold(lock).ok_or("otra ventana está enviando este paquete")?;
     if words[0]=="cancelar" {
         let _ = route(&r)?;
         let result = if r.phase==Phase::Proposed { db.request_stop(&r,now())? } else {

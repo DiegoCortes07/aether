@@ -541,14 +541,20 @@ fn the_unattached_radar_accepts_input_before_applying_a_large_periodic_snapshot(
     event.project = Some("C:/work/scene-project".into());
     let mut snapshots = [vec![], vec![event; 5000]].into_iter().enumerate();
     let draws = Cell::new(0);
-    let mut reads = 0;
+    let taken = Cell::new(0);
+    let mut reads = 1;
     let started = std::time::Instant::now();
     run_loop_chat(
         &mut terminal,
         |wait| {
+            // Periodic refresh, no terminal attached. On a loaded machine the first read can cost enough to rest before
+            // the second one: idle until the large snapshot was really taken.
+            if taken.get() < 2 && started.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(wait.min(Duration::from_millis(1)));
+                return Ok(None);
+            }
             reads += 1;
             Ok(match reads {
-                1 => None, // Periodic refresh, no terminal attached.
                 2 => {
                     assert_eq!(draws.get(), 1, "input gets a turn before the large radar update");
                     assert!(wait <= PANE_TICK, "check the prepared result before the next HUD tick");
@@ -560,8 +566,9 @@ fn the_unattached_radar_accepts_input_before_applying_a_large_periodic_snapshot(
             })
         },
         || None,
-        |_| snapshots.next().map(|(n, events)| Mirror {
-            key: [n as u64 + 1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events),
+        |_| snapshots.next().map(|(n, events)| {
+            taken.set(n + 1);
+            Mirror { key: [n as u64 + 1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events) }
         }),
         None, || {}, || draws.set(draws.get() + 1),
     ).unwrap();
