@@ -8,7 +8,7 @@
 | Probar un commit en Windows y Linux | `/compilar full <SHA> en github` | No al proponer. Confirmar usa GitHub y consume cuota |
 | Compilar en una VM Linux ya creada | `/equipos proyecto`, [preparación manual](manual-setup.md) | Registrar y preparar es local. La sonda confirmada usa SSH |
 | Comparar equipos y tiempos | [`/compilar destinos`](placement.md) y [`/compilar recursos [id]`](measurements.md) | No |
-| Encargar una tarea de Codex | [`/llevar`](continuity.md) | Solo se envía con aprobación del intento; requiere una cuenta remota propia |
+| Encargar una tarea de Codex | [`/llevar`](continuity.md) | `comprobar` consulta el nodo sin el resumen; `confirmar` envía el encargo a la cuenta elegida |
 | Revisar lo sucedido mientras no estaba | [`/ausencia informe`](briefing.md) y [`/ausencia avisos`](notices.md) | No; muestran lo último que conoce tu PC |
 | Revisar una VM o simular costes | [`/gasto`](spending.md) | No; no consulta al proveedor y **no apaga la VM** |
 
@@ -22,7 +22,7 @@ Necesitas un repositorio privado, el [flujo manual y su controlador](validation.
 2. **Decidir.** Con tu permiso, `/compilar comprobar …` consulta la cuenta de GitHub, la visibilidad, la rama y el controlador sin lanzar nada. No comprueba la facturación. Solo si coinciden, usa la línea `/compilar confirmar …` de esa tarjeta antes del vencimiento. La huella identifica la petición, **no** es el SHA de Git. La cuenta y la condición de facturación deben ser tuyas. No confirmes una segunda vez si no llegó respuesta.
 3. **Consultar.** `/compilar actualizar <id>` usa el mismo proveedor. Puedes cerrar Aether y volver con `/compilar`. Un estado incierto no indica rechazo ni finalización. Para detener, usa `/compilar cancelar <id> <huella>` y consulta hasta obtener evidencia del resultado.
 4. **Recoger.** `/compilar recoger <id> <huella> todos` recupera lo disponible, aunque alguna prueba falle. Sin selector o con `todos`, comprueba y reutiliza las copias completas. `windows` y `linux` piden una copia nueva de esa plataforma. Repite después de un corte; no repitas la ejecución. No se abren ni instalan ejecutables.
-5. **Comprobar.** `/compilar archivos <id>` vuelve a leer tamaños y SHA-256 sin red. `/compilar entrega <id>` exige [evidencia de ambas plataformas](delivery.md) para el HEAD limpio exacto. No integra, no publica y no sustituye la autorización del responsable de `develop`.
+5. **Comprobar.** `/compilar archivos <id>` vuelve a leer tamaños y SHA-256 sin red. `/compilar entrega <id>` exige [evidencia de ambas plataformas](delivery.md) para el HEAD limpio exacto. Añade `archivos` al final para exigir las diez copias locales y volver a comprobar sus huellas. No integra, no publica y no sustituye la autorización del responsable de `develop`.
 
 **Si falla algo:** una descarga íntegra no implica pruebas correctas. Consulta el [diagnóstico](diagnosis.md) y la [evidencia](artifacts.md). Un informe truncado no prueba que el fallo sea del código. Una comparación con otra base puede necesitar otra ejecución aprobada. [Avisar al autor](author.md) exige una misión local identificada y otra confirmación.
 
@@ -33,12 +33,13 @@ Necesitas un repositorio privado, el [flujo manual y su controlador](validation.
 3. El commit exacto debe estar en el nodo. Si no lo está, revisa [qué historial se transferiría](pack.md) y `/equipos enviar ayuda`. Una [instantánea](snapshot.md) incluye cambios sin confirmar **solo** después de revisarla. Crear, transferir y ejecutar son decisiones distintas.
 4. `/compilar full <SHA> en <alias>` propone pruebas Linux; `/compilar release <SHA> en <alias>` propone sus cinco binarios. **Son dos solicitudes distintas**. [Comprobar la preparación](readiness.md) consulta la máquina sin enviar el código ni aprobar el trabajo. No certifica capacidad futura.
 5. Tras confirmar, usa `actualizar` para el [progreso](progress.md). Para un `release` correcto usa `/compilar recoger <id> <huella> linux`. Si se corta, repite la misma [transferencia](transfers.md). Esta ruta no valida Windows.
+6. Tras un recibo final, consulta [qué puede quedar allí](storage.md) con `/compilar espacio <id> <huella> <usuario> equipo`. El fin de la compilación no elimina la copia de trabajo ni detiene una VM.
 
 Puedes [ensayar cuánto margen queda](google.md#ensayo-local-de-dos-cortes) con `/gasto manual margen …`. El corte declarado en Aether no sustituye al del proveedor. Comprueba en Google la VM, discos, IP y cargos pendientes, incluso si dejaste de ver el equipo en Aether. [Qué está preparado y qué no para Google](google.md).
 
 ## 3. Llevar una tarea, no una sesión
 
-En una cuenta de agente de confianza con su propio Codex ya configurado, prepara `/llevar <alias> codex <SHA> -- <resumen>`. Es un turno nuevo: no se copian credenciales ni la sesión del PC. Revisa quién recibe el resumen, el acceso del modelo al código y los límites antes de confirmar. [Tarea y cuota](continuity.md).
+En una cuenta de agente de confianza con su propio Codex ya configurado, prepara `/llevar <alias> codex <SHA> -- <resumen>`. Es un turno nuevo: no se copian credenciales ni la sesión del PC. Revisa quién recibe el resumen, el acceso del modelo al código y los límites antes de confirmar. La línea opcional `/llevar comprobar …` pide al nodo su estado de preparación sin enviar el resumen ni iniciar Codex para el encargo. [Tarea y cuota](continuity.md).
 
 - **Al regresar:** `/ausencia informe` no contacta al equipo. Usa `/llevar actualizar <id>` para el estado y `/llevar actividad <id> actualizar` para [sucesos](agent-events.md). Una desconexión no prueba que el trabajo haya terminado.
 - **Con cuota agotada:** se avisa localmente y se espera. No se cambia de cuenta ni de máquina. Solo con una suspensión confirmada puedes pedir `/llevar parcial <id>`; no equivale a terminar bien.

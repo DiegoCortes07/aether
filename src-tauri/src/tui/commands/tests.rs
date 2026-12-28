@@ -339,8 +339,12 @@ fn registry_pins_the_provider_help_names_every_engine_in_setup_order() {
 fn compute_build_search_and_recovery_are_discoverable_without_a_new_top_level_command() {
     let command = find("compilar").unwrap();
     assert!(command.takes_args);
-    for action in ["buscar", "ver", "comprobar", "confirmar", "actualizar", "recoger", "archivos", "entrega"] {
+    for action in ["buscar", "ver", "comprobar", "confirmar", "actualizar", "recoger", "archivos", "entrega", "espacio"] {
         assert!(command.usage.contains(action), "{}: {action}", command.usage);
     }
     assert!(command.about.contains("fuera del PC") && command.about.contains("confirmación"));
+    let agent = find("llevar").unwrap();
+    for action in ["ver", "comprobar", "confirmar", "recoger", "parche"] {
+        assert!(agent.usage.contains(action), "{}: {action}", agent.usage);
+    }
 }

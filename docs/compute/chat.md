@@ -45,13 +45,15 @@ Selecciona el mismo proyecto que al [autorizar el equipo](equipos.md). No hace f
 
 Al terminar `release` con éxito, usa `/compilar recoger <id> <huella> linux` para [recibir las cinco copias](transfers.md). Repite la misma orden tras un corte. No vuelve a compilar.
 
-Con ambos resultados de GitHub completos, `/compilar entrega <id>` muestra un [resumen para validación externa](delivery.md) del HEAD limpio actual. No consulta al proveedor, no integra el código y no sustituye la decisión del operador.
+Si el equipo ya emitió un recibo final, `/compilar espacio <id> <huella> <usuario> equipo` autoriza una [consulta del almacenamiento de ese intento](storage.md) por SSH. No se borran datos. No deduzcas que el espacio se libera al cerrar el trabajo.
+
+Con ambos resultados de GitHub completos, `/compilar entrega <id>` muestra un [resumen para validación externa](delivery.md) del HEAD limpio actual. Para entregar también los binarios, usa `/compilar entrega <id> archivos`: exige que las cinco copias de cada plataforma sigan intactas en este PC. Ninguna de las dos órdenes consulta al proveedor, integra código o sustituye la decisión del operador.
 
 ## Otras órdenes
 
 - `/equipos`: equipos, identidad SSH y permisos. `/equipos enviar ayuda`: envío independiente de un commit a un equipo autorizado. No pegues claves privadas en el chat.
 - `/gasto`: límites de máquinas. Se distingue de `/cost` (modelos) y `/budget` (sus topes).
-- [`/llevar` y `/ausencia`](continuity.md): encargo nuevo de Codex y último estado conocido. No alquilan equipos ni migran una sesión.
+- [`/llevar` y `/ausencia`](continuity.md): encargo nuevo de Codex y último estado conocido. La orden opcional `/llevar comprobar …` consulta el equipo antes de enviar el resumen. No alquila equipos, no migra una sesión ni sustituye a `/llevar confirmar …`.
 
 `/comp` sigue completando `/compact` y `/computer` conserva su función.
 

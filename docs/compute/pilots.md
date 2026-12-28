@@ -45,10 +45,14 @@ Usa material desechable en el entorno autorizado. No provoques pérdidas de dato
 | Corte o cambio | Comportamiento que hay que demostrar |
 |---|---|
 | Se pierde la respuesta de Actions o de `start` | Una única intención, sin reenvío automático. Consultar solo la identidad original. Un resultado ambiguo sigue incierto. Para el piloto SSH completo, repetir la matriz de `start` 100 veces. |
+| Dos ventanas recogen, actualizan o intentan cerrar el mismo trabajo de Actions | Solo una cambia el intento a la vez; una cancelación no espera una descarga larga. Tras un corte se puede consultar de nuevo sin reenviar el trabajo. |
+| Falta una de las diez copias o cambia un byte después del cierre | La [entrega con archivos](delivery.md) se detiene. El resumen histórico no se reescribe. Comprueba también una recogida posterior al cierre. |
+| Falta espacio en el nodo, o se conserva una salida demasiado grande | [Consultar el intento terminado](storage.md) no recorre el proyecto ni borra salidas. Distinguir disco desconocido, conservación de la copia de trabajo y validez de un archivo recuperado. |
 | Se interrumpe un paquete Git o una descarga | Bloques y ficheros completos se vuelven a comprobar. Un byte distinto, una ruta reservada en Windows o un enlace no deben llegar al proyecto. [Entrada](incoming.md) · [Cuarentena](quarantine.md) · [Archivos](local-files.md). |
 | Se apaga el PC o se suspende la VM | El límite sigue contando en el supervisor. Matarlo no debe dejar procesos de trabajo. Sin el recibo y las comprobaciones de unidad no se anuncia éxito. [Control](control.md) · [Nodo](node.md). |
 | Se cancela durante la admisión o desde otra ventana | La intención de parada prevalece. Una respuesta perdida no libera la plaza por sí sola. Revisar también [misiones](missions.md) y [propiedad](ownership.md). |
 | Cambia la clave SSH, el registro, el estado persistente o el reloj | El cliente no adopta silenciosamente otra identidad ni renueva el permiso anterior. Distinguir reinicio y cambio del disco de estado. [Canal](ssh.md) · [Puerta de entrada](gate.md). |
+| Se pide `/llevar comprobar` sin confirmar el encargo | El mensaje enviado al nodo no lleva el resumen, el historial ni una aprobación. No se crea un turno. Cambiar el perfil o el permiso obliga a revisar la propuesta. |
 | Codex comunica cuota agotada | No continuar ni cambiar de cuenta. Un aviso no es un recibo. Para rescatar un parcial se necesita [suspensión confirmada](continuity.md#si-se-agota-la-cuota), una oferta distinta y otra autorización. |
 | Falla o se duplica una simulación | La reserva no se duplica; no se cuenta crédito pendiente. `/gasto recovery` no toca recursos reales. [Gasto](spending.md). |
 
