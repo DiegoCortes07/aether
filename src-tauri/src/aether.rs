@@ -5369,6 +5369,7 @@ impl Aether {
             "workbench_resume" => self.workbench_resume_tool(call),
             "workbench_pause" => self.workbench_pause_tool(call),
             "workbench_cancel" => self.workbench_cancel_tool(call),
+            "workbench_return" => self.workbench_return_tool(call),
             "workbench_status" => self.workbench_status_tool(call, budget),
             "workbench_report" => self.workbench_report_tool(call, budget),
             github_ci::PR_TOOL => self.pr_status_tool(call, budget),

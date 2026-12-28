@@ -50,19 +50,20 @@ La [búsqueda web pública](aether-web-research.md) la hace el modelo selecciona
 
 ## Encargos (mesa de trabajo autónoma)
 
-Siete herramientas condicionales gobiernan los [encargos](aether-workbench.md): trabajo que AETHER sigue lanzando solo, una misión tras otra, hasta cumplirlo o llegar a los límites que elegiste. Su guía solo llega al turno cuando hablas de dejar agentes trabajando (por ejemplo «deja agentes toda la noche», «encargo», «modo YOLO», «no gastes el 20% de las cuotas») o cuando ya hay un encargo abierto; en otro turno no cuestan ni un byte de `RULES`.
+Ocho herramientas condicionales gobiernan los [encargos](aether-workbench.md): trabajo que AETHER sigue lanzando solo, una ronda o misión tras otra, hasta cumplirlo, hasta que vuelvas o hasta llegar a los límites que elegiste. Su guía solo llega al turno cuando hablas de dejar agentes trabajando o ausentarte (por ejemplo «deja agentes toda la noche», «hasta que yo vuelva», «modo independiente», «encargo», «modo YOLO», «ya volví») o cuando ya hay un encargo abierto; en otro turno no cuestan ni un byte de `RULES`.
 
 | Herramienta | Qué hace | Pregunta |
 |---|---|---|
-| `workbench_start` | Valida el repositorio (dentro de tus raíces, rama base local), guarda el encargo como `pending_approval` y muestra **una** tarjeta con la independencia que recibe AETHER (los límites) y cómo cambiarla. | Siempre, una vez; tras tu «sí» no vuelve a preguntar. |
-| `workbench_limits` | Cambia los límites con tus palabras. En un encargo que aún espera confirmación, vuelve a mostrar su tarjeta con los límites nuevos. | Sí en uno en marcha o en pausa (tarjeta «Antes/Después»). |
-| `workbench_resume` | Reanuda un encargo en pausa. | Sí. |
-| `workbench_pause` | Pausa al instante; una misión en curso sigue. | No. |
-| `workbench_cancel` | Termina el encargo al instante; una misión en curso sigue (`stop_agent` la detiene). | No. |
-| `workbench_status` | Solo lectura: los encargos recientes, sus límites, su estado y las últimas entradas del registro. | No. |
-| `workbench_report` | Solo lectura: el informe (trabajo hecho y propuestas) y la ruta del archivo. | No. |
+| `workbench_start` | Valida el repositorio (dentro de tus raíces, rama base local), guarda el encargo como `pending_approval` y muestra **una** tarjeta con la independencia que recibe AETHER (límites, horizonte, tabla de reparto por agente y huella `approval_sha`). | Siempre, una vez; tras tu «sí» no vuelve a preguntar. |
+| `workbench_limits` | Cambia los límites con tus palabras en encargos interactivos. En uno que aún espera confirmación, vuelve a mostrar su tarjeta con los límites nuevos. | Sí en uno en marcha o en pausa (tarjeta «Antes/Después»). |
+| `workbench_resume` | Reanuda un encargo en pausa (bloqueado si ya hay pistas aceptadas o integración registrada). | Sí. |
+| `workbench_pause` | Pausa al instante; interrumpe el intento estructurado (una misión interactiva en curso sigue). | No. |
+| `workbench_cancel` | Termina el encargo al instante; detiene el intento estructurado (una misión interactiva en curso sigue y `stop_agent` la detiene). | No. |
+| `workbench_return` | Señala tu regreso de un encargo estructurado por ausencia (`until_return` o plazo fijo): deja de programar nuevas iteraciones, cierra limpiamente al quedar sin intentos activos y devuelve el resumen por propuesta sin integrar nada. | No. |
+| `workbench_status` | Solo lectura: los encargos recientes, sus límites, horizonte, ronda, destino, reparto, estado ortogonal por pista y últimas entradas del registro. | No. |
+| `workbench_report` | Solo lectura: el informe de revisión por propuesta (trabajo hecho, estado de turno/objetivo/verificación, verificaciones pendientes, pendientes y mejoras de diseño) y la ruta del archivo. | No. |
 
-`workbench_status` y `workbench_report` están en la lista de solo lectura del modo plan; las demás se retiran en modo plan. Iniciar, reanudar y cambiar los límites solo se autorizan con el teclado (por voz solo puedes decir «no»). Un encargo no integra cambios automáticamente. El [contrato nocturno](aether-workbench.md#qué-estás-autorizando) de `workbench_start` exige ejecutores y recetas explícitos; admite `objetivo`, `mejora`, `pistas` y `descubrimiento`. No acepta `workbench_limits` una vez creado. Pausa y cancelación interrumpen el intento estructurado; las misiones interactivas de la tabla siguen en curso. Solo `cloud: true` con concesión validada permite publicar ramas temporales. `/diff`, `/merge` y `/discard` aceptan `encargo:pista` y las decisiones finales son del usuario.
+`workbench_status` y `workbench_report` siguen siendo las únicas dos herramientas de encargos en la lista de solo lectura del modo plan; las otras seis (incluida `workbench_return`) se retiran en modo plan. Iniciar, reanudar y cambiar los límites solo se autorizan con el teclado (por voz solo puedes decir «no»). Un encargo nunca fusiona ni hace push automáticamente. El [contrato nocturno](aether-workbench.md#qué-estás-autorizando) de `workbench_start` acuerda antes horizonte (`fixed` o `until_return`), agentes (`executors`), cantidad de ideas (`idea_count`/`max_ideas`), iteraciones y checks explícitos; admite `objetivo`, `mejora`, `pistas` y `descubrimiento`, muestra el reparto `allocation` con `approval_sha` y mantiene `execution_target: "local"` en *fail-closed* frente a nodos remotos de Compute 3.1. No acepta `workbench_limits` una vez creado. Solo `cloud: true` con concesión validada permite publicar ramas temporales. `/diff`, `/merge` y `/discard` aceptan `encargo:pista` (con `/discard id:F1,F2`, `/diff` ampliado a etapas no revisadas y `/merge`/`/discard` disponibles también en encargos pausados sin intentos activos); las decisiones finales quedan siempre en manos del usuario.
 
 ## Transporte y aprobación
 

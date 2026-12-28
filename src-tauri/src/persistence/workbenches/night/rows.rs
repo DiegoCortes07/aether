@@ -19,7 +19,7 @@ pub(super) fn sync(tx: &Transaction, w: &Workbench, n: &Night) -> Result<(), Str
     unique(n.candidates.iter().map(|c| c.id.as_str()))?;
     unique(n.findings.iter().map(|f| f.id.as_str()))?;
     let g = &n.grant;
-    let origin = if g.kind == "descubrimiento" {
+    let default_origin = if g.kind == "descubrimiento" {
         "discovered"
     } else {
         "user"
@@ -30,10 +30,16 @@ pub(super) fn sync(tx: &Transaction, w: &Workbench, n: &Night) -> Result<(), Str
         "independent"
     };
     for t in &n.tracks {
+        let origin = if t.origin.is_empty() {
+            default_origin
+        } else {
+            t.origin.as_str()
+        };
         tx.execute(
             "INSERT INTO workbench_tracks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(workbench_id,track_id) DO UPDATE SET mini_spec_ref=excluded.mini_spec_ref,
-            last_valid_candidate_id=excluded.last_valid_candidate_id, status=excluded.status",
+            last_valid_candidate_id=excluded.last_valid_candidate_id,
+            budget_iterations=excluded.budget_iterations, status=excluded.status",
             params![
                 w.id,
                 t.id,

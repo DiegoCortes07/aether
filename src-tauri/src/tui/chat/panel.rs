@@ -933,6 +933,76 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let engine = self.engine.as_ref();
         let conversations = engine.filter(|_| of(&["resume", "tree"]) && !self.busy()).and_then(|e| e.conversations().ok()).unwrap_or_default();
         let messages = engine.filter(|_| of(&["fork"]) && !self.busy()).and_then(|e| e.fork_messages().ok()).unwrap_or_default();
+        let night_tracks = if of(&["diff", "merge", "discard"]) && !self.busy() {
+            let recent = engine
+                .and_then(|e| e.live_memory())
+                .and_then(|m| m.workbenches_recent(8).ok())
+                .unwrap_or_default();
+            let mut tracks = Vec::new();
+            for w in recent {
+                let Some(n) = &w.night else { continue };
+                if n.attempts.iter().any(|a| matches!(a.state.as_str(), "launching" | "running")) {
+                    continue;
+                }
+                let decidable = w.status.is_final()
+                    || (!n.grant.cloud && w.status == aether::workbench::Status::Paused);
+                fn is_valid_sha(sha: &str) -> bool {
+                    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                }
+                for t in &n.tracks {
+                    let include = match command {
+                        "diff" => {
+                            n.candidates.iter().any(|c| {
+                                c.track == t.id
+                                    && matches!(
+                                        c.stage.as_str(),
+                                        "delivered"
+                                            | "implemented_pending_verification"
+                                            | "verified"
+                                            | "partial"
+                                            | "reviewed"
+                                            | "accepted"
+                                            | "rejected"
+                                            | "no_gain"
+                                    )
+                            }) || n.attempts.iter().any(|a| {
+                                a.track == t.id
+                                    && a.state == "uncertain"
+                                    && a.head.as_deref().is_some_and(is_valid_sha)
+                            })
+                        }
+                        "merge" => {
+                            decidable
+                                && !n.base_moved
+                                && !matches!(t.status.as_str(), "accepted" | "rejected")
+                                && n.candidates.iter().any(|c| {
+                                    c.track == t.id
+                                        && c.stage == "reviewed"
+                                        && t.last.as_deref() == Some(c.id.as_str())
+                                })
+                        }
+                        "discard" => {
+                            decidable && !matches!(t.status.as_str(), "accepted" | "rejected")
+                        }
+                        _ => false,
+                    };
+                    if include {
+                        tracks.push((
+                            format!("{}:{}", w.id, t.id),
+                            format!(
+                                "{} · {} · {}",
+                                t.goal_state.label(),
+                                t.verification_state.label(),
+                                crate::tui::radar::clean(&t.title, 60)
+                            ),
+                        ));
+                    }
+                }
+            }
+            tracks
+        } else {
+            Vec::new()
+        };
         let now = crate::collector::now_ms();
         commands::choices::Data {
             key_states,
@@ -951,6 +1021,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             conversations: conversations.into_iter().map(|c| commands::choices::Conversation {
                 idle_ms: now.saturating_sub(c.updated_at), id: c.id, title: c.title, turns: c.turns, current: c.current,
             }).collect(),
+            night_tracks,
             ..Default::default()
         }
     }

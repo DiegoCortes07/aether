@@ -1,6 +1,6 @@
 //! Explicit terminal-only final decisions. Never registered as model tools.
 use super::{
-    super::{Workbench, WorkbenchOp},
+    super::{Status, Workbench, WorkbenchOp},
     *,
 };
 use crate::{
@@ -59,6 +59,158 @@ fn unpublished_drift(w: &Workbench, n: &Night) -> Result<String, String> {
     Ok(tip)
 }
 
+fn is_valid_sha(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_inspectable_stage(stage: &str) -> bool {
+    matches!(
+        stage,
+        "delivered"
+            | "implemented_pending_verification"
+            | "verified"
+            | "partial"
+            | "reviewed"
+            | "accepted"
+            | "rejected"
+            | "no_gain"
+    )
+}
+
+fn collect_unique(primary: &[String], secondary: &[String]) -> Vec<String> {
+    let mut out = primary.to_vec();
+    for item in secondary {
+        if !out.contains(item) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+fn night_diff_row(
+    raw: &str,
+    w: &Workbench,
+    n: &Night,
+    a: &Attempt,
+    diff: &str,
+    candidate: Option<&Candidate>,
+    merged: Option<&str>,
+) -> serde_json::Value {
+    let track = n.tracks.iter().find(|t| t.id == a.track);
+    let state = candidate
+        .map(|c| c.stage.as_str())
+        .unwrap_or(a.state.as_str());
+    let turn_state = candidate
+        .and_then(|c| c.turn_state)
+        .or(a.turn_state)
+        .or_else(|| match a.state.as_str() {
+            "ok" => Some(TurnState::Finished),
+            "timed_out" => Some(TurnState::TimedOut),
+            "blocked" => Some(TurnState::Blocked),
+            "uncertain" => Some(TurnState::Uncertain),
+            "interrupted_clean" => Some(TurnState::Interrupted),
+            _ => None,
+        });
+    let goal_state = candidate
+        .map(|c| c.goal_state)
+        .filter(|g| *g != GoalState::Pending)
+        .or_else(|| a.goal_state.filter(|g| *g != GoalState::Pending))
+        .or_else(|| track.map(|t| t.goal_state))
+        .unwrap_or_default();
+    let verification_state = candidate
+        .map(|c| c.verification_state)
+        .filter(|v| *v != VerificationState::Unverified)
+        .or_else(|| {
+            a.verification_state
+                .filter(|v| *v != VerificationState::Unverified)
+        })
+        .or_else(|| track.map(|t| t.verification_state))
+        .unwrap_or_default();
+    let is_current_candidate = candidate.is_some_and(|c| {
+        track.is_some_and(|t| {
+            t.last.as_deref() == Some(c.id.as_str())
+                || t.latest_candidate.as_deref() == Some(c.id.as_str())
+        })
+    });
+    let track_verified = track.map(|t| t.verified_items.as_slice()).unwrap_or(&[]);
+    let track_pending_v = track
+        .map(|t| t.pending_verifications.as_slice())
+        .unwrap_or(&[]);
+    let redact_list = |items: Vec<String>| -> Vec<String> {
+        items
+            .into_iter()
+            .map(|item| n.redact_evidence(&item))
+            .collect()
+    };
+    let verified_items = redact_list(if let Some(c) = candidate {
+        let base = if !c.verified_items.is_empty() {
+            c.verified_items.as_slice()
+        } else {
+            a.verified_items.as_slice()
+        };
+        if is_current_candidate || base.is_empty() {
+            collect_unique(base, track_verified)
+        } else {
+            base.to_vec()
+        }
+    } else if !a.verified_items.is_empty() {
+        collect_unique(&a.verified_items, track_verified)
+    } else {
+        track_verified.to_vec()
+    });
+    let pending_verifications = redact_list(if let Some(c) = candidate {
+        let base = if !c.pending_verifications.is_empty() {
+            c.pending_verifications.as_slice()
+        } else {
+            a.pending_verifications.as_slice()
+        };
+        if is_current_candidate || base.is_empty() {
+            collect_unique(base, track_pending_v)
+        } else {
+            base.to_vec()
+        }
+    } else if !a.pending_verifications.is_empty() {
+        collect_unique(&a.pending_verifications, track_pending_v)
+    } else {
+        track_pending_v.to_vec()
+    });
+    let pending_items = redact_list(
+        track
+            .map(|t| t.pending_items.clone())
+            .unwrap_or_default(),
+    );
+    let design_improvements = redact_list(
+        track
+            .map(|t| t.design_improvements.clone())
+            .unwrap_or_default(),
+    );
+    let round = if a.round > 0 { a.round } else { n.round };
+    let origin = track
+        .map(|t| t.origin.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("user");
+    json!({
+        "mission": raw,
+        "slug": raw,
+        "branch": a.branch,
+        "worktree": a.path,
+        "base": w.base_branch,
+        "diff": crate::assistant::redact(diff),
+        "state": state,
+        "merged": merged,
+        "into": w.base_branch,
+        "turnState": turn_state,
+        "goalState": goal_state,
+        "verificationState": verification_state,
+        "verifiedItems": verified_items,
+        "pendingVerifications": pending_verifications,
+        "pendingItems": pending_items,
+        "designImprovements": design_improvements,
+        "round": round,
+        "origin": origin,
+    })
+}
+
 #[derive(Clone)]
 pub(in crate::aether) struct Selection {
     pub id: String,
@@ -66,17 +218,22 @@ pub(in crate::aether) struct Selection {
     pub merge: bool,
     pub cloud: bool,
     drift: Option<String>,
+    inspect_candidate: Option<String>,
     pub tracks: Vec<String>,
     pub attempts: Vec<Attempt>,
     pub card: String,
 }
 
 fn selection(w: &Workbench, items: &str, merge: bool, inspect: bool) -> Result<Selection, String> {
+    if items.split(',').any(|item| item.contains(':')) {
+        return Err("resuelve cada encargo nocturno por separado".into());
+    }
     if inspect {
         diff_choice(items)?;
     }
     let n = w.night.as_ref().ok_or("no es un encargo de pistas")?;
-    if (!inspect && !w.status.is_final())
+    let decidable = w.status.is_final() || (!n.grant.cloud && w.status == Status::Paused);
+    if (!inspect && !decidable)
         || n.attempts
             .iter()
             .any(|a| matches!(a.state.as_str(), "running" | "launching"))
@@ -92,6 +249,7 @@ fn selection(w: &Workbench, items: &str, merge: bool, inspect: bool) -> Result<S
         merge,
         cloud: n.grant.cloud,
         drift: None,
+        inspect_candidate: None,
         tracks: vec![],
         attempts: vec![],
         card: format!(
@@ -114,13 +272,75 @@ fn selection(w: &Workbench, items: &str, merge: bool, inspect: bool) -> Result<S
             return Err("pista repetida o ya decidida".into());
         }
         out.tracks.push(t.id.clone());
-        if merge {
+        if inspect {
+            let find_candidate = |cid: &str| {
+                n.candidates
+                    .iter()
+                    .find(|c| c.id == cid && c.track == id && is_inspectable_stage(&c.stage))
+            };
+            let picked_candidate = match sha {
+                Some(s) => n
+                    .candidates
+                    .iter()
+                    .rev()
+                    .find(|c| c.track == id && is_inspectable_stage(&c.stage) && c.sha == s),
+                None => t
+                    .last
+                    .as_deref()
+                    .and_then(find_candidate)
+                    .or_else(|| t.latest_candidate.as_deref().and_then(find_candidate))
+                    .or_else(|| {
+                        n.candidates
+                            .iter()
+                            .rev()
+                            .find(|c| c.track == id && is_inspectable_stage(&c.stage))
+                    }),
+            };
+            if let Some(c) = picked_candidate {
+                let a = n
+                    .attempts
+                    .iter()
+                    .find(|a| a.id == c.attempt)
+                    .ok_or("sin entrega registrada")?;
+                let commit_sha = if is_valid_sha(&c.sha) {
+                    Some(c.sha.as_str())
+                } else {
+                    a.head.as_deref().filter(|h| is_valid_sha(h))
+                }
+                .ok_or("sin entrega registrada")?;
+                let mut att = a.clone();
+                att.head = Some(commit_sha.to_owned());
+                out.inspect_candidate = Some(c.id.clone());
+                out.card.push_str(&format!(
+                    "\n{} · {} · {}\n{}",
+                    t.id, att.branch, commit_sha, c.diff_stat
+                ));
+                out.attempts.push(att);
+            } else {
+                let uncertain = n.attempts.iter().rev().find(|a| {
+                    a.track == id
+                        && a.state == "uncertain"
+                        && sha.map_or_else(
+                            || a.head.as_deref().is_some_and(is_valid_sha),
+                            |s| is_valid_sha(s) && a.head.as_deref() == Some(s),
+                        )
+                });
+                let a = uncertain.ok_or("no hay un candidato revisado con ese SHA")?;
+                out.card.push_str(&format!(
+                    "\n{} · {} · {} (uncertain)",
+                    t.id,
+                    a.branch,
+                    a.head.as_deref().unwrap()
+                ));
+                out.attempts.push(a.clone());
+            }
+        } else if merge {
             let c = n
                 .candidates
                 .iter()
                 .find(|c| {
                     c.track == id
-                        && (c.stage == "reviewed" || (inspect && c.stage == "accepted"))
+                        && c.stage == "reviewed"
                         && sha.map_or(t.last.as_ref() == Some(&c.id), |s| s == c.sha)
                 })
                 .ok_or("no hay un candidato revisado con ese SHA")?;
@@ -133,17 +353,30 @@ fn selection(w: &Workbench, items: &str, merge: bool, inspect: bool) -> Result<S
                 "\n{} · {} · {}\n{}",
                 t.id, a.branch, c.sha, c.diff_stat
             ));
+            let pending_checks = collect_unique(&c.pending_verifications, &t.pending_verifications);
+            if !pending_checks.is_empty() {
+                out.card.push_str(&format!(
+                    "\nAviso ({}): quedan verificaciones finales pendientes declaradas: {}",
+                    t.id,
+                    pending_checks.join("; ")
+                ));
+            }
             out.attempts.push(a.clone());
         } else {
             if sha.is_some() {
                 return Err("descarta la pista completa, sin @SHA".into());
             }
-            for a in n
-                .attempts
-                .iter()
-                .filter(|a| a.track == id && a.path.exists())
-            {
-                if a.state == "uncertain" || a.head.is_none() {
+            for a in n.attempts.iter().filter(|a| a.track == id) {
+                if !a.path.exists() {
+                    continue;
+                }
+                let clean_interrupted = a.state == "interrupted_clean"
+                    && a.head.as_deref() == Some(a.base.as_str());
+                if !clean_interrupted
+                    && (a.state == "uncertain"
+                        || a.state == "interrupted_clean"
+                        || a.head.is_none())
+                {
                     return Err(format!(
                         "revisa manualmente el intento sin reconciliar {}",
                         a.id
@@ -193,7 +426,7 @@ fn selection(w: &Workbench, items: &str, merge: bool, inspect: bool) -> Result<S
                 ));
             }
         }
-    } else if merge {
+    } else if merge && !inspect {
         out.card.push_str(&format!(
             "\nSe verificará el conjunto con {:?} antes de avanzar la base. Se limpiarán los worktrees integrados sin cambios locales. Sin push.",
             n.grant.checks
@@ -206,6 +439,9 @@ impl Aether {
     pub(in crate::aether) fn night_decision(&self, raw: &str, action: &str) -> ToolOutcome {
         let prepare = || -> Result<ToolOutcome, String> {
             let (id, items) = raw.split_once(':').ok_or("usa encargo:pista")?;
+            if id.contains(',') || items.contains(':') {
+                return Err("resuelve cada encargo nocturno por separado".into());
+            }
             let m = self.assistant.memory().ok_or("sin almacenamiento")?;
             let w = m.workbench_load(id)?.ok_or("encargo desconocido")?;
             self.mission_repo_allowed(Path::new(&w.repo))?;
@@ -224,13 +460,16 @@ impl Aether {
                     a.head.as_deref().unwrap(),
                     false,
                 )?;
-                let candidate = n
-                    .candidates
-                    .iter()
-                    .find(|c| c.attempt == a.id)
-                    .ok_or("sin candidato")?;
+                let candidate = choice
+                    .inspect_candidate
+                    .as_deref()
+                    .and_then(|cid| n.candidates.iter().find(|c| c.id == cid))
+                    .or_else(|| n.candidates.iter().rev().find(|c| c.attempt == a.id));
+                if candidate.is_none() && a.state != "uncertain" {
+                    return Err("sin candidato".into());
+                }
                 let mut merged = None;
-                if candidate.stage == "accepted" {
+                if candidate.is_some_and(|c| c.stage == "accepted") {
                     merged = n
                         .integration
                         .as_ref()
@@ -257,9 +496,7 @@ impl Aether {
                         }
                     }
                 }
-                let row = json!({"mission":raw,"slug":raw,"branch":a.branch,"worktree":a.path,
-                    "base":w.base_branch,"diff":crate::assistant::redact(&diff),"state":candidate.stage,
-                    "merged":merged,"into":w.base_branch});
+                let row = night_diff_row(raw, &w, n, a, &diff, candidate, merged);
                 return Ok(ToolOutcome::Result(json!({"rows":[row]}).to_string()));
             }
             if choice.merge && !choice.cloud && cloud_policy::git_only(Some(&m), Path::new(&w.repo))
@@ -302,7 +539,15 @@ impl Aether {
         // The first CAS advances exactly one revision without changing candidates.
         // A repeated confirmation must still match the complete durable receipt below.
         let retry = pending(n) && s.merge && s.revision.checked_add(1) == Some(n.revision);
-        if !w.status.is_final() || (n.revision != s.revision && !retry) {
+        if !(w.status.is_final()
+            || (!n.grant.cloud
+                && w.status == Status::Paused
+                && !n
+                    .attempts
+                    .iter()
+                    .any(|a| matches!(a.state.as_str(), "running" | "launching"))))
+            || (n.revision != s.revision && !retry)
+        {
             return Err("la selección ha caducado".into());
         }
         if pending(n) && !s.merge {
@@ -392,6 +637,9 @@ impl Aether {
             result.push_str(&format!("Integración verificada en {commit}. Sin push."));
         } else {
             for a in &s.attempts {
+                if !a.path.exists() {
+                    continue;
+                }
                 trees::inspect(
                     repo,
                     a,
@@ -404,6 +652,9 @@ impl Aether {
                 result.push(' ');
             }
             for a in &s.attempts {
+                if !a.path.exists() {
+                    continue;
+                }
                 trees::discard(repo, a)?;
             }
             result.push_str("Pistas descartadas; se conservan el informe y la auditoría.");

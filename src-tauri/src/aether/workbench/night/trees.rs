@@ -75,6 +75,35 @@ pub(crate) fn tip(repo: &Path, branch: &str) -> Result<String, String> {
     Ok(sha)
 }
 
+pub(crate) fn tip_optional(repo: &Path, branch: &str) -> Result<Option<String>, String> {
+    let reference = format!("refs/heads/{branch}");
+    git(repo, &["check-ref-format", &reference])?;
+    let out = git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            &reference,
+        ],
+    )?;
+    if out.is_empty() {
+        return Ok(None);
+    }
+    let mut matched = None;
+    for line in out.lines() {
+        let (name, sha) = line
+            .split_once(' ')
+            .ok_or_else(|| "salida inesperada de Git (for-each-ref)".to_owned())?;
+        if name == reference {
+            oid(sha)?;
+            if matched.replace(sha.to_owned()).is_some() {
+                return Err("referencia duplicada en Git".into());
+            }
+        }
+    }
+    Ok(matched)
+}
+
 fn slug(key: &str) -> Result<String, String> {
     if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("clave de intento no válida".into());

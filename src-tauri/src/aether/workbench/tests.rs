@@ -259,3 +259,48 @@ fn a_ceiling_the_user_did_not_write_is_described_as_the_default_for_the_readings
     let written = describe(&parse("sin pasarte del 70% de uso"));
     assert!(written.contains("no pasar del 70 % de uso en ninguna suscripción") && !written.contains("por defecto"), "{written}");
 }
+
+#[test]
+fn until_return_parses_describes_overrides_fixed_hours_and_roundtrips() {
+    assert!(HOW_TO_CHOOSE.starts_with("puedes elegir"));
+    assert!(HOW_TO_CHOOSE.contains("«hasta que yo vuelva»"));
+
+    for phrase in [
+        "hasta que yo vuelva",
+        "hasta que vuelva",
+        "hasta volver",
+        "until i return",
+        "until return",
+    ] {
+        let l = parse(phrase);
+        assert!(l.until_return, "{phrase}");
+        assert_eq!(l.max_hours, None, "{phrase}");
+        let desc = describe(&l);
+        assert!(desc.ends_with("hasta que vuelvas (sin tope de horas)"), "{desc}");
+    }
+
+    let combined = parse("hasta que yo vuelva, 4 iteraciones, solo seguridad");
+    assert_eq!(
+        (combined.until_return, combined.max_hours, combined.max_iterations),
+        (true, None, Some(4))
+    );
+    assert_eq!(combined.areas, areas(&[Area::Seguridad]));
+
+    // Switching from fixed hours to until_return clears max_hours.
+    let from_fixed = parse_limits("hasta que yo vuelva", &parse("durante 6 horas")).unwrap();
+    assert_eq!((from_fixed.until_return, from_fixed.max_hours), (true, None));
+
+    // Switching from until_return to fixed hours or no-hour-limit clears until_return.
+    let to_hours = parse_limits("durante 5 h", &combined).unwrap();
+    assert_eq!((to_hours.until_return, to_hours.max_hours), (false, Some(5)));
+    let to_night = parse_limits("toda la noche", &combined).unwrap();
+    assert_eq!((to_night.until_return, to_night.max_hours), (false, Some(NIGHT_HOURS)));
+    let to_unlimited = parse_limits("sin límite de horas", &combined).unwrap();
+    assert_eq!((to_unlimited.until_return, to_unlimited.max_hours), (false, None));
+    assert!(describe(&to_unlimited).ends_with("sin tope de horas"));
+
+    // Serde roundtrip and backward compatibility when `untilReturn` is omitted.
+    let json = serde_json::to_value(&combined).unwrap();
+    assert_eq!(json["untilReturn"], serde_json::json!(true));
+    assert_eq!(serde_json::from_value::<Limits>(json).unwrap(), combined);
+}
