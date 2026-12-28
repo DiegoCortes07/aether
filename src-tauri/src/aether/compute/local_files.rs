@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use super::{
@@ -48,15 +48,24 @@ pub(super) fn summary(db: &Store, project: &str, id: &str) -> Result<String, Str
             lines.push(format!("{}: sin recibo local; no hay archivos que comprobar.", platform.id()));
             continue;
         };
-        let Some(evidence) = part.evidence.as_ref() else {
+        let late = github::copies::latest(db, &record, part)?;
+        if late.is_some() {
+            lines.push(format!("{} · última copia posterior al cierre; no cambia el veredicto.", platform.id()));
+        }
+        let Some(evidence) = late.as_ref().or(part.evidence.as_ref()) else {
             lines.push(format!("{}: sin evidencia retenida.", platform.id()));
             continue;
         };
-        let folder = retained_dir(db, &record, platform, evidence.destination.as_deref())?;
-        let Some(folder) = folder else {
-            lines.push(format!("{}: faltan las copias retenidas.", platform.id()));
+        let Some(binding) = evidence.destination.as_deref() else {
+            lines.push(format!("{}: sin copia local.",platform.id()));
             continue;
         };
+        let folder = github::copies::folder(db,&record,platform,binding)?;
+        if !private::safe_dir(&db.dir) { return Err(INVALID.into()); }
+        if fs::symlink_metadata(&folder).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            lines.push(format!("{}: faltan las copias retenidas.", platform.id()));
+            continue;
+        }
         if !private::safe_dir(&folder) {
             lines.push(format!("{}: carpeta insegura; no se abrió ningún archivo.", platform.id()));
             continue;
@@ -88,25 +97,6 @@ pub(super) fn summary(db: &Store, project: &str, id: &str) -> Result<String, Str
         }
     }
     Ok(lines.join("\n"))
-}
-
-fn retained_dir(db: &Store, record: &Record, platform: Platform, binding: Option<&str>) -> Result<Option<PathBuf>, String> {
-    let Some(binding) = binding else { return Ok(None) };
-    if !private::safe_dir(&db.dir) { return Err(INVALID.into()); }
-    let prefix = format!("{}-{}-", record.id().get(..12).ok_or(INVALID)?, platform.id());
-    let mut found = Vec::new();
-    for entry in fs::read_dir(&db.dir).map_err(|_| INVALID)? {
-        let entry = entry.map_err(|_| INVALID)?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let suffix = name.strip_prefix(&prefix).unwrap_or_default();
-        if suffix.len() != 32 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
-        let path = entry.path();
-        if binding != path.to_string_lossy().as_ref() { continue; }
-        found.push(path);
-        if found.len() > 1 { return Err("hay más de una carpeta de archivos compatible; no se elige automáticamente".into()); }
-    }
-    Ok(found.pop())
 }
 
 fn inspect_directory(folder: &Path, platform: Platform, known: &[String], expected: &[super::evidence::FileEvidence]) -> Vec<(String, FileState, SmokeState)> {

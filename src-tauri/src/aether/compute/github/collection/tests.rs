@@ -103,26 +103,29 @@ fn a_linux_transport_error_keeps_verified_windows_and_cannot_turn_into_success()
     assert!(saved.parts[1].evidence.is_none());
 }
 
+fn retained(root: &Path, slug: &str, id: u64, digest: &str, want: &ExpectedIdentity, destination: Option<&Path>)
+    -> Result<ValidatedEvidence,String>
+{
+    let mut e = receive(root,slug,id,digest,want,destination)?;
+    let dir = destination.unwrap();
+    std::fs::create_dir(dir).unwrap();
+    e.outputs.clear();
+    for name in want.platform.output_names() {
+        let content = name.as_bytes();
+        std::fs::write(dir.join(&name),content).unwrap();
+        e.outputs.push(FileEvidence {name:name.clone(),bytes:content.len() as u64,
+            sha256:aether_run::sha256(content),smoke:CheckStatus::Passed,tested_on:Some(want.platform)});
+    }
+    Ok(e)
+}
+
 #[test]
 fn retained_checks_read_only_the_receipt_bound_copy_and_do_not_contact_github() {
     let (temp, mut db, p) = fixture();
     let api = Api::with(ready(r#"{"workflow_run_id":101}"#));
     let started = launch(&api,&mut db,&p,p.challenge(),"alice","sin-pago",||200).unwrap();
     let files = response(&p, jobs(&p), artifacts(&p));
-    let result = refresh_with(&files,&mut db,&started,Request::Collect(p.challenge(),None),||301,
-        |root, slug, id, digest, want, destination| {
-            let mut e = receive(root,slug,id,digest,want,destination)?;
-            let dir = destination.unwrap();
-            std::fs::create_dir(dir).unwrap();
-            e.outputs.clear();
-            for name in want.platform.output_names() {
-                let content = name.as_bytes();
-                std::fs::write(dir.join(&name),content).unwrap();
-                e.outputs.push(FileEvidence {name:name.clone(),bytes:content.len() as u64,
-                    sha256:aether_run::sha256(content),smoke:CheckStatus::Passed,tested_on:Some(want.platform)});
-            }
-            Ok(e)
-        }).unwrap().0;
+    let result = refresh_with(&files,&mut db,&started,Request::Collect(p.challenge(),None),||301,retained).unwrap().0;
     drop(db);
     let db = Store::open(&temp.0).unwrap();
     let summary = || crate::aether::compute::local_files::summary(&db,&p.plan.run.project,p.id()).unwrap();
@@ -137,4 +140,59 @@ fn retained_checks_read_only_the_receipt_bound_copy_and_do_not_contact_github() 
     assert!(text.contains("aether-tui.exe: modificado") && text.contains("aether-observer: faltante"),"{text}");
     assert_eq!(text.matches("4/5").count(),2);
     assert_eq!(db.lookup(&p.plan.run.project,p.id()).unwrap().revision,result.revision);
+}
+
+#[test]
+fn a_replacement_download_after_closure_survives_restart_without_rewriting_the_receipt() {
+    let (temp, mut db, p) = fixture();
+    let api = Api::with(ready(r#"{"workflow_run_id":101}"#));
+    let started = launch(&api,&mut db,&p,p.challenge(),"alice","sin-pago",||200).unwrap();
+    let files = || response(&p,jobs(&p),artifacts(&p));
+    let closed = refresh_with(&files(),&mut db,&started,
+        Request::Collect(p.challenge(),None),||301,retained).unwrap().0;
+    let report = Report::read(&closed).unwrap().unwrap();
+    let first = report.parts[0].evidence.as_ref().unwrap().destination.as_deref().unwrap();
+    let original = Path::new(first).join("aether-tui.exe");
+    std::fs::write(&original,b"do not replace").unwrap();
+    let request = Request::Collect(p.challenge(),Some(Platform::WindowsX64));
+    let (_, notes) = refresh_with(&files(),&mut db,&closed,request,||302,retained).unwrap();
+    assert!(notes.contains("windows-x64") && !notes.contains(first));
+    drop(db);
+    let db = Store::open(&temp.0).unwrap();
+    let updated = db.lookup(&p.plan.run.project,p.id()).unwrap();
+    assert_eq!(updated.receipt,closed.receipt);
+    assert_eq!(updated.revision,closed.revision);
+    assert_eq!(updated.outcome,Some(Outcome::Passed));
+    let latest = super::super::copies::latest(&db,&updated,&report.parts[0]).unwrap().unwrap();
+    let path = latest.destination.as_deref().unwrap();
+    assert_ne!(path,first);
+    assert!(notes.contains(path));
+    assert!(super::super::copies::latest(&db,&updated,&report.parts[1]).unwrap().is_none());
+    let summary = crate::aether::compute::local_files::summary(&db,&p.plan.run.project,p.id()).unwrap();
+    assert_eq!(summary.matches("5/5").count(),2,"{summary}");
+    assert_eq!(std::fs::read(&original).unwrap(),b"do not replace");
+}
+
+#[test]
+fn late_evidence_stays_separate_from_an_incomplete_verdict_and_locks_the_artifact_identity() {
+    let (temp, mut db, p) = fixture();
+    let api = Api::with(ready(r#"{"workflow_run_id":101}"#));
+    let started = launch(&api,&mut db,&p,p.challenge(),"alice","sin-pago",||200).unwrap();
+    let no_files = response(&p,jobs(&p),json!({"total":0,"rows":[]}));
+    let running = refresh_with(&no_files,&mut db,&started,Request::Status,||301,retained).unwrap().0;
+    let closed = close_incomplete(&mut db,&running,p.challenge(),302).unwrap();
+    let request = Request::Collect(p.challenge(),Some(Platform::LinuxX64));
+    refresh_with(&response(&p,jobs(&p),artifacts(&p)),&mut db,&closed,request,||303,retained).unwrap();
+    drop(db);
+    let mut db = Store::open(&temp.0).unwrap();
+    let r = db.lookup(&p.plan.run.project,p.id()).unwrap();
+    assert_eq!(r.outcome,Some(Outcome::Incomplete));
+    assert_eq!(r.receipt,closed.receipt);
+    let summary = crate::aether::compute::local_files::summary(&db,&p.plan.run.project,p.id()).unwrap();
+    assert!(summary.contains("linux-x64: 5/5") && summary.contains("posterior al cierre"),"{summary}");
+    let mut changed = artifacts(&p);
+    changed["rows"][1]["id"] = json!(63);
+    let replacement = response(&p,jobs(&p),changed);
+    assert!(refresh_with(&replacement,&mut db,&r,request,||304,|_,_,_,_,_,_| panic!("artifact changed")).is_err());
+    assert_eq!(db.lookup(&p.plan.run.project,p.id()).unwrap().revision,closed.revision);
 }

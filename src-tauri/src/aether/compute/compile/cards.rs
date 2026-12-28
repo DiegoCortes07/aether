@@ -77,14 +77,25 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
     if let Some(report) = github::Report::read(r)? {
         let newer_retry = analysis::newer_retry_status(&db.conn, r)?;
         let _ = write!(out, "\nGitHub: {} · preparación: {}", remote(Some(report.state)), remote(report.prepare));
+        let mut has_copies = false;
         for part in &report.parts {
             let _ = write!(out, "\n\n{} · trabajo: {}",part.platform.id(),remote(part.job));
             if let Some(file) = &part.artifact {
                 let _ = write!(out, " · {} bytes{}\n{}",file.bytes,
                     if file.expired { " · no disponible" } else { "" }, file.digest);
             }
+            match github::copies::latest(db, r, part) {
+                Ok(Some(copy)) => {
+                    has_copies = true;
+                    if let Some(path) = copy.destination {
+                        let _ = write!(out,"\nÚltima copia posterior al cierre (sin cambiar el veredicto): {path}");
+                    }
+                }
+                Err(_) => out.push_str("\nNo se pudo comprobar el registro de la copia posterior al cierre."),
+                Ok(None) => {}
+            }
             let Some(e) = &part.evidence else {
-                out.push_str("\nSin recibo comprobado."); continue;
+                out.push_str("\nSin recibo comprobado en este veredicto."); continue;
             };
             let _ = write!(out,"\nDependencias: {} · pruebas: {} · release: {}",
                 result(&e.dependencies), result(&e.suite), result(&e.build));
@@ -110,7 +121,7 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
                 let _ = write!(out,"\nCopia sin firmar · no ejecutada aquí: {folder}");
             }
         }
-        if report.parts.iter().any(|part| part.evidence.is_some()) {
+        if has_copies || report.parts.iter().any(|part| part.evidence.is_some()) {
             let _ = write!(out,"\nComparar las copias locales con el recibo: /compilar archivos {id}");
         }
         if newer_retry.is_none() && analysis::feedback(db, r).is_ok_and(|text| !text.is_empty()) {

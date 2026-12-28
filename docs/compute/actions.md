@@ -25,3 +25,9 @@ La aplicación registra la autorización y reserva un único intento **antes** d
 2. Usa `/compilar recoger <id> <huella> windows`, `linux` o `todos`. Cada copia va a una carpeta nueva bajo los datos privados de Compute; no se instala ni se ejecuta nada. Se puede recoger un sistema sin esperar al otro. Una prueba fallida no impide recuperar los binarios que sí se produjeron. Repetir la descarga guarda otra copia y no cambia un veredicto ya cerrado.
 3. Comprueba la ruta y el resultado por sistema con `/compilar ver <id>`. Para aprobar hacen falta ambos trabajos correctos, recibos completos y las pruebas de arranque de los cinco binarios por sistema. Un encabezado de archivo válido no prueba el arranque. [Límites e integridad](artifacts.md).
 4. Si el proveedor ya terminó y no se pueden recuperar los archivos, `/compilar cerrar <id> <huella>` cierra solo el registro local como **incompleto**. No cancela el trabajo ni borra archivos. Los archivos de GitHub caducan según su retención (14 días solicitados); Compute no los elimina por su cuenta.
+
+## Volver a recoger después del cierre
+
+Si falta una copia local, repite `/compilar recoger <id> <huella> windows` o pide `linux` con los mismos permisos y la misma cuenta. Mientras el archivo siga disponible, la descarga usa una carpeta nueva; no se sobreescribe ni se elimina la anterior. Se conserva en el registro local la ruta más reciente de cada sistema, ligada al intento de Actions y al identificador, tamaño y SHA-256 del artefacto. Si cambian estos datos, Compute se detiene.
+
+`/compilar ver <id>` diferencia la copia posterior del recibo usado para el veredicto. [`/compilar archivos <id>`](local-files.md) comprueba la copia más reciente sin conectarse. Aunque un artefacto llegue tarde, una ejecución cerrada como incompleta sigue incompleta: una nueva descarga no modifica el resultado, no valida la integración y nunca relanza el trabajo.

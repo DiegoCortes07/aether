@@ -200,6 +200,9 @@ fn refresh_with(
                 notes.push(format!("{os}: espera a que se confirme el final del trabajo."));
                 continue;
             }
+            // For an artifact that arrived after closure the first retained
+            // copy may be the only durable binding to its provider ID.
+            let _ = copies::latest(store, &r, part)?;
             if client.user(&account.login)? != account.user { return Err(ACCOUNT.into()); }
             let want = ExpectedIdentity { run: r.id().into(), attempt:"1".into(), spec_sha:r.digest.clone(),
                 commit:r.plan.run.source_sha.clone(), control_sha:src.control.clone(), platform:part.platform,
@@ -208,8 +211,12 @@ fn refresh_with(
             match fetch(&root, &src.slug, file.id, &file.digest, &want, Some(&path)) {
                 Ok(evidence) => {
                     notes.push(format!("{os}: {} archivos comprobados en {}", evidence.outputs.len(), path.display()));
-                    part.evidence = Some(evidence);
-                    if r.phase != Phase::Ended {
+                    if r.phase == Phase::Ended {
+                        copies::remember(store,&r,part,&evidence).map_err(|_| format!(
+                            "copia en {} sin registrar. El cierre no cambió; conserva esa carpeta y revisa el registro local", path.display()))?;
+                        notes.push(format!("{os}: copia posterior al cierre; no cambia el veredicto."));
+                    } else {
+                        part.evidence = Some(evidence);
                         r = persist(store, &r, &report, false).map_err(|_| format!(
                             "no se pudo guardar el recibo; conserva los archivos en {} y vuelve a consultar", path.display()))?;
                     }

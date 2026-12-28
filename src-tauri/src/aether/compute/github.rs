@@ -14,6 +14,7 @@ use std::path::Path;
 mod tests;
 mod reconcile;
 mod collection;
+pub(super) mod copies;
 pub(super) use collection::{close_incomplete, refresh, Report, Request};
 use reconcile::resolve;
 pub(super) use reconcile::{cancel, Remote};
