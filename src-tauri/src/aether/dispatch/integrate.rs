@@ -284,6 +284,7 @@ pub(crate) fn merge_facts(runner: &dyn Runner, plan: &Plan) -> Result<MergeFacts
     }
     let source_head = commit(runner, &plan.repo, "HEAD")?;
     let tip = commit(runner, &plan.repo, &format!("refs/heads/{}", plan.branch))?;
+    aether_worktrees::integrate::nothing_overwritten_ref(&plan.repo, &source, &tip)?;
     let stat = stat(runner, &plan.repo, &source, &plan.branch);
     Ok(MergeFacts { source_branch: source, source_head, tip, commits, stat })
 }
@@ -309,8 +310,10 @@ fn merge_message(branch: &str, into: &str) -> String {
 /// words say what happened.
 pub(crate) fn merge(runner: &dyn Runner, plan: &Plan, shown: &MergeFacts) -> Result<Merged, String> {
     let before = status(runner, &plan.repo).ok_or_else(|| format!("{NO_ANSWER} al leer el estado de tu repositorio; no integré nada"))?;
+    aether_worktrees::integrate::nothing_overwritten_ref(&plan.repo, &shown.source_branch, &shown.tip)
+        .map_err(|why| format!("{why}; no integré nada"))?;
     let message = merge_message(&plan.branch, &shown.source_branch);
-    match git(runner, &plan.repo, &["merge", "--no-ff", "--no-edit", "-m", &message, &shown.tip]) {
+    match git(runner, &plan.repo, &["merge", "--no-ff", "--no-overwrite-ignore", "--no-edit", "-m", &message, &shown.tip]) {
         Ok((0, _)) => {}
         failed => return Err(undo(runner, plan, shown, &before, failed)),
     }

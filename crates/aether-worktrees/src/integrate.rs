@@ -25,6 +25,34 @@ use std::{
 mod batch;
 pub use batch::{apply_batch, apply_verified_merge, apply_verified_merge_resolving};
 
+/// Refuses a candidate that would replace an untracked or ignored path in the target worktree.
+/// Shared by batch integration and the single-mission `/merge` path.
+pub fn nothing_overwritten_ref(base_worktree: &Path, base: &str, candidate_ref: &str) -> Result<(), String> {
+    let base_ref = format!("refs/heads/{base}");
+    let added = git::stdout_of(base_worktree, &["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", &base_ref, candidate_ref, "--"])?;
+    let mut present = Vec::new();
+    for path in added.split('\0').filter(|path| !path.is_empty()) {
+        let target = base_worktree.join(path);
+        // A file standing where the branch needs a directory is in the way as well.
+        let blocked_above = target.ancestors().skip(1).take_while(|ancestor| *ancestor != base_worktree).any(|ancestor| fs::symlink_metadata(ancestor).is_ok_and(|kind| !kind.is_dir()));
+        let occupied = match fs::symlink_metadata(&target) {
+            // A directory there only matters when the base tracks nothing inside it.
+            Ok(kind) if kind.is_dir() => git::stdout_of(base_worktree, &["--literal-pathspecs", "ls-files", "-z", "--", path])?.is_empty(),
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        };
+        if blocked_above || occupied { present.push(path.to_owned()); }
+    }
+    if present.is_empty() { return Ok(()); }
+    let shown: Vec<&str> = present.iter().take(5).map(String::as_str).collect();
+    let more = if present.len() > shown.len() { format!(" … y {} más", present.len() - shown.len()) } else { String::new() };
+    Err(format!(
+        "no se integró: la rama añade archivos que ya existen, sin seguimiento o ignorados, en el worktree de {base} y git los sobrescribiría: {}{more} (muévelos o bórralos de {})",
+        shown.join(", "), base_worktree.display()
+    ))
+}
+
 /// Replaces one Git conflict hunk. Arguments: branch, literal relative path, marker-delimited
 /// conflict, up to three preceding lines, up to three following lines.
 pub type ConflictResolver<'a> = dyn FnMut(&str, &str, &str, &str, &str) -> Result<String, String> + 'a;
@@ -878,34 +906,7 @@ impl Run<'_> {
 
     /// Also accepts the pinned detached candidate, without creating a temporary branch.
     fn nothing_overwritten_ref(&self, branch_ref: &str) -> Result<(), String> {
-        let base_ref = format!("refs/heads/{}", self.base());
-        let added = git::stdout_of(self.base_worktree, &["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", &base_ref, &branch_ref])?;
-        let mut present = Vec::new();
-        for path in added.split('\0').filter(|path| !path.is_empty()) {
-            let target = self.base_worktree.join(path);
-            // A file standing where the branch needs a directory is in the way as well.
-            let blocked_above = target.ancestors().skip(1).take_while(|ancestor| *ancestor != self.base_worktree).any(|ancestor| fs::symlink_metadata(ancestor).is_ok_and(|kind| !kind.is_dir()));
-            let occupied = match fs::symlink_metadata(&target) {
-                // A directory there only matters when the base tracks nothing inside it.
-                Ok(kind) if kind.is_dir() => git::stdout_of(self.base_worktree, &["ls-files", "-z", "--", path]).is_ok_and(|tracked| tracked.is_empty()),
-                Ok(_) => true,
-                Err(_) => false,
-            };
-            if blocked_above || occupied {
-                present.push(path.to_owned());
-            }
-        }
-        if present.is_empty() {
-            return Ok(());
-        }
-        let shown: Vec<&str> = present.iter().take(5).map(String::as_str).collect();
-        let more = if present.len() > shown.len() { format!(" … y {} más", present.len() - shown.len()) } else { String::new() };
-        Err(format!(
-            "no se integró: la rama añade archivos que ya existen, sin seguimiento o ignorados, en el worktree de {} y git los sobrescribiría: {}{more} (muévelos o bórralos de {})",
-            self.base(),
-            shown.join(", "),
-            self.base_worktree.display()
-        ))
+        nothing_overwritten_ref(self.base_worktree, self.base(), branch_ref)
     }
 
     /// After a gate or an aborted update, require the same branch, tip and clean tree.
@@ -1057,4 +1058,48 @@ fn merge_message(base_worktree: &Path, candidate: &str, branch: &str) -> Result<
     if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()); }
     let message = String::from_utf8_lossy(&output.stdout).trim_end().to_owned();
     if message.is_empty() { Err("git no produjo un mensaje de integración".into()) } else { Ok(message) }
+}
+
+#[cfg(test)]
+mod overwrite_tests {
+    use super::nothing_overwritten_ref;
+    use std::{fs, path::Path, process::Command};
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = Command::new("git").args(args).current_dir(dir).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn a_candidate_is_refused_before_it_can_replace_an_ignored_target_file() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let root = std::env::temp_dir().join(format!("aether-overwrite-{}-{}", std::process::id(), now.as_nanos()));
+        fs::create_dir(&root).unwrap();
+        {
+            git(&root, &["init", "-q", "-b", "main"]);
+            git(&root, &["config", "user.name", "Aether Test"]);
+            git(&root, &["config", "user.email", "aether@example.invalid"]);
+            fs::write(root.join("README.md"), "base\n").unwrap();
+            fs::write(root.join(".gitignore"), "private.txt\n").unwrap();
+            git(&root, &["add", "README.md", ".gitignore"]);
+            git(&root, &["commit", "-qm", "base"]);
+            git(&root, &["switch", "-qc", "mission"]);
+            fs::write(root.join("private.txt"), "mission content\n").unwrap();
+            fs::write(root.join("untracked.txt"), "mission untracked\n").unwrap();
+            git(&root, &["add", "-f", "--", "private.txt", "untracked.txt"]);
+            git(&root, &["commit", "-qm", "mission file"]);
+            let tip = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&root).output().unwrap();
+            assert!(tip.status.success());
+            let tip = String::from_utf8_lossy(&tip.stdout).trim().to_owned();
+            git(&root, &["switch", "-q", "main"]);
+            fs::write(root.join("private.txt"), "user data\n").unwrap();
+            fs::write(root.join("untracked.txt"), "also user data\n").unwrap();
+            let before = [fs::read(root.join("private.txt")).unwrap(), fs::read(root.join("untracked.txt")).unwrap()];
+            let refusal = nothing_overwritten_ref(&root, "main", &tip).unwrap_err();
+            assert!(refusal.contains("private.txt"), "the conflict is named: {refusal}");
+            assert!(refusal.contains("untracked.txt"), "both conflicts are named: {refusal}");
+            assert_eq!([fs::read(root.join("private.txt")).unwrap(), fs::read(root.join("untracked.txt")).unwrap()], before, "preflight is read-only");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
 }
