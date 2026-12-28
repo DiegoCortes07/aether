@@ -2,7 +2,14 @@
 //! handlers and in the worker. Neither systemd calls nor model I/O hold it.
 
 use super::*;
-use crate::{read_json, replace_json_atomic, sync_dir, write_bytes_atomic, write_json_atomic};
+use crate::{
+    private_state::{self, ReadError},
+    read_json,
+    replace_json_atomic,
+    sync_dir,
+    write_bytes_atomic,
+    write_json_atomic,
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -51,17 +58,11 @@ pub(super) fn write_status(dir: &Path, status: &StatusRecord) -> Result<(), Stri
 }
 
 fn previous_status(dir: &Path) -> Result<StatusRecord, String> {
-    let file = OpenOptions::new().read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(dir.join("status.json")).map_err(|_| "previous status unavailable")?;
-    let meta = file.metadata().map_err(|_| "previous status unavailable")?;
-    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() }
-        || meta.mode() & 0o077 != 0 || meta.nlink() != 1 || meta.len() > 16 * 1024
-    { return Err("unsafe previous status".into()); }
-    let mut bytes = Vec::new();
-    file.take(16 * 1024 + 1).read_to_end(&mut bytes)
-        .map_err(|_| "previous status unavailable")?;
-    if bytes.len() > 16 * 1024 { return Err("previous status too large".into()); }
+    let bytes = private_state::read_private(&dir.join("status.json"), 16 * 1024)
+        .map_err(|error| match error {
+            ReadError::Unsafe | ReadError::TooLarge => "unsafe previous status",
+            ReadError::Unavailable | ReadError::Changed => "previous status unavailable",
+        })?;
     serde_json::from_slice(&bytes).map_err(|_| "previous status malformed".into())
 }
 
@@ -71,17 +72,11 @@ fn private_dir(path: &Path) -> bool {
 }
 
 fn frozen(dir: &Path) -> Result<Vec<u8>, String> {
-    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(dir.join("spec.json")).map_err(|_| "agent spec unavailable")?;
-    let meta = file.metadata().map_err(|_| "agent spec unavailable")?;
-    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0
-        || meta.len() > MAX_AGENT_BYTES as u64
-    {
-        return Err("unsafe agent spec file".into());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_AGENT_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|_| "spec unreadable")?;
-    Ok(bytes)
+    private_state::read_private(&dir.join("spec.json"), MAX_AGENT_BYTES)
+        .map_err(|error| match error {
+            ReadError::Unsafe | ReadError::TooLarge => "unsafe agent spec file",
+            ReadError::Unavailable | ReadError::Changed => "agent spec unavailable",
+        }.into())
 }
 
 pub(super) fn valid_identity(run: &str, attempt: u32, epoch: u64, digest: &str) -> bool {

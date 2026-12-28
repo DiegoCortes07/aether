@@ -377,6 +377,25 @@ fn start_is_idempotent_and_mismatched_digest_conflicts() {
 }
 
 #[test]
+fn a_second_link_to_the_exact_saved_spec_blocks_worker_admission() {
+    let (node, root, run) = setup();
+    let recipe_sha = aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap());
+    let approval = Approval::bind(serde_json::to_string(&run).unwrap().as_bytes(), ApprovalBinding {
+        project: run.project.clone(), source_sha: run.source_sha.clone(), destination: run.destination.clone(),
+        recipe_sha, limits: run.permit.limits.clone(),
+    }, u64::MAX).unwrap();
+    assert!(matches!(node.handle(start(&run, approval)), Response::Accepted { .. }));
+    let attempt = root.join("state/runs").join(&run.id).join("1");
+    fs::hard_link(attempt.join("spec.json"), root.join("other-spec.json")).unwrap();
+    assert!(node.exec_attempt(&run.id, 1).is_err());
+    assert!(!attempt.join("state.json").exists());
+    assert!(!attempt.join("receipt.json").exists());
+    assert_eq!(node.backend().starts.get(), 1);
+    drop(node);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn build_attempt_with_missing_or_corrupt_budget_never_enters_running_state() {
     for corrupt in [false, true] {
         let (node, root, run) = setup();

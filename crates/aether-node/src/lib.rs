@@ -15,6 +15,7 @@ mod idle;
 mod readiness;
 mod preflight;
 mod progress;
+mod private_state;
 pub use progress::Snapshot as BuildProgress;
 
 use aether_run::{sha256, Approval, ApprovalBinding, Effects, RecipeSource, Run, RunState, Desired};
@@ -562,7 +563,10 @@ fn receipt_matches(receipt: &Receipt, owner: &Identity) -> bool {
 fn owner_matches_policy(dir: &Path, owner: &Identity, config: &Config) -> bool {
     if owner.version != 1 || !valid_run_id(&owner.run) || owner.attempt == 0 || owner.epoch == 0 || !lower_hex(&owner.spec_sha, 64)
         || !lower_hex(&owner.commit, 40) || !lower_hex(&owner.project, 64) || owner.destination.is_empty() { return false; }
-    let bytes = match fs::read(dir.join("spec.json")) { Ok(bytes) if sha256(&bytes) == owner.spec_sha => bytes, _ => return false };
+    let bytes = match private_state::read_private(&dir.join("spec.json"), MAX_REQUEST_BYTES) {
+        Ok(bytes) if sha256(&bytes) == owner.spec_sha => bytes,
+        _ => return false,
+    };
     let run: Run = match serde_json::from_slice(&bytes) { Ok(run) => run, Err(_) => return false };
     let project = match config.projects.get(&run.project) { Some(project) => project, None => return false };
     let recipe = match fixed_recipe(&run, project) { Ok(recipe) => recipe, Err(_) => return false };
@@ -584,7 +588,8 @@ impl<B: Backend> Node<B> {
             return Err("attempt identity is not executable".into());
         }
         if dir.join("state.json").exists() { return Err("attempt already started".into()); }
-        let spec_bytes = fs::read(dir.join("spec.json")).map_err(|_| "saved spec unavailable".to_owned())?;
+        let spec_bytes = private_state::read_private(&dir.join("spec.json"), MAX_REQUEST_BYTES)
+            .map_err(|_| "saved spec unavailable")?;
         if sha256(&spec_bytes) != identity.spec_sha { return Err("saved spec digest mismatch".into()); }
         if !dir.join("launch.json").exists() { return Err("attempt was not reserved for launch".into()); }
         let run_spec: Run = serde_json::from_slice(&spec_bytes).map_err(|_| "saved spec invalid".to_owned())?;
@@ -787,7 +792,8 @@ impl Backend for SystemdBackend {
             return Err("unsupported fixed recipe or idle limit".into());
         }
         let attempt_dir = checkout.parent().ok_or("attempt parent unavailable")?;
-        let saved_spec = fs::read(attempt_dir.join("spec.json")).map_err(|_| "saved spec unavailable")?;
+        let saved_spec = private_state::read_private(&attempt_dir.join("spec.json"), MAX_REQUEST_BYTES)
+            .map_err(|_| "saved spec unavailable")?;
         let digest = sha256(&saved_spec);
         let boot = kernel_boot_identity()?;
         let permit = budget::Budget::load(attempt_dir, run, attempt, &digest, &boot)?;
@@ -1153,13 +1159,12 @@ fn write_json_atomic<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
-    let meta = fs::symlink_metadata(path).map_err(|_| "state file unavailable")?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
-        return Err("unsafe state file".into());
-    }
-    let file = File::open(path).map_err(|_| "state file unavailable")?;
-    if meta.len() > MAX_REQUEST_BYTES as u64 { return Err("state file exceeds limit".into()); }
-    serde_json::from_reader(file).map_err(|_| "state file invalid".into())
+    let bytes = private_state::read_private(path, MAX_REQUEST_BYTES).map_err(|error| match error {
+        private_state::ReadError::Unsafe => "unsafe state file",
+        private_state::ReadError::TooLarge => "state file exceeds limit",
+        private_state::ReadError::Unavailable | private_state::ReadError::Changed => "state file unavailable",
+    })?;
+    serde_json::from_slice(&bytes).map_err(|_| "state file invalid".into())
 }
 
 fn sync_dir(path: &Path) -> Result<(), String> { File::open(path).and_then(|f| f.sync_all()).map_err(|_| "directory sync failed".into()) }
@@ -1275,7 +1280,9 @@ fn load_config() -> Result<Config, String> {
     if !meta.is_file() || meta.file_type().is_symlink() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 || meta.len() > MAX_REQUEST_BYTES as u64 {
         return Err("unsafe node policy file".into());
     }
-    let text = fs::read_to_string(path).map_err(|_| "node policy unreadable")?;
+    let bytes = private_state::read_private(&path, MAX_REQUEST_BYTES)
+        .map_err(|_| "node policy unreadable")?;
+    let text = String::from_utf8(bytes).map_err(|_| "node policy unreadable")?;
     Config::parse(&text)
 }
 

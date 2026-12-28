@@ -11,7 +11,10 @@ mod state;
 #[cfg(test)]
 mod tests;
 use state::{StatusRecord, valid_identity, write_status};
-use crate::budget::{Budget, Origin};
+use crate::{
+    budget::{Budget, Origin},
+    private_state::read_private,
+};
 use aether_run::{agent::AgentSpec, sha256, Approval};
 use super::{control, Backend, SystemdBackend};
 use serde::{Deserialize, Serialize};
@@ -539,7 +542,16 @@ fn load() -> Result<(AgentPolicy, PathBuf), String> {
     if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 || metadata.len() > MAX_AGENT_BYTES as u64 {
         return Err("unsafe agent policy file".into());
     }
-    let text = fs::read_to_string(config_path).map_err(|_| "agent policy unreadable")?;
+    let bytes = read_private(&config_path, MAX_AGENT_BYTES)
+        .map_err(|error| match error {
+            crate::private_state::ReadError::Unsafe | crate::private_state::ReadError::TooLarge => {
+                "unsafe agent policy file"
+            }
+            crate::private_state::ReadError::Unavailable | crate::private_state::ReadError::Changed => {
+                "agent policy unreadable"
+            }
+        })?;
+    let text = String::from_utf8(bytes).map_err(|_| "agent policy unreadable")?;
     let policy: AgentPolicy = serde_json::from_str(&text).map_err(|_| "invalid agent policy")?;
     policy.validate()?;
     let local = home.join(".local");

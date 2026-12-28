@@ -1,5 +1,7 @@
 # Nodo Linux acotado
 
+Las políticas y registros locales se abren como archivos privados, regulares y de enlace único, con lectura limitada por descriptor, sin seguir symlinks ni bloquearse en FIFO. Si el tamaño o la identidad del archivo cambia durante la lectura, el nodo falla de forma cerrada; una lectura dudosa nunca autoriza un relanzamiento.
+
 Para SSH configura primero la [orden forzada](gate.md) con el identificador de `/equipos preparar <alias> build`. Detrás de ella, `aether-node serve` procesa una sola petición JSON en stdin y devuelve exactamente una respuesta JSON en stdout. Este primer nodo sirve a una cuenta dedicada de una VM Linux preparada manualmente. Solo acepta proyectos y recetas preautorizados, y solo materializa commits que ya están en un repositorio bare local.
 
 ## Preparación manual
