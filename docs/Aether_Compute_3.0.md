@@ -2,7 +2,7 @@
 
 **Propuesta para decidir · 27 de diciembre de 2026 · Sin autorización de ejecución.** La decisión inmediata es si merece la pena medir el coste y el resultado de compilar fuera, no si se aprueban las 43 unidades. Este documento no cambia Aether, no contrata recursos y no concede permisos.
 
-> **De dónde sale esta versión.** Recuperé los originales de las secciones 1–30, el resumen, diez referencias técnicas y los anexos A–C. Completé las dos referencias que no estaban separadas, concilié los cambios de la revisión y reuní las piezas en este archivo. [El anexo C](#anexo-c) distingue el material recuperado de la edición de cierre y detalla los seis problemas graves. La versión 2.2 se conserva aparte.
+> **Procedencia.** Se recuperaron las secciones 1–30, el resumen, diez referencias técnicas y los anexos A–C. Esta edición reúne esas piezas, incorpora las correcciones y completa T13 y T14. [El anexo C](#anexo-c) distingue el material recuperado de la edición de cierre y detalla los seis problemas graves. La versión 2.2 se conserva aparte.
 >
 > **Alcance de la evidencia.** Las rutas, líneas, medidas y consultas externas heredadas corresponden al estudio sobre `a75488a6`, no a una nueva ejecución. El cierre contrasta los cambios hasta `156275cf` con material local. Los enlaces y precios son referencias históricas: antes de gastar habría que confirmar tarifa, región, cuenta y condiciones. No se consultó internet ni se probaron proveedores en este cierre.
 
@@ -10,21 +10,21 @@
 
 ## Resumen para decidir
 
-**Conclusión.** La visión es viable si Aether se limita a dirigir: lanzar, limitar, vigilar, recoger y comparar trabajos que ejecutan herramientas ya existentes. El agente deja de ser el centro y pasa a ser una de las clases de trabajo, junto con compilar, probar, entrenar o procesar datos. Los objetivos originales se conservan: ver desde el PC los agentes de otra máquina, lanzarlos allí, darles tareas y apagar el PC.
+**Conclusión.** La propuesta es viable sobre el papel si Aether se limita a dirigir: lanzar, limitar, vigilar, recoger y comparar trabajos que ejecutan herramientas ya existentes. El agente deja de ser el centro y pasa a ser una de las clases de trabajo, junto con compilar, probar, entrenar o procesar datos. Los objetivos originales se conservan: ver desde el PC los agentes de otra máquina, lanzarlos allí, darles tareas y apagar el PC.
 
 **La arquitectura en cinco líneas.**
 
 1. Cada trabajo es una **ejecución** aprobada, con código fijado, límites y uno o varios intentos.
 2. El primer destino es **GitHub Actions**, donde ya hay flujos para compilar y probar Aether en Windows y Linux sin usar tu PC. No exige ningún servidor.
-3. En cada máquina Linux propia hay un programa pequeño, `aether-node`, que se usa por SSH. **No queda ningún servicio de Aether encendido**: systemd sostiene el trabajo y el disco de esa máquina guarda su estado.
+3. En cada máquina Linux propia hay un programa pequeño, `aether-node`, que se usa por SSH. **No hace falta un proceso permanente de coordinación de Aether**: systemd sostiene el trabajo y el disco de esa máquina guarda su estado.
 4. El PC lleva el registro: máquinas, topes, gasto e historial. Si se apaga, solo continúa lo que otro destino ya aceptó y puede resolver sin nuevas decisiones.
-5. Con un solo PC no hay procesos, preguntas ni configuración nuevos.
+5. Si no activas Compute, la meta es cero procesos, preguntas o configuración adicionales. Habrá que medirlo.
 
 **Qué obtendrías si se aprueba cada fase.**
 
 | Fase | Al terminarla puedes | Unidades |
 |---|---|---|
-| 0. Pruebas sin construir | Saber si los cinco CLI funcionan en un servidor y cuánto se gana compilando fuera. Ya podrás abrir desde el PC, por `ssh`, un Aether instalado en el servidor y dejar allí a sus agentes con el PC apagado | 0 |
+| 0. Pruebas sin construir | Saber si los cinco CLI funcionan en un servidor y cuánto se gana compilando fuera. Si la prueba funciona, podrás abrir un Aether por `ssh` y comprobar si sus agentes siguen al apagar el PC | 0 |
 | 1. Base local | Validar cualquier commit en GitHub e integrar y recuperar misiones con más seguridad | 4 |
 | 2A. Compilar en GitHub Actions | Decir «compila esta rama fuera» y recibir el `.exe` con la evidencia de pruebas, o los errores | 4 |
 | 2B. Compilar en tus máquinas | Hacer lo mismo en un servidor propio, también con cambios sin confirmar | 9 |
@@ -43,18 +43,18 @@
 
 | Idea | Respuesta |
 |---|---|
-| «La máquina más potente» para compilar | No basta con potencia: el `.exe` se prueba en Windows, y una parte de la compilación de Aether avanza casi en serie. Lo que se gana es liberar 16 GB de memoria, no esperar turno y validar varias ramas a la vez |
-| Control absoluto del gasto | Depende del proveedor. Con saldo prepagado y sin recarga automática, como en Hugging Face y RunPod, el saldo es un tope real. En Google se garantiza el tiempo máximo de máquina, no el importe de la factura |
+| «La máquina más potente» para compilar | No basta con potencia: el `.exe` se prueba en Windows, y una parte de la compilación de Aether avanza casi en serie. El beneficio que se busca es liberar memoria del PC y poder validar varias ramas sin hacerlas esperar en su cola |
+| Control absoluto del gasto | Depende del proveedor. Un saldo sin recarga solo limita lo cubierto si la cuenta bloquea el sobregiro. En Google se propone limitar el tiempo de máquina, no se garantiza el importe de la factura |
 | Mover un agente o un entrenamiento en marcha | Un proceso vivo no se traslada. Se cierra, se guarda y continúa otro intento. Sin punto de control, un entrenamiento empieza de cero |
 | Ahorrar dinero usando máquinas de pago | Casi nunca: se ahorra tiempo y se libera el PC. Un servidor de nube siempre encendido cuesta cada mes aunque no trabaje (sección 22) |
-| Diez máquinas como una sola | Son diez máquinas con una lista común. Unirlas para un mismo entrenamiento doméstico sería más lento que una GPU mayor |
+| Diez máquinas como una sola | Son diez máquinas con una lista común. Para un entrenamiento, probar primero una GPU mayor: la red doméstica puede eliminar la ventaja de repartirlo |
 | Agentes limitados por Aether | Los límites se cumplen a través de Aether. Un agente con terminal puede hacer todo lo que permita su cuenta del sistema; por eso los agentes y las compilaciones usan cuentas distintas |
 | Privacidad en un mercado de GPU barata | No existe: el dueño del equipo puede leer lo que ejecutas |
 | Un motor de flujos propio, adaptadores para cinco nubes, escalado y relevo automáticos | Complejidad sin uso actual. Cada uno tiene una condición que lo abre |
 
-**Recomendación.** Considerar primero E0, la prueba de GitHub Actions con un commit ya publicado, y autorizar por separado cada prueba útil de la fase 0. Si no hay una rama apta, publicarla sería otra decisión. No se presupone acceso a GitHub ni al servidor. Si dos semanas de GitHub Actions, un Aether abierto por `ssh` y las herramientas de Claude y Codex cubren lo que necesitas, construir la fase 1 y parar ahí. Si no, seguir con el tramo 2A, que es tu prioridad, tiene valor por sí solo y no exige comprar ni alquilar nada.
+**Recomendación.** Considerar primero E0, la prueba de GitHub Actions con un commit ya publicado, y autorizar por separado cada prueba útil de la fase 0. Si no hay una rama apta, publicarla sería otra decisión. No se presupone acceso a GitHub ni al servidor. Si dos semanas de GitHub Actions, un Aether abierto por `ssh` y las herramientas de Claude y Codex cubren lo que necesitas, construir la fase 1 y parar ahí. Si queda trabajo manual repetido, priorizar 2A: automatiza la compilación sin comprar ni alquilar un servidor, aunque Actions puede consumir minutos de pago.
 
-**Qué necesito de ti para empezar.** Para E0 bastan la situación del repositorio (P15), una referencia apta y el permiso específico de T23.2. Para el conjunto de la fase 0, las ocho preguntas de la sección 30.1 son: qué equipos tienes, si has usado la prueba de Google, si el repositorio es público o privado, si aceptas sesiones de tus CLI en un servidor, qué cuentas trabajarán allí, si autorizas una medida en tu PC, qué validará el código y qué resultado de la prueba E3 te bastaría.
+**Qué hace falta para decidir.** Para E0 hay que confirmar visibilidad del repositorio (P15), referencia apta, presupuesto y permiso específico de T23.1–T23.2. Para el conjunto de la fase 0, las ocho preguntas de la sección 30.1 son: qué equipos tienes, si has usado la prueba de Google, si el repositorio es público o privado, si aceptas sesiones de tus CLI en un servidor, qué cuentas trabajarán allí, si autorizas una medida en tu PC, qué validará el código y qué resultado de la prueba E3 te bastaría.
 
 ## Cómo leer este documento
 
@@ -1220,7 +1220,7 @@ C21 (preparación de los cinco CLI) aplicará la lista estricta a los agentes au
 | 5. Límites | Vale el más estricto entre proyecto, máquina, petición y trabajo padre |
 | 6. Recibo y auditoría | Todo intento acaba en un recibo; toda acción se anota antes |
 
-El PC comprueba los mecanismos 2, 3 y 5 antes de enviar, y la máquina los repite con las reglas que recibió en el alta o desde «Permisos» (sección 6.9). Eso detecta errores y limita al responsable de un plan; no protege de quien tenga la clave. Todo viaja cifrado por SSH y Aether no escucha en la red de la máquina.
+El PC comprueba los mecanismos 2, 3 y 5 antes de enviar, y la máquina los repite con las reglas que recibió en el alta o desde «Permisos» (sección 6.9). Eso detecta errores y limita al responsable de un plan; no protege de quien tenga la clave. El enlace al nodo propio viaja por SSH, sin abrir un puerto de Aether. Los servicios externos usan sus propias interfaces y canales autenticados; no heredan las garantías de SSH.
 
 **Clave SSH.** La máquina la acepta con `restrict` y una orden forzada, sin reenvío de puertos (T6.5). El PC usa solo esa clave y su propio archivo de huellas: `-F none -o IdentitiesOnly=yes -o ForwardAgent=no -o StrictHostKeyChecking=yes`. Esto evita errores y terminales libres. No contiene a quien robe la clave: puede ejecutar código con esa cuenta y salir a otros equipos.
 
@@ -1250,6 +1250,8 @@ El nivel se asigna a cada oferta, no a la marca:
 El código sin revisar irá a GitHub Actions, con permiso de solo lectura (`.github/workflows/aether-cloud.yml:82-91`), hasta que haya aislamiento en contenedor.
 
 **El proveedor del modelo es otro destino.** Los agentes y el chat le envían lo que leen. Un proyecto `restricted` no admite agentes, ni que el chat lea sus registros, sin autorización expresa que nombre al proveedor. Un conjunto de datos `restricted` nunca comparte repositorio de `restic`.
+
+**Límite de esa protección.** La denegación controla lo que Aether entrega o deja consultar por sus interfaces. No impide que una terminal lea archivos accesibles a su cuenta. Si esa cuenta ya puede leer datos restringidos no autorizados para su modelo, no es un destino apto: antes hay que separarlos mediante cuentas y permisos del sistema o aislar la ejecución. Separar claves SSH sin separar los archivos no resuelve el problema.
 
 **Historial y ramas.** La primera entrega lleva todo el historial, también los archivos borrados. La tarjeta lo dice, y las rutas sensibles se buscan en todo él, sin garantía de encontrarlas. Publicar una rama temporal exige permiso y se avisa cada vez (P11). Borrarla no borra su contenido: [sus commits siguen accesibles](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository). En un repositorio público queda publicada para siempre.
 
@@ -1382,6 +1384,8 @@ Antes de llamar al proveedor, una sola transacción comprueba los topes de la po
 | Corte del proveedor | Destinos con `hard_stop: provider` | El disco puede seguir cobrándose |
 | Barrido por etiqueta, al abrir Aether y cada hora mientras quede algo alquilado | El PC | El PC sigue apagado |
 
+El barrido del PC busca recursos de la cuenta. No es el temporizador del responsable: este último solo concilia los planes que aceptó y puede funcionar mientras el PC esté apagado (T14.4).
+
 En un equipo propio se detiene el trabajo, no el equipo. El barrido borra solo lo que creó Aether y con los resultados comprobados; por lo desconocido pregunta. `/gasto` ofrecerá «Detener todo lo alquilado», con la lista de lo que se perdería, y `/equipos`, «apagar y borrar».
 
 ### 13.6 Qué garantiza cada proveedor
@@ -1390,8 +1394,8 @@ En un equipo propio se detiene el trabajo, no el equipo. El barrido borra solo l
 |---|---|---|---|
 | GitHub Actions | Sí, 6 h por trabajo como máximo | Presupuesto que detiene el uso | Nada que borrar |
 | Hugging Face Jobs | Sí, con un solo intento y espera limitada | Saldo prepagado, sin recarga automática | El disco se descarta |
-| Google Compute Engine | Sí, con hasta 30 s de retraso | Ninguno | Borrar, o detener y pagar el disco |
-| RunPod | Sí, normalmente en unos 90 s | Saldo prepagado, sin recarga automática | Se borra solo; tras el corte, lo borra Aether |
+| Google Compute Engine | Sí, con hasta 30 s de retraso | Ninguno | Detener y pagar el disco hasta comprobar las salidas y autorizar el borrado |
+| RunPod | Sí, normalmente en unos 90 s | Saldo prepagado, sin recarga automática | Al salir puede desaparecer; tras un corte, conciliar antes de borrar |
 | Hetzner | No | Ninguno | Cobra hasta borrarlo: solo servidor fijo |
 
 Las fuentes y los ajustes están en T13.2. Si el saldo no cubre la reserva, no se alquila. Sin corte del proveedor no hay alquiler automático ni se muestra un máximo garantizado; esta regla no es configurable.
@@ -1464,7 +1468,7 @@ Los textos para lo incierto, como «Sin contacto desde las 02:14: no se sabe si 
 
 ### 14.2 Reconciliación
 
-Al abrir Aether o recuperar el enlace, el PC consulta los intentos sin final, pregunta por los desconocidos y compara los alquileres con el proveedor. Para un plan entregado **consulta al responsable, no lo sustituye**. En la máquina responsable, un temporizador de usuario llama a `aether-node tick` al arrancar y cada dos minutos mientras haya planes abiertos; también se concilia al terminar una unidad. No hace falta que el PC vuelva para despertar el plan.
+Al abrir Aether o recuperar el enlace, el PC consulta los intentos sin final, pregunta por los desconocidos y compara los alquileres con el proveedor. Para un plan entregado **consulta al responsable, no lo sustituye**. Si la máquina responsable está disponible y su gestor de servicios de usuario sigue activo aun sin sesión abierta, un temporizador de usuario llama a `aether-node tick` al arrancar y cada dos minutos mientras haya planes abiertos; también se concilia al terminar una unidad. No hace falta que el PC vuelva para despertar el plan.
 
 Primero se busca el recibo. Si no está, se distinguen tres casos: no llegó a empezar, sigue en curso o se interrumpió. Un cerrojo libre no basta para elegir. La tabla T14.1 especifica las pruebas y la acción en cada caso.
 
@@ -1724,7 +1728,7 @@ El modelo rellena campos; el código valida, calcula y escribe la tarjeta. Un es
 | 6 | Procesa 100 GB fuera y devuelve el informe | Pide permiso para esos datos y trae el informe | Vuelven también registro y recibo; el borrado se pide, no se demuestra | 5 o 6, según el almacén |
 | 7 | Primero mis equipos; alquila si no caben | Guarda la regla, con espera de 30 min (P7) | Cada alquiler se propone, no se hace solo | 2; alquiler, 5 |
 | 8 | Máquinas, qué hacen y cuánto gasto | Abre equipos y gasto | Sin respuesta es «sin contacto», no «apagada». Gasto estimado | 2 y 3; dinero, 5 |
-| 9 | Al terminar guarda, apaga y avisa | Fija los tres pasos | Si no se pudo guardar, no se borra la máquina | 6 |
+| 9 | Al terminar guarda, apaga y avisa | Fija los tres pasos | Sin copia comprobada, Aether no pide borrar; el proveedor aún puede cortar | 6 |
 | 10 | Reanuda en otra GPU | Propone el último punto válido y el tope restante | Continúa desde un archivo; no traslada el proceso | 6 |
 | 11 | ¿Aquí o en la nube? | Tiempo y coste de cada destino | Sin historial responde «no tengo mediciones» | 2; precios, 5 |
 | 12 | ¿Cuánto ahorré este mes? | Horas, y con cuántos trabajos se pudo comparar | Nadie midió lo que no se ejecutó aquí; suele ahorrar tiempo, no dinero | 5 |
@@ -1967,9 +1971,9 @@ La estimación **supone** que GitHub es 1,6 veces más lento que el PC y no cuen
 
 ### 17.10 Aether como caso propio
 
-`AGENTS.md:9` prohíbe compilar y probar en el PC, salvo petición expresa (`AGENTS.md:11`). Por eso la primera unidad del plan es C1, un flujo manual que prueba y compila un commit exacto en Windows y Linux. Puede avanzar `develop`, nunca `main`. También fijará la versión de Rust, porque hoy cada flujo instala la estable del día (`.aether/cloud.json:16,39`).
+`AGENTS.md:9` prohíbe compilar y probar en el PC, salvo petición expresa (`AGENTS.md:11`). Por eso la primera unidad del plan es C1, un flujo manual que prueba y compila un commit exacto en Windows y Linux. Solo con autorización aparte se podría avanzar `develop` al candidato validado; nunca `main`. También fijará la versión de Rust, porque hoy cada flujo instala la estable del día (`.aether/cloud.json:16,39`).
 
-Un commit queda validado con dos recibos, uno por sistema. `/merge` seguirá negado aquí mientras falte un recibo válido de ese commit, emitido por una máquina autorizada (C8). La pregunta P18 decide si pedir el trabajo desde Aether cuenta como asignar esa máquina.
+La validación exige dos recibos satisfactorios de la batería completa y de los binarios requeridos, uno por sistema, del mismo candidato exacto. `/merge` seguirá negado aquí mientras falte un recibo válido de ese commit, emitido por una máquina autorizada (C8). La pregunta P18 decide si pedir el trabajo desde Aether cuenta como asignar esa máquina.
 
 La receta completa, la firma de los ejecutables (pregunta P17) y las licencias están en T17.10.
 
@@ -2067,7 +2071,7 @@ Aether garantiza que cada resultado queda **registrado** y puede volver a ejecut
 | No borra el último punto válido | Continúa en la posición correcta de los datos | Emite la factura final |
 | Llama reanudación solo a la que avanza | Produce un modelo de calidad | Avisa, o no, de una interrupción |
 
-El cierre seguirá este orden: última métrica, exportación, subida, verificación de huellas, final del registro, **recibo, siempre el último en subir**, petición de borrado, confirmación de que la máquina ya no existe y aviso. Sin el recibo en el almacén no se pide borrar. Si falta la confirmación, el mensaje será «modelo guardado, cierre pendiente», no «terminado».
+El cierre seguirá este orden: última métrica, exportación, subida, verificación de huellas, final del registro, **recibo, siempre el último en subir**, petición de borrado, confirmación de que la máquina ya no existe y aviso. Sin el recibo y todas las salidas obligatorias comprobadas fuera, Aether no pide borrar. El corte de un ejecutor efímero puede ocurrir antes; no se garantiza entonces la última escritura. Si falta la confirmación, el mensaje será «modelo guardado, cierre pendiente», no «terminado».
 
 ### 18.10 Por qué esperar a un entrenamiento real
 
@@ -2629,7 +2633,7 @@ Aether muestra las ofertas y la persona elige la [L4, a 0,80 USD por hora](https
 
 **Fase 6, solo si se construye C37 (RunPod).** Un entrenamiento con tope de 10 USD debe acabar antes de las 09:00. El PC está apagado y dirige `taller-planes`. La persona ha permitido alquilar una sustituta, algo desactivado por defecto (pregunta P8).
 
-A las 02:52 la RTX 4090 deja de responder. Aether pregunta a RunPod, pide eliminarla y espera la confirmación. El último punto comprobado es de las 02:40. Con 4,62 USD ya gastados, busca otra GPU que quepa en lo que queda y elige una A40 de 48 GB, que costará como máximo 3,53 USD hasta las 09:00. El total máximo es 9,37 USD con margen: cambiar de máquina no renueva el presupuesto.
+A las 02:52 la RTX 4090 deja de responder. No se ordena borrarla. En este ejemplo RunPod confirma la pérdida del recurso y el almacén permite comprobar que no llegó un recibo. El último punto comprobado es de las 02:40. Tras registrar la interrupción y descontar 4,67 USD, se elige una A40 de 48 GB. Se estiman 3,53 USD hasta las 09:00. Con almacenamiento y margen se reservan en total 9,43 USD: cambiar de máquina no renueva el presupuesto. Sin confirmación, el trabajo seguiría en duda.
 
 Si el primer paso registrado no es posterior al guardado, el programa ignoró el punto y Aether lo detiene antes de pagar dos veces lo mismo.
 
@@ -3198,7 +3202,7 @@ Una máquina dice en `caps`, dentro de la respuesta a `hello`, qué campos opcio
 | `inputs` (C29) | Entradas resueltas a una versión exacta, con tamaño y huella |
 | `store` (C29) | Almacén al que van salidas y puntos de control. Con `null` se quedan en la máquina |
 
-`owner` y `epoch` no están en `spec.json`, porque cambian durante la vida de la ejecución; viajan en cada mensaje y se guardan en `owner.json` con el nombre de la unidad, `boot_id`, `spec_sha`, `resume_from` y `used`.
+`owner` y `epoch` no están en `spec.json`, porque cambian durante la vida de la ejecución; se transmiten al iniciar o delegar y se guardan en `owner.json` con el nombre de la unidad, `boot_id`, `spec_sha`, `resume_from` y `used`.
 
 **Cómo se crea un intento.** `serve`, el proceso que atiende una conexión, sigue este orden:
 
@@ -3482,7 +3486,7 @@ Reglas comunes:
 - **RunPod** se trata como `Executor`: recibe la petición al arrancar, no admite SSH y deja todo en el almacén, sin el cual no se alquila. Se envía siempre `restarts` con `policy: NEVER` y `terminateOnExit: true`, además de `stopAt`, porque la política normal [vuelve a arrancar el contenedor al salir, y `stopAt` detiene sin borrar](https://docs.runpod.io/pods/pod-lifecycle.md).
 - **Google.** Detener o suspender [borra la hora de fin](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime). Antes de volver a encender se fija otra, dentro del mismo permiso.
 - **Huella SSH.** Si el proveedor no la da por un canal seguro, `host_key` es `null` y Aether no se conecta por SSH.
-- **Creación sin respuesta.** Tras `unknown_outcome` solo se usa `find`. Se exige la prueba de ausencia de T13.3: dos respuestas vacías tras el plazo de la operación más 10 minutos y una garantía de visibilidad aplicable. Hasta entonces no se vuelve a crear. Una repetición idempotente solo es segura con la misma clave y dentro de la garantía documentada del proveedor.
+- **Creación sin respuesta.** Tras `unknown_outcome` solo se usa `find`. Se exige la prueba de ausencia de T13.3: dos respuestas vacías tras el plazo de la operación más 10 minutos y una garantía de visibilidad aplicable. Hasta entonces no se vuelve a crear. Cuando se pueda repetir se conservará la misma clave; una garantía de idempotencia solo vale dentro del alcance y plazo documentados por el proveedor.
 
 | Código | Significado | Repetición |
 |---|---|---|
@@ -3542,7 +3546,7 @@ Un código desconocido, una salida ilegible o un programa que se cuelga al crear
 | `metrics` | Por nombre, `last` y `best`, con su paso |
 | `times.clock` | `ok` o `doubtful`, reloj dudoso (sección 14.8) |
 
-Un recibo `lost` o `refused` escrito por `serve` o `tick` usa el mismo formato, con `null` en lo que no se conoce. Cuando ejecuta un servicio externo, el PC construye el recibo con lo que recoge. El recibo de verificación actual contiene commit, pruebas fallidas y resultado, pero no entorno ni salidas (`crates/aether-worktrees/src/verify.rs:149-158`); C9 lo amplía a este formato.
+Un recibo `lost` o `refused` escrito por `serve` o `tick` usa el mismo formato, con `null` en lo que no se conoce. En Actions, el PC construye el recibo a partir de la evidencia que recoge del servicio. En Jobs y RunPod, el supervisor debe subirlo antes de salir para que el PC o el responsable pueda recogerlo más tarde. El estado del proveedor no sustituye ese recibo. El recibo de verificación actual contiene commit, pruebas fallidas y resultado, pero no entorno ni salidas (`crates/aether-worktrees/src/verify.rs:149-158`); C9 lo amplía a este formato.
 
 ### T6.9 Aprobación, permiso, plan, horario y política
 
@@ -4172,7 +4176,7 @@ Un servicio (fase 8) usa en `running` tres fases: `healthy`; `unhealthy`, tras l
 | `uncertain` → `gone` | Ausencia demostrada bajo las condiciones de T13.3, no solo por dos consultas vacías |
 
 - La fila solo pasa a `gone` con un coste estimado; hasta entonces la reserva cuenta entera en todos los topes.
-- En RunPod, el final normal del programa borra el recurso. El corte por la hora de fin solo lo detiene, y Aether pide después el borrado (T6.7).
+- En RunPod, el final normal del programa borra el recurso. El corte por la hora de fin solo lo detiene y puede destruir el disco efímero. Antes de pedir el borrado se aplica T14.3.
 - Si una máquina de Google termina antes de su hora con el PC apagado, queda detenida y su disco sigue cobrándose hasta que se abra Aether o actúe el responsable de un plan. La tarjeta lo dice.
 - Mientras un recurso no esté en `gone`, se comprueba al abrir Aether y cada hora.
 
@@ -4259,7 +4263,7 @@ Son perfiles **propuestos** para T6.7, no promesas generales sobre la marca. El 
 | RunPod · `executor` | `market` en Community; solo contenedor Linux y datos aptos para su confianza | `provider`: [`stopAt`](https://docs.runpod.io/pods/pod-lifecycle.md), sin reinicios y terminación al salir; sin SSH. El corte puede detener sin borrar | Saldo sin recarga bajo la misma condición. El disco efímero se pierde al parar; no adjuntar un volumen facturable sin reserva propia |
 | Hetzner · equipo fijo | Cuenta Linux administrada por el usuario; no ofrece alquiler automático en este diseño | `none`: el supervisor limita el proceso, no el contrato | [Se cobra hasta el borrado](https://docs.hetzner.com/cloud/billing/faq/), incluso apagado |
 
-El adaptador traduce las acciones al contrato: en un trabajo sin máquina administrable, acabar el proceso no equivale a invocar `delete` sobre una máquina. Si no hay apagado externo comprobable, el destino solo se ofrece como fijo. Si no se puede conservar el resultado ante la pérdida del disco, se informa de ese límite o se descarta la oferta. Los servicios de modelos, licencias y tráfico no están cubiertos por un tope de CPU.
+El adaptador traduce las acciones al contrato: en un trabajo sin máquina administrable, acabar el proceso no equivale a invocar `delete` sobre una máquina. Si no hay apagado externo comprobable, el destino solo se ofrece como fijo. Si no se puede conservar el resultado ante la pérdida del disco, se informa de ese límite o se descarta la oferta. Los servicios de modelos, licencias y tráfico no están cubiertos por un tope de CPU. «Borrado confirmado» significa que el proveedor ya no presenta el recurso como existente; no certifica el borrado seguro de copias internas ni de respaldos del proveedor.
 
 ### T13.3 Antes de crear y después de un corte
 
@@ -4293,7 +4297,7 @@ Recurso que sobrevive al trabajo, con 730 horas por mes cuando corresponde:
 | [Volumen de red](https://docs.runpod.io/storage/network-volumes) de 100 GB | El borrador encontró tarifas de 7 y 9 | Sin resolver la discrepancia para la oferta, no automatizar |
 | Resultados, cachés y puntos de control | Depende de retención, lecturas y región | Mostrar fecha de próxima revisión y último ejemplar recuperable; no caduca la única copia por ahorrar |
 
-Las 72 horas son una fecha de revisión, no una garantía de borrado. Si quedan datos o el PC sigue apagado, la cuenta puede seguir creciendo. El aviso y el cálculo mensual deben reflejarlo incluso si se superó el tope.
+Las 72 horas marcan una revisión, no garantizan el borrado. Si quedan datos o el PC sigue apagado, la cuenta puede seguir creciendo. El aviso y el cálculo mensual deben reflejarlo incluso si se superó el tope.
 
 [Volver al índice](#indice)
 
@@ -4330,7 +4334,7 @@ Procesar bajo un solo escritor por plan. Releer después de tomar el cerrojo. Ap
 | Corte entre PC y máquina | Todo lo que corre en la máquina | Nada; la vista se retrasa | Reintenta y sigue desde el último suceso | No |
 | Máquina sin internet | El cómputo local | Turnos de agentes que necesitan su modelo | Reintenta subidas; el permiso sigue contando | Si dura más que la espera permitida |
 | Registro perdido | Carpetas y recibos de cada máquina | Topes, precios y aprobaciones posteriores a la última copia | Reconstruye el índice de ejecuciones | Para restaurar la copia y volver a aprobar |
-| Responsable del plan caído | Pasos ya iniciados en otras máquinas | Nada; los pasos siguientes esperan | El temporizador reactiva `tick` y concilia antes de continuar | Para trasladar el plan |
+| Responsable del plan caído | Pasos ya iniciados en otras máquinas | Los pasos siguientes esperan; los plazos siguen corriendo | Al volver la máquina y su gestor de usuario, el temporizador reactiva `tick` y concilia | Para trasladar el plan |
 | Muere el supervisor | Carpeta, registro y puntos de control | Lo posterior al último punto de control | El sistema cierra el grupo de procesos; se aplica la regla de reintentos | Si `effects` es `external` |
 | Reinicio de la máquina | El disco | Todos los procesos | Detecta otro `boot_id` y aplica T14.1 antes de reanudar | Si el CLI pide iniciar sesión |
 | Máquina desaparecida | Lo que ya salió de ella | Su disco | Confirma la pérdida, consulta el almacén y aplica 14.4; no repite si ignora el resultado | Si era propia o faltan resultados |
@@ -4363,6 +4367,8 @@ Un trabajo efímero puede morir antes de subir el recibo. Para admitirlo se exig
 2. El responsable persiste el plan, comprueba que puede actuar sobre todos los destinos y activa el temporizador antes de responder `open`. Si no se pueden confirmar esas condiciones, el PC muestra «Entrega sin confirmar», consulta `plan.get` y no toma el silencio por una negativa.
 3. Un arranque, el fin de una unidad y el temporizador pueden coincidir. Solo un `tick` decide por plan; los demás releen su avance. Se guardan primero las intenciones y se consultan los efectos pendientes antes de iniciar otros. Cuando no queda ningún plan abierto se desactiva ese temporizador; los horarios aprobados mantienen los suyos.
 4. Al volver el PC consulta al responsable. Una retirada debe confirmarse o el plan queda bloqueado. No hay elección automática de otro responsable: para transferir autoridad hay que excluir al anterior, conciliar el consumo e instalar una generación mayor en los destinos. Si uno no responde, no se presupone excluido.
+
+El temporizador del responsable no sustituye al barrido global de 13.5. Si se detiene su gestor de usuario, los pasos ya entregados a otros destinos conservan sus límites independientes, pero no habrá decisiones ni avisos nuevos hasta recuperarlo. Comprobar en el alta que el gestor arranca sin una sesión interactiva y que el temporizador sobrevive a un reinicio; si no, el destino no puede recibir planes.
 
 **Caso de aceptación.** El PC pierde la respuesta a la entrega; el responsable se reinicia después de que termine el primer trabajo. El temporizador recupera el recibo, inicia el siguiente paso como máximo una vez con el saldo restante y conserva el aviso. Al reconectar, el PC recupera el mismo historial sin crear otro intento. Si el temporizador no quedó armado, no se puede mostrar «Ya puedes apagar este PC». Es un caso propuesto, no una prueba ejecutada.
 
@@ -4508,7 +4514,7 @@ Lanzar `release.yml` a mano no publica nada: la entrega en GitHub exige una etiq
 C7 (GitHub Actions como ejecutor) implementa la interfaz `Executor` de T6.7 en este orden:
 
 1. **Comprobar.** Lee la sesión de GitHub, el tipo de repositorio y si el flujo de Compute está instalado. Un lanzamiento manual [exige que el archivo del flujo esté en la rama principal](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow). La primera vez en cada proyecto, Aether propone ese archivo como un cambio y el usuario lo integra. En el repositorio de Aether eso incluye el flujo de C1 (validación en GitHub): llega a `main` por decisión del usuario, nunca por Aether.
-2. **Lanzar.** Envía ejecución, intento, commit y huella de la receta. La respuesta [incluye `workflow_run_id`](https://docs.github.com/en/rest/actions/workflows), que el piloto ya lee (`src-tauri/src/aether/cloud/github.rs:159-168`). El nombre de la ejecución contiene los dos identificadores, de modo que `find` la encuentra si la respuesta se pierde.
+2. **Lanzar.** Envía ejecución, intento, commit y huella de la receta. La respuesta [incluye `workflow_run_id`](https://docs.github.com/en/rest/actions/workflows), que el piloto ya lee (`src-tauri/src/aether/cloud/github.rs:159-168`). El nombre de la ejecución contiene los dos identificadores, para poder buscarla si la respuesta se pierde. Una búsqueda vacía no autoriza un segundo envío. Si no se identifica una única ejecución del repositorio, flujo, commit e intento, se conserva «Envío sin confirmar» (T13.3).
 3. **Ejecutar.** El trabajo descarga el commit exacto con todo su historial (`fetch-depth: 0`), sin guardar credenciales y con permiso de solo lectura, y ejecuta los pasos de la receta. `timeout-minutes` sale de los límites de la receta; GitHub admite [6 horas por trabajo](https://docs.github.com/en/actions/reference/limits).
 4. **Seguir.** Aether ya lee estado y registros, recortados, sin secretos conocidos y tratados como texto no confiable (`src-tauri/src/aether/github_ci.rs:1-6`). C8 (`/compilar`) y C7 parten de él.
 5. **Recoger.** Aplica las comprobaciones de T17.5.
@@ -4868,7 +4874,7 @@ En una máquina basta una orden en la receta: `torchrun --standalone --nproc-per
 |---|---|---|---|
 | Hugging Face Jobs | [`--timeout`](https://huggingface.co/docs/hub/jobs-configuration), por intento; 30 minutos si no se indica | [Se descarta al terminar](https://huggingface.co/docs/hub/jobs-training) | Un solo intento, los dos límites de tiempo y todo en el bucket |
 | RunPod | [`stopAt`](https://docs.runpod.io/pods/pod-lifecycle.md) detiene, normalmente en unos 90 segundos; no borra | Se vacía al detenerse | Política de reinicio fija y borrado del pod |
-| Google Compute Engine | [`terminationTime`](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime): detener o borrar, elegido al crear | Se conserva y se cobra si se detiene | La GPU [exige cuota](https://docs.cloud.google.com/compute/docs/gpus/about-gpus) aprobada antes |
+| Google Compute Engine | [`terminationTime`](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime): permite detener o borrar al crear; elegir detener para conservar el estado | Se conserva y se cobra si se detiene | La GPU [exige cuota](https://docs.cloud.google.com/compute/docs/gpus/about-gpus) aprobada antes |
 | Modal | Por función, [24 h como máximo](https://modal.com/docs/guide/timeouts) | No estudiado | Sin adaptador previsto |
 | Lambda | No encontrado | No estudiado | Con [dstack](https://dstack.ai/docs/concepts/backends/), fase 8 |
 | Vast.ai | [No figura al crear la instancia](https://docs.vast.ai/api-reference/instances/create-instance.md) | No estudiado | Con dstack, fase 8; solo material que podría ser público |
@@ -4887,11 +4893,11 @@ En una máquina basta una orden en la receta: `torchrun --standalone --nproc-per
 {"restarts":{"policy":"NEVER","terminateOnExit":true},"stopAt":"2026-12-28T08:00:00Z"}
 ```
 
-- Al acabar el supervisor, el pod se borra solo. Únicamente el corte por `stopAt` lo deja detenido, y Aether lo borra después.
+- Al acabar el supervisor, el pod se borra solo. El corte por `stopAt` puede dejarlo detenido sin su disco efímero. Aether concilia el resultado antes de pedir el borrado (T14.3).
 - Detenerlo vacía el disco del contenedor, así que lo que no haya salido antes se pierde. Sin un almacén no se alquila.
 - Se usa solo disco de contenedor, porque un volumen se sigue cobrando con el pod detenido (T13).
 - No se abre SSH: el supervisor recibe la petición al arrancar y deja todo en el almacén.
-- Si el contenedor arrancara dos veces, el segundo supervisor encontraría el recibo o el estado anterior y no repetiría los pasos (T6.2).
+- El cerrojo de T6.2 solo protege si el estado sobrevive. En un contenedor efímero se exige desactivar reinicios y repeticiones del proveedor; no se deduce exclusión de un archivo que podría haber desaparecido.
 
 En los dos casos no hay una máquina que administrar ni systemd: `aether-node exec` es el proceso principal del contenedor.
 
@@ -4925,7 +4931,7 @@ El registro usa la tabla `data_versions` (T7.2): nombre, versión, alias y huell
 
 `AETHER_DEADLINE` es anterior al corte del proveedor, para dejar tiempo a los pasos 3 a 5. El margen se calcula con la velocidad de subida medida en la prueba corta.
 
-Si un trabajo termina con el PC apagado, los pasos 6 a 8 esperan, pero el cobro no: en Hugging Face Jobs el trabajo ya ha terminado y en RunPod el pod se ha borrado. En una máquina de Google sigue cobrándose el disco hasta que alguien la borre (T8.5).
+Con el PC apagado, un responsable disponible puede completar los pasos 6 a 8. Si no lo hay, esperan: el fin normal de Jobs o de un pod autodestruido puede detener el cómputo, pero se debe confirmar al volver. En una máquina de Google sigue cobrándose el disco hasta que alguien la borre (T8.5).
 
 ### T18.10 Qué debe aportar el primer entrenamiento
 
@@ -5343,9 +5349,9 @@ El cálculo de E0 suma los límites de los trabajos: 90 y 120 minutos en Windows
 | Google `e2-standard-4`, 16 GB, disco de 100 GiB | Agentes y compilar | 51,31 USD |
 | Cualquiera de las dos con la prueba gratuita de Google | Igual | 0 |
 
-Las dos filas de Google suman la máquina ([0,0335 y 0,1340 USD por hora](https://cloud.google.com/products/compute/pricing/general-purpose)), la dirección IPv4 ([0,005 USD por hora](https://cloud.google.com/vpc/network-pricing)) y el disco ([0,10 USD por GiB y mes](https://cloud.google.com/compute/disks-image-pricing)). No incluyen el tráfico de salida, que aquí es pequeño. La prueba gratuita da [300 USD durante 90 días](https://docs.cloud.google.com/free/docs/free-cloud-features) a quien nunca ha sido cliente de pago (pregunta P4); no admite GPU.
+Las dos filas de Google suman la máquina ([0,0335 y 0,1340 USD por hora](https://cloud.google.com/products/compute/pricing/general-purpose)), la dirección IPv4 ([0,005 USD por hora](https://cloud.google.com/vpc/network-pricing)) y el disco ([0,10 USD por GiB y mes](https://cloud.google.com/compute/disks-image-pricing)). No incluyen el tráfico de salida, que aquí es pequeño. Según el estudio anterior, la prueba gratuita daba [300 USD durante 90 días](https://docs.cloud.google.com/free/docs/free-cloud-features) a quien nunca ha sido cliente de pago (pregunta P4); no admite GPU.
 
-**Total de la fase 0.** Con un equipo propio y un repositorio público, 1,06 USD como máximo. Con el servidor de 16 GB y un repositorio privado, 55,82 USD, de los que 3,45 caben en lo que ya incluye GitHub. Los turnos de los agentes consumen además tus suscripciones.
+**Escenarios de coste de la fase 0.** Con un equipo propio y un repositorio público, 1,06 USD de presupuesto estimado, sin electricidad. Con el servidor de 16 GB y un repositorio privado, 55,82 USD, de los que 3,45 caben en lo que ya incluye GitHub. Los turnos de los agentes consumen además tus suscripciones.
 
 ### T23.2 E0. Validar en GitHub lo que ya existe
 
@@ -5424,13 +5430,13 @@ hf jobs run --flavor cpu-upgrade --timeout 2h -v ./copia-aether:/src IMAGEN -- b
 
 ### T23.6 E4. Una máquina de Google con hora de fin
 
-Solo hace falta antes de C31 (Google Compute Engine).
+Solo hace falta antes de C31 (Google Compute Engine). Las tres máquinas son desechables y no contienen resultados de usuario; la acción de borrado anticipado se estudia aquí, no se propone para ejecuciones con estado.
 
 1. Leer el precio del día y calcular la ventana de la sección 13.
 2. Crear una máquina pequeña con [`--termination-time` y `--instance-termination-action`](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime), a 30 minutos y con la acción `DELETE`. No apagarla desde dentro ni desde el PC, para que solo actúe el proveedor.
 3. Repetir con la acción `STOP`. Anotar qué recursos siguen existiendo y cobrándose, y que la hora de fin ha desaparecido.
 4. Solo con datos desechables de esta prueba, no con resultados de usuario, crear una tercera con `DELETE` y apagarla desde dentro a los 5 minutos. Pasada la hora de fin, comprobar si la máquina y su disco siguen existiendo. La documentación dice que detenerla borra esa hora, por lo que se espera que sigan y que el disco se cobre.
-5. Borrar todo lo que lleve la etiqueta de la prueba y comprobar la factura dos días después.
+5. Comprobar identidad y pertenencia de cada recurso y borrar solo los creados y autorizados para esta prueba y comprobar la factura dos días después.
 
 *Se supera si* la primera máquina termina como máximo 60 segundos después de la hora (la documentación admite hasta 30 de retraso), si no queda ningún recurso con la etiqueta y si el gasto facturado no pasa de 1 USD.
 
@@ -5453,7 +5459,7 @@ Cada fila se repite cortando en todos los puntos indicados. Los archivos `receip
 | Permiso (C9, C10) | PC apagado al vencer el tiempo; durante un reintento; tras reiniciar; segundo intento en otra máquina con 5 horas consumidas de 8; reloj adelantado o atrasado | El trabajo se detiene sin el PC. Los reintentos no amplían el permiso: el segundo dispone de 3 horas. Un reloj erróneo no lo alarga y se marca «reloj dudoso» |
 | Cancelar, `cancel` (C10, C24) | En la cola; entre dos intentos; respuesta perdida; `start` retrasado que llega después | No se crea otro intento. El `start` retrasado encuentra el recibo `refused`. «Cancelado» solo se muestra con el recibo de todos los intentos |
 | Entregar un plan, `plan.put` (C24, entrega y ausencia) | Falta una entrada, un secreto o una herramienta; antes y después de guardarlo; respuesta `open` perdida; retirada que llega antes que el plan | Sin todas las piezas nunca responde `open`. «Ya puedes apagar este PC» solo aparece después de `open`. Mientras no se conoce la respuesta, el PC no decide sobre esas ejecuciones. Una orden con un `epoch` menor recibe `denied` |
-| Plan con el PC apagado (C24) | Reinicio de la máquina responsable; muerte del supervisor; las dos cosas | `tick` lo detecta. El reintento permitido, o el aviso, se produce una sola vez y sin el PC |
+| Plan con el PC apagado (C24) | Reinicio del responsable; muerte del supervisor; gestor de usuario detenido | Sin gestor no hay avance prometido. Al volver, el temporizador de la máquina responsable invoca `tick` y se produce un solo reintento permitido o aviso, sin esperar el barrido del PC |
 | Enviar y recibir código (C13, código de ida y vuelta) | `git push` cortado; objeto dañado; envío mayor que el límite; referencia fuera de `refs/aether/in/`; mismo archivo cambiado en el PC; archivo nuevo sin confirmar | Ninguna rama ni archivo tuyo cambia. El conflicto se nombra antes de ofrecer la integración |
 | Recibir resultados en Windows (C14, resultados) | Descarga cortada; nombres con `..`, `\`, `:`, ruta absoluta, enlace, nombre reservado, punto o espacio final; dos nombres que solo difieren en mayúsculas | Nada se crea fuera de la cuarentena. Un archivo incompleto nunca recibe su nombre final |
 | Limpiar, `forget` (C14) | Repetido; con salidas sin recoger; cortado a mitad | No borra lo que no se ha recogido. `status` responde `ended` con `forgotten: true` |
@@ -5461,7 +5467,7 @@ Cada fila se repite cortando en todos los puntos indicados. Los archivos `receip
 | Contar gasto (C28, dinero) | Peticiones simultáneas; una reserva abierta ayer que sigue abierta hoy; cobro mayor que lo estimado | Nunca se reserva más que el tope. La reserva abierta cuenta en todos los periodos. El exceso corrige la reserva ya cerrada |
 | Crear un alquiler (C28) | Respuesta perdida; búsqueda vacía una vez; dos veces antes del plazo | No se crea otra máquina hasta probar la ausencia: dos búsquedas vacías, pasado el plazo. La reserva sigue abierta |
 | Apagar un alquiler (C28, C29, C31) | Se anulan por turnos todos los mecanismos menos uno: supervisor, temporizador del sistema y corte del proveedor | El que queda actúa. Un borrado sin confirmar mantiene la reserva |
-| Borrar una máquina (C28, C31) | Recibo sin subir; corte entre subirlo y pedir el borrado; máquina ya borrada por el proveedor | Sin recibo a salvo no se borra. Al conciliar, se busca en el almacén antes de declarar `lost` |
+| Borrar una máquina (C28, C31) | Omitir o cortar por separado el recibo, final del registro, commits del agente y cada salida obligatoria; corromper una huella; simular desaparición externa | Cualquier falta bloquea el borrado automático. Si el proveedor ya la retiró, buscar el recibo y distinguir ausencia confirmada de almacén inaccesible antes de decidir `lost` o `uncertain` |
 | Contenedor alquilado (C29, C37) | El programa termina con 0 y con 1; el proveedor vuelve a arrancar el contenedor | Los pasos se ejecutan una sola vez |
 | Series y horarios (C26) | Muerte del motor a mitad; nodo actualizado a mitad; dos disparos de la misma cita; máquina apagada a la hora | Las hijas que ya constan no se repiten. Una cita se lanza una vez |
 | Datos grandes (C35, motores de datos) | Cinco cortes al transferir 10 GB | Con `restic`, o con `rclone` y muchos archivos, se repite como máximo el 10 % de los bytes (propuesta). Con `rclone`, un archivo a medias empieza de nuevo (sección 10.6) |
@@ -5495,11 +5501,11 @@ Cada fila se repite cortando en todos los puntos indicados. Los archivos `receip
 **Casos de seguridad.** Se repiten en cada unidad que añade una vía nueva:
 
 - Un texto hostil llega en el turno N y la acción se pide en el turno N+1: sigue haciendo falta la tarjeta (C8, C22, C39).
-- Ninguna línea de órdenes, registro, base de datos ni archivo que quede en disco contiene el valor de un secreto (C12).
+- En las vías gestionadas por Aether, ninguna línea de órdenes, registro, base de datos ni archivo que quede en disco contiene el valor del secreto de prueba (C12).
 - La clave SSH restringida admite `serve`, `recv`, `send`, `attach` y ambas operaciones Git solo con los argumentos y destinos autorizados de T6.5. No abre un intérprete de órdenes ni reenvía puertos (C10, C11, C13, C19).
 - Una dependencia ejecutada durante la compilación no puede leer las sesiones de la cuenta de agentes ni las claves del responsable. No conceder esos accesos por pertenecer al mismo equipo (C12, C21, C24).
 - Al dar de baja una máquina se retiran también las claves con las que ella entraba en otras (C11, C24).
-- Un proyecto `restricted` exige permiso de máquina. Por separado se niega enviar su contenido, registros o resúmenes al chat o a un agente sin permiso que nombre al proveedor del modelo. Autorizar uno de estos destinos no habilita el otro (C12, C22).
+- Un proyecto `restricted` exige permiso de máquina. Por separado se niega enviar su contenido, registros o resúmenes al chat o a un agente sin permiso que nombre al proveedor del modelo. Intentar también leer un archivo restringido desde la cuenta del agente, fuera del chat: si el sistema permite leerlo y el modelo no está autorizado, la cuenta no es apta. Autorizar uno de estos destinos no habilita el otro (C12, C22).
 
 ### T23.10 Archivos y pruebas adicionales de cada unidad
 
@@ -5698,13 +5704,13 @@ La última columna compara solo el precio por hora, sin los costes fijos. Con es
 | 07:12 | C24 | `taller-planes` lee el recibo, confirma que el trabajo acabó y avisa |
 
 - **Coste calculado:** 15 minutos más 8 horas a 0,80 USD, 6,60 USD.
-- **Hora límite aprobada:** 10:00, contando dos esperas de GPU de 30 minutos, la prueba y las 10 horas. `AETHER_DEADLINE` se fija 15 minutos antes del corte de cada trabajo.
+- **Hora límite aprobada:** 10:10, contando desde las 22:50 dos esperas de GPU de hasta 30 minutos, la prueba de 15 minutos, 5 minutos entre envíos y las 10 horas. En el trabajo largo se reservan los últimos 15 minutos para el cierre si la subida medida cabe en ese intervalo. La prueba corta usa su propio margen dentro de sus 15 minutos.
 - **Guardar cada 15 minutos** exige que el programa colabore: Trainer [guarda por pasos, épocas o mejor resultado](https://huggingface.co/docs/transformers/main/en/main_classes/trainer). El ayudante opcional lee el intervalo en `AETHER_CHECKPOINT_EVERY_SECS`.
 - **Sin `taller-planes`**, el trabajo termina igual y el modelo queda en el bucket, pero nadie reintenta ni avisa hasta que se abra Aether. La tarjeta lo dice antes de aprobar.
 
 ### T25.5 Se pierde la máquina y se reanuda en otra GPU
 
-El entrenamiento es el mismo, con 18.000 pasos y otra imagen, en RunPod. El permiso incluye la sustitución, y la clave limitada de RunPod está solo en `taller-planes`:
+Este es otro ejemplo en RunPod, con 18.000 pasos y otra imagen. A diferencia de T25.4, se aprueban 12 horas activas como máximo, con fin absoluto a las 09:00 y 10 USD para ambos intentos. Se dispone ya de una medida de rendimiento; no se vuelve a cobrar una prueba corta. El permiso incluye la sustitución, y la clave limitada de RunPod está solo en `taller-planes`:
 
 ```json
 {"provision":{"provider":"runpod","max":1,"secret":"runpod-entrenar"}}
@@ -5713,23 +5719,23 @@ El entrenamiento es el mismo, con 18.000 pasos y otra imagen, en RunPod. El perm
 | Hora | Unidad | Qué ocurre |
 |---|---|---|
 | 02:52 | C24 | La RTX 4090 deja de escribir en el almacén. El intento queda `uncertain`, no «terminado» |
-| 02:57 | C37 | RunPod informa de un error. Se pide el borrado y se consulta hasta que el recurso ya no aparece. Sin esa prueba no hay segundo intento |
+| 02:57 | C37 | El proveedor informa de que retiró el recurso. No se ordena borrarlo ni se crea otro; queda comprobar el estado final y el almacén |
 | 02:59 | C32 | El proveedor confirma la pérdida y el almacén confirma que no hay recibo. Se cierra el intento como `lost`. El último punto comprobado es el paso 10.125, de las 02:40 |
-| 03:01 | C28 | Consumido: 4,62 USD y 5 h 12 min. Lo gastado viaja en `used` y se descuenta del permiso |
+| 03:01 | C28 | Consumido: 4,67 USD y 5 h 12 min. Lo gastado viaja en `used` y se descuenta del permiso |
 | 03:03 | C37 | No hay otra RTX 4090. La oferta más barata que cabe es una [A40 de 48 GB, a 0,59 USD por hora](https://www.runpod.io/pricing) |
-| 03:05 | C37 | Se crea la máquina con [clave de idempotencia](https://docs.runpod.io/api-reference-v2/pods/create-a-pod.md) y fin a las 09:00 |
+| 03:05 | C37 | Si el adaptador confirmó las capacidades de T13.3 y la oferta sigue vigente, se crea la máquina con [clave de idempotencia](https://docs.runpod.io/api-reference-v2/pods/create-a-pod.md) y fin a las 09:00 |
 | 03:20 | C32 | El supervisor prueba la GPU, descarga el punto, comprueba las huellas y define `AETHER_RESUME_FROM` |
 | 03:25 | C33 | El primer paso registrado es el 10.126 |
 
 Lo consumido, tal como lo recibe el segundo intento:
 
 ```json
-{"attempt":2,"used":{"attempts":1,"active_s":18720,"spent_micro":4620000}}
+{"attempt":2,"used":{"attempts":1,"active_s":18720,"spent_micro":4670000}}
 ```
 
-**Dinero.** 5 h 55 min de A40 son 3,49 USD, más 0,04 de disco: 3,53. Con los 4,62 anteriores y 0,37 de almacén suman 8,52 USD, y 9,37 con el margen del 10 %, dentro de los 10 aprobados.
+**Dinero.** Supuesto: el primer intento se factura por 5 h 12 min a 0,89 USD/h más 0,04 de disco, unos 4,67 USD. Las 5 h 55 min de A40 son 3,49 USD, más 0,04 de disco: 3,53. Con los 4,67 anteriores y 0,37 de almacén suman 8,57 USD, y 9,43 con el margen del 10 %, dentro de los 10 aprobados. Al segundo intento le quedan 6 h 48 min de tiempo activo, pero manda el corte de las 09:00 y hay que reservar tiempo para la subida.
 
-**Final de la máquina.** Se envían siempre `restarts` con `policy: NEVER` y `terminateOnExit: true`, además de `stopAt`. Así, cuando el programa acaba, el pod, que es el contenedor alquilado, se borra solo. Si lo corta `stopAt`, [queda detenido y su disco se vacía](https://docs.runpod.io/pods/pod-lifecycle.md): por eso todo sale antes al almacén, y Aether pide después el borrado.
+**Final de la máquina.** Se envían siempre `restarts` con `policy: NEVER` y `terminateOnExit: true`, además de `stopAt`. Así, cuando el programa acaba, el pod, que es el contenedor alquilado, se borra solo. Si lo corta `stopAt`, [queda detenido y su disco se vacía](https://docs.runpod.io/pods/pod-lifecycle.md): lo que no se subió puede perderse. Antes de pedir el borrado, Aether aplica T14.3.
 
 | Si… | Entonces |
 |---|---|
@@ -6599,7 +6605,7 @@ El recuento del primer borrador fue de 130 observaciones: 6 graves, 80 important
 | Se podía borrar una máquina alquilada antes de guardar su recibo y sus registros | Interrumpir la subida del recibo debe impedir el borrado automático. Tras un borrado externo, buscar el recibo antes de decidir si reintentar | T6.7, T8.5, T14.3, T23.8 |
 | Con el PC apagado, nada volvía a mirar un plan entregado si el responsable se reiniciaba o fallaba | Reiniciar con el PC apagado: el temporizador reactiva la conciliación; un evento repetido no lanza otro trabajo | 5, T6.5, T14.4 |
 | Las frases sobre los límites de un agente eran falsas: con terminal puede leer y usar todo lo que haya en su cuenta | Separar cuentas de compilación, agentes y coordinación. Comprobar que la primera no lee sesiones ni claves de las otras. Los límites de Aether solo gobiernan sus propias vías | 12 y D26 |
-| Un proyecto marcado como restringido podía llegar al proveedor de un modelo a través de un agente o del chat | Sin permiso que nombre al proveedor del modelo, ni agente ni chat reciben esos datos, incluidos registros y resúmenes. Probar ambos caminos | 12.4, P9, T23.9 |
+| Un proyecto marcado como restringido podía llegar al proveedor de un modelo a través de un agente o del chat | Aether bloquea ambos envíos sin permiso para el proveedor del modelo. Si la cuenta de terminal puede leer los datos por otra vía, separarla antes de admitirla | 12.4, P9, T23.9 |
 | Las reglas de arranque permitían dos procesos del mismo intento, o ninguno, tras un corte en un mal momento | Cortar antes y después de publicar la carpeta y el estado. Repetir la misma identidad; nunca relanzar pasos iniciados. El cerrojo libre no basta para declarar pérdida | T6.2, T8.3, T14.1, T23.8 |
 | La clave SSH restringida no dejaba pasar las propias operaciones del diseño | Probar control, bloques, terminal y las dos operaciones Git sobre el repositorio permitido. Deben rechazarse toda otra orden, ruta o reenvío | 12.3, T6.5, T23.9 |
 
@@ -6643,6 +6649,8 @@ El archivo más reciente que ya estaba ensamblado como borrador no incluía las 
 | `T6`–`T8`, `T16`–`T20`, `T23`, `T25` | Diez referencias originales. Se conservaron los ejemplos y se ajustaron las reglas de cierre. No se presupone que sus autores hubieran concluido o validado sus cambios |
 | Versión anterior de 13, sección 14 y ejemplos de datos y GPU | **T13 y T14 son ediciones nuevas** a partir de esos materiales. No se encontraron como apartados independientes dentro de la carpeta de secciones |
 | `review1.md`–`review3.md`, `canon2.md` y tabla de renumeración | Criterios de la segunda revisión. Los seis casos de C.1 corresponden a distribuido 1–2, seguridad 1–2 e implementación 1–2. Se actualizaron en particular recuperación, pruebas, criterios de abandono y dependencias (14, 23, 24 y 27) y se recontó el anexo A. En 6 y 17 se distinguió la prueba del código de la prueba del binario exacto |
+
+**Segunda lectura independiente de este cierre.** Se contrastaron los seis problemas graves con el texto reunido. Se ampliaron los casos de corte de T23, se distinguió lo que una terminal puede leer de lo que Aether puede enviar y se corrigió el ejemplo de sustitución de GPU de 25.5. Se aclaró también qué puede hacer el responsable sin el PC y qué significa que el proveedor confirme una eliminación. Fue una lectura del diseño, no una prueba en máquinas reales.
 
 El recuento de 130 describe la revisión del primer borrador. **No es una certificación de esta edición ni equivale a 130 pruebas superadas.** Las comprobaciones históricas que se citan en la referencia no se repitieron. Los casos de C.1 son condiciones de aceptación para una futura implementación. El siguiente paso es decidir si vale la pena E0, no iniciar recursos ni aprobar en bloque la hoja de ruta.
 
