@@ -100,3 +100,60 @@ fn failure_guidance_marks_comparison_only_when_a_base_was_compared() {
     assert!(!missing.contains("comprobando si ya fallaba"));
     assert!(missing.contains("Vista previa manual") && missing.contains("/compilar full "));
 }
+
+#[test]
+fn a_newer_retry_supersedes_old_feedback_even_when_its_result_is_unknown() {
+    let failed = sample_retry("old", 100, "failed");
+    for result in ["passed", "failed", "incomplete", "running", "unknown"] {
+        let newer = RetryIdentity { result, ..sample_retry("new", 101, result) };
+        assert!(retry_supersedes(&failed, &newer), "newer {result} must stop stale author feedback");
+    }
+    assert!(!retry_supersedes(&failed, &sample_retry("older", 99, "passed")));
+}
+
+#[test]
+fn supersession_is_project_destination_commit_recipe_and_workflow_scoped() {
+    let old = sample_retry("old", 100, "failed");
+    let mut other = sample_retry("new", 101, "passed");
+    other.project = "another-project".into();
+    assert!(!retry_supersedes(&old, &other));
+    other = sample_retry("new", 101, "passed");
+    other.destination = "other".into();
+    assert!(!retry_supersedes(&old, &other));
+    other = sample_retry("new", 101, "passed");
+    other.sha = "b".repeat(40);
+    assert!(!retry_supersedes(&old, &other));
+    other = sample_retry("new", 101, "passed");
+    other.recipe = "release".into();
+    assert!(!retry_supersedes(&old, &other));
+    other = sample_retry("new", 101, "passed");
+    other.route = Some("org/app:topic:main:control".into());
+    assert!(!retry_supersedes(&old, &other));
+    other = sample_retry("new", 101, "passed");
+    other.workflow = Some("different-workflow".into());
+    assert!(!retry_supersedes(&old, &other));
+}
+
+#[test]
+fn missing_route_or_equal_timestamps_are_ambiguous_and_suppress_feedback() {
+    let old = sample_retry("old", 100, "failed");
+    let mut maybe = sample_retry("new", 101, "passed");
+    maybe.workflow = None;
+    assert!(retry_supersedes(&old, &maybe));
+    maybe = sample_retry("new", 100, "running");
+    assert!(retry_supersedes(&old, &maybe));
+}
+
+fn sample_retry(id: &str, created_ms: u64, result: &'static str) -> RetryIdentity {
+    RetryIdentity {
+        id: id.into(),
+        project: "project-a".into(),
+        destination: "github".into(),
+        sha: "a".repeat(40),
+        recipe: "full".into(),
+        workflow: Some("workflow-v1".into()),
+        route: Some("org/app:main:control".into()),
+        created_ms,
+        result,
+    }
+}

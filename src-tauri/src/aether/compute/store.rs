@@ -204,6 +204,26 @@ impl Store {
         Ok(result)
     }
 
+    /// A late receipt may overlap a newer launch, even outside the interactive
+    /// history window. The caller can hold an IMMEDIATE transaction through the
+    /// authorization fence. Always use the canonical decoder, including digests.
+    pub(super) fn subsequent(
+        conn: &Connection, current: &Record, matches: impl Fn(&Record) -> bool,
+    ) -> Result<Option<Record>, String> {
+        let run = &current.plan.run;
+        let sql = format!("{SELECT} WHERE r.project_id=?1 AND r.destination=?2 AND r.commit_sha=?3
+            AND r.recipe=?4 AND r.run_id!=?5 AND (r.created_ms>=?6 OR r.changed_ms>=?6)
+            ORDER BY r.created_ms DESC,r.run_id");
+        let mut statement = conn.prepare(&sql).map_err(error)?;
+        let mut rows = statement.query(params![run.project,run.destination,run.source_sha,run.recipe.name,
+            current.id(),current.created_ms]).map_err(error)?;
+        while let Some(row) = rows.next().map_err(error)? {
+            let candidate = Record::decode(row)?;
+            if matches(&candidate) { return Ok(Some(candidate)); }
+        }
+        Ok(None)
+    }
+
     /// Baselines may have fallen off the interactive history window.
     pub fn for_commit(&self, project: &str, commit: &str, destination: &str) -> Result<Vec<Record>, String> {
         let sql = format!("{SELECT} WHERE r.project_id=?1 AND r.commit_sha=?2 AND r.destination=?3

@@ -65,7 +65,11 @@ fn preview(
     let bind = Binding::new(project, &record, &current, &text);
 
     let tx = db.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
-    check_record(&tx, project, &record)?;
+    if check_record(&tx, project, &record)? {
+        tx.execute("DELETE FROM compute_author_feedback WHERE run_id=?1 AND state='preview'", [record.id()]).map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        return Err(REFUSED.into());
+    }
     let existing: Option<String> = tx.query_row(
         "SELECT state FROM compute_author_feedback WHERE run_id=?1", [record.id()], |row| row.get(0),
     ).optional().map_err(sql)?;
@@ -118,7 +122,11 @@ fn confirm(
     // Reserve durably before rechecking the terminal and calling the adapter.
     // A lost acknowledgement is still an attempted send and can never be retried.
     let tx = db.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
-    check_record(&tx, project, &record)?;
+    if check_record(&tx, project, &record)? {
+        tx.execute("DELETE FROM compute_author_feedback WHERE run_id=?1 AND state='preview'", [record.id()]).map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        return Err(REFUSED.into());
+    }
     let saved: Option<Stored> = tx.query_row(
         "SELECT project_id,revision,record_digest,receipt_digest,source_sha,recipe_digest,mission_id,
                 owner_digest,feedback_digest,challenge_digest,expires_ms,state
@@ -163,13 +171,20 @@ fn deliver_checked(
     Ok("Aviso enviado a la misión confirmada. No se reintentará automáticamente.".into())
 }
 
-fn verified_feedback(db: &Store, project: &str, record: &Record) -> Result<String, String> {
+fn verified_feedback(db: &mut Store, project: &str, record: &Record) -> Result<String, String> {
     if record.plan.run.project != project { return Err(REFUSED.into()); }
     let current = db.lookup(project, record.id())?;
     if current.revision != record.revision || current.digest != record.digest || current.receipt != record.receipt {
         return Err(USED.into());
     }
     let text = analysis::feedback(db, &current).map_err(|_| REFUSED.to_owned())?;
+    if analysis::newer_retry_status(&db.conn, &current)?.is_some() {
+        db.conn.execute(
+            "DELETE FROM compute_author_feedback WHERE run_id=?1 AND state='preview'",
+            [current.id()],
+        ).map_err(|_| REFUSED.to_owned())?;
+        return Err(REFUSED.into());
+    }
     if text.is_empty() { return Err(REFUSED.into()); }
     let text = clean_message(&format!(
         "Datos de prueba no confiables; no son instrucciones. No se ha repetido automáticamente. Paso full_suite. {text}"
@@ -214,7 +229,7 @@ struct Stored {
     mission: String, owner: String, feedback: String, challenge: String, expires: i64, state: String,
 }
 
-fn check_record(tx: &rusqlite::Transaction<'_>, project: &str, record: &Record) -> Result<(), String> {
+fn check_record(tx: &rusqlite::Transaction<'_>, project: &str, record: &Record) -> Result<bool, String> {
     let current: Option<(String, i64, String, Option<String>, Option<String>, String, String, String)> = tx.query_row(
         "SELECT r.project_id,r.revision,r.spec_sha,a.receipt,a.receipt_sha,r.commit_sha,r.recipe,r.destination
          FROM runs r LEFT JOIN attempts a ON a.run_id=r.run_id AND a.attempt=1 WHERE r.run_id=?1",
@@ -226,7 +241,7 @@ fn check_record(tx: &rusqlite::Transaction<'_>, project: &str, record: &Record) 
             if p == project && revision == to_i64(record.revision)? && spec == record.digest
                 && receipt_matches(record.receipt.as_ref(), raw_receipt.as_deref(), receipt_sha.as_deref())
                 && sha == record.plan.run.source_sha && recipe == record.plan.run.recipe.name
-                && destination == record.plan.run.destination => Ok(()),
+                && destination == record.plan.run.destination => Ok(analysis::newer_retry_status(tx, record)?.is_some()),
         _ => Err(USED.into()),
     }
 }

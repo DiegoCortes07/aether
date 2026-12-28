@@ -18,6 +18,68 @@ pub(super) struct FlakyPlatform {
     pub tests: Vec<String>,
 }
 
+#[derive(Clone)]
+struct RetryIdentity {
+    id: String,
+    project: String,
+    destination: String,
+    sha: String,
+    recipe: String,
+    workflow: Option<String>,
+    route: Option<String>,
+    created_ms: u64,
+    result: &'static str,
+}
+
+fn retry_identity(record: &Record) -> RetryIdentity {
+    let route = github::source(record).ok().map(|source|
+        format!("{}|{}|{}|{}", source.slug.to_ascii_lowercase(), source.branch, source.default, source.control));
+    let result = match (record.phase, record.outcome) {
+        (Phase::Ended, Some(Outcome::Passed)) => "passed",
+        (Phase::Ended, Some(Outcome::Failed)) => "failed",
+        (Phase::Ended, Some(Outcome::Incomplete)) => "incomplete",
+        (Phase::Ended, _) => "unknown",
+        _ => "running",
+    };
+    RetryIdentity {
+        id: record.id().to_owned(), project: record.plan.run.project.clone(),
+        destination: record.plan.run.destination.clone(), sha: record.plan.run.source_sha.clone(),
+        recipe: record.plan.run.recipe.name.clone(),
+        workflow: record.plan.route.get("workflow_v1").and_then(serde_json::Value::as_str).map(str::to_owned),
+        route, created_ms: record.created_ms, result,
+    }
+}
+
+fn retry_supersedes(current: &RetryIdentity, newer: &RetryIdentity) -> bool {
+    if current.id == newer.id || newer.created_ms < current.created_ms
+        || current.project != newer.project || current.destination != newer.destination
+        || current.sha != newer.sha || current.recipe != newer.recipe {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (&current.workflow, &newer.workflow) {
+        if a != b { return false; }
+    }
+    if let (Some(a), Some(b)) = (&current.route, &newer.route) {
+        if a != b { return false; }
+    }
+    // Equal timestamps or an unparseable route are deliberately ambiguous: no stale notice.
+    true
+}
+
+/// Used both for display and inside the final author reservation transaction.
+pub(in crate::aether::compute) fn newer_retry_status(
+    conn: &rusqlite::Connection, record: &Record,
+) -> Result<Option<&'static str>, String> {
+    let current = retry_identity(record);
+    let found = Store::subsequent(conn, record, |candidate| {
+        let mut next = retry_identity(candidate);
+        // A late change to an earlier attempt is ambiguous, not a safe order.
+        next.created_ms = next.created_ms.max(record.created_ms);
+        retry_supersedes(&current, &next)
+    })?;
+    Ok(found.as_ref().map(|entry| retry_identity(entry).result))
+}
+
 impl Difference {
     pub(super) fn message(&self) -> String {
         if self.new.is_empty() { return String::new(); }
@@ -132,6 +194,7 @@ pub(super) fn compare(db: &Store, r: &Record, candidate: &ValidatedEvidence) -> 
 pub(in crate::aether::compute) fn feedback(db: &Store, r: &Record) -> Result<String, String> {
     if r.phase != Phase::Ended || r.outcome != Some(Outcome::Failed)
         || r.plan.run.destination != github::DESTINATION { return Ok(String::new()); }
+    if newer_retry_status(&db.conn, r)?.is_some() { return Ok(String::new()); }
     if github::source(r).is_err() { return Ok(String::new()); }
     let report = match github::Report::read(r) { Ok(Some(report)) => report, _ => return Ok(String::new()) };
     if report.conclusion() != Some(Outcome::Failed) { return Ok(String::new()); }

@@ -159,3 +159,25 @@ fn only_the_displayed_new_failures_get_one_approved_attempt_even_after_an_ack_is
     assert!(command(&mut db, &project, confirm, || 163, get, never).is_err());
     assert!(command(&mut db, &project, candidate.id(), || 164, get, never).is_err());
 }
+
+#[test]
+fn a_newer_retry_revokes_an_old_preview_before_any_author_message() {
+    use crate::aether::compute::{remote::tests::fixture, machines::Role};
+    let (_dir, mut db, project) = fixture(Role::Build);
+    let _base = failed_run(&mut db, &project, false);
+    let failed = failed_run(&mut db, &project, true);
+    let get = |_: &str| Ok(owner("one"));
+    let never = |_: &Owner, _: &str| -> Result<(), String> { panic!("stale evidence must not be sent") };
+    let preview = command(&mut db, &project, failed.id(), || 160, get, never).unwrap();
+    let confirm = preview.split("/compilar avisar ").last().unwrap().to_owned();
+
+    let _newer = failed_run(&mut db, &project, true);
+    let tx = db.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    assert!(check_record(&tx, &project, &failed).unwrap(), "the transaction fence must inspect beyond interactive history");
+    drop(tx);
+    assert!(command(&mut db, &project, &confirm, || 161, get, never).is_err());
+    let state: Option<String> = db.conn.query_row(
+        "SELECT state FROM compute_author_feedback WHERE run_id=?1", [failed.id()], |row| row.get(0),
+    ).optional().unwrap();
+    assert_eq!(state, None, "a stale preview must be revoked, not left confirmable");
+}

@@ -75,6 +75,7 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
         let _ = write!(out, "\nhttps://github.com/{}/actions/runs/{handle} · intento 1", src.slug);
     }
     if let Some(report) = github::Report::read(r)? {
+        let newer_retry = analysis::newer_retry_status(&db.conn, r)?;
         let _ = write!(out, "\nGitHub: {} · preparación: {}", remote(Some(report.state)), remote(report.prepare));
         for part in &report.parts {
             let _ = write!(out, "\n\n{} · trabajo: {}",part.platform.id(),remote(part.job));
@@ -91,8 +92,14 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
             if e.failures.iter().any(|f| f.kind == FailureKind::Infrastructure) {
                 out.push_str("\nFallo de infraestructura. No se pide corregir el código.");
             } else if e.suite == CheckStatus::Failed {
-                let delta = analysis::compare(db,r,e);
-                out.push_str(&analysis::failure_guidance(&run.source_sha, src.base.as_deref(), delta.as_ref()));
+                match newer_retry {
+                    Some("passed") => out.push_str("\nUn reintento posterior terminó correctamente; esta falla anterior no autoriza un aviso a la misión. Revisa el recibo más reciente."),
+                    Some(_) => out.push_str("\nHay un reintento posterior o ambiguo; esta falla anterior no autoriza un aviso a la misión. Revisa el recibo más reciente."),
+                    None => {
+                        let delta = analysis::compare(db,r,e);
+                        out.push_str(&analysis::failure_guidance(&run.source_sha, src.base.as_deref(), delta.as_ref()));
+                    }
+                }
             }
             if !e.missing_outputs.is_empty() { let _ = write!(out,"\nFaltan: {}", e.missing_outputs.join(", ")); }
             for file in &e.outputs {
@@ -102,6 +109,9 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
             if let Some(folder) = &e.destination {
                 let _ = write!(out,"\nCopia sin firmar · no ejecutada aquí: {folder}");
             }
+        }
+        if newer_retry.is_none() && analysis::feedback(db, r).is_ok_and(|text| !text.is_empty()) {
+            let _ = write!(out, "\nRevisar si la misión autora puede recibir los fallos nuevos: /compilar avisar {id}");
         }
         for flaky in analysis::passed_flaky(db, r) {
             let tests = flaky.tests.iter().take(12).map(|name| format!("  · {name}")).collect::<Vec<_>>().join("\n");
