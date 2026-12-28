@@ -96,12 +96,14 @@ pub enum Request {
     Recv { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, file: String, offset: u64 },
     Status { v: u8, rid: u64, run: String, attempt: u32, epoch: u64 },
     Storage { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
+    Log { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
     Cancel { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, mode: CancelMode, grace_s: u32 },
+    Sources { v: u8, rid: u64, project: String, commits: Vec<String> },
 }
 
 impl Request {
-    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Preflight { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Storage { rid, .. } | Self::Put { rid, .. } | Self::Recv { rid, .. } | Self::Cancel { rid, .. } => *rid } }
-    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Preflight { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Storage { v, .. } | Self::Put { v, .. } | Self::Recv { v, .. } | Self::Cancel { v, .. } => *v } }
+    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Preflight { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Storage { rid, .. } | Self::Log { rid, .. } | Self::Put { rid, .. } | Self::Recv { rid, .. } | Self::Cancel { rid, .. } | Self::Sources { rid, .. } => *rid } }
+    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Preflight { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Storage { v, .. } | Self::Log { v, .. } | Self::Put { v, .. } | Self::Recv { v, .. } | Self::Cancel { v, .. } | Self::Sources { v, .. } => *v } }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -131,7 +133,7 @@ impl Response {
             }),
             Self::Uploaded { rid, result } => json!({"rid":rid,"ok":true,"result":result}),
             Self::Preflight { rid, result } => json!({"rid":rid,"ok":true,"result":result}),
-            Self::Hello { rid, machine, state_id, boot_id, now_ms } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms,"caps":["hello","probe","preflight","start","status","cancel","recv","storage","put"]}}),
+            Self::Hello { rid, machine, state_id, boot_id, now_ms } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms,"caps":["hello","probe","preflight","start","status","cancel","recv","storage","log","sources","put"]}}),
             Self::Probe { rid, projects, systemd_persistent, memory_mib, tools, machine, state_id, boot_id, now_ms, stops_ms } => {
                 let mut reply = json!({"rid":rid,"ok":true,"result":{"role":"build","machine":machine,"projects":projects,"linux":cfg!(target_os="linux"),"arch":if cfg!(target_arch="x86_64") {"x64"} else {std::env::consts::ARCH},"systemd_persistent":systemd_persistent,"memory_mib":memory_mib,"tools":tools,"network":false,"spending":false,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms}});
                 add_machine_facts(&mut reply["result"], *stops_ms);
@@ -287,6 +289,17 @@ impl<B: Backend> Node<B> {
                 Response::Artifact(artifacts::receive(self,rid,&run,attempt,epoch,&spec_sha,&file,offset)),
             Request::Storage { run, attempt, epoch, spec_sha, .. } =>
                 Response::Artifact(storage::inspect(self, rid, &run, attempt, epoch, &spec_sha)),
+            Request::Log { run, attempt, epoch, spec_sha, .. } =>
+                Response::Artifact(storage::log(self, rid, &run, attempt, epoch, &spec_sha)),
+            Request::Sources { project, commits, .. } => {
+                let Some(policy) = self.config.projects.get(&project) else {
+                    return Response::Denied { rid, reason: "project_not_allowed".into() };
+                };
+                match incoming::known(&self.state_dir, &policy.source_bare, &project, &commits, policy.allow_import) {
+                    Ok(result) => Response::Artifact(json!({"rid":rid,"ok":true,"result":result})),
+                    Err(_) => Response::Denied { rid, reason: "source_unavailable".into() },
+                }
+            }
             Request::Status { run, attempt, epoch, .. } => self.status(rid, run, attempt, epoch),
             Request::Cancel { run, attempt, epoch, mode, grace_s, .. } => self.cancel(rid, run, attempt, epoch, mode, grace_s),
         }

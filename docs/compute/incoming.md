@@ -6,7 +6,7 @@ El nodo Linux solo acepta objetos Git cuando el operador añade `"allowImport": 
 
 Una petición `{"v":1,"op":"put","rid":…,"upload":{…}}` identifica `machine`, `role`, `project`, `commit`, `base` opcional, `run`, `sha256`, `bytes`, `expires_ms`, `offset`, `data` y `chunk_sha256`. La huella del paquete completo no sustituye la de cada bloque. Se usa Base64 estándar con relleno; máximo 512 KiB decodificados por bloque y 100 MiB por paquete. No se recibe un comando ni una ruta de destino.
 
-Antes de enviar código, el cliente pregunta con un bloque vacío. Si se especifica una base, debe existir en el espejo local. La respuesta contiene `run`, `project`, `commit`, `sha256`, `bytes`, `next_offset` y `complete`. Al reanudar, se comprueba la identidad y se continúa en el último desplazamiento persistido. Si todos los bytes ya llegaron pero faltó la confirmación final, la consulta puede terminar de validar el paquete.
+Con [`sources`](node.md#protocolo-v1) el cliente averigua antes qué commits tiene la cuenta y envía solo los que faltan. Antes de enviar código, pregunta con un bloque vacío. Si se especifica una base, debe existir en el espejo local. La respuesta contiene `run`, `project`, `commit`, `sha256`, `bytes`, `next_offset` y `complete`. Al reanudar, se comprueba la identidad y se continúa en el último desplazamiento persistido. Si todos los bytes ya llegaron pero faltó la confirmación final, la consulta puede terminar de validar el paquete.
 
 ## Aislamiento y límites
 

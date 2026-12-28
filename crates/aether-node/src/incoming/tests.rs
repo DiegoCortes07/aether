@@ -174,6 +174,10 @@ fn complete_pack_is_quarantined_and_resolves_without_changing_mirror() {
     assert!(source_for(&temp.0, &mirror, &request.project, &commit, "node-test", "agent", true).is_err());
     assert_eq!(source_for(&temp.0, &mirror, &request.project, &commit, "node-test", "build", false).unwrap(), mirror);
     assert_eq!(source_for(&temp.0, &mirror, &request.project, &commit, "node-test", "build", true).unwrap(), isolated);
+    let asked = [commit.clone(), "9".repeat(40)];
+    assert_eq!(known(&temp.0, &mirror, &request.project, &asked, true).unwrap(),
+        serde_json::json!({"project":request.project,"mirror":[],"sent":[commit]}));
+    assert_eq!(known(&temp.0, &mirror, &request.project, &asked, false).unwrap()["sent"], serde_json::json!([]));
     assert!(git(&isolated, &["for-each-ref", "--format=%(refname):%(objectname)"]).is_empty(), "quarantine must not publish a branch ref");
     assert_eq!(git(&mirror, &["for-each-ref", "--format=%(refname):%(objectname)"]), mirror_refs);
 }
@@ -241,6 +245,13 @@ fn incremental_pack_uses_only_mirror_objects_and_requires_an_ancestor_base() {
     index.stdin.take().unwrap().write_all(&base_pack).unwrap();
     assert!(index.wait().unwrap().success());
     let refs = git(&mirror, &["for-each-ref", "--format=%(refname):%(objectname)"]);
+
+    let asked = [head.clone(), base.clone(), "9".repeat(40)];
+    assert_eq!(known(&temp.0, &mirror, &"a".repeat(64), &asked, true).unwrap(),
+        serde_json::json!({"project":"a".repeat(64),"mirror":[base],"sent":[]}));
+    for bad in [vec![], vec![base.clone(); MAX_SOURCES + 1], vec!["--all".into()], vec!["HEAD".into()]] {
+        assert!(known(&temp.0, &mirror, &"a".repeat(64), &bad, true).is_err());
+    }
 
     let mut wrong = upload(&incremental, 0, &"f".repeat(32));
     wrong.commit = head.clone();

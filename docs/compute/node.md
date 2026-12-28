@@ -33,10 +33,18 @@ Los ejemplos siguientes son las peticiones interiores. El límite de 1 MiB inclu
 | `start` | `run`, `attempt`, `epoch`, `spec_sha`, `spec`, `approval` | `accepted`, estado actual, o error `denied`, `conflict`, `refused` |
 | `status` | `run`, `attempt`, `epoch` | `offered`, `accepted`, `running`, `stopping`, `ended`, `not_found` o `uncertain` |
 | `cancel` | `run`, `attempt`, `epoch`, `mode: "stop"`, `grace_s` (1–300) | `stopping`, `refused` o `uncertain` |
+| `sources` | `project`, `commits` (de 1 a 64 SHA completos) | cuáles tiene el espejo (`mirror`) y cuáles se recibieron ya (`sent`) |
+| `log` | `run`, `attempt`, `epoch`, `spec_sha` | el final del registro de un intento terminado |
 
 Todas incluyen `v: 1`. `spec` es un string con los bytes JSON de `aether_run::Run` tal como los congela el cliente. `spec_sha` es SHA-256 hexadecimal minúsculo de los bytes UTF-8 de ese string. `approval` conserva el JSON de `aether_run::Approval`; su `binding` debe coincidir con proyecto, SHA completo de commit, destino, huella de receta y límites del permiso. El cliente calcula `recipeSha` con `aether_run::sha256(&serde_json::to_vec(&run.recipe)?)` para compartir la serialización del contrato.
 
 `run` debe ser 32 hex minúsculas, `commit`/`source_sha` 40 hex minúsculas y `epoch` debe coincidir con el dueño guardado. `project` debe ser un ID permitido de 64 hex minúsculas y `destination` la identidad exacta de la máquina. El nodo admite únicamente `attempt: 1`, sin reintentos, gasto ni efectos externos. El límite de inactividad se admite solo cuando receta y permiso coinciden exactamente en `idleSecs: 900`; el formato legado con ambos valores ausentes conserva el comportamiento anterior.
+
+`sources` responde solo de proyectos permitidos por la política de esa cuenta, y también existe en la cuenta de agente. Solo un commit de `mirror` sirve como base de un envío; uno de `sent` puede arrancar un trabajo y nada más. La respuesta no reserva nada: el inicio vuelve a comprobar el commit.
+
+`log` devuelve como mucho 256 KiB, en líneas completas y sin caracteres de control, y `cut` dice si falta el principio. Es texto del proyecto y de sus herramientas: puede contener cualquier cosa que imprimieran, no prueba el resultado y el cliente lo muestra como cita. Exige la identidad completa del intento, su recibo final y el permiso vigente.
+
+`hello` anuncia ambas capacidades. Un nodo anterior no las tiene y el resto del protocolo no cambia.
 
 ## Inicio y recuperación
 

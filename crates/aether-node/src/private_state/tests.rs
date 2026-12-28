@@ -42,6 +42,26 @@ fn bounded_read_returns_exact_private_bytes_at_the_limit() {
 }
 
 #[test]
+fn a_tail_keeps_whole_lines_and_says_if_something_is_missing() {
+    let temp = Temp::new();
+    let path = temp.0.join("output.log");
+    fs::write(&path, b"one\ntwo\nthree\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    for (max, expected, whole) in [
+        (14, "one\ntwo\nthree\n", true), (13, "two\nthree\n", false), (10, "two\nthree\n", false),
+        (9, "three\n", false), (6, "three\n", false), (3, "ee\n", false),
+    ] {
+        assert_eq!(read_tail(&path, max), Ok((expected.as_bytes().to_vec(), whole)), "{max}");
+    }
+    fs::write(&path, b"").unwrap();
+    assert_eq!(read_tail(&path, 5), Ok((Vec::new(), true)));
+
+    fs::hard_link(&path, temp.0.join("linked.log")).unwrap();
+    assert_eq!(read_tail(&path, 5), Err(ReadError::Unsafe));
+    assert_eq!(read_tail(&temp.0.join("missing.log"), 5), Err(ReadError::Unavailable));
+}
+
+#[test]
 fn bounded_read_rejects_oversize_symlink_and_hard_link_inputs() {
     let temp = Temp::new();
     let path = temp.0.join("state.json");

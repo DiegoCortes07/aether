@@ -49,6 +49,12 @@ fn valid_build_gate_routes_the_original_inner_bytes_once() {
 }
 
 #[test]
+fn reading_a_finished_run_does_not_need_a_clock_like_new_work_does() {
+    for op in ["agent_answer", "agent_result", "status", "log"] { assert!(!new_work(op), "{op}"); }
+    for op in ["sources", "agent_start", "put"] { assert!(new_work(op), "{op}"); }
+}
+
+#[test]
 fn only_a_gated_build_start_captures_a_permit_clock_origin() {
     assert!(capture_build_origin(Role::Build, "start", 1).unwrap().is_some());
     assert!(capture_build_origin(Role::Build, "status", 1).unwrap().is_none());

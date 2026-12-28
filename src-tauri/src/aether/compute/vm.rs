@@ -38,7 +38,7 @@ macro_rules! sources {
 /// What the machine compiles. A test compares this list with the folders.
 const SOURCES: &[(&str, &str)] = sources![
     "crates/aether-node/Cargo.lock", "crates/aether-node/Cargo.toml",
-    "crates/aether-node/src/agent.rs", "crates/aether-node/src/agent/checkpoint.rs",
+    "crates/aether-node/src/agent.rs", "crates/aether-node/src/agent/answer.rs", "crates/aether-node/src/agent/checkpoint.rs",
     "crates/aether-node/src/agent/events.rs", "crates/aether-node/src/agent/launch.rs",
     "crates/aether-node/src/agent/preflight.rs", "crates/aether-node/src/agent/programs.rs",
     "crates/aether-node/src/agent/quota.rs", "crates/aether-node/src/agent/result.rs",

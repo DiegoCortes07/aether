@@ -20,6 +20,7 @@ const MAX_ACTIVE_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_STAGING_ENTRIES: usize = 4096;
 const MAX_GIT_SECONDS: u64 = 60;
 const MAX_EXPIRY_MS: u64 = 60 * 60 * 1000;
+const MAX_SOURCES: usize = 64;
 const UPLOAD_ERROR: &str = "incoming pack was rejected or could not be safely verified";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -142,6 +143,22 @@ pub fn accept(root: &Path, mirror: &Path, machine: &str, role: &str, upload: &Up
         finish_import(root, mirror, &stage, &pack_path, &mut state)?;
     }
     Ok(ack(&state))
+}
+
+/// Which of these commits the mirror has, the only ones a new pack can start from, and which were already sent. A start
+/// checks its commit again.
+pub(super) fn known(root: &Path, mirror: &Path, project: &str, commits: &[String], allowed: bool) -> Result<Value, String> {
+    if !lower_hex(project, 64) || commits.is_empty() || commits.len() > MAX_SOURCES || !commits.iter().all(|commit| lower_hex(commit, 40)) {
+        return Err(UPLOAD_ERROR.into());
+    }
+    validate_mirror(mirror)?;
+    let mut args = vec!["rev-list", "--no-walk=unsorted", "--ignore-missing"];
+    args.extend(commits.iter().map(String::as_str));
+    let found = String::from_utf8(git_capture(Some(mirror), &args)?).map_err(|_| UPLOAD_ERROR)?;
+    let mirrored: Vec<_> = commits.iter().filter(|commit| found.lines().any(|line| line == commit.as_str())).collect();
+    let sent: Vec<_> = commits.iter()
+        .filter(|commit| allowed && safe_dir_chain(root, &imported_path(root, project, commit)).is_ok()).collect();
+    Ok(json!({"project": project, "mirror": mirrored, "sent": sent}))
 }
 
 /// Only this role's current opt-in may use its quarantine. Revoking import

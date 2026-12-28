@@ -26,9 +26,9 @@ fn safe_machine(machine: &super::machines::Machine, op: &str) -> Result<(String,
         "pairing" => matches!(op,"hello"|"probe"),
         "active" => true,
         "paused" => matches!(op,
-            "hello" | "probe" | "status" | "cancel" | "recv" | "storage"
+            "hello" | "probe" | "status" | "cancel" | "recv" | "storage" | "log"
             | "agent_status" | "agent_cancel" | "agent_result" | "agent_recv"
-            | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv"
+            | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer"
         ),
         _ => false,
     };
@@ -217,6 +217,7 @@ pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Va
         return Err("host_key_rejected: SSH refused the pinned host identity".into());
     }
     let Some(status)=status else { return Err("remote outcome unknown: SSH timed out or exited unexpectedly".into()); };
+    if diagnostics.contains("Permission denied (") { return Err("remote outcome unknown: SSH key refused".into()); }
     if !sent || !status.success() { return Err("remote outcome unknown: SSH transport failed".into()); }
     validate_response(&stdout,rid)
 }
@@ -227,9 +228,9 @@ fn validate_request(body: &Value) -> Result<(Vec<u8>,u64,&str),String> {
     let rid=body.get("rid").and_then(Value::as_u64).ok_or_else(||"request rid must be an unsigned integer".to_owned())?;
     let op=body.get("op").and_then(Value::as_str).ok_or_else(||"request must be an aether-node v1 operation".to_owned())?;
     if body.get("v").and_then(Value::as_u64)!=Some(1) || !matches!(op,
-        "hello" | "probe" | "preflight" | "start" | "status" | "cancel" | "recv" | "storage" | "put"
+        "hello" | "probe" | "preflight" | "start" | "status" | "cancel" | "recv" | "storage" | "log" | "put"
         | "agent_preflight" | "agent_start" | "agent_status" | "agent_cancel" | "agent_result"
-        | "agent_recv" | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv"
+        | "agent_recv" | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer" | "sources"
     ) {
         return Err("request must be an aether-node v1 operation".into());
     }

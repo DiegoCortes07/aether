@@ -88,7 +88,7 @@ pub(super) fn local_only() -> bool {
 fn new_work(op: &str) -> bool {
     !matches!(op, "status" | "cancel" | "recv" | "agent_status" | "agent_cancel" |
         "agent_result" | "agent_recv" | "agent_events" | "agent_suspend" |
-        "agent_checkpoint" | "agent_checkpoint_recv")
+        "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer" | "log")
 }
 
 fn capture_build_origin(role: Role, op: &str, sent_ms: u64) -> Result<Option<Origin>, String> {

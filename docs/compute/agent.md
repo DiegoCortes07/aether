@@ -64,6 +64,14 @@ The agent endpoint supports `agent_start`, `agent_status`, `agent_cancel`,
 `agent_result` and `agent_recv` ([sealed results](agent-result.md));
 each control request binds the same run, epoch, attempt 1, and spec digest.
 
+`agent_answer` returns what the agent said last, only once the attempt has ended,
+waits for quota or was suspended: at most 6000 characters of its closing message,
+or of the error its provider gave (`failed`), without control characters. `cut`
+says that there was more. It is untrusted text that proves nothing about the
+work, and the client shows it as a quote. `sources` says which commits of an
+allowed project this account already has ([protocol](node.md#protocolo-v1)).
+Both are listed in `hello.caps`.
+
 `agent_start` requires the matching session alias, Codex version, and model,
 plus frozen `AgentSpec` bytes and an exact-byte `Approval`. The node checks the
 project and full commit against its local bare repository, materializes only
@@ -98,8 +106,9 @@ The worker serializes its transition out of `accepted` with cancellation and
 checks the policy fingerprint, exact spec, consent, and deadline again after
 checkout. A lost reply does not permit a relaunch. A cancellation arriving
 first leaves a durable fence for the same run and digest. A stop of a running
-unit stays unresolved unless that unit is observed inactive. No log or raw
-provider diagnostics are included in responses.
+unit stays unresolved unless that unit is observed inactive. No log is
+included in responses, and an error of the provider only as the closing
+message of `agent_answer`.
 
 The worker compares the entire approved policy, including `codexPath` and
 `codexHome`, just before spawning. If checkout, log setup, version, policy or

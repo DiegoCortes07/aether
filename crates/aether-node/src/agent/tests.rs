@@ -334,6 +334,40 @@ fn imports_require_an_agent_project_grant_and_do_not_grant_large_agent_commands(
 }
 
 #[test]
+fn the_answer_is_read_only_after_the_agent_stopped_and_for_its_exact_run() {
+    let f = Fixture::new("answer");
+    let (digest, start) = f.prepare();
+    let hello = f.0.handle(Request::Hello { v: 1, rid: 4 });
+    for op in ["agent_answer", "sources"] { assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|v| v == op)); }
+    let Request::Start { spec, approval, .. } = &start else { panic!("expected start") };
+    let mut status = f.0.publish(&AgentSpec::parse(spec.as_bytes()).unwrap(), spec, approval).unwrap();
+    let dir = f.0.run_dir(RUN, 1);
+    let log = dir.join("agent.log");
+    fs::write(&log, "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Ready\"}}\n").unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+    status.state = "running".into();
+    write_status(&dir, &status).unwrap();
+    assert_eq!(f.request("agent_answer", &digest)["error"]["reason"], "agent_answer_unavailable");
+    status.state = "ended".into();
+    status.reason = Some("completed".into());
+    status.exit_code = Some(0);
+    write_status(&dir, &status).unwrap();
+    assert_eq!(f.request("agent_answer", &digest)["result"], json!({"run":RUN,"attempt":1,"epoch":1,"spec_sha":digest,
+        "text":"Ready","failed":false,"cut":false}));
+    assert_eq!(f.request("agent_answer", &"0".repeat(64))["ok"], false);
+    fs::remove_file(&log).unwrap();
+    assert_eq!(f.request("agent_answer", &digest)["error"]["reason"], "agent_answer_unavailable");
+}
+
+#[test]
+fn sources_are_told_only_for_an_allowed_project() {
+    let f = Fixture::new("sources");
+    let ask = |project: String| f.0.handle(serde_json::from_value(json!({"op":"sources","v":1,"rid":3,"project":project,"commits":["b".repeat(40)]})).unwrap());
+    assert_eq!(ask("e".repeat(64))["error"]["reason"], "project_not_allowed");
+    assert_eq!(ask("a".repeat(64))["error"]["reason"], "source_unavailable", "the mirror of this policy does not exist");
+}
+
+#[test]
 fn result_operations_are_versioned_and_never_export_a_quota_wait() {
     let f = Fixture::new("result-denied");
     let (digest, start) = f.prepare();
