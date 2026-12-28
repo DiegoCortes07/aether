@@ -5,22 +5,19 @@ use super::{
     store::{Observation, Phase, Record, Store},
 };
 use aether_run::{sha256, Approval, ApprovalBinding, Run};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 
 #[cfg(test)]
 pub(super) mod tests;
+mod capacity;
 
 pub(super) const EXPIRY: u64 = 15 * 60 * 1000;
 const CHANGED: &str = "cambió el equipo, el permiso o la solicitud; revisa /equipos y vuelve a consultar";
 const NO_PERMISSION: &str = "no hay un permiso vigente para ese proyecto, equipo y función; revisa /equipos";
 const NOT_READY: &str = "comprueba el equipo con /equipos probar; se necesita Linux x64, systemd persistente y recursos conocidos";
-const BUSY_FILTER: &str = "FROM runs r JOIN compute_machines m ON r.destination=m.machine_id
-    WHERE r.state IN ('offered','active','uncertain') AND m.fingerprint=?1
-      AND (m.username=?3 OR (?2 AND EXISTS (
-        SELECT 1 FROM compute_machine_roles mr WHERE mr.machine_id=m.machine_id AND mr.role='build')))";
 
 pub(super) enum Capacity {
     Clear,
@@ -76,6 +73,17 @@ fn allowed(db: &Connection, run: &Run, role: Role) -> Result<(Machine, u64), Str
 }
 
 impl Target {
+    /// Bind the stored account to the frozen route, independently of whether
+    /// the live registry still permits a network operation.
+    pub(super) fn approved(self, r: &Record) -> Result<Self, String> {
+        let account = sha256(encode(&self)?.as_bytes());
+        if r.phase == Phase::Proposed || r.account.as_ref() != Some(&account)
+            || r.handle.as_deref().is_some_and(|id| id != r.id()) {
+            return Err(CHANGED.into());
+        }
+        Ok(self)
+    }
+
     pub fn bind(db: &Connection, run: &Run, role: Role, wire: &str) -> Result<Self, String> {
         let (machine, rev) = allowed(db,run,role)?;
         let identity = machine.identity_file.as_ref().filter(|p| machines::identity_ok(p)).ok_or(NO_PERMISSION)?.clone();
@@ -202,27 +210,11 @@ impl Target {
     /// Same capacity check for previews and admission. Neither aliases nor
     /// a reservation outside the visible history window free a build slot.
     pub(super) fn busy(&self, db: &Connection) -> Result<bool, String> {
-        db.query_row(
-            &format!("SELECT EXISTS(SELECT 1 {BUSY_FILTER})"),
-            params![self.fingerprint, self.role == Role::Build, self.user],
-            |row| row.get(0),
-        ).map_err(|_| "no se pudo reservar la capacidad del equipo".into())
+        capacity::busy(db, self)
     }
 
     pub(super) fn capacity(&self, db: &Connection, project: &str) -> Result<Capacity, String> {
-        // Don't even select the id of another project's active reservation.
-        let query = format!("SELECT CASE WHEN r.project_id=?4 THEN r.run_id ELSE '' END
-            {BUSY_FILTER} ORDER BY (r.project_id=?4) DESC, r.run_id LIMIT 1");
-        let id: Option<String> = db.query_row(
-            &query,
-            params![self.fingerprint, self.role == Role::Build, self.user, project],
-            |row| row.get(0),
-        ).optional().map_err(|_| "no se pudo consultar la capacidad del equipo")?;
-        Ok(match id {
-            None => Capacity::Clear,
-            Some(id) if id.is_empty() => Capacity::OtherProject,
-            Some(id) => Capacity::SameProject(id),
-        })
+        capacity::capacity(db, self, project)
     }
 }
 

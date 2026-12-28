@@ -60,6 +60,10 @@ pub(super) fn target(r: &Record) -> Result<Target,String> {
     Ok(target)
 }
 
+pub(super) fn bound_target(r: &Record) -> Result<Target, String> {
+    target(r)?.approved(r)
+}
+
 pub(super) fn idle_limited(run: &Run) -> bool {
     run.recipe.limits.idle_secs == Some(900) && run.permit.limits.idle_secs == Some(900)
 }

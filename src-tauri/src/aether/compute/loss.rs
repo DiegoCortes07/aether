@@ -70,15 +70,7 @@ pub(super) fn history(db: &Connection, r: &Record) -> Result<String, String> {
 fn original(r: &Record) -> Result<Target, String> {
     match r.plan.run.recipe.name.as_str() {
         "codex-agent" => continuity::bound_target(r),
-        "full" | "release" => {
-            let target = node::target(r)?;
-            let account = sha256(remote::encode(&target)?.as_bytes());
-            if r.account.as_ref() != Some(&account)
-                || r.handle.as_deref().is_some_and(|handle| handle != r.id()) {
-                return Err(INVALID.into());
-            }
-            Ok(target)
-        }
+        "full" | "release" => node::bound_target(r),
         _ => Err(INVALID.into()),
     }
 }
@@ -105,8 +97,7 @@ impl Review {
         }
         let target = original(r)?;
         if !machines::endpoint_ok(&target.host, &target.user, target.port)
-            || !target.fingerprint.starts_with("SHA256:") || target.fingerprint.len() > 80
-            || !target.fingerprint.bytes().all(|b| b.is_ascii_alphanumeric() || b":+/=".contains(&b)) {
+            || !machines::valid_fingerprint(&target.fingerprint) {
             return Err(INVALID.into());
         }
         let machine = machines::get(db, alias)?.ok_or(INVALID)?;

@@ -17,6 +17,8 @@ Los datos de recursos vienen del último sondeo fijado; la RAM indicada es la me
 
 ## Esperar por capacidad ocupada
 
+Se conserva la identidad aprobada del intento, no la que tenga el alias hoy. Cambiar la huella o la función no libera la reserva del alias. Dos alias con la misma huella o el mismo host y puerto comparten capacidad para compilaciones, y una misma cuenta no puede ocupar dos plazas cambiando de función. La cuenta separada de agentes no consume por sí sola la plaza de compilación. Si el destino se perdió, revisa [el intento original](lost-contact.md).
+
 Si el trabajo pendiente pertenece al mismo proyecto y su registro local es válido, `/compilar destinos` y la tarjeta de la propuesta muestran su ID y `/compilar actualizar <id>`. Un bloqueo de otro proyecto o con datos dudosos solo aparece como ocupado, sin ID ni detalles. Ninguna vista reserva una plaza ni pone trabajos en cola.
 
 Después de resolver el bloqueo, vuelve a consultar destinos y confirma únicamente si la propuesta todavía está vigente; si no, crea otra. Si el nodo rechaza una propuesta por estar ocupado, no repitas esa confirmación: comprueba destinos y el estado conocido, y solo después prepara una propuesta local nueva. El rechazo no demuestra que el nodo esté libre.

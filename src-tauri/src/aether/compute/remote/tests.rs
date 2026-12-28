@@ -37,6 +37,66 @@ pub(crate) fn fixture_with_trust(role: Role, location: &str, trust: MachineTrust
     (temp,store,project)
 }
 
+fn pin(fill: u8) -> String {
+    let mut blob = 11u32.to_be_bytes().to_vec();
+    blob.extend(b"ssh-ed25519");
+    blob.extend(32u32.to_be_bytes());
+    blob.extend([fill; 32]);
+    format!("ssh-ed25519 {}", machines::b64_encode(&blob))
+}
+
+fn add_build_alias(db: &Store, projects: &[String], alias: &str, user: &str, fill: u8, now: u64) {
+    let host_key = pin(fill);
+    let identity = db.dir.join(format!("{alias}-identity-reference")).to_string_lossy().into_owned();
+    machines::begin_pairing(
+        &db.conn,
+        alias,
+        "lab.invalid",
+        user,
+        22,
+        MachineTrust::Own,
+        &host_key,
+        Some(&identity),
+        now,
+    )
+    .unwrap();
+    machines::record_verified_probe(
+        &db.conn,
+        alias,
+        &Probe {
+            state_id: format!("{:02x}", fill).repeat(32),
+            boot_id: "b".repeat(64),
+            host_key,
+            role: Some(Role::Build),
+            projects: projects.to_vec(),
+            linux: true,
+            x64: true,
+            systemd_persistent: true,
+            memory_mib: 16_384,
+            tools: ["node", "npm", "git", "cargo", "rustc", "aether-node"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        },
+        None,
+        None,
+        now + 1,
+    )
+    .unwrap();
+    for project in projects {
+        machines::set_grant(
+            &db.conn,
+            alias,
+            project,
+            Role::Build,
+            true,
+            0,
+            now + 2,
+        )
+        .unwrap();
+    }
+}
+
 #[test]
 fn pinned_route_requires_the_original_project_permission_and_a_new_grant_is_not_a_replay() {
     let (_tmp, mut db, project) = fixture(Role::Build);
@@ -66,6 +126,117 @@ fn concurrent_jobs_share_one_physical_build_slot_until_the_outcome_is_proven() {
     assert!(node::execute(&mut db, &b, Action::Start(b.challenge()),||6,lost).is_err());
     assert_eq!(calls.get(),1);
     assert_eq!(db.lookup(&project,b.id()).unwrap().phase,Phase::Proposed);
+}
+
+#[test]
+fn immutable_attempt_target_keeps_alias_slot_occupied_after_pin_and_role_rotation() {
+    let (_tmp, mut db, project) = fixture(Role::Build);
+    let occupied = node::propose(&mut db, &project, &"a".repeat(40), "full", "lab", 4).unwrap();
+    let uncertain = node::execute(
+        &mut db,
+        &occupied,
+        Action::Start(occupied.challenge()),
+        || 5,
+        |_, _, _| Err("response lost".into()),
+    )
+    .unwrap();
+    assert_eq!(uncertain.phase, Phase::Uncertain);
+
+    // A different pin and SSH user on the same endpoint must not free the build slot.
+    let other_project = db.project("capacity-other-project").unwrap();
+    add_build_alias(&db, &[project.clone(), other_project.clone()], "lab-next", "builder-two", 77, 6);
+
+    // A confirmed replacement pin permits a fresh role probe. The frozen attempt
+    // must retain its original build reservation despite that registry change.
+    let original = machines::get(&db.conn, "lab").unwrap().unwrap();
+    let blocked = machines::block_pin(&db.conn, "lab", original.revision, 10).unwrap();
+    let replacement_key = pin(88);
+    let pairing = machines::confirm_new_pin(
+        &db.conn,
+        "lab",
+        blocked.revision,
+        &replacement_key,
+        11,
+    )
+    .unwrap();
+    let profile = machines::AgentProfile {
+        session_alias: "work".into(),
+        codex_version: "codex-cli 1.2".into(),
+        model: "pinned".into(),
+    };
+    machines::record_verified_probe(
+        &db.conn,
+        "lab",
+        &Probe {
+            state_id: "a".repeat(64),
+            boot_id: "b".repeat(64),
+            host_key: replacement_key,
+            role: Some(Role::Agent),
+            projects: vec![project.clone()],
+            linux: true,
+            x64: true,
+            systemd_persistent: true,
+            memory_mib: 15_900,
+            tools: ["git", "codex"].into_iter().map(String::from).collect(),
+        },
+        Some(&profile),
+        Some(pairing.revision),
+        12,
+    )
+    .unwrap();
+    assert_eq!(machines::role(&db.conn, "lab").unwrap(), Some(Role::Agent));
+
+    let same_project = node::propose(
+        &mut db,
+        &project,
+        &"c".repeat(40),
+        "release",
+        "lab-next",
+        13,
+    )
+    .unwrap();
+    let target = node::target(&same_project).unwrap();
+    assert!(target.busy(&db.conn).unwrap());
+    assert!(matches!(target.capacity(&db.conn, &project), Ok(Capacity::SameProject(id)) if id == occupied.id()));
+
+    let other = node::propose(
+        &mut db,
+        &other_project,
+        &"d".repeat(40),
+        "full",
+        "lab-next",
+        14,
+    )
+    .unwrap();
+    let other_target = node::target(&other).unwrap();
+    assert!(matches!(other_target.capacity(&db.conn, &other_project), Ok(Capacity::OtherProject)));
+    assert!(other_target.busy(&db.conn).unwrap());
+
+    // A proven terminal receipt frees the slot; unrelated project guidance stays generic.
+    let wire_sha = node::target(&occupied).unwrap().wire_sha;
+    let receipt = serde_json::json!({
+        "run": occupied.id(),
+        "attempt": 1,
+        "epoch": occupied.plan.run.epoch,
+        "spec_sha": wire_sha,
+        "state": "ended",
+        "outcome": "ok",
+        "exit_code": 0,
+        "platform": "linux-x64",
+        "recipe": "full",
+        "tested_on": false
+    });
+    let terminal = finish(
+        &mut db,
+        &uncertain,
+        super::super::store::Outcome::Passed,
+        &receipt,
+        15,
+    )
+    .unwrap();
+    assert_eq!(terminal.phase, Phase::Ended);
+    assert!(!other_target.busy(&db.conn).unwrap());
+    assert!(matches!(other_target.capacity(&db.conn, &other_project), Ok(Capacity::Clear)));
 }
 
 #[test]

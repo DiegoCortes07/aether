@@ -54,6 +54,10 @@ fn route(r:&Record) -> Result<Route,String> {
     Ok(route)
 }
 
+pub(super) fn bound_target(r: &Record) -> Result<Target, String> {
+    route(r)?.target.approved(r)
+}
+
 fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, words:&[&str], now:u64) -> Result<Record,String> {
     let (machine,tip,base) = match words {
         [id] => (*id,None,None),

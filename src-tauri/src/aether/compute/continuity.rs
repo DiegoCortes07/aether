@@ -65,13 +65,7 @@ fn route(r: &Record) -> Result<(Route,String),String> {
 /// Recover only the approved destination; never expose the summary to the reader.
 pub(super) fn bound_target(r: &Record) -> Result<Target, String> {
     let (saved, _) = route(r)?;
-    let target = saved.target;
-    let account = sha256(remote::encode(&target)?.as_bytes());
-    if r.phase == Phase::Proposed || r.account.as_ref() != Some(&account)
-        || r.handle.as_deref().is_some_and(|id| id != r.id()) {
-        return Err(INVALID.into());
-    }
-    Ok(target)
+    saved.target.approved(r).map_err(|_| INVALID.into())
 }
 
 /// The wire hash binds the node request, not the PC's larger stored plan.

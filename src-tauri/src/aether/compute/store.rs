@@ -199,6 +199,21 @@ impl Store {
         Ok(record)
     }
 
+    /// One snapshot of every occupied node slot, even if outside the visible
+    /// history window. Do not accumulate other projects' plans in memory.
+    pub(super) fn visit_occupied(
+        db: &Connection, mut visit: impl FnMut(&Record) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let sql = format!("{SELECT} WHERE r.state IN ('offered','active','uncertain')
+            AND r.destination!=?1 ORDER BY r.project_id,r.run_id");
+        let mut statement = db.prepare(&sql).map_err(error)?;
+        let mut rows = statement.query([super::github::DESTINATION]).map_err(error)?;
+        while let Some(row) = rows.next().map_err(error)? {
+            visit(&Record::decode(row)?)?;
+        }
+        Ok(())
+    }
+
     /// All unresolved runs plus the fifty most recent terminal ones, scoped to the selected project.
     pub fn list(&self, project: Option<&str>) -> Result<Vec<Record>, String> {
         self.history(project,History::All)

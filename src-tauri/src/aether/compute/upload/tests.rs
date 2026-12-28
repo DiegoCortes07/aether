@@ -77,12 +77,15 @@ fn exact_upload_rechecks_approval_before_data_and_uses_the_remote_offset_after_a
     let first = command(&mut db,&repo,&p,&confirm,||12,&mut_payload).unwrap();
     assert!(first.contains("reanudar"));
     assert_eq!(db.lookup(&p,r.id()).unwrap().phase,Phase::Uncertain);
+    let held = route(&r).unwrap().target;
+    assert!(held.busy(&db.conn).unwrap());
     assert!(command(&mut db,&repo,&p,&confirm,||13,&no_ssh).is_err());
     let resume=confirm.replace("confirmar","reanudar");
     let last=command(&mut db,&repo,&p,&resume,||14,&mut_payload).unwrap();
     assert!(last.contains("recibido"));
     assert_eq!(*calls.borrow(),vec![(0,0),(0,CHUNK),(0,0),(CHUNK as u64,1)]);
     assert_eq!(db.lookup(&p,r.id()).unwrap().outcome,Some(Outcome::Passed));
+    assert!(!held.busy(&db.conn).unwrap());
     assert!(command(&mut db,&repo,&p,&resume,||15,&no_ssh).is_err());
 }
 

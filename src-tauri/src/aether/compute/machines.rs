@@ -186,6 +186,13 @@ pub(super) fn parse_pin(text: &str) -> Result<(String, String), String> {
     Ok((format!("ssh-ed25519 {encoded}"), format!("SHA256:{}", b64_encode(digest.as_ref()))))
 }
 
+/// OpenSSH omits the single padding character for a SHA-256 digest.
+pub(super) fn valid_fingerprint(value: &str) -> bool {
+    let Some(digest) = value.strip_prefix("SHA256:") else { return false; };
+    digest.len() == 43 && b64_decode(&format!("{digest}="))
+        .is_some_and(|bytes| bytes.len() == 32 && b64_encode(&bytes) == digest)
+}
+
 fn b64_value(byte: u8) -> Option<u8> {
     Some(match byte {
         b'A'..=b'Z' => byte - b'A', b'a'..=b'z' => byte - b'a' + 26, b'0'..=b'9' => byte - b'0' + 52,
@@ -641,6 +648,9 @@ mod tests {
         assert!(canonical.starts_with("ssh-ed25519 "));
         assert!(fingerprint.starts_with("SHA256:"));
         assert!(!fingerprint.ends_with('='));
+        assert!(valid_fingerprint(&fingerprint));
+        assert!(!valid_fingerprint(&format!("{fingerprint}=")));
+        assert!(!valid_fingerprint(&format!("SHA256:{}B", "A".repeat(42))));
         assert!(parse_pin("ssh-rsa AAAA").is_err());
         assert!(parse_pin("ssh-ed25519 not-base64").is_err());
     }
