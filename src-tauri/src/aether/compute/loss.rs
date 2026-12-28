@@ -146,6 +146,13 @@ pub(super) fn command(
         return Err(STALE.into());
     }
     let closing = step == "cerrar";
+    // Never strand a terminal response behind a locally closed attempt.
+    // Check both lanes without waiting, then recheck revision and card under
+    // the normal SQLite write transaction. No remote I/O occurs here.
+    if old.phase == Phase::Ended || old.plan.run.destination != *alias { return Err(INVALID.into()); }
+    original(&old)?;
+    let _reply = remote::exchange_guard(store, &old, false)?;
+    let _stop = remote::exchange_guard(store, &old, true)?;
     let receipt = json!({
         "reason":CLOSED, "state":"closed_locally", "run":old.id(), "attempt":1,
         "epoch":old.plan.run.epoch, "operator_ms":now, "last_observation":old.receipt

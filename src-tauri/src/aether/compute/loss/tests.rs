@@ -120,3 +120,41 @@ fn stale_unknown_is_not_enough_to_apply_the_same_close_twice() {
     assert!(run(&mut db,next_line(&close)).is_err());
     assert!(node::target(&old).unwrap().busy(&db.conn).unwrap());
 }
+
+#[test]
+fn in_flight_status_and_stop_receipts_take_precedence_over_local_retirement() {
+    for stopping in [false, true] {
+        let (tmp, mut db, project) = remote::tests::fixture(Role::Build);
+        let r = lost(&mut db, &project);
+        let at = r.plan.run.permit.deadline_ms + 120_001;
+        let preview = format!("perdida lab {}", r.id());
+        let run = |db: &mut Store, args: &str| equipos::command(db, Some(&project), args, at);
+        let declare = run(&mut db, &preview).unwrap();
+        run(&mut db, next_line(&declare)).unwrap();
+        let pending = db.lookup(&project, r.id()).unwrap();
+        let card = run(&mut db, &preview).unwrap();
+        let target = node::target(&pending).unwrap();
+        let action = if stopping { Action::Stop(pending.challenge()) } else { Action::Status };
+        let ended = node::execute(&mut db, &pending, action, || at, |_, _, request| {
+            let mut other = Store::open(&tmp.0).unwrap();
+            // This window must not close over a valid reply held by the first.
+            let before = other.lookup(&project, pending.id()).unwrap();
+            let error = run(&mut other, next_line(&card)).unwrap_err();
+            assert!(error.contains("intercambio"), "{error}");
+            assert_eq!(other.lookup(&project, pending.id()).unwrap().revision, before.revision);
+            // A normal update never occupies the stop lane (or vice versa).
+            let _independent = remote::exchange_guard(&other, &before, !stopping).unwrap();
+            Ok(json!({"rid":request["rid"],"ok":true,"result":{
+                "state":"ended","run":pending.id(),"epoch":1,"attempt":1,
+                "spec_sha":target.wire_sha,"exit_code":0,"outcome":"ok"
+            }}))
+        }).unwrap();
+        assert_eq!(ended.phase, Phase::Ended);
+        assert!(!closed_by_user(&ended));
+        assert!(history(&db.conn,&ended).unwrap().contains("posterior"));
+        assert!(run(&mut db, next_line(&card)).is_err());
+        let saved = db.lookup(&project, r.id()).unwrap();
+        assert_eq!(saved.receipt.as_ref().unwrap()["outcome"], "ok");
+        assert_eq!(saved.stop_requested, stopping);
+    }
+}

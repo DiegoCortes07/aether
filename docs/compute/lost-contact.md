@@ -11,6 +11,8 @@ Un corte, una clave distinta o un permiso vencido **no demuestran que el proceso
 
 Se aplica a compilaciones Linux y encargos Codex en equipos registrados. No se puede usar sobre una propuesta, un intento ya cerrado, una ejecución de Actions o una transferencia. Para esta última consulta `/equipos enviar ayuda`. Cada confirmación de pérdida vale 15 minutos para una sola revisión del intento y de la máquina. Una observación nueva invalida la tarjeta anterior.
 
+Si otra ventana espera una respuesta del equipo, la confirmación local no se aplica por encima de ese intercambio. Una consulta en curso no impide pedir la cancelación. Espera la respuesta y vuelve a leer el estado y la tarjeta: el recibo puede haber llegado. No repitas el lanzamiento.
+
 ## Cómo resolverlo
 
 - **Vuelve el contacto:** pide el estado al destino original. Si llega un recibo final válido antes del cierre local, se registra el resultado y también se conserva la declaración de pérdida. Si la huella cambió, no aceptes la nueva solo para poder consultar.

@@ -234,6 +234,23 @@ pub(super) struct Response {
     pub record: Record,
     pub value: Option<Value>,
     pub blocked: bool,
+    // Kept until the caller validates and stores the reply, not just until SSH returns.
+    _in_flight: std::fs::File,
+}
+
+/// Interlock local loss decisions with exchanges that can produce a receipt.
+/// Stop has its own lane so a stalled poll can never suppress cancellation.
+pub(super) fn exchange_guard(db: &Store, r: &Record, stop: bool) -> Result<std::fs::File, String> {
+    db.writable()?;
+    if r.digest.len() != 64 || !r.digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || !super::private::safe_dir(&db.dir) {
+        return Err(CHANGED.into());
+    }
+    let lane = if stop { "stop" } else { "reply" };
+    let path = db.dir.join(format!(".exchange-{}-{lane}.lock", r.digest));
+    super::private::lock(&path).map_err(|_| {
+        "No se pudo reservar el intercambio. Comprueba si otra ventana espera una respuesta o revisa los permisos locales. No repitas el lanzamiento.".into()
+    })
 }
 
 /// The store commits the full route, credential reference and approval before
@@ -242,7 +259,7 @@ pub(super) fn send(
     db: &mut Store, record: &Record, target: &Target, wire: &str, action: Action<'_>,
     now: impl Fn() -> u64, request: &Transport<'_>,
 ) -> Result<Response,String> {
-    db.writable()?;
+    let in_flight = exchange_guard(db, record, matches!(action, Action::Stop(_)))?;
     let old = db.lookup(&record.plan.run.project,record.id())?;
     if old.revision != record.revision || old.digest != record.digest || old.phase == Phase::Ended
         || target.wire_sha != sha256(wire.as_bytes()) || target.machine != old.plan.run.destination {
@@ -311,7 +328,7 @@ pub(super) fn send(
             return Err(explanation.into());
         }
     }
-    Ok(Response { record:r, value, blocked })
+    Ok(Response { record:r, value, blocked, _in_flight:in_flight })
 }
 
 /// Never replace an already observed attempt handle, even after cancellation.
