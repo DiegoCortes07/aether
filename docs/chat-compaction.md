@@ -23,3 +23,7 @@ El historial que ves y el contexto que cabe en una llamada no son lo mismo. AETH
 Si el modelo pierde un detalle, pide el mensaje exacto o vuelve al chat guardado. Para conservar un dato breve de forma explícita puedes escribir `Fijar: el informe va en docs/`. Fijar un texto no otorga permisos ni verifica que siga vigente.
 
 Código: [presupuesto y extractos](../src-tauri/src/aether/context/compaction.rs), [priorización](../src-tauri/src/aether/context/retrieval.rs) y [estado de trabajo](../src-tauri/src/aether/context/work_state.rs).
+
+## Retomar un tema guardado
+
+En un chat guardado, una petición explícita como «retomemos la VM» puede recuperar extractos y estado anterior que coincidan con ese tema, aunque la conversación haya pasado por otros asuntos. El bloque sigue acotado y distingue lo pendiente, lo reportado como hecho y lo verificado por el usuario; no cambia la transcripción ni autoriza acciones.
