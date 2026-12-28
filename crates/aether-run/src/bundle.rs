@@ -43,7 +43,7 @@ impl Bundle {
     pub fn check(&self, run: &Run, spec_sha: &str) -> Result<(), String> {
         run.validate()?;
         if self.version != 1 || self.attempt != 1 || self.epoch != run.epoch
-            || run.recipe.name != "codex-agent" || self.run != run.id || self.project != run.project
+            || crate::agent::recipe_profile(&run.recipe.name).is_none() || self.run != run.id || self.project != run.project
             || !is_lower_hex(&self.project, 64) || self.base != run.source_sha
             || !is_lower_hex(&self.commit, 40) || self.spec_sha != spec_sha
             || !is_lower_hex(&self.spec_sha, 64) || !is_lower_hex(&self.sha256, 64)

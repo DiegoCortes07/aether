@@ -10,6 +10,7 @@ fn policy() -> AgentPolicy {
         codex_path: PathBuf::from("/usr/local/bin/codex"),
         codex_home: Some(PathBuf::from("/home/agent/.codex")),
         model: "gpt-6-sol".into(),
+        agents: BTreeMap::new(),
         network: true,
         spending: false,
         projects: BTreeMap::from([("a".repeat(64), ProjectPolicy { source_bare: PathBuf::from("/srv/repos/project.git"), allow_import: false })]),
@@ -262,9 +263,11 @@ fn damaged_owner_spec_status_or_changed_profile_cannot_authorize_a_transition() 
             value["run"] = json!("e".repeat(32));
             super::super::replace_json_atomic(&dir, name, &value).unwrap();
         }
-        assert_eq!(f.request("agent_status", &sha)["ok"], false);
-        assert_eq!(f.request("agent_cancel", &sha)["ok"], false);
         assert_eq!(f.0.handle(start)["ok"], false);
+        // Another profile starts nothing, but the run approved before it can still be followed and closed.
+        let readable = name == "profile";
+        assert_eq!(f.request("agent_status", &sha)["ok"], readable, "{name}");
+        assert_eq!(f.request("agent_cancel", &sha)["ok"], readable, "{name}");
     }
 }
 
@@ -360,13 +363,13 @@ fn result_operations_are_versioned_and_never_export_a_quota_wait() {
 #[test]
 fn only_one_exact_bounded_version_line_can_match_the_agent_profile() {
     let version = "codex 0.1.2";
-    assert!(version_line_matches(b"codex 0.1.2\n", version));
-    assert!(version_line_matches(b"codex 0.1.2\r\n", version));
-    assert!(!version_line_matches(b"codex 0.1.3", version));
-    assert!(!version_line_matches(b"codex 0.1.2\n\n", version));
-    assert!(!version_line_matches(b"codex 0.1.2\nmore", version));
-    assert!(!version_line_matches(b"codex \xff", "codex \u{fffd}"));
-    assert!(!version_line_matches(&[b'a'; 129], &"a".repeat(129)));
+    assert!(programs::version_matches(b"codex 0.1.2\n", version));
+    assert!(programs::version_matches(b"codex 0.1.2\r\n", version));
+    assert!(!programs::version_matches(b"codex 0.1.3", version));
+    assert!(!programs::version_matches(b"codex 0.1.2\n\n", version));
+    assert!(!programs::version_matches(b"codex 0.1.2\nmore", version));
+    assert!(!programs::version_matches(b"codex \xff", "codex \u{fffd}"));
+    assert!(!programs::version_matches(&[b'a'; 129], &"a".repeat(129)));
 }
 
 #[test]
@@ -380,4 +383,21 @@ fn mismatched_unit_names_and_epochs_are_rejected_before_any_external_operation()
     assert!(args.iter().any(|v| v == "--property=KillMode=control-group"));
     assert!(args.iter().any(|v| v == "--property=Restart=no"));
     assert!(args.iter().any(|v| v == &format!("--property=LimitFSIZE={MAX_LOG_BYTES}")));
+}
+
+#[test]
+fn a_changed_policy_stops_new_work_but_never_loses_a_run_that_was_already_there() {
+    let mut f = Fixture::new("policy-change");
+    let (sha, start) = f.prepare();
+    f.seed_wait(&start);
+    // The operator adds another agent while this run is open.
+    f.0.policy.agents.insert("claude".into(), AgentProgram {
+        path: "/usr/local/bin/claude".into(), home: None, version: None, model: "opus".into(), session_alias: "work".into(),
+    });
+    assert_eq!(f.request("agent_status", &sha)["result"]["state"], "waiting");
+    assert!(f.0.checked(RUN, Some(&sha), true).is_err(), "an approval never covers another policy");
+    assert_eq!(f.request("agent_cancel", &sha)["result"]["reason"], "quota_stopped_by_user");
+    // Without the project, or as another machine, it is not this node's run any more.
+    f.0.policy.machine = "other".into();
+    assert_eq!(f.request("agent_status", &sha)["ok"], false);
 }

@@ -1,6 +1,7 @@
-# Trusted Codex agent node
+# Trusted agent node
 
-The agent role is a separate, opt-in Linux account for fresh Codex tasks. It is
+The agent role is a separate, opt-in Linux account for fresh tasks of Codex, Claude,
+Antigravity or Gentle Shell. It is
 not the build-node role: policy and durable state use separate paths, and the
 agent account refuses to start if it finds the build policy or state under its
 home. No browser login, cloud resource, or account is created by Aether.
@@ -30,6 +31,21 @@ home. No browser login, cloud resource, or account is created by Aether.
    `codexHome`, explicit `model`, `network: true`, `spending: false`, and a
    lowercase-hex project map with each project's local bare-repository path.
    The session alias is a display/authorization label, not a session ID.
+   Other agents of the same account go in `agents`, by the id Aether gives them.
+   Leave the Codex fields out if the account has no Codex:
+
+   ```json
+   "agents": {
+     "claude": {"path": "/home/<user>/.local/bin/claude", "model": "opus", "sessionAlias": "work"},
+     "agy": {"path": "/home/<user>/.local/bin/agy", "model": "gemini-4-neon-high", "sessionAlias": "work"},
+     "gentle-shell": {"path": "/home/<user>/.local/bin/gentle-shell", "model": "claude-bridge/claude-sonnet-5-5", "sessionAlias": "work"}
+   }
+   ```
+
+   `version` is optional there: these programs update themselves, so the node reports
+   the installed version and each start must name the one installed at that moment.
+   `home` selects another login folder for Claude and Gentle Shell. Antigravity and
+   Gentle Shell need `/usr/bin/bwrap`.
 4. Provision a dedicated SSH key whose forced command is
    `/usr/local/bin/aether-node gate --client <registry> --role agent` as shown by
    `/equipos preparar <alias> agent`. Disable forwarding and
@@ -110,10 +126,35 @@ a dedicated bare mirror, use small packs (for example, target 48 MiB) and
 check the actual sizes; an individual large object may defeat the target.
 Aether does not rewrite the operator's mirror or relax the service limit.
 
+## The four agents
+
+| Agent | Fixed start | Confinement |
+|---|---|---|
+| Codex | `exec --json --sandbox workspace-write` | its own: writes in the checkout, commands without network |
+| Claude | `--print --output-format stream-json --permission-mode acceptEdits` | its own sandbox, required: it refuses to start without it and cannot leave it |
+| Antigravity | `--input-format stream-json --mode accept-edits --sandbox` | its own terminal sandbox inside the one of the node |
+| Gentle Shell | `-- --print --mode json --no-session` | only the one of the node |
+
+The confinement of the node uses `bwrap`: the system and the account are read-only
+except the checkout, the temporary folder and the login folders of the agents. The
+node policy, the other runs, `~/.ssh` and the session bus are not there. It does
+**not** cut the network, so a command started by Gentle Shell can reach the internet
+and read the login of its own account. Use a dedicated account.
+
+Only Codex is judged by its exit code alone. The others can leave with zero after an
+error, so their last event must also say that the turn finished; otherwise the run is
+`agent_failed` without an exit code. Partial events are left out of their log, and a
+very long session loses ordinary events instead of stopping at the size limit.
+
+A changed policy starts nothing that was approved under the previous one. Runs that
+were already there can still be followed, cancelled and collected.
+
 ## Limits
 
-- This is a one-shot Codex profile, not a general CLI runner or session
+- These are one-shot profiles, not a general CLI runner or session
   migration mechanism.
+- Claude, Antigravity and Gentle Shell were tried without a screen on a PC. Their
+  confinement on a node with a real login is still to be observed.
 - No real Codex session, SSH connection, or remote account was accessed during
   implementation. A manual trusted-machine pilot remains necessary.
 - The operator must separately verify the account's spending mode and ensure

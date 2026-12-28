@@ -1,4 +1,4 @@
-//! Strict, provider-neutral frozen specification for a fresh Codex agent turn.
+//! Strict, provider-neutral frozen specification for one fresh agent turn.
 //!
 //! This describes one approved attempt; it contains no session file, transcript,
 //! CLI argument list, credentials, or resume identifier.
@@ -13,6 +13,36 @@ use serde::{Deserialize, Serialize};
 
 pub const VERSION: u8 = 1;
 pub const PROFILE_CODEX: &str = "codex";
+pub const PROFILE_CLAUDE: &str = "claude";
+pub const PROFILE_ANTIGRAVITY: &str = "agy";
+pub const PROFILE_GENTLE_SHELL: &str = "gentle-shell";
+
+/// Every agent a node can run, with the same ids Aether uses on the PC: id, name shown to the user, recipe name and
+/// the command the approval describes. The node adds the fixed flags of each one.
+const PROFILES: [(&str, &str, &str, [&str; 2]); 4] = [
+    (PROFILE_CODEX, "Codex", "codex-agent", ["codex", "exec"]),
+    (PROFILE_CLAUDE, "Claude", "claude-agent", ["claude", "--print"]),
+    (PROFILE_ANTIGRAVITY, "Antigravity", "agy-agent", ["agy", "--input-format=stream-json"]),
+    (PROFILE_GENTLE_SHELL, "Gentle Shell", "gentle-shell-agent", ["gentle-shell", "--print"]),
+];
+
+pub fn profiles() -> impl Iterator<Item = &'static str> { PROFILES.iter().map(|entry| entry.0) }
+
+/// The name of an agent as the user knows it.
+pub fn profile_name(profile: &str) -> Option<&'static str> {
+    PROFILES.iter().find(|entry| entry.0 == profile).map(|entry| entry.1)
+}
+
+/// The recipe name frozen in the run of an agent.
+pub fn recipe_name(profile: &str) -> Option<&'static str> {
+    PROFILES.iter().find(|entry| entry.0 == profile).map(|entry| entry.2)
+}
+
+/// The agent a run belongs to; `None` for a build or any other recipe.
+pub fn recipe_profile(recipe: &str) -> Option<&'static str> {
+    PROFILES.iter().find(|entry| entry.2 == recipe).map(|entry| entry.0)
+}
+
 pub const MAX_SUMMARY_BYTES: usize = 4 * 1024;
 const ACTIVE_SECS: u64 = 4 * 60 * 60;
 const LOG_MB: u32 = 64;
@@ -29,7 +59,7 @@ pub struct AgentSpec {
 }
 
 impl AgentSpec {
-    /// Constructs the single supported profile with a fixed recipe and no retries.
+    /// Constructs one of the supported profiles with its fixed recipe and no retries.
     pub fn new(
         id: &str,
         project: &str,
@@ -39,9 +69,9 @@ impl AgentSpec {
         summary: &str,
         deadline_ms: u64,
     ) -> Result<Self, String> {
-        if profile != PROFILE_CODEX {
-            return Err("only the codex profile is supported".into());
-        }
+        let Some((_, name, recipe_name, command)) = PROFILES.iter().find(|entry| entry.0 == profile) else {
+            return Err("unsupported agent profile".into());
+        };
         validate_summary(summary)?;
         if deadline_ms == 0 {
             return Err("agent deadline must be positive".into());
@@ -54,12 +84,12 @@ impl AgentSpec {
         };
         let recipe = Recipe {
             recipe: 1,
-            name: "codex-agent".into(),
-            title: "Codex agent task".into(),
+            name: (*recipe_name).into(),
+            title: format!("{name} agent task"),
             kind: RecipeKind::Task,
             source: Some(RecipeSource::Project),
             steps: vec![Step {
-                run: vec!["codex".into(), "exec".into()],
+                run: command.iter().map(|part| (*part).to_owned()).collect(),
                 cwd: ".".into(),
                 name: Some("agent".into()),
                 tests: false,
@@ -114,7 +144,7 @@ impl AgentSpec {
         // Keep the admission and construction contracts identical, including
         // every new field added to the run type (owner, epoch, idle policy...).
         if self != &expected {
-            return Err("agent spec must describe the fixed fresh Codex task".into());
+            return Err("agent spec must describe the fixed fresh agent task".into());
         }
         Ok(())
     }
@@ -180,6 +210,26 @@ mod tests {
     }
 
     #[test]
+    fn each_agent_has_its_own_fixed_task_and_none_passes_for_another() {
+        assert_eq!(profiles().collect::<Vec<_>>(), ["codex", "claude", "agy", "gentle-shell"]);
+        for profile in profiles() {
+            let spec = AgentSpec::new("0123456789abcdef0123456789abcdef", &"a".repeat(64), &"b".repeat(40), "lab", profile, "Fix the parser.", 9_000_000).unwrap();
+            assert_eq!(recipe_profile(&spec.run.recipe.name), Some(profile));
+            assert_eq!(recipe_name(profile), Some(spec.run.recipe.name.as_str()));
+            assert_eq!(spec.run.recipe.steps[0].run[0], profile);
+            assert_eq!(spec.run.owner, "aether-agent");
+            assert_eq!(AgentSpec::parse(&serde_json::to_vec(&spec).unwrap()).unwrap(), spec);
+            for other in profiles().filter(|other| *other != profile) {
+                let mut changed = spec.clone();
+                changed.profile = other.into();
+                assert!(AgentSpec::parse(&serde_json::to_vec(&changed).unwrap()).is_err(), "{profile} as {other}");
+            }
+        }
+        assert_eq!(profile_name("agy"), Some("Antigravity"));
+        assert_eq!((recipe_profile("release"), recipe_name("gemini"), profile_name("")), (None, None, None));
+    }
+
+    #[test]
     fn accepts_only_a_fresh_owner_and_the_frozen_limits() {
         let original = spec();
         for field in ["owner", "epoch", "idle", "recheck"] {
@@ -206,7 +256,7 @@ mod tests {
 
     #[test]
     fn rejects_other_profiles_unbounded_or_untrusted_fields_and_stale_spec() {
-        assert!(AgentSpec::new("0123456789abcdef0123456789abcdef", &"a".repeat(64), &"b".repeat(40), "lab", "claude", "task", 10).is_err());
+        assert!(AgentSpec::new("0123456789abcdef0123456789abcdef", &"a".repeat(64), &"b".repeat(40), "lab", "gemini", "task", 10).is_err());
         assert!(AgentSpec::new("0123456789abcdef0123456789abcdef", &"a".repeat(64), &"b".repeat(40), "lab", "codex", &"x".repeat(MAX_SUMMARY_BYTES + 1), 10).is_err());
         let mut value = serde_json::to_value(spec()).unwrap();
         value["argv"] = serde_json::json!(["codex", "--dangerously-bypass-approvals-and-sandbox"]);

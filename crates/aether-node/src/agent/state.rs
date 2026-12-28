@@ -161,7 +161,7 @@ impl AgentNode {
         let digest = sha256(&bytes);
         if requested.is_some_and(|v| v != digest) || !status.matches(run, &digest)
             || owner.version != VERSION || owner.run != run || owner.attempt != 1 || owner.epoch != 1
-            || owner.spec_sha != digest || owner.policy_sha != self.policy_sha()?
+            || owner.spec_sha != digest
             || spec.run.id != run || spec.run.source_sha != owner.commit || spec.run.project != owner.project
             || spec.run.destination != self.policy.machine || owner.machine != self.policy.machine
             || !self.policy.projects.contains_key(&owner.project)
@@ -169,6 +169,9 @@ impl AgentNode {
             return Err("agent identity or policy mismatch".into());
         }
         if launch {
+            // Only new work needs the exact policy it was approved under. A run that is already there keeps being
+            // followed, stopped and collected after the operator adds an agent or a project.
+            if owner.policy_sha != self.policy_sha()? { return Err("agent policy changed since the approval".into()); }
             let approval: Approval = read_json(&dir.join("approval.json"))?;
             let boot = (self.read_boot)()?;
             let budget = Budget::load(&dir, &spec.run, owner.attempt, &digest, &boot)?;

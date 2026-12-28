@@ -1,4 +1,4 @@
-//! Closed, non-launching readiness observations for a proposed Codex task.
+//! Closed, non-launching readiness observations for a proposed agent task.
 
 #[cfg(test)]
 mod tests;
@@ -19,6 +19,7 @@ pub(super) struct Query {
     pub session_alias: String,
     pub codex_version: String,
     pub model: String,
+    pub profile: String,
 }
 
 impl Query {
@@ -45,7 +46,10 @@ struct ResultBody<'a> {
     session_alias: &'a str,
     codex_version: &'a str,
     model: &'a str,
+    #[serde(skip_serializing_if = "is_codex")]
+    profile: &'a str,
     systemd: bool,
+    /// Whether the proposed agent, whichever it is, answers with the approved version.
     codex: bool,
     source: bool,
     busy: bool,
@@ -53,14 +57,16 @@ struct ResultBody<'a> {
 
 pub(super) fn inspect(node: &AgentNode, query: &Query) -> Result<Value, &'static str> {
     let project = node.policy.projects.get(&query.project);
-    query.validate(&node.policy.machine, &node.policy.session_alias, &node.policy.codex_version,
-        &node.policy.model, project.is_some()).map_err(|_| "agent_preflight_rejected")?;
+    let program = node.policy.program(&query.profile).ok_or("agent_preflight_rejected")?;
+    // Without a version approved in the policy, the one proposed is compared with the installed one below.
+    query.validate(&node.policy.machine, &program.session_alias, program.version.as_deref().unwrap_or(&query.codex_version),
+        &program.model, project.is_some()).map_err(|_| "agent_preflight_rejected")?;
     let Some(project) = project else { return Err("agent_preflight_rejected"); };
 
     // Each check is read-only. Internal diagnostics are deliberately collapsed
     // to booleans so paths and provider output never become protocol data.
     let systemd = super::agent_systemd_persistent();
-    let codex = super::codex_version_matches(&node.policy);
+    let codex = super::installed_version(&query.profile, &program).is_some_and(|version| version == query.codex_version);
     let source = source_ready(node, project, query);
     let busy = match node.guard() {
         Ok(_guard) => node.unresolved_exists(),
@@ -69,11 +75,13 @@ pub(super) fn inspect(node: &AgentNode, query: &Query) -> Result<Value, &'static
     let body = ResultBody {
         run: &query.run, attempt: query.attempt, epoch: query.epoch,
         machine: &node.policy.machine, project: &query.project, source_sha: &query.source_sha,
-        session_alias: &query.session_alias, codex_version: &query.codex_version, model: &query.model,
+        session_alias: &query.session_alias, codex_version: &query.codex_version, model: &query.model, profile: &query.profile,
         systemd, codex, source, busy,
     };
     serde_json::to_value(body).map_err(|_| "agent_preflight_unavailable")
 }
+
+fn is_codex(profile: &&str) -> bool { *profile == aether_run::agent::PROFILE_CODEX }
 
 fn source_ready(node: &AgentNode, project: &ProjectPolicy, query: &Query) -> bool {
     let Ok(source) = super::super::incoming::source_for(&node.root, &project.source_bare,

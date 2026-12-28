@@ -17,7 +17,7 @@ fn identity_and_profile_mismatches_are_not_ready() {
     let request = Query {
         run: "0123456789abcdef0123456789abcdef".into(), attempt: 1, epoch: 1,
         project: "a".repeat(64), source_sha: "b".repeat(40),
-        session_alias: "work".into(), codex_version: "codex 1.2".into(), model: "gpt-6-sol".into(),
+        session_alias: "work".into(), codex_version: "codex 1.2".into(), model: "gpt-6-sol".into(), profile: "codex".into(),
     };
     assert!(request.validate("codex-lab", "work", "codex 1.2", "gpt-6-sol", true).is_ok());
     assert!(request.validate("bad/machine", "work", "codex 1.2", "gpt-6-sol", true).is_err());
