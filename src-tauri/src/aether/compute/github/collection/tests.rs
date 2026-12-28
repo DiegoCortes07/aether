@@ -37,7 +37,9 @@ fn receive(_: &Path, slug: &str, id: u64, _: &str, want: &ExpectedIdentity, path
         platform, run: want.run.clone(), attempt: "1".into(), commit: want.commit.clone(),
         suite: CheckStatus::Passed, build: CheckStatus::Passed, dependencies: CheckStatus::Passed,
         outputs: vec![], missing_outputs: vec![], all_outputs_present: true, failed_tests: Some(vec![]),
-        failed_tests_complete: true, failures: vec![], versions: json!({}), step_times_ms: json!({}),
+        failed_tests_complete: true, failures: vec![],
+        versions: if platform == Platform::LinuxX64 { json!({"glibc_max":"2.35"}) } else { json!({}) },
+        step_times_ms: json!({}),
         destination: Some(path.unwrap().display().to_string()),
     };
     for n in 0..5 {
@@ -66,6 +68,10 @@ fn provider_green_is_not_a_receipt_and_one_verified_platform_survives_restart() 
     assert_eq!(done.outcome, Some(Outcome::Passed));
     let mut report = Report::read(&done).unwrap().unwrap();
     assert!(report.parts.iter().all(|part| part.evidence.is_some()));
+    report.parts[1].evidence.as_mut().unwrap().versions = json!({});
+    assert_eq!(report.conclusion(), Some(Outcome::Incomplete));
+    report.parts[1].evidence.as_mut().unwrap().versions = json!({"glibc_max":"2.35"});
+    assert_eq!(report.conclusion(), Some(Outcome::Passed));
     report.parts[0].evidence.as_mut().unwrap().outputs[0].tested_on = None;
     assert_ne!(report.conclusion(), Some(Outcome::Passed));
     report.parts[1].job = Some(Remote::Failure);

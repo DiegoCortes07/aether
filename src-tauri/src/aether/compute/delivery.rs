@@ -1,6 +1,6 @@
 //! Read-only handoff evidence for an externally validated Compute candidate.
 use super::{
-    evidence::{CheckStatus, ValidatedEvidence},
+    evidence::{compatible_glibc, CheckStatus, ValidatedEvidence},
     github::{self, Report, Remote},
     source::Checkout,
     store::{Outcome, Phase, Store},
@@ -81,6 +81,10 @@ pub(super) fn summary(
             artifact.id, artifact.bytes, artifact.digest);
         let _ = writeln!(out, "Recibo validado: run {} · intento {} · commit {}", evidence.run, evidence.attempt, evidence.commit);
         let _ = writeln!(out, "Pruebas: {:?} · release: {:?} · dependencias: {:?}", evidence.suite, evidence.build, evidence.dependencies);
+        if part.platform == super::evidence::Platform::LinuxX64 {
+            let maximum = compatible_glibc(&evidence.versions).ok_or(EVIDENCE)?;
+            let _ = writeln!(out, "glibc máxima observada: {maximum} (límite 2.35)");
+        }
         for file in &evidence.outputs {
             let smoke = "smoke ejecutado y aprobado";
             let _ = writeln!(out, "{} · {} bytes · SHA-256 {} · {}", file.name, file.bytes, file.sha256, smoke);

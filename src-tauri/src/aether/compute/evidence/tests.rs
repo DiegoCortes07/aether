@@ -280,3 +280,22 @@ fn windows_runtime_proof_is_tied_to_the_exact_exe() {
     expected.platform = Platform::LinuxX64;
     assert_eq!(validate(&path, &expected, None).unwrap_err(), EvidenceError::IdentityMismatch);
 }
+
+#[test]
+fn only_a_canonical_compatible_linux_abi_survives_version_filtering() {
+    for raw in ["2.2.5", "2.9", "2.34", "2.35", "2.35.0"] {
+        let versions = serde_json::json!({"glibc_max": raw, "node": "v24"});
+        let safe = safe_versions(Some(&versions));
+        assert_eq!(compatible_glibc(&safe), Some(raw));
+        assert_eq!(safe["node"], "v24");
+        assert!(safe_metrics(Some(&versions)).get("glibc_max").is_none());
+    }
+    for raw in ["", "2", "3.0", "2.035", "2.35.1", "2.100", "2.36", "2.34.0.1",
+        "2.3\n5", " 2.35", "2.+35", "2.65536", "2.3\u{1b}[31m5", "GLIBC_PRIVATE"] {
+        let versions = serde_json::json!({"glibc_max": raw});
+        assert!(compatible_glibc(&versions).is_none());
+        assert!(safe_versions(Some(&versions)).get("glibc_max").is_none());
+    }
+    assert!(safe_versions(None).is_null());
+    assert!(compatible_glibc(&serde_json::json!({"glibc_max": 2.35})).is_none());
+}

@@ -157,3 +157,17 @@ fn sample_retry(id: &str, created_ms: u64, result: &'static str) -> RetryIdentit
         result,
     }
 }
+
+#[test]
+fn linux_maximum_is_an_output_property_not_part_of_the_build_environment() {
+    let mut earlier = failures(&["lib::flaky"]);
+    let mut next = passed();
+    earlier.platform = Platform::LinuxX64;
+    next.platform = Platform::LinuxX64;
+    next.versions["glibc_max"] = json!("2.35");
+    assert_eq!(repeated_failure(&earlier, &next), Some(vec!["lib::flaky".into()]));
+    assert_eq!(difference(&earlier, &next).unwrap().new, ["lib::flaky"]);
+    earlier.versions["rustc"] = json!("1.92");
+    assert!(repeated_failure(&earlier, &next).is_none());
+    assert!(difference(&earlier, &next).is_none());
+}

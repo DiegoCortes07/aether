@@ -58,7 +58,7 @@ fn passing_receipt(record: &Record) -> Value {
             "outputs":platform.output_names().map(|name| json!({"name":name,"bytes":10,
                 "sha256":"d".repeat(64),"smoke":"passed","tested_on":platform})).collect::<Vec<_>>(),
             "missing_outputs":[],"all_outputs_present":true,"failed_tests":[],"failed_tests_complete":true,
-            "failures":[],"versions":{},"step_times_ms":{"total":1000},"destination":null
+            "failures":[],"versions":(if platform == Platform::LinuxX64 { json!({"glibc_max":"2.34"}) } else { json!({}) }),"step_times_ms":{"total":1000},"destination":null
         }
     });
     json!({"state":"success","prepare":"success",
@@ -98,6 +98,7 @@ fn complete_saved_pair_exports_both_receipts_and_all_smoke_facts() {
         &format!("entrega {}", ended.id()), || 104).unwrap();
     assert!(handoff.contains("windows-x64 · trabajo aprobado"));
     assert!(handoff.contains("linux-x64 · trabajo aprobado"));
+    assert!(handoff.contains("glibc máxima observada: 2.34"));
     assert!(handoff.contains("smoke ejecutado y aprobado"));
     assert!(handoff.contains("no autoriza integrar"));
 }
@@ -111,4 +112,16 @@ fn duplicate_binary_is_not_proof_of_a_complete_distribution() {
     let ended = db.observe(&active, super::super::store::Observation::Finished(Outcome::Passed, &receipt), 103).unwrap();
     let repo = Checkout::new(&runner, Path::new("."));
     assert!(summary(&db, &repo, &project, ended.id()).is_err());
+}
+
+#[test]
+fn a_linux_receipt_without_compatible_abi_cannot_be_handed_off_as_validated() {
+    for maximum in [Value::Null, json!("2.35.1"), json!("2.40"), json!("2.35\n")] {
+        let (_temp, mut db, runner, project, active) = fixture(false);
+        let mut receipt = passing_receipt(&active);
+        receipt["parts"][1]["evidence"]["versions"]["glibc_max"] = maximum;
+        let ended = db.observe(&active, super::super::store::Observation::Finished(Outcome::Passed, &receipt), 103).unwrap();
+        let repo = Checkout::new(&runner, Path::new("."));
+        assert!(summary(&db, &repo, &project, ended.id()).is_err());
+    }
 }

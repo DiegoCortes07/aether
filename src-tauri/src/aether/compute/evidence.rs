@@ -304,7 +304,7 @@ pub(crate) fn validate_artifact(
         failed_tests,
         failed_tests_complete,
         failures,
-        versions: safe_metrics(receipt.versions.as_ref()),
+        versions: safe_versions(receipt.versions.as_ref()),
         step_times_ms: safe_metrics(receipt.step_times_ms.as_ref()),
         destination: destination.map(|path| path.to_string_lossy().into_owned()),
     })
@@ -561,6 +561,30 @@ fn classify_failure(failure: &FailureRecord) -> FailureKind {
     } else {
         FailureKind::Other
     }
+}
+
+/// The runner observes the highest version across all Linux outputs. Never
+/// sanitize an untrusted string into something that could qualify a delivery.
+pub(super) fn compatible_glibc(versions: &Value) -> Option<&str> {
+    fn component(raw: &str) -> Option<u16> {
+        let n = raw.parse::<u16>().ok()?;
+        (n.to_string() == raw).then_some(n)
+    }
+
+    let raw = versions.get("glibc_max")?.as_str()?;
+    let mut parts = raw.split('.');
+    let major = component(parts.next()?)?;
+    let minor = component(parts.next()?)?;
+    let patch = component(parts.next().unwrap_or("0"))?;
+    (parts.next().is_none() && major == 2 && (minor, patch) <= (35, 0)).then_some(raw)
+}
+
+fn safe_versions(value: Option<&Value>) -> Value {
+    let mut safe = safe_metrics(value);
+    if let Some(maximum) = value.and_then(compatible_glibc) {
+        safe["glibc_max"] = Value::String(maximum.into());
+    }
+    safe
 }
 
 fn safe_metrics(value: Option<&Value>) -> Value {

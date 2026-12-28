@@ -131,8 +131,18 @@ fn names(e: &ValidatedEvidence) -> Option<&[String]> {
     }
 }
 
+// glibc_max describes the binaries, not the runner that built them. It may
+// be absent precisely when a failed build is being compared to its base.
+fn environment_of(evidence: &ValidatedEvidence) -> serde_json::Value {
+    let mut versions = evidence.versions.clone();
+    if let Some(fields) = versions.as_object_mut() {
+        fields.remove("glibc_max");
+    }
+    versions
+}
+
 fn difference(candidate: &ValidatedEvidence, base: &ValidatedEvidence) -> Option<Difference> {
-    if candidate.platform != base.platform || candidate.versions != base.versions { return None; }
+    if candidate.platform != base.platform || environment_of(candidate) != environment_of(base) { return None; }
     let before = names(base)?;
     let mut result = Difference { previous: Vec::new(), new: Vec::new() };
     for name in names(candidate)? {
@@ -143,7 +153,7 @@ fn difference(candidate: &ValidatedEvidence, base: &ValidatedEvidence) -> Option
 }
 
 fn repeated_failure(previous: &ValidatedEvidence, current: &ValidatedEvidence) -> Option<Vec<String>> {
-    if previous.platform != current.platform || previous.versions != current.versions { return None; }
+    if previous.platform != current.platform || environment_of(previous) != environment_of(current) { return None; }
     let failed = names(previous)?;
     if failed.is_empty() || !names(current)?.is_empty() { return None; }
     let mut unique = Vec::new();
@@ -208,7 +218,7 @@ pub(in crate::aether::compute) fn feedback(db: &Store, r: &Record) -> Result<Str
                 let Some(line) = feedback_line(&r.plan.run.source_sha, &r.plan.run.project, part.platform, &delta.new) else {
                     return Ok(String::new());
                 };
-                let versions = serde_json::to_vec(&evidence.versions).map_err(|_| "no hay identidad del entorno")?;
+                let versions = serde_json::to_vec(&environment_of(evidence)).map_err(|_| "no hay identidad del entorno")?;
                 let environment = aether_run::sha256(&versions);
                 sections.push(format!("Entorno {} · {line}", &environment[..12]));
             }

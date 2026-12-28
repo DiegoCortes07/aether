@@ -2,7 +2,7 @@
 //! bytes, always into a new private directory and never into the checkout.
 use super::*;
 use super::super::{
-    download::{download, SPACE}, evidence::{CheckStatus, ExpectedIdentity, Platform, ValidatedEvidence, MAX_ARCHIVE_BYTES},
+    download::{download, SPACE}, evidence::{compatible_glibc, CheckStatus, ExpectedIdentity, Platform, ValidatedEvidence, MAX_ARCHIVE_BYTES},
     store::Outcome,
 };
 
@@ -34,6 +34,7 @@ impl Part {
         self.job == Some(Remote::Success) && self.artifact.is_some() && self.evidence.as_ref().is_some_and(|e|
             e.platform == self.platform && e.suite == CheckStatus::Passed && e.build == CheckStatus::Passed
             && e.dependencies == CheckStatus::Passed && e.failures.is_empty()
+            && (self.platform != Platform::LinuxX64 || compatible_glibc(&e.versions).is_some())
             && e.failed_tests_complete && e.failed_tests.as_ref().is_some_and(Vec::is_empty)
             && e.all_outputs_present && e.outputs.len() == 5 && e.missing_outputs.is_empty()
             && e.outputs.iter().all(|f| f.smoke == CheckStatus::Passed && f.tested_on == Some(self.platform)))

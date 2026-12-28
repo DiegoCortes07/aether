@@ -100,6 +100,12 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
             let _ = write!(out,"\nDependencias: {} · pruebas: {} · release: {}",
                 result(&e.dependencies), result(&e.suite), result(&e.build));
             if let Some(ms) = analysis::elapsed(e) { let _ = write!(out," · {} s",ms.div_ceil(1000)); }
+            if part.platform == Platform::LinuxX64 {
+                match super::super::evidence::compatible_glibc(&e.versions) {
+                    Some(v) => { let _ = write!(out, "\nglibc máxima observada: {v} · límite 2.35"); }
+                    None => out.push_str("\nNo se confirmó la compatibilidad con glibc 2.35 de los cinco binarios."),
+                }
+            }
             if e.failures.iter().any(|f| f.kind == FailureKind::Infrastructure) {
                 out.push_str("\nFallo de infraestructura. No se pide corregir el código.");
             } else if e.suite == CheckStatus::Failed {
