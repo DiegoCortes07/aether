@@ -689,16 +689,7 @@ impl Board {
     /// editor, conversation, or file contents; prompt data is a same-turn description only.
     fn visible_situation(&self, inspector: inspector::View, obscured: bool) -> Option<crate::aether::visible_context::UiSituation> {
         use crate::aether::visible_context::{UiSituation, ViewKind};
-        if self.changes.is_open() {
-            let mut statuses = Vec::new();
-            if self.changes.waiting() { statuses.push("loading visible Changes data"); }
-            if self.changes.unsaved() { statuses.push("editor has unsaved changes"); }
-            return Some(UiSituation {
-                view: Some(ViewKind::Changes), focus: Some("Changes panel".into()),
-                status: (!statuses.is_empty()).then(|| statuses.join("; ")),
-                ambiguous: !self.changes.has_visible_selection(), stale: false, ..Default::default()
-            });
-        }
+        if self.changes.is_open() { return self.changes.surface(); }
         if obscured || inspector != inspector::View::General {
             return Some(UiSituation {
                 view: Some(ViewKind::Other), focus: Some("another AETHER panel is selected".into()),
@@ -717,13 +708,18 @@ impl Board {
             format!("{state}{mission}")
         });
         Some(UiSituation {
-            view: Some(ViewKind::Radar),
-            focus: session.map(|model| format!("Selected agent: {}", model.name))
+            view: Some(if selected.is_some_and(|id| content.stages.iter().any(|(of, _)| of == id)) {
+                ViewKind::Mission
+            } else { ViewKind::Radar }),
+            focus: session.map(|model| {
+                let project = model.project.rsplit(['/', '\\']).next().unwrap_or_default();
+                format!("Selected agent: {}; project: {project}", model.name)
+            })
                 .or_else(|| header_selected.then(|| "Project group selected".into())),
             status,
             focused_session: selected.map(str::to_owned),
             ambiguous: session.is_none() && !header_selected,
-            stale: session.is_some_and(|model| !model.live),
+            stale: session.is_some_and(|model| !model.live || !model.telemetry),
             ..Default::default()
         })
     }
@@ -3166,17 +3162,17 @@ where
             Some(Event::Key(key)) if board.changes.is_open() && (board.changes.unsaved() || !(key.code == KeyCode::Char('c') && key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL))) => {
                 let size = terminal.size().map_err(io::Error::other)?;
                 let outcome = board.changes.key(key, Rect::new(0, 0, size.width, size.height));
-                act_changes(outcome, &mut board)
+                act_changes(outcome, &mut board, panel.as_mut())
             }
             Some(Event::Mouse(event)) if board.changes.is_open() => {
                 let size = terminal.size().map_err(io::Error::other)?;
                 let outcome = board.changes.mouse(event, Rect::new(0, 0, size.width, size.height));
-                act_changes(outcome, &mut board)
+                act_changes(outcome, &mut board, panel.as_mut())
             }
             Some(Event::Paste(text)) if board.changes.is_open() => {
                 let size = terminal.size().map_err(io::Error::other)?;
                 let outcome = board.changes.paste(&text, Rect::new(0, 0, size.width, size.height));
-                act_changes(outcome, &mut board)
+                act_changes(outcome, &mut board, panel.as_mut())
             }
             // The open Bandeja (bandeja S3) takes every key but Ctrl+C, which keeps arming the quit, and every click and
             // wheel notch; a paste does nothing under it.
@@ -4004,10 +4000,11 @@ where
             let result = panel.as_mut().map(|p| if quoted {
                 p.submit_quoted(text, images, board.selected_session())
             } else if images.is_empty() {
-                p.submit_input_with_situation(text, board.selected_session(), board.visible_situation(
-                    state.inspector,
-                    attached.is_some() || state.modal.is_some() || board.manage.is_some() || board.inbox.is_open(),
-                ))
+                let covered = state.modal.is_some() || board.manage.is_some() || board.inbox.is_open();
+                let situation = if let Some(terminal) = attached.as_ref().filter(|_| !covered) {
+                    Some(terminal_situation(terminal))
+                } else { board.visible_situation(state.inspector, covered) };
+                p.submit_input_with_situation(text, board.selected_session(), situation)
             } else {
                 p.submit_input_with_images(text, images, board.selected_session())
             });
@@ -5278,14 +5275,28 @@ fn act_inbox(tray: inbox::Tray, board: &mut Board, mut panel: Option<&mut Panel>
 }
 
 /// What «Cambios» did with a key, a click or a paste, as the loop's action.
-fn act_changes(outcome: changes::Outcome, board: &mut Board) -> Action {
+fn act_changes(outcome: changes::Outcome, board: &mut Board, panel: Option<&mut Panel>) -> Action {
     match outcome {
         changes::Outcome::Nothing => Action::None,
         changes::Outcome::Redraw => Action::Redraw,
         changes::Outcome::Close => {
+            if let (Some(panel), Some(surface)) = (panel, board.changes.surface()) {
+                panel.remember_surface(surface);
+            }
             board.changes.close();
             Action::Redraw
         }
+    }
+}
+
+fn terminal_situation(view: &terminal_view::Attached) -> crate::aether::visible_context::UiSituation {
+    use crate::aether::visible_context::{UiSituation, ViewKind};
+    let focus = match view.focus { terminal_view::Focus::Chat => "Chat input", terminal_view::Focus::Terminal => "Terminal input" };
+    let history = if view.current().scroll > 0 { "scrolled back" } else { "at bottom" };
+    UiSituation {
+        view: Some(ViewKind::Terminal), focus: Some(focus.into()),
+        status: Some(format!("Attached Aether terminal, {history}. Output and commands are NOT visible to the assistant.")),
+        ..Default::default()
     }
 }
 

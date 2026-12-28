@@ -13,6 +13,7 @@ use ratatui::{
     Frame,
 };
 use std::cell::Cell;
+use crate::aether::visible_context::{UiSituation, ViewKind};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab { Summary, Branches, Errors }
@@ -26,6 +27,7 @@ pub(super) struct View {
     end: Cell<usize>,
     /// Whether the last frame drew this view. Only then are the keys its own.
     shown: Cell<bool>,
+    painted: Cell<Option<(usize, Tab)>>,
 }
 
 fn phase(p: &Project) -> &'static str {
@@ -58,6 +60,7 @@ impl View {
         Self {
             projects, selected: found.unwrap_or(0), missing: root.filter(|_| found.is_none()).map(str::to_owned),
             tab: Tab::Summary, offset: Cell::new(0), end: Cell::new(0), shown: Cell::new(false),
+            painted: Cell::new(None),
         }
     }
 
@@ -156,7 +159,36 @@ impl View {
         rows
     }
 
+    /// The selected local snapshot, not a refresh, remote read, or approval.
+    /// Keep failure class and phase; never keep a PR, branch list, log or path.
+    fn snapshot(&self) -> UiSituation {
+        let mut view = UiSituation { view: Some(ViewKind::Integration), ..Default::default() };
+        let Some(project) = self.projects.get(self.selected).filter(|_| self.missing.is_none()) else {
+            view.blocker = Some("No enabled integration profile selected".into());
+            return view;
+        };
+        let tab = match self.tab { Tab::Summary => "Status", Tab::Branches => "Branches", Tab::Errors => "Errors" };
+        view.focus = Some(format!("{tab}: project {} of {}", self.selected + 1, self.projects.len()));
+        view.status = Some(format!("Local snapshot: {}", phase(project)));
+        view.blocker = if !project.waiting.is_empty() {
+            Some(format!("Waiting on {} agent(s)", project.waiting.len()))
+        } else if project.pending.is_some() {
+            Some("An operation is already reserved".into())
+        } else if let Some(batch) = &project.batch {
+            match batch.stage {
+                Stage::Review if batch.approval.is_none() => Some("Independent review still pending".into()),
+                Stage::Escalated => Some("Stopped: owner input required".into()),
+                Stage::Fix => Some("A local correction has been requested".into()),
+                _ if batch.error.is_some() => Some("Failure recorded; see Errors for diagnostics".into()),
+                _ => None,
+            }
+        } else { None };
+        view.controls = vec!["Status / Branches / Errors".into(), "Refresh / Cancel".into()];
+        view
+    }
+
     fn render(&self, frame: &mut Frame, area: Rect) {
+        self.painted.set(None);
         frame.render_widget(Clear, area);
         let footer = if area.width >= 70 {
             " ↑↓ select · PgUp/Dn scroll · r refresh · c cancel · Esc close "
@@ -202,6 +234,7 @@ impl View {
         spans.push(Span::raw(format!("  {}/{}", self.selected + 1, self.projects.len())));
         frame.render_widget(Paragraph::new(Line::from(spans)), panes[0]);
         let lines = self.details(usize::from(panes[1].width));
+        self.painted.set(Some((self.selected, self.tab)));
         let end = lines.len().saturating_sub(usize::from(panes[1].height));
         self.end.set(end);
         self.offset.set(self.offset.get().min(end));
@@ -240,7 +273,11 @@ impl Panel {
         if key.kind == KeyEventKind::Release { return true; }
         if !key.modifiers.is_empty() { return false; }
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.integrations = None,
+            KeyCode::Esc | KeyCode::Char('q') => {
+                let closed = (view.painted.get() == Some((view.selected, view.tab))).then(|| view.snapshot());
+                self.integrations = None;
+                if let Some(snapshot) = closed { self.remember_surface(snapshot); }
+            }
             KeyCode::Up | KeyCode::Char('k') => view.move_by(-1),
             KeyCode::Down | KeyCode::Char('j') => view.move_by(1),
             KeyCode::Char('s') => view.select(Tab::Summary),
@@ -280,6 +317,17 @@ mod tests {
         assert_eq!(view.selected_root().as_deref(), Some("two"));
         assert!(View::new(vec![], None).selected_root().is_none());
         assert!(View::new(vec![project("one")], Some("other")).selected_root().is_none());
+    }
+
+    #[test]
+    fn recent_surface_explains_a_hold_without_copying_deliveries_or_private_paths() {
+        let mut p = project("private/one");
+        p.waiting.push("a private branch".into());
+        let view = View::new(vec![p], None);
+        let facts = view.snapshot();
+        assert!(facts.status.as_ref().unwrap().contains("Waiting for agents"));
+        assert!(facts.blocker.is_some());
+        assert!(!format!("{facts:?}").contains("private"));
     }
 
     #[test]

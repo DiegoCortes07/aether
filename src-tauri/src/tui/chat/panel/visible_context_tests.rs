@@ -1,6 +1,39 @@
 use super::*;
 
 #[test]
+fn a_recent_panel_is_identified_as_past_and_is_valid_only_for_the_next_input() {
+    use crate::aether::visible_context::{UiSituation, ViewKind};
+    let (_, _, mut panel) = fixture(vec![], false);
+    let _ = drawn(120, 60, &panel);
+    panel.remember_surface(UiSituation {
+        view: Some(ViewKind::Integration), status: Some("Waiting for agents".into()), ..Default::default()
+    });
+    let view = panel.chat_view("¿Por qué no me deja integrar?").unwrap();
+    let situation = view.situation.unwrap();
+    assert!(matches!(situation.view, Some(ViewKind::Integration)));
+    assert!(situation.status.unwrap().contains("closed"));
+    assert!(!view.clarification_needed);
+    assert!(panel.chat_view("Dame ideas de diseño").is_none());
+    panel.log.push(Entry::Notice("Cambio de tema".into()));
+    let _ = drawn(120, 60, &panel);
+    assert!(panel.chat_view("¿Y esto?").unwrap().clarification_needed);
+}
+
+#[test]
+fn integration_questions_use_the_rows_actually_painted_not_hidden_or_changed_steps() {
+    use crate::aether::agent_integration::{Stage, Step};
+    let (_, _, mut panel) = fixture(vec![], false);
+    let step = Step { title: "Ejemplo".into(), stage: Stage::Failed, detail: "Falta validar".into() };
+    panel.integration_progress = Some(vec![step]);
+    let _ = drawn(120, 60, &panel);
+    let q = "¿Por qué no me deja integrar?";
+    let view = panel.chat_view(q).unwrap();
+    assert!(view.situation.unwrap().status.unwrap().contains("Falta validar"));
+    panel.integration_progress.as_mut().unwrap()[0].detail = "Error nuevo".into();
+    assert!(panel.chat_view(q).unwrap().clarification_needed);
+}
+
+#[test]
 fn chat_view_includes_only_an_error_the_last_frame_actually_showed() {
     #[derive(Default)]
     struct Heard(Mutex<Vec<(String, Option<String>)>>);

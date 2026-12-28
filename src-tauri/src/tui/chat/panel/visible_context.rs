@@ -1,7 +1,27 @@
 //! Opt-in, semantic context from the frame the user saw at Enter, not desktop capture.
 
 use super::{super::{ChatFrame, Entry}, Panel};
-use crate::aether::visible_context::ChatView;
+use crate::aether::visible_context::{ChatView, UiSituation, ViewKind};
+use std::time::{Duration, Instant};
+
+/// Only structural facts, with no raw output. Only useful for the next question
+/// when leaving a full-screen panel to reach the composer.
+pub(super) struct Recent {
+    situation: UiSituation,
+    at: Instant,
+    conversation: Option<String>,
+    pushed: usize,
+}
+
+impl Panel {
+    pub(in crate::tui) fn remember_surface(&mut self, mut situation: UiSituation) {
+        situation.status = Some(format!("Recently closed, NOT the current view. {}", situation.status.take().unwrap_or_default()));
+        self.recent_surface = Some(Recent {
+            situation, at: Instant::now(), pushed: self.log.pushed(),
+            conversation: self._backend.as_ref().and_then(|b| b.aether.conversation_id()),
+        });
+    }
+}
 
 impl Panel {
     pub(super) fn chat_view(&self, text: &str) -> Option<ChatView> {
@@ -23,7 +43,15 @@ impl Panel {
             busy: self.busy(), queued: self.queue.len(), scrolled: frame.offset > 0, error, banner,
             situation, clarification_needed: false, captured_at: std::time::Instant::now(),
         };
-        self.add_visible_chat_state(&mut view);
+        if let Some(last) = self.recent_surface.as_ref().filter(|last| last.conversation == view.conversation
+            && last.pushed == frame.pushed && last.at.elapsed() <= Duration::from_secs(30)
+            && !view.scrolled && view.error.is_none() && view.banner.is_none()
+            && view.situation.as_ref().is_none_or(|s| matches!(s.view, None | Some(ViewKind::Radar)))
+            && !text.to_lowercase().contains("agente")) {
+            view.captured_at = last.at;
+            view.situation = Some(last.situation.clone());
+        }
+        self.add_visible_chat_state(&mut view, frame);
         view.clarification_needed = is_deictic_view_question(text) && !has_referent(&view, text);
         Some(view)
     }
@@ -40,36 +68,28 @@ fn unresolved_deictic_view(panel: &Panel, text: &str) -> Option<ChatView> {
 }
 
 impl Panel {
-    fn add_visible_chat_state(&self, view: &mut ChatView) {
-        let Some(situation) = view.situation.as_mut() else { return; };
-        let progress = self.integration_progress.as_deref().unwrap_or_default();
-        if !progress.is_empty() {
-            let (done, waiting, running, failed) = progress.iter().fold((0, 0, 0, 0), |mut n, step| {
-                use crate::aether::agent_integration::Stage;
-                match step.stage {
-                    Stage::Done => n.0 += 1,
-                    Stage::Waiting | Stage::Pending => n.1 += 1,
-                    Stage::Running => n.2 += 1,
-                    Stage::Failed | Stage::Partial => n.3 += 1,
-                    Stage::Skipped => {}
-                }
-                n
-            });
-            let summary = format!("Agent integration: {done} complete, {waiting} waiting, {running} running, {failed} need attention");
-            situation.status = Some(match situation.status.take() {
-                Some(existing) if !existing.trim().is_empty() => format!("{existing}; {summary}"),
-                _ => summary,
-            });
+    fn add_visible_chat_state(&self, view: &mut ChatView, frame: ChatFrame) {
+        if let Some((width, height, key)) = frame.progress.filter(|_| self.integration_progress.as_ref().is_some_and(|p| !p.is_empty())) {
+            let lines = self.progress_lines(width, height);
+            if !lines.is_empty() && key == ChatFrame::progress_key(&lines) {
+                let status = lines.iter().take(4).map(ToString::to_string).collect::<Vec<_>>().join(" | ");
+                let blocker = lines.iter().map(ToString::to_string)
+                    .find(|s| s.contains(['×', '◐', '◌'])).map(|s| crate::assistant::clean(&s, 150));
+                view.situation = Some(UiSituation {
+                    view: Some(ViewKind::Integration), status: Some(crate::assistant::clean(&status, 180)), blocker,
+                    ..Default::default()
+                });
+            }
         }
-        if self.question_keys() != crate::tui::keys::Question::None {
-            situation.controls.push("A confirmation card is open; no choice or permission is inferred".into());
-            situation.ambiguous = false;
-        } else if !view.scrolled {
-            if let Some(options) = self.log.open_options() {
-                if !options.is_empty() {
-                    situation.controls.push(format!("An answer selector has {} options", options.len()));
-                    situation.ambiguous = false;
-                }
+        if let Some(Entry::Options { labels, pick: super::super::Pick::Open }) =
+            frame.choices.and_then(|index| self.log.entries.get(index)) {
+            let controls: Vec<_> = labels.iter().take(4).map(|s| crate::assistant::clean(s, 64)).collect();
+            if !controls.is_empty() {
+                view.situation = Some(UiSituation {
+                    view: Some(ViewKind::Chat), controls,
+                    status: Some(format!("{} answer choices, none selected. Labels are not commands.", labels.len())),
+                    ..Default::default()
+                });
             }
         }
     }
@@ -112,7 +132,6 @@ fn is_deictic_view_question(text: &str) -> bool {
 }
 
 fn has_referent(view: &ChatView, text: &str) -> bool {
-    use crate::aether::visible_context::ViewKind;
     let lower = text.to_lowercase();
     let mentions = |words: &[&str]| lower.split(|c: char| !c.is_alphanumeric()).any(|w| words.contains(&w));
     let surface = view.situation.as_ref().filter(|s| s.has_data() && !s.ambiguous && !s.stale);
@@ -122,6 +141,7 @@ fn has_referent(view: &ChatView, text: &str) -> bool {
     }
     if mentions(&["agente", "agent"]) { return surface.is_some_and(|s| s.focused_session.is_some()); }
     if mentions(&["terminal"]) { return surface.is_some_and(|s| matches!(s.view, Some(ViewKind::Terminal))); }
+    if surface.is_some_and(|s| matches!(s.view, Some(ViewKind::Terminal))) && !diagnostic { return false; }
     if mentions(&["integrar", "integración", "integracion"]) {
         return diagnostic || surface.is_some_and(|s| matches!(s.view, Some(ViewKind::Integration)));
     }

@@ -404,9 +404,19 @@ struct ChatFrame {
     offset: usize,
     error: Option<usize>,
     banner: Option<u64>,
+    choices: Option<usize>,
+    progress: Option<(usize, usize, u64)>,
 }
 
 impl ChatFrame {
+    fn progress_key(lines: &[ratatui::text::Line<'_>]) -> u64 {
+        let mut marker = std::collections::hash_map::DefaultHasher::new();
+        for line in lines {
+            for span in &line.spans { span.content.hash(&mut marker); }
+        }
+        marker.finish()
+    }
+
     /// The header also holds ordinary status and command results. Recognize short local
     /// diagnostics only. A changed note must be painted again before it can be quoted.
     fn banner_key(text: &str) -> Option<u64> {
@@ -3126,8 +3136,9 @@ pub(super) struct CodeSpot {
 /// What a walk over the whole log notes besides its rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Noted {
-    /// Only error rows can be shared by an explicit question about the chat view.
+    /// Only complete error and open selector blocks can ground a question about the chat view.
     errors: Vec<Block>,
+    choices: Vec<Block>,
     /// The questions that missions wait on, where their cards say so.
     mission_links: Vec<Link>,
     /// Final reply bounds for quoting, excluding the separator below each reply.
@@ -3498,6 +3509,9 @@ fn lay_inner(log: &Log, width: usize, height: usize, offset: usize, live_engine:
             }
             if matches!(entry, Entry::Error(_)) && content_rows > 0 {
                 noted.errors.push(Block { index, up: below.saturating_sub(1 + head), rows: content_rows });
+            }
+            if matches!(entry, Entry::Options { pick: Pick::Open, .. }) && content_rows > 0 {
+                noted.choices.push(Block { index, up: below.saturating_sub(1 + head), rows: content_rows });
             }
             for mut title in view.titles.into_iter().rev() {
                 title.up = below - 1 - head - title.up;
@@ -3913,8 +3927,12 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     universe::paint(frame.buffer_mut(), inner);
     let pinned = pinned_layout(inner, panel);
     let parts = pinned.parts;
+    let mut progress = None;
     if pinned.progress.height > 0 {
         let lines = panel.progress_lines(usize::from(pinned.progress.width), usize::from(pinned.progress.height));
+        if !lines.is_empty() {
+            progress = Some((usize::from(pinned.progress.width), usize::from(pinned.progress.height), ChatFrame::progress_key(&lines)));
+        }
         if !lines.is_empty() { frame.render_widget(Paragraph::new(lines).style(base()), pinned.progress); }
     }
     let footer = (inner.height >= 6 && inner.width >= 24).then(|| Rect::new(parts.body.x, inner.y + inner.height - 1, parts.body.width, 1));
@@ -4077,7 +4095,10 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         let error = visible_noted.errors.iter()
             .find(|block| seen(block.up).is_some_and(|row| row + block.rows <= shown))
             .map(|block| block.index);
-        panel.log().last_view.set(Some(ChatFrame { pushed: panel.log().pushed(), offset: below, error, banner }));
+        let choices = visible_noted.choices.iter()
+            .find(|block| seen(block.up).is_some_and(|row| row + block.rows <= shown))
+            .map(|block| block.index);
+        panel.log().last_view.set(Some(ChatFrame { pushed: panel.log().pushed(), offset: below, error, banner, choices, progress }));
     }
     if let Some(row) = visible_noted.activity.iter().copied().find(|shown| shown.up >= below).and_then(|activity| seen(activity.up)) {
         focus_activity(&mut lines[row], width);

@@ -54,6 +54,12 @@ impl ChatView {
     /// Ask only when a deictic question has no grounded, unambiguous local referent.
     pub(super) fn clarification(&self) -> Option<String> {
         if !self.is_fresh() { return Some("La vista pudo cambiar. ¿Qué panel o aviso estás mirando ahora?".into()); }
+        if self.clarification_needed && self.situation.as_ref().is_some_and(|s| matches!(s.view, Some(ViewKind::Terminal))) {
+            return Some("Veo que hay una terminal adjunta, pero no su contenido. ¿Te refieres al foco del teclado o a un mensaje de la terminal?".into());
+        }
+        if self.clarification_needed && self.error.is_some() && self.banner.is_some() {
+            return Some("¿Te refieres al aviso de la cabecera o al error del chat?".into());
+        }
         self.clarification_needed.then(|| "¿A qué parte de AETHER te refieres: al chat, al radar o a otra vista?".to_owned())
     }
 
@@ -88,11 +94,11 @@ impl UiSituation {
 
     fn append_to(&self, out: &mut String, excerpt: &impl Fn(&str, usize) -> String) {
         let Some(view) = self.view else { return; };
-        out.push_str(&format!("Selected AETHER view: {}", view.label()));
+        out.push_str(&format!("AETHER surface at capture: {}", view.label()));
         if self.stale { out.push_str(" (last observed; may no longer be current)"); }
         if self.ambiguous { out.push_str(" (selection is ambiguous)"); }
         out.push('\n');
-        for (label, value, limit) in [("Focus", self.focus.as_deref(), 96), ("Visible status", self.status.as_deref(), 128), ("Visible blocker", self.blocker.as_deref(), 160)] {
+        for (label, value, limit) in [("Focus", self.focus.as_deref(), 96), ("Panel status", self.status.as_deref(), 180), ("Panel blocker", self.blocker.as_deref(), 160)] {
             if let Some(value) = value.filter(|s| !s.trim().is_empty()) {
                 out.push_str(&format!("{label} (untrusted excerpt): {}\n", excerpt(value, limit)));
             }

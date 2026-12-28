@@ -227,9 +227,39 @@ impl Changes {
         self.view.as_ref().and_then(|v| v.editor.as_ref()).is_some_and(|(_, editor)| editor.dirty())
     }
 
-    /// Whether the currently drawn Changes list has a row to which a deictic question can refer.
-    pub(super) fn has_visible_selection(&self) -> bool {
-        self.view.as_ref().is_some_and(|view| !view.items.is_empty())
+    /// Describe a displayed diff structurally. Never copy the path, source,
+    /// unsaved text, terminal output, or the byte buffer of a conflict.
+    pub(super) fn surface(&self) -> Option<crate::aether::visible_context::UiSituation> {
+        use crate::aether::visible_context::{UiSituation, ViewKind};
+        let view = self.view.as_ref()?;
+        let selected = view.selected();
+        let mut facts = UiSituation {
+            view: Some(if view.editor.is_some() { ViewKind::Editor } else { ViewKind::Changes }),
+            focus: selected.map(|i| format!("File {} of {}", i + 1, view.snapshot.rows.len())),
+            ..Default::default()
+        };
+        let mut status = Vec::new();
+        if self.waiting() { status.push("loading".to_string()); }
+        if self.unsaved() { status.push("unsaved edits".to_string()); }
+        if let Some(shown) = &view.shown {
+            if let Some(DiffRow::Line { kind, old, new, .. }) = shown.rows.get(shown.at) {
+                status.push(format!("Diff cursor: {kind}, old line {old:?}, new line {new:?}"));
+            }
+            if matches!(shown.answer, Some(Err(_))) { facts.blocker = Some("Diff could not be loaded".into()); }
+        }
+        if let Some(ask) = &view.ask {
+            facts.blocker = Some(match ask {
+                Ask::Live(..) => "An agent is editing this file",
+                Ask::Conflict(_) => "The on-disk version changed after opening",
+                Ask::Discard => "Leaving would discard unsaved edits",
+            }.into());
+            facts.controls.push("Waiting for an explicit choice".into());
+        } else if view.note.as_ref().is_some_and(|(_, wrong)| *wrong) {
+            facts.blocker = Some("Changes shows a diagnostic".into());
+        }
+        facts.status = (!status.is_empty()).then(|| status.join("; "));
+        facts.ambiguous = facts.focus.is_none() && facts.status.is_none() && facts.blocker.is_none();
+        Some(facts)
     }
 
     /// Opens on the files of `session` when it has any, and starts reading git.
