@@ -15,6 +15,7 @@ mod ownership;
 pub(super) mod pack;
 mod placement;
 mod private;
+mod quarantine;
 mod remote;
 mod snapshot;
 mod source;
