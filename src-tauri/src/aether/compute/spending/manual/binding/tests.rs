@@ -172,7 +172,8 @@ fn one_declaration_cannot_cover_a_different_host_but_can_cover_a_second_account_
     assert!(preview(&store.conn, &["manual", "vincular", "vm-ledger", "1", &other_host.id], 20).is_err());
 
     spending::command(&mut store, "manual confirmar crear second 0 12000 running active reserved open", 20).unwrap();
-    let blocked = spending::command(&mut store, "manual vincular second 1 lab", 21).unwrap_err();
+    spending::command(&mut store, "manual confirmar revisar second 1 12000 running active reserved open", 20).unwrap();
+    let blocked = spending::command(&mut store, "manual vincular second 2 lab", 21).unwrap_err();
     assert!(blocked.contains("no se reasignó") && blocked.contains("no se cerró ningún registro"));
 }
 
