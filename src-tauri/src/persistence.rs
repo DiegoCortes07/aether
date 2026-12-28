@@ -27,6 +27,7 @@ pub(crate) mod conversations;
 pub(crate) mod chat_media;
 pub(crate) mod conversation_memory;
 pub(crate) mod goal_watches;
+pub(crate) mod purposes;
 mod chat_sessions;
 pub(crate) use chat_sessions::ChatSessionCursor;
 pub(crate) mod chat_events;
@@ -404,6 +405,52 @@ END;
 CREATE TRIGGER IF NOT EXISTS aether_goal_hide AFTER INSERT ON hidden_agents BEGIN
   DELETE FROM aether_goal_watches WHERE session_id = NEW.session_id
     OR substr(session_id, -length(NEW.session_id) - 1) = ':' || NEW.session_id;
+END;
+-- Separate from transcripts, model summaries and action grants. A saved
+-- first-person user turn owns the goal. Every derived part has its own source.
+CREATE TABLE IF NOT EXISTS aether_purposes (
+  root INTEGER PRIMARY KEY,
+  family TEXT NOT NULL,
+  project TEXT,
+  restricted INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  touched INTEGER NOT NULL,
+  revision INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS aether_purposes_recency ON aether_purposes(family, touched DESC, root DESC);
+CREATE TABLE IF NOT EXISTS aether_purpose_parts (
+  root INTEGER NOT NULL,
+  slot TEXT NOT NULL,
+  user_turn INTEGER NOT NULL,
+  observed INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  session_id TEXT,
+  PRIMARY KEY(root, slot)
+);
+CREATE INDEX IF NOT EXISTS aether_parts_turn ON aether_purpose_parts(user_turn);
+CREATE TABLE IF NOT EXISTS aether_purpose_focus (
+  conversation TEXT PRIMARY KEY,
+  user_turn INTEGER NOT NULL,
+  root INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS aether_purpose_exclusions (conversation TEXT PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS aether_purpose_drop AFTER DELETE ON aether_purposes BEGIN
+  DELETE FROM aether_purpose_parts WHERE root=OLD.root;
+  DELETE FROM aether_purpose_focus WHERE root=OLD.root;
+END;
+CREATE TRIGGER IF NOT EXISTS aether_purpose_forget AFTER DELETE ON aether_conversation_turns BEGIN
+  DELETE FROM aether_purposes WHERE root=OLD.id;
+  UPDATE aether_purposes SET revision=revision+1 WHERE root IN
+    (SELECT root FROM aether_purpose_parts WHERE user_turn=OLD.id);
+  DELETE FROM aether_purpose_parts WHERE user_turn=OLD.id;
+  DELETE FROM aether_purpose_focus WHERE user_turn=OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS aether_purpose_hide AFTER INSERT ON hidden_agents BEGIN
+  UPDATE aether_purposes SET revision=revision+1 WHERE root IN
+    (SELECT root FROM aether_purpose_parts WHERE session_id=NEW.session_id
+     OR substr(session_id, -length(NEW.session_id)-1)=':' || NEW.session_id);
+  DELETE FROM aether_purpose_parts WHERE session_id=NEW.session_id
+     OR substr(session_id, -length(NEW.session_id)-1)=':' || NEW.session_id;
 END;
 CREATE TABLE IF NOT EXISTS agent_feed_cursor (
   source INTEGER NOT NULL,

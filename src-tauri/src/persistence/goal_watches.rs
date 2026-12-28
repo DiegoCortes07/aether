@@ -17,6 +17,7 @@ impl Memory {
             "INSERT OR IGNORE INTO aether_goal_watches (conversation, user_turn, session_id, source, tag, after_ms)
              SELECT conversation, id, ?3, ?4, ?5, ?6 FROM aether_conversation_turns
              WHERE conversation=?1 AND id=?2 AND role='user'
+               AND NOT EXISTS (SELECT 1 FROM aether_purpose_exclusions WHERE conversation=?1)
                AND NOT EXISTS (SELECT 1 FROM hidden_agents WHERE session_id IN (?3, ?7))",
             params![chat, turn, id, source, short_session(id), after as i64, bare],
         ).map(|n| n == 1).map_err(|e| e.to_string())

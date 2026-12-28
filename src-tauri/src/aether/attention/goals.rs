@@ -55,6 +55,9 @@ impl Aether {
             return Some("Los avisos necesitan un chat guardado. No cambié ningún aviso.".into());
         };
         let failure = "No pude guardar el cambio del aviso. Inténtalo de nuevo.";
+        if db.purposes_excluded(&chat) {
+            return Some("Esta conversación está excluida del seguimiento. No activé ningún aviso.".into());
+        }
         let wanted = match request {
             Command::List => {
                 let Ok(watches) = db.goal_watches(&chat) else {
