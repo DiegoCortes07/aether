@@ -1,0 +1,728 @@
+//! Per-user Linux node protocol and durable attempt coordinator.
+//!
+//! The only runnable recipes are fixed `node scripts/verify.mjs full|release` invocations.
+
+use aether_run::{sha256, Approval, ApprovalBinding, Effects, RecipeSource, Run, RunState, Desired};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::{fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, io::AsRawFd},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub const VERSION: u8 = 1;
+pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_GRACE_SECS: u32 = 300;
+const MAX_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub version: u8,
+    pub machine: String,
+    pub projects: BTreeMap<String, ProjectPolicy>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ProjectPolicy {
+    /// Pre-provisioned local bare repository. The node never fetches or contacts a remote.
+    pub source_bare: PathBuf,
+    pub full: bool,
+    pub release: bool,
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let config: Self = serde_json::from_str(text).map_err(|e| format!("invalid node policy: {e}"))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != VERSION { return Err("unsupported policy version".into()); }
+        if !valid_machine_id(&self.machine) { return Err("machine id is invalid".into()); }
+        if self.projects.is_empty() || self.projects.len() > 128 { return Err("policy must allow 1 to 128 projects".into()); }
+        for (id, project) in &self.projects {
+            if !lower_hex(id, 64) { return Err("project ids must be 64 lowercase hexadecimal characters".into()); }
+            if !project.source_bare.is_absolute() { return Err("sourceBare must be an absolute path".into()); }
+            if !project.full && !project.release { return Err("each allowed project must permit at least one fixed recipe".into()); }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CancelMode { Stop }
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Request {
+    Hello { v: u8, rid: u64 },
+    Probe { v: u8, rid: u64 },
+    Start { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval },
+    Status { v: u8, rid: u64, run: String, attempt: u32, epoch: u64 },
+    Cancel { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, mode: CancelMode, grace_s: u32 },
+}
+
+impl Request {
+    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Cancel { rid, .. } => *rid } }
+    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Cancel { v, .. } => *v } }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Response {
+    Hello { rid: u64, machine: String },
+    Probe { rid: u64, projects: Vec<String> },
+    Accepted { rid: u64, run: String, attempt: u32, state: String, duplicate: bool },
+    Status { rid: u64, run: String, attempt: u32, state: String, outcome: Option<String>, exit_code: Option<i32> },
+    Cancelled { rid: u64, state: String },
+    Refused { rid: u64, reason: String },
+    Conflict { rid: u64, reason: String },
+    Denied { rid: u64, reason: String },
+    Error { rid: u64, reason: String },
+}
+
+impl Response {
+    pub fn to_value(&self) -> Value {
+        match self {
+            Self::Hello { rid, machine } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"caps":["hello","probe","start","status","cancel"]}}),
+            Self::Probe { rid, projects } => json!({"rid":rid,"ok":true,"result":{"projects":projects,"network":false,"spending":false}}),
+            Self::Accepted { rid, run, attempt, state, duplicate } => json!({"rid":rid,"ok":true,"result":{"state":state,"run":run,"attempt":attempt,"duplicate":duplicate}}),
+            Self::Status { rid, run, attempt, state, outcome, exit_code } => json!({"rid":rid,"ok":true,"result":{"run":run,"attempt":attempt,"state":state,"outcome":outcome,"exit_code":exit_code}}),
+            Self::Cancelled { rid, state } => json!({"rid":rid,"ok":true,"result":{"state":state}}),
+            Self::Refused { rid, reason } => failure(*rid,"refused",reason),
+            Self::Conflict { rid, reason } => failure(*rid,"conflict",reason),
+            Self::Denied { rid, reason } => failure(*rid,"denied",reason),
+            Self::Error { rid, reason } => failure(*rid,"error",reason),
+        }
+    }
+}
+
+fn failure(rid: u64, code: &str, reason: &str) -> Value { json!({"rid":rid,"ok":false,"error":{"code":code,"reason":reason}}) }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnitState { Active, Inactive }
+
+/// Narrow OS seam; implementations may only materialize an approved local commit and run the fixed recipe.
+pub trait Backend {
+    fn validate_source(&self, repo: &Path, commit: &str) -> Result<(), String>;
+    fn materialize(&self, repo: &Path, commit: &str, checkout: &Path) -> Result<(), String>;
+    fn unit_state(&self, unit: &str) -> Result<UnitState, String>;
+    fn start(&self, unit: &str, seconds: u64, exe: &Path, run: &str, attempt: u32, workdir: &Path) -> Result<(), String>;
+    fn cancel(&self, unit: &str, grace_s: u32) -> Result<(), String>;
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Identity { version: u8, run: String, attempt: u32, epoch: u64, spec_sha: String, project: String,
+    commit: String, destination: String, recipe: String, permit_deadline_ms: u64, max_active_secs: u64, max_log_mb: u32 }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct State { version: u8, state: String, desired: String, at_ms: u64 }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt { version: u8, outcome: String, exit_code: Option<i32>, at_ms: u64, spec_sha: String }
+
+pub struct Node<B: Backend> { config: Config, state_dir: PathBuf, backend: B }
+
+impl<B: Backend> Node<B> {
+    pub fn new(config: Config, state_dir: PathBuf, backend: B) -> Result<Self, String> {
+        config.validate()?;
+        ensure_private_dir(&state_dir).map_err(|_| "state directory unavailable".to_owned())?;
+        let node = Self { config, state_dir, backend };
+        ensure_private_dir(&node.state_dir.join("runs")).map_err(|_| "state directory unavailable".to_owned())?;
+        Ok(node)
+    }
+
+    pub fn backend(&self) -> &B { &self.backend }
+
+    pub fn handle(&self, request: Request) -> Response {
+        let rid = request.rid();
+        if request.version() != VERSION { return Response::Denied { rid, reason: "unsupported_version".into() }; }
+        match request {
+            Request::Hello { .. } => Response::Hello { rid, machine: self.config.machine.clone() },
+            Request::Probe { .. } => Response::Probe { rid, projects: self.config.projects.keys().cloned().collect() },
+            Request::Start { run, attempt, epoch, spec_sha, spec, approval, .. } => self.start(rid, run, attempt, epoch, spec_sha, spec, approval),
+            Request::Status { run, attempt, epoch, .. } => self.status(rid, run, attempt, epoch),
+            Request::Cancel { run, attempt, epoch, mode, grace_s, .. } => self.cancel(rid, run, attempt, epoch, mode, grace_s),
+        }
+    }
+
+    fn start(&self, rid: u64, run_id: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval) -> Response {
+        if !valid_run_id(&run_id) || attempt == 0 || epoch == 0 || !lower_hex(&spec_sha, 64) {
+            return Response::Denied { rid, reason: "invalid_identity".into() };
+        }
+        if sha256(spec.as_bytes()) != spec_sha { return Response::Denied { rid, reason: "spec_digest_mismatch".into() }; }
+        let run: Run = match serde_json::from_str(&spec) { Ok(value) => value, Err(_) => return Response::Denied { rid, reason: "invalid_spec".into() } };
+        if run.validate().is_err() || run.id != run_id || run.epoch != epoch || run.state != RunState::Waiting || run.desired != Desired::Run
+            || attempt != 1 || !run.attempts.is_empty() || run.destination != self.config.machine
+        { return Response::Denied { rid, reason: "invalid_run_state".into() }; }
+        if run.permit.effects != Effects::None || run.recipe.effects != Effects::None
+            || run.permit.retries.infrastructure != 0 || run.permit.retries.code != 0
+            || run.recipe.retry.infrastructure != 0 || run.recipe.retry.code != 0
+            || run.recipe.recheck.is_some() || !run.recipe.outputs.is_empty()
+            || run.recipe.limits.idle_secs.is_some() || run.permit.limits.idle_secs.is_some()
+            || run.recipe.limits.recheck_secs.is_some() || run.permit.limits.recheck_secs.is_some()
+        { return Response::Denied { rid, reason: "node_disallows_retries_effects_and_unsupported_limits".into() }; }
+        let project = match self.config.projects.get(&run.project) { Some(p) => p, None => return Response::Denied { rid, reason: "project_not_allowed".into() } };
+        let recipe = match fixed_recipe(&run, project) { Ok(name) => name, Err(reason) => return Response::Denied { rid, reason } };
+        let recipe_sha = sha256(&serde_json::to_vec(&run.recipe).unwrap_or_default());
+        let binding = ApprovalBinding { project: run.project.clone(), source_sha: run.source_sha.clone(), destination: run.destination.clone(),
+            recipe_sha, limits: run.permit.limits.clone() };
+        if !approval.matches(spec.as_bytes(), &binding, now_ms()) { return Response::Denied { rid, reason: "approval_missing_mismatched_or_expired".into() }; }
+        let remaining = run.permit.deadline_ms.saturating_sub(now_ms()).saturating_div(1000).min(run.permit.limits.time_secs).min(run.recipe.limits.time_secs);
+        if remaining == 0 { return Response::Denied { rid, reason: "permit_expired".into() }; }
+        if self.backend.validate_source(&project.source_bare, &run.source_sha).is_err() { return Response::Denied { rid, reason: "commit_not_available_locally".into() }; }
+        let _lock = match lock(&self.state_dir.join("serve.lock")) { Ok(v) => v, Err(_) => return Response::Error { rid, reason: "state_busy".into() } };
+        let run_dir = self.state_dir.join("runs").join(&run_id);
+        if ensure_private_dir(&run_dir).is_err() { return Response::Error { rid, reason: "state_unavailable".into() }; }
+        let attempt_dir = run_dir.join(attempt.to_string());
+        let tombstone = run_dir.join(format!("cancelled-{attempt}.json"));
+        if tombstone.exists() { return Response::Refused { rid, reason: "cancelled_before_start".into() }; }
+        let unit = unit_name(&run_id, attempt);
+        if attempt_dir.exists() {
+            return self.existing_start(rid, &attempt_dir, &unit, &run, attempt, &spec_sha, remaining);
+        }
+        let staging = run_dir.join(format!(".{attempt}.pending"));
+        if staging.exists() { return Response::Conflict { rid, reason: "incomplete_creation_requires_reconciliation".into() }; }
+        if fs::create_dir(&staging).is_err() || fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).is_err() {
+            return Response::Conflict { rid, reason: "attempt_already_exists".into() };
+        }
+        let identity = Identity { version: 1, run: run_id.clone(), attempt, epoch, spec_sha: spec_sha.clone(), project: run.project.clone(),
+            commit: run.source_sha.clone(), destination: run.destination.clone(), recipe: recipe.into(),
+            permit_deadline_ms: run.permit.deadline_ms, max_active_secs: run.permit.limits.time_secs.min(run.recipe.limits.time_secs),
+            max_log_mb: run.permit.limits.log_mb.min(run.recipe.limits.log_mb) };
+        let checkout = staging.join("checkout");
+        if fs::create_dir(&checkout).is_err() || fs::set_permissions(&checkout, fs::Permissions::from_mode(0o700)).is_err()
+            || self.backend.materialize(&project.source_bare, &run.source_sha, &checkout).is_err()
+            || write_json_atomic(&staging, "owner.json", &identity).is_err()
+            || write_json_atomic(&staging, "approval.json", &approval).is_err()
+            || write_bytes_atomic(&staging, "spec.json", spec.as_bytes()).is_err()
+        { return Response::Error { rid, reason: "attempt_preparation_failed".into() }; }
+        if sync_dir(&staging).is_err() || fs::rename(&staging, &attempt_dir).is_err() || sync_dir(&run_dir).is_err() {
+            return Response::Conflict { rid, reason: "attempt_publish_uncertain".into() };
+        }
+        if write_json_atomic(&attempt_dir, "launch.json", &json!({"version":1,"unit":unit,"atMs":now_ms()})).is_err() {
+            return Response::Conflict { rid, reason: "launch_reservation_uncertain".into() };
+        }
+        let exe = match std::env::current_exe() { Ok(p) => p, Err(_) => return Response::Error { rid, reason: "node_executable_unavailable".into() } };
+        match self.backend.start(&unit, remaining, &exe, &run_id, attempt, &attempt_dir.join("checkout")) {
+            Ok(()) => Response::Accepted { rid, run: run_id, attempt, state: "accepted".into(), duplicate: false },
+            Err(_) => match self.backend.unit_state(&unit) {
+                Ok(UnitState::Active) => Response::Accepted { rid, run: run_id, attempt, state: "accepted".into(), duplicate: true },
+                _ => Response::Status { rid, run: run_id, attempt, state: "uncertain".into(), outcome: None, exit_code: None },
+            },
+        }
+    }
+
+    fn existing_start(&self, rid: u64, dir: &Path, unit: &str, run: &Run, attempt: u32, digest: &str, remaining: u64) -> Response {
+        let identity: Identity = match read_json(&dir.join("owner.json")) { Ok(v) => v, Err(_) => return Response::Conflict { rid, reason: "attempt_identity_unreadable".into() } };
+        if identity.spec_sha != digest || identity.run != run.id || identity.attempt != attempt || identity.epoch != run.epoch {
+            return Response::Conflict { rid, reason: "attempt_identity_mismatch".into() };
+        }
+        if let Ok(receipt) = read_json::<Receipt>(&dir.join("receipt.json")) {
+            return Response::Status { rid, run: run.id.clone(), attempt, state: "ended".into(), outcome: Some(receipt.outcome), exit_code: receipt.exit_code };
+        }
+        if dir.join("state.json").exists() {
+            return match self.backend.unit_state(unit) {
+                Ok(UnitState::Active) => Response::Accepted { rid, run: run.id.clone(), attempt, state: "running".into(), duplicate: true },
+                Ok(UnitState::Inactive) => {
+                    let desired_stop = read_json::<State>(&dir.join("state.json")).is_ok_and(|s| s.desired == "stop");
+                    let outcome = if desired_stop { "refused" } else { "lost" };
+                    let _ = self.mark_outcome(dir, digest, outcome);
+                    Response::Status { rid, run: run.id.clone(), attempt, state: "ended".into(), outcome: Some(outcome.into()), exit_code: None }
+                }
+                Err(_) => Response::Status { rid, run: run.id.clone(), attempt, state: "uncertain".into(), outcome: None, exit_code: None },
+            };
+        }
+        match self.backend.unit_state(unit) {
+            Ok(UnitState::Active) => Response::Accepted { rid, run: run.id.clone(), attempt, state: "accepted".into(), duplicate: true },
+            Err(_) => Response::Status { rid, run: run.id.clone(), attempt, state: "uncertain".into(), outcome: None, exit_code: None },
+            Ok(UnitState::Inactive) if dir.join("launch.json").exists() => Response::Status { rid, run: run.id.clone(), attempt, state: "uncertain".into(), outcome: None, exit_code: None },
+            Ok(UnitState::Inactive) => {
+                if write_json_atomic(dir, "launch.json", &json!({"version":1,"unit":unit,"atMs":now_ms()})).is_err() {
+                    return Response::Conflict { rid, reason: "launch_reservation_uncertain".into() };
+                }
+                let exe = match std::env::current_exe() { Ok(p) => p, Err(_) => return Response::Error { rid, reason: "node_executable_unavailable".into() } };
+                match self.backend.start(unit, remaining, &exe, &run.id, attempt, &dir.join("checkout")) {
+                    Ok(()) => Response::Accepted { rid, run: run.id.clone(), attempt, state: "accepted".into(), duplicate: true },
+                    Err(_) => Response::Status { rid, run: run.id.clone(), attempt, state: "uncertain".into(), outcome: None, exit_code: None },
+                }
+            }
+        }
+    }
+
+    fn status(&self, rid: u64, run: String, attempt: u32, epoch: u64) -> Response {
+        if !valid_run_id(&run) || attempt == 0 || epoch == 0 { return Response::Denied { rid, reason: "invalid_identity".into() }; }
+        let _lock = match lock(&self.state_dir.join("serve.lock")) { Ok(v) => v, Err(_) => return Response::Error { rid, reason: "state_busy".into() } };
+        let dir = self.state_dir.join("runs").join(&run).join(attempt.to_string());
+        if !dir.exists() {
+            if run_dir.join(format!("cancelled-{attempt}.json")).exists() {
+                return Response::Status { rid, run, attempt, state: "ended".into(), outcome: Some("refused".into()), exit_code: None };
+            }
+            return Response::Status { rid, run, attempt, state: "not_found".into(), outcome: None, exit_code: None };
+        }
+        let identity: Identity = match read_json(&dir.join("owner.json")) { Ok(v) => v, Err(_) => return Response::Conflict { rid, reason: "attempt_identity_unreadable".into() } };
+        if epoch != identity.epoch { return Response::Denied { rid, reason: "old_epoch".into() }; }
+        if let Ok(receipt) = read_json::<Receipt>(&dir.join("receipt.json")) {
+            return Response::Status { rid, run, attempt, state: "ended".into(), outcome: Some(receipt.outcome), exit_code: receipt.exit_code };
+        }
+        if !dir.join("state.json").exists() {
+            return match self.backend.unit_state(&unit_name(&run, attempt)) {
+                Ok(UnitState::Active) => Response::Status { rid, run, attempt, state: "accepted".into(), outcome: None, exit_code: None },
+                Ok(UnitState::Inactive) if dir.join("launch.json").exists() => Response::Status { rid, run, attempt, state: "uncertain".into(), outcome: None, exit_code: None },
+                Ok(UnitState::Inactive) => Response::Status { rid, run, attempt, state: "offered".into(), outcome: None, exit_code: None },
+                Err(_) => Response::Status { rid, run, attempt, state: "uncertain".into(), outcome: None, exit_code: None },
+            };
+        }
+        match self.backend.unit_state(&unit_name(&run, attempt)) {
+            Ok(UnitState::Active) => {
+                let current = read_json::<State>(&dir.join("state.json")).ok();
+                let state = if current.as_ref().is_some_and(|s| s.desired == "stop") { "stopping" } else { "running" };
+                Response::Status { rid, run, attempt, state: state.into(), outcome: None, exit_code: None }
+            }
+            Ok(UnitState::Inactive) => {
+                let state = read_json::<State>(&dir.join("state.json")).ok();
+                let outcome = if state.as_ref().is_some_and(|s| s.desired == "stop") { "refused" } else { "lost" };
+                let _ = self.mark_outcome(&dir, &identity.spec_sha, outcome);
+                Response::Status { rid, run, attempt, state: "ended".into(), outcome: Some(outcome.into()), exit_code: None }
+            }
+            Err(_) => Response::Status { rid, run, attempt, state: "uncertain".into(), outcome: None, exit_code: None },
+        }
+    }
+
+    fn cancel(&self, rid: u64, run: String, attempt: u32, epoch: u64, _mode: CancelMode, grace_s: u32) -> Response {
+        if !valid_run_id(&run) || attempt == 0 || epoch == 0 || grace_s == 0 || grace_s > MAX_GRACE_SECS {
+            return Response::Denied { rid, reason: "invalid_cancel".into() };
+        }
+        let _lock = match lock(&self.state_dir.join("serve.lock")) { Ok(v) => v, Err(_) => return Response::Error { rid, reason: "state_busy".into() } };
+        let run_dir = self.state_dir.join("runs").join(&run);
+        if ensure_private_dir(&run_dir).is_err() { return Response::Error { rid, reason: "state_unavailable".into() }; }
+        let dir = run_dir.join(attempt.to_string());
+        if !dir.exists() {
+            let tombstone = run_dir.join(format!("cancelled-{attempt}.json"));
+            let record = json!({"version":1,"run":run,"attempt":attempt,"epoch":epoch,"desired":"stop","atMs":now_ms()});
+            return match write_json_atomic(&run_dir, &format!("cancelled-{attempt}.json"), &record) {
+                Ok(()) => Response::Cancelled { rid, state: "refused".into() },
+                Err(_) if tombstone.exists() => Response::Cancelled { rid, state: "refused".into() },
+                Err(_) => Response::Error { rid, reason: "tombstone_write_failed".into() },
+            };
+        }
+        let identity: Identity = match read_json(&dir.join("identity.json")) { Ok(v) => v, Err(_) => return Response::Conflict { rid, reason: "attempt_identity_unreadable".into() } };
+        if epoch != identity.epoch { return Response::Denied { rid, reason: "old_epoch".into() }; }
+        if dir.join("receipt.json").exists() { return Response::Cancelled { rid, state: "ended".into() }; }
+        let state = State { version: 1, state: "stopping".into(), desired: "stop".into(), at_ms: now_ms() };
+        let saved = if dir.join("state.json").exists() { replace_json_atomic(&dir, "state.json", &state) } else { write_json_atomic(&dir, "state.json", &state) };
+        if saved.is_err() { return Response::Error { rid, reason: "cancel_state_write_failed".into() }; }
+        match self.backend.cancel(&unit_name(&run, attempt), grace_s) {
+            Ok(()) => Response::Cancelled { rid, state: "stopping".into() },
+            Err(_) => Response::Status { rid, run, attempt, state: "uncertain".into(), outcome: None, exit_code: None },
+        }
+    }
+
+    fn mark_lost(&self, dir: &Path, spec_sha: &str) -> Result<(), String> {
+        self.mark_outcome(dir, spec_sha, "lost")
+    }
+
+    fn mark_outcome(&self, dir: &Path, spec_sha: &str, outcome: &str) -> Result<(), String> {
+        if dir.join("receipt.json").exists() { return Ok(()); }
+        let receipt = Receipt { version: 1, outcome: outcome.into(), exit_code: None, at_ms: now_ms(), spec_sha: spec_sha.into() };
+        write_json_atomic(dir, "receipt.json", &receipt)
+    }
+}
+
+impl Node<SystemdBackend> {
+    /// Entry point used only by the fixed systemd unit created by `start`.
+    pub fn exec_attempt(&self, run: &str, attempt: u32) -> Result<i32, String> {
+        if !valid_run_id(run) || attempt == 0 { return Err("invalid internal attempt identity".into()); }
+        let guard = lock(&self.state_dir.join("serve.lock"))?;
+        let dir = self.state_dir.join("runs").join(run).join(attempt.to_string());
+        let identity: Identity = read_json(&dir.join("owner.json"))?;
+        if identity.run != run || identity.attempt != attempt || identity.version != 1 || dir.join("receipt.json").exists() {
+            return Err("attempt identity is not executable".into());
+        }
+        if dir.join("state.json").exists() { return Err("attempt already started".into()); }
+        let spec_bytes = fs::read(dir.join("spec.json")).map_err(|_| "saved spec unavailable".to_owned())?;
+        if sha256(&spec_bytes) != identity.spec_sha { return Err("saved spec digest mismatch".into()); }
+        if !dir.join("launch.json").exists() { return Err("attempt was not reserved for launch".into()); }
+        let run_spec: Run = serde_json::from_slice(&spec_bytes).map_err(|_| "saved spec invalid".to_owned())?;
+        let project = self.config.projects.get(&identity.project).ok_or_else(|| "project no longer allowed".to_owned())?;
+        let recipe = fixed_recipe(&run_spec, project)?;
+        if run_spec.id != run || run_spec.epoch != identity.epoch || run_spec.source_sha != identity.commit || run_spec.destination != identity.destination {
+            return Err("saved spec no longer matches attempt identity".into());
+        }
+        if self.backend.validate_source(&project.source_bare, &identity.commit).is_err() { return Err("approved commit no longer available".into()); }
+        let approval: Approval = read_json(&dir.join("approval.json"))?;
+        let binding = ApprovalBinding { project: run_spec.project.clone(), source_sha: run_spec.source_sha.clone(), destination: run_spec.destination.clone(),
+            recipe_sha: sha256(&serde_json::to_vec(&run_spec.recipe).map_err(|_| "saved recipe invalid")?), limits: run_spec.permit.limits.clone() };
+        if !approval.matches(&spec_bytes, &binding, now_ms()) {
+            self.mark_outcome(&dir, &identity.spec_sha, "refused")?;
+            return Err("approved request expired or changed before execution".into());
+        }
+        let state = State { version: 1, state: "running".into(), desired: "run".into(), at_ms: now_ms() };
+        replace_json_atomic(&dir, "state.json", &state)?;
+        drop(guard);
+        let output = OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(dir.join("output.log"))
+            .map_err(|_| "attempt log unavailable".to_owned())?;
+        let remaining = identity.permit_deadline_ms.saturating_sub(now_ms()).saturating_div(1000).min(identity.max_active_secs);
+        if remaining == 0 { return Err("attempt permit expired before execution".into()); }
+        let status = SystemdBackend.run_recipe(&identity, &dir.join("checkout"), remaining, output)?;
+        let code = status.code();
+        let receipt = Receipt { version: 1, outcome: if status.success() { "ok" } else { "failed" }.into(), exit_code: code,
+            at_ms: now_ms(), spec_sha: identity.spec_sha };
+        let _guard = lock(&self.state_dir.join("serve.lock"))?;
+        write_json_atomic(&dir, "receipt.json", &receipt)?;
+        let state = State { version: 1, state: "ended".into(), desired: "run".into(), at_ms: now_ms() };
+        write_json_atomic(&dir, "state.json", &state)?;
+        Ok(code.unwrap_or(1))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemdBackend;
+
+impl Backend for SystemdBackend {
+    fn validate_source(&self, repo: &Path, commit: &str) -> Result<(), String> {
+        if !lower_hex(commit, 40) { return Err("commit must be a full SHA".into()); }
+        let meta = fs::symlink_metadata(repo).map_err(|_| "source repository unavailable")?;
+        if !meta.is_dir() || meta.file_type().is_symlink() { return Err("source repository must be a real directory".into()); }
+        let bare = Command::new("/usr/bin/git").arg(format!("--git-dir={}", repo.display())).args(["rev-parse", "--is-bare-repository"])
+            .env_clear().env("PATH", "/usr/bin:/bin").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output().map_err(|_| "local git unavailable")?;
+        if !bare.status.success() || bare.stdout != b"true\n" { return Err("source is not a bare repository".into()); }
+        let object = Command::new("/usr/bin/git").arg(format!("--git-dir={}", repo.display()))
+            .args(["cat-file", "-e"]).arg(format!("{commit}^{{commit}}"))
+            .env_clear().env("PATH", "/usr/bin:/bin").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status().map_err(|_| "local commit lookup failed")?;
+        if object.success() { Ok(()) } else { Err("commit unavailable locally".into()) }
+    }
+
+    fn materialize(&self, repo: &Path, commit: &str, checkout: &Path) -> Result<(), String> {
+        if !lower_hex(commit, 40) { return Err("commit must be a full SHA".into()); }
+        let mut git = Command::new("/usr/bin/git").arg(format!("--git-dir={}", repo.display()))
+            .args(["archive", "--format=tar", commit]).env_clear().env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null").stdout(Stdio::piped())
+            .spawn().map_err(|_| "local archive failed to start")?;
+        let mut input = git.stdout.take().ok_or("local archive output unavailable")?;
+        let mut tar = match Command::new("/usr/bin/tar").args(["--extract", "--file=-", "--no-same-owner", "--no-same-permissions"])
+            .arg(format!("--directory={}", checkout.display())).env_clear().env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped()).spawn() {
+            Ok(child) => child,
+            Err(_) => { let _ = git.kill(); let _ = git.wait(); return Err("local archive extraction failed to start".into()); }
+        };
+        let mut sink = match tar.stdin.take() {
+            Some(input) => input,
+            None => { let _ = tar.kill(); let _ = git.kill(); let _ = tar.wait(); let _ = git.wait(); return Err("local archive extraction input unavailable".into()); }
+        };
+        let mut total = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        let copy_result = loop {
+            let size = match input.read(&mut buffer) { Ok(n) => n, Err(_) => break Err("local archive read failed") };
+            if size == 0 { break Ok(()); }
+            total = total.saturating_add(size as u64);
+            if total > MAX_ARCHIVE_BYTES { break Err("local source archive exceeds 8 GiB limit".into()); }
+            if sink.write_all(&buffer[..size]).is_err() { break Err("local archive extraction write failed".into()); }
+        };
+        drop(sink);
+        if let Err(error) = copy_result {
+            let _ = tar.kill(); let _ = git.kill(); let _ = tar.wait(); let _ = git.wait();
+            return Err(error);
+        }
+        let tar_ok = tar.wait().map_err(|_| "local archive extraction failed")?.success();
+        let git_ok = git.wait().map_err(|_| "local archive failed")?.success();
+        if tar_ok && git_ok { sync_tree_dir(checkout)?; Ok(()) } else { Err("local commit extraction failed".into()) }
+    }
+
+    fn unit_state(&self, unit: &str) -> Result<UnitState, String> {
+        if !valid_unit(unit) { return Err("invalid unit name".into()); }
+        let job = job_unit(unit)?;
+        let wrapper_state = systemd_state(unit)?;
+        let job_state = systemd_state(&job)?;
+        if wrapper_state == UnitState::Active || job_state == UnitState::Active { Ok(UnitState::Active) }
+        else { Ok(UnitState::Inactive) }
+    }
+
+    fn start(&self, unit: &str, seconds: u64, exe: &Path, run: &str, attempt: u32, workdir: &Path) -> Result<(), String> {
+        if !valid_unit(unit) || !valid_run_id(run) || attempt == 0 || seconds == 0 || !exe.is_absolute() || !workdir.is_absolute() {
+            return Err("invalid unit launch".into());
+        }
+        let status = Command::new("/usr/bin/systemd-run")
+            .args(["--user", "--quiet", "--collect"])
+            .arg(format!("--unit={unit}"))
+            .args(["--property=KillMode=control-group", "--property=Restart=no", "--property=NoNewPrivileges=yes",
+                "--property=ProtectSystem=strict", "--property=ProtectHome=read-only", "--property=PrivateTmp=yes",
+                "--property=PrivateDevices=yes", "--property=IPAddressDeny=any", "--property=TimeoutStopSec=300s"])
+            .arg(format!("--property=RuntimeMaxSec={seconds}s"))
+            .arg(format!("--property=WorkingDirectory={}", workdir.display()))
+            .arg(format!("--property=ReadWritePaths={}", workdir.parent().ok_or("attempt parent unavailable")?.display()))
+            .arg(exe).args(["exec", "--run", run, "--attempt"]).arg(attempt.to_string())
+            .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
+            .status().map_err(|_| "systemd-run unavailable")?;
+        if status.success() { Ok(()) } else { Err("systemd refused the bounded unit".into()) }
+    }
+
+    fn cancel(&self, unit: &str, grace_s: u32) -> Result<(), String> {
+        if !valid_unit(unit) { return Err("invalid unit name".into()); }
+        let job = job_unit(unit)?;
+        for target in [unit, job.as_str()] {
+            let timeout = format!("TimeoutStopSec={grace_s}s");
+            let property = Command::new("/usr/bin/systemctl").args(["--user", "set-property", "--runtime", target, timeout.as_str()])
+                .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
+                .status().map_err(|_| "systemd timeout update unavailable")?;
+            if !property.success() { return Err("systemd timeout update uncertain".into()); }
+            let status = Command::new("/usr/bin/systemctl").args(["--user", "stop", target]).env_clear().env("PATH", "/usr/bin:/bin")
+                .env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
+                .status().map_err(|_| "systemd stop unavailable")?;
+            if !status.success() { return Err("systemd stop uncertain".into()); }
+        }
+        Ok(())
+    }
+}
+
+impl SystemdBackend {
+    fn run_recipe(&self, identity: &Identity, checkout: &Path, seconds: u64, output: File) -> Result<std::process::ExitStatus, String> {
+        let home = checkout.parent().ok_or("attempt parent unavailable")?.join("home");
+        ensure_private_dir(&home).map_err(|_| "attempt home unavailable")?;
+        let unit = format!("aether-node-job-{}-{}.service", identity.run, identity.attempt);
+        let mut child = Command::new("/usr/bin/systemd-run")
+            .args(["--user", "--quiet", "--wait", "--pipe", "--collect"])
+            .arg(format!("--unit={unit}"))
+            .args(["--property=KillMode=control-group", "--property=Restart=no", "--property=NoNewPrivileges=yes",
+                "--property=ProtectSystem=strict", "--property=ProtectHome=read-only", "--property=PrivateTmp=yes",
+                "--property=PrivateDevices=yes", "--property=IPAddressDeny=any", "--property=TimeoutStopSec=300s"])
+            .arg(format!("--property=RuntimeMaxSec={seconds}s"))
+            .arg(format!("--property=WorkingDirectory={}", checkout.display()))
+            .arg(format!("--property=ReadWritePaths={}", checkout.display()))
+            .arg(format!("--setenv=HOME={}", home.display()))
+            .args(["--setenv=PATH=/usr/bin:/bin:/usr/local/bin", "/usr/bin/node", "scripts/verify.mjs"])
+            .arg(&identity.recipe)
+            .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().map_err(|_| "systemd-run child unavailable")?;
+        let budget = Arc::new(Mutex::new(BoundedLog { file: output, remaining: identity.max_log_mb as u64 * 1024 * 1024 }));
+        let stdout = child.stdout.take().ok_or("systemd output unavailable")?;
+        let stderr = child.stderr.take().ok_or("systemd error output unavailable")?;
+        let out_budget = Arc::clone(&budget);
+        let err_budget = Arc::clone(&budget);
+        let out_reader = std::thread::spawn(move || drain_log(stdout, out_budget));
+        let err_reader = std::thread::spawn(move || drain_log(stderr, err_budget));
+        let status = child.wait().map_err(|_| "systemd-run child failed")?;
+        let _ = out_reader.join(); let _ = err_reader.join();
+        if let Ok(log) = budget.lock() { let _ = log.file.sync_all(); }
+        Ok(status)
+    }
+}
+
+struct BoundedLog { file: File, remaining: u64 }
+fn drain_log(mut input: impl Read, budget: Arc<Mutex<BoundedLog>>) {
+    let mut buffer = [0u8; 8192];
+    loop {
+        let size = match input.read(&mut buffer) { Ok(0) | Err(_) => break, Ok(n) => n };
+        if let Ok(mut sink) = budget.lock() {
+            let write_size = (size as u64).min(sink.remaining) as usize;
+            if write_size > 0 { let _ = sink.file.write_all(&buffer[..write_size]); sink.remaining -= write_size as u64; }
+        }
+    }
+}
+
+fn fixed_recipe(run: &Run, project: &ProjectPolicy) -> Result<&'static str, String> {
+    let name = match run.recipe.name.as_str() { "full" if project.full => "full", "release" if project.release => "release", _ => return Err("recipe_not_allowed".into()) };
+    if run.recipe.source != Some(RecipeSource::Project) || !run.recipe.outputs.is_empty() || run.recipe.steps.len() != 1 || run.recipe.steps[0].cwd != "."
+        || !run.recipe.steps[0].run.iter().map(String::as_str).eq(["node", "scripts/verify.mjs", name]) {
+        return Err("recipe_argv_not_allowed".into());
+    }
+    Ok(name)
+}
+
+fn unit_name(run: &str, attempt: u32) -> String { format!("aether-node-{run}-{attempt}.service") }
+fn valid_unit(unit: &str) -> bool { unit.starts_with("aether-node-") && unit.ends_with(".service") && unit.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') }
+fn job_unit(unit: &str) -> Result<String, String> {
+    if !valid_unit(unit) { return Err("invalid unit name".into()); }
+    Ok(unit.strip_prefix("aether-node-").map(|tail| format!("aether-node-job-{tail}")).ok_or("invalid unit name")?)
+}
+fn systemd_state(unit: &str) -> Result<UnitState, String> {
+    let output = Command::new("/usr/bin/systemctl").args(["--user", "show", "--property=ActiveState", "--value", unit])
+        .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
+        .output().map_err(|_| "systemd status unavailable")?;
+    if !output.status.success() { return Err("systemd status unavailable".into()); }
+    match String::from_utf8_lossy(&output.stdout).trim() {
+        "active" | "activating" | "reloading" => Ok(UnitState::Active),
+        "inactive" | "failed" | "deactivating" => Ok(UnitState::Inactive),
+        _ => Err("systemd state unknown".into()),
+    }
+}
+fn valid_run_id(value: &str) -> bool { lower_hex(value, 32) }
+fn lower_hex(value: &str, len: usize) -> bool { value.len() == len && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
+fn valid_machine_id(value: &str) -> bool { !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') }
+fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64) }
+fn home_dir() -> String { std::env::var("HOME").unwrap_or_else(|_| "/".into()) }
+fn runtime_dir() -> String { format!("/run/user/{}", unsafe { libc::geteuid() }) }
+
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unsafe directory"));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(path)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+fn ensure_owned_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unsafe directory"));
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => { fs::create_dir(path)?; fs::set_permissions(path, fs::Permissions::from_mode(0o700))?; }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+fn lock(path: &Path) -> Result<File, String> {
+    let file = OpenOptions::new().create(true).read(true).write(true).mode(0o600).open(path).map_err(|_| "state lock unavailable")?;
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result != 0 { return Err("state lock busy".into()); }
+    Ok(file)
+}
+
+fn write_bytes_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    if name.contains('/') || name == "." || name == ".." { return Err("invalid state filename".into()); }
+    let temp = dir.join(format!(".{name}.new"));
+    let final_path = dir.join(name);
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp).map_err(|_| "state staging file unavailable")?;
+    file.write_all(bytes).map_err(|_| "state write failed")?;
+    file.sync_all().map_err(|_| "state sync failed")?;
+    if final_path.exists() { return Err("state already exists".into()); }
+    fs::rename(&temp, &final_path).map_err(|_| "state publish failed")?;
+    sync_dir(dir)
+}
+
+fn replace_json_atomic<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<(), String> {
+    if name.contains('/') || name == "." || name == ".." { return Err("invalid state filename".into()); }
+    let bytes = serde_json::to_vec(value).map_err(|_| "state encoding failed")?;
+    let temp = dir.join(format!(".{name}.update"));
+    let final_path = dir.join(name);
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp).map_err(|_| "state staging file unavailable")?;
+    file.write_all(&bytes).map_err(|_| "state write failed")?;
+    file.sync_all().map_err(|_| "state sync failed")?;
+    let meta = fs::symlink_metadata(&final_path).map_err(|_| "state file disappeared")?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.uid() != unsafe { libc::geteuid() } { return Err("unsafe state file".into()); }
+    fs::rename(&temp, &final_path).map_err(|_| "state replace failed")?;
+    sync_dir(dir)
+}
+
+fn write_json_atomic<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value).map_err(|_| "state encoding failed")?;
+    write_bytes_atomic(dir, name, &bytes)
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "state file unavailable")?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return Err("unsafe state file".into());
+    }
+    let file = File::open(path).map_err(|_| "state file unavailable")?;
+    if meta.len() > MAX_REQUEST_BYTES as u64 { return Err("state file exceeds limit".into()); }
+    serde_json::from_reader(file).map_err(|_| "state file invalid".into())
+}
+
+fn sync_dir(path: &Path) -> Result<(), String> { File::open(path).and_then(|f| f.sync_all()).map_err(|_| "directory sync failed".into()) }
+fn sync_tree_dir(path: &Path) -> Result<(), String> { sync_dir(path) }
+
+fn state_dir() -> Result<PathBuf, String> {
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("home unavailable")?);
+    if !home.is_absolute() { return Err("home path is not absolute".into()); }
+    let meta = fs::symlink_metadata(&home).map_err(|_| "home unavailable")?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != unsafe { libc::geteuid() } { return Err("unsafe home directory".into()); }
+    let local = home.join(".local");
+    ensure_owned_dir(&local).map_err(|_| "state directory unavailable")?;
+    let state = local.join("state");
+    ensure_owned_dir(&state).map_err(|_| "state directory unavailable")?;
+    Ok(state.join("aether-node"))
+}
+
+fn load_config() -> Result<Config, String> {
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("home unavailable")?);
+    let config_root = home.join(".config");
+    let config_meta = fs::symlink_metadata(&config_root).map_err(|_| "node policy directory unavailable")?;
+    if !config_meta.is_dir() || config_meta.file_type().is_symlink() || config_meta.uid() != unsafe { libc::geteuid() } || config_meta.mode() & 0o022 != 0 {
+        return Err("unsafe config directory".into());
+    }
+    let dir = config_root.join("aether-node");
+    let dir_meta = fs::symlink_metadata(&dir).map_err(|_| "node policy directory unavailable")?;
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() || dir_meta.uid() != unsafe { libc::geteuid() } || dir_meta.mode() & 0o077 != 0 {
+        return Err("unsafe node policy directory".into());
+    }
+    let path = dir.join("policy.json");
+    let meta = fs::symlink_metadata(&path).map_err(|_| "node policy unavailable")?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 || meta.len() > MAX_REQUEST_BYTES as u64 {
+        return Err("unsafe node policy file".into());
+    }
+    let text = fs::read_to_string(path).map_err(|_| "node policy unreadable")?;
+    Config::parse(&text)
+}
+
+/// Reads one bounded JSON request and emits one JSON response, with no diagnostics on stdout.
+pub fn serve_stdio<B: Backend>(node: &Node<B>, input: impl Read, mut output: impl Write) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    let read = input.take((MAX_REQUEST_BYTES + 1) as u64).read_to_end(&mut bytes);
+    let response = match read {
+        Err(_) => Response::Error { rid: 0, reason: "request_read_failed".into() },
+        Ok(n) if n == 0 => Response::Error { rid: 0, reason: "empty_request".into() },
+        Ok(n) if n > MAX_REQUEST_BYTES => Response::Error { rid: 0, reason: "request_too_large".into() },
+        Ok(_) => match serde_json::from_slice::<Request>(&bytes) {
+            Ok(request) => node.handle(request),
+            Err(_) => Response::Error { rid: 0, reason: "invalid_request".into() },
+        },
+    };
+    serde_json::to_writer(&mut output, &response.to_value())?;
+    output.write_all(b"\n")?;
+    output.flush()
+}
+
+/// CLI entry. Public only so the tiny binary wrapper stays testable and does no argument interpretation.
+pub fn cli(args: &[String], input: impl Read, output: impl Write) -> i32 {
+    match args {
+        [command] if command == "serve" => {
+            let node = load_config().and_then(|config| state_dir().and_then(|state| Node::new(config, state, SystemdBackend).map_err(|_| String::from("state unavailable"))));
+            match node {
+                Ok(node) => if serve_stdio(&node, input, output).is_ok() { 0 } else { 2 },
+                Err(_) => serve_unavailable(input, output),
+            }
+        }
+        [command, flag_run, run, flag_attempt, attempt] if command == "exec" && flag_run == "--run" && flag_attempt == "--attempt" => {
+            let config = match load_config() { Ok(c) => c, Err(_) => return 2 };
+            let state = match state_dir() { Ok(p) => p, Err(_) => return 2 };
+            let node = match Node::new(config, state, SystemdBackend) { Ok(n) => n, Err(_) => return 2 };
+            let attempt = match attempt.parse::<u32>() { Ok(n) => n, Err(_) => return 2 };
+            match node.exec_attempt(run, attempt) { Ok(code) => code, Err(_) => 2 }
+        }
+        _ => 2,
+    }
+}
+
+fn serve_unavailable(mut input: impl Read, mut output: impl Write) -> i32 {
+    let mut limited = Vec::new();
+    let _ = input.take((MAX_REQUEST_BYTES + 1) as u64).read_to_end(&mut limited);
+    let _ = serde_json::to_writer(&mut output, &failure(0, "error", "node_policy_unavailable"));
+    let _ = output.write_all(b"\n");
+    let _ = output.flush();
+    2
+}

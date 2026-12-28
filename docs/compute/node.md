@@ -1,0 +1,49 @@
+# Nodo Linux acotado
+
+`aether-node serve` procesa una sola petición JSON en stdin y devuelve exactamente una respuesta JSON en stdout. Este primer nodo sirve a una cuenta dedicada de una VM Linux preparada manualmente. Solo acepta proyectos y recetas preautorizados, y solo materializa commits que ya están en un repositorio bare local.
+
+## Preparación manual
+
+1. Crear una cuenta Linux dedicada sin claves SSH de agente, tokens, credenciales de nube ni otras sesiones.
+2. Instalar `aether-node`, `/usr/bin/git`, `/usr/bin/tar`, `/usr/bin/node` y systemd de usuario. Configurar linger en la VM si el servicio debe sobrevivir al cierre de SSH.
+3. Crear `~/.config/aether-node/policy.json` con modo `0600` en un directorio de modo `0700`. La política enumera IDs de proyecto (64 hex minúsculas), repositorios bare locales absolutos y las recetas `full` y/o `release` permitidas.
+4. Mantener el repositorio disponible localmente. El nodo no ejecuta `fetch`, `push`, SSH ni otro acceso de red para obtener código.
+
+La forma mínima de la política es:
+
+```json
+{"version":1,"machine":"vm-linux-01","projects":{"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef":{"sourceBare":"/srv/aether/aether.git","full":true,"release":true}}}
+```
+
+El servicio rechaza política, estado, archivos o directorios que no pertenezcan a la cuenta, que sean symlinks o que tengan permisos de grupo/otros. El usuario operador es responsable de que la cuenta sea dedicada y no contenga secretos accesibles al proceso de compilación.
+
+## Protocolo v1
+
+Cada invocación `serve` acepta un único documento JSON, máximo 1 MiB, con claves desconocidas rechazadas. Petición y respuesta incluyen `rid`; no se escriben logs o diagnósticos en stdout.
+
+| Operación | Campos adicionales | Respuesta |
+|---|---|---|
+| `hello` | ninguno | versión `use: 1`, máquina y capacidades |
+| `probe` | ninguno | proyectos permitidos; declara `network: false` y `spending: false` |
+| `start` | `run`, `attempt`, `epoch`, `spec_sha`, `spec`, `approval` | `accepted`, estado actual, o error `denied`, `conflict`, `refused` |
+| `status` | `run`, `attempt`, `epoch` | `offered`, `accepted`, `running`, `stopping`, `ended`, `not_found` o `uncertain` |
+| `cancel` | `run`, `attempt`, `epoch`, `mode: "stop"`, `grace_s` (1–300) | `stopping`, `refused` o `uncertain` |
+
+Todas incluyen `v: 1`. `spec` es un string con los bytes JSON de `aether_run::Run` tal como los congela el cliente. `spec_sha` es SHA-256 hexadecimal minúsculo de los bytes UTF-8 de ese string. `approval` conserva el JSON de `aether_run::Approval`; su `binding` debe coincidir con proyecto, SHA completo de commit, destino, huella de receta y límites del permiso. El cliente calcula `recipeSha` con `aether_run::sha256(&serde_json::to_vec(&run.recipe)?)` para compartir la serialización del contrato.
+
+`run` debe ser 32 hex minúsculas, `commit`/`source_sha` 40 hex minúsculas y `epoch` debe coincidir con el dueño guardado. `project` debe ser un ID permitido de 64 hex minúsculas y `destination` la identidad exacta de la máquina. El nodo admite únicamente `attempt: 1`, sin reintentos, gasto ni efectos externos.
+
+## Inicio y recuperación
+
+- El run debe pasar `Run::validate` y traer una aprobación vigente sobre los bytes exactos de `spec`.
+- La receta debe tener exactamente un paso `cwd: "."`, `run: ["node", "scripts/verify.mjs", "full"]` o su variante fija `release`; la política del proyecto debe habilitarla.
+- Se valida que el origen sea un repositorio bare local y que contenga el SHA completo. `git archive` materializa ese commit en un checkout nuevo dentro de la carpeta del intento; nunca se usa la rama actual.
+- La transferencia local del archivo Git se transmite en bloques y se corta si supera 8 GiB; no se almacena una copia intermedia completa en memoria.
+- Se sincronizan `spec.json`, `approval.json`, `owner.json` y checkout en una carpeta provisional antes de publicarla mediante rename. Luego se guarda `launch.json` antes de solicitar la unidad systemd.
+- Repetir el mismo ID, intento y huella consulta el estado. Una huella diferente es `conflict`. Si quedó marca provisional o una reserva de lanzamiento sin prueba del resultado, el nodo responde `conflict`/`uncertain`; no repite automáticamente.
+- Cancelar un intento aún no creado persiste `cancelled-<attempt>.json`. Un `start` retrasado para ese intento responde `refused` y no lo lanza.
+- `state.json` precede al primer paso. Systemd usa `KillMode=control-group`, `Restart=no`, un `RuntimeMaxSec` calculado del permiso y el plazo, límites de aislamiento y denegación IP. `output.log` se limita al menor `logMb` entre receta y permiso. Una cancelación aplica el `grace_s` limitado antes de detener las unidades. Un estado inactivo sin recibo se reconcilia como `lost`; una consulta fallida queda `uncertain`.
+
+## Fuera de alcance
+
+No hay instalación del nodo, servidor SSH, transferencia de archivos, fetch remoto, secretos, CLI arbitrario, lista/stream de eventos, descarga de artefactos, GPU, sustitución de máquina ni control de gasto. `serve` no ofrece shell. El subcomando interno `exec --run <id> --attempt <n>` solo acepta identidad guardada y aprobación vigente; nunca recibe argv de trabajo. No se hicieron pruebas reales en esta máquina.
