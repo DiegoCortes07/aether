@@ -58,11 +58,102 @@ fn attempt(repo: &Path, branch: &str, step: &Step, round: u32) -> Result<Attempt
     })
 }
 
+fn push_unavailable(n: &mut Night, executor: usize) {
+    if !n.unavailable.contains(&executor) {
+        n.unavailable.push(executor);
+    }
+}
+
+fn deterministic_fallback_review(
+    n: &Night,
+    attempt: String,
+    now: u64,
+    summary: &str,
+) -> RoundReview {
+    let track_verdicts = n
+        .tracks
+        .iter()
+        .filter(|t| t.open())
+        .map(|t| {
+            let latest_evaluated_pending = n
+                .candidates
+                .iter()
+                .rev()
+                .find(|c| c.track == t.id)
+                .is_some_and(|c| {
+                    c.stage == "implemented_pending_verification" && c.evaluated_pending
+                });
+            let (action, reason) = if t.status == "implemented_pending_verification"
+                && latest_evaluated_pending
+            {
+                (
+                    "close",
+                    if t.reason.is_empty() {
+                        "implementada y evaluada; verificación pendiente para revisión humana"
+                    } else {
+                        t.reason.as_str()
+                    },
+                )
+            } else if t.status == "implemented_pending_verification" {
+                (
+                    "verify",
+                    if t.reason.is_empty() {
+                        "verificación pendiente"
+                    } else {
+                        t.reason.as_str()
+                    },
+                )
+            } else if t.status == "incomplete" {
+                (
+                    "continue",
+                    if t.reason.is_empty() {
+                        "continúa en la siguiente ronda"
+                    } else {
+                        t.reason.as_str()
+                    },
+                )
+            } else {
+                (
+                    "keep",
+                    if t.reason.is_empty() {
+                        "continúa en la siguiente ronda"
+                    } else {
+                        t.reason.as_str()
+                    },
+                )
+            };
+            TrackVerdict {
+                track: t.id.clone(),
+                goal_state: t.goal_state,
+                verification_state: t.verification_state,
+                action: action.into(),
+                reason: reason.into(),
+                pending_verifications: t.pending_verifications.clone(),
+                pending_items: t.pending_items.clone(),
+                design_improvements: t.design_improvements.clone(),
+            }
+        })
+        .collect();
+    RoundReview {
+        round: n.current_round(),
+        attempt,
+        mode: "deterministic_fallback".into(),
+        summary: summary.into(),
+        track_verdicts,
+        added_tracks: vec![],
+        design_improvements: vec![],
+        created_ms: now,
+    }
+}
+
 impl Aether {
     fn night_policy(&self, m: &Memory, w: &Workbench) -> Result<(), String> {
         let repo = Path::new(&w.repo);
         self.mission_repo_allowed(repo)?;
         let g = &w.night.as_ref().ok_or("falta contrato")?.grant;
+        if !g.target.is_local() {
+            return Err("Compute 3.1: destino remoto no habilitado".into());
+        }
         if g.cloud && self.night_scope(repo, &w.base_branch, &g.base_sha)? != g.scope {
             return Err("Cloud: concesión caducada".into());
         }
@@ -135,12 +226,19 @@ impl Aether {
 
     pub(crate) fn night_run(&self, m: &Memory, mut w: Workbench, turn: Turn) -> Result<(), String> {
         let repo = PathBuf::from(&w.repo);
-        let g = w
-            .night
-            .as_ref()
-            .ok_or("no es un encargo estructurado")?
-            .grant
-            .clone();
+        let g = {
+            let n = w
+                .night
+                .as_mut()
+                .ok_or("no es un encargo estructurado")?;
+            n.owner = Some(format!(
+                "local:{}:{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            n.epoch = n.epoch.saturating_add(1);
+            n.grant.clone()
+        };
         let dir = self
             .workbenches
             .report_dir()
@@ -148,6 +246,20 @@ impl Aether {
             .join(&w.id);
         while w.status == Status::Running {
             let now = now_ms();
+            if let Some(live) = m.workbench_load(&w.id)? {
+                if live.status != Status::Running {
+                    return Ok(());
+                }
+                if let (Some(live_n), Some(cur_n)) = (live.night.as_ref(), w.night.as_mut()) {
+                    if live_n.return_requested_ms.is_some()
+                        && cur_n.return_requested_ms.is_none()
+                        && live_n.revision == cur_n.revision + 1
+                    {
+                        cur_n.return_requested_ms = live_n.return_requested_ms;
+                        cur_n.revision = live_n.revision;
+                    }
+                }
+            }
             let n = w.night.as_mut().unwrap();
             n.base_moved |= trees::tip(&repo, &w.base_branch).as_deref() != Ok(g.base_sha.as_str());
             if n.attempts
@@ -186,11 +298,48 @@ impl Aether {
                 }
             }
             let Some(step) = n.next(w.iterations, now) else {
+                let total = n.tracks.len();
                 let ready = n.tracks.iter().filter(|t| t.status == "ready").count();
-                let summary = format!(
-                    "{ready} de {} pistas listas para revisión. Sin integración automática.",
-                    n.tracks.len()
-                );
+                let pending_v = n
+                    .tracks
+                    .iter()
+                    .filter(|t| {
+                        t.status == "implemented_pending_verification"
+                            || (t.status != "ready"
+                                && t.goal_state == GoalState::ImplementedPendingVerification)
+                    })
+                    .count();
+                let blocked = n.tracks.iter().filter(|t| t.status == "blocked").count();
+                let incomplete = n
+                    .tracks
+                    .iter()
+                    .filter(|t| {
+                        matches!(t.status.as_str(), "incomplete" | "partial")
+                            && t.goal_state != GoalState::ImplementedPendingVerification
+                    })
+                    .count();
+                let mut extras = Vec::new();
+                if pending_v > 0 {
+                    extras.push(format!(
+                        "{pending_v} implementadas con verificación pendiente"
+                    ));
+                }
+                if incomplete > 0 {
+                    extras.push(format!("{incomplete} incompletas"));
+                }
+                if blocked > 0 {
+                    extras.push(format!("{blocked} bloqueadas"));
+                }
+                let summary = if extras.is_empty() {
+                    format!(
+                        "{ready} de {total} pistas listas para revisión. Sin integración automática."
+                    )
+                } else {
+                    format!(
+                        "{ready} de {total} pistas listas para revisión ({}). Sin integración automática.",
+                        extras.join(", ")
+                    )
+                };
                 w.finish(&summary)?;
                 return self.save_night(m, &mut w);
             };
@@ -198,7 +347,42 @@ impl Aether {
                 w.pause(&why)?;
                 return self.save_night(m, &mut w);
             }
-            if step.role != "verify" {
+            if step.role == "supervise" {
+                let usable = {
+                    let n = w.night.as_ref().unwrap();
+                    g.executors
+                        .get(step.executor)
+                        .is_some_and(|e| matches!(e.program.as_str(), "claude" | "codex"))
+                        && !n.unavailable.contains(&step.executor)
+                };
+                if !usable {
+                    let n = w.night.as_mut().unwrap();
+                    let review = deterministic_fallback_review(
+                        n,
+                        String::new(),
+                        now,
+                        "Revisión determinista automática al cierre de ronda (sin ejecutor de solo lectura disponible).",
+                    );
+                    n.apply_supervision(
+                        review,
+                        vec![],
+                        &w.limits.areas,
+                        w.limits.yolo,
+                        w.iterations,
+                        now,
+                    );
+                    self.save_night(m, &mut w)?;
+                    continue;
+                }
+                if let Err(reason) = self.permitted(&mut w, &step) {
+                    let n = w.night.as_mut().unwrap();
+                    n.incidents
+                        .push(format!("{}: {reason}", g.executors[step.executor].program));
+                    push_unavailable(n, step.executor);
+                    self.save_night(m, &mut w)?;
+                    continue;
+                }
+            } else if step.role != "verify" {
                 // An out-of-scope proposal blocks that track, not its executor.
                 let n = w.night.as_mut().unwrap();
                 if let Some(t) = n.tracks.iter_mut().find(|t| t.id == step.track) {
@@ -209,6 +393,7 @@ impl Aether {
                         _ => false,
                     };
                     if restricted {
+                        t.goal_state = GoalState::Blocked;
                         t.close("blocked", "Área fuera del contrato", now);
                         self.save_night(m, &mut w)?;
                         continue;
@@ -218,7 +403,7 @@ impl Aether {
                     let n = w.night.as_mut().unwrap();
                     n.incidents
                         .push(format!("{}: {reason}", g.executors[step.executor].program));
-                    n.unavailable.push(step.executor);
+                    push_unavailable(n, step.executor);
                     self.save_night(m, &mut w)?;
                     continue;
                 }
@@ -227,12 +412,19 @@ impl Aether {
             if edit {
                 w.iterations += 1
             }
-            let a = attempt(&repo, &w.base_branch, &step, w.iterations)?;
+            let round = if step.role == "supervise" {
+                w.night.as_ref().unwrap().current_round()
+            } else {
+                w.iterations
+            };
+            let a = attempt(&repo, &w.base_branch, &step, round)?;
             let n = w.night.as_mut().unwrap();
             let index = n.tracks.iter().position(|t| t.id == step.track);
             if let Some(i) = index {
                 let t = &mut n.tracks[i];
-                t.status = "active".into();
+                if t.status == "pending" {
+                    t.status = "active".into();
+                }
                 if t.started_ms == 0 {
                     t.started_ms = now
                 }
@@ -268,51 +460,167 @@ impl Aether {
                     }
                     if let Some(interrupted) = n.attempts.iter_mut().find(|v| v.id == a.id) {
                         interrupted.state = "blocked".into();
+                        interrupted.turn_state = Some(TurnState::Interrupted);
                         interrupted.detail = "interrumpido por el usuario".into();
                         interrupted.ended_ms = at;
                     }
                     return self.save_night(m, &mut live);
                 }
+                if let (Some(live_n), Some(cur_n)) = (live.night.as_ref(), w.night.as_mut()) {
+                    if live_n.return_requested_ms.is_some()
+                        && cur_n.return_requested_ms.is_none()
+                        && live_n.revision == cur_n.revision + 1
+                    {
+                        cur_n.return_requested_ms = live_n.return_requested_ms;
+                        cur_n.revision = live_n.revision;
+                    }
+                }
             }
             let n = w.night.as_mut().unwrap();
-            let current = &mut n.attempts[pos];
-            if outcome.is_err() && current.head.is_none() && a.path.exists() {
-                // Keep a clean failed checkout discardable, but only if it is
-                // still at the reserved base. Never infer a delivery this way.
-                current.head = trees::inspect(&repo, &a, Some(&a.base), false).ok();
+            {
+                let current = &mut n.attempts[pos];
+                if outcome.is_err() && current.head.is_none() && a.path.exists() {
+                    // Keep a clean failed checkout discardable, but only if it is
+                    // still at the reserved base. Never infer a delivery this way.
+                    current.head = trees::inspect(&repo, &a, Some(&a.base), false).ok();
+                }
+                current.ended_ms = at;
+                current.cursor += 1;
             }
-            current.ended_ms = at;
-            current.cursor += 1;
             match outcome {
                 Ok(detail) => {
-                    current.state = "ok".into();
-                    current.delivery = if edit { "delivered" } else { "observed" }.into();
+                    let current = &mut n.attempts[pos];
+                    if current.state != "ended_with_pending" {
+                        current.state = "ok".into();
+                    }
+                    if current.turn_state.is_none() {
+                        current.turn_state = Some(TurnState::Finished);
+                    }
+                    current.delivery = if edit {
+                        if current.state == "ended_with_pending" {
+                            "partial"
+                        } else {
+                            "delivered"
+                        }
+                    } else {
+                        "observed"
+                    }
+                    .into();
                     current.detail = note(&detail);
                 }
                 Err(reason) => {
                     let reason = note(&reason);
-                    let lower = reason.to_lowercase();
-                    let blocked = [
-                        "permiso",
-                        "permission",
-                        "login",
-                        "bloque",
-                        "trust",
-                        "autorización",
-                    ]
-                    .iter()
-                    .any(|s| lower.contains(s));
-                    current.state = if at >= until {
-                        "timed_out"
-                    } else if blocked {
-                        "blocked"
-                    } else {
-                        "failed"
+                    let timed_out = at >= until;
+                    let (class, global_fault) =
+                        FailureClass::classify_error(&reason, timed_out, step.role == "verify");
+                    let dirty_edit = edit
+                        && !timed_out
+                        && reason.contains("hay cambios o archivos sin guardar");
+                    {
+                        let current = &mut n.attempts[pos];
+                        current.failure_class = Some(class);
+                        current.detail = reason.clone();
+                        current.delivery = "failed".into();
+                        if timed_out {
+                            current.state = "timed_out".into();
+                            current.turn_state = Some(TurnState::TimedOut);
+                        } else if dirty_edit {
+                            current.state = "ended_with_pending".into();
+                            current.turn_state = Some(TurnState::EndedWithPending);
+                            current.goal_state = Some(GoalState::Incomplete);
+                        } else if class == FailureClass::AuthOrPermission {
+                            current.state = "blocked".into();
+                            current.turn_state = Some(TurnState::Blocked);
+                        } else {
+                            current.state = "failed".into();
+                            current.turn_state = Some(match class {
+                                FailureClass::QuotaExhausted
+                                | FailureClass::ProviderUnavailable
+                                | FailureClass::TransientInfra
+                                | FailureClass::InterruptedClean => TurnState::Interrupted,
+                                FailureClass::Uncertain => TurnState::Uncertain,
+                                _ => TurnState::Finished,
+                            });
+                        }
                     }
-                    .into();
-                    current.detail = reason.clone();
-                    current.delivery = "failed".into();
-                    if step.role == "verify" && at < until && !blocked {
+                    if step.role == "supervise" {
+                        if class.is_global_executor_fault()
+                            || (class == FailureClass::AuthOrPermission && global_fault)
+                        {
+                            push_unavailable(n, step.executor);
+                            n.incidents.push(format!(
+                                "{} no disponible durante supervisión: {reason}",
+                                g.executors[step.executor].program
+                            ));
+                        } else if class == FailureClass::TransientInfra {
+                            let count = n.transient_failures.entry(step.executor).or_insert(0);
+                            *count += 1;
+                            if *count > g.retry_budget.max_transient {
+                                push_unavailable(n, step.executor);
+                            }
+                            n.incidents.push(format!(
+                                "Error transitorio en supervisión ({}): {reason}",
+                                g.executors[step.executor].program
+                            ));
+                        } else {
+                            n.incidents.push(format!(
+                                "Supervisión de ronda {} con respaldo determinista: {reason}",
+                                n.current_round()
+                            ));
+                        }
+                        let review = deterministic_fallback_review(
+                            n,
+                            a.id.clone(),
+                            at,
+                            "Revisión determinista automática tras fallo del supervisor del modelo.",
+                        );
+                        n.apply_supervision(
+                            review,
+                            vec![],
+                            &w.limits.areas,
+                            w.limits.yolo,
+                            w.iterations,
+                            at,
+                        );
+                    } else if timed_out {
+                        n.incidents
+                            .push(format!("{} · tiempo agotado: {reason}", step.track));
+                        if let Some(i) = index {
+                            n.tracks[i].timeout_retries += 1;
+                            let retries = n.tracks[i].timeout_retries;
+                            if retries <= g.retry_budget.max_timeout {
+                                let track_id = n.tracks[i].id.clone();
+                                n.tracks[i].status = "incomplete".into();
+                                n.tracks[i].goal_state = GoalState::Incomplete;
+                                n.tracks[i].reason = format!(
+                                    "tiempo agotado en intento; reintentable ({retries}/{})",
+                                    g.retry_budget.max_timeout
+                                );
+                                n.mark_round_done(&track_id);
+                            } else {
+                                n.tracks[i].goal_state = GoalState::Incomplete;
+                                n.tracks[i].close("partial", &reason, at);
+                            }
+                        }
+                    } else if dirty_edit {
+                        if let Some(i) = index {
+                            if n.tracks[i].fixes < g.max_fixes {
+                                let track_id = n.tracks[i].id.clone();
+                                n.tracks[i].status = "incomplete".into();
+                                n.tracks[i].goal_state = GoalState::Incomplete;
+                                n.tracks[i].fixes += 1;
+                                n.tracks[i].reason = "el agente cerró su turno dejando cambios sin commitear; idea incompleta".into();
+                                n.mark_round_done(&track_id);
+                            } else {
+                                n.tracks[i].goal_state = GoalState::Incomplete;
+                                n.tracks[i].close("partial", &reason, at);
+                            }
+                        } else {
+                            n.incidents.push(reason);
+                        }
+                    } else if step.role == "verify"
+                        && class == FailureClass::CodeOrCheckFailure
+                    {
                         if let Some(c) = n
                             .candidates
                             .iter_mut()
@@ -325,33 +633,62 @@ impl Aether {
                                 failure["cloud_cleanup"] = receipt.clone();
                             }
                             c.checks = failure;
+                            c.verification_state = VerificationState::Failed;
                         }
-                        n.reject(index.unwrap(), &reason, at);
-                    } else if !blocked
-                        && step.role != "verify"
-                        && g.deadline > at
-                        && (at >= until
-                            || [
-                                "cuota",
-                                "quota",
-                                "rate limit",
-                                "proveedor",
-                                "provider",
-                                "no disponible",
-                                "no se pudo iniciar",
-                                "api error",
-                                "429",
-                            ]
-                            .iter()
-                            .any(|key| lower.contains(key)))
+                        let i = index.unwrap();
+                        n.tracks[i].verification_state = VerificationState::Failed;
+                        n.reject(i, &reason, at);
+                    } else if step.role != "verify"
+                        && (matches!(
+                            class,
+                            FailureClass::QuotaExhausted | FailureClass::ProviderUnavailable
+                        ) || (class == FailureClass::AuthOrPermission && global_fault))
                     {
-                        n.unavailable.push(step.executor);
+                        push_unavailable(n, step.executor);
                         n.incidents.push(format!(
                             "{} no disponible: {reason}",
                             g.executors[step.executor].program
                         ));
+                    } else if step.role != "verify" && class == FailureClass::TransientInfra {
+                        let count = {
+                            let entry = n.transient_failures.entry(step.executor).or_insert(0);
+                            *entry += 1;
+                            *entry
+                        };
+                        if count > g.retry_budget.max_transient {
+                            push_unavailable(n, step.executor);
+                        }
+                        n.incidents.push(format!(
+                            "{} error transitorio ({count}): {reason}",
+                            g.executors[step.executor].program
+                        ));
+                        if let Some(i) = index {
+                            n.tracks[i].transient_retries += 1;
+                            let retries = n.tracks[i].transient_retries;
+                            if retries <= g.retry_budget.max_transient {
+                                let track_id = n.tracks[i].id.clone();
+                                n.tracks[i].status = "incomplete".into();
+                                n.tracks[i].goal_state = GoalState::Incomplete;
+                                n.tracks[i].reason = format!(
+                                    "fallo transitorio de infraestructura; reintentable ({retries}/{})",
+                                    g.retry_budget.max_transient
+                                );
+                                n.mark_round_done(&track_id);
+                            } else {
+                                n.tracks[i].goal_state = GoalState::Incomplete;
+                                n.tracks[i].close("partial", &reason, at);
+                            }
+                        }
+                    } else if class == FailureClass::AuthOrPermission {
+                        if let Some(i) = index {
+                            n.tracks[i].goal_state = GoalState::Blocked;
+                            n.tracks[i].close("blocked", &reason, at);
+                        } else {
+                            n.incidents.push(reason);
+                        }
                     } else if let Some(i) = index {
-                        n.tracks[i].close(if blocked { "blocked" } else { "partial" }, &reason, at)
+                        n.tracks[i].goal_state = GoalState::Incomplete;
+                        n.tracks[i].close("partial", &reason, at);
                     } else {
                         n.incidents.push(reason);
                     }

@@ -105,12 +105,27 @@ impl Night {
                     _ => matches!(g.executors[idx].program.as_str(), "claude" | "codex"),
                 }
         };
+        if role == "fix" {
+            if let Some(a) = author {
+                if allowed(a) {
+                    return Some(a);
+                }
+            }
+        }
         if let Some(assign) = g.allocation.iter().find(|a| a.track == track_id) {
             if role.starts_with("critic") {
                 if let Some(c) = assign.critic {
                     if allowed(c) && author != Some(c) {
                         return Some(c);
                     }
+                }
+            } else if role == "implement" && fallback_start > 0 {
+                let rotated = (assign.executor + fallback_start) % count;
+                if allowed(rotated) {
+                    return Some(rotated);
+                }
+                if allowed(assign.executor) {
+                    return Some(assign.executor);
                 }
             } else if allowed(assign.executor) {
                 return Some(assign.executor);
