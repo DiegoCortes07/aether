@@ -76,7 +76,7 @@ Use AETHER's own `memory_projects`, `memory_context`, `memory_search`, and `memo
 Never attempt to call `list_resources`, `read_resource`, `manage_task`, or any non-`aether` server.
 ";
 
-const SCRUBBED_ENV: &[&str] = &[
+pub(crate) const SCRUBBED_ENV: &[&str] = &[
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "AGY_ADC_AUTH",
@@ -85,19 +85,34 @@ const SCRUBBED_ENV: &[&str] = &[
 ];
 
 /// Copied verbatim: login state only. `settings.json` is NOT here: it can carry the user's `mcpServers` and hooks, so only
-/// its `security.auth` subtree is carried over (`sanitized_settings`).
+/// its scalar `security.auth` subtree is carried over (`sanitized_settings`).
 const AUTH_FILES: &[&str] = &[
     "oauth_creds.json",
     "google_accounts.json",
     "installation_id",
 ];
 
-/// The user's `settings.json` reduced to `security.auth` (the selected login type), so no user MCP server, hook or tool
-/// setting reaches the isolated turn. `None` when there is nothing to keep.
+/// The user's `settings.json` reduced to scalar string `security.auth` keys (the selected login type), so no user MCP
+/// server, hook, or nested config reaches the isolated turn. `None` when there is nothing to keep.
 fn sanitized_settings(raw: &str) -> Option<Value> {
     let parsed: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
-    let auth = parsed.get("security")?.get("auth")?.as_object()?.clone();
-    Some(json!({"security": {"auth": auth}}))
+    let auth: serde_json::Map<String, Value> = parsed.get("security")?.get("auth")?.as_object()?
+        .iter()
+        .filter(|(_, v)| v.is_string())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    (!auth.is_empty()).then(|| json!({"security": {"auth": auth}}))
+}
+
+/// The isolated web-search MCP config must contain zero servers (`{"mcpServers": {}}`).
+fn validate_empty_mcp(mcp_config: &Value) -> Result<(), AssistantError> {
+    let refuse = || AssistantError::new("provider", "La configuración MCP de búsqueda de AGY debe estar vacía");
+    let servers = mcp_config.get("mcpServers").and_then(Value::as_object).ok_or_else(refuse)?;
+    if servers.is_empty() && mcp_config.as_object().is_some_and(|o| o.len() == 1) {
+        Ok(())
+    } else {
+        Err(refuse())
+    }
 }
 
 /// The turn's MCP config holds exactly one server, `aether`, with a command and its arguments; anything else is refused
@@ -381,15 +396,25 @@ pub(crate) fn ensure_native_agent_file(workspace: &Path) -> Result<(), Assistant
         .map_err(|_| AssistantError::new("provider", "Radar no pudo preparar el agente nativo de AGY en su carpeta del asistente"))
 }
 
-/// RAII per-turn `--gemini-dir` containing ONLY `config/mcp_config.json` (with the `aether` relay) and read-only
+/// RAII per-turn `--gemini-dir` containing ONLY `config/mcp_config.json` and read-only
 /// auth links/copies from `~/.gemini`. Dropped AFTER the child process ends so the token file is never left behind.
-struct StagedGeminiDir {
+pub(crate) struct StagedGeminiDir {
     path: PathBuf,
 }
 
 impl StagedGeminiDir {
     fn create(mcp_config: &Value, gemini_source: Option<&Path>) -> Result<Self, AssistantError> {
         validate_aether_only(mcp_config)?;
+        Self::create_with_mcp(mcp_config, gemini_source)
+    }
+
+    pub(crate) fn create_empty(gemini_source: Option<&Path>) -> Result<Self, AssistantError> {
+        let empty = json!({"mcpServers": {}});
+        validate_empty_mcp(&empty)?;
+        Self::create_with_mcp(&empty, gemini_source)
+    }
+
+    fn create_with_mcp(mcp_config: &Value, gemini_source: Option<&Path>) -> Result<Self, AssistantError> {
         let base = std::env::temp_dir();
         crate::sweep::in_background("aether-agy-sweep", &base, STALE_AGE, sweep_stale_dirs);
         let path = base.join(format!("{STAGED_PREFIX}{}", uuid::Uuid::new_v4()));
@@ -417,7 +442,9 @@ impl StagedGeminiDir {
             for file in AUTH_FILES {
                 let from = src.join(file);
                 if from.is_file() {
-                    let _ = std::fs::copy(&from, staged.path.join(file));
+                    if let Ok(bytes) = std::fs::read(&from) {
+                        let _ = write_private_file(&staged.path.join(file), &bytes);
+                    }
                 }
             }
             if let Some(settings) = std::fs::read_to_string(src.join("settings.json")).ok().as_deref().and_then(sanitized_settings) {
@@ -427,7 +454,7 @@ impl StagedGeminiDir {
         Ok(staged)
     }
 
-    fn path(&self) -> &Path { &self.path }
+    pub(crate) fn path(&self) -> &Path { &self.path }
 
     /// A warm worker outlives `STALE_AGE` one short turn after another: an entry that comes and goes renews the
     /// folder's date, so no sweep, of this process or of another one, takes it for a forgotten one.
