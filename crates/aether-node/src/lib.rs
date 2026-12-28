@@ -191,6 +191,14 @@ pub enum RecipeOutcome {
     IdleTimedOut,
 }
 
+impl RecipeOutcome {
+    fn invalid_evidence() -> Self {
+        use std::os::unix::process::ExitStatusExt;
+        // A clean exit is insufficient if the locks or release outputs changed.
+        Self::Exited(std::process::ExitStatus::from_raw(1 << 8))
+    }
+}
+
 fn idle_limit_allowed(recipe: &aether_run::Recipe, permit: &aether_run::Permit) -> bool {
     matches!((recipe.limits.idle_secs, permit.limits.idle_secs), (None, None) | (Some(900), Some(900)))
 }
@@ -875,11 +883,11 @@ impl Backend for SystemdBackend {
         };
         let RecipeOutcome::Exited(status) = outcome else { return Ok(outcome); };
         if status.success() && lockfiles.iter().zip(lock_digest).any(|(path, digest)| fs::read(checkout.join(path)).map_or(true, |bytes| sha256(&bytes) != digest)) {
-            return Ok(std::process::ExitStatus::from_raw(256));
+            return Ok(RecipeOutcome::invalid_evidence());
         }
         if status.success() && run.recipe.name == "release" {
             if checkout::collect_release_outputs(checkout, &evidence).is_err() {
-                return Ok(std::process::ExitStatus::from_raw(256));
+                return Ok(RecipeOutcome::invalid_evidence());
             }
         }
         if let Ok(log) = budget.lock() { let _ = log.file.sync_all(); }
@@ -1250,6 +1258,13 @@ fn serve_unavailable(mut input: impl Read, mut output: impl Write) -> i32 {
 #[cfg(test)]
 mod build_unit_tests {
     use super::*;
+
+    #[test]
+    fn invalid_evidence_is_a_failed_recipe_not_a_timeout() {
+        let RecipeOutcome::Exited(status) = RecipeOutcome::invalid_evidence() else { panic!("exit required"); };
+        assert_eq!(status.code(), Some(1));
+        assert!(!status.success());
+    }
 
     #[test]
     fn stopped_wrapper_is_not_idle_until_all_bound_services_are_idle() {
