@@ -1,0 +1,228 @@
+use super::*;
+use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command, sync::atomic::{AtomicUsize, Ordering}};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("aether-incoming-{label}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+
+fn git(dir: &std::path::Path, args: &[&str]) -> Vec<u8> {
+    let out = Command::new("/usr/bin/git").args(args).current_dir(dir).env_clear()
+        .env("PATH", "/usr/bin:/bin").env("HOME", "/nonexistent")
+        .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0").output().unwrap();
+    assert!(out.status.success(), "fixed local git fixture command failed");
+    out.stdout
+}
+
+fn upload(data: &[u8], offset: u64, run: &str) -> Upload {
+    Upload {
+        machine: "node-test".into(), role: "build".into(), project: "a".repeat(64),
+        commit: "b".repeat(40), base: None, run: run.into(), sha256: aether_run::sha256(data), bytes: data.len() as u64,
+        expires_ms: 50_000, offset, data: encode64(data), chunk_sha256: aether_run::sha256(data),
+    }
+}
+
+#[test]
+fn upload_wire_shape_is_strict_and_rejects_unknown_fields() {
+    let json = serde_json::to_value(upload(&[], 0, &"c".repeat(32))).unwrap();
+    assert!(serde_json::from_value::<Upload>(json.clone()).is_ok());
+    let mut extra = json;
+    extra["unexpected"] = serde_json::json!(true);
+    assert!(serde_json::from_value::<Upload>(extra).is_err());
+}
+
+#[test]
+fn rejected_identity_and_bad_chunk_do_not_create_or_advance_staging() {
+    let temp = Temp::new("invalid");
+    let mut request = upload(&[], 0, &"c".repeat(32));
+    assert!(accept(&temp.0, &temp.0.join("mirror.git"), "node-test", "build", &request, 10).is_err());
+    request.bytes = 1;
+    assert!(accept(&temp.0, &temp.0.join("mirror.git"), "node-test", "build", &request, 10).is_err());
+    request.bytes = 12;
+    request.expires_ms = 10;
+    assert!(accept(&temp.0, &temp.0.join("mirror.git"), "node-test", "build", &request, 10).is_err());
+    assert!(!temp.0.join("incoming").exists());
+}
+
+#[test]
+fn empty_probe_is_idempotent_and_never_publishes_a_repository() {
+    let temp = Temp::new("probe");
+    let mut request = upload(&[], 0, &"c".repeat(32));
+    request.bytes = 12;
+    request.sha256 = "d".repeat(64);
+    let result = accept(&temp.0, &temp.0.join("mirror.git"), "node-test", "build", &request, 10).unwrap();
+    assert_eq!(result["next_offset"], 0);
+    assert_eq!(result["complete"], false);
+    assert!(!temp.0.join("imports").exists());
+    request.base = Some("e".repeat(40));
+    assert!(accept(&temp.0, &temp.0.join("mirror.git"), "node-test", "build", &request, 10).is_err());
+}
+
+#[test]
+fn chunks_resume_at_durable_offset_and_bad_digest_never_advances_it() {
+    let temp = Temp::new("resume");
+    let bytes = vec![0x5au8; MAX_CHUNK + 23];
+    let run = "c".repeat(32);
+    let mut first = upload(&bytes, 0, &run);
+    first.data = encode64(&bytes[..MAX_CHUNK]);
+    first.chunk_sha256 = aether_run::sha256(&bytes[..MAX_CHUNK]);
+    let first_ack = accept(&temp.0, &temp.0.join("mirror.git"), "node-test", "build", &first, 10).unwrap();
+    assert_eq!(first_ack["next_offset"], MAX_CHUNK as u64);
+
+    let mut probe = first.clone();
+    probe.offset = MAX_CHUNK as u64;
+    probe.data.clear();
+    probe.chunk_sha256 = aether_run::sha256(&[]);
+    let resumed = accept(&temp.0, &temp.0.join("mirror.git"), "node-test", "build", &probe, 10).unwrap();
+    assert_eq!(resumed["next_offset"], MAX_CHUNK as u64);
+
+    let mut bad = first.clone();
+    bad.offset = MAX_CHUNK as u64;
+    bad.data = encode64(&bytes[MAX_CHUNK..]);
+    bad.chunk_sha256 = "0".repeat(64);
+    assert!(accept(&temp.0, &temp.0.join("mirror.git"), "node-test", "build", &bad, 10).is_err());
+    assert_eq!(accept(&temp.0, &temp.0.join("mirror.git"), "node-test", "build", &probe, 10).unwrap()["next_offset"], MAX_CHUNK as u64);
+}
+
+#[test]
+fn expired_private_stage_is_retired_before_new_transfer_admission() {
+    let temp = Temp::new("expiry");
+    let mut bytes = b"PACK".to_vec();
+    bytes.extend_from_slice(&[0; 16]);
+    let mut old = upload(&bytes, 0, &"c".repeat(32));
+    old.expires_ms = 50;
+    old.data = encode64(&bytes[..4]);
+    old.chunk_sha256 = aether_run::sha256(&bytes[..4]);
+    assert_eq!(accept(&temp.0, &temp.0.join("mirror.git"), "node-test", "build", &old, 10).unwrap()["next_offset"], 4);
+    let old_stage = temp.0.join("incoming").join(&old.project).join(&old.run);
+
+    let mut new = upload(&bytes, 0, &"d".repeat(32));
+    new.expires_ms = 50_000;
+    new.data = encode64(&bytes[..4]);
+    new.chunk_sha256 = aether_run::sha256(&bytes[..4]);
+    assert_eq!(accept(&temp.0, &temp.0.join("mirror.git"), "node-test", "build", &new, 51).unwrap()["next_offset"], 4);
+    assert!(!old_stage.exists());
+}
+
+#[test]
+fn complete_pack_is_quarantined_and_resolves_without_changing_mirror() {
+    let temp = Temp::new("complete");
+    let source = temp.0.join("source");
+    fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--quiet", "--initial-branch=main"]);
+    fs::write(source.join("fixture.txt"), b"approved committed fixture\n").unwrap();
+    git(&source, &["add", "--", "fixture.txt"]);
+    let commit = {
+        let out = Command::new("/usr/bin/git").args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "fixture"])
+            .current_dir(&source).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/nonexistent")
+            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(git(&source, &["rev-parse", "HEAD"])).unwrap().trim().to_owned()
+    };
+    let pack = {
+        let mut child = Command::new("/usr/bin/git").args(["pack-objects", "--stdout", "--revs", "--no-reuse-object", "--no-reuse-delta", "--threads=1", "--window=0", "--compression=9", "--quiet"])
+            .current_dir(&source).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/nonexistent")
+            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null").stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(format!("{commit}\n").as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        out.stdout
+    };
+    let mirror = temp.0.join("mirror.git");
+    fs::create_dir(&mirror).unwrap();
+    git(&mirror, &["init", "--bare", "--quiet"]);
+    let mirror_refs = git(&mirror, &["for-each-ref", "--format=%(refname):%(objectname)"]);
+    let run = "c".repeat(32);
+    let mut request = upload(&pack, 0, &run);
+    request.commit = commit.clone();
+    let mut forged = request.clone();
+    forged.run = "d".repeat(32);
+    forged.sha256 = "0".repeat(64);
+    assert!(accept(&temp.0, &mirror, "node-test", "build", &forged, 10).is_err());
+    assert!(!temp.0.join("imports").exists());
+    let result = accept(&temp.0, &mirror, "node-test", "build", &request, 10).unwrap();
+    assert_eq!(result["complete"], true);
+    let isolated = resolve(&temp.0, &request.project, &commit, &mirror).unwrap();
+    assert_eq!(isolated, imported_path(&temp.0, &request.project, &commit));
+    assert!(source_for(&temp.0, &mirror, &request.project, &commit, "other", "build", true).is_err());
+    assert!(source_for(&temp.0, &mirror, &request.project, &commit, "node-test", "agent", true).is_err());
+    assert_eq!(source_for(&temp.0, &mirror, &request.project, &commit, "node-test", "build", false).unwrap(), mirror);
+    assert_eq!(source_for(&temp.0, &mirror, &request.project, &commit, "node-test", "build", true).unwrap(), isolated);
+    assert!(git(&isolated, &["for-each-ref", "--format=%(refname):%(objectname)"]).is_empty(), "quarantine must not publish a branch ref");
+    assert_eq!(git(&mirror, &["for-each-ref", "--format=%(refname):%(objectname)"]), mirror_refs);
+}
+
+#[test]
+fn incremental_pack_uses_only_mirror_objects_and_requires_an_ancestor_base() {
+    let temp = Temp::new("base");
+    let source = temp.0.join("source");
+    fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--quiet", "--initial-branch=main"]);
+    fs::write(source.join("base.txt"), b"base\n").unwrap();
+    git(&source, &["add", "--", "base.txt"]);
+    let commit_named = |message: &str| {
+        let out = Command::new("/usr/bin/git").args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", message])
+            .current_dir(&source).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/nonexistent")
+            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(git(&source, &["rev-parse", "HEAD"])).unwrap().trim().to_owned()
+    };
+    let base = commit_named("base");
+    git(&source, &["switch", "--quiet", "-c", "foreign"]);
+    fs::write(source.join("foreign.txt"), b"foreign\n").unwrap();
+    git(&source, &["add", "--", "foreign.txt"]);
+    let foreign = commit_named("foreign");
+    git(&source, &["switch", "--quiet", "main"]);
+    fs::write(source.join("head.txt"), b"head\n").unwrap();
+    git(&source, &["add", "--", "head.txt"]);
+    let head = commit_named("head");
+    let make_pack = |input: String| {
+        let mut child = Command::new("/usr/bin/git").args(["pack-objects", "--stdout", "--revs", "--no-reuse-object", "--no-reuse-delta", "--threads=1", "--window=0", "--compression=9", "--quiet"])
+            .current_dir(&source).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/nonexistent")
+            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null").stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        output.stdout
+    };
+    let base_pack = make_pack(format!("{base}\n{foreign}\n"));
+    let incremental = make_pack(format!("{head}\n^{base}\n"));
+    let mirror = temp.0.join("mirror.git");
+    fs::create_dir(&mirror).unwrap();
+    git(&mirror, &["init", "--bare", "--quiet"]);
+    let mut index = Command::new("/usr/bin/git").arg(format!("--git-dir={}", mirror.display())).args(["index-pack", "--strict", "--stdin", "--threads=1"])
+        .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/nonexistent").env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    use std::io::Write;
+    index.stdin.take().unwrap().write_all(&base_pack).unwrap();
+    assert!(index.wait().unwrap().success());
+    let refs = git(&mirror, &["for-each-ref", "--format=%(refname):%(objectname)"]);
+
+    let mut wrong = upload(&incremental, 0, &"f".repeat(32));
+    wrong.commit = head.clone();
+    wrong.base = Some(foreign);
+    assert!(accept(&temp.0, &mirror, "node-test", "build", &wrong, 10).is_err());
+
+    let mut request = upload(&incremental, 0, &"e".repeat(32));
+    request.commit = head.clone();
+    request.base = Some(base.clone());
+    let reply = accept(&temp.0, &mirror, "node-test", "build", &request, 10).unwrap();
+    assert_eq!(reply["complete"], true);
+    let isolated = resolve(&temp.0, &request.project, &head, &mirror).unwrap();
+    assert_eq!(git(&isolated, &["cat-file", "-e", &format!("{base}^{{commit}}")]), Vec::<u8>::new());
+    assert!(git(&isolated, &["for-each-ref", "--format=%(refname):%(objectname)"]).is_empty());
+    assert_eq!(git(&mirror, &["for-each-ref", "--format=%(refname):%(objectname)"]), refs);
+}

@@ -64,7 +64,7 @@ fn setup() -> (Node<FakeBackend>, PathBuf, Run) {
         limits: limits.clone(), retry: RetryBudget::default(), effects: Effects::None, recheck: None, outputs: vec![] };
     let permit = Permit { version: 1, run: run_id.clone(), limits: limits.clone(), retries: RetryBudget::default(), effects: Effects::None, deadline_ms: u64::MAX };
     let run = Run::new(run_id, project.clone(), "b".repeat(40), "machine-1", "owner-1", recipe, permit).unwrap();
-    let policy = aether_node::ProjectPolicy { source_bare: source, full: true, release: true };
+    let policy = aether_node::ProjectPolicy { source_bare: source, allow_import: false, full: true, release: true };
     let config = Config { version: 1, machine: "machine-1".into(), projects: [
         (project, policy.clone()), ("c".repeat(64), policy)].into_iter().collect() };
     let state_dir = root.join("state");
@@ -193,7 +193,7 @@ fn restart_with_unresolved_launch_marker_never_starts_the_attempt_twice() {
     drop(node);
     let source = root.join("bare.git");
     let config = Config { version: 1, machine: "machine-1".into(), projects: [
-        (run.project.clone(), aether_node::ProjectPolicy { source_bare: source, full: true, release: true })].into_iter().collect() };
+        (run.project.clone(), aether_node::ProjectPolicy { source_bare: source, allow_import: false, full: true, release: true })].into_iter().collect() };
     let state_dir = root.join("state");
     let restarted = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), environment_ready: Cell::new(true), state_dir }).unwrap();
     assert!(matches!(restarted.handle(request), Response::Status { state, .. } if state == "uncertain"));
@@ -288,7 +288,7 @@ fn one_unresolved_attempt_blocks_another_project_alias_on_the_node() {
         source_sha: second.source_sha.clone(), destination: second.destination.clone(), recipe_sha, limits: second.permit.limits.clone() }, u64::MAX).unwrap();
     let source = root.join("bare.git");
     let state_dir = root.join("state");
-    let policy = aether_node::ProjectPolicy { source_bare: source, full: true, release: true };
+    let policy = aether_node::ProjectPolicy { source_bare: source, allow_import: false, full: true, release: true };
     let config = Config { version: 1, machine: "machine-1".into(), projects: [
         ("a".repeat(64), policy.clone()), ("c".repeat(64), policy)].into_iter().collect() };
     let other_process = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), environment_ready: Cell::new(true), state_dir }).unwrap();
@@ -366,5 +366,26 @@ fn receive_is_bound_to_a_completed_release_and_resumes_at_the_requested_byte() {
     for (name,offset,epoch) in [("../spec.json",0,1),("aether-tui",6,1),("aether-tui",0,2)] {
         assert_eq!(send(name,offset,epoch)["ok"],false);
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn legacy_policy_never_accepts_a_pack_or_creates_staging() {
+    let legacy: aether_node::ProjectPolicy = serde_json::from_str(
+        r#"{"sourceBare":"/srv/source.git","full":true,"release":true}"#,
+    ).unwrap();
+    assert!(!legacy.allow_import);
+    assert!(serde_json::to_value(&legacy).unwrap().get("allowImport").is_none(),
+        "adding a disabled option must not change existing policy hashes");
+    let (node, root, run) = setup();
+    let request: Request = serde_json::from_value(serde_json::json!({
+        "op":"put", "v":1, "rid":42,
+        "upload":{"machine":"machine-1","role":"build","project":run.project,"commit":run.source_sha,
+            "run":run.id,"sha256":"f".repeat(64),"bytes":12,"offset":0,"expires_ms":1,
+            "data":"", "chunk_sha256":aether_run::sha256(&[])}
+    })).unwrap();
+    assert_eq!(node.handle(request), Response::Denied { rid:42, reason:"import_not_allowed".into() });
+    assert!(!root.join("state/incoming").exists());
+    assert_eq!(node.backend().starts.get(), 0);
     fs::remove_dir_all(root).unwrap();
 }

@@ -12,7 +12,7 @@ fn policy() -> AgentPolicy {
         model: "gpt-6-sol".into(),
         network: true,
         spending: false,
-        projects: BTreeMap::from([("a".repeat(64), ProjectPolicy { source_bare: PathBuf::from("/srv/repos/project.git") })]),
+        projects: BTreeMap::from([("a".repeat(64), ProjectPolicy { source_bare: PathBuf::from("/srv/repos/project.git"), allow_import: false })]),
     }
 }
 
@@ -193,4 +193,27 @@ fn quota_is_a_typed_provider_error_never_a_log_or_model_message() {
         fs::write(&path,serde_json::to_vec(&event).unwrap()).unwrap();
         assert_eq!(has_explicit_quota_signal(&path),expected);
     }
+}
+
+#[test]
+fn imports_require_an_agent_project_grant_and_do_not_grant_large_agent_commands() {
+    let fixture = Fixture::new("put");
+    let legacy: ProjectPolicy = serde_json::from_str(r#"{"sourceBare":"/srv/source.git"}"#).unwrap();
+    assert!(!legacy.allow_import);
+    assert!(serde_json::to_value(&legacy).unwrap().get("allowImport").is_none(),
+        "adding a disabled option must not change existing policy hashes");
+    let payload = json!({
+        "op":"put", "v":1, "rid":3,
+        "upload":{"machine":"codex-lab","role":"agent","project":"a".repeat(64),"commit":"b".repeat(40),
+            "run":RUN,"sha256":"f".repeat(64),"bytes":12,"offset":0,"expires_ms":1,
+            "data":"A".repeat(MAX_AGENT_BYTES), "chunk_sha256":sha256(&[])}
+    });
+    let mut result = Vec::new();
+    assert_eq!(serve(&fixture.0, payload.to_string().as_bytes(), &mut result), 0);
+    assert_eq!(serde_json::from_slice::<Value>(&result).unwrap(), failure(3, "denied", "import_not_allowed"));
+    assert!(!fixture.0.root.join("incoming").exists());
+    result.clear();
+    let padded = format!("{}{}", json!({"op":"hello", "v":1, "rid":7}), " ".repeat(MAX_AGENT_BYTES));
+    assert_eq!(serve(&fixture.0, padded.as_bytes(), &mut result), 0);
+    assert_eq!(serde_json::from_slice::<Value>(&result).unwrap(), failure(0, "error", "request_too_large"));
 }

@@ -30,6 +30,9 @@ const VERSION: u8 = 1;
 pub struct ProjectPolicy {
     /// A pre-provisioned local bare repository. No remote is fetched by the node.
     pub source_bare: PathBuf,
+    /// Uploaded objects are isolated per role and project; opt in separately.
+    #[serde(default, skip_serializing_if = "super::disabled")]
+    pub allow_import: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -76,6 +79,8 @@ enum Request {
     Hello { v: u8, rid: u64 },
     #[serde(rename = "probe")]
     Probe { v: u8, rid: u64 },
+    #[serde(rename = "put")]
+    Put { v: u8, rid: u64, upload: super::incoming::Upload },
     #[serde(rename = "agent_start")]
     Start { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval, session_alias: String, codex_version: String, model: String },
     #[serde(rename = "agent_status")]
@@ -85,8 +90,8 @@ enum Request {
 }
 
 impl Request {
-    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Cancel { rid, .. } => *rid } }
-    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Cancel { v, .. } => *v } }
+    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Put { rid, .. } | Self::Cancel { rid, .. } => *rid } }
+    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Put { v, .. } | Self::Cancel { v, .. } => *v } }
 }
 
 struct AgentNode { policy: AgentPolicy, root: PathBuf }
@@ -107,6 +112,15 @@ impl AgentNode {
             return failure(rid, "denied", "unsupported_version");
         }
         match request {
+            Request::Put { upload, .. } => {
+                let Some(policy) = self.policy.projects.get(&upload.project).filter(|p| p.allow_import) else {
+                    return failure(rid, "denied", "import_not_allowed");
+                };
+                match super::incoming::accept(&self.root, &policy.source_bare, &self.policy.machine, "agent", &upload, now_ms()) {
+                    Ok(result) => json!({"rid":rid,"ok":true,"result":result}),
+                    Err(_) => failure(rid, "denied", "import_rejected"),
+                }
+            }
             Request::Hello { .. } => json!({
                 "rid": rid,
                 "ok": true,
@@ -115,7 +129,7 @@ impl AgentNode {
                     "min": 1,
                     "max": 1,
                     "machine": self.policy.machine,
-                    "caps": ["hello", "probe", "agent_start", "agent_status", "agent_cancel"]
+                    "caps": ["hello", "probe", "agent_start", "agent_status", "agent_cancel", "put"]
                 }
             }),
             Request::Probe { .. } => {
@@ -215,7 +229,11 @@ impl AgentNode {
         if !agent_systemd_persistent() || !codex_version_matches(&self.policy) {
             return failure(rid, "denied", "agent_unavailable");
         }
-        if SystemdBackend.validate_source(&project.source_bare, &spec.run.source_sha).is_err() {
+        let Ok(source) = super::incoming::source_for(&self.root, &project.source_bare, &spec.run.project,
+            &spec.run.source_sha, &self.policy.machine, "agent", project.allow_import) else {
+            return failure(rid, "denied", "commit_not_available_locally");
+        };
+        if SystemdBackend.validate_source(&source, &spec.run.source_sha).is_err() {
             return failure(rid, "denied", "commit_not_available_locally");
         }
         let Ok(exe) = std::env::current_exe() else {
@@ -346,13 +364,14 @@ pub fn cli(args: &[String], input: impl Read, output: impl Write) -> i32 {
 fn serve(node: &AgentNode, input: impl Read, mut output: impl Write) -> i32 {
     // One object per forced-command SSH session; the client closes stdin.
     let mut bytes = Vec::new();
-    if input.take(MAX_AGENT_BYTES as u64 + 1).read_to_end(&mut bytes).is_err() { return 2; }
-    let response = if bytes.len() > MAX_AGENT_BYTES {
+    if input.take(super::MAX_REQUEST_BYTES as u64 + 1).read_to_end(&mut bytes).is_err() { return 2; }
+    let response = if bytes.len() > super::MAX_REQUEST_BYTES {
         failure(0, "error", "request_too_large")
     } else {
         match serde_json::from_slice::<Request>(&bytes) {
-            Ok(request) => node.handle(request),
-            Err(_) => failure(0, "error", "invalid_request"),
+            Ok(request) if bytes.len() <= MAX_AGENT_BYTES || matches!(&request, Request::Put { .. }) => node.handle(request),
+            _ if bytes.len() > MAX_AGENT_BYTES => failure(0, "error", "request_too_large"),
+            _ => failure(0, "error", "invalid_request"),
         }
     };
     if serde_json::to_writer(&mut output, &response).is_err()
@@ -428,9 +447,11 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     write_status(&dir, &status)?;
     drop(guard);
     let project = node.policy.projects.get(&spec.run.project).ok_or("agent project no longer allowed")?;
-    SystemdBackend.validate_source(&project.source_bare, &spec.run.source_sha)?;
+    let source = super::incoming::source_for(&node.root, &project.source_bare, &spec.run.project,
+        &spec.run.source_sha, &node.policy.machine, "agent", project.allow_import)?;
+    SystemdBackend.validate_source(&source, &spec.run.source_sha)?;
     ensure_private_dir(&checkout)?;
-    SystemdBackend.materialize(&project.source_bare, &spec.run.source_sha, &checkout)?;
+    SystemdBackend.materialize(&source, &spec.run.source_sha, &checkout)?;
 
     // No shell, resume/session selector, account material, SSH agent or API
     // key inherited from the initiating client. Auth stays on the trusted VM.

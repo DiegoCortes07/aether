@@ -5,6 +5,7 @@
 
 pub mod agent;
 pub mod checkout;
+pub mod incoming;
 mod artifacts;
 
 use aether_run::{sha256, Approval, ApprovalBinding, Effects, RecipeSource, Run, RunState, Desired};
@@ -38,9 +39,14 @@ pub struct Config {
 pub struct ProjectPolicy {
     /// Pre-provisioned local bare repository. The node never fetches or contacts a remote.
     pub source_bare: PathBuf,
+    /// Uploaded objects are isolated per role and project; opt in separately.
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub allow_import: bool,
     pub full: bool,
     pub release: bool,
 }
+
+fn disabled(flag: &bool) -> bool { !*flag }
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -71,6 +77,7 @@ pub enum CancelMode { Stop }
 pub enum Request {
     Hello { v: u8, rid: u64 },
     Probe { v: u8, rid: u64 },
+    Put { v: u8, rid: u64, upload: incoming::Upload },
     Start { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval },
     Recv { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, file: String, offset: u64 },
     Status { v: u8, rid: u64, run: String, attempt: u32, epoch: u64 },
@@ -78,13 +85,14 @@ pub enum Request {
 }
 
 impl Request {
-    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Recv { rid, .. } | Self::Cancel { rid, .. } => *rid } }
-    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Recv { v, .. } | Self::Cancel { v, .. } => *v } }
+    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Put { rid, .. } | Self::Recv { rid, .. } | Self::Cancel { rid, .. } => *rid } }
+    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Put { v, .. } | Self::Recv { v, .. } | Self::Cancel { v, .. } => *v } }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Response {
     Artifact(Value),
+    Uploaded { rid: u64, result: Value },
     Hello { rid: u64, machine: String },
     Probe { rid: u64, projects: Vec<String>, systemd_persistent: bool, memory_mib: u64, tools: Vec<String>, machine: String },
     Accepted { rid: u64, run: String, attempt: u32, state: String, duplicate: bool },
@@ -100,7 +108,8 @@ impl Response {
     pub fn to_value(&self) -> Value {
         match self {
             Self::Artifact(reply) => reply.clone(),
-            Self::Hello { rid, machine } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"caps":["hello","probe","start","status","cancel","recv"]}}),
+            Self::Uploaded { rid, result } => json!({"rid":rid,"ok":true,"result":result}),
+            Self::Hello { rid, machine } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"caps":["hello","probe","start","status","cancel","recv","put"]}}),
             Self::Probe { rid, projects, systemd_persistent, memory_mib, tools, machine } => json!({"rid":rid,"ok":true,"result":{"role":"build","machine":machine,"projects":projects,"linux":cfg!(target_os="linux"),"arch":if cfg!(target_arch="x86_64") {"x64"} else {std::env::consts::ARCH},"systemd_persistent":systemd_persistent,"memory_mib":memory_mib,"tools":tools,"network":false,"spending":false}}),
             Self::Accepted { rid, run, attempt, state, duplicate } => json!({"rid":rid,"ok":true,"result":{"state":state,"run":run,"attempt":attempt,"duplicate":duplicate}}),
             Self::Status { rid, run, attempt, epoch, spec_sha, state, outcome, exit_code, active_secs } => {
@@ -190,6 +199,15 @@ impl<B: Backend> Node<B> {
         match request {
             Request::Hello { .. } => Response::Hello { rid, machine: self.config.machine.clone() },
             Request::Probe { .. } => Response::Probe { rid, projects: self.config.projects.keys().cloned().collect(), systemd_persistent: self.backend.systemd_persistent(), memory_mib: memory_mib(), tools: available_tools(), machine: self.config.machine.clone() },
+            Request::Put { upload, .. } => {
+                let Some(policy) = self.config.projects.get(&upload.project).filter(|p| p.allow_import) else {
+                    return Response::Denied { rid, reason: "import_not_allowed".into() };
+                };
+                match incoming::accept(&self.state_dir, &policy.source_bare, &self.config.machine, "build", &upload, now_ms()) {
+                    Ok(result) => Response::Uploaded { rid, result },
+                    Err(_) => Response::Denied { rid, reason: "import_rejected".into() },
+                }
+            }
             Request::Start { run, attempt, epoch, spec_sha, spec, approval, .. } => self.start(rid, run, attempt, epoch, spec_sha, spec, approval),
             Request::Recv { run,attempt,epoch,spec_sha,file,offset,.. } =>
                 Response::Artifact(artifacts::receive(self,rid,&run,attempt,epoch,&spec_sha,&file,offset)),
@@ -224,7 +242,11 @@ impl<B: Backend> Node<B> {
         if !approval.matches(spec.as_bytes(), &binding, now_ms()) { return Response::Denied { rid, reason: "approval_missing_mismatched_or_expired".into() }; }
         let remaining = run.permit.deadline_ms.saturating_sub(now_ms()).saturating_div(1000).min(run.permit.limits.time_secs).min(run.recipe.limits.time_secs);
         if remaining == 0 { return Response::Denied { rid, reason: "permit_expired".into() }; }
-        if self.backend.validate_source(&project.source_bare, &run.source_sha).is_err() { return Response::Denied { rid, reason: "commit_not_available_locally".into() }; }
+        let Ok(source) = incoming::source_for(&self.state_dir, &project.source_bare, &run.project,
+            &run.source_sha, &self.config.machine, "build", project.allow_import) else {
+            return Response::Denied { rid, reason: "commit_not_available_locally".into() };
+        };
+        if self.backend.validate_source(&source, &run.source_sha).is_err() { return Response::Denied { rid, reason: "commit_not_available_locally".into() }; }
         let lock_guard = match lock(&self.state_dir.join("serve.lock")) { Ok(v) => v, Err(_) => return Response::Error { rid, reason: "state_busy".into() } };
         let run_dir = self.state_dir.join("runs").join(&run_id);
         if ensure_private_dir(&run_dir).is_err() { return Response::Error { rid, reason: "state_unavailable".into() }; }
@@ -253,7 +275,7 @@ impl<B: Backend> Node<B> {
         let evidence = staging.join("evidence");
         if fs::create_dir(&checkout).is_err() || fs::set_permissions(&checkout, fs::Permissions::from_mode(0o700)).is_err()
             || fs::create_dir(&evidence).is_err() || fs::set_permissions(&evidence, fs::Permissions::from_mode(0o700)).is_err()
-            || self.backend.materialize(&project.source_bare, &run.source_sha, &checkout).is_err()
+            || self.backend.materialize(&source, &run.source_sha, &checkout).is_err()
             || write_json_atomic(&staging, "owner.json", &identity).is_err()
             || write_json_atomic(&staging, "approval.json", &approval).is_err()
             || write_bytes_atomic(&staging, "spec.json", spec.as_bytes()).is_err()
@@ -470,7 +492,9 @@ impl<B: Backend> Node<B> {
             || identity.destination != self.config.machine || run_spec.project != identity.project {
             return Err("saved spec no longer matches attempt identity".into());
         }
-        if self.backend.validate_source(&project.source_bare, &identity.commit).is_err() { return Err("approved commit no longer available".into()); }
+        let source = incoming::source_for(&self.state_dir, &project.source_bare, &identity.project,
+            &identity.commit, &self.config.machine, "build", project.allow_import)?;
+        if self.backend.validate_source(&source, &identity.commit).is_err() { return Err("approved commit no longer available".into()); }
         let approval: Approval = read_json(&dir.join("approval.json"))?;
         let binding = ApprovalBinding { project: run_spec.project.clone(), source_sha: run_spec.source_sha.clone(), destination: run_spec.destination.clone(),
             recipe_sha: sha256(&serde_json::to_vec(&run_spec.recipe).map_err(|_| "saved recipe invalid")?), limits: run_spec.permit.limits.clone() };

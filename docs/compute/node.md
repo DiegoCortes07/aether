@@ -26,6 +26,8 @@ Cada invocación `serve` acepta un único documento JSON, máximo 1 MiB, con cla
 |---|---|---|
 | `hello` | ninguno | versión `use: 1`, máquina y capacidades |
 | `probe` | ninguno | proyectos permitidos; declara `network: false` y `spending: false` |
+| `put` | `upload` | [Recepción en cuarentena](incoming.md) solo con `allowImport: true` en ese proyecto, nunca por defecto |
+| `recv` | `run`, `attempt`, `epoch`, `spec_sha`, `file`, `offset` | parte de una salida declarada, nunca una ruta libre |
 | `start` | `run`, `attempt`, `epoch`, `spec_sha`, `spec`, `approval` | `accepted`, estado actual, o error `denied`, `conflict`, `refused` |
 | `status` | `run`, `attempt`, `epoch` | `offered`, `accepted`, `running`, `stopping`, `ended`, `not_found` o `uncertain` |
 | `cancel` | `run`, `attempt`, `epoch`, `mode: "stop"`, `grace_s` (1–300) | `stopping`, `refused` o `uncertain` |
@@ -47,7 +49,7 @@ Todas incluyen `v: 1`. `spec` es un string con los bytes JSON de `aether_run::Ru
 
 ## Fuera de alcance
 
-No hay instalación del nodo, servidor SSH, transferencia de archivos, fetch remoto, secretos, CLI arbitrario, lista/stream de eventos, descarga de artefactos, GPU, sustitución de máquina ni control de gasto. `serve` no ofrece shell. El subcomando interno `exec --run <id> --attempt <n>` solo acepta identidad guardada y aprobación vigente; nunca recibe argv de trabajo. No se hicieron pruebas reales en esta máquina.
+No hay instalación del nodo, servidor SSH, fetch remoto, secretos, CLI arbitrario, acceso libre a archivos, GPU, sustitución de máquina ni gasto. Solo se admiten el envío Git opcional y la recuperación de salidas declaradas. `serve` no ofrece shell. El subcomando interno `exec --run <id> --attempt <n>` solo acepta identidad guardada y aprobación vigente; nunca recibe argv de trabajo. No se hicieron pruebas reales en esta máquina.
 
 El nodo es una herramienta Linux independiente. El plan Linux de comprobación rápida añade su chequeo de tipos; el completo añade sus pruebas. CI de Linux también compila su versión de distribución sin instalarla ni publicarla. No cambia la lista de los cinco programas que recibe el usuario de escritorio.
 
@@ -55,7 +57,7 @@ El nodo es una herramienta Linux independiente. El plan Linux de comprobación r
 
 `probe` devuelve `role: build`, `machine`, `linux`, `arch`, `systemd_persistent`, `memory_mib`, `tools`, `projects`, `network: false` y `spending: false`. `systemd_persistent` solo es verdadero en Linux x64 cuando loginctl confirma linger, el gestor de usuario responde y systemd-run prueba las propiedades requeridas de red privada, `ProtectHome` y `InaccessiblePaths`. El inicio se rechaza si esas condiciones fallan. `tools` contiene nombres simples en minúsculas y solo comprueba rutas fijas `/usr/bin`; nunca consulta almacenes de credenciales.
 
-El nodo solo es apto para una VM configurada manualmente según [node-setup.md](node-setup.md). No hay transferencia, alta ni acceso remoto automatizados. Las funciones se documentan y prueban con fixtures sin ejecutar trabajos reales; el piloto Linux y la validación de sistema siguen pendientes.
+El nodo solo es apto para una VM configurada manualmente según [node-setup.md](node-setup.md). No hay transferencia, alta ni acceso remoto automáticos. Las funciones se documentan y prueban con fixtures sin ejecutar trabajos reales; el piloto Linux y la validación de sistema siguen pendientes.
 
 ## Identidad y ciclo de vida
 
