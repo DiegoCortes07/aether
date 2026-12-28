@@ -115,7 +115,7 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
                     Some(_) => out.push_str("\nHay un reintento posterior o ambiguo; esta falla anterior no autoriza un aviso a la misión. Revisa el recibo más reciente."),
                     None => {
                         let delta = analysis::compare(db,r,e);
-                        out.push_str(&analysis::failure_guidance(&run.source_sha, src.base.as_deref(), delta.as_ref()));
+                        out.push_str(&analysis::failure_guidance(e, &run.source_sha, src.base.as_deref(), delta.as_ref()));
                     }
                 }
             }

@@ -92,13 +92,20 @@ fn failure_guidance_marks_comparison_only_when_a_base_was_compared() {
     let difference = Difference { previous: vec!["old::case".into()], new: vec!["new::case".into()] };
     let sha = "a".repeat(40);
     let base = "b".repeat(40);
-    let compared = failure_guidance(&sha, Some(&base), Some(&difference));
+    let compared = failure_guidance(&failures(&["new::case"]), &sha, Some(&base), Some(&difference));
     assert!(compared.contains("comprobando si ya fallaba") && compared.contains("old::case") && compared.contains("new::case"));
     assert!(compared.contains("nunca automática") && compared.contains("/compilar full "));
 
-    let missing = failure_guidance(&sha, Some(&base), None);
+    let missing = failure_guidance(&failures(&["new::case"]), &sha, Some(&base), None);
     assert!(!missing.contains("comprobando si ya fallaba"));
     assert!(missing.contains("Vista previa manual") && missing.contains("/compilar full "));
+
+    let mut incomplete = failures(&["redacted"]);
+    incomplete.failed_tests_complete = false;
+    let unknown = failure_guidance(&incomplete, &sha, Some(&base), None);
+    assert!(unknown.contains("sin diagnóstico completo"));
+    assert!(!unknown.contains("/compilar full") && !unknown.contains("base"));
+    assert!(!unknown.contains("redacted"));
 }
 
 #[test]

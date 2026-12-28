@@ -222,6 +222,29 @@ fn strips_control_characters_from_reported_test_names() {
 }
 
 #[test]
+fn a_suite_exit_is_not_test_evidence_without_intact_failed_names() {
+    let expected = expected();
+    for (tests, kind) in [
+        (Value::Null, FailureKind::Other),
+        (serde_json::json!([]), FailureKind::Other),
+        (serde_json::json!(["   "]), FailureKind::Other),
+        (serde_json::json!(["tests::bad\nname"]), FailureKind::Other),
+        (serde_json::json!(["tests::real_failure"]), FailureKind::Test),
+    ] {
+        let folder = TestFolder::new();
+        let mut value = receipt(&expected, &[]);
+        value["suite"]["status"] = serde_json::json!("failed");
+        value["suite"]["failed_tests"] = tests;
+        value["failures"] = serde_json::json!([{
+            "step":"full_suite", "error":"command_failed", "exit_code":101
+        }]);
+        let path = make_archive(&folder, value, &[]);
+        let checked = validate(&path, &expected, None).unwrap();
+        assert_eq!(checked.failures[0].kind, kind);
+    }
+}
+
+#[test]
 fn resource_failure_classification_is_conservative_and_unknown_is_not_a_test_failure() {
     let timeout_named_test = FailureRecord {
         step: "full_suite".into(),
@@ -229,7 +252,7 @@ fn resource_failure_classification_is_conservative_and_unknown_is_not_a_test_fai
         error: Some("command_failed".into()),
         exit_code: Some(1),
     };
-    assert_eq!(classify_failure(&timeout_named_test), FailureKind::Test);
+    assert_eq!(classify_failure(&timeout_named_test, true), FailureKind::Test);
 
     let unavailable = FailureRecord {
         step: "full_suite".into(),
@@ -237,15 +260,15 @@ fn resource_failure_classification_is_conservative_and_unknown_is_not_a_test_fai
         error: Some("classification_unavailable".into()),
         exit_code: Some(1),
     };
-    assert_eq!(classify_failure(&unavailable), FailureKind::Other);
-    for reason in ["runner_error", "missing or inconsistent full verification report"] {
+    assert_eq!(classify_failure(&unavailable, true), FailureKind::Other);
+    for reason in ["runner_error", "missing or inconsistent full verification report", "unrecognized_failure"] {
         let internal = FailureRecord {
             step: "full_suite".into(),
             log_tail: None,
             error: Some(reason.into()),
-            exit_code: None,
+            exit_code: Some(101),
         };
-        assert_eq!(classify_failure(&internal), FailureKind::Other);
+        assert_eq!(classify_failure(&internal, true), FailureKind::Other);
     }
 
     let windows_disk = FailureRecord {
@@ -254,7 +277,7 @@ fn resource_failure_classification_is_conservative_and_unknown_is_not_a_test_fai
         error: Some("command_failed".into()),
         exit_code: Some(1),
     };
-    assert_eq!(classify_failure(&windows_disk), FailureKind::Infrastructure);
+    assert_eq!(classify_failure(&windows_disk, false), FailureKind::Infrastructure);
 }
 
 #[test]

@@ -1,6 +1,8 @@
 # Diagnóstico de fallos de `/compilar`
 
-Un fallo se muestra enseguida. Aether añade «comprobando si ya fallaba en la base» únicamente si encontró evidencia completa y comparable para esa plataforma. Sin esa evidencia, no etiqueta el fallo: si hay una base publicada identificada, ofrece proponer `/compilar full <SHA-base>` como vista previa; requiere confirmación.
+Un fallo se muestra enseguida. Aether añade «comprobando si ya fallaba en la base» únicamente si encontró evidencia completa y comparable para esa plataforma. Si el candidato tiene una lista íntegra de fallos y un entorno identificable, pero falta la comparación, puede ofrecer `/compilar full <SHA-base>` como vista previa. Requiere confirmación.
+
+Un código de salida distinto de cero en el paso `full_suite` también puede indicar un error al compilar o preparar las pruebas. Sin nombres completos y evidencia coherente, verás «sin diagnóstico completo»: revisa el recibo y los registros. No se atribuye el problema a una prueba, no se propone gastar cuota comprobando la base y no se avisa al autor. Las señales confirmadas de falta de espacio, memoria o tiempo se muestran por separado como infraestructura.
 
 ## Repetir en limpio
 

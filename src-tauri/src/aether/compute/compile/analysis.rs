@@ -89,7 +89,12 @@ impl Difference {
     }
 }
 
-pub(super) fn failure_guidance(sha: &str, base: Option<&str>, compared: Option<&Difference>) -> String {
+pub(super) fn failure_guidance(
+    evidence: &ValidatedEvidence, sha: &str, base: Option<&str>, compared: Option<&Difference>,
+) -> String {
+    if !names(evidence).is_some_and(|tests| !tests.is_empty()) {
+        return "\nEjecución fallida sin diagnóstico completo. Revisa el recibo y los registros del trabajo. No se atribuye a una prueba ni se avisa al autor.".into();
+    }
     let mut out = String::new();
     if let Some(delta) = compared {
         out.push_str("\nError inmediato · comprobando si ya fallaba en la base.");

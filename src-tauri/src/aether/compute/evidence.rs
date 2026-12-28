@@ -264,10 +264,16 @@ pub(crate) fn validate_artifact(
     let dependencies = status(&receipt.dependencies)?;
     let failed_tests: Option<Vec<String>> = receipt.suite.failed_tests.as_ref().map(|names| names.iter()
         .take(200).map(|name| safe_diagnostic(name, MAX_DIAGNOSTIC_CHARS)).collect());
-    let failed_tests_complete = failed_tests.is_some() && failed_tests == receipt.suite.failed_tests;
+    let failed_tests_complete = failed_tests.is_some() && failed_tests == receipt.suite.failed_tests
+        && receipt.failures.len() <= 32;
+    // A full-suite step can also fail before running a single test. Only
+    // intact names and an actual failed suite can support a test diagnosis.
+    let named_failure = failed_tests_complete && suite == CheckStatus::Failed
+        && dependencies == CheckStatus::Passed && failed_tests.as_ref().is_some_and(|names|
+            !names.is_empty() && names.iter().all(|name| !name.trim().is_empty()));
     let failures = receipt.failures.iter().take(32).map(|failure| FailureEvidence {
         step: safe_diagnostic(&failure.step, 80),
-        kind: classify_failure(failure),
+        kind: classify_failure(failure, named_failure),
         exit_code: failure.exit_code,
     }).collect();
     let mut outputs: Vec<FileEvidence> = archive_outputs.iter().map(|(name, (bytes, sha256))| FileEvidence {
@@ -535,7 +541,7 @@ fn safe_diagnostic(value: &str, limit: usize) -> String {
     crate::assistant::redact(&printable).chars().take(limit.min(MAX_DIAGNOSTIC_CHARS)).collect()
 }
 
-fn classify_failure(failure: &FailureRecord) -> FailureKind {
+fn classify_failure(failure: &FailureRecord, named_failure: bool) -> FailureKind {
     if matches!(failure.error.as_deref(), Some("classification_unavailable" | "runner_error"
         | "missing or inconsistent full verification report")) {
         return FailureKind::Other;
@@ -556,7 +562,9 @@ fn classify_failure(failure: &FailureRecord) -> FailureKind {
         });
     if resource_error {
         FailureKind::Infrastructure
-    } else if failure.step == "full_suite" || failure.step == "suite" {
+    } else if named_failure && matches!(failure.step.as_str(), "full_suite" | "suite")
+        && failure.exit_code.is_some_and(|code| code > 0)
+        && matches!(failure.error.as_deref(), Some("command_failed") | None) {
         FailureKind::Test
     } else {
         FailureKind::Other
