@@ -14,7 +14,9 @@ El nombre de ejecución es `Aether Compute <run>.<attempt> <commit>` cuando `run
 
 ## Qué se ejecuta
 
-En cada plataforma, la preparación comprueba el SHA real del checkout y ejecuta `npm ci --ignore-scripts`. Después se registran por separado `node scripts/verify.mjs full` y `node scripts/verify.mjs release`; el paso de compilación no se omite si falla la suite. Para cada archivo de salida se valida la cabecera ejecutable PE (Windows) o ELF (Linux), sin ejecutar el código candidato. Esto no es una prueba de arranque.
+En cada plataforma, la preparación comprueba el SHA real del checkout y ejecuta `npm ci --ignore-scripts`. Después se registran por separado `node scripts/verify.mjs full` y `node scripts/verify.mjs release`; el paso de compilación no se omite si falla la suite. El runner consulta `.aether/compute-smoke-v1` mediante `git show <SHA comprobado>:.aether/compute-smoke-v1`. Solo el texto exacto `aether-compute-smoke/v1` seguido de LF habilita la prueba de arranque. Si falta el marcador (por ejemplo, en un commit anterior), no se ejecuta el binario y se valida únicamente su cabecera PE (Windows) o ELF (Linux).
+
+Con el marcador, el runner ejecuta el archivo ya copiado al artefacto, no el archivo de `target`, con el único argumento `--compute-smoke`, sin shell, ventana oculta, 3 segundos de límite, máximo 4 KiB de salida y un entorno reducido. Exige código cero, stderr vacío y exactamente una línea `aether-compute-smoke/v1 <nombre>`; después vuelve a calcular SHA-256. Si el archivo cambió durante la prueba, se retira del artefacto y el smoke queda fallido. No se ejecutan binarios de commits sin el marcador.
 
 La toolchain se fija a Rust 1.93.0 solo en este flujo, a partir de la versión de ejemplo de `env_seen` en T6.8; esto no demuestra compatibilidad. No cambia el entorno local ni otros flujos. Su compatibilidad debe confirmarse en la validación externa. La caché Cargo usa el ámbito `compute-31-c1`, distinto de la publicación. La instalación de Node no comparte caché con los flujos de publicación.
 
@@ -37,7 +39,7 @@ Cada artefacto contiene un `receipt.json` y, cuando existen, los binarios en la 
   "platform": "windows-x64 | linux-x64",
   "suite": { "status": "passed | failed | not_run", "command": "node scripts/verify.mjs full", "failed_tests": null },
   "build": { "status": "passed | failed | not_run", "command": "node scripts/verify.mjs release" },
-  "smoke_tests": [{ "name": "<binario>", "command": "inspect-executable-header", "status": "passed | failed | not_available", "sha256": "<huella del binario comprobado o null>" }],
+  "smoke_tests": [{ "name": "<binario copiado>", "command": "--compute-smoke | inspect-executable-header", "status": "passed | failed", "sha256": "<huella de la copia verificada>" }],
   "outputs": [{ "name": "<nombre plano>", "bytes": 123, "sha256": "<huella SHA-256>" }],
   "failures": [{ "step": "<paso>", "exit_code": 1, "error": null, "log_tail": "<máximo 12000 caracteres>" }],
   "versions": { "node": "<versión>", "npm": "<versión>", "rustc": "<versión>", "cargo": "<versión>" },
@@ -48,7 +50,7 @@ Cada artefacto contiene un `receipt.json` y, cuando existen, los binarios en la 
 
 La suite requiere el informe completo de `scripts/verify.mjs` para el mismo SHA y un árbol limpio. `failed_tests` conserva los nombres conocidos; `null` indica que no hay evidencia suficiente. El historial se descarga completo y en Linux se instala Zsh para cubrir la consola.
 
-Los campos de pruebas y compilación no se combinan: compilar bien no convierte una suite fallida en aprobada. Cada `smoke_tests[].sha256` debe coincidir con el archivo `outputs[]` del mismo nombre; las huellas también permiten detectar cambios entre el binario compilado y el copiado al artefacto. El chequeo de formato solo detecta una salida ausente o una cabecera que no corresponde a la plataforma; no afirma que el ejecutable funcione. Un resultado ausente queda `not_available`. Los fallos previos solo se pueden etiquetar como tales con una ejecución de referencia identificada y su propia procedencia; este flujo no inventa esa clasificación ni adjunta evidencia de base. La evidencia no autoriza publicación o integración.
+Los campos de pruebas y compilación no se combinan: compilar bien no convierte una suite fallida en aprobada. En commits con marcador, cada smoke enlaza la salida a la misma huella que se obtuvo después de ejecutarla; si la huella cambió, el binario se retira, el fallo se registra en `failures` y no se certifica ese smoke. En commits anteriores, `inspect-executable-header` solo confirma el formato. Los fallos previos solo se pueden etiquetar como tales con una ejecución de referencia identificada y su propia procedencia; este flujo no inventa esa clasificación ni adjunta evidencia de base. La evidencia no autoriza publicación o integración.
 
 ## Límites
 

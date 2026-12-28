@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isExecutableImage, validateDispatch, suiteEvidence } from './runner.mjs';
+import { isExecutableImage, validateDispatch, suiteEvidence, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine } from './runner.mjs';
 
 const commit = 'a'.repeat(40);
 
@@ -54,4 +54,40 @@ test('binary format smoke checks accept ELF and PE headers without executing can
   assert.equal(isExecutableImage(elf, 'windows-x64'), false);
   assert.equal(isExecutableImage(pe, 'linux-x64'), false);
   assert.equal(isExecutableImage(Buffer.from('not an executable'), 'linux-x64'), false);
+});
+
+test('runtime smoke is enabled only by the exact trusted marker blob', () => {
+  assert.equal(markerEnablesRuntimeSmoke('aether-compute-smoke/v1\n'), true);
+  for (const marker of ['', 'aether-compute-smoke/v1', 'aether-compute-smoke/v1\r\n', 'aether-compute-smoke/v2\n', 'aether-compute-smoke/v1\nextra']) {
+    assert.equal(markerEnablesRuntimeSmoke(marker), false, marker);
+  }
+});
+
+test('runtime smoke labels every fixed product binary and strips only the Windows suffix', () => {
+  for (const name of ['aether-tui', 'aether-observer', 'agent-radar-history', 'aether-agy-statusline', 'aether-worktrees']) {
+    assert.equal(expectedSmokeLine(name), `aether-compute-smoke/v1 ${name}`);
+    assert.equal(expectedSmokeLine(`${name}.exe`), `aether-compute-smoke/v1 ${name}`);
+  }
+});
+
+test('runtime smoke requires one exact stdout line, success and empty stderr', () => {
+  const expected = 'aether-compute-smoke/v1 aether-tui';
+  assert.equal(smokeOutputPassed({ status: 0, stdout: `${expected}\n`, stderr: '' }, expected), true);
+  assert.equal(smokeOutputPassed({ status: 0, stdout: `${expected}\r\n`, stderr: '' }, expected), true);
+  assert.equal(smokeOutputPassed({ status: 1, stdout: `${expected}\n`, stderr: '' }, expected), false);
+  assert.equal(smokeOutputPassed({ status: 0, stdout: `${expected}\nextra`, stderr: '' }, expected), false);
+  assert.equal(smokeOutputPassed({ status: 0, stdout: `${expected}\n`, stderr: 'warning' }, expected), false);
+  assert.equal(smokeOutputPassed({ status: null, signal: 'SIGTERM', error: new Error('timeout'), stdout: '', stderr: '' }, expected), false);
+});
+
+test('runtime smoke execution is bounded, hidden on Windows, and never uses a shell or ambient credentials', () => {
+  const options = smokeExecutionOptions('C:/runner/evidence/aether-tui.exe', 'C:/runner/evidence', {
+    PATH: 'C:/Windows/System32', SystemRoot: 'C:/Windows', HOME: 'C:/private', TOKEN: 'do-not-copy',
+  });
+  assert.equal(options.cwd, 'C:/runner/evidence');
+  assert.equal(options.timeout, 3000);
+  assert.equal(options.maxBuffer, 4096);
+  assert.equal(options.shell, false);
+  assert.equal(options.windowsHide, true);
+  assert.deepEqual(options.env, { PATH: 'C:/Windows/System32', SystemRoot: 'C:/Windows' });
 });

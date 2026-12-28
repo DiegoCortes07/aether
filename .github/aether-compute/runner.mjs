@@ -37,6 +37,25 @@ export function isExecutableImage(bytes, platform) {
   return pe >= 64 && pe + 4 <= bytes.length && bytes.toString('ascii', pe, pe + 4) === 'PE\0\0';
 }
 
+export function markerEnablesRuntimeSmoke(contents) {
+  return contents === 'aether-compute-smoke/v1\n';
+}
+
+export function smokeOutputPassed(result, expected) {
+  return result.status === 0 && !result.error && !result.signal && result.stderr === ''
+    && (result.stdout === `${expected}\n` || result.stdout === `${expected}\r\n`);
+}
+
+export function expectedSmokeLine(name) {
+  return `aether-compute-smoke/v1 ${name.replace(/\.exe$/i, '')}`;
+}
+
+export function smokeExecutionOptions(file, cwd, sourceEnv = process.env) {
+  const env = {};
+  for (const key of ['PATH', 'SystemRoot', 'WINDIR']) if (sourceEnv[key]) env[key] = sourceEnv[key];
+  return { cwd, env, encoding: 'utf8', maxBuffer: 4096, timeout: 3000, windowsHide: true, shell: false };
+}
+
 function gitHead(dir) {
   const result = spawnSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { cwd: dir, encoding: 'utf8', maxBuffer: 4096 });
   if (result.status !== 0) throw new Error(`cannot resolve candidate HEAD: ${(result.stderr || '').slice(-1000)}`);
@@ -139,6 +158,42 @@ function cargoFiles(dir, platform) {
     : path.join(dir, 'src-tauri', 'target', 'release', `${name}${ext}`) }));
 }
 
+function runtimeSmokeMarker(dir, commit) {
+  const result = spawnSync('git', ['--no-pager', 'show', '--no-ext-diff', '--no-textconv', `${commit}:.aether/compute-smoke-v1`], {
+    cwd: dir, encoding: 'utf8', maxBuffer: 1024, windowsHide: true,
+    env: { ...process.env, GIT_PAGER: 'cat', GIT_CONFIG_NOSYSTEM: '1' },
+  });
+  return result.status === 0 && markerEnablesRuntimeSmoke(result.stdout);
+}
+
+function clearProductBinaries(dir, platform) {
+  for (const item of cargoFiles(dir, platform)) {
+    try {
+      const dirName = path.dirname(item.path);
+      if (path.relative(dirName, fs.realpathSync(dirName)) !== '') throw new Error('linked release directory');
+      const existing = fs.lstatSync(item.path);
+      if (!existing.isFile() && !existing.isSymbolicLink()) throw new Error('non-file release path');
+      fs.unlinkSync(item.path);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+  }
+}
+
+function smokeCopiedBinary(file, name, copiedDigest) {
+  const expected = expectedSmokeLine(name);
+  const result = spawnSync(file, ['--compute-smoke'], {
+    ...smokeExecutionOptions(file, evidenceDir()),
+  });
+  let after;
+  try {
+    const meta = fs.lstatSync(file);
+    after = meta.isFile() && meta.size <= 128 * 1024 * 1024 ? summarizeFile(file, name) : null;
+  } catch { after = null; }
+  const unchanged = after?.sha256 === copiedDigest;
+  return { passed: unchanged && smokeOutputPassed(result, expected), unchanged, result, after };
+}
+
 function verifyCandidate(input) {
   const dir = candidateDir(input);
   if (process.env.CONTROL_SHA && process.env.CONTROL_SHA.toLowerCase() !== input.control) throw new Error('control SHA does not match workflow control');
@@ -187,6 +242,9 @@ function main(action) {
     return;
   }
   if (action === 'build') {
+    clearProductBinaries(candidate, process.env.PLATFORM_ID);
+    receipt.build.status = 'failed';
+    writeReceipt(receipt);
     const done = run(process.execPath, ['scripts/verify.mjs', 'release'], candidate, 'release_build', receipt);
     receipt.build.status = done.status;
     writeReceipt(receipt);
@@ -195,30 +253,46 @@ function main(action) {
   }
   if (action === 'collect') {
     if (receipt.build.status === 'not_run') throw new Error('no build was attempted');
+    const runtimeSmoke = runtimeSmokeMarker(candidate, input.commit);
     for (const item of cargoFiles(candidate, process.env.PLATFORM_ID)) {
       let regular = false;
       try { regular = fs.lstatSync(item.path).isFile(); } catch { regular = false; }
       if (!regular) {
-        receipt.smoke_tests.push({ name: item.name, command: 'inspect-executable-header', status: 'not_available', sha256: null });
         receipt.failures.push({ step: 'missing_output', binary: item.name, exit_code: null, error: 'release binary was not produced', log_tail: '' });
         continue;
       }
-      if (fs.realpathSync(item.path) !== path.resolve(item.path) || fs.statSync(item.path).size > 128 * 1024 * 1024) {
+      if (path.relative(item.path, fs.realpathSync(item.path)) !== '' || fs.statSync(item.path).size > 128 * 1024 * 1024) {
         throw new Error('unexpected linked or oversized output: ' + item.name);
       }
       const digest = summarizeFile(item.path, item.name);
       const target = path.join(evidenceDir(), item.name);
-      fs.copyFileSync(item.path, target);
+      fs.copyFileSync(item.path, target, fs.constants.COPYFILE_EXCL);
       const copied = summarizeFile(target, item.name);
       if (digest.sha256 !== copied.sha256) {
+        fs.unlinkSync(target);
         receipt.failures.push({ step: 'artifact_copy', binary: item.name, exit_code: null, error: 'digest changed while copying', log_tail: '' });
         continue;
       }
       receipt.outputs.push(copied);
-      const validImage = isExecutableImage(fs.readFileSync(item.path), process.env.PLATFORM_ID);
-      const status = validImage ? 'passed' : 'failed';
-      receipt.smoke_tests.push({ name: item.name, command: 'inspect-executable-header', status, sha256: digest.sha256 });
-      if (!validImage) receipt.failures.push({ step: 'binary_format', binary: item.name, exit_code: null, error: 'output is not a valid platform executable image', log_tail: '' });
+      let status = 'failed';
+      let boundDigest = digest.sha256;
+      if (runtimeSmoke) {
+        const probe = smokeCopiedBinary(target, item.name, copied.sha256);
+        status = probe.passed ? 'passed' : 'failed';
+        if (!probe.unchanged) {
+          fs.rmSync(target, { force: true });
+          receipt.outputs = receipt.outputs.filter((output) => output.name !== item.name);
+          boundDigest = null;
+          receipt.failures.push({ step: 'smoke_digest', binary: item.name, exit_code: probe.result.status, error: 'binary changed during smoke execution', log_tail: '' });
+        } else if (!probe.passed) {
+          receipt.failures.push({ step: 'compute_smoke', binary: item.name, exit_code: probe.result.status, error: probe.result.error?.message ?? 'unexpected smoke output or exit status', log_tail: String(probe.result.stdout ?? '').slice(0, MAX_LOG) });
+        }
+      } else {
+        const validImage = isExecutableImage(fs.readFileSync(target), process.env.PLATFORM_ID);
+        status = validImage ? 'passed' : 'failed';
+        if (!validImage) receipt.failures.push({ step: 'binary_format', binary: item.name, exit_code: null, error: 'output is not a valid platform executable image', log_tail: '' });
+      }
+      if (boundDigest) receipt.smoke_tests.push({ name: item.name, command: runtimeSmoke ? '--compute-smoke' : 'inspect-executable-header', status, sha256: boundDigest });
     }
     writeReceipt(receipt);
     if (receipt.smoke_tests.length !== 5 || receipt.smoke_tests.some((item) => item.status !== 'passed')) process.exitCode = 1;
@@ -234,13 +308,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       const receipt = readReceipt();
       const action = process.argv[2] || 'dispatch';
       if (action === 'suite') receipt.suite.status = 'failed';
-      if (action === 'build') receipt.build.status = 'failed';
       if (action === 'setup') receipt.dependencies = 'failed';
       if (action === 'collect') {
-        const ext = process.env.PLATFORM_ID === 'windows-x64' ? '.exe' : '';
-        for (const name of BINARIES.map((bin) => `${bin}${ext}`)) {
-          if (!receipt.smoke_tests.some((item) => item.name === name)) receipt.smoke_tests.push({ name, command: 'inspect-executable-header', status: 'not_available', sha256: null });
-        }
+        receipt.failures.push({ step: action, exit_code: 1, error: 'collection did not complete; no additional binaries were certified', log_tail: '' });
       }
       receipt.failures.push({ step: action, exit_code: 1, error: String(error?.message ?? error).slice(0, MAX_LOG), log_tail: '' });
       writeReceipt(receipt);
