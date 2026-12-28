@@ -74,3 +74,47 @@ fn model_driven_web_tool_reply_sanitizes_prose_and_emits_a_single_final_say() {
     let finals: Vec<_> = r.events().into_iter().filter(|e| matches!(e, AetherEvent::Say { is_final: true, .. })).collect();
     assert_eq!(finals.len(), 1, "must emit exactly one final Say event, not a duplicate footer bubble: {finals:?}");
 }
+
+#[test]
+fn technical_prose_quoting_json_key_names_survives_and_webrecord_falls_back_on_unusable_final_reply() {
+    let technical = answer_with("La API de OpenAI usa la clave \"tool\": \"web_search\" y \"name\": \"web_search\" en su documentación pública sin invocar herramientas.");
+    assert!(technical.contains("La API de OpenAI usa la clave"), "{technical}");
+
+    // If the chat model returns only a bare unverified URL after web_search succeeded with verified
+    // content, finalize_web_reply falls back to the stored verified WebRecord summary instead of a stub.
+    let call = serde_json::json!({"calls":[{"tool":"web_search","args":{"query":"novedades Claude Code"}}]}).to_string();
+    let bad_final = serde_json::json!({"say":"https://invented.example/only-url"}).to_string();
+    let r = rig(&[&call, &bad_final], none());
+    let evidence = crate::web_research::native_evidence(
+        "Claude Code incorpora búsqueda web nativa verificada con citas estructuradas para respuestas completas.",
+        vec![("Claude Docs".into(), "https://code.claude.com/docs/en/cli-reference".into())],
+        None,
+    ).unwrap();
+    fake(&r, Ok(evidence));
+    let reply = r.aether.say("busca en internet qué novedades trae Claude Code").unwrap().reply;
+    assert!(reply.contains("Claude Code incorpora búsqueda web nativa verificada"), "{reply}");
+    assert!(reply.contains("https://code.claude.com/docs/en/cli-reference"), "{reply}");
+    assert!(!reply.contains("invented.example") && !reply.contains("no devolvió un resumen"), "{reply}");
+}
+
+#[test]
+fn finalize_web_reply_keeps_query_named_domain_without_verified_links() {
+    let call = serde_json::json!({"calls":[{"tool":"web_search","args":{"query":"Hackmas de Fly.io 2026"}}]}).to_string();
+    let final_say = serde_json::json!({
+        "say": "Fly.io organiza Hackmas en 2026 para proyectos públicos de su comunidad. Visita https://fly.io/x o evil.example para inscribirte."
+    }).to_string();
+    let r = rig(&[&call, &final_say], none());
+    let query_hosts = crate::web_research::query_hosts("Hackmas de Fly.io 2026");
+    let evidence = crate::web_research::native_evidence_with_query_hosts(
+        "Fly.io organiza Hackmas en 2026 para proyectos públicos.",
+        &[],
+        Vec::new(),
+        None,
+        &query_hosts,
+    ).unwrap();
+    fake(&r, Ok(evidence));
+    let reply = r.aether.say("Busca en internet qué es la Hackmas de Fly.io").unwrap().reply;
+    assert!(reply.contains("Fly.io organiza Hackmas en 2026"), "{reply}");
+    assert!(reply.contains("sin enlaces verificables"), "{reply}");
+    assert!(!reply.contains("https://fly.io/x") && !reply.contains("evil.example"), "{reply}");
+}

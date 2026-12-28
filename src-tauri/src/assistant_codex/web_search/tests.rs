@@ -175,3 +175,44 @@ fn isolated_search_requires_a_search_and_a_completed_nonempty_message() {
     let no_answer = stream_with(&[json!({"type":"web_search","id":"s","query":"topic"}), json!({"type":"agent_message","id":"m","text":"   "})], json!({"type":"turn.completed"}));
     assert_eq!(parse_stream(&no_answer).unwrap_err().code, "invalid_response");
 }
+
+#[test]
+fn exec_frame_allows_benign_metadata_and_updates_but_rejects_payload_keys_or_errors() {
+    let valid = [
+        line(json!({"type":"thread.started"})),
+        line(json!({"type":"turn.started"})),
+        line(json!({"type":"item.started","item":{"type":"tool_call","tool":"exec","id":"wrap","call_id":"fc1","status":"in_progress"}})),
+        line(json!({"type":"item.updated","item":{"type":"tool_call","tool":"exec","id":"wrap","call_id":"fc1","status":"running"}})),
+        line(json!({"type":"item.started","item":{"id":"s","type":"web_search","call_id":"sc1","query":"","action":{"type":"other"}}})),
+        line(json!({"type":"item.updated","item":{"id":"s","type":"web_search","call_id":"sc1","query":"","action":{"type":"other","query":""}}})),
+        line(json!({"type":"item.completed","item":{"id":"s","type":"web_search","call_id":"sc1","query":"eclipse",
+            "action":{"type":"search","query":"eclipse","sources":[{"title":"NASA","url":"https://science.nasa.gov/eclipses/","snippet":"El eclipse solar total de abril de 2024 ocurrió el 8 de abril y fue visible en México, Estados Unidos y Canadá."}]}}})),
+        line(json!({"type":"item.completed","item":{"type":"tool_call","tool":"exec","id":"wrap","call_id":"fc1","status":"completed"}})),
+        line(json!({"type":"item.completed","item":{"id":"m","type":"agent_message","phase":"final_answer","text":"Resumen breve."}})),
+        line(json!({"type":"turn.completed"})),
+    ];
+    let parsed = parse_stream(valid.join("\n").as_bytes()).unwrap();
+    assert_eq!(parsed.snippets.len(), 1);
+    let evidence = web_research::native_evidence_with_snippets(&parsed.summary, &parsed.snippets, parsed.sources, None).unwrap();
+    assert!(web_research::is_substantive(&evidence.summary), "{}", evidence.summary);
+    assert!(evidence.summary.contains("8 de abril"));
+
+    for bad_frame in [
+        json!({"type":"tool_call","tool":"exec","id":"wrap","call_id":"fc1","status":"failed"}),
+        json!({"type":"tool_call","tool":"exec","id":"wrap","call_id":"fc1","code":"console.log(1)"}),
+        json!({"type":"tool_call","tool":"exec","id":"wrap","call_id":"fc1","args":["--help"]}),
+        json!({"type":"tool_call","tool":"exec","id":"wrap","call_id":"fc1","command":"ls"}),
+    ] {
+        let mut events = valid.clone();
+        events[3] = line(json!({"type":"item.updated","item":bad_frame}));
+        assert_eq!(parse_stream(events.join("\n").as_bytes()).unwrap_err().code, "tool_use");
+    }
+
+    let mut mismatched = valid.clone();
+    mismatched[7] = line(json!({"type":"item.completed","item":{"type":"tool_call","tool":"exec","id":"wrap","call_id":"other","status":"completed"}}));
+    assert_eq!(parse_stream(mismatched.join("\n").as_bytes()).unwrap_err().code, "tool_use");
+
+    let mut find_in_page = valid.clone();
+    find_in_page[6] = line(json!({"type":"item.completed","item":{"id":"s","type":"web_search","call_id":"sc1","query":"eclipse","action":{"type":"find_in_page"}}}));
+    assert_eq!(parse_stream(find_in_page.join("\n").as_bytes()).unwrap_err().code, "tool_use");
+}

@@ -9,7 +9,7 @@ const EXA_TOOL: &str = "web_search_advanced_exa";
 const EXA_URL: &str = "https://mcp.exa.ai/mcp?tools=web_search_advanced_exa";
 const RPC_ID: &str = "aether-web-search";
 const FAILURE: &str = "La búsqueda web alternativa no se pudo completar.";
-const TRANSIENT: &str = "aether-web-search:transient";
+pub(crate) const TRANSIENT: &str = "aether-web-search:transient";
 const MAX_BYTES: usize = 1024 * 1024;
 const ATTEMPTS: usize = 3;
 const PROVIDER_BUDGET: Duration = Duration::from_secs(20);
@@ -154,7 +154,7 @@ fn search_with(query: &str, key: Option<&str>, stop: &AtomicBool,
     Err(TRANSIENT.into())
 }
 
-fn is_transient_status(status: u16) -> bool { status == 408 || status == 429 || (500..=599).contains(&status) }
+pub(crate) fn is_transient_status(status: u16) -> bool { status == 408 || status == 429 || (500..=599).contains(&status) }
 
 fn payload(query: &str, tavily: bool) -> (&'static str, Value, &'static str) {
     if tavily {

@@ -813,6 +813,7 @@ enum NativeOutcome {
         sources: response::Sources,
         committed: Vec<String>,
         sent_on: Option<usize>,
+        web_nudge: bool,
     },
 }
 
@@ -833,7 +834,7 @@ impl Aether {
     }
 
     fn native_turn_within(&self, input: &NativeInput<'_>, runner: &dyn NativeRunner, idle_timeout: Duration) -> Result<String, AssistantError> {
-        match self.native_turn_with_origin(input, runner, idle_timeout, None, None, false, false) {
+        match self.native_turn_with_origin(input, runner, idle_timeout, None, None, false, false, false) {
             NativeOutcome::Done(result) => result,
             NativeOutcome::Retry { .. } => unreachable!("native retry requires the chat history turn"),
             NativeOutcome::Continue { .. } => unreachable!("nudge disabled for direct native_turn_within"),
@@ -849,6 +850,7 @@ impl Aether {
         mut binding: Option<&mut super::chat_session::ChatBinding>,
         allow_nudge: bool,
         allow_retry: bool,
+        web_nudged: bool,
     ) -> NativeOutcome {
         let original = turn.and_then(|t| t.original);
         let unavailable = |why: String| AssistantError::new(NATIVE_UNAVAILABLE, why);
@@ -917,7 +919,7 @@ impl Aether {
             unrun: input.unrun.clone(),
             tool_log: Mutex::new(ToolLog {
                 notes: Vec::new(),
-                answer_reads: ((input.engine == "openai" || (matches!(input.engine, "opencode" | "agy") && !input.continuing))
+                answer_reads: ((input.engine == "openai" || (matches!(input.engine, "opencode" | "agy") && (!input.continuing || web_nudged)))
                     && input.delegation_only.is_none() && input.images.is_empty()).then(Vec::new),
             }),
         });
@@ -1224,12 +1226,24 @@ impl Aether {
             Err(e) if agy_disconnect || (input.engine == "agy" && matches!(e.code, "tool_use" | super::NATIVE_MARKUP)) => Some("agy"),
             _ => None,
         };
-        if let Some(engine) = synthesis.filter(|_| closing.is_none() && !stopped_by_user && !ran_out && !sources.is_empty()) {
+        let recover_web = |committed: &[String]| {
+            if input.delegation_only.is_some() { return String::new(); }
+            let text = self.finalize_web_reply("");
+            self.clear_offered_options();
+            self.publish_tasks(Vec::new());
+            let text = self.publish_web_answer(text, input.save_transcript);
+            if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) }
+        };
+        if let Some(engine) = synthesis.filter(|_| closing.is_none() && !stopped_by_user && !ran_out && (!sources.is_empty() || self.has_web_evidence())) {
             let reads = host.tool_log.lock().unwrap_or_else(|e| e.into_inner()).answer_reads.take();
             if let Some((turn, reads)) = turn.zip(reads) {
                 let answer = self.read_answer(engine, turn, reads, host.idle.remaining());
                 if self.stop.load(Ordering::SeqCst) {
                     return NativeOutcome::Done(Ok(close(Brake::Stop)));
+                }
+                if answer.is_none() && self.has_web_evidence() {
+                    if let Err(e) = &result { self.record_engine_failure(input.engine, input.model.unwrap_or(""), e); }
+                    return NativeOutcome::Done(Ok(recover_web(&committed)));
                 }
                 if answer.is_none() && (opencode_disconnect || agy_disconnect) {
                     if let Err(e) = &result { self.record_engine_failure(input.engine, input.model.unwrap_or(""), e); }
@@ -1248,6 +1262,10 @@ impl Aether {
             }
         }
         if let Some(reason) = closing.filter(|_| result.is_err() && !stopped_by_user) {
+            if self.has_web_evidence() {
+                if let Err(e) = &result { self.record_engine_failure(input.engine, input.model.unwrap_or(""), e); }
+                return NativeOutcome::Done(Ok(recover_web(&committed)));
+            }
             return NativeOutcome::Done(Ok(close(reason)));
         }
         match result {
@@ -1298,7 +1316,60 @@ impl Aether {
                         sources,
                         committed,
                         sent_on: if owed { Some(agents_left) } else { input.sent_on },
+                        web_nudge: false,
                     };
+                }
+                let web_user = turn.and_then(|t| t.original).unwrap_or(input.user);
+                let no_other_tools = host.calls.load(Ordering::SeqCst) == 0
+                    || (sources.is_empty() && committed.is_empty() && launches.is_empty()
+                        && host.guards.lock().unwrap_or_else(|e| e.into_inner()).made.is_empty());
+                if allow_nudge
+                    && !input.continuing
+                    && !web_nudged
+                    && no_other_tools
+                    && matches!(input.gate, backlog::OwnedToolGate::Normal)
+                    && closing.is_none()
+                    && !ran_out
+                    && !stopped_by_user
+                    && !self.plan.load(Ordering::SeqCst)
+                    && self.can_nudge_web_search()
+                    && super::research::requires_explicit_web_call(web_user)
+                {
+                    *input.draft.lock().unwrap_or_else(|e| e.into_inner()) = Draft::default();
+                    return NativeOutcome::Continue {
+                        tool_results: Vec::new(),
+                        remaining: Vec::new(),
+                        sources,
+                        committed,
+                        sent_on: input.sent_on,
+                        web_nudge: true,
+                    };
+                }
+                if web_nudged
+                    && no_other_tools
+                    && !self.web_tainted()
+                    && matches!(input.gate, backlog::OwnedToolGate::Normal)
+                    && closing.is_none()
+                    && !ran_out
+                    && !stopped_by_user
+                    && !self.plan.load(Ordering::SeqCst)
+                    && self.can_nudge_web_search()
+                    && super::research::requires_explicit_web_call(web_user)
+                    && crate::web_research::settings::load().mode != crate::web_research::settings::Mode::Ask
+                {
+                    if let Some(turn) = turn {
+                        let query = super::research::topic(web_user)
+                            .or_else(|| super::research::validate_query(web_user).is_ok().then(|| web_user.to_owned()));
+                        if let Some(q) = query {
+                            *input.draft.lock().unwrap_or_else(|e| e.into_inner()) = Draft::default();
+                            let text = self.public_question(q, true, turn.engine);
+                            self.publish_tasks(Vec::new());
+                            self.clear_offered_options();
+                            let text = self.publish_web_answer(text, input.save_transcript);
+                            let combined = if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) };
+                            return NativeOutcome::Done(Ok(combined));
+                        }
+                    }
                 }
                 use super::portable::Route;
                 let mode = match binding {
@@ -1363,9 +1434,45 @@ impl Aether {
                 let combined = if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) };
                 NativeOutcome::Done(Ok(combined))
             }
+            Err(e) if e.code == "cancelled" && !ran_out => NativeOutcome::Done(Ok(close(Brake::Stop))),
+            Err(e) if !stopped_by_user && self.has_web_evidence() => {
+                self.record_engine_failure(input.engine, input.model.unwrap_or(""), &e);
+                NativeOutcome::Done(Ok(recover_web(&committed)))
+            }
+            Err(e) if !stopped_by_user
+                && input.delegation_only.is_none()
+                && matches!(e.code, "tool_use" | super::NATIVE_MARKUP | "invalid")
+                && sources.is_empty()
+                && committed.is_empty()
+                && launches.is_empty()
+                && matches!(input.gate, backlog::OwnedToolGate::Normal)
+                && !self.plan.load(Ordering::SeqCst)
+                && self.can_nudge_web_search()
+                && super::research::requires_explicit_web_call(turn.and_then(|t| t.original).unwrap_or(input.user))
+                && crate::web_research::settings::load().mode != crate::web_research::settings::Mode::Ask
+                && turn.is_some()
+            => {
+                let t = turn.unwrap();
+                let web_user = t.original.unwrap_or(input.user);
+                let query = super::research::topic(web_user).or_else(|| {
+                    let clean = crate::web_research::normalize_public_query(web_user);
+                    (crate::assistant::redact(web_user) == web_user && super::research::validate_query(&clean).is_ok())
+                        .then_some(clean)
+                });
+                if let Some(q) = query {
+                    *input.draft.lock().unwrap_or_else(|e| e.into_inner()) = Draft::default();
+                    let text = self.public_question(q, true, t.engine);
+                    self.publish_tasks(Vec::new());
+                    self.clear_offered_options();
+                    let text = self.publish_web_answer(text, input.save_transcript);
+                    return NativeOutcome::Done(Ok(text));
+                }
+                self.record_engine_failure(input.engine, input.model.unwrap_or(""), &e);
+                report_stop(TurnStopReason::from_error(&e));
+                NativeOutcome::Done(Err(e))
+            }
             Err(_) if ran_out && (has_draft || !sources.is_empty()) => NativeOutcome::Done(Ok(close(Brake::Idle))),
             Err(e) if e.code == "max_turns" && (has_draft || !sources.is_empty()) => NativeOutcome::Done(Ok(close(Brake::Checkpoint))),
-            Err(e) if e.code == "cancelled" && !ran_out => NativeOutcome::Done(Ok(close(Brake::Stop))),
             Err(e) if (opencode_disconnect || agy_disconnect) && has_draft => {
                 self.record_engine_failure(input.engine, input.model.unwrap_or(""), &e);
                 NativeOutcome::Done(Ok(close(Brake::Disconnect)))
@@ -1720,7 +1827,6 @@ impl Aether {
         let native = self.native_engine(t.engine)?;
         let plan = if self.plan.load(Ordering::SeqCst) { super::plan_rules() } else { String::new() };
         let autonomy = self.autonomy_prompt(t.session_id, t.terminals);
-        let depth = if t.deep { NATIVE_DEPTH_NOTE } else { super::brief_note(t.user) };
         // The tool lines of these sections become the tool list; the prose stays in the message.
         let image_guide = self.image_prompt(t.engine, native.id, &native.model);
         let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), self.workbench_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.resume_prompt(t.user).to_owned(), self.mcp_prompt(),
@@ -1750,6 +1856,7 @@ impl Aether {
         let draft = Arc::new(Mutex::new(Draft::default()));
         let unrun = Arc::new(Mutex::new(Vec::new()));
         let mut allow_nudge = !t.continuing;
+        let mut web_nudged = false;
         let mut sent_on = None;
         let mut retried = false;
         let mut reduced_history = None;
@@ -1787,6 +1894,15 @@ impl Aether {
             let header = context::turn_header(native.id, &native.model, limit, IDLE_TIMEOUT, max_turns as usize, 1);
             let recovery = if reduced_history.is_some() { context::RECOVERY }
                 else if !continuing { retry_note.unwrap_or("") } else { "" };
+            let depth = if self.web_tainted() {
+                super::WEB_SYNTHESIS_NOTE
+            } else if web_nudged {
+                super::WEB_NUDGE
+            } else if t.deep {
+                NATIVE_DEPTH_NOTE
+            } else {
+                super::brief_note(t.user)
+            };
             let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}{recovery}{header}{active}{schemas}", t.cut);
             let mut binding = if scoped || window.is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }
                 else { self.chat_binding(native.id, &native.model, t.profile) };
@@ -1839,7 +1955,7 @@ impl Aether {
                 sent_on,
                 max_turns,
             };
-            let outcome = self.native_turn_with_origin(&input, native.runner.as_ref(), IDLE_TIMEOUT, Some(&t), binding.as_mut(), allow_nudge, !continuing && !retried);
+            let outcome = self.native_turn_with_origin(&input, native.runner.as_ref(), IDLE_TIMEOUT, Some(&t), binding.as_mut(), allow_nudge, !continuing && !retried, web_nudged);
             if let Some(session) = replay {
                 let recovered = session.after_replay.lock().unwrap().is_none();
                 // Recovered, the engine read this very conversation back by itself: nothing of it was left out.
@@ -1872,12 +1988,14 @@ impl Aether {
                         RetryReason::MarkupRejected => retry_note = Some(MARKUP_RECOVERY),
                     }
                 }
-                NativeOutcome::Continue { tool_results, remaining, sources: carried, committed, sent_on: again } => {
+                NativeOutcome::Continue { tool_results, remaining, sources: carried, committed, sent_on: again, web_nudge } => {
                     sent_on = again;
                     prior_committed.extend(committed);
                     sources = carried;
                     results.extend(tool_results);
-                    results.push("[AETHER] You already ran the tool(s) above. Continue now and complete the remaining part(s) of the user's request without repeating what already ran.\n".to_owned());
+                    if !web_nudge {
+                        results.push("[AETHER] You already ran the tool(s) above. Continue now and complete the remaining part(s) of the user's request without repeating what already ran.\n".to_owned());
+                    }
                     let read_or_reply_only = !remaining.is_empty()
                         && remaining.iter().all(|s| matches!(s.kind, backlog::StepKind::Reply | backlog::StepKind::Read));
                     if read_or_reply_only {
@@ -1886,6 +2004,7 @@ impl Aether {
                     remaining_steps = remaining;
                     continuing = true;
                     allow_nudge = false;
+                    web_nudged |= web_nudge;
                     retried = false;
                     retry_note = None;
                     attempt += 1;

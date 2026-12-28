@@ -193,8 +193,13 @@ impl OpenAiProvider {
         for feature in DISABLED_FEATURES { cmd.args(["--disable", feature]); }
         let search = if live_search { "web_search=\"live\"" } else { "web_search=disabled" };
         cmd.args(["-c", "features.memories=false", "-c", search]);
+        let effort = if live_search {
+            crate::web_research::search_effort("openai", &self.model, self.effort.as_deref())
+        } else {
+            self.effort.clone()
+        };
         // A TOML string, so the value keeps its double quotes inside the one argument. `effort` was validated against the model's table.
-        if let Some(effort) = &self.effort { cmd.arg("-c").arg(format!("model_reasoning_effort=\"{effort}\"")); }
+        if let Some(effort) = effort { cmd.arg("-c").arg(format!("model_reasoning_effort=\"{effort}\"")); }
         if self.model != DEFAULT_MODEL { cmd.args(["-m", &self.model]); }
         cmd.current_dir(&self.workspace);
         for var in SCRUBBED_ENV { cmd.env_remove(var); }

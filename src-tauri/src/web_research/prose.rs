@@ -13,8 +13,50 @@ pub(crate) const MAX_PROSE_BYTES: usize = 16_000;
 const MIN_KEPT_WORDS: usize = 4;
 const MAX_LINK_LABEL_CHARS: usize = 300;
 
+/// One printed call object (`{"tool":...}` or `{"name":...,"args"|"arguments"|"input"|"parameters":...}`),
+/// scoped to `{...}` spans so ordinary technical prose quoting a key name (`"tool":`) is not wiped.
+pub(crate) fn prints_one_call(text: &str) -> bool {
+    let normalized = text.replace('\'', "\"").replace("\\\"", "\"");
+    let bytes = normalized.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut end = normalized.len();
+        for (offset, &b) in bytes[i..].iter().enumerate() {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i + offset + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let span = &normalized[i..end];
+        let has_key = |name: &str| {
+            let needle = format!("\"{name}\"");
+            span.match_indices(&needle).any(|(at, found)| span[at + found.len()..].trim_start().starts_with(':'))
+        };
+        if has_key("tool")
+            || (has_key("name") && ["args", "arguments", "input", "parameters"].iter().any(|name| has_key(name)))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// `hosts` are the sites of the verified sources: their names may stay in the text, any other address may not.
 pub(crate) fn clean(raw: &str, hosts: &[String]) -> Option<String> {
+    if prints_one_call(raw) { return None; }
     let text = raw.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "  ");
     let (text, unlinked) = unlink(&text);
     let (text, untagged) = strip_tags(&text);
@@ -34,8 +76,21 @@ pub(crate) fn clean(raw: &str, hosts: &[String]) -> Option<String> {
         let body = tidy(&spaced_colons(&body));
         if !body.is_empty() { lines.push(format!("{mark}{body}")); }
     }
-    let text = shortened(lines.join("\n").trim());
-    // Removing marks can join what they kept apart. Look at the result as it will be shown.
+    let mut text = shortened(lines.join("\n").trim());
+    // Removing marks can join what they kept apart. Drop only the offending line(s) in one bounded
+    // second pass instead of wiping valid prose elsewhere in the answer.
+    if !text.is_empty() && has_address(&text, hosts) {
+        cut = true;
+        let mut kept: Vec<&str> = Vec::new();
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                if kept.last().is_some_and(|last| !last.is_empty()) { kept.push(""); }
+                continue;
+            }
+            if !has_address(line, hosts) { kept.push(line); }
+        }
+        text = shortened(kept.join("\n").trim());
+    }
     if text.is_empty() || has_address(&text, hosts) { return None; }
     let words = text.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count();
     (words > 0 && (!cut || words >= MIN_KEPT_WORDS)).then_some(text)
@@ -478,5 +533,13 @@ mod tests {
         let long = "Una frase completa sobre el tema. ".repeat(1_000);
         let cut = shown(&long).unwrap();
         assert!(cut.len() <= super::MAX_PROSE_BYTES && cut.ends_with("tema."), "{}", &cut[cut.len() - 40..]);
+    }
+
+    #[test]
+    fn a_stray_rejoined_address_drops_only_its_own_line_not_the_whole_answer() {
+        let raw = "### Resumen verificado\n- Node.js 24 mejora el rendimiento y la seguridad en producción.\n- java**script**:alert(1)\n- Incluye soporte extendido según nodejs.org.";
+        let cleaned = shown(raw).expect("valid lines must survive");
+        assert!(cleaned.contains("Node.js 24 mejora el rendimiento") && cleaned.contains("según nodejs.org."), "{cleaned}");
+        assert!(!cleaned.to_ascii_lowercase().contains("javascript"), "{cleaned}");
     }
 }

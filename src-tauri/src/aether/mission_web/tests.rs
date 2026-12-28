@@ -109,3 +109,43 @@ fn mission_web_host_does_not_relay_raw_provider_errors_or_run_when_stopped() {
     assert!(stopped.call(FETCH, json!({"url":"https://example.org/"})).1);
     assert!(!called.load(Ordering::SeqCst), "a stopped broker must not reach the provider");
 }
+
+#[test]
+fn mission_web_configured_search_prefers_active_engines_native_search() {
+    use crate::assistant::{Assistant, AssistantError, Limits, Provider, ProviderReply};
+    use crate::monitor::Monitor;
+    use crate::store::EventStore;
+    use crate::web_research::{native_evidence, NativeSearch};
+    use std::sync::Mutex;
+
+    struct NativeStub(Arc<Mutex<Vec<String>>>);
+    impl Provider for NativeStub {
+        fn name(&self) -> &'static str { "agy" }
+        fn model(&self) -> String { "stub".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn native_search(&self) -> Option<NativeSearch> {
+            let calls = self.0.clone();
+            Some(NativeSearch::new("AGY", "AGY · search_web", move |query, _| {
+                calls.lock().unwrap().push(query.to_owned());
+                native_evidence(
+                    "Resultado verificado por búsqueda nativa de AGY sobre volcanes activos.",
+                    vec![("USGS".into(), "https://www.usgs.gov/programs/VHP".into())],
+                    None,
+                )
+            }))
+        }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            unreachable!("mission search must not run chat completion")
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn Provider> = Arc::new(NativeStub(seen.clone()));
+    let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(8)), provider, None, Limits::default()));
+    let aether = super::super::Aether::new(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_| {}));
+    let search = configured_search_for(Arc::downgrade(&aether));
+    let (label, answer) = search("volcanes activos", &AtomicBool::new(false)).unwrap();
+    assert_eq!(label, "AGY");
+    assert_eq!(*seen.lock().unwrap(), ["volcanes activos"]);
+    assert_eq!(answer.sources[0].url, "https://www.usgs.gov/programs/VHP");
+}

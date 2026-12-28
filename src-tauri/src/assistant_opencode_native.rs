@@ -48,9 +48,9 @@ const CONFIG_PREFIX: &str = "aether-native-";
 /// No run lasts this long: an older config folder is the leftover of a killed app.
 const STALE_CONFIG: Duration = Duration::from_secs(10 * 60);
 /// The direct-API keys no inference CLI inherits (the envelope provider removes the same ones).
-const SCRUBBED_ENV: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+pub(crate) const SCRUBBED_ENV: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
 /// The only `OPENCODE_*` variable the CLI inherits: the user's own sign-in, when they keep it there.
-const KEPT_ENV: &str = "OPENCODE_API_KEY";
+pub(crate) const KEPT_ENV: &str = "OPENCODE_API_KEY";
 
 fn load_fallback_diagnostic(rejected: bool) -> &'static str {
     if rejected {
@@ -169,7 +169,7 @@ fn anchor_files(value: &mut Value, dir: &Path) {
 /// The providers the user defined in their global OpenCode config (`dir`), under the key of either config version. Nothing else
 /// of it is taken. `None`: they defined none, or the file does not parse (OpenCode then has no such provider either).
 /// Cached by `(dir, (mtime, len) of opencode.json, (mtime, len) of opencode.jsonc)` so repeated turns avoid re-parsing.
-fn own_providers(dir: &Path) -> Option<Value> {
+pub(crate) fn own_providers(dir: &Path) -> Option<Value> {
     use std::sync::OnceLock;
     use std::time::SystemTime;
     type FileStamp = Option<(Option<SystemTime>, u64)>;
@@ -210,10 +210,24 @@ fn session_servers(mcp_config: &Value) -> Result<Value, AssistantError> {
 
 /// A private folder with the turn's `opencode.json` (and the user's own providers, when they defined any, in
 /// `opencode.jsonc`: OpenCode reads both), removed when dropped.
-struct ConfigDir(PathBuf);
+pub(crate) struct ConfigDir(pub(crate) PathBuf);
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+        return f.write_all(bytes);
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
+}
 
 impl ConfigDir {
-    fn create(workspace: &Path, config: &Value, providers: Option<&Value>) -> std::io::Result<Self> {
+    pub(crate) fn create(workspace: &Path, config: &Value, providers: Option<&Value>) -> std::io::Result<Self> {
         std::fs::create_dir_all(workspace)?;
         crate::sweep::in_background("aether-opencode-sweep", workspace, STALE_CONFIG, |workspace| sweep_stale(workspace, STALE_CONFIG));
         let dir = workspace.join(format!("{CONFIG_PREFIX}{}", uuid::Uuid::new_v4()));
@@ -221,10 +235,14 @@ impl ConfigDir {
         let guard = Self(dir);
         #[cfg(unix)]
         std::fs::set_permissions(&guard.0, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-        std::fs::write(guard.0.join("opencode.json"), serde_json::to_vec(config)?)?;
-        if let Some(providers) = providers { std::fs::write(guard.0.join("opencode.jsonc"), serde_json::to_vec(providers)?)?; }
+        write_private_file(&guard.0.join("opencode.json"), &serde_json::to_vec(config)?)?;
+        if let Some(providers) = providers {
+            write_private_file(&guard.0.join("opencode.jsonc"), &serde_json::to_vec(providers)?)?;
+        }
         Ok(guard)
     }
+
+    pub(crate) fn path(&self) -> &Path { &self.0 }
 }
 
 impl Drop for ConfigDir {
@@ -497,7 +515,7 @@ impl<'a> Acp<'a> {
 /// Whether the session's `configOptions` (returned after selecting the model) expose an `"effort"` selector that
 /// accepts `effort`. Models without reasoning effort (such as `opencode-go/deepseek-v4.1-flash`) omit `"effort"` or
 /// offer a narrower list; skipping an unsupported saved effort avoids aborting the turn.
-fn supports_effort(options: &Value, effort: &str) -> bool {
+pub(crate) fn supports_effort(options: &Value, effort: &str) -> bool {
     let Some(entry) = options.as_array().and_then(|list| list.iter().find(|o| o["id"] == "effort")) else {
         return false;
     };
@@ -510,7 +528,7 @@ fn supports_effort(options: &Value, effort: &str) -> bool {
     })
 }
 
-fn option_confirmed(options: &Value, option: &str, value: &str) -> bool {
+pub(crate) fn option_confirmed(options: &Value, option: &str, value: &str) -> bool {
     options.as_array()
         .is_some_and(|options| options.iter().any(|o| o["id"] == option && o["currentValue"] == value))
 }

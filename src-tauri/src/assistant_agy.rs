@@ -20,6 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod web_search;
+
 pub const AGENT_NAME: &str = "radar-summarizer";
 pub const DEFAULT_MODEL: &str = "gemini-4-hydrogen-medium";
 /// Arguments of a discarded native call that may be kept to run it as an envelope call.
@@ -457,6 +459,7 @@ impl AcpWorker {
 impl Provider for AgyProvider {
     fn name(&self) -> &'static str { "agy" }
     fn model(&self) -> String { self.model.clone() }
+    fn native_search(&self) -> Option<crate::web_research::NativeSearch> { Some(web_search::capability(self)) }
 
     fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
         if !valid_model(model) { return None; }

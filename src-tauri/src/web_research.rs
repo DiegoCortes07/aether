@@ -1,14 +1,15 @@
 //! Public web search: isolated native provider tools first, then a search-only
 //! transport for engines without that capability. Both share the same boundary.
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How every search answers, whoever writes it: the information, not a tour of the links.
 macro_rules! answer_style {
     () => { "Answer the topic itself; never describe or list the links. Open with the direct answer in one or two sentences. \
 Then go deep: explain what was found with the concrete details the sources give (figures with their units, prices with their currency, \
 dates, names, versions, places), what those details mean, how the options or versions compare, and where the sources disagree or are out \
-of date. Say which site or publication supports each key fact, by its name and in prose. Close with what the sources leave unanswered. \
+of date. Say which organization or publication supports each key fact by its plain title in prose (never write dotted domain names or \
+hostnames like example.org, rust-lang.org, or releases.rs unless already named in the question). Close with what the sources leave unanswered. \
 Use short '### ' headings when there is more than one theme and '- ' bullets for lists of facts. Usually 300 to 700 words; shorter only \
 when the evidence is thin, never padded. If the sources do not answer the actual question, even if they describe the topic, \
 start with ⚠ and say exactly which information you could not verify. Do not infer that something does not exist from absent results. " };
@@ -23,8 +24,11 @@ pub(crate) mod settings;
 const UNSAFE_QUERY: &str = "Use a short, single-line public topic without secrets or local context.";
 const MAX_QUERY_BYTES: usize = 400;
 pub(crate) const MAX_RESULTS: usize = 8;
+pub(crate) const SEARCH_DEADLINE: Duration = Duration::from_secs(60);
 const MAX_URL_BYTES: usize = 2048;
 const MAX_TITLE_CHARS: usize = 160;
+const MAX_SNIPPET_CHARS: usize = 1_200;
+const MAX_SNIPPETS: usize = 8;
 
 /// Native answers are internal values, never a chat tool call or a JSON
 /// envelope that could be interpreted as another action.
@@ -77,9 +81,178 @@ pub(crate) fn active(stop: &AtomicBool) -> bool {
     !stop.load(Ordering::SeqCst) && !crate::offline::enabled()
 }
 
+/// Whether cleaned prose carries substantive public information rather than an empty or minimal stub.
+pub(crate) fn is_substantive(summary: &str) -> bool {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() { return false; }
+    let words = trimmed.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count();
+    let non_ws = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+    if trimmed.starts_with('⚠') {
+        words >= 8 && non_ws >= 40
+    } else {
+        words >= 12 && non_ws >= 60
+    }
+}
+
+/// Normalizes strictly allowlisted non-path technical tokens (e.g. `HTTP/3`, `2025/2026`, `v20/v22`,
+/// `MW/GW`, `GWh/año`) and non-hex `%` (e.g. `25%`) so natural model queries pass `validate_query`
+/// without weakening path, URL, `%2f`, or credential rejection.
+pub(crate) fn normalize_public_query(query: &str) -> String {
+    const ACRONYMS: [&str; 12] = [
+        "http/1.1", "http/2", "http/3", "tcp/ip", "ci/cd", "i/o",
+        "os/2", "tls/ssl", "ssl/tls", "24/7", "q/a", "b2b/b2c",
+    ];
+    const UNITS: [&str; 27] = [
+        "mw", "gw", "kw", "tw", "w", "mwh", "gwh", "kwh", "twh", "wh",
+        "usd", "eur", "clp", "m2", "km2", "ano", "año", "year", "yr",
+        "mes", "month", "dia", "día", "day", "h", "hr", "s",
+    ];
+    const OUTER: [char; 8] = ['"', '\'', '(', ')', ',', '?', '¿', '!'];
+    if query.contains("://") || query.contains('\\') || query.contains("..") {
+        return query.to_owned();
+    }
+    let is_year4 = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u16>().is_ok_and(|y| (1900..=2100).contains(&y));
+    let is_year2 = |s: &str| s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit());
+    let is_ver = |s: &str| {
+        let rest = s.strip_prefix('v').or_else(|| s.strip_prefix('V')).unwrap_or(s);
+        !rest.is_empty() && rest.len() <= 8
+            && rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            && rest.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'x' | b'X'))
+    };
+    let is_safe_slash = |core: &str| -> bool {
+        if core.starts_with('/') || core.ends_with('/') { return false; }
+        let lower = core.to_lowercase();
+        if ACRONYMS.contains(&lower.as_str()) { return true; }
+        let Some((lhs, rhs)) = lower.split_once('/') else { return false; };
+        if lhs.is_empty() || rhs.is_empty() || rhs.contains('/') { return false; }
+        if (is_year4(lhs) && (is_year4(rhs) || is_year2(rhs))) || (is_ver(lhs) && is_ver(rhs)) {
+            return true;
+        }
+        !core.contains('.') && UNITS.contains(&lhs) && UNITS.contains(&rhs)
+    };
+    let mut buf = query.as_bytes().to_vec();
+    let mut i = 0;
+    while i < query.len() {
+        let rest = &query[i..];
+        let ch = rest.chars().next().unwrap();
+        if ch.is_whitespace() { i += ch.len_utf8(); continue; }
+        let end = rest.find(char::is_whitespace).map_or(query.len(), |off| i + off);
+        let token = &query[i..end];
+        let trimmed_start = token.trim_start_matches(OUTER);
+        let leading = token.len() - trimmed_start.len();
+        let core = trimmed_start.trim_end_matches(|c: char| OUTER.contains(&c) || matches!(c, '.' | ':' | ';'));
+        if core.contains('/') && is_safe_slash(core) {
+            if let Some(slash) = core.find('/') {
+                buf[i + leading + slash] = b' ';
+            }
+        }
+        i = end;
+    }
+    let len = buf.len();
+    for idx in 0..len {
+        if buf[idx] == b'%' {
+            let hex_escape = idx + 2 < len && buf[idx + 1].is_ascii_hexdigit() && buf[idx + 2].is_ascii_hexdigit();
+            if !hex_escape {
+                buf[idx] = if idx == 0 { b'(' } else if idx + 1 == len { b')' } else { b' ' };
+            }
+        }
+    }
+    String::from_utf8(buf).unwrap_or_else(|_| query.to_owned())
+}
+
+/// Validates a model-authored or reformulated public query with credential redaction parity.
+pub(crate) fn validate_public_query(query: &str) -> Result<(), String> {
+    validate_query(query)?;
+    if crate::assistant::redact(query) != query {
+        return Err(UNSAFE_QUERY.into());
+    }
+    Ok(())
+}
+
+/// Bounds reasoning effort during an isolated native search turn so heavy chat settings
+/// (`high`/`xhigh`/`max`/`ultra`) do not burn the search deadline before searching.
+pub(crate) fn search_effort(engine: &str, model: &str, current: Option<&str>) -> Option<String> {
+    let level = current?;
+    if matches!(level.to_ascii_lowercase().as_str(), "off" | "none" | "minimal" | "low" | "medium") {
+        return Some(level.to_owned());
+    }
+    for preferred in ["low", "medium"] {
+        if let Some(found) = crate::assistant::models::find_effort(engine, model, preferred) {
+            return Some(found.to_owned());
+        }
+    }
+    crate::assistant::models::efforts_for(engine, model).is_empty().then(|| "low".to_owned())
+}
+
+/// Caps an AGY model ID whose encoded effort is `high`/`xhigh`/`max` down to `medium` (or `low`)
+/// for isolated search turns, returning the original model ID when already bounded or unleveled.
+pub(crate) fn search_model_agy(model: &str) -> String {
+    let Some((_, level)) = crate::assistant::models::split_agy_model_effort(model) else {
+        return model.to_owned();
+    };
+    if matches!(level.as_str(), "off" | "none" | "minimal" | "low" | "medium") {
+        return model.to_owned();
+    }
+    for preferred in ["medium", "low"] {
+        if let Some(capped) = crate::assistant::models::with_effort("agy", model, preferred) {
+            return capped.to_owned();
+        }
+    }
+    model.to_owned()
+}
+
+/// Extracts bare public hostnames explicitly named in a query (e.g. `Fly.io`) so `prose::clean`
+/// can keep those product/site names in prose even when a provider returns no structured links.
+/// Never used to synthesize `Citation` sources, and `prose::addresses` still strips URLs/paths/ports.
+pub(crate) fn query_hosts(query: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for raw in query.split_whitespace() {
+        let token = raw.trim_matches(['?', '¿', '.', ',', '!', '¡', '"', '\'', '(', ')', ':', ';', '«', '»', '“', '”']);
+        if token.is_empty()
+            || token.contains("://")
+            || token.contains(['/', '\\', '@', ':'])
+            || !token.contains('.')
+        {
+            continue;
+        }
+        let candidate = format!("https://{token}/");
+        if citation_url(&candidate, "\0") {
+            if let Some(host) = prose::host(&candidate) {
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+        }
+    }
+    hosts
+}
+
 /// Accept source metadata only from a search result block, never links in the model's answer.
 /// Native transports already return prose; do not send it to another provider for synthesis.
 pub(crate) fn native_evidence(summary: &str, sources: Vec<(String, String)>, key: Option<&str>) -> Result<NativeAnswer, String> {
+    native_evidence_with_snippets(summary, &[], sources, key)
+}
+
+/// Same as `native_evidence`, backstopping an empty or thin model summary with sanitized
+/// structured snippets returned by the search tool itself.
+pub(crate) fn native_evidence_with_snippets(
+    summary: &str,
+    snippets: &[String],
+    sources: Vec<(String, String)>,
+    key: Option<&str>,
+) -> Result<NativeAnswer, String> {
+    native_evidence_with_query_hosts(summary, snippets, sources, key, &[])
+}
+
+/// Same as `native_evidence_with_snippets`, merging `extra_hosts` ONLY into the `prose::clean`
+/// host allowlist (never into `Citation` sources) so query-named public domains survive prose cleanup.
+pub(crate) fn native_evidence_with_query_hosts(
+    summary: &str,
+    snippets: &[String],
+    sources: Vec<(String, String)>,
+    key: Option<&str>,
+    extra_hosts: &[String],
+) -> Result<NativeAnswer, String> {
     let secret = key.unwrap_or("\0");
     let mut evidence: Vec<Citation> = Vec::new();
     for (title, url) in sources {
@@ -93,8 +266,33 @@ pub(crate) fn native_evidence(summary: &str, sources: Vec<(String, String)>, key
             evidence.push(Citation { title, url });
         }
     }
-    let hosts: Vec<_> = evidence.iter().filter_map(|row| prose::host(&row.url)).collect();
-    let summary = if summary.contains(secret) { String::new() } else { prose::clean(summary, &hosts).unwrap_or_default() };
+    let mut hosts: Vec<_> = evidence.iter().filter_map(|row| prose::host(&row.url)).collect();
+    for host in extra_hosts {
+        if !host.is_empty() && !hosts.contains(host) {
+            hosts.push(host.clone());
+        }
+    }
+    let mut summary = if summary.contains(secret) { String::new() } else { prose::clean(summary, &hosts).unwrap_or_default() };
+    if !is_substantive(&summary) && !snippets.is_empty() {
+        let joined = snippets.iter()
+            .filter(|s| !s.trim().is_empty() && !s.contains(secret))
+            .map(|s| source_text(s, MAX_SNIPPET_CHARS))
+            .filter(|s| !s.is_empty() && !s.contains(secret))
+            .take(MAX_SNIPPETS)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(cleaned_snippets) = prose::clean(&joined, &hosts) {
+            let word_count = |text: &str| text.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count();
+            if summary.is_empty() {
+                summary = cleaned_snippets;
+            } else if word_count(&cleaned_snippets) > word_count(&summary) {
+                let combined = format!("{summary}\n\n{cleaned_snippets}");
+                if let Some(clean_combined) = prose::clean(&combined, &hosts) {
+                    summary = clean_combined;
+                }
+            }
+        }
+    }
     Ok(NativeAnswer { summary, sources: evidence, retrieved: retrieval_date()? })
 }
 
@@ -212,7 +410,7 @@ pub(crate) fn citation_url(url: &str, key: &str) -> bool {
     })
 }
 
-fn source_text(raw: &str, max_chars: usize) -> String {
+pub(crate) fn source_text(raw: &str, max_chars: usize) -> String {
     let mut output = String::new();
     let mut count = 0;
     let mut in_tag = false;
