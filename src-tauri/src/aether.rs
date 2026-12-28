@@ -127,6 +127,7 @@ mod status_brief;
 mod prefetch;
 mod thread;
 pub(crate) mod history_window;
+mod provider_intent;
 mod research;
 pub(crate) use research::web_evidence;
 pub(crate) mod mission_web;
@@ -3230,7 +3231,7 @@ impl Aether {
         });
         // «Abre spotify»: spoken or typed, when nothing else waits for these words. It only opens a card.
         let desktop = total <= limit && attached.is_empty() && saved_options.as_ref().is_none_or(Vec::is_empty) && self.pending.lock().unwrap().is_none();
-        let web_action = research::action(text.trim()).is_some();
+        let web_action = self.active_web_action(text.trim()).is_some();
         let web_reason = if voice || !paths.is_empty() || !attached.is_empty() {
             Some("Voz o adjuntos: no se enviaron datos a internet.")
         } else if total > limit {
@@ -3268,6 +3269,11 @@ impl Aether {
                 } else if let Some(answer) = (web_reason.is_none() && (standalone || public_followup || web_action))
                     .then(|| self.web_chat(text.trim(), session_id, &engine)).flatten() {
                     if public_followup { self.clear_offered_options(); }
+                    self.publish_web_answer(answer, save_transcript)
+                } else if let Some(answer) = (independent_input
+                    && saved_options.as_deref().is_none_or(|opts| opts.is_empty() || protocol::resolve_option_choice(text, opts).is_none()))
+                    .then(|| self.capability_reply(text.trim(), &engine).or_else(|| self.provider_switch_chat(text.trim()))).flatten() {
+                    if !standalone { self.clear_offered_options(); }
                     self.publish_web_answer(answer, save_transcript)
                 } else {
                     match profile_intent::for_turn(text, &history).and_then(|profile| {
