@@ -61,7 +61,7 @@ Consulta [configuración y permisos iniciales](docs/aether-setup.md) y el [recor
 | Trabajar con otros formatos | [Imágenes y visión](docs/aether-images.md) · [PDF, Word y hojas de cálculo](docs/aether-documents.md) · [Voz en Windows](docs/aether-voz.md) |
 | Encargar una tarea, comparar dos alternativas o encadenar pasos | [Misiones y flujos](docs/aether-dispatch.md) · [Handoff](docs/aether-handoffs.md) · [Comparaciones](docs/aether-comparison.md) |
 | Revisar lo que cambió y decidir qué integrar | [Cambios](docs/aether-changes.md) · [Pruebas en vivo](docs/aether-live-test.md) · [Git y worktrees](docs/aether-worktrees.md) · [PR y CI](docs/aether-github-ci.md) |
-| Consultar fuentes externas o conectar herramientas | [Investigación web](docs/aether-web-research.md) · [MCP](docs/aether-mcp.md) · [Control de una ventana](docs/aether-computer-use.md) |
+| Consultar fuentes externas o conectar herramientas | [Investigación web](docs/aether-web-research.md) · [Salida a internet](docs/aether-internet-access.md) · [MCP](docs/aether-mcp.md) · [Control de una ventana](docs/aether-computer-use.md) |
 | Entender qué puede hacer el asistente sin preguntar | [Autonomía y aprobaciones](docs/aether-autonomy.md) · [Herramientas nativas](docs/aether-native-tools.md) · [Datos locales](docs/ARCHITECTURE.md#datos-locales) |
 
 ### Privacidad y cierre

@@ -34,8 +34,8 @@ pub(crate) fn policy(mode: crate::web_research::settings::Mode, intent: Intent) 
     match mode {
         Mode::Local => Policy::No,
         Mode::Always => Policy::Yes,
-        Mode::Ask if intent == Intent::ExplicitYes => Policy::Yes,
-        Mode::Ask => Policy::Ask,
+        Mode::Auto | Mode::Ask if intent == Intent::ExplicitYes => Policy::Yes,
+        Mode::Auto | Mode::Ask => Policy::Ask,
     }
 }
 

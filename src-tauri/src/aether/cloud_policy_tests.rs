@@ -82,6 +82,9 @@ fn only_the_opted_in_repository_gets_a_local_check_refusal() {
     assert!(!cloud_policy::blocks_command("git branch --list"));
     assert!(cloud_policy::blocks_command("git branch -D topic"));
     assert!(cloud_policy::blocks_command("git worktree prune"));
+    for command in ["git add file", "git commit -m change", "git merge topic"] {
+        assert!(cloud_policy::blocks_command(command), "only project_process may propose {command}");
+    }
     assert!(cloud_policy::MISSION_INSTRUCTION.contains("exact commit SHA"));
     assert!(cloud_policy::MISSION_INSTRUCTION.contains("Do not integrate branches"));
 }

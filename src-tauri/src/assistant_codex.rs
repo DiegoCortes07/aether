@@ -60,10 +60,10 @@ impl OpenAiProvider {
     }
 }
 
-/// `429` as a whole token: a path or an id that merely contains it (`req_0429abc`, `4290`) is not a rate limit.
-fn has_status_429(text: &str) -> bool {
-    text.match_indices("429").any(|(at, _)| {
-        let (before, after) = (text[..at].bytes().next_back(), text[at + 3..].bytes().next());
+/// `code` as a whole token: a path or an id that merely contains it (`req_0429abc`, `4290`, `7f401c`) is no HTTP status.
+fn has_status(text: &str, code: &str) -> bool {
+    text.match_indices(code).any(|(at, _)| {
+        let (before, after) = (text[..at].bytes().next_back(), text[at + code.len()..].bytes().next());
         !before.is_some_and(|b| b.is_ascii_alphanumeric()) && !after.is_some_and(|b| b.is_ascii_alphanumeric())
     })
 }
@@ -72,9 +72,9 @@ fn has_status_429(text: &str) -> bool {
 pub(crate) fn provider_error(raw: &str) -> AssistantError {
     if crate::assistant::overflow::is_message(raw) { return crate::assistant::overflow::error(); }
     let r = raw.to_ascii_lowercase();
-    let msg = if has_status_429(&r) || ["quota", "rate limit", "usage limit", "too many", "exceeded"].iter().any(|k| r.contains(k)) {
+    let msg = if has_status(&r, "429") || ["quota", "rate limit", "usage limit", "too many", "exceeded"].iter().any(|k| r.contains(k)) {
         "Codex informó un límite de cuota o de frecuencia; inténtalo de nuevo más tarde"
-    } else if ["not logged in", "log in", "login", "sign in", "unauthorized", "401", "authentication"].iter().any(|k| r.contains(k)) {
+    } else if has_status(&r, "401") || ["not logged in", "log in", "login", "sign in", "unauthorized", "authentication"].iter().any(|k| r.contains(k)) {
         "Codex no tiene la sesión iniciada"
     } else {
         "Codex informó un error"

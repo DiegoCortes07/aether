@@ -1130,17 +1130,188 @@ fn a_cut_after_visible_text_is_not_retried() {
 }
 
 #[test]
-fn exhausted_transport_retry_has_a_fixed_provider_message_and_unrelated_wires_do_not_retry() {
-    for (wire, provider, attempts) in [(Wire::Anthropic, "Anthropic API", 3), (Wire::Deepseek, "DeepSeek", 3)] {
+fn exhausted_transport_retry_has_a_fixed_provider_message_for_every_api_wire() {
+    let keyed = keyed_wire();
+    for (wire, provider, attempts) in [
+        (Wire::Anthropic, "Anthropic API", 3),
+        (Wire::Deepseek, "DeepSeek", 3),
+        (Wire::OpenAi, "OpenAI API", 3),
+        (Wire::Local, "Local", 3),
+        (keyed, "TestCloud", 3),
+    ] {
         let r = run(wire, vec![ok(String::new()), ok(String::new()), ok(String::new())], setup());
         let error = match r.result { Err(error) => error, Ok(_) => panic!("transport failure unexpectedly succeeded") };
         assert_eq!(error.code, "network", "{wire:?}");
-        assert!(error.message.contains(provider) && error.message.contains("reintentó"), "{}", error.message);
+        assert!(error.message.contains(provider) && error.message.contains("reintentó"), "{wire:?}: {}", error.message);
         assert_eq!(r.requests.len(), attempts, "{wire:?}");
     }
-    let r = run(Wire::OpenAi, vec![ok(String::new()), ok(says(Wire::OpenAi, "ignored", 1, 1))], setup());
-    assert_eq!(code(&r), "truncated");
-    assert_eq!(r.requests.len(), 1, "OpenAI behavior is outside this retry scope");
+}
+
+#[test]
+fn openai_and_compat_recover_from_silent_cuts_only_before_visible_text() {
+    let keyed = keyed_wire();
+    for wire in [Wire::OpenAi, Wire::Local, keyed] {
+        let recovered = run(wire, vec![ok(String::new()), ok(says(wire, "recovered", 2, 1))], setup());
+        assert_eq!(recovered.result.as_ref().map(|a| a.text.as_str()).ok(), Some("recovered"), "{wire:?}");
+        assert_eq!(recovered.requests.len(), 2, "{wire:?}");
+        assert_eq!(recovered.requests[0], recovered.requests[1], "{wire:?}");
+        assert_eq!(recovered.deltas, ["recovered"], "{wire:?}");
+
+        let after_tool = run(wire, vec![
+            ok(calls(wire, "", "t1", "echo", &["{}"], 1, 1)),
+            ok(String::new()),
+            ok(says(wire, "finished", 2, 1)),
+        ], setup());
+        assert_eq!(after_tool.result.as_ref().map(|a| a.text.as_str()).ok(), Some("finished"), "{wire:?}");
+        assert_eq!(after_tool.requests.len(), 3, "{wire:?}");
+        assert_eq!(after_tool.requests[1], after_tool.requests[2], "{wire:?}");
+        assert_eq!(after_tool.tool_calls, [("echo".to_owned(), json!({}))], "{wire:?}");
+
+        let full = says(wire, "visible", 1, 1);
+        let cut = full[..full.len() - 80].to_owned();
+        let partial = run(wire, vec![ok(cut), ok(says(wire, "must not repeat", 1, 1))], setup());
+        assert_eq!(code(&partial), "truncated", "{wire:?}");
+        let err = partial.result.as_ref().err().unwrap();
+        assert_eq!(err.detail.as_deref(), Some("interrupted_stream"), "{wire:?}");
+        assert!(err.message.contains("quedó incompleta"), "{wire:?}: {}", err.message);
+        assert_eq!(partial.requests.len(), 1, "{wire:?}");
+        assert_eq!(partial.deltas.concat(), "visible", "{wire:?}");
+    }
+}
+
+#[test]
+fn openai_and_compat_empty_stop_after_tool_result_gets_one_text_only_continuation() {
+    let keyed = keyed_wire();
+    for wire in [Wire::OpenAi, Wire::Local, keyed] {
+        let r = run(wire, vec![
+            ok(calls(wire, "Voy a leer.", "t1", "echo", &[r#"{"msg":"hola"}"#], 1, 1)),
+            ok(says(wire, "", 2, 1)),
+            ok(says(wire, "Leí hola.", 3, 2)),
+        ], Setup { max_turns: 1, ..setup() });
+        let answer = r.result.as_ref().unwrap_or_else(|e| panic!("{wire:?}: {}", e.message));
+        assert_eq!(answer.text, "Leí hola.", "{wire:?}");
+        assert_eq!(r.requests.len(), 3, "{wire:?}");
+        assert_eq!(r.rounds, [1], "{wire:?}");
+        if wire == Wire::OpenAi {
+            assert_eq!(r.requests[1]["tool_choice"], json!("auto"));
+        } else {
+            assert!(r.requests[1].get("tool_choice").is_none(), "{wire:?}");
+        }
+        assert_eq!(r.requests[2]["tool_choice"], json!("none"), "{wire:?}");
+        assert_eq!(r.tool_calls, [("echo".to_owned(), json!({"msg":"hola"}))], "{wire:?}");
+
+        // A second empty stop or an attempted tool call during text_only fails closed without repeating tools.
+        for (last, expected) in [(says(wire, "", 3, 1), "invalid"), (calls(wire, "", "t2", "echo", &["{}"], 3, 1), "tool_use")] {
+            let r = run(wire, vec![ok(calls(wire, "", "t1", "echo", &["{}"], 1, 1)), ok(says(wire, "", 2, 1)), ok(last)], setup());
+            assert_eq!(code(&r), expected, "{wire:?}");
+            if expected == "invalid" {
+                assert!(r.result.as_ref().err().unwrap().message.contains("Pide un resumen"), "{wire:?}");
+            }
+            assert_eq!(r.requests.len(), 3, "{wire:?}");
+            assert_eq!(r.tool_calls, [("echo".to_owned(), json!({}))], "{wire:?}");
+        }
+
+        // Empty stop with zero tool turns fails immediately without continuation.
+        let empty0 = run(wire, vec![ok(says(wire, "", 1, 1))], setup());
+        assert_eq!(code(&empty0), "invalid", "{wire:?}");
+        assert_eq!(empty0.requests.len(), 1, "{wire:?}");
+    }
+}
+
+#[test]
+fn runner_effort_is_validated_and_stripped_for_models_without_efforts() {
+    let cancel = AtomicBool::new(false);
+    let bridge = Bridge::start(Arc::new(AtomicBool::new(false)), false);
+
+    // Direct model with empty efforts (`gpt-6.3-astra`) strips unvalidated self.effort and req.effort.
+    for req_effort in [None, Some("high")] {
+        let mock = Mock::new(Wire::OpenAi, vec![ok(says(Wire::OpenAi, "ok", 1, 1))]);
+        let req = NativeRequest {
+            on_step: &|_| {},
+            system: "S",
+            prompt: "P",
+            mcp_config: bridge.config(),
+            max_turns: 5,
+            idle: Duration::from_secs(5).into(),
+            model: None,
+            effort: req_effort,
+            images: &[],
+        };
+        let astra = ApiNativeRunner::new(Wire::OpenAi, Arc::new(|| Some(KEY.to_owned())), &mock.url, "gpt-6.3-astra", Some("high"));
+        assert_eq!(astra.run_native(&req, &cancel, &|_| {}).unwrap().text, "ok");
+        let body = &mock.requests()[0];
+        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert!(body.get("reasoning").is_none(), "req_effort={req_effort:?}: gpt-6.3-astra must not receive reasoning.effort");
+    }
+
+    // Request model override to `gpt-6.3-astra` also strips self.effort from a runner configured for `gpt-6.1-sol`.
+    let mock = Mock::new(Wire::OpenAi, vec![ok(says(Wire::OpenAi, "ok", 1, 1))]);
+    let req = NativeRequest {
+        on_step: &|_| {},
+        system: "S",
+        prompt: "P",
+        mcp_config: bridge.config(),
+        max_turns: 5,
+        idle: Duration::from_secs(5).into(),
+        model: Some("gpt-6.3-astra"),
+        effort: None,
+        images: &[],
+    };
+    runner(Wire::OpenAi, &mock.url, Some("high")).run_native(&req, &cancel, &|_| {}).unwrap();
+    let body = &mock.requests()[0];
+    assert_eq!(body["model"], "gpt-6.3-astra");
+    assert!(body.get("reasoning").is_none());
+
+    // Valid self.effort is preserved when the model supports it, and an explicit invalid req.effort does not fall back to it.
+    let mock_valid = Mock::new(Wire::OpenAi, vec![ok(says(Wire::OpenAi, "ok", 1, 1))]);
+    let req_valid = NativeRequest {
+        on_step: &|_| {},
+        system: "S",
+        prompt: "P",
+        mcp_config: bridge.config(),
+        max_turns: 5,
+        idle: Duration::from_secs(5).into(),
+        model: None,
+        effort: None,
+        images: &[],
+    };
+    runner(Wire::OpenAi, &mock_valid.url, Some("high")).run_native(&req_valid, &cancel, &|_| {}).unwrap();
+    assert_eq!(mock_valid.requests()[0]["reasoning"]["effort"], "high");
+
+    let mock_invalid = Mock::new(Wire::OpenAi, vec![ok(says(Wire::OpenAi, "ok", 1, 1))]);
+    let req_invalid = NativeRequest { effort: Some("not-an-effort"), idle: Duration::from_secs(5).into(), ..req_valid };
+    runner(Wire::OpenAi, &mock_invalid.url, Some("high")).run_native(&req_invalid, &cancel, &|_| {}).unwrap();
+    assert!(mock_invalid.requests()[0].get("reasoning").is_none());
+}
+
+#[test]
+fn openai_responses_stream_enforces_server_tool_and_refusal_guards_end_to_end() {
+    let wire = Wire::OpenAi;
+    for item_type in ["web_search_call", "mcp_call"] {
+        let body = sse(json!({"type":"response.created"}))
+            + &sse(json!({"type":"response.output_item.added","item":{"type":item_type}}))
+            + &says(wire, "late", 1, 1);
+        let r = run(wire, vec![ok(body)], setup());
+        assert_eq!(code(&r), "tool_use", "{item_type}");
+        assert!(r.deltas.is_empty(), "{item_type}");
+        assert!(r.tool_calls.is_empty(), "{item_type}");
+        assert_eq!(r.requests.len(), 1, "{item_type}");
+    }
+    let refusal = sse(json!({"type":"response.created"}))
+        + &sse(json!({"type":"response.content_part.added","part":{"type":"refusal","refusal":"no"}}));
+    let r = run(wire, vec![ok(refusal)], setup());
+    assert_eq!(code(&r), "invalid");
+    assert_eq!(r.requests.len(), 1);
+
+    let benign = sse(json!({"type":"response.created"}))
+        + &sse(json!({"type":"response.queued"}))
+        + &sse(json!({"type":"response.output_item.added","item":{"type":"reasoning"}}))
+        + &sse(json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"}))
+        + &sse(json!({"type":"response.output_text.annotation.added","annotation":{}}))
+        + &says(wire, "ok", 2, 1);
+    let r = run(wire, vec![ok(benign)], setup());
+    assert_eq!(r.result.as_ref().map(|a| a.text.as_str()).ok(), Some("ok"));
+    assert_eq!(r.deltas, ["ok"]);
 }
 
 #[test]
@@ -1149,8 +1320,9 @@ fn explicit_generation_limits_are_not_retried() {
         + &sse(json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}))
         + &sse(json!({"type":"content_block_stop","index":0}))
         + &sse(json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":1}}));
+    let openai = sse(json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}));
     let deepseek = chunk(json!({"role":"assistant","content":""}), json!("length"));
-    for (wire, limited) in [(Wire::Anthropic, anthropic), (Wire::Deepseek, deepseek)] {
+    for (wire, limited) in [(Wire::Anthropic, anthropic), (Wire::OpenAi, openai), (Wire::Deepseek, deepseek)] {
         let r = run(wire, vec![ok(limited), ok(says(wire, "ignored", 1, 1))], setup());
         assert_eq!(code(&r), "truncated", "{wire:?}");
         assert_eq!(r.requests.len(), 1, "{wire:?}");

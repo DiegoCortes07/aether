@@ -15,7 +15,7 @@ fn every_tool_the_engine_offers_is_said_in_words_and_never_by_its_name() {
     // Those a section of the turn adds, the answers the engine gives by itself and the names an approved action reports.
     let others = [
         "edit_file", "run_command", "resume_agent", "restart_agent", "dispatch_pipeline", "pipeline_create", "pipeline_resume", "pipeline_cancel",
-        "workbench_start", "workbench_resume", "workbench_pause", "workbench_cancel", "workbench_limits", "live_test_plan", "live_test_note", "mcp_call",
+        "workbench_start", "workbench_resume", "workbench_pause", "workbench_cancel", "workbench_return", "workbench_limits", "live_test_plan", "live_test_note", "mcp_call",
         "computer_task", "computer_observe", "computer_act", "cloud_integration", "web_search", "web_research_intent", "resolve_mission",
         "work_alerts", "work_worktrees", "forget_launch_folder", "term_spawn", "term_write", "term_kill", "term_key", "term_restart", "term_resume",
         "term_forget", "aether_edit", "aether_run", "aether_dispatch_mission", "aether_compare_missions", "aether_merge_mission", "aether_deliver_mission",

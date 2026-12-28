@@ -207,6 +207,7 @@ fn words(tool: &str) -> Option<Said> {
         "workbench_resume" | "aether_workbench_resume" => plain(RESUME, "el encargo"),
         "workbench_pause" => plain(["Pausando", "Pausé", "pausar"], "el encargo"),
         "workbench_cancel" => plain(CANCEL, "el encargo"),
+        "workbench_return" => plain(["Cerrando", "Cerré", "cerrar"], "la ausencia del encargo"),
         "workbench_limits" | "aether_workbench_limits" => plain(["Ajustando", "Ajusté", "ajustar"], "los límites del encargo"),
         // Worktrees and integrations.
         "worktrees_status" | "work_worktrees" => said(CHECK, "tus ramas y worktrees", "las ramas y worktrees de {}", "", Path),
@@ -230,6 +231,7 @@ fn words(tool: &str) -> Option<Said> {
         "aether_cloud_integration" => plain(START, "la integración en la nube"),
         // The web, the desktop, live tests and tools of other servers.
         "web_search" => said(FIND, "en la web", "«{}» en la web", "", Words),
+        "web_fetch" => said(READ, "una página web", "{}", "", Words),
         "web_research_intent" => plain(PREPARE, "una búsqueda en la web"),
         "computer_task" => plain(PREPARE, "la tarea en tu escritorio"),
         "computer_live" => plain(START, "la tarea en tu escritorio"),

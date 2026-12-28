@@ -107,7 +107,7 @@ fn a_model_cannot_supply_private_or_invented_arguments() {
     for script in [
         INTENT,
         r#"{"calls":[{"tool":"web_research_intent","args":{"query":"model-only-marker"}}]}"#,
-        r#"{"calls":[{"tool":"web_search","args":{"query":"model-only-marker"}}]}"#,
+        r#"{"calls":[{"tool":"web_search","args":{"query":"mi proyecto model-only-marker"}}]}"#,
     ] {
         let r = rig(&[script, r#"{"say":"No se consultó."}"#], none());
         let reply = r.aether.say("Hola").unwrap().reply;

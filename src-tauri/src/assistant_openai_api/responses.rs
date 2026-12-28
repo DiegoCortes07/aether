@@ -23,7 +23,9 @@ pub(crate) fn body(model: &str, effort: Option<&str>, system: &str, tools: &[Val
             }
             Some(role @ ("user" | "assistant")) => {
                 if role == "assistant" && (message["content"].is_null() || message["content"].as_str().is_some_and(str::is_empty)) { continue; }
-                input.push(json!({"role":role,"content":responses_content(&message["content"])}));
+                let content = responses_content(role, &message["content"]);
+                if role == "assistant" && content.as_array().is_some_and(Vec::is_empty) { continue; }
+                input.push(json!({"role":role,"content":content}));
             }
             _ => {}
         }
@@ -53,8 +55,17 @@ pub(crate) fn body(model: &str, effort: Option<&str>, system: &str, tools: &[Val
     request
 }
 
-fn responses_content(content: &Value) -> Value {
+fn responses_content(role: &str, content: &Value) -> Value {
     let Some(parts) = content.as_array() else { return content.clone() };
+    if role == "assistant" {
+        return Value::Array(parts.iter().filter_map(|part| match part["type"].as_str() {
+            Some("text" | "output_text") => {
+                let text = part.get("text").and_then(Value::as_str)?;
+                Some(json!({"type": "output_text", "text": text}))
+            }
+            _ => None,
+        }).collect());
+    }
     Value::Array(parts.iter().filter_map(|part| match part["type"].as_str() {
         Some("text") => Some(json!({"type":"input_text","text":part["text"]})),
         Some("image_url") => part["image_url"]["url"].as_str().map(|url| json!({"type":"input_image","image_url":url})),

@@ -1,58 +1,25 @@
-//! The model gets the standalone public question, not an Aether-generated
-//! keyword query, a local chat prompt or an assistant-authored continuation.
+//! Model-driven web search accepts natural language, typos and continuations,
+//! while keeping private/unsafe queries, voice, plan mode and local reads guarded.
 use super::*;
-use super::web_research_tests::{fake, sample, REQUEST};
+use super::web_research_tests::{fake, sample, DIRECT, DIRECT_QUERY, REQUEST};
 
 #[test]
-fn native_search_accepts_natural_public_requests_without_a_fixed_command() {
-    for request in [
-        "Investiga el calendario de eclipses",
-        "¿Puedes investigar qué cambió en Node.js?",
-        "Quiero que busques las últimas noticias de astronomía",
-        "Ve si hay una hackatón de Fly.io",
-        "Detállame los últimos avances del telescopio Webb",
-        "Quiero que veas en internet qué cambió en Rust",
-        "Quiero que me detalles el calendario de eclipses",
-        "¿Qué novedades hay en Rust?",
-        "¿Qué tiempo hace hoy en Santiago?",
-        "Por favor, mira en internet cuándo sale la próxima versión de Rust",
-        "Revisa si existe una hackatón",
-        "Revisa si existen hackatones de Fly.io",
-        "Verifica si existe una hackatón",
-        "¿Puedes revisar si hay una hackatón en Chile?",
-        "Comprueba si hay una hackatón",
-        "Quiero que veas si existen convocatorias de astronomía",
-        "échale un ojo afuera a ver qué hace UCN Prime",
-        "me puedes buscar a Diego Cortés y su trayectoria en UCN Prime",
-        "Averigua en la web sobre los volcanes activos de Chile",
-        "¿Cuál es la última versión de Node.js?",
-        "¿Quién es Jane Goodall?",
-        "¿Cuánto cuesta el dólar hoy en Chile?",
-        "qué se sabe de Artemis II",
-        "Por favor, búscame a Marie Curie",
-        "puedes buscar información sobre el telescopio Webb",
-        "Busca en internet: volcanes activos de Chile",
-        "¿puedes buscarme en LinkedIn a Diego Cortés?",
-        "quiero salir a internet y ver quién es Diego Cortés",
-        "What is the latest release of Rust?",
-        "search the web for marine biodiversity",
-        "Research the history of Mount Everest",
-        "Busca las últimas noticias de Spider-Man",
+fn model_driven_search_handles_natural_requests_typos_and_continuations() {
+    for (request, query) in [
+        ("investiga, que benificios tengo con la suscripcion de google ai ultra", "beneficios suscripcion Google AI Ultra"),
+        ("¿Qué beneficios incluye la suscripción a Google AI Ultra?", "beneficios suscripcion Google AI Ultra"),
+        ("ya que estamos investigalo", "Google AI Ultra beneficios"),
+        ("no sé qué incluye este plan, investígalo", "Google AI Ultra beneficios"),
+        ("Investiga el calendario de eclipses", "calendario de eclipses"),
     ] {
-        let r = rig(&[], none());
+        let call = serde_json::json!({"calls":[{"tool":"web_search","args":{"query":query}}]}).to_string();
+        let r = rig(&[&call, r#"{"say":"El próximo eclipse será visible en Chile."}"#], none());
         let calls = fake(&r, Ok(sample()));
-        let reply = accept_public_offer(&r, request);
-        assert!(reply.contains("El próximo eclipse"), "{request}: {reply}");
-        assert_eq!(calls.lock().unwrap().as_slice(), [request]);
-        assert!(r.aether.question_expires().is_none() && r.prompts().is_empty());
+        let reply = r.aether.say(request).unwrap().reply;
+        assert!(reply.contains("El próximo eclipse") && reply.contains("Fuentes de Claude Code"), "{request}: {reply}");
+        assert_eq!(calls.lock().unwrap().as_slice(), [query]);
+        assert!(r.aether.question_expires().is_none());
     }
-}
-
-fn accept_public_offer(r: &Rig, request: &str) -> String {
-    let reply = r.aether.say(request).unwrap().reply;
-    if reply.contains("¿Buscar en internet") {
-        r.aether.say("Buscar en internet").unwrap().reply
-    } else { reply }
 }
 
 #[test]
@@ -64,13 +31,8 @@ fn a_public_link_contributes_only_its_checked_host_and_optional_slug() {
         ("Revisa este enlace: https://fly.io/hackmas/", "fly.io hackmas"),
         ("https://fly.io/hackmas/", "fly.io hackmas"),
     ] {
-        let r = rig(&[], none());
-        let calls = fake(&r, Ok(sample()));
-        let reply = accept_public_offer(&r, request);
-        assert!(reply.contains("El próximo eclipse"), "{request}: {reply}");
-        let calls = calls.lock().unwrap();
-        assert_eq!(calls.len(), 1, "{request}");
-        assert!(calls[0].ends_with(terms) && !calls[0].contains('/'), "{calls:?}");
+        let topic = research::topic(request).unwrap_or_else(|| panic!("expected public topic for {request}"));
+        assert!(topic.ends_with(terms) && !topic.contains('/'), "{request} -> {topic}");
     }
 }
 
@@ -163,39 +125,41 @@ fn private_mixed_negated_or_ambiguous_messages_are_not_web_requests() {
 }
 
 #[test]
-fn an_unsafe_public_destination_is_not_sent_to_the_ordinary_model_as_a_fallback() {
-    for request in [
-        "Investiga https://private.example/synthetic-marker",
-        "Busca en internet https://fly.io/?token=synthetic-marker",
-        "Busca en la web sk-synthetic-marker-123456789",
+fn an_unsafe_public_destination_is_refused_before_network_or_audit() {
+    for (tool, field, bad) in [
+        ("web_fetch", "url", "https://private.example/synthetic-marker"),
+        ("web_fetch", "url", "https://fly.io/?token=synthetic-marker"),
+        ("web_search", "query", "sk-synthetic-marker-123456789"),
+        ("web_search", "query", "mi proyecto synthetic-marker"),
     ] {
-        let r = rig(&[], none());
+        let call = serde_json::json!({"calls":[{"tool":tool,"args":{field:bad}}]}).to_string();
+        let r = rig(&[&call, r#"{"say":"No se envió esa consulta."}"#], none());
         let calls = fake(&r, Ok(sample()));
-        let reply = r.aether.say(request).unwrap().reply;
-        assert!(reply.contains("tema público") && !reply.contains("synthetic-marker"), "{reply}");
-        assert!(r.prompts().is_empty() && calls.lock().unwrap().is_empty());
-        assert!(!r.memory.audit_list(100).iter().any(|a| a.action_kind == "web_search"));
+        let reply = r.aether.say(&format!("revisa {bad}")).unwrap().reply;
+        assert!(reply.contains("No se envió esa consulta.") && !reply.contains("synthetic-marker"), "{reply}");
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(!r.memory.audit_list(100).iter().any(|a| matches!(a.action_kind.as_str(), "web_search" | "web_fetch")));
     }
 }
 
 #[test]
 fn native_search_sends_no_history_suggestions_or_local_context() {
-    let r = rig(&[r#"{"say":"assistant-marker. ¿Lo busco en la web?"}"#], none());
+    let r = rig(&[r#"{"say":"assistant-marker. ¿Lo busco en la web?"}"#, r#"{"say":"De acuerdo."}"#], none());
     let calls = fake(&r, Ok(sample()));
     r.aether.say("Hola, user-marker").unwrap();
     r.aether.say("sí").unwrap();
     assert!(calls.lock().unwrap().is_empty());
-    r.aether.say(REQUEST).unwrap();
-    assert_eq!(*calls.lock().unwrap(), [REQUEST]);
+    r.aether.say(DIRECT).unwrap();
+    assert_eq!(*calls.lock().unwrap(), [DIRECT_QUERY]);
     assert!(r.host.log.lock().unwrap().is_empty());
 }
 
 #[test]
-fn a_reference_with_no_public_topic_is_not_resolved_from_private_history() {
-    for reference in ["búscalo", "búscalo en internet", "busca eso en la web", "look it up"] {
-        let r = rig(&[r#"{"say":"assistant-marker"}"#], none());
+fn bare_reference_is_not_sent_verbatim_but_model_can_resolve_public_continuation() {
+    for reference in ["búscalo", "búscalo en internet", "busca eso en la web", "look it up", "investígalo"] {
+        let bad_call = serde_json::json!({"calls":[{"tool":"web_search","args":{"query":reference}}]}).to_string();
+        let r = rig(&[&bad_call, r#"{"say":"Indícame el tema público que quieres buscar."}"#], none());
         let calls = fake(&r, Ok(sample()));
-        r.aether.say("Revisa mi proyecto private-marker").unwrap();
         let reply = r.aether.say(reference).unwrap().reply;
         assert!(reply.contains("tema público"), "{reference}: {reply}");
         assert!(calls.lock().unwrap().is_empty() && r.aether.question_expires().is_none());
@@ -203,13 +167,30 @@ fn a_reference_with_no_public_topic_is_not_resolved_from_private_history() {
 }
 
 #[test]
-fn voice_plan_and_selected_agent_context_cannot_trigger_public_search() {
-    let r = rig(&[r#"{"say":"Respuesta local."}"#], none());
+fn voice_and_plan_block_public_search_while_selected_agent_allows_clean_public_query() {
+    let call = serde_json::json!({"calls":[{"tool":"web_search","args":{"query":"Jane Goodall biografia"}}]}).to_string();
+    let leak_call = serde_json::json!({"calls":[{"tool":"web_search","args":{"query":"estado de radar-secret-99"}}]}).to_string();
+    let r = rig(&[
+        &call, r#"{"say":"Voz bloqueada."}"#,
+        &call, r#"{"say":"Jane Goodall fue primatóloga."}"#,
+        &leak_call, r#"{"say":"No se envió el id de sesión."}"#,
+        &call, r#"{"say":"Plan bloqueado."}"#,
+    ], none());
     let calls = fake(&r, Ok(sample()));
+    // Voice turn cannot call web_search.
     r.aether.say_with(REQUEST, true).unwrap();
-    r.aether.say_scoped("¿Quién es Jane Goodall?", false, Some("radar-1")).unwrap();
+    assert!(calls.lock().unwrap().is_empty());
+    // Selected Radar row allows clean public web_search.
+    let ok = r.aether.say_scoped("¿Quién es Jane Goodall?", false, Some("radar-secret-99")).unwrap().reply;
+    assert!(ok.contains("Jane Goodall") && ok.contains("Fuentes de Claude Code"), "{ok}");
+    assert_eq!(calls.lock().unwrap().as_slice(), ["Jane Goodall biografia"]);
+    // Selected Radar row id itself is dynamically blocked from outgoing queries.
+    let blocked_leak = r.aether.say_scoped("investiga esto", false, Some("radar-secret-99")).unwrap().reply;
+    assert!(blocked_leak.contains("No se envió el id de sesión."), "{blocked_leak}");
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    // Plan mode still blocks web_search.
     r.aether.set_plan_mode(true);
-    assert!(r.aether.say(REQUEST).unwrap().reply.contains("modo plan"));
-    assert!(calls.lock().unwrap().is_empty() && r.aether.question_expires().is_none());
-    assert!(!r.memory.audit_list(100).iter().any(|row| row.action_kind == "web_search"));
+    assert!(r.aether.say(DIRECT).unwrap().reply.contains("modo plan"));
+    r.aether.say(REQUEST).unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 1);
 }

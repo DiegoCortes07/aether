@@ -809,3 +809,80 @@ fn prs_bounds_what_github_wrote_and_says_how_many_more_there_are() {
     assert!(!body.contains('\n') || body.lines().count() <= 6, "{body}");
     assert!(body.contains("42 más"), "{body}");
 }
+
+#[test]
+fn night_diff_renders_orthogonal_supervision_summary_without_changing_legacy_rows() {
+    let night = json!({"rows": [{
+        "mission": "enc1:F1",
+        "slug": "enc1:F1",
+        "branch": "aether/night-aaa111",
+        "worktree": "C:/repo-worktrees/night-aaa111",
+        "base": "main",
+        "diff": "+fn ok() {}",
+        "state": "reviewed",
+        "merged": null,
+        "into": "main",
+        "turnState": "finished",
+        "goalState": "implemented_pending_verification",
+        "verificationState": "partial",
+        "verifiedItems": ["cargo test"],
+        "pendingVerifications": ["prueba manual en staging"],
+        "pendingItems": ["ajustar mensaje de error"],
+        "designImprovements": ["separar validador"],
+        "round": 2,
+        "origin": "supervisor_proposed"
+    }]}).to_string();
+    let (title, body) = ok("diff enc1:F1").present(&night).unwrap();
+    assert_eq!(title, "Cambios de la misión enc1:F1");
+    assert!(body.contains("Objetivo: implementada, pendiente de verificación"), "{body}");
+    assert!(body.contains("Verificación: verificación parcial"), "{body}");
+    assert!(body.contains("Turno: turno finalizado"), "{body}");
+    assert!(body.contains("Ronda 2"), "{body}");
+    assert!(body.contains("Origen: propuesta por Aether"), "{body}");
+    assert!(body.contains("Verificado: cargo test"), "{body}");
+    assert!(body.contains("Pendiente de verificar: prueba manual en staging"), "{body}");
+    assert!(body.contains("Pendientes: ajustar mensaje de error"), "{body}");
+    assert!(body.contains("Mejoras de diseño: separar validador"), "{body}");
+    assert!(body.contains("+fn ok() {}\nRama aether/night-aaa111"), "{body}");
+    assert!(body.ends_with("Nada se integró en tu árbol."), "{body}");
+
+    let discovered = json!({"rows": [{
+        "mission": "enc1:P1",
+        "slug": "enc1:P1",
+        "branch": "aether/night-bbb222",
+        "worktree": "C:/repo-worktrees/night-bbb222",
+        "base": "main",
+        "diff": "+fn discovered() {}",
+        "state": "reviewed",
+        "merged": null,
+        "into": "main",
+        "turnState": "finished",
+        "goalState": "met",
+        "verificationState": "verified",
+        "round": 1,
+        "origin": "discovered"
+    }]}).to_string();
+    let (_, discovered_body) = ok("diff enc1:P1").present(&discovered).unwrap();
+    assert!(discovered_body.contains("Origen: descubierta"), "{discovered_body}");
+
+    // Legacy mission rows without night fields remain completely unchanged.
+    let legacy = json!({"rows": [{
+        "mission": "m1",
+        "slug": "cmd",
+        "branch": "aether/cmd-m1",
+        "worktree": "C:/proj-worktrees/cmd",
+        "base": "abc1234",
+        "state": "terminal iniciada",
+        "diff": "2 archivos cambiados"
+    }]}).to_string();
+    let (_, legacy_body) = ok("diff cmd").present(&legacy).unwrap();
+    assert_eq!(
+        legacy_body,
+        "2 archivos cambiados\nRama aether/cmd-m1 en C:/proj-worktrees/cmd (desde abc1234); terminal iniciada.\nNada se integró en tu árbol."
+    );
+
+    // `/discard enc1:F1,F2` parses cleanly and its help text advertises multi-track discard while keeping write confirmation wording.
+    assert_eq!(ok("discard enc1:F1,F2"), Direct::Discard { mission: "enc1:F1,F2".into() });
+    let discard_cmd = find("discard").unwrap();
+    assert!(discard_cmd.about.contains("pide confirmación") && discard_cmd.about.contains("encargo:F1,F2"), "{}", discard_cmd.about);
+}

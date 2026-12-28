@@ -5,6 +5,9 @@ use crate::web_research::settings::Mode;
 fn mission_web_policy_uses_the_global_choice_and_only_trusted_explicit_intent() {
     assert_eq!(policy(Mode::Local, Intent::ExplicitYes), Policy::No);
     assert_eq!(policy(Mode::Always, Intent::Unspecified), Policy::Yes);
+    assert_eq!(policy(Mode::Auto, Intent::ExplicitYes), Policy::Yes);
+    assert_eq!(policy(Mode::Auto, Intent::Unspecified), Policy::Ask);
+    assert_eq!(policy(Mode::Auto, Intent::ExplicitNo), Policy::No);
     assert_eq!(policy(Mode::Ask, Intent::ExplicitYes), Policy::Yes);
     assert_eq!(policy(Mode::Ask, Intent::Unspecified), Policy::Ask);
     assert_eq!(policy(Mode::Always, Intent::ExplicitNo), Policy::No);

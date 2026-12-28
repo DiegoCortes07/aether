@@ -387,6 +387,162 @@ fn claude_network_failure_during_a_continuation_cannot_restart_the_turn() {
 }
 
 #[test]
+fn claude_disconnected_detail_retries_once_and_handles_partial_or_post_call_without_replay() {
+    fn cli_disconnect() -> AssistantError {
+        AssistantError {
+            detail: Some(crate::assistant_claude_native::DISCONNECTED.into()),
+            ..AssistantError::new("provider", "Claude Code cerró la conexión inesperadamente")
+        }
+    }
+
+    #[derive(Default)]
+    struct ClaudeCliDisconnect {
+        calls: Mutex<Vec<(Option<String>, String)>>,
+        fail_retry: bool,
+    }
+    impl NativeRunner for ClaudeCliDisconnect {
+        fn run_native(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            let _client = Mcp::open(&req.mcp_config);
+            self.calls.lock().unwrap().push((None, req.prompt.to_owned()));
+            if self.fail_retry { return Err(cli_disconnect()); }
+            answer("recovered after cli disconnect")
+        }
+        fn run_chat(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync), session: &super::NativeSession) -> Result<NativeAnswer, AssistantError> {
+            let _client = Mcp::open(&req.mcp_config);
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((session.resume.clone(), req.prompt.to_owned()));
+            if calls.len() == 2 { return Err(cli_disconnect()); }
+            session.observe(&uuid::Uuid::from_u128(calls.len() as u128).to_string());
+            answer("saved answer")
+        }
+    }
+
+    // 1. Pre-call disconnect without partial text retries once without resuming the failed cursor.
+    let runner = Arc::new(ClaudeCliDisconnect::default());
+    let r = chat_retry_rig(runner.clone());
+    let events = r.aether.console_events();
+    r.aether.say("remember claude disconnect detail").unwrap();
+    assert_eq!(r.aether.say("trigger disconnect").unwrap().reply, "recovered after cli disconnect");
+    assert!(!events.try_iter().any(|e| matches!(e, ConsoleMessage::TurnStopped(_))));
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[1].0.is_some() && calls[2].0.is_none());
+    assert!(calls[2].1.contains("remember claude disconnect detail"));
+
+    // 2. Second pre-call disconnect does not loop and reports Claude Code disconnection.
+    let runner = Arc::new(ClaudeCliDisconnect { calls: Mutex::new(Vec::new()), fail_retry: true });
+    let r = chat_retry_rig(runner.clone());
+    r.aether.say("saved detail").unwrap();
+    let events = r.aether.console_events();
+    let error = r.aether.say("trigger repeated disconnect").unwrap_err();
+    assert_eq!(error.code, NATIVE_UNAVAILABLE);
+    assert!(error.message.contains("Claude Code perdió la conexión") && error.message.contains("reintentó"), "{error:?}");
+    assert_eq!(events.try_iter().filter(|e| matches!(e, ConsoleMessage::TurnStopped(TurnStopReason::Disconnected))).count(), 1);
+    assert_eq!(runner.calls.lock().unwrap().len(), 3);
+
+    // 3. Pre-call disconnect with partial text never replays and closes with Brake::Disconnect.
+    let fake = Arc::new(Fake::new(|_, _, emit| {
+        emit("partial claude text");
+        Err(cli_disconnect())
+    }));
+    let (r, envelope) = branch_rig(&[], true, &fake);
+    let error = r.aether.say("hola").unwrap_err();
+    assert_eq!(error.code, NATIVE_UNAVAILABLE);
+    assert!(error.message.contains("incompleta") && error.message.contains("conexión"), "{error:?}");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0));
+    assert!(r.final_says().iter().any(|s| s.contains("partial claude text") && s.contains("Se interrumpió la conexión")));
+
+    // 4. Post-call disconnect with partial text returns Brake::Disconnect without replaying.
+    let fake = Arc::new(Fake::new(|mcp, _, emit| {
+        assert!(!mcp.call("list_workspaces", json!({})).1);
+        emit("avance parcial tras herramienta");
+        Err(cli_disconnect())
+    }));
+    let (r, envelope) = branch_rig(&[], true, &fake);
+    let reply = r.aether.say("lista los espacios").unwrap().reply;
+    assert!(reply.contains("avance parcial tras herramienta") && reply.contains("Se interrumpió la conexión"), "{reply}");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0));
+
+    // 5. Post-call disconnect without draft reports Claude Code disconnection without replaying.
+    let fake = Arc::new(Fake::new(|mcp, _, _| {
+        assert!(!mcp.call("list_workspaces", json!({})).1);
+        Err(cli_disconnect())
+    }));
+    let (r, envelope) = branch_rig(&[], true, &fake);
+    let reply = r.aether.say("lista los espacios").unwrap().reply;
+    assert!(reply.contains("Claude Code perdió la conexión") && reply.contains("Ya se llamaron herramientas"), "{reply}");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0));
+}
+
+#[test]
+fn native_continuation_failure_before_new_calls_does_not_claim_no_tools_ran() {
+    let n = AtomicUsize::new(0);
+    let fake = Arc::new(Fake::new(move |mcp, _, _| {
+        if n.fetch_add(1, Ordering::SeqCst) == 0 {
+            assert!(!mcp.call("list_workspaces", json!({})).1);
+            return answer("Listo.");
+        }
+        Err(AssistantError::new("provider", "el modelo rechazó la continuación"))
+    }));
+    let (r, envelope) = branch_rig(&[], true, &fake);
+    let error = r.aether.say("lista los espacios, y luego dime qué sigue").unwrap_err();
+    assert_eq!(error.code, NATIVE_UNAVAILABLE);
+    assert!(
+        error.message.starts_with("La continuación del turno nativo de claude falló antes de hacer nuevas llamadas a herramientas de AETHER:"),
+        "{error:?}"
+    );
+    assert!(!error.message.contains("falló antes de llamar a las herramientas de AETHER"), "{error:?}");
+    assert!(error.message.contains("el modelo rechazó la continuación"), "{error:?}");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (2, 0));
+}
+
+#[test]
+fn direct_api_disconnect_parity_covers_openai_api_and_compat_engines() {
+    fn interrupted() -> AssistantError {
+        AssistantError {
+            detail: Some("interrupted_stream".into()),
+            ..AssistantError::new("truncated", "La conexión con la API se cortó antes de responder.")
+        }
+    }
+
+    for id in ["openai-api", "anthropic-api", "deepseek", "local"] {
+        // Pre-call interrupted stream: handled as disconnect (not generic pre-tool failure), no duplicate retry loop.
+        let fake = Arc::new(Fake::new(|_, _, _| Err(interrupted())));
+        let (r, envelope) = engine_rig(id, every_id(&fake));
+        let events = r.aether.console_events();
+        let error = r.aether.say("hola").unwrap_err();
+        assert_eq!(error.code, NATIVE_UNAVAILABLE, "{id}");
+        assert!(error.message.contains("se cortó antes de responder") && error.message.contains("Comprueba tu conexión"), "{id}: {error:?}");
+        assert!(!error.message.contains("falló antes de llamar a las herramientas de AETHER"), "{id}: {error:?}");
+        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0), "{id}");
+        assert_eq!(events.try_iter().filter(|e| matches!(e, ConsoleMessage::TurnStopped(TurnStopReason::Disconnected))).count(), 1, "{id}");
+
+        // Post-call interrupted stream without draft: reports disconnect and already-called tools.
+        let fake = Arc::new(Fake::new(|mcp, _, _| {
+            assert!(!mcp.call("list_workspaces", json!({})).1);
+            Err(interrupted())
+        }));
+        let (r, envelope) = engine_rig(id, every_id(&fake));
+        let events = r.aether.console_events();
+        let reply = r.aether.say("lista los espacios").unwrap().reply;
+        assert!(reply.contains("se cortó antes de responder") && reply.contains("Ya se llamaron herramientas"), "{id}: {reply}");
+        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0), "{id}");
+        assert_eq!(events.try_iter().filter(|e| matches!(e, ConsoleMessage::TurnStopped(TurnStopReason::Disconnected))).count(), 1, "{id}");
+
+        // Post-call interrupted stream with draft: closes with Brake::Disconnect preserving partial text.
+        let fake = Arc::new(Fake::new(|mcp, _, emit| {
+            assert!(!mcp.call("list_workspaces", json!({})).1);
+            emit("avance parcial API");
+            Err(interrupted())
+        }));
+        let (r, envelope) = engine_rig(id, every_id(&fake));
+        let reply = r.aether.say("lista los espacios").unwrap().reply;
+        assert!(reply.contains("avance parcial API") && reply.contains("Se interrumpió la conexión"), "{id}: {reply}");
+        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0), "{id}");
+    }
+}
+
+#[test]
 fn native_session_keeps_a_clean_cursor_when_the_bridge_fails_before_dispatch() {
     let (r, saved) = saved_chat();
     r.aether.say("initial note").unwrap();
@@ -1293,6 +1449,64 @@ fn acted(r: &Rig) -> Vec<crate::persistence::AuditEntry> {
 }
 
 #[test]
+fn a_question_does_not_promote_private_api_deltas_or_launch_filler() {
+    for (engine, text) in [("anthropic-api", "PRIVATE_DRAFT"), ("claude", "Voy a crear el proyecto.")] {
+        let r = rig(true);
+        add_root(&r);
+        let args = new_project(&r, "nuevo");
+        let fake = Fake::new(move |mcp, cancel, on_text| {
+            on_text(text);
+            mcp.call("create_project", args.clone());
+            Err(wait_for_cancel(cancel))
+        });
+        let mut request = input("crea el proyecto nuevo", "");
+        request.engine = engine;
+        let answer = r.aether.native_turn(&request, &fake).unwrap();
+        assert_eq!(answer, card_question(&r));
+        assert_eq!(r.final_says(), [answer]);
+        assert!(!r.aether.history().iter().any(|turn| turn.text.contains(text)));
+    }
+}
+
+#[test]
+fn the_stream_closes_before_publishing_the_pre_question_answer() {
+    use std::sync::mpsc::channel;
+
+    // Pause the bridge inside the final Say, before dispatch returns Ask.
+    // A provider can still call on_text in that window without message reporting.
+    let mut r = rig(false);
+    let (publishing, published) = channel();
+    let (sent, received) = channel();
+    let (published, received) = (Mutex::new(published), Mutex::new(received));
+    let sink = r.aether.sink.clone();
+    Arc::get_mut(&mut r.aether).unwrap().sink = Arc::new(move |event| {
+        if matches!(event, AetherEvent::Say { text, is_final: true } if text == "Visible answer") {
+            publishing.send(()).unwrap();
+            received.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        sink(event);
+    });
+    r.aether.attach();
+    add_root(&r);
+    let args = new_project(&r, "nuevo");
+    let fake = Fake::new(move |mcp, cancel, on_text| {
+        on_text("Visible answer");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                published.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                on_text("LATE_TAIL");
+                sent.send(()).unwrap();
+            });
+            mcp.call("create_project", args.clone());
+        });
+        Err(wait_for_cancel(cancel))
+    });
+    let reply = r.aether.native_turn(&input("crea el proyecto nuevo", ""), &fake).unwrap();
+    assert_eq!(reply, format!("Visible answer\n\n{}", card_question(&r)));
+    assert!(!r.events().iter().any(|event| matches!(event, AetherEvent::SayDelta { text } if text.contains("LATE_TAIL"))));
+}
+
+#[test]
 fn an_acting_call_asks_stores_the_pending_op_and_ends_the_turn_on_the_question_with_the_runner_stopped() {
     let r = rig(true);
     add_root(&r);
@@ -1529,6 +1743,41 @@ fn native_mission_stops_after_two_refusals_with_changed_arguments() {
     assert_eq!(r.final_says(), [text]);
     assert_eq!(cards(&r), 0);
     assert!(pending_op(&r).is_none());
+}
+
+#[test]
+fn immutable_dispatch_mission_refusal_does_not_trip_repeated_refusal() {
+    use crate::aether::tests::{t9_spawn_count, two_agent_mission_rig};
+
+    let repo = crate::aether::dispatch::worktree_tests::temp_repo();
+    let r = two_agent_mission_rig(&repo, &[]);
+    r.on_the_claude_code_engine();
+    r.aether.attach();
+    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(repo.root.join("handoffs")));
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+    let fake = Arc::new(Fake::new(move |mcp, cancel, _| {
+        for slug in ["first-try", "second-try"] {
+            let (text, rejected) = mcp.call("dispatch_mission", json!({
+                "repo": repo_path,
+                "program": "claude",
+                "task": "Investiga el fallo",
+                "slug": slug,
+                "handoff": { "objective": "Investiga el fallo" }
+            }));
+            assert!(rejected, "{text}");
+            assert!(crate::aether::autonomy_tools::is_immutable_request_refusal(&text), "{text}");
+        }
+        assert!(!cancel.load(Ordering::SeqCst), "immutable user-request refusal must not cancel the turn");
+        answer("No puedo lanzar la misión porque tu mensaje original contiene un dato sensible. ¿Puedes reenviar la petición sin ese token?")
+    }));
+    r.aether.set_native_runner_for(every_id(&fake));
+    let user = "Lanza una misión con token=ghp_123456789012345678901234567890123456";
+    let text = r.aether.say(user).unwrap().reply;
+    assert!(!text.starts_with("El despacho fue rechazado dos veces."), "{text}");
+    assert!(text.contains("dato sensible"), "{text}");
+    assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(t9_spawn_count(&r), 0);
+    assert!(r.aether.pending.lock().unwrap().is_none());
 }
 
 #[test]
@@ -1958,6 +2207,16 @@ fn codex_discard_after_reads(count: usize, recovery: &str) -> (Rig, Arc<Fake>, A
     (r, fake, envelope)
 }
 
+/// The reply is the answer and, after it, the offer to look on the web that a turn answered from local documents makes.
+/// Both are said once and both are kept, in that order and with nothing else.
+fn said_with_the_web_offer(r: &Rig, reply: &str) {
+    let says = r.final_says();
+    assert_eq!(says.join("\n\n"), reply);
+    assert_eq!((says.len(), says[1].as_str()), (2, "Respondí con documentos locales. ¿Lo busco en internet?"));
+    let kept: Vec<String> = r.aether.history().iter().rev().take(2).rev().map(|turn| turn.text.clone()).collect();
+    assert_eq!(kept, says);
+}
+
 #[test]
 fn codex_discard_answers_from_the_read_in_the_same_turn_without_replaying_it() {
     let (r, fake, envelope) = codex_discard_after_reads(18, r#"{"say":"La memoria usa un índice local."}"#);
@@ -1965,8 +2224,7 @@ fn codex_discard_answers_from_the_read_in_the_same_turn_without_replaying_it() {
     let reply = r.aether.say(question).unwrap().reply;
     assert!(reply.starts_with("La memoria usa un índice local."), "{reply}");
     assert!(reply.contains("Fuentes consultadas") && reply.contains("Lectura de archivos"), "{reply}");
-    assert_eq!(r.final_says(), [reply.clone()]);
-    assert_eq!(r.aether.history().last().unwrap().text, reply);
+    said_with_the_web_offer(&r, &reply);
     assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 1));
     assert_eq!(tool_starts(&r), 18);
     let prompt = &envelope.prompts()[0];
@@ -1983,7 +2241,7 @@ fn codex_discard_never_dispatches_a_call_from_the_last_ask() {
     assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "list_workspaces")));
     assert!(reply.contains("Lectura de archivos") && !reply.contains("NOT_AN_ANSWER"), "{reply}");
     assert!(!reply.contains("No pude pensar ahora") && !reply.contains("Vuelve a preguntarme"), "{reply}");
-    assert_eq!(r.final_says(), [reply]);
+    said_with_the_web_offer(&r, &reply);
 }
 
 #[test]
@@ -2143,14 +2401,15 @@ fn the_users_text_is_not_rewritten_by_the_prefix_sentence_swap() {
 }
 
 #[test]
-fn native_turns_offer_web_tools_but_reject_fabricated_arguments() {
+fn native_turns_offer_web_tools_and_reject_unsafe_or_bare_reference_arguments() {
     let names = Arc::new(Mutex::new(Vec::new()));
     let seen_names = names.clone();
     let fake = Arc::new(Fake::new(move |mcp, _, _| {
         *seen_names.lock().unwrap() = mcp.names();
         for (tool, args) in [
             ("web_research_intent", json!({"query": "model-only-marker", "url": "https://private.example"})),
-            ("web_search", json!({"query": "another-model-marker"})),
+            ("web_search", json!({"query": "mi proyecto another-model-marker"})),
+            ("web_search", json!({"query": "investígalo"})),
         ] {
             let (text, is_error) = mcp.call(tool, args);
             assert!(is_error && text.contains(tool), "{tool}: {text}");
@@ -2168,7 +2427,35 @@ fn native_turns_offer_web_tools_but_reject_fabricated_arguments() {
     for name in ["web_search", "web_fetch"] {
         assert!(names.iter().any(|n| n == name), "{names:?}");
     }
-    assert_eq!(cards(&r), 0, "fabricated calls do not open a card");
+    assert_eq!(cards(&r), 0, "unsafe calls do not open a card");
+}
+
+#[test]
+fn native_turns_execute_model_formulated_web_search_with_taint_guards_and_single_final_say() {
+    let fake = Arc::new(Fake::new(move |mcp, _, _| {
+        let (text, is_error) = mcp.call("web_search", json!({"query": "beneficios suscripcion Google AI Ultra"}));
+        assert!(!is_error && text.contains("Exa") && text.contains("one.google.com"), "{text}");
+        let (tainted_read, read_err) = mcp.call("list_workspaces", json!({}));
+        assert!(read_err && tainted_read.contains("La consulta web cierra"), "{tainted_read}");
+        let (tasks_refused, tasks_err) = mcp.call("propose_tasks", json!({"tasks": ["abrir algo"]}));
+        assert!(tasks_err && tasks_refused.contains("cierra"), "{tasks_refused}");
+        let (opt_msg, opt_err) = mcp.call("offer_options", json!({"options": ["Buscar en internet", "Comparar planes"]}));
+        assert!(!opt_err && opt_msg.contains("Opciones registradas (1)"), "{opt_msg}");
+        answer("### Google AI Ultra\n- Incluye mayor cuota ([falso](https://invented.example/x)).\n\nFuentes:\n- https://spoof.example")
+    }));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new(
+        "Exa", "Exa MCP", |_, _| crate::web_research::native_evidence(
+            "Google AI Ultra ofrece mayor capacidad.",
+            vec![("Google AI Plans".into(), "https://one.google.com/about/google-ai-plans/".into())],
+            None,
+        ),
+    ));
+    let reply = r.aether.say_scoped("investiga, que benificios tengo con la suscripcion de google ai ultra", false, Some("radar-row-99")).unwrap().reply;
+    assert!(reply.contains("### Google AI Ultra") && reply.contains("Fuentes de Exa") && reply.contains("one.google.com"), "{reply}");
+    assert!(!reply.contains("invented.example") && !reply.contains("spoof.example"), "{reply}");
+    let finals: Vec<_> = r.events().into_iter().filter(|e| matches!(e, AetherEvent::Say { is_final: true, .. })).collect();
+    assert_eq!(finals.len(), 1, "single final Say event expected: {finals:?}");
 }
 
 #[test]
@@ -3257,8 +3544,7 @@ fn native_no_progress_never_saves_a_draft_rejected_for_untrusted_tool_use() {
     let reply = r.aether.say("Check the notes.").unwrap().reply;
     assert!(reply.contains("Fuentes consultadas") && reply.contains("sin progreso"), "{reply}");
     assert!(!reply.contains("REJECTED_TOOL_DRAFT"), "{reply}");
-    assert_eq!(r.final_says(), [reply.clone()]);
-    assert_eq!(r.aether.history().last().unwrap().text, reply);
+    said_with_the_web_offer(&r, &reply);
     assert_eq!(tool_starts(&r), 3);
 }
 
@@ -3491,6 +3777,57 @@ fn literal_mission_and_capacity_consultation_completes_across_providers() {
         }).collect();
         assert!(final_says.iter().any(|s| s.contains(capacity_answer)), "{engine_id}: visible final_says missing answer: {final_says:?}");
         r.aether.stop_all();
+    }
+}
+
+#[test]
+fn a_single_launch_keeps_the_explanation_before_the_picker_or_card_and_after_the_answer() {
+    use crate::aether::tests::{t9_mission, t9_spawn_count, two_agent_mission_rig};
+
+    const QUESTION: &str = "Elige el modelo y el esfuerzo del agente para lanzarlo.";
+    let explanation = format!("**Comparación**\n\n{}\n\n| Fuente | Estado |\n| --- | --- |\n| Web | Pendiente |", "Texto largo. ".repeat(180));
+    for (native, picker) in [(true, true), (true, false), (false, true), (false, false)] {
+        let repo = crate::aether::dispatch::worktree_tests::temp_repo();
+        let mission = t9_mission(&repo.repo, "busqueda", "Mejora la búsqueda web");
+        let env = json!({"say": explanation, "calls": [mission]}).to_string();
+        let r = two_agent_mission_rig(&repo, &[&env]);
+        r.on_the_claude_code_engine();
+        r.aether.attach();
+        r.aether.set_force_envelope(!native);
+        if picker { r.aether.enable_launch_selection(); }
+        let prose = explanation.clone();
+        let runner = Arc::new(Fake::new(move |mcp, cancel, on_text| {
+            let (intro, table) = prose.split_at(prose.find('|').unwrap());
+            on_text(intro);
+            on_text(table);
+            let (asked, _) = mcp.call("dispatch_mission", mission["args"].clone());
+            assert!(asked.contains("preguntó al usuario"), "{asked}");
+            on_text("AFTER_QUESTION");
+            Err(wait_for_cancel(cancel))
+        }));
+        r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone() as Arc<dyn NativeRunner>)));
+
+        let first = r.aether.say("Crea un agente para mejorar la búsqueda web").unwrap().reply;
+        let events = r.events();
+        let prompt = events.iter().position(|e| matches!(e, AetherEvent::ToolWaiting { .. } | AetherEvent::Confirm { .. })).unwrap();
+        assert!(events[..prompt].iter().any(|e| matches!(e, AetherEvent::Say { text, is_final: true } if text == &explanation)),
+            "native={native} picker={picker}: missing final explanation before the prompt");
+        let question = first.strip_prefix(&explanation).unwrap().trim();
+        if picker {
+            assert!(question.ends_with(QUESTION), "{question}");
+            let view = r.aether.launch_selection().unwrap();
+            r.aether.choose_launch(&view.id, "claude-opus-5-5", Some("high"), Some("")).unwrap();
+        } else {
+            assert!(question.starts_with("Para esto necesito tu OK"), "{question}");
+        }
+        assert_eq!(t9_spawn_count(&r), 0);
+        let second = r.aether.say("sí").unwrap().reply;
+        assert_eq!(t9_spawn_count(&r), 1);
+        assert!(!second.contains("Comparación"));
+        let history: Vec<_> = r.aether.history().into_iter().filter(|t| t.role == "aether").map(|t| t.text).collect();
+        assert_eq!(history.iter().filter(|s| s.contains("Comparación")).count(), 1);
+        assert_eq!(history[0], explanation);
+        assert!(!history.iter().any(|s| s.contains("AFTER_QUESTION")));
     }
 }
 

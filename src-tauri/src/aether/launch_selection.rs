@@ -359,7 +359,8 @@ impl Aether {
         let (place, images, saved) = match request {
             Request::Agent { raw, then, .. } => {
                 let (folder, saved) = self.assistant.launch_place(raw).unwrap_or_else(|| (raw.target_session.clone(), None));
-                (dispatch::tools::folder_place(&folder), then.as_ref().map_or(0, |t| t.images.len()), saved.is_some())
+                let reason = dispatch::worktree::inspect_folder_git_state(std::path::Path::new(&folder));
+                (dispatch::tools::folder_place_for(&folder, reason), then.as_ref().map_or(0, |t| t.images.len()), saved.is_some())
             }
             Request::Mission(m) => (m.place_text(), m.shared_images.len(), false),
             Request::Delegation(d) => (d.mission.place_text(), d.mission.shared_images.len(), false),

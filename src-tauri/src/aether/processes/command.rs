@@ -1,11 +1,11 @@
 //! A small grammar for project tasks, separate from the verification allowlist.
 //! No model-supplied executable path, shell string, environment or redirection.
 use super::Kind;
-use super::git::Action;
+use super::git::{Action, Selection};
 use crate::verify::{allowlist::Program, exec};
 use std::{io::Read, path::{Path, PathBuf}, process::Command};
 
-const INVALID: &str = "Usa un comando de servidor, compilación o Git admitido, sin shell ni operadores (por ejemplo: npm run dev, cargo build, git switch rama o git pull).";
+const INVALID: &str = "Usa un comando de servidor, compilación o Git admitido, sin shell ni operadores. Para Git: git switch rama, git pull, git add, git commit o git merge rama. Indica los archivos en paths y el mensaje del commit en message.";
 const MANIFEST: &str = "No pude verificar el archivo o el script en esa carpeta. Revisa la carpeta y los scripts del proyecto.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +21,20 @@ fn port(value: &str) -> bool {
 }
 
 impl Recipe {
+    pub(super) fn from_args(args: &serde_json::Value) -> Result<Self, String> {
+        let fields = args.as_object().ok_or("Faltan folder y command.")?;
+        let line = args["command"].as_str().ok_or("Falta command.")?;
+        if fields.keys().any(|k| !matches!(k.as_str(), "folder" | "command" | "paths" | "message")) {
+            return Err(INVALID.into());
+        }
+        if matches!(line, "git add" | "git commit") {
+            let files = Selection::parse(line, fields.get("paths"), fields.get("message"))?;
+            return Ok(Self { kind: Kind::Git, program: "git".into(), args: Vec::new(), git: Some(Action::Files(files)) });
+        }
+        if fields.contains_key("paths") || fields.contains_key("message") { return Err(INVALID.into()); }
+        Self::parse(line)
+    }
+
     pub(super) fn parse(line: &str) -> Result<Self, String> {
         if line.len() > 300 || line.chars().any(char::is_control) { return Err(INVALID.into()); }
         let words: Vec<_> = line.split_ascii_whitespace().collect();
@@ -28,6 +42,8 @@ impl Recipe {
         let (kind, args, git) = match (program, args) {
             ("git", ["switch", branch]) if super::git::branch_shape(branch) => (Kind::Git, Vec::new(), Some(Action::Switch((*branch).into()))),
             ("git", ["pull"]) => (Kind::Git, Vec::new(), Some(Action::Pull)),
+            ("git", ["merge", branch]) if super::git::branch_shape(branch) && !branch.starts_with("refs/") =>
+                (Kind::Git, Vec::new(), Some(Action::Merge((*branch).into()))),
             ("npm" | "pnpm" | "yarn" | "bun", _) => {
                 let rest = args.strip_prefix(&["run"]).unwrap_or(args);
                 let Some((&script, options)) = rest.split_first() else { return Err(INVALID.into()); };

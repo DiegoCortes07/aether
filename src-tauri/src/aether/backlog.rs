@@ -2194,7 +2194,7 @@ impl Aether {
                         results.push(format!("tool: {} -> {}\n", clean(&call.tool, 30), clean(&done, 400)));
                         if started {
                             // The card already said where each one works.
-                            said.push(done.lines().filter(|l| !l.trim().is_empty() && !["- **Carpeta:**", "- **Rama:**", "- **Por comprobar:**"].iter().any(|b| l.starts_with(b))).collect::<Vec<_>>().join("\n"));
+                            said.push(done.lines().filter(|l| !l.trim().is_empty() && !["- **Carpeta:**", "- **Rama:**", "- **Por comprobar:**", "- Web:"].iter().any(|b| l.starts_with(b))).collect::<Vec<_>>().join("\n"));
                         } else {
                             said.push(format!("{}: {done}", super::unlaunched::label(&call)));
                             self.launch_failed(&call, &done);

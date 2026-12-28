@@ -1,9 +1,13 @@
 //! One OS file lock per database, held through reconciliation and the whole
 //! sequential queue. Exiting a TUI never drops this process's handle.
+use super::{trees, Attempt};
 use crate::{
-    aether::{workbench::Status, Aether},
+    aether::{
+        workbench::{Status, Workbench},
+        Aether,
+    },
     collector::now_ms,
-    persistence::Memory,
+    persistence::{workbenches::ReconcileFact, Memory},
 };
 use std::{fs::File, path::Path};
 
@@ -168,6 +172,59 @@ pub(in crate::aether) fn run_queue(
     Ok(())
 }
 
+fn reconcile_attempt(w: &Workbench, a: &Attempt) -> ReconcileFact {
+    if a.head.as_deref().is_some_and(|h| h != a.base.as_str()) {
+        return ReconcileFact::Uncertain {
+            reason: "el intento ya registró un HEAD distinto de la base".into(),
+        };
+    }
+    let repo = Path::new(&w.repo);
+    if a.branch.is_empty() || a.base.is_empty() || !repo.is_dir() {
+        return ReconcileFact::Uncertain {
+            reason: "reserva sin ruta, rama o repositorio verificable".into(),
+        };
+    }
+    match a.path.try_exists() {
+        Err(_) => ReconcileFact::Uncertain {
+            reason: "no se pudo comprobar la ruta del worktree".into(),
+        },
+        Ok(false) => {
+            if trees::tip(repo, &w.base_branch).is_err() {
+                return ReconcileFact::Uncertain {
+                    reason: "repositorio inaccesible durante la reconciliación".into(),
+                };
+            }
+            match trees::tip_optional(repo, &a.branch) {
+                Ok(None) => ReconcileFact::CleanUnstarted,
+                Ok(Some(head)) if head == a.base => ReconcileFact::CleanUnstarted,
+                Ok(Some(head)) => ReconcileFact::CleanAt { head },
+                Err(err) => ReconcileFact::Uncertain {
+                    reason: format!("no se pudo comprobar la rama del intento: {err}"),
+                },
+            }
+        }
+        Ok(true) => {
+            if trees::inspect(repo, a, Some(&a.base), false).is_ok() {
+                return match trees::discard(repo, a) {
+                    Ok(()) => ReconcileFact::CleanUnstarted,
+                    Err(e) => ReconcileFact::Uncertain {
+                        reason: format!(
+                            "worktree limpio pero no se pudo retirar con seguridad: {e}"
+                        ),
+                    },
+                };
+            }
+            if let Ok(head) = trees::inspect(repo, a, None, true) {
+                return ReconcileFact::CleanAt { head };
+            }
+            ReconcileFact::Uncertain {
+                reason: "worktree con cambios sin confirmar o estado Git pendiente de inspección"
+                    .into(),
+            }
+        }
+    }
+}
+
 pub(crate) fn drain(root: &Path, engine: &Aether, m: &Memory) -> Result<(), String> {
     use std::io::Write;
     if !expected_database(&m.night_database()?) {
@@ -182,7 +239,7 @@ pub(crate) fn drain(root: &Path, engine: &Aether, m: &Memory) -> Result<(), Stri
         startup.lock().map_err(|e| e.to_string())?;
         let guard = exclusive(&path)?;
         if guard.is_some() {
-            m.night_recover(now_ms())?;
+            m.night_recover_reconciled(now_ms(), reconcile_attempt)?;
         }
         if !announced {
             let mut out = std::io::stdout().lock();
@@ -210,7 +267,12 @@ fn another_controller_cannot_reconcile_while_someone_owns_the_queue() {
     let first = exclusive(&path).unwrap().unwrap();
     assert!(exclusive(&path).unwrap().is_none());
     drop(first);
-    assert!(exclusive(&path).unwrap().is_some());
+    // On Unix a program that another test launches holds a copy of the lock from its fork to its exec: it goes in an instant.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while exclusive(&path).unwrap().is_none() {
+        assert!(std::time::Instant::now() < until, "the lock outlived its owner");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     std::fs::remove_file(path).unwrap();
 }
 
@@ -227,4 +289,53 @@ fn launch_requires_a_positive_backend_acknowledgement() {
     assert!(acknowledged(&b"night-ready-v1"[..]).is_err());
     assert!(acknowledged(&b"night-ready-v2\n"[..]).is_err());
     assert!(acknowledged(&b"night-ready-v1\n"[..]).is_ok());
+}
+
+#[test]
+fn reconcile_attempt_fails_closed_without_verifiable_repo_or_branch() {
+    use crate::aether::workbench::{Kind, Limits};
+    let missing_repo = std::env::temp_dir().join(format!(
+        "aether-missing-repo-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let w = Workbench::new(
+        "w-rec",
+        None,
+        &missing_repo.to_string_lossy(),
+        "main",
+        "objetivo",
+        Kind::Goal,
+        Limits::default(),
+        &[],
+        1,
+    )
+    .unwrap();
+    let empty_attempt = Attempt::default();
+    assert!(matches!(
+        reconcile_attempt(&w, &empty_attempt),
+        ReconcileFact::Uncertain { .. }
+    ));
+    let unbacked_attempt = Attempt {
+        branch: "aether/night-123456-123456".into(),
+        base: "a".repeat(40),
+        path: missing_repo.join("wt"),
+        ..Default::default()
+    };
+    assert!(matches!(
+        reconcile_attempt(&w, &unbacked_attempt),
+        ReconcileFact::Uncertain { .. }
+    ));
+    let recorded_head_attempt = Attempt {
+        branch: "aether/night-123456-123456".into(),
+        base: "a".repeat(40),
+        head: Some("b".repeat(40)),
+        path: missing_repo.join("wt"),
+        ..Default::default()
+    };
+    assert_eq!(
+        reconcile_attempt(&w, &recorded_head_attempt),
+        ReconcileFact::Uncertain {
+            reason: "el intento ya registró un HEAD distinto de la base".into()
+        }
+    );
 }

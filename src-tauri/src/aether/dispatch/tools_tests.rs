@@ -2950,7 +2950,7 @@ fn mission_status_says_the_objective_what_the_agent_does_now_and_the_phase_its_g
     let now = crate::collector::now_ms();
     let mut prompt = crate::model::AgentEvent::new(crate::model::Agent::Claude, "s-menu", now, crate::model::Kind::Prompt);
     prompt.project = Some(worktree.to_string_lossy().into_owned());
-    prompt.text = Some(format!("arregla el CSS {}", crate::aether::edit::handoff::FINISH_LINE));
+    prompt.text = Some(r.aether.missions.lock().unwrap()[0].request.task.clone());
     let mut run = prompt.clone();
     (run.kind, run.ts, run.text, run.tool, run.detail, run.call_id) = (crate::model::Kind::ToolStart, now + 1, None, Some("Bash".into()), Some("npm test".into()), Some("c1".into()));
     r.store.push(prompt);
@@ -3458,7 +3458,7 @@ fn a_mission_task_longer_than_a_routine_one_is_shown_whole_on_its_question_and_i
     let task = "revisa por qué se duplican los subagentes de antigravity en el radar y propón un arreglo. ".repeat(20);
     let task = task.trim().to_owned();
     assert!((801..=2000).contains(&task.chars().count()), "{}", task.chars().count());
-    let plan = super::worktree::Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) };
+    let plan = super::worktree::Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()), folder_reason: None };
     let request = super::tools::MissionRequest { web_policy: crate::aether::mission_web::Policy::No, id: "abc123".into(), plan, program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: task.clone(), note: None, launch: Default::default(), recommended: None, in_words: true, motive: None, shared_images: Vec::new() };
     assert!(request.summary().contains(&format!("con la tarea «{task}»")), "{}", request.summary());
     let parts = request.parts();
@@ -3466,7 +3466,7 @@ fn a_mission_task_longer_than_a_routine_one_is_shown_whole_on_its_question_and_i
 }
 
 fn bare_request(program: &str, label: &str, launch: crate::terminal::protocol::LaunchOptions, recommended: Option<Recommended>, in_words: bool) -> super::tools::MissionRequest {
-    let plan = super::worktree::Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) };
+    let plan = super::worktree::Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()), folder_reason: None };
     super::tools::MissionRequest { web_policy: crate::aether::mission_web::Policy::No, id: "abc123".into(), plan, program: program.into(), label: label.into(), reason: "motivo".into(), task: "haz esto".into(), note: None, launch, recommended, in_words, motive: None, shared_images: Vec::new() }
 }
 
@@ -3540,6 +3540,7 @@ fn the_card_of_a_mission_says_each_fact_on_a_line_of_its_own() {
         Recomendación: perfil opus-sonnet-deepseek: trabajo normal: Opus diseña, Sonnet, Terra o DeepSeek programan\n\
         Si prefieres otro modelo, esfuerzo o perfil, dímelo con palabras en vez de confirmar\n\
         Carpeta: p\n\
+        Web: no. Trabaja solo con material local; no consultes internet.\n\
         Rama: aether/x\n\
         Base: commit deadbee de r; los cambios sin commitear de tu árbol no entran");
     // Any other program says only what was chosen, and one without a task says so.
@@ -3547,7 +3548,7 @@ fn the_card_of_a_mission_says_each_fact_on_a_line_of_its_own() {
     plain.task = String::new();
     let parts = plain.parts();
     assert_eq!(parts.len(), 1, "{parts:?}");
-    assert_eq!(parts[0].text, format!("Crear un worktree aislado y lanzar Codex\nModelo: gpt-6.2-astra\nMotivo: motivo\nCarpeta: p\nRama: aether/x\nBase: commit deadbee de r; los cambios sin commitear de tu árbol no entran\nTarea: {}", crate::aether::NO_TASK));
+    assert_eq!(parts[0].text, format!("Crear un worktree aislado y lanzar Codex\nModelo: gpt-6.2-astra\nMotivo: motivo\nCarpeta: p\nWeb: no. Trabaja solo con material local; no consultes internet.\nRama: aether/x\nBase: commit deadbee de r; los cambios sin commitear de tu árbol no entran\nTarea: {}", crate::aether::NO_TASK));
 }
 
 /// The model of the next turn reads what is open and what just closed about a launch: the agent, the model and the
@@ -6358,4 +6359,73 @@ fn work_an_agent_threw_away_after_its_notice_is_told() {
     r.host.alive.store(false, Ordering::SeqCst);
     assert!(wait_for(|| notices(&r, "tirada").len() == 2), "{:?}", r.says());
     assert!(notices(&r, "tirada")[1].contains("sin cambios"), "{:?}", notices(&r, "tirada"));
+}
+
+#[test]
+fn launch_selection_facts_place_distinguishes_no_git_no_commits_and_normal_git_repos() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    let no_git = r.t.root.join("carpeta-sin-git");
+    std::fs::create_dir_all(&no_git).unwrap();
+    let no_commits = r.t.root.join("repo-sin-commits");
+    std::fs::create_dir_all(&no_commits).unwrap();
+    git(&no_commits, &["init", "-q", "-b", "main"]);
+
+    let no_git_str = no_git.to_string_lossy().into_owned();
+    let no_commits_str = no_commits.to_string_lossy().into_owned();
+    let normal_str = r.repo();
+
+    // 1. start_agent: distinct honest warnings in Facts.place, never in danger; normal repo unchanged.
+    for (folder, expected) in [
+        (&normal_str, format!("directo en {normal_str}, sin rama aparte")),
+        (&no_git_str, format!("directo en {no_git_str} (carpeta sin Git, sin rama aislada)")),
+        (&no_commits_str, format!("directo en {no_commits_str} (repositorio Git sin commits todavía; trabaja directo en la carpeta sin rama aislada)")),
+    ] {
+        r.model(&[call("start_agent", serde_json::json!({"folder": folder, "program": "claude", "task": PARSER_TASK}))]);
+        r.aether.say(PARSER_TASK).unwrap();
+        let view = r.aether.launch_selection().unwrap();
+        assert_eq!(view.facts.place, expected, "{folder}");
+        assert!(view.facts.danger.is_empty(), "{folder}: {:?}", view.facts.danger);
+        assert!(r.aether.cancel_launch_selection(&view.id));
+    }
+
+    // 2. dispatch_mission (isolation omitted): resolves seamlessly to picker with honest Facts.place and empty danger.
+    for (folder, slug, expected) in [
+        (&no_git_str, "sin-git", format!("directo en {no_git_str} (carpeta sin Git, sin rama aislada)")),
+        (&no_commits_str, "sin-commits", format!("directo en {no_commits_str} (repositorio Git sin commits todavía; trabaja directo en la carpeta sin rama aislada)")),
+    ] {
+        r.model(&[call("dispatch_mission", serde_json::json!({"repo": folder, "program": "claude", "slug": slug, "task": PARSER_TASK}))]);
+        r.aether.say("lanza un agente").unwrap();
+        let view = r.aether.launch_selection().unwrap();
+        assert_eq!(view.facts.place, expected, "{folder}");
+        assert!(view.facts.danger.is_empty(), "{folder}: {:?}", view.facts.danger);
+        r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+        assert!(r.aether.launch_chosen(&view.id, &[], None).unwrap().reply.starts_with("Hecho."));
+    }
+    assert_eq!(r.host.launches.lock().unwrap().len(), 2);
+    r.aether.stop_all();
+}
+
+#[test]
+fn mixed_batch_with_normal_git_repo_and_zero_commit_or_no_git_folder_prepares_both_without_rollback() {
+    let r = rig();
+    let no_git = r.t.root.join("notas-sin-git");
+    std::fs::create_dir_all(&no_git).unwrap();
+    let no_commits = r.t.root.join("repo-vacio");
+    std::fs::create_dir_all(&no_commits).unwrap();
+    git(&no_commits, &["init", "-q", "-b", "main"]);
+
+    for (extra_folder, slug, expected_notice) in [
+        (&no_git, "notas", super::tools::FOLDER_NOTICE),
+        (&no_commits, "vacio", super::tools::NO_COMMITS_NOTICE),
+    ] {
+        r.model(&[call("batch_actions", serde_json::json!({"actions": [
+            {"tool": "dispatch_mission", "args": {"repo": r.repo(), "program": "claude", "slug": format!("git-{slug}"), "task": "revisa el README"}},
+            {"tool": "dispatch_mission", "args": {"repo": extra_folder, "program": "claude", "slug": slug, "task": "ordena los archivos"}},
+        ]})), DONE.into()]);
+        let q = r.aether.say("lanza los dos agentes").unwrap().reply;
+        assert!(q.contains(&format!("git-{slug}")) && q.contains(expected_notice), "{slug}: {q}");
+        assert!(r.aether.question_expires().is_some(), "batch must stay staged without rollback: {slug}");
+        r.aether.say("no").unwrap();
+    }
 }

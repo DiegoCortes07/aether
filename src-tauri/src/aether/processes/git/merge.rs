@@ -1,0 +1,136 @@
+//! Safe inspection and execution arguments for a confirmed local branch merge.
+use super::{branch_name, check_config, git};
+use crate::aether::workspace::Runner;
+use std::{path::Path, process::Command};
+
+const INVALID: &str = "Indica una rama local válida distinta de la rama actual.";
+const UNSAFE_CONFIG: &str = "No puedo integrar ramas mientras haya configuración de Git que pueda ejecutar programas durante la fusión.";
+const PREFLIGHT: &str = "No pude confirmar que la integración local sea segura; revisa los conflictos o el historial y vuelve a intentarlo.";
+
+/// Read-only preview of the exact local source commit that an approved merge will use.
+pub(super) fn inspect(runner: &dyn Runner, root: &Path, current: &str, source: &str) -> Result<String, String> {
+    if current == source || source.starts_with("refs/") {
+        return Err(INVALID.into());
+    }
+    branch_name(runner, root, source)?;
+    // Git normalizes the final config component to lower case. Inspect names only:
+    // neither a custom merge driver nor per-branch options belong in this recipe.
+    let settings = ["config", "--name-only", "--get-regexp",
+        r"^(merge\..*\.driver|branch\..*\.mergeoptions|merge\.verifysignatures)$"].map(str::to_owned);
+    check_config(runner.run_readonly_git(&settings, root), UNSAFE_CONFIG)?;
+    check_config(runner.run("git", &settings, root), UNSAFE_CONFIG)?;
+
+    let reference = format!("refs/heads/{source}");
+    let tip = git(runner, root, &["show-ref", "--verify", "--hash", &reference]).map_err(|_| INVALID)?;
+    if !crate::aether::git_tools::publish::oid(&tip) { return Err(INVALID.into()); }
+    Ok(tip)
+}
+
+/// Check the pinned merge without changing the index, worktree, or refs. Git may write loose objects.
+pub(super) fn preflight(runner: &dyn Runner, root: &Path, head: &str, tip: &str) -> Result<(), String> {
+    if !crate::aether::git_tools::publish::oid(head) || !crate::aether::git_tools::publish::oid(tip) {
+        return Err(PREFLIGHT.into());
+    }
+    let args = ["merge-tree", "--write-tree", head, tip].map(str::to_owned);
+    // After the config guards and written approval, use the same effective merge
+    // settings as the real command (notably merge.renames and global attributes).
+    // run_readonly_git deliberately hides global and system configuration.
+    match runner.run("git", &args, root) {
+        Ok((0, out)) if out.lines().next().is_some_and(crate::aether::git_tools::publish::oid) => Ok(()),
+        Ok((1, _)) => Err("Las ramas tienen conflictos. No inicié la fusión ni cambié los archivos.".into()),
+        _ => Err(PREFLIGHT.into()),
+    }
+}
+
+/// Configure a pre-pinned Git command; the caller owns process supervision and environment isolation.
+pub(super) fn configure(command: &mut Command, current: &str, source: &str, tip: &str) {
+    command.args(["-c", "rerere.enabled=false", "merge", "--strategy=ort", "--ff", "--no-edit",
+        "--no-stat", "--no-gpg-sign", "--no-autostash", "--no-overwrite-ignore", "-m"]);
+    command.arg(format!("Merge local branch '{source}' into {current}")).arg(tip);
+    command.env("GIT_MERGE_AUTOEDIT", "no").env("GIT_ALLOW_PROTOCOL", "");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct Fake { answers: Mutex<Vec<(i32, String)>>, calls: Mutex<Vec<Vec<String>>> }
+    impl Fake {
+        fn new(answers: Vec<(i32, &str)>) -> Self {
+            Self { answers: Mutex::new(answers.into_iter().map(|(c, s)| (c, s.into())).collect()), calls: Mutex::new(Vec::new()) }
+        }
+    }
+    impl Runner for Fake {
+        fn run(&self, _program: &str, args: &[String], _cwd: &Path) -> Result<(i32, String), String> { self.call(args) }
+        fn run_readonly_git(&self, args: &[String], _cwd: &Path) -> Result<(i32, String), String> { self.call(args) }
+    }
+    impl Fake {
+        fn call(&self, args: &[String]) -> Result<(i32, String), String> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            Ok(self.answers.lock().unwrap().remove(0))
+        }
+    }
+
+    const OID: &str = "0123456789abcdef0123456789abcdef01234567";
+    #[test]
+    fn inspect_returns_only_a_verified_local_tip_after_safe_config_checks() {
+        let f = Fake::new(vec![(0, ""), (1, ""), (1, ""), (0, OID)]);
+        assert_eq!(inspect(&f, Path::new("repo"), "main", "topic").unwrap(), OID);
+        let calls = f.calls.lock().unwrap();
+        assert!(calls.iter().all(|a| !a.iter().any(|s| s == "--show-origin")));
+        assert_eq!(calls.last().unwrap(), &["show-ref", "--verify", "--hash", "refs/heads/topic"]);
+    }
+
+    #[test]
+    fn inspect_rejects_current_or_non_local_branch_without_running_git() {
+        let f = Fake::new(vec![]);
+        assert!(inspect(&f, Path::new("repo"), "main", "main").is_err());
+        assert!(f.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn inspect_refuses_executable_merge_driver() {
+        let f = Fake::new(vec![(0, ""), (1, ""), (0, "merge.custom.driver")]);
+        assert!(inspect(&f, Path::new("repo"), "main", "topic").is_err());
+        assert_eq!(f.calls.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn preflight_uses_only_pinned_oids_and_refuses_conflicts() {
+        let f = Fake::new(vec![(1, "CONFLICT")]);
+        assert!(preflight(&f, Path::new("repo"), OID, OID).is_err());
+        assert_eq!(*f.calls.lock().unwrap(), vec![vec!["merge-tree", "--write-tree", OID, OID].into_iter().map(str::to_owned).collect::<Vec<_>>()]);
+    }
+
+    #[test]
+    fn a_clean_isolated_preview_cannot_overrule_a_conflict_under_effective_merge_settings() {
+        // A rename + edit can merge cleanly by default but conflict with merge.renames=false.
+        struct DifferentSettings;
+        impl Runner for DifferentSettings {
+            fn run(&self, program: &str, args: &[String], _: &Path) -> Result<(i32, String), String> {
+                assert_eq!(program, "git");
+                assert_eq!(args[0], "merge-tree");
+                Ok((1, "CONFLICT (modify/delete)".into()))
+            }
+            fn run_readonly_git(&self, _: &[String], _: &Path) -> Result<(i32, String), String> {
+                Ok((0, OID.into()))
+            }
+        }
+        let why = preflight(&DifferentSettings, Path::new("repo"), OID, OID).unwrap_err();
+        assert!(why.contains("conflictos"));
+    }
+
+    #[test]
+    fn configured_merge_is_noninteractive_and_pins_the_tip() {
+        let mut command = Command::new("git");
+        configure(&mut command, "main", "topic", OID);
+        let args = command.get_args().map(|a| a.to_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(args.last(), Some(&OID));
+        for option in ["--strategy=ort", "--ff", "--no-edit", "--no-gpg-sign", "--no-autostash", "--no-overwrite-ignore"] {
+            assert!(args.contains(&option), "{option}");
+        }
+        assert!(!args.contains(&"topic"));
+        assert_eq!(command.get_envs().find(|(k, _)| *k == "GIT_MERGE_AUTOEDIT").unwrap().1.unwrap(), "no");
+    }
+}

@@ -585,7 +585,9 @@ fn a_selected_resting_session_keeps_its_known_assignment() {
     let lines = tree(&[agent], &HashSet::new());
     let list = brief(&lines, Some(1), &[], 44, true);
     let rows = drawn(&list, 44);
-    assert!(rows.iter().any(|line| line.contains("rev · Revisar confirmaciones") && line.contains("2m")), "{rows:#?}");
+    // A resting session keeps its card (b3ea38df): what it was asked on the first row, that it rests and since when under it.
+    let at = rows.iter().position(|line| line.contains("rev · Revisar confirmaciones")).unwrap_or_else(|| panic!("{rows:#?}"));
+    assert!(rows[at + 1].contains("en reposo") && rows[at + 1].contains("2m"), "{rows:#?}");
     assert!(list.marks.iter().all(|mark| mark.x + mark.width() <= 44));
 }
 

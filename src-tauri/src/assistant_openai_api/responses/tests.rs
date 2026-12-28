@@ -50,3 +50,24 @@ fn native_response_images_use_input_image_url_strings() {
         {"type":"input_image","image_url":"data:image/png;base64,AA=="}
     ]));
 }
+
+#[test]
+fn native_response_assistant_array_parts_use_output_text() {
+    let body = body("gpt-6.1-sol", None, "system", &[], &[
+        json!({"role":"user","content":[{"type":"text","text":"ask"}]}),
+        json!({"role":"assistant","content":[
+            {"type":"text","text":"first"},
+            {"type":"output_text","text":"second"},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}
+        ]}),
+        json!({"role":"assistant","content":[]}),
+        json!({"role":"assistant","content":[{"type":"unknown","text":"skip"}]}),
+    ]);
+    assert_eq!(body["input"], json!([
+        {"role":"user","content":[{"type":"input_text","text":"ask"}]},
+        {"role":"assistant","content":[
+            {"type":"output_text","text":"first"},
+            {"type":"output_text","text":"second"}
+        ]}
+    ]));
+}

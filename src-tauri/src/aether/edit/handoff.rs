@@ -3,6 +3,7 @@
 //! A handoff says what is wanted and why and gathers what may help; how to get there is the agent's (handoffs-con-contexto).
 //! The model writes the brief, of which only the objective is required. AETHER adds, in its own fixed words, the frame,
 //! where the mission works, the other agents it found in its own records, the protections and the closing.
+use crate::aether::dispatch::worktree::FolderReason;
 use crate::assistant::{clean, policy};
 use crate::persistence::{autonomy_tools::metadata_path, Memory};
 use std::collections::BTreeSet;
@@ -62,6 +63,15 @@ pub(in crate::aether) fn with_task_done_instruction(task: String) -> String {
 
 /// The closing words of a mission that works directly on a folder with no Git: nothing to commit or integrate.
 pub(crate) const FOLDER_FINISH: &str = "Trabajas directamente sobre la carpeta, sin Git: no ejecutes git init ni hagas commits ni crees ramas. Antes de dar la tarea por terminada, comprueba que el resultado cumple lo que pide el encargo (objetivo, `acceptance` y alcance) y comprueba lo necesario para respaldarlo. Al terminar, resume qué archivos cambiaste (creados, modificados o movidos) y qué no pudiste hacer; di también qué lograste, qué comprobaste y qué quedó pendiente.";
+/// The closing words of a mission that works directly on a Git repository with no commits yet: no worktree or branch.
+pub(crate) const NO_COMMITS_FOLDER_FINISH: &str = "Trabajas directamente sobre esta carpeta porque el repositorio Git no tiene commits todavía y no se puede crear worktree ni rama aislada: no crees ramas, no integres ni publiques nada ni des por lista una rama. Antes de dar la tarea por terminada, comprueba que el resultado cumple lo que pide el encargo (objetivo, `acceptance` y alcance) y comprueba lo necesario para respaldarlo. Al terminar, resume qué archivos cambiaste (creados, modificados o movidos), qué lograste, qué comprobaste y qué quedó pendiente. Cierra tu respuesta con una sola línea: `LISTO EN CARPETA: sí`, o `LISTO EN CARPETA: no` seguida de qué falta.";
+/// Folder-safe Git-only project policy instruction: keeps the local execution and remote restrictions without
+/// branch/commit instructions and without any `assistant::policy` danger or send keywords.
+pub(crate) const FOLDER_GIT_ONLY_INSTRUCTION: &str = "Git-only project policy: work only in this folder without creating branches or commits. Report a concise summary of file changes and each check actually run with its observed result; explicitly list checks not run or still pending. Do not contact remotes, access accounts or authentication data, open a pull request, or release work. Do not run builds, tests, or verification on AETHER's local PC; if your assigned environment is authorized for checks, report exactly what you ran and observed. The project owner will arrange external validation.";
+/// Prefix for non-retryable refusals caused by the user's own immutable turn containing sensitive data or control characters.
+pub(crate) const USER_REQUEST_REFUSAL_PREFIX: &str = "no puedo compartir íntegra la petición;";
+/// Prefix for non-retryable refusals caused by immutable chat history containing sensitive data or control characters.
+pub(crate) const HISTORY_REFUSAL_PREFIX: &str = "no puedo adjuntar íntegro el historial del chat;";
 /// Single-line Git mission closings for direct tasks without a handoff file.
 pub(crate) const SHORT_FINISH_LINE: &str = "Haz commit. Por defecto bastan las pruebas del cambio; si el encargo pide una mejora o un alcance amplio, comprueba lo que promete el resultado. Informa el resultado. Cierra con RAMA LISTA PARA INTEGRAR: sí o no y qué falta, o SIN CAMBIOS y el motivo.";
 pub(crate) const FINISH_LINE: &str = "Al terminar: haz commit de tu trabajo en esta rama. Salvo que el encargo pida una verificación completa, bastan las comprobaciones específicas del cambio; si pide una mejora o un alcance amplio, comprueba lo que promete el resultado. Indica qué comprobaste, con qué resultado y qué quedó pendiente. Cierra con RAMA LISTA PARA INTEGRAR: sí o no y qué falta, o SIN CAMBIOS y el motivo.";
@@ -322,6 +332,8 @@ pub(crate) struct Handoff {
     brief: [String; 6],
     /// The lines of `## project`, when AETHER knows where the mission works.
     project: Option<String>,
+    /// Original project facts, retained so `with_folder_reason` can re-render `## project` honestly.
+    project_facts: Option<ProjectFacts>,
     mentions: Vec<Mention>,
     /// What the model named and the handoff does not mention, and why: said on the confirmation card only.
     unresolved: Vec<(String, String)>,
@@ -338,6 +350,8 @@ pub(crate) struct Handoff {
     steps: bool,
     /// Whether the mission's repository explicitly opted into cloud-only execution.
     git_only: bool,
+    /// Why this handoff targets a direct-in-folder mission (`None` for isolated worktrees).
+    folder_reason: Option<FolderReason>,
     markdown: String,
     /// Byte range of AETHER's own closing words, never a match inside quoted history.
     finish: std::ops::Range<usize>,
@@ -381,7 +395,7 @@ fn section(markdown: &mut String, name: &str, text: &str, limit: usize) {
 }
 
 /// Where the mission works, in AETHER's fixed lines.
-fn project_lines(facts: &ProjectFacts) -> String {
+fn project_lines(facts: &ProjectFacts, folder_reason: Option<FolderReason>) -> String {
     // One line each and redacted; the bound of the whole section is what cuts them.
     let one = |text: &str| clean(text, usize::MAX);
     // Where a branch starts from: its source branch when the plan knows it, and the commit either way.
@@ -393,7 +407,10 @@ fn project_lines(facts: &ProjectFacts) -> String {
         ProjectFacts::Worktree { name, repo, branch, source_branch, base, worktree } => format!(
             "- Repositorio: {} (`{}`).\n- Tu rama `{}` {}; trabajas en `{}`.", one(name), one(repo), one(branch), from(source_branch, base), one(worktree)),
         ProjectFacts::Shared { name, repo, source_branch, base } => format!("- Repositorio: {} (`{}`).\n- Tu rama {}.", one(name), one(repo), from(source_branch, base)),
-        ProjectFacts::Folder { name, path } => format!("- Carpeta de trabajo: {} (`{}`), sin Git.", one(name), one(path)),
+        ProjectFacts::Folder { name, path } => match folder_reason {
+            Some(FolderReason::NoCommits) => format!("- Carpeta de trabajo: {} (`{}`), repositorio Git sin commits todavía (sin worktree ni rama aislada).", one(name), one(path)),
+            Some(FolderReason::NoGit) | None => format!("- Carpeta de trabajo: {} (`{}`), sin Git.", one(name), one(path)),
+        },
     };
     clipped(&lines, MAX_PROJECT)
 }
@@ -448,10 +465,12 @@ impl Handoff {
             }
             Mention { name: one(&agent.name), plain: format!("- {}\n{crossing}", one(&agent.said)), full: format!("{full}\n{crossing}"), relation }
         }).collect();
+        let project = brief.project.as_ref().map(|facts| project_lines(facts, None));
         let mut handoff = Self {
             // Sanitize and redact each brief section without clipping its instructions.
             brief: [brief.objective, brief.context, brief.constraints, brief.format, brief.plan, brief.acceptance].map(|text| sanitized(&text)),
-            project: brief.project.as_ref().map(project_lines),
+            project,
+            project_facts: brief.project,
             mentions,
             unresolved: brief.unresolved.iter().map(|(said, why)| (one(said), one(why))).collect(),
             evidence,
@@ -461,6 +480,7 @@ impl Handoff {
             conversation: None,
             steps: false,
             git_only,
+            folder_reason: None,
             markdown: String::new(),
             finish: 0..0,
         };
@@ -536,13 +556,35 @@ impl Handoff {
         } else if requests_public_web_research(self.request.as_deref().unwrap_or(objective), constraints) {
             say("public_web_research", WEB_RESEARCH_GUIDANCE);
         }
-        // AETHER's own words, the same for every mission: how the work must be left so its branch can be integrated.
+        // AETHER's own words: how the work must be left (isolated branch vs folder without Git vs 0-commit repo).
         markdown.push_str("## finish\n\n");
         let start = markdown.len();
-        markdown.push_str(FINISH);
-        if self.git_only {
-            markdown.push_str("\n\n");
-            markdown.push_str(crate::aether::cloud_policy::MISSION_INSTRUCTION);
+        match self.folder_reason {
+            Some(FolderReason::NoGit) => {
+                markdown.push_str(FOLDER_FINISH);
+                if self.git_only {
+                    markdown.push_str("\n\n");
+                    markdown.push_str(FOLDER_GIT_ONLY_INSTRUCTION);
+                }
+                markdown.push_str("\n\n");
+                markdown.push_str(TASK_DONE_INSTRUCTION);
+            }
+            Some(FolderReason::NoCommits) => {
+                markdown.push_str(NO_COMMITS_FOLDER_FINISH);
+                if self.git_only {
+                    markdown.push_str("\n\n");
+                    markdown.push_str(FOLDER_GIT_ONLY_INSTRUCTION);
+                }
+                markdown.push_str("\n\n");
+                markdown.push_str(TASK_DONE_INSTRUCTION);
+            }
+            None => {
+                markdown.push_str(FINISH);
+                if self.git_only {
+                    markdown.push_str("\n\n");
+                    markdown.push_str(crate::aether::cloud_policy::MISSION_INSTRUCTION);
+                }
+            }
         }
         let finish = start..markdown.len();
         markdown.push_str("\n\n");
@@ -578,7 +620,9 @@ impl Handoff {
         if request.trim().is_empty() || request.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
             || crate::assistant::redact(request) != request
         {
-            return Err("no puedo compartir íntegra la petición; vuelve a enviarla sin datos sensibles ni caracteres de control".into());
+            return Err(format!(
+                "{USER_REQUEST_REFUSAL_PREFIX} el bloqueo está en el mensaje original del usuario (contiene datos sensibles o caracteres de control). No reintentes dispatch_mission en este turno: pide al usuario que vuelva a enviarla sin datos sensibles ni caracteres de control"
+            ));
         }
         let too_long = || "la petición íntegra no cabe en el handoff; acota el encargo antes de lanzarlo".to_owned();
         // A request that cannot fit is refused before the document is written again around it.
@@ -596,7 +640,9 @@ impl Handoff {
         if history.trim().is_empty() || history.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
             || crate::assistant::redact(history) != history
         {
-            return Err("no puedo adjuntar íntegro el historial del chat; acota la petición o vuelve a pedir el encargo sin datos sensibles".into());
+            return Err(format!(
+                "{HISTORY_REFUSAL_PREFIX} el bloqueo está en el historial original del chat (contiene datos sensibles o caracteres de control). No reintentes dispatch_mission en este turno: pide al usuario que acote la petición o vuelva a pedir el encargo sin datos sensibles"
+            ));
         }
         let too_long = || "el handoff con el historial del chat no cabe en el límite permitido; acota el encargo antes de lanzarlo".to_owned();
         if history.len() > MAX_READ { return Err(too_long()); }
@@ -604,6 +650,15 @@ impl Handoff {
         self.render();
         if self.markdown.len() > MAX_READ { return Err(too_long()); }
         Ok(self)
+    }
+
+    pub(in crate::aether) fn with_folder_reason(mut self, reason: Option<FolderReason>) -> Self {
+        if self.folder_reason != reason {
+            self.folder_reason = reason;
+            self.project = self.project_facts.as_ref().map(|facts| project_lines(facts, reason));
+            self.render();
+        }
+        self
     }
 
     pub(in crate::aether) fn with_web_notice(mut self, notice: &'static str) -> Result<Self, String> {
@@ -637,8 +692,21 @@ impl Handoff {
     /// The same handoff for a mission that works directly on a folder without Git: its finish section carries the folder
     /// words instead of the branch, commit and integration ones.
     fn for_folder(&self) -> Self {
-        let words = format!("{FOLDER_FINISH}\n\n{TASK_DONE_INSTRUCTION}");
+        self.for_folder_with_reason(FolderReason::NoGit)
+    }
+
+    pub(in crate::aether) fn for_folder_with_reason(&self, reason: FolderReason) -> Self {
+        let closing = match reason {
+            FolderReason::NoGit => FOLDER_FINISH,
+            FolderReason::NoCommits => NO_COMMITS_FOLDER_FINISH,
+        };
+        let words = if self.git_only {
+            format!("{closing}\n\n{FOLDER_GIT_ONLY_INSTRUCTION}\n\n{TASK_DONE_INSTRUCTION}")
+        } else {
+            format!("{closing}\n\n{TASK_DONE_INSTRUCTION}")
+        };
         let mut folder = self.clone();
+        folder.folder_reason = Some(reason);
         folder.markdown.replace_range(self.finish.clone(), &words);
         folder.finish.end = folder.finish.start + words.len();
         folder
@@ -685,6 +753,92 @@ fn dependable_handoff_keeps_the_original_request_without_markdown_escapes_or_cli
     let handoff = bare("Change the widget").with_user_request(&request).unwrap();
     assert!(handoff.markdown().contains(&format!("\n~~~~~\n{request}\n~~~~~\n")));
     assert!(bare("Change the widget").with_user_request("line\0break").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn no_commits_folder_handoff_renders_honest_project_and_finish_without_danger() {
+    let handoff = Handoff::build_unrecorded(HandoffBrief {
+        objective: "Revisa la configuración".into(),
+        project: Some(ProjectFacts::Folder { name: "power".into(), path: r"C:\Work\power".into() }),
+        ..Default::default()
+    }, Path::new("."), None).unwrap().with_folder_reason(Some(FolderReason::NoCommits));
+    let md = handoff.markdown();
+    assert!(md.contains("repositorio Git sin commits todavía"), "{md}");
+    assert!(md.contains(NO_COMMITS_FOLDER_FINISH), "{md}");
+    assert!(md.contains("LISTO EN CARPETA: sí"), "{md}");
+    assert!(md.contains(TASK_DONE_INSTRUCTION), "{md}");
+    assert!(!md.contains("RAMA LISTA PARA INTEGRAR") && !md.contains("Haz commit"), "{md}");
+    assert_eq!(policy::danger(NO_COMMITS_FOLDER_FINISH), policy::Danger::None);
+    assert_eq!(policy::danger(md), policy::Danger::None);
+}
+
+#[cfg(test)]
+#[test]
+fn folder_git_only_instruction_is_safe_and_rendered_for_folder_handoffs() {
+    assert_eq!(policy::danger(FOLDER_GIT_ONLY_INSTRUCTION), policy::Danger::None);
+    // Must not introduce any SEND_WORDS that would escalate a credential mention to Deny.
+    assert!(matches!(
+        policy::danger(&format!("No uses contraseña aquí. {FOLDER_GIT_ONLY_INSTRUCTION}")),
+        policy::Danger::None
+    ));
+    assert!(matches!(
+        policy::danger(&format!("Revisa la contraseña. {FOLDER_GIT_ONLY_INSTRUCTION}")),
+        policy::Danger::Max(_)
+    ));
+
+    let no_commits = bare("Revisa la configuración")
+        .with_git_only()
+        .with_folder_reason(Some(FolderReason::NoCommits));
+    let md = no_commits.markdown();
+    assert!(md.contains(NO_COMMITS_FOLDER_FINISH), "{md}");
+    assert!(md.contains(FOLDER_GIT_ONLY_INSTRUCTION), "{md}");
+    assert!(md.contains(TASK_DONE_INSTRUCTION), "{md}");
+    assert!(!md.contains(crate::aether::cloud_policy::MISSION_INSTRUCTION), "{md}");
+    assert_eq!(policy::danger(md), policy::Danger::None);
+
+    let no_git = bare("Ordena las notas")
+        .with_git_only()
+        .with_folder_reason(Some(FolderReason::NoGit));
+    let md_no_git = no_git.markdown();
+    assert!(md_no_git.contains(FOLDER_FINISH), "{md_no_git}");
+    assert!(md_no_git.contains(FOLDER_GIT_ONLY_INSTRUCTION), "{md_no_git}");
+    assert!(md_no_git.contains(TASK_DONE_INSTRUCTION), "{md_no_git}");
+    assert!(!md_no_git.contains(crate::aether::cloud_policy::MISSION_INSTRUCTION), "{md_no_git}");
+
+    let converted = bare("Prepara el proyecto").with_git_only().for_folder_with_reason(FolderReason::NoCommits);
+    assert!(converted.markdown().contains(NO_COMMITS_FOLDER_FINISH));
+    assert!(converted.markdown().contains(FOLDER_GIT_ONLY_INSTRUCTION));
+    assert!(converted.markdown().contains(TASK_DONE_INSTRUCTION));
+}
+
+#[cfg(test)]
+#[test]
+fn handoff_store_writes_no_commits_finish_for_zero_commit_git_repo() {
+    let root = std::env::temp_dir().join(format!("aether-handoff-nocommits-{}", uuid::Uuid::new_v4()));
+    let repo = root.join("empty-repo");
+    fs::create_dir_all(&repo).unwrap();
+    crate::aether::dispatch::worktree_tests::git(&repo, &["init", "-q", "-b", "main"]);
+    let store = HandoffStore::new(root.join("agent-radar"));
+    let handoff = bare("Prepara el proyecto");
+    let path = store.write(&repo, "abc123", &handoff).unwrap();
+    let written = fs::read_to_string(&path).unwrap();
+    assert!(written.contains(NO_COMMITS_FOLDER_FINISH) && written.contains(TASK_DONE_INSTRUCTION), "{written}");
+    assert!(!written.contains("RAMA LISTA PARA INTEGRAR") && !written.contains("Haz commit"), "{written}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[cfg(test)]
+#[test]
+fn immutable_user_request_and_history_refusals_tell_model_not_to_retry() {
+    let req_err = bare("Arregla esto").with_user_request("Usa token=ghp_123456789012345678901234567890123456").err().unwrap();
+    assert!(req_err.starts_with(USER_REQUEST_REFUSAL_PREFIX), "{req_err}");
+    assert!(req_err.contains("mensaje original del usuario") && req_err.contains("No reintentes dispatch_mission en este turno"), "{req_err}");
+    let ctrl_err = bare("Arregla esto").with_user_request("linea\0con-control").err().unwrap();
+    assert!(ctrl_err.starts_with(USER_REQUEST_REFUSAL_PREFIX), "{ctrl_err}");
+    let hist_err = bare("Arregla esto").with_conversation_history("user: password=secretvalue123").err().unwrap();
+    assert!(hist_err.starts_with(HISTORY_REFUSAL_PREFIX), "{hist_err}");
+    assert!(hist_err.contains("historial original del chat") && hist_err.contains("No reintentes dispatch_mission en este turno"), "{hist_err}");
 }
 
 #[derive(Clone)]
@@ -784,8 +938,16 @@ impl HandoffStore {
             fs::create_dir_all(parent).map_err(problem)?;
         }
         let mut dir = fs::canonicalize(parent).map_err(problem)?.join(name);
-        // Decided here, where the folder is known: a project with no Git (no worktree, no branch) is a folder mission.
-        let handoff = &if crate::aether::dispatch::worktree::git_ancestor(&project).is_none() { handoff.for_folder() } else { handoff.clone() };
+        // Decided here when the handoff did not already carry a folder reason: a project with no Git or a Git repo
+        // with no commits yet is a folder mission and must not carry branch/commit instructions.
+        let resolved = if handoff.folder_reason.is_some() {
+            handoff.clone()
+        } else if let Some(reason) = crate::aether::dispatch::worktree::inspect_folder_git_state(&project) {
+            handoff.for_folder_with_reason(reason)
+        } else {
+            handoff.clone()
+        };
+        let handoff = &resolved;
         let norm = |p: &Path| crate::assistant::norm(&p.to_string_lossy());
         let parent = norm(&dir);
         let project = norm(&project);

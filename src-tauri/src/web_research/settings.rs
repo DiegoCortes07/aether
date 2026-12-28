@@ -9,6 +9,7 @@ const MAX_CONFIG_BYTES: u64 = 16 * 1024;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Mode {
     #[default]
+    Auto,
     Ask,
     Always,
     Local,
@@ -114,7 +115,7 @@ pub(crate) fn status() -> String {
     };
     if current.mode == Mode::Local { return "Solo local; no se harán búsquedas web.".into(); }
     let tavily_configured = current.key_file.is_some() || std::env::var_os("TAVILY_API_KEY_FILE").is_some()
-        || std::env::var_os("TAVILY_API_KEY").is_some();
+        || std::env::var_os("TAVILY_API_KEY").is_some_and(|v| !v.is_empty());
     let provider = match current.provider {
         Provider::Exa => "Exa listo",
         Provider::Tavily if tavily_configured => "Tavily configurado; clave pendiente de validación",
@@ -122,7 +123,12 @@ pub(crate) fn status() -> String {
         Provider::Auto if tavily_configured => "Tavily preferido; Exa disponible como alternativa",
         Provider::Auto => "Exa listo; Tavily sin clave",
     };
-    format!("{} · modo {}", provider, match current.mode { Mode::Ask => "preguntar", Mode::Always => "siempre", Mode::Local => "solo local" })
+    format!("{} · modo {}", provider, match current.mode {
+        Mode::Auto => "automático",
+        Mode::Ask => "preguntar",
+        Mode::Always => "siempre",
+        Mode::Local => "solo local",
+    })
 }
 
 /// Explicit user action; never called as a side effect of asking about connectivity.

@@ -610,15 +610,18 @@ fn valid_tool_name(name: &str) -> bool {
         && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
 }
 
-/// `call_mcp_tool` can only name Aether. A missing server name is the same denied target shape as a
-/// foreign name; malformed tool payloads and built-ins remain separate fail-closed errors.
+/// `call_mcp_tool` can only name Aether, and eager MCP tools outside `mcp_aether_*` target foreign
+/// servers. A missing server name is the same denied target shape as a foreign name; malformed tool
+/// payloads on `aether` and built-ins remain separate fail-closed errors.
 fn is_aether_mcp_server(server: Option<&str>) -> bool { server == Some("aether") }
 
 fn is_foreign_mcp_call(tc: &Value) -> bool {
     let name = tc["name"].as_str().or_else(|| tc["toolName"].as_str()).unwrap_or("");
-    if name != "call_mcp_tool" { return false; }
-    let args = if tc.get("args").is_some_and(|v| !v.is_null()) { &tc["args"] } else { &tc["rawInput"] };
-    args.as_object().is_some_and(|obj| !is_aether_mcp_server(obj.get("ServerName").and_then(Value::as_str)))
+    if name == "call_mcp_tool" {
+        let args = if tc.get("args").is_some_and(|v| !v.is_null()) { &tc["args"] } else { &tc["rawInput"] };
+        return args.as_object().is_some_and(|obj| !is_aether_mcp_server(obj.get("ServerName").and_then(Value::as_str)));
+    }
+    name.starts_with("mcp_") && name.len() > "mcp_".len() && !name.starts_with("mcp_aether_")
 }
 
 /// Validates an ACP `toolCall` (from `session/request_permission` or `session/update`).
@@ -750,6 +753,16 @@ impl Turn {
         self.message = None;
         self.in_flight.clear();
         self.batch_open = false;
+    }
+
+    /// Marks a denied foreign MCP call boundary: pre-denial narration is dropped so a turn that stalls
+    /// after a denial falls back to the safe denial notice instead of returning unfinished preamble.
+    /// Substantive text written after the denial is preserved normally.
+    fn record_rejection(&mut self) {
+        if !self.tools.is_empty() { self.close_step(); }
+        self.text.clear();
+        self.before_tools.clear();
+        self.message = None;
     }
 
     fn into_answer(mut self) -> String {
@@ -967,6 +980,9 @@ impl AcpSession {
                         Err(_) if is_foreign_mcp_call(tool_call) => {
                             self.deny_permission(req_id, options)?;
                             self.reject_call_id(call_id, seen_calls, max_calls, session_id)?;
+                            if let Some(t) = turn.as_deref_mut() {
+                                t.record_rejection();
+                            }
                             idle.pulse();
                             continue;
                         }
@@ -1003,7 +1019,12 @@ impl AcpSession {
                         if kind == "tool_call" && is_foreign_mcp_call(update) {
                             let call_id = update["toolCallId"].as_str().filter(|id| !id.is_empty());
                             self.reject_call_id(call_id, seen_calls, max_calls, session_id)?;
-                            idle.pulse();
+                            if session_id.is_some() && v["params"]["sessionId"].as_str() == session_id {
+                                if let Some(t) = turn.as_deref_mut() {
+                                    t.record_rejection();
+                                }
+                                idle.pulse();
+                            }
                             continue;
                         }
                         let counted_before = self.calls_used(seen_calls);
@@ -1905,6 +1926,201 @@ rl.on("line", (line) => {
             Ok(_) => panic!("the shared call budget must include rejected foreign calls"),
         };
         assert_eq!(err.code, "max_turns", "rejected calls count against the same cap as an allowed announcement");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn eager_foreign_mcp_calls_are_classified_foreign_while_builtins_and_malformed_aether_stay_fail_closed() {
+        for foreign in [
+            json!({"name": "mcp_codegraph_explore", "args": {"query": "turn"}}),
+            json!({"name": "mcp_engram_mem_search", "args": {"query": "aether"}}),
+            json!({"name": "mcp_context7_query_docs", "args": {}}),
+            json!({"toolName": "mcp_codegraph_explore", "rawInput": {}}),
+        ] {
+            assert!(is_foreign_mcp_call(&foreign), "must recognize eager foreign MCP tool: {foreign}");
+            assert_eq!(validate_allowed_tool_call(&foreign).unwrap_err().code, "tool_use", "{foreign}");
+        }
+        for not_foreign in [
+            json!({"name": "run_command", "args": {"CommandLine": "whoami"}}),
+            json!({"name": "read_file", "args": {"Path": "C:\\Windows\\win.ini"}}),
+            json!({"name": "write_file", "args": {"Path": "x"}}),
+            json!({"name": "search_web", "args": {"query": "x"}}),
+            json!({"name": "list_resources", "args": {"ServerName": "aether"}}),
+            json!({"name": "read_resource", "args": {"ServerName": "aether"}}),
+            json!({"name": "manage_task", "args": {"Action": "list"}}),
+            json!({"name": "mcp_", "args": {}}),
+            json!({"name": "mcp_aether_read_file", "args": "not-an-object"}),
+            json!({"name": "mcp_aether_BadName", "args": {}}),
+            json!({"name": "call_mcp_tool", "args": "not-an-object"}),
+            json!({"name": "call_mcp_tool", "args": {"ServerName": "aether", "ToolName": "session_list", "Arguments": "bad"}}),
+        ] {
+            assert!(!is_foreign_mcp_call(&not_foreign), "must stay fail-closed, not foreign MCP: {not_foreign}");
+            assert_eq!(validate_allowed_tool_call(&not_foreign).unwrap_err().code, "tool_use", "{not_foreign}");
+        }
+        // Renaming an already-approved call to a foreign eager MCP tool still fails closed.
+        let mut seen = HashSet::new();
+        let ok = json!({"toolCallId": "c1", "name": "call_mcp_tool", "args": {"ServerName": "aether", "ToolName": "session_list", "Arguments": {}}});
+        check_tool_update("tool_call", &ok, &mut seen, 3).unwrap();
+        let rename = json!({"toolCallId": "c1", "name": "mcp_codegraph_explore", "args": {}});
+        assert_eq!(check_tool_update("tool_call_update", &rename, &mut seen, 3).unwrap_err().code, "tool_use");
+    }
+
+    #[test]
+    fn eager_foreign_mcp_call_is_denied_without_aborting_and_cannot_be_rebound() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-eager-foreign-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let script = write_js(&ws, "fake_eager_foreign.mjs", r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const out = (v) => console.log(JSON.stringify(v));
+let promptId = null, denied = 0;
+rl.on("line", (line) => {
+  const msg = JSON.parse(line), m = msg.method, i = msg.id;
+  if (m === "initialize") out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1 } });
+  else if (m === "session/new") out({ jsonrpc: "2.0", id: i, result: { sessionId: "s-eager" } });
+  else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
+  else if (m === "session/prompt") {
+    promptId = i;
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-eager", update: { sessionUpdate: "tool_call", toolCallId: "cg-1", name: "mcp_codegraph_explore", args: { query: "turn" } } } });
+    out({ jsonrpc: "2.0", id: "p-cg", method: "session/request_permission", params: { sessionId: "s-eager", toolCall: { toolCallId: "cg-1", name: "mcp_codegraph_explore", args: { query: "turn" } }, options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }] } });
+  } else if (i === "p-cg") {
+    if (msg.result?.outcome?.optionId !== "deny") process.exit(2);
+    denied++;
+    // Rejected ID cannot be rebound to an allowed Aether tool.
+    out({ jsonrpc: "2.0", id: "p-rebind", method: "session/request_permission", params: { sessionId: "s-eager", toolCall: { toolCallId: "cg-1", name: "mcp_aether_session_list", args: {} }, options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }] } });
+  } else if (i === "p-rebind") {
+    if (msg.result?.outcome?.optionId !== "deny") process.exit(3);
+    denied++;
+    // A fresh allowed Aether call still succeeds in the same turn.
+    out({ jsonrpc: "2.0", id: "p-ok", method: "session/request_permission", params: { sessionId: "s-eager", toolCall: { toolCallId: "ok-1", name: "mcp_aether_session_list", args: {} }, options: [{ optionId: "allow", kind: "allow_once" }] } });
+  } else if (i === "p-ok") {
+    if (msg.result?.outcome?.optionId !== "allow") process.exit(4);
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-eager", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Usé Aether directamente." } } } });
+    out({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+  } else if (m === "session/close") {
+    out({ jsonrpc: "2.0", id: i, result: {} });
+    process.exit(denied === 2 ? 0 : 5);
+  }
+});
+"#);
+        let runner = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini"));
+        let req = NativeRequest {
+            on_step: &|_| {}, system: "SYS", prompt: "USER",
+            mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
+            max_turns: 5, idle: Duration::from_secs(10).into(),
+            model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
+        };
+        let answer = runner.run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap();
+        assert_eq!(answer.text, "Usé Aether directamente.");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn builtin_tools_still_fail_closed_with_tool_use() {
+        for tool in ["run_command", "read_file"] {
+            let ws = std::env::temp_dir().join(format!("aether-agy-builtin-{tool}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&ws).unwrap();
+            let script = write_js(&ws, "fake_builtin.mjs", &format!(r#"
+import readline from "node:readline";
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+const out = (v) => console.log(JSON.stringify(v));
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line), m = msg.method, i = msg.id;
+  if (m === "initialize") out({{ jsonrpc: "2.0", id: i, result: {{ protocolVersion: 1 }} }});
+  else if (m === "session/new") out({{ jsonrpc: "2.0", id: i, result: {{ sessionId: "s-builtin" }} }});
+  else if (m === "session/set_model") out({{ jsonrpc: "2.0", id: i, result: {{}} }});
+  else if (m === "session/prompt") {{
+    out({{ jsonrpc: "2.0", id: "p-bad", method: "session/request_permission", params: {{ sessionId: "s-builtin", toolCall: {{ toolCallId: "b1", name: "{tool}", args: {{}} }}, options: [{{ optionId: "allow", kind: "allow_once" }}, {{ optionId: "deny", kind: "reject_once" }}] }} }});
+  }}
+}});
+"#));
+            let runner = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini"));
+            let req = NativeRequest {
+                on_step: &|_| {}, system: "SYS", prompt: "USER",
+                mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
+                max_turns: 5, idle: Duration::from_secs(10).into(),
+                model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
+            };
+            let err = match runner.run_native(&req, &AtomicBool::new(false), &|_| {}) {
+                Err(e) => e,
+                Ok(_) => panic!("built-in tool {tool} must fail closed"),
+            };
+            assert_eq!(err.code, "tool_use", "{tool}");
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+    }
+
+    #[test]
+    fn pre_denial_narration_triggers_safe_fallback_while_post_denial_answer_is_preserved() {
+        // Pure Turn state machine check.
+        let mut stalled = Turn::default();
+        stalled.say(Some("m1"), "Voy a revisar el grafo...");
+        stalled.record_rejection();
+        assert_eq!(stalled.into_answer(), "");
+
+        let mut recovered = Turn::default();
+        recovered.say(Some("m1"), "Voy a revisar el grafo...");
+        recovered.record_rejection();
+        recovered.say(Some("m2"), "No pude usar ese servidor; aquí tienes la respuesta.");
+        assert_eq!(recovered.into_answer(), "No pude usar ese servidor; aquí tienes la respuesta.");
+
+        // End-to-end: pre-denial narration followed by empty end_turn gets safe denial fallback.
+        let ws = std::env::temp_dir().join(format!("aether-agy-stalled-preamble-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let stalled_script = write_js(&ws, "fake_stalled.mjs", r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const out = (v) => console.log(JSON.stringify(v));
+let promptId = null;
+rl.on("line", (line) => {
+  const msg = JSON.parse(line), m = msg.method, i = msg.id;
+  if (m === "initialize") out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1 } });
+  else if (m === "session/new") out({ jsonrpc: "2.0", id: i, result: { sessionId: "s-stalled" } });
+  else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
+  else if (m === "session/prompt") {
+    promptId = i;
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-stalled", update: { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "Voy a revisar en codegraph..." } } } });
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-stalled", update: { sessionUpdate: "tool_call", toolCallId: "f1", name: "mcp_codegraph_explore", args: {} } } });
+    out({ jsonrpc: "2.0", id: "p-f1", method: "session/request_permission", params: { sessionId: "s-stalled", toolCall: { toolCallId: "f1", name: "mcp_codegraph_explore", args: {} }, options: [{ optionId: "deny", kind: "reject_once" }] } });
+  } else if (i === "p-f1") {
+    if (msg.result?.outcome?.optionId !== "deny") process.exit(2);
+    out({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+  } else if (m === "session/close") { out({ jsonrpc: "2.0", id: i, result: {} }); process.exit(0); }
+});
+"#);
+        let req = NativeRequest {
+            on_step: &|_| {}, system: "SYS", prompt: "USER",
+            mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
+            max_turns: 5, idle: Duration::from_secs(10).into(),
+            model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
+        };
+        let ans = fake_runner(&ws, &stalled_script).with_gemini_source(ws.join("no-gemini")).run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap();
+        assert_eq!(ans.text, "No pude usar ese servidor MCP: solo puedo llamar a herramientas del servidor aether. No ejecuté la llamada.");
+
+        // End-to-end: substantive post-denial text after pre-denial narration is returned intact.
+        let post_script = write_js(&ws, "fake_post.mjs", r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const out = (v) => console.log(JSON.stringify(v));
+let promptId = null;
+rl.on("line", (line) => {
+  const msg = JSON.parse(line), m = msg.method, i = msg.id;
+  if (m === "initialize") out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1 } });
+  else if (m === "session/new") out({ jsonrpc: "2.0", id: i, result: { sessionId: "s-post" } });
+  else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
+  else if (m === "session/prompt") {
+    promptId = i;
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-post", update: { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "Voy a revisar en codegraph..." } } } });
+    out({ jsonrpc: "2.0", id: "p-f1", method: "session/request_permission", params: { sessionId: "s-post", toolCall: { toolCallId: "f1", name: "mcp_codegraph_explore", args: {} }, options: [{ optionId: "deny", kind: "reject_once" }] } });
+  } else if (i === "p-f1") {
+    if (msg.result?.outcome?.optionId !== "deny") process.exit(2);
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-post", update: { sessionUpdate: "agent_message_chunk", messageId: "m2", content: { type: "text", text: "No pude usar codegraph; te respondo con lo que sé." } } } });
+    out({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+  } else if (m === "session/close") { out({ jsonrpc: "2.0", id: i, result: {} }); process.exit(0); }
+});
+"#);
+        let ans = fake_runner(&ws, &post_script).with_gemini_source(ws.join("no-gemini")).run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap();
+        assert_eq!(ans.text, "No pude usar codegraph; te respondo con lo que sé.");
         let _ = std::fs::remove_dir_all(&ws);
     }
 
