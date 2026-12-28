@@ -15,7 +15,7 @@ use std::{
 mod tests;
 pub(super) mod source_guard;
 mod history;
-pub(crate) use history::copy_history;
+pub(crate) use history::{copy_history, pack_reachable};
 
 pub const MAX_CHECKOUT_ENTRIES: usize = 1_000_000;
 const MAX_OBJECT_BYTES: u64 = 8 * 1024 * 1024 * 1024;

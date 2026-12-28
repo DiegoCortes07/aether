@@ -37,11 +37,16 @@ fn repack(repo: &Path, commit: &str, stage: &Path, output: &Path, file_limit: u6
     copy_objects(&repo.join("objects"), &input, MAX_CHECKOUT_ENTRIES, file_limit)?;
     validate_source_path(&git_dir)?;
     reject_promisor_files(&input)?;
+    let head = File::open(git_dir.join("HEAD")).map_err(|_| FAILED)?;
+    pack_reachable(stage, head, output, file_limit)
+}
+
+/// Only for a newly initialized private stage (never an operator's repository).
+/// The input is one validated 40-hex commit, with no refs or exclusions.
+/// Recompute deltas so sibling branches are not a source of extra bases.
+pub(crate) fn pack_reachable(stage: &Path, head: File, output: &Path, file_limit: u64) -> Result<(), String> {
     fs::create_dir(output).map_err(|_| FAILED)?;
     fs::set_permissions(output, fs::Permissions::from_mode(0o700)).map_err(|_| FAILED)?;
-    // One 40-hex line, no refs or exclusions. Recompute deltas so even a
-    // mirror pack containing sibling branches is not a source of extra bases.
-    let head = File::open(git_dir.join("HEAD")).map_err(|_| FAILED)?;
     let prefix = fs::canonicalize(output).map_err(|_| FAILED)?.join("pack");
     let args = [
         "-c", "core.commitGraph=false", "-c", "pack.useBitmaps=false",

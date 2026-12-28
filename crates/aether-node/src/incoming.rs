@@ -282,6 +282,7 @@ fn finish_import(root: &Path, mirror: &Path, stage: &Path, pack_path: &Path, sta
         git_ok(Some(&repo), &["merge-base", "--is-ancestor", base, &state.commit], None)?;
     }
     git_ok(Some(&repo), &["fsck", "--strict", "--connectivity-only", "--no-reflogs", "--no-dangling", &state.commit], None)?;
+    if state.role == "agent" { prepare_agent_store(&repo, &state.commit)?; }
     let record = record_from(state);
     super::write_json_atomic(&repo, ".aether-import.json", &record)?;
 
@@ -299,6 +300,34 @@ fn finish_import(root: &Path, mirror: &Path, stage: &Path, pack_path: &Path, sta
     fs::remove_file(pack_path).map_err(|_| UPLOAD_ERROR)?;
     super::sync_dir(stage)?;
     Ok(())
+}
+
+/// A valid transport pack can be larger than the Codex unit's per-file
+/// ceiling. Split it in the fresh, unpublished staging repository, not in
+/// the service and never in the operator's mirror. On interruption the next
+/// finalization re-creates this private repo from the same verified bytes.
+fn prepare_agent_store(repo: &Path, commit: &str) -> Result<(), String> {
+    let limit = super::agent::MAX_LOG_BYTES;
+    if !lower_hex(commit, 40) { return Err(UPLOAD_ERROR.into()); }
+    let next = repo.join(".agent-objects");
+    let old = repo.join(".raw-objects");
+    let objects = repo.join("objects");
+    safe_dir(repo)?;
+    if path_present(&next)? || path_present(&old)? { return Err(UPLOAD_ERROR.into()); }
+    ensure_child_dir(repo, &next)?;
+    let head = index_input(repo, format!("{commit}\n").as_bytes())?;
+    super::checkout::pack_reachable(repo, head, &next.join("pack"), limit)
+        .map_err(|_| UPLOAD_ERROR)?;
+    super::sync_dir(&next)?;
+
+    safe_owned_tree(&objects)?;
+    fs::rename(&objects, &old).map_err(|_| UPLOAD_ERROR)?;
+    fs::rename(&next, &objects).map_err(|_| UPLOAD_ERROR)?;
+    super::checkout::inspect_object_files(repo, limit).map_err(|_| UPLOAD_ERROR)?;
+    git_ok(Some(repo), &["fsck", "--strict", "--connectivity-only", "--no-reflogs", "--no-dangling", commit], None)?;
+    safe_owned_tree(&old)?;
+    fs::remove_dir_all(&old).map_err(|_| UPLOAD_ERROR)?;
+    super::sync_dir(repo)
 }
 
 /// Do not open the upload path again after checking its digest. Feed Git

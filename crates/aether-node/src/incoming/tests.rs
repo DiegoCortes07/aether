@@ -247,4 +247,28 @@ fn incremental_pack_uses_only_mirror_objects_and_requires_an_ancestor_base() {
     assert!(objects(&isolated).lines().any(|id| id == head.as_str()));
     assert!(git(&isolated, &["for-each-ref", "--format=%(refname):%(objectname)"]).is_empty());
     assert_eq!(git(&mirror, &["for-each-ref", "--format=%(refname):%(objectname)"]), refs);
+
+    // The agent's own transfer may also carry unrelated objects. Its sealed
+    // import keeps the wire digest for recovery but only the requested closure.
+    let agent = Temp::new("agent-import");
+    let mut request = upload(&base_pack, 0, &"9".repeat(32));
+    request.role = "agent".into();
+    request.commit = base.clone();
+    let reply = accept(&agent.0, &mirror, "node-test", "agent", &request, 10).unwrap();
+    assert_eq!(reply["complete"], true);
+    assert_eq!(reply["sha256"], aether_run::sha256(&base_pack));
+    let saved = source_for(&agent.0, &mirror, &request.project, &base, "node-test", "agent", true).unwrap();
+    assert_ne!(saved, mirror);
+    assert!(!objects(&saved).lines().any(|id| id == foreign.as_str()));
+    assert!(objects(&saved).lines().any(|id| id == base.as_str()));
+    assert!(!saved.join(".raw-objects").exists());
+    assert!(!saved.join(".agent-objects").exists());
+    assert!(git(&saved, &["for-each-ref", "--format=%(refname)"]).is_empty());
+    assert!(super::super::checkout::inspect_object_files(&saved, crate::agent::MAX_LOG_BYTES).is_ok());
+    request.data.clear();
+    request.chunk_sha256 = aether_run::sha256(&[]);
+    let probe = accept(&agent.0, &mirror, "node-test", "agent", &request, 11).unwrap();
+    assert_eq!(probe, reply);
+    assert!(objects(&mirror).lines().any(|id| id == foreign.as_str()));
+    assert_eq!(git(&mirror, &["for-each-ref", "--format=%(refname):%(objectname)"]), refs);
 }
