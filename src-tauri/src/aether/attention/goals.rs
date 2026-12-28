@@ -7,9 +7,10 @@ use crate::model::{AgentEvent, Kind};
 use crate::monitor::{Alert, AlertKind};
 use std::collections::HashMap;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Command<'a> {
     Watch(Option<&'a str>),
+    Named,
     Cancel(&'a str),
     List,
 }
@@ -26,7 +27,12 @@ pub(super) fn command(text: &str) -> Option<Command<'_>> {
     let folded = crate::aether::context::work_state::fold(phrase.trim().trim_start_matches('¿'));
     match folded.as_str() {
         "avisame cuando termine" | "avisame cuando termine el agente" | "avisame cuando termine la sesion"
+        | "avisame cuando termine ese agente" | "avisame cuando termine este agente"
         | "avisame cuando acabe" | "notify me when done" | "let me know when it finishes" => Some(Command::Watch(tag)),
+        _ if tag.is_none() && folded.strip_prefix("avisame cuando termine ")
+            .or_else(|| folded.strip_prefix("avisame cuando acabe "))
+            .or_else(|| folded.strip_prefix("notify me when ")?.strip_suffix(" finishes"))
+            .is_some_and(|what| matches!(what, "claude" | "claude code" | "codex" | "opencode" | "agy" | "deepseek" | "pi")) => Some(Command::Named),
         "ya no me avises" | "ya no me avises cuando termine" | "cancela el aviso" | "stop notifying me" => Some(Command::Cancel(tag?)),
         "que avisos tengo pendientes" | "mis avisos pendientes" if tag.is_none() => Some(Command::List),
         _ => None,
@@ -35,7 +41,7 @@ pub(super) fn command(text: &str) -> Option<Command<'_>> {
 
 /// Use the same harness aliases as the observed-evidence projection. A direct DeepSeek session
 /// has no retained transcript adapter, but its local event type still identifies the source.
-fn origin(event: &AgentEvent) -> Option<&'static str> {
+pub(in crate::aether) fn origin(event: &AgentEvent) -> Option<&'static str> {
     if event.agent == crate::model::Agent::Deepseek && matches!(event.source.as_deref(), None | Some("deepseek")) {
         return Some("deepseek");
     }
@@ -64,16 +70,21 @@ impl Aether {
                 Ok(false) => "No hay un aviso pendiente con esa etiqueta en este chat.".into(),
                 Err(_) => failure.into(),
             }),
+            Command::Named => None,
             Command::Watch(tag) => tag,
         };
         let Some(turn) = *self.current_turn_id.lock().unwrap() else { return Some(failure.into()) };
         let now = crate::collector::now_ms();
         let events = self.assistant.events();
+        let named_session = if matches!(request, Command::Named) {
+            crate::aether::purpose::named_session(self, &events, text, now)
+        } else { None };
         let hidden = self.hidden_session_ids();
         let rows = assistant::session_rows(&events);
         let mut candidates = rows.iter().filter(|row| {
             let named = match wanted {
                 Some(tag) => tag == row.id.as_str() || tag == short_session(&row.id),
+                None if matches!(request, Command::Named) => named_session.as_deref() == Some(row.id.as_str()),
                 None => selected == Some(row.id.as_str()),
             };
             named && !row.spawned && row.parent.is_none() && usable_id(&row.id) && row.live_at(now)

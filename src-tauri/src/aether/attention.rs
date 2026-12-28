@@ -11,7 +11,7 @@ const REPLY: &str = "Responde a #";
 const RETRY_MS: u64 = 60_000;
 
 mod questions;
-mod goals;
+pub(super) mod goals;
 #[cfg(test)]
 #[path = "attention/goal_tests.rs"]
 mod goal_tests;
@@ -38,11 +38,11 @@ struct Episode {
     delivered: bool,
 }
 
-fn root(event: &AgentEvent) -> bool {
+pub(super) fn root(event: &AgentEvent) -> bool {
     event.actor_id.is_none() && event.actor.is_none() && event.parent_session_id.is_none()
 }
 
-fn usable_id(id: &str) -> bool {
+pub(super) fn usable_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 160 && id.bytes().all(|c| c.is_ascii_alphanumeric() || b".:_-".contains(&c))
         && !id.starts_with(['-', '.', ':']) && !id.contains("..")
         && (redact(id) == id || uuid::Uuid::parse_str(read_progress::bare_session_id(id)).is_ok())

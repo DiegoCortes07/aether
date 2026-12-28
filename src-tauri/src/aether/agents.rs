@@ -541,6 +541,20 @@ pub(super) fn own_events<'a>(is_child: bool, evs: &[&'a AgentEvent]) -> Vec<&'a 
     if is_child { evs.to_vec() } else { evs.iter().copied().filter(|e| e.actor_id.is_none() || e.parent_session_id.is_some()).collect() }
 }
 
+/// The mission attached to one observed session, using the same first-task
+/// handoff and worktree rules as the agent evidence projection. This narrow
+/// adapter keeps `Act` private and deliberately does not bind child streams by
+/// their parent's folder or objective.
+pub(super) fn evidence_mission_id(
+    events: &[&AgentEvent], project: Option<&str>, missions: &[MissionBrief],
+) -> Option<String> {
+    if events.is_empty() { return None; }
+    let own = own_events(false, events);
+    let stream = act(&own);
+    let project = project.map(assistant::norm);
+    mission_of(&stream, project.as_deref(), missions).map(|(mission, _)| mission.id.clone())
+}
+
 fn sort_by_ts(v: &mut Vec<&AgentEvent>) {
     if v.windows(2).any(|w| w[0].ts > w[1].ts) {
         v.sort_by_key(|e| e.ts);

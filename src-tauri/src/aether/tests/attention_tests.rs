@@ -365,6 +365,21 @@ fn a_saved_goal_reacts_to_the_bound_root_report_without_a_second_chat_message() 
 }
 
 #[test]
+fn named_watches_reject_ambiguity_even_with_a_selected_session() {
+    let now = crate::collector::now_ms();
+    let r = with_events(|store, cwd| emit(store, now - 80, "only-12345678", cwd, Kind::Prompt, None));
+    r.aether.bind_conversation("tui");
+    let watch = "Avísame cuando termine Claude";
+    assert!(r.aether.say(watch).unwrap().reply.contains("Aviso registrado"));
+    r.aether.say("Ya no me avises #12345678").unwrap();
+    emit(&r.store, now - 40, "second-23456789", &r.host.cwd, Kind::Prompt, None);
+    let reply = r.aether.say_scoped(watch, false, Some("only-12345678")).unwrap().reply;
+    assert!(reply.contains("única sesión"), "{reply}");
+    assert!(r.memory.goal_watches("tui").unwrap().is_empty());
+    assert!(r.prompts().is_empty());
+}
+
+#[test]
 fn explicit_goal_commands_supersede_unrelated_options_but_an_option_cannot_arm_a_watch() {
     let id = "goal-session-12345678";
     let now = crate::collector::now_ms();

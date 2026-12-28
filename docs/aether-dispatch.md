@@ -43,6 +43,10 @@ El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de e
 
 ### Aviso explícito de una tarea pendiente
 
+El seguimiento proactivo enlaza una solicitud con una identidad observada concreta. «Avísame cuando termine Claude» solo se puede asociar cuando hay una única sesión raíz visible de Claude; si hay varias o la fuente no es inequívoca, no se elige una por antigüedad. También se puede indicar una referencia visible (`#etiqueta`) o seleccionar la sesión en Radar cuando la frase dice «este/ese agente». Una selección no sustituye una referencia escrita que no se pudo resolver.
+
+Los informes del agente siguen siendo informes, no verificaciones. Un recibo local de verificación solo se enlaza cuando coincide la sesión, el proyecto y el origen `verify_run`, y contiene hora y commit concretos; el aviso describe ese commit y esa ejecución como evidencia histórica, nunca como estado actual, integración o instalación. Una señal de permiso, bloqueo, fallo o actividad posterior explica qué revisar; no responde permisos ni ejecuta acciones. Las alertas tempranas del monitor siguen sujetas a la opción proactiva existente. Las señales solo se consideran para la identidad y el chat enlazados, y se descartan para sesiones ocultas o carpetas internas. Si la evidencia no conserva el vínculo exacto tras reiniciar, Aether no lo reconstruye por nombre.
+
 En un chat guardado, selecciona la sesión en Radar y escribe **«avísame cuando termine»**. También puedes indicar una etiqueta única, por ejemplo «avísame cuando termine #12345678». AETHER confirma si pudo registrar el aviso. No basta con mencionar una tarea ni con que el modelo prometa avisarte.
 
 - **Consultar o cancelar:** «¿Qué avisos tengo pendientes?» o «ya no me avises #12345678». El aviso pertenece a ese chat, a la fuente de los eventos y al identificador completo de la sesión. Si dos fuentes usan el mismo identificador, Aether no registra el aviso. Copiar mensajes a otro chat no lo activa. Al deshacer la solicitud, borrar el chat u ocultar al agente, el aviso desaparece.
