@@ -32,3 +32,5 @@ El sobre no admite campos desconocidos ni duplicados; la cabecera interior tambi
 - Un rechazo no imprime la solicitud, el identificador del estado ni diagnósticos del sistema operativo.
 
 Esta comparación detecta un directorio nuevo o incompleto, **no** el retroceso a una instantánea antigua que conserve la misma identidad. Tras una restauración, concilia los intentos y permisos de forma independiente antes de considerar trabajo nuevo. Una respuesta perdida o «no encontrado» no autoriza el reenvío.
+
+La ficha de la propuesta muestra un prefijo del identificador de estado. La aprobación vincula el valor completo, no el de arranque. Ante un rechazo tipificado por el registro, el disco o el reloj, solo la respuesta al envío inicial acredita que no se inició. Si el rechazo llega al consultar, cancelar o reanudar un envío, la operación anterior sigue sin confirmarse. Las propuestas y los recibos antiguos sin esta vinculación se pueden leer, pero no se reutilizan para comunicarse con otro estado.

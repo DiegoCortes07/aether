@@ -154,14 +154,17 @@ fn collect_with(
                     Err("SSH rechazó la clave del servidor. Se bloqueó el equipo y se detuvo la descarga.".into())
                 }
                 Err(_) => Ok(Err(Copy::Partial)),
-                Ok(response) if response["rid"] == rid && super::controller::refused(&response) =>
-                    Err(super::controller::OTHER.into()),
-                Ok(response) => Ok(chunk(&request,&response).and_then(|part| {
-                    if expected.is_some_and(|(size,hash)| part.total != size || part.digest != hash) {
-                        return Err(Copy::NotVerified);
+                Ok(response) => {
+                    if let Some((_, hint)) = super::controller::denial(&response).filter(|_| response["rid"] == rid) {
+                        return Err(hint.into());
                     }
-                    Ok(part)
-                })),
+                    Ok(chunk(&request,&response).and_then(|part| {
+                        if expected.is_some_and(|(size,hash)| part.total != size || part.digest != hash) {
+                            return Err(Copy::NotVerified);
+                        }
+                        Ok(part)
+                    }))
+                }
             }
         };
         copies[index] = partials::receive(&dir, &r, index, &target.wire_sha, fetch, || available(&dir))?;

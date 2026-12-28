@@ -129,8 +129,9 @@ fn update(db:&mut Store, r:&Record, reply:&Value, digest:&str, start:bool, now:u
     if start && reply["ok"] == false {
         let error = &reply["error"];
         if let (Some(code), Some(reason)) = (error["code"].as_str(),error["reason"].as_str()) {
-            if matches!((code,reason), ("refused","agent_worker_busy")
-                | ("denied","other_registry" | "agent_profile_changed" | "agent_unavailable" | "commit_not_available_locally"
+            if super::controller::denial(reply).is_some()
+                || matches!((code,reason), ("refused","agent_worker_busy")
+                | ("denied","agent_profile_changed" | "agent_unavailable" | "commit_not_available_locally"
                     | "project_not_allowed" | "permit_expired" | "approval_missing_mismatched_or_expired"))
             {
                 return db.observe(r,Observation::Finished(Outcome::Refused,&json!({"reason":reason})),now);
@@ -193,6 +194,8 @@ fn state(r:&Record, now:u64) -> &'static str {
             Some(Outcome::Cancelled) => "cancelado",
             Some(Outcome::Failed) => "Codex falló · revisa el equipo; no se reintentará",
             Some(Outcome::Refused) if reason == Some("other_registry") => super::controller::OTHER,
+            Some(Outcome::Refused) if reason == Some("state_changed") => super::controller::STATE,
+            Some(Outcome::Refused) if reason == Some("clock_doubtful") => super::controller::CLOCK,
             Some(Outcome::Refused) if reason == Some("commit_not_available_locally") => "rechazado: falta el commit en el equipo",
             Some(Outcome::Refused) if reason == Some("agent_worker_busy") => "rechazado: hay otro encargo sin cerrar en el equipo",
             Some(Outcome::Refused) => "rechazado antes de iniciar · revisa usuario, perfil, permisos y plazo",
@@ -347,8 +350,11 @@ pub(super) fn query(
     // A new host pin, changed profile or even a re-grant cannot inherit the old route.
     let machine = target.current(&db.conn, &current.plan.run)?;
     match request(&db.dir, &machine, &body) {
-        Ok(reply) if reply["rid"].as_u64() == Some(rid) && super::controller::refused(&reply) =>
-            Err(super::controller::OTHER.into()),
+        Ok(reply) if reply["rid"].as_u64() == Some(rid) && reply["ok"] == false => {
+            let hint = super::controller::denial(&reply).map(|(_, hint)| hint)
+                .unwrap_or("El nodo rechazó la consulta. No se cambió el estado local.");
+            Err(hint.into())
+        }
         Ok(mut reply) if reply["ok"] == true && reply["rid"].as_u64() == Some(rid)
             && reply.as_object().is_some_and(|o| o.len() == 3 && o.contains_key("result")) =>
                 Ok(reply["result"].take()),

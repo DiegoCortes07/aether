@@ -39,6 +39,7 @@ fn successful(db: &mut Store, project: &str, now: u64) -> Record {
         trust: MachineTrust::Own,
         manual_window: None,
         registry: None,
+        state_id: None,
         fingerprint: "SHA256:test".into(),
         identity: "test-key-reference".into(),
         machine_revision: 1,

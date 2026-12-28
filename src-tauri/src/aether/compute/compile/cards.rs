@@ -184,6 +184,8 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
         }
         let hint = match receipt["reason"].as_str() {
             Some("other_registry") => super::super::controller::OTHER,
+            Some("state_changed") => super::super::controller::STATE,
+            Some("clock_doubtful") => super::super::controller::CLOCK,
             Some("commit_not_available_locally") => "El equipo no dispone de ese commit. No se publicó ni se envió código.",
             Some("project_not_allowed" | "recipe_not_allowed") => "El equipo no admite ese proyecto o receta. Revisa la política del nodo.",
             Some("worker_busy") => "El equipo ya tiene otro intento pendiente. Comprueba su estado.",

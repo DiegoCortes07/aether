@@ -42,25 +42,27 @@ fn changing_the_local_controller_voids_a_proposal_before_transport() {
 
 #[test]
 fn a_gate_denial_only_closes_the_exact_initial_offer_not_a_status_query() {
-    for refusal_on_start in [false, true] {
-        let (_tmp, mut db, project) = fixture(Role::Build);
-        let plan = node::propose(&mut db, &project, &"d".repeat(40), "release", "lab", 1).unwrap();
-        let send = |_: &Path, _: &Machine, body: &serde_json::Value| {
-            if !refusal_on_start && body["op"] == "start" {
-                return Ok(json!({"rid":body["rid"],"ok":true,"result":{
-                    "run":plan.id(),"attempt":1,"state":"accepted","duplicate":false}}));
+    for (reason, hint) in [("other_registry", "otro registro"), ("clock_doubtful", "reloj"), ("state_changed", "estado persistente")] {
+        for refusal_on_start in [false, true] {
+            let (_tmp, mut db, project) = fixture(Role::Build);
+            let plan = node::propose(&mut db, &project, &"d".repeat(40), "release", "lab", 1).unwrap();
+            let send = |_: &Path, _: &Machine, body: &serde_json::Value| {
+                if !refusal_on_start && body["op"] == "start" {
+                    return Ok(json!({"rid":body["rid"],"ok":true,"result":{
+                        "run":plan.id(),"attempt":1,"state":"accepted","duplicate":false}}));
+                }
+                Ok(json!({"rid":body["rid"],"ok":false,"error":{"code":"denied","reason":reason}}))
+            };
+            let offered = node::execute(&mut db, &plan, remote::Action::Start(plan.challenge()), || 2, send).unwrap();
+            if refusal_on_start {
+                assert_eq!(offered.outcome, Some(Outcome::Refused));
+                assert_eq!(offered.receipt.unwrap()["reason"], reason);
+            } else {
+                assert_eq!(offered.phase, Phase::Active);
+                assert!(node::execute(&mut db, &offered, remote::Action::Status, || 3, send)
+                    .unwrap_err().contains(hint));
+                assert_eq!(db.lookup(&project, plan.id()).unwrap().phase, Phase::Uncertain);
             }
-            Ok(json!({"rid":body["rid"],"ok":false,"error":{"code":"denied","reason":"other_registry"}}))
-        };
-        let offered = node::execute(&mut db, &plan, remote::Action::Start(plan.challenge()), || 2, send).unwrap();
-        if refusal_on_start {
-            assert_eq!(offered.outcome, Some(Outcome::Refused));
-            assert_eq!(offered.receipt.unwrap()["reason"], "other_registry");
-        } else {
-            assert_eq!(offered.phase, Phase::Active);
-            assert!(node::execute(&mut db, &offered, remote::Action::Status, || 3, send)
-                .unwrap_err().contains("otro registro"));
-            assert_eq!(db.lookup(&project, plan.id()).unwrap().phase, Phase::Uncertain);
         }
     }
 }

@@ -53,6 +53,20 @@ pub(super) fn for_machine(root: &Path, machine: &Machine) -> Result<String, Stri
     Ok(aether_run::sha256(&serde_json::to_vec(&binding).map_err(|_| UNAVAILABLE)?))
 }
 
-pub(super) fn refused(v: &serde_json::Value) -> bool {
-    v["ok"] == false && v["error"]["code"] == "denied" && v["error"]["reason"] == "other_registry"
+pub(super) const STATE: &str = "No coincide o falta la identidad del estado persistente. No repitas el envío ni des por perdido el intento. Comprueba el disco y el usuario del nodo.";
+pub(super) const CLOCK: &str = "El reloj del nodo o del PC no es fiable. Comprueba la hora de ambos. No repitas un envío sin confirmar el estado anterior.";
+
+pub(super) fn explanation(reason: &str) -> Option<&'static str> {
+    match reason {
+        "other_registry" => Some(OTHER),
+        "state_changed" => Some(STATE),
+        "clock_doubtful" => Some(CLOCK),
+        _ => None,
+    }
+}
+
+pub(super) fn denial(v: &serde_json::Value) -> Option<(&str, &'static str)> {
+    if v["ok"] != false || v["error"]["code"] != "denied" { return None; }
+    let reason = v["error"]["reason"].as_str()?;
+    Some((reason, explanation(reason)?))
 }

@@ -98,11 +98,14 @@ fn show(r:&Record,now:u64) -> Result<String,String> {
         saved.target.describe(), if m.role==Role::Build {"build"} else {"agent"}, m.project, m.commit,
         m.base.as_deref().unwrap_or("ninguna: incluye todo el historial alcanzable"),saved.commits,m.bytes,m.sha256);
     if r.phase == Phase::Ended {
+        if r.outcome == Some(Outcome::Refused) {
+            if let Some(hint) = r.receipt.as_ref().and_then(|v| v["reason"].as_str()).and_then(super::controller::explanation) {
+                return Ok(format!("{out}\n{hint}"));
+            }
+        }
         out.push_str(match r.outcome {
             Some(Outcome::Passed) => "\nPaquete recibido y validado por el nodo. No se ha iniciado ningún trabajo.",
             Some(Outcome::Cancelled) => "\nPropuesta descartada. No se inició el envío.",
-            Some(Outcome::Refused) if r.receipt.as_ref().is_some_and(|v| v["reason"] == "other_registry") =>
-                "\nEl equipo reconoce otro registro de Compute. Revisa /equipos preparar antes de enviar código.",
             Some(Outcome::Refused) => "\nEl nodo no admite la importación de este proyecto. Comprueba allowImport.",
             _ => "\nSeguimiento cerrado aquí. Podría quedar una copia en el equipo; no se borró nada allí.",
         });
@@ -171,14 +174,14 @@ fn transmit(db:&mut Store, mut r:Record, saved:Route, pack:pack::Package,
             }
             Err(_) => Value::Null,
         };
-        if reply["rid"] == rid && super::controller::refused(&reply) {
+        if let Some((reason, hint)) = super::controller::denial(&reply).filter(|_| reply["rid"] == rid) {
             if probe && r.phase == Phase::Offered {
-                let receipt = json!({"import":false, "reason":"other_registry"});
+                let receipt = json!({"import":false, "reason":reason});
                 let result = db.observe(&r, Observation::Finished(Outcome::Refused, &receipt), now())?;
                 return show(&result, now());
             }
             db.observe(&r, Observation::Unknown, now())?;
-            return Err(super::controller::OTHER.into());
+            return Err(hint.into());
         }
         if probe && r.phase == Phase::Offered && reply["rid"] == rid && reply["ok"] == false
             && reply["error"]["code"] == "denied" && reply["error"]["reason"] == "import_not_allowed"

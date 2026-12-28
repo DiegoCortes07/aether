@@ -45,6 +45,10 @@ pub(super) struct Target {
     pub manual_window: Option<super::spending::GoogleWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
+    // Same host key and account do not imply the same persistent state.
+    // Preserve old digests offline; don't adopt a new state on their behalf.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_id: Option<String>,
 }
 
 fn allowed(db: &Connection, run: &Run, role: Role) -> Result<(Machine, u64), String> {
@@ -86,9 +90,13 @@ impl Target {
             Role::Agent => Some(machines::agent_profile(db,&machine.id)?.ok_or(NOT_READY)?),
             Role::Build => None,
         };
+        if !machine.state_id.as_deref().is_some_and(machines::valid_state_id) {
+            return Err("Falta una identidad persistente del nodo. Confirma la versión y repite /equipos probar.".into());
+        }
         let manual_window = Self::window(db, &machine, run)?;
         Ok(Self {
             registry: Some(super::controller::for_db(db, &machine)?),
+            state_id: machine.state_id,
             role, profile, manual_window, machine:machine.id, user:machine.user, host:machine.host, port:machine.port,
             fingerprint:machine.fingerprint, trust:machine.trust, identity,
             machine_revision:machine.revision, grant_revision:rev, wire_sha:sha256(wire.as_bytes()),
@@ -102,6 +110,9 @@ impl Target {
         if m.id != self.machine || m.user != self.user || m.host != self.host || m.port != self.port
             || m.fingerprint != self.fingerprint || m.identity_file.as_ref() != Some(&self.identity)
             || m.trust != self.trust || rev != self.grant_revision { return Err(CHANGED.into()); }
+        if self.state_id != m.state_id || !self.state_id.as_deref().is_some_and(machines::valid_state_id) {
+            return Err(super::controller::STATE.into());
+        }
         if let Some(bound) = &self.registry {
             if super::controller::for_db(db, &m)? != *bound {
                 return Err("Cambió el registro local respecto del aprobado. No se contactó al equipo.".into());
@@ -152,7 +163,9 @@ impl Target {
             "\nRegistro manual {} · revisión {} · corte declarado {} ms UTC (sin apagado automático)",
             w.alias, w.revision, w.cutoff_ms,
         )).unwrap_or_default();
-        format!("{} · {}@{}:{} · {cost}{review}\nHuella del servidor: {} · identidad SSH: {}",
+        let state = self.state_id.as_deref().filter(|id| machines::valid_state_id(id))
+            .map(|id| &id[..12]).unwrap_or("sin vincular");
+        format!("{} · {}@{}:{} · {cost}{review}\nHuella del servidor: {} · identidad SSH: {} · estado: {state}",
             self.machine,self.user,self.host,self.port,self.fingerprint,self.identity)
     }
 
@@ -276,9 +289,11 @@ pub(super) fn send(
     };
     // A denial of this query says nothing about an earlier launch. Keep its
     // reservation; only a denied initial offer can be finalized as refused.
-    if !matches!(action, Action::Start(_)) && value.as_ref().is_some_and(super::controller::refused) {
-        db.observe(&r, Observation::Unknown, now())?;
-        return Err(super::controller::OTHER.into());
+    if !matches!(action, Action::Start(_)) {
+        if let Some((_, explanation)) = value.as_ref().and_then(super::controller::denial) {
+            db.observe(&r, Observation::Unknown, now())?;
+            return Err(explanation.into());
+        }
     }
     Ok(Response { record:r, value, blocked })
 }

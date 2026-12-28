@@ -150,3 +150,35 @@ fn another_label_cannot_turn_a_google_host_into_a_free_machine() {
         |_, _, _| panic!("conflicting trust must not reach SSH")).is_err());
     assert_eq!(db.lookup(&project, old.id()).unwrap().phase, Phase::Proposed);
 }
+
+#[test]
+fn a_different_state_directory_never_inherits_a_launch_or_a_query() {
+    let (_temp, mut db, project) = fixture(Role::Build);
+    let draft = node::propose(&mut db, &project, &"c".repeat(40), "full", "lab", 8).unwrap();
+    let target = node::target(&draft).unwrap();
+    assert_eq!(target.state_id, Some("a".repeat(64)));
+    let run = &draft.plan.run;
+    db.conn.execute("UPDATE compute_machine_observations SET boot_id=?1", ["f".repeat(64)]).unwrap();
+    assert!(target.current(&db.conn, run).is_ok(), "boot identity alone is not authority");
+    db.conn.execute("UPDATE compute_machine_observations SET state_id=?1", ["e".repeat(64)]).unwrap();
+    assert!(target.current(&db.conn, run).is_err());
+    let never = |_: &Path, _: &Machine, _: &Value| panic!("unexpected SSH transport");
+    assert!(node::execute(&mut db, &draft, Action::Start(draft.challenge()), || 9, never).is_err());
+    assert_eq!(db.lookup(&project, draft.id()).unwrap().phase, Phase::Proposed);
+    db.conn.execute("DELETE FROM compute_machine_observations", []).unwrap();
+    assert!(node::propose(&mut db, &project, &run.source_sha, "full", "lab", 10).is_err());
+}
+
+#[test]
+fn an_old_route_remains_readable_but_cannot_adopt_the_new_state() {
+    let (_temp, db, project) = fixture(Role::Agent);
+    let run = aether_run::agent::AgentSpec::new(&"c".repeat(32), &project, &"f".repeat(40), "lab",
+        aether_run::agent::PROFILE_CODEX, "Resume without secrets", 8_000_000).unwrap().run;
+    let mut target = Target::bind(&db.conn, &run, Role::Agent, "test").unwrap();
+    target.state_id = None;
+    let legacy = encode(&target).unwrap();
+    assert!(!legacy.contains("state_id"));
+    let restored: Target = serde_json::from_str(&legacy).unwrap();
+    assert_eq!(encode(&restored).unwrap(), legacy, "preserve historical route digests");
+    assert!(restored.current(&db.conn, &run).is_err());
+}

@@ -71,6 +71,7 @@ pub(super) fn idle_timeout(record: &Record) -> bool {
 }
 
 fn refusal(reply: &Value) -> Option<&str> {
+    if let Some((reason, _)) = super::controller::denial(reply) { return Some(reason); }
     if reply["ok"] != false { return None; }
     let error = &reply["error"];
     let reason = error["reason"].as_str()?;
@@ -78,7 +79,7 @@ fn refusal(reply: &Value) -> Option<&str> {
         return Some("build_environment_unavailable");
     }
     match (error["code"].as_str()?,reason) {
-        ("denied","other_registry" | "project_not_allowed" | "recipe_not_allowed" | "commit_not_available_locally"
+        ("denied","project_not_allowed" | "recipe_not_allowed" | "commit_not_available_locally"
             | "node_disallows_retries_effects_and_unsupported_limits"
             | "worker_not_viable" | "target_volume_below_safe_free_space" | "permit_expired" | "approval_missing_mismatched_or_expired")
         | ("refused","worker_busy" | "cancelled_before_start") => Some(reason),

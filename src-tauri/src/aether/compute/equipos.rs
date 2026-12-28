@@ -186,15 +186,10 @@ fn response_result(v: &Value, rid: u64) -> Result<&Value, String> {
     if v.get("rid").and_then(Value::as_u64) != Some(rid) {
         return Err("rid inesperado; resultado desconocido, no repetir automáticamente.".into());
     }
-    if super::controller::refused(v) { return Err(super::controller::OTHER.into()); }
+    if let Some((reason, explanation)) = super::controller::denial(v) {
+        return Err(format!("denied/{reason}: {explanation}"));
+    }
     if v.get("ok").and_then(Value::as_bool) != Some(true) {
-        if v["error"]["code"].as_str() == Some("denied") {
-            match v["error"]["reason"].as_str() {
-                Some("state_changed") => return Err("denied/state_changed: cambió el estado persistente remoto; no se adoptó ni se modificó el registro.".into()),
-                Some("clock_doubtful") => return Err("denied/clock_doubtful: el reloj remoto no coincide con el enviado; no se aceptó la observación.".into()),
-                _ => {}
-            }
-        }
         return Err("El nodo rechazó la solicitud. Comprueba su versión y la política del proyecto.".into());
     }
     v.get("result").ok_or_else(|| "Respuesta sin result.".into())
