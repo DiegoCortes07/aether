@@ -75,3 +75,5 @@ provider diagnostics are included in responses.
   implementation. A manual trusted-machine pilot remains necessary.
 - The operator must separately verify the account's spending mode and ensure
   the dedicated account contains only the intended Codex session.
+
+Quota handling consumes only the last MiB of the private JSON stream on a nonzero exit. It accepts explicit provider codes or a recognized prefix on a typed error event, never arbitrary output from an agent, tool or checkout. No restart time is inferred from prose. Unrecognized events remain failures, not a reason to retry.

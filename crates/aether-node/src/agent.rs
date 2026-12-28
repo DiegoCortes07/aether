@@ -481,17 +481,36 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
 }
 
 fn has_explicit_quota_signal(path: &Path) -> bool {
-    let Ok(mut file) = File::open(path) else { return false; };
+    let Ok(mut file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path) else { return false; };
     let Ok(metadata) = file.metadata() else { return false; };
+    if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } { return false; }
     let size = metadata.len().min(1024 * 1024) as usize;
     if metadata.len() > size as u64 && file.seek(SeekFrom::End(-(size as i64))).is_err() {
         return false;
     }
     let mut tail = vec![0; size];
     if file.read_exact(&mut tail).is_err() { return false; }
-    tail.split(|byte| *byte == b'\n').any(|line| serde_json::from_slice::<Value>(line).ok().is_some_and(|value| {
-        value.pointer("/error/code").and_then(Value::as_str).is_some_and(|code| matches!(code, "quota_exceeded" | "rate_limit_exceeded" | "usage_limit_reached" | "insufficient_quota"))
-    }))
+    tail.split(|byte| *byte == b'\n').any(|line| {
+        let Ok(event) = serde_json::from_slice::<Value>(line) else { return false; };
+        let error = match event["type"].as_str() {
+            Some("turn.failed") => &event["error"],
+            Some("error") if event["error"].is_object() => &event["error"],
+            Some("error") => &event,
+            None if event["error"].is_object() => &event["error"],
+            _ => return false,
+        };
+        if let Some(code) = error["code"].as_str() {
+            return matches!(code, "quota_exceeded" | "rate_limit_exceeded"
+                | "usage_limit_reached" | "insufficient_quota");
+        }
+        // Some CLI releases emit just a provider message instead of a code.
+        // Never match arbitrary output, commands or a model's own prose.
+        let message = error["message"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+        ["you've hit your usage limit","usage limit reached","usage limit exceeded"].iter()
+            .any(|prefix| message.strip_prefix(*prefix).is_some_and(|tail| tail.is_empty()
+                || tail.starts_with(['.',':',' '])))
+    })
 }
 
 fn codex_version_matches(policy: &AgentPolicy) -> bool {

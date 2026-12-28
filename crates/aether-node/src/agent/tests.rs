@@ -177,3 +177,20 @@ fn a_second_request_in_the_same_ssh_frame_is_never_dispatched() {
     serve(&f.0, line.repeat(2).as_bytes(), &mut out);
     assert_eq!(serde_json::from_slice::<Value>(&out).unwrap()["ok"], false);
 }
+
+#[test]
+fn quota_is_a_typed_provider_error_never_a_log_or_model_message() {
+    let f = Fixture::new("errors");
+    let path = f.0.root.join("output");
+    for (event, expected) in [
+        (json!({"type":"turn.failed","error":{"code":"usage_limit_reached"}}),true),
+        (json!({"type":"error","message":"You've hit your usage limit. Try again later."}),true),
+        (json!({"type":"turn.failed","error":{"message":"Usage limit reached"}}),true),
+        (json!({"type":"item.completed","message":"You've hit your usage limit."}),false),
+        (json!({"type":"turn.failed","error":{"message":"The test mentions usage limit"}}),false),
+        (json!({"type":"turn.failed","error":{"code":"other"}}),false),
+    ] {
+        fs::write(&path,serde_json::to_vec(&event).unwrap()).unwrap();
+        assert_eq!(has_explicit_quota_signal(&path),expected);
+    }
+}
