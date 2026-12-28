@@ -172,7 +172,7 @@ pub(in crate::aether::compute) fn refresh(
 
 /// Preserve completed platforms across windows without holding a SQLite
 /// transaction over provider I/O. Cancellation must not wait on this guard.
-fn collection_guard(store: &Store, record: &Record) -> Result<super::super::private::Lock, String> {
+fn collection_guard(store: &Store, record: &Record) -> Result<super::super::private::PrivateLock, String> {
     use super::super::private;
     store.writable()?;
     if record.phase == Phase::Proposed || record.digest.len() != 64

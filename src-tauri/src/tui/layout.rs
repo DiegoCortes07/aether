@@ -492,6 +492,10 @@ const PREVIEW_MAX_WIDTH: u16 = 64;
 /// The command preview hugs the composer's upper-left corner, at most six suggestions plus borders. It can cover
 /// panels above the composer but never extends past its width or into the HUD. Drawing and hit-testing share this.
 pub(crate) fn preview_area(p: &Panels, rows: usize) -> Option<Rect> {
+    preview_area_with_width(p, rows, PREVIEW_MAX_WIDTH)
+}
+
+pub(super) fn preview_area_with_width(p: &Panels, rows: usize, width: u16) -> Option<Rect> {
     if rows == 0 || p.input.is_empty() {
         return None;
     }
@@ -502,5 +506,5 @@ pub(crate) fn preview_area(p: &Panels, rows: usize) -> Option<Rect> {
         return None;
     }
     let height = (rows.min(PREVIEW_MAX_ROWS) as u16 + 2).min(room);
-    Some(Rect::new(composer.x, composer.y - height, composer.width.min(PREVIEW_MAX_WIDTH), height))
+    Some(Rect::new(composer.x, composer.y - height, composer.width.min(width), height))
 }

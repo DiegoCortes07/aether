@@ -249,6 +249,18 @@ fn the_preview_hugs_the_composer_with_a_border_row_on_each_side() {
 }
 
 #[test]
+fn long_usage_hints_expand_only_as_far_as_the_composer() {
+    let mut p = Panels {
+        hud: Rect::new(0, 0, 180, 1),
+        input: Rect::new(0, 29, 180, 1),
+        ..panels(180, 30)
+    };
+    assert_eq!(preview_area_with_width(&p, 1, 150), Some(Rect::new(0, 26, 150, 3)));
+    p.input.width = 90;
+    assert_eq!(preview_area_with_width(&p, 1, 150), Some(Rect::new(0, 26, 90, 3)));
+}
+
+#[test]
 fn a_short_or_narrow_body_gets_fewer_rows_or_none_and_never_leaves_the_body() {
     assert_eq!(preview_with_room(30, 4, 4), Some(Rect::new(0, 1, 30, 4)), "two rows inside the borders");
     assert_eq!(preview_with_room(30, 3, 4), Some(Rect::new(0, 1, 30, 3)), "one row");

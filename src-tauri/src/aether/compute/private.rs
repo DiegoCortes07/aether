@@ -111,25 +111,20 @@ pub(super) fn read(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// A held exclusion lock. An advisory lock belongs to the open file description, which a forked child shares until it
-/// execs: unlocking explicitly releases it at once, whatever copies exist (as `observer::ownership::Guard` does).
-#[derive(Debug)]
-pub(super) struct Lock(File);
+/// An inter-process exclusion lock, not a persisted "busy" bit. Never truncate.
+pub(super) struct PrivateLock(File);
 
-impl Lock {
-    pub(super) fn hold(file: File) -> Option<Self> {
-        file.try_lock().ok()?;
-        Some(Self(file))
+impl Drop for PrivateLock {
+    fn drop(&mut self) {
+        // A subprocess fork may briefly retain the file description before exec.
+        // Explicitly release our lock when the operation is over, even in that window.
+        let _ = self.0.unlock();
     }
 }
 
-impl Drop for Lock {
-    fn drop(&mut self) { let _ = self.0.unlock(); }
-}
-
-/// An inter-process exclusion lock, not a persisted "busy" bit. Never truncate.
-pub(super) fn lock(path: &Path) -> Result<Lock, String> {
+pub(super) fn lock(path: &Path) -> Result<PrivateLock, String> {
     let file = options().write(true).create(true).truncate(false).open(path).map_err(|_| UNSAFE)?;
     if !same_file(path, &file) { return Err(UNSAFE.into()); }
-    Lock::hold(file).ok_or_else(|| "otra ventana está recogiendo esta ejecución".to_owned())
+    file.try_lock().map_err(|_| "otra ventana está recogiendo esta ejecución")?;
+    Ok(PrivateLock(file))
 }

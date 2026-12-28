@@ -399,11 +399,11 @@ fn prepare_or_verify_pack(
     let pack_text = pack.to_str().filter(|s| !s.chars().any(char::is_control)).ok_or(INVALID)?;
     if !index_present(idx)? {
         if entries.len() > 1 { return Err(INVALID.into()); }
-        // Git 2.41 and later also write a `.rev` beside the index, which the exact two-file check below refuses.
-        let indexed = git(runner, git_dir, &["-c", "pack.writeReverseIndex=false", "index-pack", "--strict", "--threads=1", "--index-version=2", pack_text])?;
+        // Git 2.56 defaults to a .rev sidecar. Keep this isolated store to the sealed pack and its v2 index.
+        let indexed = git(runner, git_dir, &["index-pack", "--strict", "--threads=1", "--index-version=2", "--no-rev-index", pack_text])?;
         if indexed.trim() != trailer_sha1 { return Err(INVALID.into()); }
     } else {
-        let verified = git(runner, git_dir, &["index-pack", "--verify", "--strict", "--threads=1", pack_text])?;
+        let verified = git(runner, git_dir, &["index-pack", "--verify", "--strict", "--threads=1", "--no-rev-index", pack_text])?;
         if !verified.trim().is_empty() && verified.trim() != trailer_sha1 { return Err(INVALID.into()); }
         if !super::private::safe_dir(directory) { return Err(INVALID.into()); }
         if !index_present(idx)? { return Err(INVALID.into()); }

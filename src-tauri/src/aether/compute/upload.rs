@@ -7,7 +7,7 @@ use super::{
 use aether_run::{sha256,Effects,Permit,Recipe,RetryBudget,Run};
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
-use std::{fmt::Write, fs::OpenOptions};
+use std::fmt::Write;
 
 #[cfg(test)]
 mod tests;
@@ -270,9 +270,7 @@ pub(super) fn command(
     db.writable()?;
     // A second process must not resume or close the same upload mid-frame.
     let path = db.dir.join(format!(".upload-{}.lock",r.id()));
-    let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .open(path).map_err(|_| "no se pudo bloquear el envío")?;
-    let _lock = super::private::Lock::hold(lock).ok_or("otra ventana está enviando este paquete")?;
+    let _lock = super::private::lock(&path).map_err(|_| "otra ventana está enviando este paquete o no se pudo bloquear el envío")?;
     if words[0]=="cancelar" {
         let _ = route(&r)?;
         let result = if r.phase==Phase::Proposed { db.request_stop(&r,now())? } else {

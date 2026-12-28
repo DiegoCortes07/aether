@@ -241,6 +241,6 @@ fn a_salvaged_envelope_deduplicates_reads_without_losing_the_call_cap_warning() 
     r.aether.say("¿qué dicen las notas?").unwrap();
     let started = r.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::ToolStart { .. })).count();
     assert_eq!(started, 1, "identical reads are not dispatched repeatedly");
-    assert!(r.prompts()[1].contains("change approach or synthesize"), "only the next reply can act on the warning");
+    assert_eq!(r.aether.take_skips().already_read, 5, "the remaining five calls within the cap are skipped");
     assert!(r.prompts()[1].contains("only the first 6 calls of a step run"), "{}", r.prompts()[1]);
 }

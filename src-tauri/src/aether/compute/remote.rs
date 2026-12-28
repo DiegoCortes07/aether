@@ -235,12 +235,12 @@ pub(super) struct Response {
     pub value: Option<Value>,
     pub blocked: bool,
     // Kept until the caller validates and stores the reply, not just until SSH returns.
-    _in_flight: super::private::Lock,
+    _in_flight: super::private::PrivateLock,
 }
 
 /// Interlock local loss decisions with exchanges that can produce a receipt.
 /// Stop has its own lane so a stalled poll can never suppress cancellation.
-pub(super) fn exchange_guard(db: &Store, r: &Record, stop: bool) -> Result<super::private::Lock, String> {
+pub(super) fn exchange_guard(db: &Store, r: &Record, stop: bool) -> Result<super::private::PrivateLock, String> {
     db.writable()?;
     if r.digest.len() != 64 || !r.digest.bytes().all(|b| b.is_ascii_hexdigit())
         || !super::private::safe_dir(&db.dir) {
