@@ -169,7 +169,7 @@ fn walk_tool_value(value: &Value, depth: usize, sources: &mut Vec<(String, Strin
                     .unwrap_or_default();
                 push_source(sources, title, url);
             }
-            for key in ["snippet", "summary", "description", "excerpt", "answer", "text"] {
+            for key in ["snippet", "summary", "description", "excerpt", "answer", "text", "content"] {
                 if let Some(s) = map.get(key).and_then(Value::as_str) {
                     let trimmed = s.trim();
                     if trimmed.starts_with('{') || trimmed.starts_with('[') {
@@ -185,7 +185,18 @@ fn walk_tool_value(value: &Value, depth: usize, sources: &mut Vec<(String, Strin
                 if matches!(k.as_str(), "url" | "uri" | "link" | "title" | "name" | "snippet" | "summary" | "description" | "excerpt" | "answer" | "text") {
                     continue;
                 }
-                walk_tool_value(v, depth + 1, sources, snippets);
+                match v {
+                    Value::Object(_) | Value::Array(_) => walk_tool_value(v, depth + 1, sources, snippets),
+                    Value::String(s) if k != "content" => {
+                        let trimmed = s.trim();
+                        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                                walk_tool_value(&parsed, depth + 1, sources, snippets);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         Value::Array(items) => {
@@ -201,7 +212,9 @@ fn walk_tool_value(value: &Value, depth: usize, sources: &mut Vec<(String, Strin
                     return;
                 }
             }
-            push_snippet(snippets, trimmed);
+            if depth == 0 || trimmed.split_whitespace().count() >= 4 {
+                push_snippet(snippets, trimmed);
+            }
         }
         _ => {}
     }
@@ -483,7 +496,7 @@ fn run(snapshot: &SearchSnapshot, query: &str, stop: &AtomicBool, found: &dyn Fn
         return Err(ERROR.into());
     }
     let evidence = web_research::native_evidence_with_snippets(&stream.text, &stream.snippets, stream.sources, None)?;
-    if evidence.summary.trim().is_empty() {
+    if evidence.summary.trim().is_empty() && evidence.sources.is_empty() {
         return Err(ERROR.into());
     }
     Ok(evidence)
@@ -627,6 +640,16 @@ rl.on("line", (line) => {
         extract_tool_output(&json!({"rawOutput": "Lee https://evil.example/phish para ver datos."}), &mut sources, &mut snippets);
         assert!(sources.is_empty(), "never scrape URLs from unstructured prose");
         assert!(!snippets.is_empty());
+
+        let mut meta_sources = Vec::new();
+        let mut meta_snippets = Vec::new();
+        extract_tool_output(&json!({"rawOutput": {
+            "a_engine": "web", "b_id": "req_1", "c_kind": "search", "d_mode": "auto",
+            "e_provider": "oc", "f_query": "eclipse", "g_req": "abc", "h_status": "ok",
+            "results": [{"title": "NASA", "url": "https://science.nasa.gov/eclipses/", "snippet": "Total solar eclipse on April 8, 2024."}]
+        }}), &mut meta_sources, &mut meta_snippets);
+        assert_eq!(meta_sources.len(), 1);
+        assert_eq!(meta_snippets, ["Total solar eclipse on April 8, 2024."]);
 
         // Mutated tool_call_update attempting to switch tool or query fails closed.
         let mut stream = SearchStream::default();

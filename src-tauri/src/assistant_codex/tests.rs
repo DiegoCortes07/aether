@@ -165,7 +165,8 @@ fn only_a_native_public_search_enables_live_web_on_the_isolated_command() {
     let request: Value = serde_json::from_slice(&std::fs::read(seen).unwrap()).unwrap();
     let mut expected = expected_argv(folder.to_str().unwrap(), Some("test-model"));
     let mode = expected.iter().position(|arg| arg == "web_search=disabled").unwrap();
-    expected.splice(mode..=mode, ["web_search=\"live\"", "-c", "model_reasoning_effort=\"high\""].map(String::from));
+    // Native search turns cap heavy reasoning effort (`high` -> `low`) so they finish inside the search budget.
+    expected.splice(mode..=mode, ["web_search=\"live\"", "-c", "model_reasoning_effort=\"low\""].map(String::from));
     assert_eq!(request["argv"], serde_json::json!(expected));
     assert!(request["input"].as_str().unwrap().ends_with("\nVenus"));
 }

@@ -134,7 +134,7 @@ fn search_with(
                             return Err(FAILURE.into());
                         }
                         let content_blocks = value["content"].clone();
-                        if content_blocks.to_string().contains(&key) {
+                        if content_blocks.to_string().contains(&key) || turn_text.contains(&key) {
                             return Err(FAILURE.into());
                         }
                         append_text(&mut all_text, &turn_text);

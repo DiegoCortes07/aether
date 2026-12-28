@@ -264,7 +264,7 @@ const MATRIX_CASES: [MatrixCase; 10] = [
     },
     MatrixCase {
         id: "06_http3_rfc",
-        prompt: "Investiga en internet qué número de RFC estandariza HTTP/3 y sobre qué protocolo de transporte funciona",
+        prompt: "Investiga en internet qué número de RFC estandariza el protocolo HTTP 3 y sobre qué protocolo de transporte funciona",
         anchors: &[&["9114"], &["quic"]],
     },
     MatrixCase {
@@ -274,12 +274,12 @@ const MATRIX_CASES: [MatrixCase; 10] = [
     },
     MatrixCase {
         id: "08_openai_responses_tool",
-        prompt: "Investiga en internet cómo funciona la búsqueda web nativa de OpenAI Responses API y explica el uso de \"tool\": \"web_search\"",
+        prompt: "Investiga en internet cómo funciona la búsqueda web nativa de OpenAI Responses API y cómo se activa esa herramienta en una petición",
         anchors: &[&["responses"], &["web_search", "búsqueda web", "web search"]],
     },
     MatrixCase {
         id: "09_anthropic_web_search",
-        prompt: "Busca en internet cómo funciona la herramienta nativa web_search de Anthropic Messages API y sus características principales",
+        prompt: "Busca en internet cómo funciona la herramienta nativa de búsqueda web de Anthropic Messages API y sus características principales",
         anchors: &[&["anthropic", "claude"], &["web_search", "búsqueda web", "web search"]],
     },
     MatrixCase {
@@ -346,11 +346,13 @@ fn ten_queries_per_agent_matrix() {
                 r.target_session.as_deref().is_some_and(|s| s.starts_with("Exa"))
             });
             let footer_with_sources = format!("\n\nFuentes de {} (consulta: ", built.search_label);
-            let footer_with_fetch = format!("\n\nFuentes de {} y AETHER web_fetch (consulta: ", built.search_label);
+            let footer_with_fetch = format!("\n\nFuentes de {} y HTTPS (consulta: ", built.search_label);
+            let footer_fetch_first = format!("\n\nFuentes de HTTPS y {} (consulta: ", built.search_label);
             let footer_without_sources = format!("\n\nBúsqueda de {} sin enlaces verificables.", built.search_label);
             let (body, sources_count) = if let Some((body, sources)) = reply
                 .rsplit_once(&footer_with_sources)
                 .or_else(|| reply.rsplit_once(&footer_with_fetch))
+                .or_else(|| reply.rsplit_once(&footer_fetch_first))
             {
                 (body, extract_hosts(sources).len())
             } else if let Some((body, _)) = reply.rsplit_once(&footer_without_sources) {

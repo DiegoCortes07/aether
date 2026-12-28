@@ -114,7 +114,7 @@ pub(crate) fn search_effort(engine: &str, model: &str, current: Option<&str>) ->
             return Some(found.to_owned());
         }
     }
-    None
+    crate::assistant::models::efforts_for(engine, model).is_empty().then(|| "low".to_owned())
 }
 
 /// Caps an AGY model ID whose encoded effort is `high`/`xhigh`/`max` down to `medium` (or `low`)

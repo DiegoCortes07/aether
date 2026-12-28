@@ -107,6 +107,7 @@ fn search_effort_and_agy_model_cap_heavy_reasoning_levels() {
     assert_eq!(search_effort("claude", "claude-sonnet-5-5", Some("medium")), Some("medium".into()));
     assert_eq!(search_effort("claude", "claude-sonnet-5-5", Some("max")), Some("low".into()));
     assert_eq!(search_effort("openai", "gpt-6.1-sol", Some("ultra")), Some("low".into()));
+    assert_eq!(search_effort("openai", "test-model", Some("high")), Some("low".into()));
     assert_eq!(search_model_agy("gemini-4-hydrogen-medium"), "gemini-4-hydrogen-medium");
     assert_eq!(search_model_agy("gemini-4-neon-xhigh"), "gemini-4-neon-medium");
     assert_eq!(search_model_agy("claude-opus-5-5-high"), "claude-opus-5-5-medium");
