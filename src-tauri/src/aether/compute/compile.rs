@@ -16,7 +16,7 @@ mod absence;
 pub(super) use absence::absence;
 pub(super) mod analysis;
 
-const HELP: &str = "Trabajos de este proyecto · /compilar full [SHA completo] [en github [desde <rama>]] prepara Windows y Linux.\n/compilar full|release [SHA completo] en <equipo> propone una receta Linux.\n/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella> · entrega <id>\n/compilar comprobar <id> <huella> <usuario> equipo consulta por SSH la preparación de una propuesta Linux, sin compilar.\n/compilar comprobar <id> <huella> <usuario-gh> <sin-pago|bloqueo-cero> inspecciona una propuesta GitHub (solo lectura, no la inicia).\n/compilar archivos <id> comprueba las copias locales sin conectarse.\n/compilar recursos resume mediciones anteriores de este PC, sin distinguir proyectos. Con <id> muestra las mediciones de ese trabajo sin conectarse.\n/compilar avisar <id> prepara un aviso de fallos nuevos para la misión local; pide confirmación.\n/compilar destinos [full|release] compara equipos sin conectarse.";
+const HELP: &str = "Trabajos de este proyecto · /compilar full [SHA completo] [en github [desde <rama>]] prepara Windows y Linux.\n/compilar full|release [SHA completo] en <equipo> propone una receta Linux.\n/compilar buscar <SHA completo> [página] localiza trabajos anteriores del proyecto; no requiere que el objeto siga local.\n/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella> · entrega <id>\n/compilar comprobar <id> <huella> <usuario> equipo consulta por SSH la preparación de una propuesta Linux, sin compilar.\n/compilar comprobar <id> <huella> <usuario-gh> <sin-pago|bloqueo-cero> inspecciona una propuesta GitHub (solo lectura, no la inicia).\n/compilar archivos <id> comprueba las copias locales sin conectarse.\n/compilar recursos resume mediciones anteriores de este PC, sin distinguir proyectos. Con <id> muestra las mediciones de ese trabajo sin conectarse.\n/compilar avisar <id> prepara un aviso de fallos nuevos para la misión local; pide confirmación.\n/compilar destinos [full|release] compara equipos sin conectarse.";
 const FOLDER: &str = "selecciona un proyecto en el radar o escribe /compilar @\"ruta absoluta del proyecto\" full";
 const LOCAL: &str = "Compute no ejecuta pruebas en este PC ni lo usa como alternativa; conserva el flujo local habitual para una petición explícita";
 const ORIGIN: &str = "el origin actual no coincide con el destino de la solicitud; no se accedió a GitHub";
@@ -79,6 +79,8 @@ pub(super) fn command(
         }
         ["archivos", id] => return super::local_files::summary(db, project, id),
         ["entrega", id] => return super::delivery::summary(db, repo, project, id),
+        ["buscar", commit] => return cards::search_commit(db, project, commit, None, now()),
+        ["buscar", commit, page] => return cards::search_commit(db, project, commit, Some(page), now()),
         ["ver", id] => (db.lookup(project,id)?, String::new()),
         ["cerrar", id, challenge] => {
             let r = db.lookup(project,id)?;

@@ -44,15 +44,56 @@ pub(super) fn list(db: &Store, project: &str, now: u64) -> Result<String, String
         if record.plan.run.destination != github::DESTINATION && node::target(&record).is_err() { continue; }
         count += 1;
         let run = &record.plan.run;
-        let mut state = phase(&record,now);
-        if run.destination == github::DESTINATION && record.phase == Phase::Active && !record.stop_requested {
-            if let Some(report) = github::Report::read(&record)? {
-                state = if report.state.complete() { "terminó · faltan resultados" } else { remote(Some(report.state)) };
-            }
-        }
+        let state = list_phase(&record, now)?;
         let _ = write!(out, "\n{:.12} · {} en {} · {:.12} · {state}", record.id(), run.recipe.name, run.destination, run.source_sha);
     }
     if count == 0 { out.push_str("\nNo hay trabajos en este proyecto."); }
+    Ok(out)
+}
+
+fn list_phase(record: &Record, now: u64) -> Result<&'static str, String> {
+    if record.plan.run.destination == github::DESTINATION && record.phase == Phase::Active && !record.stop_requested {
+        if let Some(report) = github::Report::read(record)? {
+            return Ok(if report.state.complete() { "terminó · faltan resultados" } else { remote(Some(report.state)) });
+        }
+    }
+    Ok(phase(record, now))
+}
+
+pub(super) fn search_commit(
+    db: &Store, project: &str, commit: &str, page_text: Option<&str>, now: u64,
+) -> Result<String, String> {
+    use super::super::store::BUILD_PAGE;
+    if !super::super::source::sha(commit) {
+        return Err("usa un SHA completo de 40 caracteres hexadecimales en minúscula".into());
+    }
+    let page = match page_text {
+        None => 1,
+        Some(text) if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => {
+            text.parse::<u64>().map_err(|_| "número de página fuera de rango")?
+        }
+        Some(_) => return Err("la página debe ser un entero decimal positivo".into()),
+    };
+    if page == 0 { return Err("la página debe ser un entero decimal positivo".into()); }
+    let offset = page.checked_sub(1).and_then(|n| n.checked_mul(BUILD_PAGE as u64))
+        .filter(|n| *n <= i64::MAX as u64).ok_or("página fuera de rango")?;
+    let mut records = db.builds_for_commit(project, commit, offset as i64)?;
+    let has_more = records.len() > BUILD_PAGE;
+    records.truncate(BUILD_PAGE);
+    let mut out = format!("Trabajos guardados para {commit} · página {page}");
+    for record in &records {
+        let run = &record.plan.run;
+        let _ = write!(out, "\n{} en {} · {}\n/compilar ver {}",
+            run.recipe.name, run.destination, list_phase(record, now)?, record.id());
+    }
+    if has_more {
+        if let Some(next) = page.checked_add(1) {
+            let _ = write!(out, "\nMás resultados: /compilar buscar {commit} {next}");
+        }
+    }
+    if records.is_empty() {
+        out.push_str("\nNo hay trabajos guardados para ese commit en este proyecto y página.");
+    }
     Ok(out)
 }
 

@@ -74,6 +74,67 @@ fn compile_presents_a_local_card_and_only_its_project_can_confirm_or_cancel() {
 }
 
 #[test]
+fn search_commit_pages_old_builds_and_keeps_project_scope_and_expired_status() {
+    let dir = Temp(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+    std::fs::create_dir(&dir.0).unwrap();
+    let mut db = Store::open(&dir.0).unwrap();
+    let one = db.project("history-one").unwrap();
+    let two = db.project("history-two").unwrap();
+    let repo = Checkout::new(&Local("org/app"), &dir.0);
+    let call = |db: &mut Store, project: &str, args: &str| command(db, &repo, project, args, || 1000);
+
+    let mut included = Vec::new();
+    for index in 0..53 {
+        let card = call(&mut db, &one, "full en github").unwrap();
+        let record = db.list(Some(&one)).unwrap().into_iter()
+            .find(|r| r.phase == Phase::Proposed).unwrap();
+        assert!(card.contains(&record.id()[..12]));
+        included.push(record.id().to_owned());
+        if index < 52 {
+            call(&mut db, &one, &format!("cancelar {} {}", record.id(), record.challenge())).unwrap();
+        }
+    }
+    call(&mut db, &two, "full en github").unwrap();
+    let other = db.list(Some(&two)).unwrap().pop().unwrap();
+    // The normal list is unchanged: one draft plus the last fifty closed builds.
+    assert_eq!(db.list(Some(&one)).unwrap().len(), 51);
+    let pages = ["", " 2", " 3"].map(|suffix|
+        command(&mut db, &repo, &one, &format!("buscar {COMMIT}{suffix}"), || 10_000_000).unwrap());
+    assert_eq!(pages.each_ref().map(|s| s.matches("/compilar ver ").count()), [20, 20, 13]);
+    assert!(pages[0].contains(&format!("/compilar buscar {COMMIT} 2")));
+    assert!(!pages[2].contains("Más resultados"));
+    let found = pages.join("\n");
+    assert!(found.contains("propuesta vencida"));
+    assert!(!found.contains(other.id()));
+    for id in included {
+        assert_eq!(found.matches(&format!("/compilar ver {id}")).count(), 1);
+    }
+    let missing = call(&mut db, &one, &format!("buscar {MAIN}")).unwrap();
+    assert!(missing.contains("No hay trabajos"));
+    assert!(help().contains("/compilar buscar <SHA completo> [página]"));
+}
+
+#[test]
+fn search_commit_rejects_noncanonical_sha_and_invalid_page_without_side_effects() {
+    let dir = Temp(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+    std::fs::create_dir(&dir.0).unwrap();
+    let mut db = Store::open(&dir.0).unwrap();
+    let project = db.project("strict-search").unwrap();
+    let repo = Checkout::new(&Local("org/app"), &dir.0);
+    for input in [
+        "buscar aaaaaaaa".to_owned(),
+        format!("buscar {}", COMMIT.to_uppercase()),
+        format!("buscar {} 0", COMMIT),
+        format!("buscar {} -1", COMMIT),
+        format!("buscar {} 1x", COMMIT),
+        format!("buscar {} 18446744073709551615", COMMIT),
+    ] {
+        assert!(command(&mut db, &repo, &project, &input, || 1000).is_err(), "{input}");
+    }
+    assert!(db.list(Some(&project)).unwrap().is_empty());
+}
+
+#[test]
 fn explicit_folder_never_swallows_confirmation_arguments() {
     assert_eq!(folder_prefix("@\"C:/mi proyecto\" full",Some("selected")).unwrap(),
         (Some("C:/mi proyecto"), "full"));

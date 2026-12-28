@@ -17,6 +17,8 @@ const VERSION: i64 = 101;
 const DAY_MS: u64 = 86_400_000;
 const CHANGED: &str = "la ejecución cambió en otra ventana; vuelve a consultarla";
 const INVALID: &str = "la identidad de la ejecución guardada no coincide; no se enviará nada";
+pub(super) const BUILD_PAGE: usize = 20;
+const BUILD_FILTER: &str = "r.recipe IN ('full','release')";
 const SELECT: &str = "SELECT r.run_id,r.project_id,r.spec_sha,s.body,s.expires_ms,s.account,r.state,r.desired,
     r.outcome,r.revision,a.handle,a.receipt,a.receipt_sha,r.created_ms,r.changed_ms,r.destination,r.commit_sha,r.recipe
     FROM runs r JOIN run_specs s ON s.spec_sha=r.spec_sha
@@ -205,7 +207,7 @@ impl Store {
     pub fn history(&self, project: Option<&str>, kind:History) -> Result<Vec<Record>,String> {
         let filter = match kind {
             History::All => "1",
-            History::Build => "r.recipe IN ('full','release')",
+            History::Build => BUILD_FILTER,
             History::Agent => "r.recipe='codex-agent'",
             History::Transfer => "r.recipe='source-pack'",
         };
@@ -218,6 +220,22 @@ impl Store {
         let mut result = Vec::new();
         while let Some(row) = rows.next().map_err(error)? { result.push(Record::decode(row)?); }
         Ok(result)
+    }
+
+    /// Find every historical build for one exact project and commit without
+    /// applying the interactive-history window. The caller bounds each page.
+    pub fn builds_for_commit(
+        &self, project: &str, commit: &str, offset: i64,
+    ) -> Result<Vec<Record>, String> {
+        if offset < 0 { return Err(INVALID.into()); }
+        let sql = format!("{SELECT} WHERE r.project_id=?1 AND r.commit_sha=?2
+            AND {BUILD_FILTER}
+            ORDER BY r.created_ms DESC,r.run_id LIMIT ?4 OFFSET ?3");
+        let mut stmt = self.conn.prepare(&sql).map_err(error)?;
+        let mut rows = stmt.query(params![project, commit, offset, (BUILD_PAGE + 1) as i64]).map_err(error)?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next().map_err(error)? { records.push(Record::decode(row)?); }
+        Ok(records)
     }
 
     /// A late receipt may overlap a newer launch, even outside the interactive

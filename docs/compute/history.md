@@ -12,6 +12,8 @@ El historial de Compute vive en `compute/runs.db`, bajo la carpeta de datos de A
 
 Las propuestas congelan los bytes de la petición, su vencimiento y los límites. La confirmación queda ligada a esos bytes. Dos ventanas no pueden reclamar la misma propuesta. Un recibo tardío de una revisión anterior no puede reemplazar el resultado ni cambiar de ejecución en el proveedor.
 
+`/compilar lista` conserva los trabajos abiertos y una ventana de los 50 terminados más recientes. Para recuperar trabajos anteriores ligados a un commit, usa `/compilar buscar <SHA completo> [página]`. La búsqueda requiere exactamente 40 caracteres hexadecimales en minúscula, está limitada al proyecto seleccionado y muestra 20 resultados por página, incluidos los intentos sin cerrar y las propuestas vencidas. Copia `/compilar ver <id>` para leer un registro; `buscar` no actualiza ni reintenta nada. El historial local permite consultar el SHA aunque el objeto Git ya no esté presente en el checkout.
+
 ## Copias locales
 
 Al usar Compute, Aether puede guardar una copia diaria coherente en `compute/snapshots/`. Conserva siete generaciones y comprueba la integridad antes de publicar cada archivo. No incluye el contenido de los binarios, las claves SSH ni las sesiones de los CLI. No publiques esa carpeta: sí contiene metadatos privados.
