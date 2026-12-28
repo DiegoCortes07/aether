@@ -10,12 +10,18 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[cfg(test)]
+#[path = "checkout/tests.rs"]
+mod tests;
+
 pub const MAX_CHECKOUT_ENTRIES: usize = 1_000_000;
 const MAX_OBJECT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 1_000_000;
 const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_TREE_DEPTH: usize = 128;
 const MAX_TREE_OUTPUT: u64 = 128 * 1024 * 1024;
+const MAX_GIT_OUTPUT: u64 = 4 * 1024 * 1024;
+const MAX_GIT_MEMORY: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct OfflineCache { pub cargo_registry: PathBuf, pub cargo_git: PathBuf, pub npm: PathBuf }
@@ -290,33 +296,51 @@ fn reject_symlink_components(root: &Path, path: &Path) -> Result<(), String> {
 }
 
 fn git(checkout: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let output = Command::new("/usr/bin/git")
-        .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", "-c", "core.symlinks=false", "-C"])
-        .arg(checkout).args(args).env_clear().env("PATH", "/usr/bin:/bin")
-        .env("HOME", "/nonexistent").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null()).output().map_err(|_| "fixed git executable unavailable")?;
-    if output.status.success() { Ok(output.stdout) } else { Err("local git rejected clean checkout operation".into()) }
+    git_output(checkout, args, MAX_GIT_OUTPUT)
 }
 
 fn git_tree(checkout: &Path, commit: &str) -> Result<Vec<u8>, String> {
-    let mut child = Command::new("/usr/bin/git")
+    git_output(checkout, &["ls-tree", "-r", "-z", commit], MAX_TREE_OUTPUT)
+}
+
+fn git_output(checkout: &Path, args: &[&str], max_output: u64) -> Result<Vec<u8>, String> {
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new("/usr/bin/timeout");
+    command.args(["--kill-after=5s", "45s", "/usr/bin/git"])
         .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", "-c", "core.symlinks=false", "-C"])
-        .arg(checkout).args(["ls-tree", "-r", "-z", commit]).env_clear().env("PATH", "/usr/bin:/bin")
+        .arg(checkout).args(args).env_clear().env("PATH", "/usr/bin:/bin")
         .env("HOME", "/nonexistent").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .spawn().map_err(|_| "fixed git executable unavailable")?;
-    let mut output = Vec::new();
-    let read_result = child.stdout.take().ok_or("git tree output unavailable")?
-        .take(MAX_TREE_OUTPUT + 1).read_to_end(&mut output);
-    if read_result.is_err() || output.len() as u64 > MAX_TREE_OUTPUT {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("approved Git tree exceeds output limit".into());
+        .env("GIT_CONFIG_SYSTEM", "/dev/null").env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1").env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // SAFETY: pre-exec uses only async-signal-safe calls and captures no shared state.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 { return Err(io::Error::last_os_error()); }
+            let limit = libc::rlimit { rlim_cur: MAX_GIT_MEMORY, rlim_max: MAX_GIT_MEMORY };
+            if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 { return Err(io::Error::last_os_error()); }
+            Ok(())
+        });
     }
-    if !child.wait().map_err(|_| "git tree listing failed")?.success() { return Err("git tree listing failed".into()); }
+    let mut child = command.spawn().map_err(|_| "fixed timeout or git executable unavailable")?;
+    let mut output = Vec::new();
+    let Some(stdout) = child.stdout.take() else {
+        terminate_git_group(&mut child);
+        return Err("git output unavailable".into());
+    };
+    if stdout.take(max_output.saturating_add(1)).read_to_end(&mut output).is_err()
+        || output.len() as u64 > max_output {
+        terminate_git_group(&mut child);
+        return Err("local Git output exceeded its bound".into());
+    }
+    if !child.wait().map_err(|_| "local Git command failed")?.success() { return Err("local Git command failed or timed out".into()); }
     Ok(output)
+}
+
+fn terminate_git_group(child: &mut std::process::Child) {
+    if let Ok(pid) = i32::try_from(child.id()) { unsafe { libc::kill(-pid, libc::SIGKILL); } }
+    let _ = child.wait();
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
