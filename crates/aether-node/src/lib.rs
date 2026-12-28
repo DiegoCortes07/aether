@@ -920,6 +920,14 @@ impl Backend for SystemdBackend {
             let _ = out_reader.join(); let _ = err_reader.join();
             stop.conclude(status)?.at_finish(permit.live())
         };
+        // Bind the fresh materialized source before the first sandboxed child.
+        // Later generated outputs and the Git index are deliberately excluded.
+        let lockfiles = ["src-tauri/Cargo.lock", "crates/aether-desktop/Cargo.lock", "crates/aether-run/Cargo.lock",
+            "crates/aether-worktrees/Cargo.lock", "crates/aether-node/Cargo.lock"];
+        let source_snapshot = match checkout::source_guard::SourceSnapshot::capture(checkout, &run.source_sha) {
+            Ok(snapshot) if snapshot.includes_all(&lockfiles) => snapshot,
+            _ => return Ok(RecipeOutcome::invalid_evidence()),
+        };
         if full_verify {
             let netns = supervisor_netns.as_deref().ok_or("network namespace unavailable")?;
             let outcome = run_step("full_loopback_probe", &format!("{unit}-{FULL_PROBE}.service"),
@@ -937,8 +945,11 @@ impl Backend for SystemdBackend {
             let RecipeOutcome::Exited(status) = outcome else { return Ok(outcome); };
             if !status.success() { return Ok(RecipeOutcome::Exited(status)); }
         }
-        let lockfiles = ["src-tauri/Cargo.lock", "crates/aether-desktop/Cargo.lock", "crates/aether-run/Cargo.lock", "crates/aether-worktrees/Cargo.lock", "crates/aether-node/Cargo.lock"];
-        let lock_digest: Vec<_> = lockfiles.iter().map(|path| checkout.join(path)).map(|path| fs::read(&path).map(|bytes| sha256(&bytes)).map_err(|_| "Cargo lockfile unavailable")).collect::<Result<_, _>>()?;
+        if source_snapshot.validate(checkout).is_err()
+            || (run.recipe.name == "release" && checkout::source_guard::release_outputs_absent(checkout).is_err())
+        {
+            return Ok(RecipeOutcome::invalid_evidence());
+        }
         let terminal_unit = job_unit(&wrapper)?;
         let verify_step = if full_verify { "verify_full" } else { "verify_release" };
         let outcome = if full_verify {
@@ -948,11 +959,13 @@ impl Backend for SystemdBackend {
             run_step(verify_step, &terminal_unit, "/usr/bin/node", &["scripts/verify.mjs", &run.recipe.name])?
         };
         let RecipeOutcome::Exited(status) = outcome else { return Ok(outcome); };
-        if status.success() && lockfiles.iter().zip(lock_digest).any(|(path, digest)| fs::read(checkout.join(path)).map_or(true, |bytes| sha256(&bytes) != digest)) {
+        if status.success() && source_snapshot.validate(checkout).is_err() {
             return Ok(RecipeOutcome::invalid_evidence());
         }
         if status.success() && run.recipe.name == "release" {
-            if checkout::collect_release_outputs(checkout, &evidence).is_err() {
+            if checkout::collect_release_outputs(checkout, &evidence).is_err()
+                || source_snapshot.validate(checkout).is_err()
+            {
                 return Ok(RecipeOutcome::invalid_evidence());
             }
         }

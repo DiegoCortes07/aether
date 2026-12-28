@@ -13,6 +13,7 @@ use std::{
 #[cfg(test)]
 #[path = "checkout/tests.rs"]
 mod tests;
+pub(super) mod source_guard;
 
 pub const MAX_CHECKOUT_ENTRIES: usize = 1_000_000;
 const MAX_OBJECT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -244,6 +245,11 @@ pub(crate) struct OutputStamp {
     pub sha256: Option<String>,
 }
 
+fn release_relative(name: &str) -> PathBuf {
+    let base = if name == "aether-worktrees" { "crates/aether-worktrees" } else { "src-tauri" };
+    Path::new(base).join("target/release").join(name)
+}
+
 pub fn collect_release_outputs(checkout: &Path, evidence: &Path) -> Result<(), String> {
     let root = fs::canonicalize(checkout).map_err(|_| "checkout unavailable")?;
     let evidence_meta = fs::symlink_metadata(evidence).map_err(|_| "evidence directory unavailable")?;
@@ -251,9 +257,7 @@ pub fn collect_release_outputs(checkout: &Path, evidence: &Path) -> Result<(), S
         || evidence_meta.mode() & 0o077 != 0 { return Err("evidence directory is unsafe".into()); }
     let mut stamps = BTreeMap::new();
     for name in RELEASE_OUTPUTS {
-        let source = if name == "aether-worktrees" {
-            checkout.join("crates/aether-worktrees/target/release").join(name)
-        } else { checkout.join("src-tauri/target/release").join(name) };
+        let source = checkout.join(release_relative(name));
         reject_symlink_components(&root, &source)?;
         let meta = fs::symlink_metadata(&source).map_err(|_| "required release output missing")?;
         if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 {
@@ -317,6 +321,8 @@ fn git_output(checkout: &Path, args: &[&str], max_output: u64) -> Result<Vec<u8>
     // SAFETY: pre-exec uses only async-signal-safe calls and captures no shared state.
     unsafe {
         command.pre_exec(|| {
+            // A group-writable SSH login umask must not weaken the private checkout.
+            libc::umask(0o077);
             if libc::setpgid(0, 0) != 0 { return Err(io::Error::last_os_error()); }
             let limit = libc::rlimit { rlim_cur: MAX_GIT_MEMORY, rlim_max: MAX_GIT_MEMORY };
             if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 { return Err(io::Error::last_os_error()); }
