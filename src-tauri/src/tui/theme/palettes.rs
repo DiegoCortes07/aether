@@ -5,6 +5,11 @@
 //! screen draws with the theme's constants is repainted. `tones` is what the scenes of the designs (`tui::scene`: the
 //! planet, the horizon, the colony) are painted with: ramps no constant stands for, so they are asked for by name and
 //! are already in the theme's own colours.
+//!
+//! Selene, Alba, Nácar and Duna are light and each is made from its planet (`daylight`): the sky behind it is the
+//! background, its lit side the cards, its ring the user's messages and its shadow the accent. On a ground that pale an
+//! accent dark enough to be read is too dark to draw with, and thinned it is a dirty tint, so they have two tones more
+//! of each: `Tones::fills` for bars, domes and mascots, and `Day::veils` for the ground of what is said in it.
 use super::*;
 
 /// One theme: its name, as `/theme` takes it, what each entry of `SOURCE` becomes and what the scenes are painted with.
@@ -44,6 +49,33 @@ pub(in crate::tui) struct Tones {
     pub(in crate::tui) sky: [Color; 6],
     /// One for each entry of `BRANDS`.
     pub(in crate::tui) agents: [Color; 6],
+    /// The accents and the agents where the screen draws with them instead of writing: a bar, a dome, a mascot. The
+    /// inks themselves, but in the palettes with a `day`.
+    pub(in crate::tui) fills: Accents,
+    pub(in crate::tui) agent_fills: [Color; 6],
+    /// What only the light palettes made from a planet have.
+    pub(in crate::tui) day: Option<Day>,
+}
+
+/// One colour for each accent of a palette: «here», the second hue and the three states.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::tui) struct Accents {
+    pub(in crate::tui) accent: Color,
+    pub(in crate::tui) accent2: Color,
+    pub(in crate::tui) ok: Color,
+    pub(in crate::tui) warn: Color,
+    pub(in crate::tui) err: Color,
+}
+
+/// The light of a palette made from its planet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::tui) struct Day {
+    /// The sky round the planet, next to it and further out. After that, the background.
+    pub(in crate::tui) halo: [Color; 2],
+    /// The name AETHER, from its first letter to its last.
+    pub(in crate::tui) logo: [Color; 3],
+    /// The ground of what is said in each accent: a pill, a question, an error, the selected row.
+    pub(in crate::tui) veils: Accents,
 }
 
 /// The brand colours of the agents (`identity`), in the order of `Tones::agents`: Claude, Codex, Gentle Shell,
@@ -101,27 +133,26 @@ const fn written(name: &'static str, light: bool, colours: [Color; 35], ramps: R
         mute: colours[10], soft: colours[17], text: colours[9], accent: colours[8], accent2: colours[33],
         ok: colours[5], warn: colours[6], err: colours[7],
         planet: hexes(ramps.planet), ring: hexes(ramps.ring), sky, agents,
+        fills: Accents { accent: colours[8], accent2: colours[33], ok: colours[5], warn: colours[6], err: colours[7] },
+        agent_fills: agents, day: None,
     };
     Palette { name, colours, tones, dresses_agents: light }
 }
 
 /// A palette of the prototype. `ink` is, in its order: sunk, bg, plate, user, line, faint, mute, soft, text, accent,
 /// accent2, ok, warn, err. Every entry of `SOURCE` takes the role it has there: whatever says «here» (the halo, the keys,
-/// AETHER's own hue) is the one accent, and what is quiet is one of the greys. The words of a warning or an error are a
-/// little deeper than the prototype's on a light background, so they read on their own tints too.
+/// AETHER's own hue) is the one accent, and what is quiet is one of the greys.
 const fn dressed(name: &'static str, light: bool, ink: [u32; 14], ramps: Ramps, agents: [u32; 6]) -> Palette {
     let [sunk, bg, plate, user, line, faint, mute, soft, text, accent, accent2, ok, warn, err] = hexes(ink);
-    let deep = if light { 10 } else { 0 };
-    let (warn_ink, err_ink) = (blend(warn, text, deep), blend(err, text, deep));
     let colours = [
         // CANVAS, SURFACE, BORDER, FOCUS, CYAN, EMERALD, AMBER, RUBY
-        bg, plate, line, accent, accent, ok, warn_ink, err_ink,
+        bg, plate, line, accent, accent, ok, warn, err,
         // LAVENDER, TEXT, MUTED, FAINT, SELECTED_BG, USER_BG, PILL_BG, TRACK
         accent, text, mute, faint, blend(bg, accent, 14), user, blend(bg, line, 55), line,
         // SHADOW, NEUTRAL, CALM
         sunk, soft, blend(faint, accent, 35),
         // The chat: its code, its chip, warm bold emphasis, inline code, a string and a number
-        sunk, blend(soft, text, 50), plate, blend(warn, text, 35), accent2, ok, warn_ink,
+        sunk, blend(soft, text, 50), plate, blend(warn, text, 35), accent2, ok, warn,
         // The three accents of the prose
         blend(accent, soft, 40), blend(accent2, soft, 40), blend(warn, soft, 50),
         // The night, its two star colours, the bright star and the ring
@@ -132,12 +163,46 @@ const fn dressed(name: &'static str, light: bool, ink: [u32; 14], ramps: Ramps, 
     let tones = Tones {
         light, sunk, bg, plate, line, faint, mute, soft, text, accent, accent2, ok, warn, err,
         planet: hexes(ramps.planet), ring: hexes(ramps.ring), sky: hexes(ramps.sky), agents: hexes(agents),
+        fills: Accents { accent, accent2, ok, warn, err }, agent_fills: hexes(agents), day: None,
     };
     Palette { name, colours, tones, dresses_agents: true }
 }
 
+/// What a light palette made from its planet has besides its inks and its ramps. `veils` and `fills` are in the order of
+/// the last inks: accent, accent2, ok, warn, err.
+struct Light {
+    gold: u32,
+    veils: [u32; 5],
+    fills: [u32; 5],
+    halo: [u32; 2],
+    logo: [u32; 3],
+}
+
+const fn accents(values: [u32; 5]) -> Accents {
+    let [accent, accent2, ok, warn, err] = hexes(values);
+    Accents { accent, accent2, ok, warn, err }
+}
+
+/// A light palette made from its planet: `dressed`, with a gold of its own for strong words and for news, and with the
+/// two tones more of each accent (`Tones::fills`, `Day::veils`).
+const fn daylight(name: &'static str, ink: [u32; 14], light: Light, ramps: Ramps) -> Palette {
+    let mut palette = dressed(name, true, ink, ramps, LIGHT_AGENTS);
+    let (gold, veils, fills) = (hex(light.gold), accents(light.veils), accents(light.fills));
+    // SELECTED_BG; CALM, which only ever draws; STRONG and GOLD
+    palette.colours[12] = veils.accent;
+    palette.colours[18] = fills.accent;
+    palette.colours[22] = gold;
+    palette.colours[34] = gold;
+    palette.tones.fills = fills;
+    palette.tones.agent_fills = hexes(LIGHT_FILLS);
+    palette.tones.day = Some(Day { halo: hexes(light.halo), logo: hexes(light.logo), veils });
+    palette
+}
+
 const DARK_AGENTS: [u32; 6] = [0xf0936a, 0x52d0a6, 0xff6aa8, 0xb79bff, 0x7fb0ff, 0x8b9dff];
-const LIGHT_AGENTS: [u32; 6] = [0xa8431a, 0x00694a, 0xb01259, 0x6338b8, 0x1b56b0, 0x3a4ed0];
+/// The agents by day: what is written in their colour, and what is drawn with it.
+const LIGHT_AGENTS: [u32; 6] = [0xbd4500, 0x007c56, 0xd30070, 0x8e32fc, 0x006dc6, 0x4954ff];
+const LIGHT_FILLS: [u32; 6] = [0xe35604, 0x009669, 0xfe0788, 0x9d61ff, 0x0085ee, 0x6077ff];
 const NIGHT_AGENTS: [u32; 6] = [0xffb998, 0x86f2cc, 0xffaed0, 0xdccdff, 0xb4d4ff, 0xc8d0ff];
 
 /// The palettes, the default first. Contrast is pinned for each by `theme/tests.rs`.
@@ -202,26 +267,38 @@ pub(super) static PALETTES: [Palette; 15] = [
         [0x0f2066, 0x14297a, 0x1d3795, 0x2845ad, 0x3d5ac0, 0x748de2, 0xbccaf8, 0xd9e2fc, 0xffffff, 0xffe45c, 0xff9ec4, 0x8df0c0, 0xffb45c, 0xffb0b0],
         Ramps { planet: [0x0f2066, 0x2c4fc4, 0x6f92f0, 0xb9cdfc, 0xffffff], ring: [0xb89a2c, 0xffe45c], sky: [0x14297a, 0x2a49b4, 0x5f82ee, 0xa9c2ff, 0xffe45c, 0xffffff] },
         NIGHT_AGENTS),
-    // Light, as the Moon at noon: cold grey, dark ink and ultramarine.
-    dressed("selene", true,
-        [0xdee1e8, 0xeceef2, 0xf9fafc, 0xd0d8f1, 0xc0c6d3, 0x959dae, 0x535b6e, 0x363d50, 0x10141f, 0x2b3ec4, 0xa82a73, 0x0b6144, 0x7d4900, 0xab1b2a],
-        Ramps { planet: [0x4a5168, 0x7d859c, 0xadb4c6, 0xd3d8e4, 0xffffff], ring: [0x8f9bef, 0x2f43d0], sky: [0xeceef2, 0xdbe0f4, 0xb9c5f7, 0x8ea0f5, 0x5a6eea, 0x2f43d0] },
-        LIGHT_AGENTS),
-    // Light and warm: the first pink of the day, with plum to act.
-    dressed("alba", true,
-        [0xecdfe7, 0xf7eff3, 0xfffafc, 0xedd2e3, 0xd9bfce, 0xb08aa0, 0x6d4e62, 0x4c3344, 0x210f1c, 0x902267, 0xb9431f, 0x14603f, 0x824300, 0xa81a34],
-        Ramps { planet: [0x6b2c5e, 0xb0527f, 0xe88a90, 0xfbbf9f, 0xfff0dc], ring: [0xd98ab2, 0x9c2670], sky: [0xf7eff3, 0xfbdde0, 0xfcc1b8, 0xf79a9a, 0xd9638f, 0x9c2670] },
-        LIGHT_AGENTS),
-    // Sea glass, deep teal and a berry note, with a tide of mint through the sky.
-    dressed("nácar", true,
-        [0xd9e7e2, 0xf0f7f4, 0xfcfffd, 0xdcece7, 0xb5cbc4, 0x86a99f, 0x3e5953, 0x30423e, 0x102423, 0x004e4a, 0x92234e, 0x155d40, 0x784316, 0x942d3d],
-        Ramps { planet: [0x17413d, 0x27766d, 0x57aa98, 0x9ed7c6, 0xf4fff9], ring: [0x9c6a8f, 0xb83f72], sky: [0xf0f7f4, 0xd9eee7, 0xa9d9cf, 0x66bdb1, 0x398f8a, 0xa3315c] },
-        LIGHT_AGENTS),
-    // Sun-warmed ivory, indigo shade and a rust-coloured horizon.
-    dressed("duna", true,
-        [0xe9dfc9, 0xf6f0e2, 0xfff9ec, 0xebe2d8, 0xc9bda4, 0x9f9279, 0x574d40, 0x453c32, 0x28231f, 0x303d92, 0x8d381d, 0x20583d, 0x794113, 0x932c3d],
-        Ramps { planet: [0x3c315c, 0x62508d, 0x9480ba, 0xd5b99b, 0xfff2d5], ring: [0xb56d44, 0xe7a26d], sky: [0xf6f0e2, 0xf0ddba, 0xe7bf8e, 0xc9794d, 0x6d5da1, 0x35469b] },
-        LIGHT_AGENTS),
+    // The Moon in the sky of a day: periwinkle blue, ultramarine ink and a rose ring.
+    daylight("selene",
+        [0xe0e4fb, 0xedf0fd, 0xfcfcff, 0xe8d7ff, 0xc0c7eb, 0x8d96d3, 0x555b8d, 0x343a6c, 0x0e1037, 0x373eff, 0xb700a1, 0x007149, 0xa34700, 0xc60039],
+        Light {
+            gold: 0x875800, veils: [0xd6deff, 0xf7d8f3, 0xc3f5de, 0xffe5c6, 0xffdcdf], fills: [0x6280ff, 0xe83fcf, 0x009d67, 0xde6715, 0xff3c5b],
+            halo: [0x718fff, 0xd4c8ff], logo: [0x3436fe, 0x922bf6, 0xe22ab7],
+        },
+        Ramps { planet: [0x332492, 0x6461da, 0xb7b6f6, 0xeae8ff, 0xfefdff], ring: [0xffb0ed, 0xb500c1], sky: [0xedf0fd, 0xd3d3ff, 0x9eaeff, 0x6d86ff, 0xe0befa, 0xfffdff] }),
+    // The first light of the day: a rose sky, magenta to act and an apricot ring.
+    daylight("alba",
+        [0xfae0ee, 0xffefee, 0xfffcfa, 0xffdcbb, 0xf3c0c8, 0xde879f, 0x934968, 0x6c294d, 0x320523, 0xbc0077, 0xc52600, 0x00704b, 0xa04900, 0xc6002b],
+        Light {
+            gold: 0x8b5600, veils: [0xffd3e6, 0xffded5, 0xcef4de, 0xffe8c2, 0xffdada], fills: [0xfc32a5, 0xf35536, 0x009e6c, 0xda6c1f, 0xff4351],
+            halo: [0xf68dc1, 0xffcdc4], logo: [0xb500a0, 0xf51f6d, 0xfd8537],
+        },
+        Ramps { planet: [0x670463, 0xca007f, 0xff7e77, 0xffd1a1, 0xfff9e1], ring: [0xffa566, 0x9e08a8], sky: [0xffefee, 0xffcee4, 0xffa6c1, 0xff8386, 0xffc898, 0xfffcf0] }),
+    // Mother-of-pearl: water-green light, deep teal and a berry gleam.
+    daylight("nácar",
+        [0xd1f0ed, 0xe7f8f6, 0xfafefd, 0xfedeec, 0xa5dad6, 0x5ab2b2, 0x1e6c79, 0x004b59, 0x00242d, 0x006d7d, 0xc50081, 0x007634, 0xa34e00, 0xcc003b],
+        Light {
+            gold: 0x8b5e00, veils: [0xb9eff1, 0xffddec, 0xc4f6d4, 0xffe8c4, 0xffdcdf], fills: [0x009ab0, 0xf93daa, 0x22a14f, 0xd67128, 0xff455f],
+            halo: [0x65d7cc, 0xbbeeea], logo: [0x008092, 0x6572e4, 0xe833ad],
+        },
+        Ramps { planet: [0x004982, 0x526ac3, 0xd094dd, 0xffd8e9, 0xfffbf5], ring: [0xffcde8, 0xcf2099], sky: [0xe7f8f6, 0xb8eee9, 0x72ddd3, 0x31c7d5, 0xf9caed, 0xfffdfe] }),
+    // Sand with a violet shade: ivory light, an orange planet and a rust ring.
+    daylight("duna",
+        [0xf6e2be, 0xfbf0d9, 0xfffcf4, 0xebd6f9, 0xe8c58f, 0xcf8e52, 0x875059, 0x5a355c, 0x241335, 0x6633f3, 0xb93800, 0x007131, 0x9d4b00, 0xc50032],
+        Light {
+            gold: 0x865800, veils: [0xe1dafe, 0xffded0, 0xcef4ce, 0xffe4b7, 0xffd8d6], fills: [0x8776ff, 0xec5a29, 0x389c56, 0xd86c15, 0xfc4357],
+            halo: [0xa799f1, 0xffc6ce], logo: [0x652ee6, 0xd42281, 0xf4741e],
+        },
+        Ramps { planet: [0x44206f, 0xa53473, 0xee7233, 0xffc673, 0xfff7dd], ring: [0xdd4115, 0x5325af], sky: [0xfbf0d9, 0xffd8af, 0xffb68a, 0xfe7b63, 0xffd484, 0xfffcf0] }),
     // Mangrove shade with nectarine light and a cool mint tide.
     dressed("manglar", false,
         [0x04110e, 0x091b16, 0x10271f, 0x18382b, 0x244336, 0x4d7864, 0x91b49f, 0xc4ddcb, 0xf0f8ef, 0xffad74, 0x8ce1bd, 0x79d2a0, 0xe8bd72, 0xff8588],
