@@ -1,0 +1,25 @@
+# Preparar una VM Linux de Google sin activarla
+
+Aether solo prepara aquí un plan local. No se conecta a Google, no consulta la VM manual existente y no crea, renueva, detiene ni borra instancias. El usuario debe revisar la consola y la factura de Google fuera de Aether.
+
+## Plan local
+
+1. Revisa máquinas y capacidad con `/equipos`; compara los costes de modelos con `/cost`; consulta límites de modelos con `/budget`.
+2. Registra una propuesta explícita con `/gasto google-plan <horas> <máquina-micro/h|?> <GPU-micro/h|?> <disco-activo-micro/h|?> <disco-retenido-micro/h|?> <salida-micro|?> <fin-ms-UTC>`.
+3. Ingresa solo precios que hayas comprobado manualmente, todos en millonésimas de USD. Usa `?` cuando un concepto sea desconocido. Si algún concepto es `?`, Aether informa total no estimable; jamás lo muestra como cero ni como precio actual.
+4. Revisa por separado máquina, GPU, disco activo, disco retenido y salida. Confirma si la GPU está incluida en el precio de VM antes de sumar ambas líneas. La fecha final sirve para una revisión humana: esta ruta no instala temporizadores ni promete una parada automática.
+
+El plan no escribe una reserva, no despacha Fake ni autoriza gasto. Las simulaciones se despachan exclusivamente al proveedor Fake y tienen su propio tope bruto, fecha final e id de simulación.
+
+## VM creada manualmente y lectura de huérfanos
+
+`/gasto google-readback <id-manual>` es una lista de comprobación local; el id es una nota del operador, no una consulta. En la consola de Google, confirma por separado la instancia y su estado, discos activos o retenidos, direcciones IP y reservas, cargos/facturas, fecha límite y cualquier checkpoint o salida que deba conservarse.
+
+Si encuentras un recurso aparentemente huérfano, guarda la evidencia, decide manualmente si preservar datos o detenerlo, y vuelve a leer el estado y los cargos después. No borres el único disco con resultados, no supongas que apagar la VM elimina el costo de almacenamiento y no sustituyas automáticamente una instancia. `/gasto stop-all` solo detiene simulaciones Fake; nunca toca Google.
+
+## Límites
+
+- Ningún comando de este flujo usa credenciales, una API de proveedor o una CLI de nube.
+- `fin-ms-UTC` acota el plan y obliga a revisar; no es una garantía de apagado remoto ni de límite de factura.
+- Los cargos pueden llegar después de detener una VM. Mantén la reserva bruta y concilia lecturas manuales por corte e id de factura; no cuentes una factura repetida dos veces.
+- Crédito promocional pendiente, vencido, sin lectura confirmada o con lectura de más de 24 horas tiene disponible cero. Aun confirmado, el crédito no reduce la reserva bruta del tope.

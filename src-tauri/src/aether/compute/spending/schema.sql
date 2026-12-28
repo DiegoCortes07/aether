@@ -39,6 +39,29 @@ CREATE TABLE IF NOT EXISTS compute_spend_credits (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS compute_spend_credits_provider ON compute_spend_credits(provider,currency,state,expires_ms);
 
+-- Additive ledger of dated manual balances; old confirmed grants remain readable
+-- as their first snapshot until the operator records a newer reading.
+CREATE TABLE IF NOT EXISTS compute_spend_credit_readings (
+  grant_id TEXT NOT NULL REFERENCES compute_spend_credits(grant_id) ON DELETE RESTRICT,
+  as_of_ms INTEGER NOT NULL,
+  balance_micro INTEGER NOT NULL CHECK(balance_micro>=0),
+  recorded_ms INTEGER NOT NULL,
+  PRIMARY KEY(grant_id,as_of_ms)
+) STRICT;
+
+-- One provider bill can be imported repeatedly by the same external id without
+-- double counting it. Its coverage cutoff says which snapshots already include it.
+CREATE TABLE IF NOT EXISTS compute_spend_credit_bills (
+  grant_id TEXT NOT NULL REFERENCES compute_spend_credits(grant_id) ON DELETE RESTRICT,
+  bill_id TEXT NOT NULL UNIQUE,
+  amount_micro INTEGER NOT NULL CHECK(amount_micro>=0),
+  covered_through_ms INTEGER NOT NULL,
+  observed_ms INTEGER NOT NULL,
+  simulation_id TEXT NOT NULL,
+  PRIMARY KEY(grant_id,bill_id),
+  FOREIGN KEY(simulation_id) REFERENCES compute_spend_rentals(token) ON DELETE RESTRICT
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS compute_spend_credit_reservations (
   token TEXT NOT NULL REFERENCES compute_spend_rentals(token) ON DELETE RESTRICT,
   grant_id TEXT NOT NULL REFERENCES compute_spend_credits(grant_id) ON DELETE RESTRICT,
