@@ -14,6 +14,21 @@ impl Temp {
 }
 impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
+/// A Git child forked by another test thread keeps a copy of this process's
+/// lock until it execs. The node serves one request per process, so only the
+/// tests can see that and only they retry the busy answer.
+fn accept(root: &std::path::Path, mirror: &std::path::Path, machine: &str, role: &str, upload: &Upload, now_ms: u64)
+    -> Result<serde_json::Value, String>
+{
+    for _ in 0..80 {
+        match super::accept(root, mirror, machine, role, upload, now_ms) {
+            Err(reason) if reason == "state lock busy" => std::thread::sleep(std::time::Duration::from_millis(25)),
+            result => return result,
+        }
+    }
+    Err("state lock busy".into())
+}
+
 fn git(dir: &std::path::Path, args: &[&str]) -> Vec<u8> {
     let out = Command::new("/usr/bin/git").args(args).current_dir(dir).env_clear()
         .env("PATH", "/usr/bin:/bin").env("HOME", "/nonexistent")
@@ -217,6 +232,7 @@ fn incremental_pack_uses_only_mirror_objects_and_requires_an_ancestor_base() {
     let incremental = make_pack(format!("{head}\n^{base}\n"));
     let mirror = temp.0.join("mirror.git");
     fs::create_dir(&mirror).unwrap();
+    fs::set_permissions(&mirror, fs::Permissions::from_mode(0o700)).unwrap();
     git(&mirror, &["init", "--bare", "--quiet"]);
     let mut index = Command::new("/usr/bin/git").arg(format!("--git-dir={}", mirror.display())).args(["index-pack", "--strict", "--stdin", "--threads=1"])
         .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/nonexistent").env("GIT_CONFIG_NOSYSTEM", "1")

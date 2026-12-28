@@ -160,8 +160,8 @@ fn additions_deletions_and_ignored_build_outputs_are_bounded_changes() {
     let (node, run, digest) = fixture.completed(false);
     let checkout = node.run_dir(&run, 1).join("checkout");
     fs::remove_file(checkout.join("README.md")).unwrap();
-    fs::write(checkout.join("new.txt"), b"new\n").unwrap();
-    fs::write(checkout.join("operator.local"), b"untracked and ignored\n").unwrap();
+    write_as_worker(&checkout.join("new.txt"), b"new\n");
+    write_as_worker(&checkout.join("operator.local"), b"untracked and ignored\n");
     fs::remove_file(checkout.join("target/tracked.txt")).unwrap();
     fs::write(checkout.join("target/ignored.bin"), b"not part of result").unwrap();
     let bundle = offer(&node, &run, 1, 1, &digest).unwrap();
@@ -218,6 +218,8 @@ impl Fixture {
         git(&seed, &["add", "README.md", "target/tracked.txt", ".gitignore"]);
         git(&seed, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "base"]);
         git(&root, &["clone", "--quiet", "--bare", seed.to_str().unwrap(), bare.to_str().unwrap()]);
+        // Git follows the login umask, which is group-writable on Debian 13.
+        fs::set_permissions(&bare, fs::Permissions::from_mode(0o700)).unwrap();
         Self { root, bare }
     }
 
@@ -256,6 +258,12 @@ impl Fixture {
 }
 
 impl Drop for Fixture { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); } }
+
+/// The worker unit runs with UMask=0077, whatever the host's login umask is.
+fn write_as_worker(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
 
 fn git(cwd: &Path, args: &[&str]) { assert!(git_out(cwd, args).len() < 128 * 1024); }
 fn git_out(cwd: &Path, args: &[&str]) -> Vec<u8> {

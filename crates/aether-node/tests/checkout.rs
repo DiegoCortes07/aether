@@ -61,12 +61,14 @@ fn source_tree_symlink_and_entry_overflow_fail_closed() {
 
 #[test]
 fn offline_cache_requires_three_preprovisioned_read_only_trees_and_rejects_credentials() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let root = root();
     let project = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     for path in [root.join(project).join("cargo/registry"), root.join(project).join("cargo/git"), root.join(project).join("npm")] {
-        fs::create_dir_all(&path).unwrap();
+        fs::DirBuilder::new().recursive(true).mode(0o755).create(&path).unwrap();
     }
     fs::write(root.join(project).join("toolchain.json"), br#"{"git":"git version 2.45.0","node":"v22.1.0","npm":"10.1.0","cargo":"cargo 1.80.0","rustc":"rustc 1.80.0"}"#).unwrap();
+    fs::set_permissions(root.join(project).join("toolchain.json"), fs::Permissions::from_mode(0o644)).unwrap();
     assert!(offline_cache(&root, project).is_ok());
     let observed: BTreeMap<String, String> = [("git", "git version 2.45.0"), ("node", "v22.1.0"), ("npm", "10.1.0"), ("cargo", "cargo 1.80.0"), ("rustc", "rustc 1.80.0")]
         .into_iter().map(|(name, version)| (name.to_owned(), version.to_owned())).collect();
@@ -206,6 +208,8 @@ fn materializes_a_real_regular_git_tree_with_detached_head_and_no_inherited_refs
     git(&["commit","-qm","later"]);
     let other = git(&["rev-parse","HEAD"]);
     let blob = git(&["rev-parse","HEAD:later.txt"]);
+    // Git follows the login umask, which is group-writable on Debian 13.
+    fs::set_permissions(repo.join(".git"), fs::Permissions::from_mode(0o700)).unwrap();
     materialize(&repo.join(".git"), &commit, &checkout).unwrap();
     let objects = git(&["-C", checkout.to_str().unwrap(), "cat-file",
         "--batch-all-objects", "--batch-check=%(objectname)"]);
