@@ -1,0 +1,140 @@
+//! Small, bounded control-process runner for fixed Linux node commands.
+
+use std::{
+    io::{self, Read},
+    os::unix::{io::AsRawFd, process::CommandExt},
+    path::Path,
+    process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
+};
+
+#[cfg(test)]
+mod tests;
+
+const POLL_MILLIS: i32 = 25;
+
+#[derive(Debug)]
+pub(super) enum Failure {
+    Launch,
+    Io,
+    TimedOut,
+    OutputTooLarge,
+}
+
+pub(super) struct Output {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+}
+
+/// Runs one fixed program with a cleared environment and bounded stdout.
+/// The process group is killed on timeout or output overflow; no pipe-reader
+/// threads are joined, so an inherited pipe cannot hang a caller.
+pub(super) fn run(
+    program: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+    max_stdout: usize,
+) -> Result<Output, Failure> {
+    if !program.is_absolute() { return Err(Failure::Launch); }
+    if timeout.is_zero() { return Err(Failure::TimedOut); }
+    let deadline = Instant::now().checked_add(timeout).ok_or(Failure::TimedOut)?;
+    let mut command = Command::new(program);
+    command.args(args).env_clear();
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Failure::Launch)?;
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        terminate(&mut child);
+        Failure::Io
+    })?;
+    // This pipe is owned by us; no other reader shares its flags.
+    let fd = stdout.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        terminate(&mut child);
+        return Err(Failure::Io);
+    }
+
+    let mut captured = Vec::with_capacity(max_stdout.min(4096));
+    let mut buffer = [0_u8; 4096];
+    let mut eof = false;
+    loop {
+        if timed_out(Instant::now(), deadline) {
+            terminate(&mut child);
+            return Err(Failure::TimedOut);
+        }
+        if !eof {
+            match stdout.read(&mut buffer) {
+                Ok(0) => eof = true,
+                Ok(count) => {
+                    if !append_bounded(&mut captured, &buffer[..count], max_stdout) {
+                        terminate(&mut child);
+                        return Err(Failure::OutputTooLarge);
+                    }
+                    continue;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    terminate(&mut child);
+                    return Err(Failure::Io);
+                }
+            }
+        }
+        if eof {
+            // Reap only after draining. An EAGAIN followed by a fast exit
+            // does not mean the child wrote nothing. Keeping the leader
+            // unreaped also prevents PID reuse while a descendant holds
+            // stdout and the process-group deadline may still fire.
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(Output { status, stdout: captured }),
+                Ok(None) => std::thread::sleep(Duration::from_millis(POLL_MILLIS as u64)),
+                Err(_) => {
+                    terminate(&mut child);
+                    return Err(Failure::Io);
+                }
+            }
+            continue;
+        }
+        let mut descriptor = libc::pollfd { fd, events: libc::POLLIN | libc::POLLHUP, revents: 0 };
+        let result = unsafe { libc::poll(&mut descriptor, 1, POLL_MILLIS) };
+        if result < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            terminate(&mut child);
+            return Err(Failure::Io);
+        }
+    }
+}
+
+fn terminate(child: &mut Child) {
+    let group = child.id() as libc::pid_t;
+    unsafe { libc::kill(-group, libc::SIGKILL); }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn append_bounded(captured: &mut Vec<u8>, bytes: &[u8], maximum: usize) -> bool {
+    let Some(next) = captured.len().checked_add(bytes.len()) else { return false; };
+    if next > maximum { return false; }
+    captured.extend_from_slice(bytes);
+    true
+}
+
+fn timed_out(now: Instant, deadline: Instant) -> bool { now >= deadline }
+
+pub(super) fn parse_unit_state(success: bool, stdout: &[u8]) -> Result<crate::UnitState, ()> {
+    if !success { return Err(()); }
+    let value = std::str::from_utf8(stdout).map_err(|_| ())?.trim();
+    match value {
+        "active" | "activating" | "reloading" | "deactivating" => Ok(crate::UnitState::Active),
+        "inactive" | "failed" => Ok(crate::UnitState::Inactive),
+        _ => Err(()),
+    }
+}

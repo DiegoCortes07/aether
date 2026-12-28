@@ -7,6 +7,7 @@ pub mod agent;
 pub mod checkout;
 pub mod incoming;
 mod artifacts;
+pub(crate) mod control;
 mod readiness;
 mod progress;
 pub use progress::Snapshot as BuildProgress;
@@ -22,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub const VERSION: u8 = 1;
@@ -564,31 +565,41 @@ impl Backend for SystemdBackend {
         if !cfg!(target_os = "linux") || !cfg!(target_arch = "x86_64") { return false; }
         if !["/usr/bin/env", "/usr/bin/timeout", "/usr/bin/loginctl", "/usr/bin/systemctl", "/usr/bin/systemd-run"].iter().all(|path| executable(Path::new(path))) { return false; }
         let uid = unsafe { libc::geteuid() };
-        let linger = Command::new("/usr/bin/timeout").args(["5s", "/usr/bin/loginctl", "show-user", &uid.to_string(), "--property=Linger", "--value"]).env_clear().env("PATH", "/usr/bin:/bin").output();
-        let manager = Command::new("/usr/bin/timeout").args(["5s", "/usr/bin/systemctl", "--user", "is-system-running"]).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir()).output();
+        let home = home_dir();
+        let runtime = runtime_dir();
+        let base_env = [("PATH", "/usr/bin:/bin")];
+        let manager_env = [("PATH", "/usr/bin:/bin"), ("HOME", home.as_str()), ("XDG_RUNTIME_DIR", runtime.as_str())];
+        let uid_text = uid.to_string();
+        let linger = control::run(Path::new("/usr/bin/loginctl"), &["show-user", uid_text.as_str(), "--property=Linger", "--value"],
+            &base_env, Duration::from_secs(5), 128);
+        let manager = control::run(Path::new("/usr/bin/systemctl"), &["--user", "is-system-running"],
+            &manager_env, Duration::from_secs(5), 256);
         let inaccessible = format!("/run/user/{uid} /run/dbus/system_bus_socket /run/systemd/private");
-        let transient = Command::new("/usr/bin/timeout").args(["5s", "/usr/bin/systemd-run", "--user", "--quiet", "--wait", "--collect",
+        let inaccessible_arg = format!("--property=InaccessiblePaths={inaccessible}");
+        let transient = control::run(Path::new("/usr/bin/systemd-run"), &["--user", "--quiet", "--wait", "--collect",
             "--property=RuntimeMaxSec=2s", "--property=PrivateNetwork=yes", "--property=IPAddressDeny=any", "--property=ProtectHome=tmpfs",
             "--property=ProtectSystem=strict", "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes",
             "--property=KillMode=control-group", "--property=Restart=no", "--property=RestrictAddressFamilies=AF_UNIX",
             "--property=ProtectProc=invisible", "--property=ProcSubset=pid", "--property=ReadWritePaths=/tmp",
-            "--property=BindReadOnlyPaths=/usr/bin:/usr/bin"])
-            .arg(format!("--property=InaccessiblePaths={inaccessible}")).args(["/usr/bin/true"])
-            .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir()).status();
-        matches!(linger, Ok(o) if String::from_utf8_lossy(&o.stdout).trim() == "yes") && matches!(manager, Ok(o) if o.status.success()) && matches!(transient, Ok(s) if s.success())
+            "--property=BindReadOnlyPaths=/usr/bin:/usr/bin", inaccessible_arg.as_str(), "/usr/bin/true"],
+            &manager_env, Duration::from_secs(5), 256);
+        matches!(linger, Ok(o) if o.status.success() && o.stdout == b"yes\n")
+            && matches!(manager, Ok(o) if o.status.success())
+            && matches!(transient, Ok(o) if o.status.success())
     }
     fn validate_environment(&self, project: &str) -> Result<(), String> {
         let mut observed = BTreeMap::new();
         for name in ["git", "node", "npm", "cargo", "rustc"] {
             let path = format!("/usr/bin/{name}");
             if !executable(Path::new(&path)) { return Err(format!("missing fixed tool: {name}")); }
-            let output = Command::new("/usr/bin/timeout").args(["5s", path.as_str(), "--version"])
-                .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/nonexistent")
-                .env("NPM_CONFIG_USERCONFIG", "/dev/null").env("NPM_CONFIG_GLOBALCONFIG", "/nonexistent/aether-global-npmrc")
-                .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null").output()
+            let output = control::run(Path::new("/usr/bin/timeout"), &["5s", path.as_str(), "--version"],
+                &[("PATH", "/usr/bin:/bin"), ("HOME", "/nonexistent"), ("NPM_CONFIG_USERCONFIG", "/dev/null"),
+                    ("NPM_CONFIG_GLOBALCONFIG", "/nonexistent/aether-global-npmrc"), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null")],
+                Duration::from_secs(6), 4096)
                 .map_err(|_| format!("tool version unavailable: {name}"))?;
             if !output.status.success() { return Err(format!("tool version unavailable: {name}")); }
-            let version = String::from_utf8_lossy(&output.stdout).lines().next().unwrap_or("").trim().to_owned();
+            let version = String::from_utf8(output.stdout).map_err(|_| format!("tool version invalid: {name}"))?
+                .lines().next().unwrap_or("").trim().to_owned();
             if version.is_empty() || version.len() > 256 || !version.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' ') {
                 return Err(format!("tool version invalid: {name}"));
             }
@@ -600,20 +611,20 @@ impl Backend for SystemdBackend {
     fn validate_source(&self, repo: &Path, commit: &str) -> Result<(), String> {
         if !lower_hex(commit, 40) { return Err("commit must be a full SHA".into()); }
         checkout::validate_source_path(repo)?;
-        let bare = Command::new("/usr/bin/git").arg(format!("--git-dir={}", repo.display())).args(["rev-parse", "--is-bare-repository"])
-            .env_clear().env("PATH", "/usr/bin:/bin").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output().map_err(|_| "local git unavailable")?;
+        let git_dir = format!("--git-dir={}", repo.display());
+        let safe_env = [("PATH", "/usr/bin:/bin"), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null")];
+        let bare = control::run(Path::new("/usr/bin/git"), &[git_dir.as_str(), "rev-parse", "--is-bare-repository"],
+            &safe_env, Duration::from_secs(5), 128).map_err(|_| "local git unavailable")?;
         if !bare.status.success() || bare.stdout != b"true\n" { return Err("source is not a bare repository".into()); }
-        let shallow = Command::new("/usr/bin/git").arg(format!("--git-dir={}", repo.display())).args(["rev-parse", "--is-shallow-repository"])
-            .env_clear().env("PATH", "/usr/bin:/bin").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output().map_err(|_| "local git status unavailable")?;
+        let shallow = control::run(Path::new("/usr/bin/git"), &[git_dir.as_str(), "rev-parse", "--is-shallow-repository"],
+            &safe_env, Duration::from_secs(5), 128).map_err(|_| "local git status unavailable")?;
         if !shallow.status.success() || shallow.stdout != b"false\n" { return Err("shallow source repository is not allowed".into()); }
-        let object = Command::new("/usr/bin/git").arg(format!("--git-dir={}", repo.display()))
-            .env_clear().env("GIT_NO_LAZY_FETCH","1").env("GIT_ALLOW_PROTOCOL","").env("GIT_NO_REPLACE_OBJECTS","1")
-            .args(["cat-file", "-e"]).arg(format!("{commit}^{{commit}}"))
-            .env("PATH", "/usr/bin:/bin").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .status().map_err(|_| "local commit lookup failed")?;
-        if object.success() { Ok(()) } else { Err("commit unavailable locally".into()) }
+        let object_name = format!("{commit}^{{commit}}");
+        let object = control::run(Path::new("/usr/bin/git"), &[git_dir.as_str(), "cat-file", "-e", object_name.as_str()],
+            &[("PATH", "/usr/bin:/bin"), ("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_REPLACE_OBJECTS", "1"),
+                ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null")], Duration::from_secs(5), 128)
+            .map_err(|_| "local commit lookup failed")?;
+        if object.status.success() { Ok(()) } else { Err("commit unavailable locally".into()) }
     }
 
     fn materialize(&self, repo: &Path, commit: &str, checkout: &Path) -> Result<(), String> {
@@ -642,33 +653,39 @@ impl Backend for SystemdBackend {
         }
         let state_dir = workdir.ancestors().nth(4).ok_or("state directory unavailable")?;
         let lock_file = state_dir.join("serve.lock");
-        let status = Command::new("/usr/bin/systemd-run")
-            .args(["--user", "--quiet", "--collect"])
-            .arg(format!("--unit={unit}"))
-            .args(["--property=KillMode=control-group", "--property=Restart=no", "--property=NoNewPrivileges=yes",
-                "--property=ProtectSystem=strict", "--property=ProtectHome=read-only", "--property=PrivateTmp=yes",
-                "--property=PrivateDevices=yes", "--property=IPAddressDeny=any", "--property=TimeoutStopSec=300s"])
-            .arg(format!("--property=RuntimeMaxSec={seconds}s"))
-            .arg(format!("--property=WorkingDirectory={}", workdir.display()))
-            .arg(format!("--property=ReadWritePaths={} {}", workdir.parent().ok_or("attempt parent unavailable")?.display(), lock_file.display()))
-            .arg(exe).args(["exec", "--run", run, "--attempt"]).arg(attempt.to_string())
-            .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
-            .status().map_err(|_| "systemd-run unavailable")?;
-        if status.success() { Ok(()) } else { Err("systemd refused the bounded unit".into()) }
+        let home = home_dir();
+        let runtime = runtime_dir();
+        let unit_arg = format!("--unit={unit}");
+        let runtime_arg = format!("--property=RuntimeMaxSec={seconds}s");
+        let workdir_arg = format!("--property=WorkingDirectory={}", workdir.display());
+        let writable_arg = format!("--property=ReadWritePaths={} {}", workdir.parent().ok_or("attempt parent unavailable")?.display(), lock_file.display());
+        let exe_text = exe.to_str().ok_or("node executable path invalid")?;
+        let attempt_text = attempt.to_string();
+        let status = control::run(Path::new("/usr/bin/systemd-run"), &["--user", "--quiet", "--collect", unit_arg.as_str(),
+            "--property=KillMode=control-group", "--property=Restart=no", "--property=NoNewPrivileges=yes",
+            "--property=ProtectSystem=strict", "--property=ProtectHome=read-only", "--property=PrivateTmp=yes",
+            "--property=PrivateDevices=yes", "--property=IPAddressDeny=any", "--property=TimeoutStopSec=300s",
+            runtime_arg.as_str(), workdir_arg.as_str(), writable_arg.as_str(), exe_text, "exec", "--run", run, "--attempt", attempt_text.as_str()],
+            &[("PATH", "/usr/bin:/bin"), ("HOME", home.as_str()), ("XDG_RUNTIME_DIR", runtime.as_str())], Duration::from_secs(10), 256)
+            .map_err(|_| "systemd-run unavailable")?;
+        if status.status.success() { Ok(()) } else { Err("systemd refused the bounded unit".into()) }
     }
 
     fn cancel(&self, unit: &str, grace_s: u32) -> Result<(), String> {
         if !valid_unit(unit) { return Err("invalid unit name".into()); }
         let timeout = format!("TimeoutStopSec={grace_s}s");
-        let property = Command::new("/usr/bin/systemctl").args(["--user", "set-property", "--runtime", unit, timeout.as_str()])
-            .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
-            .status().map_err(|_| "systemd timeout update unavailable")?;
+        let home = home_dir();
+        let runtime = runtime_dir();
+        let env = [("PATH", "/usr/bin:/bin"), ("HOME", home.as_str()), ("XDG_RUNTIME_DIR", runtime.as_str())];
+        let property = control::run(Path::new("/usr/bin/systemctl"), &["--user", "set-property", "--runtime", unit, timeout.as_str()],
+            &env, Duration::from_secs(5), 256);
         // Some managers disallow runtime TimeoutStopSec changes. Still
         // request a stop, then reconcile the whole tree before closing.
-        let status = Command::new("/usr/bin/systemctl").args(["--user", "--no-block", "stop", unit]).env_clear().env("PATH", "/usr/bin:/bin")
-            .env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
-            .status().map_err(|_| "systemd stop unavailable")?;
-        if !status.success() || !property.success() { return Err("systemd stop uncertain".into()); }
+        let status = control::run(Path::new("/usr/bin/systemctl"), &["--user", "--no-block", "stop", unit],
+            &env, Duration::from_secs(5), 256).map_err(|_| "systemd stop unavailable")?;
+        if !status.status.success() || !matches!(property, Ok(output) if output.status.success()) {
+            return Err("systemd stop uncertain".into());
+        }
         Ok(())
     }
 
@@ -800,15 +817,12 @@ fn job_unit(unit: &str) -> Result<String, String> {
     Ok(unit.strip_prefix("aether-node-").map(|tail| format!("aether-node-job-{tail}")).ok_or("invalid unit name")?)
 }
 fn systemd_state(unit: &str) -> Result<UnitState, String> {
-    let output = Command::new("/usr/bin/systemctl").args(["--user", "show", "--property=ActiveState", "--value", unit])
-        .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
-        .output().map_err(|_| "systemd status unavailable")?;
-    if !output.status.success() { return Err("systemd status unavailable".into()); }
-    match String::from_utf8_lossy(&output.stdout).trim() {
-        "active" | "activating" | "reloading" | "deactivating" => Ok(UnitState::Active),
-        "inactive" | "failed" => Ok(UnitState::Inactive),
-        _ => Err("systemd state unknown".into()),
-    }
+    let home = home_dir();
+    let runtime = runtime_dir();
+    let output = control::run(Path::new("/usr/bin/systemctl"), &["--user", "show", "--property=ActiveState", "--value", unit],
+        &[("PATH", "/usr/bin:/bin"), ("HOME", home.as_str()), ("XDG_RUNTIME_DIR", runtime.as_str())], Duration::from_secs(5), 256)
+        .map_err(|_| "systemd status unavailable")?;
+    control::parse_unit_state(output.status.success(), &output.stdout).map_err(|_| "systemd state unknown".into())
 }
 fn valid_run_id(value: &str) -> bool { lower_hex(value, 32) }
 fn lower_hex(value: &str, len: usize) -> bool { value.len() == len && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }

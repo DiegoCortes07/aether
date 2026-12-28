@@ -72,3 +72,5 @@ Si el ejecutor midió la receta completa con un reloj monótono, el recibo y la 
 ## Progreso durante el trabajo
 
 Una respuesta explícita `status` puede incluir `result.progress` si el intento conserva metadata de la misma identidad. Es opcional y compatible con nodos anteriores. Solo incluye un paso fijo, bytes del registro retenido, si alcanzó el límite y, cuando puede medirse con seguridad, segundos desde la última salida. No incluye salida del proceso, rutas ni errores. La falta de datos o el silencio no cambian el estado ni detienen el trabajo. Consulta [progreso Linux](progress.md).
+
+Las consultas y operaciones de control del gestor de servicios también son acotadas; un estado inválido o sin respuesta permanece incierto y nunca libera la plaza. Consulta [control Linux](control.md).
