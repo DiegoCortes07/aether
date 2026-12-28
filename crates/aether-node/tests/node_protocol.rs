@@ -81,6 +81,86 @@ fn start(run: &Run, approval: Approval) -> Request {
 }
 
 #[test]
+fn build_preflight_reports_readiness_without_reserving_or_running_an_attempt() {
+    let (node, root, run) = setup();
+    let spec = serde_json::to_string(&run).unwrap();
+    let response = node.handle(Request::Preflight {
+        v: 1,
+        rid: 17,
+        run: run.id.clone(),
+        attempt: 1,
+        epoch: run.epoch,
+        spec_sha: aether_run::sha256(spec.as_bytes()),
+        spec,
+    }).to_value();
+
+    assert_eq!(response["rid"], 17);
+    assert_eq!(response["ok"], true);
+    let result = &response["result"];
+    assert_eq!(result.as_object().unwrap().len(), 13);
+    assert_eq!(result["run"], run.id);
+    assert_eq!(result["attempt"], 1);
+    assert_eq!(result["epoch"], run.epoch);
+    assert_eq!(result["spec_sha"], aether_run::sha256(serde_json::to_string(&run).unwrap().as_bytes()));
+    assert_eq!(result["machine"], "machine-1");
+    assert_eq!(result["project"], run.project);
+    assert_eq!(result["commit"], run.source_sha);
+    assert_eq!(result["recipe"], "full");
+    assert_eq!(result["environment"], "ok");
+    assert_eq!(result["systemd"], true);
+    assert_eq!(result["space"], true);
+    assert_eq!(result["source"], true, "the fake backend accepts the fixture source");
+    assert_eq!(result["busy"], false);
+
+    node.backend().capacity_ready.set(false);
+    node.backend().environment_ready.set(false);
+    node.backend().viable.set(false);
+    let spec = serde_json::to_string(&run).unwrap();
+    let response = node.handle(Request::Preflight {
+        v: 1, rid: 18, run: run.id.clone(), attempt: 1, epoch: run.epoch,
+        spec_sha: aether_run::sha256(spec.as_bytes()), spec,
+    }).to_value();
+    assert_eq!(response["result"]["space"], false);
+    assert_eq!(response["result"]["systemd"], false);
+    assert_eq!(response["result"]["environment"], "cache_unavailable");
+    assert_eq!(node.backend().starts.get(), 0);
+    assert!(!root.join("state/runs").join(&run.id).exists());
+    drop(node);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn build_preflight_rejects_invalid_spec_before_readiness_probes() {
+    let (node, root, mut run) = setup();
+    run.destination = "another-machine".into();
+    let spec = serde_json::to_string(&run).unwrap();
+    let response = node.handle(Request::Preflight {
+        v: 1,
+        rid: 18,
+        run: run.id.clone(),
+        attempt: 1,
+        epoch: run.epoch,
+        spec_sha: aether_run::sha256(spec.as_bytes()),
+        spec,
+    }).to_value();
+
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["reason"], "invalid_run_state");
+    run.destination = "machine-1".into();
+    run.permit.deadline_ms = 1;
+    let spec = serde_json::to_string(&run).unwrap();
+    let expired = node.handle(Request::Preflight {
+        v: 1, rid: 19, run: run.id.clone(), attempt: 1, epoch: run.epoch,
+        spec_sha: aether_run::sha256(spec.as_bytes()), spec,
+    }).to_value();
+    assert_eq!(expired["error"]["reason"], "permit_expired");
+    assert_eq!(node.backend().starts.get(), 0);
+    assert!(!root.join("state/runs").join(&run.id).exists());
+    drop(node);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn confirmed_idle_timeout_is_a_terminal_non_test_receipt_and_replays_exactly() {
     let (node, root, mut run) = setup();
     run.recipe.limits.idle_secs = Some(900);

@@ -12,6 +12,7 @@ mod isolation;
 mod gate;
 mod idle;
 mod readiness;
+mod preflight;
 mod progress;
 pub use progress::Snapshot as BuildProgress;
 
@@ -85,6 +86,7 @@ pub enum Request {
     Hello { v: u8, rid: u64 },
     Probe { v: u8, rid: u64 },
     Put { v: u8, rid: u64, upload: incoming::Upload },
+    Preflight { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, spec: String },
     Start { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval },
     Recv { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, file: String, offset: u64 },
     Status { v: u8, rid: u64, run: String, attempt: u32, epoch: u64 },
@@ -92,8 +94,8 @@ pub enum Request {
 }
 
 impl Request {
-    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Put { rid, .. } | Self::Recv { rid, .. } | Self::Cancel { rid, .. } => *rid } }
-    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Put { v, .. } | Self::Recv { v, .. } | Self::Cancel { v, .. } => *v } }
+    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Preflight { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Put { rid, .. } | Self::Recv { rid, .. } | Self::Cancel { rid, .. } => *rid } }
+    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Preflight { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Put { v, .. } | Self::Recv { v, .. } | Self::Cancel { v, .. } => *v } }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -101,6 +103,7 @@ pub enum Response {
     Artifact(Value),
     Progress { rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, state: String, progress: BuildProgress },
     Uploaded { rid: u64, result: Value },
+    Preflight { rid: u64, result: Value },
     Hello { rid: u64, machine: String, state_id: String, boot_id: String, now_ms: u64 },
     Probe { rid: u64, projects: Vec<String>, systemd_persistent: bool, memory_mib: u64, tools: Vec<String>, machine: String, state_id: String, boot_id: String, now_ms: u64 },
     Accepted { rid: u64, run: String, attempt: u32, state: String, duplicate: bool },
@@ -121,7 +124,8 @@ impl Response {
                     "spec_sha":spec_sha,"state":state,"outcome":null,"exit_code":null,"progress":progress}
             }),
             Self::Uploaded { rid, result } => json!({"rid":rid,"ok":true,"result":result}),
-            Self::Hello { rid, machine, state_id, boot_id, now_ms } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms,"caps":["hello","probe","start","status","cancel","recv","put"]}}),
+            Self::Preflight { rid, result } => json!({"rid":rid,"ok":true,"result":result}),
+            Self::Hello { rid, machine, state_id, boot_id, now_ms } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms,"caps":["hello","probe","preflight","start","status","cancel","recv","put"]}}),
             Self::Probe { rid, projects, systemd_persistent, memory_mib, tools, machine, state_id, boot_id, now_ms } => json!({"rid":rid,"ok":true,"result":{"role":"build","machine":machine,"projects":projects,"linux":cfg!(target_os="linux"),"arch":if cfg!(target_arch="x86_64") {"x64"} else {std::env::consts::ARCH},"systemd_persistent":systemd_persistent,"memory_mib":memory_mib,"tools":tools,"network":false,"spending":false,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms}}),
             Self::Accepted { rid, run, attempt, state, duplicate } => json!({"rid":rid,"ok":true,"result":{"state":state,"run":run,"attempt":attempt,"duplicate":duplicate}}),
             Self::Status { rid, run, attempt, epoch, spec_sha, state, outcome, exit_code, active_secs } => {
@@ -242,6 +246,7 @@ impl<B: Backend> Node<B> {
                     Err(_) => Response::Denied { rid, reason: "import_rejected".into() },
                 }
             }
+            Request::Preflight { run, attempt, epoch, spec_sha, spec, .. } => self.preflight(rid, run, attempt, epoch, spec_sha, spec),
             Request::Start { run, attempt, epoch, spec_sha, spec, approval, .. } => self.start(rid, run, attempt, epoch, spec_sha, spec, approval),
             Request::Recv { run,attempt,epoch,spec_sha,file,offset,.. } =>
                 Response::Artifact(artifacts::receive(self,rid,&run,attempt,epoch,&spec_sha,&file,offset)),
@@ -250,24 +255,35 @@ impl<B: Backend> Node<B> {
         }
     }
 
-    fn start(&self, rid: u64, run_id: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval) -> Response {
-        if !valid_run_id(&run_id) || attempt == 0 || epoch == 0 || !lower_hex(&spec_sha, 64) {
-            return Response::Denied { rid, reason: "invalid_identity".into() };
+    fn preflight(&self, rid: u64, run_id: String, attempt: u32, epoch: u64, spec_sha: String, spec: String) -> Response {
+        let (run, project, recipe) = match preflight::inspect(&self.config, &run_id, attempt, epoch, &spec_sha, &spec) {
+            Ok(checked) => checked,
+            Err(reason) => return Response::Denied { rid, reason },
+        };
+        if clock_ms().is_none_or(|now| run.permit.deadline_ms.saturating_sub(now) < 1000) {
+            return Response::Denied { rid, reason: "permit_expired".into() };
         }
-        if sha256(spec.as_bytes()) != spec_sha { return Response::Denied { rid, reason: "spec_digest_mismatch".into() }; }
-        let run: Run = match serde_json::from_str(&spec) { Ok(value) => value, Err(_) => return Response::Denied { rid, reason: "invalid_spec".into() } };
-        if run.validate().is_err() || run.id != run_id || run.epoch != epoch || run.state != RunState::Waiting || run.desired != Desired::Run
-            || attempt != 1 || !run.attempts.is_empty() || run.destination != self.config.machine
-        { return Response::Denied { rid, reason: "invalid_run_state".into() }; }
-        if run.permit.effects != Effects::None || run.recipe.effects != Effects::None
-            || run.permit.retries.infrastructure != 0 || run.permit.retries.code != 0
-            || run.recipe.retry.infrastructure != 0 || run.recipe.retry.code != 0
-            || run.recipe.recheck.is_some() || !run.recipe.outputs.is_empty()
-            || !idle_limit_allowed(&run.recipe, &run.permit)
-            || run.recipe.limits.recheck_secs.is_some() || run.permit.limits.recheck_secs.is_some()
-        { return Response::Denied { rid, reason: "node_disallows_retries_effects_and_unsupported_limits".into() }; }
-        let project = match self.config.projects.get(&run.project) { Some(p) => p, None => return Response::Denied { rid, reason: "project_not_allowed".into() } };
-        let recipe = match fixed_recipe(&run, project) { Ok(name) => name, Err(reason) => return Response::Denied { rid, reason } };
+        // Advisory only. Start repeats admission and holds its own lock when reserving.
+        let environment = preflight::environment_status(recipe, self.backend.validate_recipe_environment(&run));
+        let systemd = self.backend.systemd_persistent();
+        let space = self.backend.validate_target_space(&self.state_dir).is_ok();
+        let source = incoming::source_for(&self.state_dir, &project.source_bare, &run.project,
+            &run.source_sha, &self.config.machine, "build", project.allow_import)
+            .is_ok_and(|repo| self.backend.validate_source(&repo, &run.source_sha).is_ok());
+        let busy = self.unresolved_attempt_exists();
+        Response::Preflight { rid, result: json!({
+            "run": run.id, "attempt": 1, "epoch": run.epoch, "spec_sha": spec_sha,
+            "machine": self.config.machine, "project": run.project, "commit": run.source_sha,
+            "recipe": recipe, "environment": environment, "systemd": systemd,
+            "space": space, "source": source, "busy": busy
+        }) }
+    }
+
+    fn start(&self, rid: u64, run_id: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval) -> Response {
+        let (run, project, recipe) = match preflight::inspect(&self.config, &run_id, attempt, epoch, &spec_sha, &spec) {
+            Ok(checked) => checked,
+            Err(reason) => return Response::Denied { rid, reason },
+        };
         if let Err(reason) = self.backend.validate_recipe_environment(&run) { return Response::Denied { rid, reason: format!("build_environment_unavailable: {reason}") }; }
         if !self.backend.systemd_persistent() { return Response::Denied { rid, reason: "worker_not_viable".into() }; }
         let recipe_sha = sha256(&serde_json::to_vec(&run.recipe).unwrap_or_default());
@@ -475,7 +491,7 @@ impl<B: Backend> Node<B> {
         let entries = match fs::read_dir(runs) { Ok(entries) => entries, Err(_) => return true };
         for run_entry in entries {
             let run_dir = match run_entry { Ok(entry) if entry.file_type().is_ok_and(|kind| kind.is_dir()) => entry.path(), _ => return true };
-            let attempts = match fs::read_dir(run_dir) { Ok(entries) => entries, Err(_) => return true };
+            let attempts = match fs::read_dir(&run_dir) { Ok(entries) => entries, Err(_) => return true };
             for attempt_entry in attempts {
                 let dir = match attempt_entry { Ok(entry) if entry.file_type().is_ok_and(|kind| kind.is_dir()) && !entry.file_name().to_string_lossy().starts_with('.') => entry.path(), _ => continue };
                 let identity: Identity = match read_json(&dir.join("owner.json")) { Ok(identity) => identity, Err(_) => return true };
