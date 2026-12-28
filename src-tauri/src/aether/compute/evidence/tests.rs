@@ -222,6 +222,42 @@ fn strips_control_characters_from_reported_test_names() {
 }
 
 #[test]
+fn resource_failure_classification_is_conservative_and_unknown_is_not_a_test_failure() {
+    let timeout_named_test = FailureRecord {
+        step: "full_suite".into(),
+        log_tail: Some("test suite::timeout_case ... ok".into()),
+        error: Some("command_failed".into()),
+        exit_code: Some(1),
+    };
+    assert_eq!(classify_failure(&timeout_named_test), FailureKind::Test);
+
+    let unavailable = FailureRecord {
+        step: "full_suite".into(),
+        log_tail: None,
+        error: Some("classification_unavailable".into()),
+        exit_code: Some(1),
+    };
+    assert_eq!(classify_failure(&unavailable), FailureKind::Other);
+    for reason in ["runner_error", "missing or inconsistent full verification report"] {
+        let internal = FailureRecord {
+            step: "full_suite".into(),
+            log_tail: None,
+            error: Some(reason.into()),
+            exit_code: None,
+        };
+        assert_eq!(classify_failure(&internal), FailureKind::Other);
+    }
+
+    let windows_disk = FailureRecord {
+        step: "full_suite".into(),
+        log_tail: Some("error: OS error 112: There is not enough space on the disk".into()),
+        error: Some("command_failed".into()),
+        exit_code: Some(1),
+    };
+    assert_eq!(classify_failure(&windows_disk), FailureKind::Infrastructure);
+}
+
+#[test]
 fn does_not_overwrite_a_destination_that_already_exists() {
     let folder = TestFolder::new();
     let expected = expected();

@@ -536,16 +536,27 @@ fn safe_diagnostic(value: &str, limit: usize) -> String {
 }
 
 fn classify_failure(failure: &FailureRecord) -> FailureKind {
-    let step = failure.step.to_ascii_lowercase();
+    if matches!(failure.error.as_deref(), Some("classification_unavailable" | "runner_error"
+        | "missing or inconsistent full verification report")) {
+        return FailureKind::Other;
+    }
     let resource_error = [failure.error.as_deref(), failure.log_tail.as_deref()].into_iter().flatten()
         .any(|message| {
             let message = message.to_ascii_lowercase();
-            ["no space left on device", "enospc", "disk full", "not enough space on the disk",
-             "out of memory", "os error 112", "timed out", "exceeded the time limit"].iter().any(|s| message.contains(*s))
+            let exact_reason = matches!(message.trim(), "timed out" | "no space left on device" | "out of memory");
+            let strong_resource = ["no space left on device", "enospc", "disk full", "not enough space on the disk",
+                "out of memory", "cannot allocate memory", "enomem", "os error 112"].iter().any(|s| message.contains(*s));
+            let explicit_timeout_line = message.lines().any(|line| {
+                let line = line.trim();
+                line == "timed out" || line == "timeout expired" || line == "time limit exceeded"
+                    || line == "deadline exceeded" || line.starts_with("error: process timed out")
+                    || line.starts_with("error: command timed out") || line.starts_with("error: job timed out")
+            });
+            exact_reason || strong_resource || explicit_timeout_line
         });
-    if resource_error || step.contains("disk") || step.contains("timeout") || step.contains("timed out") {
+    if resource_error {
         FailureKind::Infrastructure
-    } else if step.contains("test") || step.contains("suite") {
+    } else if failure.step == "full_suite" || failure.step == "suite" {
         FailureKind::Test
     } else {
         FailureKind::Other

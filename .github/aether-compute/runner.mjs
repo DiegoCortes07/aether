@@ -9,7 +9,7 @@ const RUN = /^[0-9a-f]{32}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 const ATTEMPT = /^[1-9][0-9]*$/;
 const BINARIES = ['aether-tui', 'aether-observer', 'agent-radar-history', 'aether-agy-statusline', 'aether-worktrees'];
-const MAX_LOG = 12_000;
+const MAX_FAILURE_SCAN_BYTES = 4 * 1024 * 1024;
 const MAX_OUTPUT_BYTES = 96 * 1024 * 1024;
 const MAX_SINGLE_OUTPUT_BYTES = 128 * 1024 * 1024;
 const MAX_RECEIPT_BYTES = 512 * 1024;
@@ -129,13 +129,18 @@ export function suiteEvidence(commit, report, observed) {
   return { status: passed ? 'passed' : 'failed', failed_tests: report.failedTests.length ? report.failedTests : (passed ? [] : null) };
 }
 
-// Keep resource classification deterministic and bounded; raw process errors
-// and arbitrary log text remain diagnostic-only and never become a label.
-export function classifyRunFailure({ error, output = '' } = {}) {
-  const message = `${error?.code ?? ''} ${error?.message ?? ''} ${output}`.toLowerCase();
-  if (error?.code === 'ETIMEDOUT' || /timed? out|timeout|time limit/.test(message)) return 'timeout';
-  if (error?.code === 'ENOSPC' || /no space left on device|disk full|not enough space/.test(message)) return 'disk';
-  if (error?.code === 'ENOMEM' || /out of memory|cannot allocate memory|memory exhausted/.test(message)) return 'memory';
+// Scan only a bounded complete log and require diagnostic-shaped timeout lines;
+// ordinary test names and uninspected tails never become resource labels.
+export function classifyRunFailure({ error, output = '', inspectionComplete = true } = {}) {
+  if (!inspectionComplete || Buffer.byteLength(output) > MAX_FAILURE_SCAN_BYTES) return 'unknown';
+  const code = String(error?.code ?? '').toUpperCase();
+  if (code === 'ETIMEDOUT') return 'timeout';
+  if (code === 'ENOSPC' || code === '112') return 'disk';
+  if (code === 'ENOMEM') return 'memory';
+  const message = `${error?.message ?? ''}\n${output}`.toLowerCase();
+  if (/\b(?:enospc|os error 112)\b|no space left on device|disk full|not enough space(?: on (?:the )?disk)?/.test(message)) return 'disk';
+  if (/\b(?:enomem|out of memory|cannot allocate memory|memory exhausted)\b/.test(message)) return 'memory';
+  if (/^[ \t]*(?:error:[ \t]*)?(?:(?:process|command|job|step|operation|request|runner)[ \t]+(?:has[ \t]+)?(?:timed out|timeout(?: expired)?)|timed out|timeout expired|time limit exceeded|deadline exceeded)\b/m.test(message)) return 'timeout';
   return null;
 }
 
@@ -154,11 +159,12 @@ export function verifyEnvironment(env) {
   return safe;
 }
 
-export function safeFailureReason({ error, output = '' } = {}) {
-  const resource = classifyRunFailure({ error, output });
+export function safeFailureReason({ error, output = '', inspectionComplete = true } = {}) {
+  const resource = classifyRunFailure({ error, output, inspectionComplete });
   if (resource === 'timeout') return 'timed out';
   if (resource === 'disk') return 'no space left on device';
   if (resource === 'memory') return 'out of memory';
+  if (resource === 'unknown') return 'classification_unavailable';
   return error ? 'runner_error' : 'command_failed';
 }
 
@@ -219,30 +225,41 @@ function run(program, args, cwd, label, receipt, env = process.env) {
   // A large suite must not hit spawnSync's pipe ceiling. Never replay arbitrary workflow commands.
   const file = path.join(process.env.RUNNER_TEMP, `compute-${process.pid}-${label}.log`);
   const fd = fs.openSync(file, 'wx+', 0o600);
-  let result, output;
+  let result, scanOutput = '', inspectionComplete = false;
   try {
     result = spawnSync(program, args, { cwd, env: verifyEnvironment(env), stdio: ['ignore', fd, fd], windowsHide: true, shell: program.endsWith('.cmd') });
     const size = fs.fstatSync(fd).size;
-    const tail = Buffer.alloc(Math.min(size, MAX_LOG));
-    fs.readSync(fd, tail, 0, tail.length, size - tail.length);
-    output = tail.toString('utf8').replace(/\b(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{10,}/g, '[redacted]')
-      .replace(/(authorization:|password=|token=)[^\r\n]+/gi, '$1 [redacted]');
+    const scanBytes = !result.error && Number.isInteger(result.status) && result.status !== 0
+      && size <= MAX_FAILURE_SCAN_BYTES ? Buffer.alloc(size) : null;
+    if (scanBytes) {
+      let offset = 0;
+      while (offset < scanBytes.length) {
+        const count = fs.readSync(fd, scanBytes, offset, scanBytes.length - offset, offset);
+        if (count <= 0) break;
+        offset += count;
+      }
+      inspectionComplete = offset === scanBytes.length && fs.fstatSync(fd).size === size;
+      if (inspectionComplete) scanOutput = scanBytes.toString('utf8');
+    }
+  } catch (error) {
+    result ??= { error, status: null };
+    inspectionComplete = false;
   } finally {
     fs.closeSync(fd);
     fs.unlinkSync(file);
   }
   const elapsed = Date.now() - started;
   receipt.step_times_ms[label] = elapsed;
-  const status = result.status === 0 ? 'passed' : 'failed';
+  const status = !result.error && result.status === 0 ? 'passed' : 'failed';
   console.log(`${label}: ${status} (${elapsed} ms)`);
   if (result.error || result.status !== 0) {
     receipt.failures.push({
       step: label, exit_code: result.status,
-      error: safeFailureReason({ error: result.error, output }),
+      error: safeFailureReason({ error: result.error, output: scanOutput, inspectionComplete }),
       log_tail: '',
     });
   }
-  return { status, elapsed, output };
+  return { status, elapsed };
 }
 
 function candidateDir(input) {

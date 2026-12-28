@@ -62,6 +62,15 @@ test('run failure classification exports only bounded infrastructure reason code
   assert.equal(classifyRunFailure({ error: Object.assign(new Error('disk full'), { code: 'ENOSPC' }), output: '' }), 'disk');
   assert.equal(classifyRunFailure({ error: new Error('ordinary nonzero exit'), output: 'error: test failed' }), null);
   assert.equal(classifyRunFailure({ error: new Error('out of memory'), output: '' }), 'memory');
+  assert.equal(classifyRunFailure({ output: 'error: OS error 112: There is not enough space on the disk.' }), 'disk');
+  assert.equal(classifyRunFailure({ output: 'error: cannot allocate memory for compiler arena' }), 'memory');
+  assert.equal(classifyRunFailure({ output: `error: ENOSPC: no space left on device\n${'x'.repeat(20_000)}` }), 'disk');
+  assert.equal(classifyRunFailure({ output: 'error: command timed out while waiting for compiler' }), 'timeout');
+  assert.equal(classifyRunFailure({ output: 'test suite::timeout_case ... ok' }), null);
+  assert.equal(classifyRunFailure({ output: 'test setup ... ok\r\n  error: job timed out\r\n' }), 'timeout');
+  assert.equal(classifyRunFailure({ output: '\n'.repeat(100_000) }), null);
+  assert.equal(classifyRunFailure({ output: 'x'.repeat(4 * 1024 * 1024 + 1) }), 'unknown');
+  assert.equal(classifyRunFailure({ output: 'no space left on device', inspectionComplete: false }), 'unknown');
 });
 
 test('Compute children receive only platform and pinned toolchain environment, not Actions authority or overrides', () => {
@@ -119,7 +128,7 @@ test('final manifest reconciliation removes only changed outputs and their smoke
 test('failure receipts use fixed reason labels and never retain arbitrary runner text', () => {
   assert.equal(safeFailureReason({ error: Object.assign(new Error('private path /secret'), { code: 'ETIMEDOUT' }) }), 'timed out');
   assert.equal(safeFailureReason({ error: Object.assign(new Error('disk full /private'), { code: 'ENOSPC' }) }), 'no space left on device');
-  assert.equal(safeFailureReason({ error: new Error('token=private-value') }), 'runner_error');
+  assert.equal(safeFailureReason({ error: new Error('token=private-value'), inspectionComplete: false }), 'classification_unavailable');
   assert.equal(safeFailureReason({ error: null }), 'command_failed');
 });
 
