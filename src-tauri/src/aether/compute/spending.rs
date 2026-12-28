@@ -95,7 +95,7 @@ fn usage() -> String {
      /gasto recovery [reconcile <id-simulación> | stop <id-simulación>]\n\
      /gasto google-plan <horas> <máquina-micro/h|?> <GPU-micro/h|?> <disco-activo-micro/h|?> <disco-retenido-micro/h|?> <salida-micro|?> <fin-ms-UTC>\n\
      /gasto google-readback <id-manual>\n\
-     /gasto manual ayuda|lista|crear|revisar|vincular|cerrar|confirmar ...\n\
+     /gasto manual ayuda|lista|crear|revisar|margen|vincular|vinculos|cerrar|confirmar ...\n\
      Importes en enteros de millonésimas. No consulta cuentas ni activa gasto real.".to_owned()
 }
 

@@ -5,6 +5,7 @@ use crate::aether::compute::store::Store;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
 mod binding;
+mod margin;
 use super::GoogleWindow;
 
 pub(super) fn google_window(
@@ -20,6 +21,9 @@ const HELP: &str = concat!(
     "Uso manual sin conexión:\n",
     "/gasto manual lista [página]\n",
     "/gasto manual vinculos <declaración> · historial local de vínculos\n",
+    "/gasto manual margen <alias> <revisión> <fin-proveedor-ms-UTC|?> <fin-respaldo-ms-UTC|?> <min-recogida> · ensayo local, sin prueba ni automatización\n",
+    "Solo admite dos horas futuras dentro del corte manual; reserva la recogida y redondea hacia abajo. No comprueba independencia ni activa gasto.\n",
+    "Usa ? si un corte es desconocido; el ensayo nunca lo considera listo.\n",
     "Vincular exige que el corte siga vigente al preparar y confirmar; no desplaza borradores tardíos.\n",
     "/gasto manual crear <alias> <+Nh|corte-ms-UTC> · ejemplo: /gasto manual crear taller +2h\n",
     "/gasto manual crear <alias> <corte-ms-UTC> <running|stopped|unknown> <active|retained|none|unknown> <reserved|released|unknown> <open|checked|unknown>\n",
@@ -47,6 +51,7 @@ pub(super) fn command(store: &mut Store, words: &[&str], now: u64) -> Result<Str
         "cerrar" => preview_close(&store.conn, words),
         "vinculos" if words.len() == 3 => binding::history(&store.conn, checked_alias(words[2])?),
         "vincular" => binding::preview(&store.conn, words, super::db_time(now)?),
+        "margen" => margin::command(&store.conn, words, now),
         "confirmar" => confirm(store, words, now),
         _ => Err(HELP.into()),
     }

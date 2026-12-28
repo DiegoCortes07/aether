@@ -21,6 +21,12 @@ Para enlazar esa declaración con una identidad SSH registrada, usa `/gasto manu
 
 Si encuentras un recurso aparentemente huérfano, guarda la evidencia, decide manualmente si preservar datos o detenerlo, y vuelve a leer el estado y los cargos después. No borres el único disco con resultados, no supongas que apagar la VM elimina el costo de almacenamiento y no sustituyas automáticamente una instancia. `/gasto stop-all` solo detiene simulaciones Fake; nunca toca Google.
 
+## Ensayo local de dos cortes
+
+`/gasto manual margen <alias> <revision> <fin-proveedor-ms-UTC|?> <fin-respaldo-ms-UTC|?> <min-recogida>` calcula un tope conservador a partir de dos horas que el operador ingresa manualmente. Ejemplo de forma (reemplaza las horas por valores UTC futuros que revisaste): `/gasto manual margen taller 2 500000 600000 2`. Solo acepta una declaración abierta, vigente, revisada como `running`, un corte futuro, dos horas futuras dentro del corte y un margen positivo. El tope de trabajo es la hora más temprana menos el margen de recogida; el tiempo se redondea hacia abajo a minutos completos. La hora posterior, sea del proveedor o del respaldo, no amplía la ventana. Dos horas iguales, un reloj anterior a la revisión o menos de un minuto de trabajo útil no permiten calcular una ventana válida.
+
+Este ensayo no puede demostrar que los dos mecanismos sean independientes ni que vayan a detener algo. `?`, una declaración vencida, una hora fuera del corte o tiempo insuficiente nunca significa que el plan esté listo. Revisa fuera de Aether el apagado independiente, discos, IPs, cargos y la recogida de resultados. El comando es de solo lectura: no programa nada, no consulta proveedores y no autoriza ni activa gasto.
+
 ## Límites
 
 - Ningún comando de este flujo usa credenciales, una API de proveedor o una CLI de nube.

@@ -282,6 +282,77 @@ fn manual_cutoff_freezes_the_preview_time_and_printed_confirmation_is_copyable()
     assert!(run(&mut s, "status", 7200010).unwrap().contains("1 con corte vencido"));
 }
 
+fn reviewed_running_vm(s: &mut Store, alias: &str, cutoff: i64, now: u64) {
+    run(s, &format!("manual confirmar crear {alias} 0 {cutoff} running retained reserved open"), now).unwrap();
+    run(s, &format!("manual confirmar revisar {alias} 1 {cutoff} running retained reserved open"), now).unwrap();
+}
+
+#[test]
+fn manual_margin_rehearsal_uses_earliest_stop_and_never_writes_or_claims_proof() {
+    let mut s = store();
+    reviewed_running_vm(&mut s, "google-vm", 1_000_000, 1_000);
+    let before: (i64, i64, String, Option<i64>) = s.conn.query_row(
+        "SELECT revision,cutoff_ms,vm_state,reviewed_ms FROM compute_spend_manual_google WHERE alias='google-vm'",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).unwrap();
+
+    let answer = run(&mut s, "manual margen google-vm 2 500000 600000 2", 1_000).unwrap();
+
+    assert!(answer.contains("Tope conservador de trabajo: 380000 ms UTC"), "{answer}");
+    assert!(answer.contains("Tiempo disponible: 6 min"), "{answer}");
+    assert!(answer.contains("Segunda parada declarada: 600000 ms UTC (respaldo externo)"), "{answer}");
+    let reversed = run(&mut s, "manual margen google-vm 2 600000 500000 2", 1_000).unwrap();
+    assert!(reversed.contains("Segunda parada declarada: 600000 ms UTC (proveedor)"));
+    assert!(reversed.contains("Tiempo disponible: 6 min"));
+    assert!(answer.contains("No es prueba"), "{answer}");
+    assert!(!answer.contains("comando para ejecutar") && !answer.contains("/gasto manual confirmar"));
+    let after: (i64, i64, String, Option<i64>) = s.conn.query_row(
+        "SELECT revision,cutoff_ms,vm_state,reviewed_ms FROM compute_spend_manual_google WHERE alias='google-vm'",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).unwrap();
+    assert_eq!(after, before, "a rehearsal is read-only");
+}
+
+#[test]
+fn manual_margin_fails_closed_for_unknown_expired_invalid_and_insufficient_windows() {
+    let mut s = store();
+    reviewed_running_vm(&mut s, "google-vm", 1_000_000, 1_000);
+    let unknown = run(&mut s, "manual margen google-vm 2 ? 600000 2", 1_000).unwrap();
+    assert!(unknown.contains("No listo") && unknown.contains("proveedor") && !unknown.contains("está listo"), "{unknown}");
+    let no_backup = run(&mut s, "manual margen google-vm 2 500000 ? 2", 1_000).unwrap();
+    assert!(no_backup.contains("respaldo externo independiente") && no_backup.contains("No listo"), "{no_backup}");
+    let same_time = run(&mut s, "manual margen google-vm 2 500000 500000 2", 1_000).unwrap();
+    assert!(same_time.contains("no acreditan un segundo mecanismo") && same_time.contains("No listo"), "{same_time}");
+    assert!(run(&mut s, "manual margen google-vm 2 1000 600000 2", 1_000).is_err(), "a stop at now is not in the future");
+    assert!(run(&mut s, "manual margen google-vm 2 500000 1000001 2", 1_000).is_err(), "a stop outside the declared cutoff is rejected");
+    assert!(run(&mut s, "manual margen google-vm 2 500000 600000 0", 1_000).is_err(), "pickup margin must be positive");
+    assert!(run(&mut s, "manual margen google-vm 2 500000 600000 9223372036854775807", 1_000).is_err(), "pickup conversion overflow is rejected");
+    assert!(run(&mut s, "manual margen google-vm 2 500000 600000 2", 999).is_err(),
+        "a clock earlier than the review cannot increase available minutes");
+    let excessive = run(&mut s, "manual margen google-vm 2 500000 600000 20", 1_000).unwrap();
+    assert!(excessive.contains("No listo") && !excessive.contains("Tiempo disponible:"), "{excessive}");
+    let short = run(&mut s, "manual margen google-vm 2 120000 240000 1", 100_000).unwrap();
+    assert!(short.contains("No listo") && short.contains("recogida"), "{short}");
+    assert!(run(&mut s, "manual margen google-vm 1 500000 600000 2", 1_000).is_err(), "stale revisions cannot authorize a rehearsal");
+    assert!(run(&mut s, "manual margen google-vm 2 500000 600000 2", 1_000_001).is_err(), "an expired declaration cannot be used");
+}
+
+#[test]
+fn manual_margin_requires_reviewed_running_declaration_and_never_bootstraps_schema() {
+    let mut s = store();
+    assert!(run(&mut s, "manual margen absent 1 100 200 1", 1).is_err());
+    let absent: i64 = s.conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='compute_spend_manual_google'", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(absent, 0, "read-only rehearsal must not initialize manual storage");
+
+    run(&mut s, "manual confirmar crear unreviewed 0 100000 running retained reserved open", 1).unwrap();
+    assert!(run(&mut s, "manual margen unreviewed 1 20000 30000 1", 1).is_err());
+    run(&mut s, "manual confirmar crear stopped-vm 0 100000 stopped none released checked", 1).unwrap();
+    run(&mut s, "manual confirmar revisar stopped-vm 1 100000 stopped none released checked", 1).unwrap();
+    assert!(run(&mut s, "manual margen stopped-vm 2 20000 30000 1", 1).is_err());
+}
+
 #[test]
 fn manual_inventory_prioritizes_overdue_items_and_exposes_a_bounded_next_page() {
     let mut s = store();
