@@ -10,6 +10,8 @@ use super::{
 #[cfg(test)]
 mod tests;
 mod cards;
+mod absence;
+pub(super) use absence::absence;
 pub(super) mod analysis;
 
 const HELP: &str = "Trabajos de este proyecto · /compilar full [SHA completo] [en github] prepara Windows y Linux.\n/compilar full|release [SHA completo] en <equipo> propone una receta Linux.\n/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella> · entrega <id>\n/compilar archivos <id> comprueba las copias locales sin conectarse.\n/compilar recursos resume mediciones anteriores de este PC, sin distinguir proyectos.\n/compilar avisar <id> prepara un aviso de fallos nuevos para la misión local; pide confirmación.\n/compilar destinos [full|release] compara equipos sin conectarse.";
