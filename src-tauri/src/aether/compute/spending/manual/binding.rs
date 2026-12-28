@@ -10,7 +10,7 @@ const LINK_ERROR: &str = "no se pudo validar el vínculo manual con la identidad
 #[cfg(test)]
 mod tests;
 
-pub(super) fn preview(db: &Connection, words: &[&str]) -> Result<String, String> {
+pub(super) fn preview(db: &Connection, words: &[&str], now: i64) -> Result<String, String> {
     if words.len() != 5 { return Err(super::HELP.into()); }
     let alias = super::checked_alias(words[2])?;
     let revision = super::positive(words[3], "revisión")?;
@@ -18,12 +18,12 @@ pub(super) fn preview(db: &Connection, words: &[&str]) -> Result<String, String>
     let state = super::require_open_revision(db, alias, revision)?;
     let cutoff = cutoff(db, alias, revision)?;
     let machine = current_google_machine(db, machine_id)?;
-    check_running_review(&state, cutoff, 0)?;
+    check_running_review(&state, cutoff, now.checked_add(1).ok_or(LINK_ERROR)?)?;
     if covered_by_other_endpoint(db, alias, &machine)? {
-        return Err("La declaración ya identifica otro host/puerto/huella; crea otra declaración revisada para esa VM.".into());
+        return Err("La declaración ya identifica otro host, puerto o huella. Revisa /gasto manual vinculos antes de continuar; no cierres la obligación para cambiar de equipo.".into());
     }
     if linked_to_other_open_record(db, alias, &machine)? {
-        return Err("Ese equipo ya está vinculado a otra declaración abierta; revisa y cierra la anterior antes de crear un vínculo distinto.".into());
+        return Err("Ese equipo ya está vinculado a otra declaración abierta; no se reasignó. Revisa el historial y ambas declaraciones manualmente; no se cerró ningún registro.".into());
     }
     let digest = link_digest(alias, revision, &machine, cutoff)?;
     Ok(format!(
@@ -34,6 +34,77 @@ pub(super) fn preview(db: &Connection, words: &[&str]) -> Result<String, String>
          /gasto manual confirmar vincular {alias} {revision} {} {} {digest}",
         machine.id, machine.user, machine.host, machine.port, machine.fingerprint, machine.id, machine.revision,
     ))
+}
+
+/// Read-only bounded history. Never returns endpoint, account, or credential fields.
+pub(super) fn history(db: &Connection, alias: &str) -> Result<String, String> {
+    if !super::table_exists(db)? {
+        return Ok("No hay declaraciones manuales locales. No se consultó Google.".into());
+    }
+    let declaration: Option<(i64, bool)> = db.query_row(
+        "SELECT revision,closed FROM compute_spend_manual_google WHERE alias=?1",
+        [alias], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(super::super::sql)?;
+    let Some((current_revision, closed)) = declaration else {
+        return Ok(format!("No existe la declaración local {alias}; no se modificó ningún vínculo."));
+    };
+    if current_revision <= 0 { return Err(LINK_ERROR.into()); }
+    if !link_table_exists(db)? {
+        return Ok(format!(
+            "Declaración {alias}, revisión actual {current_revision}, {}. Este almacén no tiene historial de vínculos. /equipos muestra solo registros actuales; no permite reconstruir cuentas anteriores.",
+            if closed { "cerrada según el registro local" } else { "abierta según el registro local" },
+        ));
+    }
+    let mut stmt = db.prepare(
+        "SELECT manual_revision,machine_id,machine_revision,fingerprint,cutoff_ms,created_ms
+         FROM compute_spend_manual_google_links WHERE alias=?1
+         ORDER BY manual_revision DESC,created_ms DESC,machine_id,machine_revision DESC LIMIT 17",
+    ).map_err(super::super::sql)?;
+    let rows = stmt.query_map([alias], |row| Ok((
+        row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?,
+        row.get::<_, String>(3)?, row.get::<_, i64>(4)?, row.get::<_, i64>(5)?,
+    ))).map_err(super::super::sql)?;
+    let mut out = vec![format!(
+        "Historial local de {alias} · revisión actual {current_revision} · declaración {}. No confirma actividad, aprobación ni estado de Google.",
+        if closed { "cerrada" } else { "abierta" },
+    )];
+    let mut listed = 0usize;
+    for row in rows {
+        let (manual_revision, machine_id, machine_revision, saved_pin, cutoff, created) = row.map_err(super::super::sql)?;
+        if manual_revision <= 0 || manual_revision > current_revision || !machines::alias_ok(&machine_id)
+            || machine_revision <= 0 || cutoff < 0 || created < 0
+        { return Err(LINK_ERROR.into()); }
+        if listed == 16 {
+            out.push("Hay más registros. Solo se muestran los últimos 16 vínculos.".into());
+            break;
+        }
+        listed += 1;
+        let declaration_kind = if manual_revision == current_revision { "revisión actual" } else { "revisión anterior" };
+        let mut line = format!(
+            "- {declaration_kind} {manual_revision} · equipo {machine_id} · revisión de equipo {machine_revision} · corte declarado {cutoff} ms UTC · vínculo guardado {created} ms UTC",
+        );
+        match machines::get(db, &machine_id).map_err(|_| LINK_ERROR)? {
+            Some(machine) if i64::try_from(machine.revision).ok() == Some(machine_revision)
+                && machine.trust == MachineTrust::Google => {
+                line.push_str(" · revisión de equipo registrada actual");
+                if let Ok((canonical, fingerprint)) = machines::parse_pin(&machine.pinned_host_key) {
+                    if canonical == machine.pinned_host_key && fingerprint == machine.fingerprint
+                        && machine.observed_fingerprint.as_deref() == Some(fingerprint.as_str())
+                        && fingerprint == saved_pin
+                    { line.push_str(&format!(" · huella pública validada {fingerprint}")); }
+                    else { line.push_str(" · huella omitida: no coincide con la revisión registrada"); }
+                } else { line.push_str(" · huella omitida: pin no validable"); }
+            }
+            Some(_) => line.push_str(" · revisión de equipo anterior; /equipos muestra el registro actual"),
+            None => line.push_str(" · alias ya no registrado; /equipos muestra solo registros actuales"),
+        }
+        if manual_revision != current_revision { line.push_str(" · vínculo histórico, no transferido a la declaración actual"); }
+        out.push(line);
+    }
+    if listed == 0 {
+        out.push("No hay vínculos guardados para esta declaración.".into());
+    }
+    Ok(out.join("\n"))
 }
 
 pub(super) fn confirm(db: &Connection, words: &[&str], now: i64) -> Result<String, String> {
@@ -149,7 +220,7 @@ pub(super) fn google_window(
 
 fn current_google_machine(db: &Connection, id: &str) -> Result<Machine, String> {
     let machine = machines::get(db, id).map_err(|_| "No se pudo leer el registro de equipos.".to_owned())?
-        .ok_or_else(|| "No existe ese equipo registrado; usa /equipos lista.".to_owned())?;
+        .ok_or_else(|| "No existe ese equipo registrado; usa /equipos.".to_owned())?;
     if machine.trust != MachineTrust::Google || machine.state != "active"
         || machine.observed_fingerprint.as_deref() != Some(machine.fingerprint.as_str())
     {
@@ -194,7 +265,7 @@ fn linked_to_other_open_record(db: &Connection, alias: &str, machine: &Machine) 
     ).map_err(super::super::sql)
 }
 
-fn link_table_exists(db: &Connection) -> Result<bool, String> {
+pub(super) fn link_table_exists(db: &Connection) -> Result<bool, String> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='compute_spend_manual_google_links')",
         [], |row| row.get(0),

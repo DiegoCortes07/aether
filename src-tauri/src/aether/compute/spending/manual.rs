@@ -19,6 +19,8 @@ const TABLE: &str = "compute_spend_manual_google";
 const HELP: &str = concat!(
     "Uso manual sin conexión:\n",
     "/gasto manual lista [página]\n",
+    "/gasto manual vinculos <declaración> · historial local de vínculos\n",
+    "Vincular exige que el corte siga vigente al preparar y confirmar; no desplaza borradores tardíos.\n",
     "/gasto manual crear <alias> <+Nh|corte-ms-UTC> · ejemplo: /gasto manual crear taller +2h\n",
     "/gasto manual crear <alias> <corte-ms-UTC> <running|stopped|unknown> <active|retained|none|unknown> <reserved|released|unknown> <open|checked|unknown>\n",
     "/gasto manual revisar <alias> <revision> <corte-ms-UTC> <vm> <discos> <ip> <cargos>\n",
@@ -26,6 +28,7 @@ const HELP: &str = concat!(
     "/gasto manual vincular <declaración> <revisión> <equipo-registro>\n",
     "/gasto manual confirmar crear|revisar|cerrar ...\n",
     "/gasto manual confirmar vincular <declaración> <revisión> <equipo> <revisión-equipo> <huella-confirmación>\n",
+    "/gasto manual vinculos devuelve solo alias, revisiones y huellas públicas validadas; nunca host ni usuario.\n",
     "Crear, revisar, cerrar y vincular muestran una confirmación exacta; confirma solo lo revisado manualmente. Nada consulta ni controla Google.",
 );
 
@@ -42,7 +45,8 @@ pub(super) fn command(store: &mut Store, words: &[&str], now: u64) -> Result<Str
         "crear" => preview_create(&store.conn, words, now),
         "revisar" => preview_review(&store.conn, words, now),
         "cerrar" => preview_close(&store.conn, words),
-        "vincular" => binding::preview(&store.conn, words),
+        "vinculos" if words.len() == 3 => binding::history(&store.conn, checked_alias(words[2])?),
+        "vincular" => binding::preview(&store.conn, words, super::db_time(now)?),
         "confirmar" => confirm(store, words, now),
         _ => Err(HELP.into()),
     }
@@ -182,6 +186,9 @@ fn list(db: &rusqlite::Connection, now: i64, page: i64) -> Result<String, String
             if closed { "cerrada explícitamente" } else { "abierta" }, if reviewed.is_some() { "revisada manualmente" } else { "sin revisar" },
             if !closed && cutoff <= now { ", revisión vencida; comprueba la consola y la factura" } else { "" }));
         out.extend(binding::listed(db, &alias, rev)?);
+    }
+    if listed > 0 && binding::link_table_exists(db)? {
+        out.push("Historial de revisiones de vínculos: /gasto manual vinculos <declaración>. /equipos solo muestra registros actuales.".into());
     }
     if out.is_empty() {
         return Ok(if page == 1 { "Sin obligaciones manuales registradas. Esto no consulta Google." }
