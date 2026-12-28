@@ -418,7 +418,7 @@ fn unavailable(path: &str) -> AssistantError {
 }
 
 /// Whether `path` is one of the working roots itself (the same folder, however it is spelled).
-fn is_root(path: &str, roots: &[String]) -> bool {
+pub(crate) fn is_root(path: &str, roots: &[String]) -> bool {
     let Ok(real) = std::path::Path::new(path.trim()).canonicalize() else { return false };
     roots.iter().any(|r| std::path::Path::new(r).canonicalize().is_ok_and(|root| root == real))
 }

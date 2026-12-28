@@ -1,6 +1,6 @@
 # Compute desde el chat
 
-Las órdenes de Compute se escriben directamente en el chat, sin pasar la petición al modelo. Selecciona una sesión del proyecto en el radar. Si no hay ninguna, usa una ruta local absoluta dentro de tus raíces de trabajo: `/compilar @"C:\Proyectos\Mi aplicación" full`. Repite el prefijo en las órdenes siguientes mientras no tengas un proyecto seleccionado.
+Las órdenes de Compute se escriben directamente en el chat, sin pasar la petición al modelo. Selecciona una sesión del proyecto en el radar. Si no hay ninguna, usa una ruta local absoluta dentro de tus raíces de trabajo: `/compilar @"C:\Proyectos\Mi aplicación" full`. También sirve una raíz de trabajo si ella misma es el repositorio Git. Repite el prefijo en las órdenes siguientes mientras no tengas un proyecto seleccionado.
 
 ## Pruebas y binarios de Windows y Linux
 

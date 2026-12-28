@@ -37,13 +37,17 @@ use std::path::{Path, PathBuf};
 use store::Store;
 
 impl Aether {
+    /// The project may be a working root itself. That is refused elsewhere because an agent there would see
+    /// every project at once; Compute only takes the Git repository of the folder, which `Checkout` requires.
     fn compute_folder(&self, input: &str) -> Result<PathBuf, String> {
         let path = Path::new(input);
         if !path.is_absolute() || input.starts_with("//") || input.starts_with(r"\\") {
             return Err("elige una carpeta de proyecto local con ruta absoluta".into());
         }
         let path = workspace::real_path(path)?;
-        self.inside_roots(&path)?;
+        if !crate::assistant::actions::is_root(&path.to_string_lossy(), &self.roots()) {
+            self.inside_roots(&path)?;
+        }
         Ok(path)
     }
 
