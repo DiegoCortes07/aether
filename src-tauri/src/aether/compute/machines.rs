@@ -241,7 +241,8 @@ pub(super) fn identity_ok(value: &str) -> bool {
 }
 
 /// Start manual pairing with an explicitly supplied public host-key pin. The SSH identity path
-/// is merely stored for a later adapter; no filesystem access or ambient credential discovery occurs.
+/// is only a reference; we never open it. A first persistent pairing also
+/// creates a non-credential controller tag outside the database backup.
 pub(crate) fn begin_pairing(db: &Connection, id: &str, host: &str, user: &str, port: u16,
     trust: MachineTrust, pinned_host_key: &str, identity_file_ref: Option<&str>, now_ms: u64) -> Result<Machine, String> {
     if !alias_ok(id) { return Err(fail("machine id must be 1-32 lowercase ASCII letters, digits, or internal hyphens")); }
@@ -256,6 +257,7 @@ pub(crate) fn begin_pairing(db: &Connection, id: &str, host: &str, user: &str, p
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'pairing',?9)",
         params![id, host, user, port, identity_file_ref, trust.as_str(), key, fingerprint, now_ms]).map_err(sql)?;
     let machine = get_tx(&tx, id)?.ok_or_else(|| fail("new machine entry disappeared"))?;
+    super::controller::enroll(&tx)?;
     tx.commit().map_err(sql)?;
     Ok(machine)
 }

@@ -39,14 +39,16 @@ La preview fija el alias y el ID de 64 hex del proyecto seleccionado. No convier
 
 ## Restricción SSH fija
 
-Usa una cuenta sin privilegios con una clave dedicada. El archivo `authorized_keys` de cada cuenta debe forzar el único modo compatible y rechazar shell, PTY y forwarding. Ejemplo de referencia (sustituye solo la clave pública propia):
+Usa una cuenta sin privilegios con una clave dedicada. El archivo `authorized_keys` de cada cuenta debe forzar el único modo compatible y rechazar shell, PTY y forwarding. En cada cuenta usa la orden que muestra `/equipos preparar <alias> <build|agent>` para ese registro. En estos ejemplos sustituye los identificadores (64 hexadecimales en minúscula) y las claves públicas correspondientes:
 
 ```text
-restrict,command="/usr/local/bin/aether-node serve" ssh-ed25519 <clave-publica-build> aether-build
-restrict,command="/usr/local/bin/aether-node agent-serve" ssh-ed25519 <clave-publica-agent> aether-agent
+restrict,command="/usr/local/bin/aether-node gate --client <registro-build> --role build" ssh-ed25519 <clave-publica-build> aether-build
+restrict,command="/usr/local/bin/aether-node gate --client <registro-agent> --role agent" ssh-ed25519 <clave-publica-agent> aether-agent
 ```
 
-Las líneas pertenecen a **usuarios Linux distintos**; no las pongas ambas en la misma cuenta. Conserva la ruta y subcomando fijos: `serve` es el endpoint Build y `agent-serve` el endpoint Agent. El cliente solicita siempre `serve`; la orden forzada en la cuenta de agente lo sustituye por `agent-serve`. No habilites una shell para compensar una configuración incorrecta. La app no edita `authorized_keys`, cambia `sshd`, instala el binario ni agrega una sesión. El servidor SSH debe tener configurada la clave pública correspondiente. Nunca pegues una clave privada en el chat, en una política o en `/equipos`.
+Las líneas pertenecen a **usuarios Linux distintos**; no las pongas ambas en la misma cuenta. El cliente solicita siempre `/usr/local/bin/aether-node serve`; la [orden forzada](gate.md) comprueba esa cadena, el registro y el rol antes de entregar la petición. No uses `serve` o `agent-serve` directamente como órdenes forzadas. No habilites una shell para compensar una configuración incorrecta. La app no edita `authorized_keys`, cambia `sshd`, instala el binario ni agrega una sesión. El servidor SSH debe tener configurada la clave pública correspondiente. Nunca pegues una clave privada en el chat, en una política o en `/equipos`.
+
+El alta local crea `compute/controller.local`, una marca fuera de las copias de `runs.db`. Su identificador público es distinto para cada alta y cuenta. Un nuevo sondeo no lo cambia, pero sí una sustitución del pin. Ante `other_registry`, revisa el PC, la cuenta y la orden forzada; no repitas lanzamientos. Si se perdió el registro, aísla el PC anterior y concilia los intentos en el equipo antes de autorizar una nueva vinculación y una clave dedicada nueva. No copies la marca a otro equipo: no es una credencial ni demuestra que el PC anterior esté apagado.
 
 ## Tres bloqueos frecuentes
 

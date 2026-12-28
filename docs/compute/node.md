@@ -1,6 +1,6 @@
 # Nodo Linux acotado
 
-`aether-node serve` procesa una sola petición JSON en stdin y devuelve exactamente una respuesta JSON en stdout. Este primer nodo sirve a una cuenta dedicada de una VM Linux preparada manualmente. Solo acepta proyectos y recetas preautorizados, y solo materializa commits que ya están en un repositorio bare local.
+Para SSH configura primero la [orden forzada](gate.md) con el identificador de `/equipos preparar <alias> build`. Detrás de ella, `aether-node serve` procesa una sola petición JSON en stdin y devuelve exactamente una respuesta JSON en stdout. Este primer nodo sirve a una cuenta dedicada de una VM Linux preparada manualmente. Solo acepta proyectos y recetas preautorizados, y solo materializa commits que ya están en un repositorio bare local.
 
 ## Preparación manual
 
@@ -20,7 +20,7 @@ El servicio rechaza política, estado, archivos o directorios que no pertenezcan
 
 ## Protocolo v1
 
-Cada invocación `serve` acepta un único documento JSON, máximo 1 MiB, con claves desconocidas rechazadas. Petición y respuesta incluyen `rid`; no se escriben logs o diagnósticos en stdout.
+Los ejemplos siguientes son las peticiones interiores. El límite de 1 MiB incluye también la envoltura de `gate` en SSH. Cada invocación `serve` acepta un único documento JSON, máximo 1 MiB, con claves desconocidas rechazadas. Petición y respuesta incluyen `rid`; no se escriben logs o diagnósticos en stdout.
 
 | Operación | Campos adicionales | Respuesta |
 |---|---|---|

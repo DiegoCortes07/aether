@@ -297,3 +297,19 @@ fn quota_checkpoint_needs_its_own_confirmed_intent_and_reconciles_without_resend
     db.conn.execute("DELETE FROM run_events WHERE run_id=?1 AND kind LIKE 'quota-suspend:%'",[id]).unwrap();
     assert!(suspension::target(&db,&closed).is_err(),"a terminal receipt alone grants no access");
 }
+
+#[test]
+fn a_different_controller_cannot_start_or_switch_the_agent() {
+    let (temp, mut db, project) = remote::tests::fixture(Role::Agent);
+    let repo = Checkout::new(&Local, &temp.0);
+    command(&mut db, &repo, &project, "lab codex -- Revisar el parser", || 10, &none, || Ok(())).unwrap();
+    let draft = db.list(Some(&project)).unwrap().remove(0);
+    let approve = format!("confirmar {} {} builder work sin-pago", draft.id(), draft.challenge());
+    let view = command(&mut db, &repo, &project, &approve, || 11, &|_, _, request| {
+        assert_eq!(request["op"], "agent_start");
+        Ok(json!({"rid":request["rid"],"ok":false,"error":{"code":"denied","reason":"other_registry"}}))
+    }, || Ok(())).unwrap();
+    assert!(view.contains("otro registro"));
+    assert_eq!(db.lookup(&project, draft.id()).unwrap().outcome, Some(Outcome::Refused));
+    assert!(command(&mut db, &repo, &project, &approve, || 12, &none, || Ok(())).is_err());
+}

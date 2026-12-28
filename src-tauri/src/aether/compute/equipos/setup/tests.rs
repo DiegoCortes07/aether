@@ -91,10 +91,12 @@ fn command_is_local_preview_and_omits_identity_file_reference() {
         "preparar lab build", 2, &transport).unwrap();
     assert!(output.contains("Vista previa offline"));
     assert!(output.contains("allowImport"));
-    assert!(output.contains("/usr/local/bin/aether-node serve"));
+    let machine = machines::get(&store.conn, "lab").unwrap().unwrap();
+    let id = crate::aether::compute::controller::for_machine(&store.dir, &machine).unwrap();
+    assert!(output.contains(&format!("/usr/local/bin/aether-node gate --client {id} --role build")));
     assert!(!output.contains("agent-serve"));
     let agent = preview(&store, Some(&project), "lab", machines::Role::Agent).unwrap();
-    assert!(agent.contains("agent-serve") && agent.contains("codexVersion"));
+    assert!(agent.contains(&format!("gate --client {id} --role agent")) && agent.contains("codexVersion"));
     assert!(!agent.contains("activa solo las recetas"));
     assert!(!output.contains(&identity));
     assert_eq!(calls.get(), 0);

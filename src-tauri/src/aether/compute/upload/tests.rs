@@ -132,3 +132,20 @@ fn a_node_without_an_import_grant_receives_only_the_empty_preflight() {
     assert_eq!(db.lookup(&project, record.id()).unwrap().outcome, Some(Outcome::Refused));
     assert!(command(&mut db, &repo, &project, &confirm, || 12, &no_ssh).is_err());
 }
+
+#[test]
+fn other_registry_denial_on_first_probe_sends_no_history_and_is_not_an_import_grant_error() {
+    let (temp, mut db, project) = remote::tests::fixture(Role::Build);
+    let runner = Local(Cell::new(8));
+    let repo = Checkout::new(&runner, &temp.0);
+    command(&mut db, &repo, &project, "lab", || 10, &no_ssh).unwrap();
+    let r = db.list(Some(&project)).unwrap().remove(0);
+    let confirm = format!("confirmar {} {} builder historial", r.id(), r.challenge());
+    let view = command(&mut db, &repo, &project, &confirm, || 11, &|_, _, msg| {
+        assert_eq!(msg["upload"]["data"], "");
+        Ok(json!({"rid":msg["rid"],"ok":false,"error":{"code":"denied","reason":"other_registry"}}))
+    }).unwrap();
+    assert!(view.contains("otro registro") && !view.contains("allowImport"));
+    assert_eq!(db.lookup(&project, r.id()).unwrap().outcome, Some(Outcome::Refused));
+    assert!(command(&mut db, &repo, &project, &confirm, || 12, &no_ssh).is_err());
+}

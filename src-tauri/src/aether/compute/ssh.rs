@@ -126,11 +126,26 @@ fn validate_response(bytes: &[u8], rid: u64) -> Result<Value, String> {
     }
 }
 
+// Preserve the exact request bytes, including any frozen inner spec. The
+// forced command sees one envelope and the same byte bound as the receiver.
+fn gate_message(registry: &str, inner: &[u8], rid: u64) -> Result<Vec<u8>, String> {
+    if registry.len() != 64 || !registry.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("invalid controller identity".into());
+    }
+    let request = std::str::from_utf8(inner).map_err(|_| "invalid request JSON")?;
+    let frame = serde_json::json!({"gate":1, "registry":registry, "rid":rid, "request":request});
+    let bytes = serde_json::to_vec(&frame).map_err(|_| "invalid gate message")?;
+    if bytes.len() > MAX_MESSAGE { return Err("request exceeds 1 MiB".into()); }
+    Ok(bytes)
+}
+
 /// Send one bounded request to a manually paired host. A transport failure has an unknown remote
 /// outcome; callers must not retry automatically. Host-key rejection is returned as a stable error.
 pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Value) -> Result<Value, String> {
     let (bytes,rid,op)=validate_request(body)?;
     let (key, identity)=safe_machine(machine,op)?;
+    let registry = super::controller::for_machine(root, machine)?;
+    let input = gate_message(&registry, &bytes, rid)?;
     let known_hosts=pin_file(root,machine,&key)?;
     let args=ssh_args(machine,&identity,&known_hosts);
     let mut cmd = Command::new("ssh");
@@ -139,7 +154,6 @@ pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Va
     #[cfg(windows)] { for name in ["SystemRoot","WINDIR","TEMP","TMP"] { if let Some(value)=std::env::var_os(name) { cmd.env(name,value); } } use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
     let (job, mut child) = crate::opencode_process::spawn_owned_with_stdin(&mut cmd, std::process::Stdio::piped())
         .map_err(|_| "remote outcome unknown: SSH could not start")?;
-    let input=bytes;
     let Some(mut stdin)=child.stdin.take() else { stop(&mut child); return Err("remote outcome unknown: SSH input unavailable".into()); };
     let Some(stdout)=child.stdout.take() else { stop(&mut child); return Err("remote outcome unknown: SSH output unavailable".into()); };
     let Some(stderr)=child.stderr.take() else { stop(&mut child); return Err("remote outcome unknown: SSH diagnostics unavailable".into()); };
@@ -227,6 +241,20 @@ mod tests {
         assert!(validate_request(&json!({"v":1,"rid":4,"op":"unknown"})).is_err());
         assert!(validate_request(&json!({"v":1,"op":"hello"})).is_err());
         assert!(validate_request(&json!({"v":1,"rid":4,"op":"hello","pad":"x".repeat(MAX_MESSAGE)})).is_err());
+    }
+
+    #[test]
+    fn gate_binds_the_same_rid_and_exact_inner_bytes_with_a_single_size_budget() {
+        let registry = "b".repeat(64);
+        let body = json!({"v":1,"rid":17,"op":"put","payload":"line\n\"escaped\""});
+        let (raw, rid, _) = validate_request(&body).unwrap();
+        let outer: Value = serde_json::from_slice(&gate_message(&registry, &raw, rid).unwrap()).unwrap();
+        assert_eq!(outer, json!({"gate":1,"rid":17,"registry":registry,
+            "request":std::str::from_utf8(&raw).unwrap()}));
+        let big = json!({"v":1,"rid":17,"op":"put","payload":"x".repeat(MAX_MESSAGE - 80)});
+        let (raw, rid, _) = validate_request(&big).unwrap();
+        assert!(gate_message(&registry, &raw, rid).is_err());
+        assert!(gate_message("invalid", b"{}", 1).is_err());
     }
 
     #[test]

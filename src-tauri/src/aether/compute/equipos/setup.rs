@@ -48,13 +48,14 @@ pub(super) fn preview(
     let policy = template(alias, project, role);
     let json = serde_json::to_string_pretty(&policy).map_err(|_| "No se pudo serializar la vista de política.")?;
     let role_name = match role { machines::Role::Build => "build", machines::Role::Agent => "agent" };
-    let (policy_dir, command, checklist) = match role {
+    let registry = super::super::controller::for_machine(&store.dir, &machine)?;
+    let (policy_dir, checklist) = match role {
         machines::Role::Build => (
-            "~/.config/aether-node/policy.json", "serve",
+            "~/.config/aether-node/policy.json",
             "Para compilar, activa solo las recetas que autorices: al menos una entre full y release. Ambas están desactivadas en el ejemplo. Comprueba el aislamiento, las cachés, las herramientas y al menos 40 GiB libres según docs/compute/node-setup.md.",
         ),
         machines::Role::Agent => (
-            "~/.config/aether-node-agent/policy.json", "agent-serve",
+            "~/.config/aether-node-agent/policy.json",
             "Solo en una máquina de confianza. Revisa el permiso de red para el modelo y deja el gasto desactivado. Indica un alias (no un ID de sesión), la ruta y versión exactas de Codex y el modelo. No copies credenciales.",
         ),
     };
@@ -65,7 +66,7 @@ pub(super) fn preview(
          No se ha conectado al equipo ni a la nube. La política y los permisos no han cambiado.\n\
          Revisa los campos y sustituye cada valor de ejemplo antes de guardar manualmente `{policy_dir}`; no pegues secretos ni rutas de identidad en esta orden. `sourceBare` debe ser una ruta absoluta al repositorio bare preparado en el equipo para este proyecto.\n\
          JSON de referencia (no está listo para instalar):\n{json}\n\
-         SSH restringido: en `authorized_keys`, usa la clave pública propia de esta cuenta con `restrict,command=\"/usr/local/bin/aether-node {command}\"`; la aplicación no instala ni cambia esa línea.\n\
+         SSH restringido: en `authorized_keys`, usa la clave pública propia de esta cuenta con `restrict,command=\"/usr/local/bin/aether-node gate --client {registry} --role {role_name}\"`; la aplicación no instala ni cambia esa línea. El identificador de registro no es una clave ni concede permisos.\n\
          El rol se vincula al usuario y al pin SSH, no al alias ni al proyecto. Compilaciones y agentes requieren cuentas Linux distintas. La importación de código sigue desactivada (allowImport: false).\n\
          {checklist}\n\
          Esta vista no confirma capacidad ni systemd. Usa /equipos probar {alias} para revisar la conexión antes de autorizarla. El permiso del proyecto se concede por separado.",

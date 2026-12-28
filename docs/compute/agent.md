@@ -24,10 +24,11 @@ home. No browser login, cloud resource, or account is created by Aether.
    lowercase-hex project map with each project's local bare-repository path.
    The session alias is a display/authorization label, not a session ID.
 4. Provision a dedicated SSH key whose forced command is
-   `/usr/local/bin/aether-node agent-serve` and disable forwarding and
+   `/usr/local/bin/aether-node gate --client <registry> --role agent` as shown by
+   `/equipos preparar <alias> agent`. Disable forwarding and
    interactive shell access for that key. The PC continues to request the
-   fixed `aether-node serve` command; OpenSSH's per-key forced command selects
-   the agent protocol. Never put a private key in policy or send it to Aether.
+   fixed `/usr/local/bin/aether-node serve` command; the per-key [gate](gate.md)
+   checks the registry and selects the agent protocol. Never put a private key in policy or send it to Aether.
 5. Pin the node's `ssh-ed25519` public host key and verify its SHA-256
    fingerprint through an independent trusted channel before probing.
 

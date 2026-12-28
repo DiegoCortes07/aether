@@ -101,6 +101,8 @@ fn show(r:&Record,now:u64) -> Result<String,String> {
         out.push_str(match r.outcome {
             Some(Outcome::Passed) => "\nPaquete recibido y validado por el nodo. No se ha iniciado ningún trabajo.",
             Some(Outcome::Cancelled) => "\nPropuesta descartada. No se inició el envío.",
+            Some(Outcome::Refused) if r.receipt.as_ref().is_some_and(|v| v["reason"] == "other_registry") =>
+                "\nEl equipo reconoce otro registro de Compute. Revisa /equipos preparar antes de enviar código.",
             Some(Outcome::Refused) => "\nEl nodo no admite la importación de este proyecto. Comprueba allowImport.",
             _ => "\nSeguimiento cerrado aquí. Podría quedar una copia en el equipo; no se borró nada allí.",
         });
@@ -169,6 +171,15 @@ fn transmit(db:&mut Store, mut r:Record, saved:Route, pack:pack::Package,
             }
             Err(_) => Value::Null,
         };
+        if reply["rid"] == rid && super::controller::refused(&reply) {
+            if probe && r.phase == Phase::Offered {
+                let receipt = json!({"import":false, "reason":"other_registry"});
+                let result = db.observe(&r, Observation::Finished(Outcome::Refused, &receipt), now())?;
+                return show(&result, now());
+            }
+            db.observe(&r, Observation::Unknown, now())?;
+            return Err(super::controller::OTHER.into());
+        }
         if probe && r.phase == Phase::Offered && reply["rid"] == rid && reply["ok"] == false
             && reply["error"]["code"] == "denied" && reply["error"]["reason"] == "import_not_allowed"
         {

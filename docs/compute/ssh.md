@@ -12,6 +12,8 @@ Use a dedicated non-root Linux account and a dedicated SSH key authorized only f
 
 The adapter disables SSH configuration files, agents, forwarding, multiplexing, password and keyboard-interactive authentication, proxies, local commands, and interactive prompts. It sends only the fixed remote command `/usr/local/bin/aether-node serve`; user data is sent on stdin as bounded JSON, never interpolated into a shell command. Stderr is not returned raw. No connection is attempted during registry initialization or pairing; the parent must perform its authorization and confirmation flow before calling the adapter.
 
+Every operation uses the [forced command](gate.md) and a single bounded envelope. An explicit pairing creates a local, non-credential controller marker outside the database. Its endpoint-specific tag is frozen in new approvals and travels alongside (not inside) the signed-off operation. A mismatched controller may be refused before a first start; refusal of a status or cancellation request cannot prove a previous job stopped. Never fall back to a raw SSH command, even with an older node.
+
 This describes local behavior only. No VM, account, key, cloud API, network session, or SSH command was accessed to prepare this documentation.
 
 ## Operation/state gate

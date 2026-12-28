@@ -43,6 +43,8 @@ pub(super) struct Target {
     // earlier approvals for status, cancellation and result collection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_window: Option<super::spending::GoogleWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<String>,
 }
 
 fn allowed(db: &Connection, run: &Run, role: Role) -> Result<(Machine, u64), String> {
@@ -86,6 +88,7 @@ impl Target {
         };
         let manual_window = Self::window(db, &machine, run)?;
         Ok(Self {
+            registry: Some(super::controller::for_db(db, &machine)?),
             role, profile, manual_window, machine:machine.id, user:machine.user, host:machine.host, port:machine.port,
             fingerprint:machine.fingerprint, trust:machine.trust, identity,
             machine_revision:machine.revision, grant_revision:rev, wire_sha:sha256(wire.as_bytes()),
@@ -99,6 +102,11 @@ impl Target {
         if m.id != self.machine || m.user != self.user || m.host != self.host || m.port != self.port
             || m.fingerprint != self.fingerprint || m.identity_file.as_ref() != Some(&self.identity)
             || m.trust != self.trust || rev != self.grant_revision { return Err(CHANGED.into()); }
+        if let Some(bound) = &self.registry {
+            if super::controller::for_db(db, &m)? != *bound {
+                return Err("Cambió el registro local respecto del aprobado. No se contactó al equipo.".into());
+            }
+        }
         if self.role == Role::Agent && (self.profile.is_none() || machines::agent_profile(db,&m.id)? != self.profile) {
             return Err(CHANGED.into());
         }
@@ -266,6 +274,12 @@ pub(super) fn send(
         }
         _ => (None,false),
     };
+    // A denial of this query says nothing about an earlier launch. Keep its
+    // reservation; only a denied initial offer can be finalized as refused.
+    if !matches!(action, Action::Start(_)) && value.as_ref().is_some_and(super::controller::refused) {
+        db.observe(&r, Observation::Unknown, now())?;
+        return Err(super::controller::OTHER.into());
+    }
     Ok(Response { record:r, value, blocked })
 }
 

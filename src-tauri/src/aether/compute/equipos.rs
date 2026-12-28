@@ -92,6 +92,13 @@ mod tests {
         let preview=command_with_transport(&mut store,Some(&"a".repeat(64)),"probar lab",10,&transport).unwrap();
         assert!(preview.contains("No se conectó")); assert_eq!(calls.get(),0);
         let confirmed=format!("probar lab confirmar {user} {host} {port} {} \"{path}\"",machines::get(&store.conn,id).unwrap().unwrap().fingerprint);
+        let rejected = command_with_transport(&mut store, Some(&"a".repeat(64)), &confirmed, 10,
+            &|_, _, body| {
+                assert_eq!(body["op"], "hello");
+                Ok(json!({"rid":body["rid"],"ok":false,"error":{"code":"denied","reason":"other_registry"}}))
+            }).unwrap_err();
+        assert!(rejected.contains("otro registro"));
+        assert_eq!(machines::role(&store.conn, id).unwrap(), None);
         let result=command_with_transport(&mut store,Some(&"a".repeat(64)),&confirmed,10,&transport).unwrap();
         assert_eq!(calls.get(),2); assert!(result.contains("No se concedieron permisos"));
         assert_eq!(machines::role(&store.conn,id).unwrap(),Some(machines::Role::Build));
@@ -152,6 +159,7 @@ fn response_result(v: &Value, rid: u64) -> Result<&Value, String> {
     if v.get("rid").and_then(Value::as_u64) != Some(rid) {
         return Err("rid inesperado; resultado desconocido, no repetir automáticamente.".into());
     }
+    if super::controller::refused(v) { return Err(super::controller::OTHER.into()); }
     if v.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err("El nodo rechazó la solicitud. Comprueba su versión y la política del proyecto.".into());
     }
@@ -259,7 +267,7 @@ fn add(s:&mut Store,w:&[String],now:u64)->Result<String,String>{
     if !machines::identity_ok(&w[8]) { return Err("Ruta de identidad absoluta insegura; nunca se lee aquí.".into()); }
     let (pin,fp)=machines::parse_pin(&format!("{} {}",w[6],w[7]))?;
     let m=machines::begin_pairing(&s.conn,&w[1],&w[3],&w[2],port,trust(&w[5])?,&pin,Some(&w[8]),now)?;
-    Ok(format!("Registro local {} ({}), pin {fp}. No se conectó ni concedió permisos.",m.id,endpoint(&m)))
+    Ok(format!("Registro local {} ({}), pin {fp}. No se conectó ni concedió permisos. Antes de probar, usa /equipos preparar {} build o agent para revisar la clave restringida.",m.id,endpoint(&m),m.id))
 }
 fn list(s: &Store) -> Result<String, String> {
     let machines = machines::list(&s.conn)?;

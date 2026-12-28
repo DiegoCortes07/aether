@@ -3,6 +3,7 @@ mod author;
 mod briefing;
 mod compile;
 mod continuity;
+mod controller;
 mod delivery;
 mod download;
 mod equipos;

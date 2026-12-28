@@ -183,6 +183,7 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
             out.push_str("\nDetenida por inactividad confirmada. No demuestra un fallo de las pruebas. No se reintentará.");
         }
         let hint = match receipt["reason"].as_str() {
+            Some("other_registry") => super::super::controller::OTHER,
             Some("commit_not_available_locally") => "El equipo no dispone de ese commit. No se publicó ni se envió código.",
             Some("project_not_allowed" | "recipe_not_allowed") => "El equipo no admite ese proyecto o receta. Revisa la política del nodo.",
             Some("worker_busy") => "El equipo ya tiene otro intento pendiente. Comprueba su estado.",
