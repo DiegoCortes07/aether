@@ -7,8 +7,9 @@ Consulta `/web` para ver el modo, el proveedor preferido y el último motivo loc
 | Acción | Comando |
 |---|---|
 | Ver estado seguro | `/web` o `/web status` |
+| Modo automático en chat (predeterminado) | `/web modo auto` |
 | Preguntar antes de buscar | `/web modo preguntar` |
-| Buscar siempre cuando la política lo permita | `/web modo siempre` |
+| Buscar siempre (chat y misiones) cuando la política lo permita | `/web modo siempre` |
 | No salir a internet | `/web modo local` |
 | Elegir proveedor | `/web proveedor auto`, `/web proveedor exa` o `/web proveedor tavily` |
 | Referenciar un archivo local de clave | `/web clave-archivo <ruta-absoluta>` |
