@@ -15,6 +15,8 @@ Tras la confirmación se comprueba la sesión, la identidad del repositorio, la 
 
 La aplicación registra la autorización y reserva un único intento **antes** de solicitar la ejecución. Un corte después de reservar puede dejar un envío sin confirmar: busca ese mismo intento, no lo repitas. La ejecución del proveedor apunta al commit de **control** y valida el commit **candidato** indicado en la petición. Un resultado del proveedor sin recibos no valida por sí solo las dos plataformas.
 
+Antes y después de preparar dependencias, probar, compilar y recoger, el runner vuelve a comprobar el `HEAD` exacto y que Git no vea cambios indexados, tracked o untracked no ignorados en el candidato. Los artefactos de compilación ignorados (`target/`) no cuentan como cambios de fuente. Si la comprobación falla o no se puede completar, el recibo queda fallido/incompleto, los nombres de pruebas se vuelven desconocidos y no se atribuyen binarios al commit. Esto evita confundir una modificación local del checkout durante un paso con evidencia del SHA solicitado; no es un sandbox para código hostil.
+
 ### Tras un corte
 
 `/compilar actualizar <id>` usa la misma cuenta de `gh`. Si falta el identificador del proveedor, busca un único título con el ID, intento y commit. Se rechazan respuestas truncadas o ambiguas, más de 1.000 candidatos, otro actor, repositorio, rama, revisión de control, evento o flujo y las reejecuciones desde la página de GitHub. Si no aparece ningún intento, el resultado sigue siendo desconocido. **No se reenvía**. No uses el botón de reejecución de GitHub para recuperar una solicitud.

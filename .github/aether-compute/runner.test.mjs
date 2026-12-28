@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { observedImage, isExecutableImage, inspectProduct, assessGlibc, combinedGlibcMaximum, glibcExecutionOptions, validateDispatch, suiteEvidence, classifyRunFailure, verifyEnvironment, verificationCommandEnvironment, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine, outputBudgetDecision, reconcileOutputs, safeFailureReason, stageUpload, summarizeFile } from './runner.mjs';
+import { observedImage, isExecutableImage, inspectProduct, assessGlibc, combinedGlibcMaximum, glibcExecutionOptions, validateDispatch, suiteEvidence, classifyRunFailure, verifyEnvironment, verificationCommandEnvironment, sourceStateReason, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine, outputBudgetDecision, reconcileOutputs, safeFailureReason, stageUpload, summarizeFile } from './runner.mjs';
 
 const commit = 'a'.repeat(40);
 
@@ -18,6 +18,18 @@ test('only Compute suite and release commands receive the strict verification pr
   for (const action of ['setup', 'collect']) {
     assert.deepEqual(verificationCommandEnvironment(env, action), base);
   }
+});
+
+test('candidate source evidence requires exact HEAD and no tracked, indexed, or untracked changes', () => {
+  assert.equal(sourceStateReason(commit, commit, '', true), null);
+  assert.equal(sourceStateReason(commit, 'b'.repeat(40), '', true), 'candidate_head_changed');
+  assert.equal(sourceStateReason(commit, commit, ' M src-tauri/src/lib.rs', true), 'candidate_tree_changed');
+  assert.equal(sourceStateReason(commit, commit, 'M  src-tauri/src/lib.rs', true), 'candidate_tree_changed');
+  assert.equal(sourceStateReason(commit, commit, '?? generated/source.rs', true), 'candidate_tree_changed');
+  assert.equal(sourceStateReason(commit, commit, '', false), 'candidate_state_unavailable');
+  // A later clean checkout cannot re-attribute products made in a dirty step.
+  assert.equal(sourceStateReason(commit, commit, '', true, [{ step: 'candidate_source' }]), 'candidate_previously_changed');
+  assert.equal(sourceStateReason(commit, commit, '', true, [{ step: 'full_suite' }]), null);
 });
 
 function elf64X64() {

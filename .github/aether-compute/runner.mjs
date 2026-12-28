@@ -222,6 +222,50 @@ function gitHead(dir) {
   return result.stdout.trim().toLowerCase();
 }
 
+export function sourceStateReason(expectedHead, actualHead, statusOutput, available = true, failures = []) {
+  if (failures.some(f => f?.step === 'candidate_source')) return 'candidate_previously_changed';
+  if (!available || typeof expectedHead !== 'string' || typeof actualHead !== 'string' || typeof statusOutput !== 'string') {
+    return 'candidate_state_unavailable';
+  }
+  if (actualHead.toLowerCase() !== expectedHead.toLowerCase()) return 'candidate_head_changed';
+  if (statusOutput.length > 0) return 'candidate_tree_changed';
+  return null;
+}
+
+function candidateSourceReason(dir, expectedHead, failures) {
+  const env = verifyEnvironment(process.env);
+  let actualHead;
+  try { actualHead = gitHead(dir); } catch { return 'candidate_state_unavailable'; }
+  const status = spawnSync('git', ['status', '--porcelain=v1', '--untracked-files=all'], {
+    cwd: dir, encoding: 'utf8', maxBuffer: 1024 * 1024, windowsHide: true, env,
+  });
+  const available = !status.error && status.status === 0;
+  return sourceStateReason(expectedHead, actualHead, status.stdout, available, failures);
+}
+
+function sourceStateGuard(receipt, dir, expectedHead, phase) {
+  const reason = candidateSourceReason(dir, expectedHead, receipt.failures);
+  if (!reason) return true;
+  receipt.failures.push({ step: 'candidate_source', exit_code: null, error: reason, log_tail: '' });
+  if (phase === 'setup') receipt.dependencies = 'failed';
+  if (phase === 'suite') {
+    receipt.suite.status = 'failed';
+    receipt.suite.failed_tests = null;
+  }
+  if (phase === 'build') receipt.build.status = 'failed';
+  if (phase === 'collect') {
+    receipt.suite.status = 'failed';
+    receipt.suite.failed_tests = null;
+    receipt.build.status = 'failed';
+    receipt.outputs = [];
+    receipt.smoke_tests = [];
+  }
+  writeReceipt(receipt);
+  if (phase === 'collect') publishEvidence(receipt);
+  process.exitCode = 1;
+  return false;
+}
+
 function envInputs() {
   return validateDispatch({
     commit: process.env.INPUT_COMMIT ?? process.env.EXPECTED_COMMIT,
@@ -506,8 +550,11 @@ function main(action) {
   if (!['windows-x64', 'linux-x64'].includes(process.env.PLATFORM_ID)) throw new Error('platform identity is unavailable');
   const candidate = verifyCandidate(input);
   const receipt = action === 'setup' ? baseReceipt(input) : readReceipt();
+  // verifyCandidate already matched HEAD against the requested SHA. Keep that
+  // observation even when the checkout is dirty and setup must fail.
+  if (action === 'setup') receipt.checked_commit = input.commit;
+  if (!sourceStateGuard(receipt, candidate, input.commit, action)) return;
   if (action === 'setup') {
-    receipt.checked_commit = gitHead(candidate);
     const versions = observedImage(process.env);
     for (const [name, program, args] of [['node', process.execPath, ['--version']], ['npm', process.platform === 'win32' ? 'npm.cmd' : 'npm', ['--version']], ['rustc', 'rustc', ['--version']], ['cargo', 'cargo', ['--version']]]) {
       const result = spawnSync(program, args, { encoding: 'utf8', maxBuffer: 4096, windowsHide: true, shell: program.endsWith('.cmd'), env: verifyEnvironment(process.env) });
@@ -516,6 +563,7 @@ function main(action) {
     }
     receipt.versions = versions;
     const done = run(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['ci', '--ignore-scripts'], candidate, 'dependencies', receipt, 'setup');
+    if (!sourceStateGuard(receipt, candidate, input.commit, 'setup')) return;
     receipt.dependencies = done.status;
     writeReceipt(receipt);
     if (done.status !== 'passed') process.exitCode = 1;
@@ -523,6 +571,7 @@ function main(action) {
   }
   if (action === 'suite') {
     const done = run(process.execPath, ['scripts/verify.mjs', 'full'], candidate, 'full_suite', receipt, 'suite');
+    if (!sourceStateGuard(receipt, candidate, input.commit, 'suite')) return;
     let report;
     try {
       const file = path.join(candidate, '.git', 'aether-last-verify.json');
@@ -542,6 +591,7 @@ function main(action) {
     receipt.build.status = 'failed';
     writeReceipt(receipt);
     const done = run(process.execPath, ['scripts/verify.mjs', 'release'], candidate, 'release_build', receipt, 'build');
+    if (!sourceStateGuard(receipt, candidate, input.commit, 'build')) return;
     receipt.build.status = done.status;
     writeReceipt(receipt);
     if (done.status !== 'passed') process.exitCode = 1;
@@ -633,6 +683,7 @@ function main(action) {
         receipt.failures.push({ step: 'artifact_output', binary: item.name, exit_code: null, error: 'unavailable_output', log_tail: '' });
       }
     }
+    if (!sourceStateGuard(receipt, candidate, input.commit, 'collect')) return;
     receipt.versions = receipt.versions && typeof receipt.versions === 'object' && !Array.isArray(receipt.versions)
       ? receipt.versions : {};
     const glibcMaximum = combinedGlibcMaximum(process.env.PLATFORM_ID, receipt.outputs.map((item) => item.name), checkedGlibc);
