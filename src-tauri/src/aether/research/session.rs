@@ -191,17 +191,33 @@ impl Aether {
         if request.choice == Choice::Auto {
             if let Some(native) = request.provider.as_ref().and_then(|p| p.native_search()) { return native; }
         }
+        self.fallback_target(request.choice)
+    }
+
+    fn fallback_target(&self, choice: Choice) -> NativeSearch {
         #[cfg(test)]
         if let Some(mock) = self.test_web_fallback.lock().unwrap().clone() {
-            if request.choice == Choice::Auto || (request.choice == Choice::Exa) == (mock.label == "Exa") { return mock; }
+            if choice == Choice::Auto || (choice == Choice::Exa) == (mock.label == "Exa") { return mock; }
         }
-        web_research::fallback::configured(request.choice)
+        web_research::fallback::configured(choice)
+    }
+
+    fn native_fallback_target(&self) -> Option<NativeSearch> {
+        #[cfg(test)]
+        {
+            self.test_web_fallback.lock().unwrap().clone()
+        }
+        #[cfg(not(test))]
+        {
+            Some(web_research::fallback::configured(Choice::Auto))
+        }
     }
 
     fn offer_web(&self, input: Input, label: &str, pinned: Option<Request>) -> String {
         let prompt = format!("¿Buscar en internet con {label}? Se enviará «{}». Elige «Buscar en internet» para autorizarlo.", input.text());
         let pinned = pinned.map(|mut request| {
             // Auto may resolve differently later; approval applies only to the displayed provider.
+            request.pinned_provider = true;
             match label {
                 "Exa" => request.choice = Choice::Exa,
                 "Tavily" => request.choice = Choice::Tavily,
@@ -271,17 +287,44 @@ impl Aether {
             self.search_evidence(&request.query, target)
         };
         let mut result = run(&target);
-        if result.as_ref().is_err_and(|e| e == TRANSIENT) && self.web_block().is_none() {
-            let next = match target.label {
-                "Tavily" => Some(Choice::Exa),
-                "Exa" if web_research::fallback::tavily_available() => Some(Choice::Tavily),
-                _ => None,
-            };
-            if let Some(choice) = next.filter(|_| settings::load().mode == Mode::Always) {
-                let first = target.label;
-                target = web_research::fallback::configured(choice);
-                notice = format!("{first} falló temporalmente. Se reintentó con {}.\n\n", target.label);
-                result = run(&target);
+        let auto_fallback = matches!(settings::load().mode, Mode::Auto | Mode::Always) && !request.pinned_provider;
+        let failed = match &result {
+            Err(err) if err == CANCELLED => None,
+            Err(err) => Some(err == TRANSIENT),
+            Ok(_) => None,
+        };
+        if let Some(is_transient) = failed.filter(|_| self.web_block().is_none() && auto_fallback) {
+            let is_native = !matches!(target.label, "Exa" | "Tavily");
+            if is_native && request.choice == Choice::Auto {
+                if let Some(fallback) = self.native_fallback_target() {
+                    let first = target.label;
+                    target = fallback;
+                    result = run(&target);
+                    if result.as_ref().is_err_and(|e| e == TRANSIENT)
+                        && target.label == "Tavily"
+                        && self.web_block().is_none()
+                    {
+                        target = self.fallback_target(Choice::Exa);
+                        result = run(&target);
+                    }
+                    notice = if result.is_ok() {
+                        format!("{first} no pudo completar la búsqueda. Se usó {}.\n\n", target.label)
+                    } else {
+                        format!("{first} no pudo completar la búsqueda.\n\n")
+                    };
+                }
+            } else if is_transient {
+                let next = match target.label {
+                    "Tavily" => Some(Choice::Exa),
+                    "Exa" if web_research::fallback::tavily_available() => Some(Choice::Tavily),
+                    _ => None,
+                };
+                if let Some(choice) = next {
+                    let first = target.label;
+                    target = self.fallback_target(choice);
+                    notice = format!("{first} falló temporalmente. Se reintentó con {}.\n\n", target.label);
+                    result = run(&target);
+                }
             }
         }
         if result.as_ref().is_err_and(|e| e == TRANSIENT) { result = Err(failure(target.label)); }
@@ -313,7 +356,7 @@ impl Aether {
             if matches!(label, "Exa" | "Tavily") {
                 if let Some(related) = github_supplementary_query(&request.query) {
                     if let Some(why) = self.web_block() { return Err(why); }
-                    self.stage(stages::Stage::Web { query: related.clone(), provider: label.into() });
+                    self.stage(stages::Stage::Web { query: clean(&related, 60), provider: label.into() });
                     if let Ok(more) = self.search_evidence(&related, &target) { evidence = merge_evidence(evidence, more); }
                 }
                 if let Some(why) = self.web_block() { return Err(why); }

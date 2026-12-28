@@ -1,13 +1,16 @@
 use super::*;
 
 #[test]
-fn defaults_are_ask_auto_and_never_persist_a_secret() {
+fn defaults_are_auto_auto_and_never_persist_a_secret() {
     let settings = Settings::default();
-    assert_eq!(settings.mode, Mode::Ask);
+    assert_eq!(settings.mode, Mode::Auto);
     assert_eq!(settings.provider, Provider::Auto);
     assert!(settings.key_file.is_none());
     let bytes = serde_json::to_vec(&settings).unwrap();
     assert!(!String::from_utf8(bytes).unwrap().contains("tvly-"));
+    assert_eq!(parse(br#"{"mode":"ask","provider":"auto"}"#).unwrap().mode, Mode::Ask);
+    assert_eq!(parse(br#"{"mode":"always","provider":"exa"}"#).unwrap().mode, Mode::Always);
+    assert_eq!(parse(br#"{"mode":"local","provider":"auto"}"#).unwrap().mode, Mode::Local);
 }
 
 #[test]
