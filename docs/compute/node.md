@@ -55,3 +55,9 @@ El nodo es una herramienta Linux independiente. El plan Linux de comprobación r
 `probe` devuelve `role: build`, `machine`, `linux`, `arch`, `systemd_persistent`, `memory_mib`, `tools`, `projects`, `network: false` y `spending: false`. `systemd_persistent` solo es verdadero en Linux x64 cuando loginctl confirma linger, el gestor de usuario responde y systemd-run puede lanzar un servicio transitorio. El inicio se rechaza si esas condiciones fallan. `tools` contiene nombres simples en minusculas y solo comprueba rutas fijas; nunca consulta almacenes de credenciales.
 
 Esta entrega aun requiere endurecimiento antes de usarse en una VM real: el checkout actual no conserva `.git` porque usa `git archive`; la politica aun no fija caches offline; el aislamiento del servicio no prueba el bloqueo de sockets systemd ni el cierre por muerte del supervisor; y no se verifican permisos de red privada/metadata. Estos puntos son trabajo pendiente, no garantias. No hay transferencia ni acceso remoto.
+
+## Identidad y ciclo de vida
+
+Para un intento existente, `status.result` devuelve el run, attempt, epoch y `spec_sha` comprobados contra `owner.json`. Si no existe, `epoch` y `spec_sha` son `null`; un tombstone devuelve su epoch confirmado y `spec_sha: null`. Los recibos terminales tambien deben coincidir con run, attempt, epoch y `spec_sha` del owner persistido; un recibo danado o discordante da `conflict`.
+
+Solo se admite un intento pesado sin recibo terminal por directorio de estado, aunque otro alias/proceso lo solicite. Reservas ambiguas tras reinicio bloquean nuevos trabajos y nunca se relanzan. `cancel` valida el owner o tombstone, persiste `desired: stop` bajo lock y libera el lock antes de llamar a systemd. El supervisor tiene RW solo para su intento y el archivo de lock existente; el intento anidado queda `BindsTo`/`After` del supervisor para detenerse si este desaparece.
