@@ -48,6 +48,8 @@ pub(crate) struct Machine {
     pub revision: u64,
     pub created_ms: u64,
     pub seen_ms: Option<u64>,
+    pub state_id: Option<String>,
+    pub boot_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +62,8 @@ pub(crate) struct Probe {
     pub systemd_persistent: bool,
     pub memory_mib: u64,
     pub tools: Vec<String>,
+    pub state_id: String,
+    pub boot_id: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -126,6 +130,11 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), String> {
            machine_id TEXT NOT NULL REFERENCES compute_machines ON DELETE RESTRICT,
            project_key TEXT NOT NULL CHECK(length(project_key)=64),
            PRIMARY KEY(machine_id,project_key)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS compute_machine_observations (
+           machine_id TEXT PRIMARY KEY REFERENCES compute_machines(machine_id) ON DELETE RESTRICT,
+           state_id TEXT NOT NULL CHECK(length(state_id)=64),
+           boot_id TEXT NOT NULL CHECK(length(boot_id)=64)
          ) STRICT;"
     ).map_err(sql)
 }
@@ -233,6 +242,10 @@ fn valid_projects(projects: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn valid_state_id(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub(super) fn identity_ok(value: &str) -> bool {
     Path::new(value).is_absolute() && value.len() <= 1024 && !value.starts_with('\\')
         && !value.starts_with("//") && !value.contains(['*', '?', '[', ']', '%', '$', '"'])
@@ -279,23 +292,37 @@ fn read_machine(row: &rusqlite::Row<'_>) -> rusqlite::Result<Machine> {
         memory_mib: row.get::<_, Option<i64>>(13)?.map(from_db_integer).transpose()?, tools,
         revision: from_db_integer(row.get(15)?)?, created_ms: from_db_integer(row.get(16)?)?,
         seen_ms: row.get::<_, Option<i64>>(17)?.map(from_db_integer).transpose()?,
+        state_id: row.get(18)?,
+        boot_id: row.get(19)?,
     })
 }
 
 const SELECT_MACHINE: &str = "SELECT m.machine_id,m.host,m.username,m.port,m.identity_file_ref,m.trust,m.pinned_host_key,m.fingerprint,
-    m.observed_fingerprint,m.state,m.linux,m.x64,m.systemd_persistent,m.memory_mib,m.tools_json,m.revision,m.created_ms,m.seen_ms
-    FROM compute_machines m";
+    m.observed_fingerprint,m.state,m.linux,m.x64,m.systemd_persistent,m.memory_mib,m.tools_json,m.revision,m.created_ms,m.seen_ms";
+
+fn select_machine(db: &Connection) -> Result<String, String> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='compute_machine_observations' AND type='table')",
+        [], |row| row.get(0),
+    ).map_err(sql)?;
+    if exists {
+        Ok(format!("{SELECT_MACHINE},o.state_id,o.boot_id FROM compute_machines m
+            LEFT JOIN compute_machine_observations o USING(machine_id)"))
+    } else {
+        Ok(format!("{SELECT_MACHINE},NULL,NULL FROM compute_machines m"))
+    }
+}
 
 fn get_tx(tx: &Transaction<'_>, id: &str) -> Result<Option<Machine>, String> {
-    tx.query_row(&format!("{SELECT_MACHINE} WHERE machine_id=?1"), [id], read_machine).optional().map_err(sql)
+    tx.query_row(&format!("{} WHERE m.machine_id=?1", select_machine(tx)?), [id], read_machine).optional().map_err(sql)
 }
 
 pub(crate) fn get(db: &Connection, id: &str) -> Result<Option<Machine>, String> {
-    db.query_row(&format!("{SELECT_MACHINE} WHERE machine_id=?1"), [id], read_machine).optional().map_err(sql)
+    db.query_row(&format!("{} WHERE m.machine_id=?1", select_machine(db)?), [id], read_machine).optional().map_err(sql)
 }
 
 pub(crate) fn list(db: &Connection) -> Result<Vec<Machine>, String> {
-    let mut stmt = db.prepare(&format!("{SELECT_MACHINE} ORDER BY machine_id")).map_err(sql)?;
+    let mut stmt = db.prepare(&format!("{} ORDER BY m.machine_id", select_machine(db)?)).map_err(sql)?;
     let rows = stmt.query_map([], read_machine).map_err(sql)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(sql)
 }
@@ -350,6 +377,9 @@ pub(super) fn record_verified_probe(
     if profile.is_some() && probe.role != Some(Role::Agent) { return Err(fail("unexpected agent profile")); }
     valid_tools(&probe.tools)?;
     valid_projects(&probe.projects)?;
+    if !valid_state_id(&probe.state_id) || !valid_state_id(&probe.boot_id) {
+        return Err(fail("invalid remote state identity"));
+    }
     if probe.memory_mib == 0 { return Err(fail("reported memory must be positive")); }
     let memory_mib = db_integer(probe.memory_mib)?;
     let now_ms = db_integer(now_ms)?;
@@ -366,6 +396,9 @@ pub(super) fn record_verified_probe(
         return Err(format!("host key mismatch; machine {} is blocked at {}", machine.id, observed));
     }
     if current.state == "blocked" { return Err(fail("blocked machine requires explicit pin confirmation")); }
+    if current.state_id.as_deref().is_some_and(|id| id != probe.state_id) {
+        return Err(fail("denied/state_changed: persistent remote state differs from the pinned machine record"));
+    }
     let current_role_raw: Option<String> = tx.query_row("SELECT role FROM compute_machine_roles WHERE machine_id=?1",[id],|r|r.get(0)).optional().map_err(sql)?;
     let current_role = current_role_raw.as_deref().and_then(Role::parse);
     if current_role.is_some() && probe.role.is_some() && current_role != probe.role {
@@ -403,6 +436,9 @@ pub(super) fn record_verified_probe(
     for project in &probe.projects {
         tx.execute("INSERT INTO compute_machine_projects(machine_id,project_key) VALUES(?1,?2)", params![id,project]).map_err(sql)?;
     }
+    tx.execute("INSERT INTO compute_machine_observations(machine_id,state_id,boot_id) VALUES(?1,?2,?3)
+        ON CONFLICT(machine_id) DO UPDATE SET boot_id=excluded.boot_id
+        WHERE state_id=excluded.state_id", params![id,probe.state_id,probe.boot_id]).map_err(sql)?;
     let machine = get_tx(&tx, id)?.ok_or_else(|| fail("machine entry disappeared"))?;
     tx.commit().map_err(sql)?;
     Ok(machine)
@@ -558,7 +594,8 @@ pub(crate) fn eligible(db: &Connection, project: &str, role: Role, min_memory_mi
     let min_memory_mib = db_integer(min_memory_mib)?;
     if !project_ok(project) || !tool_ok(required_tool) { return Err(fail("invalid placement requirement")); }
     let role_column = match role { Role::Build => "build", Role::Agent => "agent" };
-    let mut stmt = db.prepare(&format!("{SELECT_MACHINE} JOIN compute_machine_grants g USING(machine_id)
+    let select = select_machine(db)?;
+    let mut stmt = db.prepare(&format!("{select} JOIN compute_machine_grants g USING(machine_id)
         JOIN compute_machine_roles mr USING(machine_id)
         JOIN compute_machine_projects p ON p.machine_id=m.machine_id AND p.project_key=g.project_key
         WHERE m.state='active' AND g.project_key=?1 AND g.{role_column}=1 AND mr.role=?3 AND m.linux=1 AND m.x64=1
@@ -567,7 +604,10 @@ pub(crate) fn eligible(db: &Connection, project: &str, role: Role, min_memory_mi
     let mut machines = Vec::new();
     for machine in rows {
         let machine = machine.map_err(sql)?;
-        if machine.tools.iter().any(|tool| tool == required_tool) { machines.push(machine); }
+        if machine.state_id.as_deref().is_some_and(valid_state_id)
+            && machine.tools.iter().any(|tool| tool == required_tool) {
+            machines.push(machine);
+        }
     }
     Ok(machines)
 }
@@ -587,7 +627,8 @@ mod tests {
     }
     fn probe(host_key: String) -> Probe {
         Probe { host_key, role: Some(Role::Build), projects: (b'a'..=b'f').map(|c| (c as char).to_string().repeat(64)).collect(),
-            linux: true, x64: true, systemd_persistent: true, memory_mib: 16384, tools: vec!["cargo".into(), "rustc".into()] }
+            linux: true, x64: true, systemd_persistent: true, memory_mib: 16384, tools: vec!["cargo".into(), "rustc".into()],
+            state_id: "a".repeat(64), boot_id: "b".repeat(64) }
     }
     fn paired(db: &Connection) -> Machine {
         let key_file = if cfg!(windows) { "C:/lab/compute" } else { "/home/user/.ssh/compute" };
@@ -633,6 +674,48 @@ mod tests {
         assert!(eligible(&db, &"a".repeat(64), Role::Build, 8192, "codex").unwrap().is_empty());
         assert_eq!(revision, 1);
         assert_eq!(get_grant(&db, &active.id, &"a".repeat(64)).unwrap(), ProjectGrant { build: true, agent: false, revision: 1 });
+    }
+
+    #[test]
+    fn persistent_state_is_pinned_but_boot_changes_are_observed_without_resetting_acl() {
+        let db = db();
+        let machine = paired(&db);
+        let active = record_probe(&db, &machine.id, &probe(key(7)), 11).unwrap();
+        let project = "a".repeat(64);
+        set_grant(&db, &active.id, &project, Role::Build, true, 0, 12).unwrap();
+
+        let mut changed_state = probe(key(7));
+        changed_state.state_id = "c".repeat(64);
+        assert!(record_probe(&db, &active.id, &changed_state, 13)
+            .unwrap_err()
+            .contains("denied/state_changed"));
+        let pinned = get(&db, &active.id).unwrap().unwrap();
+        assert_eq!(pinned.state_id, Some("a".repeat(64)));
+        assert_eq!(get_grant(&db, &active.id, &project).unwrap().build, true);
+
+        let mut rebooted = probe(key(7));
+        rebooted.boot_id = "d".repeat(64);
+        let checked = record_probe(&db, &active.id, &rebooted, 14).unwrap();
+        assert_eq!(checked.state_id, Some("a".repeat(64)));
+        assert_eq!(checked.boot_id, Some("d".repeat(64)));
+        assert_eq!(get_grant(&db, &active.id, &project).unwrap().build, true);
+    }
+
+    #[test]
+    fn read_only_legacy_machine_schema_without_observations_remains_readable() {
+        let db = db();
+        let machine = paired(&db);
+        let project = "a".repeat(64);
+        record_probe(&db, &machine.id, &probe(key(7)), 11).unwrap();
+        set_grant(&db, &machine.id, &project, Role::Build, true, 0, 12).unwrap();
+        let choices = eligible(&db, &project, Role::Build, 1, "cargo").unwrap();
+        assert_eq!(choices[0].state_id, Some("a".repeat(64)));
+        db.execute("DROP TABLE compute_machine_observations", []).unwrap();
+        assert!(eligible(&db, &project, Role::Build, 1, "cargo").unwrap().is_empty());
+        let loaded = get(&db, &machine.id).unwrap().unwrap();
+        assert_eq!(loaded.state_id, None);
+        assert_eq!(loaded.boot_id, None);
+        assert_eq!(list(&db).unwrap().len(), 1);
     }
 
     #[test]

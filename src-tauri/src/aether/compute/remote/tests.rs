@@ -29,6 +29,7 @@ pub(crate) fn fixture_with_trust(role: Role, location: &str, trust: MachineTrust
         &pin, key.to_str(),1).unwrap();
     let info = machines::AgentProfile { session_alias:"work".into(),codex_version:"codex-cli 1.2".into(),model:"pinned".into() };
     machines::record_verified_probe(&store.conn,"lab",&Probe {
+        state_id: "a".repeat(64), boot_id: "b".repeat(64),
         host_key:pin, role:Some(role), projects:vec![project.clone()], linux:true, x64:true, systemd_persistent:true,
         memory_mib:15900, tools:["node","cargo","aether-node","rustc","git","npm","codex"].into_iter().map(String::from).collect(),
     },(role == Role::Agent).then_some(&info),None,2).unwrap();

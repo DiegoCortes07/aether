@@ -30,16 +30,21 @@ mod tests {
 
     #[test]
     fn probe_contract_pins_machine_role_projects_and_platform_facts() {
-        let answer=json!({"rid":9,"ok":true,"result":{"machine":"lab","role":"build","projects":["a".repeat(64)],"linux":true,"arch":"x64","systemd_persistent":true,"memory_mib":16384,"tools":["cargo","rustc"],"network":false,"spending":false}});
-        let probe=parse_probe(&answer,9,"lab",&key()).unwrap();
+        let answer=json!({"rid":9,"ok":true,"result":{"machine":"lab","role":"build","projects":["a".repeat(64)],"linux":true,"arch":"x64","systemd_persistent":true,"memory_mib":16384,"tools":["cargo","rustc"],"network":false,"spending":false,"state_id":"a".repeat(64),"boot_id":"b".repeat(64),"now_ms":1000}});
+        let state = observation::parse(&answer["result"]).unwrap();
+        let probe=parse_probe(&answer,9,"lab",&key(),&state,1_000).unwrap();
         assert_eq!(probe.role,Some(machines::Role::Build));
         assert_eq!(probe.projects,vec!["a".repeat(64)]);
         assert!(probe.linux && probe.x64 && probe.systemd_persistent);
         assert_eq!(probe.memory_mib,16384);
-        assert!(parse_probe(&answer,8,"lab",&key()).is_err());
-        assert!(parse_probe(&answer,9,"other",&key()).is_err());
+        let before_reboot = observation::StateEvidence {
+            state_id: state.state_id.clone(), boot_id: "c".repeat(64), now_ms: state.now_ms,
+        };
+        assert_eq!(parse_probe(&answer,9,"lab",&key(),&before_reboot,1_000).unwrap().boot_id, "b".repeat(64));
+        assert!(parse_probe(&answer,8,"lab",&key(),&state,1_000).is_err());
+        assert!(parse_probe(&answer,9,"other",&key(),&state,1_000).is_err());
         let mut unsafe_facts=answer.clone(); unsafe_facts["result"]["spending"]=json!(true);
-        assert!(parse_probe(&unsafe_facts,9,"lab",&key()).is_err());
+        assert!(parse_probe(&unsafe_facts,9,"lab",&key(),&state,1_000).is_err());
     }
 
     #[test]
@@ -54,15 +59,18 @@ mod tests {
         let answer = json!({"rid":2,"ok":true,"result":{"machine":"lab","role":"agent","projects":[project],
             "linux":true,"arch":"x64","systemd_persistent":true,"memory_mib":8192,
             "tools":["aether-node","git","codex"],"network":true,"spending":false,
-            "model":"codex-stable","session_alias":"work","codex_version":"codex-cli 1.2.3"}});
+            "model":"codex-stable","session_alias":"work","codex_version":"codex-cli 1.2.3",
+            "state_id":"a".repeat(64),"boot_id":"b".repeat(64),"now_ms":2}});
         for (field,value) in [("role",json!("build")),("network",json!(false)),
             ("spending",json!(true)),("session_alias",json!("")),("model",json!(null)),
             ("codex_version",json!("line\nnext")),("tools",json!(["git"]))] {
             let mut bad = answer.clone();
             bad["result"][field] = value;
-            assert!(parse_probe(&bad,2,"lab",&key()).is_err(),"{field}");
+            let state = observation::parse(&answer["result"]).unwrap();
+            assert!(parse_probe(&bad,2,"lab",&key(),&state,2).is_err(),"{field}");
         }
-        let facts = parse_probe(&answer,2,"lab",&key()).unwrap();
+        let state = observation::parse(&answer["result"]).unwrap();
+        let facts = parse_probe(&answer,2,"lab",&key(),&state,2).unwrap();
         let profile = agent_profile(&answer["result"]).unwrap();
         let seen = machines::record_verified_probe(db,"lab",&facts,Some(&profile),Some(first.revision),2).unwrap();
         assert_eq!(machines::agent_profile(db,"lab").unwrap(),Some(profile.clone()));
@@ -83,11 +91,17 @@ mod tests {
         let path=temp.0.join("identity with spaces").to_string_lossy().into_owned();
         machines::begin_pairing(&store.conn,id,host,user,port,machines::MachineTrust::Own,&key,Some(&path),1).unwrap();
         let calls=Cell::new(0);
+        let boot_id = Cell::new("b");
         let transport=|_:&Path,machine:&machines::Machine,body:&Value| {
             calls.set(calls.get()+1); let rid=body["rid"].as_u64().unwrap();
-            if body["op"]=="hello" { Ok(json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine.id,"caps":["hello","probe"]}})) }
-            else { Ok(json!({"rid":rid,"ok":true,"result":{"machine":machine.id,"role":"build","projects":["a".repeat(64)],
-                "linux":true,"arch":"x64","systemd_persistent":true,"memory_mib":16384,"tools":["cargo"],"network":false,"spending":false}})) }
+            assert!(body.get("sent_ms").is_none());
+            if body["op"]=="hello" { Ok(json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine.id,"caps":["hello","probe"],"state_id":"a".repeat(64),"boot_id":boot_id.get().repeat(64),"now_ms":10}})) }
+            else {
+                assert!(machine.state_id.as_ref().is_some_and(|state| state == &"a".repeat(64)));
+                Ok(json!({"rid":rid,"ok":true,"result":{"machine":machine.id,"role":"build","projects":["a".repeat(64)],
+                "linux":true,"arch":"x64","systemd_persistent":true,"memory_mib":16384,"tools":["cargo"],"network":false,"spending":false,
+                "state_id":"a".repeat(64),"boot_id":boot_id.get().repeat(64),"now_ms":10}}))
+            }
         };
         let preview=command_with_transport(&mut store,Some(&"a".repeat(64)),"probar lab",10,&transport).unwrap();
         assert!(preview.contains("No se conectó")); assert_eq!(calls.get(),0);
@@ -99,11 +113,23 @@ mod tests {
             }).unwrap_err();
         assert!(rejected.contains("otro registro"));
         assert_eq!(machines::role(&store.conn, id).unwrap(), None);
+        let clock_denied = command_with_transport(&mut store, Some(&"a".repeat(64)), &confirmed, 10,
+            &|_, _, body| Ok(json!({"rid":body["rid"],"ok":false,"error":{"code":"denied","reason":"clock_doubtful"}})))
+            .unwrap_err();
+        assert!(clock_denied.contains("denied/clock_doubtful"));
         let result=command_with_transport(&mut store,Some(&"a".repeat(64)),&confirmed,10,&transport).unwrap();
         assert_eq!(calls.get(),2); assert!(result.contains("No se concedieron permisos"));
         assert_eq!(machines::role(&store.conn,id).unwrap(),Some(machines::Role::Build));
         let project = "a".repeat(64);
         assert_eq!(machines::get_grant(&store.conn,id,&project).unwrap(),machines::ProjectGrant::default());
+        boot_id.set("c");
+        let rebooted = command_with_transport(&mut store, Some(&project), &confirmed, 10, &transport).unwrap();
+        assert!(rebooted.contains("arranque cambió"));
+        store.conn.execute("UPDATE compute_machine_observations SET state_id=?1 WHERE machine_id=?2", rusqlite::params!["d".repeat(64), id]).unwrap();
+        let calls_before_drift = calls.get();
+        let drift = command_with_transport(&mut store, Some(&project), &confirmed, 10, &transport).unwrap_err();
+        assert!(drift.contains("denied/state_changed"));
+        assert_eq!(calls.get(), calls_before_drift + 1, "state drift must stop before probe");
         let preview = command(&mut store, Some(&project), "permiso lab build conceder",11).unwrap();
         let confirmation = preview.split_once("/equipos ").unwrap().1;
         command(&mut store, Some(&project), confirmation,12).unwrap();
@@ -121,6 +147,7 @@ mod tests {
 }
 
 mod setup;
+mod observation;
 
 use super::{machines,ssh,store::{Phase,Store}};
 use serde_json::{json,Value};
@@ -161,11 +188,18 @@ fn response_result(v: &Value, rid: u64) -> Result<&Value, String> {
     }
     if super::controller::refused(v) { return Err(super::controller::OTHER.into()); }
     if v.get("ok").and_then(Value::as_bool) != Some(true) {
+        if v["error"]["code"].as_str() == Some("denied") {
+            match v["error"]["reason"].as_str() {
+                Some("state_changed") => return Err("denied/state_changed: cambió el estado persistente remoto; no se adoptó ni se modificó el registro.".into()),
+                Some("clock_doubtful") => return Err("denied/clock_doubtful: el reloj remoto no coincide con el enviado; no se aceptó la observación.".into()),
+                _ => {}
+            }
+        }
         return Err("El nodo rechazó la solicitud. Comprueba su versión y la política del proyecto.".into());
     }
     v.get("result").ok_or_else(|| "Respuesta sin result.".into())
 }
-fn check_hello(v: &Value, rid: u64, id: &str) -> Result<(), String> {
+fn check_hello(v: &Value, rid: u64, id: &str) -> Result<observation::StateEvidence, String> {
     let r = response_result(v, rid)?;
     if r.get("machine").and_then(Value::as_str) != Some(id)
         || r.get("use").and_then(Value::as_u64) != Some(1)
@@ -176,7 +210,7 @@ fn check_hello(v: &Value, rid: u64, id: &str) -> Result<(), String> {
     if !caps.iter().any(|x| x.as_str() == Some("hello")) || !caps.iter().any(|x| x.as_str() == Some("probe")) {
         return Err("El nodo no anuncia hello y probe.".into());
     }
-    Ok(())
+    observation::parse(r)
 }
 fn agent_profile(r: &Value) -> Result<machines::AgentProfile,String> {
     fn label(r: &Value, field: &str, version: bool) -> Result<String,String> {
@@ -192,9 +226,23 @@ fn agent_profile(r: &Value) -> Result<machines::AgentProfile,String> {
     })
 }
 
-fn parse_probe(v: &Value, rid: u64, id: &str, key: &str) -> Result<machines::Probe, String> {
+fn parse_probe(
+    v: &Value,
+    rid: u64,
+    id: &str,
+    key: &str,
+    expected_state: &observation::StateEvidence,
+    sent_ms: u64,
+) -> Result<machines::Probe, String> {
     let r = response_result(v, rid)?;
     if r.get("machine").and_then(Value::as_str) != Some(id) { return Err("Alias remoto distinto.".into()); }
+    let state = observation::parse(r)?;
+    if !observation::clock_ok(state.now_ms, sent_ms) {
+        return Err("denied/clock_doubtful: el reloj remoto quedó fuera de la tolerancia.".into());
+    }
+    if state.state_id != expected_state.state_id {
+        return Err("denied/state_changed: hello y probe no describen el mismo estado persistente.".into());
+    }
     let role = r.get("role").and_then(Value::as_str).and_then(|s| match s {
         "build" => Some(machines::Role::Build),
         "agent" => Some(machines::Role::Agent),
@@ -226,6 +274,8 @@ fn parse_probe(v: &Value, rid: u64, id: &str, key: &str) -> Result<machines::Pro
         systemd_persistent: r.get("systemd_persistent").and_then(Value::as_bool) == Some(true),
         memory_mib: r.get("memory_mib").and_then(Value::as_u64).ok_or("Memoria inválida")?,
         tools,
+        state_id: state.state_id,
+        boot_id: state.boot_id,
     })
 }
 type Transport<'a>=dyn Fn(&Path,&machines::Machine,&Value)->Result<Value,String>+'a;
@@ -331,17 +381,37 @@ fn probe(s:&mut Store,w:&[String],now:u64,t:&Transport<'_>)->Result<String,Strin
     if !matches!(machine.state.as_str(), "pairing" | "active") {
         return Err("Máquina pausada/bloqueada/removida: probe no permitido.".into());
     }
+    let started = std::time::Instant::now();
     let hello = t(&s.dir, &machine, &json!({"op":"hello","v":1,"rid":1}))
         .map_err(|error| transport_error(s, &machine.id, machine.revision, now, error))?;
-    check_hello(&hello, 1, &machine.id)?;
-    let answer = t(&s.dir, &machine, &json!({"op":"probe","v":1,"rid":2}))
+    let hello_state = check_hello(&hello, 1, &machine.id)?;
+    if !observation::clock_ok(hello_state.now_ms, now) {
+        return Err("denied/clock_doubtful: el reloj remoto quedó fuera de la tolerancia.".into());
+    }
+    if machine.state_id.as_deref().is_some_and(|pinned| pinned != hello_state.state_id) {
+        return Err("denied/state_changed: cambió el directorio de estado remoto; vuelve a revisar la identidad fuera de banda.".into());
+    }
+    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if !observation::latency_ok(elapsed) {
+        return Err("denied/clock_doubtful: hello tardó más que el límite de prueba.".into());
+    }
+    let probe_sent_ms = now.checked_add(elapsed).ok_or("Reloj de envío inválido.")?;
+    let mut probe_machine = machine.clone();
+    probe_machine.state_id = Some(hello_state.state_id.clone());
+    let answer = t(&s.dir, &probe_machine, &json!({"op":"probe","v":1,"rid":2}))
         .map_err(|error| transport_error(s, &machine.id, machine.revision, now, error))?;
-    let facts = parse_probe(&answer, 2, &machine.id, &machine.pinned_host_key)?;
+    if !observation::latency_ok(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)) {
+        return Err("denied/clock_doubtful: hello y probe excedieron el límite de latencia.".into());
+    }
+    let facts = parse_probe(&answer, 2, &machine.id, &machine.pinned_host_key, &hello_state, probe_sent_ms)?;
     let info = if facts.role == Some(machines::Role::Agent) { Some(agent_profile(&answer["result"])?) } else { None };
     let updated = machines::record_verified_probe(&s.conn,&machine.id,&facts,info.as_ref(),Some(machine.revision),now)?;
     let label = info.map(|p| format!(" {}.",p.describe())).unwrap_or_default();
+    let reboot = machine.boot_id.as_deref().filter(|previous| *previous != facts.boot_id)
+        .map(|_| " El identificador de arranque cambió desde la prueba anterior; la identidad persistente coincide.")
+        .unwrap_or("");
     Ok(format!(
-        "Probe correcto: {} estado={} rol={} Linux={} x64={} systemd={} RAM={} MiB tools={:?}.{label} No se concedieron permisos; cada proyecto requiere autorización explícita.",
+        "Probe correcto: {} estado={} rol={} Linux={} x64={} systemd={} RAM={} MiB tools={:?}.{label}{reboot} No se concedieron permisos; cada proyecto requiere autorización explícita.",
         updated.id, updated.state, facts.role.map(|role| format!("{role:?}")).unwrap_or_else(|| "desconocido".into()),
         facts.linux, facts.x64, facts.systemd_persistent, facts.memory_mib, facts.tools,
     ))

@@ -117,6 +117,7 @@ fn preview_refuses_cross_alias_account_role_history() {
     machines::record_probe(&store.conn, &built.id, &machines::Probe {
         host_key: pin.clone(), role: Some(machines::Role::Build), projects: vec!["c".repeat(64)],
         linux: true, x64: true, systemd_persistent: true, memory_mib: 8192, tools: vec!["node".into()],
+        state_id: "a".repeat(64), boot_id: "b".repeat(64),
     }, 2).unwrap();
     machines::begin_pairing(&store.conn, "agent-two", "other.example", "shared", 22,
         machines::MachineTrust::Google, &pin, None, 3).unwrap();

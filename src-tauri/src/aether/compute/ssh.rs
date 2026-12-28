@@ -128,24 +128,38 @@ fn validate_response(bytes: &[u8], rid: u64) -> Result<Value, String> {
 
 // Preserve the exact request bytes, including any frozen inner spec. The
 // forced command sees one envelope and the same byte bound as the receiver.
-fn gate_message(registry: &str, inner: &[u8], rid: u64) -> Result<Vec<u8>, String> {
-    if registry.len() != 64 || !registry.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-        return Err("invalid controller identity".into());
+fn gate_message<'a>(
+    registry: &str,
+    state_id: Option<&str>,
+    body: &'a Value,
+    sent_ms: u64,
+) -> Result<(Vec<u8>, u64, &'a str), String> {
+    let (inner, rid, op) = validate_request(body)?;
+    if !super::machines::valid_state_id(registry) || sent_ms == 0 {
+        return Err("invalid controller identity or clock".into());
     }
-    let request = std::str::from_utf8(inner).map_err(|_| "invalid request JSON")?;
-    let frame = serde_json::json!({"gate":1, "registry":registry, "rid":rid, "request":request});
+    let request = std::str::from_utf8(&inner).map_err(|_| "invalid request JSON")?;
+    let mut frame = serde_json::json!({
+        "gate":2, "registry":registry, "rid":rid, "request":request, "sent_ms":sent_ms
+    });
+    match state_id {
+        Some(id) if super::machines::valid_state_id(id) => frame["state_id"] = Value::String(id.into()),
+        None if op == "hello" => {}
+        _ => return Err("Falta la identidad del estado remoto. Revisa /equipos probar.".into()),
+    }
     let bytes = serde_json::to_vec(&frame).map_err(|_| "invalid gate message")?;
     if bytes.len() > MAX_MESSAGE { return Err("request exceeds 1 MiB".into()); }
-    Ok(bytes)
+    Ok((bytes, rid, op))
 }
 
 /// Send one bounded request to a manually paired host. A transport failure has an unknown remote
 /// outcome; callers must not retry automatically. Host-key rejection is returned as a stable error.
 pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Value) -> Result<Value, String> {
-    let (bytes,rid,op)=validate_request(body)?;
-    let (key, identity)=safe_machine(machine,op)?;
     let registry = super::controller::for_machine(root, machine)?;
-    let input = gate_message(&registry, &bytes, rid)?;
+    let sent_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .ok().and_then(|d| u64::try_from(d.as_millis()).ok()).ok_or("invalid controller clock")?;
+    let (input, rid, op) = gate_message(&registry, machine.state_id.as_deref(), body, sent_ms)?;
+    let (key, identity) = safe_machine(machine, op)?;
     let known_hosts=pin_file(root,machine,&key)?;
     let args=ssh_args(machine,&identity,&known_hosts);
     let mut cmd = Command::new("ssh");
@@ -206,7 +220,8 @@ mod tests {
         super::super::machines::Machine { id:"lab-1".into(),host:"host.example".into(),user:user.into(),port:2222,
             identity_file:Some(identity.into()),trust:super::super::machines::MachineTrust::Own,
             pinned_host_key:format!("ssh-ed25519 {key}"),fingerprint,observed_fingerprint:None,state:"active".into(),linux:Some(true),x64:Some(true),
-            systemd_persistent:Some(true),memory_mib:Some(8192),tools:vec![],revision:1,created_ms:1,seen_ms:None }
+            systemd_persistent:Some(true),memory_mib:Some(8192),tools:vec![],revision:1,created_ms:1,seen_ms:None,
+            state_id: Some("a".repeat(64)), boot_id: Some("b".repeat(64)) }
     }
 
     #[test]
@@ -222,7 +237,8 @@ mod tests {
         let machine=super::super::machines::Machine { id:"lab-1".into(),host:"host.example".into(),user:"builder".into(),port:2222,
             identity_file:Some("/home/user/.ssh/key".into()),trust:super::super::machines::MachineTrust::Own,
             pinned_host_key:String::new(),fingerprint:String::new(),observed_fingerprint:None,state:"active".into(),linux:Some(true),x64:Some(true),
-            systemd_persistent:Some(true),memory_mib:Some(8192),tools:vec![],revision:1,created_ms:1,seen_ms:None };
+            systemd_persistent:Some(true),memory_mib:Some(8192),tools:vec![],revision:1,created_ms:1,seen_ms:None,
+            state_id: Some("a".repeat(64)), boot_id: Some("b".repeat(64)) };
         let args=ssh_args(&machine,"/home/user/.ssh/key",Path::new("/private/pins/host"));
         assert!(args.windows(2).any(|p|p[0]=="-F" && p[1]=="none"));
         assert!(args.iter().any(|a|a=="builder@host.example"));
@@ -247,14 +263,34 @@ mod tests {
     fn gate_binds_the_same_rid_and_exact_inner_bytes_with_a_single_size_budget() {
         let registry = "b".repeat(64);
         let body = json!({"v":1,"rid":17,"op":"put","payload":"line\n\"escaped\""});
-        let (raw, rid, _) = validate_request(&body).unwrap();
-        let outer: Value = serde_json::from_slice(&gate_message(&registry, &raw, rid).unwrap()).unwrap();
-        assert_eq!(outer, json!({"gate":1,"rid":17,"registry":registry,
-            "request":std::str::from_utf8(&raw).unwrap()}));
+        let (raw, _, _) = validate_request(&body).unwrap();
+        let state = "a".repeat(64);
+        let (frame, rid, op) = gate_message(&registry, Some(&state), &body, 1000).unwrap();
+        assert_eq!((rid, op), (17, "put"));
+        let outer: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(outer, json!({"gate":2,"rid":17,"registry":registry,"sent_ms":1000,
+            "state_id":state,"request":std::str::from_utf8(&raw).unwrap()}));
         let big = json!({"v":1,"rid":17,"op":"put","payload":"x".repeat(MAX_MESSAGE - 80)});
-        let (raw, rid, _) = validate_request(&big).unwrap();
-        assert!(gate_message(&registry, &raw, rid).is_err());
-        assert!(gate_message("invalid", b"{}", 1).is_err());
+        assert!(validate_request(&big).is_ok());
+        assert!(gate_message(&registry, Some(&state), &big, 1000).is_err());
+        assert!(gate_message("invalid", Some(&state), &body, 1000).is_err());
+    }
+
+    #[test]
+    fn only_an_initial_hello_can_omit_the_persistent_node_identity() {
+        let registry = "f".repeat(64);
+        let hello = json!({"op":"hello","rid":7,"v":1});
+        let (frame, _, _) = gate_message(&registry, None, &hello, 123).unwrap();
+        let unbound: Value = serde_json::from_slice(&frame).unwrap();
+        assert!(unbound.get("state_id").is_none());
+        assert_eq!(unbound["sent_ms"], 123);
+        assert!(gate_message(&registry, None, &hello, 0).is_err());
+        assert!(gate_message(&registry, Some(&"A".repeat(64)), &hello, 123).is_err());
+        for op in ["probe", "start", "put", "status", "recv", "agent_start", "agent_cancel"] {
+            let body = json!({"op":op, "rid":7, "v":1});
+            assert!(gate_message(&registry, None, &body, 123).is_err(), "{op}");
+            assert!(gate_message(&registry, Some(&"b".repeat(64)), &body, 123).is_ok());
+        }
     }
 
     #[test]

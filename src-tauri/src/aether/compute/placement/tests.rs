@@ -31,6 +31,7 @@ fn fixture() -> (Temp, Store, String) {
     machines::begin_pairing(&store.conn, "linux-a", "linux.invalid", "builder", 22,
         MachineTrust::Own, &pin(7), Some(path), 1).unwrap();
     machines::record_probe(&store.conn, "linux-a", &Probe {
+        state_id: "c".repeat(64), boot_id: "d".repeat(64),
         host_key: pin(7), role: Some(Role::Build), projects: vec![project.clone()], linux: true,
         x64: true, systemd_persistent: true, memory_mib: 16_384,
         tools: ["node", "npm", "git", "cargo", "rustc", "aether-node"].into_iter().map(String::from).collect(),

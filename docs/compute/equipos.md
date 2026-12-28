@@ -29,8 +29,12 @@ queried; a Google VM remains in the user's Google account.
    before proposing a build, an agent task or a Git transfer.
 4. Run `/equipos probar lab` to inspect the exact account, endpoint, key
    fingerprint, and identity-file reference. Only the matching typed
-   confirmation sends the v1 `hello` and `probe` requests. Probe can activate a
-   compatible pinned machine, but never grants an ACL.
+   confirmation sends the v1 `hello` and `probe` requests. Both replies must
+   report the same validated persistent-state and boot pseudonyms and clocks
+   within two minutes of the locally sent time. A changed persistent-state
+   pseudonym is denied rather than adopted; a changed boot pseudonym is shown
+   after a successful fresh probe. Probe can activate a compatible pinned
+   machine, but never grants an ACL.
    Before that connection, `/equipos preparar lab build` or
    `/equipos preparar lab agent` shows a local, role-specific policy preview
    for the selected project. It does not write configuration, connect, probe,
