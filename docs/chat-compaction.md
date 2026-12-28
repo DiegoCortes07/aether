@@ -26,4 +26,6 @@ Código: [presupuesto y extractos](../src-tauri/src/aether/context/compaction.rs
 
 ## Retomar un tema guardado
 
-En un chat guardado, una petición explícita como «retomemos la VM» puede recuperar extractos y estado anterior que coincidan con ese tema, aunque la conversación haya pasado por otros asuntos. El bloque sigue acotado y distingue lo pendiente, lo reportado como hecho y lo verificado por el usuario; no cambia la transcripción ni autoriza acciones.
+Vuelve al mismo chat guardado y escribe, por ejemplo, «retomemos la VM» o «¿qué falta de la VM?». Aether busca el tema en los turnos guardados y vincula cada petición con su respuesta aunque esta no repita el nombre. Si aún cabe la conversación, añade el estado del tema sin reemplazar los mensajes recientes. Si el historial ya se compactó, también puede recuperar extractos anteriores.
+
+La búsqueda y el espacio son limitados. Las etiquetas distinguen lo pendiente, lo reportado como hecho y lo verificado por el usuario. Son datos históricos: no prueban que el sistema siga igual, no cambian la transcripción ni autorizan acciones. No se consulta otro chat para completar los huecos.

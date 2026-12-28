@@ -21,7 +21,9 @@ const WHY: &[&str] = &[" por que ", " why ", " motivo ", " razon ", " reason "];
 const REMAINING: &[&str] = &[" que falta ", " faltan ", " what's left ", " what is left ", " whats left ", " remaining ",
     " pendiente ", " pendientes ", " que queda ", " todo "];
 const NOW: &[&str] = &[" ahora ", " actual ", " actualmente ", " now ", " currently ", " current state ", " current "];
-const RESUME: &[&str] = &[" retomemos ", " retomar ", " retomando ", " volvamos a ", " regresemos a ",
+const RESUME: &[&str] = &[" retoma ", " retomemos ", " retomamos ", " retomar ", " retomando ", " volvamos a ", " regresemos a ",
+    " que falta de ", " que quedo pendiente de ", " que falta en ", " como vamos con ", " donde nos quedamos con ",
+    " what's left for ", " what is left for ", " what remains of ",
     " sigamos con ", " continuemos con ", " como ibamos con ", " en que quedamos con ", " donde quedamos con ",
     " continue with ", " pick up ", " resume the ", " resume work on ", " return to ", " back to ", " where did we leave off "];
 
@@ -56,7 +58,7 @@ fn resume_topic(question: &str) -> HashSet<String> {
         .find(|s| RESUME.iter().any(|cue| s.contains(cue))).unwrap_or_else(|| words(question));
     let cues: HashSet<_> = RESUME.iter().flat_map(|cue| stems(cue)).collect();
     let mut terms = topic(&low);
-    terms.retain(|s| !cues.contains(s));
+    terms.retain(|s| !cues.contains(s) && !matches!(s.as_str(), "tema" | "topic"));
     for token in low.split_whitespace() {
         if (2..=3).contains(&token.chars().count()) && token.chars().any(char::is_alphabetic)
             && !matches!(token, "la" | "el" | "los" | "las" | "un" | "una" | "lo" | "del" | "al" | "de" | "en"
@@ -183,7 +185,7 @@ pub(super) struct Resume<'a> {
     freshness: bool,
 }
 
-pub(super) fn resume<'a>(question: &str, state: &WorkState, older: &'a [MemoryRow]) -> Resume<'a> {
+pub(super) fn resume<'a>(question: &str, state: &WorkState, history: &'a [MemoryRow]) -> Resume<'a> {
     use super::work_state::Row;
     let low = words(question);
     let topic = resume_topic(question);
@@ -192,7 +194,7 @@ pub(super) fn resume<'a>(question: &str, state: &WorkState, older: &'a [MemoryRo
         terms.extend(words(text).split_whitespace().filter(|s| s.chars().count() <= 3).map(str::to_owned));
         terms.intersection(&topic).count() >= if topic.len() <= 2 { 1 } else { 2 }
     };
-    let mut rows: Vec<_> = older.iter().filter(|r| matches!(r.role.as_str(), "user" | "aether")).collect();
+    let mut rows: Vec<_> = history.iter().filter(|r| matches!(r.role.as_str(), "user" | "aether")).collect();
     rows.sort_by_key(|r| r.id);
     let mut sources: HashSet<_> = rows.iter().filter(|r| relevant(&r.text)).map(|r| r.id).collect();
     // The answer to "configure the VM" may say only "SSH works; the guest agent is pending".
@@ -237,13 +239,16 @@ pub(super) fn resume<'a>(question: &str, state: &WorkState, older: &'a [MemoryRo
 }
 
 impl Resume<'_> {
-    pub fn evidence(&self, max: usize) -> String {
+    pub fn matched(&self) -> bool { !self.rows.is_empty() }
+
+    /// Recent exchanges can identify the subject but are already in the prompt. Quote expired rows only.
+    pub fn evidence(&self, max: usize, through: i64) -> String {
         let mut out = Out { text: String::new(), max };
         if !out.line(HEADING.trim_end()) { return String::new(); }
         if self.freshness { out.line(FRESHNESS); }
         // The first request and the newest exchange anchor the historical goal and its latest result.
-        let first = self.rows.iter().find(|r| r.role == "user");
-        let latest = self.rows.iter().rev().filter(|r| Some(r.id) != first.map(|f| f.id)).take(2);
+        let first = self.rows.iter().find(|r| r.id <= through && r.role == "user");
+        let latest = self.rows.iter().rev().filter(|r| r.id <= through && Some(r.id) != first.map(|f| f.id)).take(2);
         for row in first.into_iter().chain(latest) {
             if !out.row(&labelled(row), &row.text, ROW_CHARS) { break; }
         }
@@ -300,6 +305,8 @@ mod tests {
             ("¿Cuál es el estado actual del repo?", Intent::Now), ("What is the build doing now?", Intent::Now),
             ("Retomemos la VM", Intent::Resume), ("Back to the VM", Intent::Resume),
             ("Ahora retomemos lo de la vm, ¿qué falta?", Intent::Resume),
+            ("¿Qué falta de la VM?", Intent::Resume), ("Retoma el tema de la API.", Intent::Resume),
+            ("What's left for the VM?", Intent::Resume),
             ("Retomemos lo pendiente", Intent::Remaining),
             ("Explica el módulo de pagos", Intent::General),
         ] { assert_eq!(intent(q), expected, "{q}"); }
@@ -362,10 +369,11 @@ mod tests {
         assert!(out.contains("Verified by the user") && out.contains("SSH"), "{out}");
         assert!(out.contains("Debian") && out.contains("Superseded decisions"), "{out}");
         assert!(out.contains("No publiques nada") && !out.contains("violeta") && !out.contains("logo"), "{out}");
-        let saved = projected.evidence(2048);
+        let saved = projected.evidence(2048, 2);
         assert!(saved.contains("[t1] user:") && saved.contains("[t2] aether:") && saved.contains(FRESHNESS), "{saved}");
         assert!(state.render(2048).contains("logo"), "the shared checkpoint is untouched");
-        for max in [0, 64, 300, 2048] { assert!(projected.evidence(max).len() <= max); }
+        assert!(!projected.evidence(2048, 1).contains("[t2]"), "do not repeat a recent row");
+        for max in [0, 64, 300, 2048] { assert!(projected.evidence(max, 2).len() <= max); }
     }
 
     #[test]

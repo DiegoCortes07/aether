@@ -46,7 +46,29 @@ impl Budget {
             || measured_input.is_some_and(|n| n > (cap / 4) as u64);
         // Even a large model only sees the bounded window. Carry its expired
         // prefix forward instead of waiting for it to fall off the last page.
-        if !pressure && turns.len() < window { return None; }
+        if !pressure && turns.len() < window {
+            // Even a short chat can change subjects. Only an explicit, matched return needs
+            // the status labels here. Leave every recent pair and every pinned fact in place.
+            let question = db.turn_text(chat, current_turn)?;
+            if retrieval::intent(&question) != retrieval::Intent::Resume { return None; }
+            let occupied = history.iter().map(|(_, s)| s.len() + 8).sum::<usize>();
+            let room = available.saturating_sub(occupied + 8).min(8_192usize.saturating_sub(memory.len() + 1)).min(3_072);
+            if room < 256 { return None; }
+            let state = derive_work_state(db, chat, scope, current_turn)?;
+            let rows = db.recall_rows(chat, current_turn, RECALL_ROWS);
+            let resume = retrieval::resume(&question, &state, &rows);
+            if !resume.matched() { return None; }
+            let note = resume.state.render(room);
+            if note.is_empty() { return None; }
+            let mut projected = history.to_vec();
+            if let Some((_, text)) = projected.first_mut().filter(|(role, _)| role == "memory") {
+                text.push('\n');
+                text.push_str(&note);
+            } else {
+                projected.insert(0, ("memory".into(), note));
+            }
+            return Some(projected);
+        }
 
         let byte_limit = available * 3 / 5;
         let mut size = 0;
@@ -91,14 +113,16 @@ impl Budget {
             let question = db.turn_text(chat, current_turn).unwrap_or_default();
             let intent = retrieval::intent(&question);
             let skip = level == pressure::Level::Critical && intent == retrieval::Intent::General;
-            let older = if skip { Vec::new() } else { db.recall_rows(chat, prior.through + 1, RECALL_ROWS) };
-            let resume = (intent == retrieval::Intent::Resume).then(|| retrieval::resume(&question, state, &older));
+            let rows = if skip { Vec::new() }
+                else if intent == retrieval::Intent::Resume { db.recall_rows(chat, current_turn, RECALL_ROWS + keep) }
+                else { db.recall_rows(chat, prior.through + 1, RECALL_ROWS) };
+            let resume = (intent == retrieval::Intent::Resume).then(|| retrieval::resume(&question, state, &rows));
             let view = resume.as_ref().map_or(state, |r| &r.state);
             let rendered = if view.is_empty() { String::new() } else { view.render(state_budget) };
             let max = (room / 5).min(2_048).min(shared.saturating_sub(rendered.len()));
             let evidence = if skip { String::new() }
-                else if let Some(resume) = resume { resume.evidence(max) }
-                else { retrieval::prepare(&question, state, &older, max) };
+                else if let Some(resume) = resume { resume.evidence(max, prior.through) }
+                else { retrieval::prepare(&question, state, &rows, max) };
             (rendered, evidence)
         }).unwrap_or_default();
         for block in [&rendered, &evidence] {
