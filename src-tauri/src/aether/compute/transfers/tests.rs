@@ -103,3 +103,60 @@ fn canonical_chunk_shapes_only() {
     for text in ["A===","AA=A","AB==","AAB="] { assert!(decode64(text).is_none(),"{text}"); }
     assert!(!FILES.contains(&"aether-tui.exe"));
 }
+
+#[test]
+fn a_recollection_reuses_only_saved_complete_copies_after_local_rehash() {
+    let (_tmp,mut db,project) = fixture(Role::Build);
+    let r = release(&mut db,&project);
+    let content = b"verified linux binary";
+    let first = collect_with(&db,&r,r.challenge(),12,&|_,_,body| Ok(reply(body,content)),|_|Some(4096)).unwrap();
+    assert!(first.contains("5/5"),"{first}");
+
+    let reused = collect_with(&db,&r,r.challenge(),13,&|_,_,_| panic!("all recorded copies are reusable"),|_|Some(4096)).unwrap();
+    assert!(reused.contains("5/5") && reused.contains("reutilizada"),"{reused}");
+
+    let path = directory(&db,&r).unwrap().join(FILES[0]);
+    fs::write(&path,b"corrupt! linux binary").unwrap();
+    let calls = Cell::new(0);
+    let report = collect_with(&db,&r,r.challenge(),14,&|_,_,body| {
+        calls.set(calls.get()+1);
+        assert_eq!(body["file"],FILES[0]);
+        Ok(reply(body,content))
+    },|_|Some(4096)).unwrap();
+    assert_eq!(calls.get(),0,"a changed final cannot be re-certified against a different remote copy");
+    assert!(report.contains("4/5") && report.contains("sin verificar"),"{report}");
+    assert_eq!(fs::read(&path).unwrap(),b"corrupt! linux binary");
+    assert!(super::super::local_files::summary(&db,&project,r.id()).unwrap().contains("aether-tui: modificado"));
+
+    fs::remove_file(&path).unwrap();
+    let mismatch = collect_with(&db,&r,r.challenge(),15,&|_,_,body| {
+        assert_eq!(body["file"],FILES[0]);
+        Ok(reply(body,b"the output changed after collection"))
+    },|_|Some(4096)).unwrap();
+    assert!(mismatch.contains("4/5") && !path.exists(),"{mismatch}");
+    let retry = collect_with(&db,&r,r.challenge(),16,&|_,_,body| {
+        assert_eq!(body["file"],FILES[0]);
+        Ok(reply(body,content))
+    },|_|Some(4096)).unwrap();
+    assert!(retry.contains("5/5"));
+    assert_eq!(fs::read(path).unwrap(),content);
+}
+
+#[test]
+fn completed_file_progress_is_saved_before_a_later_transport_refusal() {
+    let (_tmp,mut db,project) = fixture(Role::Build);
+    let r = release(&mut db,&project);
+    let content = b"first binary is durable";
+    let error = collect_with(&db,&r,r.challenge(),12,&|_,_,body| {
+        if body["file"] == FILES[0] { return Ok(reply(body,content)); }
+        Err("host_key_rejected: test refusal".into())
+    },|_|Some(4096)).unwrap_err();
+    assert!(error.contains("clave del servidor"));
+
+    let summary: String = db.conn.query_row("SELECT summary FROM compute_linux_copies WHERE run_id=?1",[r.id()],|row| row.get(0)).unwrap();
+    let copies: [Copy;5] = serde_json::from_str(&summary).unwrap();
+    let digest = sha256(content);
+    assert!(matches!(&copies[0],Copy::Complete { bytes,sha256 } if *bytes == content.len() as u64 && sha256 == &digest));
+    for copy in &copies[1..] { assert!(!matches!(copy,Copy::Complete { .. })); }
+    assert_eq!(fs::read(directory(&db,&r).unwrap().join(FILES[0])).unwrap(),content);
+}

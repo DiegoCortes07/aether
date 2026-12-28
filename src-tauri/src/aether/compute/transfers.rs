@@ -23,7 +23,7 @@ const MIN_FREE_MIB: u64 = 512;
 const INVALID: &str = "solo se recoge un release Linux confirmado y terminado con éxito, con su huella exacta";
 static RID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Serialize,Deserialize)]
+#[derive(Clone,Serialize,Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Copy {
     Complete { bytes: u64, sha256: String },
@@ -34,13 +34,13 @@ pub(super) enum Copy {
     LowDisk,
 }
 
-fn render(dir: &Path, copies: &[Copy]) -> String {
+fn render(dir: &Path, copies: &[Copy], reused: &[bool;5]) -> String {
     use std::fmt::Write as _;
     let n = copies.iter().filter(|c| matches!(c,Copy::Complete { .. })).count();
     let mut msg = format!("Última recogida Linux: {n}/5 copias comprobadas · sin firmar, no ejecutadas\n{}",dir.display());
-    for (name,copy) in FILES.iter().zip(copies) {
+    for (index,(name,copy)) in FILES.iter().zip(copies).enumerate() {
         let state = match copy {
-            Copy::Complete { bytes,sha256 } => format!("{bytes} bytes · SHA-256 {sha256}"),
+            Copy::Complete { bytes,sha256 } => format!("{bytes} bytes · SHA-256 {sha256}{}",if reused[index] { " · copia local reutilizada" } else { "" }),
             Copy::Partial => "incompleta; repite la recogida para continuar".into(),
             Copy::Missing => "sin copia disponible en el nodo".into(),
             Copy::TooLarge => "supera 128 MiB; se quedó en el nodo".into(),
@@ -59,7 +59,8 @@ pub(super) fn directory(db:&Store, r:&Record) -> Result<PathBuf,String> {
 
 pub(super) fn saved(db:&Store, r:&Record) -> Result<Option<String>,String> {
     let Some(copies) = saved_copies(db,r)? else { return Ok(None); };
-    Ok(Some(render(&directory(db,r)?,&copies)))
+    Ok(Some(format!("Registro histórico · usa /compilar archivos {} para comprobar las copias actuales.\n{}",
+        r.id(),render(&directory(db,r)?,&copies,&[false;5]))))
 }
 
 pub(super) fn saved_copies(db:&Store, r:&Record) -> Result<Option<[Copy;5]>,String> {
@@ -67,15 +68,19 @@ pub(super) fn saved_copies(db:&Store, r:&Record) -> Result<Option<[Copy;5]>,Stri
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='compute_linux_copies' AND type='table')",[],
         |row| row.get(0)).map_err(|_| UNSAFE)?;
     if !exists { return Ok(None); }
-    let body: Option<String> = db.conn.query_row(
-        "SELECT summary FROM compute_linux_copies WHERE run_id=?1 AND digest=?2 AND length(summary)<8192",
-        params![r.id(),r.digest], |row| row.get(0)).optional().map_err(|_| UNSAFE)?;
-    let Some(body) = body else { return Ok(None) };
+    let row: Option<(String,String)> = db.conn.query_row(
+        "SELECT digest,CASE WHEN length(CAST(summary AS BLOB))<8192 THEN summary END
+         FROM compute_linux_copies WHERE run_id=?1",
+        [r.id()], |row| Ok((row.get(0)?,row.get(1)?))).optional().map_err(|_| UNSAFE)?;
+    let Some((digest,body)) = row else { return Ok(None) };
+    if digest != r.digest { return Err(INVALID.into()); }
+    // The immutable plan digest covers the route. Validate the target account
+    // and terminal receipt before using any previously recorded file hash.
+    release_target(r)?;
     let copies: [Copy;5] = serde_json::from_str(&body).map_err(|_| INVALID)?;
-    if copies.iter().any(|c| matches!(c,Copy::Complete { bytes,sha256 } if *bytes > MAX_FILE || !valid_hex(sha256,64))) {
+    if copies.iter().any(|c| matches!(c,Copy::Complete { bytes,sha256 } if *bytes == 0 || *bytes > MAX_FILE || !valid_hex(sha256,64))) {
         return Err(INVALID.into());
     }
-    release_target(r)?;
     Ok(Some(copies))
 }
 
@@ -109,6 +114,7 @@ fn collect_with(
     let run = &r.plan.run;
     let target = release_target(&r)?;
     target.current(&db.conn,run)?;
+    if !safe_dir(&db.dir) { return Err(UNSAFE.into()); }
     let mut dir = db.dir.clone();
     for part in ["linux",r.id(),"1",target.wire_sha.as_str()] {
         dir.push(part);
@@ -117,8 +123,23 @@ fn collect_with(
     }
     // File locks also cover other Aether processes and disappear on crash.
     let _lock = super::private::lock(&dir.join(".receive.lock"))?;
-    let mut copies = Vec::new();
-    for name in FILES {
+    let mut checkpoint = saved_copies(db,&r)?.unwrap_or_else(|| std::array::from_fn(|_| Copy::Partial));
+    let mut copies = checkpoint.clone();
+    let mut reused = [false;5];
+    for (index,name) in FILES.into_iter().enumerate() {
+        let expected = if let Copy::Complete { bytes,sha256 } = &checkpoint[index] {
+            let path = dir.join(name);
+            if let Some(len) = length(&path)? {
+                if len == *bytes && hash_file(&path,len)? == *sha256 {
+                    reused[index] = true;
+                } else {
+                    copies[index] = Copy::NotVerified;
+                }
+                // No remote reply can authorize replacing or re-certifying a changed final.
+                continue;
+            }
+            Some((*bytes,sha256.as_str()))
+        } else { None };
         let fetch = |offset:u64| {
             let machine = target.current(&db.conn,run)?;
             let rid = RID.fetch_add(1,Ordering::Relaxed);
@@ -130,21 +151,36 @@ fn collect_with(
                     Err("SSH rechazó la clave del servidor. Se bloqueó el equipo y se detuvo la descarga.".into())
                 }
                 Err(_) => Ok(Err(Copy::Partial)),
-                Ok(response) => Ok(chunk(&request,&response)),
+                Ok(response) => Ok(chunk(&request,&response).and_then(|part| {
+                    if expected.is_some_and(|(size,hash)| part.total != size || part.digest != hash) {
+                        return Err(Copy::NotVerified);
+                    }
+                    Ok(part)
+                })),
             }
         };
-        copies.push(receive(&dir,name,fetch,|| available(&dir))?);
+        copies[index] = receive(&dir,name,fetch,|| available(&dir))?;
+        // Keep the last successful binding even if a new download is interrupted.
+        if expected.is_none() {
+            checkpoint[index] = copies[index].clone();
+            save_copies(db,&r,&checkpoint,now)?;
+        }
     }
-    let msg = render(&dir,&copies);
+    Ok(render(&dir,&copies,&reused))
+}
+
+fn save_copies(db:&Store, r:&Record, copies:&[Copy;5], now:u64) -> Result<(),String> {
     // Never replace the immutable execution receipt with a download status.
     db.conn.execute_batch("CREATE TABLE IF NOT EXISTS compute_linux_copies(
         run_id TEXT PRIMARY KEY REFERENCES runs(run_id), digest TEXT NOT NULL,
         summary TEXT NOT NULL, updated_ms INTEGER NOT NULL) STRICT;").map_err(|_| UNSAFE)?;
-    db.conn.execute("INSERT INTO compute_linux_copies VALUES(?1,?2,?3,?4)
+    let body = remote::encode(copies)?;
+    let changed = db.conn.execute("INSERT INTO compute_linux_copies VALUES(?1,?2,?3,?4)
         ON CONFLICT(run_id) DO UPDATE SET summary=excluded.summary,updated_ms=excluded.updated_ms
-        WHERE digest=excluded.digest",params![r.id(),r.digest,remote::encode(&copies)?,now])
+        WHERE digest=excluded.digest",params![r.id(),r.digest,body,now])
         .map_err(|_| "las copias están en disco, pero no pude guardar el resumen")?;
-    Ok(msg)
+    if changed != 1 { return Err(INVALID.into()); }
+    Ok(())
 }
 
 struct Chunk { total:u64, digest:String, bytes:Vec<u8> }
