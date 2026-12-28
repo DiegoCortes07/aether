@@ -77,7 +77,7 @@ jobs:
             runner: windows-latest
             extension: .exe
           - id: linux-x64
-            runner: ubuntu-latest
+            runner: ubuntu-22.04
             extension: ''
     env:
       RUSTUP_TOOLCHAIN: 1.93.0

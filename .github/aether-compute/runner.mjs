@@ -3,6 +3,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { maxGlibc, exceeds } from '../../scripts/check-glibc.mjs';
 
 const SHA = /^[0-9a-f]{40}$/i;
 const RUN = /^[0-9a-f]{32}$/;
@@ -69,10 +70,129 @@ export function reconcileOutputs(receipt, observed) {
 }
 
 export function isExecutableImage(bytes, platform) {
-  if (platform === 'linux-x64') return bytes.length >= 4 && bytes[0] === 0x7f && bytes.toString('ascii', 1, 4) === 'ELF';
+  if (platform === 'linux-x64') return isElf64X64Executable(bytes);
   if (platform !== 'windows-x64' || bytes.length < 64 || bytes[0] !== 0x4d || bytes[1] !== 0x5a) return false;
   const pe = bytes.readUInt32LE(0x3c);
-  return pe >= 64 && pe + 4 <= bytes.length && bytes.toString('ascii', pe, pe + 4) === 'PE\0\0';
+  if (pe < 64 || pe + 24 > bytes.length || bytes.readUInt32LE(pe) !== 0x00004550) return false;
+  const machine = bytes.readUInt16LE(pe + 4);
+  const sectionCount = bytes.readUInt16LE(pe + 6);
+  const optionalBytes = bytes.readUInt16LE(pe + 20);
+  const characteristics = bytes.readUInt16LE(pe + 22);
+  const optional = pe + 24;
+  const entryPoint = optional + 20 <= bytes.length ? bytes.readUInt32LE(optional + 16) : 0;
+  const sizeOfImage = optional + 60 <= bytes.length ? bytes.readUInt32LE(optional + 56) : 0;
+  if (machine !== 0x8664 || sectionCount < 1 || sectionCount > 96 || optionalBytes < 240
+      || optional + optionalBytes > bytes.length || bytes.readUInt16LE(optional) !== 0x20b
+      || entryPoint === 0 || sizeOfImage <= entryPoint || (characteristics & 0x0002) === 0
+      || (characteristics & 0x2100) !== 0) return false;
+  const sectionTable = optional + optionalBytes;
+  const sectionEnd = sectionTable + sectionCount * 40;
+  const sizeOfHeaders = bytes.readUInt32LE(optional + 60);
+  if (sectionEnd > bytes.length || sizeOfHeaders < sectionEnd || sizeOfHeaders > bytes.length) return false;
+  let executableEntry = false;
+  for (let index = 0; index < sectionCount; index += 1) {
+    const at = sectionTable + index * 40;
+    const rawBytes = bytes.readUInt32LE(at + 16);
+    const rawOffset = bytes.readUInt32LE(at + 20);
+    if (rawBytes > 0 && (rawOffset < sizeOfHeaders || rawOffset + rawBytes > bytes.length)) return false;
+    const sectionAddress = bytes.readUInt32LE(at + 12);
+    if ((bytes.readUInt32LE(at + 36) & 0x20000000) !== 0
+        && sectionAddress <= entryPoint && entryPoint < sectionAddress + rawBytes) executableEntry = true;
+  }
+  return executableEntry;
+}
+
+function isElf64X64Executable(bytes) {
+  if (bytes.length < 64 || bytes.readUInt32LE(0) !== 0x464c457f
+      || bytes[4] !== 2 || bytes[5] !== 1 || bytes[6] !== 1) return false;
+  const type = bytes.readUInt16LE(16);
+  const entryPoint = bytes.readBigUInt64LE(24);
+  if ((type !== 2 && type !== 3) || bytes.readUInt16LE(18) !== 62 || bytes.readUInt32LE(20) !== 1
+      || entryPoint === 0n || bytes.readUInt16LE(52) !== 64) return false;
+  const programOffset = bytes.readBigUInt64LE(32);
+  const entryBytes = bytes.readUInt16LE(54);
+  const entries = bytes.readUInt16LE(56);
+  if (programOffset < 64n || entryBytes < 56 || entries < 1
+      || programOffset + BigInt(entryBytes) * BigInt(entries) > BigInt(bytes.length)) return false;
+  let executableEntry = false;
+  for (let index = 0; index < entries; index += 1) {
+    const at = Number(programOffset + BigInt(index * entryBytes));
+    const kind = bytes.readUInt32LE(at);
+    const fileOffset = bytes.readBigUInt64LE(at + 8);
+    const fileBytes = bytes.readBigUInt64LE(at + 32);
+    if (fileBytes && fileOffset + fileBytes > BigInt(bytes.length)) return false;
+    if (kind !== 1) continue;
+    const address = bytes.readBigUInt64LE(at + 16);
+    if (fileBytes > bytes.readBigUInt64LE(at + 40)) return false;
+    if ((bytes.readUInt32LE(at + 4) & 1) !== 0 && address <= entryPoint
+        && entryPoint < address + fileBytes) executableEntry = true;
+  }
+  return executableEntry;
+}
+
+const GLIBC_SCAN_LIMIT = 8 * 1024 * 1024;
+const GLIBC_LIMIT = '2.35';
+// objdump prints separate binding/type columns for weak references ("w DF").
+const GLIBC_SYMBOL = /^\s*[0-9a-f]+\s+(?:[a-z]+\s+){0,3}\*UND\*\s+[0-9a-f]+\s+\(GLIBC_(\d+(?:\.\d+)*)\)\s+\S+/i;
+
+function canonicalGlibc(version) {
+  return typeof version === 'string' && /^2\.(?:0|[1-9]\d{0,4})(?:\.(?:0|[1-9]\d{0,4}))?$/.test(version)
+    && version.split('.').every((component) => Number(component) <= 65535);
+}
+
+export function assessGlibc(result = {}) {
+  if (result.error || result.signal || result.status !== 0 || typeof result.stdout !== 'string'
+      || Buffer.byteLength(result.stdout) > GLIBC_SCAN_LIMIT) {
+    return { status: 'failed', maximum: null, error: 'glibc_scan_unavailable' };
+  }
+  const versions = [];
+  for (const line of result.stdout.split(/\r?\n/)) {
+    if (!/\*UND\*/i.test(line) || !/GLIBC_/i.test(line)) continue;
+    const match = GLIBC_SYMBOL.exec(line);
+    if (!match || !canonicalGlibc(match[1])) {
+      return { status: 'failed', maximum: null, error: 'glibc_scan_unavailable' };
+    }
+    versions.push(`GLIBC_${match[1]}`);
+  }
+  const maximum = maxGlibc(versions.join('\n'));
+  if (!canonicalGlibc(maximum)) {
+    return { status: 'failed', maximum: null, error: 'glibc_version_unknown' };
+  }
+  if (exceeds(maximum, GLIBC_LIMIT)) return { status: 'failed', maximum, error: 'glibc_version_exceeds_limit' };
+  return { status: 'passed', maximum, error: null };
+}
+
+export function combinedGlibcMaximum(platform, outputNames, maxima) {
+  if (platform !== 'linux-x64' || !Array.isArray(outputNames) || !Array.isArray(maxima)
+      || outputNames.length !== BINARIES.length || maxima.length !== BINARIES.length
+      || new Set(outputNames).size !== BINARIES.length || !BINARIES.every((name) => outputNames.includes(name))
+      || maxima.some((value) => !canonicalGlibc(value) || exceeds(value, GLIBC_LIMIT))) return null;
+  return maxima.reduce((best, value) => (exceeds(value, best) ? value : best));
+}
+
+export function glibcExecutionOptions(file) {
+  return {
+    cwd: '/', env: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' }, encoding: 'utf8',
+    maxBuffer: GLIBC_SCAN_LIMIT, timeout: 15_000, windowsHide: true, shell: false,
+  };
+}
+
+function checkGlibc(file) {
+  try {
+    const result = spawnSync('/usr/bin/objdump', ['-T', file], glibcExecutionOptions(file));
+    return assessGlibc(result);
+  } catch {
+    return { status: 'failed', maximum: null, error: 'glibc_scan_unavailable' };
+  }
+}
+
+export function inspectProduct(file, platform, glibcProbe = checkGlibc) {
+  let imageValid = false;
+  try { imageValid = isExecutableImage(fs.readFileSync(file), platform); } catch { /* Preserve the output for bounded manual inspection. */ }
+  if (!imageValid) return { imageValid: false, abi: null, eligible: false, error: 'invalid_platform_executable' };
+  if (platform !== 'linux-x64') return { imageValid: true, abi: null, eligible: true, error: null };
+  const abi = glibcProbe(file);
+  return { imageValid: true, abi, eligible: abi.status === 'passed', error: abi.error };
 }
 
 export function markerEnablesRuntimeSmoke(contents) {
@@ -311,6 +431,10 @@ export function stageUpload(parent, source, platform, receipt) {
   for (const name of reconcileOutputs(receipt, observed)) {
     fs.rmSync(path.join(dir, name), { force: true });
   }
+  if (platform === 'linux-x64' && receipt.versions?.glibc_max
+      && (receipt.outputs.length !== BINARIES.length || !BINARIES.every((name) => receipt.outputs.some((item) => item.name === name)))) {
+    delete receipt.versions.glibc_max;
+  }
   writeReceipt(receipt, dir);
   return dir;
 }
@@ -428,7 +552,9 @@ function main(action) {
       return;
     }
     const runtimeSmoke = runtimeSmokeMarker(candidate, input.commit);
+    if (receipt.versions && typeof receipt.versions === 'object') delete receipt.versions.glibc_max;
     let totalBytes = 0;
+    const checkedGlibc = [];
     for (const item of cargoFiles(candidate, process.env.PLATFORM_ID)) {
       let meta;
       try { meta = fs.lstatSync(item.path); } catch {
@@ -468,9 +594,16 @@ function main(action) {
           continue;
         }
         receipt.outputs.push(copied);
-        let status = 'failed';
+        const preflight = inspectProduct(target, process.env.PLATFORM_ID);
+        if (!preflight.imageValid) {
+          receipt.failures.push({ step: 'binary_format', binary: item.name, exit_code: null, error: preflight.error, log_tail: '' });
+        } else if (preflight.abi?.status === 'passed') checkedGlibc.push(preflight.abi.maximum);
+        else if (preflight.abi) {
+          receipt.failures.push({ step: 'glibc_abi', binary: item.name, exit_code: null, error: preflight.error, log_tail: '' });
+        }
+        let status = preflight.eligible ? 'passed' : 'not_available';
         let boundDigest = digest.sha256;
-        if (runtimeSmoke) {
+        if (preflight.eligible && runtimeSmoke) {
           const probe = smokeCopiedBinary(target, item.name, copied.sha256);
           status = probe.passed ? 'passed' : 'failed';
           if (!probe.unchanged) {
@@ -482,10 +615,6 @@ function main(action) {
             receipt.failures.push({ step: 'compute_smoke', binary: item.name, exit_code: probe.result.status,
               error: probe.result.error ? safeFailureReason({ error: probe.result.error }) : 'unexpected smoke output or exit status', log_tail: '' });
           }
-        } else {
-          const validImage = isExecutableImage(fs.readFileSync(target), process.env.PLATFORM_ID);
-          status = validImage ? 'passed' : 'failed';
-          if (!validImage) receipt.failures.push({ step: 'binary_format', binary: item.name, exit_code: null, error: 'output is not a valid platform executable image', log_tail: '' });
         }
         if (boundDigest) {
           totalBytes += copied.bytes;
@@ -498,6 +627,10 @@ function main(action) {
         receipt.failures.push({ step: 'artifact_output', binary: item.name, exit_code: null, error: 'unavailable_output', log_tail: '' });
       }
     }
+    receipt.versions = receipt.versions && typeof receipt.versions === 'object' && !Array.isArray(receipt.versions)
+      ? receipt.versions : {};
+    const glibcMaximum = combinedGlibcMaximum(process.env.PLATFORM_ID, receipt.outputs.map((item) => item.name), checkedGlibc);
+    if (glibcMaximum !== null) receipt.versions.glibc_max = glibcMaximum;
     publishEvidence(receipt);
     if (receipt.failures.length || receipt.smoke_tests.length !== BINARIES.length || receipt.smoke_tests.some((item) => item.status !== 'passed')) process.exitCode = 1;
     return;

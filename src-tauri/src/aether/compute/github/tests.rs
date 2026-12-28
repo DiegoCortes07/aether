@@ -110,6 +110,8 @@ fn unprotected_moved_or_modified_control_and_wrong_account_cannot_dispatch() {
         (4, json!({"name":"topic","sha":"e".repeat(40)}).to_string()),
         (5, "different workflow".into()),
         (6, "different control code".into()),
+        (7, "different runner tests".into()),
+        (8, "different ABI parser".into()),
     ] {
         let mut replies = ready("LOST");
         replies[i] = replacement;

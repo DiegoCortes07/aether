@@ -11,7 +11,7 @@ Además debes declarar una de estas condiciones:
 
 Si no puedes confirmar una de estas condiciones, no lances el trabajo. La declaración es tuya: Compute no inspecciona la facturación ni presupone minutos gratis. Un trabajo consume cuota y puede ocupar almacenamiento aunque no haya cargos.
 
-Tras la confirmación se comprueba la sesión, la identidad del repositorio, la instalación y el contenido exacto del flujo y sus dos archivos de control. También se verifica la protección de la rama predeterminada, la punta de la rama publicada y, si es anterior, que el commit solicitado pertenezca a ese historial. No se aceptan URLs ni órdenes de usuario como rutas de API.
+Tras la confirmación se comprueba la sesión, la identidad del repositorio, la instalación y el contenido exacto del flujo y sus tres archivos de control (`runner.mjs`, sus pruebas y `scripts/check-glibc.mjs`). También se verifica la protección de la rama predeterminada, la punta de la rama publicada y, si es anterior, que el commit solicitado pertenezca a ese historial. No se aceptan URLs ni órdenes de usuario como rutas de API.
 
 La aplicación registra la autorización y reserva un único intento **antes** de solicitar la ejecución. Un corte después de reservar puede dejar un envío sin confirmar: busca ese mismo intento, no lo repitas. La ejecución del proveedor apunta al commit de **control** y valida el commit **candidato** indicado en la petición. Un resultado del proveedor sin recibos no valida por sí solo las dos plataformas.
 

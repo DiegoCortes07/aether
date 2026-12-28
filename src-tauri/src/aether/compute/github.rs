@@ -21,10 +21,11 @@ pub(super) use reconcile::{cancel, Remote};
 
 const WORKFLOW: &str = "aether-compute.yml";
 const WORKFLOW_PATH: &str = ".github/workflows/aether-compute.yml";
-const CONTROL_FILES: [(&str, &str); 3] = [
+const CONTROL_FILES: [(&str, &str); 4] = [
     (WORKFLOW_PATH, include_str!("../../../../.github/workflows/aether-compute.yml")),
     (".github/aether-compute/runner.mjs", include_str!("../../../../.github/aether-compute/runner.mjs")),
     (".github/aether-compute/runner.test.mjs", include_str!("../../../../.github/aether-compute/runner.test.mjs")),
+    ("scripts/check-glibc.mjs", include_str!("../../../../scripts/check-glibc.mjs")),
 ];
 const MISMATCH: &str = "GitHub no devolvió datos completos de la cuenta, el destino y el flujo aprobados";
 const CONTROL: &str = "el flujo de Compute no está activo o no coincide con esta versión en la rama predeterminada protegida; revisa su instalación antes de confirmar";

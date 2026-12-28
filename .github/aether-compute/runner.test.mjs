@@ -3,9 +3,53 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { observedImage, isExecutableImage, validateDispatch, suiteEvidence, classifyRunFailure, verifyEnvironment, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine, outputBudgetDecision, reconcileOutputs, safeFailureReason, stageUpload, summarizeFile } from './runner.mjs';
+import { observedImage, isExecutableImage, inspectProduct, assessGlibc, combinedGlibcMaximum, glibcExecutionOptions, validateDispatch, suiteEvidence, classifyRunFailure, verifyEnvironment, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine, outputBudgetDecision, reconcileOutputs, safeFailureReason, stageUpload, summarizeFile } from './runner.mjs';
 
 const commit = 'a'.repeat(40);
+
+function elf64X64() {
+  const bytes = Buffer.alloc(120);
+  bytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0);
+  bytes.writeUInt16LE(3, 16);
+  bytes.writeUInt16LE(62, 18);
+  bytes.writeUInt32LE(1, 20);
+  bytes.writeBigUInt64LE(0x1000n, 24);
+  bytes.writeBigUInt64LE(64n, 32);
+  bytes.writeUInt16LE(64, 52);
+  bytes.writeUInt16LE(56, 54);
+  bytes.writeUInt16LE(1, 56);
+  bytes.writeUInt32LE(1, 64);
+  bytes.writeUInt32LE(5, 68); // executable PT_LOAD
+  bytes.writeBigUInt64LE(0x1000n, 80);
+  bytes.writeBigUInt64LE(64n, 72);
+  bytes.writeBigUInt64LE(56n, 96);
+  bytes.writeBigUInt64LE(56n, 104);
+  return bytes;
+}
+
+function pe32PlusX64() {
+  const pe = 0x80;
+  const optional = pe + 24;
+  const section = optional + 240;
+  const bytes = Buffer.alloc(0x400);
+  bytes[0] = 0x4d;
+  bytes[1] = 0x5a;
+  bytes.writeUInt32LE(pe, 0x3c);
+  bytes.write('PE\0\0', pe, 'ascii');
+  bytes.writeUInt16LE(0x8664, pe + 4);
+  bytes.writeUInt16LE(1, pe + 6);
+  bytes.writeUInt16LE(240, pe + 20);
+  bytes.writeUInt16LE(0x0002, pe + 22);
+  bytes.writeUInt16LE(0x20b, optional);
+  bytes.writeUInt32LE(0x1000, optional + 16);
+  bytes.writeUInt32LE(0x2000, optional + 56);
+  bytes.writeUInt32LE(0x200, optional + 60);
+  bytes.writeUInt32LE(0x1000, section + 12);
+  bytes.writeUInt32LE(0x20000000, section + 36); // IMAGE_SCN_MEM_EXECUTE
+  bytes.writeUInt32LE(0x200, section + 16);
+  bytes.writeUInt32LE(0x200, section + 20);
+  return bytes;
+}
 
 test('dispatch accepts an exact commit and safely defaults optional identity', () => {
   assert.deepEqual(validateDispatch({ commit }), {
@@ -133,17 +177,107 @@ test('failure receipts use fixed reason labels and never retain arbitrary runner
 });
 
 test('binary format smoke checks accept ELF and PE headers without executing candidate code', () => {
-  const elf = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]);
-  const pe = Buffer.alloc(72);
-  pe[0] = 0x4d;
-  pe[1] = 0x5a;
-  pe.writeUInt32LE(64, 0x3c);
-  pe.write('PE\0\0', 64, 'ascii');
+  const elf = elf64X64();
+  const pe = pe32PlusX64();
   assert.equal(isExecutableImage(elf, 'linux-x64'), true);
   assert.equal(isExecutableImage(pe, 'windows-x64'), true);
   assert.equal(isExecutableImage(elf, 'windows-x64'), false);
   assert.equal(isExecutableImage(pe, 'linux-x64'), false);
   assert.equal(isExecutableImage(Buffer.from('not an executable'), 'linux-x64'), false);
+});
+
+test('executable checks require complete x64 ELF and PE executable headers', () => {
+  for (const mutate of [
+    (bytes) => { bytes[1] |= 0x80; },
+    (bytes) => { bytes.writeUInt32LE(4, 68); },
+    (bytes) => { bytes.writeBigUInt64LE(0x2000n, 24); },
+    (bytes) => { bytes[4] = 1; },
+    (bytes) => { bytes[5] = 2; },
+    (bytes) => { bytes.writeUInt16LE(3, 18); },
+    (bytes) => { bytes.writeUInt16LE(1, 16); },
+    (bytes) => { bytes.writeBigUInt64LE(200n, 32); },
+  ]) {
+    const bytes = elf64X64();
+    mutate(bytes);
+    assert.equal(isExecutableImage(bytes, 'linux-x64'), false);
+  }
+  for (const mutate of [
+    (bytes) => { bytes[0x80] |= 0x80; },
+    (bytes) => { bytes.writeUInt32LE(0, 0x80 + 24 + 240 + 36); },
+    (bytes) => { bytes.writeUInt32LE(0x1800, 0x80 + 24 + 16); },
+    (bytes) => { bytes.writeUInt16LE(0x14c, 0x84); },
+    (bytes) => { bytes.writeUInt16LE(0x010f, 0x96); },
+    (bytes) => { bytes.writeUInt16LE(0x2000, 0x96); },
+    (bytes) => { bytes.writeUInt32LE(0x10000, 0x80 + 24 + 60); },
+  ]) {
+    const bytes = pe32PlusX64();
+    mutate(bytes);
+    assert.equal(isExecutableImage(bytes, 'windows-x64'), false);
+  }
+  assert.equal(isExecutableImage(elf64X64().subarray(0, 63), 'linux-x64'), false);
+  assert.equal(isExecutableImage(pe32PlusX64().subarray(0, 300), 'windows-x64'), false);
+});
+
+test('Linux ABI checks require actual bounded undefined-symbol GLIBC evidence', () => {
+  const symbols = [
+    '0000000000000000      DF *UND* 0000000000000000 (GLIBC_2.2.5) memcpy',
+    '0000000000000000      DF *UND* 0000000000000000 (GLIBC_2.34) __libc_start_main',
+  ].join('\n');
+  assert.deepEqual(assessGlibc({ status: 0, stdout: symbols }), { status: 'passed', maximum: '2.34', error: null });
+  const weak = '0000000000000000  w   DF *UND*\t0000000000000000 (GLIBC_2.18) __cxa_thread_atexit_impl';
+  assert.equal(assessGlibc({ status: 0, stdout: weak }).maximum, '2.18');
+  for (const version of ['2.035', '2.35.0.0', '2.4.65536']) {
+    assert.equal(assessGlibc({ status: 0, stdout: weak.replace('2.18', version) }).error, 'glibc_scan_unavailable');
+  }
+  assert.equal(assessGlibc({ status: 0, stdout: `${symbols}\n000 *UND* GLIBC_99` }).error, 'glibc_scan_unavailable');
+  assert.equal(assessGlibc({ status: 0, stdout: 'no versioned undefined symbols' }).error, 'glibc_version_unknown');
+  assert.equal(assessGlibc({ status: 0, stdout: symbols.replace('2.34', '2.36') }).error, 'glibc_version_exceeds_limit');
+  assert.equal(assessGlibc({ status: 1, stdout: symbols }).error, 'glibc_scan_unavailable');
+  assert.equal(assessGlibc({ status: 0, error: new Error('missing'), stdout: symbols }).error, 'glibc_scan_unavailable');
+  assert.equal(assessGlibc({ status: 0, stdout: 'x'.repeat(8 * 1024 * 1024 + 1) }).error, 'glibc_scan_unavailable');
+});
+
+test('glibc_max is emitted only for all five retained Linux products with valid compatible observations', () => {
+  const names = ['aether-tui', 'aether-observer', 'agent-radar-history', 'aether-agy-statusline', 'aether-worktrees'];
+  assert.equal(combinedGlibcMaximum('linux-x64', names, ['2.34', '2.35', '2.2.5', '2.17', '2.35']), '2.35');
+  assert.equal(combinedGlibcMaximum('windows-x64', names, ['2.34', '2.35', '2.2.5', '2.17', '2.35']), null);
+  assert.equal(combinedGlibcMaximum('linux-x64', names.slice(1), ['2.34', '2.35', '2.2.5', '2.17', '2.35']), null);
+  assert.equal(combinedGlibcMaximum('linux-x64', names, ['2.34', '2.36', '2.2.5', '2.17', '2.35']), null);
+  assert.equal(combinedGlibcMaximum('linux-x64', names, ['2.34', null, '2.2.5', '2.17', '2.35']), null);
+});
+
+test('ABI inspection uses only the fixed system objdump with bounded shell-free execution', () => {
+  const options = glibcExecutionOptions('/evidence/aether-tui', { PATH: 'bad', GH_TOKEN: 'secret' });
+  assert.deepEqual(options, {
+    cwd: '/', env: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' }, encoding: 'utf8',
+    maxBuffer: 8 * 1024 * 1024, timeout: 15_000, windowsHide: true, shell: false,
+  });
+});
+
+test('invalid formats and failed ABI scans remain available but are ineligible for smoke execution', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'compute-preflight-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const invalid = path.join(root, 'bad-elf');
+  fs.writeFileSync(invalid, Buffer.from('not ELF'));
+  let scannerCalled = false;
+  const bad = inspectProduct(invalid, 'linux-x64', () => { scannerCalled = true; throw new Error('must not scan'); });
+  assert.deepEqual(bad, { imageValid: false, abi: null, eligible: false, error: 'invalid_platform_executable' });
+  assert.equal(scannerCalled, false);
+  assert.equal(fs.existsSync(invalid), true);
+
+  const valid = path.join(root, 'valid-elf');
+  fs.writeFileSync(valid, elf64X64());
+  assert.equal(inspectProduct(valid, 'linux-x64', () => ({ status: 'passed', maximum: '2.35', error: null })).eligible, true);
+  const abiFailure = inspectProduct(valid, 'linux-x64', () => ({ status: 'failed', maximum: null, error: 'glibc_scan_unavailable' }));
+  assert.deepEqual(abiFailure, {
+    imageValid: true, abi: { status: 'failed', maximum: null, error: 'glibc_scan_unavailable' },
+    eligible: false, error: 'glibc_scan_unavailable',
+  });
+  assert.equal(fs.existsSync(valid), true);
+
+  const windows = path.join(root, 'valid.exe');
+  fs.writeFileSync(windows, pe32PlusX64());
+  assert.equal(inspectProduct(windows, 'windows-x64').eligible, true);
 });
 
 test('runtime smoke is enabled only by the exact trusted marker blob', () => {
