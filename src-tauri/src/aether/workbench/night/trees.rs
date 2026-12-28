@@ -126,6 +126,7 @@ fn reservation(repo: &Path, a: &Attempt) -> Result<Plan, String> {
         slug: name,
         commit_base: a.base.clone(),
         source_branch: None,
+        folder_reason: None,
     })
 }
 

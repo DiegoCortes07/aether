@@ -24,7 +24,7 @@ El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de e
 
 - Para una misión Git, AETHER registra repositorio, commit base, rama y worktree aislado. Solo el handoff y la revisión registrada son el punto de partida; cambios locales no confirmados no se copian.
 - Las carpetas de trabajo permitidas pueden aparecer en el selector como opciones aprobadas. `@ruta` identifica la carpeta opcional de `/new`; la tarjeta indica si se usa un worktree o una carpeta directa.
-- El modo carpeta no Git no crea rama/worktree ni produce un diff Git para examinar; el agente trabaja directamente en esa carpeta. Por eso no es equivalente al aislamiento de una misión Git.
+- El modo carpeta directa se aplica tanto a **carpetas sin Git** como a **repositorios Git que todavía no tienen commits** (donde no es posible crear una rama ni un worktree aislado). En ambos casos, en lugar de rechazar o provocar reintentos, AETHER advierte de la situación real y de que el agente trabajará directamente en la carpeta, permite elegir agente y modelo en la pantalla de inicio, conserva la tarea o handoff original (sin instrucciones de commit en rama) y mantiene la evaluación de riesgo y la confirmación habitual obligatoria. No crea rama/worktree ni produce un diff Git equivalente al aislamiento de una misión Git. Los repositorios Git normales con commits conservan el aislamiento en worktree (y siguen rechazando `isolation: "folder"`); los repositorios *bare* siguen rechazándose.
 - Una ruta equivocada, repositorio no permitido o recurso que cambió desde la propuesta puede ser rechazado. Vuelve a seleccionar la carpeta y revisa la tarjeta actual; no des por hecho que el intento se inició.
 
 ## Seguimiento y recuperación

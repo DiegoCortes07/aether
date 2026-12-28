@@ -16,7 +16,7 @@ const UNKNOWN: &str = "no lo identifico entre los agentes que conozco";
 /// A mission of this run as AETHER records it at its launch: where it works, its agent and what it was asked.
 fn mission(r: &Rig, id: &str, slug: &str, asked: &str) -> Mission {
     let plan = Plan { repo: r.t.repo.clone(), path: r.t.root.join("proj-worktrees").join(slug), branch: format!("aether/{slug}-{id}"), slug: slug.into(),
-        commit_base: "a".repeat(40), source_branch: Some("main".into()) };
+        commit_base: "a".repeat(40), source_branch: Some("main".into()), folder_reason: None };
     let request = MissionRequest { web_policy: crate::aether::mission_web::Policy::No, id: id.into(), plan, program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: asked.into(),
         note: None, launch: Default::default(), recommended: None, in_words: true, motive: None, shared_images: Vec::new() };
     Mission { request, hosted: String::new(), started_ms: 1, settled: None, failed: None, merged: None, discarded: false, settled_ms: None, ready: None }
@@ -27,7 +27,7 @@ fn claim(agent: &str, relation: &str) -> RelatedClaim { RelatedClaim { agent: ag
 /// What the model claims, grounded for a new mission of the rig's repository.
 fn grounded(r: &Rig, claims: Vec<RelatedClaim>) -> HandoffBrief {
     let plan = Plan { repo: r.t.repo.clone(), path: r.t.root.join("proj-worktrees").join("nueva"), branch: "aether/nueva-1a2b3c".into(), slug: "nueva".into(),
-        commit_base: "b".repeat(40), source_branch: Some("main".into()) };
+        commit_base: "b".repeat(40), source_branch: Some("main".into()), folder_reason: None };
     r.aether.ground_brief(HandoffBrief { objective: "Una misión nueva".into(), related: claims, ..Default::default() }, &plan)
 }
 
@@ -45,7 +45,7 @@ fn grounding_says_where_the_mission_works_from_its_own_plan() {
     let text = |path: &Path| path.to_string_lossy().into_owned();
     let (repo, tree) = (Path::new("work").join("Aether"), Path::new("work").join("Aether-worktrees").join("arranque-tui"));
     let plan = Plan { repo: repo.clone(), path: tree.clone(), branch: "aether/arranque-tui-1a2b3c".into(), slug: "arranque-tui".into(),
-        commit_base: "55f6310a1b2c3d4e5f60718293a4b5c6d7e8f901".into(), source_branch: Some("main".into()) };
+        commit_base: "55f6310a1b2c3d4e5f60718293a4b5c6d7e8f901".into(), source_branch: Some("main".into()), folder_reason: None };
     let brief = r.aether.ground_brief(HandoffBrief { objective: "Mejorar el arranque".into(), ..Default::default() }, &plan);
     assert_eq!(brief.project, Some(ProjectFacts::Worktree { name: "Aether".into(), repo: text(&repo), branch: "aether/arranque-tui-1a2b3c".into(),
         source_branch: Some("main".into()), base: "55f6310".into(), worktree: text(&tree) }));
@@ -64,7 +64,7 @@ fn the_candidates_of_a_comparison_are_grounded_in_what_they_share() {
     let repo = Path::new("work").join("Aether");
     let shared = |slug: &str| {
         let plan = Plan { repo: repo.clone(), path: Path::new("work").join("Aether-worktrees").join(slug), branch: format!("aether/{slug}-1a2b3c"), slug: slug.into(),
-            commit_base: "55f6310a1b2c3d4e5f60718293a4b5c6d7e8f901".into(), source_branch: Some("main".into()) };
+            commit_base: "55f6310a1b2c3d4e5f60718293a4b5c6d7e8f901".into(), source_branch: Some("main".into()), folder_reason: None };
         Aether::ground_shared_brief(HandoffBrief { objective: "Corrige el menú".into(), ..Default::default() }, &plan)
     };
     let (a, b) = (shared("menu-a"), shared("menu-b"));
