@@ -2,5 +2,6 @@
 mod download;
 mod evidence;
 mod github;
+mod machines;
 mod source;
 mod store;
