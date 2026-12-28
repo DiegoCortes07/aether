@@ -1,10 +1,10 @@
 use super::*;
 use crate::aether::workspace::Runner;
 use super::super::machines::Machine;
-use std::{cell::{Cell,RefCell},path::Path};
+use std::{cell::RefCell,path::Path,sync::atomic::{AtomicU8,Ordering}};
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-pub(super) struct Local(pub(super) Cell<u8>);
+pub(super) struct Local(pub(super) AtomicU8);
 
 impl Runner for Local {
     fn run(&self, _: &str, _: &[String], _: &Path) -> Result<(i32,String),String> {
@@ -22,7 +22,7 @@ impl Runner for Local {
     fn local_compute_pack(&self,_:&Path,commit:&str,_:Option<&str>)->Result<Vec<u8>,String>{
         assert_eq!(commit,HEAD);
         let mut bytes = b"PACK\0\0\0\x02\0\0\0\x01".to_vec();
-        bytes.resize(CHUNK+1,self.0.get());
+        bytes.resize(CHUNK+1,self.0.load(Ordering::Relaxed));
         Ok(bytes)
     }
 }
@@ -42,7 +42,7 @@ pub(super) fn ack(request:&Value,offset:usize) -> Value {
 #[test]
 fn exact_upload_rechecks_approval_before_data_and_uses_the_remote_offset_after_a_cut() {
     let (temp,mut db,p) = remote::tests::fixture(Role::Build);
-    let runner = Local(Cell::new(41));
+    let runner = Local(AtomicU8::new(41));
     let repo = Checkout::new(&runner,&temp.0);
     let card = command(&mut db,&repo,&p,"lab",||10,&no_ssh).unwrap();
     let r = db.list(Some(&p)).unwrap().remove(0);
@@ -51,10 +51,10 @@ fn exact_upload_rechecks_approval_before_data_and_uses_the_remote_offset_after_a
     assert_eq!(r.phase,Phase::Proposed);
     assert!(!r.body.contains("PACK"));
     assert!(command(&mut db,&repo,&p,&confirm.replace("builder","root"),||11,&no_ssh).is_err());
-    runner.0.set(99);
+    runner.0.store(99, Ordering::Relaxed);
     assert!(command(&mut db,&repo,&p,&confirm,||11,&no_ssh).is_err());
     assert_eq!(db.lookup(&p,r.id()).unwrap().phase,Phase::Proposed);
-    runner.0.set(41);
+    runner.0.store(41, Ordering::Relaxed);
     let calls = RefCell::new(Vec::new());
     let mut_payload = |_:&Path,_:&Machine,request:&Value| {
         assert_eq!(request["op"],"put");
@@ -92,7 +92,7 @@ fn exact_upload_rechecks_approval_before_data_and_uses_the_remote_offset_after_a
 #[test]
 fn imports_are_never_github_publication_and_a_bad_probe_does_not_send_history() {
     let (temp,mut db,p) = remote::tests::fixture(Role::Agent);
-    let runner = Local(Cell::new(9));
+    let runner = Local(AtomicU8::new(9));
     let repo = Checkout::new(&runner,&temp.0);
     for alias in ["github","pc","local","lab aabb","lab main"] {
         assert!(command(&mut db,&repo,&p,alias,||10,&no_ssh).is_err());
@@ -121,7 +121,7 @@ fn imports_are_never_github_publication_and_a_bad_probe_does_not_send_history() 
 #[test]
 fn a_node_without_an_import_grant_receives_only_the_empty_preflight() {
     let (temp, mut db, project) = remote::tests::fixture(Role::Build);
-    let runner = Local(Cell::new(8));
+    let runner = Local(AtomicU8::new(8));
     let repo = Checkout::new(&runner, &temp.0);
     command(&mut db, &repo, &project, "lab", || 10, &no_ssh).unwrap();
     let record = db.list(Some(&project)).unwrap().remove(0);
@@ -140,7 +140,7 @@ fn a_node_without_an_import_grant_receives_only_the_empty_preflight() {
 fn other_registry_denial_on_first_probe_sends_no_history_and_is_not_an_import_grant_error() {
     for (reason, hint) in [("other_registry", "otro registro"), ("clock_doubtful", "reloj"), ("state_changed", "estado persistente")] {
         let (temp, mut db, project) = remote::tests::fixture(Role::Build);
-        let runner = Local(Cell::new(8));
+        let runner = Local(AtomicU8::new(8));
         let repo = Checkout::new(&runner, &temp.0);
         command(&mut db, &repo, &project, "lab", || 10, &no_ssh).unwrap();
         let r = db.list(Some(&project)).unwrap().remove(0);

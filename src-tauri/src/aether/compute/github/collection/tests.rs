@@ -248,7 +248,7 @@ fn late_copy_columns_remain_bound_when_the_closed_original_had_no_archive_id() {
     let no_artifacts = response(&p, jobs(&p), json!({"total":0,"rows":[]}));
     let running = refresh_with(&no_artifacts, &mut db, &started, Request::Status, || 301, retained).unwrap().0;
     let closed = close_incomplete(&mut db, &running, p.challenge(), 302).unwrap();
-    let part = Report::read(&closed).unwrap().unwrap().parts[1].clone();
+    let [_, part] = Report::read(&closed).unwrap().unwrap().parts;
     assert!(part.artifact.is_none());
 
     let files = response(&closed, jobs(&closed), artifacts(&closed));
