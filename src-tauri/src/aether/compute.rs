@@ -6,6 +6,7 @@ mod github;
 mod machines;
 pub(crate) mod measurements;
 mod source;
+mod spending;
 mod ssh;
 mod store;
 
@@ -43,7 +44,8 @@ impl Aether {
                 let project = db.project(&repo.project_key()?)?;
                 compile::command(&mut db,&repo,&project,args,now_ms)?
             }
-            "equipos" | "gasto" | "ausencia" | "llevar" => return Err("esta operación de Compute aún no está disponible".into()),
+            "gasto" => spending::command(&mut db, args, now_ms())?,
+            "equipos" | "ausencia" | "llevar" => return Err("esta operación de Compute aún no está disponible".into()),
             _ => return Err("orden de Compute desconocida".into()),
         };
         if !db.read_only && db.snapshot(now_ms()).is_err() {

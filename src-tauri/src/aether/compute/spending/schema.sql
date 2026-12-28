@@ -1,0 +1,59 @@
+CREATE TABLE IF NOT EXISTS compute_spend_limits (
+  scope TEXT NOT NULL,
+  currency TEXT NOT NULL CHECK(length(currency)=3),
+  max_micro INTEGER NOT NULL CHECK(max_micro>=0),
+  changed_ms INTEGER NOT NULL,
+  PRIMARY KEY(scope,currency)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS compute_spend_rentals (
+  token TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  offer TEXT NOT NULL,
+  hours INTEGER NOT NULL CHECK(hours>0),
+  price_micro_per_hour INTEGER NOT NULL CHECK(price_micro_per_hour>0),
+  fixed_micro INTEGER NOT NULL CHECK(fixed_micro>=0),
+  currency TEXT NOT NULL CHECK(length(currency)=3),
+  max_micro INTEGER NOT NULL CHECK(max_micro>=0),
+  est_micro INTEGER NOT NULL DEFAULT 0 CHECK(est_micro>=0),
+  billed_micro INTEGER NOT NULL DEFAULT 0 CHECK(billed_micro>=0),
+  deadline_ms INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('intended','uncertain','active','stopped')),
+  created_ms INTEGER NOT NULL,
+  changed_ms INTEGER NOT NULL,
+  gone_ms INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS compute_spend_rentals_currency_state ON compute_spend_rentals(currency,state,gone_ms);
+CREATE INDEX IF NOT EXISTS compute_spend_rentals_provider_state ON compute_spend_rentals(provider,state,gone_ms);
+
+CREATE TABLE IF NOT EXISTS compute_spend_credits (
+  grant_id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  currency TEXT NOT NULL CHECK(length(currency)=3),
+  amount_micro INTEGER NOT NULL CHECK(amount_micro>0),
+  expires_ms INTEGER NOT NULL,
+  coverage TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending','confirmed')),
+  observed_ms INTEGER NOT NULL,
+  covered_through_ms INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS compute_spend_credits_provider ON compute_spend_credits(provider,currency,state,expires_ms);
+
+CREATE TABLE IF NOT EXISTS compute_spend_credit_reservations (
+  token TEXT NOT NULL REFERENCES compute_spend_rentals(token) ON DELETE RESTRICT,
+  grant_id TEXT NOT NULL REFERENCES compute_spend_credits(grant_id) ON DELETE RESTRICT,
+  amount_micro INTEGER NOT NULL CHECK(amount_micro>0),
+  created_ms INTEGER NOT NULL,
+  released_ms INTEGER,
+  PRIMARY KEY(token,grant_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS compute_fake_resources (
+  token TEXT PRIMARY KEY REFERENCES compute_spend_rentals(token) ON DELETE RESTRICT,
+  resource_id TEXT NOT NULL UNIQUE,
+  offer TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('active','stopped')),
+  deadline_ms INTEGER NOT NULL,
+  created_ms INTEGER NOT NULL,
+  changed_ms INTEGER NOT NULL DEFAULT 0
+) STRICT;
