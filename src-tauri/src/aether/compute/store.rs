@@ -114,6 +114,7 @@ impl Record {
 pub(super) enum Observation<'a> {
     Unknown,
     Active(&'a str),
+    Progress(&'a str, &'a Value),
     Finished(Outcome, &'a Value),
 }
 

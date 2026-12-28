@@ -145,3 +145,22 @@ fn daily_snapshots_are_readable_and_retain_seven_distinct_generations() {
         assert_eq!(p.id(), stored);
     }
 }
+
+#[test]
+fn partial_receipts_survive_a_disconnect_but_cannot_move_to_another_attempt() {
+    let temp = Fixture::new();
+    let mut db = temp.open();
+    let draft = proposal(&mut db);
+    let offer = db.claim(&draft, draft.challenge(), "alice", 12).unwrap();
+    let part = json!({"windows-x64":{"suite":"failed"}});
+    let r = db.observe(&offer, Observation::Progress("85", &part), 13).unwrap();
+    assert_eq!(r.handle.as_deref(), Some("85"));
+    assert_eq!(r.phase, Phase::Active);
+    assert!(db.observe(&r, Observation::Progress("86", &part), 14).is_err());
+    let lost = db.observe(&r, Observation::Unknown, 15).unwrap();
+    drop(db);
+    let mut db = temp.open();
+    let r = db.observe(&lost, Observation::Active("85"), 16).unwrap();
+    assert_eq!(r.receipt.as_ref(), Some(&part));
+    assert!(r.outcome.is_none());
+}

@@ -62,25 +62,33 @@ impl Store {
     pub fn observe(&mut self, old: &Record, observed: Observation<'_>, now: u64) -> Result<Record, String> {
         self.writable()?;
         if matches!(old.phase, Phase::Ended | Phase::Proposed) { return Err(CHANGED.into()); }
+        let encode = |receipt: &Value| -> Result<String, String> {
+            if !receipt.is_object() { return Err(INVALID.into()); }
+            let body = serde_json::to_string(receipt).map_err(error)?;
+            if body.len() > 512 * 1024 { return Err("resumen de recibo demasiado grande".into()); }
+            Ok(body)
+        };
         let (state, handle, outcome, receipt) = match observed {
             Observation::Unknown => ("uncertain", None, None, None),
-            Observation::Active(id) => {
+            Observation::Active(id) | Observation::Progress(id, _) => {
                 if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control)
                     || old.handle.as_deref().is_some_and(|existing| existing != id) { return Err(INVALID.into()); }
-                ("active", Some(id), None, None)
+                let progress = match observed {
+                    Observation::Progress(_, data) => Some(encode(data)?),
+                    _ => None,
+                };
+                ("active", Some(id), None, progress)
             }
             Observation::Finished(outcome, receipt) => {
-                if !receipt.is_object() || (outcome == Outcome::Passed && old.handle.is_none()) { return Err(INVALID.into()); }
-                let body = serde_json::to_string(receipt).map_err(error)?;
-                if body.len() > 512 * 1024 { return Err("resumen de recibo demasiado grande".into()); }
-                ("ended", None, Some(outcome.key()), Some(body))
+                if outcome == Outcome::Passed && old.handle.is_none() { return Err(INVALID.into()); }
+                ("ended", None, Some(outcome.key()), Some(encode(receipt)?))
             }
         };
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
         one(tx.execute("UPDATE runs SET state=?1,outcome=?2,revision=revision+1,changed_ms=?3
             WHERE run_id=?4 AND revision=?5 AND spec_sha=?6 AND state NOT IN ('ended','proposed')",
             params![state,outcome,now,old.id(),old.revision,old.digest]).map_err(error)?)?;
-        one(tx.execute("UPDATE attempts SET state=?1,handle=coalesce(handle,?2),receipt=?3,receipt_sha=?4,ended_ms=?5
+        one(tx.execute("UPDATE attempts SET state=?1,handle=coalesce(handle,?2),receipt=coalesce(?3,receipt),receipt_sha=coalesce(?4,receipt_sha),ended_ms=?5
             WHERE run_id=?6 AND attempt=1 AND ended_ms IS NULL AND (handle IS NULL OR ?2 IS NULL OR handle=?2)",
             params![state,handle,receipt,receipt.as_ref().map(|v| sha256(v.as_bytes())),outcome.map(|_| now),old.id()]).map_err(error)?)?;
         event(&tx, old, now, outcome.unwrap_or(state))?;

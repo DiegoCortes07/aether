@@ -130,3 +130,59 @@ fn an_explicit_provider_reference_is_saved_for_recovery() {
     assert_eq!((account.user, account.repo, account.workflow), (31, 42, 99));
     assert_eq!(api.writes(), 1);
 }
+
+fn provider_run(p: &Record) -> Value {
+    json!({"id":101,"path":WORKFLOW_PATH,"workflow_id":99,"repo":42,"actor":31,
+        "head_branch":"main","head_sha":"b".repeat(40),"event":"workflow_dispatch",
+        "run_attempt":1, "display_title":format!("Aether Compute {}.1 {}", p.id(),p.plan.run.source_sha),
+        "status":"in_progress","conclusion":null})
+}
+
+fn lost_offer() -> (Temp, Store, Record) {
+    let (tmp, mut db, p) = fixture();
+    let offer = launch(&Api::with(ready("LOST")), &mut db, &p, p.challenge(), "alice", "sin-pago", || 101).unwrap();
+    (tmp, db, offer)
+}
+
+#[test]
+fn reconcile_lost_requires_unique_display_identity_and_pins_the_handle() {
+    let (_tmp, mut db, old) = lost_offer();
+    let run = provider_run(&old);
+    for invalid in [json!({"total":0,"count":0,"rows":[]}),
+                    json!({"total":2,"count":2,"rows":[run,run]}),
+                    json!({"total":2,"count":1,"rows":[run]})] {
+        let api = Api::with(vec![user(),repository(),invalid.to_string()]);
+        assert!(resolve(&api, &mut db, &old, 102).is_err());
+        assert_eq!(api.writes(), 0);
+    }
+    let api = Api::with(vec![user(),repository(),json!({"total":1,"count":1,"rows":[run]}).to_string()]);
+    let (bound, state) = resolve(&api, &mut db, &old, 105).unwrap();
+    assert_eq!(state, Remote::Running);
+    assert_eq!(bound.handle.as_deref(), Some("101"));
+    assert_eq!(api.writes(), 0);
+    for (key, wrong) in [("head_sha",json!("a".repeat(40))), ("repo",json!(99)), ("actor",json!(1)),
+        ("run_attempt",json!(2)), ("workflow_id",json!(1)), ("id",json!(102)), ("head_branch",json!("test")),
+        ("event",json!("push")), ("path",json!("other")), ("display_title",json!("wrong"))] {
+        let mut bad = run.clone();
+        bad[key] = wrong;
+        let api = Api::with(vec![user(), repository(), bad.to_string()]);
+        assert!(resolve(&api,&mut db,&bound,106).is_err());
+        assert_eq!(api.writes(), 0);
+    }
+}
+
+#[test]
+fn cancel_binds_identity_before_calling_and_lost_reply_is_not_proof_of_stop() {
+    let (_tmp, mut db, old) = lost_offer();
+    let api = Api::with(vec![user(),repository(),
+        json!({"total":1,"count":1,"rows":[provider_run(&old)]}).to_string(),user(),"LOST".into()]);
+    assert!(cancel(&api, &mut db, &old, "wrong", || 103).is_err());
+    assert!(api.calls.lock().unwrap().is_empty());
+    let stopped = cancel(&api,&mut db,&old,old.challenge(),|| 104).unwrap();
+    assert!(stopped.stop_requested);
+    assert_eq!(stopped.phase, Phase::Uncertain);
+    assert_eq!(stopped.handle.as_deref(), Some("101"));
+    assert!(stopped.outcome.is_none());
+    assert_eq!(api.writes(), 1);
+    assert!(api.calls.lock().unwrap().last().unwrap().iter().any(|a| a.ends_with("actions/runs/101/cancel")));
+}

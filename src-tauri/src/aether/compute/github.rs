@@ -12,6 +12,9 @@ use std::path::Path;
 
 #[cfg(test)]
 mod tests;
+mod reconcile;
+use reconcile::resolve;
+pub(super) use reconcile::{cancel, Remote};
 
 const WORKFLOW: &str = "aether-compute.yml";
 const WORKFLOW_PATH: &str = ".github/workflows/aether-compute.yml";

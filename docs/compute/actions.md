@@ -12,3 +12,9 @@ Si no puedes confirmar una de estas condiciones, no lances el trabajo. La declar
 Tras la confirmación se comprueba la sesión, la identidad del repositorio, la instalación y el contenido exacto del flujo y sus dos archivos de control. También se verifica la protección de la rama predeterminada, la punta de la rama publicada y, si es anterior, que el commit solicitado pertenezca a ese historial. No se aceptan URLs ni órdenes de usuario como rutas de API.
 
 La aplicación registra la autorización y reserva un único intento **antes** de solicitar la ejecución. Un corte después de reservar puede dejar un envío sin confirmar: busca ese mismo intento, no lo repitas. La ejecución del proveedor apunta al commit de **control** y valida el commit **candidato** indicado en la petición. Un resultado del proveedor sin recibos no valida por sí solo las dos plataformas.
+
+### Tras un corte
+
+`/compilar actualizar <id>` usa la misma cuenta de `gh`. Si falta el identificador del proveedor, busca un único título con el ID, intento y commit. Se rechazan respuestas truncadas o ambiguas, más de 1.000 candidatos, otro actor, repositorio, rama, revisión de control, evento o flujo y las reejecuciones desde la página de GitHub. Si no aparece ningún intento, el resultado sigue siendo desconocido. **No se reenvía**. No uses el botón de reejecución de GitHub para recuperar una solicitud.
+
+`/compilar cancelar <id> <huella>` descarta una propuesta local sin tocar GitHub. Para una ejecución enviada, confirma primero a qué intento pertenece; guarda la petición de parada antes de pedir la cancelación. Vuelve a consultar: el trabajo puede haber terminado antes de que llegue la petición. Actualizar nunca reenvía ni la ejecución ni la cancelación. Los resultados parciales ya guardados sobreviven a un corte.
