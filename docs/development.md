@@ -4,6 +4,8 @@ Para ejecutar la aplicación consulta [los requisitos e instrucciones de compila
 
 ## Validación en otra máquina
 
+Para un commit individual, consulta [Aether Compute](compute/README.md) y sus [comprobaciones externas pendientes](compute/pilots.md). El flujo manual necesita un commit ya publicado; un cambio solo local requiere una entrega autorizada por separado. `/compilar entrega` resume evidencia: no avanza ramas.
+
 Para coordinar varias ramas con GitHub Actions, consulta el [piloto de Aether Cloud Integration](cloud-integration.md). Preparar el perfil no activa el proyecto ni autoriza publicar código.
 
 **En el PC de trabajo se edita y se revisa el diff. Las pruebas y la compilación se hacen en otra máquina.** Esta es la [regla para los agentes del repositorio](../AGENTS.md), no un bloqueo de los comandos. También se aplica a las pruebas filtradas y a `quick`, que puede compilar dependencias. No inicies una integración local que ejecute esos pasos.

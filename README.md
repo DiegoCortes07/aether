@@ -94,7 +94,7 @@ Desde la **raíz** del repositorio:
 | Revisión rápida de Rust y scripts; puede compilar dependencias | `node scripts/verify.mjs quick` |
 | Pruebas de los tres paquetes Rust y scripts | `node scripts/verify.mjs full` |
 
-[Guía de desarrollo, pruebas y empaquetado](docs/development.md) · [Configuración de verificación](.aether/project.json) · [Índice de toda la documentación](docs/README.md)
+[Compute: compilar fuera de tu PC y recuperar resultados](docs/compute/README.md) · [Guía de desarrollo, pruebas y empaquetado](docs/development.md) · [Configuración de verificación](.aether/project.json) · [Índice de toda la documentación](docs/README.md)
 
 ## Licencia
 

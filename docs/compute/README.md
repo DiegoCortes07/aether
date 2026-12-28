@@ -1,0 +1,49 @@
+# Aether Compute: compilar fuera de tu PC
+
+**Estado: implementación para pilotos, sin validación externa todavía.** Preparar una propuesta no inicia el trabajo. Nada publica tu rama, crea una VM ni cambia a otro destino si falla el elegido.
+
+| Quiero… | Empieza por | ¿Sale algo del PC? |
+|---|---|---|
+| Ver trabajos y recuperar una descarga | `/compilar`, después `/compilar ver <id>` | No, hasta consultar o recoger |
+| Probar un commit en Windows y Linux | `/compilar full <SHA> en github` | No al proponer. Confirmar usa GitHub y consume cuota |
+| Compilar en una VM Linux ya creada | `/equipos proyecto`, [preparación manual](manual-setup.md) | Registrar y preparar es local. La sonda confirmada usa SSH |
+| Comparar equipos y tiempos | [`/compilar destinos`](placement.md) y [`/compilar recursos`](measurements.md) | No |
+| Encargar una tarea de Codex | [`/llevar`](continuity.md) | Solo se envía con aprobación del intento; requiere una cuenta remota propia |
+| Revisar lo sucedido mientras no estaba | [`/ausencia informe`](briefing.md) y [`/ausencia avisos`](notices.md) | No; muestran lo último que conoce tu PC |
+| Revisar una VM o simular costes | [`/gasto`](spending.md) | No; no consulta al proveedor y **no apaga la VM** |
+
+Son órdenes directas del chat, no mensajes al modelo. Selecciona la sesión de tu proyecto. Si no hay una, indica la raíz absoluta, por ejemplo `/compilar @"C:\Proyectos\Mi aplicación" full`. En los ejemplos, sustituye los campos entre `< >`; no pegues tokens, claves privadas ni conversaciones. [Referencia de órdenes](chat.md).
+
+## 1. Obtener las dos plataformas de un commit publicado
+
+Necesitas un repositorio privado, el [flujo manual y su controlador](validation.md) en la rama predeterminada protegida y una sesión autorizada de `gh`. **Una rama que solo existe en tu PC no está disponible en Actions**. No hay subida automática ni rama temporal. Si no puedes garantizar que la facturación está bloqueada, no confirmes. Revisa las [condiciones y el coste de Actions](actions.md).
+
+1. **Proponer.** `/compilar full <SHA> en github` prepara el commit de 40 caracteres. Puedes omitir el SHA para un HEAD limpio. Revisa repositorio, cuenta, commit probado, control, cuota y plazo.
+2. **Decidir.** Solo si coinciden, usa la línea `/compilar confirmar …` de esa tarjeta antes del vencimiento. La huella identifica la petición, **no** es el SHA de Git. La cuenta y la condición de facturación deben ser tuyas. No confirmes una segunda vez si no llegó respuesta.
+3. **Consultar.** `/compilar actualizar <id>` usa el mismo proveedor. Puedes cerrar Aether y volver con `/compilar`. Un estado incierto no indica rechazo ni finalización. Para detener, usa `/compilar cancelar <id> <huella>` y consulta hasta obtener evidencia del resultado.
+4. **Recoger.** `/compilar recoger <id> <huella> todos` recupera lo disponible, aunque alguna prueba falle. Sin selector o con `todos`, comprueba y reutiliza las copias completas. `windows` y `linux` piden una copia nueva de esa plataforma. Repite después de un corte; no repitas la ejecución. No se abren ni instalan ejecutables.
+5. **Comprobar.** `/compilar archivos <id>` vuelve a leer tamaños y SHA-256 sin red. `/compilar entrega <id>` exige [evidencia de ambas plataformas](delivery.md) para el HEAD limpio exacto. No integra, no publica y no sustituye la autorización del responsable de `develop`.
+
+**Si falla algo:** una descarga íntegra no implica pruebas correctas. Consulta el [diagnóstico](diagnosis.md) y la [evidencia](artifacts.md). Un informe truncado no prueba que el fallo sea del código. Una comparación con otra base puede necesitar otra ejecución aprobada. [Avisar al autor](author.md) exige una misión local identificada y otra confirmación.
+
+## 2. Usar la VM Linux que tú preparaste
+
+1. Separa las cuentas de sistema de **compilación** y **agente**. Comprueba la clave pública del host por otro canal. Registra cada cuenta con su alias; en Google usa `google`, no `own`. Sigue el [alta y la política](equipos.md), la [instalación manual](node-setup.md) y la [restricción de la clave](gate.md).
+2. Revisa `/equipos preparar <alias> build` o `agent`. La vista previa requiere completar la política en el servidor. Confirma aparte la sonda de `/equipos probar <alias>` y el permiso por proyecto y rol. Una sonda no concede acceso. En Google [vincula un compromiso de apagado vigente](manual-setup.md#google-fijar-un-límite-antes-de-enviar-trabajo) antes de enviar trabajo.
+3. El commit exacto debe estar en el nodo. Si no lo está, revisa [qué historial se transferiría](pack.md) y `/equipos enviar ayuda`. Una [instantánea](snapshot.md) incluye cambios sin confirmar **solo** después de revisarla. Crear, transferir y ejecutar son decisiones distintas.
+4. `/compilar full <SHA> en <alias>` propone pruebas Linux; `/compilar release <SHA> en <alias>` propone sus cinco binarios. **Son dos solicitudes distintas**. [Comprobar la preparación](readiness.md) consulta la máquina sin enviar el código ni aprobar el trabajo. No certifica capacidad futura.
+5. Tras confirmar, usa `actualizar` para el [progreso](progress.md). Para un `release` correcto usa `/compilar recoger <id> <huella> linux`. Si se corta, repite la misma [transferencia](transfers.md). Esta ruta no valida Windows.
+
+El corte declarado en Aether no sustituye al del proveedor. Comprueba en Google la VM, discos, IP y cargos pendientes, incluso si dejaste de ver el equipo en Aether. [Qué está preparado y qué no para Google](google.md).
+
+## 3. Llevar una tarea, no una sesión
+
+En una cuenta de agente de confianza con su propio Codex ya configurado, prepara `/llevar <alias> codex <SHA> -- <resumen>`. Es un turno nuevo: no se copian credenciales ni la sesión del PC. Revisa quién recibe el resumen, el acceso del modelo al código y los límites antes de confirmar. [Tarea y cuota](continuity.md).
+
+- **Al regresar:** `/ausencia informe` no contacta al equipo. Usa `/llevar actualizar <id>` para el estado y `/llevar actividad <id> actualizar` para [sucesos](agent-events.md). Una desconexión no prueba que el trabajo haya terminado.
+- **Con cuota agotada:** se avisa localmente y se espera. No se cambia de cuenta ni de máquina. Solo con una suspensión confirmada puedes pedir `/llevar parcial <id>`; no equivale a terminar bien.
+- **Con resultado:** `/llevar resultado <id>` solicita el manifiesto. Revisa la oferta antes de `/llevar recoger …`. Examina `/llevar archivos <id>` y el [parche en cuarentena](results.md). No se aplica al proyecto. Continuar requiere revisar el árbol, un nuevo resumen y otra aprobación.
+
+## Antes del primer uso real
+
+Consulta [el alcance y los pilotos pendientes](pilots.md). Ni una simulación ni las pruebas escritas demuestran que un proveedor, repositorio, imagen o VM concretos funcionen. [Política de validación externa del repositorio](../development.md#validación-en-otra-máquina).
