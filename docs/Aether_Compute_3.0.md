@@ -534,3 +534,591 @@ La TUI y el chat conservan su motor (`src-tauri/src/tui/chat/panel.rs:235`). Mue
 `aether-node` usa `aether-run` y `aether-worktrees`, y ninguna de esas bibliotecas conoce la interfaz. Así el nodo se prueba sin el resto de Aether. Las máquinas con agentes instalan además el paquete completo.
 
 [Volver al índice](#indice)
+
+---
+
+<a id="s6"></a>
+
+## 6. Contratos e interfaces entre componentes
+
+Los nombres, mensajes y formatos de esta sección y de T6–T8 son propuestas, no interfaces que se puedan invocar hoy. La aceptación de un formato no autoriza la operación.
+
+Los componentes se comunicarán con archivos y mensajes JSON con número de versión. La primera versión, el contrato 1, contiene solo lo que usan las fases 1 y 2; cada unidad de trabajo posterior añade lo que necesita. El detalle está en T6. Todo es propuesta.
+
+### 6.1 Formatos y reglas comunes
+
+- **Contrato 1, que ya no cambia de significado:** receta de clase `task`, petición, permiso, aprobación y recibo (C5, biblioteca `aether-run`); carpeta del intento y contrato del programa (C9, supervisor); mensajes del enlace (C10, canal SSH).
+- **Borradores hasta la unidad que los construye:** plan (C24), horarios y series (C26) y flujos (C41).
+
+Una **ejecución** es un trabajo pedido y un **intento**, cada vez que se ejecuta, siempre en una sola máquina. Una huella es el SHA-256 de los bytes exactos. Un dato desconocido es `null`, nunca cero (T6.1).
+
+### 6.2 La carpeta del intento
+
+En Linux está en `~/.local/state/aether/runs/<run_id>/<intento>/`, dentro de la carpeta de estado actual (`src-tauri/src/platform_paths.rs:64`). En Windows no existirá hasta la fase 8.
+
+| Archivo | Contenido |
+|---|---|
+| `spec.json`, `approval.json` | Petición y aprobación; no cambian |
+| `owner.json` | Unidad del sistema y responsable |
+| `lock` | Lo bloquea el supervisor mientras vive |
+| `state.json`, `events.jsonl` | Estado actual y sucesos |
+| `output.log`, `report.ndjson` | Salida y avances del programa |
+| `out/`, `ckpt/` | Resultados y puntos de control |
+| `stop` | Petición de parada |
+| `receipt.json` | Resultado; única prueba de final |
+
+Cuatro reglas impiden ejecutar dos veces un trabajo o darlo por perdido mientras sigue vivo:
+
+1. La carpeta se prepara con otro nombre, se guarda en disco y se publica con un solo renombrado, antes de lanzar nada.
+2. Repetir el envío devuelve el estado del intento. Si su unidad del sistema nunca llegó a empezar, la lanza.
+3. El supervisor, el proceso que vigila el intento, toma `lock`, termina sin hacer nada si ya hay recibo y, si no, escribe `state.json` antes de cualquier otra cosa. Sin recibo ni `state.json`, el trabajo «no ha empezado».
+4. Un intento solo se declara interrumpido (`lost`) con la unidad inactiva y su grupo de procesos vacío. Quien lo comprueba toma `lock` y escribe un recibo `lost`.
+
+### 6.3 Receta, contrato 1
+
+Cada receta es un archivo de `.aether/recipes/`, de la carpeta del usuario o de las incluidas en Aether. `project.json` no cambia, porque los programas actuales rechazan claves nuevas (`crates/aether-worktrees/src/config.rs:104`); sus secciones se ofrecen como `project:verify.quick`, `project:verify.full` y `project:build`.
+
+```json
+{"recipe":1,"name":"release-linux","title":"compilar Aether","kind":"task","source":"project",
+ "env":{"kind":"native","tools":{"rust":{"from":"rust-toolchain.toml"},"node":{"version":"24"}}},
+ "steps":[{"run":["cargo","build","--release","--locked","--bin","aether-tui"],"cwd":"src-tauri"}],
+ "needs":{"os":"linux","arch":"x64","cpu":4,"memoryMb":12288,"diskMb":30720},
+ "outputs":[{"name":"exe","paths":["src-tauri/target/release/aether-tui"],"policy":"bring","required":true}],
+ "keep":["src-tauri/target"],
+ "limits":{"timeSecs":5400,"idleSecs":600,"logMb":64,"cost":null},
+ "retry":{"on":["infrastructure"],"max":2},"effects":"none"}
+```
+
+`rust-toolchain.toml` no existe todavía; lo crea C1 (validación en GitHub).
+
+| Clave | Valor y valor por defecto |
+|---|---|
+| `recipe`, `name`, `kind`, `steps`, `effects` | Obligatorias. `effects` es `none`, `idempotent` o `external` |
+| `source` | `project` (código fijado, por defecto) o `none` |
+| `env.tools` | Herramientas y versiones, lo único que se puede instalar |
+| `steps[]` | `run`, lista de argumentos y nunca texto de consola; `name`, `cwd`, `vars`, `secrets`; `tests: true` si el paso prueba el resultado |
+| `params` | Parámetros con tipo y valor por defecto |
+| `needs` | Sistema, arquitectura, hilos, memoria, disco y otros datos (`facts`) |
+| `outputs[]` | `policy`: `bring`, traer; `offer`, ofrecer; `never`, por defecto. `required`, `maxMb`, `keepDays` (14) |
+| `keep` | Rutas que conserva la copia preparada |
+| `limits` | Tiempo activo con reintentos (3600 s), inactividad (por defecto, solo avisa), registro (64 MB) y gasto (ninguno) |
+| `retry` | Clases de fallo y reintentos; por defecto, ninguno |
+| `recheck` | Tras un fallo, repetir en limpio (`clean`) y en el commit base (`base`). Por defecto, en `project:…` |
+
+- Lo marcado `bring` no pasa de 100 MB por ejecución; el resto se ofrece, con un aviso. La ejecución solo falla por una salida si es `required` y falta.
+- `recheck` se rechaza con `effects: external`, repite solo las pruebas fallidas y tiene un límite propio, `limits.recheckSecs` (1800 s, propuesta). El error se enseña antes de comprobar nada (sección 17.6).
+- Al sustituir valores, `needs`, `limits` y `params` cambian clave a clave; `null` anula una.
+
+Agentes, series, GPU y flujos añaden sus claves después (T6.3).
+
+### 6.4 Contrato del programa
+
+Es opcional. El programa recibe variables `AETHER_…` con rutas, parámetros y hora de fin, y puede escribir avances, métricas y resultados (T6.4). El éxito lo deciden el código de salida y las salidas obligatorias, no lo que declare.
+
+### 6.5 Operaciones del enlace
+
+El PC abre una conexión SSH y conversa con `aether-node`, el programa de cada máquina, sin puertos abiertos ni reenvíos.
+
+| Operación | Qué hace |
+|---|---|
+| `hello` | Acuerda la versión e identifica a las dos partes |
+| `probe` | Lee los datos de la ficha |
+| `put` | Envía archivos, secretos, respuestas, encargos, reglas o el programa del nodo |
+| `start` | Crea el intento o devuelve el que ya existe |
+| `status`, `list`, `events` | Consultan |
+| `cancel` | Detiene, suspende o retira de la cola, aunque el intento aún no exista |
+| `fetch` | Lee un archivo del intento |
+| `forget` | Borra lo voluminoso y conserva el recibo |
+| `plan.put`, `plan.get`, `plan.change` | Entregan, consultan y retiran un plan; pausan o terminan un horario. Desde C24 |
+
+La clave SSH solo permite `serve`, para estos mensajes; `recv` y `send`, para bloques grandes; `attach`, para una terminal; y las dos órdenes de Git sobre el repositorio del proyecto (T6.5 y sección 12.3). El código viaja con `git push` y `git fetch` (sección 10.2).
+
+Que una máquina no conteste nunca permite usar otra. Tampoco basta que no conozca el intento: antes debe confirmar una cancelación, que deja un recibo `refused` e impide que empiece un envío retrasado (sección 14.2).
+
+### 6.6 Controladores
+
+El nodo solo sabe ejecutar recetas. Un agente es otro programa, `aether-tui --agent-run <carpeta>`, que el nodo lanza y supervisa como cualquier proceso (T6.6).
+
+### 6.7 Proveedores
+
+Los proveedores serán código interno, con dos interfaces: `MachineProvider` alquila máquinas y `Executor` ejecuta un trabajo completo en un servicio como GitHub Actions (T6.7). Una creación sin respuesta no se repite: se busca por su etiqueta. Una máquina solo se borra cuando el recibo, el final del registro y los commits de un agente constan en un almacén. Los proveedores escritos por terceros quedan para la fase 8 (sección 29.1).
+
+### 6.8 Recibo
+
+`receipt.json` anota código, máquina, entorno, pasos, pruebas fallidas (también las que ya fallaban en el commit base), salidas, tiempos, memoria y coste (T6.8). `tested_on` indica en qué sistema se probó. Un recibo válido del mismo commit y sistema acredita las pruebas de ese código. Para afirmar que se probó el archivo concreto hay que vincular también su huella y la prueba que lo usó (17.3).
+
+Prueba el final frente a fallos, no frente a código hostil con la misma cuenta ni a una máquina que mienta (sección 12.11).
+
+### 6.9 Aprobación, permiso y responsable
+
+- **Aprobación.** Queda ligada a la huella de la petición: cambiar receta, código, máquinas o límites la invalida. La de un horario autoriza cada una de sus citas.
+- **Permiso.** Fija tiempo, dinero, reintentos y hora máxima. La máquina aplica lo más estricto entre el permiso y sus reglas. Un intento nuevo recibe lo consumido por los anteriores (`used`) y no renueva ningún límite.
+- **Reglas de la máquina.** Son los proyectos, usos y clase de datos que admite, enviados por el PC. Detectan errores y limitan al responsable de un plan; no protegen de quien tenga la clave.
+- **Responsable.** `owner` es la máquina que decide el paso siguiente de una ejecución y `epoch`, un número que sube cada vez que cambia. Desde la primera versión, las máquinas rechazan órdenes con un `epoch` menor.
+- **Entrega de un plan.** Desde que el PC lo envía hasta conocer la respuesta, no decide sobre esas ejecuciones. Al volver, actúa a través del responsable, que lo sigue siendo hasta que terminan.
+- **PC restaurado.** Se presenta con otro identificador y las máquinas rechazan sus órdenes hasta que la persona lo confirma.
+
+Los documentos, incluida la política `compute.json`, están en T6.9.
+
+### 6.10 Versiones y compatibilidad
+
+- Al conectar se usa la mayor versión que ambos entienden; si no la hay, se ofrece actualizar.
+- Tras actualizar el nodo, cada intento termina con el programa que lo empezó.
+- Un campo opcional nuevo solo se envía si la máquina lo anuncia en `caps`, su lista de capacidades.
+- Una clave desconocida en algo que autoriza o limita se rechaza, salvo si empieza por `x-`: podría ser un límite sin aplicar. En una respuesta o un recibo se conserva y no se usa.
+- Un cambio de significado exige otra versión; el PC sigue leyendo las anteriores.
+- Un estado o motivo desconocido se trata como «no se sabe», nunca como éxito.
+
+El host de terminales exige hoy la misma versión de protocolo (`src-tauri/src/terminal/client.rs:604-607`) y a veces la misma compilación (`src-tauri/src/terminal/client.rs:285-287`); C2 (host por capacidades) aplicará estas reglas.
+
+[Volver al índice](#indice)
+
+---
+
+<a id="s7"></a>
+
+## 7. Modelo de datos
+
+Las ejecuciones se guardarán en un archivo SQLite nuevo, `runs.db`. En el PC es un índice de lo que consta en las máquinas; en la máquina responsable de un plan entregado, el mismo esquema guarda ese plan. Llegará a tener 23 tablas, pero cada unidad de trabajo añade solo las suyas: la primera, siete. `radar_memory.db` no cambia. El SQL está en T7. Todo es propuesta.
+
+### 7.1 Por qué un archivo aparte
+
+La base actual (`src-tauri/src/persistence.rs:88`) no lleva número de versión y trabaja con `synchronous=NORMAL` (`src-tauri/src/persistence.rs:725`), modo en el que [una transacción confirmada puede deshacerse tras un corte de corriente](https://www.sqlite.org/pragma.html). Eso es aceptable para un historial, no para «ya envié este trabajo» o «ya reservé este dinero», que se guardarán con `synchronous=FULL`.
+
+`runs.db` se crea con la primera misión o receta que se lance; quien no lance ninguna no tendrá ningún archivo nuevo. Un programa anterior sigue escribiendo en un archivo más nuevo, porque las tablas y columnas añadidas son opcionales. Solo un cambio de compatibilidad lo obliga a abrirlo en modo de lectura (T7.1).
+
+### 7.2 Tablas por unidad
+
+| Unidad | Tablas | Qué guardan |
+|---|---|---|
+| C6, base de ejecuciones | `run_specs`, `runs`, `attempts`, `run_events`, `run_files`, `code_runs`, `run_stats` | Peticiones, ejecuciones, intentos, sucesos, archivos, código y medidas |
+| C11, añadir una máquina | `machines`, `machine_facts` | Cuentas dadas de alta, su equipo, su coste mensual y su ficha |
+| C12, permisos | `machine_grants` | Permisos de cada proyecto por máquina |
+| C22, «Ejecutar en» | `recipe_approvals` | Recetas que pueden empezar sin tarjeta |
+| C23, agente remoto | `agent_sessions`, `assignments`, `asks` | Sesiones, encargos y preguntas |
+| C24, entrega del plan | `plans` | Planes entregados y su responsable |
+| C26, series y horarios | `schedules` | Horarios |
+| C28, dinero | `rentals`, `charges` | Recursos de pago, con su reserva, y cargos |
+| C29, Hugging Face Jobs | `stores` | Almacenes |
+| C34, modelos | `data_versions`, `data_places` | Versiones y dónde hay copias |
+| C36, catálogo de datos | `moves` | Traslados |
+| C42, motor de flujos | `workflow_nodes` | Pasos de un flujo |
+
+Los topes de dinero no tienen tabla: cada reserva los lee del último `compute.json` aprobado. Una reserva abierta cuenta en todos los periodos hasta que consta que el recurso ya no existe (T7.3).
+
+### 7.3 Quién escribe
+
+Cada fila tiene un solo escritor. Los demás guardan copias y solo las sustituyen por una revisión mayor.
+
+| Datos | Quién escribe | De dónde se recuperan sin copia |
+|---|---|---|
+| Ejecuciones, encargos, preguntas, planes y horarios | La máquina responsable | De ella y de las carpetas de intento |
+| Intentos, archivos y sesiones | El responsable, con lo que dice la máquina que ejecuta | De las carpetas de intento |
+| Medidas | El registro del PC, al leer cada recibo | De los recibos que conserven las máquinas |
+| Máquinas, permisos y aprobaciones | El registro del PC | De ningún sitio |
+| Alquileres y cargos | Quien reserva: el PC o el responsable | Los recursos, preguntando al proveedor; el gasto, de ningún sitio |
+| Almacenes y datos | El registro del PC | Del almacén |
+
+Hasta la fase 4, una misión local se lee y se recupera desde `radar_memory.db`. Su fila en `runs.db` solo guarda tiempos y resultado.
+
+### 7.4 Conservación
+
+Los plazos son propuestas (pregunta P32). La limpieza nunca borra una ejecución sin terminar y avisa antes de que caduque un resultado sin recoger.
+
+| Qué | En el PC | En la máquina |
+|---|---|---|
+| Ejecuciones, recibos y medidas | 2 años | 14 días desde que el PC copia el recibo. Después se borra la carpeta y queda solo el recibo, mientras lo conserve el PC |
+| Sucesos corrientes | 30 días | Con la carpeta |
+| Sucesos de auditoría | 2 años | Con la carpeta |
+| Registro de salida | 30 días; los últimos 256 KiB, o completo si se pide | Con la carpeta |
+| Resultados ofrecidos | Solo la referencia | 14 días, o `keepDays` |
+| Aprobaciones y dinero | Sin borrado automático | Hasta que el PC confirme la copia |
+
+Los plazos de los datos están en la sección 10.8.
+
+### 7.5 Lo que nunca entra
+
+- Conversaciones: siguen en la base actual y en los archivos de cada CLI.
+- Claves, sesiones y valores de secretos: solo se guardan nombres.
+- Registros completos y resultados: solo huella, tamaño y lugar.
+- Muestras de métricas: solo el último valor y el mejor.
+- Sesiones que Aether solo observa y subagentes internos de un CLI.
+- Rutas de otra máquina tratadas como locales.
+
+### 7.6 Copia y restauración
+
+Aether hará una copia diaria en el propio PC y conservará siete. Contra la pérdida del PC puede guardarse otra en una máquina propia, siempre cifrada con una clave que no esté allí.
+
+Sin ninguna copia se recuperan los trabajos remotos cuyo recibo sigue en las máquinas. Se pierden máquinas, permisos, topes, aprobaciones, gasto, tiempos, trabajos locales y recibos de GitHub Actions. Las claves SSH no se copian: tras perder el PC se crean otras y se retiran las antiguas.
+
+Los pasos para restaurar están en la sección 14.10.
+
+[Volver al índice](#indice)
+
+---
+
+<a id="s8"></a>
+
+## 8. Ciclo de vida de máquinas, agentes y trabajos
+
+Cada estado guardado responderá a un hecho comprobado y llevará la hora de esa comprobación. La falta de respuesta es un estado propio, `uncertain`, que nunca equivale a un final. Lo que pide el usuario se guarda aparte: pedir una cancelación no es lo mismo que haber cancelado. Esta sección explica los estados y los textos que se muestran; las tablas de cambios están en T8. Todo es propuesta.
+
+### 8.1 Máquina
+
+Una máquina pasa de `pairing`, durante el alta, a `active`. El usuario puede ponerla en `paused` para reservársela: termina lo que tiene y no admite trabajos nuevos. Si su huella SSH no coincide pasa a `blocked` y no se le envía nada. Al darla de baja queda en `removing` hasta retirar sus claves y después en `removed`.
+
+El contacto no es un estado, sino un cálculo: «encendido» o «sin contacto desde las 14:20». Sin conexión no se distingue una máquina suspendida de una averiada, así que no hay un estado para ello.
+
+### 8.2 Ejecución
+
+```
+ petición ──► waiting ◄──► active ◄──► uncertain
+                 ▲            │
+                 └─ suspended ◄┘      cualquiera ──► ended
+```
+
+Una ejecución es el trabajo pedido; puede necesitar varios intentos. `waiting` siempre dice qué espera:
+
+| `wait` | Texto |
+|---|---|
+| `capacity` | «Espera memoria en taller: pide 12 GB y hay 4» |
+| `time` | «Empieza a las 03:00» |
+| `quota` | «Espera la renovación de la cuota de Claude a las 05:00» |
+| `user` | «Espera tu respuesta» |
+| `run` | «Espera a que termine compilar notas» |
+| `budget` | «Espera dinero libre: pide 3,00 USD y quedan 1,20» |
+| `handover` | «No apagues este PC: el plan no está entregado» y, una vez enviado, «Entrega sin confirmar en taller» |
+
+Si un agente espera al usuario o su cuota en una máquina alquilada, a los 15 minutos se suspende y la libera. En una propia espera sin límite mientras nadie necesite su memoria.
+
+### 8.3 Intento
+
+```
+ offered ─► accepted ─► preparing ─► starting ─► running ─► collecting ─► ended
+```
+
+Desde cualquier estado anterior a `ended` se puede pasar a `stopping`, si se pide parar, o a `uncertain`, si no hay respuesta. La espera de turno en la máquina ocurre en `accepted`.
+
+| Resultado (`outcome`) | Texto | Significa | ¿Se repite sin preguntar? |
+|---|---|---|---|
+| `ok` | «correcto» | Pasos correctos y salidas obligatorias presentes | No hace falta |
+| `failed` | «falló» | Fallo de código, de entorno o de infraestructura, o hace falta el usuario | Solo las clases que admite la receta |
+| `lost` | «interrumpido» | El proceso desapareció sin recibo | Como un fallo de infraestructura |
+| `preempted` | «retirado por el proveedor» | El proveedor recuperó la máquina | Como un fallo de infraestructura |
+| `stopped` | «detenido» | Lo paró el usuario | No |
+| `timed_out` | «límite agotado» | Agotó el tiempo, el plazo de inactividad o el dinero | No |
+| `refused` | «rechazado» | No llegó a empezar | Tras corregir la causa |
+| `suspended` | «suspendido» | Paró conservando con qué seguir | Al reanudar |
+
+Repetir exige además que quede permiso y que el trabajo no tenga efectos externos (sección 14.4). Aether puede retirar de la cola un intento que no ha empezado y pasarlo a otra máquina autorizada; eso no consume reintentos.
+
+**Fallos que no son nuevos.** El error se muestra en cuanto aparece, marcado «comprobando si ya fallaba». Después, dos veredictos pueden matizarlo:
+
+- `passed_flaky`: pasó al repetirse en una copia limpia. El resultado es `ok`: «Correcto al repetir en copia limpia».
+- `preexisting`: todas las pruebas que fallan ya fallaban en el commit base. El resultado sigue siendo `failed`: «Ya fallaba antes de tus cambios». Si alguna es nueva no hay veredicto, y el agente recibe solo las nuevas.
+
+**Salida de lo incierto.** Aether resuelve `uncertain` cuando la máquina responde o el proveedor prueba que ya no existe. Si nunca ocurre, el usuario puede dar el intento por perdido con la tarjeta «Autorizar», que avisa de que quizá siga en marcha. No equivale a probar que se detuvo. Una nueva ejecución requiere aceptar explícitamente el riesgo de solapamiento; nunca se repiten por defecto los efectos externos.
+
+### 8.4 Agente y servicio
+
+Un agente usa los estados anteriores. Mientras corre, su fase es «en reposo», «trabajando», «espera tu respuesta» o «cuota agotada hasta las 05:00». Terminar un turno no termina el agente. Lo que se completa es un **encargo**, que solo pasa a `done` tras comprobar el resultado, no porque el agente lo diga.
+
+En un guion o un flujo, el paso acaba cuando su encargo queda en `done`, aunque el agente siga vivo para otro.
+
+**«Continuar allí»** cierra el turno, termina el intento y, solo cuando hay recibo, abre una conversación nueva en la otra máquina. Nunca hay dos agentes con el mismo encargo.
+
+Los servicios, que permanecen encendidos hasta que se detienen, quedan para la fase 8.
+
+### 8.5 Alquiler
+
+```
+ intended ─► creating ─► active ─► stopping ─► stopped ─► deleting ─► gone
+```
+
+Tiene esta ficha todo recurso de pago: una máquina, un trabajo en un servicio externo o un almacén.
+
+- La reserva de dinero se guarda antes de llamar al proveedor y sigue abierta hasta `gone`.
+- `stopped` no es gratis: el disco puede seguir cobrándose.
+- Aether no ordena el borrado automático sin comprobar fuera de la máquina el recibo, el final del registro, los commits del agente y toda salida obligatoria. Un corte externo sí puede destruir datos (T14.3).
+- Tras una creación sin respuesta nunca se crea otra vez a ciegas: se busca por la etiqueta y se espera el plazo que prueba la ausencia (T8.5).
+
+### 8.6 Textos para lo incierto
+
+| Situación | Texto exacto | Texto prohibido |
+|---|---|---|
+| Hubo contacto hace poco | «En marcha, visto hace 12 min» | «En marcha» |
+| No hay respuesta ni otra prueba | «Sin contacto desde las 02:14: no se sabe si sigue» | «Terminó», «Falló» |
+| Envío sin respuesta | «Envío sin confirmar en taller» | «Lanzado» |
+| Intento perdido comprobado | «Se interrumpió a las 03:12» | «Terminó» |
+| Se pidió parar | «Cancelación pedida, sin confirmar» | «Cancelado» |
+| Encargo cortado antes de escribirse | «No entregada» | «Enviada» |
+| 15 minutos sin salida ni uso de CPU o GPU | «Parece detenido» | «Falló» |
+| Máquina sin respuesta | «Sin contacto desde las 14:20» | «Apagada», «Dormida» |
+| Creación sin respuesta | «Puede que se haya creado: comprobándolo» | «No se pudo crear» |
+| Borrado sin confirmar | «Liberación pendiente: puede seguir costando 0,73 USD por hora» | «Borrada» |
+| Plan entregado y aceptado | «Ya puedes apagar este PC» | El mismo texto antes de confirmarse |
+
+### 8.7 Otros estados guardados
+
+Salidas, puntos de control, preguntas, planes, horarios, datos y pasos de un flujo tienen también estados propios, con su texto, en T8.7.
+
+[Volver al índice](#indice)
+
+---
+
+<a id="s9"></a>
+
+## 9. Gestión de recursos y planificación
+
+La elección de máquina tendrá dos niveles. En la fase 2, Aether descarta las que no sirven, usa la que tú fijes y ejecuta un trabajo pesado a la vez en cada una. En la fase 5, cuando exista una alternativa de pago, comparará tiempo y coste, podrá proponer el paso a la nube y admitirá trabajos según la memoria libre. Siempre se explica cada descarte y ningún trabajo cambia de máquina sin autorización. La cola de compilaciones del PC no cambia.
+
+Todo es propuesta, salvo lo que cita código. C11, C16 y similares son unidades de la sección 26.
+
+### 9.1 Ficha de máquina
+
+Cada dato indica su origen: medido, descubierto, dado por el proveedor, declarado por ti o desconocido, con el motivo. La ficha llega con C11; los datos de GPU, con C33.
+
+| Propiedad | Cómo se conoce y qué límite tiene |
+|---|---|
+| Arquitectura, núcleos, hilos, memoria y sistema | Medidos; un contenedor puede ver núcleos no asignados |
+| GPU, modelo y VRAM | Medidos con [`nvidia-smi`](https://docs.nvidia.com/deploy/nvidia-smi/index.html) o [`amd-smi`](https://rocm.docs.amd.com/projects/amdsmi/en/latest/how-to/amdsmi-cli-tool.html) |
+| Aceleradores | CUDA máxima del controlador; no prueba que un programa funcione |
+| Disco libre y velocidad | El espacio se mide y caduca a los 5 minutos; la velocidad, solo si pides la prueba |
+| Software y virtualización | Solo lo que pide la receta; que exista virtualización no autoriza a usarla |
+| Ancho de banda y latencia | Medidos en conexiones reales con ese equipo |
+| Disponibilidad y carga | Contactos logrados en 30 días; última carga, con su hora |
+| Coste | Por hora o, en una máquina fija, mensual; con fecha. Sin precio no se alquila |
+| Restricciones y ubicación | Declaradas: horario, «solo enchufado», máximo de trabajos y región |
+| Confianza | La asignas tú: propia, nube conocida o mercado |
+
+Una máquina es una cuenta del sistema. El PC reparte la memoria entre las cuentas de un mismo equipo y envía a cada una su máximo con las reglas (C12).
+
+### 9.2 Necesidades y preferencias
+
+La receta declara lo que necesita en `needs`. En la fase 2 hay una sola preferencia: la máquina habitual del proyecto (`default_machine`, en `compute.json`, T6.9). La colocación completa (C30) añade `place`, que se toma de la receta o, si falta, del proyecto o del usuario:
+
+| Clave | Significado | Valor inicial (propuesta) |
+|---|---|---|
+| `groups` | Grupos en orden: `pc`, `own` (propias), `cloud` y `market`. El que no figura queda excluido | `[["pc","own"],["cloud"]]` |
+| `prefer` | Criterios en orden: `cost`, `time`, `transfer`, `availability` | `["time","cost"]` |
+| `spill` | Cuándo proponer el grupo siguiente: si nada cabe (`no_fit`) o también si la espera supera `waitSecs` (`wait`) | `{"on":"wait","waitSecs":1800}` (pregunta P7) |
+
+Para dejar libre el PC se pone `pc` en el último grupo. En el repositorio de Aether se omite, porque `AGENTS.md:9` prohíbe compilar en él, salvo petición expresa (`AGENTS.md:11`). El coste es el total hasta terminar, no el precio por hora.
+
+### 9.3 Regla de elección
+
+**Elección sencilla, fase 2 (C16).**
+
+1. **Filtros.** Se descarta la máquina que incumple una necesidad, un permiso, la clase de datos o una restricción. Un dato desconocido no cumple. Para un agente, el proveedor de su modelo también es un destino de los datos (sección 12.4).
+2. **Destino.** La máquina que elijas o, si no dices nada, la habitual. Si no pasa los filtros, Aether lo explica y enseña las que sí; no la sustituye.
+3. **¿Aquí o fuera?** La tarjeta muestra la última duración medida en cada sitio, o «sin medir». Decides tú.
+
+**Colocación completa, fase 5 (C30).** Tras los mismos filtros:
+
+1. **Grupo.** El primero que conserve alguna máquina.
+2. **Cribas.** En cada criterio siguen las que no se alejan del mejor valor más de un 15 %, o de 30 segundos si es más. Si el mejor coste es cero, solo siguen las de coste cero. Sin historial, la criba de tiempo se omite y se indica.
+3. **Empates.** Gana el PC; después, la que tenga la copia preparada o los datos; después, una propia; por último, el identificador menor.
+
+Así, una ventaja menor de 30 segundos o del 15 % deja el trabajo en el PC. Ejemplo inventado, con tres máquinas en un mismo grupo: `nube-1` tardaría 28 min por 0,14 USD; `nube-2`, 40 min; `taller`, 31 min por 0 USD adicionales. El límite de tiempo, 28 × 1,15 = 32,2 min, excluye a `nube-2`; entre las otras dos, el coste decide por `taller`.
+
+Pasar a un grupo de pago solo genera una propuesta, salvo que la política lo permita dentro de un tope (sección 13.8). La petición guarda las máquinas autorizadas; cualquier otra se niega a empezar.
+
+### 9.4 Admisión
+
+- **En el PC** sigue la cola actual, que siempre deja avanzar un trabajo, aunque falte memoria (`crates/aether-worktrees/src/resources.rs:87`). Es lo correcto con una persona delante.
+- **En las demás, fase 2,** corre un trabajo pesado a la vez, es decir, cualquiera que no sea un agente.
+- **En las demás, desde C30,** memoria y disco deben cumplir dos condiciones:
+
+```
+pide <= total      - reserva_sistema - suma(reservado)
+pide <= disponible - margen          - suma(max(0, reservado_i - usado_i))
+```
+
+La segunda descuenta lo que ocupan otros programas. Se pide el mayor pico de los diez últimos éxitos más un 15 % o, sin historial, lo que declare `needs`; sin ninguno, el trabajo corre solo. La GPU se asigna entera. Si [Linux indica falta de memoria](https://docs.kernel.org/accounting/psi.html), no entra nada nuevo.
+
+[systemd](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html) aplica los límites; si la cuenta no dispone de ellos, la ficha dice «solo vigilado».
+
+### 9.5 Esperar turno sin un servicio permanente
+
+Cada supervisor espera su turno con el código actual de la cola, basado en archivos, que descarta los turnos de procesos muertos (`crates/aether-worktrees/src/semaphore.rs:214-287`). Cada cuenta tiene su carpeta, que [se vacía al reiniciar](https://specifications.freedesktop.org/basedir/latest/); en ella esperan también el `cargo` y el `npm` de sus agentes. En un equipo con dos cuentas pueden coincidir dos compilaciones, limitadas por la memoria de cada una.
+
+El límite de tiempo de la unidad de systemd [incluye la espera](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html). Con `OOMPolicy=continue`, el supervisor puede escribir el recibo si un paso muere por falta de memoria.
+
+### 9.6 Prioridades y reservas
+
+En la fase 2 se atiende por orden de llegada. C30 añade:
+
+- **Prioridades:** `interactive`, `normal` y `background`. Tras 10 minutos, nadie adelanta a la petición más antigua.
+- **Cambio de máquina:** un intento en cola puede pasar a otra autorizada, sin gastar reintentos.
+- **Reservas:** todo o nada, y caducan si el intento no arranca. Nunca se expulsa un trabajo en marcha.
+
+Las series limitan cuántos elementos corren a la vez (C26). Para reservarte una máquina, la pones en pausa; reservar una hora futura se pospone.
+
+### 9.7 Un portátil viejo como máquina
+
+Sirve en la primera versión si se le instala Linux; con Windows, en la fase 8 (sección 29.1).
+
+Impedir la suspensión exige un permiso que una cuenta sin sesión de escritorio [no tiene por defecto](https://github.com/systemd/systemd/blob/main/src/login/org.freedesktop.login1.policy). El alta incluye una orden de administrador, que se ejecuta una vez, para concederlo o desactivar la suspensión.
+
+Sin conexión no se distingue un equipo suspendido de uno averiado: se dirá «sin contacto desde las 14:20». Vale para trabajos repetibles, no como responsable de un plan nocturno.
+
+### 9.8 Estimaciones y progreso
+
+Con tres o más casos comparables en 90 días se muestra un intervalo, «~19 min (16-24)»; con uno o dos, «una vez tardó 21 min»; con ninguno, «sin historial». Son comparables la misma receta, máquina, tamaño y estado de la caché. Una estimación nunca sirve de límite. «Queda» exige un total conocido y un 5 % hecho.
+
+Las medidas empiezan en la fase 2 (C6), también en local, pero solo de las compilaciones que inicia Aether o `aether-worktrees verify`; las que un agente lanza por su cuenta no constan.
+
+### 9.9 Telemetría y su presupuesto
+
+Objetivos por comprobar:
+
+- **Máquina sin trabajos ni conexión:** nada que medir y 0 procesos.
+- **Trabajo en marcha:** lectura cada 5 s, con un máximo de 0,5 % de un núcleo y 10 MB. Solo se envía si alguien mira esa máquina.
+- **Trabajo local en el PC:** duración y memoria máxima, sin procesos nuevos.
+
+Se miden CPU, RAM, disco y red; desde C33, también uso, memoria, temperatura y vatios de la GPU, no el consumo total del equipo. Un dato ausente se muestra como `—`, con su motivo.
+
+### 9.10 Cuánto se ha ahorrado
+
+El ahorro es la mediana de la duración local comparable menos la suma de cola, envío, preparación, ejecución y vuelta. Sin tres casos locales, el trabajo se cuenta aparte. Los resultados negativos restan, y lo que no cabía en el PC no es ahorro. El resumen mensual añade el gasto y el coste fijo de tus máquinas.
+
+[Volver al índice](#indice)
+
+---
+
+<a id="s10"></a>
+
+## 10. Sincronización de código, datos y artefactos
+
+El código, los resultados y los datos grandes viajarán por caminos distintos. El código va y vuelve con `git push` y `git fetch` por la misma conexión SSH, con los cambios sin confirmar. De los resultados solo vuelve lo que la receta marque, con un máximo de 100 MB por ejecución. Los datos grandes se suben una vez a un almacén. Nada recibido se integra ni se abre sin una acción tuya.
+
+Todo es propuesta, salvo lo que cita código. C13, C14 y similares son unidades de la sección 26.
+
+### 10.1 Un camino por tipo de contenido
+
+| Contenido | Camino | Unidad y fase |
+|---|---|---|
+| Código y cambios sin confirmar, a una máquina tuya | `git push` a un repositorio propio de Aether en la máquina; vuelta con `git fetch` | C13, 2 |
+| Commit ya publicado, a GitHub Actions | Ya está en GitHub | C7, 2 |
+| Cambios sin confirmar, a GitHub Actions | Rama temporal con permiso propio; borrarla no borra su contenido (sección 17.4) | C17, 2 |
+| Resultados | Por SSH; se reanudan y se comprueban con SHA-256 | C14, 2 |
+| Entradas declaradas y datos en Hugging Face | Espacio de almacenamiento propio (*bucket*) | C29, 5 |
+| Datos en otros almacenes | `rclone` o `restic`, solo si un caso lo exige | C35, 6 |
+| Dependencias y cachés | No viajan: se crean en cada máquina | C15, 2 |
+| Secretos | Solo por referencia (sección 12.3) | C12, 2 |
+
+### 10.2 El código, paso a paso
+
+Una **instantánea** es un commit privado con tus cambios sin confirmar. La **cuarentena** es un repositorio aparte, en el PC, donde lo recibido se comprueba y se ve sin ejecutarse ni entrar en tus ramas.
+
+| N.º | Paso | Qué ocurre |
+|---|---|---|
+| 1 | Fijar | Se usa el commit exacto o se crea la instantánea con la lista de archivos que revisaste. Tu rama, tu índice y tus archivos no cambian |
+| 2 | Comprobar | Si un archivo cambia mientras se lee, no se envía (`unstable_tree`). Se pregunta por rutas sensibles y por archivos nuevos de más de 10 MiB, o 100 MiB en total |
+| 3 | Enviar | Solo viaja lo que falta. La máquina comprueba cada objeto y limita el tamaño |
+| 4 | Preparar | La copia preparada (sección 11.4) pasa a ese commit y conserva `target` |
+| 5 | Volver | Los commits llegan a la cuarentena |
+| 6 | Integrar | Aether enseña las diferencias. Tras tu sí, avanza la rama solo si no ha cambiado |
+
+Órdenes centrales, comprobadas el 27-12-2026 con Git 2.52 en Windows y repositorios locales; falta probarlas con una clave SSH restringida real:
+
+```
+# enviar
+git push --no-verify --no-follow-tags --recurse-submodules=no ssh://aether@taller/<proyecto> \
+  <commit>:refs/aether/in/<id>
+# volver, dentro de la cuarentena
+git -c fetch.fsckObjects=true fetch --no-tags --no-write-fetch-head ssh://aether@taller/<proyecto> \
+  refs/aether/out/<intento>:refs/aether/in/<intento>
+# calcular e integrar
+git merge-tree --write-tree --merge-base=<instantánea> <rama> <commit-del-agente>
+git merge --ff-only --no-overwrite-ignore <resultado>
+```
+
+**La primera entrega envía todo el historial** y la tarjeta lo avisa. Las rutas sensibles se buscan también en commits antiguos, con la lista que ya existe (`src-tauri/src/aether/push_safety.rs:23-29`), porque un `.env` borrado hace meses sigue ahí. En este repositorio ocupa 54 MB (medido), unos 25 segundos a 20 Mbps; los envíos siguientes tardarían menos de uno. Un envío cortado empieza de nuevo.
+
+**Si aún tienes cambios sin confirmar cuando vuelve el resultado:**
+
+| Situación | Qué ocurre |
+|---|---|
+| El agente tocó otros archivos | La rama avanza y tus cambios siguen intactos |
+| Tocó un archivo que tienes sin confirmar, aunque sean otras líneas | Git se niega a avanzar. Aether lo detecta antes, nombra los archivos y ofrece dos salidas: confirmar tus cambios y recalcular, o dejar el resultado en cuarentena. Si queda un conflicto, se enseña |
+| Creó un archivo que tú tienes ignorado | Git se niega y tu archivo se conserva |
+
+La instantánea nunca entra en tu historial: el único padre del resultado es tu rama.
+
+**El `/merge` actual no basta:** usa `git merge --no-ff` (`src-tauri/src/aether/dispatch/integrate.rs:313`), que puede sobrescribir archivos ignorados, incluso con `--no-overwrite-ignore` (comprobado). C3 adopta `--ff-only`, como ya hace la noche (`src-tauri/src/aether/workbench/night/trees.rs:412-431`).
+
+### 10.3 Casos especiales
+
+| Caso | Primera versión |
+|---|---|
+| Submódulos o Git LFS | Se rechaza el envío, con el motivo (pregunta P30) |
+| Carpeta sin Git | Aether ofrece crear un repositorio local. Si no aceptas, el proyecto solo trabaja en local, con una misión por carpeta (C3) |
+| Clon superficial | Se pide completarlo: la versión de Aether cuenta los commits (`src-tauri/build.rs:37`) |
+
+### 10.4 Entradas y salidas declaradas
+
+```json
+{"outputs":[
+  {"name":"informe","paths":["out/informe.md"],"policy":"bring","required":true,"maxMb":50},
+  {"name":"modelo","paths":["out/modelo/**"],"policy":"offer","required":true,"keepDays":14},
+  {"name":"intermedios","paths":["tmp/**"],"policy":"never","required":false}]}
+```
+
+`bring` vuelve sola, `offer` espera a que la pidas y `never` no vuelve. Si falta una salida obligatoria, el resultado es `failed`. El recibo, el final del registro y los commits de un agente son siempre obligatorios, y una máquina alquilada solo se borra cuando están en un almacén. Lo no declarado se muestra y se pierde al borrar una máquina alquilada; la tarjeta lo advierte antes. Los nombres recibidos se validan con las reglas de Windows (sección 12.7), porque Git no lo hace al recibir.
+
+Las entradas (`inputs`) llegan con C29; hasta entonces, la receta que las use se rechaza con un mensaje claro. Llevarán siempre una versión exacta (T6.3).
+
+### 10.5 Por qué no baja nada grande sin pedirlo
+
+1. Una salida `bring` que supere los 100 MB por ejecución, o su `maxMb`, pasa a `offer` con un aviso; la ejecución sigue siendo `ok`.
+2. Lo ofrecido queda en la máquina, o en el almacén si es temporal, con tamaño, caducidad y coste.
+3. Una descarga manual muestra antes bytes y duración estimada.
+4. Se anota cada transferencia hecha por Aether: «A tu PC: 1,2 MB de resultados; 0 de datos».
+
+El piloto de Actions ya rechaza archivos fuera de la lista aprobada (`src-tauri/src/aether/cloud/evidence.rs:89-111`).
+
+### 10.6 Datos grandes
+
+| Situación | Herramienta | Motivo |
+|---|---|---|
+| Están o pueden estar en Hugging Face | `hf` | [Solo sube los fragmentos nuevos](https://huggingface.co/docs/hub/xet/deduplication) |
+| Nacen en el PC, cambian o son muchos archivos | `restic` | Cifra, no repite fragmentos y [retoma copias interrumpidas](https://restic.readthedocs.io/en/stable/faq.html) |
+| Pocos archivos fijos | `rclone` | Archivos normales. [No reanuda subidas](https://github.com/rclone/rclone/issues/87) |
+
+Cada versión es inmutable. Cada conjunto de datos tendrá su propio repositorio de `restic`, porque [una clave abre el repositorio entero](https://restic.readthedocs.io/en/stable/100_references.html), y una máquina alquilada solo recibe la de su conjunto. Perder la contraseña [impide leer los datos](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html): Aether exigirá confirmar una segunda copia.
+
+| Subida contratada, al 85 % (estimación) | 100 GB | Cambio de 5 GB |
+|---|---|---|
+| 10 Mbps | 26,1 h | 78 min |
+| 50 Mbps | 5,2 h | 16 min |
+| 100 Mbps | 2,6 h | 8 min |
+| 1.000 Mbps | 16 min | 0,8 min |
+
+Tu velocidad real es la pregunta P22. Los bytes que faltan cuentan al elegir máquina, y una de pago no se crea hasta que los datos estén en el almacén. A veces conviene copiar desde el origen, reducir los datos o no enviarlos.
+
+### 10.7 Dónde guardarlos
+
+**Recomendación (pregunta P21), con precios del 27-12-2026:**
+
+- **Hasta 100 GB y con Hugging Face Jobs:** su espacio privado, [incluido en la cuenta gratuita](https://huggingface.co/docs/hub/storage-limits).
+- **Más datos o varias nubes:** [Backblaze B2](https://www.backblaze.com/cloud-storage/pricing) hasta unas cuatro lecturas completas al mes, y [Cloudflare R2](https://developers.cloudflare.com/r2/pricing/) si se lee más. Por 100 GB, B2 cuesta 0,63 USD al mes con hasta tres lecturas y 1,63 con cuatro; R2, 1,67 en el supuesto de T13.4.
+
+La comparación completa está en T13. Cada máquina recibirá un permiso limitado a su carpeta ([R2](https://developers.cloudflare.com/r2/api/s3/temporary-credentials/), [B2](https://www.backblaze.com/docs/cloud-storage-application-keys)), no la clave de la cuenta. Con un precio de salida desconocido no hay elección automática.
+
+### 10.8 Caché por máquina y retención
+
+Cada máquina guarda una copia de solo lectura por versión; no habrá caché distribuida. Si falta espacio, se borran primero los resultados con copia comprobada, después los datos con otra copia y por último las cachés de compilación. Una copia única nunca se borra sola.
+
+Plazos iniciales (propuesta); los demás están en la sección 7.4:
+
+- **Conjunto de datos con nombre:** sin caducidad; se muestra su coste mensual.
+- **Datos subidos para un único trabajo:** 7 días.
+- **Puntos de control:** los tres últimos y el mejor, salvo que la receta diga otra cosa.
+- **Código recibido:** 48 horas, salvo la última referencia; sin ella se reenviaría todo el historial.
+
+### 10.9 Marcas de privacidad
+
+Cada proyecto y cada conjunto de datos lleva una clase: `public`, `private` o `restricted`; sin marca es `private`. La sección 12.4 fija a qué máquinas puede ir cada una (preguntas P9 y P10). El proveedor del modelo de un agente también recibe los datos que este lee. Una salida hereda la clase más estricta de sus entradas y solo una persona puede rebajarla.
+
+[Volver al índice](#indice)
