@@ -27,20 +27,93 @@ struct Transcript {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct Composer {
+    layout: super::composer::Layout,
+    anchor: (usize, usize),
+    head: (usize, usize),
+    dragged: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Selection {
     anchor: Position,
     head: Position,
     bounds: Option<Rect>,
     logical: Option<Transcript>,
+    composer: Option<Composer>,
     held: bool,
     /// The press was beside the transcript, on the chat's border or margins: a click there is on no message.
     beside: bool,
 }
 
+fn line_text(line: &ratatui::text::Line<'_>) -> String {
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+/// True when `anchor` still refers to the same logical transcript row after `rows` refreshed.
+/// Tolerates style-only fades, unrelated row updates above the anchor (such as mission-age ticks),
+/// and streaming tokens appended onto the tail anchor row; invalidates on truncation/eviction or
+/// replaced anchor text.
+fn anchor_intact(old: &[ratatui::text::Line<'static>], new: &[ratatui::text::Line<'static>], anchor: usize) -> bool {
+    let (Some(prev), Some(curr)) = (old.get(anchor), new.get(anchor)) else {
+        return false;
+    };
+    if old.get(..=anchor) == new.get(..=anchor) {
+        return true;
+    }
+    if new.len() < old.len() {
+        return false;
+    }
+    let prev_text = line_text(prev);
+    let curr_text = line_text(curr);
+    let prev_trim = prev_text.trim_end();
+    let curr_trim = curr_text.trim_end();
+    let tail_only_blank = old[anchor + 1..].iter().all(|l| line_text(l).trim().is_empty());
+    let same_anchor = prev_trim == curr_trim
+        || (!prev_trim.is_empty() && tail_only_blank && curr_trim.starts_with(prev_trim));
+    if !same_anchor {
+        return false;
+    }
+    if prev_trim.is_empty() {
+        if let Some(ctx) = (0..anchor).rev().find(|&i| !line_text(&old[i]).trim().is_empty()) {
+            return new.get(ctx).is_some_and(|l| line_text(l).trim_end() == line_text(&old[ctx]).trim_end());
+        }
+    }
+    true
+}
+
 impl Selection {
     /// A selection anchored at `at`, still empty.
     pub(crate) fn new(at: Position) -> Self {
-        Self { anchor: at, head: at, bounds: None, logical: None, held: true, beside: false }
+        Self { anchor: at, head: at, bounds: None, logical: None, composer: None, held: true, beside: false }
+    }
+
+    /// A selection anchored inside the chat composer's editable draft.
+    pub(crate) fn in_composer(at: Position, layout: super::composer::Layout) -> Self {
+        let pt = layout.point_at(at);
+        let bounds = Some(layout.area);
+        Self {
+            anchor: at,
+            head: at,
+            bounds,
+            logical: None,
+            composer: Some(Composer { layout, anchor: pt, head: pt, dragged: false }),
+            held: true,
+            beside: false,
+        }
+    }
+
+    /// Rebinds a composer selection after an in-place focus transition (e.g. badge removal in Rail),
+    /// keeping the original anchor character and treating an unmoved release as a click.
+    pub(crate) fn rebind_composer(&mut self, layout: super::composer::Layout, anchor_byte: usize) {
+        if let Some(comp) = &mut self.composer {
+            let pt = layout.point_for_byte(anchor_byte);
+            self.bounds = Some(layout.area);
+            comp.layout = layout;
+            comp.anchor = pt;
+            comp.head = pt;
+            comp.dragged = false;
+        }
     }
 
     /// A transcript-origin drag stays in that transcript; other origins keep terminal-wide selection.
@@ -66,14 +139,20 @@ impl Selection {
     pub(crate) fn refresh(&mut self, rows: std::rc::Rc<Vec<ratatui::text::Line<'static>>>) {
         if let Some(log) = &mut self.logical {
             if !std::rc::Rc::ptr_eq(&log.rows, &rows) {
-                let end = log.anchor.0 + 1;
-                if log.rows.get(..end) != rows.get(..end) { log.valid = false; }
+                if !anchor_intact(&log.rows, &rows, log.anchor.0) {
+                    log.valid = false;
+                }
                 log.rows = rows;
             }
         }
     }
 
     pub(crate) fn logical_bound(&self) -> bool { self.logical.is_some() }
+    pub(crate) fn composer_bound(&self) -> bool { self.composer.is_some() }
+    pub(crate) fn composer_scroll(&self) -> Option<(usize, u16)> {
+        let comp = self.composer.as_ref()?;
+        (self.held || !self.is_empty()).then(|| comp.layout.scroll())
+    }
     pub(crate) fn dragging(&self) -> bool { self.held && self.logical.as_ref().is_some_and(|log| log.valid) }
     pub(crate) fn release(&mut self) { self.held = false; }
     /// The button that anchored it is still down: its drags and its release are this selection's.
@@ -95,6 +174,20 @@ impl Selection {
 
     /// Moves the free end to `to`; true when it moved.
     pub(crate) fn extend(&mut self, to: Position) -> bool {
+        if let Some(comp) = &mut self.composer {
+            if !comp.dragged && to == self.anchor {
+                return false;
+            }
+            comp.dragged = true;
+            let prev_scroll = comp.layout.scroll();
+            if self.held {
+                comp.layout.scroll_for_drag(to);
+            }
+            let next = comp.layout.point_at(to);
+            return std::mem::replace(&mut self.head, to) != to
+                || std::mem::replace(&mut comp.head, next) != next
+                || comp.layout.scroll() != prev_scroll;
+        }
         if self.logical.as_ref().is_some_and(|log| !log.valid) { return false; }
         let to = match self.bounds {
             Some(area) => Position::new(
@@ -113,6 +206,9 @@ impl Selection {
 
     /// Nothing was dragged: the press and the release are on one cell.
     pub(crate) fn is_empty(&self) -> bool {
+        if let Some(comp) = &self.composer {
+            return comp.layout.is_empty() || !comp.dragged || comp.anchor == comp.head;
+        }
         self.logical.as_ref().map_or(self.anchor == self.head, |log| !log.valid || log.anchor == log.head)
     }
 
@@ -129,7 +225,14 @@ impl Selection {
 
     /// Whether the cell at `p` is selected (both ends included).
     pub(crate) fn contains(&self, p: Position) -> bool {
-        if self.is_empty() || self.bounds.is_some_and(|area| !area.contains(p)) {
+        if self.is_empty() {
+            return false;
+        }
+        if let Some(comp) = &self.composer {
+            let (start, end) = (comp.anchor.min(comp.head), comp.anchor.max(comp.head));
+            return comp.layout.screen_cell_selected(p, start, end);
+        }
+        if self.bounds.is_some_and(|area| !area.contains(p)) {
             return false;
         }
         if let (Some(log), Some(area)) = (&self.logical, self.bounds) {
@@ -204,13 +307,25 @@ impl Selection {
         None
     }
 
+    /// Selected text when backed by a logical source (composer or chat transcript).
+    pub(super) fn logical_text(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        if let Some(comp) = &self.composer {
+            let (start, end) = (comp.anchor.min(comp.head), comp.anchor.max(comp.head));
+            return Some(comp.layout.extract_text(start, end));
+        }
+        self.transcript_text(usize::MAX)
+    }
+
     /// The selected text of `buf`: each row's selected cells, the blank end of a row dropped, rows joined by `\n`. A wide
     /// character counts once (the cell after it only holds its second half).
     pub(crate) fn text(&self, buf: &Buffer) -> String {
         if self.is_empty() {
             return String::new();
         }
-        if let Some(text) = self.transcript_text(usize::MAX) { return text; }
+        if let Some(text) = self.logical_text() { return text; }
         let area = buf.area;
         let (start, end) = self.ordered();
         let mut rows = Vec::new();
@@ -329,5 +444,164 @@ mod transcript_tests {
         assert_eq!(copy(2, 3), "| file | `src/very-long-directory/filename.rs` |");
         assert_eq!(copy(2, 2), "file │ src/very-long-directory/");
         assert_eq!(copy(3, 3), "     ┊ filename.rs");
+    }
+
+    #[test]
+    fn composer_selection_joins_soft_wraps_preserves_newlines_expands_chips_and_excludes_prompt() {
+        use crate::tui::composer::Layout;
+        use crate::tui::keys::{Focus, State, SHELL_BANG};
+
+        let mut state = State::default();
+        state.focus = Focus::Input;
+        state.input = "hello world\n\nfin".into();
+        state.cursor = state.input.len();
+        let badge = crate::tui::mode_cells(&state);
+        // area.width = 9 -> inset 2 + wrap_room 6 + 1 caret => rows: "hello ", "world", "", "fin".
+        let layout = Layout::build(&state, Rect::new(0, 0, badge + 9, 4), None).unwrap();
+        let x0 = layout.area.x + layout.inset as u16;
+
+        // Drag across soft wrap from 'l' (row 0, col 2) to 'r' (row 1, col 2): no bogus '\n' or indent.
+        let mut sel = Selection::in_composer(Position::new(x0 + 2, 0), layout.clone());
+        assert!(sel.is_empty(), "press without drag selects nothing");
+        assert!(sel.extend(Position::new(x0 + 2, 1)));
+        assert_eq!(sel.text(&Buffer::empty(Rect::new(0, 0, 20, 4))), "llo wor");
+        // Prompt gutter (`❯ `) and wrap indent (`  `) are never highlighted.
+        assert!(!sel.contains(Position::new(layout.area.x, 0)));
+        assert!(!sel.contains(Position::new(layout.area.x + 1, 0)));
+        assert!(!sel.contains(Position::new(layout.area.x, 1)));
+        assert!(!sel.contains(Position::new(layout.area.x + 1, 1)));
+        assert!(sel.contains(Position::new(x0 + 2, 0)));
+        assert!(sel.contains(Position::new(x0, 1)));
+        assert!(!sel.contains(Position::new(x0 + 3, 1)));
+
+        // Drag across explicit "\n\n" preserves the blank line.
+        let mut multi = Selection::in_composer(Position::new(x0, 1), layout.clone());
+        multi.extend(Position::new(x0 + 2, 3));
+        assert_eq!(multi.text(&Buffer::empty(Rect::new(0, 0, 20, 4))), "world\n\nfin");
+
+        // Dragging right past the last char of a row selects that last char without grabbing empty cells.
+        let mut tail = Selection::in_composer(Position::new(x0 + 2, 3), layout.clone());
+        tail.extend(Position::new(x0 + 8, 3));
+        assert_eq!(tail.text(&Buffer::empty(Rect::new(0, 0, 20, 4))), "n");
+        assert!(tail.contains(Position::new(x0 + 2, 3)));
+        assert!(!tail.contains(Position::new(x0 + 3, 3)));
+
+        // Paste chip, tab, and SHELL_BANG expand to logical text even on partial chip drag.
+        let mut special = State::default();
+        special.focus = Focus::Input;
+        special.input.push(SHELL_BANG);
+        special.input.push('\t');
+        special.cursor = special.input.len();
+        let pasted = "p1\np2\np3\np4\np5\np6";
+        special.paste(pasted);
+        special.input.push('Z');
+        special.cursor = special.input.len();
+        let s_badge = crate::tui::mode_cells(&special);
+        let s_layout = Layout::build(&special, Rect::new(0, 0, s_badge + 60, 2), None).unwrap();
+        let sx0 = s_layout.area.x + s_layout.inset as u16;
+        let mut chip_sel = Selection::in_composer(Position::new(sx0, 0), s_layout.clone());
+        chip_sel.extend(Position::new(sx0 + 55, 0));
+        assert_eq!(chip_sel.text(&Buffer::empty(Rect::new(0, 0, 80, 2))), format!("!\t{pasted}Z"));
+
+        // Scrolled composer: dragging above top edge steps scroll_y up to select offscreen lines.
+        let many = (0..8).map(|i| format!("row{i}")).collect::<Vec<_>>().join("\n");
+        let mut scrolled = State::default();
+        scrolled.focus = Focus::Input;
+        scrolled.input = many;
+        scrolled.cursor = scrolled.input.len();
+        let sc_badge = crate::tui::mode_cells(&scrolled);
+        let sc_layout = Layout::build(&scrolled, Rect::new(0, 5, sc_badge + 20, 4), None).unwrap();
+        assert_eq!(sc_layout.scroll(), (4, 0));
+        let sc_x0 = sc_layout.area.x + sc_layout.inset as u16;
+        let mut sc_sel = Selection::in_composer(Position::new(sc_x0 + 3, 5), sc_layout);
+        assert!(sc_sel.extend(Position::new(sc_x0, 4)), "dragging above top scrolls up to row3");
+        assert_eq!(sc_sel.composer_scroll(), Some((3, 0)));
+        assert_eq!(sc_sel.text(&Buffer::empty(Rect::new(0, 0, 40, 10))), "row3\nrow4");
+
+        // Rebind after focus badge shift: unmoved release stays a click; actual drag selects from anchor.
+        let mut parked = State::default();
+        parked.focus = Focus::Navigation;
+        parked.input = "hola mundo".into();
+        parked.cursor = parked.input.len();
+        let before = Layout::build(&parked, Rect::new(10, 20, 40, 1), None).unwrap();
+        let click_at = Position::new(before.area.x + before.inset as u16 + 5, 20);
+        let hit_byte = before.byte_offset_at(click_at);
+        assert_eq!(hit_byte, 5);
+        parked.focus = Focus::Input;
+        let after = Layout::build(&parked, Rect::new(10, 20, 40, 1), None).unwrap();
+        let mut click_only = Selection::in_composer(click_at, before.clone());
+        click_only.rebind_composer(after.clone(), hit_byte);
+        assert!(!click_only.extend(click_at), "unmoved release after rebind stays empty click");
+        assert!(click_only.is_empty());
+
+        let mut rebound_drag = Selection::in_composer(click_at, before);
+        rebound_drag.rebind_composer(after.clone(), hit_byte);
+        let end_x = after.area.x + after.inset as u16 + 9;
+        assert!(rebound_drag.extend(Position::new(end_x, 20)));
+        assert_eq!(rebound_drag.text(&Buffer::empty(Rect::new(0, 0, 60, 24))), "mundo");
+    }
+
+    #[test]
+    fn transcript_refresh_survives_fades_mission_age_and_streaming_but_invalidates_eviction() {
+        use ratatui::style::{Color, Style};
+        use ratatui::text::Line;
+        use std::rc::Rc;
+
+        let area = Rect::new(0, 0, 40, 4);
+        let base = Rc::new(vec![
+            Line::from("misión · 1m"),
+            Line::styled("respuesta fija", Style::new().fg(Color::DarkGray)),
+            Line::from("Hola mun"),
+            Line::from(""),
+        ]);
+
+        // Anchor on row 1 ("respuesta fija"): mission age tick on row 0 + fade color change on row 1 keep selection valid.
+        let mut sel = Selection::in_transcript(Position::new(0, 1), Some(area));
+        sel.bind(base.clone(), 0);
+        sel.extend(Position::new(8, 1));
+        assert_eq!(sel.text(&Buffer::empty(area)), "respuesta");
+
+        let faded_and_ticked = Rc::new(vec![
+            Line::from("misión · 2m"),
+            Line::styled("respuesta fija", Style::new().fg(Color::White)),
+            Line::from("Hola mundo!"),
+            Line::from(""),
+        ]);
+        sel.refresh(faded_and_ticked);
+        assert!(!sel.is_empty(), "style fade and mission age tick above anchor must not cut off selection");
+        assert_eq!(sel.text(&Buffer::empty(area)), "respuesta");
+
+        // Anchor on streaming tail row 2 (before trailing blank row 3): streaming append keeps selection valid.
+        let mut streaming = Selection::in_transcript(Position::new(0, 2), Some(area));
+        streaming.bind(base.clone(), 0);
+        streaming.extend(Position::new(7, 2));
+        assert_eq!(streaming.text(&Buffer::empty(area)), "Hola mun");
+        let grown = Rc::new(vec![
+            Line::from("misión · 2m"),
+            Line::from("respuesta fija"),
+            Line::from("Hola mundo completo"),
+            Line::from("segunda línea"),
+        ]);
+        streaming.refresh(grown.clone());
+        assert!(!streaming.is_empty(), "streaming append onto tail anchor row keeps selection valid");
+        assert_eq!(streaming.text(&Buffer::empty(area)), "Hola mun");
+
+        // Clearing/truncating the log invalidates the selection so it never becomes another message.
+        let cleared = Rc::new(vec![Line::from("otra conversación")]);
+        streaming.refresh(cleared);
+        assert!(streaming.is_empty(), "evicted/cleared log must invalidate selection");
+
+        // Replacing anchor text with unrelated content of the same length also invalidates.
+        let mut replaced = Selection::in_transcript(Position::new(0, 1), Some(area));
+        replaced.bind(base, 0);
+        replaced.extend(Position::new(5, 1));
+        let swapped = Rc::new(vec![
+            Line::from("misión · 1m"),
+            Line::from("mensaje distinto"),
+            Line::from("Hola mun"),
+            Line::from(""),
+        ]);
+        replaced.refresh(swapped);
+        assert!(replaced.is_empty(), "replaced anchor text must invalidate selection");
     }
 }

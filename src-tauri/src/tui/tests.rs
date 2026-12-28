@@ -8318,5 +8318,77 @@ fn clicking_in_composer_moves_cursor_while_focused_and_from_navigation() {
     assert!(after_nav.contains("hola buen mundo"), "navigation click focuses and moves cursor:\n{after_nav}");
 }
 
+#[test]
+fn dragging_in_composer_copies_soft_wrapped_text_without_prompt_and_ctrl_c_preserves_draft() {
+    let draft = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma";
+    let locate = |terminal: &Terminal<TestBackend>, needle: &str| -> (u16, u16) {
+        let buf = terminal.backend().buffer();
+        for y in (0..buf.area.height).rev() {
+            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+            if let Some(byte) = row.find(needle) {
+                let col = row[..byte].chars().count() as u16;
+                return (col, y);
+            }
+        }
+        panic!("{needle:?} not found in:\n{}", screen(terminal));
+    };
+    let run_burst = |events: Vec<Event>| -> Terminal<TestBackend> {
+        let mut queue: std::collections::VecDeque<Event> = events.into();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        run_loop_chat(
+            &mut terminal,
+            |wait: Duration| {
+                if queue.is_empty() {
+                    return Ok(if wait.is_zero() { None } else { Some(scripted_quit()) });
+                }
+                Ok(queue.pop_front())
+            },
+            || None,
+            |_| None,
+            None,
+            || {},
+            || {},
+        )
+        .unwrap();
+        terminal
+    };
+
+    // Draw the wrapped draft first to read the exact screen cells of row 0 ("beta") and row 1 ("omicron").
+    let base = vec![press(KeyCode::Char('i')), Event::Paste(draft.to_owned())];
+    let before = run_burst(base.clone());
+    let (bx, by) = locate(&before, "beta");
+    let (ox, oy) = locate(&before, "omicron");
+    assert_eq!(oy, by + 1, "draft wraps across two rows at 80 columns:\n{}", screen(&before));
+
+    // Drag across the soft wrap, release, then immediately press Ctrl+C in the same event stream.
+    let mut drag_and_ctrl_c = base.clone();
+    drag_and_ctrl_c.extend([
+        pointer_at(MouseEventKind::Down(MouseButton::Left), bx, by),
+        pointer_at(MouseEventKind::Drag(MouseButton::Left), ox + 6, oy),
+        pointer_at(MouseEventKind::Up(MouseButton::Left), ox + 6, oy),
+        ctrl_c(),
+    ]);
+    clipboard::set("before").unwrap();
+    let after_ctrl_c = screen(&run_burst(drag_and_ctrl_c.clone()));
+    assert_eq!(
+        clipboard::get().unwrap().as_deref(),
+        Some("beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron"),
+        "soft-wrapped composer copy joins rows cleanly with no newline, indent, or prompt"
+    );
+    assert!(
+        after_ctrl_c.contains("alpha beta") && after_ctrl_c.contains("omicron"),
+        "Ctrl+C with an active selection preserves the draft instead of clearing it:\n{after_ctrl_c}"
+    );
+
+    // A second Ctrl+C (now with no selection on screen) clears the draft as usual.
+    let mut second_ctrl_c = drag_and_ctrl_c;
+    second_ctrl_c.push(ctrl_c());
+    let after_second = screen(&run_burst(second_ctrl_c));
+    assert!(
+        !after_second.contains("omicron"),
+        "second Ctrl+C clears the draft once the selection is gone:\n{after_second}"
+    );
+}
+
 #[path = "choices_tests.rs"]
 mod choices_tests;

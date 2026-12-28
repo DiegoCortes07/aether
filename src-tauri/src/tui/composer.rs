@@ -9,6 +9,29 @@ use super::{attachments, input_spans, layout, mode_cells, over_the_draft, spans_
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use std::cell::Cell;
+
+thread_local! {
+    static PINNED_SCROLL: Cell<Option<(usize, u16)>> = const { Cell::new(None) };
+}
+
+/// Scoped scroll override for `render_input` while a composer drag or selection is displayed.
+pub(super) struct PinScroll(Option<(usize, u16)>);
+
+impl Drop for PinScroll {
+    fn drop(&mut self) {
+        PINNED_SCROLL.with(|slot| slot.set(self.0));
+    }
+}
+
+pub(super) fn pin_scroll(scroll: Option<(usize, u16)>) -> PinScroll {
+    let prev = PINNED_SCROLL.with(|slot| slot.replace(scroll));
+    PinScroll(prev)
+}
+
+pub(super) fn pinned_scroll() -> Option<(usize, u16)> {
+    PINNED_SCROLL.with(Cell::get)
+}
 
 /// One editable unit in a paragraph of `State::input`: a grapheme cluster, tab, `SHELL_BANG`, or chip.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +42,8 @@ pub(super) struct Atom {
     /// Display cell range `[col_start, col_end)` within the paragraph's unwrapped strip (excluding `inset`).
     pub(super) col_start: usize,
     pub(super) col_end: usize,
+    /// Logical text copied when this atom is selected (expands chips, keeps `\t`, turns `SHELL_BANG` into `!`).
+    pub(super) copied: String,
 }
 
 /// One `\n`-separated paragraph of `State::input`.
@@ -49,6 +74,8 @@ pub(super) struct Layout {
     pub(super) badge_width: u16,
     /// Prompt/indent width in cells (`2` for `"❯ "`, `1` for `'/'` or `':'`).
     pub(super) inset: usize,
+    /// Whether prose soft-wrapping is active (`wraps_draft`).
+    pub(super) wrapped: bool,
     /// First visible visual row (`top` / `scroll_y`).
     pub(super) scroll_y: usize,
     /// First visible column in non-wrapped mode (`0` when `wrapped` is true).
@@ -104,6 +131,7 @@ impl Layout {
         let mut para_start = 0usize;
         let mut cursor_row = 0usize;
         let mut cursor_before = inset;
+        let mut image_index = 0usize;
 
         let flush_plain = |run_start: usize, run_end: usize, col: &mut usize, atoms: &mut Vec<Atom>| {
             if run_start >= run_end {
@@ -123,6 +151,7 @@ impl Layout {
                     byte_end: byte_at + len,
                     col_start: *col,
                     col_end: *col + cells,
+                    copied: g.symbol.to_owned(),
                 });
                 *col += cells;
                 byte_at += len;
@@ -143,11 +172,13 @@ impl Layout {
                         flush_plain(start, abs, &mut col, &mut atoms);
                     }
                     let cells = Span::raw(label.as_str()).width();
+                    let copied = state.chip_copy(c, &mut image_index).unwrap_or_default();
                     atoms.push(Atom {
                         byte_start: abs,
                         byte_end: abs + c.len_utf8(),
                         col_start: col,
                         col_end: col + cells,
+                        copied,
                     });
                     col += cells;
                 } else if c == '\t' {
@@ -159,6 +190,7 @@ impl Layout {
                         byte_end: abs + c.len_utf8(),
                         col_start: col,
                         col_end: col + TAB_CELLS,
+                        copied: "\t".to_owned(),
                     });
                     col += TAB_CELLS;
                 } else if c == keys::SHELL_BANG {
@@ -170,6 +202,7 @@ impl Layout {
                         byte_end: abs + c.len_utf8(),
                         col_start: col,
                         col_end: col + 1,
+                        copied: "!".to_owned(),
                     });
                     col += 1;
                 } else if keys::chip_index(c).is_some() {
@@ -240,6 +273,7 @@ impl Layout {
             area,
             badge_width,
             inset,
+            wrapped,
             scroll_y,
             scroll_x,
             input_len: state.input.len(),
@@ -315,6 +349,204 @@ impl Layout {
             }
         }
         para.byte_end
+    }
+
+    pub(super) fn scroll(&self) -> (usize, u16) {
+        (self.scroll_y, self.scroll_x)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.input_len == 0 || self.rows.is_empty()
+    }
+
+    fn row_len(&self, vis_row: usize) -> usize {
+        self.rows.get(vis_row).map_or(0, |r| r.col_end.saturating_sub(r.col_start))
+    }
+
+    /// Maps screen position `pos` to logical `(vis_row, rel_col)` within `0..=row_len(vis_row)`.
+    pub(super) fn point_at(&self, pos: Position) -> (usize, usize) {
+        if self.rows.is_empty() {
+            return (0, 0);
+        }
+        let max_y = self.area.bottom().saturating_sub(1);
+        let clamped_y = pos.y.clamp(self.area.top(), max_y);
+        let vis_row = self.scroll_y.saturating_add(usize::from(clamped_y - self.area.y)).min(self.rows.len() - 1);
+        let row_len = self.row_len(vis_row);
+        if pos.x < self.area.left() {
+            let rel = usize::from(self.scroll_x).saturating_sub(self.inset).min(row_len);
+            return (vis_row, rel);
+        }
+        let max_x = self.area.right().saturating_sub(1);
+        let dx = usize::from(pos.x.min(max_x) - self.area.x);
+        let line_col = dx.saturating_add(usize::from(self.scroll_x));
+        let rel = if self.wrapped && pos.x >= self.area.right() {
+            row_len
+        } else if !self.wrapped && pos.x >= self.area.right() {
+            usize::from(self.area.width)
+                .saturating_add(usize::from(self.scroll_x))
+                .saturating_sub(self.inset)
+                .min(row_len)
+        } else {
+            line_col.saturating_sub(self.inset).min(row_len)
+        };
+        (vis_row, rel)
+    }
+
+    /// Advances scroll by one step when dragging past the viewport edge of a scrolled draft.
+    pub(super) fn scroll_for_drag(&mut self, pos: Position) {
+        let height = usize::from(self.area.height.max(1));
+        let max_y = self.rows.len().saturating_sub(height);
+        if pos.y < self.area.top() && self.scroll_y > 0 {
+            self.scroll_y = self.scroll_y.saturating_sub(1);
+        } else if pos.y >= self.area.bottom() && self.scroll_y < max_y {
+            self.scroll_y = (self.scroll_y + 1).min(max_y);
+        }
+        if !self.wrapped {
+            let max_cols = self.rows.iter().map(|r| r.col_end).max().unwrap_or(0);
+            let max_x = u16::try_from(self.inset.saturating_add(max_cols).saturating_add(1))
+                .unwrap_or(u16::MAX)
+                .saturating_sub(self.area.width);
+            if pos.x < self.area.left() && self.scroll_x > 0 {
+                self.scroll_x = self.scroll_x.saturating_sub(1);
+            } else if pos.x >= self.area.right() && self.scroll_x < max_x {
+                self.scroll_x = self.scroll_x.saturating_add(1).min(max_x);
+            }
+        }
+    }
+
+    /// Maps a byte offset in `State::input` to its logical `(vis_row, rel_col)` on this layout.
+    pub(super) fn point_for_byte(&self, byte_offset: usize) -> (usize, usize) {
+        let byte_offset = byte_offset.min(self.input_len);
+        for (para_idx, para) in self.paras.iter().enumerate() {
+            if byte_offset <= para.byte_end {
+                let col = para
+                    .atoms
+                    .iter()
+                    .find(|a| byte_offset < a.byte_end)
+                    .map_or_else(
+                        || para.atoms.last().map_or(0, |a| a.col_end),
+                        |a| a.col_start,
+                    );
+                let mut best = None;
+                for (vis_idx, row) in self.rows.iter().enumerate() {
+                    if row.para == para_idx {
+                        if col >= row.col_start {
+                            best = Some((
+                                vis_idx,
+                                col.saturating_sub(row.col_start).min(row.col_end.saturating_sub(row.col_start)),
+                            ));
+                        }
+                        if col < row.col_end {
+                            break;
+                        }
+                    }
+                }
+                if let Some(pt) = best {
+                    return pt;
+                }
+            }
+        }
+        let last = self.rows.len().saturating_sub(1);
+        (last, self.row_len(last))
+    }
+
+    /// True iff screen cell `pos` displays an editable text character inside `[start, end]`.
+    /// Never matches the prompt (`❯ `, `/`, `:`), soft-wrap indent, quote/attachments, or keybar.
+    pub(super) fn screen_cell_selected(&self, pos: Position, start: (usize, usize), end: (usize, usize)) -> bool {
+        if !self.area.contains(pos) || self.is_empty() {
+            return false;
+        }
+        let vis_row = self.scroll_y.saturating_add(usize::from(pos.y - self.area.y));
+        let Some(row) = self.rows.get(vis_row) else {
+            return false;
+        };
+        let line_col = usize::from(pos.x - self.area.x).saturating_add(usize::from(self.scroll_x));
+        if line_col < self.inset {
+            return false;
+        }
+        let rel_col = line_col - self.inset;
+        let row_len = row.col_end.saturating_sub(row.col_start);
+        if rel_col >= row_len {
+            return false;
+        }
+        let pt = (vis_row, rel_col);
+        pt >= start && pt <= end
+    }
+
+    /// Extracts logical text covered by inclusive visual range `[start, end]`: joins soft-wrapped
+    /// lines seamlessly, preserves explicit `\n`, expands chips, keeps `\t`, and maps `SHELL_BANG` to `!`.
+    pub(super) fn extract_text(&self, start: (usize, usize), end: (usize, usize)) -> String {
+        if self.is_empty() || start == end {
+            return String::new();
+        }
+        let last_vis = end.0.min(self.rows.len().saturating_sub(1));
+        if start.0 > last_vis {
+            return String::new();
+        }
+
+        let mut out = String::new();
+        let mut prev_para: Option<usize> = None;
+        let mut para_col_from: Option<usize> = None;
+        let mut para_col_to: Option<usize> = None;
+
+        let flush_para = |para_idx: usize, from: Option<usize>, to: Option<usize>, out: &mut String, prev_para: &mut Option<usize>| {
+            if prev_para.is_some() {
+                out.push('\n');
+            }
+            *prev_para = Some(para_idx);
+            let (Some(lo), Some(hi)) = (from, to) else {
+                return;
+            };
+            let para = &self.paras[para_idx];
+            for atom in &para.atoms {
+                if atom.col_end > atom.col_start {
+                    let atom_last = atom.col_end - 1;
+                    if atom.col_start <= hi && atom_last >= lo {
+                        out.push_str(&atom.copied);
+                    }
+                }
+            }
+        };
+
+        let mut cur_para: Option<usize> = None;
+        for vis_idx in start.0..=last_vis {
+            let row = &self.rows[vis_idx];
+            let row_len = row.col_end.saturating_sub(row.col_start);
+            let lo_rel = if vis_idx == start.0 { start.1 } else { 0 };
+            let hi_rel = if vis_idx == last_vis { end.1 } else { row_len };
+
+            let has_cells = row_len > 0 && lo_rel < row_len && (vis_idx < last_vis || hi_rel >= lo_rel);
+            let empty_para_inside = row_len == 0 && start.0 < last_vis;
+
+            if cur_para != Some(row.para) {
+                if let Some(p) = cur_para.take() {
+                    flush_para(p, para_col_from.take(), para_col_to.take(), &mut out, &mut prev_para);
+                }
+                if has_cells || empty_para_inside {
+                    cur_para = Some(row.para);
+                }
+            }
+
+            if has_cells {
+                cur_para = Some(row.para);
+                let abs_lo = row.col_start.saturating_add(lo_rel);
+                let abs_hi = if vis_idx == last_vis {
+                    if hi_rel >= row_len {
+                        row.col_end.saturating_sub(1)
+                    } else {
+                        row.col_start.saturating_add(hi_rel).min(row.col_end.saturating_sub(1))
+                    }
+                } else {
+                    row.col_end.saturating_sub(1)
+                };
+                para_col_from = Some(para_col_from.map_or(abs_lo, |f| f.min(abs_lo)));
+                para_col_to = Some(para_col_to.map_or(abs_hi, |t| t.max(abs_hi)));
+            }
+        }
+        if let Some(p) = cur_para {
+            flush_para(p, para_col_from, para_col_to, &mut out, &mut prev_para);
+        }
+        out
     }
 }
 

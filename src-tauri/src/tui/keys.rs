@@ -1074,6 +1074,17 @@ impl State {
         Some(if chip.image { format!("[Image #{}]", chip.number) } else { chip_label(chip.number, &chip.text) })
     }
 
+    /// Expanded text of a chip sentinel `c` when copied from the composer; `image_index` counts image chips from 1.
+    pub(crate) fn chip_copy(&self, c: char, image_index: &mut usize) -> Option<String> {
+        let chip = self.chips.get(chip_index(c)?)?;
+        Some(if chip.image {
+            *image_index += 1;
+            image_marker(*image_index)
+        } else {
+            chip.text.clone()
+        })
+    }
+
     /// Puts a new chip of `text` at the cursor; false when no sentinel is left for it.
     fn insert_chip(&mut self, text: String, image: bool) -> bool {
         let Some(sentinel) = self.new_chip(text, image) else { return false };
