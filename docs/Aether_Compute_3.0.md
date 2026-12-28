@@ -3658,3 +3658,570 @@ Los ejemplos válidos e inválidos de cada formato se guardan como archivos que 
 | Clave desconocida en un recibo | Se conserva y no se usa |
 
 [Volver al índice](#indice)
+
+---
+
+<a id="t7"></a>
+
+## T7. Esquema de la base de datos
+
+Este apartado contiene el SQL de `runs.db`, separado por la unidad de trabajo que añade cada parte (sección 26), y la reserva de dinero. Todo es propuesta. La reserva usa `->>` y `json_each`, incluidos en la versión de SQLite que Aether compila consigo (`src-tauri/Cargo.toml:25`). La lista de tablas, quién las escribe y cuánto se conservan están en la sección 7; el significado de los estados, en las secciones 8 y T8.
+
+### T7.1 Reglas del esquema
+
+- Los tiempos terminan en `_ms` (milisegundos desde 1970, UTC). El dinero es un entero de millonésimas con su moneda.
+- Las columnas con JSON se llaman `body`, `caps`, `rules`, `marks` o `resources`, o llevan un comentario.
+- Estados, clases y motivos son texto que valida Rust. SQL solo contiene reglas que no cambiarán: un único intento vivo, un final con resultado y dinero no negativo.
+- Un paso solo hace referencia a tablas de C6 (base de ejecuciones) o de unidades de las que la suya depende (sección 27). Por eso dos pasos independientes se pueden aplicar en cualquier orden.
+- Si una unidad necesita antes una tabla que aquí figura en otra, la crea la primera que se integre, con la misma definición, y el paso de la otra no la repite. Es el caso de `stores`, que usan Hugging Face Jobs (C29), los puntos de control (C32) y los motores de copia (C35), y de `data_versions` y `data_places`, que usan las recetas de entrenamiento (C34) y el catálogo (C36).
+- Aether crea `project_id` la primera vez que un proyecto se usa en una ejecución. No lo deduce del nombre ni de la ruta: dos proyectos con el mismo nombre no comparten permisos ni historial.
+
+**Versión.** `user_version` vale 100 × compatibilidad + paso. El número de paso se asigna al integrar cada unidad, en el orden real, así que aquí no figura. Añadir tablas, o columnas opcionales, solo sube el paso.
+
+| Lo que encuentra un programa al abrir | Qué hace |
+|---|---|
+| `application_id` distinto de `1097159278` y de 0 | Rechaza el archivo: no es suyo |
+| Misma compatibilidad y paso menor | Aplica los pasos que faltan, en una transacción |
+| Misma compatibilidad y paso mayor | Lee y escribe con normalidad; no toca las tablas que no conoce ni baja el número |
+| Compatibilidad mayor | Abre solo para leer y pide actualizar |
+| Compatibilidad menor | Migra, solo si no hay intentos vivos, después de hacer una copia |
+
+Para que la segunda y la tercera fila sean ciertas, toda columna nueva admite `NULL` o tiene valor por defecto, y toda escritura nombra sus columnas.
+
+### T7.2 Tablas por unidad
+
+```sql
+PRAGMA application_id = 1097159278;   -- 0x4165526E
+PRAGMA foreign_keys = ON;             -- en cada conexión
+
+-- C6: ejecuciones, intentos, código y medidas
+CREATE TABLE run_specs(
+  spec_sha TEXT PRIMARY KEY,           -- SHA-256 de los bytes exactos de body
+  doc TEXT NOT NULL DEFAULT 'run',     -- run | plan | schedule | policy
+  body TEXT NOT NULL,                  -- el documento, tal como viaja o se aplicó
+  recipe TEXT, recipe_sha TEXT,
+  approval TEXT,                       -- JSON de la aprobación (sección 6.9)
+  approved_by TEXT, approved_ms INTEGER) STRICT;
+
+CREATE TABLE runs(
+  run_id TEXT PRIMARY KEY,             -- UUID creado por quien pide
+  kind TEXT NOT NULL, title TEXT NOT NULL, project_id TEXT,
+  parent_run TEXT REFERENCES runs ON DELETE CASCADE, child_key TEXT,
+  root_run TEXT NOT NULL,              -- ella misma o, si es hija, la serie, el flujo o la principal
+  plan_id TEXT,                        -- plan entregado que la incluye
+  schedule_id TEXT, fire_ms INTEGER,   -- horario y hora prevista de la cita
+  spec_sha TEXT NOT NULL REFERENCES run_specs,
+  data_class TEXT NOT NULL DEFAULT 'private',  -- public | private | restricted
+  priority TEXT NOT NULL DEFAULT 'normal',     -- interactive | normal | background
+  owner TEXT NOT NULL,                 -- máquina que decide el paso siguiente
+  epoch INTEGER NOT NULL DEFAULT 1,    -- sube con cada cambio de owner
+  actor TEXT NOT NULL,                 -- user | run:<id> | schedule:<id>
+  desired TEXT NOT NULL DEFAULT 'run', state TEXT NOT NULL, wait TEXT,
+  outcome TEXT, class TEXT, verdict TEXT, reason TEXT,
+  not_before_ms INTEGER, deadline_ms INTEGER, seen_ms INTEGER,
+  created_ms INTEGER NOT NULL, started_ms INTEGER, ended_ms INTEGER,
+  revision INTEGER NOT NULL DEFAULT 1,
+  UNIQUE(parent_run, child_key), UNIQUE(schedule_id, fire_ms),
+  CHECK((state='waiting') = (wait IS NOT NULL)),
+  CHECK((state='ended') = (outcome IS NOT NULL))) STRICT;
+CREATE INDEX runs_waiting ON runs(priority, created_ms) WHERE state='waiting';
+CREATE INDEX runs_project ON runs(project_id, created_ms);
+
+CREATE TABLE attempts(                 -- un intento corre en una máquina
+  run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE, attempt INTEGER NOT NULL CHECK(attempt>0),
+  epoch INTEGER NOT NULL,              -- el del último start enviado
+  machine_id TEXT NOT NULL, trust TEXT NOT NULL, driver TEXT NOT NULL,
+  handle TEXT, boot_id TEXT,           -- unidad, contenedor o identificador externo
+  env_id TEXT, env_seen TEXT,          -- env_seen: JSON
+  resume_from TEXT,                    -- JSON: intento y punto de control o entrega
+  used TEXT,                           -- JSON: lo consumido por los intentos anteriores
+  state TEXT NOT NULL, phase TEXT, exit_code INTEGER,
+  outcome TEXT, class TEXT, verdict TEXT, reason TEXT,
+  receipt TEXT, receipt_sha TEXT, sig TEXT,
+  seen_ms INTEGER, created_ms INTEGER NOT NULL, started_ms INTEGER, ended_ms INTEGER,
+  revision INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY(run_id, attempt),
+  CHECK((state='ended') = (outcome IS NOT NULL))) STRICT;
+CREATE UNIQUE INDEX attempts_one_live ON attempts(run_id) WHERE state<>'ended';
+CREATE INDEX attempts_machine ON attempts(machine_id) WHERE state<>'ended';
+
+CREATE TABLE run_events(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT REFERENCES runs ON DELETE CASCADE,  -- NULL: hecho de una máquina o de un permiso
+  attempt INTEGER, machine_id TEXT,
+  source_seq INTEGER,                  -- seq de events.jsonl; NULL si nació aquí
+  kind TEXT NOT NULL,                  -- los de T6.5 y, de auditoría: approve, send, grant, revoke,
+                                       -- secret, publish, policy, integrate, delete
+  actor TEXT, at_ms INTEGER NOT NULL, body TEXT NOT NULL DEFAULT '{}') STRICT;
+CREATE UNIQUE INDEX events_once ON run_events(run_id, attempt, source_seq)
+  WHERE source_seq IS NOT NULL;
+
+CREATE TABLE run_files(
+  run_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+  role TEXT NOT NULL,                  -- input | output | checkpoint | log
+  name TEXT NOT NULL, sha256 TEXT, bytes INTEGER, policy TEXT,
+  state TEXT NOT NULL,                 -- output: ready, offered, brought, missing, expired
+                                       -- checkpoint: written, complete, uploaded, proven
+  place TEXT, expires_ms INTEGER, meta TEXT, at_ms INTEGER NOT NULL,
+  PRIMARY KEY(run_id, attempt, role, name),
+  FOREIGN KEY(run_id, attempt) REFERENCES attempts ON DELETE CASCADE) STRICT;
+
+CREATE TABLE code_runs(
+  run_id TEXT PRIMARY KEY REFERENCES runs ON DELETE CASCADE,
+  repo_key TEXT NOT NULL, base_sha TEXT NOT NULL,
+  snapshot_sha TEXT,                   -- cambios sin confirmar
+  mission TEXT,                        -- misión de la que sale el código; se repite en cada compilación
+  for_run TEXT,                        -- ejecución del agente que lo escribió: recibe el error
+  branch TEXT, worktree TEXT,
+  head_sha TEXT, quarantine_ref TEXT, integrated_sha TEXT) STRICT;
+CREATE INDEX code_by_mission ON code_runs(repo_key, mission);
+CREATE INDEX code_for_run ON code_runs(for_run) WHERE for_run IS NOT NULL;
+
+CREATE TABLE run_stats(                -- sin clave ajena: sobrevive a la limpieza de runs
+  run_id TEXT NOT NULL, attempt INTEGER NOT NULL, machine_id TEXT NOT NULL, offer TEXT,
+  recipe TEXT, recipe_sha TEXT, env_id TEXT, cache TEXT, size_bucket TEXT,
+  queue_ms INTEGER, send_ms INTEGER, prepare_ms INTEGER, run_ms INTEGER, return_ms INTEGER,
+  sent_bytes INTEGER, returned_bytes INTEGER, suspended_ms INTEGER, throttled INTEGER,
+  peak_mem_mb INTEGER, peak_vram_mb INTEGER, peak_disk_mb INTEGER, gpu_wh REAL,
+  cost_micro INTEGER, currency TEXT, est_low_ms INTEGER, est_mid_ms INTEGER, est_high_ms INTEGER,
+  outcome TEXT NOT NULL, at_ms INTEGER NOT NULL, PRIMARY KEY(run_id, attempt)) STRICT;
+CREATE INDEX stats_similar ON run_stats(recipe, machine_id, at_ms);
+
+-- C11: máquinas
+CREATE TABLE machines(                 -- una fila por cuenta del sistema; el propio PC es una más
+  machine_id TEXT PRIMARY KEY, name TEXT NOT NULL,
+  host_id TEXT,                        -- equipo físico: lo comparten sus cuentas
+  form TEXT NOT NULL,                  -- host | container
+  provider TEXT, trust TEXT NOT NULL,  -- own | known_cloud | market
+  max_data_class TEXT NOT NULL DEFAULT 'private',
+  ssh_target TEXT, host_key TEXT, key_ref TEXT, state_id TEXT,
+  node_version TEXT, contract_min INTEGER, contract_max INTEGER,
+  caps TEXT NOT NULL DEFAULT '{}',
+  rules TEXT NOT NULL DEFAULT '{}',    -- las fija el usuario: hours, plugged_only, sleeps, max_runs
+  rules_rev INTEGER NOT NULL DEFAULT 1, rules_seen INTEGER,  -- rules_seen: la que confirmó la máquina
+  monthly_micro INTEGER, currency TEXT,  -- coste mensual declarado de una máquina fija
+  state TEXT NOT NULL,                 -- pairing, active, paused, blocked, removing, removed
+  paused_until_ms INTEGER, clock_offset_ms INTEGER, seen_ms INTEGER,
+  created_ms INTEGER NOT NULL, removed_ms INTEGER, revision INTEGER NOT NULL DEFAULT 1) STRICT;
+CREATE UNIQUE INDEX machines_name ON machines(name) WHERE state<>'removed';
+
+CREATE TABLE machine_facts(
+  machine_id TEXT NOT NULL REFERENCES machines ON DELETE CASCADE, key TEXT NOT NULL,
+  value TEXT, unit TEXT, origin TEXT NOT NULL, by TEXT NOT NULL,
+  at_ms INTEGER NOT NULL, valid_ms INTEGER,
+  why_unknown TEXT,                    -- no_tool, no_permission, not_supported, not_asked, stale
+  PRIMARY KEY(machine_id, key),
+  CHECK((value IS NULL) = (why_unknown IS NOT NULL))) STRICT;
+
+-- C12: permisos por máquina y proyecto; sin fila vigente, denegado
+CREATE TABLE machine_grants(
+  machine_id TEXT NOT NULL REFERENCES machines ON DELETE CASCADE, project_id TEXT NOT NULL,
+  build INTEGER NOT NULL DEFAULT 0, agents INTEGER NOT NULL DEFAULT 0,
+  publish INTEGER NOT NULL DEFAULT 0,  -- publicar una rama temporal para un ejecutor externo
+  plan INTEGER NOT NULL DEFAULT 0,     -- ser responsable de planes de este proyecto
+  max_data_class TEXT NOT NULL, granted_by TEXT NOT NULL, at_ms INTEGER NOT NULL, revoked_ms INTEGER,
+  PRIMARY KEY(machine_id, project_id)) STRICT;
+
+-- C22: recetas aprobadas, para lo que la política deja empezar sin tarjeta
+CREATE TABLE recipe_approvals(
+  project_id TEXT NOT NULL, recipe TEXT NOT NULL, recipe_sha TEXT NOT NULL,
+  approved_by TEXT NOT NULL, at_ms INTEGER NOT NULL, revoked_ms INTEGER,
+  PRIMARY KEY(project_id, recipe, recipe_sha)) STRICT;
+
+-- C23: agentes remotos
+CREATE TABLE agent_sessions(
+  run_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+  program TEXT NOT NULL, account_id TEXT, model TEXT, permission TEXT NOT NULL,
+  mode TEXT NOT NULL,                  -- interactive | autonomous
+  session_ref TEXT,                    -- identificador que da el CLI, no su contenido
+  turns INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(run_id, attempt),
+  FOREIGN KEY(run_id, attempt) REFERENCES attempts ON DELETE CASCADE) STRICT;
+
+CREATE TABLE assignments(
+  assignment_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE,
+  seq INTEGER NOT NULL, text TEXT NOT NULL,
+  evidence TEXT, time_s INTEGER,       -- evidence: JSON con los recibos que lo acompañan
+  from_run TEXT, after_run TEXT,
+  state TEXT NOT NULL,                 -- queued, delivered, working, done, uncertain, cancelled
+  outcome TEXT, proof TEXT, attempt INTEGER,
+  created_ms INTEGER NOT NULL, delivered_ms INTEGER, ended_ms INTEGER,
+  UNIQUE(run_id, seq)) STRICT;
+
+CREATE TABLE asks(
+  ask_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE, attempt INTEGER,
+  kind TEXT NOT NULL,                  -- permission | question | approval | login
+  body TEXT NOT NULL, state TEXT NOT NULL,  -- open, answered, expired, withdrawn
+  answer TEXT, answered_by TEXT, answered_ms INTEGER,
+  created_ms INTEGER NOT NULL, expires_ms INTEGER, revision INTEGER NOT NULL DEFAULT 1) STRICT;
+
+-- C24: planes entregados
+CREATE TABLE plans(
+  plan_id TEXT PRIMARY KEY,
+  plan_sha TEXT REFERENCES run_specs,  -- NULL: se retiró antes de que llegara
+  owner TEXT NOT NULL,                 -- máquina responsable
+  state TEXT NOT NULL,                 -- sending, open, closed, withdrawn
+  until_ms INTEGER, created_ms INTEGER NOT NULL, seen_ms INTEGER, ended_ms INTEGER,
+  revision INTEGER NOT NULL DEFAULT 1) STRICT;
+
+-- C26: horarios
+CREATE TABLE schedules(
+  schedule_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
+  spec_sha TEXT NOT NULL REFERENCES run_specs,  -- el documento aprobado, con cita, receta y límites
+  machine_id TEXT NOT NULL,
+  state TEXT NOT NULL,                 -- active, paused, changed, ended
+  next_ms INTEGER, last_ms INTEGER, expires_ms INTEGER, revision INTEGER NOT NULL DEFAULT 1) STRICT;
+
+-- C28: dinero; ninguna fila se borra ni depende de runs
+CREATE TABLE rentals(                  -- cualquier recurso de pago
+  rental_id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,                  -- machine | job | store | plan (reserva de un plan entregado)
+  provider TEXT NOT NULL, token TEXT NOT NULL UNIQUE, external_id TEXT,
+  plan_id TEXT NOT NULL,               -- plan entregado, ejecución raíz o resource:<id>
+  run_id TEXT, attempt INTEGER, project_id TEXT, machine_id TEXT,
+  offer TEXT NOT NULL, region TEXT, currency TEXT NOT NULL,
+  price_micro INTEGER NOT NULL CHECK(price_micro>0), price_unit TEXT NOT NULL,  -- hour, minute, month, total
+  price_ms INTEGER NOT NULL,           -- fecha en que se leyó el precio
+  fixed_micro INTEGER NOT NULL DEFAULT 0 CHECK(fixed_micro>=0),
+  max_micro INTEGER NOT NULL CHECK(max_micro>0),  -- máximo reservado
+  end_ms INTEGER, end_action TEXT NOT NULL,       -- stop | delete | none
+  desired TEXT NOT NULL, resources TEXT NOT NULL DEFAULT '[]',
+  state TEXT NOT NULL,                 -- intended, creating, active, stopping, stopped, deleting,
+                                       -- gone, uncertain
+  est_micro INTEGER, billed_micro INTEGER,        -- coste estimado y facturado
+  created_ms INTEGER NOT NULL, seen_ms INTEGER, stopped_ms INTEGER, gone_ms INTEGER,
+  revision INTEGER NOT NULL DEFAULT 1,
+  CHECK((state='gone') = (gone_ms IS NOT NULL)),
+  CHECK(state<>'gone' OR est_micro IS NOT NULL)) STRICT;
+CREATE INDEX rentals_open ON rentals(currency) WHERE gone_ms IS NULL;
+CREATE INDEX rentals_run ON rentals(run_id);
+
+CREATE TABLE charges(                  -- solo se añade; nunca se corrige una fila
+  charge_id TEXT PRIMARY KEY, rental_id TEXT REFERENCES rentals,
+  machine_id TEXT, run_id TEXT, attempt INTEGER, project_id TEXT,
+  concept TEXT NOT NULL,               -- compute, disk, ip, egress, storage, minutes, fixed_machine
+  basis TEXT NOT NULL,                 -- estimated | billed | unknown
+  currency TEXT NOT NULL, amount_micro INTEGER, qty REAL, unit TEXT,
+  from_ms INTEGER, to_ms INTEGER, source TEXT NOT NULL, at_ms INTEGER NOT NULL,
+  CHECK((basis='unknown') = (amount_micro IS NULL))) STRICT;
+CREATE INDEX charges_time ON charges(currency, at_ms);
+
+-- C29: almacenes
+CREATE TABLE stores(
+  store_id TEXT PRIMARY KEY, kind TEXT NOT NULL,  -- hf_bucket y, con C35, s3 o restic
+  url TEXT NOT NULL, region TEXT, trust TEXT NOT NULL,
+  max_data_class TEXT NOT NULL, grant_kind TEXT NOT NULL, secret_ref TEXT,
+  created_ms INTEGER NOT NULL) STRICT;
+
+-- C34: versiones de modelos; C36 las usa también para conjuntos de datos
+CREATE TABLE data_versions(
+  version_id TEXT PRIMARY KEY, name TEXT NOT NULL, label TEXT NOT NULL,  -- corpus@v3
+  kind TEXT NOT NULL,                  -- dataset | model
+  layout TEXT NOT NULL,                -- hf | files | restic
+  manifest_sha TEXT NOT NULL, manifest TEXT NOT NULL,
+  bytes INTEGER NOT NULL, files INTEGER NOT NULL, data_class TEXT NOT NULL, from_run TEXT,
+  marks TEXT NOT NULL DEFAULT '{}',    -- alias y, en un modelo, paso y métricas
+  created_ms INTEGER NOT NULL, expires_ms INTEGER,
+  UNIQUE(name, label)) STRICT;
+
+CREATE TABLE data_places(
+  version_id TEXT NOT NULL REFERENCES data_versions ON DELETE CASCADE,
+  place TEXT NOT NULL,                 -- store:<id> | machine:<id>
+  state TEXT NOT NULL,                 -- partial, present, damaged
+  bytes INTEGER, verified_ms INTEGER, used_ms INTEGER,
+  pinned INTEGER NOT NULL DEFAULT 0, leases INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(version_id, place)) STRICT;
+
+-- C36: traslados de datos
+CREATE TABLE moves(
+  move_id TEXT PRIMARY KEY, version_id TEXT NOT NULL, run_id TEXT,
+  src TEXT NOT NULL, dst TEXT NOT NULL, reason TEXT NOT NULL,
+  state TEXT NOT NULL,                 -- running, done, failed
+  planned_bytes INTEGER, wire_bytes INTEGER, cost_micro INTEGER, currency TEXT,
+  started_ms INTEGER NOT NULL, ended_ms INTEGER, error TEXT) STRICT;
+
+-- C42: motor de flujos (condicional)
+CREATE TABLE workflow_nodes(
+  run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE, node TEXT NOT NULL,
+  round TEXT NOT NULL DEFAULT '1',     -- '2.1': vuelta 2 del bucle exterior, 1 del interior
+  kind TEXT NOT NULL,                  -- run, assign, repeat, each, select, ask
+  state TEXT NOT NULL,                 -- pending, active, waiting, uncertain, ended, skipped
+  outcome TEXT, detail TEXT,
+  child_run TEXT REFERENCES runs, assignment_id TEXT REFERENCES assignments, ask_id TEXT REFERENCES asks,
+  started_ms INTEGER, ended_ms INTEGER, PRIMARY KEY(run_id, node, round)) STRICT;
+```
+
+### T7.3 Reserva de dinero
+
+La reserva es una sola instrucción dentro de `BEGIN IMMEDIATE`. Los topes se leen, en esa misma transacción, del último documento de política aprobado (`run_specs` con `doc='policy'`, sección T6.9), de modo que no existe una segunda copia que pueda discrepar. Si inserta cero filas, no se llama al proveedor.
+
+```sql
+WITH policy(body) AS (
+  SELECT body FROM run_specs WHERE doc='policy' AND approved_ms IS NOT NULL
+  ORDER BY approved_ms DESC LIMIT 1),
+caps(scope, period, cap) AS (
+  SELECT e.value->>'scope', e.value->>'period', e.value->>'max_micro'
+  FROM policy, json_each(policy.body, '$.limits') e WHERE e.value->>'currency' = :cur),
+every AS (
+  SELECT kind, plan_id, project_id, run_id, gone_ms,
+    CASE WHEN gone_ms IS NULL THEN max(max_micro, COALESCE(est_micro,0), COALESCE(billed_micro,0))
+         ELSE max(est_micro, COALESCE(billed_micro,0)) END AS micro
+  FROM rentals WHERE currency = :cur),
+spent AS (                             -- la reserva de un plan entregado ya incluye la de sus ejecuciones
+  SELECT * FROM every r WHERE NOT (:kind = 'plan' AND r.plan_id = :plan)
+  AND (r.kind = 'plan' OR NOT EXISTS(SELECT 1 FROM rentals p
+    WHERE p.kind = 'plan' AND p.gone_ms IS NULL AND p.plan_id = r.plan_id)))
+INSERT INTO rentals(rental_id, kind, provider, token, plan_id, run_id, attempt, project_id, offer, currency,
+  price_micro, price_unit, price_ms, fixed_micro, max_micro, end_ms, end_action, desired, state, created_ms)
+SELECT :rental, :kind, :provider, :token, :plan, :run, :attempt, :project, :offer, :cur,
+  :price, :unit, :price_ms, :fixed, :max, :end_ms, :end_action, 'active', 'intended', :now
+WHERE EXISTS(SELECT 1 FROM caps WHERE scope='global')
+AND (:kind = 'plan' OR (
+  EXISTS(SELECT 1 FROM policy, json_each(policy.body, '$.rent.providers') p WHERE p.value = :provider)
+  AND (SELECT COUNT(*) FROM rentals WHERE kind IN ('machine','job') AND state NOT IN ('stopped','gone'))
+      < (SELECT body->>'$.rent.max_live' FROM policy)
+  AND :max + (SELECT COALESCE(SUM(micro),0) FROM every WHERE run_id = :run) <= :permit))
+AND NOT EXISTS(SELECT 1 FROM caps c
+  WHERE (c.scope IN ('global','plan') OR c.scope='project:'||:project OR c.scope='plan:'||:plan)
+  AND COALESCE(c.cap, 0) < :max + (SELECT COALESCE(SUM(s.micro),0) FROM spent s
+    WHERE (c.scope='global' OR c.scope='project:'||s.project_id
+           OR (c.scope LIKE 'plan%' AND s.plan_id = :plan))
+    AND (s.gone_ms IS NULL OR c.period='total'
+      OR (c.period='day' AND s.gone_ms > :now - 86400000)
+      OR (c.period='month' AND strftime('%Y-%m', s.gone_ms/1000, 'unixepoch', 'localtime')
+                             = strftime('%Y-%m', :now/1000, 'unixepoch', 'localtime')))));
+```
+
+- **Una reserva abierta cuenta en todos los periodos**, por la mayor de estas cifras: máximo reservado, coste estimado o importe facturado. Solo deja de contar en un periodo cuando el recurso consta borrado (`gone_ms`), aunque su hora de fin haya pasado.
+- **Una reserva cerrada** cuenta por la mayor cifra entre lo estimado y lo facturado, en el periodo en que se cerró. Si llega una factura más alta, sube `billed_micro` y el tope lo nota.
+- **`:plan`** es el plan entregado o, si no hay, `root_run`: las 20 hijas de una serie comparten un solo tope de plan, y la prueba corta también cuenta en el de su ejecución.
+- **`:permit`** es `money.max_micro` del permiso. Un intento nuevo solo puede reservar lo que dejaron los anteriores.
+- **Entrega de un plan.** El PC reserva entero lo que el plan puede gastar, con una fila `kind='plan'` cuyo máximo es la suma de los permisos de sus ejecuciones. En la misma transacción, las filas que esas ejecuciones ya tuvieran pasan al `plan_id` del plan. Si no cabe en los topes, se deshace todo y el plan no se envía. Mientras el plan está abierto solo cuenta esa fila; al cerrarse, pasa a `gone` con coste 0 y cuentan los alquileres que el responsable comunicó con `plan.get`.
+- **Responsable.** Reserva con la misma instrucción en su propio `runs.db`, con la política que llegó dentro del plan. No puede superar el permiso de cada ejecución, que el PC ya apartó, y no necesita consultarlo.
+- **Recurso permanente**, como un almacén: una fila por mes natural. La renovación se apunta siempre, aunque supere un tope, porque ese gasto existe; lo que queda bloqueado es el gasto nuevo.
+
+### T7.4 Comprobaciones realizadas
+
+El borrador informó de 67 comprobaciones correctas de 67 y de 23 tablas creadas en SQLite 3.50.4 en memoria el 27-12-2026. Es un antecedente de aquella revisión, no un resultado reproducido aquí ni una validación del esquema definitivo. Antes de implementarlo habrá que repetir estos casos sobre el esquema de cada unidad.
+
+| Qué se comprobó | Resultado |
+|---|---|
+| Orden de los pasos | 300 órdenes al azar que respetan las dependencias, y las 53 parejas de pasos independientes en los dos órdenes, producen el mismo esquema |
+| Versión | Un programa anterior inserta filas en un esquema con más tablas y columnas opcionales sin bajar el número; con una compatibilidad mayor, la regla de T7.1 elige el modo de lectura |
+| Reglas de estructura | Se rechazan un segundo intento vivo, también con el primero en `uncertain`; un final sin resultado; una hija o una cita repetidas; y un plan que llega después de su retirada. Se admiten varias compilaciones de una misma misión |
+| Reserva abierta | Una de hace 40 horas sigue contando en el tope del día, y una de noviembre, en el de diciembre; al cerrarse dejan de contar |
+| Facturado mayor que estimado | El tope usa la cifra mayor |
+| Tope del plan raíz | De 20 hijas de 1,75 USD con un tope de 10 USD se conceden 5 |
+| Política | Se usan los topes de la última aprobada, también al volver a aplicar una anterior; sin política, sin tope global o con un tope sin importe no se concede nada |
+| Segundo intento | Solo puede reservar lo que dejó el primero dentro del permiso |
+| Entrega de un plan | Un plan que supera su tope se deshace entero. Uno que cabe cuenta una sola vez mientras está abierto y, al cerrarse, cuenta lo que gastaron sus ejecuciones |
+| Reservas simultáneas | Ocho procesos piden 200 veces 1 USD con un tope de 10: se conceden 10, en tres repeticiones |
+| Limpieza y copia | Borrar una ejecución conserva gasto y medidas; la copia con `VACUUM INTO` es íntegra y mantiene la versión |
+
+Queda por comprobar, en C6 y C28 (dinero), el comportamiento tras un corte real de corriente y con el archivo en uso por varios procesos de Aether.
+
+[Volver al índice](#indice)
+
+---
+
+<a id="t8"></a>
+
+## T8. Tablas de estados
+
+Este apartado contiene todos los cambios de estado admitidos y su causa. La sección 8 explica qué significa cada uno y los textos principales. Todo es propuesta. Un cambio que no figure aquí es un defecto y se registra como tal.
+
+### T8.1 Máquina
+
+```
+ pairing ──► active ◄──► paused
+    │          │ ▲          │
+    │          ▼ │          │
+    │        blocked ◄──────┘
+    ▼
+ removed ◄── removing ◄── active, paused o blocked
+```
+
+| De → a | Causa |
+|---|---|
+| (nada) → `pairing` | El usuario empieza el alta de una cuenta |
+| `pairing` → `active` | Huella SSH confirmada, sonda completa y prueba de que un servicio sobrevive al cierre de SSH |
+| `pairing` → `removed` | El usuario desiste |
+| `active` → `paused` | El usuario la reserva para sí; no admite trabajos nuevos y termina los actuales |
+| `paused` → `active` | El usuario la libera o vence `paused_until_ms` |
+| `active` o `paused` → `blocked` | La huella SSH no coincide: no se envía nada |
+| `blocked` → `active` | El usuario confirma la huella nueva |
+| `active`, `paused` o `blocked` → `removing` | El usuario pide la baja (sección 12.10) |
+| `removing` → `removed` | Claves retiradas y comprobadas, o el usuario acepta lo que quede pendiente |
+
+Si la máquina que se da de baja no responde, la baja ofrece dar por perdido cada intento abierto (T8.3). Dar de alta no concede ningún proyecto.
+
+### T8.2 Ejecución
+
+| De → a | Causa |
+|---|---|
+| (petición) → `waiting` | Se aprueba y se guarda |
+| `waiting` → `active` | Se guarda un intento, antes de enviarlo |
+| `active` o `uncertain` → `waiting` | El intento acabó y la regla permite otro; no queda tiempo o dinero para otro y hay que preguntar (`user`); o el agente espera al usuario o su cuota |
+| `active` → `suspended` | El intento acabó en `suspended` porque el usuario lo pidió |
+| `suspended` → `waiting` | El usuario reanuda |
+| `active` → `uncertain` | No hay respuesta de la máquina ni otra prueba |
+| `uncertain` → `active` | La máquina responde y el intento sigue |
+| `active` o `uncertain` → `ended` | Hay recibo, o consta que el proceso ya no puede seguir (sección 14.2), y no habrá otro intento |
+| `uncertain` → `waiting` o `ended` | El usuario da el intento por perdido con la tarjeta «Autorizar» |
+| `waiting` o `suspended` → `ended` | El usuario cancela o vence el permiso |
+
+- `capacity` se usa antes de enviar el trabajo. Si ya está en la máquina, espera turno allí, con el intento en `accepted` y el mismo texto.
+- Solo `user` y `quota` pueden coincidir con un intento vivo. Si vence `on_wait_user_s`, ese intento acaba en `suspended` y la ejecución sigue en `waiting`.
+- `handover` cubre desde que se pide la entrega de un plan hasta que se conoce la respuesta. En ese tiempo el PC no crea ni cancela intentos de esas ejecuciones. Si el usuario cancela, el PC retira primero el plan y actúa según la respuesta (T6.5).
+- `desired` guarda la intención: `run`, `suspend` o `stop`. La escribe la máquina responsable; el PC anota que la pidió.
+
+### T8.3 Intento
+
+| De → a | Causa |
+|---|---|
+| (nada) → `offered` | Fila guardada con `synchronous=FULL`; todavía no se ha enviado |
+| `offered` → `accepted` | La máquina publicó la carpeta y lanzó la unidad del sistema o el contenedor. Empieza la espera de turno |
+| `offered` → `ended` (`refused`) | La máquina se niega (`denied`, `no_space`, `expired`, `unsupported`), falta algo que no se le puede enviar (`missing`) o recibió antes una cancelación |
+| `accepted` → `ended` (`refused`, `withdrawn`) | Aether retira un intento que no salió de la cola. Permite otro en una máquina autorizada, con el recibo ya leído, y no consume reintentos |
+| `accepted` → `preparing` | Memoria, disco y GPU reservados |
+| `preparing` → `starting` | Código, entorno y entradas comprobados |
+| `preparing` → `collecting` | Falta algo que no se puede preparar: `failed` |
+| `starting` → `running` | Arrancó el primer paso |
+| `starting` → `collecting` | El programa no arranca: `failed`, clase `environment` |
+| `running` → `collecting` | Terminó el último paso, o uno falló y acabaron sus comprobaciones |
+| `accepted`, `preparing`, `starting` o `running` → `stopping` | Aparece `stop`: cancelación, suspensión, tiempo, inactividad, `stopWhen` o aviso del proveedor |
+| `stopping` → `collecting` | El grupo de procesos está vacío, por sí mismo o tras `stop_grace_s` |
+| `collecting` → `ended` | `receipt.json` escrito |
+| Cualquiera desde `accepted` → `ended` (`lost`) | No hay recibo, existe `state.json`, la unidad está inactiva y su grupo, vacío. Quien lo comprueba escribe el recibo `lost` |
+| Cualquiera → `uncertain` | Quien pregunta no obtiene respuesta. Solo existe en `runs.db`: la máquina nunca lo escribe |
+| `uncertain` → el estado real | La máquina responde |
+| `uncertain` → `ended` | La máquina consta detenida o borrada: primero se busca el recibo en el almacén o en el disco retenido. Solo con ausencia probada se registra `lost` (T14.3) |
+| `uncertain` → `ended` (`lost`, `permit_expired`) | El permiso venció con margen y `effects` es `none`. Solo cierra el intento: seguir en otra máquina exige otra aprobación |
+| `uncertain` → `ended` (`lost`, `user_declared`) | El usuario lo da por perdido con la tarjeta «Autorizar», que avisa de que quizá siga en marcha. Un resultado tardío se guarda y se muestra |
+
+Si no hay recibo ni `state.json` y la unidad está inactiva, el intento no ha empezado: sigue en `offered` o `accepted` y se repite el mismo envío. Un `missing` corriente tampoco lo termina: se envía lo que falta y se repite `start`. Reconectar nunca crea un intento; reintentar crea siempre uno nuevo.
+
+**Clases de `failed`.** `code`, el programa o las pruebas fallan; `environment`, falta o falla algo del entorno; `infrastructure`, falla la máquina, la red o el proveedor; `needs_user`, hace falta una decisión, una sesión o saldo.
+
+**Comprobaciones tras un fallo.** Mientras se hacen, el intento sigue en `running` con `phase: recheck` y el error ya está a la vista.
+
+| Lo que se encuentra | `outcome` | `class` | `verdict` | Texto |
+|---|---|---|---|---|
+| Pasa al repetir en limpio | `ok` | `null` | `passed_flaky` | «Correcto al repetir en copia limpia». Si la causa fue la copia preparada, `reason` es `copy_discarded` y el texto, «Correcto; copia descartada» |
+| Todas las pruebas que fallan ya fallaban en la base | `failed` | `code` | `preexisting` | «Ya fallaba antes de tus cambios» |
+| Alguna prueba que falla es nueva | `failed` | `code` | `null` | «2 pruebas nuevas fallan; otras 3 ya fallaban». El agente recibe solo las nuevas |
+| La base también falla y falta alguna lista de pruebas | `failed` | `code` | `null` | «La base también falla». Se pregunta |
+| Se agota el tiempo de las comprobaciones | `failed` | La del primer fallo | `null` | «No se pudo comprobar si ya fallaba». Se pregunta |
+
+Antes de repetir nada en la base se busca un recibo del mismo commit base, con la misma receta y el mismo `env_id`; si existe, se usan sus pruebas fallidas.
+
+**Series y flujos.** Una serie (`array`) y un flujo (`workflow`) tienen también un intento propio: el motor que crea las ejecuciones hijas, en la máquina responsable. Si se interrumpe, el intento siguiente continúa desde `runs` y `workflow_nodes`, sin repetir las hijas que ya constan. Usan las mismas palabras de resultado.
+
+### T8.4 Agente, encargo y servicio
+
+```
+ idle ──encargo entregado──► working ──turno terminado──► idle
+                              │   ▲
+             pregunta, permiso│   │ respuesta o renovación
+             o límite de uso  ▼   │
+                     waiting_user o waiting_quota
+```
+
+| Fase | Se sabe por | Texto |
+|---|---|---|
+| `idle` | Evento de fin de turno | «en reposo» |
+| `working` | Evento de herramienta o de modelo | «trabajando» |
+| `waiting_user` | Fila abierta en `asks`: pregunta, permiso o inicio de sesión | «espera tu respuesta», «espera permiso» o «inicia sesión en taller-agentes» |
+| `waiting_quota` | Tipo de error que publica el CLI, con su hora | «cuota agotada hasta las 05:00» |
+
+| Encargo: de → a | Causa |
+|---|---|
+| (nada) → `queued` | Se crea; si el agente trabaja, espera |
+| `queued` → `delivered` | El CLI confirmó que recibió el texto |
+| `queued` → `uncertain` | Se cortó durante la entrega: «no se sabe si la recibió» |
+| `delivered` → `working` | Primer evento del turno |
+| `working` → `done` | Fin de turno y comprobación del resultado, no lo que diga el agente |
+| `delivered` o `working` → `uncertain` | El intento acabó en `lost` |
+| `uncertain` → `queued` o `done` | Lo decide el usuario al ver los cambios |
+| `queued` → `cancelled` | El usuario lo retira |
+
+«Continuar allí» crea el intento nuevo con `resume_from` y espera el recibo `suspended` del anterior. El proceso no se traslada.
+
+Un servicio (fase 8) usa en `running` tres fases: `healthy`; `unhealthy`, tras los fallos seguidos que fije `health`; y `backoff`, mientras espera para reiniciar. El intento acaba en `failed` si agota los reinicios.
+
+### T8.5 Alquiler
+
+| De → a | Causa |
+|---|---|
+| (nada) → `intended` | Reserva de dinero y etiqueta guardadas en una transacción |
+| `intended` → `creating` | Se llama a `create` o a `submit` |
+| `intended` → `gone` | Se cancela antes de llamar. Coste 0 |
+| `creating` → `active` | El proveedor devuelve el recurso con su hora de fin |
+| `creating` → `gone` | Error que prueba que no se creó: `no_capacity`, `quota`, `denied` o `unsupported`. Si se volvía a encender, regresa a `stopped` |
+| `creating` → `uncertain` | `unknown_outcome` o proveedor sin respuesta |
+| `active` → `stopping` | Final, límite o petición, con resultados todavía dentro |
+| `stopping` → `stopped` | `find` la ve detenida |
+| `active` → `stopped` | El proveedor la detuvo a su hora de fin, y `find` lo confirma |
+| `active` → `gone` | El proveedor la borró y `find` confirma que no quedan recursos asociados. El estado del intento se decide por separado |
+| `stopped` → `creating` | Se vuelve a encender para recoger resultados o seguir, con otra hora de fin dentro del mismo permiso |
+| `active` o `stopped` → `deleting` | Recibo, final del registro, commits de un agente y salidas obligatorias constan fuera; o el usuario acepta perderlos con la tarjeta «Autorizar» |
+| `stopped` → `deleting` | Vence `retention_h` sin nada por recoger |
+| `deleting` → `gone` | `find` responde `not_found` para la máquina, su disco y su dirección |
+| `stopping` o `deleting` → `uncertain` | El proveedor no responde |
+| `uncertain` → el estado que observe `find` | Nunca se repite `create` mientras no haya prueba de ausencia |
+| `uncertain` → `gone` | Ausencia demostrada bajo las condiciones de T13.3, no solo por dos consultas vacías |
+
+- La fila solo pasa a `gone` con un coste estimado; hasta entonces la reserva cuenta entera en todos los topes.
+- En RunPod, el final normal del programa borra el recurso. El corte por la hora de fin solo lo detiene, y Aether pide después el borrado (T6.7).
+- Si una máquina de Google termina antes de su hora con el PC apagado, queda detenida y su disco sigue cobrándose hasta que se abra Aether o actúe el responsable de un plan. La tarjeta lo dice.
+- Mientras un recurso no esté en `gone`, se comprueba al abrir Aether y cada hora.
+
+### T8.6 Cuándo se usa cada texto de lo incierto
+
+- «En marcha, visto hace 12 min» se usa hasta tres veces el intervalo normal de consulta. Después se pasa a «Sin contacto desde las 02:14: no se sabe si sigue» (propuesta).
+- «Envío sin confirmar en taller» cubre desde el envío de `start` hasta su respuesta o la de `status`.
+- «Cancelación pedida, sin confirmar» se mantiene hasta leer el recibo de todos los intentos de la ejecución. Solo entonces se muestra «Cancelado».
+- «Parece detenido» aparece si la receta no fija `idleSecs`. No detiene nada.
+- «Ya puedes apagar este PC» exige la respuesta `open` a `plan.put`.
+- En la actividad de una máquina sin respuesta se escribe «no se sabe».
+
+Los textos de reconexión y reanudación están en la sección 14.1.
+
+### T8.7 Otros estados guardados
+
+| Qué | Estados | Texto |
+|---|---|---|
+| Salida (`run_files`) | `ready`, `offered`, `brought`, `missing`, `expired` | «lista», «en taller hasta el 10 de enero», «en este PC», «falta», «caducada» |
+| Punto de control (`run_files`) | `written`, `complete`, `uploaded`, `proven` | «escrito», «completo», «guardado fuera», «probado al reanudar» |
+| Pregunta (`asks`) | `open`, `answered`, `expired`, `withdrawn` | «espera tu respuesta», «respondida», «caducada», «retirada» |
+| Plan (`plans`) | `sending`, `open`, `closed`, `withdrawn` | «entrega sin confirmar», «lo continúa taller-planes», «terminado», «retirado» |
+| Horario (`schedules`) | `active`, `paused`, `changed`, `ended` | «activo», «en pausa», «detenido: la receta cambió», «terminado» |
+| Paso de un flujo (`workflow_nodes`) | `pending`, `active`, `waiting`, `uncertain`, `ended`, `skipped` | «pendiente», «en marcha», «en espera», «no se sabe», el resultado, «omitido: no se cumplió su condición» |
+| Datos en un lugar (`data_places`) | `partial`, `present`, `damaged` | «incompleto», «disponible», «dañado» |
+| Traslado (`moves`) | `running`, `done`, `failed` | «en curso», «terminado», «falló» |
+
+### T8.8 Comprobación de las reglas
+
+El borrador registra que el 27-12-2026 se recorrieron con un programa todos los estados posibles de un modelo simplificado de estas reglas: una ejecución con hasta dos intentos, dos máquinas, el PC y un responsable que recibe el plan. En el modelo, cualquier mensaje puede perderse, repetirse o llegar tarde, y el supervisor puede morir en cualquier punto. Se buscaron cuatro defectos: dos programas vivos, dos intentos sin recibo, dos responsables, y «cancelado» a la vista con algo todavía en marcha.
+
+| Caso | Estados recorridos | Defectos |
+|---|---|---|
+| Sin averías de máquina | 2.778.845, todos | 0; desde todos ellos se puede llegar a un final |
+| Un reinicio de cada máquina | 7.612.877, todos | 0 |
+| Una máquina borrada por el proveedor | 6.469.421, todos | 0 |
+| Reinicio y borrado juntos | 12.000.001, límite del programa: recorrido incompleto | 0 en lo recorrido |
+
+Para confirmar que el modelo detecta errores, se quitó una regla cada vez. Los seis casos produjeron el defecto esperado:
+
+| Regla que se quita | Defecto que aparece |
+|---|---|
+| Comprobar la unidad antes de declarar `lost` | Dos programas vivos |
+| No decidir en el PC mientras la entrega está sin confirmar | El trabajo sigue tras mostrar «cancelado» |
+| Cancelar la ejecución a través del responsable, y no solo el intento conocido | El trabajo sigue tras mostrar «cancelado» |
+| Confirmar una cancelación antes de cambiar de máquina | Dos programas vivos |
+| Anotar la retirada de un plan que aún no ha llegado | Dos responsables |
+| Terminar sin hacer nada si ya hay recibo | Dos programas vivos |
+
+El modelo no cubre relojes, archivos dañados, un PC restaurado, más de dos intentos ni el intento que el usuario da por perdido, que por definición puede seguir vivo. Las pruebas con procesos y cortes reales siguen siendo necesarias (sección 23).
+
+[Volver al índice](#indice)
