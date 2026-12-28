@@ -9,6 +9,7 @@ pub mod incoming;
 mod artifacts;
 pub(crate) mod control;
 mod isolation;
+mod gate;
 mod idle;
 mod readiness;
 mod progress;
@@ -1111,12 +1112,20 @@ pub fn serve_stdio<B: Backend>(node: &Node<B>, input: impl Read, mut output: imp
 /// CLI entry. Public only so the tiny binary wrapper stays testable and does no argument interpretation.
 pub fn cli(args: &[String], input: impl Read, output: impl Write) -> i32 {
     match args {
+        [command, ..] if command == "gate" => {
+            let original = std::env::var_os("SSH_ORIGINAL_COMMAND").and_then(|value| value.into_string().ok());
+            gate::cli(args, original.as_deref(), input, output)
+        }
         [command, ..] if command == "__internal-loopback-probe" => isolation::internal_loopback_probe(args),
         [command, ..] if command == "__internal-full-verify" => isolation::internal_full_verify(args),
-        [command, ..] if matches!(command.as_str(), "agent-serve" | "agent-exec") => {
+        [command] if command == "agent-serve" => {
+            if !gate::local_only() { 2 } else { agent::cli(args, input, output) }
+        }
+        [command, ..] if command == "agent-exec" => {
             agent::cli(args, input, output)
         }
         [command] if command == "serve" => {
+            if !gate::local_only() { return 2; }
             let node = load_config().and_then(|config| state_dir().and_then(|state| Node::new(config, state, SystemdBackend).map_err(|_| String::from("state unavailable"))));
             match node {
                 Ok(node) => if serve_stdio(&node, input, output).is_ok() { 0 } else { 2 },
