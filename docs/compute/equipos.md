@@ -43,7 +43,10 @@ queried; a Google VM remains in the user's Google account.
 5. Read `/equipos ver lab`. To grant a project, first obtain its 64-character
    lowercase hexadecimal project key through the product's project identity
    surface. Use `/equipos permiso lab build conceder` or `agent conceder` and
-   type the exact project key, account, endpoint, and pin shown in confirmation.
+   send the confirmation line it prints, with the same `@"folder"` prefix if no
+   project is selected. The line is long: type `/equipos ` and paste the rest as
+   a single line, because a paste over 200 characters that starts with `/` is
+   sent to the model as a message.
    The node must have reported that project and matching role. ACL defaults to
    deny, and build/agent roles are exclusive per pinned account.
 

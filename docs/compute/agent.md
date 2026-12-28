@@ -9,14 +9,21 @@ home. No browser login, cloud resource, or account is created by Aether.
 
 1. Create a dedicated Linux user for trusted Codex work. Do not use the build
    account or `root`. Enable persistent user systemd services (linger) so the
-   supervisor survives an SSH disconnect.
+   supervisor survives an SSH disconnect. `systemctl --user is-system-running`
+   must answer `running` for that account: with `degraded`, or without linger,
+   the probe reports `systemd=false`.
 2. Install a specific trusted `aether-node` and Codex CLI version. In that
    account, complete Codex's official interactive login manually. Aether does
    not inspect or copy login/session files. Confirm that this account is
    authorized for the intended subscription use; the node does not query
    billing or prove that an account cannot incur charges.
 3. Configure the operator-owned `/home/<user>/.config/aether-node-agent/`
-   directory as mode `0700` and `policy.json` as `0600`. Keep it separate from
+   directory as mode `0700` and `policy.json` as `0600`. The home directory and
+   `~/.config` must belong to the account and not be writable by its group or
+   others. Over SSH, an unusable policy ends the session without an answer, so
+   Aether shows the same transport error as for a refused key. To tell them
+   apart, send `{"op":"hello","v":1,"rid":1}` to `aether-node agent-serve` in a
+   local shell of that account: it answers `agent_policy_unavailable`. Keep it separate from
    `~/.config/aether-node/policy.json` and `~/.local/state/aether-node`.
    The strict policy contains `version: 1`, a machine alias, operator-chosen
    `sessionAlias`, exact `codexVersion`, absolute `codexPath`, optional absolute

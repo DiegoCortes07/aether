@@ -12,7 +12,7 @@ Este documento configura un trabajador Linux x64 dedicado. No instala servicios 
 - En Debian 13, instalar `dbus-user-session`: sin el bus de sesión, `systemd-run --user` no conecta aunque el gestor figure como `running`. Ubuntu 22.04 no sirve: su systemd 249 no admite este aislamiento en servicios de usuario. [Registro del piloto](pilot-google.md).
 - Habilitar el gestor systemd del usuario y linger. `probe` realiza una sonda acotada de capacidades con timeout; debe confirmar Linux x64, linger y las propiedades de red privada, cgroup y aislamiento. Si systemd no admite cualquiera, el nodo responde no viable; no se relaja el sandbox.
 - El administrador prepara `/var/cache/aether-node` y las entradas de cada proyecto. Padres y entradas deben ser directorios regulares no escribibles por grupo/otros; no se aceptan symlinks, archivos especiales ni nombres de credenciales.
-- En Debian 13 las sesiones usan `umask 0002`. Ejecutar `umask 022` antes de crear a mano el espejo, las cachés, `~/.config` o la política; si no, quedan con escritura para el grupo y el nodo los rechaza.
+- En Debian 13 las sesiones usan `umask 0002`, y el nodo rechaza lo que quede con escritura para el grupo. Ejecutar `umask 022` antes de crear a mano el espejo y las cachés, y `umask 077` antes de crear `~/.config`, `~/.config/aether-node` y la política: esa carpeta debe quedar en `0700` y el archivo en `0600`.
 
 ## Espacio de trabajo
 
