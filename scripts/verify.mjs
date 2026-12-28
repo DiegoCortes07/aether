@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // The checks of this repository, in one place, with the environment they need:
 //
-//   node scripts/verify.mjs quick   type-checks both Rust crates and their tests and runs the standalone script tests
-//   node scripts/verify.mjs full    what CI runs: every Rust test of both crates, then `npm test` (the script tests)
+//   node scripts/verify.mjs quick   type-checks the Rust crates and their tests and runs the standalone script tests
+//   node scripts/verify.mjs full    what CI runs: the Rust suites, then `npm test` (the script tests)
 //   node scripts/verify.mjs build   compiles both Rust crates (development profile)
 //   node scripts/verify.mjs release compiles the five optimised binaries, also while Aether runs from one of them;
 //                                   it is the build step of this repository (`.aether/project.json`)
@@ -48,12 +48,14 @@ export function steps(level, extra = []) {
   const npmTest = [process.platform === 'win32' ? 'npm.cmd' : 'npm', ['test'], '.'];
   // `npm test` is what CI runs; quick runs the same script tests directly with node.
   const scripts = ['node', ['--test', '.github/aether-cloud/runner.test.mjs', '.github/aether-compute/runner.test.mjs', 'scripts/aether-profile-extension.test.cjs', 'scripts/verify.test.mjs', 'scripts/aether-compare.test.mjs', 'scripts/capture-fixtures.test.mjs', 'scripts/live-browser.test.cjs', 'scripts/npm-wrapper.test.mjs', 'scripts/focused-verification.test.mjs'], '.'];
-  // Quick type-checks both crates; the small crate's own suite drives git for over a minute, so it runs in full only.
+  const contractCheck = ['cargo', ['check', '--locked', '--manifest-path', 'crates/aether-run/Cargo.toml', '--all-targets'], '.'];
+  // Quick type-checks the crates; the small crate's own suite drives git for over a minute, so it runs in full only.
   const worktreesCheck = ['cargo', ['check', '--manifest-path', 'crates/aether-worktrees/Cargo.toml', '--all-targets'], '.'];
-  if (level === 'quick') return [['cargo', ['check', '--lib', '--tests'], 'src-tauri'], worktreesCheck, scripts];
+  if (level === 'quick') return [['cargo', ['check', '--lib', '--tests'], 'src-tauri'], worktreesCheck, scripts, contractCheck];
   // The desktop engine is a library of the main crate, which already type-checks it; its own suite takes seconds.
   const desktop = ['cargo', ['test', '--manifest-path', 'crates/aether-desktop/Cargo.toml'], '.'];
-  if (level === 'full') return [['cargo', ['test', ...extra], 'src-tauri'], worktrees, desktop, npmTest];
+  const contract = ['cargo', ['test', '--locked', '--manifest-path', 'crates/aether-run/Cargo.toml'], '.'];
+  if (level === 'full') return [['cargo', ['test', ...extra], 'src-tauri'], worktrees, desktop, contract, npmTest];
   if (level === 'build') {
     return [
       ['cargo', ['build'], 'src-tauri'],

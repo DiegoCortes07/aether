@@ -37,6 +37,8 @@ png = "0.18"
 # The generic worktree status and integration tool (crates/aether-worktrees): a mission's report says whether its branch
 # is ready to integrate with the same facts `aether-worktrees status` reads.
 aether-worktrees = { path = "../crates/aether-worktrees" }
+# Shared, side-effect-free execution contract used by the coordinator and the Linux node.
+aether-run = { path = "../crates/aether-run" }
 # Eyes, hands and loop of the real-time desktop control (crates/aether-desktop); `aether::pilot` decides who may use them.
 aether-desktop = { path = "../crates/aether-desktop" }
 # Documents a `read_file` hands to the engines as text (src/assistant/lookups/documents.rs): workbooks (xlsx, xlsm,

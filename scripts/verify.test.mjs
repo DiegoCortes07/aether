@@ -7,19 +7,21 @@ import { spawn, spawnSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 import { acquireBuildSlot, environment, extractFailedTests, freeRunningBinaries, isPidAlive, semaphoreDir, semaphoreSlots, steps, tempDir, writeVerifyReceipt } from './verify.mjs';
 
-test('quick type-checks both crates and runs the script tests; full runs every test of the crates and npm test', () => {
+test('quick type-checks the crates and runs the script tests; full runs every test of the crates and npm test', () => {
   const quick = steps('quick');
   assert.deepEqual(quick[0], ['cargo', ['check', '--lib', '--tests'], 'src-tauri']);
   const full = steps('full', ['--lib', 'aether::dispatch']);
   assert.deepEqual(full[0], ['cargo', ['test', '--lib', 'aether::dispatch'], 'src-tauri']);
   assert.deepEqual(quick[1], ['cargo', ['check', '--manifest-path', 'crates/aether-worktrees/Cargo.toml', '--all-targets'], '.']);
   assert.deepEqual(full[1], ['cargo', ['test', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.']);
-  assert.equal(quick.length, 3);
+  assert.deepEqual(quick[3], ['cargo', ['check', '--locked', '--manifest-path', 'crates/aether-run/Cargo.toml', '--all-targets'], '.']);
+  assert.equal(quick.length, 4);
   assert.deepEqual(full[2], ['cargo', ['test', '--manifest-path', 'crates/aether-desktop/Cargo.toml'], '.']);
-  assert.equal(full.length, 4);
+  assert.deepEqual(full[3], ['cargo', ['test', '--locked', '--manifest-path', 'crates/aether-run/Cargo.toml'], '.']);
+  assert.equal(full.length, 5);
   // Quick runs the script tests with node; full runs them through `npm test`, as CI does.
   assert.deepEqual(quick[2], ['node', ['--test', '.github/aether-cloud/runner.test.mjs', '.github/aether-compute/runner.test.mjs', 'scripts/aether-profile-extension.test.cjs', 'scripts/verify.test.mjs', 'scripts/aether-compare.test.mjs', 'scripts/capture-fixtures.test.mjs', 'scripts/live-browser.test.cjs', 'scripts/npm-wrapper.test.mjs', 'scripts/focused-verification.test.mjs'], '.']);
-  assert.deepEqual(full[3][1], ['test']);
+  assert.deepEqual(full[4][1], ['test']);
   const build = steps('build');
   assert.deepEqual(build, [
     ['cargo', ['build'], 'src-tauri'],
@@ -97,8 +99,8 @@ test('Windows cargo test bounds Git fan-out without overriding explicit thread c
   const { stepEnvironment } = await import('./verify.mjs');
   const base = Object.freeze({ PATH: 'tools', TEMP: 'scratch' });
   const forStep = ([program, args], env = base, platform = 'win32') => stepEnvironment(env, program, args, platform);
-  const [main, worktrees, desktop, npm] = steps('full');
-  for (const step of [main, worktrees, desktop]) {
+  const [main, worktrees, desktop, contract, npm] = steps('full');
+  for (const step of [main, worktrees, desktop, contract]) {
     assert.deepEqual(forStep(step), { ...base, RUST_TEST_THREADS: '2' });
     assert.deepEqual(forStep(step, base, 'linux'), base);
     for (const key of ['RUST_TEST_THREADS', 'Rust_Test_Threads']) {

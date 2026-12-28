@@ -43,6 +43,9 @@ jobs:
         run: cargo test --manifest-path crates/aether-worktrees/Cargo.toml
 
       # The engine of the desktop control: a library of the main crate with a suite of its own. No test moves the real mouse.
+      - name: cargo test (aether-run)
+        run: cargo test --locked --manifest-path crates/aether-run/Cargo.toml
+
       - name: cargo test (aether-desktop)
         run: cargo test --manifest-path crates/aether-desktop/Cargo.toml
 
@@ -82,6 +85,9 @@ jobs:
         run: cargo test --manifest-path crates/aether-worktrees/Cargo.toml
 
       # The engine of the desktop control: a library of the main crate with a suite of its own. No test moves the real mouse.
+      - name: cargo test (aether-run)
+        run: cargo test --locked --manifest-path crates/aether-run/Cargo.toml
+
       - name: cargo test (aether-desktop)
         run: cargo test --manifest-path crates/aether-desktop/Cargo.toml
 
