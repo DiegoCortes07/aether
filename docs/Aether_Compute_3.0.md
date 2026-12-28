@@ -5312,3 +5312,237 @@ Google, Hugging Face Jobs y RunPod cortan el cómputo a una hora o tras un tiemp
 | F. Separar motor e interfaz | El contrato actual tiene 65 métodos; la estimación previa era de 10.500 a 28.000 líneas | `src-tauri/src/tui/chat/panel.rs:235-373`, sección 4.7 |
 
 [Volver al índice](#indice)
+
+---
+
+<a id="t23"></a>
+
+## T23. Pruebas de la fase 0 y matriz de cortes
+
+Este apartado completa las secciones 23 y 26. Contiene los pasos exactos de las seis pruebas de la fase 0, con su coste y el permiso que piden, y todos los casos de corte que debe superar cada unidad. Ninguna de estas pruebas se ha ejecutado. Los precios se leyeron el 27-12-2026, son de Iowa en el caso de Google y no incluyen impuestos.
+
+### T23.1 Coste y permiso de cada prueba
+
+| Prueba | Qué autorizas | Coste o límite previsto |
+|---|---|---|
+| E0. Validar en GitHub | Usar una rama publicada apta y lanzar dos flujos; publicar otra solo con permiso separado. El piloto crea además una rama `aether-cloud/<lote>` | Repositorio público: 0. Privado: 3,45 USD si todos los trabajos agotan su límite de tiempo |
+| E1. Los cinco CLI en un servidor | Entrar por SSH en una máquina concreta, instalar programas y dejar sesiones de tus cuentas | El del servidor, compartido con E2 y E3 |
+| E2. Compilar en ese servidor | Copiar el código a la máquina y compilarlo. Opcional: enviarlo a Hugging Face y gastar en una ejecución | 0 en el servidor; 0,06 USD en Hugging Face |
+| E3. Dos semanas de uso real | Usar esa máquina para tareas de verdad | El del servidor |
+| E4. Máquina de Google con hora de fin | Crear y borrar tres máquinas pequeñas | 1 USD de presupuesto propuesto, no de garantía de factura; se esperan unos céntimos |
+| E5. Medidas del PC | Una compilación y una batería completa en tu PC, que `AGENTS.md:11` solo permite con una petición expresa (pregunta P27) | 0 |
+
+El cálculo de E0 suma los límites de los trabajos: 90 y 120 minutos en Windows a 0,010 USD, y 90, 120 y 15 en Linux a 0,006 ([precio por minuto](https://docs.github.com/en/billing/reference/actions-runner-pricing)). El plan gratuito [incluye 12 USD al mes](https://docs.github.com/en/billing/concepts/product-billing/github-actions) y, sin método de pago, el uso se bloquea al agotarlos.
+
+**El servidor de E1 a E3, dos semanas (336 horas):**
+
+| Opción | Sirve para | Coste |
+|---|---|---|
+| Equipo propio con Linux | Agentes; con 16 GB o más, también compilar Aether | 0, más la electricidad |
+| Google `e2-medium`, 4 GB, disco de 30 GiB | Solo agentes. E2 se hace entonces en GitHub Actions | 14,32 USD |
+| Google `e2-standard-4`, 16 GB, disco de 100 GiB | Agentes y compilar | 51,31 USD |
+| Cualquiera de las dos con la prueba gratuita de Google | Igual | 0 |
+
+Las dos filas de Google suman la máquina ([0,0335 y 0,1340 USD por hora](https://cloud.google.com/products/compute/pricing/general-purpose)), la dirección IPv4 ([0,005 USD por hora](https://cloud.google.com/vpc/network-pricing)) y el disco ([0,10 USD por GiB y mes](https://cloud.google.com/compute/disks-image-pricing)). No incluyen el tráfico de salida, que aquí es pequeño. La prueba gratuita da [300 USD durante 90 días](https://docs.cloud.google.com/free/docs/free-cloud-features) a quien nunca ha sido cliente de pago (pregunta P4); no admite GPU.
+
+**Total de la fase 0.** Con un equipo propio y un repositorio público, 1,06 USD como máximo. Con el servidor de 16 GB y un repositorio privado, 55,82 USD, de los que 3,45 caben en lo que ya incluye GitHub. Los turnos de los agentes consumen además tus suscripciones.
+
+### T23.2 E0. Validar en GitHub lo que ya existe
+
+Va la primera. `ci.yml` y `release.yml` ya definen trabajos para Windows y Linux. Lo que nunca se ha validado es `aether-cloud.yml`, el piloto que Aether usa para lanzar compilaciones (`docs/cloud-integration.md:3`).
+
+1. Elegir un commit ya publicado y una rama apta que apunte a él. Si no existe, parar: crearla y publicarla requiere otro permiso. Un flujo manual se lanza [sobre una rama, y el archivo del flujo debe estar en la rama predeterminada](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow).
+2. Lanzar `release.yml` desde la web de GitHub sin marcar `publish`, que viene desactivado (`.github/workflows/release.yml:7-12`). En Windows ejecuta primero la batería completa y solo construye los ejecutables si pasa (`:49-54`); en Linux construye sin repetir la batería (`:94-95`).
+3. Lanzar `aether-cloud.yml` sobre `main`, que debe estar protegida (`.github/workflows/aether-cloud.yml:38`). La rama del paso 1 se pasa como dato y no puede ser `main` ni `develop`. Los campos son `batch` (32 caracteres hexadecimales nuevos), `attempt` (`0`), `control` (commit de `main`), `base` (commit de `develop`, que debe existir en GitHub), `sources` (la rama y su commit, en JSON) y `revision` (vacío). El piloto une la rama con `develop` en un commit nuevo y prueba ese commit en los dos sistemas, con 120 minutos para cada uno (`:77`). No modifica `main` ni `develop`.
+4. Descargar los ejecutables y anotar, por sistema, el commit probado, el tiempo de cada paso, las pruebas que fallan y la huella de cada archivo.
+5. Anotar memoria y disco máximos. Ningún flujo los mide hoy: hace falta un paso de muestreo en la rama de prueba. Si prefieres no tocar el flujo, esos dos datos los dará C1 (validación en GitHub), la primera unidad. El disco importa porque GitHub documenta [14 GB por máquina](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
+
+*Se supera si* hay un resultado completo de cada sistema y los ejecutables descargados coinciden con su huella. Que alguna prueba falle no la invalida: esa lista es el punto de partida de C1. Si el piloto no funciona, el tramo 2A (compilar con GitHub Actions) sigue siendo viable, porque puede partir de `release.yml`.
+
+### T23.3 E1. Los cinco CLI en un servidor Linux
+
+Decide si los agentes pueden vivir fuera del PC.
+
+1. Crear en el servidor una cuenta normal solo para agentes. Instalar en ella el paquete de Linux construido en E0 y anotar su huella. La versión publicada no sirve, porque puede tener otras funciones (`docs/installation.md:3`).
+2. Iniciar sesión tú mismo en cada CLI, con la orden oficial de la sección 16.1.
+3. Ejecutar `loginctl enable-linger`, que [mantiene los servicios del usuario sin una sesión abierta](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html), y habilitar esta unidad para que arranque con el equipo. Las rutas son un ejemplo:
+
+```ini
+# ~/.config/systemd/user/aether-host.service
+[Unit]
+Description=Host de terminales de Aether (prueba E1)
+
+[Service]
+Environment=AGENT_RADAR_TERMINAL_IDLE_MS=2592000000
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/aether-e1/bin/aether-tui --terminal-host
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+```
+
+4. Comprobar que la unidad está activa antes de abrir Aether con `ssh -t`. Sin la variable de espera, el host termina a los 60 segundos si no tiene sesiones (`src-tauri/src/terminal/host.rs:27`), y Aether abriría otro dentro de la sesión SSH.
+5. Dar a cada CLI una tarea de más de una hora en un repositorio de muestra. Comprobar con `systemctl --user status aether-host` que cada CLI cuelga de esa unidad. **Si no es así, la prueba no cuenta.**
+6. Repetir tres veces cada corte: cerrar la ventana, cortar la red, cerrar la sesión SSH, reiniciar el servidor y cortar justo antes de que se escriba la tarea.
+7. A las 48 horas, pedir un turno corto a cada CLI y completar las comprobaciones propias de cada uno (sección 16.5), incluido un turno autónomo iniciado desde una unidad de systemd.
+
+*Se supera si* la tarea continúa y su resultado se ve tras los tres primeros cortes; si tras reiniciar, o tras cortar antes de la entrega, Aether nunca dice «terminada»; y si el CLI responde a las 48 horas sin iniciar sesión de nuevo. Ninguna credencial sale del servidor. El resultado se anota por CLI: que uno falle no descarta a los demás. Si no hay ningún Linux y sí otro PC con Windows, se prueba también WSL2, con las reservas de la sección 29.1.
+
+### T23.4 E2. Compilar Aether a mano
+
+1. En el servidor, con una cuenta distinta de la de los agentes, clonar el commit exacto con su historia completa, porque la versión se calcula contando commits (`src-tauri/build.rs:37`).
+2. Ejecutar `npm ci`, `node scripts/verify.mjs full` y `node scripts/verify.mjs release` tres veces: en frío, sin cambios y tras cambiar una línea. Anotar tiempo, memoria máxima y disco máximo.
+3. Opcional: repetir la primera vuelta en Hugging Face Jobs, con 8 procesadores, 32 GB y [50 GB de disco a 0,03 USD por hora](https://huggingface.co/docs/hub/jobs-pricing). Exige saldo positivo en la cuenta y envía el código a un espacio privado de Hugging Face, que hay que borrar al terminar.
+4. Comparar con E0 para el mismo commit y, si autorizas E5, con el PC.
+
+La orden siguiente sale de la [documentación](https://huggingface.co/docs/hub/jobs-configuration) y no se ha ejecutado. `IMAGEN` es una imagen con Rust y Node 24, y `compilar.sh`, un guion que copia el código al disco local y ejecuta el paso 2. Sin `--timeout` el trabajo se cortaría a los 30 minutos.
+
+```bash
+hf jobs run --flavor cpu-upgrade --timeout 2h -v ./copia-aether:/src IMAGEN -- bash /src/compilar.sh
+```
+
+*Se supera si* las dos órdenes de `verify.mjs` acaban sin fallos nuevos respecto a E0 y quedan anotados los tiempos, la memoria y el disco. La velocidad por sí sola no aprueba ni descarta la fase 2: su primer beneficio es liberar el PC.
+
+### T23.5 E3. Dos semanas de uso real
+
+1. Trabajar con `ssh -t servidor aether`, en la cuenta de E1: ver a sus agentes, darles tareas y apagar el PC.
+2. Lanzar a mano en GitHub Actions las compilaciones que hagan falta, como en E0.
+3. Durante una de las dos semanas (propuesta), hacer las tareas de Claude y Codex con sus propias herramientas:
+   - las [sesiones SSH de Claude Desktop](https://code.claude.com/docs/en/desktop-ssh), que siguen al cerrar el portátil, aunque una tarea de más de seis horas puede detenerse si caduca su sesión;
+   - [Remote Control](https://code.claude.com/docs/en/remote-control), para seguir una sesión de Claude desde el navegador o el teléfono; exige suscripción y no admite claves de API;
+   - las [conexiones remotas de Codex](https://learn.chatgpt.com/docs/remote-connections). Su documentación no dice si el trabajo continúa al desconectarse, así que hay que comprobarlo.
+4. Anotar por cada tarea qué se pidió, dónde se ejecutó, con qué herramienta y qué faltó.
+
+| Qué faltó | Qué se construye |
+|---|---|
+| Nada importante | Solo la fase 1 (pregunta P3) |
+| Compilar con una orden y recibir el error | Fase 1 y tramo 2A |
+| Compilar en equipos propios, o cambios sin confirmar | También el tramo 2B (máquinas propias) |
+| Una lista única de agentes, avisos, o usar de verdad los otros tres CLI | También las fases 3 y 4 |
+
+### T23.6 E4. Una máquina de Google con hora de fin
+
+Solo hace falta antes de C31 (Google Compute Engine).
+
+1. Leer el precio del día y calcular la ventana de la sección 13.
+2. Crear una máquina pequeña con [`--termination-time` y `--instance-termination-action`](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime), a 30 minutos y con la acción `DELETE`. No apagarla desde dentro ni desde el PC, para que solo actúe el proveedor.
+3. Repetir con la acción `STOP`. Anotar qué recursos siguen existiendo y cobrándose, y que la hora de fin ha desaparecido.
+4. Solo con datos desechables de esta prueba, no con resultados de usuario, crear una tercera con `DELETE` y apagarla desde dentro a los 5 minutos. Pasada la hora de fin, comprobar si la máquina y su disco siguen existiendo. La documentación dice que detenerla borra esa hora, por lo que se espera que sigan y que el disco se cobre.
+5. Borrar todo lo que lleve la etiqueta de la prueba y comprobar la factura dos días después.
+
+*Se supera si* la primera máquina termina como máximo 60 segundos después de la hora (la documentación admite hasta 30 de retraso), si no queda ningún recurso con la etiqueta y si el gasto facturado no pasa de 1 USD.
+
+### T23.7 E5. Medidas base del PC
+
+1. Sin nada más en marcha, medir cinco veces los procesos, la memoria privada tras 10 minutos y el tiempo hasta la primera pantalla.
+2. Medir una vez `verify.mjs full` y `verify.mjs release`, con memoria máxima.
+
+*Se supera si* dos series iguales del paso 1 difieren menos del 10 % (propuesta). Si no autorizas la compilación, se usan los tiempos deducidos de la sección 24, señalados como tales.
+
+### T23.8 Matriz de cortes
+
+Cada fila se repite cortando en todos los puntos indicados. Los archivos `receipt.json`, `state.json` y `lock`, y las operaciones, se definen en T6; los estados, en T8. La última columna es lo que debe cumplirse siempre.
+
+| Operación y unidad que la prueba | Puntos de corte | Qué debe cumplirse después |
+|---|---|---|
+| Enviar un trabajo, `start` (C10, canal SSH) | Antes y después de guardar la intención; durante `put`; carpeta preparada con el nombre provisional; carpeta publicada y unidad sin lanzar; unidad lanzada con `lock` aún libre; respuesta perdida | 100 repeticiones de la misma petición dejan una sola unidad. Repetir `start` lanza la unidad que nunca existió. Con otro contenido, `conflict`. Sin respuesta se muestra «Envío sin confirmar» y no se prueba otra máquina |
+| Ejecutar, `exec` (C9, supervisor) | Muerte del supervisor, del programa o de un proceso hijo en cada estado; segundo arranque del mismo intento con recibo, y con `state.json` sin recibo | Nunca hay dos intentos vigentes ni dos resultados aceptados. No quedan procesos del intento 1 cuando empieza automáticamente el 2. El segundo arranque no ejecuta ningún paso. `lost` solo aparece con la unidad inactiva y su grupo vacío |
+| Reinicio de la máquina (C9) | En cada estado del intento | Con `state.json` y sin recibo, `lost`. Sin ninguno de los dos, no ha empezado, y repetir el envío lo lanza |
+| Permiso (C9, C10) | PC apagado al vencer el tiempo; durante un reintento; tras reiniciar; segundo intento en otra máquina con 5 horas consumidas de 8; reloj adelantado o atrasado | El trabajo se detiene sin el PC. Los reintentos no amplían el permiso: el segundo dispone de 3 horas. Un reloj erróneo no lo alarga y se marca «reloj dudoso» |
+| Cancelar, `cancel` (C10, C24) | En la cola; entre dos intentos; respuesta perdida; `start` retrasado que llega después | No se crea otro intento. El `start` retrasado encuentra el recibo `refused`. «Cancelado» solo se muestra con el recibo de todos los intentos |
+| Entregar un plan, `plan.put` (C24, entrega y ausencia) | Falta una entrada, un secreto o una herramienta; antes y después de guardarlo; respuesta `open` perdida; retirada que llega antes que el plan | Sin todas las piezas nunca responde `open`. «Ya puedes apagar este PC» solo aparece después de `open`. Mientras no se conoce la respuesta, el PC no decide sobre esas ejecuciones. Una orden con un `epoch` menor recibe `denied` |
+| Plan con el PC apagado (C24) | Reinicio de la máquina responsable; muerte del supervisor; las dos cosas | `tick` lo detecta. El reintento permitido, o el aviso, se produce una sola vez y sin el PC |
+| Enviar y recibir código (C13, código de ida y vuelta) | `git push` cortado; objeto dañado; envío mayor que el límite; referencia fuera de `refs/aether/in/`; mismo archivo cambiado en el PC; archivo nuevo sin confirmar | Ninguna rama ni archivo tuyo cambia. El conflicto se nombra antes de ofrecer la integración |
+| Recibir resultados en Windows (C14, resultados) | Descarga cortada; nombres con `..`, `\`, `:`, ruta absoluta, enlace, nombre reservado, punto o espacio final; dos nombres que solo difieren en mayúsculas | Nada se crea fuera de la cuarentena. Un archivo incompleto nunca recibe su nombre final |
+| Limpiar, `forget` (C14) | Repetido; con salidas sin recoger; cortado a mitad | No borra lo que no se ha recogido. `status` responde `ended` con `forgotten: true` |
+| GitHub Actions (C7) | Respuesta perdida al lanzar; descarga cortada; archivos caducados en GitHub | No se crea una segunda ejecución. Un archivo sin huella correcta no se acepta |
+| Contar gasto (C28, dinero) | Peticiones simultáneas; una reserva abierta ayer que sigue abierta hoy; cobro mayor que lo estimado | Nunca se reserva más que el tope. La reserva abierta cuenta en todos los periodos. El exceso corrige la reserva ya cerrada |
+| Crear un alquiler (C28) | Respuesta perdida; búsqueda vacía una vez; dos veces antes del plazo | No se crea otra máquina hasta probar la ausencia: dos búsquedas vacías, pasado el plazo. La reserva sigue abierta |
+| Apagar un alquiler (C28, C29, C31) | Se anulan por turnos todos los mecanismos menos uno: supervisor, temporizador del sistema y corte del proveedor | El que queda actúa. Un borrado sin confirmar mantiene la reserva |
+| Borrar una máquina (C28, C31) | Recibo sin subir; corte entre subirlo y pedir el borrado; máquina ya borrada por el proveedor | Sin recibo a salvo no se borra. Al conciliar, se busca en el almacén antes de declarar `lost` |
+| Contenedor alquilado (C29, C37) | El programa termina con 0 y con 1; el proveedor vuelve a arrancar el contenedor | Los pasos se ejecutan una sola vez |
+| Series y horarios (C26) | Muerte del motor a mitad; nodo actualizado a mitad; dos disparos de la misma cita; máquina apagada a la hora | Las hijas que ya constan no se repiten. Una cita se lanza una vez |
+| Datos grandes (C35, motores de datos) | Cinco cortes al transferir 10 GB | Con `restic`, o con `rclone` y muchos archivos, se repite como máximo el 10 % de los bytes (propuesta). Con `rclone`, un archivo a medias empieza de nuevo (sección 10.6) |
+| Puntos de control (C32) | Durante la escritura y durante la subida | Uno incompleto nunca se ofrece para reanudar |
+| Versiones (C6, `runs.db`) | Un Aether anterior escribe en un `runs.db` más nuevo, con la misma compatibilidad y con otra | Con la misma, escribe sin perder datos. Con otra, solo lee |
+
+### T23.9 Piezas falsas y casos obligatorios
+
+| Pieza (propuesta) | Qué imita | Fallos que sabe producir |
+|---|---|---|
+| Máquina falsa (C10) | Las operaciones del enlace, dentro del mismo proceso de prueba | Cortar antes o después de cualquier mensaje; perder la respuesta; reloj adelantado o atrasado; versión antigua; disco lleno; declarar más memoria o GPU de la medida |
+| Proveedor falso (C27, interfaces de proveedor) | Las seis operaciones de `MachineProvider` y las ocho de `Executor` (T6.7) | Crear y perder la respuesta; saldo insuficiente; precio ausente; borrado sin confirmar; máquina que desaparece; no cortar a la hora fijada; reiniciar un contenedor terminado |
+| CLI falsos (C18, extracción de la entrega) | Los cinco agentes | Terminar, preguntar, llegar al límite de uso, morir, perder la sesión |
+
+**Los once casos que bloqueaban la entrega en 2.2** (anexo B.3) son pruebas obligatorias de estas unidades:
+
+| Caso | Unidad que lo prueba |
+|---|---|
+| 1. Dos proyectos con el mismo nombre no comparten permisos, copia ni resultados | C12, permisos; C15, entornos |
+| 2. En un monorepo, una receta por módulo respeta su `cwd` | C5, `aether-run`; las dependencias entre recetas, con C39, `aether_run` |
+| 3. Un CLI instalado solo en la máquina remota se ofrece allí | C21, los cinco CLI |
+| 4. Repositorio privado, carpeta sin Git y proyecto con una sola rama | C12 y C13 |
+| 5. Una rama con instrucciones maliciosas o cambios en el flujo no ejecuta nada al leerse y obliga a aprobar de nuevo | C5; C8, `/compilar` |
+| 6. Una compilación de varios GiB solo trae al PC lo pedido | C14 |
+| 7. Dos agentes cambian la misma línea con un equipo desconectado | C13 |
+| 8. Compilar la versión de otro agente sin tocar su rama | C13; con commits publicados, C7 |
+| 9. Dos ventanas confirman a la vez, o hay un reinicio a mitad de la creación | C6 y C10; en un alquiler, C28 |
+| 10. Linux pasa y Windows falla: el commit no se da por validado | C7 y C8 |
+| 11. El presupuesto vence a mitad de la ejecución | C9; en un alquiler, C28 |
+
+**Casos de seguridad.** Se repiten en cada unidad que añade una vía nueva:
+
+- Un texto hostil llega en el turno N y la acción se pide en el turno N+1: sigue haciendo falta la tarjeta (C8, C22, C39).
+- Ninguna línea de órdenes, registro, base de datos ni archivo que quede en disco contiene el valor de un secreto (C12).
+- La clave SSH restringida admite `serve`, `recv`, `send`, `attach` y ambas operaciones Git solo con los argumentos y destinos autorizados de T6.5. No abre un intérprete de órdenes ni reenvía puertos (C10, C11, C13, C19).
+- Una dependencia ejecutada durante la compilación no puede leer las sesiones de la cuenta de agentes ni las claves del responsable. No conceder esos accesos por pertenecer al mismo equipo (C12, C21, C24).
+- Al dar de baja una máquina se retiran también las claves con las que ella entraba en otras (C11, C24).
+- Un proyecto `restricted` exige permiso de máquina. Por separado se niega enviar su contenido, registros o resúmenes al chat o a un agente sin permiso que nombre al proveedor del modelo. Autorizar uno de estos destinos no habilita el otro (C12, C22).
+
+### T23.10 Archivos y pruebas adicionales de cada unidad
+
+Las rutas son relativas a `src-tauri/src/`. `worktrees/` equivale a `crates/aether-worktrees/src/`. Son los archivos de hoy que la unidad modifica o toma como base; «nuevo» indica código que no existe. La prueba principal de cada unidad está en la sección 26.
+
+| Unidad | Archivos | Además debe cumplirse |
+|---|---|---|
+| C1, validación en GitHub | Flujo nuevo en `.github/workflows/`; `rust-toolchain.toml`, nuevo | Se rechaza un identificador de commit abreviado. El resultado nombra el commit probado, no solo la rama |
+| C2, host de terminales | `terminal/client.rs`, `terminal/host.rs`, `terminal/protocol.rs`, `aether/mcp_bridge.rs`, `verify/exec.rs` | Los cinco CLI y la consola arrancan, conservan su sesión y completan un turno con `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, un proxy y una clave de otro proveedor definidos. Una misión con política web ante un host de otra compilación se lanza o se rechaza antes de crear su carpeta. Aquí solo se amplía la lista de claves retiradas; la lista permitida estricta es de C21 |
+| C3, integración local | `aether/dispatch/integrate.rs`, `aether/dispatch/tools.rs`, `aether/dispatch/worktree.rs`, `aether/pipeline/coordinator.rs`, `worktrees/integrate.rs` | El paso `shared_branch` de una cadena sigue en la carpeta de su único padre si este terminó su turno y no hay cambios sin confirmar. La prueba actual de ese caso sigue pasando |
+| C4, misión guardada | `aether/dispatch/tools.rs`, `aether.rs`, `persistence/missions.rs` | Un error al guardar se muestra. Si el lanzamiento falla, la misión consta como no iniciada |
+| C5, `aether-run` | Nuevo en `crates/`; `worktrees/verify.rs` como base; `scripts/verify.mjs` y `.github/workflows/ci.yml` para probarlo | `recheck` con `effects: external` se rechaza. `decide()` no nombra ningún programa, proveedor ni herramienta |
+| C6, `runs.db` | Nuevo; `worktrees/verify.rs`, `aether/worktree_tools.rs`, `aether/pipeline/coordinator.rs` | Una compilación local escribe su fila y su memoria máxima sin crear procesos. Se conservan siete copias diarias |
+| C7, GitHub Actions | `aether/github_ci.rs`, `aether/cloud/github.rs`, `aether/cloud/plan.rs`, `aether/cloud/evidence.rs` | En un repositorio privado con método de pago y sin un presupuesto que detenga el uso, Aether no lanza. Se conserva la caché de Rust que ya usan los flujos |
+| C8, `/compilar` | `tui/commands.rs`, `tui/commands/direct.rs`, `tui/commands/choices.rs`, `tui/chat/process.rs`, `tui/chat/panel.rs`, `aether.rs`, `aether/consequences.rs`, `aether/native_schemas.rs`, `aether/native_tools.rs`, `aether/cloud_policy.rs` | Una prueba que desaparece en una copia limpia da `passed_flaky`. El error se enseña al aparecer, marcado «comprobando si ya fallaba». Sin argumentos, muestra las activas y las últimas 50 |
+| C9, supervisor | Nuevo en `crates/`; `worktrees/verify.rs`, `terminal/sys/unix.rs`, `.github/workflows/release.yml`, `scripts/npm-stage.mjs`, `scripts/verify.mjs` | Una tarea lenta que avanza supera los 2.700 s del límite actual; una bloqueada se detiene por inactividad. El programa no exige una glibc posterior a 2.35 y va en los dos paquetes |
+| C10, canal SSH | Nuevo | Un archivo cortado en `recv` continúa donde quedó. Si otro registro da órdenes, la máquina avisa |
+| C11, añadir una máquina | `tui.rs`, `tui/commands.rs`, `tui/commands/direct.rs`, `aether.rs`, `aether/consequences.rs` | Los tres fallos frecuentes del alta muestran su remedio. La baja de una máquina que no responde ofrece dar por perdido cada intento |
+| C12, permisos y secretos | `aether.rs`, `aether/native_schemas.rs`, `aether/native_tools.rs`, `tui/commands.rs` | Un `revision` anterior no cambia las reglas. Un secreto sin usar se borra a los 10 minutos |
+| C13, código | `aether/dispatch/worktree.rs`, `aether/dispatch/integrate.rs`, `verify/snapshot.rs`, `worktrees/git.rs` | El resultado tiene un solo padre: la instantánea no entra en tu historial. Submódulos y Git LFS se rechazan con el motivo; una carpeta sin Git ofrece crear un repositorio local (pregunta P30) |
+| C14, resultados | `aether/cloud/evidence.rs`, `persistence/verify_receipts.rs` | Una salida mayor que su tope se queda allí con un aviso, y el trabajo sigue siendo correcto |
+| C15, entornos | `worktrees/detect.rs`, `scripts/verify.mjs` | Si cambian las herramientas observadas, la copia se trata como vacía. Una herramienta ausente se dice antes de empezar |
+| C16, elección | `worktrees/resources.rs` y `worktrees/semaphore.rs`, sin cambiar la cola del PC | Un dato desconocido no cumple el filtro. Dos trabajos pesados en la misma máquina esperan turno, y siempre avanza al menos uno |
+| C17, rama temporal | `aether/git_tools/publish.rs`, `aether/cloud/github.rs` | Al terminar se borra la rama, y la tarjeta dice que borrar no retira el contenido |
+| C18, extracción | `aether.rs`, `aether/first_task.rs`, `aether/dispatch/watch.rs` | La terminal local usa las funciones extraídas: no queda una segunda copia |
+| C19, terminal remota | `terminal/client.rs`, `terminal/protocol.rs`, `tui/tree.rs`, `tui/radar.rs`, `tui/roster.rs`, `tui.rs` | Un host sostenido por una unidad no termina por inactividad mientras su intento sigue abierto |
+| C20, actividad | `observer/mirror.rs`, `observer/api.rs`, `observer/server.rs`, `collector.rs`, `notify.rs`, `tui/inbox.rs` | En una máquina sin respuesta se escribe «no se sabe», nunca «terminado» |
+| C21, los cinco CLI | `setup.rs`, `setup/auth.rs`, `setup/diagnosis.rs`, `adapters/capabilities.rs`, `aether/mission_web.rs`, `terminal/gentle_profiles.rs`, `collector.rs`, `aether/workbench/night/drivers.rs` | Una versión desconocida da «no compatible». En una ejecución autónoma o remota, cada CLI recibe solo las variables de su lista. Aether avisa si la cuenta de los agentes es también la que compila |
+| C22, «Ejecutar en» | `aether/dispatch/control.rs`, `aether/dispatch/effective.rs`, `aether/launch_selection.rs`, `tui/provider.rs`, `tui/assistant.rs`, `aether/cloud_policy.rs` | La línea «Ejecutar en» se lee entera con un nombre largo y en una ventana estrecha |
+| C23, agente remoto | `aether.rs`, `aether/dispatch/watch.rs`, `aether/dispatch/tools.rs`, `aether/workbench/night/drivers.rs` | Matar el supervisor no deja vivo al CLI. En una máquina alquilada, un agente autónomo con clave de API exige declarar el tope de esa cuenta |
+| C24, entrega y ausencia | `away.rs`, `notify.rs`, `aether/workbench/night/morning.rs`, `aether.rs`, `tui/commands.rs`, `tui/commands/direct.rs`, `tui/commands/choices.rs` | El temporizador de `tick` se desactiva cuando no queda ningún plan abierto. El aviso no lleva enlaces ni pide responder |
+| C25, «Continuar allí» | `aether/edit/handoff.rs`, `aether/dispatch/tools.rs`, `aether.rs`, `tui/commands.rs` | El primer agente deja su recibo `suspended` antes de que empiece el segundo |
+| C26, series y horarios | Nuevo; `aether/workbench/night/entry.rs` como ejemplo de tarjeta | Un horario cuya receta cambió se detiene y lo dice |
+| C27, interfaces de proveedor | Nuevo; `aether/cloud/operations.rs` como referencia | Un código de error desconocido se trata como resultado desconocido |
+| C28, dinero | `persistence/budgets.rs`, `persistence/spend.rs`, `persistence/usage_ledger.rs`, `aether.rs`, `aether/consequences.rs`, `aether/native_schemas.rs`, `tui/commands.rs`, `tui/commands/direct.rs` | Las hijas de una serie, y la prueba corta, cuentan en el plan de su ejecución raíz. «Detener todo lo alquilado» enseña antes lo que se perdería |
+| C29, Hugging Face Jobs | Nuevo | Si no hay máquina a tiempo, `--scheduling-timeout` lo termina y se muestra `no_capacity` |
+| C30, colocación completa | `aether/dispatch/ranking.rs` y `aether/dispatch/router.rs` como referencia | El orden en que llegan las máquinas no cambia la elegida. Dos trabajos que no caben juntos esperan y dicen por qué |
+| C31, Google | Nuevo | El temporizador de apagado se instala como root al crear la máquina. Volver a encender fija otra hora dentro del mismo permiso. Se usa el nivel de red estándar |
+| C32 a C34, puntos de control, GPU y recetas | Nuevo; `aether/comparison.rs` | Un valor `NaN` detiene si la receta lo pide |
+| C35 y C36, motores y catálogo | Nuevo | El permiso temporal caduca. Con la contraseña de un conjunto no se puede listar otro |
+| C37 y C38, RunPod y Optuna | Nuevo | Sin almacén no se alquila en RunPod. Aether borra lo que `stopAt` deje detenido y comprueba que nada cobra |
+| C39, `aether_run` | `aether.rs`, `aether/mcp_bridge.rs`, `aether/mcp_tools.rs`, `aether/mcp_serve.rs` | La auditoría distingue la petición de un agente de una orden del chat |
+| C40, chat | `aether/native_schemas.rs`, `aether/native_tools.rs`, `aether.rs` | Ninguna herramienta actúa sin tarjeta tras leer un texto remoto |
+| C41, C42 y C43, flujos | `aether/workbench.rs`; en `aether/workbench/night/`, `schedule.rs`, `engine.rs`, `policy.rs` y `daemon.rs`; `aether/pipeline.rs`, `aether/comparison.rs`, `tui/coordinator.rs` | Una noche empezada antes de actualizar termina con su motor |
+
+[Volver al índice](#indice)
