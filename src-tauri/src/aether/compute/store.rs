@@ -18,11 +18,15 @@ const DAY_MS: u64 = 86_400_000;
 const CHANGED: &str = "la ejecución cambió en otra ventana; vuelve a consultarla";
 const INVALID: &str = "la identidad de la ejecución guardada no coincide; no se enviará nada";
 const SELECT: &str = "SELECT r.run_id,r.project_id,r.spec_sha,s.body,s.expires_ms,s.account,r.state,r.desired,
-    r.outcome,r.revision,a.handle,a.receipt,a.receipt_sha,r.created_ms,r.changed_ms
+    r.outcome,r.revision,a.handle,a.receipt,a.receipt_sha,r.created_ms,r.changed_ms,r.destination,r.commit_sha,r.recipe
     FROM runs r JOIN run_specs s ON s.spec_sha=r.spec_sha
     LEFT JOIN attempts a ON a.run_id=r.run_id AND a.attempt=1";
 
 fn error(e: impl std::fmt::Display) -> String { format!("registro de Compute: {e}") }
+
+/// Keep the fifty-result window per command; capacity checks still see all live runs.
+#[derive(Clone,Copy)]
+pub(super) enum History { All, Build, Agent, Transfer }
 
 pub(super) struct Store {
     pub(super) conn: Connection,
@@ -84,7 +88,10 @@ impl Record {
         plan.run.validate()?;
         if plan.run.id != row.get::<_, String>(0).map_err(error)?
             || plan.run.project != row.get::<_, String>(1).map_err(error)?
-            || plan.expires_ms != row.get::<_, u64>(4).map_err(error)? {
+            || plan.expires_ms != row.get::<_, u64>(4).map_err(error)?
+            || plan.run.destination != row.get::<_, String>(15).map_err(error)?
+            || plan.run.source_sha != row.get::<_, String>(16).map_err(error)?
+            || plan.run.recipe.name != row.get::<_, String>(17).map_err(error)? {
             return Err(INVALID.into());
         }
         let phase = match row.get::<_, String>(6).map_err(error)?.as_str() {
@@ -176,9 +183,19 @@ impl Store {
 
     /// All unresolved runs plus the fifty most recent terminal ones, scoped to the selected project.
     pub fn list(&self, project: Option<&str>) -> Result<Vec<Record>, String> {
-        let sql = format!("{SELECT} WHERE (?1 IS NULL OR r.project_id=?1)
-            AND (r.state!='ended' OR r.run_id IN (SELECT run_id FROM runs WHERE state='ended'
-            AND (?1 IS NULL OR project_id=?1) ORDER BY changed_ms DESC,run_id LIMIT 50))
+        self.history(project,History::All)
+    }
+
+    pub fn history(&self, project: Option<&str>, kind:History) -> Result<Vec<Record>,String> {
+        let filter = match kind {
+            History::All => "1",
+            History::Build => "r.recipe IN ('full','release')",
+            History::Agent => "r.recipe='codex-agent'",
+            History::Transfer => "r.recipe='source-pack'",
+        };
+        let sql = format!("{SELECT} WHERE (?1 IS NULL OR r.project_id=?1) AND {filter}
+            AND (r.state!='ended' OR r.run_id IN (SELECT r.run_id FROM runs r WHERE r.state='ended'
+            AND (?1 IS NULL OR r.project_id=?1) AND {filter} ORDER BY r.changed_ms DESC,r.run_id LIMIT 50))
             ORDER BY r.state='ended',r.changed_ms DESC,r.run_id");
         let mut stmt = self.conn.prepare(&sql).map_err(error)?;
         let mut rows = stmt.query([project]).map_err(error)?;

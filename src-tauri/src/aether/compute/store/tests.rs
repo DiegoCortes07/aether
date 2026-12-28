@@ -164,3 +164,29 @@ fn partial_receipts_survive_a_disconnect_but_cannot_move_to_another_attempt() {
     assert_eq!(r.receipt.as_ref(), Some(&part));
     assert!(r.outcome.is_none());
 }
+
+#[test]
+fn other_work_does_not_displace_compilation_history_or_fake_its_route() {
+    let dir = Fixture::new();
+    let mut db = dir.open();
+    let first = proposal(&mut db);
+    db.request_stop(&first, 100).unwrap();
+    let project = &first.plan.run.project;
+    for i in 0..51 {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let spec = aether_run::agent::AgentSpec::new(&id,project,&"b".repeat(40),"lab",
+            "codex","Review code",10_000).unwrap();
+        let task = db.propose(spec.run,json!({}),101+i,500).unwrap();
+        db.request_stop(&task,102+i).unwrap();
+    }
+    let active = proposal(&mut db);
+    assert_eq!(db.history(Some(project),History::Agent).unwrap().len(),50);
+    let builds = db.history(Some(project),History::Build).unwrap();
+    assert_eq!(builds.len(),2);
+    assert_eq!(builds[0].id(),active.id());
+    assert_eq!(builds[1].id(),first.id());
+    assert!(db.history(Some(project),History::Transfer).unwrap().is_empty());
+    assert_eq!(db.list(Some(project)).unwrap().len(),51);
+    db.conn.execute("UPDATE runs SET destination='other' WHERE run_id=?1",[first.id()]).unwrap();
+    assert!(db.lookup(project,first.id()).is_err());
+}
