@@ -51,6 +51,47 @@ fn receive(_: &Path, slug: &str, id: u64, _: &str, want: &ExpectedIdentity, path
 }
 
 #[test]
+fn in_progress_steps_and_expiry_survive_restart_without_downloading_or_blaming_a_test() {
+    let (temp, mut db, p) = fixture();
+    let sent = launch(&Api::with(ready(r#"{"workflow_run_id":101}"#)), &mut db, &p,
+        p.challenge(), "alice", "sin-pago", || 200).unwrap();
+    let mut current = jobs(&p);
+    current["rows"][1]["status"] = json!("in_progress");
+    current["rows"][1]["conclusion"] = Value::Null;
+    current["rows"][1]["steps"] = json!([
+        {"name":"untrusted argument","status":"completed","conclusion":"failure"},
+        {"name":"Run full test suite","status":"completed","conclusion":"failure"},
+        {"name":"Build release executables","status":"in_progress","conclusion":null}
+    ]);
+    let mut files = artifacts(&p);
+    files["rows"][0]["expires_at"] = json!("untrusted argument");
+    files["rows"][1]["expires_at"] = json!("2026-11-02T03:16:51.104Z");
+    let api = Api::with(vec![user(),repository(),provider_run(&p).to_string(),current.to_string(),files.to_string()]);
+    let active = refresh_with(&api, &mut db, &sent, Request::Status, || 300,
+        |_,_,_,_,_,_| panic!("status cannot download")).unwrap().0;
+    assert!(active.outcome.is_none());
+    assert_eq!(api.writes(), 0);
+    assert!(!active.receipt.as_ref().unwrap().to_string().contains("untrusted argument"));
+    drop(db);
+    let mut db = Store::open(&temp.0).unwrap();
+    let offline = Api::with(vec![]);
+    let repo = crate::aether::compute::source::Checkout::new(&offline, Path::new("."));
+    let args = format!("ver {}", p.id());
+    let show = |db: &mut Store, now| crate::aether::compute::compile::command(
+        db, &repo, &p.plan.run.project, &args, || now,
+    ).unwrap();
+    let view = show(&mut db, 1_793_589_411_104 - 3_600_000);
+    assert!(view.contains("Falló el paso: pruebas") && view.contains("En curso: release"));
+    assert!(view.contains("no identifica la prueba") && !view.contains("/compilar avisar"));
+    assert!(view.contains("vence en 1 h"));
+    assert!(view.contains(&format!("/compilar recoger {} {} linux", p.id(), p.challenge())));
+    assert!(!view.contains(&format!("/compilar recoger {} {} windows", p.id(), p.challenge())));
+    let stale = show(&mut db, 1_793_589_411_105);
+    assert!(stale.contains("pasó la fecha de vencimiento"));
+    assert_eq!(db.lookup(&p.plan.run.project, p.id()).unwrap().receipt, active.receipt);
+}
+
+#[test]
 fn provider_green_is_not_a_receipt_and_one_verified_platform_survives_restart() {
     let (temp, mut store, p) = fixture();
     let api = Api::with(ready(r#"{"workflow_run_id":101}"#));
@@ -241,6 +282,11 @@ fn late_evidence_stays_separate_from_an_incomplete_verdict_and_locks_the_artifac
     let started = launch(&api,&mut db,&p,p.challenge(),"alice","sin-pago",||200).unwrap();
     let no_files = response(&p,jobs(&p),json!({"total":0,"rows":[]}));
     let running = refresh_with(&no_files,&mut db,&started,Request::Status,||301,retained).unwrap().0;
+    let offline = Api::with(vec![]);
+    let repo = crate::aether::compute::source::Checkout::new(&offline, Path::new("."));
+    let card = crate::aether::compute::compile::command(&mut db, &repo, &p.plan.run.project,
+        &format!("ver {}", p.id()), || 301).unwrap();
+    assert!(card.contains("los archivos pueden tardar") && card.contains("no cambia el veredicto"));
     let closed = close_incomplete(&mut db,&running,p.challenge(),302).unwrap();
     let request = Request::Collect(p.challenge(),Some(Platform::LinuxX64));
     refresh_with(&response(&p,jobs(&p),artifacts(&p)),&mut db,&closed,request,||303,retained).unwrap();

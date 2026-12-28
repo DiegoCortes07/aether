@@ -33,6 +33,10 @@ impl Remote {
     }
 }
 
+pub(in crate::aether::compute) fn run_title(record: &Record) -> String {
+    format!("Aether Compute {}.1 {}", record.id(), record.plan.run.source_sha)
+}
+
 impl Client<'_> {
     fn find(&self, account: &Account, title: &str) -> Result<Value, String> {
         let title = serde_json::to_string(title).map_err(|_| FIND)?;
@@ -61,7 +65,7 @@ impl Client<'_> {
         if self.user(&account.login)? != account.user || self.repository(false)? != account.repo {
             return Err(ACCOUNT.into());
         }
-        let title = format!("Aether Compute {}.1 {}", record.id(), record.plan.run.source_sha);
+        let title = run_title(record);
         let run = match record.handle.as_deref() {
             Some(id) => self.get(&format!("actions/runs/{}", positive(id)?), FIELDS)?,
             None => self.find(account, &title)?,

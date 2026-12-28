@@ -17,7 +17,7 @@ mod collection;
 pub(super) mod copies;
 pub(super) use collection::{close_incomplete, refresh, Report, Request};
 use reconcile::resolve;
-pub(super) use reconcile::{cancel, Remote};
+pub(super) use reconcile::{cancel, run_title, Remote};
 
 const WORKFLOW: &str = "aether-compute.yml";
 const WORKFLOW_PATH: &str = ".github/workflows/aether-compute.yml";

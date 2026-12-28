@@ -105,6 +105,23 @@ fn complete_saved_pair_exports_both_receipts_and_all_smoke_facts() {
 }
 
 #[test]
+fn incomplete_delivery_points_to_the_saved_run_without_upgrading_late_copies() {
+    let (_temp, mut db, runner, project, active) = fixture(false);
+    let receipt = passing_receipt(&active);
+    let repo = Checkout::new(&runner, Path::new("."));
+    let partial = db.observe(&active, super::super::store::Observation::Progress(
+        active.handle.as_deref().unwrap(), &receipt,
+    ), 103).unwrap();
+    let hint = summary(&db, &repo, &project, partial.id()).unwrap_err();
+    assert!(hint.contains("antes de cerrar") && hint.contains(&format!("/compilar ver {}", active.id())));
+    let closed = db.observe(&partial, super::super::store::Observation::Finished(
+        Outcome::Incomplete, &receipt,
+    ), 104).unwrap();
+    let hint = summary(&db, &repo, &project, closed.id()).unwrap_err();
+    assert!(hint.contains("copia posterior no cambia el veredicto"));
+}
+
+#[test]
 fn duplicate_binary_is_not_proof_of_a_complete_distribution() {
     let (_temp, mut db, runner, project, active) = fixture(false);
     let mut receipt = passing_receipt(&active);

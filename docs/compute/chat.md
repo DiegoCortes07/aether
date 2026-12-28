@@ -14,6 +14,18 @@ El ID admite un prefijo no ambiguo de al menos ocho caracteres. La huella es la 
 
 Con el recibo guardado, [`/compilar recursos <id>`](measurements.md) muestra tiempos y muestras del equipo de ejecución por etapa. Sin ID, `/compilar recursos` muestra el historial de este PC, no el del servidor.
 
+### Si se cortó la conexión
+
+| Lo que muestra `/compilar ver <id>` | Qué hacer |
+|---|---|
+| Envío sin confirmar | Comprueba el título indicado en Actions. Usa la misma cuenta y `/compilar actualizar <id>`. Si no se identifica un único intento, no lo lances otra vez. |
+| Falló el paso de pruebas y sigue la compilación | Espera los recibos. El nombre de una etapa no identifica por sí solo la prueba ni el origen del fallo. |
+| Hay una plataforma lista | Usa la orden de recogida de esa plataforma. No necesitas esperar a que acabe la otra. |
+| GitHub terminó pero falta un archivo | Vuelve a consultar: el listado puede llegar después del resultado. El flujo solicita conservarlo 14 días. Si hay una fecha, es la última comunicada por GitHub, no una garantía de disponibilidad. |
+| Trabajo cerrado | Aún puedes pedir otra copia mientras GitHub conserve el archivo. Ni un resultado tardío ni una nueva descarga cambian el veredicto cerrado. |
+
+Las etapas y los vencimientos son datos de la última consulta, no información en vivo. `ver` no se conecta ni descarga nada.
+
 ## Una receta en tu Linux
 
 En una propuesta Linux vigente, `/compilar comprobar <id> <huella> <usuario> equipo` autoriza **una consulta SSH** antes de decidir. Envía la receta, los identificadores del proyecto e intento y el SHA, sin código, historial ni aprobación de ejecución. El nodo consulta el repositorio local, las versiones y cachés del proyecto, el espacio, la ocupación y systemd (incluida una sonda transitoria de aislamiento). No compila, no reserva plaza, no crea máquinas ni confiere permisos. Un fallo de clave bloquea el equipo.

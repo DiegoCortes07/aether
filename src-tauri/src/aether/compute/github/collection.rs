@@ -8,6 +8,8 @@ use super::super::{
 
 #[cfg(test)]
 mod tests;
+mod progress;
+use progress::Progress;
 
 const PLATFORMS: [Platform; 2] = [Platform::WindowsX64, Platform::LinuxX64];
 const ARCHIVE: &str = "el archivo no corresponde al intento aprobado o cambió desde la consulta anterior";
@@ -19,17 +21,23 @@ pub(in crate::aether::compute) struct Artifact {
     pub digest: String,
     pub bytes: u64,
     pub expired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ms: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(in crate::aether::compute) struct Part {
     pub platform: Platform,
     pub job: Option<Remote>,
+    #[serde(default, skip_serializing_if = "Progress::empty")]
+    progress: Progress,
     pub artifact: Option<Artifact>,
     pub evidence: Option<ValidatedEvidence>,
 }
 
 impl Part {
+    pub(in crate::aether::compute) fn step_summary(&self) -> String { self.progress.summary() }
+
     fn valid(&self) -> bool {
         self.job == Some(Remote::Success) && self.artifact.is_some() && self.evidence.as_ref().is_some_and(|e|
             e.platform == self.platform && e.suite == CheckStatus::Passed && e.build == CheckStatus::Passed
@@ -109,7 +117,8 @@ fn artifact(
         return Err(ARCHIVE.into());
     }
     let new = Artifact { id: number(file,"id")?, digest: digest.into(), bytes: number(file,"bytes")?,
-        expired: file["expired"].as_bool().ok_or(ARCHIVE)? };
+        expired: file["expired"].as_bool().ok_or(ARCHIVE)?,
+        expires_ms: progress::expires_ms(&file["expires_at"]) };
     if previous.is_some_and(|old| old.id != new.id || old.bytes != new.bytes || old.digest != new.digest) {
         return Err(ARCHIVE.into());
     }
@@ -119,24 +128,26 @@ fn artifact(
 impl Client<'_> {
     fn report(&self, r: &Record, state: Remote, account: &Account, id: u64) -> Result<Report, String> {
         let jobs = self.get(&format!("actions/runs/{id}/attempts/1/jobs?per_page=100"),
-            "{total:.total_count,rows:[.jobs[]|{name,run_id,run_attempt,head_sha,status,conclusion}]}")?;
+            "{total:.total_count,rows:[.jobs[]|{name,run_id,run_attempt,head_sha,status,conclusion,steps:[.steps[]?|{name,status,conclusion}]}]}")?;
         let files = self.get(&format!("actions/runs/{id}/artifacts?per_page=100"),
-            "{total:.total_count,rows:[.artifacts[]|{name,id,bytes:.size_in_bytes,digest,expired,repo:.workflow_run.repository_id,run:.workflow_run.id,head:.workflow_run.head_sha}]}")?;
-        let job = |name: &str| -> Result<Option<Remote>, String> {
-            let Some(row) = unique(&jobs, name)? else { return Ok(None) };
+            "{total:.total_count,rows:[.artifacts[]|{name,id,bytes:.size_in_bytes,digest,expired,expires_at,repo:.workflow_run.repository_id,run:.workflow_run.id,head:.workflow_run.head_sha}]}")?;
+        let job = |name: &str| -> Result<(Option<Remote>, Progress), String> {
+            let Some(row) = unique(&jobs, name)? else { return Ok((None, Progress::default())) };
             if row["run_id"] != id || row["run_attempt"] != 1 || row["head_sha"] != self.src.control {
                 return Err(WAIT.into());
             }
-            Remote::read(row).map(Some)
+            Ok((Some(Remote::read(row)?), Progress::read(row)))
         };
         let mut report = Report::read(r)?.unwrap_or_else(|| Report {
-            state, prepare: None, parts: PLATFORMS.map(|platform| Part { platform, job: None, artifact: None, evidence: None }),
+            state, prepare: None, parts: PLATFORMS.map(|platform| Part {
+                platform, job: None, progress: Progress::default(), artifact: None, evidence: None,
+            }),
         });
         report.state = state;
-        report.prepare = job("prepare")?;
+        report.prepare = job("prepare")?.0;
         for part in &mut report.parts {
             let os = part.platform.id();
-            part.job = job(&format!("Validate {os} @ {}", r.plan.run.source_sha))?;
+            (part.job, part.progress) = job(&format!("Validate {os} @ {}", r.plan.run.source_sha))?;
             part.artifact = artifact(&files, &format!("compute-{}-1-{os}",r.id()), id,
                 account.repo, &self.src.control, part.artifact.take())?;
         }

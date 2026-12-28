@@ -75,6 +75,8 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
     }
     if let Some(handle) = &r.handle {
         let _ = write!(out, "\nhttps://github.com/{}/actions/runs/{handle} · intento 1", src.slug);
+    } else if matches!(r.phase, Phase::Offered | Phase::Uncertain) {
+        let _ = write!(out, "\nTítulo que se busca con la misma cuenta de GitHub:\n{}\nSi no aparece un único intento, el envío sigue sin confirmar. Actualizar no lo vuelve a lanzar.", github::run_title(r));
     }
     if let Some(report) = github::Report::read(r)? {
         let newer_retry = analysis::newer_retry_status(&db.conn, r)?;
@@ -82,13 +84,29 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
         let mut has_copies = false;
         for part in &report.parts {
             let _ = write!(out, "\n\n{} · trabajo: {}",part.platform.id(),remote(part.job));
-            if let Some(file) = &part.artifact {
-                let _ = write!(out, " · {} bytes{}\n{}",file.bytes,
-                    if file.expired { " · no disponible" } else { "" }, file.digest);
+            let steps = part.step_summary();
+            if !steps.is_empty() {
+                let _ = write!(out, "\nÚltima consulta a Actions: {steps}");
             }
+            if let Some(file) = &part.artifact {
+                let _ = write!(out, "\nArchivo: {} bytes{}\n{}",file.bytes,
+                    if file.expired { " · no disponible" } else { "" }, file.digest);
+                if !file.expired && part.evidence.is_none() {
+                    if let Some(end) = file.expires_ms {
+                        if end <= now {
+                            out.push_str("\nYa pasó la fecha de vencimiento informada por GitHub.");
+                        } else {
+                            let _ = write!(out, "\nSegún la última consulta, vence en {} h o menos.",
+                                (end - now).div_ceil(3_600_000));
+                        }
+                    }
+                }
+            }
+            let mut recovered = false;
             match github::copies::latest(db, r, part) {
                 Ok(Some(copy)) => {
                     has_copies = true;
+                    recovered = true;
                     if let Some(path) = copy.destination {
                         let _ = write!(out,"\nÚltima copia posterior al cierre (sin cambiar el veredicto): {path}");
                     }
@@ -97,7 +115,18 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
                 Ok(None) => {}
             }
             let Some(e) = &part.evidence else {
-                out.push_str("\nSin recibo comprobado en este veredicto."); continue;
+                out.push_str("\nSin recibo comprobado en este veredicto.");
+                if !recovered && part.job.is_some_and(Remote::complete) &&
+                    part.artifact.as_ref().is_some_and(|f| !f.expired
+                        && f.bytes <= super::super::evidence::MAX_ARCHIVE_BYTES
+                        && f.expires_ms.is_none_or(|end| end > now)) {
+                    let os = match part.platform {
+                        Platform::WindowsX64 => "windows",
+                        Platform::LinuxX64 => "linux",
+                    };
+                    let _ = write!(out, "\nRecoger solo esta plataforma: /compilar recoger {id} {key} {os}");
+                }
+                continue;
             };
             let _ = write!(out,"\nDependencias: {} · pruebas: {} · release: {}",
                 result(&e.dependencies), result(&e.suite), result(&e.build));
@@ -142,7 +171,10 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
             if flaky.tests.len() > 12 { out.push_str("\n(Se muestran 12 pruebas.)"); }
         }
         if report.state.complete() && r.phase != Phase::Ended {
-            let _ = write!(out, "\nSi ya no hay resultados recuperables, cierra como incompleta: /compilar cerrar {id} {key}");
+            if report.parts.iter().any(|part| part.artifact.is_none()) {
+                out.push_str("\nGitHub terminó, pero los archivos pueden tardar en aparecer. Vuelve a consultar antes de cerrar.");
+            }
+            let _ = write!(out, "\nSolo si ya no hay resultados recuperables. Queda incompleta; recoger después no cambia el veredicto:\n/compilar cerrar {id} {key}");
         }
     }
     if r.phase != Phase::Proposed && r.account.is_some() {

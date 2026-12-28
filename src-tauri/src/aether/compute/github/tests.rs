@@ -129,6 +129,15 @@ fn only_closed_fields_are_dispatched_and_a_lost_response_is_never_replayed() {
     let lost = launch(&api, &mut store, &p, p.challenge(), "alice", "bloqueo-cero", || 200).unwrap();
     assert_eq!(lost.phase, Phase::Uncertain);
     assert!(lost.handle.is_none());
+    let empty = Api::with(vec![]);
+    let repo = crate::aether::compute::source::Checkout::new(&empty, Path::new("."));
+    let card = crate::aether::compute::compile::command(
+        &mut store, &repo, &p.plan.run.project, &format!("ver {}", p.id()), || 205,
+    ).unwrap();
+    assert!(card.contains(&format!("Aether Compute {}.1 {}", p.id(), p.plan.run.source_sha)));
+    assert!(card.contains(&format!("/compilar actualizar {}", p.id())));
+    assert!(!card.contains("/compilar cerrar") && !card.contains("/compilar confirmar"));
+    assert!(empty.calls.lock().unwrap().is_empty());
     assert!(launch(&api, &mut store, &lost, p.challenge(), "alice", "bloqueo-cero", || 210).is_err());
     assert!(launch(&api, &mut store, &p, p.challenge(), "alice", "bloqueo-cero", || 210).is_err());
     assert_eq!(api.writes(), 1);

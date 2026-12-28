@@ -47,7 +47,12 @@ pub(super) fn summary(
     if record.phase != Phase::Ended || record.outcome != Some(Outcome::Passed)
         || report.conclusion() != Some(Outcome::Passed)
     {
-        return Err("la ejecución no tiene un resultado terminal completo y aprobado en ambas plataformas".into());
+        let hint = if record.phase == Phase::Ended {
+            "El cierre es definitivo; una copia posterior no cambia el veredicto."
+        } else {
+            "Consulta los trabajos y recoge los recibos antes de cerrar."
+        };
+        return Err(format!("la ejecución no tiene un resultado terminal completo y aprobado en ambas plataformas. {hint} /compilar ver {}", record.id()));
     }
     if report.parts[0].artifact.as_ref().zip(report.parts[1].artifact.as_ref())
         .is_some_and(|(a, b)| a.id == b.id)
