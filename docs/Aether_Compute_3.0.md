@@ -3124,3 +3124,537 @@ Cada pregunta trae una recomendación. Las del primer grupo son las que hacen fa
 | P23 | ¿Tienes algún conjunto de más de 10 GB que quieras procesar fuera? | Si no, dejar los motores de datos para cuando aparezca |
 
 [Volver al índice](#indice)
+
+---
+
+# Parte II. Referencia técnica
+
+Los apartados T amplían la sección del mismo número. Los contratos y los ejemplos son propuestas; las notas sobre pruebas del borrador corresponden al estudio original, no a ejecuciones de esta edición.
+
+<a id="t6"></a>
+
+## T6. Detalle de los contratos
+
+Este apartado completa la sección 6 con lo que necesita quien construye: archivos, claves, mensajes, códigos de error e interfaces. Conserva la numeración de esa sección: T6.5, por ejemplo, detalla la 6.5. Todo es propuesta salvo lo que lleva una ruta con número de línea, que es código actual. Los códigos con la letra C son las unidades de trabajo de la sección 26.
+
+### T6.1 Nombres y capacidades anunciadas
+
+| Regla | Detalle |
+|---|---|
+| Estilo de las claves | Recetas, flujos y horarios, en `camelCase`. Peticiones, mensajes, permiso, recibo y política, en `snake_case`. Un nombre que también viaja en la petición conserva su forma en todas partes (`data_class`) |
+| Identificadores | El UUID de la ejecución se llama `run` en JSON y `run_id` en SQL y en las rutas. Un intento es `run` más `attempt`, que empieza en 1 |
+| Unidades | `_ms` con una hora: milisegundos desde 1970, UTC. `Secs` y `_s`: segundos. `Mb` y `_mb`: 1024 × 1024 bytes. `_micro`: millonésimas de la moneda, en enteros, siempre junto a `currency` |
+| Huellas | `sha256:` y 64 caracteres hexadecimales, calculados sobre los bytes exactos del archivo |
+| Rutas | Relativas, con `/` y sin `..`. Una ruta de otra máquina es texto y el PC nunca la normaliza |
+| Dato ausente | `null`: «no se sabe» o «no se aplica». Nunca se sustituye por cero |
+
+Una máquina dice en `caps`, dentro de la respuesta a `hello`, qué campos opcionales entiende. El PC no envía un campo cuya palabra no figure ahí.
+
+| Palabra en `caps` | Permite | Unidad que la añade |
+|---|---|---|
+| `git` | Recibir y devolver código por Git | C13, código de ida y vuelta |
+| `attach` | Unir una terminal a un intento | C19, terminal remota |
+| `agent` | Recetas `agent` y encargos | C23, agente remoto |
+| `plan` | Recibir y continuar un plan | C24, entrega del plan |
+| `schedule` | Horarios y series | C26, series y horarios |
+| `inputs`, `container` | Entradas y `env.image` | C29, Hugging Face Jobs |
+| `checkpoint` | Puntos de control y reanudación | C32, puntos de control |
+| `gpu` | `needs.gpu`, métricas y parada temprana | C33, GPU y métricas |
+| `trial` | Prueba corta | C34, recetas de entrenamiento |
+
+### T6.2 Archivos y reglas de la carpeta del intento
+
+**`state.json`.** `active_ms` es el tiempo activo consumido y `boot_ms`, la lectura del reloj de arranque que usa la sección 14.8.
+
+```json
+{"v":1,"run":"6f0c2b7e-8a41-4c1d-9e55-0b7a3f21c9d4","attempt":1,
+ "state":"running","phase":"step:1","desired":"run","seq":42,
+ "active_ms":412000,"at_ms":1798405782000,"boot_ms":88412000,"last_progress":null}
+```
+
+**`spec.json`.** La herramienta del chat recibe solo receta, parámetros y destino; Aether completa el resto antes de mostrar la tarjeta. En el ejemplo, `body` y `permit` aparecen abreviados: su contenido completo está en la sección 6.3 y en T6.9.
+
+```json
+{"spec":1,"run":"6f0c2b7e-8a41-4c1d-9e55-0b7a3f21c9d4","kind":"task","title":"compilar Aether",
+ "project":"prj_aether","parent_run":null,"actor":"user","for_run":null,
+ "data_class":"private","priority":"normal","not_before_ms":null,
+ "recipe":{"name":"release-linux","sha":"sha256:…","body":{"recipe":1}},
+ "params":{},"secrets":[],
+ "code":{"commit":"a1b2c3d…","base":"9f8e7d6…","snapshot":"4c5d6e7…"},
+ "machines":["mch_taller"],
+ "chosen":{"machine":"mch_taller","why":"31 min y 0 USD",
+           "discarded":[{"machine":"mch_pc","why":"hace falta Linux"}]},
+ "permit":{"permit":1},"sig":null}
+```
+
+| Campo | Regla |
+|---|---|
+| `machines` | Únicas máquinas autorizadas. Una que no figure responde `denied` |
+| `for_run` | Ejecución del agente que escribió el código; recibe el error de la compilación (C8, `/compilar`) |
+| `secrets` | Solo nombres. El valor nunca se escribe aquí |
+| `not_before_ms` | Hora antes de la cual no puede empezar |
+| `priority` | `interactive`, `normal` o `background` |
+| `equipment` (C23) | Instrucciones, skills y comandos aprobados para un agente: `path` y `sha` de cada archivo |
+| `inputs` (C29) | Entradas resueltas a una versión exacta, con tamaño y huella |
+| `store` (C29) | Almacén al que van salidas y puntos de control. Con `null` se quedan en la máquina |
+
+`owner` y `epoch` no están en `spec.json`, porque cambian durante la vida de la ejecución; viajan en cada mensaje y se guardan en `owner.json` con el nombre de la unidad, `boot_id`, `spec_sha`, `resume_from` y `used`.
+
+**Cómo se crea un intento.** `serve`, el proceso que atiende una conexión, sigue este orden:
+
+1. Comprueba petición, aprobación, permisos de la máquina y `epoch`.
+2. Si la carpeta del intento ya existe y la huella coincide, responde con su estado. Si no hay recibo ni `state.json` y la unidad está inactiva, vuelve a lanzar la unidad. Si la huella es otra, responde `conflict`.
+3. Si no existe, prepara la carpeta con un nombre provisional, sincroniza archivos y carpeta con el disco y la publica con un solo renombrado, que falla si otro proceso la publicó antes.
+4. Lanza la unidad `aether-<run>-<intento>.service`, sin reinicio automático, y responde `accepted`. La unidad no es de tipo `oneshot`, porque en ese tipo [`RuntimeMaxSec` no tiene efecto](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html).
+
+**Cómo empieza `exec`.** Toma `lock`; si está ocupado, sale. Si hay recibo, sale sin hacer nada. Si ya hay `state.json`, no ejecuta ningún paso: sale y deja que el conciliador determine si corresponde `lost` tras comprobar inactividad y grupo vacío. En otro caso escribe `state.json` antes que cualquier otra cosa, lee los secretos y espera turno. En un contenedor esto requiere almacenamiento persistente y exclusión efectiva. En un ejecutor efímero se exige un único intento del proveedor; si no puede confirmarlo, no se repite automáticamente.
+
+**Qué significa lo que se encuentra:**
+
+| `receipt.json` | `state.json` | Unidad o `lock` | Significado |
+|---|---|---|---|
+| Existe | — | — | Terminó; el recibo dice cómo |
+| No existe | — | Unidad activa o `lock` ocupado | En curso o en conciliación; consultar estado, no volver a lanzar |
+| No existe | No existe | Unidad inactiva, grupo vacío y cerrojo libre | No ha empezado: repetir `start` la lanza |
+| No existe | Existe | Unidad inactiva y grupo de procesos vacío | Se interrumpió: quien lo comprueba toma `lock`, vuelve a mirar si hay recibo y escribe uno con `outcome: lost` |
+
+Un `boot_id` distinto prueba que la unidad de antes ya no está activa. `lock` libre no basta: el supervisor puede haber muerto y dejar vivo el programa hasta que el sistema vacíe el grupo.
+
+**`stop`** es un JSON con `mode`, `grace_s` y `by`. **`inbox/`** (C23) recibe encargos y respuestas, un archivo por cada uno, publicado con un renombrado. Un agente interactivo arranca su propio host de terminales dentro de la unidad, con `AGENT_RADAR_TERMINAL_DIR` en la carpeta del intento, de modo que el host y el agente terminan con ella.
+
+### T6.3 Claves de receta que añade cada unidad
+
+Las claves del contrato 1 están en la sección 6.3. Estas llegan después, como campos opcionales. Hasta que se construya su unidad son un borrador, y una receta que las use se rechaza con el nombre de la clave.
+
+| Clave | Unidad | Valor | Si falta |
+|---|---|---|---|
+| `agent` | C23 | `claude`, `codex`, `agy`, `gentle-shell` u `opencode` | Error en `kind: agent` |
+| `task` | C23 | Encargo inicial | Error en `kind: agent` |
+| `mode` | C23 | `interactive` (terminal) o `autonomous` (por turnos) | `interactive` a mano; `autonomous` desde un guion |
+| `model`, `effort` | C23 | Los que admite ese CLI | Los que tenga configurados |
+| `access` | C23 | `edit` o `read` | `edit` |
+| `returns` | C23 | `findings`: lista de hallazgos (T6.4) | Entrega libre |
+| `vars`, `secrets` | C23 | Como en un paso | Nada |
+| `each` | C26 | En `kind: array`: `list` (parámetros de cada elemento) o `grid` (valores que se combinan), `allowFailed`, y `open` si admite elementos nuevos | Error en una serie |
+| `limits.runs`, `.parallel` | C26 | Ejecuciones hijas que pueden crearse y cuántas a la vez | Error en una serie |
+| `place` | C30, colocación completa | `groups`, `prefer` y `spill` (sección 9.2) | Los del proyecto o del usuario |
+| `inputs[]` | C29 | `name`, `ref` y `mode` (`copy` o `mount`). Sin `ref`, la da la petición | Sin entradas |
+| `env.image` | C29 | Imagen con su huella, con `env.kind: container` | Error en esa clase |
+| `checkpoint` | C32 | `detector`, `everySecs`, `keepLast`, `keepBest`, `graceSecs` y `resume`, que vale `auto` (cualquier GPU compatible) o `same` (solo la misma) | No se reanuda solo |
+| `needs.gpu` | C33 | `count`, `vendor`, `memoryClassGb`, `precision` y `cuda` (versión mínima) | Sin GPU |
+| `metrics` | C33 | `select`: `name` y `goal` (`min` o `max`) | Sin comparación |
+| `stopWhen[]` | C33 | `metric` con `is: "nan"`, `reaches` o `stalledSecs`; o `gpuUtilBelow` con `forSecs` | Nunca |
+| `trial` | C34 | Prueba corta antes de un alquiler: `params` y `timeSecs` que sustituyen a los normales | Sin prueba; obligatoria en un alquiler largo con GPU (sección 11.5) |
+| `delegated` | C39, puerta para agentes | Límites para pedir trabajos: `recipes`, `place`, `runs`, `parallel`, `timeSecs`, `cost` | Solo puede proponer |
+
+- `ref` admite `path:<ruta>`, `run:<ejecución>/<salida>`, `ds:<nombre>@<versión>`, `hf://…@<commit>` y `s3://…` (sección 10.4).
+- En un agente, `limits.timeSecs` no cuenta la espera entre encargos ni la espera a una persona o a la cuota. La hora de fin de una máquina alquilada sigue corriendo.
+- Una prueba corta es una ejecución hija y gasta dentro del mismo tope.
+- Quedan para la fase 8 `env.file` (devcontainer y Nix) y las claves de los servicios: `kind: service`, `ports`, `health` y `restart`. También `members`, varios procesos coordinados en varias máquinas. Solo un servicio en una máquina propia podrá llevar `timeSecs: null`.
+
+**Flujos (C41, formato declarativo; condicional).** En una receta `workflow`, cada elemento de `steps` lleva `id`, si hace falta `after` y `when`, y una sola acción. El significado está en la sección 19.
+
+| Acción o condición | Claves |
+|---|---|
+| `run` | `recipe`, o una receta escrita dentro sin `recipe` ni `name`. Puede sustituir `code`, `needs`, `place`, `params`, `inputs` y `limits` |
+| `assign` | `to` (paso del agente), `task`, `evidence` (pasos cuyo recibo se entrega) y `limits.timeSecs` |
+| `repeat` | `max` (obligatoria), `until`, `steps` y `between` |
+| `each` | `list` o `grid`, `run`, `parallel` y `allowFailed`. Crea una serie |
+| `select` | `from` (paso `each`), `metric` y `goal` |
+| `ask` | `question`, `show`, `options` y `offersFor`: pasos para los que se piden ofertas |
+| `when`, `until` | `step` y un hecho por igualdad: `outcome`, `class`, `verdict`, `exit` o `answer`; o `metric` con `min` o `max`. Se combinan con `all` y `any` |
+
+- Un paso de agente acaba cuando su encargo queda en `done`, aunque el agente siga vivo para otro.
+- En `needs`, `limits` y `params` se cambian solo las claves escritas, y `null` anula una. `code`, `place` e `inputs` se sustituyen enteros.
+- `code` admite `<paso>.code`, el último commit entregado por ese agente; `ref` admite `step:<paso>/<salida>`.
+- `show` admite `<paso>.diff`, `.receipt`, `.findings`, `.metrics` y `cost`.
+- `{{nombre}}` se sustituye por un parámetro y, en `each`, `{{item}}` por el elemento. Solo se admite en `task`, `question`, `params` e `inputs`, nunca en una orden.
+- `limits.agentTurns` limita los turnos de agente de todo el flujo. Existen siempre las métricas `durationSecs`, `attempts` y `cost_micro`; en una serie, `ok` y `failed`; con `returns: findings`, `blockers`.
+
+### T6.4 Contrato del programa
+
+| Variable | Contenido | Unidad |
+|---|---|---|
+| `AETHER_RUN_ID`, `AETHER_ATTEMPT` | Identidad del intento | C9, supervisor |
+| `AETHER_OUT` | Ruta de `out/` | C9 |
+| `AETHER_PARAMS` | Ruta de un JSON con los parámetros; en una serie, los del elemento | C9 |
+| `AETHER_REPORT` | Ruta de `report.ndjson` | C9 |
+| `AETHER_DEADLINE` | Hora de fin en milisegundos, siempre anterior al corte del proveedor | C9 |
+| `AETHER_STOP_FILE` | Ruta de `stop`: si existe, hay que guardar y salir | C9 |
+| `AETHER_ONLY_TESTS` | Ruta de un JSON con las pruebas que deben repetirse; sin definir en la ejecución normal. Si el programa la ignora, se repite el paso entero | C9 |
+| `AETHER_INPUT_<NOMBRE>` | Ruta local de cada entrada | C29 |
+| `AETHER_CHECKPOINTS`, `AETHER_CHECKPOINT_EVERY_SECS` | Ruta de `ckpt/` e intervalo pedido | C32 |
+| `AETHER_RESUME_FROM` | Punto de control que debe cargar; sin definir si empieza de cero | C32 |
+
+El programa añade a `report.ndjson` una línea JSON por hecho:
+
+```jsonl
+{"type":"progress","done":412,"total":1030,"unit":"pruebas"}
+{"type":"tests","passed":1027,"failed":["runs::reserve_twice","chat::panel_resize","git::merge_dirty"]}
+{"type":"metric","name":"eval_loss","value":1.31,"step":10125}
+{"type":"metric","name":"loss","value":null,"is":"nan","step":10126}
+{"type":"checkpoint","path":"step-10125","step":10125,"complete":true}
+{"type":"result","values":{"tests_failed":3},"summary":"3 pruebas fallidas"}
+{"type":"result","findings":[{"severity":"blocker","file":"src/notas.rs","line":12,"text":"Se pierde el error al guardar"}]}
+{"type":"phase","value":"waiting_user"}
+{"type":"ask","id":"ask_3","kind":"permission","text":"Ejecutar npm install"}
+{"type":"assignment","id":"asg_12","state":"done","outcome":"ok"}
+```
+
+- Las tres últimas solo las admite un agente (C23). `severity` es `blocker`, `major` o `minor`.
+- Las pruebas fallidas salen de `tests` o, si el programa no la escribe, del análisis de la salida que Aether ya hace (`crates/aether-worktrees/src/verify.rs:134-145`).
+- El supervisor añade la hora, y cuenta sin usarlas las líneas ilegibles o de más de 64 KiB. Todo el texto se trata como no confiable.
+- `result` no decide si el trabajo salió bien. Lo deciden el código de salida y las salidas obligatorias.
+
+### T6.5 Mensajes, reglas y errores del enlace
+
+Una línea ocupa como máximo 1 MiB. El sobre es el del host de terminales: `rid`, `op`, `ok`, `result` o `error` (`src-tauri/src/terminal/host.rs:416`, `:429-430`).
+
+```jsonl
+{"rid":1,"op":"hello","min":1,"max":1,"client":"aether","registry":"reg_7d20","now_ms":1798405194000}
+{"rid":1,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":"mch_taller","host_id":"hst_4b","state_id":"st_5e1f","boot_id":"b7c1…","now_ms":1798405194200,"rules_rev":3,"caps":["git","systemd"]}}
+{"rid":2,"op":"probe","want":["mem.total"]}
+{"rid":2,"ok":true,"result":{"facts":[{"key":"mem.total","value":16384,"unit":"MB","origin":"measured","by":"aether-node","at_ms":1798405194300,"valid_ms":86400000,"why_unknown":null}]}}
+{"rid":3,"op":"put","what":"rules","revision":4,"projects":{"prj_aether":{"uses":["build"],"max_data_class":"private"}},"limits":{"max_runs":1}}
+{"rid":3,"ok":true,"result":{"state":"stored","revision":4}}
+{"rid":4,"op":"put","what":"file","sha":"sha256:…","bytes":73400320}
+{"rid":4,"ok":true,"result":{"state":"needed","upload":"up_91","offset":0}}
+{"rid":5,"op":"start","run":"6f0c…","attempt":1,"epoch":1,"now_ms":1798405195000,"used":{"attempts":0,"active_s":0,"spent_micro":0},"resume_from":null,"spec_sha":"sha256:…","spec":"{\"spec\":1}","approval":{"approval":1}}
+{"rid":5,"ok":true,"result":{"state":"accepted","unit":"aether-6f0c2b7e-1.service","seq":1}}
+{"rid":6,"op":"status","run":"6f0c…","attempt":1,"epoch":1}
+{"rid":6,"ok":true,"result":{"state":"running","phase":"step:1","desired":"run","alive":true,"seq":43,"epoch":1,"receipt_sha":null}}
+{"rid":7,"op":"list","since_ms":0}
+{"rid":7,"ok":true,"result":{"attempts":[{"run":"6f0c…","attempt":1,"epoch":1,"state":"running","seq":43}],"next":null}}
+{"rid":8,"op":"events","run":"6f0c…","attempt":1,"after":42,"max":100}
+{"rid":8,"ok":true,"result":{"events":[{"seq":43,"at_ms":1798405800000,"type":"usage","cpu_pct":88,"mem_mb":6554,"disk_free_mb":143360,"disk_io_mb":210,"net_mb":3,"gpu":[]}],"last":43}}
+{"rid":9,"op":"cancel","run":"6f0c…","attempt":null,"epoch":1,"mode":"stop","grace_s":300,"by":"user"}
+{"rid":9,"ok":true,"result":{"desired":"stop","state":"stopping"}}
+{"rid":10,"op":"fetch","run":"6f0c…","attempt":1,"name":"receipt.json","offset":0,"max":65536}
+{"rid":10,"ok":true,"result":{"bytes":2311,"sha":"sha256:…","offset":0,"eof":true,"data":"eyJyZWNlaXB0Ijox…"}}
+{"rid":11,"op":"forget","run":"6f0c…","attempt":1,"receipt_sha":"sha256:…"}
+{"rid":11,"ok":true,"result":{"freed_bytes":73400320,"kept":["receipt.json"]}}
+{"rid":12,"op":"plan.put","plan_id":"pln_31","epoch":2,"plan_sha":"sha256:…","plan":"{\"plan\":1}"}
+{"rid":12,"ok":true,"result":{"state":"open","plan_id":"pln_31","revision":1}}
+{"rid":13,"op":"plan.get","plan_id":"pln_31","after_revision":1}
+{"rid":13,"ok":true,"result":{"state":"open","revision":7,"runs":[{"run":"6f0c…","state":"active","desired":"run","epoch":2,"attempt":1,"revision":5}],"schedules":[],"rentals":[]}}
+{"rid":14,"op":"plan.change","plan_id":"pln_31","change":"withdraw"}
+{"rid":14,"ok":true,"result":{"state":"withdrawn","existed":true,"revision":8}}
+{"rid":15,"op":"plan.change","schedule_id":"sch_7c","change":"pause"}
+{"rid":15,"ok":true,"result":{"state":"paused","revision":2}}
+{"rid":16,"ok":false,"error":{"code":"denied","reason":"old_epoch","text":"Otro responsable dirige esta ejecución","epoch":2}}
+```
+
+| Operación | Reglas que completan la sección 6.5 |
+|---|---|
+| `hello` | Si cambia `state_id`, el disco de estado es otro y `not_found` deja de probar nada. Una diferencia de más de 2 minutos entre relojes se marca «reloj dudoso» (propuesta) |
+| `probe` | Sin `want`, devuelve todos los datos que la máquina sabe medir |
+| `put` | Repetirla devuelve `needed`, `partial` (con `offset`) o `stored`. Un secreto y un archivo grande viajan por `recv <id>`. `node` instala el programa nuevo en otra carpeta; se usa desde la conexión siguiente |
+| `put` con `rules` | Se envía en el alta o desde «Permisos», nunca junto a `start`. Una `revision` igual o menor no cambia nada |
+| `start` | `spec` viaja como texto, para calcular la huella sobre los mismos bytes. La identidad es ejecución, intento y `spec_sha`; `epoch` y `now_ms` pueden cambiar al repetir |
+| `status`, `list`, `events` | Solo leen. Tipos de suceso: `state`, `phase`, `progress`, `tests`, `metric`, `checkpoint`, `ask`, `assignment`, `usage` y `notice` |
+| `cancel` | Ver la tabla siguiente |
+| `fetch` | Por encima de 256 KiB devuelve `send <id>` en lugar de `data` |
+| `forget` | Exige la huella del recibo, que prueba que quien pide ya lo tiene. No borra salidas sin recoger. Después, `status` responde `ended` con `forgotten: true`. Con `pairing: true` y sin `run`, retira la clave de esa conexión: es el último mensaje de una baja |
+| `plan.put` | Responde `open` cuando el plan está guardado en disco, no falta nada y el temporizador está activo |
+| `plan.get` | Devuelve el estado del plan y las filas del responsable (ejecuciones, horarios y alquileres) con su `revision` |
+| `plan.change` | `withdraw` retira un plan; `pause`, `resume` y `end` actúan sobre un horario |
+
+| `cancel` con `mode` | Efecto |
+|---|---|
+| `stop` | Pide parar, espera `grace_s` y después mata el grupo de procesos |
+| `suspend` | Igual, y el intento acaba en `suspended`, listo para reanudarse |
+| `kill` | No espera |
+| `withdraw` | Solo retira un intento que sigue en la cola: `refused`, con `reason: withdrawn`. Si ya salió de la cola, no cambia nada y devuelve su estado |
+
+- **Intento que no existe o no empezó.** La máquina crea su carpeta, o toma `lock`, y escribe un recibo `refused`. Un `start` retrasado encuentra ese recibo y ya no puede empezar.
+- **`cancel` sin `attempt`.** Lo recibe el responsable de la ejecución. Guarda `desired: stop` en disco antes de contestar, no crea más intentos y repite la orden a la máquina hasta tener el recibo.
+- **Responsable sin respuesta.** La persona puede detener el intento directamente en la máquina que lo ejecuta, con el `epoch` vigente. Un intento detenido por una persona nunca se repite solo.
+- **`used`.** Lo consumido por los intentos anteriores: número, segundos activos y dinero. La máquina aplica el permiso menos `used`. Si el intento perdido llevaba horas sin contacto, se cuenta como consumido todo el tiempo hasta su final probado.
+- **`epoch`.** La máquina guarda el mayor recibido para cada ejecución, aunque aún no tenga ningún intento suyo. Rechaza `start`, `cancel`, `put` y `plan.put` con uno menor y contesta a las consultas con el vigente. Un responsable nuevo consulta primero a todas las máquinas del plan con su `epoch` y repite con él las órdenes pendientes; si no lo hiciera, las del responsable anterior quedarían rechazadas y nadie las repetiría.
+- **Retirada de un plan desconocido.** La máquina anota la retirada y rechazará ese plan si llega más tarde. Con `existed: false`, el PC vuelve a decidir; con `true`, el responsable deja de crear intentos y lo que está en marcha termina.
+- **Temporizadores.** `plan.put` activa uno de usuario que ejecuta `aether-node tick`, cada dos minutos (propuesta) y al arrancar, y que se desactiva cuando no queda ningún plan abierto. Cada unidad ejecuta también `tick` al terminar, con [`ExecStopPost`](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html), que se aplica aunque el servicio acabe de forma inesperada. Si el responsable es otra cuenta u otra máquina, se entera en su consulta siguiente.
+- **`usage`.** Resume un minuto. Cada elemento de `gpu` lleva `util_pct`, `mem_mb`, `temp_c` y `watts`; lo que no se puede medir es `null`.
+
+**Códigos de error**, lista cerrada:
+
+| Código | Significado | Qué hace quien pide |
+|---|---|---|
+| `bad_request` | Mensaje mal formado o clave desconocida | Es un defecto: no repetir |
+| `unsupported` | Versión u operación no admitida | Ofrecer la actualización del nodo |
+| `denied` | Negado. `reason`: `not_listed` (máquina fuera de la lista), `no_grant` (proyecto sin permiso), `data_class`, `rules` (límite del equipo), `old_epoch` u `other_registry` | Mostrar el motivo; no buscar otra vía |
+| `conflict` | Mismo intento con otro contenido | No repetir; mostrar ambas huellas |
+| `not_found` | La máquina comprueba en su disco que ese intento no existe | Repetir el mismo envío; antes de usar otra máquina, `cancel` |
+| `missing` | Falta código, entrada, secreto o herramienta; se nombra en `what` | Enviarlo y repetir |
+| `no_space` | Disco por debajo del mínimo | Limpiar o elegir otra máquina |
+| `expired` | El permiso venció antes de empezar | Pedir otra aprobación |
+| `busy` | Otra operación usa ese intento | Repetir con espera |
+| `internal` | Fallo del nodo; no se sabe qué quedó hecho | `status` antes de cualquier otra cosa |
+
+**Órdenes que admite la clave SSH.** La línea autorizada en la máquina es `restrict,command="/ruta/aether-node gate --client <id>"`. `gate` lee la orden pedida en [`SSH_ORIGINAL_COMMAND`](https://man.openbsd.org/sshd.8), la compara con esta lista y nunca la entrega a un intérprete de órdenes.
+
+| Orden | Uso |
+|---|---|
+| `serve` | Mensajes de este apartado |
+| `recv <id>`, `send <id>` | Un bloque de datos ya anunciado por `put` o `fetch` |
+| `attach <run>` | Une la entrada y la salida estándar con la terminal de ese intento |
+| `git-receive-pack`, `git-upload-pack` | Solo sobre el repositorio sin copia de trabajo de un proyecto permitido |
+
+El repositorio de cada proyecto lleva esta configuración. Según la nota técnica recuperada, con Git 2.52 se comprobó el 27-12-2026, en repositorios locales de prueba, que acepta escribir en `refs/aether/in/`, rechaza `refs/heads/` y `refs/aether/out/` y solo enseña `refs/aether/out/` a quien lee. El tamaño máximo es una propuesta.
+
+```ini
+[receive]
+  fsckObjects = true
+  maxInputSize = 2g
+  hideRefs = refs/
+  hideRefs = !refs/aether/in/
+[uploadpack]
+  hideRefs = refs/
+  hideRefs = !refs/aether/out/
+```
+
+Git [rechaza un envío que intente cambiar una referencia oculta](https://git-scm.com/docs/git-config).
+
+### T6.6 Interfaz de los controladores
+
+Un controlador es el código que ejecuta un intento. Todos implementan la misma interfaz de Rust:
+
+```rust
+trait Driver {
+    fn describe(&self) -> Caps;                                  // qué sabe hacer, sin efectos
+    fn check(&self, spec: &Spec) -> Checked;                     // acepta o dice qué falta
+    fn start(&self, spec: &Spec, key: &AttemptKey) -> Started;   // Handle | Unconfirmed
+    fn find(&self, key: &AttemptKey) -> Found;                   // Handle | Absent | Unknown
+    fn watch(&self, h: &Handle, from: Cursor) -> Batch<Event>;
+    fn signal(&self, h: &Handle, s: Signal) -> Ack;              // Stop{grace} | Kill | Suspend
+    fn collect(&self, h: &Handle, files: &[FileRule]) -> Receipt;
+    fn forget(&self, h: &Handle) -> Ack;
+}
+```
+
+`Unconfirmed` y `Unknown` obligan a tratar una respuesta perdida: el compilador no permite confundirla con «no existe». Repetir `start` con la misma clave nunca crea dos procesos.
+
+| Controlador | Dónde corre | Qué ejecuta | Unidad |
+|---|---|---|---|
+| `process` | En `aether-node`, y es el único que incluye | Los pasos de una receta | C9 |
+| `agent` | Programa aparte: `aether-tui --agent-run <carpeta del intento>`, que el nodo lanza dentro de la unidad como un proceso más y que usa el contrato de T6.4 | Un CLI, por turnos o en terminal | C23 |
+| `executor` | En el PC o en la máquina responsable | Un trabajo en un servicio externo (T6.7) | C7, GitHub Actions |
+
+### T6.7 Interfaces de los proveedores
+
+```rust
+trait MachineProvider {                                          // alquila máquinas
+    fn check(&self) -> Result<Account>;                          // versión, sesión y límites de la cuenta
+    fn offers(&self, needs: &Needs) -> Result<Vec<Offer>>;       // con precio, fecha y confianza
+    fn create(&self, r: &CreateMachine) -> Result<Rental>;       // oferta, etiqueta, hora de fin y acción
+    fn find(&self, token: Option<&str>) -> Result<Vec<Rental>>;  // sin etiqueta: todo lo creado por Aether
+    fn stop(&self, id: &ExternalId) -> Result<Rental>;           // estado observado, no «orden enviada»
+    fn delete(&self, id: &ExternalId) -> Result<Rental>;
+}
+trait Executor {                                                 // ejecuta un trabajo completo
+    fn check(&self) -> Result<Account>;
+    fn plan(&self, spec: &Spec) -> Result<Planned>;              // coste máximo y lo que no puede cumplir
+    fn submit(&self, p: &Planned, token: &str) -> Result<ExternalId>;
+    fn find(&self, token: Option<&str>) -> Result<Vec<Job>>;
+    fn status(&self, id: &ExternalId) -> Result<Job>;
+    fn logs(&self, id: &ExternalId, from: Cursor) -> Result<Lines>;
+    fn cancel(&self, id: &ExternalId) -> Result<Job>;
+    fn collect(&self, id: &ExternalId, files: &[FileRule]) -> Result<Vec<Artifact>>;
+}
+```
+
+Cada proveedor es, además, una fila de datos. Sus valores están en la sección T13.
+
+| Campo | Significado |
+|---|---|
+| `contract` | `machine` o `executor` |
+| `max_trust` | Confianza más alta que puede recibir una de sus ofertas: `known_cloud` o `market` |
+| `hard_stop` | Quién corta a la hora de fin: `provider`, `guest` (solo la propia máquina) o `none` |
+| `end_action` | Acciones que admite a esa hora: `stop`, `delete` |
+| `money_cap` | Si el proveedor tiene un tope en dinero y de qué tipo |
+| `stop_ends_compute_charge` | Si detener acaba con el cobro de la máquina |
+| `find_by_token`, `create_idempotent` | Si se puede buscar por etiqueta y si repetir la creación con la misma etiqueta no crea otra |
+| `containers_only`, `os` | Si solo admite contenedores, y sistemas disponibles |
+
+Reglas comunes:
+
+- **Recibo a salvo antes de borrar.** El recibo, el final del registro y los commits de un agente son siempre salida obligatoria, aunque la receta no declare ninguna. `delete` automático exige que estén comprobados en un almacén. En máquinas con estado se programa `stop`, nunca `end_action: delete` anticipado, y se cuenta el disco retenido. El fin forzoso de un ejecutor efímero no es un borrado controlado por Aether (T14.3).
+- **Un solo intento.** Aether desactiva los reintentos del destino. En Hugging Face Jobs, [el límite de tiempo se aplica a cada intento](https://huggingface.co/docs/hub/jobs-configuration), así que se pide siempre uno, con `--timeout` y `--scheduling-timeout`, cuya suma no pasa de `deadline_ms`.
+- **RunPod** se trata como `Executor`: recibe la petición al arrancar, no admite SSH y deja todo en el almacén, sin el cual no se alquila. Se envía siempre `restarts` con `policy: NEVER` y `terminateOnExit: true`, además de `stopAt`, porque la política normal [vuelve a arrancar el contenedor al salir, y `stopAt` detiene sin borrar](https://docs.runpod.io/pods/pod-lifecycle.md).
+- **Google.** Detener o suspender [borra la hora de fin](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime). Antes de volver a encender se fija otra, dentro del mismo permiso.
+- **Huella SSH.** Si el proveedor no la da por un canal seguro, `host_key` es `null` y Aether no se conecta por SSH.
+- **Creación sin respuesta.** Tras `unknown_outcome` solo se usa `find`. Se exige la prueba de ausencia de T13.3: dos respuestas vacías tras el plazo de la operación más 10 minutos y una garantía de visibilidad aplicable. Hasta entonces no se vuelve a crear. Una repetición idempotente solo es segura con la misma clave y dentro de la garantía documentada del proveedor.
+
+| Código | Significado | Repetición |
+|---|---|---|
+| `unsupported` | El destino no puede cumplir la petición | No |
+| `denied` | Sesión o permisos insuficientes | No; `needs_user` |
+| `quota` | Límite o saldo de la cuenta | No; `needs_user` |
+| `no_capacity` | Sin máquinas ahora | Otra oferta autorizada, o esperar |
+| `not_found` | El destino confirma que no existe | La operación original |
+| `retryable` | Fallo temporal y sin efectos | Con espera |
+| `unknown_outcome` | No se sabe si se hizo | Solo `find`; nunca `create` ni `submit` |
+
+Un código desconocido, una salida ilegible o un programa que se cuelga al crear equivalen a `unknown_outcome`. Un proveedor escrito por terceros como programa externo queda para la fase 8 (sección 29.1).
+
+### T6.8 Recibo
+
+```json
+{"receipt":1,"run":"6f0c2b7e-8a41-4c1d-9e55-0b7a3f21c9d4","attempt":1,"kind":"task",
+ "title":"compilar Aether","parent_run":null,"for_run":null,"owner":"mch_pc","epoch":1,"actor":"user",
+ "project":"prj_aether","data_class":"private","spec_sha":"sha256:…",
+ "recipe":{"name":"release-linux","sha":"sha256:…"},
+ "code":{"commit":"a1b2c3d…","commit_ms":1798390000000,"base":"9f8e7d6…","snapshot":"4c5d6e7…",
+         "publishable":false},
+ "machine":{"id":"mch_taller","name":"taller","trust":"own","os":"linux","arch":"x64",
+            "node":"0.1.0","boot_id":"b7c1…"},
+ "env":{"kind":"native","env_id":"sha256:…","pinned":true,"cache":"warm",
+        "env_seen":{"rustc":"1.93.0","libc":"glibc 2.39","os":"ubuntu 24.04"},
+        "locks":{"src-tauri/Cargo.lock":"sha256:…"}},
+ "built_on":"linux-x64","tested_on":null,
+ "outcome":"ok","class":null,"verdict":null,"reason":null,
+ "failed_tests":[],"base_failed_tests":null,
+ "steps":[{"name":"cargo","run":["cargo","build","--release","--locked","--bin","aether-tui"],
+           "on":"prepared","tests":false,"exit_code":0,"outcome":"ok","ms":1090000}],
+ "outputs":[{"name":"exe","path":"src-tauri/target/release/aether-tui","bytes":14680064,
+             "sha256":"sha256:…","policy":"bring","state":"ready","expires_ms":null}],
+ "undeclared":{"files":0,"bytes":0},"result":null,"metrics":{},"checkpoint":null,"resume_from":null,
+ "used":{"attempts":0,"active_s":0,"spent_micro":0},
+ "times":{"accepted_ms":1798405200000,"ended_ms":1798406480000,"queue_ms":70000,"prepare_ms":100000,
+          "run_ms":1090000,"collect_ms":20000,"recheck_ms":0,"suspended_ms":0,"clock":"ok"},
+ "peaks":{"mem_mb":6554,"vram_mb":null,"disk_mb":18200},
+ "limits":{"time_s":5400,"idle_s":600,"log_mb":64,"enforced":["time","log","memory"]},
+ "cost":{"currency":"USD","estimated_micro":0,"basis":"estimated"},
+ "secrets":[],"log":{"bytes":913408,"truncated":false},"report_bad_lines":0,"leftover_processes":0,
+ "sig":null}
+```
+
+| Campo | Regla |
+|---|---|
+| `owner`, `epoch` | Los del último `start` aceptado. Los vigentes están en `runs` |
+| `outcome`, `class`, `verdict`, `reason` | Las palabras de la sección 8.3 y de T8.3 |
+| `built_on`, `tested_on` | `sistema-arquitectura`. `tested_on` se rellena si el intento acabó en `ok` y ejecutó algún paso con `tests: true`; con `null` se muestra «compilado, sin probar». Aether marca así los pasos de `project:verify.quick` y `project:verify.full`; ni el alcance de ambos ni la identidad del archivo probado se deducen solo de este campo |
+| `failed_tests` | Pruebas que fallaron; `null` si no se conocen |
+| `base_failed_tests` | Pruebas que ya fallaban en el commit base; `null` si no se comprobó o no se conocen |
+| `code.commit_ms` | Fecha del commit. En un horario indica con qué versión de la rama se trabajó |
+| `code.publishable` | Falso si hubo cambios sin confirmar |
+| `env.cache` | `warm` (copia preparada), `cold` (vacía o descartada) o `none` |
+| `steps[].on` | `prepared`, `clean` o `base`: copia preparada, copia limpia o commit base |
+| `metrics` | Por nombre, `last` y `best`, con su paso |
+| `times.clock` | `ok` o `doubtful`, reloj dudoso (sección 14.8) |
+
+Un recibo `lost` o `refused` escrito por `serve` o `tick` usa el mismo formato, con `null` en lo que no se conoce. Cuando ejecuta un servicio externo, el PC construye el recibo con lo que recoge. El recibo de verificación actual contiene commit, pruebas fallidas y resultado, pero no entorno ni salidas (`crates/aether-worktrees/src/verify.rs:149-158`); C9 lo amplía a este formato.
+
+### T6.9 Aprobación, permiso, plan, horario y política
+
+**Aprobación.**
+
+```json
+{"approval":1,"run":"6f0c2b7e-8a41-4c1d-9e55-0b7a3f21c9d4","spec_sha":"sha256:…",
+ "by":"user","via":"card","policy_sha":null,"at_ms":1798405190000,"expires_ms":1798491590000}
+```
+
+| `by` | Quién autoriza |
+|---|---|
+| `user` | La persona, con `via: card` (tarjeta Sí/No) o `via: authorize` (tarjeta «Autorizar») |
+| `policy` | La política aplicada, identificada con `policy_sha` |
+| `run:<id>` | Un flujo o unos límites delegados que ya se aprobaron |
+| `schedule:<id>` | Un horario aprobado por su huella |
+
+**Permiso.** El primero corresponde al trabajo del ejemplo, en una máquina propia. El segundo es el de un trabajo de dos horas en Hugging Face Jobs con una GPU L4, a [0,80 USD por hora](https://huggingface.co/docs/hub/jobs-configuration) el 27-12-2026 y con un margen del 10 %. Los 8.100 segundos de máquina incluyen 15 minutos adicionales a las dos horas activas: 2,25 × 0,80 × 1,10 = 1,98 USD.
+
+```json
+{"permit":1,"run":"6f0c2b7e-8a41-4c1d-9e55-0b7a3f21c9d4","policy_sha":"sha256:…",
+ "time":{"run_active_s":5400,"recheck_s":0,"stop_grace_s":300,"machine_total_s":null,
+         "deadline_ms":1798497290000},
+ "money":null,"retries":{"infrastructure":2,"code":0},"effects":"none",
+ "on_wait_user_s":null,"retention_h":null}
+```
+
+```json
+{"permit":1,"run":"c41d7a90-2b6e-4f13-8a75-9d0e6b1f2a38","policy_sha":"sha256:…",
+ "time":{"run_active_s":7200,"recheck_s":0,"stop_grace_s":300,"machine_total_s":8100,
+         "deadline_ms":1798416890000},
+ "money":{"currency":"USD","max_micro":1980000,"rate_micro_h":800000,"fixed_micro":0},
+ "retries":{"infrastructure":0,"code":0},"effects":"none",
+ "on_wait_user_s":900,"retention_h":null}
+```
+
+| Campo | Regla |
+|---|---|
+| `run_active_s`, `retries` | Salen de `limits.timeSecs` y `retry`. Valen para toda la ejecución, no para cada intento |
+| `recheck_s` | Tiempo propio de las comprobaciones tras un fallo (`limits.recheckSecs`) |
+| `machine_total_s` | Tiempo total de la máquina o del trabajo alquilado, con su preparación. En una máquina propia, `null` |
+| `retention_h` | Horas que se conserva el disco de una máquina alquilada ya detenida. Si no hay disco que conservar, `null` |
+| `deadline_ms` | Hora de la aprobación, más la espera máxima, más `machine_total_s` o, si es `null`, la suma de los demás tiempos. Después de esa hora nada de la ejecución puede seguir en marcha. La espera máxima es de 24 horas en una máquina propia (propuesta) y la que muestre la tarjeta en una alquilada: una hora en el ejemplo. En un agente o un flujo que espera a una persona es la caducidad que muestra la tarjeta |
+| `money` | `null` prohíbe gastar. Las cifras se calculan en la sección 13 |
+| `on_wait_user_s` | Espera a una persona antes de suspender: 900 en una máquina alquilada; `null` en una propia, sin límite mientras nadie espere su memoria |
+| `provision` (C37, RunPod) | Llegará con esa unidad, con la forma `{"provider":"runpod","max":1,"secret":"<nombre>"}`. Ausente o `null`, el responsable no puede crear una máquina de sustitución; permitirlo depende de la pregunta P8 |
+
+La máquina calcula lo que queda como `deadline_ms − now_ms`, con la hora que envía quien pide, y lo cuenta con un reloj que no se detiene al suspender el equipo. Así una hora mal puesta en la máquina no alarga el permiso.
+
+**Plan (borrador hasta C24).** `runs` contiene siempre `spec`, `approval`, `epoch`, `used` y la máquina: el responsable los necesita para crear otro intento.
+
+```json
+{"plan":1,"plan_id":"pln_31","from":"mch_pc","to":"mch_taller_planes","until_ms":1798497290000,
+ "runs":[{"run":"6f0c2b7e-8a41-4c1d-9e55-0b7a3f21c9d4","attempt":1,"action":"adopt","epoch":2,
+          "machine":"mch_taller","spec_sha":"sha256:…","spec":"{\"spec\":1}","approval":{"approval":1},
+          "used":{"attempts":0,"active_s":0,"spent_micro":0}}],
+ "schedules":[],"policy_sha":"sha256:…","policy":"{\"policy\":1}",
+ "answers":[{"kind":"permission","tool":"git.commit","answer":"allow"}],
+ "notify":true}
+```
+
+`action` es `adopt` para lo que ya corre y `start` para lo que falta por empezar. `policy` es la política aprobada, con la que el responsable comprueba proveedores y límites. `answers` son las respuestas que el responsable puede dar sin preguntar. En la fase 4 un plan contiene ejecuciones sueltas, series o agentes; los flujos llegan con C42, el motor.
+
+**Horario (borrador hasta C26).** El significado de cada campo está en la sección 19.6.
+
+```json
+{"schedule":1,"id":"sch_7c","project":"prj_aether","title":"verificación nocturna",
+ "recipe":"project:verify.full","recipe_sha":"sha256:…","params":{},"limits":{"timeSecs":7200},
+ "data_class":"private","code":{"branch":"develop"},"machine":"mch_taller",
+ "when":{"calendar":"Mon..Fri *-*-* 03:00:00","zone":"Europe/Madrid"},
+ "missed":"one","startWithinSecs":14400,"expires":"2027-03-31","state":"active"}
+```
+
+`when` se convierte en un temporizador de usuario de systemd: `OnCalendar`, que [admite una zona horaria](https://www.freedesktop.org/software/systemd/man/latest/systemd.time.html), y `Persistent`, que [recupera una cita perdida](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html) si `missed` es `one`. El temporizador ejecuta `aether-node tick --schedule <id>`. La pareja de horario y hora prevista es única, de modo que una cita no se lanza dos veces.
+
+**Política.** Es el archivo `compute.json`, en la carpeta de configuración del usuario. El ejemplo reúne todas las unidades: `default_machine` se lee desde C16 (elección sencilla), `without_card` desde C22 («Ejecutar en»), `rent` y `limits` desde C28 (dinero) y `place` desde C30 (colocación completa).
+
+```json
+{"policy":1,
+ "default_machine":{"prj_aether":"mch_taller"},
+ "without_card":{"machines":["mch_taller"],"rent":{"currency":"USD","max_micro":0}},
+ "rent":{"providers":["hf"],"max_live":1,"max_hours":12,"interruptible":false},
+ "limits":[{"scope":"plan","period":"total","currency":"USD","max_micro":10000000},
+           {"scope":"global","period":"day","currency":"USD","max_micro":12000000},
+           {"scope":"global","period":"month","currency":"USD","max_micro":60000000}],
+ "place":{"default":{"groups":[["pc","own"],["cloud"]],"prefer":["time","cost"],
+                     "spill":{"on":"wait","waitSecs":1800}},
+          "projects":{"prj_aether":{"groups":[["own"],["cloud"]],"prefer":["time","cost"],
+                                    "spill":{"on":"wait","waitSecs":1800}}}}}
+```
+
+| Clave | Valores |
+|---|---|
+| `limits[].scope` | `global`, `plan` (cada plan o ejecución raíz), `plan:<id>` o `project:<id>` |
+| `limits[].period` | `day` (últimas 24 horas), `month` (mes natural) o `total` |
+| `without_card.machines` | Solo cuentas sin sesiones, claves ni secretos (sección 13.8) |
+
+Sin ningún tope `global` en la moneda del alquiler no se puede reservar dinero.
+
+### T6.10 Casos de prueba compartidos
+
+Los ejemplos válidos e inválidos de cada formato se guardan como archivos que usan las pruebas del PC y las del nodo (sección 23.5). Como mínimo, deben incluir estos:
+
+| Caso | Resultado esperado |
+|---|---|
+| Receta con `recheck` y `effects: external` | Se rechaza |
+| Receta con `timeSecs: null` en una tarea | Se rechaza |
+| Receta con una clave de una unidad que la máquina no anuncia | No se envía; se nombra la clave |
+| Segundo intento en otra máquina, con `used` de 5 horas y un permiso de 8 | Dispone de 3 horas |
+| `start` o `cancel` con un `epoch` menor que el guardado | `denied`, `old_epoch` |
+| `start` repetido con otro `now_ms` | Devuelve el estado; no crea nada |
+| `start` tras un `cancel` del mismo intento | Devuelve el recibo `refused` |
+| Clave desconocida en un recibo | Se conserva y no se usa |
+
+[Volver al índice](#indice)
