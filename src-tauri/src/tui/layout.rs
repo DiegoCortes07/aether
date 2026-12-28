@@ -486,11 +486,11 @@ pub(super) fn wrap_editable(line: &Line<'_>, width: usize) -> Vec<(usize, Line<'
 
 /// Most suggestions the command preview draws.
 const PREVIEW_MAX_ROWS: usize = 6;
-/// The preview never grows wider than this (cells, borders included).
+/// Default width of the compact suggestion list (cells, borders included).
 const PREVIEW_MAX_WIDTH: u16 = 64;
 
 /// The command preview hugs the composer's upper-left corner, at most six suggestions plus borders. It can cover
-/// panels above the composer but never extends past its width or into the HUD. Drawing and hit-testing share this.
+/// panels above the composer but never extends past the terminal body or into the HUD. Drawing and hit-testing share this.
 pub(crate) fn preview_area(p: &Panels, rows: usize) -> Option<Rect> {
     preview_area_with_width(p, rows, PREVIEW_MAX_WIDTH)
 }
@@ -506,5 +506,21 @@ pub(super) fn preview_area_with_width(p: &Panels, rows: usize, width: u16) -> Op
         return None;
     }
     let height = (rows.min(PREVIEW_MAX_ROWS) as u16 + 2).min(room);
-    Some(Rect::new(composer.x, composer.y - height, composer.width.min(width), height))
+    if width <= PREVIEW_MAX_WIDTH || width <= composer.width {
+        return Some(Rect::new(composer.x, composer.y - height, composer.width.min(width), height));
+    }
+    // Long, non-selectable usage hints may extend over the adjacent body panel.
+    // Keep their whole syntax readable when the terminal has sufficient room,
+    // without changing hit-testing/geometry for the compact selectable list.
+    let mut left = composer.left();
+    let mut right = composer.right();
+    for panel in [p.hud, p.radar, p.quota, p.detail, p.aether] {
+        if !panel.is_empty() {
+            left = left.min(panel.left());
+            right = right.max(panel.right());
+        }
+    }
+    let width = width.min(right.saturating_sub(left));
+    let x = composer.x.min(right.saturating_sub(width)).max(left);
+    Some(Rect::new(x, composer.y - height, width, height))
 }
