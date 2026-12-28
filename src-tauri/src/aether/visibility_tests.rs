@@ -319,7 +319,7 @@ fn the_bandeja_lists_settled_missions_that_failed_or_left_a_ready_branch_and_not
     let mission = |id: &str, settled_ms: Option<u64>| Mission {
         request: MissionRequest {
             web_policy: crate::aether::mission_web::Policy::No,
-            id: id.into(), plan: Plan { repo: "r".into(), path: format!("p-{id}").into(), branch: format!("aether/{id}"), slug: id.into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) },
+            id: id.into(), plan: Plan { repo: "r".into(), path: format!("p-{id}").into(), branch: format!("aether/{id}"), slug: id.into(), commit_base: "deadbee".into(), source_branch: Some("main".into()), folder_reason: None },
             program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: "t".into(), note: None, launch: Default::default(), recommended: None, in_words: false, motive: None, shared_images: Vec::new(),
         },
         hosted: format!("h-{id}"), started_ms: 1, settled: settled_ms.map(|_| "terminó".into()), failed: None, merged: None, discarded: false, settled_ms, ready: None,
@@ -352,7 +352,7 @@ fn an_agent_is_also_found_by_mission_slug_and_a_gone_mission_terminal_is_refused
     r.aether.missions.lock().unwrap().push(Mission {
         request: MissionRequest {
             web_policy: crate::aether::mission_web::Policy::No,
-            id: "abc123".into(), plan: Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) },
+            id: "abc123".into(), plan: Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()), folder_reason: None },
             program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: "t".into(), note: None, launch: Default::default(), recommended: None, in_words: false, motive: None, shared_images: Vec::new(),
         },
         hosted: "h9".into(), started_ms: 1, settled: None, failed: None, merged: None, discarded: false, settled_ms: None, ready: None,

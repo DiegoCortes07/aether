@@ -1069,3 +1069,86 @@ fn a_failed_local_read_names_its_cause_for_the_history_and_keeps_the_public_reas
         assert!(out.ok && out.cause.is_none() && out.argument.is_none(), "{kind} {path}: {}", out.text);
     }
 }
+
+fn utf16le_bom(text: &str) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn utf16le_bom_log_reads_as_text_and_redacts_secrets() {
+    let u = U2::new();
+    let content = "Inicio sesión 🚀\r\napi_key=sk-1234567890abcdef1234567890\r\nfin del log\r\n";
+    u.put("base-claude.log", utf16le_bom(content));
+    u.put("my_secrets.log", utf16le_bom("secret=never-read\r\n"));
+    let project = u.root.to_string_lossy().into_owned();
+
+    let out = local::run(&lookup("read_file", &project, "base-claude.log"), &u.known(), Some(&u.memory), RESULT_CHARS);
+    assert!(out.ok, "{}", out.text);
+    assert!(out.text.contains("Inicio sesión 🚀") && out.text.contains("fin del log"), "{}", out.text);
+    assert!(out.text.contains("[redacted]"), "{}", out.text);
+    assert!(!out.text.contains("sk-1234567890abcdef1234567890"), "{}", out.text);
+    assert!(!out.text.contains('\r'), "control characters must be stripped: {:?}", out.text);
+
+    // Search over the same UTF-16LE BOM log finds lines and preserves redaction.
+    let mut search = lookup("search", &project, "");
+    search.pattern = "Inicio".into();
+    let found = local::run(&search, &u.known(), Some(&u.memory), RESULT_CHARS);
+    assert!(found.ok && found.text.contains("base-claude.log:1:"), "{}", found.text);
+
+    // Secret-named UTF-16LE files are still refused before opening.
+    let secret = local::run(&lookup("read_file", &project, "my_secrets.log"), &u.known(), Some(&u.memory), RESULT_CHARS);
+    assert!(!secret.ok && !secret.text.contains("never-read"), "{}", secret.text);
+
+    // Legacy lookup path decodes UTF-16LE BOM and masks secrets too.
+    let p = Project::new();
+    std::fs::write(p.root.join("base-claude.log"), utf16le_bom(content)).unwrap();
+    let e = env(&p, None, None);
+    let (text, log) = one(&e, lookup("read_file", &p.name(), "base-claude.log"));
+    assert!(log.ok && text.contains("Inicio sesión 🚀") && text.contains("[redacted]"), "{text}");
+    assert!(!text.contains("sk-1234567890abcdef1234567890"), "{text}");
+}
+
+#[test]
+fn utf16le_bom_rejects_odd_length_unpaired_surrogates_and_embedded_nul() {
+    assert_eq!(decode_utf16le_bom(&[0xFF, 0xFE]), Some(String::new()));
+    let cases: [(&str, &[u8]); 4] = [
+        ("odd.log", &[0xFF, 0xFE, b'a']),
+        // Unpaired high surrogate with no 0x00 bytes must still fail as not text.
+        ("high_surrogate.log", &[0xFF, 0xFE, 0x01, 0xD8]),
+        ("low_surrogate.log", &[0xFF, 0xFE, 0x00, 0xDC]),
+        ("embedded_nul.log", &[0xFF, 0xFE, b'o', 0x00, 0x00, 0x00, b'k', 0x00]),
+    ];
+    let u = U2::new();
+    let project = u.root.to_string_lossy().into_owned();
+    for (name, raw) in cases {
+        assert_eq!(decode_utf16le_bom(raw), None, "{name}");
+        u.put(name, raw);
+        let out = local::run(&lookup("read_file", &project, name), &u.known(), Some(&u.memory), RESULT_CHARS);
+        assert!(!out.ok, "{name}: {}", out.text);
+        assert!(out.text.contains("refused: no es un archivo de texto"), "{name}: {}", out.text);
+        assert_eq!(out.cause, Some("No es un archivo de texto"), "{name}");
+    }
+}
+
+#[test]
+fn non_bom_ff_fe_at_offset_two_is_still_rejected() {
+    let latin = [b'o', b'k', 0xFF, 0xFE, b'\n'];
+    let binary_offset2 = [b'o', b'k', 0xFF, 0xFE, b'a', 0x00];
+    assert_eq!(decode_utf16le_bom(&latin), None);
+    assert_eq!(decode_utf16le_bom(&binary_offset2), None);
+
+    let u = U2::new();
+    u.put("latin.txt", latin);
+    u.put("offset2.bin", binary_offset2);
+    let project = u.root.to_string_lossy().into_owned();
+    assert_eq!(
+        u.raw(json!({"folder": project, "path": "latin.txt", "startLine": 1, "endLine": 2}), 8192),
+        r#"{"state":"refused","reason":"not_text"}"#
+    );
+    let out = local::run(&lookup("read_file", &project, "offset2.bin"), &u.known(), Some(&u.memory), RESULT_CHARS);
+    assert!(!out.ok && out.text.contains("refused: no es un archivo de texto"), "{}", out.text);
+}

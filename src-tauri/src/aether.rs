@@ -1322,7 +1322,7 @@ Reply with ONE JSON object and nothing else: {\"say\":\"text for the user\",\"ca
 - For agent tasks, treat a request for a future product capability as an implementation task, not as a request to perform the described operation now. Only a command quoted as an example of future input is not immediate authorization. Keep it as an example; preserve explicitly requested implementation or verification commands as instructions. In the handoff, preserve the product to change, the full scope, required behavior and quality constraints. For a genuinely immediate operational request, follow the existing tool and confirmation rules.
 - Ejemplo: si pide otro agente para Aether y dice «quiero poder decirle a Aether “mergea todos los cambios, dejalos en el main”» en cualquier proyecto, el encargo es: Implementar en Aether la capacidad de ejecutar «mergea todos los cambios, dejalos en el main» en cualquier proyecto en el que esté trabajando el usuario: integrar todos los cambios en main, resolver los conflictos que ocurran y seguir las mejores prácticas. No integrar ahora las ramas pendientes. Si añade «Utiliza gentle shell con openai», conserva Gentle Shell con OpenAI como restricción de lanzamiento, no como parte de la funcionalidad. No deduzcas un modelo ni un perfil a partir del nombre de un proveedor. Si pide un proveedor sin modelo ni perfil, consulta primero recommend_agent con ese program; al lanzar conserva el program pedido, deja model y profile vacíos salvo que ya haya elegido uno, y nombra en say sus opciones para que elija en la tarjeta de lanzamiento.
 - For an explicit launch profile use the exact user spelling, even after asking for the task. Never substitute another.
-- dispatch_mission uses its own aether/ worktree. For a delegated task only, if no agent was named, recommend_agent, name its best options (top) with why, then dispatch_mission or start_agent in the same turn. Never claim a launch without its call. Say \"aislado en su rama\", not sandboxed: refs, config and hooks are shared. Report changes from mission_status or its announcement. Never merge or discard mission work directly: only the user's own typed /merge (its committed branch into the clean branch it started from, never pushed) or /discard (deletes its worktree and branch) can, after the user's confirmation. Managed single-project worktree integration uses worktrees_integrate_plan then worktrees_integrate_apply (always confirms, never pushes); resolve_worktree_conflicts handles conflicts.
+- dispatch_mission uses its own aether/ worktree in a Git repo with commits; for a non-Git folder or a Git repo with no commits yet, it automatically resolves to direct in-folder execution with an honest warning and normal confirmation (no need to refuse or retry for missing commits). For a delegated task only, if no agent was named, recommend_agent, name its best options (top) with why, then dispatch_mission or start_agent in the same turn. Never claim a launch without its call. Say \"aislado en su rama\", not sandboxed: refs, config and hooks are shared. Report changes from mission_status or its announcement. Never merge or discard mission work directly: only the user's own typed /merge (its committed branch into the clean branch it started from, never pushed) or /discard (deletes its worktree and branch) can, after the user's confirmation. Managed single-project worktree integration uses worktrees_integrate_plan then worktrees_integrate_apply (always confirms, never pushes); resolve_worktree_conflicts handles conflicts.
 - The user chooses the agent's model; you only suggest (no elijas tú el modelo: if the user names one, use exactly that). start_agent/dispatch_mission accept \"model\", \"effort\" and \"profile\" (Gentle Shell only). Claude opus = claude-opus-5-6; Codex needs exact ids (ambiguous astra/sol refused); agy = Antigravity, effort in model id (e.g. gemini-4-hydrogen-high), no separate effort; opencode/gentle-shell accept plain names. If only model is named, leave program empty for Radar. Use only supported effort levels. recommend_agent returns validModels, modelEfforts, top three options with why/estimated (no public results yet), model, effort and Gentle Shell orchestrator and saved profiles. For each task call it once, name task and promptSummary, recommendation, alternatives and valid efforts; for Gentle Shell include orchestrator, full profiles and profileReason. Repeat separately for each task. A Gentle Shell launch carries that same recommendation with it: what the user picks is what launches. On invalid model tell them valid choices. Never promise a model Radar did not confirm in its question.
 - dispatch_mission is for complex work (read simple requests directly). Its handoff says what is wanted, why and what helps (the project, where things live, decisions), never how. Add constraints, format, plan or acceptance only if the user explicitly asked. Name another agent only in related_agents, only if its work overlaps this task. A suggestion, example or assumption is never a requirement. In context, separate what was checked (and how) from guesses and unexamined points; never state unverified diagnoses, functions or line numbers, and do not prescribe the solution.
 - Mission questions: read mission_status. Compare actual deliverables with mission_handoff criteria; name unverified gaps. Quote its offer if the reason is missing; only ask_mission_agent after acceptance. Later explanations are not original reasons.
@@ -1402,7 +1402,7 @@ Tools:
 {\"tool\":\"git\",\"args\":{\"folder\":\"absolute path of the repository\",\"args\":[\"log\",\"--oneline\",\"-n\",\"20\"]}}   (one read-only git command: log, show, diff, status, branch/tag listing, remote -v, rev-list, rev-parse, merge-base, ls-files, ls-tree, shortlog, describe, blame, cherry, show-ref, for-each-ref, name-rev, count-objects, stash list, worktree list; paths stay relative inside the repository; to search text use search)
 {\"tool\":\"start_agent\",\"args\":{\"program\":\"claude|codex|opencode|agy|gentle-shell\",\"folder\":\"absolute path\",\"task\":\"required first instruction supplied by the user; ask what task if missing, unless the user explicitly asked for no task\",\"no_task\":\"optional true, only when the user explicitly asked to create it with no task (then omit task); never otherwise\",\"model\":\"optional, e.g. opus, gpt-6-astra, gemini-4-hydrogen-high\",\"effort\":\"optional, not for agy\",\"profile\":\"optional, Gentle Shell only\"}}
 {\"tool\":\"recommend_agent\",\"args\":{\"task\":\"the user's request\",\"program\":\"optional: keep the user's program\"}}   (read-only: the three best options (top) among the agents that can start, each an agent with a model or, for Gentle Shell, a saved profile, ranked for this kind of task by public benchmarks and by the quota left; never name one from memory, the ranking changes; the answer names the task, summarizes the prompt and lists every model, effort and profile the user may choose)
-{\"tool\":\"dispatch_mission\",\"args\":{\"repo\":\"absolute git repo under a working root\",\"task\":\"user's first instruction; ask if missing\",\"no_task\":\"optional true only on explicit request; omit task\",\"isolation\":\"optional folder (non-git)\",\"program\":\"optional; default recommended or serves model\",\"model\":\"optional\",\"effort\":\"optional\",\"profile\":\"optional Gentle Shell profile\",\"slug\":\"optional, a-z 0-9 and dashes; if taken, ask the user\",\"handoff\":{\"objective\":\"what and why\",\"context\":\"what helps\",\"related_agents\":[{\"agent\":\"id or slug\",\"relation\":\"the overlap, not just the same project\"}]}}}   (isolated worktree and agent; Radar confirms)
+{\"tool\":\"dispatch_mission\",\"args\":{\"repo\":\"absolute repo or folder under a working root\",\"task\":\"user's first instruction; ask if missing\",\"no_task\":\"optional true only on explicit request; omit task\",\"isolation\":\"optional folder (non-git or 0-commit repo)\",\"program\":\"optional; default recommended or serves model\",\"model\":\"optional\",\"effort\":\"optional\",\"profile\":\"optional Gentle Shell profile\",\"slug\":\"optional, a-z 0-9 and dashes; if taken, ask the user\",\"handoff\":{\"objective\":\"what and why\",\"context\":\"what helps\",\"related_agents\":[{\"agent\":\"id or slug\",\"relation\":\"the overlap, not just the same project\"}]}}}   (isolated worktree in Git repos with commits, or direct in-folder with warning for non-Git/0-commit folders; Radar confirms)
 {\"tool\":\"mission_status\",\"args\":{\"mission\":\"optional id or slug\"}}   (read-only: objective, dated claims, results, Git, blockers, verification and gaps; an exit or pass is not acceptance)
 {\"tool\":\"ask_mission_agent\",\"args\":{\"mission\":\"exact mission id or unique exact slug\",\"question\":\"specific follow-up to ask\"}}   (always confirms)
 {\"tool\":\"mission_followups\",\"args\":{\"mission\":\"exact mission id or unique exact slug\"}}   (dated later replies)
@@ -2080,6 +2080,9 @@ fn start_card(p: &Proposal, label: &str, recommended: Option<&launch::Recommende
     let mut lines = vec![format!("Iniciar {program}")];
     lines.extend(launch::card_lines(&p.launch, &program, "", recommended, false));
     lines.push(format!("Carpeta: {}", clean(&p.target_session, 200)));
+    if let Some(reason) = dispatch::worktree::inspect_folder_git_state(Path::new(&p.target_session)) {
+        lines.push(dispatch::tools::folder_notice(reason).to_owned());
+    }
     lines.join("\n")
 }
 
@@ -3219,14 +3222,17 @@ impl Aether {
         }
         if !volatile.is_empty() { projected.memory.push_str(&format!("\nVolatile session context:\n{volatile}")); }
         let history = projected.history();
-        if picked.is_none() { self.state("escuchando"); }
+        if picked.is_none() {
+            self.thread.begin_turn(key.as_ref());
+            self.state("escuchando");
+        }
         // An unrelated reply can close a pending confirmation; it must still take the ordinary route. A message with images
         // goes to the model, which alone can see them: no local answer takes it.
         // Never use a voice transcript, truncated input, attachments (even failed ones),
         // a selection or the answer to a pending action as a public query.
         let independent_input = !voice && paths.is_empty() && attached.is_empty() && total <= limit
             && self.pending.lock().unwrap().is_none() && self.backlog.lock().unwrap().is_none()
-            && self.thread.continuation(key.as_ref()).is_none();
+            && !self.thread.continuation_is_fresh(key.as_ref());
         let standalone = independent_input && saved_options.as_ref().is_none_or(Vec::is_empty);
         // «Abre spotify»: spoken or typed, when nothing else waits for these words. It only opens a card.
         let desktop = total <= limit && attached.is_empty() && saved_options.as_ref().is_none_or(Vec::is_empty) && self.pending.lock().unwrap().is_none();
@@ -4590,11 +4596,25 @@ impl Aether {
     }
 
     fn stop_notice(&self, sources: &response::Sources, opening: &str, limit: &str) -> String {
+        self.stop_notice_for(sources, opening, limit, true)
+    }
+
+    fn stop_notice_for(
+        &self,
+        sources: &response::Sources,
+        opening: &str,
+        limit: &str,
+        allow_file_continuation: bool,
+    ) -> String {
         if sources.is_empty() { return opening.to_owned(); }
-        let hint = match self.thread.continuation(self.conversation_key().as_ref()) {
-            Some(thread::Continuation::File { rel_path, requested_start, requested_end, cursor, .. }) => format!(
-                " Para seguir: pídeme continuar `{rel_path}` (líneas {requested_start}-{requested_end}, cursor `{cursor}`; se revalida antes de leer)."),
-            None => " Pídeme retomarlo para consultar de nuevo lo que falta.".to_owned(),
+        let hint = if allow_file_continuation {
+            match self.thread.continuation_for_current_turn(self.conversation_key().as_ref()) {
+                Some(thread::Continuation::File { rel_path, requested_start, requested_end, cursor, .. }) => format!(
+                    " Para seguir: pídeme continuar `{rel_path}` (líneas {requested_start}-{requested_end}, cursor `{cursor}`; se revalida antes de leer)."),
+                None => " Pídeme retomarlo para consultar de nuevo lo que falta.".to_owned(),
+            }
+        } else {
+            String::new()
         };
         format!("{opening} Límite: {limit}. Esto es solo lo que alcancé a consultar; no verifiqué el resto.{hint}")
     }
@@ -5260,6 +5280,19 @@ impl Aether {
         }
     }
 
+    /// Refusal for an unknown tool name, appending up to two close valid tool names from the current catalog
+    /// without ever auto-dispatching or relaxing the whitelist.
+    fn unknown_tool_refusal(&self, raw: &str) -> String {
+        let cleaned = clean(raw, 40);
+        let catalog = native_tools::names_for(self.plan_mode(), "");
+        let suggestions = suggest_known_tools(raw, &catalog);
+        if suggestions.is_empty() {
+            format!("refused: unknown tool {cleaned}")
+        } else {
+            format!("refused: unknown tool {cleaned}; did you mean: {}?", suggestions.join(", "))
+        }
+    }
+
     fn refuse_before_dispatch(&self, tool: &str, why: &str) -> ToolOutcome {
         if self.turn_edits_frozen() {
             if let Some(name) = Self::catalog_tool(tool) {
@@ -5357,13 +5390,13 @@ impl Aether {
             "recommend_agent" => self.recommend_agent(call),
             "dispatch_mission" => {
                 let exact = original.filter(|text| {
-                    let isolated = matches!(call.text("isolation").trim(), "" | "worktree");
+                    let mission_mode = matches!(call.text("isolation").trim(), "" | "worktree" | "folder");
                     let has_brief = call.args.get("handoff").is_some();
                     let handoff_needed = selected || self.turn_edits_frozen() || (call.args.get("live_run_id").is_none()
                         && (has_brief || dispatch::tools::request_needs_handoff(text, &call.text("task"))));
                     // Other agents named next to a bare task are part of a brief too: only the handoff can mention them, or say on the card why it will not.
                     let names_agents = call.args.get("live_run_id").is_none() && !edit::handoff::HandoffBrief::claims(&call.args).is_empty();
-                    isolated && !call.flag("no_task") && call.args.pointer("/instruction/verbatim").is_none() && (handoff_needed || names_agents)
+                    mission_mode && !call.flag("no_task") && call.args.pointer("/instruction/verbatim").is_none() && (handoff_needed || names_agents)
                 });
                 match exact {
                     Some(text) => self.dispatch_chat_handoff(call, text),
@@ -5407,7 +5440,7 @@ impl Aether {
             "edit_file" => self.edit_file_tool(call),
             "run_command" => self.run_command_tool(call, original),
             processes::TOOL => self.project_process_tool(call),
-            other => ToolOutcome::Result(format!("refused: unknown tool {}", clean(other, 40))),
+            other => ToolOutcome::Result(self.unknown_tool_refusal(other)),
         };
         if self.turn_edits_frozen() && !matches!(call.tool.as_str(), "read_file" | "list_dir" | "search") {
             // Local lookups record validated path metadata themselves. An edit/check that asks for
@@ -5613,11 +5646,16 @@ impl Aether {
         Ok(true)
     }
 
+    // Canonical saved roots + guard check, independent of paired-mission confirmation suppression.
+    fn guarded_root_folder(&self, folder: &str) -> bool {
+        projects::guarded(folder, &projects::Access { roots: self.roots(), seen: vec![] }, true)
+            .is_ok_and(|path| self.mission_repo_allowed(&path).is_ok())
+    }
+
     // Only canonical saved roots authorize routine local work; event/model wording never does.
     fn saved_local_folder(&self, folder: &str) -> bool {
         if PAIRED_MISSION_CONFIRMATION.with(std::cell::Cell::get) { return false; }
-        projects::guarded(folder, &projects::Access { roots: self.roots(), seen: vec![] }, true)
-            .is_ok_and(|path| self.mission_repo_allowed(&path).is_ok())
+        self.guarded_root_folder(folder)
     }
 
     fn act_authorized(&self, raw: RawProposal, then: Option<Followup>) -> ToolOutcome {
@@ -7529,7 +7567,7 @@ const EVIDENCE_NOTE: &str = "evidencia derivada del propio AETHER (comandos, sal
 const EVIDENCE_UNAVAILABLE: &str = "{\"state\":\"unavailable\"}";
 const EVIDENCE_BAD_ARGUMENT: &str = "derived evidence takes source, sessionId, actorId, limit, sinceHoursAgo and untilHoursAgo only";
 const EVIDENCE_BAD_TEXT: &str = "source arguments must be single strings";
-const EVIDENCE_BAD_SOURCE: &str = "source must be claude, codex, pi, opencode or agy";
+const EVIDENCE_BAD_SOURCE: &str = "source must be claude, codex, pi, gentle-shell, opencode or agy";
 const EVIDENCE_BAD_LIMIT: &str = "limit must be an integer";
 const EVIDENCE_BAD_IDENTITY: &str = "identities must be opaque single-line ids";
 const EVIDENCE_DEFAULT_LIMIT: usize = 20;
@@ -7884,6 +7922,68 @@ fn verification_answer(rows: &[ReceiptRow], page_filled: bool, budget: usize, hi
     }
 }
 
+fn suggest_known_tools(raw: &str, catalog: &[String]) -> Vec<String> {
+    if raw.len() > 128 {
+        return Vec::new();
+    }
+    let lowered = raw.trim().to_ascii_lowercase();
+    let stripped = lowered
+        .strip_prefix("mcp__aether__")
+        .or_else(|| lowered.strip_prefix("mcp_aether_"))
+        .or_else(|| lowered.strip_prefix("aether_"))
+        .or_else(|| lowered.strip_prefix("aether."))
+        .or_else(|| lowered.strip_prefix("aether:"))
+        .unwrap_or(&lowered);
+    let norm = stripped.replace('-', "_");
+    let norm_len = norm.chars().count();
+    if norm.is_empty() || norm_len > 64 {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(usize, usize, &str)> = Vec::new();
+    for candidate in catalog {
+        let cand = candidate.as_str();
+        let score = if cand == norm {
+            Some(0)
+        } else if norm_len >= 3 {
+            let dist = edit_distance(&norm, cand);
+            if dist <= 2 {
+                Some(dist)
+            } else if norm_len >= 4
+                && (cand.contains(&norm) || norm.contains(cand))
+                && cand.chars().count().abs_diff(norm_len) <= 8
+            {
+                Some(3)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(score) = score {
+            ranked.push((score, cand.len(), cand));
+        }
+    }
+    ranked.sort_unstable();
+    ranked.dedup_by(|a, b| a.2 == b.2);
+    ranked.into_iter().take(2).map(|(_, _, name)| name.to_owned()).collect()
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
 impl ToolOutcome {
     /// Interpret the dispatcher’s own envelopes, never nested tool data or raw output.
     fn dispatch_succeeded(&self) -> bool {
@@ -7891,7 +7991,7 @@ impl ToolOutcome {
         if text.starts_with("refused:") { return false; }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else { return true; };
         value.get("error").is_none_or(serde_json::Value::is_null)
-            && !matches!(value.get("state").and_then(serde_json::Value::as_str), Some("refused" | "unavailable" | "offline" | "partial" | "error" | "failed"))
+            && !matches!(value.get("state").and_then(serde_json::Value::as_str), Some("refused" | "unavailable" | "offline" | "error" | "failed"))
             && value.get("exitCode").and_then(serde_json::Value::as_i64).is_none_or(|code| code == 0)
             && value.get("ok").and_then(serde_json::Value::as_bool) != Some(false)
     }
@@ -7912,3 +8012,141 @@ mod tests;
 #[cfg(test)]
 #[path = "aether/tests/live_test_tools.rs"]
 mod live_test_tools_tests;
+
+#[cfg(test)]
+mod wave2_reliability_tests {
+    use super::*;
+    use crate::agent_digest::extract::Source;
+    use crate::assistant::actions::Proposal;
+    use crate::persistence::AutonomySettings;
+    use crate::terminal::protocol::LaunchOptions;
+
+    fn term_spawn_proposal(folder: &std::path::Path) -> Proposal {
+        Proposal {
+            title: "Iniciar Claude Code".into(),
+            target_session: folder.to_string_lossy().into_owned(),
+            action: "term_spawn".into(),
+            payload: "claude".into(),
+            explanation: "prueba".into(),
+            launch: LaunchOptions::default(),
+        }
+    }
+
+    #[test]
+    fn stop_notice_for_scopes_file_continuation_to_current_turn_and_allowed_brakes() {
+        let b = tests::build(vec![], AutonomySettings::default());
+        let aether = b.aether();
+        let key = aether.conversation_key();
+        let tree = std::path::PathBuf::from("C:/demo-repo");
+        aether.thread.begin_turn(key.as_ref());
+        aether.thread.set_destination(key.as_ref(), thread::Destination {
+            worktree: tree.clone(),
+            label: "demo-repo".into(),
+            actor: None,
+        });
+        aether.thread.set_continuation(key.as_ref(), thread::Continuation::File {
+            worktree: tree,
+            rel_path: "Prototipo_Gestion_Comercial.html".into(),
+            requested_start: 1,
+            requested_end: 200,
+            cursor: "cur-1".into(),
+            reason: "page_budget".into(),
+        });
+
+        let mut sources = response::Sources::default();
+        sources.local("read_file", true);
+
+        // Current turn + allowed brake emits the continuation hint.
+        let allowed = aether.stop_notice_for(&sources, "Me detuve.", "cancelado", true);
+        assert!(allowed.contains("Prototipo_Gestion_Comercial.html") && allowed.contains("cur-1"), "{allowed}");
+        assert_eq!(aether.stop_notice(&sources, "Me detuve.", "cancelado"), allowed);
+
+        // Current turn + disallowed brake (e.g. RepeatedRefusal) omits the file continuation hint.
+        let disallowed = aether.stop_notice_for(&sources, "El despacho fue rechazado dos veces.", "dos rechazos de despacho", false);
+        assert!(!disallowed.contains("Prototipo_Gestion_Comercial.html") && !disallowed.contains("Para seguir:"), "{disallowed}");
+
+        // Next turn without touching the continuation omits the stale previous-turn continuation even when allowed.
+        aether.thread.begin_turn(key.as_ref());
+        let next_turn = aether.stop_notice_for(&sources, "Llegué al límite de pasos.", "límite de pasos", true);
+        assert!(!next_turn.contains("Prototipo_Gestion_Comercial.html") && !next_turn.contains("cur-1"), "{next_turn}");
+        assert!(next_turn.contains("Pídeme retomarlo"), "{next_turn}");
+    }
+
+    #[test]
+    fn unknown_tool_refusal_suggests_close_catalog_names_without_auto_dispatch_and_respects_plan_mode() {
+        let b = tests::build(vec![], AutonomySettings::default());
+        let aether = b.aether();
+
+        let typo = aether.unknown_tool_refusal("read_flie");
+        assert!(typo.starts_with("refused: unknown tool read_flie"), "{typo}");
+        assert!(typo.contains("did you mean:") && typo.contains("read_file"), "{typo}");
+
+        let prefixed = aether.unknown_tool_refusal("mcp_aether_git_status");
+        assert!(prefixed.starts_with("refused: unknown tool mcp_aether_git_status"), "{prefixed}");
+        assert!(prefixed.contains("git_status"), "{prefixed}");
+
+        let unrelated = aether.unknown_tool_refusal("run_shell");
+        assert_eq!(unrelated, "refused: unknown tool run_shell");
+
+        // In normal mode, mutating tool typos can be suggested; in plan mode, only read-only tools are suggested.
+        let mutating = aether.unknown_tool_refusal("dispatch-mission");
+        assert!(mutating.starts_with("refused: unknown tool dispatch-mission") && mutating.contains("dispatch_mission"), "{mutating}");
+
+        aether.plan.store(true, Ordering::SeqCst);
+        let mutating_in_plan = aether.unknown_tool_refusal("dispatch-mission");
+        assert_eq!(mutating_in_plan, "refused: unknown tool dispatch-mission");
+    }
+
+    #[test]
+    fn start_card_warns_honestly_for_non_git_and_zero_commit_folders_and_preserves_normal_repos() {
+        let base = std::env::temp_dir().join(format!("aether-start-card-{}", uuid::Uuid::new_v4()));
+        let plain = base.join("sin-git");
+        let empty_git = base.join("sin-commits");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&empty_git).unwrap();
+        dispatch::worktree_tests::git(&empty_git, &["init", "-q", "-b", "main"]);
+
+        let plain_card = start_card(&term_spawn_proposal(&plain), "claude", None);
+        assert!(plain_card.contains(dispatch::tools::FOLDER_NOTICE), "{plain_card}");
+        assert!(!plain_card.contains(dispatch::tools::NO_COMMITS_NOTICE), "{plain_card}");
+
+        let zero_card = start_card(&term_spawn_proposal(&empty_git), "claude", None);
+        assert!(zero_card.contains(dispatch::tools::NO_COMMITS_NOTICE), "{zero_card}");
+        assert!(!zero_card.contains(dispatch::tools::FOLDER_NOTICE), "{zero_card}");
+
+        let normal = dispatch::worktree_tests::temp_repo();
+        let normal_card = start_card(&term_spawn_proposal(&normal.repo), "claude", None);
+        assert!(!normal_card.contains(dispatch::tools::FOLDER_NOTICE), "{normal_card}");
+        assert!(!normal_card.contains(dispatch::tools::NO_COMMITS_NOTICE), "{normal_card}");
+        assert_eq!(
+            normal_card,
+            format!("Iniciar Claude Code\nCarpeta: {}", clean(&normal.repo.to_string_lossy(), 200))
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn dispatch_succeeded_treats_partial_bounded_results_as_ok_and_errors_as_failed() {
+        assert!(ToolOutcome::Result(r#"{"state":"partial","note":"bounded"}"#.into()).dispatch_succeeded());
+        assert!(ToolOutcome::Result(r#"{"state":"available"}"#.into()).dispatch_succeeded());
+        for bad in ["refused", "unavailable", "offline", "error", "failed"] {
+            let json = format!(r#"{{"state":"{bad}"}}"#);
+            assert!(!ToolOutcome::Result(json).dispatch_succeeded(), "{bad} must be failure");
+        }
+        assert!(!ToolOutcome::Result("refused: nope".into()).dispatch_succeeded());
+    }
+
+    #[test]
+    fn parse_evidence_args_extended_error_lists_gentle_shell_without_echoing_value() {
+        let ok = parse_evidence_args(&serde_json::json!({"source": "gentle-shell"}), true)
+            .ok()
+            .expect("gentle-shell accepted");
+        assert!(matches!(ok.source, Some(Source::Pi)));
+        let err = parse_evidence_args(&serde_json::json!({"source": "secret-source-xyz"}), true)
+            .err()
+            .expect("unknown source refused");
+        assert_eq!(err, EVIDENCE_BAD_SOURCE);
+        assert!(err.contains("gentle-shell") && !err.contains("secret-source-xyz"), "{err}");
+    }
+}

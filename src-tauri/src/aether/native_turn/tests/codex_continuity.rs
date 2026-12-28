@@ -159,6 +159,155 @@ fn codex_discard_does_not_loop_cross_engines_or_replay_even_a_refused_bridge_cal
     }
 }
 
+struct AgyTestModel;
+impl Provider for AgyTestModel {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "agy-test-model".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        panic!("a rejected native AGY attempt must not fall through to the envelope")
+    }
+}
+
+#[derive(Default)]
+struct RecoverAgy {
+    attempts: AtomicUsize,
+    rejected_bridge: Mutex<Option<Value>>,
+}
+
+impl NativeRunner for RecoverAgy {
+    fn run_chat(&self, req: &NativeRequest<'_>, _: &AtomicBool, emit: &(dyn Fn(&str) + Sync), session: &NativeSession)
+        -> Result<NativeAnswer, AssistantError>
+    {
+        let _client = Mcp::open(&req.mcp_config);
+        let cursor = uuid::Uuid::from_u128(74).to_string();
+        match self.attempts.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                session.observe(&cursor);
+                answer("Remembered.")
+            }
+            1 => {
+                assert_eq!(session.resume.as_deref(), Some(cursor.as_str()));
+                assert_eq!(req.model, Some("agy-test-model"));
+                *self.rejected_bridge.lock().unwrap() = Some(req.mcp_config.clone());
+                emit("DISCARDED_AGY_DRAFT");
+                Err(AssistantError::tool_use("AGY intentó llamar a una herramienta integrada: read_file", "read_file", "builtin"))
+            }
+            _ => panic!("must not resume the rejected AGY cursor"),
+        }
+    }
+
+    fn run_native(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        assert_eq!(self.attempts.fetch_add(1, Ordering::SeqCst), 2);
+        assert_eq!(req.model, Some("agy-test-model"));
+        let old = self.rejected_bridge.lock().unwrap().take().unwrap();
+        let args = |cfg: &Value| cfg["mcpServers"]["aether"]["args"].clone();
+        assert!(args(&old)[2] != args(&req.mcp_config)[2] && args(&old)[4] != args(&req.mcp_config)[4]);
+        assert!(req.prompt.contains("project label: agy-project") && req.prompt.contains("Show my workspaces."));
+        assert!(req.prompt.contains("call_mcp_tool") && req.prompt.contains("ServerName: \"aether\""));
+        assert!(!req.prompt.contains("DISCARDED_AGY_DRAFT"));
+        let mut client = Mcp::open(&req.mcp_config);
+        assert!(!client.call("list_workspaces", json!({})).1);
+        answer("Recovered on AGY.")
+    }
+}
+
+#[test]
+fn agy_tool_use_before_a_call_recovers_once_with_new_bridge_and_rolls_back_draft() {
+    let r = rig_with(true, Arc::new(AgyTestModel));
+    r.aether.bind_conversation("tui");
+    r.aether.assistant.set_engine("agy", false, 2).unwrap();
+    let runner = Arc::new(RecoverAgy::default());
+    let hook = runner.clone();
+    r.aether.set_native_runner_for(Arc::new(move |id| (id == "agy").then(|| hook.clone() as Arc<dyn NativeRunner>)));
+    r.aether.say("Remember the project label: agy-project").unwrap();
+    let response = r.aether.say("Show my workspaces.").unwrap().reply;
+    assert!(response.contains("Recovered on AGY.") && !response.contains("DISCARDED_AGY_DRAFT"));
+    assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Say { text, is_final: false } if text.contains("Descarté el borrador de Antigravity"))));
+    assert_eq!(runner.attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(tool_starts(&r), 1);
+    assert_eq!(r.final_says(), ["Remembered.".to_owned(), response.clone()]);
+    let history = r.memory.conversation_turns("tui", 10);
+    assert_eq!(history.len(), 4);
+    assert!(history.iter().all(|t| !t.text.contains("DISCARDED_AGY_DRAFT")));
+}
+
+#[test]
+fn agy_tool_use_does_not_loop_replay_after_call_or_retry_with_revoked_lease() {
+    for (called, expected) in [(false, 2), (true, 1)] {
+        let fake = Arc::new(Fake::new(move |mcp, _, _| {
+            if called { let _ = mcp.call("offer_options", json!({"options":["a"]})); }
+            Err(AssistantError::tool_use("AGY intentó llamar a un servidor MCP fuera de aether", "call_mcp_tool", "mcp"))
+        }));
+        let (r, envelope) = engine_rig("agy", every_id(&fake));
+        let result = r.aether.say("Review the project.");
+        if !called {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, NATIVE_UNAVAILABLE);
+            assert!(error.message.contains("Antigravity") && error.message.contains("reintento"), "{error:?}");
+        }
+        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (expected, 0), "called={called}");
+    }
+
+    let (r, _) = saved_chat();
+    r.aether.assistant.set_engine("agy", false, 2).unwrap();
+    let leases = r.aether.thread.leases.clone();
+    let fake = Arc::new(Fake::new(move |_, _, _| {
+        leases.invalidate();
+        Err(AssistantError::tool_use("AGY intentó llamar a una herramienta integrada: read_file", "read_file", "builtin"))
+    }));
+    r.aether.set_native_runner_for(every_id(&fake));
+    assert_eq!(r.aether.say("Show my workspaces.").unwrap_err().code, NATIVE_UNAVAILABLE);
+    assert_eq!((fake.runs.load(Ordering::SeqCst), tool_starts(&r)), (1, 0));
+}
+
+#[test]
+fn agy_pre_call_native_markup_recovers_once_and_never_loops_or_replays_after_call() {
+    let attempts = AtomicUsize::new(0);
+    let fake = Arc::new(Fake::new(move |mcp, _, emit| {
+        if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            emit("DISCARDED_MARKUP_DRAFT");
+            return Err(AssistantError::new(crate::aether::NATIVE_MARKUP, "AGY escribió una llamada de herramienta en vez de una respuesta"));
+        }
+        assert!(!mcp.call("list_workspaces", json!({})).1);
+        answer("Recovered from markup.")
+    }));
+    let (r, envelope) = engine_rig("agy", every_id(&fake));
+    let reply = r.aether.say("Show my workspaces.").unwrap().reply;
+    assert!(reply.contains("Recovered from markup.") && !reply.contains("DISCARDED_MARKUP_DRAFT"));
+    assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Say { text, is_final: false } if text.contains("marcado interno de herramientas"))));
+    assert!(fake.seen().prompt.contains("raw tool-call markup") && !fake.seen().prompt.contains("DISCARDED_MARKUP_DRAFT"));
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked(), tool_starts(&r)), (2, 0, 1));
+
+    // Repeated NATIVE_MARKUP stops after the single retry with an actionable message; post-call never retries.
+    for (called, expected) in [(false, 2), (true, 1)] {
+        let fake = Arc::new(Fake::new(move |mcp, _, _| {
+            if called { let _ = mcp.call("offer_options", json!({"options":["a"]})); }
+            Err(AssistantError::new(crate::aether::NATIVE_MARKUP, "AGY escribió una llamada de herramienta en vez de una respuesta"))
+        }));
+        let (r, envelope) = engine_rig("agy", every_id(&fake));
+        let result = r.aether.say("Review the project.");
+        if !called {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, NATIVE_UNAVAILABLE);
+            assert!(error.message.contains("marcado interno de herramientas en el reintento"), "{error:?}");
+        }
+        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (expected, 0), "called={called}");
+    }
+
+    // Revoked lease never retries NATIVE_MARKUP.
+    let (r, _) = saved_chat();
+    r.aether.assistant.set_engine("agy", false, 2).unwrap();
+    let leases = r.aether.thread.leases.clone();
+    let fake = Arc::new(Fake::new(move |_, _, _| {
+        leases.invalidate();
+        Err(AssistantError::new(crate::aether::NATIVE_MARKUP, "AGY escribió una llamada de herramienta en vez de una respuesta"))
+    }));
+    r.aether.set_native_runner_for(every_id(&fake));
+    assert_eq!(r.aether.say("Show my workspaces.").unwrap_err().code, NATIVE_UNAVAILABLE);
+    assert_eq!((fake.runs.load(Ordering::SeqCst), tool_starts(&r)), (1, 0));
+}
+
 // Optional real cursor probe: use the authenticated local harness for bridge
 // registration only; never send the server config, project context or tools.
 const SEED: &str = "The synthetic sample label is 785316. Answer only NOTED.";

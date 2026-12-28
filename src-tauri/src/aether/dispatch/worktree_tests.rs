@@ -203,3 +203,75 @@ fn the_diff_shows_committed_and_uncommitted_work_inside_the_worktree_only() {
     let short = diff::summary(&d, &p.commit_base, 1);
     assert!(short.contains("y 2 más"), "{short}");
 }
+
+#[test]
+fn folder_reason_classifies_no_git_no_commits_normal_and_bare_repos() {
+    use super::worktree::FolderReason;
+    use crate::aether::workspace::Runner;
+
+    struct PanicRunner;
+    impl Runner for PanicRunner {
+        fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+            panic!("unexpected command: {program} {args:?} in {}", cwd.display());
+        }
+    }
+
+    let t = temp_repo();
+    // 1. Folder without Git: classified as NoGit with zero git commands.
+    let plain = t.root.join("plain-folder");
+    std::fs::create_dir_all(&plain).unwrap();
+    assert_eq!(worktree::folder_reason(&PanicRunner, &plain), Some(FolderReason::NoGit));
+    assert_eq!(worktree::inspect_folder_git_state(&plain), Some(FolderReason::NoGit));
+
+    // 2. Bare repo: refused (None) with zero git commands.
+    let bare = t.root.join("bare.git");
+    std::fs::create_dir_all(bare.join("objects")).unwrap();
+    std::fs::create_dir_all(bare.join("refs")).unwrap();
+    std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    assert_eq!(worktree::folder_reason(&PanicRunner, &bare), None);
+
+    // 3. Normal Git repo with commits (root and subfolder): None (keeps worktree mode).
+    let sub = t.repo.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    assert_eq!(worktree::folder_reason(&SystemRunner, &t.repo), None);
+    assert_eq!(worktree::folder_reason(&SystemRunner, &sub), None);
+    assert_eq!(worktree::inspect_folder_git_state(&t.repo), None);
+    assert_eq!(worktree::folder_reason(&PanicRunner, &t.repo.join(".git")), None);
+
+    // 4. Git repo with 0 commits (root and subfolder): NoCommits, while worktree::plan still fails closed.
+    let empty = t.root.join("zero-commits");
+    std::fs::create_dir_all(&empty).unwrap();
+    git(&empty, &["init", "-q", "-b", "main"]);
+    let empty_sub = empty.join("parte");
+    std::fs::create_dir_all(&empty_sub).unwrap();
+    assert_eq!(worktree::folder_reason(&SystemRunner, &empty), Some(FolderReason::NoCommits));
+    assert_eq!(worktree::folder_reason(&SystemRunner, &empty_sub), Some(FolderReason::NoCommits));
+    assert_eq!(worktree::inspect_folder_git_state(&empty), Some(FolderReason::NoCommits));
+    assert!(worktree::plan(&SystemRunner, &empty, "x", "a1b2c3").unwrap_err().contains("ningún commit"));
+
+    // 5. Missing directory returns None cleanly.
+    assert_eq!(worktree::inspect_folder_git_state(&t.root.join("does-not-exist")), None);
+
+    // 6. Plan constructors preserve folder_reason and honest notices.
+    let no_git_plan = worktree::Plan::folder(plain.clone(), "notas");
+    assert_eq!(no_git_plan.folder_reason, Some(FolderReason::NoGit));
+    assert_eq!(no_git_plan.folder_notice(), Some(super::tools::FOLDER_NOTICE));
+    let no_commits_plan = worktree::Plan::folder_with_reason(empty.clone(), "power", FolderReason::NoCommits);
+    assert_eq!(no_commits_plan.folder_reason, Some(FolderReason::NoCommits));
+    assert_eq!(no_commits_plan.folder_notice(), Some(super::tools::NO_COMMITS_NOTICE));
+    let worktree_plan = worktree::plan(&SystemRunner, &t.repo, "ok", "a1b2c3").unwrap();
+    assert_eq!(worktree_plan.folder_reason, None);
+    assert_eq!(worktree_plan.folder_notice(), None);
+}
+
+#[test]
+fn folder_reason_fails_closed_on_unborn_orphan_branch_when_repo_already_has_commits() {
+    let t = temp_repo();
+    git(&t.repo, &["checkout", "-q", "--orphan", "wip"]);
+    assert_eq!(
+        worktree::folder_reason(&SystemRunner, &t.repo),
+        None,
+        "an unborn orphan branch in a repo with existing commits must never downgrade to NoCommits"
+    );
+    assert_eq!(worktree::inspect_folder_git_state(&t.repo), None);
+}

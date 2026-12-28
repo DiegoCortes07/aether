@@ -31,6 +31,12 @@ impl DispatchWait {
         }
     }
 
+    /// An immutable user-input refusal cannot be fixed by retrying the tool in this turn:
+    /// clear any pending refusal-silence deadline without tripping `Brake::RepeatedRefusal`.
+    pub(super) fn note_non_retryable(&mut self) {
+        self.since = None;
+    }
+
     pub(super) fn should_stop(&mut self, now: Instant) -> bool {
         if self.in_tool == 0 && self.closed.is_none() && self.since.is_some_and(|last| now.saturating_duration_since(last) >= REFUSAL_SILENCE_TIMEOUT) {
             self.closed = Some(Brake::RefusalSilence);
@@ -365,8 +371,18 @@ impl BeforeAsk {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Brake { Stop, Idle, Checkpoint, Loop, Disconnect, RefusalSilence, RepeatedRefusal }
+
+impl Brake {
+    /// Only user cancellation, inactivity timeout, or step-limit checkpoints may suggest resuming a file read.
+    pub(super) fn allows_file_continuation(&self) -> bool {
+        match self {
+            Self::Stop | Self::Idle | Self::Checkpoint => true,
+            Self::Loop | Self::Disconnect | Self::RefusalSilence | Self::RepeatedRefusal => false,
+        }
+    }
+}
 
 pub(super) const WARNING: &str = "[AETHER: No new evidence in three repetitions; change approach or synthesize what is verified.]";
 pub(super) const CLOSE: &str = "[AETHER: No more tools. Give the user one summary of verified results, pending work and sources. Do not claim unfinished actions.]";
@@ -550,6 +566,47 @@ mod refusal_tests {
         assert!(wait.end_tool(later), "last tool ended past refusal silence deadline");
         assert!(matches!(wait.closed, Some(Brake::RefusalSilence)));
     }
+
+    #[test]
+    fn brake_allows_file_continuation_only_for_interruption_and_limits() {
+        assert!(Brake::Stop.allows_file_continuation());
+        assert!(Brake::Idle.allows_file_continuation());
+        assert!(Brake::Checkpoint.allows_file_continuation());
+        assert!(!Brake::Loop.allows_file_continuation());
+        assert!(!Brake::Disconnect.allows_file_continuation());
+        assert!(!Brake::RefusalSilence.allows_file_continuation());
+        assert!(!Brake::RepeatedRefusal.allows_file_continuation());
+    }
+
+    #[test]
+    fn dispatch_wait_note_non_retryable_clears_silence_without_tripping_repeated_refusal() {
+        let start = Instant::now();
+        let later = start + REFUSAL_SILENCE_TIMEOUT * 2;
+
+        // Repeated non-retryable refusals never trip RepeatedRefusal or RefusalSilence.
+        let mut fresh = DispatchWait::default();
+        fresh.note_non_retryable();
+        fresh.note_non_retryable();
+        assert_eq!(fresh.since, None);
+        assert_eq!(fresh.closed, None);
+        assert!(!fresh.should_stop(later));
+        assert_eq!(fresh.closed, None);
+
+        // A non-retryable refusal after a retryable one clears the silence timer without closing.
+        let mut wait = DispatchWait::default();
+        wait.mission_result(true, start);
+        assert!(wait.since.is_some());
+        wait.note_non_retryable();
+        assert_eq!(wait.since, None);
+        assert_eq!(wait.closed, None);
+        assert!(!wait.should_stop(later));
+        assert_eq!(wait.closed, None);
+
+        // A subsequent retryable refusal starts a fresh single-refusal window rather than immediately closing.
+        wait.mission_result(true, later);
+        assert!(wait.since.is_some());
+        assert_eq!(wait.closed, None);
+    }
 }
 
 impl super::Aether {
@@ -572,7 +629,7 @@ impl super::Aether {
         self.report_turn_stop(cause);
         let progress = !draft.is_empty() || !sources.is_empty() || !pending.is_empty()
             || matches!(reason, Brake::Loop | Brake::Checkpoint | Brake::RefusalSilence | Brake::RepeatedRefusal);
-        let mut head = self.stop_notice(sources, opening, limit);
+        let mut head = self.stop_notice_for(sources, opening, limit, reason.allows_file_continuation());
         let mut tail = String::new();
         if progress {
             if !draft.is_empty() {
