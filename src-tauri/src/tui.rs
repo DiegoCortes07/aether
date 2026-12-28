@@ -22,6 +22,7 @@ mod changes;
 mod chat;
 mod answer_actions;
 pub(crate) mod attachments;
+mod composer;
 mod composer_controls;
 mod inspector;
 mod clipboard;
@@ -3519,6 +3520,27 @@ where
                     unselected |= selection.replace(pressed).is_some_and(|s| !s.is_empty());
                 }
                 let preview = state.preview();
+                // Pre-click composer geometry: mapped before any focus transition so clicking a parked
+                // draft from Navigation lands on the character that was actually under the pointer.
+                let composer_hit = match screen {
+                    Screen::Panels(p)
+                        if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
+                            && control.is_none()
+                            && state.modal.is_none()
+                            && !attached.as_ref().is_some_and(|view| view.focus != terminal_view::Focus::Chat)
+                            && !(layout::floats(&p) && p.radar.contains(Position::new(event.column, event.row)))
+                            && !(layout::is_rail(&p) && board.content().is_some_and(Content::sheet_open)
+                                && p.detail.contains(Position::new(event.column, event.row)))
+                            && !preview.as_ref().and_then(|pr| layout::preview_area(&p, pr.rows()))
+                                .is_some_and(|a| a.contains(Position::new(event.column, event.row))) =>
+                    {
+                        let at = Position::new(event.column, event.row);
+                        composer::Layout::build(&state, p.input, None)
+                            .filter(|layout| layout.contains_click(at, layout::is_rail(&p)))
+                            .map(|layout| layout.byte_offset_at(at))
+                    }
+                    _ => None,
+                };
                 // The buttons of the chat's open selector, where that frame drew them (chat-decision-selector S2b): a
                 // click on one chooses it whatever the focus, read from the engine now like the question's keys.
                 let buttons = match (screen, panel.as_ref()) {
@@ -3527,6 +3549,7 @@ where
                 };
                 let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), help: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state, Rect::new(0, 0, size.width, size.height), None), typing: state.focus == Focus::Input };
                 let now = crate::collector::now_ms();
+                let mut cursor_moved = false;
                 let action = match control.or_else(|| document_click(&state, screen, event)).unwrap_or_else(|| mouse::act_choosing(&view, screen, event, &buttons)) {
                     Action::FocusInput if transcript.is_some_and(|area| area.contains(Position::new(event.column, event.row))
                         && panel.as_mut().is_some_and(|p| {
@@ -3537,15 +3560,29 @@ where
                         selection = None;
                         Action::Redraw
                     }
-                    // The same effect as `i`: only the focus moves, nothing is typed (S14). A click on «Otra respuesta»
+                    // The same effect as `i`: only the focus moves, nothing is typed (S14). A click inside the
+                    // editable composer moves the cursor to the clicked character. A click on «Otra respuesta»
                     // also says the user will write their answer: the question's keys are text from then on (keys rule 18).
                     Action::FocusInput if state.focus == Focus::Input => {
                         if mouse::on_own_answer(event, &buttons) { state.writes_own_answer(); }
-                        Action::None
+                        if let Some(at) = composer_hit {
+                            if state.set_cursor(at) {
+                                cursor_moved = true;
+                                local_input = true;
+                                Action::Redraw
+                            } else {
+                                Action::None
+                            }
+                        } else {
+                            Action::None
+                        }
                     }
                     Action::FocusInput => {
                         state.focus = Focus::Input;
                         if mouse::on_own_answer(event, &buttons) { state.writes_own_answer(); }
+                        if let Some(at) = composer_hit {
+                            state.set_cursor(at);
+                        }
                         // Over an attached terminal the chat takes the keys (S9) the same way `Ctrl+B c` gives them.
                         if let Some(view) = attached.as_mut() {
                             view.focus_chat();
@@ -3615,9 +3652,9 @@ where
                 // the chat's text that only gave the chat the keys (from an attached terminal) keeps it too, as long as
                 // AETHER's panel is where the press found it: its rows did not move (staff-dsml-tui-selection S9).
                 let aether = |screen: Screen| match screen { Screen::Panels(p) => Some(chat_pane(&p)), _ => None };
-                let kept = action == Action::FocusInput
+                let kept = cursor_moved || (action == Action::FocusInput
                     && selection.as_ref().is_some_and(selection::Selection::logical_bound)
-                    && aether(screen) == aether(screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom)));
+                    && aether(screen) == aether(screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom))));
                 if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) && !kept
                     && !matches!(action, Action::None | Action::Pick { fold: false, .. }) {
                     selection = None;
@@ -5663,6 +5700,16 @@ fn over_the_draft(state: &State) -> bool {
 fn attached_rows(state: &State, area: Rect) -> Option<Rect> {
     let quote = u16::from(state.quote.is_some() && area.height > 1);
     over_the_draft(state).then(|| attachments::split(state, Rect { y: area.y + quote, height: area.height - quote, ..area }).0)
+}
+
+/// Interactive composer region on the text rows: in Rail/Órbita includes the 1-cell horizontal
+/// air padding inside `input_box` so clicks/drags near the inner edge stay in the composer.
+fn composer_hit_rect(p: &layout::Panels) -> Rect {
+    if layout::is_rail(p) && !p.input.is_empty() {
+        Rect::new(p.input.x.saturating_sub(1), p.input.y, p.input.width.saturating_add(2), p.input.height)
+    } else {
+        p.input
+    }
 }
 
 /// Input row: the mode badge, then the key bar of the context (`bar`, terminal-manager S10) or the prompt. With nothing

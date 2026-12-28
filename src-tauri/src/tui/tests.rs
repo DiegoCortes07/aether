@@ -8258,5 +8258,65 @@ fn in_the_rail_the_wheel_scrolls_the_chat_and_the_full_screen_terminal() {
     assert!(frame.contains("linea 30"), "the rail terminal wheel shows older lines\n{frame}");
 }
 
+#[test]
+fn clicking_in_composer_moves_cursor_while_focused_and_from_navigation() {
+    let run_script = |events: Vec<Event>| -> Terminal<TestBackend> {
+        let mut queue: std::collections::VecDeque<Event> = events.into();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        run_loop_chat(
+            &mut terminal,
+            one_at_a_time(|| Ok(Some(queue.pop_front().unwrap_or_else(scripted_quit)))),
+            || None,
+            |_| None,
+            None,
+            || {},
+            || {},
+        )
+        .unwrap();
+        terminal
+    };
+    let locate = |terminal: &Terminal<TestBackend>, needle: &str| -> (u16, u16) {
+        let buf = terminal.backend().buffer();
+        for y in (0..buf.area.height).rev() {
+            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+            if let Some(byte) = row.find(needle) {
+                let col = row[..byte].chars().count() as u16;
+                return (col, y);
+            }
+        }
+        panic!("{needle:?} not found in:\n{}", screen(terminal));
+    };
+    let left_click = |col: u16, row: u16| {
+        vec![
+            pointer_at(MouseEventKind::Down(MouseButton::Left), col, row),
+            pointer_at(MouseEventKind::Up(MouseButton::Left), col, row),
+        ]
+    };
+
+    // 1. Already focused in the composer: click on 'm' of "hola mundo" and type "gran ".
+    let mut base = vec![press(KeyCode::Char('i'))];
+    base.extend(chars("hola mundo"));
+    let before = run_script(base.clone());
+    let (mx, my) = locate(&before, "mundo");
+
+    let mut focused_click = base.clone();
+    focused_click.extend(left_click(mx, my));
+    focused_click.extend(chars("gran "));
+    let after = screen(&run_script(focused_click));
+    assert!(after.contains("hola gran mundo"), "focused click moves cursor before 'mundo':\n{after}");
+
+    // 2. From Navigation with a parked draft: click directly on 'm' of "hola mundo" and type "buen ".
+    let mut parked = base;
+    parked.push(press(KeyCode::Esc));
+    let parked_term = run_script(parked.clone());
+    let (px, py) = locate(&parked_term, "mundo");
+
+    let mut nav_click = parked;
+    nav_click.extend(left_click(px, py));
+    nav_click.extend(chars("buen "));
+    let after_nav = screen(&run_script(nav_click));
+    assert!(after_nav.contains("hola buen mundo"), "navigation click focuses and moves cursor:\n{after_nav}");
+}
+
 #[path = "choices_tests.rs"]
 mod choices_tests;

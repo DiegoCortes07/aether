@@ -2496,6 +2496,21 @@ impl State {
             _ => Action::None,
         }
     }
+
+    /// Moves the cursor to byte offset `at` (clamped to a valid UTF-8 char boundary in `input`).
+    /// Returns `true` when the cursor changed.
+    pub(crate) fn set_cursor(&mut self, at: usize) -> bool {
+        let mut at = at.min(self.input.len());
+        while at > 0 && !self.input.is_char_boundary(at) {
+            at -= 1;
+        }
+        if at == self.cursor {
+            return false;
+        }
+        self.cursor = at;
+        self.typing_run = false;
+        true
+    }
 }
 
 #[cfg(test)]
