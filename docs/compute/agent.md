@@ -68,6 +68,17 @@ first leaves a durable fence for the same run and digest. A stop of a running
 unit stays unresolved unless that unit is observed inactive. No log or raw
 provider diagnostics are included in responses.
 
+The worker compares the entire approved policy, including `codexPath` and
+`codexHome`, just before spawning. If checkout, log setup, version, policy or
+process creation fails **before** the task process exists, only a still-running
+attempt of the same identity may be marked `ended/agent_failed`. No exit code
+is invented. A concurrent cancellation or stop takes precedence.
+
+Once the child may have received the task, a delivery or wait error does not
+prove termination. The worker cannot report success or trigger a replacement.
+The existing systemd `LimitFSIZE` caps each file, including the private
+JSON log, at 64 MiB. It is not a total disk quota.
+
 ## Limits
 
 - This is a one-shot Codex profile, not a general CLI runner or session

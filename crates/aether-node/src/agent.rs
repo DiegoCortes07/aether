@@ -5,6 +5,7 @@
 
 mod result;
 mod events;
+mod launch;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -27,7 +28,7 @@ const MAX_AGENT_BYTES: usize = 128 * 1024;
 const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 const VERSION: u8 = 1;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ProjectPolicy {
     /// A pre-provisioned local bare repository. No remote is fetched by the node.
@@ -37,7 +38,7 @@ pub struct ProjectPolicy {
     pub allow_import: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AgentPolicy {
     pub version: u8,
@@ -474,39 +475,77 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     status.state = "running".into();
     write_status(&dir, &status)?;
     drop(guard);
-    let project = node.policy.projects.get(&spec.run.project).ok_or("agent project no longer allowed")?;
-    let source = super::incoming::source_for(&node.root, &project.source_bare, &spec.run.project,
-        &spec.run.source_sha, &node.policy.machine, "agent", project.allow_import)?;
-    SystemdBackend.validate_source(&source, &spec.run.source_sha)?;
-    ensure_private_dir(&checkout)?;
-    SystemdBackend.materialize(&source, &spec.run.source_sha, &checkout)?;
+    // Failures in this preparation block all prove that the Codex task process
+    // has not been created. The launcher can therefore close only a still-running
+    // record, while preserving a concurrent stopping/ended cancellation state.
+    let prepared = (|| -> Result<(PathBuf, Command), String> {
+        let project = node.policy.projects.get(&spec.run.project).ok_or("agent project no longer allowed")?;
+        let source = super::incoming::source_for(&node.root, &project.source_bare, &spec.run.project,
+            &spec.run.source_sha, &node.policy.machine, "agent", project.allow_import)?;
+        SystemdBackend.validate_source(&source, &spec.run.source_sha)?;
+        ensure_private_dir(&checkout)?;
+        SystemdBackend.materialize(&source, &spec.run.source_sha, &checkout)?;
 
-    // No shell, resume/session selector, account material, SSH agent or API
-    // key inherited from the initiating client. Auth stays on the trusted VM.
-    let log_path = dir.join("agent.log");
-    let log = OpenOptions::new().create_new(true).write(true).mode(0o600)
-        .open(&log_path).map_err(|_| "agent log unavailable")?;
-    let mut command = Command::new(&node.policy.codex_path);
-    command.args(["exec", "--json", "--sandbox", "workspace-write", "--model", &node.policy.model, "-"])
-        .current_dir(&checkout)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", home())
-        .env("LANG", "C.UTF-8")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::null());
-    if let Some(codex_home) = &node.policy.codex_home { command.env("CODEX_HOME", codex_home); }
-    if !codex_version_matches(&node.policy) { return Err("Codex version changed".into()); }
-    let guard = node.guard()?;
-    // Re-load the policy and permit after the checkout, and serialize the
-    // actual launch with stop. A stale unit cannot consume a newer grant.
-    let (policy, root) = load()?;
-    if root != node.root { return Err("agent state root changed".into()); }
-    let current = AgentNode::new(policy, root)?;
-    let (ready, _) = current.checked(run, Some(&status.spec_sha), true)?;
-    if ready.state != "running" { return Err("agent stopped before launch".into()); }
-    let mut child = command.spawn().map_err(|_| "Codex CLI unavailable")?;
+        // No shell, resume/session selector, account material, SSH agent or API
+        // key inherited from the initiating client. Auth stays on the trusted VM.
+        let log_path = dir.join("agent.log");
+        let log = OpenOptions::new().create_new(true).write(true).mode(0o600)
+            .open(&log_path).map_err(|_| "agent log unavailable")?;
+        let mut command = Command::new(&node.policy.codex_path);
+        command.args(["exec", "--json", "--sandbox", "workspace-write", "--model", &node.policy.model, "-"])
+            .current_dir(&checkout)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home())
+            .env("LANG", "C.UTF-8")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::null());
+        if let Some(codex_home) = &node.policy.codex_home { command.env("CODEX_HOME", codex_home); }
+        if !codex_version_matches(&node.policy) { return Err("Codex version changed".into()); }
+        Ok((log_path, command))
+    })();
+    let (log_path, mut command) = match prepared {
+        Ok(values) => values,
+        Err(_) => return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha),
+    };
+
+    let guard = match node.guard() {
+        Ok(guard) => guard,
+        Err(_) => return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha),
+    };
+    // Reload the policy and exact permit after checkout. Compare the full policy
+    // so codexPath and codexHome cannot drift between approval and child spawn.
+    let current = match load() {
+        Ok((policy, root)) if root == node.root => AgentNode::new(policy, root),
+        _ => Err("agent policy or state root changed".into()),
+    };
+    let current = match current {
+        Ok(current) => current,
+        Err(_) => {
+            drop(guard);
+            return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
+        }
+    };
+    let same_policy = launch::policy_matches(&node.policy, &current.policy);
+    if !same_policy {
+        drop(guard);
+        return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
+    }
+    match current.checked(run, Some(&status.spec_sha), true) {
+        Ok((record, _)) if record.state == "running" => {}
+        _ => {
+            drop(guard);
+            return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
+        }
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            drop(guard);
+            return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
+        }
+    };
     let delivered = child.stdin.take().is_some_and(|mut stdin| {
         stdin.write_all(spec.summary.as_bytes()).and_then(|_| stdin.flush()).is_ok()
     });
@@ -514,9 +553,12 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     if !delivered {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("Codex task delivery uncertain".into());
+        return launch::post_spawn_uncertain(&node, run, attempt, epoch, &status.spec_sha);
     }
-    let exit = child.wait().map_err(|_| "Codex supervisor lost")?;
+    let exit = match child.wait() {
+        Ok(exit) => exit,
+        Err(_) => return launch::post_spawn_uncertain(&node, run, attempt, epoch, &status.spec_sha),
+    };
     let quota = exit.code().is_some_and(|code| code != 0) && has_explicit_quota_signal(&log_path);
     let _guard = node.guard()?;
     let (mut latest, _) = node.checked(run, Some(&status.spec_sha), false)?;
