@@ -1,0 +1,194 @@
+//! Shared authorization for manually paired Linux nodes. A remote-trusted
+//! account is not a project grant. A grant is not a launch confirmation.
+use super::{
+    machines::{self, Machine, MachineTrust, Role},
+    store::{Observation, Phase, Record, Store},
+};
+use aether_run::{sha256, Approval, ApprovalBinding, Run};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::Path;
+
+#[cfg(test)]
+pub(super) mod tests;
+
+pub(super) const EXPIRY: u64 = 15 * 60 * 1000;
+const CHANGED: &str = "cambió el equipo, el permiso o la solicitud; revisa /equipos y vuelve a consultar";
+const NO_PERMISSION: &str = "no hay un permiso vigente para ese proyecto, equipo y función; revisa /equipos";
+const NOT_READY: &str = "comprueba el equipo con /equipos probar; se necesita Linux x64, systemd persistente y recursos conocidos";
+
+#[derive(Clone, Copy)]
+pub(super) enum Action<'a> { Start(&'a str), Status, Stop(&'a str) }
+
+pub(super) type Transport<'a> = dyn Fn(&Path, &Machine, &Value) -> Result<Value,String> + 'a;
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Target {
+    pub role: Role,
+    pub machine: String,
+    pub user: String,
+    pub host: String,
+    pub port: u16,
+    pub trust: MachineTrust,
+    pub fingerprint: String,
+    pub identity: String, // Explicit local SSH file reference only. Never send the path to the node.
+    pub machine_revision: u64,
+    pub grant_revision: u64,
+    pub wire_sha: String,
+}
+
+fn allowed(db: &Connection, run: &Run, role: Role) -> Result<(Machine, u64), String> {
+    if !machines::alias_ok(&run.destination) { return Err(NO_PERMISSION.into()); }
+    let machine = machines::get(db,&run.destination)?.ok_or(NO_PERMISSION)?;
+    let grant = machines::get_grant(db,&machine.id,&run.project)?;
+    let enabled = match role { Role::Build => grant.build, Role::Agent => grant.agent };
+    if !enabled || machines::role(db,&machine.id)? != Some(role)
+        || !machines::projects(db,&machine.id)?.contains(&run.project)
+        || !matches!(machine.state.as_str(),"active" | "paused")
+        || machine.observed_fingerprint.as_ref() != Some(&machine.fingerprint) {
+        return Err(NO_PERMISSION.into());
+    }
+    Ok((machine,grant.revision))
+}
+
+impl Target {
+    pub fn bind(db: &Connection, run: &Run, role: Role, wire: &str) -> Result<Self, String> {
+        let (machine, rev) = allowed(db,run,role)?;
+        let identity = machine.identity_file.filter(|p| machines::identity_ok(p)).ok_or(NO_PERMISSION)?;
+        if machine.state != "active" || machine.linux != Some(true) || machine.x64 != Some(true)
+            || machine.systemd_persistent != Some(true) || machine.memory_mib.is_none() {
+            return Err(NOT_READY.into());
+        }
+        let (min, tools): (u64,&[&str]) = match role {
+            // Allow for memory reserved by the kernel on 16 GiB / 4 GiB machines.
+            Role::Build => (14 * 1024, &["node","git","cargo","rustc"]),
+            Role::Agent => (3500, &["git","codex"]),
+        };
+        if !machine.memory_mib.is_some_and(|m| m >= min) {
+            return Err(format!("memoria insuficiente para este perfil: mínimo {min} MiB disponibles para el sistema"));
+        }
+        for tool in tools {
+            if !machine.tools.iter().any(|t| t == *tool) {
+                return Err(format!("el equipo no confirmó {tool}; revisa su instalación y repite la sonda"));
+            }
+        }
+        Ok(Self {
+            role, machine:machine.id, user:machine.user, host:machine.host, port:machine.port,
+            fingerprint:machine.fingerprint, trust:machine.trust, identity,
+            machine_revision:machine.revision, grant_revision:rev, wire_sha:sha256(wire.as_bytes()),
+        })
+    }
+
+    /// Pause must still allow a previously authorized cancellation. A changed
+    /// key, credential reference or revoked grant never inherits that authority.
+    pub fn current(&self, db: &Connection, run: &Run) -> Result<Machine, String> {
+        let (m,rev) = allowed(db,run,self.role)?;
+        if m.id != self.machine || m.user != self.user || m.host != self.host || m.port != self.port
+            || m.fingerprint != self.fingerprint || m.identity_file.as_ref() != Some(&self.identity)
+            || m.trust != self.trust || rev != self.grant_revision { return Err(CHANGED.into()); }
+        Ok(m)
+    }
+
+    pub fn describe(&self) -> String {
+        let cost = match self.trust {
+            MachineTrust::Own => "equipo propio",
+            MachineTrust::Google => "VM manual de Google · el coste y el apagado siguen a tu cargo",
+        };
+        format!("{} · {}@{}:{} · {cost}\nHuella del servidor: {} · identidad SSH: {}",
+            self.machine,self.user,self.host,self.port,self.fingerprint,self.identity)
+    }
+
+    fn reserve(&self, db: &Connection, run: &Run, wire: &str) -> Result<(),String> {
+        if Self::bind(db,run,self.role,wire)? != *self { return Err(CHANGED.into()); }
+        // Aliases for the same host must not bypass admission control.
+        let busy: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs r JOIN compute_machines m ON r.destination=m.machine_id
+             WHERE r.state IN ('offered','active','uncertain') AND m.fingerprint=?1
+               AND (m.username=?3 OR (?2 AND EXISTS(
+                 SELECT 1 FROM compute_machine_roles mr WHERE mr.machine_id=m.machine_id AND mr.role='build'))))",
+            params![self.fingerprint,self.role == Role::Build,self.user], |row| row.get(0))
+            .map_err(|_| "no se pudo reservar la capacidad del equipo")?;
+        if busy { return Err("el equipo ya tiene un intento sin cerrar; comprueba su estado antes de lanzar otro".into()); }
+        Ok(())
+    }
+}
+
+pub(super) fn encode<T: Serialize>(value: &T) -> Result<String,String> {
+    serde_json::to_string(value).map_err(|_| CHANGED.into())
+}
+
+fn approval(r: &Record, wire: &str) -> Result<Approval, String> {
+    let run = &r.plan.run;
+    Approval::bind(wire.as_bytes(), ApprovalBinding {
+        project:run.project.clone(), source_sha:run.source_sha.clone(), destination:run.destination.clone(),
+        recipe_sha:sha256(encode(&run.recipe)?.as_bytes()), limits:run.permit.limits.clone(),
+    }, r.plan.expires_ms)
+}
+
+pub(super) struct Response {
+    pub record: Record,
+    pub value: Option<Value>,
+    pub blocked: bool,
+}
+
+/// The store commits the full route, credential reference and approval before
+/// the first network byte. A single failure never implies non-delivery.
+pub(super) fn send(
+    db: &mut Store, record: &Record, target: &Target, wire: &str, action: Action<'_>,
+    now: impl Fn() -> u64, request: &Transport<'_>,
+) -> Result<Response,String> {
+    db.writable()?;
+    let old = db.lookup(&record.plan.run.project,record.id())?;
+    if old.revision != record.revision || old.digest != record.digest || old.phase == Phase::Ended
+        || target.wire_sha != sha256(wire.as_bytes()) || target.machine != old.plan.run.destination {
+        return Err(CHANGED.into());
+    }
+    let machine = target.current(&db.conn,&old.plan.run)?;
+    let account = sha256(encode(target)?.as_bytes());
+    let mut message = json!({"v":1,"rid":old.revision,"run":old.id(),"attempt":1,"epoch":old.plan.run.epoch});
+    let (r,verb) = match action {
+        Action::Start(key) => {
+            if old.phase != Phase::Proposed || key != old.challenge() || old.plan.expires_ms <= now() {
+                return Err("huella incorrecta, propuesta vencida o intento ya enviado".into());
+            }
+            message["spec_sha"] = json!(target.wire_sha);
+            message["spec"] = json!(wire);
+            message["approval"] = json!(approval(&old,wire)?);
+            let r = db.claim_checked(&old,key,&account,now(),|tx| target.reserve(tx,&old.plan.run,wire))?;
+            (r,"start")
+        }
+        _ if old.account.as_ref() != Some(&account) || old.phase == Phase::Proposed => return Err(CHANGED.into()),
+        Action::Status => (old,"status"),
+        Action::Stop(key) => {
+            if key != old.challenge() { return Err("huella incorrecta; no se envió nada".into()); }
+            message["mode"] = json!("stop");
+            message["grace_s"] = json!(15);
+            let intent = if old.stop_requested { old } else { db.request_stop(&old,now())? };
+            (intent,"cancel")
+        }
+    };
+    message["op"] = match target.role { Role::Build => json!(verb), Role::Agent => json!(format!("agent_{verb}")) };
+    let (value, blocked) = match request(&db.dir,&machine,&message) {
+        Ok(reply) if reply["rid"] == message["rid"] => (Some(reply),false),
+        Err(error) if error.starts_with("host_key_rejected:") => {
+            machines::block_pin(&db.conn,&machine.id,machine.revision,now())?;
+            (None,true)
+        }
+        _ => (None,false),
+    };
+    Ok(Response { record:r, value, blocked })
+}
+
+/// Never replace an already observed attempt handle, even after cancellation.
+pub(super) fn finish(db: &mut Store, r: &Record, outcome: super::store::Outcome, receipt: &Value, now: u64)
+    -> Result<Record,String>
+{
+    if r.handle.is_none() {
+        let with_id = db.observe(r, Observation::Active(r.id()), now)?;
+        db.observe(&with_id,Observation::Finished(outcome,receipt),now)
+    } else {
+        db.observe(r,Observation::Finished(outcome,receipt),now)
+    }
+}

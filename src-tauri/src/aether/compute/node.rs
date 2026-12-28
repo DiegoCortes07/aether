@@ -1,0 +1,122 @@
+//! Coordinator for a previously paired build account. The local plan includes
+//! the route; the wire contains only the fixed Run, never the SSH identity.
+use super::{
+    machines::{self, Machine, Role},
+    remote::{self, Action, Target},
+    store::{Observation, Outcome, Record, Store},
+};
+use aether_run::{Effects, Limits, Permit, Recipe, RecipeKind, RecipeSource, RetryBudget, Run, Step};
+use serde_json::{json, Value};
+use std::path::Path;
+
+#[cfg(test)]
+mod tests;
+
+const INVALID: &str = "la solicitud no corresponde a una compilación Linux confirmada";
+
+pub(super) fn propose(
+    db: &mut Store, project: &str, commit: &str, level: &str, machine: &str, now: u64,
+) -> Result<Record,String> {
+    db.writable()?;
+    machines::initialize(&db.conn)?;
+    if !matches!(level, "full" | "release") || matches!(machine, "aqui" | "aquí") {
+        return Err("elige full o release y un equipo Linux registrado; no se usará este PC".into());
+    }
+    let expires = now.saturating_add(remote::EXPIRY);
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let limits = Limits { time_secs: 9000, idle_secs: None, log_mb: 64, recheck_secs: None };
+    let permit = Permit {
+        version:1, run:id.clone(), limits:limits.clone(), retries:RetryBudget::default(),
+        effects:Effects::None, deadline_ms:expires.saturating_add(limits.time_secs * 1000),
+    };
+    let recipe = Recipe {
+        recipe:1, name:level.into(), title:format!("Aether Linux · {level}"),
+        kind:RecipeKind::Task, source:Some(RecipeSource::Project),
+        steps:vec![Step {
+            run:vec!["node".into(),"scripts/verify.mjs".into(),level.into()],
+            cwd:".".into(), name:None, tests:level == "full",
+        }],
+        limits, retry:RetryBudget::default(), effects:Effects::None, recheck:None, outputs:vec![],
+    };
+    let run = Run::new(id,project,commit,machine,"pc",recipe,permit)?;
+    let target = Target::bind(&db.conn,&run,Role::Build,&remote::encode(&run)?)?;
+    db.propose(run,json!(target),now,expires)
+}
+
+pub(super) fn target(r: &Record) -> Result<Target,String> {
+    let run = &r.plan.run;
+    let target: Target = serde_json::from_value(r.plan.route.clone()).map_err(|_| INVALID)?;
+    if target.role != Role::Build || target.machine != run.destination
+        || !matches!(run.recipe.name.as_str(), "full" | "release")
+        || target.wire_sha != aether_run::sha256(remote::encode(run)?.as_bytes()) {
+        return Err(INVALID.into());
+    }
+    Ok(target)
+}
+
+fn refusal(reply: &Value) -> Option<&str> {
+    if reply["ok"] != false { return None; }
+    let error = &reply["error"];
+    let reason = error["reason"].as_str()?;
+    match (error["code"].as_str()?,reason) {
+        ("denied","project_not_allowed" | "recipe_not_allowed" | "commit_not_available_locally"
+            | "worker_not_viable" | "permit_expired" | "approval_missing_mismatched_or_expired")
+        | ("refused","worker_busy" | "cancelled_before_start") => Some(reason),
+        _ => None,
+    }
+}
+
+pub(super) fn execute(
+    db: &mut Store, old: &Record, action: Action<'_>, now: impl Fn() -> u64,
+    request: impl Fn(&Path,&Machine,&Value) -> Result<Value,String>,
+) -> Result<Record,String> {
+    let target = target(old)?;
+    let wire = remote::encode(&old.plan.run)?;
+    let response = remote::send(db,old,&target,&wire,action,&now,&request)?;
+    let r = &response.record;
+    if response.blocked {
+        db.observe(r,Observation::Unknown,now())?;
+        return Err("SSH rechazó la clave del servidor. Equipo bloqueado; no repitas la ejecución. Revisa /equipos.".into());
+    }
+    let reply = response.value.unwrap_or_default();
+    if matches!(action,Action::Start(_)) {
+        if let Some(reason) = refusal(&reply) {
+            return db.observe(r,Observation::Finished(Outcome::Refused,&json!({"reason":reason})),now());
+        }
+    }
+    let result = &reply["result"];
+    // A cancel ack and an absent attempt are not termination receipts.
+    if reply["ok"] != true || result["run"] != r.id() || result["attempt"] != 1 {
+        return db.observe(r,Observation::Unknown,now());
+    }
+    let state = result["state"].as_str().unwrap_or_default();
+    if matches!(action,Action::Start(_)) && state == "accepted"
+        && result.get("spec_sha").is_none() && result.get("epoch").is_none() {
+        return db.observe(r,Observation::Active(r.id()),now());
+    }
+    let tombstone = r.stop_requested && state == "ended" && result["outcome"] == "refused"
+        && result.get("spec_sha") == Some(&Value::Null);
+    if result["epoch"] != r.plan.run.epoch || (!tombstone && result["spec_sha"] != target.wire_sha) {
+        return db.observe(r,Observation::Unknown,now());
+    }
+    if matches!(state,"accepted" | "running" | "offered" | "stopping") && result["outcome"].is_null() {
+        return db.observe(r,Observation::Progress(r.id(),&json!({"state":state})),now());
+    }
+    let code = result["exit_code"].as_i64();
+    let outcome = match (state,result["outcome"].as_str()) {
+        ("ended",Some("ok")) if code == Some(0) => Outcome::Passed,
+        ("ended",Some("failed")) if code != Some(0) => Outcome::Failed,
+        ("ended",Some("refused")) if r.stop_requested => Outcome::Cancelled,
+        ("ended",Some("refused")) => Outcome::Refused,
+        ("ended",Some("lost")) => Outcome::Incomplete,
+        _ => return db.observe(r,Observation::Unknown,now()),
+    };
+    // Persist only typed facts. In particular, a successful release command
+    // does not prove its files arrived or those binaries were executed.
+    let receipt = json!({
+        "run":r.id(),"attempt":1,"epoch":r.plan.run.epoch,"spec_sha":result["spec_sha"],
+        "state":"ended","outcome":result["outcome"],"exit_code":code,"platform":"linux-x64",
+        "recipe":r.plan.run.recipe.name,"tested_on":false,
+    });
+    remote::finish(db,r,outcome,&receipt,now())
+}

@@ -11,7 +11,8 @@ const MAX_USER: usize = 64;
 const MAX_TOOLS: usize = 128;
 const MAX_TOOL_LEN: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Role { Build, Agent }
 impl Role {
     fn as_str(self) -> &'static str { match self { Self::Build => "build", Self::Agent => "agent" } }
@@ -19,7 +20,8 @@ impl Role {
 }
 
 /// Explicit classification of manually paired accounts; neither value triggers cloud actions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum MachineTrust { Own, Google }
 impl MachineTrust {
     fn as_str(self) -> &'static str { match self { Self::Own => "own", Self::Google => "google" } }
@@ -296,7 +298,8 @@ pub(crate) fn list(db: &Connection) -> Result<Vec<Machine>, String> {
 pub(crate) fn projects(db: &Connection, id: &str) -> Result<Vec<String>, String> {
     if get(db,id)?.is_none() { return Err(fail("selected machine does not exist")); }
     let mut stmt=db.prepare("SELECT project_key FROM compute_machine_projects WHERE machine_id=?1 ORDER BY project_key").map_err(sql)?;
-    stmt.query_map([id],|row|row.get(0)).map_err(sql)?.collect::<Result<Vec<_>,_>>().map_err(sql)
+    let rows = stmt.query_map([id],|row|row.get(0)).map_err(sql)?;
+    rows.collect::<Result<Vec<_>,_>>().map_err(sql)
 }
 
 /// Role reported by the last authenticated probe; `None` is deliberately not guessed as build.
@@ -489,13 +492,14 @@ pub(crate) fn get_grant(db: &Connection, id: &str, project: &str) -> Result<Proj
 pub(crate) fn grants(db: &Connection, id: &str) -> Result<Vec<(String,ProjectGrant)>, String> {
     if get(db,id)?.is_none() { return Err(fail("selected machine does not exist")); }
     let mut stmt=db.prepare("SELECT project_key,build,agent,revision FROM compute_machine_grants WHERE machine_id=?1 ORDER BY project_key").map_err(sql)?;
-    stmt.query_map([id],|row| {
+    let rows = stmt.query_map([id],|row| {
         let project: String=row.get(0)?;
         let build: i64=row.get(1)?;
         let agent: i64=row.get(2)?;
         let revision: i64=row.get(3)?;
         Ok((project,ProjectGrant { build:build!=0,agent:agent!=0,revision:from_db_integer(revision)? }))
-    }).map_err(sql)?.collect::<Result<Vec<_>,_>>().map_err(sql)
+    }).map_err(sql)?;
+    rows.collect::<Result<Vec<_>,_>>().map_err(sql)
 }
 
 /// Eligible machines only; there is deliberately no local-PC fallback. Unknown or missing facts fail closed.

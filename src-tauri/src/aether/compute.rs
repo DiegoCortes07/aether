@@ -6,6 +6,8 @@ mod evidence;
 mod github;
 mod machines;
 pub(crate) mod measurements;
+mod node;
+mod remote;
 mod source;
 mod spending;
 mod ssh;
