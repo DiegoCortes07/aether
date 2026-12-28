@@ -103,6 +103,7 @@ impl VerificationState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TrackAssignment {
     pub track: String,
     pub executor: usize,
@@ -662,7 +663,7 @@ impl Night {
         }
         let deadline = match horizon {
             Horizon::UntilReturn => {
-                if args.get("deadline_ms").is_some() {
+                if args.get("deadline_ms").is_some_and(|v| !v.is_null()) {
                     return Err("horizon until_return no admite deadline_ms fijo".into());
                 }
                 0

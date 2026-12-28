@@ -232,7 +232,8 @@ fn selection(w: &Workbench, items: &str, merge: bool, inspect: bool) -> Result<S
         diff_choice(items)?;
     }
     let n = w.night.as_ref().ok_or("no es un encargo de pistas")?;
-    if (!inspect && !(w.status.is_final() || w.status == Status::Paused))
+    let decidable = w.status.is_final() || (!n.grant.cloud && w.status == Status::Paused);
+    if (!inspect && !decidable)
         || n.attempts
             .iter()
             .any(|a| matches!(a.state.as_str(), "running" | "launching"))
@@ -539,7 +540,8 @@ impl Aether {
         // A repeated confirmation must still match the complete durable receipt below.
         let retry = pending(n) && s.merge && s.revision.checked_add(1) == Some(n.revision);
         if !(w.status.is_final()
-            || (w.status == Status::Paused
+            || (!n.grant.cloud
+                && w.status == Status::Paused
                 && !n
                     .attempts
                     .iter()

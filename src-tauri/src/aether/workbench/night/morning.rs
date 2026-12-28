@@ -137,7 +137,7 @@ impl Night {
             .iter()
             .any(|a| matches!(a.state.as_str(), "launching" | "running"));
         let can_decide = (w.status.is_final()
-            || (w.status == Status::Paused && !has_pending_attempt))
+            || (!g.cloud && w.status == Status::Paused && !has_pending_attempt))
             && !self.base_moved;
 
         let mut out = format!(
@@ -575,6 +575,13 @@ mod tests {
             assert!(report.contains(expected), "missing {expected} in:\n{report}");
         }
         assert!(!report.contains("/merge w2:F2"));
+
+        // Cloud encargos require final status before offering /merge or /discard.
+        n.grant.cloud = true;
+        let paused_cloud = n.report(&w);
+        assert!(!paused_cloud.contains("/merge w2:F1"));
+        assert!(!paused_cloud.contains("/discard w2:F1"));
+        n.grant.cloud = false;
 
         // If a running attempt exists on a paused encargo, selective /merge must NOT be offered.
         n.attempts.push(Attempt {

@@ -881,3 +881,121 @@ fn incomplete_turn_pending_verification_and_supervisor_proactive_track_flow_end_
         .unwrap();
     assert!(matches!(discard, crate::aether::direct::Direct::Asked(_)));
 }
+
+#[test]
+fn concurrent_repeated_workbench_return_during_launching_attempt_closes_cleanly() {
+    thread_local! {
+        static CLIENT: std::cell::RefCell<Option<Arc<Aether>>> = const { std::cell::RefCell::new(None) };
+        static ID: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    let w = world();
+    let mut input = args(&w);
+    input["limits"] = json!("hasta que yo vuelva, 4 iteraciones");
+    input["horizon"] = json!("until_return");
+    input["max_ideas"] = json!(2);
+    asked(tool(&w, "workbench_start", input));
+    let id = only(&w).id;
+    yes(&w);
+    let initial = git(&w.repo.repo, &["rev-parse", "main"]);
+    CLIENT.with(|c| c.replace(Some(w.r.aether.clone())));
+    ID.with(|s| s.replace(id.clone()));
+
+    w.r.aether
+        .night_run(
+            &w.r.memory,
+            load(&w, &id),
+            |_, _, brief, _, _, ro, _, _, identity| {
+                if let Some(client) = CLIENT.with(|c| c.take()) {
+                    let target = ID.with(|s| s.borrow().clone());
+                    for idx in 0..2 {
+                        let out = result(client.run_tool(
+                            &Call {
+                                tool: "workbench_return".into(),
+                                args: json!({ "id": target }),
+                            },
+                            12_000,
+                        ));
+                        assert!(
+                            !out.starts_with("refused: ") && out.contains("Regreso registrado"),
+                            "workbench_return #{idx} failed: {out}"
+                        );
+                    }
+                }
+                identity("1.0", &uuid::Uuid::new_v4().to_string())?;
+                assert!(ro && brief.starts_with("Aether · specify"), "{brief}");
+                Ok(json!({
+                    "architecture": "README",
+                    "invariants": ["mantener línea inicial"],
+                    "criteria": ["Descripción concreta"],
+                    "citation": "README.md:1",
+                    "demo": {"action": "git show HEAD:README.md", "expected": "incluye la descripción"}
+                })
+                .to_string())
+            },
+        )
+        .unwrap();
+
+    let after = load(&w, &id);
+    assert_eq!(
+        after.status,
+        WbStatus::Finished,
+        "pause_reason={:?}, summary={:?}",
+        after.pause_reason,
+        after.summary
+    );
+    let n = after.night.as_ref().unwrap();
+    assert!(n.return_requested_ms.is_some());
+    assert_eq!(n.attempts.len(), 1);
+    assert_eq!(n.attempts[0].state, "ok");
+    assert!(n
+        .attempts
+        .iter()
+        .all(|a| a.failure_class != Some(wb::night::FailureClass::CodeOrCheckFailure)));
+    assert!(n
+        .tracks
+        .iter()
+        .all(|t| t.status == "partial" && t.reason.contains("volvió")));
+    assert_eq!(git(&w.repo.repo, &["rev-parse", "main"]), initial);
+    assert_eq!(spawns(&w), 0);
+}
+
+#[test]
+fn workbench_return_refuses_paused_encargo_with_unreconciled_attempt() {
+    let w = world();
+    let mut input = args(&w);
+    input["limits"] = json!("hasta que yo vuelva, 4 iteraciones");
+    input["horizon"] = json!("until_return");
+    asked(tool(&w, "workbench_start", input));
+    let id = only(&w).id;
+    yes(&w);
+    let mut saved = load(&w, &id);
+    saved
+        .night
+        .as_mut()
+        .unwrap()
+        .attempts
+        .push(wb::night::Attempt {
+            id: "pending-1".into(),
+            key: "pending-1".into(),
+            track: "F1".into(),
+            role: "specify".into(),
+            state: "launching".into(),
+            ..Default::default()
+        });
+    w.r.memory
+        .night_save(&mut saved, crate::collector::now_ms())
+        .unwrap();
+    saved.pause("pausa de prueba").unwrap();
+    w.r.memory
+        .night_save(&mut saved, crate::collector::now_ms())
+        .unwrap();
+
+    let msg = refused(tool(&w, "workbench_return", json!({ "id": id })));
+    assert!(
+        msg.contains("en pausa con un intento sin reconciliar"),
+        "{msg}"
+    );
+    let after = load(&w, &id);
+    assert_eq!(after.status, WbStatus::Paused);
+    assert!(after.night.unwrap().return_requested_ms.is_none());
+}

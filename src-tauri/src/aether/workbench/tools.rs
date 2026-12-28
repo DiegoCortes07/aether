@@ -21,6 +21,7 @@ const NO_PUSH: &str = "el encargo nunca hace push ni merge";
 const STATUS_BYTES: usize = 8_000;
 const STATUS_ENCARGOS: usize = 8;
 const STATUS_ENTRIES: usize = 5;
+const STATUS_NOTE: &str = "datos de solo lectura; sin integración automática";
 const REPORT_BYTES: usize = 12_000;
 const NO_READINGS_WARNING: &str = "Ojo: ahora no puedo leer la cuota de ninguna suscripción; con tu tope de cuota el encargo se pausará en su primer lanzamiento.";
 const ORIGIN: &str = "aether";
@@ -215,7 +216,10 @@ impl Aether {
             if n.attempts.iter().any(|a| matches!(a.state.as_str(), "launching" | "running")) {
                 return self.refuse(TOOL, "el intento anterior aún no se ha detenido; espera la reconciliación");
             }
-            if n.integration.is_some() || n.tracks.iter().any(|t| t.status == "accepted") {
+            if n.integration.is_some()
+                || n.tracks.iter().any(|t| t.status == "accepted")
+                || n.candidates.iter().any(|c| c.stage == "accepted")
+            {
                 return self.refuse(TOOL, "ya hay pistas aceptadas o una integración registrada; no se puede reanudar este encargo");
             }
             let op = WorkbenchOp::Night { id: w.id.clone(), card: wb::night::entry::card(&w), revision: n.revision };
@@ -296,20 +300,35 @@ impl Aether {
             return self.refuse(TOOL, "el encargo aún espera confirmación; recházalo o usa workbench_cancel");
         }
         let now = crate::collector::now_ms();
-        let Some(n) = w.night.as_mut() else { return self.refuse(TOOL, "sin contrato nocturno") };
-        n.return_requested_ms.get_or_insert(now);
-        let has_active = n.attempts.iter().any(|a| matches!(a.state.as_str(), "launching" | "running"));
+        let (has_active, already_requested) = {
+            let Some(n) = w.night.as_ref() else { return self.refuse(TOOL, "sin contrato nocturno") };
+            (
+                n.attempts.iter().any(|a| matches!(a.state.as_str(), "launching" | "running")),
+                n.return_requested_ms.is_some(),
+            )
+        };
         if has_active {
-            if let Err(why) = memory.night_save(&mut w, now) {
-                return self.refuse(TOOL, &why);
+            if w.status == Status::Paused {
+                return self.refuse(
+                    TOOL,
+                    "el encargo está en pausa con un intento sin reconciliar; abre o reanuda la reconciliación antes de cerrar el regreso",
+                );
             }
-            self.write_report(&memory, &w);
+            if !already_requested {
+                w.night.as_mut().unwrap().return_requested_ms = Some(now);
+                if let Err(why) = memory.night_save(&mut w, now) {
+                    return self.refuse(TOOL, &why);
+                }
+                self.write_report(&memory, &w);
+            }
             return ToolOutcome::Result(format!(
                 "Regreso registrado para el encargo {}. Hay un intento activo en curso: no se lanzarán nuevas iteraciones y el encargo cerrará limpiamente cuando ese paso termine. Consulta workbench_report al asentarse (o usa workbench_cancel para detenerlo de inmediato).{}",
                 id,
                 self.report_line(&id)
             ));
         }
+        let Some(n) = w.night.as_mut() else { return self.refuse(TOOL, "sin contrato nocturno") };
+        n.return_requested_ms.get_or_insert(now);
         for t in &mut n.tracks {
             if !t.open() { continue; }
             let status = if t.last.is_some() && matches!(t.category.as_str(), "visual" | "performance") { "ready" } else { "partial" };
@@ -363,10 +382,22 @@ impl Aether {
         for w in &found {
             let tail = memory.workbench_entries_tail(&w.id, STATUS_ENTRIES).unwrap_or_default();
             shown.push(status_json(w, &tail, self.report_path(&w.id).map(|p| p.display().to_string())));
-            if json!({ "encargos": shown }).to_string().len() > limit && shown.len() > 1 { shown.pop(); cut = true; break; }
+            let approx = json!({ "encargos": &shown, "truncated": found.len() > shown.len(), "note": STATUS_NOTE }).to_string().len();
+            if approx > limit {
+                if shown.len() > 1 {
+                    shown.pop();
+                    cut = true;
+                    break;
+                }
+                if let Some(first) = shown.first_mut() {
+                    trim_single_status(first, limit);
+                    cut = true;
+                }
+                break;
+            }
         }
         cut |= found.len() > shown.len();
-        ToolOutcome::Result(json!({ "encargos": shown, "truncated": cut, "note": "datos de solo lectura; sin integración automática" }).to_string())
+        ToolOutcome::Result(json!({ "encargos": shown, "truncated": cut, "note": STATUS_NOTE }).to_string())
     }
 
     /// `workbench_report` (read-only): the report of the encargo named, or of the newest one.
@@ -467,6 +498,76 @@ fn call_id(call: &Call, memory: &Memory) -> String {
     match memory.workbenches_active() { Ok(active) if active.len() == 1 => active[0].id.clone(), _ => String::new() }
 }
 
+fn redacted_list(n: &wb::night::Night, items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .take(10)
+        .map(|item| clean(&n.redact_evidence(item), 200))
+        .collect()
+}
+
+fn trim_single_status(entry: &mut Value, limit: usize) {
+    let fits = |v: &Value| {
+        json!({ "encargos": [v], "truncated": true, "note": STATUS_NOTE })
+            .to_string()
+            .len()
+            <= limit
+    };
+    if fits(entry) {
+        return;
+    }
+    if let Some(tracks) = entry.get_mut("tracks").and_then(Value::as_array_mut) {
+        for track in tracks {
+            if let Some(map) = track.as_object_mut() {
+                for key in [
+                    "verifiedItems",
+                    "pendingVerifications",
+                    "pendingItems",
+                    "designImprovements",
+                ] {
+                    if map.contains_key(key) {
+                        map.insert(key.into(), json!([]));
+                    }
+                }
+            }
+        }
+    }
+    if fits(entry) {
+        return;
+    }
+    if let Some(map) = entry.as_object_mut() {
+        map.insert("recent".into(), json!([]));
+        map.insert("plan".into(), json!([]));
+    }
+    if fits(entry) {
+        return;
+    }
+    if let Some(map) = entry.as_object_mut() {
+        if map.contains_key("allocation") {
+            map.insert("allocation".into(), json!([]));
+        }
+        if let Some(s) = map.get("summary").and_then(Value::as_str).map(str::to_owned) {
+            map.insert("summary".into(), json!(clean(&s, 160)));
+        }
+        if let Some(s) = map.get("objective").and_then(Value::as_str).map(str::to_owned) {
+            map.insert("objective".into(), json!(clean(&s, 160)));
+        }
+    }
+    if fits(entry) {
+        return;
+    }
+    loop {
+        let popped = entry
+            .get_mut("tracks")
+            .and_then(Value::as_array_mut)
+            .and_then(Vec::pop)
+            .is_some();
+        if !popped || fits(entry) {
+            break;
+        }
+    }
+}
+
 fn status_json(w: &Workbench, tail: &[wb::Entry], report: Option<String>) -> Value {
     let recent: Vec<Value> = tail.iter().map(|e| json!({ "seq": e.seq, "kind": e.kind.as_str(), "area": e.area.map(Area::as_str), "mission": e.mission_id, "text": clean(&e.text, 300) })).collect();
     let mut obj = json!({
@@ -480,10 +581,10 @@ fn status_json(w: &Workbench, tail: &[wb::Entry], report: Option<String>) -> Val
             "goalState": t.goal_state,
             "verificationState": t.verification_state,
             "origin": t.origin,
-            "verifiedItems": t.verified_items,
-            "pendingVerifications": t.pending_verifications,
-            "pendingItems": t.pending_items,
-            "designImprovements": t.design_improvements,
+            "verifiedItems": redacted_list(n, &t.verified_items),
+            "pendingVerifications": redacted_list(n, &t.pending_verifications),
+            "pendingItems": redacted_list(n, &t.pending_items),
+            "designImprovements": redacted_list(n, &t.design_improvements),
         })).collect::<Vec<_>>()),
         "objective": clean(&w.objective, 300),
         "repo": clean(&w.repo, 160),

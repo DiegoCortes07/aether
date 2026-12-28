@@ -119,18 +119,29 @@ impl Aether {
                 "Compute 3.1: la delegación a nodos remotos aún no está habilitada; no se inició el encargo".into(),
             );
         }
-        if n.integration.is_some() || n.tracks.iter().any(|t| t.status == "accepted") {
+        if n.integration.is_some()
+            || n.tracks.iter().any(|t| t.status == "accepted")
+            || n.candidates.iter().any(|c| c.stage == "accepted")
+        {
             return Err(
                 "ya hay pistas aceptadas o una integración registrada; no se puede reanudar este encargo".into(),
             );
         }
+        if n.attempts
+            .iter()
+            .any(|a| matches!(a.state.as_str(), "launching" | "running"))
+        {
+            return Err(
+                "el intento anterior aún no se ha detenido; espera la reconciliación".into(),
+            );
+        }
+        let expected_sha = n
+            .grant
+            .compute_approval_sha(&w.repo, &w.base_branch, &w.limits);
         if n.revision != revision
             || card(&w) != asked
-            || n.grant.approval_sha.as_deref().is_some_and(|sha| {
-                sha != n
-                    .grant
-                    .compute_approval_sha(&w.repo, &w.base_branch, &w.limits)
-            })
+            || n.grant.approval_sha.as_deref() != Some(expected_sha.as_str())
+            || n.base_moved
             || (n.grant.horizon == super::Horizon::Fixed
                 && now.saturating_add(n.grant.reserve_ms) >= n.grant.deadline)
             || (n.grant.cloud

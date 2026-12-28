@@ -936,7 +936,8 @@ fn night_diff_summary(row: &Value) -> Vec<String> {
     if let Some(origin) = row["origin"].as_str().filter(|s| !s.is_empty()) {
         let label = match origin {
             "user" => "usuario".to_owned(),
-            "aether_initiative" => "iniciativa Aether".to_owned(),
+            "discovered" => "descubierta".to_owned(),
+            "supervisor_proposed" => "propuesta por Aether".to_owned(),
             other => text(other, 40),
         };
         states.push(format!("Origen: {label}"));

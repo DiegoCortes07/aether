@@ -262,7 +262,7 @@ impl Aether {
             x.session = Some(session.to_owned());
             x.state = "running".into();
             x.cursor += 1;
-            m.night_save(w, now_ms())
+            self.save_night_reconciling_return(m, w)
         };
         let images = if role == "critic_visual" {
             Some(binding::screenshots(
@@ -526,7 +526,7 @@ impl Aether {
                     .find(|row| row.id == c.id)
                     .ok_or("falta el candidato Cloud")?;
                 row.checks = json!({"cloud_cleanup":cleanup});
-                m.night_save(w, now_ms())
+                self.save_night_reconciling_return(m, w)
             })?)
         } else {
             None

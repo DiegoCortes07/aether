@@ -42,6 +42,14 @@ impl Track {
     }
 }
 
+fn verif_rank(v: VerificationState) -> u8 {
+    match v {
+        VerificationState::Unverified | VerificationState::Failed => 0,
+        VerificationState::Partial => 1,
+        VerificationState::Verified => 2,
+    }
+}
+
 fn has_screenshots(c: &Candidate) -> bool {
     let has_path = |v: &Value| {
         v.as_object()
@@ -646,12 +654,33 @@ impl Night {
         now: u64,
     ) {
         for v in &review.track_verdicts {
+            let observed_verif = self
+                .candidates
+                .iter()
+                .rev()
+                .find(|c| c.track == v.track && c.stage != "rejected")
+                .map(|c| c.verification_state);
             let Some(t) = self.tracks.iter_mut().find(|t| t.id == v.track) else {
                 continue;
             };
             if !t.open() {
                 continue;
             }
+            let observed_verif = observed_verif.unwrap_or(t.verification_state);
+            let can_update_verif = |proposed: VerificationState, current: VerificationState| -> bool {
+                proposed != VerificationState::Unverified
+                    && !(current == VerificationState::Failed
+                        && matches!(
+                            proposed,
+                            VerificationState::Partial | VerificationState::Verified
+                        ))
+                    && !(observed_verif == VerificationState::Failed
+                        && matches!(
+                            proposed,
+                            VerificationState::Partial | VerificationState::Verified
+                        ))
+                    && verif_rank(proposed) <= verif_rank(observed_verif)
+            };
             match v.action.as_str() {
                 "continue" | "fix" => {
                     t.status = "incomplete".into();
@@ -669,7 +698,7 @@ impl Night {
                 "verify" => {
                     t.status = "implemented_pending_verification".into();
                     t.goal_state = GoalState::ImplementedPendingVerification;
-                    if v.verification_state != VerificationState::Unverified {
+                    if can_update_verif(v.verification_state, t.verification_state) {
                         t.verification_state = v.verification_state;
                     }
                     merge_unique(
@@ -704,11 +733,24 @@ impl Night {
                         v.pending_verifications.clone(),
                     );
                     merge_unique(&mut t.design_improvements, v.design_improvements.clone());
-                    if v.goal_state != GoalState::Pending {
-                        t.goal_state = v.goal_state;
-                    }
-                    if v.verification_state != VerificationState::Unverified {
+                    if can_update_verif(v.verification_state, t.verification_state) {
                         t.verification_state = v.verification_state;
+                    }
+                    if v.goal_state == GoalState::Met {
+                        if t.last.is_some()
+                            && t.verification_state == VerificationState::Verified
+                        {
+                            t.goal_state = GoalState::Met;
+                        } else if t.last.is_some() {
+                            t.goal_state = GoalState::ImplementedPendingVerification;
+                        } else if matches!(
+                            t.goal_state,
+                            GoalState::Pending | GoalState::InProgress
+                        ) {
+                            t.goal_state = GoalState::Incomplete;
+                        }
+                    } else if v.goal_state != GoalState::Pending {
+                        t.goal_state = v.goal_state;
                     }
                     let final_status = if t.last.is_some() { "ready" } else { "partial" };
                     let reason = if v.reason.trim().is_empty() {
@@ -1147,6 +1189,109 @@ mod tests {
         assert!(n.next(0, 1_000_000_001).is_none());
         assert_eq!(n.tracks[0].status, "partial");
         assert_eq!(n.tracks[0].reason, "el usuario volvió");
+    }
+
+    #[test]
+    fn apply_supervision_cannot_fabricate_verified_or_goal_met_on_unverified_tracks() {
+        let mut n = run();
+        // F1: unverified, no reviewed candidate (last = None).
+        n.tracks[0].status = "active".into();
+        n.tracks[0].goal_state = GoalState::InProgress;
+        n.tracks[0].verification_state = VerificationState::Unverified;
+
+        // F2: partially verified with a reviewed candidate (last = Some).
+        n.candidates.push(Candidate {
+            id: "c2".into(),
+            sha: "b".repeat(40),
+            track: "F2".into(),
+            stage: "reviewed".into(),
+            verification_state: VerificationState::Partial,
+            ..Default::default()
+        });
+        n.tracks[1].status = "incomplete".into();
+        n.tracks[1].last = Some("c2".into());
+        n.tracks[1].goal_state = GoalState::Incomplete;
+        n.tracks[1].verification_state = VerificationState::Partial;
+
+        let review = RoundReview {
+            mode: "model".into(),
+            summary: "intento de inflar estados".into(),
+            track_verdicts: vec![
+                TrackVerdict {
+                    track: "F1".into(),
+                    action: "close".into(),
+                    goal_state: GoalState::Met,
+                    verification_state: VerificationState::Verified,
+                    reason: "afirma verificado sin checks".into(),
+                    ..Default::default()
+                },
+                TrackVerdict {
+                    track: "F2".into(),
+                    action: "close".into(),
+                    goal_state: GoalState::Met,
+                    verification_state: VerificationState::Verified,
+                    reason: "afirma verificado desde parcial".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        n.apply_supervision(
+            review,
+            vec![],
+            &std::collections::BTreeSet::new(),
+            true,
+            1,
+            10,
+        );
+
+        assert_eq!(n.tracks[0].verification_state, VerificationState::Unverified);
+        assert_eq!(n.tracks[0].goal_state, GoalState::Incomplete);
+        assert_eq!(n.tracks[0].status, "partial");
+
+        assert_eq!(n.tracks[1].verification_state, VerificationState::Partial);
+        assert_eq!(
+            n.tracks[1].goal_state,
+            GoalState::ImplementedPendingVerification
+        );
+        assert_eq!(n.tracks[1].status, "ready");
+
+        // Failed verification state cannot be overwritten to Partial/Verified via "verify".
+        let mut failed_night = run();
+        failed_night.tracks[0].status = "incomplete".into();
+        failed_night.tracks[0].verification_state = VerificationState::Failed;
+        failed_night.candidates.push(Candidate {
+            id: "c3".into(),
+            sha: "c".repeat(40),
+            track: "F1".into(),
+            stage: "partial".into(),
+            verification_state: VerificationState::Failed,
+            ..Default::default()
+        });
+        let review_failed = RoundReview {
+            mode: "model".into(),
+            summary: "intento de tapar fallo".into(),
+            track_verdicts: vec![TrackVerdict {
+                track: "F1".into(),
+                action: "verify".into(),
+                verification_state: VerificationState::Partial,
+                reason: "ignorar fallo".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        failed_night.apply_supervision(
+            review_failed,
+            vec![],
+            &std::collections::BTreeSet::new(),
+            true,
+            1,
+            11,
+        );
+        assert_eq!(
+            failed_night.tracks[0].verification_state,
+            VerificationState::Failed
+        );
     }
 }
 

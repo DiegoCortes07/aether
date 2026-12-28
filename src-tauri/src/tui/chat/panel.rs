@@ -944,22 +944,42 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 if n.attempts.iter().any(|a| matches!(a.state.as_str(), "launching" | "running")) {
                     continue;
                 }
-                let decidable = w.status.is_final() || w.status == aether::workbench::Status::Paused;
+                let decidable = w.status.is_final()
+                    || (!n.grant.cloud && w.status == aether::workbench::Status::Paused);
+                fn is_valid_sha(sha: &str) -> bool {
+                    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                }
                 for t in &n.tracks {
                     let include = match command {
                         "diff" => {
-                            n.candidates.iter().any(|c| c.track == t.id)
-                                || n.attempts.iter().any(|a| {
-                                    a.track == t.id && a.state == "uncertain" && a.head.is_some()
-                                })
+                            n.candidates.iter().any(|c| {
+                                c.track == t.id
+                                    && matches!(
+                                        c.stage.as_str(),
+                                        "delivered"
+                                            | "implemented_pending_verification"
+                                            | "verified"
+                                            | "partial"
+                                            | "reviewed"
+                                            | "accepted"
+                                            | "rejected"
+                                            | "no_gain"
+                                    )
+                            }) || n.attempts.iter().any(|a| {
+                                a.track == t.id
+                                    && a.state == "uncertain"
+                                    && a.head.as_deref().is_some_and(is_valid_sha)
+                            })
                         }
                         "merge" => {
                             decidable
                                 && !n.base_moved
                                 && !matches!(t.status.as_str(), "accepted" | "rejected")
-                                && n.candidates
-                                    .iter()
-                                    .any(|c| c.track == t.id && c.stage == "reviewed")
+                                && n.candidates.iter().any(|c| {
+                                    c.track == t.id
+                                        && c.stage == "reviewed"
+                                        && t.last.as_deref() == Some(c.id.as_str())
+                                })
                         }
                         "discard" => {
                             decidable && !matches!(t.status.as_str(), "accepted" | "rejected")

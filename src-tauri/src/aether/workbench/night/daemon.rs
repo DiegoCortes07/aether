@@ -173,6 +173,11 @@ pub(in crate::aether) fn run_queue(
 }
 
 fn reconcile_attempt(w: &Workbench, a: &Attempt) -> ReconcileFact {
+    if a.head.as_deref().is_some_and(|h| h != a.base.as_str()) {
+        return ReconcileFact::Uncertain {
+            reason: "el intento ya registró un HEAD distinto de la base".into(),
+        };
+    }
     let repo = Path::new(&w.repo);
     if a.branch.is_empty() || a.base.is_empty() || !repo.is_dir() {
         return ReconcileFact::Uncertain {
@@ -189,19 +194,25 @@ fn reconcile_attempt(w: &Workbench, a: &Attempt) -> ReconcileFact {
                     reason: "repositorio inaccesible durante la reconciliación".into(),
                 };
             }
-            match trees::tip(repo, &a.branch) {
-                Ok(head) if head == a.base => ReconcileFact::CleanUnstarted,
-                Ok(head) => ReconcileFact::CleanAt { head },
-                Err(err) if err.contains("Git (show-ref):") => ReconcileFact::CleanUnstarted,
-                Err(_) => ReconcileFact::Uncertain {
-                    reason: "no se pudo verificar la rama del intento en Git".into(),
+            match trees::tip_optional(repo, &a.branch) {
+                Ok(None) => ReconcileFact::CleanUnstarted,
+                Ok(Some(head)) if head == a.base => ReconcileFact::CleanUnstarted,
+                Ok(Some(head)) => ReconcileFact::CleanAt { head },
+                Err(err) => ReconcileFact::Uncertain {
+                    reason: format!("no se pudo comprobar la rama del intento: {err}"),
                 },
             }
         }
         Ok(true) => {
             if trees::inspect(repo, a, Some(&a.base), false).is_ok() {
-                let _ = trees::discard(repo, a);
-                return ReconcileFact::CleanUnstarted;
+                return match trees::discard(repo, a) {
+                    Ok(()) => ReconcileFact::CleanUnstarted,
+                    Err(e) => ReconcileFact::Uncertain {
+                        reason: format!(
+                            "worktree limpio pero no se pudo retirar con seguridad: {e}"
+                        ),
+                    },
+                };
             }
             if let Ok(head) = trees::inspect(repo, a, None, true) {
                 return ReconcileFact::CleanAt { head };
@@ -309,4 +320,17 @@ fn reconcile_attempt_fails_closed_without_verifiable_repo_or_branch() {
         reconcile_attempt(&w, &unbacked_attempt),
         ReconcileFact::Uncertain { .. }
     ));
+    let recorded_head_attempt = Attempt {
+        branch: "aether/night-123456-123456".into(),
+        base: "a".repeat(40),
+        head: Some("b".repeat(40)),
+        path: missing_repo.join("wt"),
+        ..Default::default()
+    };
+    assert_eq!(
+        reconcile_attempt(&w, &recorded_head_attempt),
+        ReconcileFact::Uncertain {
+            reason: "el intento ya registró un HEAD distinto de la base".into()
+        }
+    );
 }

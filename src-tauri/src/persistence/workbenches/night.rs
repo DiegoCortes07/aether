@@ -115,6 +115,12 @@ fn decision(before: &Workbench, w: &Workbench, n: &Night) -> Result<(), String> 
                 {
                     return Err(INVALID.into());
                 }
+                if new.stage == "accepted" && (n.grant.cloud || n.base_moved) {
+                    return Err(INVALID.into());
+                }
+                if new.stage == "rejected" && t.last.as_ref() == Some(&c.id) {
+                    return Err(INVALID.into());
+                }
                 // A candidate-only decision is supported on the current tip.
                 if next.status != "accepted" && t.last.as_ref() != Some(&c.id) {
                     return Err(INVALID.into());
@@ -164,6 +170,18 @@ fn history(old: &Night, n: &Night, w: &Workbench) -> Result<(), String> {
         return Err(INVALID.into());
     }
     let new_reviews = &n.round_reviews[old.round_reviews.len()..];
+    for r in new_reviews {
+        if (r.mode != "deterministic_fallback"
+            || !r.added_tracks.is_empty()
+            || r.track_verdicts.iter().any(|v| v.action == "refine"))
+            && !n
+                .attempts
+                .iter()
+                .any(|a| a.id == r.attempt && a.role == "supervise" && a.track == "S0")
+        {
+            return Err(INVALID.into());
+        }
+    }
     for (t, next) in old.tracks.iter().zip(&n.tracks) {
         // The engine re-inspects Git even for closed tracks. If a reviewed
         // checkout drifts it must revoke credit, without rewriting its evidence.
@@ -415,6 +433,9 @@ fn transition(before: &Workbench, w: &Workbench, n: &Night) -> Result<&'static s
             return Ok("night_integration_intent");
         }
         decision(before, w, n)?;
+        if old.integration.is_some() {
+            integration(before, w, old, n)?;
+        }
         return Ok("night_decision");
     }
     if before.status == Status::Paused
@@ -434,7 +455,9 @@ fn transition(before: &Workbench, w: &Workbench, n: &Night) -> Result<&'static s
     }
     if before.status == Status::Paused
         && w.status == Status::Running
-        && (old.integration.is_some() || old.tracks.iter().any(|t| t.status == "accepted"))
+        && (old.integration.is_some()
+            || old.tracks.iter().any(|t| t.status == "accepted")
+            || old.candidates.iter().any(|c| c.stage == "accepted"))
     {
         return Err(INVALID.into());
     }

@@ -74,7 +74,7 @@ fn deterministic_fallback_review(
         .tracks
         .iter()
         .filter(|t| t.open())
-        .map(|t| {
+        .filter_map(|t| {
             let latest_evaluated_pending = n
                 .candidates
                 .iter()
@@ -113,16 +113,9 @@ fn deterministic_fallback_review(
                     },
                 )
             } else {
-                (
-                    "keep",
-                    if t.reason.is_empty() {
-                        "continúa en la siguiente ronda"
-                    } else {
-                        t.reason.as_str()
-                    },
-                )
+                return None;
             };
-            TrackVerdict {
+            Some(TrackVerdict {
                 track: t.id.clone(),
                 goal_state: t.goal_state,
                 verification_state: t.verification_state,
@@ -131,7 +124,7 @@ fn deterministic_fallback_review(
                 pending_verifications: t.pending_verifications.clone(),
                 pending_items: t.pending_items.clone(),
                 design_improvements: t.design_improvements.clone(),
-            }
+            })
         })
         .collect();
     RoundReview {
@@ -218,8 +211,71 @@ impl Aether {
         .map_err(|e| e.text().to_string())
     }
 
+    fn try_sync_return_requested(live: &Workbench, w: &mut Workbench) -> bool {
+        if live.status != Status::Running {
+            return false;
+        }
+        let (Some(live_n), Some(cur_n)) = (live.night.as_ref(), w.night.as_mut()) else {
+            return false;
+        };
+        if live_n.return_requested_ms.is_some()
+            && cur_n.return_requested_ms.is_none()
+            && live_n.revision > cur_n.revision
+            && live_n.attempts.len() <= cur_n.attempts.len()
+            && live_n.tracks.len() <= cur_n.tracks.len()
+            && live_n.candidates.len() <= cur_n.candidates.len()
+            && live_n.round_reviews.len() <= cur_n.round_reviews.len()
+            && live_n.integration == cur_n.integration
+            && live_n
+                .attempts
+                .iter()
+                .zip(&cur_n.attempts)
+                .all(|(a, b)| a.id == b.id)
+            && live_n
+                .tracks
+                .iter()
+                .zip(&cur_n.tracks)
+                .all(|(a, b)| a.id == b.id)
+            && live_n
+                .candidates
+                .iter()
+                .zip(&cur_n.candidates)
+                .all(|(a, b)| a.id == b.id)
+            && live_n
+                .round_reviews
+                .iter()
+                .zip(&cur_n.round_reviews)
+                .all(|(a, b)| a == b)
+        {
+            cur_n.return_requested_ms = live_n.return_requested_ms;
+            cur_n.revision = live_n.revision;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn save_night_reconciling_return(
+        &self,
+        m: &Memory,
+        w: &mut Workbench,
+    ) -> Result<(), String> {
+        match m.night_save(w, now_ms()) {
+            Ok(()) => Ok(()),
+            Err(err) if err.contains("el encargo cambió") => {
+                if let Some(live) = m.workbench_load(&w.id)? {
+                    if Self::try_sync_return_requested(&live, w) {
+                        return m.night_save(w, now_ms());
+                    }
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn save_night(&self, m: &Memory, w: &mut Workbench) -> Result<(), String> {
-        m.night_save(w, now_ms())?;
+        self.save_night_reconciling_return(m, w)?;
         self.write_report(m, w);
         Ok(())
     }
@@ -250,15 +306,7 @@ impl Aether {
                 if live.status != Status::Running {
                     return Ok(());
                 }
-                if let (Some(live_n), Some(cur_n)) = (live.night.as_ref(), w.night.as_mut()) {
-                    if live_n.return_requested_ms.is_some()
-                        && cur_n.return_requested_ms.is_none()
-                        && live_n.revision == cur_n.revision + 1
-                    {
-                        cur_n.return_requested_ms = live_n.return_requested_ms;
-                        cur_n.revision = live_n.revision;
-                    }
-                }
+                Self::try_sync_return_requested(&live, &mut w);
             }
             let n = w.night.as_mut().unwrap();
             n.base_moved |= trees::tip(&repo, &w.base_branch).as_deref() != Ok(g.base_sha.as_str());
@@ -466,15 +514,7 @@ impl Aether {
                     }
                     return self.save_night(m, &mut live);
                 }
-                if let (Some(live_n), Some(cur_n)) = (live.night.as_ref(), w.night.as_mut()) {
-                    if live_n.return_requested_ms.is_some()
-                        && cur_n.return_requested_ms.is_none()
-                        && live_n.revision == cur_n.revision + 1
-                    {
-                        cur_n.return_requested_ms = live_n.return_requested_ms;
-                        cur_n.revision = live_n.revision;
-                    }
-                }
+                Self::try_sync_return_requested(&live, &mut w);
             }
             let n = w.night.as_mut().unwrap();
             {

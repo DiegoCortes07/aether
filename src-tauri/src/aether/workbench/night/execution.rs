@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExecutionTarget {
     #[default]
     Local,
@@ -51,6 +51,9 @@ impl FailureClass {
         if timed_out {
             return (FailureClass::TaskTimeout, false);
         }
+        if is_verify && !reason.starts_with("Bloqueado:") {
+            return (FailureClass::CodeOrCheckFailure, false);
+        }
         let lower = reason.to_lowercase();
         if [
             "permiso",
@@ -66,20 +69,17 @@ impl FailureClass {
         {
             return (FailureClass::AuthOrPermission, lower.contains("login"));
         }
-        if is_verify {
-            return (FailureClass::CodeOrCheckFailure, false);
-        }
         if [
             "cuota",
             "quota",
             "rate limit",
             "rate_limit",
             "usage limit",
-            "429",
             "resource_exhausted",
         ]
         .iter()
         .any(|k| lower.contains(k))
+            || has_status_429(&lower)
         {
             return (FailureClass::QuotaExhausted, true);
         }
@@ -218,6 +218,81 @@ impl StepDriver for LocalStepDriver {
                     global_executor_fault,
                 })
             }
+        }
+    }
+}
+
+fn has_status_429(lower: &str) -> bool {
+    if lower.trim() == "429" {
+        return true;
+    }
+    for token in [
+        " 429",
+        "status 429",
+        "http 429",
+        "error 429",
+        "rate limit 429",
+    ] {
+        for (idx, _) in lower.match_indices(token) {
+            let after = idx + token.len();
+            if !lower.as_bytes().get(after).is_some_and(u8::is_ascii_digit) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn execution_target_denies_unknown_fields() {
+        assert_eq!(
+            serde_json::from_value::<ExecutionTarget>(json!({"kind": "local"})).unwrap(),
+            ExecutionTarget::Local
+        );
+        assert!(serde_json::from_value::<ExecutionTarget>(
+            json!({"kind": "local", "extra": true})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<ExecutionTarget>(json!({
+            "kind": "remote_node",
+            "node_id": "n1",
+            "endpoint_ref": "ssh://n1",
+            "unexpected": 1
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn classify_error_prioritizes_verify_and_matches_bounded_429_tokens() {
+        assert_eq!(
+            FailureClass::classify_error("test_login_permission_bloque failed", false, true),
+            (FailureClass::CodeOrCheckFailure, false)
+        );
+        assert_eq!(
+            FailureClass::classify_error("Bloqueado: login requerido", false, true),
+            (FailureClass::AuthOrPermission, true)
+        );
+        assert_eq!(
+            FailureClass::classify_error("cargo test failed at line 4290 (port 1429)", false, false),
+            (FailureClass::CodeOrCheckFailure, false)
+        );
+        for msg in [
+            "429",
+            "HTTP 429 Too Many Requests",
+            "status 429",
+            "error 429: limit",
+            "rate limit 429",
+        ] {
+            assert_eq!(
+                FailureClass::classify_error(msg, false, false),
+                (FailureClass::QuotaExhausted, true),
+                "{msg}"
+            );
         }
     }
 }

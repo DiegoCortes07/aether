@@ -866,3 +866,280 @@ fn return_requested_ms_is_write_once_and_initialize_enforces_invariants() {
     m.night_save(&mut w, 4).unwrap();
     assert_eq!(m.workbench_load("w").unwrap(), Some(w));
 }
+
+#[test]
+fn round_review_provenance_rejects_synthetic_reviews_without_supervise_attempt() {
+    let (m, mut w) = run(false);
+    reserve(&mut w, "F1");
+    m.night_save(&mut w, 3).unwrap();
+    w.night.as_mut().unwrap().attempts[0].state = "ok".into();
+    m.night_save(&mut w, 4).unwrap();
+
+    // Model RoundReview without any S0 supervise attempt is refused.
+    let mut synthetic_model = w.clone();
+    synthetic_model.night.as_mut().unwrap().round_reviews.push(RoundReview {
+        round: 1,
+        attempt: "A1".into(), // F1 implement attempt, NOT S0 supervise!
+        mode: "model".into(),
+        summary: "forjado".into(),
+        created_ms: 5,
+        ..Default::default()
+    });
+    refused(&m, synthetic_model);
+
+    // deterministic_fallback attempting to sneak in a "refine" budget bump is refused.
+    let mut fallback_refine = w.clone();
+    {
+        let n = fallback_refine.night.as_mut().unwrap();
+        n.tracks[0].budget = 2;
+        n.round_reviews.push(RoundReview {
+            round: 1,
+            attempt: String::new(),
+            mode: "deterministic_fallback".into(),
+            summary: "forjado refine".into(),
+            track_verdicts: vec![TrackVerdict {
+                track: "F1".into(),
+                action: "refine".into(),
+                reason: "sin S0".into(),
+                ..Default::default()
+            }],
+            created_ms: 5,
+            ..Default::default()
+        });
+    }
+    refused(&m, fallback_refine);
+
+    // deterministic_fallback attempting to add X1 without S0 is refused (on an encargo with cap=3).
+    let m3 = Memory::open_in_memory().unwrap();
+    let mut w3 = Workbench::new(
+        "w",
+        None,
+        "repo",
+        "main",
+        "objetivo",
+        Kind::Improve,
+        Limits::default(),
+        &[],
+        1,
+    )
+    .unwrap();
+    w3.night = Some(
+        Night::new(
+            &serde_json::json!({
+                "kind": "pistas",
+                "objective": "objetivo",
+                "plan": ["uno", "dos"],
+                "max_ideas": 3,
+                "checks": [["cargo", "test"]],
+                "executors": [{"program": "agy"}]
+            }),
+            &"a".repeat(40),
+            &w3.limits,
+            1,
+            false,
+        )
+        .unwrap(),
+    );
+    m3.workbench_create(&w3, "test", 1).unwrap();
+    w3.approve(2).unwrap();
+    m3.night_save(&mut w3, 2).unwrap();
+    let mut fallback_add = w3.clone();
+    {
+        let n = fallback_add.night.as_mut().unwrap();
+        n.tracks.push(Track {
+            id: "X1".into(),
+            origin: "supervisor_proposed".into(),
+            category: "feature".into(),
+            title: "extra".into(),
+            criteria: vec!["extra".into()],
+            budget: 1,
+            status: "pending".into(),
+            ..Default::default()
+        });
+        n.round_reviews.push(RoundReview {
+            round: 1,
+            attempt: String::new(),
+            mode: "deterministic_fallback".into(),
+            summary: "forjado extra".into(),
+            added_tracks: vec!["X1".into()],
+            created_ms: 5,
+            ..Default::default()
+        });
+    }
+    refused(&m3, fallback_add);
+
+    // Pure deterministic_fallback (no refine, no added_tracks) IS permitted without S0.
+    w.night.as_mut().unwrap().round_reviews.push(RoundReview {
+        round: 1,
+        attempt: String::new(),
+        mode: "deterministic_fallback".into(),
+        summary: "respaldo determinista".into(),
+        created_ms: 5,
+        ..Default::default()
+    });
+    m.night_save(&mut w, 5).unwrap();
+    assert_eq!(m.workbench_load("w").unwrap(), Some(w));
+}
+
+#[test]
+fn decision_enforces_cloud_base_moved_tip_rejection_and_candidate_accept_resume_fence() {
+    let sha = "c".repeat(40);
+    let base = "a".repeat(40);
+
+    // 1. Candidate-only acceptance is refused when base_moved is true.
+    let (m, mut w) = run(false);
+    reserve(&mut w, "F1");
+    m.night_save(&mut w, 3).unwrap();
+    {
+        let n = w.night.as_mut().unwrap();
+        n.attempts[0].state = "ok".into();
+        n.attempts[0].head = Some(sha.clone());
+        n.candidates.push(Candidate {
+            id: "C1".into(),
+            track: "F1".into(),
+            attempt: "A1".into(),
+            sha: sha.clone(),
+            stage: "reviewed".into(),
+            ..Default::default()
+        });
+        n.tracks[0].last = Some("C1".into());
+        n.tracks[0].status = "ready".into();
+        n.base_moved = true;
+    }
+    w.status = Status::Finished;
+    m.night_save(&mut w, 4).unwrap();
+    let mut bad_base_moved = w.clone();
+    bad_base_moved.night.as_mut().unwrap().candidates[0].stage = "accepted".into();
+    refused(&m, bad_base_moved);
+
+    // 2. Candidate-only rejection while t.last still points to c.id (without discarding track) is refused.
+    let mut bad_tip_reject = w.clone();
+    bad_tip_reject.night.as_mut().unwrap().candidates[0].stage = "rejected".into();
+    refused(&m, bad_tip_reject);
+
+    // 3. Candidate-only acceptance is refused on cloud grants.
+    let mc = Memory::open_in_memory().unwrap();
+    let mut wc = Workbench::new(
+        "w",
+        None,
+        "repo",
+        "main",
+        "objetivo",
+        Kind::Improve,
+        Limits::default(),
+        &[],
+        1,
+    )
+    .unwrap();
+    wc.night = Some(
+        Night::new(
+            &serde_json::json!({
+                "kind": "pistas",
+                "objective": "objetivo",
+                "plan": ["uno", "dos"],
+                "cloud": true,
+                "checks": [["cargo", "test"]],
+                "executors": [{"program": "agy"}]
+            }),
+            &base,
+            &wc.limits,
+            1,
+            false,
+        )
+        .unwrap(),
+    );
+    mc.workbench_create(&wc, "test", 1).unwrap();
+    wc.approve(2).unwrap();
+    mc.night_save(&mut wc, 2).unwrap();
+    reserve(&mut wc, "F1");
+    mc.night_save(&mut wc, 3).unwrap();
+    {
+        let n = wc.night.as_mut().unwrap();
+        n.attempts[0].state = "ok".into();
+        n.attempts[0].head = Some(sha.clone());
+        n.candidates.push(Candidate {
+            id: "C1".into(),
+            track: "F1".into(),
+            attempt: "A1".into(),
+            sha: sha.clone(),
+            stage: "reviewed".into(),
+            ..Default::default()
+        });
+        n.tracks[0].last = Some("C1".into());
+        n.tracks[0].status = "ready".into();
+    }
+    wc.status = Status::Finished;
+    mc.night_save(&mut wc, 4).unwrap();
+    let mut bad_cloud = wc.clone();
+    bad_cloud.night.as_mut().unwrap().candidates[0].stage = "accepted".into();
+    refused(&mc, bad_cloud);
+
+    // 4. Paused -> Running resume is fenced if any candidate has stage == "accepted",
+    // even without track.status == "accepted" or integration intent.
+    let (mp, mut wp) = run(false);
+    reserve(&mut wp, "F1");
+    mp.night_save(&mut wp, 3).unwrap();
+    {
+        let n = wp.night.as_mut().unwrap();
+        n.attempts[0].state = "ok".into();
+        n.attempts[0].head = Some(sha.clone());
+        n.candidates.push(Candidate {
+            id: "C1".into(),
+            track: "F1".into(),
+            attempt: "A1".into(),
+            sha: sha.clone(),
+            stage: "reviewed".into(),
+            ..Default::default()
+        });
+        n.tracks[0].last = Some("C1".into());
+        n.tracks[0].status = "ready".into();
+    }
+    mp.night_save(&mut wp, 4).unwrap();
+    wp.pause("pausa").unwrap();
+    mp.night_save(&mut wp, 5).unwrap();
+    wp.night.as_mut().unwrap().candidates[0].stage = "accepted".into();
+    mp.night_save(&mut wp, 6).unwrap();
+    let mut bad_resume = wp.clone();
+    bad_resume.resume().unwrap();
+    refused(&mp, bad_resume);
+
+    // 5. On Finished with an active integration intent, a candidate-only acceptance
+    // without track.status == "accepted" is refused; matching track+candidate succeeds.
+    let (mf, mut wf) = run(false);
+    reserve(&mut wf, "F1");
+    mf.night_save(&mut wf, 3).unwrap();
+    {
+        let n = wf.night.as_mut().unwrap();
+        n.attempts[0].state = "ok".into();
+        n.attempts[0].head = Some(sha.clone());
+        n.candidates.push(Candidate {
+            id: "C1".into(),
+            track: "F1".into(),
+            attempt: "A1".into(),
+            sha: sha.clone(),
+            stage: "reviewed".into(),
+            ..Default::default()
+        });
+        n.tracks[0].last = Some("C1".into());
+        n.tracks[0].status = "ready".into();
+    }
+    wf.status = Status::Finished;
+    mf.night_save(&mut wf, 4).unwrap();
+    wf.night.as_mut().unwrap().integration = Some(serde_json::json!({
+        "branch": "main",
+        "base": base,
+        "commit": sha,
+        "selected": [{"track": "F1", "attempt": "A1", "sha": sha}]
+    }));
+    mf.night_save(&mut wf, 5).unwrap();
+    let mut partial_accept = wf.clone();
+    partial_accept.night.as_mut().unwrap().candidates[0].stage = "accepted".into();
+    refused(&mf, partial_accept);
+    {
+        let n = wf.night.as_mut().unwrap();
+        n.tracks[0].status = "accepted".into();
+        n.candidates[0].stage = "accepted".into();
+    }
+    mf.night_save(&mut wf, 6).unwrap();
+    assert_eq!(mf.workbench_load("w").unwrap(), Some(wf));
+}
