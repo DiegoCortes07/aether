@@ -5,9 +5,10 @@
 ## Preparación manual
 
 1. Crear una cuenta Linux dedicada sin claves SSH de agente, tokens, credenciales de nube ni otras sesiones.
-2. Instalar `aether-node`, `/usr/bin/git`, `/usr/bin/tar`, `/usr/bin/node` y systemd de usuario. Configurar linger en la VM si el servicio debe sobrevivir al cierre de SSH.
+2. Instalar `aether-node`, `/usr/bin/git`, `/usr/bin/node`, `/usr/bin/npm`, `/usr/bin/cargo`, `/usr/bin/rustc` y systemd de usuario. Configurar linger en la VM si el servicio debe sobrevivir al cierre de SSH. El nodo exige Linux x64 y rutas de herramienta fijas.
 3. Crear `~/.config/aether-node/policy.json` con modo `0600` en un directorio de modo `0700`. La política enumera IDs de proyecto (64 hex minúsculas), repositorios bare locales absolutos y las recetas `full` y/o `release` permitidas.
-4. Mantener el repositorio disponible localmente. El nodo no ejecuta `fetch`, `push`, SSH ni otro acceso de red para obtener código.
+4. Preprovisionar, para cada ID, los caches offline y su fingerprint de herramientas descritos en [node-setup.md](node-setup.md). `start` rechaza herramientas o versiones ausentes/cambiadas y caches incompletos.
+5. Mantener el repositorio bare disponible localmente. Debe ser completo, no escribible por grupo/otros y no usar alternates. El nodo no ejecuta `fetch`, `push`, SSH ni otro acceso de red para obtener código.
 
 La forma mínima de la política es:
 
@@ -37,12 +38,12 @@ Todas incluyen `v: 1`. `spec` es un string con los bytes JSON de `aether_run::Ru
 
 - El run debe pasar `Run::validate` y traer una aprobación vigente sobre los bytes exactos de `spec`.
 - La receta debe tener exactamente un paso `cwd: "."`, `run: ["node", "scripts/verify.mjs", "full"]` o su variante fija `release`; la política del proyecto debe habilitarla.
-- Se valida que el origen sea un repositorio bare local y que contenga el SHA completo. `git archive` materializa ese commit en un checkout nuevo dentro de la carpeta del intento; nunca se usa la rama actual.
-- La transferencia local del archivo Git se transmite en bloques y se corta si supera 8 GiB; no se almacena una copia intermedia completa en memoria.
+- Se valida que el origen sea un repositorio bare completo, local, dedicado y que contenga el SHA completo. El nodo copia los objetos Git a un `.git` nuevo (sin hardlinks, refs, alternates, hooks ni configuración del origen) y crea un checkout detached limpio del SHA exacto; nunca usa la rama actual.
+- Se rechazan alternates, objetos promisor/shallow, enlaces simbólicos, submódulos, entradas especiales y punteros Git LFS. La copia de objetos tiene un tope de 8 GiB y un millón de entradas; no altera el repositorio del operador.
 - Se sincronizan `spec.json`, `approval.json`, `owner.json` y checkout en una carpeta provisional antes de publicarla mediante rename. Luego se guarda `launch.json` antes de solicitar la unidad systemd.
 - Repetir el mismo ID, intento y huella consulta el estado. Una huella diferente es `conflict`. Si quedó marca provisional o una reserva de lanzamiento sin prueba del resultado, el nodo responde `conflict`/`uncertain`; no repite automáticamente.
 - Cancelar un intento aún no creado persiste `cancelled-<attempt>.json`. Un `start` retrasado para ese intento responde `refused` y no lo lanza.
-- `state.json` precede al primer paso. Systemd usa `KillMode=control-group`, `Restart=no`, un `RuntimeMaxSec` calculado del permiso y el plazo, límites de aislamiento y denegación IP. `output.log` se limita al menor `logMb` entre receta y permiso. Una cancelación aplica el `grace_s` limitado antes de detener las unidades. Un estado inactivo sin recibo se reconcilia como `lost`; una consulta fallida queda `uncertain`.
+- `state.json` precede al primer paso. Systemd usa `KillMode=control-group`, `Restart=no`, `BindsTo`/`After` del supervisor, un `RuntimeMaxSec` calculado del permiso y el plazo, red privada sin IP y denegación IP. Los procesos de compilación no ven el bus de systemd, SSH, el hogar del operador ni sus variables de entorno. `output.log` se limita al menor `logMb` entre receta y permiso. Una cancelación aplica el `grace_s` limitado al supervisor; systemd termina todo su cgroup. Un estado `deactivating` sigue activo hasta confirmar el final; uno inactivo sin recibo se reconcilia como `lost`; una consulta fallida queda `uncertain`.
 
 ## Fuera de alcance
 
@@ -52,9 +53,9 @@ El nodo es una herramienta Linux independiente. El plan Linux de comprobación r
 
 ## Viabilidad de la máquina y límites actuales
 
-`probe` devuelve `role: build`, `machine`, `linux`, `arch`, `systemd_persistent`, `memory_mib`, `tools`, `projects`, `network: false` y `spending: false`. `systemd_persistent` solo es verdadero en Linux x64 cuando loginctl confirma linger, el gestor de usuario responde y systemd-run puede lanzar un servicio transitorio. El inicio se rechaza si esas condiciones fallan. `tools` contiene nombres simples en minusculas y solo comprueba rutas fijas; nunca consulta almacenes de credenciales.
+`probe` devuelve `role: build`, `machine`, `linux`, `arch`, `systemd_persistent`, `memory_mib`, `tools`, `projects`, `network: false` y `spending: false`. `systemd_persistent` solo es verdadero en Linux x64 cuando loginctl confirma linger, el gestor de usuario responde y systemd-run prueba las propiedades requeridas de red privada, `ProtectHome` y `InaccessiblePaths`. El inicio se rechaza si esas condiciones fallan. `tools` contiene nombres simples en minúsculas y solo comprueba rutas fijas `/usr/bin`; nunca consulta almacenes de credenciales.
 
-Esta entrega aun requiere endurecimiento antes de usarse en una VM real: el checkout actual no conserva `.git` porque usa `git archive`; la politica aun no fija caches offline; el aislamiento del servicio no prueba el bloqueo de sockets systemd ni el cierre por muerte del supervisor; y no se verifican permisos de red privada/metadata. Estos puntos son trabajo pendiente, no garantias. No hay transferencia ni acceso remoto.
+El nodo solo es apto para una VM configurada manualmente según [node-setup.md](node-setup.md). No hay transferencia, alta ni acceso remoto automatizados. Las funciones se documentan y prueban con fixtures sin ejecutar trabajos reales; el piloto Linux y la validación de sistema siguen pendientes.
 
 ## Identidad y ciclo de vida
 

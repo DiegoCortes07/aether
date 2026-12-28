@@ -1,0 +1,308 @@
+//! Creates a clean, independent worktree from a local bare repository.
+//! No clone transport, alternates, hooks, filters, submodules or LFS are used.
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+pub const MAX_CHECKOUT_ENTRIES: usize = 1_000_000;
+const MAX_OBJECT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 1_000_000;
+const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_TREE_DEPTH: usize = 128;
+const MAX_TREE_OUTPUT: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct OfflineCache { pub cargo_registry: PathBuf, pub cargo_git: PathBuf, pub npm: PathBuf }
+
+pub fn offline_cache(root: &Path, project: &str) -> Result<OfflineCache, String> {
+    if !is_lower_hex(project, 64) { return Err("invalid project cache identity".into()); }
+    let base = root.join(project);
+    let paths = OfflineCache { cargo_registry: base.join("cargo/registry"), cargo_git: base.join("cargo/git"), npm: base.join("npm") };
+    for path in [&paths.cargo_registry, &paths.cargo_git, &paths.npm] { validate_readonly_tree(path)?; }
+    Ok(paths)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Toolchain { git: String, node: String, npm: String, cargo: String, rustc: String }
+
+pub fn validate_toolchain(root: &Path, project: &str, observed: &BTreeMap<String, String>) -> Result<(), String> {
+    let path = root.join(project).join("toolchain.json");
+    let meta = fs::symlink_metadata(&path).map_err(|_| "toolchain fingerprint is missing; offline cache is empty")?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.mode() & 0o022 != 0 || meta.len() > 4096 { return Err("toolchain fingerprint is unsafe".into()); }
+    let saved: Toolchain = serde_json::from_slice(&fs::read(path).map_err(|_| "toolchain fingerprint unavailable")?)
+        .map_err(|_| "toolchain fingerprint is invalid")?;
+    for (name, value) in [("git", saved.git), ("node", saved.node), ("npm", saved.npm), ("cargo", saved.cargo), ("rustc", saved.rustc)] {
+        if value.is_empty() || observed.get(name) != Some(&value) { return Err("observed toolchain changed; offline cache is empty".into()); }
+    }
+    Ok(())
+}
+
+fn validate_readonly_tree(path: &Path) -> Result<(), String> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        let parent = fs::symlink_metadata(&current).map_err(|_| "offline dependency cache is missing")?;
+        let shared_tmp = parent.uid() == 0 && parent.mode() & 0o1000 != 0;
+        if parent.file_type().is_symlink() || (parent.mode() & 0o022 != 0 && !shared_tmp) { return Err("offline cache path contains a symlink or writable parent".into()); }
+    }
+    let meta = fs::symlink_metadata(path).map_err(|_| "offline dependency cache is missing")?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || meta.mode() & 0o022 != 0 { return Err("offline cache path is unsafe or writable".into()); }
+    let mut entries = 0usize;
+    let mut bytes = 0u64;
+    validate_cache_contents(path, &mut entries, &mut bytes, 0)
+}
+
+fn validate_cache_contents(path: &Path, entries: &mut usize, bytes: &mut u64, depth: usize) -> Result<(), String> {
+    if depth > MAX_TREE_DEPTH { return Err("offline cache tree is too deep".into()); }
+    for entry in fs::read_dir(path).map_err(|_| "offline dependency cache unavailable")? {
+        let entry = entry.map_err(|_| "offline dependency cache unavailable")?;
+        *entries = entries.checked_add(1).ok_or("offline cache entry count overflow")?;
+        if *entries > MAX_CACHE_ENTRIES { return Err("offline cache exceeds entry limit".into()); }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if [".npmrc", ".netrc", ".ssh", "credentials", "credentials.json", "credentials.toml", "token", "token.json", "auth.json", "id_rsa", "id_ed25519"]
+            .iter().any(|blocked| name == *blocked) {
+            return Err("offline cache contains credential-named data".into());
+        }
+        let child = entry.path();
+        let child_meta = fs::symlink_metadata(&child).map_err(|_| "offline dependency cache unavailable")?;
+        if child_meta.file_type().is_symlink() || child_meta.mode() & 0o022 != 0 { return Err("offline cache contains unsafe or writable entries".into()); }
+        if child_meta.is_dir() { validate_cache_contents(&child, entries, bytes, depth + 1)?; }
+        else if child_meta.is_file() {
+            *bytes = bytes.checked_add(child_meta.len()).ok_or("offline cache size overflow")?;
+            if *bytes > MAX_CACHE_BYTES { return Err("offline cache exceeds size limit".into()); }
+        } else { return Err("offline cache contains a special file".into()); }
+    }
+    Ok(())
+}
+
+pub fn validate_source_path(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() { return Err("source path must be absolute".into()); }
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => current.push("/"),
+            Component::Normal(part) => current.push(part),
+            _ => return Err("source path has unsafe components".into()),
+        }
+        let meta = fs::symlink_metadata(&current).map_err(|_| "source path unavailable")?;
+        if meta.file_type().is_symlink() { return Err("source path contains a symlink".into()); }
+        let shared_tmp = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
+        if meta.mode() & 0o022 != 0 && !shared_tmp { return Err("source path is group/world writable".into()); }
+    }
+    let meta = fs::symlink_metadata(path).map_err(|_| "source repository unavailable")?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err("source repository must be a real node-owned directory".into());
+    }
+    if path.join("objects/info/alternates").exists() { return Err("source repository uses object alternates".into()); }
+    if path.join("objects/info/http-alternates").exists() { return Err("source repository uses HTTP alternates".into()); }
+    if path.join("objects/info/commit-graphs/commit-graph.promisor").exists() { return Err("partial source repository is not allowed".into()); }
+    let info = path.join("objects/info");
+    if info.exists() {
+        for item in fs::read_dir(info).map_err(|_| "source object metadata unavailable")? {
+            let item = item.map_err(|_| "source object metadata unavailable")?;
+            if item.file_name().to_string_lossy().ends_with(".promisor") { return Err("partial source repository is not allowed".into()); }
+        }
+    }
+    Ok(())
+}
+
+/// Copy a regular-file tree without preserving hard links or following symlinks.
+/// The caller supplies a fresh destination; every output is owner-only.
+pub fn copy_regular_tree(source: &Path, target: &Path, max_entries: usize) -> Result<(), String> {
+    if max_entries == 0 { return Err("copy entry limit is zero".into()); }
+    let source_meta = fs::symlink_metadata(source).map_err(|_| "copy source unavailable")?;
+    if !source_meta.is_dir() || source_meta.file_type().is_symlink() { return Err("copy source is not a real directory".into()); }
+    fs::create_dir(target).map_err(|_| "copy destination is not fresh")?;
+    fs::set_permissions(target, fs::Permissions::from_mode(0o700)).map_err(|_| "copy destination unavailable")?;
+    let mut entries = 0usize;
+    let mut bytes = 0u64;
+    if let Err(error) = copy_dir(source, target, &mut entries, &mut bytes, max_entries) {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn copy_dir(source: &Path, target: &Path, entries: &mut usize, bytes: &mut u64, limit: usize) -> Result<(), String> {
+    for entry in fs::read_dir(source).map_err(|_| "source directory unreadable")? {
+        let entry = entry.map_err(|_| "source directory unreadable")?;
+        *entries = entries.checked_add(1).ok_or("copy entry count overflow")?;
+        if *entries > limit { return Err("source tree exceeds entry limit".into()); }
+        let from = entry.path();
+        let to = target.join(entry.file_name());
+        let meta = fs::symlink_metadata(&from).map_err(|_| "source entry unavailable")?;
+        if meta.file_type().is_symlink() { return Err("source tree contains a symlink".into()); }
+        if meta.is_dir() {
+            fs::create_dir(&to).map_err(|_| "destination directory unavailable")?;
+            fs::set_permissions(&to, fs::Permissions::from_mode(0o700)).map_err(|_| "destination directory unavailable")?;
+            copy_dir(&from, &to, entries, bytes, limit)?;
+        } else if meta.is_file() {
+            if bytes.checked_add(meta.len()).ok_or("source size overflow")? > MAX_OBJECT_BYTES { return Err("source object store exceeds 8 GiB".into()); }
+            let mut input = File::open(&from).map_err(|_| "source file unavailable")?;
+            let mut output = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&to).map_err(|_| "destination file unavailable")?;
+            let remaining = MAX_OBJECT_BYTES - *bytes;
+            let copied = io::copy(&mut input.take(remaining + 1), &mut output).map_err(|_| "source file copy failed")?;
+            if copied > remaining { return Err("source object store exceeds 8 GiB".into()); }
+            *bytes = bytes.checked_add(copied).ok_or("source size overflow")?;
+            output.sync_all().map_err(|_| "destination file sync failed")?;
+        } else {
+            return Err("source tree contains a special file".into());
+        }
+    }
+    File::open(target).and_then(|file| file.sync_all()).map_err(|_| "destination directory sync failed".into())
+}
+
+pub fn materialize(repo: &Path, commit: &str, checkout: &Path) -> Result<(), String> {
+    if !is_lower_hex(commit, 40) { return Err("commit must be a full SHA".into()); }
+    validate_source_path(repo)?;
+    let checkout_meta = fs::symlink_metadata(checkout).map_err(|_| "checkout destination unavailable")?;
+    if !checkout_meta.is_dir() || checkout_meta.file_type().is_symlink() || checkout_meta.uid() != unsafe { libc::geteuid() }
+        || checkout_meta.mode() & 0o077 != 0 || fs::read_dir(checkout).map_err(|_| "checkout destination unavailable")?.next().is_some() {
+        return Err("checkout destination must be an empty private directory".into());
+    }
+    let source_objects = repo.join("objects");
+    let object_meta = fs::symlink_metadata(&source_objects).map_err(|_| "source object store unavailable")?;
+    if !object_meta.is_dir() || object_meta.file_type().is_symlink() { return Err("source object store is unsafe".into()); }
+    let git_dir = checkout.join(".git");
+    fs::create_dir(&git_dir).map_err(|_| "checkout git directory unavailable")?;
+    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o700)).map_err(|_| "checkout git directory unavailable")?;
+    if copy_regular_tree(&source_objects, &git_dir.join("objects"), MAX_CHECKOUT_ENTRIES).is_err() { return Err("source object store copy failed or was unsafe".into()); }
+    reject_promisor_files(&git_dir.join("objects"))?;
+    // A Git directory needs refs/ even for a detached HEAD. Never inherit
+    // branch tips, hooks, config, remotes, or replace refs from the mirror.
+    fs::create_dir(git_dir.join("refs")).map_err(|_| "private Git refs unavailable")?;
+    write_private(&git_dir.join("config"), b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = false\n")?;
+    write_private(&git_dir.join("HEAD"), format!("{commit}\n").as_bytes())?;
+    let tree = git_tree(checkout, commit)?;
+    for record in tree.split(|byte| *byte == 0).filter(|record| !record.is_empty()) {
+        let tab = record.iter().position(|byte| *byte == b'\t').ok_or("invalid git tree record")?;
+        // ls-tree -r -z writes MODE SP TYPE SP OID TAB PATH NUL, not MODE TAB PATH.
+        let header = std::str::from_utf8(&record[..tab]).map_err(|_| "invalid git header")?;
+        let mut fields = header.split(' ');
+        if !matches!(fields.next(),Some("100644" | "100755")) || fields.next() != Some("blob")
+            || !fields.next().is_some_and(|oid| is_lower_hex(oid,40)) || fields.next().is_some() {
+            return Err("commit contains symlink, submodule, or non-regular file".into());
+        }
+    }
+    git(checkout, &["checkout", "--detach", "--force", commit])?;
+    let head = git(checkout, &["rev-parse", "HEAD"])?;
+    if String::from_utf8_lossy(&head).trim() != commit { return Err("checkout HEAD does not match approved commit".into()); }
+    reject_checkout_entries(checkout)?;
+    let status = git(checkout, &["status", "--porcelain", "--untracked-files=all"])?;
+    if !status.is_empty() { return Err("fresh checkout is not clean".into()); }
+    Ok(())
+}
+
+fn reject_promisor_files(path: &Path) -> Result<(), String> {
+    for entry in fs::read_dir(path).map_err(|_| "copied object store unavailable")? {
+        let entry = entry.map_err(|_| "copied object store unavailable")?;
+        if entry.file_name().to_string_lossy().ends_with(".promisor") { return Err("partial/promisor Git objects are not allowed".into()); }
+        let meta = fs::symlink_metadata(entry.path()).map_err(|_| "copied object store unavailable")?;
+        if meta.is_dir() { reject_promisor_files(&entry.path())?; }
+    }
+    Ok(())
+}
+
+fn reject_checkout_entries(root: &Path) -> Result<(), String> {
+    for entry in fs::read_dir(root).map_err(|_| "checkout unavailable")? {
+        let entry = entry.map_err(|_| "checkout unavailable")?;
+        if entry.file_name() == ".git" { continue; }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|_| "checkout entry unavailable")?;
+        if meta.file_type().is_symlink() { return Err("checkout contains a symlink".into()); }
+        if meta.is_dir() { reject_checkout_entries(&path)?; }
+        else if meta.is_file() {
+            let mut input = File::open(&path).map_err(|_| "checkout file unavailable")?;
+            let mut prefix = [0u8; 64];
+            let size = input.read(&mut prefix).map_err(|_| "checkout file unreadable")?;
+            if prefix[..size].starts_with(b"version https://git-lfs.github.com/spec/v1") { return Err("Git LFS pointer found in approved commit".into()); }
+        } else { return Err("checkout contains a special file".into()); }
+    }
+    Ok(())
+}
+
+pub const RELEASE_OUTPUTS: [&str; 5] = ["aether-tui", "aether-observer", "agent-radar-history", "aether-agy-statusline", "aether-worktrees"];
+
+pub fn collect_release_outputs(checkout: &Path, evidence: &Path) -> Result<(), String> {
+    let root = fs::canonicalize(checkout).map_err(|_| "checkout unavailable")?;
+    let evidence_meta = fs::symlink_metadata(evidence).map_err(|_| "evidence directory unavailable")?;
+    if !evidence_meta.is_dir() || evidence_meta.file_type().is_symlink() || evidence_meta.uid() != unsafe { libc::geteuid() }
+        || evidence_meta.mode() & 0o077 != 0 { return Err("evidence directory is unsafe".into()); }
+    for name in RELEASE_OUTPUTS {
+        let source = if name == "aether-worktrees" {
+            checkout.join("crates/aether-worktrees/target/release").join(name)
+        } else { checkout.join("src-tauri/target/release").join(name) };
+        reject_symlink_components(&root, &source)?;
+        let meta = fs::symlink_metadata(&source).map_err(|_| "required release output missing")?;
+        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 || meta.len() > 128 * 1024 * 1024 {
+            return Err("required release output is not a bounded regular file".into());
+        }
+        let canonical = fs::canonicalize(&source).map_err(|_| "release output unavailable")?;
+        if !canonical.starts_with(&root) { return Err("release output escapes checkout".into()); }
+        let destination = evidence.join(name);
+        let input = File::open(&source).map_err(|_| "release output unavailable")?;
+        let mut output = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&destination).map_err(|_| "release evidence destination already exists")?;
+        let copied_bytes = io::copy(&mut input.take(128 * 1024 * 1024 + 1), &mut output).map_err(|_| "release output copy failed")?;
+        if copied_bytes == 0 || copied_bytes > 128 * 1024 * 1024 { return Err("release output exceeded copy limit".into()); }
+        output.sync_all().map_err(|_| "release evidence sync failed")?;
+        let original = fs::read(&source).map_err(|_| "release output unavailable")?;
+        let copied = fs::read(&destination).map_err(|_| "release evidence unavailable")?;
+        if aether_run::sha256(&original) != aether_run::sha256(&copied) { return Err("release output changed during copy".into()); }
+    }
+    File::open(evidence).and_then(|file| file.sync_all()).map_err(|_| "evidence directory sync failed".into())
+}
+
+fn reject_symlink_components(root: &Path, path: &Path) -> Result<(), String> {
+    let relative = path.strip_prefix(root).map_err(|_| "release output escapes checkout")?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        if !matches!(component, Component::Normal(_)) { return Err("release output path is unsafe".into()); }
+        current.push(component.as_os_str());
+        let meta = fs::symlink_metadata(&current).map_err(|_| "required release output missing")?;
+        if meta.file_type().is_symlink() { return Err("release output path contains a symlink".into()); }
+    }
+    Ok(())
+}
+
+fn git(checkout: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let output = Command::new("/usr/bin/git")
+        .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", "-c", "core.symlinks=false", "-C"])
+        .arg(checkout).args(args).env_clear().env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/nonexistent").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null()).output().map_err(|_| "fixed git executable unavailable")?;
+    if output.status.success() { Ok(output.stdout) } else { Err("local git rejected clean checkout operation".into()) }
+}
+
+fn git_tree(checkout: &Path, commit: &str) -> Result<Vec<u8>, String> {
+    let mut child = Command::new("/usr/bin/git")
+        .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", "-c", "core.symlinks=false", "-C"])
+        .arg(checkout).args(["ls-tree", "-r", "-z", commit]).env_clear().env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/nonexistent").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().map_err(|_| "fixed git executable unavailable")?;
+    let mut output = Vec::new();
+    let read_result = child.stdout.take().ok_or("git tree output unavailable")?
+        .take(MAX_TREE_OUTPUT + 1).read_to_end(&mut output);
+    if read_result.is_err() || output.len() as u64 > MAX_TREE_OUTPUT {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("approved Git tree exceeds output limit".into());
+    }
+    if !child.wait().map_err(|_| "git tree listing failed")?.success() { return Err("git tree listing failed".into()); }
+    Ok(output)
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(|_| "private git metadata unavailable")?;
+    file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|_| "private git metadata write failed".into())
+}
+
+fn is_lower_hex(value: &str, length: usize) -> bool { value.len() == length && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) }

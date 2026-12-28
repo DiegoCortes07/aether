@@ -65,7 +65,7 @@ impl Target {
         }
         let (min, tools): (u64,&[&str]) = match role {
             // Allow for memory reserved by the kernel on 16 GiB / 4 GiB machines.
-            Role::Build => (14 * 1024, &["node","git","cargo","rustc"]),
+            Role::Build => (14 * 1024, &["node","npm","git","cargo","rustc","aether-node"]),
             Role::Agent => (3500, &["git","codex"]),
         };
         if !machine.memory_mib.is_some_and(|m| m >= min) {

@@ -58,6 +58,9 @@ fn refusal(reply: &Value) -> Option<&str> {
     if reply["ok"] != false { return None; }
     let error = &reply["error"];
     let reason = error["reason"].as_str()?;
+    if error["code"] == "denied" && reason.starts_with("build_environment_unavailable: ") {
+        return Some("build_environment_unavailable");
+    }
     match (error["code"].as_str()?,reason) {
         ("denied","project_not_allowed" | "recipe_not_allowed" | "commit_not_available_locally"
             | "worker_not_viable" | "permit_expired" | "approval_missing_mismatched_or_expired")

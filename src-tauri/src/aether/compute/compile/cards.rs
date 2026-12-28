@@ -146,6 +146,7 @@ fn linux_card(r: &Record, now: u64) -> Result<String,String> {
             Some("commit_not_available_locally") => "El equipo no dispone de ese commit. No se publicó ni se envió código.",
             Some("project_not_allowed" | "recipe_not_allowed") => "El equipo no admite ese proyecto o receta. Revisa la política del nodo.",
             Some("worker_busy") => "El equipo ya tiene otro intento pendiente. Comprueba su estado.",
+            Some("build_environment_unavailable") => "Revisa las herramientas y la caché sin conexión del proyecto. El trabajo no se inició.",
             Some("worker_not_viable") => "Revisa el servicio del equipo con /equipos.",
             Some(_) => "El nodo no admitió la solicitud. Revisa su política, sus límites y el reloj.",
             None => "",

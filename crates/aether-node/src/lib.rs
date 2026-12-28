@@ -2,6 +2,8 @@
 //!
 //! The only runnable recipes are fixed `node scripts/verify.mjs full|release` invocations.
 
+pub mod checkout;
+
 use aether_run::{sha256, Approval, ApprovalBinding, Effects, RecipeSource, Run, RunState, Desired};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,7 +21,6 @@ use std::{
 pub const VERSION: u8 = 1;
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_GRACE_SECS: u32 = 300;
-const MAX_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -113,12 +114,14 @@ fn memory_mib() -> u64 {
 fn available_tools() -> Vec<String> {
     let mut tools = Vec::new();
     if std::env::current_exe().is_ok() { tools.push("aether-node".to_owned()); }
-    for name in ["node", "git", "cargo", "rustc"] {
-        if ["/usr/bin", "/usr/local/bin", "/usr/local/cargo/bin"].iter().any(|dir| Path::new(dir).join(name).is_file()) {
-            tools.push(name.to_owned());
-        }
+    for name in ["node", "npm", "git", "cargo", "rustc"] {
+        if executable(Path::new("/usr/bin").join(name).as_path()) { tools.push(name.to_owned()); }
     }
     tools
+}
+
+fn executable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
 }
 
 fn failure(rid: u64, code: &str, reason: &str) -> Value { json!({"rid":rid,"ok":false,"error":{"code":code,"reason":reason}}) }
@@ -129,6 +132,7 @@ pub enum UnitState { Active, Inactive }
 /// Narrow OS seam; implementations may only materialize an approved local commit and run the fixed recipe.
 pub trait Backend {
     fn systemd_persistent(&self) -> bool { false }
+    fn validate_environment(&self, _: &str) -> Result<(), String> { Ok(()) }
     fn validate_source(&self, repo: &Path, commit: &str) -> Result<(), String>;
     fn materialize(&self, repo: &Path, commit: &str, checkout: &Path) -> Result<(), String>;
     fn unit_state(&self, unit: &str) -> Result<UnitState, String>;
@@ -182,7 +186,6 @@ impl<B: Backend> Node<B> {
     }
 
     fn start(&self, rid: u64, run_id: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval) -> Response {
-        if !self.backend.systemd_persistent() { return Response::Denied { rid, reason: "worker_not_viable".into() }; }
         if !valid_run_id(&run_id) || attempt == 0 || epoch == 0 || !lower_hex(&spec_sha, 64) {
             return Response::Denied { rid, reason: "invalid_identity".into() };
         }
@@ -200,6 +203,8 @@ impl<B: Backend> Node<B> {
         { return Response::Denied { rid, reason: "node_disallows_retries_effects_and_unsupported_limits".into() }; }
         let project = match self.config.projects.get(&run.project) { Some(p) => p, None => return Response::Denied { rid, reason: "project_not_allowed".into() } };
         let recipe = match fixed_recipe(&run, project) { Ok(name) => name, Err(reason) => return Response::Denied { rid, reason } };
+        if let Err(reason) = self.backend.validate_environment(&run.project) { return Response::Denied { rid, reason: format!("build_environment_unavailable: {reason}") }; }
+        if !self.backend.systemd_persistent() { return Response::Denied { rid, reason: "worker_not_viable".into() }; }
         let recipe_sha = sha256(&serde_json::to_vec(&run.recipe).unwrap_or_default());
         let binding = ApprovalBinding { project: run.project.clone(), source_sha: run.source_sha.clone(), destination: run.destination.clone(),
             recipe_sha, limits: run.permit.limits.clone() };
@@ -232,7 +237,9 @@ impl<B: Backend> Node<B> {
             permit_deadline_ms: run.permit.deadline_ms, max_active_secs: run.permit.limits.time_secs.min(run.recipe.limits.time_secs),
             max_log_mb: run.permit.limits.log_mb.min(run.recipe.limits.log_mb) };
         let checkout = staging.join("checkout");
+        let evidence = staging.join("evidence");
         if fs::create_dir(&checkout).is_err() || fs::set_permissions(&checkout, fs::Permissions::from_mode(0o700)).is_err()
+            || fs::create_dir(&evidence).is_err() || fs::set_permissions(&evidence, fs::Permissions::from_mode(0o700)).is_err()
             || self.backend.materialize(&project.source_bare, &run.source_sha, &checkout).is_err()
             || write_json_atomic(&staging, "owner.json", &identity).is_err()
             || write_json_atomic(&staging, "approval.json", &approval).is_err()
@@ -463,6 +470,7 @@ impl<B: Backend> Node<B> {
         drop(guard);
         let output = OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(dir.join("output.log"))
             .map_err(|_| "attempt log unavailable".to_owned())?;
+        self.backend.validate_environment(&run_spec.project)?;
         let remaining = identity.permit_deadline_ms.saturating_sub(now_ms()).saturating_div(1000).min(identity.max_active_secs);
         if remaining == 0 { return Err("attempt permit expired before execution".into()); }
         let status = self.backend.run_recipe(&run_spec, attempt, &dir.join("checkout"), remaining, output)?;
@@ -489,70 +497,78 @@ pub struct SystemdBackend;
 impl Backend for SystemdBackend {
     fn systemd_persistent(&self) -> bool {
         if !cfg!(target_os = "linux") || !cfg!(target_arch = "x86_64") { return false; }
+        if !["/usr/bin/env", "/usr/bin/timeout", "/usr/bin/loginctl", "/usr/bin/systemctl", "/usr/bin/systemd-run"].iter().all(|path| executable(Path::new(path))) { return false; }
         let uid = unsafe { libc::geteuid() };
         let linger = Command::new("/usr/bin/timeout").args(["5s", "/usr/bin/loginctl", "show-user", &uid.to_string(), "--property=Linger", "--value"]).env_clear().env("PATH", "/usr/bin:/bin").output();
         let manager = Command::new("/usr/bin/timeout").args(["5s", "/usr/bin/systemctl", "--user", "is-system-running"]).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir()).output();
-        let transient = Command::new("/usr/bin/timeout").args(["5s", "/usr/bin/systemd-run", "--user", "--quiet", "--wait", "--collect", "--property=RuntimeMaxSec=1s", "/usr/bin/true"]).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir()).status();
+        let inaccessible = format!("/run/user/{uid} /run/dbus/system_bus_socket /run/systemd/private");
+        let transient = Command::new("/usr/bin/timeout").args(["5s", "/usr/bin/systemd-run", "--user", "--quiet", "--wait", "--collect",
+            "--property=RuntimeMaxSec=2s", "--property=PrivateNetwork=yes", "--property=IPAddressDeny=any", "--property=ProtectHome=tmpfs",
+            "--property=ProtectSystem=strict", "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes",
+            "--property=KillMode=control-group", "--property=Restart=no", "--property=RestrictAddressFamilies=AF_UNIX",
+            "--property=ProtectProc=invisible", "--property=ProcSubset=pid", "--property=ReadWritePaths=/tmp",
+            "--property=BindReadOnlyPaths=/usr/bin:/usr/bin"])
+            .arg(format!("--property=InaccessiblePaths={inaccessible}")).args(["/usr/bin/true"])
+            .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir()).status();
         matches!(linger, Ok(o) if String::from_utf8_lossy(&o.stdout).trim() == "yes") && matches!(manager, Ok(o) if o.status.success()) && matches!(transient, Ok(s) if s.success())
+    }
+    fn validate_environment(&self, project: &str) -> Result<(), String> {
+        let mut observed = BTreeMap::new();
+        for name in ["git", "node", "npm", "cargo", "rustc"] {
+            let path = format!("/usr/bin/{name}");
+            if !executable(Path::new(&path)) { return Err(format!("missing fixed tool: {name}")); }
+            let output = Command::new("/usr/bin/timeout").args(["5s", path.as_str(), "--version"])
+                .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/nonexistent")
+                .env("NPM_CONFIG_USERCONFIG", "/dev/null").env("NPM_CONFIG_GLOBALCONFIG", "/nonexistent/aether-global-npmrc")
+                .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null").output()
+                .map_err(|_| format!("tool version unavailable: {name}"))?;
+            if !output.status.success() { return Err(format!("tool version unavailable: {name}")); }
+            let version = String::from_utf8_lossy(&output.stdout).lines().next().unwrap_or("").trim().to_owned();
+            if version.is_empty() || version.len() > 256 || !version.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' ') {
+                return Err(format!("tool version invalid: {name}"));
+            }
+            observed.insert(name.to_owned(), version);
+        }
+        checkout::offline_cache(Path::new("/var/cache/aether-node"), project)?;
+        checkout::validate_toolchain(Path::new("/var/cache/aether-node"), project, &observed)
     }
     fn validate_source(&self, repo: &Path, commit: &str) -> Result<(), String> {
         if !lower_hex(commit, 40) { return Err("commit must be a full SHA".into()); }
-        let meta = fs::symlink_metadata(repo).map_err(|_| "source repository unavailable")?;
-        if !meta.is_dir() || meta.file_type().is_symlink() { return Err("source repository must be a real directory".into()); }
+        checkout::validate_source_path(repo)?;
         let bare = Command::new("/usr/bin/git").arg(format!("--git-dir={}", repo.display())).args(["rev-parse", "--is-bare-repository"])
             .env_clear().env("PATH", "/usr/bin:/bin").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
             .output().map_err(|_| "local git unavailable")?;
         if !bare.status.success() || bare.stdout != b"true\n" { return Err("source is not a bare repository".into()); }
-        let object = Command::new("/usr/bin/git").arg(format!("--git-dir={}", repo.display()))
-            .args(["cat-file", "-e"]).arg(format!("{commit}^{{commit}}"))
+        let shallow = Command::new("/usr/bin/git").arg(format!("--git-dir={}", repo.display())).args(["rev-parse", "--is-shallow-repository"])
             .env_clear().env("PATH", "/usr/bin:/bin").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output().map_err(|_| "local git status unavailable")?;
+        if !shallow.status.success() || shallow.stdout != b"false\n" { return Err("shallow source repository is not allowed".into()); }
+        let object = Command::new("/usr/bin/git").arg(format!("--git-dir={}", repo.display()))
+            .env_clear().env("GIT_NO_LAZY_FETCH","1").env("GIT_ALLOW_PROTOCOL","").env("GIT_NO_REPLACE_OBJECTS","1")
+            .args(["cat-file", "-e"]).arg(format!("{commit}^{{commit}}"))
+            .env("PATH", "/usr/bin:/bin").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
             .status().map_err(|_| "local commit lookup failed")?;
         if object.success() { Ok(()) } else { Err("commit unavailable locally".into()) }
     }
 
     fn materialize(&self, repo: &Path, commit: &str, checkout: &Path) -> Result<(), String> {
-        if !lower_hex(commit, 40) { return Err("commit must be a full SHA".into()); }
-        let mut git = Command::new("/usr/bin/git").arg(format!("--git-dir={}", repo.display()))
-            .args(["archive", "--format=tar", commit]).env_clear().env("PATH", "/usr/bin:/bin")
-            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null").stdout(Stdio::piped())
-            .spawn().map_err(|_| "local archive failed to start")?;
-        let mut input = git.stdout.take().ok_or("local archive output unavailable")?;
-        let mut tar = match Command::new("/usr/bin/tar").args(["--extract", "--file=-", "--no-same-owner", "--no-same-permissions"])
-            .arg(format!("--directory={}", checkout.display())).env_clear().env("PATH", "/usr/bin:/bin")
-            .stdin(Stdio::piped()).spawn() {
-            Ok(child) => child,
-            Err(_) => { let _ = git.kill(); let _ = git.wait(); return Err("local archive extraction failed to start".into()); }
-        };
-        let mut sink = match tar.stdin.take() {
-            Some(input) => input,
-            None => { let _ = tar.kill(); let _ = git.kill(); let _ = tar.wait(); let _ = git.wait(); return Err("local archive extraction input unavailable".into()); }
-        };
-        let mut total = 0u64;
-        let mut buffer = [0u8; 64 * 1024];
-        let copy_result = loop {
-            let size = match input.read(&mut buffer) { Ok(n) => n, Err(_) => break Err("local archive read failed") };
-            if size == 0 { break Ok(()); }
-            total = total.saturating_add(size as u64);
-            if total > MAX_ARCHIVE_BYTES { break Err("local source archive exceeds 8 GiB limit".into()); }
-            if sink.write_all(&buffer[..size]).is_err() { break Err("local archive extraction write failed".into()); }
-        };
-        drop(sink);
-        if let Err(error) = copy_result {
-            let _ = tar.kill(); let _ = git.kill(); let _ = tar.wait(); let _ = git.wait();
-            return Err(error);
-        }
-        let tar_ok = tar.wait().map_err(|_| "local archive extraction failed")?.success();
-        let git_ok = git.wait().map_err(|_| "local archive failed")?.success();
-        if tar_ok && git_ok { sync_tree_dir(checkout)?; Ok(()) } else { Err("local commit extraction failed".into()) }
+        checkout::materialize(repo, commit, checkout)
     }
 
     fn unit_state(&self, unit: &str) -> Result<UnitState, String> {
         if !valid_unit(unit) { return Err("invalid unit name".into()); }
+        if systemd_state(unit)? == UnitState::Active { return Ok(UnitState::Active); }
         let job = job_unit(unit)?;
-        let wrapper_state = systemd_state(unit)?;
-        let job_state = systemd_state(&job)?;
-        if wrapper_state == UnitState::Active || job_state == UnitState::Active { Ok(UnitState::Active) }
-        else { Ok(UnitState::Inactive) }
+        if systemd_state(&job)? == UnitState::Active { return Ok(UnitState::Active); }
+        let prefix = job.strip_suffix(".service").ok_or("invalid job name")?;
+        // BindsTo requests shutdown asynchronously. Do not release a slot
+        // while an offline preparation unit is still deactivating.
+        for suffix in ["npm","cargo-0","cargo-1","cargo-2","cargo-3","cargo-4"] {
+            if systemd_state(&format!("{prefix}-{suffix}.service"))? == UnitState::Active {
+                return Ok(UnitState::Active);
+            }
+        }
+        Ok(UnitState::Inactive)
     }
 
     fn start(&self, unit: &str, seconds: u64, exe: &Path, run: &str, attempt: u32, workdir: &Path) -> Result<(), String> {
@@ -578,52 +594,110 @@ impl Backend for SystemdBackend {
 
     fn cancel(&self, unit: &str, grace_s: u32) -> Result<(), String> {
         if !valid_unit(unit) { return Err("invalid unit name".into()); }
-        let job = job_unit(unit)?;
-        for target in [unit, job.as_str()] {
-            let timeout = format!("TimeoutStopSec={grace_s}s");
-            let property = Command::new("/usr/bin/systemctl").args(["--user", "set-property", "--runtime", target, timeout.as_str()])
-                .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
-                .status().map_err(|_| "systemd timeout update unavailable")?;
-            if !property.success() { return Err("systemd timeout update uncertain".into()); }
-            let status = Command::new("/usr/bin/systemctl").args(["--user", "stop", target]).env_clear().env("PATH", "/usr/bin:/bin")
-                .env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
-                .status().map_err(|_| "systemd stop unavailable")?;
-            if !status.success() { return Err("systemd stop uncertain".into()); }
-        }
+        let timeout = format!("TimeoutStopSec={grace_s}s");
+        let property = Command::new("/usr/bin/systemctl").args(["--user", "set-property", "--runtime", unit, timeout.as_str()])
+            .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
+            .status().map_err(|_| "systemd timeout update unavailable")?;
+        // Some managers disallow runtime TimeoutStopSec changes. Still
+        // request a stop, then reconcile the whole tree before closing.
+        let status = Command::new("/usr/bin/systemctl").args(["--user", "--no-block", "stop", unit]).env_clear().env("PATH", "/usr/bin:/bin")
+            .env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
+            .status().map_err(|_| "systemd stop unavailable")?;
+        if !status.success() || !property.success() { return Err("systemd stop uncertain".into()); }
         Ok(())
     }
 
     fn run_recipe(&self, run: &Run, attempt: u32, checkout: &Path, seconds: u64, output: File) -> Result<std::process::ExitStatus, String> {
-        let home = checkout.parent().ok_or("attempt parent unavailable")?.join("home");
-        ensure_private_dir(&home).map_err(|_| "attempt home unavailable")?;
-        let unit = format!("aether-node-job-{}-{}.service", run.id, attempt);
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::{Duration, Instant};
+        let attempt_dir = checkout.parent().ok_or("attempt parent unavailable")?;
+        let home = attempt_dir.join("home");
+        fs::create_dir(&home).map_err(|_| "attempt home must be fresh")?;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).map_err(|_| "attempt home unavailable")?;
+        let cargo_home = home.join(".cargo");
+        fs::create_dir(&cargo_home).map_err(|_| "private cargo home unavailable")?;
+        for directory in [cargo_home.join("registry"), cargo_home.join("git"), home.join(".npm-cache"), home.join("npm-logs")] {
+            fs::create_dir(&directory).map_err(|_| "private cache mount point unavailable")?;
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).map_err(|_| "private cache mount point unavailable")?;
+        }
+        let temp_root = attempt_dir.join(".aether-test-temp");
+        fs::create_dir(&temp_root).map_err(|_| "test temp directory must be fresh")?;
+        fs::set_permissions(&temp_root, fs::Permissions::from_mode(0o700)).map_err(|_| "test temp directory unavailable")?;
+        let evidence = attempt_dir.join("evidence");
+        let cache = checkout::offline_cache(Path::new("/var/cache/aether-node"), &run.project)?;
+        for path in [attempt_dir, checkout, &home, &temp_root, &evidence, &cache.cargo_registry, &cache.cargo_git, &cache.npm] {
+            let display = path.to_string_lossy();
+            if !display.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/_.-".contains(&byte)) { return Err("unsupported path for systemd isolation".into()); }
+        }
+        let unit = format!("aether-node-job-{}-{}", run.id, attempt);
         let wrapper = unit_name(&run.id, attempt);
-        let mut child = Command::new("/usr/bin/systemd-run")
-            .args(["--user", "--quiet", "--wait", "--pipe", "--collect"])
-            .arg(format!("--unit={unit}"))
-            .args(["--property=KillMode=control-group", "--property=Restart=no", "--property=NoNewPrivileges=yes",
-                "--property=ProtectSystem=strict", "--property=ProtectHome=read-only", "--property=PrivateTmp=yes",
-                "--property=PrivateDevices=yes", "--property=IPAddressDeny=any", "--property=TimeoutStopSec=300s"])
-            .arg(format!("--property=BindsTo={wrapper}"))
-            .arg(format!("--property=After={wrapper}"))
-            .arg(format!("--property=RuntimeMaxSec={seconds}s"))
-            .arg(format!("--property=WorkingDirectory={}", checkout.display()))
-            .arg(format!("--property=ReadWritePaths={} {}", checkout.display(), home.display()))
-            .arg(format!("--setenv=HOME={}", home.display()))
-            .args(["--setenv=PATH=/usr/bin:/bin:/usr/local/bin", "/usr/bin/node", "scripts/verify.mjs"])
-            .arg(&run.recipe.name)
-            .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-            .spawn().map_err(|_| "systemd-run child unavailable")?;
         let budget = Arc::new(Mutex::new(BoundedLog { file: output, remaining: run.permit.limits.log_mb.min(run.recipe.limits.log_mb) as u64 * 1024 * 1024 }));
-        let stdout = child.stdout.take().ok_or("systemd output unavailable")?;
-        let stderr = child.stderr.take().ok_or("systemd error output unavailable")?;
-        let out_budget = Arc::clone(&budget);
-        let err_budget = Arc::clone(&budget);
-        let out_reader = std::thread::spawn(move || drain_log(stdout, out_budget));
-        let err_reader = std::thread::spawn(move || drain_log(stderr, err_budget));
-        let status = child.wait().map_err(|_| "systemd-run child failed")?;
-        let _ = out_reader.join(); let _ = err_reader.join();
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        let run_step = |child_unit: &str, program: &str, args: &[&str]| -> Result<std::process::ExitStatus, String> {
+            let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+            if left == 0 { return Err("build permit expired during offline preparation".into()); }
+            let inaccessible = format!("/run/user/{} /run/dbus/system_bus_socket /run/systemd/private /etc/ssh", unsafe { libc::geteuid() });
+            let mut child = Command::new("/usr/bin/systemd-run")
+                .args(["--user", "--quiet", "--wait", "--pipe", "--collect"])
+                .arg(format!("--unit={child_unit}"))
+                .args(["--property=KillMode=control-group", "--property=Restart=no", "--property=NoNewPrivileges=yes",
+                    "--property=ProtectSystem=strict", "--property=ProtectHome=tmpfs", "--property=PrivateTmp=yes",
+                    "--property=PrivateDevices=yes", "--property=PrivateNetwork=yes", "--property=IPAddressDeny=any",
+                    "--property=RestrictAddressFamilies=AF_UNIX", "--property=ProtectProc=invisible", "--property=ProcSubset=pid",
+                    "--property=TimeoutStopSec=300s"])
+                .arg(format!("--property=BindsTo={wrapper}"))
+                .arg(format!("--property=After={wrapper}"))
+                .arg(format!("--property=RuntimeMaxSec={left}s"))
+                .arg(format!("--property=WorkingDirectory={}", checkout.display()))
+                // ProtectHome=tmpfs hides the supervisor and its queue. Only
+                // these fresh directories are rebound into the child namespace.
+                .arg(format!("--property=BindPaths={} {} {}", checkout.display(), home.display(), temp_root.display()))
+                .arg(format!("--property=ReadWritePaths={} {} {}", checkout.display(), home.display(), temp_root.display()))
+                .arg(format!("--property=BindReadOnlyPaths={}:{} {}:{} {}:{}", cache.cargo_registry.display(), cargo_home.join("registry").display(),
+                    cache.cargo_git.display(), cargo_home.join("git").display(), cache.npm.display(), home.join(".npm-cache").display()))
+                .arg(format!("--property=InaccessiblePaths={inaccessible}"))
+                .args(["/usr/bin/env", "-i"])
+                .arg(format!("HOME={}", home.display())).arg("PATH=/usr/bin:/bin")
+                .arg(format!("EXPECTED_COMMIT={}", run.source_sha))
+                .arg(format!("INPUT_COMMIT={}", run.source_sha)).arg(format!("RUN_ID={}", run.id))
+                .arg(format!("ATTEMPT={attempt}")).arg(format!("SPEC_SHA={}", sha256(&serde_json::to_vec(run).map_err(|_| "run serialization failed")?)))
+                .arg(format!("CONTROL_SHA={}", run.source_sha)).arg("PLATFORM_ID=linux-x64")
+                .arg(format!("CARGO_HOME={}", cargo_home.display())).arg("CARGO_NET_OFFLINE=true")
+                .arg("GIT_CONFIG_NOSYSTEM=1").arg("GIT_CONFIG_GLOBAL=/dev/null").arg("GIT_TERMINAL_PROMPT=0").arg("GIT_NO_REPLACE_OBJECTS=1")
+                .arg("NPM_CONFIG_USERCONFIG=/dev/null").arg("NPM_CONFIG_GLOBALCONFIG=/nonexistent/aether-global-npmrc").arg(format!("NPM_CONFIG_CACHE={}", home.join(".npm-cache").display()))
+                .arg(format!("NPM_CONFIG_LOGS_DIR={}", home.join("npm-logs").display()))
+                .arg("NPM_CONFIG_OFFLINE=true").arg("NPM_CONFIG_AUDIT=false").arg("NPM_CONFIG_FUND=false")
+                .arg(program).args(args).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
+                .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+                .spawn().map_err(|_| "systemd build service unavailable")?;
+            let stdout = child.stdout.take().ok_or("systemd output unavailable")?;
+            let stderr = child.stderr.take().ok_or("systemd error output unavailable")?;
+            let out_reader = std::thread::spawn({ let sink = Arc::clone(&budget); move || drain_log(stdout, sink) });
+            let err_reader = std::thread::spawn({ let sink = Arc::clone(&budget); move || drain_log(stderr, sink) });
+            let status = child.wait().map_err(|_| "systemd build service failed")?;
+            let _ = out_reader.join(); let _ = err_reader.join();
+            Ok(status)
+        };
+        if run.recipe.name == "full" {
+            let status = run_step(&format!("{unit}-npm.service"), "/usr/bin/npm", &["ci", "--ignore-scripts", "--offline", "--no-audit", "--no-fund"])?;
+            if !status.success() { return Ok(status); }
+        }
+        for (index, manifest) in ["src-tauri/Cargo.toml", "crates/aether-desktop/Cargo.toml", "crates/aether-run/Cargo.toml", "crates/aether-worktrees/Cargo.toml", "crates/aether-node/Cargo.toml"].iter().enumerate() {
+            let status = run_step(&format!("{unit}-cargo-{index}.service"), "/usr/bin/cargo", &["fetch", "--locked", "--offline", "--manifest-path", manifest])?;
+            if !status.success() { return Ok(status); }
+        }
+        let lockfiles = ["src-tauri/Cargo.lock", "crates/aether-desktop/Cargo.lock", "crates/aether-run/Cargo.lock", "crates/aether-worktrees/Cargo.lock", "crates/aether-node/Cargo.lock"];
+        let lock_digest: Vec<_> = lockfiles.iter().map(|path| checkout.join(path)).map(|path| fs::read(&path).map(|bytes| sha256(&bytes)).map_err(|_| "Cargo lockfile unavailable")).collect::<Result<_, _>>()?;
+        let terminal_unit = job_unit(&wrapper)?;
+        let status = run_step(&terminal_unit, "/usr/bin/node", &["scripts/verify.mjs", &run.recipe.name])?;
+        if status.success() && lockfiles.iter().zip(lock_digest).any(|(path, digest)| fs::read(checkout.join(path)).map_or(true, |bytes| sha256(&bytes) != digest)) {
+            return Ok(std::process::ExitStatus::from_raw(256));
+        }
+        if status.success() && run.recipe.name == "release" {
+            if checkout::collect_release_outputs(checkout, &evidence).is_err() {
+                return Ok(std::process::ExitStatus::from_raw(256));
+            }
+        }
         if let Ok(log) = budget.lock() { let _ = log.file.sync_all(); }
         Ok(status)
     }
@@ -750,7 +824,6 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
 }
 
 fn sync_dir(path: &Path) -> Result<(), String> { File::open(path).and_then(|f| f.sync_all()).map_err(|_| "directory sync failed".into()) }
-fn sync_tree_dir(path: &Path) -> Result<(), String> { sync_dir(path) }
 
 fn state_dir() -> Result<PathBuf, String> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("home unavailable")?);
@@ -765,7 +838,14 @@ fn state_dir() -> Result<PathBuf, String> {
 }
 
 fn load_config() -> Result<Config, String> {
+    if unsafe { libc::geteuid() } == 0 { return Err("refusing a build under root".into()); }
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("home unavailable")?);
+    if !home.starts_with("/home") || home.parent() != Some(Path::new("/home"))
+        || !home.as_os_str().as_encoded_bytes().iter().all(|c| c.is_ascii_alphanumeric() || b"/_.-".contains(c))
+        || home.join(".config/aether-node-agent").try_exists().unwrap_or(true)
+        || home.join(".local/state/aether-node-agent").try_exists().unwrap_or(true) {
+        return Err("a dedicated build account under /home is required".into());
+    }
     let config_root = home.join(".config");
     let config_meta = fs::symlink_metadata(&config_root).map_err(|_| "node policy directory unavailable")?;
     if !config_meta.is_dir() || config_meta.file_type().is_symlink() || config_meta.uid() != unsafe { libc::geteuid() } || config_meta.mode() & 0o022 != 0 {

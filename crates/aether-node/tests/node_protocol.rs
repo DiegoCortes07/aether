@@ -5,9 +5,10 @@ use std::{cell::Cell, fs::{self, OpenOptions, Permissions}, io::Cursor, os::unix
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-struct FakeBackend { starts: Cell<u32>, cancels: Cell<u32>, active: Cell<bool>, viable: Cell<bool>, state_dir: PathBuf }
+struct FakeBackend { starts: Cell<u32>, cancels: Cell<u32>, active: Cell<bool>, viable: Cell<bool>, environment_ready: Cell<bool>, state_dir: PathBuf }
 impl Backend for FakeBackend {
     fn systemd_persistent(&self) -> bool { self.viable.get() }
+    fn validate_environment(&self, _project: &str) -> Result<(), String> { if self.environment_ready.get() { Ok(()) } else { Err("toolchain fingerprint is missing".into()) } }
     fn validate_source(&self, _repo: &Path, _commit: &str) -> Result<(), String> { Ok(()) }
     fn materialize(&self, _repo: &Path, _commit: &str, _checkout: &Path) -> Result<(), String> { Ok(()) }
     fn unit_state(&self, _unit: &str) -> Result<aether_node::UnitState, String> { Ok(if self.active.get() { aether_node::UnitState::Active } else { aether_node::UnitState::Inactive }) }
@@ -67,7 +68,7 @@ fn setup() -> (Node<FakeBackend>, PathBuf, Run) {
     let config = Config { version: 1, machine: "machine-1".into(), projects: [
         (project, policy.clone()), ("c".repeat(64), policy)].into_iter().collect() };
     let state_dir = root.join("state");
-    let node = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), state_dir }).unwrap();
+    let node = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), environment_ready: Cell::new(true), state_dir }).unwrap();
     (node, root, run)
 }
 
@@ -98,6 +99,19 @@ fn nonviable_worker_fails_closed_before_preparing_an_attempt() {
     let approval = Approval::bind(serde_json::to_string(&run).unwrap().as_bytes(), ApprovalBinding { project: run.project.clone(),
         source_sha: run.source_sha.clone(), destination: run.destination.clone(), recipe_sha, limits: run.permit.limits.clone() }, u64::MAX).unwrap();
     assert!(matches!(node.handle(start(&run, approval)), Response::Denied { reason, .. } if reason == "worker_not_viable"));
+    assert_eq!(node.backend().starts.get(), 0);
+    assert!(!root.join("state/runs").join(&run.id).exists());
+    drop(node); let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn missing_environment_fingerprint_is_reported_before_reservation_or_dispatch() {
+    let (node, root, run) = setup();
+    node.backend().environment_ready.set(false);
+    let recipe_sha = aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap());
+    let approval = Approval::bind(serde_json::to_string(&run).unwrap().as_bytes(), ApprovalBinding { project: run.project.clone(),
+        source_sha: run.source_sha.clone(), destination: run.destination.clone(), recipe_sha, limits: run.permit.limits.clone() }, u64::MAX).unwrap();
+    assert!(matches!(node.handle(start(&run, approval)), Response::Denied { reason, .. } if reason.contains("toolchain fingerprint is missing")));
     assert_eq!(node.backend().starts.get(), 0);
     assert!(!root.join("state/runs").join(&run.id).exists());
     drop(node); let _ = fs::remove_dir_all(root);
@@ -181,7 +195,7 @@ fn restart_with_unresolved_launch_marker_never_starts_the_attempt_twice() {
     let config = Config { version: 1, machine: "machine-1".into(), projects: [
         (run.project.clone(), aether_node::ProjectPolicy { source_bare: source, full: true, release: true })].into_iter().collect() };
     let state_dir = root.join("state");
-    let restarted = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), state_dir }).unwrap();
+    let restarted = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), environment_ready: Cell::new(true), state_dir }).unwrap();
     assert!(matches!(restarted.handle(request), Response::Status { state, .. } if state == "uncertain"));
     assert_eq!(restarted.backend().starts.get(), 0);
     drop(restarted); let _ = fs::remove_dir_all(root);
@@ -276,7 +290,7 @@ fn one_unresolved_attempt_blocks_another_project_alias_on_the_node() {
     let policy = aether_node::ProjectPolicy { source_bare: source, full: true, release: true };
     let config = Config { version: 1, machine: "machine-1".into(), projects: [
         ("a".repeat(64), policy.clone()), ("c".repeat(64), policy)].into_iter().collect() };
-    let other_process = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), state_dir }).unwrap();
+    let other_process = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), environment_ready: Cell::new(true), state_dir }).unwrap();
     assert!(matches!(other_process.handle(start(&second, approval)), Response::Refused { reason, .. } if reason == "worker_busy"));
     assert_eq!(node.backend().starts.get(), 1);
     assert_eq!(other_process.backend().starts.get(), 0);
