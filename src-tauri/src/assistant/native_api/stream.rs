@@ -116,6 +116,7 @@ fn arguments(raw: &str) -> Option<Value> {
 
 struct Responses {
     fail: Fail,
+    created: bool,
     completed: bool,
     text: String,
     bytes: usize,
@@ -126,7 +127,7 @@ struct Responses {
 
 impl Responses {
     fn new(fail: Fail) -> Self {
-        Self { fail, completed: false, text: String::new(), bytes: 0, output: None,
+        Self { fail, created: false, completed: false, text: String::new(), bytes: 0, output: None,
             model: None, usage: Usage::default() }
     }
 
@@ -181,6 +182,26 @@ impl Responses {
     }
 }
 
+/// Whether a Responses SSE event type names a server-side built-in tool or MCP event (never plain `function_call_arguments`).
+fn is_responses_server_tool_event(kind: &str) -> bool {
+    let Some(rest) = kind.strip_prefix("response.") else { return false };
+    let head = rest.split('.').next().unwrap_or_default();
+    if head == "function_call_arguments" {
+        return false;
+    }
+    head.ends_with("_call")
+        || head.contains("_call_")
+        || head == "mcp_list_tools"
+        || head.starts_with("mcp_approval_")
+}
+
+/// Whether a content part type in a Responses `content_part` event looks like a server-side tool block.
+fn is_responses_server_tool_part(part_type: &str) -> bool {
+    ["tool", "call", "mcp", "search", "computer", "shell", "code_interpreter"]
+        .iter()
+        .any(|word| part_type.contains(word))
+}
+
 impl Parser for Responses {
     fn frame(&mut self, data: &str, emit: &mut dyn FnMut(&str) -> Result<()>) -> Result<bool> {
         let fail = self.fail;
@@ -189,7 +210,8 @@ impl Parser for Responses {
         }
         if self.completed { return Err(fail("invalid")); }
         let event: Value = serde_json::from_str(data).map_err(|_| fail("invalid"))?;
-        match event["type"].as_str().unwrap_or_default() {
+        let kind = event["type"].as_str().unwrap_or_default();
+        match kind {
             "response.output_text.delta" => {
                 let delta = event["delta"].as_str().ok_or_else(|| fail("invalid"))?;
                 append(&mut self.text, &mut self.bytes, delta, fail, emit)?;
@@ -199,19 +221,50 @@ impl Parser for Responses {
             "response.incomplete" if event["response"]["incomplete_details"]["reason"] == "max_output_tokens" => Err(generation_limit(fail)),
             "response.incomplete" => Err(fail("invalid")),
             "response.failed" | "error" => {
-                let error = if event["type"] == "error" { &event } else { &event["response"]["error"] };
+                let error = if kind == "error" { &event } else { &event["response"]["error"] };
                 if crate::assistant::overflow::is_error(error) { Err(crate::assistant::overflow::error()) }
                 else { Err(fail("invalid")) }
             }
-            // Reasoning, tool argument deltas and item notifications are not user-facing text. The
-            // completed response carries the authoritative output, including encrypted reasoning.
-            "response.created" | "response.queued" | "response.in_progress" | "response.output_item.added"
-            | "response.output_item.done" | "response.content_part.added" | "response.content_part.done"
-            | "response.function_call_arguments.delta" | "response.function_call_arguments.done"
-            | "response.reasoning_text.delta" | "response.reasoning_text.done"
-            | "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done"
-            | "response.reasoning_summary_text.delta" | "response.reasoning_summary_text.done"
-            | "response.output_text.done" => Ok(true),
+            "response.output_item.added" | "response.output_item.done" => {
+                let item = event["item"].as_object().ok_or_else(|| fail("invalid"))?;
+                match item.get("type").and_then(Value::as_str) {
+                    Some("reasoning" | "function_call") => Ok(false),
+                    Some("message") if item.get("role").is_none_or(|r| r.is_null() || r.as_str() == Some("assistant")) => Ok(false),
+                    Some("message") => Err(fail("invalid")),
+                    Some(_) => Err(fail("tool_use")),
+                    None => Err(fail("invalid")),
+                }
+            }
+            "response.content_part.added" | "response.content_part.done" => {
+                let part = event["part"].as_object().ok_or_else(|| fail("invalid"))?;
+                match part.get("type").and_then(Value::as_str) {
+                    Some("output_text" | "summary_text" | "reasoning_text") => Ok(false),
+                    Some(other) if is_responses_server_tool_part(other) => Err(fail("tool_use")),
+                    _ => Err(fail("invalid")),
+                }
+            }
+            // Genuine streaming progress deltas (not user-facing text) keep the idle window alive
+            // while the model thinks or streams function call arguments.
+            "response.function_call_arguments.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.delta" => {
+                let delta = event["delta"].as_str().ok_or_else(|| fail("invalid"))?;
+                Ok(!delta.is_empty())
+            }
+            "response.created" => Ok(!std::mem::replace(&mut self.created, true)),
+            // Pure lifecycle metadata, annotations and keepalives are accepted without advancing
+            // the idle clock so no-op frames cannot mask a stalled stream.
+            "response.queued"
+            | "response.in_progress"
+            | "response.function_call_arguments.done"
+            | "response.reasoning_text.done"
+            | "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done"
+            | "response.reasoning_summary_text.done"
+            | "response.output_text.done"
+            | "response.output_text.annotation.added"
+            | "keepalive" => Ok(false),
+            other if is_responses_server_tool_event(other) => Err(fail("tool_use")),
             _ => Err(fail("invalid")),
         }
     }
@@ -620,5 +673,93 @@ mod responses_tests {
         ]}}).to_string();
         assert_eq!(parser.frame(&response, &mut emit).unwrap(), true);
         assert_eq!(parser.finish().err().unwrap().code, "tool_use");
+    }
+
+    #[test]
+    fn responses_fails_fast_on_server_side_tool_items_and_events() {
+        let mut emit = |_text: &str| -> Result<()> { Ok(()) };
+        for item_type in [
+            "web_search_call",
+            "code_interpreter_call",
+            "file_search_call",
+            "mcp_call",
+            "computer_call",
+            "local_shell_call",
+            "shell_call",
+            "custom_tool_call",
+            "apply_patch_call",
+            "image_generation_call",
+        ] {
+            for event_type in ["response.output_item.added", "response.output_item.done"] {
+                let mut parser = parser(Wire::OpenAi);
+                let frame = json!({"type": event_type, "item": {"type": item_type}}).to_string();
+                assert_eq!(parser.frame(&frame, &mut emit).unwrap_err().code, "tool_use", "{event_type} {item_type}");
+            }
+        }
+        for event_type in [
+            "response.web_search_call.in_progress",
+            "response.file_search_call.searching",
+            "response.code_interpreter_call_code.delta",
+            "response.mcp_call.in_progress",
+            "response.mcp_call_arguments.delta",
+            "response.mcp_list_tools.in_progress",
+            "response.mcp_approval_request",
+            "response.custom_tool_call_input.delta",
+            "response.image_generation_call.generating",
+        ] {
+            let mut parser = parser(Wire::OpenAi);
+            let frame = json!({"type": event_type}).to_string();
+            assert_eq!(parser.frame(&frame, &mut emit).unwrap_err().code, "tool_use", "{event_type}");
+        }
+    }
+
+    #[test]
+    fn responses_fails_fast_on_refusal_and_disallowed_content_parts_and_roles() {
+        let mut emit = |_text: &str| -> Result<()> { Ok(()) };
+        for event_type in ["response.content_part.added", "response.content_part.done"] {
+            let mut refusal_parser = parser(Wire::OpenAi);
+            let refusal = json!({"type": event_type, "part": {"type": "refusal", "refusal": "no"}}).to_string();
+            assert_eq!(refusal_parser.frame(&refusal, &mut emit).unwrap_err().code, "invalid", "{event_type}");
+
+            let mut tool_part = parser(Wire::OpenAi);
+            let mcp = json!({"type": event_type, "part": {"type": "mcp_call"}}).to_string();
+            assert_eq!(tool_part.frame(&mcp, &mut emit).unwrap_err().code, "tool_use", "{event_type}");
+        }
+        let mut bad_role = parser(Wire::OpenAi);
+        let frame = json!({"type": "response.output_item.added", "item": {"type": "message", "role": "user"}}).to_string();
+        assert_eq!(bad_role.frame(&frame, &mut emit).unwrap_err().code, "invalid");
+    }
+
+    #[test]
+    fn responses_allowlist_distinguishes_progress_deltas_noops_and_unknown_events() {
+        let mut parser = parser(Wire::OpenAi);
+        let mut visible = String::new();
+        let mut emit = |text: &str| -> Result<()> { visible.push_str(text); Ok(()) };
+
+        assert_eq!(parser.frame(r#"{"type":"response.created"}"#, &mut emit).unwrap(), true);
+        assert_eq!(parser.frame(r#"{"type":"response.created"}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.queued"}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.in_progress"}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"keepalive"}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.output_item.added","item":{"type":"reasoning"}}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.output_item.added","item":{"type":"function_call","call_id":"c1","name":"echo"}}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.output_item.added","item":{"type":"message","role":"assistant"}}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.output_item.added","item":{"type":"message"}}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.content_part.added","part":{"type":"output_text","text":""}}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.content_part.added","part":{"type":"summary_text","text":""}}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.content_part.added","part":{"type":"reasoning_text","text":""}}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.reasoning_summary_part.added"}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.reasoning_summary_text.delta","delta":"thinking"}"#, &mut emit).unwrap(), true);
+        assert_eq!(parser.frame(r#"{"type":"response.reasoning_summary_text.delta","delta":""}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.reasoning_text.delta","delta":"more"}"#, &mut emit).unwrap(), true);
+        assert_eq!(parser.frame(r#"{"type":"response.reasoning_summary_text.done"}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.reasoning_summary_part.done"}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.reasoning_text.done"}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.output_text.annotation.added","annotation":{}}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.output_text.done"}"#, &mut emit).unwrap(), false);
+        assert_eq!(parser.frame(r#"{"type":"response.function_call_arguments.done"}"#, &mut emit).unwrap(), false);
+        assert!(visible.is_empty());
+
+        assert_eq!(parser.frame(r#"{"type":"response.unknown_event"}"#, &mut emit).unwrap_err().code, "invalid");
     }
 }
