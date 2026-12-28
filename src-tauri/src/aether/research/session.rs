@@ -1,13 +1,29 @@
 //! One web decision per original user turn. The MCP and envelope transports share
 //! this slot, including the rule that a result is evidence, never a new command.
 use super::*;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use serde_json::{json, Value};
 
 pub(super) const TRANSIENT: &str = "temporary web transport failure";
 const NO_QUERY: &str = "No hay una consulta pública disponible aquí. Escribe un tema público en un mensaje separado.";
 const LOCAL: &str = "Solo local: no se envió ninguna consulta. Puedes cambiarlo en /web.";
 const ASK: &str = "Esperando tu autorización para consultar internet.";
+const MAX_WEB_SEARCHES_PER_TURN: u8 = 3;
+const MAX_WEB_FETCHES_PER_TURN: u8 = 2;
+const MAX_MERGED_SOURCES: usize = 12;
+
+#[derive(Clone)]
+struct WebRecord {
+    provider: String,
+    retrieved: String,
+    sources: Vec<Citation>,
+    notice: String,
+}
+
+fn contains_forbidden_literal(query: &str, forbidden: &[String]) -> bool {
+    let lower = query.to_ascii_lowercase();
+    forbidden.iter().any(|needle| needle.len() >= 6 && lower.contains(needle.as_str()))
+}
 
 #[derive(Clone)]
 enum Input {
@@ -55,10 +71,20 @@ impl Session {
 #[derive(Default)]
 pub(in crate::aether) struct State {
     sessions: HashMap<Option<String>, Session>,
-    // Present only for a fresh, untruncated typed message, never a continuation.
     turn: Option<Request>,
-    note: Option<String>,
-    used: bool,
+    original_user: Option<String>,
+    forbidden_literals: Vec<String>,
+    block_reason: Option<String>,
+    searches_used: u8,
+    fetches_used: u8,
+    tainted_by_web: bool,
+    local_read_tainted: bool,
+    allowed_urls: HashSet<String>,
+    seen_queries: HashSet<String>,
+    evidence: Vec<WebRecord>,
+    ask_prompt: Option<String>,
+    last_error: Option<String>,
+    finalized: bool,
 }
 
 pub(in crate::aether) struct Scope<'a>(&'a Mutex<State>);
@@ -66,8 +92,19 @@ impl Drop for Scope<'_> {
     fn drop(&mut self) {
         let mut state = self.0.lock().unwrap();
         state.turn = None;
-        state.note = None;
-        state.used = false;
+        state.original_user = None;
+        state.forbidden_literals.clear();
+        state.block_reason = None;
+        state.searches_used = 0;
+        state.fetches_used = 0;
+        state.tainted_by_web = false;
+        state.local_read_tainted = false;
+        state.allowed_urls.clear();
+        state.seen_queries.clear();
+        state.evidence.clear();
+        state.ask_prompt = None;
+        state.last_error = None;
+        state.finalized = false;
     }
 }
 
@@ -159,12 +196,68 @@ impl Aether {
         self.web_session(|s| s.decisions.back().cloned().unwrap_or_else(|| "Sin consultas web.".into()))
     }
 
-    pub(in crate::aether) fn begin_web_turn(&self, user: &str, engine: &EngineSnapshot, reason: Option<&str>) -> Scope<'_> {
+    pub(super) fn web_action_applies(&self, act: &Action) -> bool {
+        self.web_session(|s| match act {
+            Action::Show => s.answer.is_some() || s.error.is_some(),
+            Action::Accept => s.pending.is_some() || s.offer.is_some(),
+            Action::Switch => matches!(s.last, Some(Input::Search(..))),
+            Action::Retry | Action::Unquote | Action::Exa | Action::Tavily => s.last.is_some(),
+        })
+    }
+
+    pub(in crate::aether) fn web_status_line(&self, engine: &EngineSnapshot) -> String {
+        if crate::offline::enabled() {
+            return "\nWeb search: disabled (offline mode; AETHER_OFFLINE=1).\n".into();
+        }
+        if self.plan_mode() {
+            return "\nWeb search: disabled (plan mode active).\n".into();
+        }
+        let current = settings::load();
+        if current.mode == Mode::Local {
+            return "\nWeb search: disabled (local-only mode; user can change it with /web).\n".into();
+        }
+        let request = Request::new(String::new(), engine);
+        let primary = self.search_target(&request).label;
+        let native = request.provider.as_ref().and_then(|p| p.native_search()).is_some();
+        let fallback = if native && request.choice == Choice::Auto {
+            if web_research::fallback::tavily_available() { ", fallback=Tavily/Exa" } else { ", fallback=Exa" }
+        } else {
+            ""
+        };
+        let mode = match current.mode {
+            Mode::Auto => "auto",
+            Mode::Ask => "ask",
+            Mode::Always => "always",
+            Mode::Local => "local",
+        };
+        format!("\nWeb search: enabled (mode={mode}, primary={primary}{fallback}). Connectivity is not probed until a search runs.\n")
+    }
+
+    pub(in crate::aether) fn begin_web_turn(&self, user: &str, engine: &EngineSnapshot, reason: Option<&str>, selected: Option<&str>) -> Scope<'_> {
         let blocked = self.web_block().or_else(|| reason.map(str::to_owned))
             .or_else(|| declines_lookup(&fold_ascii(user)).then(|| "Pediste una respuesta sin internet.".to_owned()));
-        let followup = action(user).is_some();
+        let followup = action(user).is_some_and(|act| self.web_action_applies(&act));
         let eligible = blocked.is_none() && !followup;
         let request = eligible.then(|| Request::new(user.to_owned(), engine));
+        let mut forbidden = Vec::new();
+        if let Some(id) = selected.map(str::trim).filter(|id| id.len() >= 6) {
+            forbidden.push(id.to_ascii_lowercase());
+        }
+        if let Some(memory) = self.assistant.memory() {
+            for root in memory.aether_roots() {
+                if root.len() >= 6 {
+                    forbidden.push(root.to_ascii_lowercase());
+                }
+            }
+        }
+        for var in ["USERPROFILE", "HOME"] {
+            if let Ok(val) = std::env::var(var) {
+                let trimmed = val.trim();
+                if trimmed.len() >= 6 {
+                    forbidden.push(trimmed.to_ascii_lowercase());
+                }
+            }
+        }
         self.web_session(|s| {
             s.note(blocked.as_deref().unwrap_or("Respuesta local: no se solicitó una búsqueda web."));
             if !followup {
@@ -175,8 +268,19 @@ impl Aether {
         });
         let mut state = self.web.lock().unwrap();
         state.turn = request;
-        state.used = false;
-        state.note = None;
+        state.original_user = Some(user.to_owned());
+        state.forbidden_literals = forbidden;
+        state.block_reason = blocked;
+        state.searches_used = 0;
+        state.fetches_used = 0;
+        state.tainted_by_web = false;
+        state.local_read_tainted = false;
+        state.allowed_urls.clear();
+        state.seen_queries.clear();
+        state.evidence.clear();
+        state.ask_prompt = None;
+        state.last_error = None;
+        state.finalized = false;
         Scope(&self.web)
     }
 
@@ -259,7 +363,7 @@ impl Aether {
         let Some(input) = input else { return NO_QUERY.into(); };
         let Input::Search(query, choice) = input else {
             if !matches!(action, Action::Accept | Action::Retry) { return "La lectura de una página no usa un buscador.".into(); }
-            return self.read_page(input.text()).map_or_else(|why| why, |(_, answer)| answer);
+            return self.read_page(input.text(), false).map_or_else(|why| why, |(_, answer)| answer);
         };
         let mut request = Request::new(query, engine);
         request.choice = match action {
@@ -373,7 +477,7 @@ impl Aether {
         reply.unwrap_or_else(|why| why)
     }
 
-    fn read_page(&self, url: &str) -> Result<(NativeAnswer, String), String> {
+    fn read_page(&self, url: &str, preserve_search: bool) -> Result<(NativeAnswer, String), String> {
         if let Some(why) = self.web_block() { return Err(why); }
         web_fetch::validate(url)?;
         let memory = self.assistant.memory().ok_or("No hay registro de auditoría. No se leyó la página.")?;
@@ -389,44 +493,93 @@ impl Aether {
         });
         let _ = memory.audit_update_status(&id, if result.is_ok() { "auto_ok" } else { "failed" });
         let reply = result.as_ref().map(|(_, s)| s.clone()).map_err(|e| e.to_owned());
-        self.web_session(|s| s.remember(Input::Page(url.into()), "HTTPS", &reply));
+        if !preserve_search {
+            self.web_session(|s| s.remember(Input::Page(url.into()), "HTTPS", &reply));
+        }
         result
     }
 
-    pub(in crate::aether) fn web_tool(&self, call: &Call, original: Option<&str>) -> ToolOutcome {
+    pub(in crate::aether) fn mark_local_read_taint(&self) {
+        self.web.lock().unwrap().local_read_tainted = true;
+    }
+
+    pub(in crate::aether) fn web_tainted(&self) -> bool {
+        self.web.lock().unwrap().tainted_by_web
+    }
+
+    pub(in crate::aether) fn web_tool(&self, call: &Call, _original: Option<&str>) -> ToolOutcome {
         let refuse = |why: &str| self.refuse(&call.tool, &format!("{}: {why}", call.tool));
         if let Some(why) = self.web_block() { return refuse(&why); }
         let page = call.tool == FETCH;
         let field = if page { "url" } else { "query" };
-        let Some(value) = call.args.as_object().filter(|args| args.len() == 1)
+        let Some(raw_value) = call.args.as_object().filter(|args| args.len() == 1)
             .and_then(|args| args.get(field)).and_then(Value::as_str) else { return refuse(INVALID_QUERY); };
-        let mut request = {
-            let mut state = self.web.lock().unwrap();
-            let Some(req) = state.turn.as_ref().filter(|r| !state.used && original.map(str::trim) == Some(r.query.as_str())) else {
-                drop(state);
-                return refuse("se necesita una pregunta pública independiente de este turno");
-            };
-            // A model may decide to use a tool, never compose bytes out of history,
-            // an attachment, a local read, or data returned by a previous tool.
-            let literal = if page { req.query.split_whitespace().any(|word| word == value) }
-                else { req.query == value };
-            if !literal { drop(state); return refuse(INVALID_QUERY); }
-            let req = req.clone();
-            state.used = true;
-            req
-        };
+        let value = raw_value.trim();
+        if value.is_empty() { return refuse(INVALID_QUERY); }
+
         let check = if page { web_fetch::validate(value) } else { validate_query(value) };
         if let Err(why) = check { return refuse(&why); }
+
+        let (mut request, original_user) = {
+            let mut state = self.web.lock().unwrap();
+            if state.local_read_tainted {
+                drop(state);
+                return refuse("no se puede consultar internet tras leer datos locales en este mismo turno");
+            }
+            let Some(req) = state.turn.clone() else {
+                let why = state.block_reason.clone()
+                    .unwrap_or_else(|| "la consulta web no está habilitada en este turno".to_owned());
+                drop(state);
+                return refuse(&why);
+            };
+            if !page && contains_forbidden_literal(value, &state.forbidden_literals) {
+                drop(state);
+                return refuse(INVALID_QUERY);
+            }
+            if page {
+                let from_user = state.original_user.as_deref()
+                    .is_some_and(|u| u.split_whitespace().any(|w| w.trim_matches(['(', ')', '<', '>', ',', '.', ';', '"', '\'']) == value));
+                let from_search = state.allowed_urls.contains(value);
+                if !from_user && !from_search {
+                    drop(state);
+                    return refuse("solo se pueden leer páginas HTTPS indicadas por el usuario o devueltas por web_search en este turno");
+                }
+                if state.fetches_used >= MAX_WEB_FETCHES_PER_TURN {
+                    drop(state);
+                    return refuse("se alcanzó el límite de páginas leídas en este turno; responde con la evidencia recibida");
+                }
+                state.fetches_used += 1;
+            } else {
+                if state.searches_used >= MAX_WEB_SEARCHES_PER_TURN {
+                    drop(state);
+                    return refuse("se alcanzó el límite de búsquedas web en este turno; responde con la evidencia recibida");
+                }
+                let key = words(value);
+                if !key.is_empty() && !state.seen_queries.insert(key) {
+                    drop(state);
+                    return refuse("ya se buscó esa misma consulta en este turno; reformula con términos distintos o responde con la evidencia recibida");
+                }
+                state.searches_used += 1;
+            }
+            (req, state.original_user.clone())
+        };
+
         request.query = value.to_owned();
         let label = if page { "HTTPS" } else { self.search_target(&request).label };
         if settings::load().mode == Mode::Ask {
-            let input = if page { Input::Page(request.query.clone()) } else { Input::Search(request.query.clone(), request.choice) };
-            let prompt = self.offer_web(input, label, (!page).then_some(request));
-            self.web.lock().unwrap().note = Some(prompt);
-            return ToolOutcome::Result(json!({"status":"needs_confirmation","provider":label,"query":value}).to_string());
+            let explicit = !page && original_user.as_deref().is_some_and(explicit_web_request);
+            if !explicit {
+                let input = if page { Input::Page(request.query.clone()) } else { Input::Search(request.query.clone(), request.choice) };
+                let prompt = self.offer_web(input, label, (!page).then_some(request));
+                let mut state = self.web.lock().unwrap();
+                state.ask_prompt = Some(prompt);
+                state.tainted_by_web = true;
+                return ToolOutcome::Result(json!({"status":"needs_confirmation","provider":label,"query":value}).to_string());
+            }
         }
         let result = if page {
-            self.read_page(value).map(|(page, _)| (page, label, String::new()))
+            let preserve_search = self.web.lock().unwrap().searches_used > 0;
+            self.read_page(value, preserve_search).map(|(page_ans, _)| (page_ans, label, String::new()))
         } else {
             let (target, result, notice) = self.lookup(&request);
             let reply = result.as_ref().map_err(|e| e.to_owned()).and_then(|evidence|
@@ -437,31 +590,119 @@ impl Aether {
         };
         match result {
             Err(why) => {
-                self.web.lock().unwrap().note = Some(why.clone());
+                self.web.lock().unwrap().last_error = Some(why.clone());
                 refuse(&why)
             }
             Ok((answer, label, notice)) => {
-                let sources = answer.sources.iter().map(citation_line).collect::<Vec<_>>().join("\n");
-                let footer = if sources.is_empty() { format!("{notice}{label}: sin enlaces verificables.") }
-                    else { format!("{notice}Fuentes de {label} (consulta: {}):\n{sources}", answer.retrieved) };
-                self.web.lock().unwrap().note = Some(footer);
+                {
+                    let mut state = self.web.lock().unwrap();
+                    state.tainted_by_web = true;
+                    for row in &answer.sources {
+                        state.allowed_urls.insert(row.url.clone());
+                    }
+                    state.evidence.push(WebRecord {
+                        provider: label.to_owned(),
+                        retrieved: answer.retrieved.clone(),
+                        sources: answer.sources.clone(),
+                        notice: notice.clone(),
+                    });
+                }
                 let mut evidence = web_evidence(value, label, &answer);
-                if !notice.is_empty() && !matches!(label, "Exa" | "Tavily") {
-                    evidence["coverage"] = json!("limited");
+                if !notice.is_empty() {
+                    evidence["notice"] = json!(notice.trim());
+                    if !matches!(label, "Exa" | "Tavily") {
+                        evidence["coverage"] = json!("limited");
+                    }
                 }
                 ToolOutcome::Result(evidence.to_string())
             }
         }
     }
 
-    pub(in crate::aether) fn web_used(&self) -> bool { self.web.lock().unwrap().used }
+    pub(in crate::aether) fn finalize_web_reply(&self, raw_reply: &str) -> String {
+        let (evidence, ask_prompt, last_error) = {
+            let mut state = self.web.lock().unwrap();
+            if state.finalized {
+                return raw_reply.to_owned();
+            }
+            if state.evidence.is_empty() && state.ask_prompt.is_none() && state.last_error.is_none() {
+                return raw_reply.to_owned();
+            }
+            state.finalized = true;
+            (
+                std::mem::take(&mut state.evidence),
+                state.ask_prompt.take(),
+                state.last_error.take(),
+            )
+        };
+        if !evidence.is_empty() {
+            let mut sources: Vec<Citation> = Vec::new();
+            let mut providers: Vec<String> = Vec::new();
+            let mut notices: Vec<String> = Vec::new();
+            let mut retrieved = String::new();
+            for rec in evidence {
+                if !providers.iter().any(|p| p == &rec.provider) {
+                    providers.push(rec.provider);
+                }
+                if !rec.retrieved.is_empty() {
+                    retrieved = rec.retrieved;
+                }
+                let note = rec.notice.trim();
+                if !note.is_empty() && !notices.iter().any(|n| n == note) {
+                    notices.push(note.to_owned());
+                }
+                for row in rec.sources {
+                    if sources.len() < MAX_MERGED_SOURCES && !sources.iter().any(|s| s.url == row.url) {
+                        sources.push(row);
+                    }
+                }
+            }
+            let hosts: Vec<String> = sources.iter().filter_map(|row| prose::host(&row.url)).collect();
+            let cleaned = plain_summary(&without_model_citations(raw_reply), &hosts)
+                .unwrap_or_else(|| "La búsqueda no devolvió un resumen que pueda mostrarte.".to_owned());
+            let label = providers.join(" y ");
+            let prefix = if notices.is_empty() { String::new() } else { format!("{}\n\n", notices.join("\n")) };
+            let footer = if sources.is_empty() {
+                format!("Búsqueda de {label} sin enlaces verificables.")
+            } else {
+                let lines: Vec<String> = sources.iter().map(citation_line).collect();
+                format!("Fuentes de {label} (consulta: {retrieved}):\n{}", lines.join("\n"))
+            };
+            let final_text = format!("{prefix}{cleaned}\n\n{footer}");
+            self.web_session(|s| {
+                if s.last.is_some() {
+                    s.answer = Some(final_text.clone());
+                    s.error = None;
+                }
+            });
+            return final_text;
+        }
+        if let Some(prompt) = ask_prompt {
+            if raw_reply.contains("Buscar en internet") {
+                return raw_reply.to_owned();
+            }
+            if raw_reply.trim().is_empty() {
+                return prompt;
+            }
+            return format!("{}\n\n{prompt}", raw_reply.trim_end());
+        }
+        if let Some(err) = last_error {
+            if raw_reply.trim().is_empty() {
+                return err;
+            }
+            if !raw_reply.contains(&err) && !raw_reply.to_lowercase().contains("no pudo completar") {
+                return format!("{}\n\nNota web: {err}", raw_reply.trim_end());
+            }
+        }
+        raw_reply.to_owned()
+    }
 
     pub(in crate::aether) fn take_web_note(&self) -> Option<String> {
-        let note = self.web.lock().unwrap().note.take();
-        if note.is_none() && self.web_decision().starts_with("Respondí con documentos locales.") {
+        if self.web.lock().unwrap().finalized { return None; }
+        if self.web_decision().starts_with("Respondí con documentos locales.") {
             // The console already projects the decision on the answer.
             if self.console_events.lock().unwrap().is_none() { return Some(self.web_decision()); }
         }
-        note
+        None
     }
 }
