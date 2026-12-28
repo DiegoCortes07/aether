@@ -8,7 +8,7 @@ const MAX_FRAGMENT_BYTES: usize = 320;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Intent {
-    Start, Resume, Overview, Recall, Source, Pause, Cancel, Done, Mute, ForgetGoal,
+    Start, Resume, Overview, Recall, Source, Pause, Cancel, Done, Mute, Unmute, ForgetGoal,
     ForgetDecision, Correct, ProjectOnly, OptOut, OptIn, Decision, Preference, Constraint,
     Pending, Blocked, Unblocked, Verified, Wait, Promise, Reported,
 }
@@ -73,6 +73,8 @@ pub(super) fn terms(text: &str) -> BTreeSet<String> {
             "dibujos" | "drawing" | "drawings" => "dibujo",
             "permisos" | "permission" | "permissions" => "permiso",
             "conexiones" | "connection" | "connections" => "conexion",
+            "prueba" | "pruebas" | "tests" | "test" | "compilar" | "compilacion" | "compilaciones"
+                | "builds" | "build" | "verificaciones" | "verificacion" | "validacion" => "validacion",
             "projects" => "proyecto",
             _ => word.as_str(),
         };
@@ -129,6 +131,7 @@ fn classify(text: &str) -> Vec<Intent> {
     else if starts(&["olvida el objetivo", "olvida esa meta", "olvida ese objetivo", "forget this goal", "forget the goal"]) { ForgetGoal }
     else if starts(&["no quiero que me vuelvas a avisar", "no quiero que me avises", "no me avises", "no sigas pendiente",
         "deja de seguir este objetivo", "silencia este objetivo", "mute this goal", "stop notifying me"]) { Mute }
+    else if starts(&["vuelve a avisarme", "reanuda los avisos", "vuelve a estar pendiente", "unmute this goal"]) { Unmute }
     else if starts(&["esto solamente aplica a este proyecto", "esto solo aplica a este proyecto", "solo aplica a este proyecto",
         "limitate a este proyecto", "scope only to this project", "project only"]) { ProjectOnly }
     else if starts(&["corrige ese recuerdo", "corrige este recuerdo", "eso ya no es cierto", "corrijo",

@@ -91,10 +91,18 @@ const VISIBLE: &str = "p.family=?1 AND (
    (p.project IS NULL AND ((p.restricted=1 AND t.conversation=?2)
       OR (p.restricted=0 AND (?3 IS NULL OR t.conversation=?2))))
    OR p.project=?3
-   OR (?3 IS NULL AND p.restricted=0 AND (?4=1 OR t.conversation=?2))
+   OR (?3 IS NULL AND p.restricted=0 AND (?4=1 OR t.conversation=?2 OR
+       p.root=(SELECT root FROM aether_purpose_focus WHERE conversation=?2)))
 ) AND NOT EXISTS (SELECT 1 FROM aether_purpose_exclusions WHERE conversation=t.conversation)";
 
 impl Memory {
+    /// A civil day, not a fixed 24-hour duration across clock changes.
+    pub(crate) fn purpose_tomorrow(&self, now: u64) -> Option<u64> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT strftime('%s',?1/1000,'unixepoch','localtime','start of day','+1 day','utc')*1000",
+            [now as i64], |r| r.get::<_, i64>(0)).ok().and_then(|v| u64::try_from(v).ok()).filter(|v| *v > now)
+    }
+
     pub(crate) fn purposes_excluded(&self, chat: &str) -> bool {
         excluded(&self.conn.lock().unwrap(), chat).unwrap_or(true)
     }
