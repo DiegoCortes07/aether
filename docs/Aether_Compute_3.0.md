@@ -5546,3 +5546,427 @@ Las rutas son relativas a `src-tauri/src/`. `worktrees/` equivale a `crates/aeth
 | C41, C42 y C43, flujos | `aether/workbench.rs`; en `aether/workbench/night/`, `schedule.rs`, `engine.rs`, `policy.rs` y `daemon.rs`; `aether/pipeline.rs`, `aether/comparison.rs`, `tui/coordinator.rs` | Una noche empezada antes de actualizar termina con su motor |
 
 [Volver al índice](#indice)
+
+---
+
+<a id="t25"></a>
+
+## T25. Recetas y flujos completos de los ejemplos
+
+Este apartado completa la sección 25 y conserva su numeración: T25.4 detalla el ejemplo 25.4. Contiene los pasos por componente, las recetas, los horarios y los cálculos. Todo es propuesta, salvo lo que lleva una ruta con número de línea. Las claves de receta posteriores al contrato 1 (T6.3) son un borrador hasta que se construya su unidad. Nombres, velocidades y duraciones son ilustrativos; los precios se consultaron el 27-12-2026.
+
+Los ejemplos usan estos destinos:
+
+| Destino | Qué guarda | Qué ejecuta |
+|---|---|---|
+| `taller` | Código y copia preparada; ni sesiones ni secretos | Compilaciones, pruebas y guiones |
+| `taller-agentes` | Sesiones oficiales de los CLI | Agentes |
+| `taller-planes` | Planes, claves de proveedor con permisos limitados y nombre del canal de avisos | Las decisiones, con el PC apagado |
+| GitHub Actions, Hugging Face Jobs, RunPod | Nada después de borrar cada trabajo, salvo lo que quede en el almacén | Un trabajo por alquiler |
+
+Los tres primeros son cuentas del mismo equipo Linux (decisión D26) y comparten la memoria.
+
+### T25.1 Ejecutable de Windows con GitHub Actions
+
+La receta es `aether-windows` (T17.10) y el funcionamiento del ejecutor está en T17.1.
+
+| Paso | Unidad | Qué ocurre | Qué queda guardado |
+|---|---|---|---|
+| 1 | C8 | Se fijan la receta y el commit, y se anota qué agente escribió el código (`for_run`) | Petición y su huella |
+| 2 | C7 | Se descartan `taller`, por sistema, y el PC, por la norma del repositorio | Destino y motivo de cada descarte |
+| 3 | C7 | Se comprueba que GitHub tiene ese commit exacto. Si no, con C17 se propone la rama temporal | Commit comprobado |
+| 4 | C8 | Tarjeta con commit, límite de 150 minutos, archivos y coste | Aprobación ligada a la huella |
+| 5 | C6 | Se guarda el intento antes de llamar a GitHub | Intento en `offered`, con su etiqueta |
+| 6 | C7 | GitHub ejecuta los pasos de la receta | Identificador de la ejecución |
+| 7 | C7 | Se descarga en una carpeta nueva, se comparan nombres y huellas y se renombra | Cinco archivos, 57,6 MB |
+| 8 | C7 | El PC escribe el recibo con lo recogido | `built_on` y `tested_on` con `windows-x64` |
+
+- Si pasan las pruebas del commit en otro intento de esa plataforma, mostrar «código probado» junto a la receta y el entorno. No presentar el archivo como probado sin una prueba ligada a su huella.
+- Con la rama temporal (C17), se publica un commit con los cambios sin confirmar, se borra la rama al terminar y el recibo lleva `publishable: false`.
+- Si se deniega la publicación, en este repositorio solo queda pedir de forma expresa una compilación en el PC (`AGENTS.md:11`).
+
+### T25.2 Compilar y probar en un servidor propio, con cambios sin confirmar
+
+Las recetas son `project:verify.full` y `release-linux` (sección 6.3), en dos ejecuciones. La primera acredita pruebas del código, no del binario de la segunda, mediante `tested_on: linux-x64` y el mismo commit.
+
+| Paso | Unidad | Qué ocurre |
+|---|---|---|
+| 1 | C13 | Se crea la instantánea con un índice temporal. No cambian la rama, el índice ni los archivos |
+| 2 | C16 | Destino: `default_machine`. La tarjeta muestra la última duración aquí y allí, o «sin medir» |
+| 3 | C13 | `git push` envía los objetos que faltan a `refs/aether/in/<id>` |
+| 4 | C10 | `start` publica la carpeta del intento y lanza la unidad del sistema |
+| 5 | C9, C15 | Espera su turno, actualiza la copia preparada, ejecuta los pasos y escribe `receipt.json` |
+| 6 | C14 | El PC lee el recibo y trae `aether-tui`, con tamaño y huella comprobados |
+| 7 | C8 | Si hay errores nuevos, los entrega a Codex |
+
+**Cuando fallan cinco pruebas y tres ya fallaban**, el recibo contiene esto:
+
+```json
+{"outcome":"failed","class":"code","verdict":null,
+ "failed_tests":["notas::busca_por_etiqueta","notas::orden","git::merge_dirty","chat::resize","runs::reserve"],
+ "base_failed_tests":["git::merge_dirty","chat::resize","runs::reserve"]}
+```
+
+Codex recibe `notas::busca_por_etiqueta` y `notas::orden`. Si las cinco ya fallaran, `verdict` valdría `preexisting` y no recibiría nada.
+
+**Correcciones.** Codex corrige en su carpeta y otra instantánea pasa por el mismo camino. El máximo de dos se cuenta por las ejecuciones con el mismo `for_run`. En la fase 2 la persona pide cada repetición; el ciclo sin intervención llega con C39, la puerta para guiones y agentes.
+
+**Integración**, siempre por orden de la persona:
+
+1. El resultado se calcula aparte, como un commit con un solo padre: la rama actual. La instantánea no entra en la historia.
+2. Se comparan sus archivos con los que siguen sin confirmar. Si coincide alguno, Aether lo nombra y no ofrece integrar.
+3. La rama avanza solo si no ha cambiado mientras tanto.
+4. En un proyecto que solo usa Git en el PC, `/merge` se niega hoy (`src-tauri/src/aether/direct/mission.rs:352`). C8 admite una excepción: un recibo de `full` del mismo commit, sin cambios sin confirmar y de una máquina autorizada para ese proyecto.
+
+**Fallos que no son del código:**
+
+| Qué pasa | Qué se ve | Qué hace Aether |
+|---|---|---|
+| Se corta la red | «En marcha, visto hace 12 min» y, más tarde, «Sin contacto desde las 02:14: no se sabe si sigue» | Pregunta al volver la conexión; no lanza otro intento |
+| Se reinicia `taller` | «Se interrumpió a las 03:12» | Otro intento, con un máximo de dos reintentos (`retry.max: 2`) |
+| No queda disco | El motivo y el espacio que falta | No repite en las mismas condiciones; propone limpiar |
+
+### T25.3 Tres agentes trabajando y el PC apagado
+
+| Paso | Unidad | Qué ocurre |
+|---|---|---|
+| 1 | C24 | `/ausencia` enumera lo que seguirá en otras máquinas y lo que se detendrá con el PC: agentes locales, subidas a medias y compilaciones |
+| 2 | C25 | Ofrece «Continuar allí» para cada agente local: sesión nueva, código exacto y resumen |
+| 3 | C22 | Una tarjeta por el plan entero: hora de fin, reintentos y respuestas permitidas de cada agente |
+| 4 | C24 | `plan.put` entrega las tres ejecuciones y sube su `epoch`. Mientras no haya respuesta, el PC no decide sobre ellas |
+| 5 | C24 | `taller-planes` guarda el plan en disco, activa su temporizador y responde `open` |
+| 6 | PC | «Ya puedes apagar este PC» |
+| 7 | C24 | `aether-node tick` comprueba el plan cada dos minutos, decide y avisa |
+
+| Agente | Hecho | Estado | Qué decide `taller-planes` |
+|---|---|---|---|
+| Codex | Entrega un commit y su encargo queda en `done` | La ejecución acaba en `ok` | Nada más; avisa si se pidió |
+| Claude Code | Pregunta algo que no figura en `answers` | `waiting`, `user`; fase `waiting_user` | Envía un aviso con una frase fija. Sin plazo, porque es una máquina propia; si otro trabajo necesita la memoria, suspende al agente y conserva la conversación |
+| Antigravity | Agota su cuota | `waiting`, `quota` | Espera a la hora de renovación |
+| Antigravity | Su proceso muere | `lost` | No lo repite, porque un agente tiene `effects: external`; conserva sus archivos |
+
+- **Reinicio de `taller`.** El temporizador se ejecuta también al arrancar. Encuentra los intentos sin recibo, los cierra como `lost` y aplica la misma regla.
+- **Vuelta del PC.** Lee el plan con `plan.get`. La responsable sigue siendo `taller-planes` hasta que acaben sus ejecuciones: responder, cancelar o dar otro encargo pasa por ella. Lo que se lance desde entonces lo dirige el PC.
+- **Entrega sin confirmar.** El PC pregunta otra vez con el mismo identificador. Si `taller-planes` no conocía el plan, anota la retirada y rechazará una entrega que llegue tarde.
+- **Lo que no puede seguir.** Las compilaciones locales y los agentes que no se llevaron se detienen al apagar el PC; la lista del paso 1 los nombra.
+
+### T25.4 Entrenamiento nocturno con tope de 10 USD
+
+La receta declara lo que el programa sabe hacer:
+
+```json
+{"recipe":1,"name":"entrenar","title":"Entrenar el modelo","kind":"task","source":"project",
+ "env":{"kind":"container","image":"registro.example/entrenar@sha256:<huella>"},
+ "steps":[{"run":["python","train.py","--config","configs/base.yaml"]}],
+ "params":{"max_steps":{"type":"number","default":12000}},
+ "needs":{"os":"linux","arch":"x64","cpu":4,"memoryMb":14000,"diskMb":50000,
+          "gpu":{"count":1,"vendor":"nvidia","memoryClassGb":24,"precision":["bf16"]}},
+ "inputs":[{"name":"datos","ref":"hf://datasets/usuario/corpus@<commit>","mode":"copy"}],
+ "outputs":[{"name":"informe","paths":["out/informe.json"],"policy":"bring","required":true},
+            {"name":"modelo","paths":["out/modelo/**"],"policy":"offer","required":true}],
+ "limits":{"timeSecs":36000,"idleSecs":1800,"logMb":64,"cost":{"currency":"USD","max_micro":10000000}},
+ "retry":{"on":["infrastructure"],"max":1},"effects":"none",
+ "trial":{"params":{"max_steps":50},"timeSecs":900},
+ "checkpoint":{"detector":"hf-trainer","everySecs":900,"keepLast":3,"keepBest":1,
+               "graceSecs":600,"resume":"auto"},
+ "metrics":{"select":{"name":"eval_loss","goal":"min"}},
+ "stopWhen":[{"metric":"loss","is":"nan"}]}
+```
+
+**Ofertas con 24 GB.** El fijo es la prueba corta de 15 minutos; en RunPod se suman 0,37 USD por 20 GB durante un mes en [Cloudflare R2](https://developers.cloudflare.com/r2/pricing/) y el [disco del contenedor](https://docs.runpod.io/pods/pricing), 50 GB. En Hugging Face los 20 GB caben en el espacio privado incluido, si no lo ocupa otra cosa. La ventana es la de la sección 13.3: `(10 / 1,10 − fijo) / precio`.
+
+| Oferta | USD por hora | Fijo | Ventana máxima | Máximo por 8 h | Cuesta menos que la L4 si su velocidad es, al menos |
+|---|---|---|---|---|---|
+| Hugging Face, L4 | [0,80](https://huggingface.co/docs/hub/jobs-pricing) | 0,20 | 11,1 h | 7,26 | — |
+| Hugging Face, A10G | [1,00](https://huggingface.co/docs/hub/jobs-pricing) | 0,25 | 8,8 h | 9,08 | 1,25 veces la suya |
+| RunPod, RTX A5000 | [0,27](https://www.runpod.io/pricing) | 0,49 | 31,8 h | 2,92 | 0,34 veces |
+| RunPod, RTX 3090 | [0,50](https://www.runpod.io/pricing) | 0,55 | 17,1 h | 5,01 | 0,63 veces |
+| RunPod, RTX 4090 | [0,89](https://www.runpod.io/pricing) | 0,65 | 9,5 h | 8,55 | 1,11 veces |
+
+La última columna compara solo el precio por hora, sin los costes fijos. Con estos datos, RunPod saldría más barato casi siempre. No va primero por lo que exige: otro adaptador (C37), un almacén general (C35) y otra cuenta con saldo. Si los entrenamientos se vuelven habituales, esa diferencia es el motivo para construirlo.
+
+**Horario**, sin esperas de GPU:
+
+| Hora | Unidad | Qué ocurre |
+|---|---|---|
+| 22:40 | C29 | Se comprueba que el conjunto de datos y el commit existen en Hugging Face. Si faltaran, no se alquilaría nada |
+| 22:45 | C28 | La persona elige la L4 con una ventana de 10 h y aprueba. Se reservan (10 × 0,80 + 0,20) × 1,10 = 9,02 USD |
+| 22:50 | C34 | Prueba corta: sonda de GPU, 50 pasos, un guardado y una reanudación. Previsión: 7 h 40 min |
+| 23:10 | C29 | Trabajo largo: un intento, [`--timeout` de 10 h y `--scheduling-timeout` de 30 min](https://huggingface.co/docs/hub/jobs-configuration). Sin el primero, se cortaría a los 30 minutos |
+| Noche | C32 | Un punto cada 15 minutos en el bucket. Quedan los tres últimos y el mejor |
+| 06:50 a 07:10 | C34 | Exporta, sube el modelo, comprueba la huella y lo registra. El recibo es lo último que sube |
+| 07:12 | C24 | `taller-planes` lee el recibo, confirma que el trabajo acabó y avisa |
+
+- **Coste calculado:** 15 minutos más 8 horas a 0,80 USD, 6,60 USD.
+- **Hora límite aprobada:** 10:00, contando dos esperas de GPU de 30 minutos, la prueba y las 10 horas. `AETHER_DEADLINE` se fija 15 minutos antes del corte de cada trabajo.
+- **Guardar cada 15 minutos** exige que el programa colabore: Trainer [guarda por pasos, épocas o mejor resultado](https://huggingface.co/docs/transformers/main/en/main_classes/trainer). El ayudante opcional lee el intervalo en `AETHER_CHECKPOINT_EVERY_SECS`.
+- **Sin `taller-planes`**, el trabajo termina igual y el modelo queda en el bucket, pero nadie reintenta ni avisa hasta que se abra Aether. La tarjeta lo dice antes de aprobar.
+
+### T25.5 Se pierde la máquina y se reanuda en otra GPU
+
+El entrenamiento es el mismo, con 18.000 pasos y otra imagen, en RunPod. El permiso incluye la sustitución, y la clave limitada de RunPod está solo en `taller-planes`:
+
+```json
+{"provision":{"provider":"runpod","max":1,"secret":"runpod-entrenar"}}
+```
+
+| Hora | Unidad | Qué ocurre |
+|---|---|---|
+| 02:52 | C24 | La RTX 4090 deja de escribir en el almacén. El intento queda `uncertain`, no «terminado» |
+| 02:57 | C37 | RunPod informa de un error. Se pide el borrado y se consulta hasta que el recurso ya no aparece. Sin esa prueba no hay segundo intento |
+| 02:59 | C32 | El proveedor confirma la pérdida y el almacén confirma que no hay recibo. Se cierra el intento como `lost`. El último punto comprobado es el paso 10.125, de las 02:40 |
+| 03:01 | C28 | Consumido: 4,62 USD y 5 h 12 min. Lo gastado viaja en `used` y se descuenta del permiso |
+| 03:03 | C37 | No hay otra RTX 4090. La oferta más barata que cabe es una [A40 de 48 GB, a 0,59 USD por hora](https://www.runpod.io/pricing) |
+| 03:05 | C37 | Se crea la máquina con [clave de idempotencia](https://docs.runpod.io/api-reference-v2/pods/create-a-pod.md) y fin a las 09:00 |
+| 03:20 | C32 | El supervisor prueba la GPU, descarga el punto, comprueba las huellas y define `AETHER_RESUME_FROM` |
+| 03:25 | C33 | El primer paso registrado es el 10.126 |
+
+Lo consumido, tal como lo recibe el segundo intento:
+
+```json
+{"attempt":2,"used":{"attempts":1,"active_s":18720,"spent_micro":4620000}}
+```
+
+**Dinero.** 5 h 55 min de A40 son 3,49 USD, más 0,04 de disco: 3,53. Con los 4,62 anteriores y 0,37 de almacén suman 8,52 USD, y 9,37 con el margen del 10 %, dentro de los 10 aprobados.
+
+**Final de la máquina.** Se envían siempre `restarts` con `policy: NEVER` y `terminateOnExit: true`, además de `stopAt`. Así, cuando el programa acaba, el pod, que es el contenedor alquilado, se borra solo. Si lo corta `stopAt`, [queda detenido y su disco se vacía](https://docs.runpod.io/pods/pod-lifecycle.md): por eso todo sale antes al almacén, y Aether pide después el borrado.
+
+| Si… | Entonces |
+|---|---|
+| El punto del paso 10.125 está dañado | Se usa el anterior y se dice cuánto se pierde. Solo se retrocede una vez |
+| No hay GPU de 24 GB o más que quepa en el dinero y en la hora | La ejecución espera con el punto conservado y avisa |
+| Falta `provision`, o el responsable es el PC apagado | Nadie crea otra máquina hasta que la persona vuelva |
+| El primer paso es el 1 | El programa ignoró el punto: se detiene |
+
+### T25.6 Veinte experimentos comparados
+
+`experimento` es la receta `entrenar` de T25.4 con tres parámetros más (`lr`, `batch` y `dropout`), los datos como entrada sin `ref` y sin `trial`: cada alquiler es corto y el programa ya se probó sin GPU. Hay tres formas de hacerlo, y cada una necesita más piezas que la anterior.
+
+| Forma | Unidades | Qué hace la persona |
+|---|---|---|
+| Serie | C26, C33 y C29 | Lanza la rejilla, mira la tabla, elige y pide la evaluación |
+| Guion | Las anteriores y C39 | Aprueba una vez; el guion compara, elige y evalúa |
+| Formato declarativo | Las anteriores, C41 y C42 | Lo mismo, con los pasos a la vista. Solo si el guion no basta |
+
+**Serie (fase 6).** La receta `experimento` se lanza como `array` con estas claves:
+
+```json
+{"kind":"array",
+ "each":{"grid":{"lr":[0.0001,0.0003,0.001,0.003,0.01],"batch":[16,32],"dropout":[0.0,0.1]},
+         "allowFailed":true},
+ "limits":{"runs":20,"parallel":4}}
+```
+
+**Guion (fase 7).** Antes se han preparado y revisado los cambios, y la prueba sin GPU ha terminado bien. La aprobación fija el commit. Receta `.aether/recipes/comparar-20.json`:
+
+```json
+{"recipe":1,"name":"comparar-20","title":"Comparar 20 configuraciones","kind":"task","source":"project",
+ "params":{"datos":{"type":"text","required":true},"prueba_final":{"type":"text","required":true}},
+ "env":{"kind":"native","tools":{"node":{"version":"24"}}},
+ "steps":[{"run":["node",".aether/flows/comparar-20.mjs"]}],
+ "needs":{"os":"linux"},
+ "limits":{"timeSecs":50400,"cost":{"currency":"USD","max_micro":37000000}},
+ "delegated":{"recipes":["experimento","evaluar"],"runs":21,"parallel":4,"timeSecs":121800,
+              "cost":{"currency":"USD","max_micro":37000000}},
+ "retry":{"on":["infrastructure"],"max":2},"effects":"idempotent"}
+```
+
+Guion `.aether/flows/comparar-20.mjs`, con las acciones de T19.1:
+
+```js
+import { execFileSync } from "node:child_process";
+import { appendFileSync, readFileSync } from "node:fs";
+
+const aether = (...args) => JSON.parse(execFileSync("aether", ["run", ...args], { encoding: "utf8" }));
+const pedir = (clave, trabajo) => { aether("request", clave, JSON.stringify(trabajo)); return clave; };
+const limites = (timeSecs, usd) => ({ timeSecs, cost: { currency: "USD", max_micro: usd * 1e6 } });
+const informar = (values, summary) => appendFileSync(process.env.AETHER_REPORT,
+  JSON.stringify({ type: "result", values, summary }) + "\n");
+const { datos, prueba_final } = JSON.parse(readFileSync(process.env.AETHER_PARAMS, "utf8"));
+
+const claves = [];
+for (const lr of [0.0001, 0.0003, 0.001, 0.003, 0.01])
+  for (const batch of [16, 32])
+    for (const dropout of [0, 0.1])
+      claves.push(pedir(`exp-${claves.length + 1}`, { recipe: "experimento",
+        params: { lr, batch, dropout }, inputs: [{ name: "datos", ref: datos }],
+        limits: limites(6000, 1.75) }));
+
+const perdida = r => r.metrics?.eval_loss?.best?.value;
+const buenos = aether("wait", ...claves)
+  .filter(r => r.outcome === "ok" && Number.isFinite(perdida(r)))
+  .sort((a, b) => perdida(a) - perdida(b));
+
+if (buenos.length < 10) {
+  informar({ correctos: buenos.length }, "Menos de 10 correctos: no se elige ninguno");
+  process.exitCode = 1;
+} else {
+  const [mejor] = buenos;
+  pedir("evaluar", { recipe: "evaluar", limits: limites(1800, 2),
+    inputs: [{ name: "modelo", ref: `run:${mejor.run}/modelo` }, { name: "datos", ref: prueba_final }] });
+  const [final] = aether("wait", "evaluar");
+  informar({ correctos: buenos.length, elegido: mejor.key, eval_loss: perdida(mejor) },
+    `Elegido ${mejor.key}, con ${buenos.length} correctos de 20`);
+  process.exitCode = final.outcome === "ok" ? 0 : 1;
+}
+```
+
+@@SIM@@
+
+El guion corre en `taller` y no gasta por sí mismo. Para que siga con el PC apagado, `taller-planes` debe dirigirlo y tener una clave limitada de Hugging Face.
+
+**Formato declarativo (borrador, condicional).** Es el flujo completo de la petición original, con el agente y la aprobación dentro. Las reglas están en T19.5:
+
+```json
+{"recipe":1,"name":"comparar-20-declarado","kind":"workflow","source":"project",
+ "effects":"idempotent","retry":{"on":["infrastructure"],"max":2},
+ "params":{"objetivo":{"type":"text","required":true}},
+ "inputs":[{"name":"datos"},{"name":"prueba_final"}],
+ "limits":{"timeSecs":50400,"cost":{"currency":"USD","max_micro":40000000},
+           "runs":23,"agentTurns":1,"parallel":4},
+ "steps":[
+  {"id":"preparar","run":{"kind":"agent","agent":"claude","mode":"autonomous","access":"edit",
+    "task":"{{objetivo}}","place":{"groups":[["own"]]},"effects":"external",
+    "limits":{"timeSecs":3600}}},
+  {"id":"humo","after":["preparar"],"run":{"recipe":"experimento","code":"preparar.code",
+    "needs":{"gpu":null},"place":{"groups":[["own"]]},"params":{"max_steps":20},
+    "inputs":[{"name":"datos","ref":"{{datos}}"}],"limits":{"timeSecs":900,"cost":null}}},
+  {"id":"autorizar","after":["humo"],"ask":{
+    "question":"¿Alquilo máquinas para estos 20 experimentos?",
+    "show":["preparar.diff","humo.receipt","cost"],
+    "offersFor":["barrido","evaluar"],"options":["autorizar","cancelar"]}},
+  {"id":"barrido","after":["autorizar"],"when":{"step":"autorizar","answer":"autorizar"},
+   "each":{"grid":{"lr":[0.0001,0.0003,0.001,0.003,0.01],"batch":[16,32],"dropout":[0.0,0.1]},
+    "parallel":4,"allowFailed":true,
+    "run":{"recipe":"experimento","code":"preparar.code",
+     "params":{"lr":"{{item.lr}}","batch":"{{item.batch}}","dropout":"{{item.dropout}}"},
+     "inputs":[{"name":"datos","ref":"{{datos}}"}],
+     "limits":{"timeSecs":6000,"cost":{"currency":"USD","max_micro":1750000}}}}},
+  {"id":"elegir","after":["barrido"],"when":{"step":"barrido","metric":"ok","min":10},
+   "select":{"from":"barrido","metric":"eval_loss","goal":"min"}},
+  {"id":"evaluar","after":["elegir"],"run":{"recipe":"evaluar","code":"preparar.code",
+    "inputs":[{"name":"modelo","ref":"step:elegir/modelo"},
+              {"name":"datos","ref":"{{prueba_final}}"}],
+    "limits":{"timeSecs":1800,"cost":{"currency":"USD","max_micro":2000000}}}}]}
+```
+
+En `humo`, `needs` y `limits` cambian solo las claves escritas: se conservan el sistema, la memoria y el plazo de inactividad de `experimento`.
+
+**Dónde ocurre cada paso pedido:**
+
+| Paso | Con el guion | En el formato declarativo |
+|---|---|---|
+| 1. Un agente prepara el script | Misión previa en `taller-agentes` | `preparar` |
+| 2. Identificar una GPU compatible | Ofertas de la tarjeta | Ofertas de `autorizar` |
+| 3. Preparar el entorno | Imagen fijada por su huella | Igual |
+| 4. Sincronizar los datos | Una subida previa; cada trabajo lee de allí | Igual |
+| 5. Ejecutar en paralelo | 20 peticiones, cuatro a la vez | `barrido` |
+| 6 y 7. Comparar y elegir | Orden por `eval_loss` | `elegir` |
+| 8. Traer lo necesario | Salidas de `evaluar`; el modelo queda en el almacén | Igual |
+| 9. Apagar lo temporal | Obligación de Aether, no del guion | Igual, del motor |
+
+**Cuentas:**
+
+| Concepto | Cálculo | Resultado |
+|---|---|---|
+| Experimentos | 5 × 2 × 2 | 20 |
+| Ejecuciones | 1 agente + 1 prueba sin GPU + 20 + 1 evaluación | 23; el guion pide 21 |
+| Dinero máximo | 20 × 1,75 + 2 | 37 USD |
+| Horas que paga cada 1,75 USD en una [L4](https://huggingface.co/docs/hub/jobs-pricing) | 1,75 / 1,10 / 0,80 | 1,99 h; el límite es de 1,67 h |
+| Duración máxima de los experimentos | 20 / 4 × 100 min | 8 h 20 min, sin esperas de GPU |
+| Tiempo del sobre | 20 × 6.000 + 1.800 | 121.800 s |
+
+**Antes de lanzarlo hay que cambiar `compute.json` a mano** (pregunta P5): los topes por plan, de 10 a 40 USD, y por día, de 12 a 40; `max_live`, de 1 a 4; y `rent.providers`, que debe incluir `hf`. El saldo prepagado debe cubrir los 37 USD.
+
+### T25.7 Procesar 100 GB fuera y traer solo el informe
+
+Los datos son 41.233 archivos que suman 100 GB. La persona pide hacerlo fuera aunque el PC termine antes.
+
+| Concepto | En el PC | En Hugging Face Jobs |
+|---|---|---|
+| Subida | 0 | 62 GB comprimidos a 20 Mbps, con un 85 % útil: 8,1 h |
+| Proceso | 1,4 h | 2 h en [`cpu-upgrade`: 8 procesadores, 32 GB de memoria, 50 GB de disco, 0,03 USD por hora](https://huggingface.co/docs/hub/jobs-pricing) |
+| Coste | 0 USD adicionales | 0,06 USD; máximo autorizado, 0,10 |
+| Almacén | — | Hasta 100 GB privados, incluidos en la [cuenta gratuita](https://huggingface.co/docs/hub/storage-limits) |
+
+La recomendación cambia si el proceso en el PC dura más que la subida, si los mismos datos se usan varias veces o si ya están en la nube.
+
+**Con C29 (fase 5):**
+
+1. El agente escribe dos programas: uno agrupa los datos en partes comprimidas de 1 GB y otro los procesa parte por parte. Los prueba con el 1 % de los archivos. Las partes exigen 62 GB libres en el PC.
+2. Aether sube las partes a un prefijo nuevo del bucket. Tras un corte, [solo se envían los archivos que faltan](https://huggingface.co/docs/hub/storage-buckets). Como un bucket no guarda versiones, Aether anota nombre, tamaño y huella de cada parte.
+3. Con todas las partes comprobadas, lanza el trabajo. Los datos se montan y se leen de una en una, porque lo leído [ocupa el disco temporal](https://huggingface.co/docs/hub/jobs-large-datasets).
+4. El trabajo escribe las tablas en el bucket y sube el recibo al final.
+5. El PC trae `informe.md` y `resumen.json`. Las tablas quedan 14 días en el bucket.
+
+```json
+{"recipe":1,"name":"procesar","title":"Procesar los registros","kind":"task","source":"project",
+ "env":{"kind":"container","image":"registro.example/procesar@sha256:<huella>"},
+ "steps":[{"run":["python","procesar.py"]}],
+ "needs":{"os":"linux","arch":"x64","cpu":8,"memoryMb":24000,"diskMb":30000},
+ "inputs":[{"name":"datos","ref":"path:<carpeta de las partes>","mode":"mount"}],
+ "outputs":[
+  {"name":"informe","paths":["out/informe.md","out/resumen.json"],"policy":"bring","required":true,"maxMb":50},
+  {"name":"tablas","paths":["out/tablas/**"],"policy":"offer","required":true,"keepDays":14}],
+ "limits":{"timeSecs":10800,"idleSecs":1800,"logMb":64,"cost":{"currency":"USD","max_micro":100000}},
+ "retry":{"on":["infrastructure"],"max":1},"effects":"none"}
+```
+
+**Con C35 y C36 (fase 6),** si los datos no caben en ese espacio o los necesitan varias nubes: `restic` cifra, sube solo los fragmentos nuevos y crea versiones, con un repositorio y una contraseña por conjunto de datos; el catálogo recuerda en qué lugares está cada versión. La segunda vez solo viajan los cambios.
+
+| Aether se niega si… | Aether lo desaconseja si… |
+|---|---|
+| Los datos son `restricted`, o son `private` y falta permiso para ese destino | El PC termina antes que la subida |
+| El precio es desconocido o el proveedor no fija hora de fin | El programa no se ha probado con una muestra |
+| No hay espacio en el almacén o en la máquina | Se pide que un agente lea todo el contenido, que además llegaría al proveedor de su modelo |
+
+| Si falla… | Resultado |
+|---|---|
+| Un archivo cambia durante la subida | La lista queda incompleta y no se lanza el trabajo |
+| El informe supera 50 MB | Pasa a `offer`, con un aviso; la ejecución sigue siendo `ok` |
+| Falta el informe | `failed`; las tablas se conservan para diagnosticar |
+
+### T25.8 Máquinas propias primero, alquiler solo si hace falta
+
+El archivo completo está en T6.9. Cada fase usa más claves:
+
+| Fase | Clave de `compute.json` | Efecto |
+|---|---|---|
+| 2 (C16) | `default_machine` | Propone siempre la misma máquina. Con otro trabajo pesado en marcha, espera su turno |
+| 4 (C22) | `without_card.machines` | Evita la tarjeta en máquinas sin sesiones ni secretos |
+| 5 (C28) | `rent`, `limits` | Permite reservar dinero, con proveedores, máximo de alquileres y topes |
+| 5 (C30) | `place.groups`, `place.spill` | `[["pc","own"],["cloud"]]` y 30 minutos: propone alquilar cuando nada propio cumple o la espera se alarga |
+
+**Un trabajo que cambia de sitio.** A las 14:00 se envía a `taller` una compilación que pide 12 GB:
+
+| Hora | Qué ocurre | Qué se ve |
+|---|---|---|
+| 14:00 | `taller` la acepta y la deja en su cola | «Espera memoria en taller: pide 12 GB y hay 4» |
+| 14:30 | Se cumple `waitSecs`. Aether pide ofertas a Hugging Face Jobs | «Esperar unos 50 min, 0 USD» o «Alquilar ahora, máximo 0,07 USD» |
+| 14:31 | La persona elige alquilar. Aether pide a `taller` que la retire | «Cancelación pedida, sin confirmar» |
+| 14:31 | `taller` escribe un recibo `refused`, con `reason: withdrawn` | — |
+| 14:32 | Con ese recibo leído, se reserva el dinero y se envía al destino nuevo | «Envío sin confirmar en Hugging Face Jobs» y después «En marcha» |
+
+- Los 0,07 USD son dos horas de `cpu-upgrade` con el margen del 10 %.
+- Si `taller` ya había empezado, contesta con su estado y no se alquila nada.
+- Si `taller` no responde, no se envía a otro sitio: podría estar en marcha.
+- Un dato desconocido de una máquina no cumple el requisito; Aether propone volver a medirlo.
+- Si el proveedor no tiene capacidad o supera el precio aprobado, la ejecución vuelve a esperar a las propias.
+- Si no se confirma el borrado de una máquina alquilada, aparece «Liberación pendiente: puede seguir costando 0,73 USD por hora». Aether la comprueba al abrir y cada hora.
+
+### T25.9 Un solo PC después de actualizar Aether
+
+| Momento | Desde | Qué cambia por dentro | Qué se ve |
+|---|---|---|---|
+| Al abrir | Fase 1 | Nada: ni procesos, ni conexiones, ni archivos nuevos | Lo mismo |
+| Al lanzar una misión | Fase 1 (C4) | Se guarda antes de lanzarla; hoy se guarda después (`src-tauri/src/aether/dispatch/tools.rs:1030-1034`) | Lo mismo |
+| Al integrar | Fase 1 (C3) | No se sobrescriben archivos ignorados | La misma confirmación |
+| Al compilar o lanzar por primera vez | Tramo 2A (C6) | Se crea `runs.db` y se guarda el intento antes de lanzarlo | La misma orden, con duración y memoria máxima |
+| Al cerrar a mitad de una compilación | Tramo 2A | Termina con el chat, como hoy, y el intento queda `lost` | «Se interrumpió a las 18:40 · [Repetir]» |
+| Con dos trabajos pesados | — | La cola del PC no cambia | Lo mismo |
+
+El supervisor que mantiene un trabajo sin la ventana llega en el tramo 2B, solo para Linux. En Windows no se prevé hasta la fase 8.
+
+**Volver a la versión anterior.** `project.json` y `radar_memory.db` no cambian. `runs.db` lleva un número de compatibilidad: una versión anterior con el mismo número sigue escribiendo; con otro, solo lee y lo dice. Una versión de Aether sin Compute no abre ese archivo, y no necesita nada de él.
+
+[Volver al índice](#indice)
