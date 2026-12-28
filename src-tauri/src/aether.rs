@@ -30,6 +30,7 @@ pub(crate) mod web_fetch;
 pub(crate) mod project_card; // pure card builder (C-01a)
 mod ambient;
 mod attention;
+mod purpose;
 mod git_tools;
 mod worktree_tools;
 pub(crate) mod agent_integration;
