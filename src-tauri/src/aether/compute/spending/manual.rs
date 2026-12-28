@@ -4,6 +4,17 @@
 use crate::aether::compute::store::Store;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
+mod binding;
+use super::GoogleWindow;
+
+pub(super) fn google_window(
+    db: &rusqlite::Connection,
+    machine: &crate::aether::compute::machines::Machine,
+    deadline_ms: u64,
+) -> Result<GoogleWindow, String> {
+    binding::google_window(db, machine, deadline_ms)
+}
+
 const TABLE: &str = "compute_spend_manual_google";
 const HELP: &str = concat!(
     "Uso manual sin conexión:\n",
@@ -12,8 +23,10 @@ const HELP: &str = concat!(
     "/gasto manual crear <alias> <corte-ms-UTC> <running|stopped|unknown> <active|retained|none|unknown> <reserved|released|unknown> <open|checked|unknown>\n",
     "/gasto manual revisar <alias> <revision> <corte-ms-UTC> <vm> <discos> <ip> <cargos>\n",
     "/gasto manual cerrar <alias> <revision>\n",
+    "/gasto manual vincular <declaración> <revisión> <equipo-registro>\n",
     "/gasto manual confirmar crear|revisar|cerrar ...\n",
-    "Crear, revisar y cerrar muestran una confirmación exacta; confirma solo lo revisado manualmente. Nada consulta ni controla Google.",
+    "/gasto manual confirmar vincular <declaración> <revisión> <equipo> <revisión-equipo> <huella-confirmación>\n",
+    "Crear, revisar, cerrar y vincular muestran una confirmación exacta; confirma solo lo revisado manualmente. Nada consulta ni controla Google.",
 );
 
 #[derive(Clone)]
@@ -29,6 +42,7 @@ pub(super) fn command(store: &mut Store, words: &[&str], now: u64) -> Result<Str
         "crear" => preview_create(&store.conn, words, now),
         "revisar" => preview_review(&store.conn, words, now),
         "cerrar" => preview_close(&store.conn, words),
+        "vincular" => binding::preview(&store.conn, words),
         "confirmar" => confirm(store, words, now),
         _ => Err(HELP.into()),
     }
@@ -134,6 +148,7 @@ fn confirm(store: &mut Store, words: &[&str], now: u64) -> Result<String, String
             if changed != 1 { return Err("La revisión cambió; no se cerró.".into()); }
             format!("Obligación manual {alias} marcada cerrada explícitamente; no confirma cargos ni actividad en Google.")
         }
+        Some("vincular") if words.len() == 8 => binding::confirm(&tx, words, now)?,
         _ => return Err(HELP.into()),
     };
     tx.commit().map_err(super::sql)?;
@@ -146,17 +161,19 @@ fn list(db: &rusqlite::Connection, now: i64, page: i64) -> Result<String, String
     let mut stmt = db.prepare("SELECT alias,revision,cutoff_ms,vm_state,disks_state,ip_state,billing_state,reviewed_ms,closed
         FROM compute_spend_manual_google ORDER BY closed, cutoff_ms, alias LIMIT 51 OFFSET ?1").map_err(super::sql)?;
     let mut out = Vec::new();
+    let mut listed = 0;
     let rows = stmt.query_map([offset], |r| Ok((
         r.get::<_,String>(0)?, r.get::<_,i64>(1)?, r.get::<_,i64>(2)?,
         r.get::<_,String>(3)?, r.get::<_,String>(4)?, r.get::<_,String>(5)?,
         r.get::<_,String>(6)?, r.get::<_,Option<i64>>(7)?, r.get::<_,bool>(8)?,
     ))).map_err(super::sql)?;
     for row in rows {
-        if out.len() == 50 {
+        if listed == 50 {
             out.push(format!("Página siguiente: /gasto manual lista {}", page + 1));
             break;
         }
         let (alias,rev,cutoff,vm,disks,ip,billing,reviewed,closed)=row.map_err(super::sql)?;
+        listed += 1;
         if checked_alias(&alias).is_err() || rev <= 0 || cutoff < 0 || checked_state(&vm, &disks, &ip, &billing).is_err() {
             out.push("Registro manual inválido omitido; revisa la base local antes de continuar.".into());
             continue;
@@ -164,6 +181,7 @@ fn list(db: &rusqlite::Connection, now: i64, page: i64) -> Result<String, String
         out.push(format!("{alias}: revisión {rev}, corte_ms_UTC={cutoff}, VM={vm}, discos={disks}, IP={ip}, cargos={billing}; {}, {}{}.",
             if closed { "cerrada explícitamente" } else { "abierta" }, if reviewed.is_some() { "revisada manualmente" } else { "sin revisar" },
             if !closed && cutoff <= now { ", revisión vencida; comprueba la consola y la factura" } else { "" }));
+        out.extend(binding::listed(db, &alias, rev)?);
     }
     if out.is_empty() {
         return Ok(if page == 1 { "Sin obligaciones manuales registradas. Esto no consulta Google." }

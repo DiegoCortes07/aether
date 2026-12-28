@@ -6,6 +6,13 @@ use super::store::Store;
 mod recovery;
 mod manual;
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct GoogleWindow {
+    pub alias: String,
+    pub revision: i64,
+    pub cutoff_ms: i64,
+}
+
 const SCHEMA: &str = include_str!("spending/schema.sql");
 const MICRO: i64 = 1_000_000;
 const HOUR_MS: u64 = 3_600_000;
@@ -88,13 +95,23 @@ fn usage() -> String {
      /gasto recovery [reconcile <id-simulación> | stop <id-simulación>]\n\
      /gasto google-plan <horas> <máquina-micro/h|?> <GPU-micro/h|?> <disco-activo-micro/h|?> <disco-retenido-micro/h|?> <salida-micro|?> <fin-ms-UTC>\n\
      /gasto google-readback <id-manual>\n\
-     /gasto manual ayuda|lista|crear|revisar|cerrar|confirmar ...\n\
+     /gasto manual ayuda|lista|crear|revisar|vincular|cerrar|confirmar ...\n\
      Importes en enteros de millonésimas. No consulta cuentas ni activa gasto real.".to_owned()
 }
 
 /// The absence view must not bootstrap the ledger or enumerate VM aliases.
 pub(super) fn manual_summary(store: &Store, now: u64) -> Result<Option<String>, String> {
     manual::dashboard(&store.conn, db_time(now)?)
+}
+
+/// Read-only evidence for a manually declared Google VM window bound to one
+/// current registered SSH identity. This never grants spend or machine access.
+pub(super) fn google_window(
+    db: &rusqlite::Connection,
+    machine: &super::machines::Machine,
+    deadline_ms: u64,
+) -> Result<GoogleWindow, String> {
+    manual::google_window(db, machine, deadline_ms)
 }
 
 /// Local spending interface. `args` excludes the `/gasto` command name.

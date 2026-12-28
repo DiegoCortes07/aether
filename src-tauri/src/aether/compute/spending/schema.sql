@@ -95,3 +95,21 @@ CREATE TABLE IF NOT EXISTS compute_spend_manual_google (
   closed INTEGER NOT NULL CHECK(closed IN (0,1)),
   changed_ms INTEGER NOT NULL CHECK(changed_ms >= 0)
 ) STRICT;
+
+-- Explicit human confirmation binds one reviewed obligation revision to one
+-- registered endpoint and pin. Historical rows remain; a later review or
+-- machine re-registration needs a new, distinct confirmation.
+CREATE TABLE IF NOT EXISTS compute_spend_manual_google_links (
+  alias TEXT NOT NULL REFERENCES compute_spend_manual_google(alias) ON DELETE RESTRICT,
+  manual_revision INTEGER NOT NULL CHECK(manual_revision > 0),
+  machine_id TEXT NOT NULL,
+  machine_revision INTEGER NOT NULL CHECK(machine_revision > 0),
+  host TEXT NOT NULL,
+  username TEXT NOT NULL,
+  port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+  fingerprint TEXT NOT NULL,
+  cutoff_ms INTEGER NOT NULL CHECK(cutoff_ms >= 0),
+  confirmation_sha TEXT NOT NULL CHECK(length(confirmation_sha)=64),
+  created_ms INTEGER NOT NULL CHECK(created_ms >= 0),
+  PRIMARY KEY(alias,manual_revision,machine_id,machine_revision)
+) STRICT;
