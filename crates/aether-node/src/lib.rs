@@ -640,19 +640,7 @@ impl Backend for SystemdBackend {
     }
 
     fn unit_state(&self, unit: &str) -> Result<UnitState, String> {
-        if !valid_unit(unit) { return Err("invalid unit name".into()); }
-        if systemd_state(unit)? == UnitState::Active { return Ok(UnitState::Active); }
-        let job = job_unit(unit)?;
-        if systemd_state(&job)? == UnitState::Active { return Ok(UnitState::Active); }
-        let prefix = job.strip_suffix(".service").ok_or("invalid job name")?;
-        // BindsTo requests shutdown asynchronously. Do not release a slot
-        // while an offline preparation unit is still deactivating.
-        for suffix in ["npm","cargo-0","cargo-1","cargo-2","cargo-3","cargo-4"] {
-            if systemd_state(&format!("{prefix}-{suffix}.service"))? == UnitState::Active {
-                return Ok(UnitState::Active);
-            }
-        }
-        Ok(UnitState::Inactive)
+        build_unit_state(unit, systemd_state)
     }
 
     fn start(&self, unit: &str, seconds: u64, exe: &Path, run: &str, attempt: u32, workdir: &Path) -> Result<(), String> {
@@ -779,14 +767,14 @@ impl Backend for SystemdBackend {
         };
         if full_verify {
             let netns = supervisor_netns.as_deref().ok_or("network namespace unavailable")?;
-            let status = run_step("full_loopback_probe", &format!("{unit}-full-probe.service"),
+            let status = run_step("full_loopback_probe", &format!("{unit}-{FULL_PROBE}.service"),
                 isolation::HELPER,
                 &["__internal-loopback-probe", "--supervisor-netns", netns])?;
             if !status.success() { return Ok(status); }
-            let status = run_step("npm_install", &format!("{unit}-npm.service"), "/usr/bin/npm", &["ci", "--ignore-scripts", "--offline", "--no-audit", "--no-fund"])?;
+            let status = run_step("npm_install", &format!("{unit}-{NPM_INSTALL}.service"), "/usr/bin/npm", &["ci", "--ignore-scripts", "--offline", "--no-audit", "--no-fund"])?;
             if !status.success() { return Ok(status); }
         }
-        for (index, manifest) in ["src-tauri/Cargo.toml", "crates/aether-desktop/Cargo.toml", "crates/aether-run/Cargo.toml", "crates/aether-worktrees/Cargo.toml", "crates/aether-node/Cargo.toml"].iter().enumerate() {
+        for (index, manifest) in FETCH_MANIFESTS.iter().enumerate() {
             let step = format!("cargo_fetch_{index}");
             let status = run_step(&step, &format!("{unit}-cargo-{index}.service"), "/usr/bin/cargo", &["fetch", "--locked", "--offline", "--manifest-path", manifest])?;
             if !status.success() { return Ok(status); }
@@ -841,6 +829,40 @@ fn job_unit(unit: &str) -> Result<String, String> {
     if !valid_unit(unit) { return Err("invalid unit name".into()); }
     Ok(unit.strip_prefix("aether-node-").map(|tail| format!("aether-node-job-{tail}")).ok_or("invalid unit name")?)
 }
+const FULL_PROBE: &str = "full-probe";
+const NPM_INSTALL: &str = "npm";
+const FETCH_MANIFESTS: &[&str] = &[
+    "src-tauri/Cargo.toml",
+    "crates/aether-desktop/Cargo.toml",
+    "crates/aether-run/Cargo.toml",
+    "crates/aether-worktrees/Cargo.toml",
+    "crates/aether-node/Cargo.toml",
+];
+
+fn build_unit_state(
+    unit: &str,
+    mut inspect: impl FnMut(&str) -> Result<UnitState, String>,
+) -> Result<UnitState, String> {
+    let job = job_unit(unit)?;
+    if inspect(unit)? == UnitState::Active || inspect(&job)? == UnitState::Active {
+        return Ok(UnitState::Active);
+    }
+    // BindsTo is asynchronous. A stopped supervisor is not proof that a
+    // bounded preflight or preparation service has finished deactivating.
+    let prefix = job.strip_suffix(".service").ok_or("invalid job name")?;
+    for suffix in [FULL_PROBE, NPM_INSTALL] {
+        if inspect(&format!("{prefix}-{suffix}.service"))? == UnitState::Active {
+            return Ok(UnitState::Active);
+        }
+    }
+    for index in 0..FETCH_MANIFESTS.len() {
+        if inspect(&format!("{prefix}-cargo-{index}.service"))? == UnitState::Active {
+            return Ok(UnitState::Active);
+        }
+    }
+    Ok(UnitState::Inactive)
+}
+
 fn systemd_state(unit: &str) -> Result<UnitState, String> {
     let home = home_dir();
     let runtime = runtime_dir();
@@ -1035,4 +1057,34 @@ fn serve_unavailable(mut input: impl Read, mut output: impl Write) -> i32 {
     let _ = output.write_all(b"\n");
     let _ = output.flush();
     2
+}
+
+#[cfg(test)]
+mod build_unit_tests {
+    use super::*;
+
+    #[test]
+    fn stopped_wrapper_is_not_idle_until_all_bound_services_are_idle() {
+        use UnitState::{Active, Inactive};
+
+        let wrapper = unit_name(&"a".repeat(32), 8);
+        let prefix = format!("aether-node-job-{}-8", "a".repeat(32));
+        for service in ["full-probe", "npm", "cargo-0", "cargo-1", "cargo-2", "cargo-3", "cargo-4"] {
+            let still_running = format!("{prefix}-{service}.service");
+            let state = build_unit_state(&wrapper, |name| {
+                Ok(if name == still_running { Active } else { Inactive })
+            });
+            assert_eq!(state, Ok(Active), "{service}");
+        }
+
+        let failed_probe = build_unit_state(&wrapper, |name| {
+            if name.ends_with("-full-probe.service") { Err("unknown".into()) } else { Ok(Inactive) }
+        });
+        assert_eq!(failed_probe, Err("unknown".into()));
+        assert_eq!(build_unit_state(&wrapper, |_| Ok(Inactive)), Ok(Inactive));
+        assert_eq!(build_unit_state(&wrapper, |name| {
+            assert_eq!(name, wrapper);
+            Ok(Active)
+        }), Ok(Active));
+    }
 }
