@@ -7,6 +7,7 @@ mod result;
 mod checkpoint;
 mod events;
 mod launch;
+mod preflight;
 mod quota;
 mod state;
 #[cfg(test)]
@@ -94,6 +95,8 @@ enum Request {
     Put { v: u8, rid: u64, upload: super::incoming::Upload },
     #[serde(rename = "agent_start")]
     Start { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval, session_alias: String, codex_version: String, model: String },
+    #[serde(rename = "agent_preflight")]
+    Preflight { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, project: String, source_sha: String, session_alias: String, codex_version: String, model: String },
     #[serde(rename = "agent_status")]
     Status { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
     #[serde(rename = "agent_events")]
@@ -115,10 +118,12 @@ enum Request {
 impl Request {
     fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Put { rid, .. } | Self::Cancel { rid, .. }
         | Self::ResultOffer { rid, .. } | Self::ResultChunk { rid, .. } | Self::Events { rid, .. }
-        | Self::Suspend { rid, .. } | Self::CheckpointOffer { rid, .. } | Self::CheckpointChunk { rid, .. } => *rid } }
+        | Self::Suspend { rid, .. } | Self::CheckpointOffer { rid, .. } | Self::CheckpointChunk { rid, .. }
+        | Self::Preflight { rid, .. } => *rid } }
     fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Put { v, .. } | Self::Cancel { v, .. }
         | Self::ResultOffer { v, .. } | Self::ResultChunk { v, .. } | Self::Events { v, .. }
-        | Self::Suspend { v, .. } | Self::CheckpointOffer { v, .. } | Self::CheckpointChunk { v, .. } => *v } }
+        | Self::Suspend { v, .. } | Self::CheckpointOffer { v, .. } | Self::CheckpointChunk { v, .. }
+        | Self::Preflight { v, .. } => *v } }
 }
 
 struct AgentNode {
@@ -168,7 +173,7 @@ impl AgentNode {
                     "result": {
                         "use": 1, "min": 1, "max": 1, "machine": self.policy.machine,
                         "state_id": state_id, "boot_id": boot_id, "now_ms": now_ms,
-                        "caps": ["hello", "probe", "agent_start", "agent_status", "agent_cancel", "agent_result", "agent_recv", "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv", "put"]
+                        "caps": ["hello", "probe", "agent_preflight", "agent_start", "agent_status", "agent_cancel", "agent_events", "agent_result", "agent_recv", "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv", "put"]
                     }
                 }),
                 Err(_) => failure(rid, "denied", "state_changed"),
@@ -216,6 +221,14 @@ impl AgentNode {
                 model,
                 ..
             } => self.start(rid, run, attempt, epoch, spec_sha, spec, approval, session_alias, codex_version, model, origin),
+            Request::Preflight { run, attempt, epoch, project, source_sha, session_alias, codex_version, model, .. } => {
+                if origin.is_none() { return failure(rid, "denied", "gate_required"); }
+                let query = preflight::Query { run, attempt, epoch, project, source_sha, session_alias, codex_version, model };
+                match preflight::inspect(self, &query) {
+                    Ok(result) => json!({"rid":rid,"ok":true,"result":result}),
+                    Err(reason) => failure(rid, "denied", reason),
+                }
+            }
             Request::Status { run, attempt, epoch, spec_sha, .. } => {
                 self.status(rid, &run, attempt, epoch, &spec_sha)
             }
@@ -466,7 +479,7 @@ pub fn cli(args: &[String], input: impl Read, output: impl Write) -> i32 {
 /// registry have been checked by the outer gate. SSH authenticates the user.
 pub(super) fn serve_gated<W: Write>(envelope: &super::gate::Envelope, op: &str, body: &[u8], output: &mut W) -> i32 {
     if serde_json::from_slice::<Request>(body).is_err() { return 2; }
-    let origin = if op == "agent_start" {
+    let origin = if matches!(op, "agent_start" | "agent_preflight") {
         match Origin::capture(Some(envelope.sent_ms)) {
             Ok(origin) => Some(origin),
             Err(_) => {

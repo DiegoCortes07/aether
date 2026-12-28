@@ -15,6 +15,7 @@ use std::fmt::Write;
 
 mod activity;
 mod continuation;
+mod preflight;
 pub(super) mod suspension;
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,7 @@ mod tests;
 pub(super) const HELP: &str = concat!(
     "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n",
     "/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n",
+    "/llevar comprobar <id> <huella> <usuario> <alias-sesión> sin-pago (consulta por SSH sin enviar el resumen)\n",
     "/llevar suspender <id> <huella de pausa> (solo al agotar cuota)\n",
     "/llevar actividad <id> [actualizar] · /llevar archivos <id> (local)\n",
     "/llevar resultado <id> · parcial <id> (suspensión) · recoger <id> <huella del paquete> · parche <id> <huella del paquete>\n",
@@ -218,6 +220,8 @@ fn show(db:&Store,r:&Record,now:u64) -> Result<String,String> {
         let _ = write!(out, "\nContinuación de {} · árbol revisado: {}\nSolo el resumen nuevo. No se transfiere el código ni la conversación anterior.", origin.predecessor, origin.tree);
     }
     if r.phase == Phase::Proposed && r.plan.expires_ms > now {
+        let _ = write!(out,"\nOpcional: consultar el entorno por SSH sin enviar la tarea.\n/llevar comprobar {id} {key} {} {} sin-pago",
+            target.user,info.session_alias);
         let _ = write!(out,"\nResumen guardado localmente; se enviará al confirmar: «{}»\
             \nSesión nueva · máximo 4 h · el commit debe estar allí. El modelo podrá leer el proyecto y usar la red de su servicio.\
             \nConfirma solo si el equipo es de confianza y la cuenta usa tu suscripción sin cargos adicionales. No puedo verificar la facturación.\
@@ -261,6 +265,7 @@ pub(super) fn command(
             return activity::command(db,&r,words.len()==3,&now,request);
         }
         ["archivos",id] => return results::inventory(db, &db.lookup(project, id)?),
+        ["comprobar", ..] if !args.contains(" -- ") => return preflight::command(db, repo, project, &words, &now, request),
         ["resultado",id] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Preview,&now,request),
         ["parcial",id] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Partial,&now,request),
         ["recoger",id,key] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Collect(key),&now,request),

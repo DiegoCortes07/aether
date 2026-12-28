@@ -92,6 +92,78 @@ fn fresh_handoff_binds_project_host_account_model_summary_and_never_retries_quot
 }
 
 #[test]
+fn explicit_preflight_is_closed_read_only_and_does_not_send_the_summary() {
+    let (tmp,mut db,p) = remote::tests::fixture(Role::Agent);
+    let repo = Checkout::new(&Local,&tmp.0);
+    command(&mut db,&repo,&p,"lab codex -- Private task text",||1,&none,||Ok(())).unwrap();
+    let draft = db.list(Some(&p)).unwrap().remove(0);
+    let before = db.lookup(&p,draft.id()).unwrap();
+    let line = format!("comprobar {} {} builder work sin-pago",draft.id(),draft.challenge());
+    let card = command(&mut db,&repo,&p,&format!("ver {}",draft.id()),||2,&none,||Ok(())).unwrap();
+    assert!(card.contains(&format!("/llevar {line}")));
+    assert!(command(&mut db,&repo,&p,&line,||0,&none,||Ok(())).is_err());
+    let transport = |_: &Path, machine: &Machine, request: &Value| {
+        assert_eq!(request["op"],"agent_preflight");
+        assert_eq!(request["run"],draft.id());
+        assert_eq!(request["source_sha"],HEAD);
+        assert_eq!(request["session_alias"],"work");
+        assert_eq!(request["codex_version"],"codex-cli 1.2");
+        assert_eq!(request["model"],"pinned");
+        assert_eq!(request.as_object().unwrap().len(),11);
+        assert!(!request.to_string().contains("Private task text"));
+        assert!(!request.to_string().contains("approval"));
+        for key in ["spec","spec_sha","summary","session","approval","token"] {
+            assert!(request.get(key).is_none());
+        }
+        Ok(json!({"rid":request["rid"],"ok":true,"result":{
+            "run":draft.id(),"attempt":1,"epoch":1,"machine":machine.id,"project":p,"source_sha":HEAD,
+            "session_alias":"work","codex_version":"codex-cli 1.2","model":"pinned",
+            "systemd":true,"codex":true,"source":true,"busy":false
+        }}))
+    };
+    let text = command(&mut db,&repo,&p,&line,||2,&transport,||Ok(())).unwrap();
+    assert!(text.contains("Comprobación explícita") && text.contains("no envió el resumen ni inició"));
+    let after = db.lookup(&p,draft.id()).unwrap();
+    assert_eq!(after.revision,before.revision);
+    assert_eq!(after.digest,before.digest);
+    assert_eq!(after.phase,Phase::Proposed);
+    assert!(after.account.is_none());
+    let denied = command(&mut db,&repo,&p,&line,||3,&|_,_,_| {
+        Err("host_key_rejected: not a match".to_owned())
+    },||Ok(())).unwrap_err();
+    assert!(denied.contains("bloqueado"));
+    assert_eq!(machines::get(&db.conn,"lab").unwrap().unwrap().state,"blocked");
+    assert!(command(&mut db,&repo,&p,&line,||4,&none,||Ok(())).is_err());
+}
+
+#[test]
+fn preflight_rejects_stale_challenges_profiles_and_expiry_after_transport() {
+    let (tmp,mut db,p) = remote::tests::fixture(Role::Agent);
+    let repo = Checkout::new(&Local,&tmp.0);
+    command(&mut db,&repo,&p,"lab codex -- Private task",||1,&none,||Ok(())).unwrap();
+    let draft = db.list(Some(&p)).unwrap().remove(0);
+    let bad = format!("comprobar {} {} builder other sin-pago",draft.id(),draft.challenge());
+    let calls = Cell::new(0);
+    assert!(command(&mut db,&repo,&p,&bad,||2,&|_,_,_| { calls.set(calls.get()+1); panic!("profile mismatch must not contact node") },||Ok(())).is_err());
+    assert_eq!(calls.get(),0);
+    let stale = format!("comprobar {} {} builder work sin-pago",draft.id(),"invalid");
+    assert!(command(&mut db,&repo,&p,&stale,||2,&none,||Ok(())).is_err());
+
+    let now = Cell::new(2_u64);
+    let late = command(&mut db,&repo,&p,&format!("comprobar {} {} builder work sin-pago",draft.id(),draft.challenge()),
+        ||now.get(),&|_,machine,q| {
+            now.set(draft.plan.expires_ms);
+            Ok(json!({"rid":q["rid"],"ok":true,"result":{
+                "run":draft.id(),"attempt":1,"epoch":1,"machine":machine.id,"project":p,"source_sha":HEAD,
+                "session_alias":"work","codex_version":"codex-cli 1.2","model":"pinned",
+                "systemd":true,"codex":true,"source":true,"busy":false
+            }}))
+        },||Ok(()));
+    assert!(late.is_err());
+    assert_eq!(db.lookup(&p,draft.id()).unwrap().phase,Phase::Proposed);
+}
+
+#[test]
 fn ambiguous_ack_cannot_claim_success_or_restart_and_only_exact_status_recovers() {
     let (tmp,mut db,p) = remote::tests::fixture(Role::Agent);
     let repo = Checkout::new(&Local,&tmp.0);

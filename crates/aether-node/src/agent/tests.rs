@@ -82,6 +82,24 @@ fn agent_events_request_requires_full_frozen_identity_and_cursor() {
 }
 
 #[test]
+fn preflight_needs_the_version_two_gate_and_never_reserves_an_attempt() {
+    let f = Fixture::new("preflight-gate");
+    let hello = f.0.handle(Request::Hello { v: 1, rid: 11 });
+    for op in ["agent_preflight", "agent_events", "agent_start"] {
+        assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|v| v == op));
+    }
+    let request: Request = serde_json::from_value(serde_json::json!({
+        "op":"agent_preflight","v":1,"rid":12,"run":RUN,"attempt":1,"epoch":1,
+        "project":"a".repeat(64),"source_sha":"b".repeat(40),"session_alias":"operator-session",
+        "codex_version":"codex 0.1.2","model":"gpt-6-sol"
+    })).unwrap();
+    let result = f.0.handle(request);
+    assert_eq!(result["ok"],false);
+    assert_eq!(result["error"]["reason"],"gate_required");
+    assert!(!f.0.run_dir(RUN,1).exists());
+}
+
+#[test]
 fn explicit_cancel_ends_quota_wait_without_reporting_success() {
     let mut status = StatusRecord {
         version: 1,
