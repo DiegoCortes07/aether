@@ -43,6 +43,40 @@ mod tests {
     }
 
     #[test]
+    fn only_a_dedicated_agent_may_declare_model_network_and_the_profile_is_not_an_acl() {
+        let temp = Temp::new();
+        let store = Store::open(&temp.0).unwrap();
+        let db = &store.conn;
+        machines::initialize(db).unwrap();
+        let project = "c".repeat(64);
+        let first = machines::begin_pairing(db,"lab","linux.example","worker",22,
+            machines::MachineTrust::Own,&key(),None,1).unwrap();
+        let answer = json!({"rid":2,"ok":true,"result":{"machine":"lab","role":"agent","projects":[project],
+            "linux":true,"arch":"x64","systemd_persistent":true,"memory_mib":8192,
+            "tools":["aether-node","git","codex"],"network":true,"spending":false,
+            "model":"codex-stable","session_alias":"work","codex_version":"codex-cli 1.2.3"}});
+        for (field,value) in [("role",json!("build")),("network",json!(false)),
+            ("spending",json!(true)),("session_alias",json!("")),("model",json!(null)),
+            ("codex_version",json!("line\nnext")),("tools",json!(["git"]))] {
+            let mut bad = answer.clone();
+            bad["result"][field] = value;
+            assert!(parse_probe(&bad,2,"lab",&key()).is_err(),"{field}");
+        }
+        let facts = parse_probe(&answer,2,"lab",&key()).unwrap();
+        let profile = agent_profile(&answer["result"]).unwrap();
+        let seen = machines::record_verified_probe(db,"lab",&facts,Some(&profile),Some(first.revision),2).unwrap();
+        assert_eq!(machines::agent_profile(db,"lab").unwrap(),Some(profile.clone()));
+        assert!(!machines::get_grant(db,"lab",&project).unwrap().agent);
+        assert!(detail(&store,"lab").unwrap().contains("codex-stable"));
+        machines::set_grant(db,"lab",&project,machines::Role::Agent,true,0,3).unwrap();
+        let mut changed = profile;
+        changed.session_alias = "other".into();
+        assert!(machines::record_verified_probe(db,"lab",&facts,Some(&changed),Some(first.revision),4).is_err());
+        machines::record_verified_probe(db,"lab",&facts,Some(&changed),Some(seen.revision),5).unwrap();
+        assert!(!machines::get_grant(db,"lab",&project).unwrap().agent);
+    }
+
+    #[test]
     fn only_confirmed_probe_reaches_fake_transport_and_probe_never_grants_acl() {
         let temp=Temp::new(); let mut store=Store::open(&temp.0).unwrap(); machines::initialize(&store.conn).unwrap();
         let id="lab"; let host="linux.example"; let user="builder"; let port=2222; let key=key();
@@ -133,17 +167,32 @@ fn check_hello(v: &Value, rid: u64, id: &str) -> Result<(), String> {
     }
     Ok(())
 }
+fn agent_profile(r: &Value) -> Result<machines::AgentProfile,String> {
+    fn label(r: &Value, field: &str, version: bool) -> Result<String,String> {
+        r[field].as_str().filter(|s| {
+            !s.trim().is_empty() && s.len() <= 128 && s.bytes().all(|c|
+                c.is_ascii_alphanumeric() || b"_.-+".contains(&c) || (version && b" ()".contains(&c)))
+        }).map(str::to_owned).ok_or_else(|| format!("Campo no válido del perfil Codex: {field}."))
+    }
+    Ok(machines::AgentProfile {
+        session_alias:label(r,"session_alias",false)?,
+        codex_version:label(r,"codex_version",true)?,
+        model:label(r,"model",false)?,
+    })
+}
+
 fn parse_probe(v: &Value, rid: u64, id: &str, key: &str) -> Result<machines::Probe, String> {
     let r = response_result(v, rid)?;
     if r.get("machine").and_then(Value::as_str) != Some(id) { return Err("Alias remoto distinto.".into()); }
-    if r.get("network").and_then(Value::as_bool) != Some(false)
-        || r.get("spending").and_then(Value::as_bool) != Some(false)
-    { return Err("El nodo declara red/gasto incompatibles.".into()); }
     let role = r.get("role").and_then(Value::as_str).and_then(|s| match s {
         "build" => Some(machines::Role::Build),
         "agent" => Some(machines::Role::Agent),
         _ => None,
     });
+    if role.is_none() || r.get("network").and_then(Value::as_bool) != Some(role == Some(machines::Role::Agent))
+        || r.get("spending").and_then(Value::as_bool) != Some(false) {
+        return Err("El nodo declara rol, red o gasto incompatibles.".into());
+    }
     let projects = r.get("projects").and_then(Value::as_array).ok_or("probe sin proyectos")?
         .iter().map(|v| v.as_str().filter(|s| project_ok(s)).map(str::to_owned)
             .ok_or_else(|| "Proyecto remoto inválido.".to_owned()))
@@ -153,6 +202,12 @@ fn parse_probe(v: &Value, rid: u64, id: &str, key: &str) -> Result<machines::Pro
             .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-+.".contains(&b)))
             .map(str::to_owned).ok_or_else(|| "Herramienta inválida.".to_owned()))
         .collect::<Result<Vec<_>, _>>()?;
+    if role == Some(machines::Role::Agent) {
+        agent_profile(r)?;
+        if !["codex","git","aether-node"].iter().all(|required| tools.iter().any(|t| t == *required)) {
+            return Err("El equipo no confirmó Codex, Git y aether-node.".into());
+        }
+    }
     Ok(machines::Probe {
         host_key: key.into(), role, projects,
         linux: r.get("linux").and_then(Value::as_bool) == Some(true),
@@ -225,6 +280,10 @@ fn detail(s: &Store, id: &str) -> Result<String, String> {
     let role = machines::role(&s.conn, id)?
         .map(|role| format!("{role:?}"))
         .unwrap_or_else(|| "sin rol verificado".into());
+    let role = match machines::agent_profile(&s.conn,id)? {
+        Some(info) => format!("{role} · {}",info.describe()),
+        None => role,
+    };
     let projects = machines::projects(&s.conn, id)?.join(", ");
     let grants = machines::grants(&s.conn, id)?.into_iter()
         .map(|(project, grant)| format!("{project}: build={}, agent={}", grant.build, grant.agent))
@@ -266,9 +325,11 @@ fn probe(s:&mut Store,w:&[String],now:u64,t:&Transport<'_>)->Result<String,Strin
     let answer = t(&s.dir, &machine, &json!({"op":"probe","v":1,"rid":2}))
         .map_err(|error| transport_error(s, &machine.id, machine.revision, now, error))?;
     let facts = parse_probe(&answer, 2, &machine.id, &machine.pinned_host_key)?;
-    let updated = machines::record_probe(&s.conn, &machine.id, &facts, now)?;
+    let info = if facts.role == Some(machines::Role::Agent) { Some(agent_profile(&answer["result"])?) } else { None };
+    let updated = machines::record_verified_probe(&s.conn,&machine.id,&facts,info.as_ref(),Some(machine.revision),now)?;
+    let label = info.map(|p| format!(" {}.",p.describe())).unwrap_or_default();
     Ok(format!(
-        "Probe correcto: {} estado={} rol={} Linux={} x64={} systemd={} RAM={} MiB tools={:?}. No se concedieron permisos; cada proyecto requiere autorización explícita.",
+        "Probe correcto: {} estado={} rol={} Linux={} x64={} systemd={} RAM={} MiB tools={:?}.{label} No se concedieron permisos; cada proyecto requiere autorización explícita.",
         updated.id, updated.state, facts.role.map(|role| format!("{role:?}")).unwrap_or_else(|| "desconocido".into()),
         facts.linux, facts.x64, facts.systemd_persistent, facts.memory_mib, facts.tools,
     ))
@@ -278,11 +339,14 @@ fn permission(s:&mut Store,project:Option<&str>,w:&[String],now:u64)->Result<Str
         let machine = machines::get(&s.conn, &w[1])?.ok_or("Máquina no encontrada")?;
         let project_id = project.ok_or("No hay proyecto activo para autorizar.")?;
         if !project_ok(project_id) { return Err("Proyecto actual inválido.".into()); }
-        role(&w[2])?;
+        let profile = if role(&w[2])? == machines::Role::Agent && w[3] == "conceder" {
+            let p = machines::agent_profile(&s.conn,&machine.id)?.ok_or("Prueba la cuenta de agente antes de conceder acceso.")?;
+            format!(" Equipo de confianza: {}. Usa otra cuenta del sistema para compilar.",p.describe())
+        } else { String::new() };
         if !matches!(w[3].as_str(), "conceder" | "revocar") { return Err("Usa conceder o revocar.".into()); }
         let acl = machines::get_grant(&s.conn, &machine.id, project_id)?;
         return Ok(format!(
-            "Sin cambio. Revisa {} pin {} proyecto {}. Confirma exactamente: /equipos permiso {} {} {} confirmar {} {} {} {} {} {} {}",
+            "Sin cambio. Revisa {} pin {} proyecto {}.{profile} Confirma exactamente: /equipos permiso {} {} {} confirmar {} {} {} {} {} {} {}",
             endpoint(&machine), machine.fingerprint, project_id, w[1], w[2], w[3],
             machine.user, machine.host, machine.port, machine.fingerprint, project_id, machine.revision, acl.revision,
         ));
@@ -302,7 +366,8 @@ fn permission(s:&mut Store,project:Option<&str>,w:&[String],now:u64)->Result<Str
     {
         return Err("Confirmación no coincide con proyecto activo, cuenta, endpoint o pin.".into());
     }
-    if allowed && (!machines::projects(&s.conn, &machine.id)?.iter().any(|id| id == project_id)
+    if allowed && ((requested_role == machines::Role::Agent && machines::agent_profile(&s.conn,&machine.id)?.is_none())
+        || !machines::projects(&s.conn, &machine.id)?.iter().any(|id| id == project_id)
         || machines::role(&s.conn, &machine.id)? != Some(requested_role))
     {
         return Err("El probe no verificó este proyecto o rol; no se concede.".into());

@@ -118,6 +118,10 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), String> {
            machine_id TEXT PRIMARY KEY REFERENCES compute_machines,
            role TEXT NOT NULL CHECK(role IN ('build','agent'))
          ) STRICT;
+         CREATE TABLE IF NOT EXISTS compute_machine_agent_profiles (
+           machine_id TEXT PRIMARY KEY REFERENCES compute_machines,
+           session_alias TEXT NOT NULL, model TEXT NOT NULL, codex_version TEXT NOT NULL
+         ) STRICT;
          CREATE TABLE IF NOT EXISTS compute_machine_projects (
            machine_id TEXT NOT NULL REFERENCES compute_machines ON DELETE RESTRICT,
            project_key TEXT NOT NULL CHECK(length(project_key)=64),
@@ -309,8 +313,39 @@ pub(crate) fn role(db: &Connection, id: &str) -> Result<Option<Role>, String> {
     Ok(raw.as_deref().and_then(Role::parse))
 }
 
+/// Public operator labels only. No tokens, credentials, or session file locations.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AgentProfile {
+    pub session_alias: String,
+    pub codex_version: String,
+    pub model: String,
+}
+
+impl AgentProfile {
+    pub fn describe(&self) -> String {
+        format!("Codex · sesión {} · modelo {} · versión {} · red del modelo habilitada",
+            self.session_alias,self.model,self.codex_version)
+    }
+}
+
+pub(super) fn agent_profile(db: &Connection, id: &str) -> Result<Option<AgentProfile>,String> {
+    db.query_row(
+        "SELECT session_alias,codex_version,model FROM compute_machine_agent_profiles WHERE machine_id=?1",
+        [id], |r| Ok(AgentProfile { session_alias:r.get(0)?,codex_version:r.get(1)?,model:r.get(2)? })
+    ).optional().map_err(sql)
+}
+
 /// Record a host-key-authenticated probe. A mismatch is persisted as `blocked` before an error is returned.
 pub(crate) fn record_probe(db: &Connection, id: &str, probe: &Probe, now_ms: u64) -> Result<Machine, String> {
+    record_verified_probe(db,id,probe,None,None,now_ms)
+}
+
+pub(super) fn record_verified_probe(
+    db: &Connection, id: &str, probe: &Probe, profile: Option<&AgentProfile>,
+    expected_revision: Option<u64>, now_ms: u64,
+) -> Result<Machine, String> {
+    if profile.is_some() && probe.role != Some(Role::Agent) { return Err(fail("unexpected agent profile")); }
     valid_tools(&probe.tools)?;
     valid_projects(&probe.projects)?;
     if probe.memory_mib == 0 { return Err(fail("reported memory must be positive")); }
@@ -319,6 +354,7 @@ pub(crate) fn record_probe(db: &Connection, id: &str, probe: &Probe, now_ms: u64
     let (_, observed) = parse_pin(&probe.host_key)?;
     let tx = db.unchecked_transaction().map_err(sql)?;
     let current = get_tx(&tx, id)?.ok_or_else(|| fail("selected machine does not exist"))?;
+    if expected_revision.is_some_and(|v| v != current.revision) { return Err(fail("stale probe; review the current machine and probe again")); }
     if current.state == "removed" || current.state == "removing" { return Err(fail("machine is not pairable in its current state")); }
     if observed != current.fingerprint {
         tx.execute("UPDATE compute_machines SET observed_fingerprint=?2,state='blocked',seen_ms=?3,revision=revision+1 WHERE machine_id=?1",
@@ -339,6 +375,17 @@ pub(crate) fn record_probe(db: &Connection, id: &str, probe: &Probe, now_ms: u64
              WHERE m.username=?1 AND m.fingerprint=?2 AND m.machine_id!=?3 AND r.role!=?4)",
             params![current.user,current.fingerprint,id,role.as_str()], |r| r.get(0)).map_err(sql)?;
         if other_role { return Err(fail("the same pinned SSH account is already paired for the other machine role")); }
+    }
+    // Never silently carry an authorization to another account/model. The
+    // confirmation card uses the machine revision captured before SSH.
+    if agent_profile(&tx,id)?.as_ref() != profile {
+        tx.execute("UPDATE compute_machine_grants SET agent=0,revision=revision+1,changed_ms=?2
+            WHERE machine_id=?1 AND agent=1",params![id,now_ms]).map_err(sql)?;
+        tx.execute("DELETE FROM compute_machine_agent_profiles WHERE machine_id=?1", [id]).map_err(sql)?;
+        if let Some(info) = profile {
+            tx.execute("INSERT INTO compute_machine_agent_profiles(machine_id,session_alias,model,codex_version)
+                VALUES(?1,?2,?3,?4)",params![id,info.session_alias,info.model,info.codex_version]).map_err(sql)?;
+        }
     }
     let tools = serde_json::to_string(&probe.tools).map_err(|e| e.to_string())?;
     tx.execute("UPDATE compute_machines SET observed_fingerprint=?2,linux=?3,x64=?4,systemd_persistent=?5,
@@ -370,6 +417,7 @@ pub(crate) fn confirm_new_pin(db: &Connection, id: &str, expected_revision: u64,
     if current.revision != expected_revision as u64 { return Err(fail("stale machine revision")); }
     if current.state != "blocked" { return Err(fail("only a blocked machine can receive a replacement pin")); }
     // A changed host identity invalidates every old authorization for this machine.
+    tx.execute("DELETE FROM compute_machine_agent_profiles WHERE machine_id=?1", [id]).map_err(sql)?;
     tx.execute("UPDATE compute_machine_grants SET build=0,agent=0,revision=revision+1,changed_ms=?2 WHERE machine_id=?1",
         params![id, now_ms]).map_err(sql)?;
     tx.execute("DELETE FROM compute_machine_roles WHERE machine_id=?1", [id]).map_err(sql)?;

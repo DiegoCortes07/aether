@@ -37,6 +37,8 @@ pub(super) struct Target {
     pub machine_revision: u64,
     pub grant_revision: u64,
     pub wire_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<machines::AgentProfile>,
 }
 
 fn allowed(db: &Connection, run: &Run, role: Role) -> Result<(Machine, u64), String> {
@@ -74,8 +76,12 @@ impl Target {
                 return Err(format!("el equipo no confirmó {tool}; revisa su instalación y repite la sonda"));
             }
         }
+        let profile = match role {
+            Role::Agent => Some(machines::agent_profile(db,&machine.id)?.ok_or(NOT_READY)?),
+            Role::Build => None,
+        };
         Ok(Self {
-            role, machine:machine.id, user:machine.user, host:machine.host, port:machine.port,
+            role, profile, machine:machine.id, user:machine.user, host:machine.host, port:machine.port,
             fingerprint:machine.fingerprint, trust:machine.trust, identity,
             machine_revision:machine.revision, grant_revision:rev, wire_sha:sha256(wire.as_bytes()),
         })
@@ -88,6 +94,9 @@ impl Target {
         if m.id != self.machine || m.user != self.user || m.host != self.host || m.port != self.port
             || m.fingerprint != self.fingerprint || m.identity_file.as_ref() != Some(&self.identity)
             || m.trust != self.trust || rev != self.grant_revision { return Err(CHANGED.into()); }
+        if self.role == Role::Agent && (self.profile.is_none() || machines::agent_profile(db,&m.id)? != self.profile) {
+            return Err(CHANGED.into());
+        }
         Ok(m)
     }
 
@@ -156,6 +165,11 @@ pub(super) fn send(
             message["spec_sha"] = json!(target.wire_sha);
             message["spec"] = json!(wire);
             message["approval"] = json!(approval(&old,wire)?);
+            if let Some(info) = &target.profile {
+                message["session_alias"] = json!(info.session_alias);
+                message["model"] = json!(info.model);
+                message["codex_version"] = json!(info.codex_version);
+            }
             let r = db.claim_checked(&old,key,&account,now(),|tx| target.reserve(tx,&old.plan.run,wire))?;
             (r,"start")
         }

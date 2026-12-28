@@ -59,3 +59,9 @@ reported as unknown and is never automatically retried.
 ## Identificador y revisión
 
 `/equipos proyecto` devuelve el identificador local de 64 caracteres que el administrador debe permitir en el nodo. Selecciona la sesión del proyecto o antepón `@"ruta absoluta"` después de `/equipos`. No se envía la ruta. La orden de confirmación de un permiso incluye las revisiones del equipo y del permiso. Si la ficha cambió o se revocó el acceso, pide otra vista previa. Una consulta al nodo no equivale a conceder permiso.
+
+## Cuenta dedicada para Codex
+
+La cuenta Linux de compilación no debe tener sesiones, credenciales de modelos ni red. Para un agente hace falta **otra cuenta del sistema** en un equipo de confianza. La sonda de esta última debe declarar `role: agent`, red del modelo habilitada, gasto de máquinas deshabilitado, Git, Codex y el nodo. Se guardan el nombre público asignado por el operador a la sesión, la versión de Codex y el modelo, nunca las credenciales. El alias es una etiqueta, no demuestra que haya saldo o una sesión válida.
+
+Comprueba esos tres datos en `/equipos ver <alias>` antes de conceder `agent` al proyecto. Si cambian durante otra sonda, se retira ese permiso; debes volver a revisar la cuenta y concederlo. Una sonda no concede permisos ni inicia una conversación. El equipo compara los mismos tres datos al recibir el encargo.

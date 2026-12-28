@@ -19,10 +19,11 @@ pub(crate) fn fixture(role: Role) -> (Temp, Store, String) {
     let key = temp.0.join("identity reference");
     machines::begin_pairing(&store.conn, "lab", "lab.invalid", "builder",22,MachineTrust::Google,
         &pin, key.to_str(),1).unwrap();
-    machines::record_probe(&store.conn,"lab",&Probe {
+    let info = machines::AgentProfile { session_alias:"work".into(),codex_version:"codex-cli 1.2".into(),model:"pinned".into() };
+    machines::record_verified_probe(&store.conn,"lab",&Probe {
         host_key:pin, role:Some(role), projects:vec![project.clone()], linux:true, x64:true, systemd_persistent:true,
         memory_mib:15900, tools:["node","cargo","aether-node","rustc","git","npm","codex"].into_iter().map(String::from).collect(),
-    },2).unwrap();
+    },(role == Role::Agent).then_some(&info),None,2).unwrap();
     machines::set_grant(&store.conn,"lab",&project,role,true,0,3).unwrap();
     (temp,store,project)
 }
