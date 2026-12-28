@@ -58,7 +58,16 @@ fn compile_presents_a_local_card_and_only_its_project_can_confirm_or_cancel() {
     assert!(retained.contains("sin recibo local") && retained.contains("windows-x64") && retained.contains("linux-x64"));
     assert!(call(&mut db, &one, &format!("confirmar {id} bad alice sin-pago")).is_err());
     assert!(call(&mut db, &one, &format!("confirmar {id} {} alice",r.challenge())).is_err());
+    let check = format!("comprobar {id} {} alice sin-pago", r.challenge());
+    assert!(result.contains("/compilar comprobar") && help().contains("<usuario-gh>"));
+    assert!(call(&mut db, &two, &check).is_err());
+    assert!(call(&mut db, &one, &format!("comprobar {id} bad alice bloqueo-cero")).is_err());
+    for suffix in ["@alice sin-pago", "alice", "alice tengo-saldo", "alice sin-pago extra", "builder equipo"] {
+        assert!(call(&mut db, &one, &format!("comprobar {id} {} {suffix}", r.challenge())).is_err());
+    }
     let other = Checkout::new(&Local("org/renamed"), &dir.0);
+    assert_eq!(command(&mut db, &other, &one, &check, || 1001).unwrap_err(), ORIGIN);
+    assert_eq!(db.lookup(&one, id).unwrap().revision, r.revision);
     assert!(command(&mut db,&other,&one,&format!("confirmar {id} {} alice sin-pago",r.challenge()),||1001).is_err());
     assert!(call(&mut db,&one,&format!("cancelar {id} {}", r.challenge())).unwrap().contains("cancelad"));
     assert_eq!(db.lookup(&one,id).unwrap().outcome,Some(Outcome::Cancelled));
@@ -92,7 +101,7 @@ fn explicit_linux_recipes_are_proposals_for_the_named_ssh_user_not_github_or_loc
         for text in ["Linux x64","lab.invalid","150 min","no se envía código",COMMIT,&confirm] {
             assert!(card.contains(text),"missing {text}");
         }
-        for bad in ["wrong equipo","builder sin-pago","builder equipo extra"] {
+        for bad in ["wrong equipo","builder sin-pago","alice sin-pago","builder equipo extra"] {
             assert!(call(&mut db,&format!("confirmar {} {} {bad}",r.id(),r.challenge())).is_err());
             assert!(call(&mut db,&format!("comprobar {} {} {bad}",r.id(),r.challenge())).is_err());
         }

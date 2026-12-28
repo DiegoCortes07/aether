@@ -215,18 +215,48 @@ impl Client<'_> {
     }
 }
 
+fn current_proposal(
+    store: &Store, preview: &Record, challenge: &str, now: u64,
+) -> Result<(Record, Route), String> {
+    let p = store.lookup(&preview.plan.run.project, preview.id())?;
+    if p.phase != Phase::Proposed || p.digest != preview.digest || p.challenge() != challenge
+        || p.revision != preview.revision || p.plan.expires_ms <= now || p.stop_requested {
+        return Err(EXPIRED.into());
+    }
+    let route = route(&p)?;
+    if route.workflow_v1 != control_digest() || p.plan.run.recipe != recipe()? { return Err(CONTROL.into()); }
+    Ok((p, route))
+}
+
+/// Read-only live check for one exact, still-current GitHub proposal. It never claims the offer.
+pub(super) fn preflight_check(
+    runner: &dyn Runner, store: &Store, preview: &Record, challenge: &str, login: &str, guard: &str,
+    now: impl Fn() -> u64,
+) -> Result<String, String> {
+    let (p, route) = current_proposal(store, preview, challenge, now())?;
+    let client = Client { runner, dir: &store.dir, src: &route.source };
+    let account = client.preflight(&p.plan.run.source_sha, login, guard)?;
+
+    // GitHub reads can take time. Never report a check for a proposal that changed while they ran.
+    let (latest, _) = current_proposal(store, &p, challenge, now())?;
+    let source = &route.source;
+    let tip = if source.tip == latest.plan.run.source_sha {
+        format!("Rama publicada {}: {} (coincide con el candidato)", source.branch, source.tip)
+    } else {
+        format!("Rama publicada {}: {} (punta distinta del candidato)", source.branch, source.tip)
+    };
+    Ok(format!(
+        "Comprobación GitHub en vivo · solo lectura\nCuenta observada: {}\nDestino observado privado: {}\nCandidato: {}\n{}\nControl: {} · {}\nNo se verificó la facturación. No se inició nada; el lanzamiento real repetirá las comprobaciones.",
+        account.login, source.slug, latest.plan.run.source_sha, tip, source.default, source.control,
+    ))
+}
+
 pub(super) fn launch(
     runner: &dyn Runner, store: &mut Store, preview: &Record, challenge: &str, login: &str, guard: &str,
     now: impl Fn() -> u64,
 ) -> Result<Record, String> {
     store.writable()?;
-    let p = store.lookup(&preview.plan.run.project, preview.id())?;
-    if p.phase != Phase::Proposed || p.digest != preview.digest || p.challenge() != challenge
-        || p.revision != preview.revision || p.plan.expires_ms <= now() || p.stop_requested {
-        return Err(EXPIRED.into());
-    }
-    let route = route(&p)?;
-    if route.workflow_v1 != control_digest() || p.plan.run.recipe != recipe()? { return Err(CONTROL.into()); }
+    let (p, route) = current_proposal(store, preview, challenge, now())?;
     let dir = store.dir.clone();
     let client = Client { runner, dir: &dir, src: &route.source };
     let account = client.preflight(&p.plan.run.source_sha, login, guard)?;

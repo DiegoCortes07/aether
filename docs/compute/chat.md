@@ -10,6 +10,8 @@ Las órdenes de Compute se escriben directamente en el chat, sin pasar la petici
 4. `/compilar recoger <id> <huella> windows` descarga solo la copia de Windows; usa `linux` o `todos` para las otras opciones. Comprueba la ruta de salida y las huellas. Los ejecutables no están firmados y **no** se abren. Si una prueba falla, los archivos disponibles siguen siendo recuperables. Un fallo previo requiere un recibo de la base en el mismo entorno. [Qué se comprueba](artifacts.md).
 5. `/compilar cancelar <id> <huella>` abandona una propuesta o pide parar su intento. `/compilar cerrar <id> <huella>` solo cierra resultados incompletos si el proveedor ya terminó. No se borra nada en GitHub.
 
+Puedes comprobar en vivo esa propuesta sin iniciarla: `/compilar comprobar <id> <huella> <usuario-gh> <sin-pago|bloqueo-cero>`. Requiere la misma declaración y cuenta; lee GitHub, pero no reclama la propuesta ni guarda permiso, no envía una ejecución y no comprueba la facturación. El envío requiere después la orden distinta `/compilar confirmar ...`.
+
 El ID admite un prefijo no ambiguo de al menos ocho caracteres. La huella es la de la petición exacta, no el commit. Ninguna orden inicia una compilación local como alternativa. Ni recibir un binario ni ver la marca «verificada» equivale a autorizar una publicación o una integración.
 
 Con el recibo guardado, [`/compilar recursos <id>`](measurements.md) muestra tiempos y muestras del equipo de ejecución por etapa. Sin ID, `/compilar recursos` muestra el historial de este PC, no el del servidor.

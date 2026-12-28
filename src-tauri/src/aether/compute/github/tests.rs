@@ -77,6 +77,70 @@ fn no_login_or_budget_confirmation_means_no_account_access() {
 }
 
 #[test]
+fn live_preflight_is_read_only_and_leaves_the_current_proposal_unclaimed() {
+    let (_tmp, store, draft) = fixture();
+    let api = Api::with(ready("LOST"));
+    let before = store.lookup(&draft.plan.run.project, draft.id()).unwrap();
+    let text = preflight_check(
+        &api, &store, &draft, draft.challenge(), "alice", "sin-pago", || 200,
+    ).unwrap();
+    assert!(text.contains("team/project") && text.contains("alice"));
+    assert!(text.contains(&draft.plan.run.source_sha));
+    assert!(text.contains("topic") && text.contains(&"a".repeat(40)));
+    assert!(text.contains("main") && text.contains(&"b".repeat(40)));
+    assert!(text.contains("privado") && text.contains("No se verificó la facturación"));
+    assert!(api.calls.lock().unwrap().iter().all(|args| args[4] == "GET"));
+    assert_eq!(api.replies.lock().unwrap().len(), 1);
+    assert_eq!(api.writes(), 0);
+    let after = store.lookup(&draft.plan.run.project, draft.id()).unwrap();
+    assert_eq!(after.phase, before.phase);
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.account, before.account);
+}
+
+#[test]
+fn live_preflight_rejects_bad_local_gate_before_api_and_bad_live_control_without_claim() {
+    let (_tmp, store, draft) = fixture();
+    let no_calls = Api::with(vec![]);
+    assert!(preflight_check(
+        &no_calls, &store, &draft, "stale", "alice", "sin-pago", || 200,
+    ).is_err());
+    assert!(preflight_check(
+        &no_calls, &store, &draft, draft.challenge(), "alice", "tengo-saldo", || 200,
+    ).is_err());
+    assert!(no_calls.calls.lock().unwrap().is_empty());
+
+    let mut replies = ready("unused");
+    replies[3] = json!({"name":"main","protected":false,"sha":"b".repeat(40)}).to_string();
+    let api = Api::with(replies);
+    assert!(preflight_check(
+        &api, &store, &draft, draft.challenge(), "alice", "bloqueo-cero", || 200,
+    ).is_err());
+    assert_eq!(api.writes(), 0);
+    let retained = store.lookup(&draft.plan.run.project, draft.id()).unwrap();
+    assert_eq!(retained.phase, Phase::Proposed);
+    assert_eq!(retained.revision, draft.revision);
+    assert!(retained.account.is_none());
+}
+
+#[test]
+fn live_preflight_rechecks_expiry_after_provider_observations_without_claiming() {
+    let (_tmp, store, draft) = fixture();
+    let api = Api::with(ready("unused"));
+    let checks = std::cell::Cell::new(0);
+    let result = preflight_check(
+        &api, &store, &draft, draft.challenge(), "alice", "sin-pago", || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 1 { 200 } else { draft.plan.expires_ms }
+        },
+    );
+    assert!(result.is_err(), "expiry during GETs invalidates the displayed check");
+    assert_eq!(checks.get(), 2);
+    assert_eq!(api.writes(), 0);
+    assert_eq!(store.lookup(&draft.plan.run.project, draft.id()).unwrap().phase, Phase::Proposed);
+}
+
+#[test]
 fn only_confirmed_private_repositories_can_issue_a_new_dispatch() {
     let (_tmp, mut store, draft) = fixture();
     for (flag, visibility) in [
