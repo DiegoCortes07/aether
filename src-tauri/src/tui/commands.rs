@@ -72,7 +72,7 @@ pub(crate) const COMMANDS: [Command; 84] = [
     Command { name: "effort", usage: "/effort <nivel>", about: "elige el esfuerzo de pensamiento del modelo", takes_args: true },
     Command { name: "help", usage: "/help", about: "lista los comandos y dónde ver los atajos", takes_args: false },
     Command { name: "status", usage: "/status", about: "proveedor, modelo, terminales, misiones y preguntas pendientes", takes_args: false },
-    Command { name: "web", usage: "/web [status|modo preguntar|siempre|local|proveedor auto|exa|tavily|clave-archivo <ruta>|sin-clave|probar]", about: "configura y prueba la búsqueda web; nunca muestra la clave", takes_args: true },
+    Command { name: "web", usage: "/web [status|modo auto|preguntar|siempre|local|proveedor auto|exa|tavily|clave-archivo <ruta>|sin-clave|probar]", about: "configura y prueba la búsqueda web; nunca muestra la clave", takes_args: true },
     Command { name: "agents", usage: "/agents", about: "lista los agentes del host de terminales", takes_args: false },
     Command { name: "tail", usage: "/tail <agente> [n]", about: "últimas líneas de un agente (20; máximo 60)", takes_args: true },
     Command { name: "send", usage: "/send <agente> <texto>", about: "escribe a un agente (pide confirmación)", takes_args: true },

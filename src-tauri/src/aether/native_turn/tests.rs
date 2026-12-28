@@ -2201,14 +2201,15 @@ fn the_users_text_is_not_rewritten_by_the_prefix_sentence_swap() {
 }
 
 #[test]
-fn native_turns_offer_web_tools_but_reject_fabricated_arguments() {
+fn native_turns_offer_web_tools_and_reject_unsafe_or_bare_reference_arguments() {
     let names = Arc::new(Mutex::new(Vec::new()));
     let seen_names = names.clone();
     let fake = Arc::new(Fake::new(move |mcp, _, _| {
         *seen_names.lock().unwrap() = mcp.names();
         for (tool, args) in [
             ("web_research_intent", json!({"query": "model-only-marker", "url": "https://private.example"})),
-            ("web_search", json!({"query": "another-model-marker"})),
+            ("web_search", json!({"query": "mi proyecto another-model-marker"})),
+            ("web_search", json!({"query": "investígalo"})),
         ] {
             let (text, is_error) = mcp.call(tool, args);
             assert!(is_error && text.contains(tool), "{tool}: {text}");
@@ -2226,7 +2227,35 @@ fn native_turns_offer_web_tools_but_reject_fabricated_arguments() {
     for name in ["web_search", "web_fetch"] {
         assert!(names.iter().any(|n| n == name), "{names:?}");
     }
-    assert_eq!(cards(&r), 0, "fabricated calls do not open a card");
+    assert_eq!(cards(&r), 0, "unsafe calls do not open a card");
+}
+
+#[test]
+fn native_turns_execute_model_formulated_web_search_with_taint_guards_and_single_final_say() {
+    let fake = Arc::new(Fake::new(move |mcp, _, _| {
+        let (text, is_error) = mcp.call("web_search", json!({"query": "beneficios suscripcion Google AI Ultra"}));
+        assert!(!is_error && text.contains("Exa") && text.contains("one.google.com"), "{text}");
+        let (tainted_read, read_err) = mcp.call("list_workspaces", json!({}));
+        assert!(read_err && tainted_read.contains("La consulta web cierra"), "{tainted_read}");
+        let (tasks_refused, tasks_err) = mcp.call("propose_tasks", json!({"tasks": ["abrir algo"]}));
+        assert!(tasks_err && tasks_refused.contains("cierra"), "{tasks_refused}");
+        let (opt_msg, opt_err) = mcp.call("offer_options", json!({"options": ["Buscar en internet", "Comparar planes"]}));
+        assert!(!opt_err && opt_msg.contains("Opciones registradas (1)"), "{opt_msg}");
+        answer("### Google AI Ultra\n- Incluye mayor cuota ([falso](https://invented.example/x)).\n\nFuentes:\n- https://spoof.example")
+    }));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new(
+        "Exa", "Exa MCP", |_, _| crate::web_research::native_evidence(
+            "Google AI Ultra ofrece mayor capacidad.",
+            vec![("Google AI Plans".into(), "https://one.google.com/about/google-ai-plans/".into())],
+            None,
+        ),
+    ));
+    let reply = r.aether.say_scoped("investiga, que benificios tengo con la suscripcion de google ai ultra", false, Some("radar-row-99")).unwrap().reply;
+    assert!(reply.contains("### Google AI Ultra") && reply.contains("Fuentes de Exa") && reply.contains("one.google.com"), "{reply}");
+    assert!(!reply.contains("invented.example") && !reply.contains("spoof.example"), "{reply}");
+    let finals: Vec<_> = r.events().into_iter().filter(|e| matches!(e, AetherEvent::Say { is_final: true, .. })).collect();
+    assert_eq!(finals.len(), 1, "single final Say event expected: {finals:?}");
 }
 
 #[test]

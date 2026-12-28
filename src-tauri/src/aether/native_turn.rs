@@ -330,7 +330,7 @@ impl Guardrails {
     fn record(&mut self, call: &Call, text: &str) -> Option<String> {
         let refused = text.starts_with("refused: ");
         // One that did not work is still to be done.
-        if !refused && !text.starts_with("failed: ") && !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) { self.made.push(call.clone()); }
+        if !refused && !text.starts_with("failed: ") && !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !research::is_web_tool(&call.tool) { self.made.push(call.clone()); }
         let attended = if refused { self.plan.refuse(call); None } else { self.plan.attend_call(call) };
         self.reads.record(call, text);
         self.failed_git.record(call, text);
@@ -451,7 +451,10 @@ impl TurnTools {
         let Some(labels) = items.iter().map(|item| item.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>() else {
             return (format!("{OFFER_OPTIONS}: cada opción debe ser un texto"), true);
         };
-        let options = protocol::offered(&labels);
+        let mut options = protocol::offered(&labels);
+        if self.aether.web_tainted() {
+            options.retain(|label| research::action(label).is_none() && !label.trim_start().starts_with("Buscar en internet:"));
+        }
         if options.is_empty() {
             return (format!("{OFFER_OPTIONS}: ninguna opción sirve (vacías, o un «sí»/confirmación que solo escribe el usuario); no se ofreció nada"), true);
         }
@@ -467,7 +470,10 @@ impl TurnTools {
         let Some(texts) = items.iter().map(|item| item.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>() else {
             return (format!("{SUGGEST_REPLIES}: cada respuesta sugerida debe ser un texto"), true);
         };
-        let replies = protocol::suggested(&texts);
+        let mut replies = protocol::suggested(&texts);
+        if self.aether.web_tainted() {
+            replies.retain(|label| research::action(label).is_none() && !label.trim_start().starts_with("Buscar en internet:"));
+        }
         if replies.is_empty() {
             return (format!("{SUGGEST_REPLIES}: ninguna sugerencia sirve (vacías, o un «sí»/confirmación que solo escribe el usuario); no se sugirió nada"), true);
         }
@@ -644,7 +650,12 @@ impl TurnTools {
             research::INTENT => return (format!("refused: unknown tool {name}"), true),
             OFFER_OPTIONS => return self.offer_options(&args),
             SUGGEST_REPLIES => return self.suggest_replies(&args),
-            PROPOSE_TASKS => return self.propose_tasks(&args),
+            PROPOSE_TASKS => {
+                if self.aether.web_tainted() {
+                    return ("refused: La consulta web cierra la propuesta de tareas en este turno.".into(), true);
+                }
+                return self.propose_tasks(&args);
+            }
             _ => {}
         }
         // `dispatch_call` is the only gate (S8): plan mode, the delegation rule, mediation, the policy and the question.
@@ -654,7 +665,8 @@ impl TurnTools {
         }
         self.guards.lock().unwrap_or_else(|e| e.into_inner()).plan.reached(self.idle.message.current());
         let read_only = super::READ_ONLY_TOOLS.contains(&call.tool.as_str());
-        if read_only {
+        let non_mutating = read_only || research::is_web_tool(&call.tool);
+        if non_mutating {
             self.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).clear();
         } else if self.delegation_only.is_none() {
             let preceding = self.guards.lock().unwrap_or_else(|e| e.into_inner()).plan.preceding_reply().cloned();
@@ -685,7 +697,7 @@ impl TurnTools {
         // What the envelope loop would skip is not dispatched (no audit row, no card). A skipped read is no effect, and a skip
         // can only follow a dispatched call, which already counted in `calls`: the fallback rule (never replay) is unchanged.
         if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner()).skip(&call, &self.aether) { return (skipped, false); }
-        if !read_only {
+        if !non_mutating {
             // The user can only answer once the turn ends: ask when the message is whole.
             let stopped = || self.aether.stop.load(Ordering::SeqCst) || self.cancel.load(Ordering::SeqCst);
             self.idle.message.wait_end(stopped);
@@ -730,7 +742,7 @@ impl TurnTools {
                     if refused { self.dispatch_wait_active.store(true, Ordering::Release); }
                     wait.mission_result(refused, Instant::now());
                 }
-                if !read_only {
+                if !non_mutating {
                     let tool = super::clean(&call.tool, 40);
                     let mut unrun = self.unrun.lock().unwrap_or_else(|e| e.into_inner());
                     unrun.retain(|(t, _)| *t != tool);
@@ -745,7 +757,7 @@ impl TurnTools {
                 if !tool.starts_with("computer_") {
                     log.notes.push(format!("tool: {tool} -> {}\n", super::clean(&text, 400)));
                 }
-                if !read_only {
+                if !non_mutating {
                     log.answer_reads = None;
                 } else if let Some(reads) = log.answer_reads.as_mut().filter(|_| !refused) {
                     reads.push(context::tool_text(&format!("tool: {tool} -> {text}\n"), context::TOOL_RESULT_BYTES));
@@ -1180,7 +1192,7 @@ impl Aether {
                     if let Err(e) = &result { report_stop(TurnStopReason::from_error(e)); }
                     ("No pude completar una respuesta verificable con estas fuentes.".to_owned(), false, false)
                 });
-                let text = protocol::final_answer(&sources.finish(&said, omitted, shortened));
+                let text = self.finalize_web_reply(&protocol::final_answer(&sources.finish(&said, omitted, shortened)));
                 self.clear_offered_options();
                 self.publish_tasks(Vec::new());
                 self.state("hablando");
@@ -1272,7 +1284,7 @@ impl Aether {
                     if clean_completion { draft.conclude(&said); }
                     self.interrupt_turn(reason, &draft, &remaining.labels(), &sources, false, false, input.save_transcript)
                 } else {
-                    let text = protocol::final_answer(&sources.finish(&said, false, false));
+                    let text = self.finalize_web_reply(&protocol::final_answer(&sources.finish(&said, false, false)));
                     self.publish_tasks(Vec::new());
                     self.state("hablando");
                     self.publish_turn_say(text.clone(), true, input.save_transcript);

@@ -1608,10 +1608,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let mut current = crate::web_research::settings::load();
         let result = if let Some(value) = arg.strip_prefix("modo ").or_else(|| arg.strip_prefix("mode ")) {
             match value.trim().to_ascii_lowercase().as_str() {
+                "auto" | "automatico" | "automático" => { current.mode = Mode::Auto; Ok("Modo web: automático en chat (el modelo decide); misiones preguntan salvo solicitud explícita.".to_owned()) }
                 "preguntar" | "ask" => { current.mode = Mode::Ask; Ok("Modo web: preguntar antes de buscar.".to_owned()) }
                 "siempre" | "always" => { current.mode = Mode::Always; Ok("Modo web: siempre que la política lo permita.".to_owned()) }
                 "local" | "solo local" => { current.mode = Mode::Local; Ok("Modo web: solo local; no se harán búsquedas.".to_owned()) }
-                _ => Err("Uso: /web modo preguntar|siempre|local".to_owned()),
+                _ => Err("Uso: /web modo auto|preguntar|siempre|local".to_owned()),
             }
         } else if let Some(value) = arg.strip_prefix("proveedor ").or_else(|| arg.strip_prefix("provider ")) {
             match value.trim().to_ascii_lowercase().as_str() {
@@ -1632,7 +1633,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             current.key_file = None;
             Ok("Referencia a archivo de clave eliminada.".to_owned())
         } else {
-            Err("Uso: /web [status|modo preguntar|siempre|local|proveedor auto|exa|tavily|clave-archivo <ruta>|sin-clave|probar]".to_owned())
+            Err("Uso: /web [status|modo auto|preguntar|siempre|local|proveedor auto|exa|tavily|clave-archivo <ruta>|sin-clave|probar]".to_owned())
         };
 
         self.note = Some(match result {

@@ -1,6 +1,6 @@
 //! The provider answer is final. Only structured sources can add links.
 use super::*;
-use super::web_research_tests::{fake, REQUEST};
+use super::web_research_tests::{fake, DIRECT};
 
 fn answer_with(summary: &str) -> String {
     let r = rig(&[], none());
@@ -8,7 +8,7 @@ fn answer_with(summary: &str) -> String {
         ("Webb details first stars".into(), "https://science.nasa.gov/webb/hebe/".into()),
     ], None).unwrap();
     fake(&r, Ok(evidence));
-    let reply = r.aether.say(REQUEST).unwrap().reply;
+    let reply = r.aether.say(DIRECT).unwrap().reply;
     assert!(r.prompts().is_empty());
     assert!(reply.contains("https://science.nasa.gov/webb/hebe/"), "{reply}");
     reply
@@ -53,7 +53,24 @@ fn a_completed_search_without_source_metadata_is_labeled_not_given_invented_sour
     let r = rig(&[], none());
     let data = crate::web_research::native_evidence("El eclipse será visible. [1](https://invented.example)", Vec::new(), None).unwrap();
     fake(&r, Ok(data));
-    let answer = r.aether.say(REQUEST).unwrap().reply;
+    let answer = r.aether.say(DIRECT).unwrap().reply;
     assert!(answer.contains("El eclipse será visible") && answer.contains("sin enlaces verificables"), "{answer}");
     assert!(!answer.contains("invented") && !answer.contains("https://"), "{answer}");
+}
+
+#[test]
+fn model_driven_web_tool_reply_sanitizes_prose_and_emits_a_single_final_say() {
+    let call = serde_json::json!({"calls":[{"tool":"web_search","args":{"query":"beneficios suscripcion Google AI Ultra"}}]}).to_string();
+    let prose = serde_json::json!({"say":"### Beneficios\n- Acceso a Gemini Ultra ([falso](https://invented.example/phish)).\n- Datos según science.nasa.gov.\n\n**Fuentes:**\n- https://spoof.example"}).to_string();
+    let r = rig(&[&call, &prose], none());
+    let evidence = crate::web_research::native_evidence("Detalle verificado.", vec![
+        ("NASA".into(), "https://science.nasa.gov/webb/hebe/".into()),
+    ], None).unwrap();
+    fake(&r, Ok(evidence));
+    let reply = r.aether.say("investiga, que benificios tengo con la suscripcion de google ai ultra").unwrap().reply;
+    assert!(reply.contains("### Beneficios") && reply.contains("- Acceso a Gemini Ultra"), "{reply}");
+    assert!(reply.contains("Fuentes de Claude Code") && reply.contains("https://science.nasa.gov/webb/hebe/"), "{reply}");
+    assert!(!reply.contains("invented.example") && !reply.contains("spoof.example"), "{reply}");
+    let finals: Vec<_> = r.events().into_iter().filter(|e| matches!(e, AetherEvent::Say { is_final: true, .. })).collect();
+    assert_eq!(finals.len(), 1, "must emit exactly one final Say event, not a duplicate footer bubble: {finals:?}");
 }

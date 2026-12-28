@@ -92,7 +92,45 @@ fn old_web_search_without_structured_results_keeps_safe_prose_without_sources() 
 }
 
 #[test]
-fn isolated_search_rejects_other_tools_multiple_searches_and_failed_turns() {
+fn isolated_search_supports_up_to_three_searches_merges_action_sources_and_ignores_noise() {
+    let raw = [
+        "non-json startup banner".to_owned(),
+        line(json!({"type":"thread.started","thread_id":"t"})),
+        line(json!({"type":"turn.started","turn_id":"u"})),
+        line(json!({"type":"item.completed","item":{"type":"error","id":"n","message":"startup notice"}})),
+        line(json!({"type":"item.completed","item":{"type":"web_search","id":"s1","query":"",
+            "action":{"type":"search","query":"google ai ultra","sources":[
+                {"title":"Local bad","url":"http://localhost/private"},
+                {"title":"","url":"https://one.google.com/about/google-ai-plans/"}
+            ]}}})),
+        line(json!({"type":"item.completed","item":{"type":"agent_message","id":"m0","text":"stale answer before second search"}})),
+        line(json!({"type":"item.completed","item":{"type":"web_search","id":"s2","query":"google ai ultra benefits",
+            "action":{"type":"search","query":"google ai ultra benefits","sources":[{"title":"Google AI Plans","url":"https://one.google.com/about/google-ai-plans/"}]},
+            "results":[{"title":"Gemini Ultra","url":"https://gemini.google/subscriptions/"}]}})),
+        line(json!({"type":"item.completed","item":{"type":"agent_message","id":"m","text":"Google AI Ultra incluye acceso ampliado."}})),
+        line(json!({"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}})),
+        line(json!({"type":"telemetry.after","ignored":true})),
+    ].join("\n");
+    let parsed = parse_stream(raw.as_bytes()).unwrap();
+    assert_eq!(parsed.summary, "Google AI Ultra incluye acceso ampliado.");
+    assert_eq!(parsed.sources, vec![
+        ("Google AI Plans".to_owned(), "https://one.google.com/about/google-ai-plans/".to_owned()),
+        ("Gemini Ultra".to_owned(), "https://gemini.google/subscriptions/".to_owned()),
+    ]);
+
+    // A stale message before a second search must not pass when no post-search answer arrives.
+    let stale_only = [
+        line(json!({"type":"thread.started"})),
+        line(json!({"type":"item.completed","item":{"type":"web_search","id":"s1","query":"q1"}})),
+        line(json!({"type":"item.completed","item":{"type":"agent_message","id":"m0","text":"stale"}})),
+        line(json!({"type":"item.completed","item":{"type":"web_search","id":"s2","query":"q2"}})),
+        line(json!({"type":"turn.completed"})),
+    ].join("\n");
+    assert_eq!(parse_stream(stale_only.as_bytes()).unwrap_err().code, "invalid_response");
+}
+
+#[test]
+fn isolated_search_rejects_other_tools_excessive_searches_empty_frames_and_failed_turns() {
     let other_tool = stream_with(&[
         json!({"type":"web_search","id":"s","query":"clima de Marte"}),
         json!({"type":"command_execution","id":"x"}),
@@ -100,12 +138,24 @@ fn isolated_search_rejects_other_tools_multiple_searches_and_failed_turns() {
     ], json!({"type":"turn.completed"}));
     assert_eq!(parse_stream(&other_tool).unwrap_err().code, "tool_use");
 
-    let two_searches = stream_with(&[
-        json!({"type":"web_search","id":"s1","query":"clima de Marte"}),
-        json!({"type":"web_search","id":"s2","query":"temperatura de Marte"}),
+    let four_searches = stream_with(&[
+        json!({"type":"web_search","id":"s1","query":"q1"}),
+        json!({"type":"web_search","id":"s2","query":"q2"}),
+        json!({"type":"web_search","id":"s3","query":"q3"}),
+        json!({"type":"web_search","id":"s4","query":"q4"}),
         json!({"type":"agent_message","id":"m","text":"ok"}),
     ], json!({"type":"turn.completed"}));
-    assert_eq!(parse_stream(&two_searches).unwrap_err().code, "tool_use");
+    assert_eq!(parse_stream(&four_searches).unwrap_err().code, "tool_use");
+
+    let empty_frame = [
+        line(json!({"type":"thread.started"})),
+        line(json!({"type":"item.started","item":{"type":"tool_call","tool":"exec","id":"empty"}})),
+        line(json!({"type":"item.completed","item":{"type":"tool_call","tool":"exec","id":"empty"}})),
+        line(json!({"type":"item.completed","item":{"type":"web_search","id":"s","query":"q"}})),
+        line(json!({"type":"item.completed","item":{"type":"agent_message","id":"m","text":"ok"}})),
+        line(json!({"type":"turn.completed"})),
+    ].join("\n");
+    assert_eq!(parse_stream(empty_frame.as_bytes()).unwrap_err().code, "tool_use");
 
     let failed = [
         line(json!({"type":"item.completed","item":{"type":"web_search","id":"s","query":"clima"}})),
