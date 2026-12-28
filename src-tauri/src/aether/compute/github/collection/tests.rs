@@ -177,12 +177,19 @@ fn retained_checks_read_only_the_receipt_bound_copy_and_do_not_contact_github() 
     assert_eq!(text.matches("5/5").count(),2,"{text}");
     assert_eq!(text.matches("SHA-256 coincide").count(),10,"{text}");
     let report = Report::read(&result).unwrap().unwrap();
+    let windows_path = report.parts[0].evidence.as_ref().unwrap().destination.as_deref().unwrap();
+    assert!(text.contains("Retención solicitada por Actions: 14 días, no garantizada"), "{text}");
+    assert!(text.contains("archivo Actions: id 61 · 20 bytes · SHA-256 aaaaaaaaaaaa"), "{text}");
+    assert!(text.contains("tamaño local coincidente:"), "{text}");
+    assert!(text.contains(&format!("carpeta de copias: {windows_path}")), "{text}");
+    assert!(text.contains("Si necesitas liberar espacio, revisa manualmente la retención"), "{text}");
     let folder = |part:usize| Path::new(report.parts[part].evidence.as_ref().unwrap().destination.as_deref().unwrap()).to_owned();
     std::fs::write(folder(0).join("aether-tui.exe"),"modified").unwrap();
     std::fs::remove_file(folder(1).join("aether-observer")).unwrap();
     let text = summary();
     assert!(text.contains("aether-tui.exe: modificado") && text.contains("aether-observer: faltante"),"{text}");
     assert_eq!(text.matches("4/5").count(),2);
+    assert!(!text.contains("Si necesitas liberar espacio"), "{text}");
     assert_eq!(db.lookup(&p.plan.run.project,p.id()).unwrap().revision,result.revision);
 }
 
@@ -214,6 +221,9 @@ fn a_replacement_download_after_closure_survives_restart_without_rewriting_the_r
     assert!(super::super::copies::latest(&db,&updated,&report.parts[1]).unwrap().is_none());
     let summary = crate::aether::compute::local_files::summary(&db,&p.plan.run.project,p.id()).unwrap();
     assert_eq!(summary.matches("5/5").count(),2,"{summary}");
+    assert!(summary.contains("última copia posterior al cierre"), "{summary}");
+    assert!(summary.contains("archivo Actions: id 61 · 20 bytes"), "{summary}");
+    assert!(!summary.contains("Si necesitas liberar espacio"), "{summary}");
     assert_eq!(std::fs::read(&original).unwrap(),b"do not replace");
 }
 
@@ -234,6 +244,7 @@ fn late_evidence_stays_separate_from_an_incomplete_verdict_and_locks_the_artifac
     assert_eq!(r.receipt,closed.receipt);
     let summary = crate::aether::compute::local_files::summary(&db,&p.plan.run.project,p.id()).unwrap();
     assert!(summary.contains("linux-x64: 5/5") && summary.contains("posterior al cierre"),"{summary}");
+    assert!(summary.contains("archivo Actions: estado desconocido"), "{summary}");
     let mut changed = artifacts(&p);
     changed["rows"][1]["id"] = json!(63);
     let replacement = response(&p,jobs(&p),changed);

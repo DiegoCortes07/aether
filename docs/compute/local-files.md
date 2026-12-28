@@ -4,4 +4,8 @@
 
 El resultado distingue faltante, modificado, inseguro/ilegible y archivo extra. Los nombres o contenidos inesperados no se imprimen. Los resultados de smoke se describen como ejecución de plataforma solo cuando el recibo enlaza la prueba con esa misma plataforma; `format_only` se presenta como inspección estática y los casos restantes como no disponibles/no ejecutados.
 
+Por sistema, el resumen separa los bytes locales que coinciden de los bytes del ZIP de Actions y muestra la identidad corta del último artefacto conocido, más su estado de caducidad según el último registro local. Los 14 días son una retención solicitada, no una garantía ni una consulta en vivo. Solo aparece una carpeta cuando está vinculada al intento y hay archivos locales coincidentes; nunca se muestran rutas inseguras o de archivos extra.
+
+Si se han comprobado los diez binarios de los recibos originales de una ejecución cerrada y los ZIP no figuraban como vencidos, verás una indicación para revisar manualmente la retención en GitHub. Antes, confirma y respalda los recibos y registros del proveedor. Una copia posterior al cierre no cambia esa evidencia original. Compute no borra nada ni declara que sea seguro eliminarlo.
+
 Una coincidencia local solo confirma que esos bytes coinciden con su recibo guardado. No certifica integración, no consulta GitHub ni el equipo Linux, no restaura un artefacto borrado y nunca ejecuta ni abre una interfaz de un binario.

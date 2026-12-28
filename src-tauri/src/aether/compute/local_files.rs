@@ -35,18 +35,41 @@ enum SmokeState {
 pub(super) fn summary(db: &Store, project: &str, id: &str) -> Result<String, String> {
     let record = db.lookup(project, id)?;
     let short_id = record.id().get(..12).ok_or(INVALID)?;
-    let mut lines = vec![format!("Archivos retenidos · {short_id} · solo lectura, sin ejecutar en este PC")];
+    let mut lines = vec![
+        format!("Archivos retenidos · {short_id} · solo lectura, sin ejecutar en este PC"),
+        "Metadatos locales e históricos; sin consulta en vivo.".into(),
+    ];
     if record.plan.run.destination != github::DESTINATION {
         node::target(&record)?;
         lines.extend(transported_linux(db, &record)?);
         return Ok(lines.join("\n"));
     }
+    lines.push("Retención solicitada por Actions: 14 días, no garantizada.".into());
     github::source(&record)?;
     let report = Report::read(&record)?;
-    for platform in [Platform::WindowsX64, Platform::LinuxX64] {
+    let mut complete_terminal_copies = [false; 2];
+    for (index, platform) in [Platform::WindowsX64, Platform::LinuxX64].into_iter().enumerate() {
         let Some(part) = report.as_ref().and_then(|r| r.parts.iter().find(|p| p.platform == platform)) else {
-            lines.push(format!("{}: sin recibo local; no hay archivos que comprobar.", platform.id()));
+            lines.push(format!("{}: sin recibo local; archivo Actions: estado desconocido.", platform.id()));
             continue;
+        };
+        let retained = match &part.artifact {
+            Some(artifact) if artifact.id > 0 && artifact.bytes > 0
+                && artifact.digest.strip_prefix("sha256:").is_some_and(valid_sha) => {
+                let sha = artifact.digest.strip_prefix("sha256:").ok_or(INVALID)?;
+                let status = if artifact.expired {
+                    "caducado según el último registro"
+                } else {
+                    "no marcado como caducado en el último registro"
+                };
+                lines.push(format!("{} · archivo Actions: id {} · {} bytes · SHA-256 {}… · {status}.",
+                    platform.id(), artifact.id, artifact.bytes, &sha[..12]));
+                !artifact.expired
+            }
+            _ => {
+                lines.push(format!("{} · archivo Actions: estado desconocido.", platform.id()));
+                false
+            }
         };
         let late = github::copies::latest(db, &record, part)?;
         if late.is_some() {
@@ -78,7 +101,21 @@ pub(super) fn summary(db: &Store, project: &str, id: &str) -> Result<String, Str
         }
         let states = inspect_directory(&folder, platform, &outputs, &evidence.outputs);
         let good = states.iter().filter(|(_, state, _)| *state == FileState::Match).count();
-        lines.push(format!("{}: {good}/{} huellas locales coinciden con el recibo; esto no certifica integración.", platform.id(), outputs.len()));
+        let matching_bytes = states.iter().filter(|(_, state, _)| *state == FileState::Match)
+            .filter_map(|(name, _, _)| evidence.outputs.iter().find(|file| file.name == *name).map(|file| file.bytes))
+            .fold(0u64, u64::saturating_add);
+        lines.push(format!("{}: {good}/{} · tamaño local coincidente: {matching_bytes} bytes; esto no certifica integración.",
+            platform.id(), outputs.len()));
+        if good > 0 && private::safe_dir(&folder)
+            && states.iter().all(|(_, state, _)| !matches!(*state, FileState::Extra | FileState::Unsafe))
+        {
+            lines.push(format!("  carpeta de copias: {}", folder.display()));
+        }
+        complete_terminal_copies[index] = retained && record.phase == super::store::Phase::Ended
+            && late.is_none() && part.evidence.as_ref().is_some_and(|receipt| {
+                receipt.all_outputs_present && receipt.missing_outputs.is_empty() && receipt.outputs.len() == 5
+                    && good == 5 && states.len() == outputs.len()
+            });
         for (name, state, smoke) in states {
             let file = match state {
                 FileState::Match => "SHA-256 coincide",
@@ -96,6 +133,9 @@ pub(super) fn summary(db: &Store, project: &str, id: &str) -> Result<String, Str
             lines.push(format!("  {name}: {file}{check}"));
         }
     }
+    if complete_terminal_copies.into_iter().all(|complete| complete) {
+        lines.push("Los diez binarios coinciden con los recibos originales. Si necesitas liberar espacio, revisa manualmente la retención en GitHub tras respaldar los recibos y registros originales. No se borró nada.".into());
+    }
     Ok(lines.join("\n"))
 }
 
@@ -107,7 +147,7 @@ fn inspect_directory(folder: &Path, platform: Platform, known: &[String], expect
             results.push((name.clone(), FileState::Missing, SmokeState::NotRun));
             continue;
         };
-        if file.bytes > MAX_FILE || !valid_sha(&file.sha256) {
+        if file.bytes == 0 || file.bytes > MAX_FILE || !valid_sha(&file.sha256) {
             results.push((name.clone(), FileState::Unsafe, SmokeState::NotRun));
             continue;
         }
