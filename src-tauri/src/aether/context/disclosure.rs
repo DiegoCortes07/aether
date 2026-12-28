@@ -52,7 +52,7 @@ impl Cuts {
         if parts.is_empty() { return String::new(); }
         parts.push("use chat_history for saved messages only");
         if self.results || self.shortened || self.middle {
-            parts.push("re-read missing ranges if allowed");
+            parts.push("use retained evidence first; read only a specific missing range if needed and permitted");
         }
         format!("\n[AETHER cuts: {}.]\n", parts.join("; "))
     }

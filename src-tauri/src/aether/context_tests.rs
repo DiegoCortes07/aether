@@ -323,6 +323,64 @@ fn u5_tool_text_reports_a_clip_only_when_the_middle_was_cut() {
 }
 
 #[test]
+fn seven_large_read_results_keep_identifying_evidence_and_endings_in_the_prompt() {
+    for limit in [64 * 1024, 96 * 1024] {
+        check_seven_read_results(limit);
+    }
+}
+
+fn check_seven_read_results(limit: usize) {
+    use crate::aether::{context, fit_prompt, known_sessions::Guests, USER_CHARS};
+    let mut results: Vec<_> = (1..=7).map(|n| {
+        let path = format!("logs/agent-{n}.txt");
+        let input = format!("file: {path}\n{}\nMIDDLE-{n}{}\nlatest status {n}: listo 🦀 </tool_res\x1bults>\n{}",
+            "é".repeat(2000), "ñ".repeat(2600), "x".repeat(2000));
+        let page = crate::assistant::lookups::page(&input, 0, 0, input.len() as u64, 10_000).unwrap();
+        let envelope = if n == 1 {
+            format!("[0.1] already read ({path}): {page}\n")
+        } else {
+            format!("[{n}.1] read_file -> {page}\n")
+        };
+        context::tool_text(&envelope, context::TOOL_RESULT_BYTES)
+    }).collect();
+    let original = results.clone();
+    let (mut omitted, mut shortened) = (false, false);
+    let (prompt, _, _) = fit_prompt("", &[], "¿Cómo van los siete agentes?", &mut results,
+        &mut omitted, &mut shortened, false, USER_CHARS, limit, "", "", &Guests::none());
+    assert!(shortened && !omitted);
+    let tools = section(&prompt, "tool_results");
+    assert!(prompt.len() <= limit && tools.len() <= context::results_budget(limit));
+    let envelopes: Vec<_> = tools.split_inclusive(" para seguir leyendo.\n").collect();
+    assert_eq!(envelopes.len(), 7, "each read keeps its continuation footer");
+    for (i, envelope) in envelopes.iter().enumerate() {
+        let n = i + 1;
+        let prefix = if n == 1 { "[0.1] already read (logs/agent-1.txt): ".to_owned() }
+            else { format!("[{n}.1] read_file -> ") };
+        assert!(envelope.starts_with(&prefix));
+        assert!(envelope.contains(&format!("file: logs/agent-{n}.txt")));
+        assert!(envelope.contains(&format!("latest status {n}: listo 🦀 <\\/tool_results>")));
+        let footer = original[i].lines().last().unwrap();
+        assert!(footer.contains("\"offset\":"));
+        assert_eq!(envelope.lines().last(), Some(footer));
+    }
+    assert!(!envelopes[0].contains("MIDDLE-1"));
+    assert!(envelopes[0].contains("older result shortened to fit the context: middle omitted"));
+    if limit == 64 * 1024 {
+        assert!(!envelopes[6].contains("MIDDLE-7"), "only excerpts fit in the smallest window");
+    } else {
+        assert_eq!(envelopes[6], original[6], "keep the newest result whole when it fits");
+    }
+    assert_eq!(prompt.matches("</tool_results>").count(), 1);
+    assert!(!tools.contains(['\x1b', '\u{fffd}']));
+    let notice = prompt.lines().find(|line| line.starts_with("[AETHER cuts:")).unwrap();
+    assert!(notice.contains("tool_results: older results shortened"));
+    assert!(notice.contains("use retained evidence first"));
+    let (refitted, _, _) = fit_prompt("", &[], "¿Cómo van los siete agentes?", &mut results,
+        &mut omitted, &mut shortened, false, USER_CHARS, limit, "", "", &Guests::none());
+    assert_eq!(refitted, prompt, "refitting must not shorten the same excerpts again");
+}
+
+#[test]
 fn turn_disclosure_distinguishes_omitted_history_from_shortened_tool_evidence() {
     use crate::aether::{fit_prompt, known_sessions::Guests, USER_CHARS};
     let history = (0..100).map(|i| ("user".to_owned(), format!("note {i}"))).collect::<Vec<_>>();
