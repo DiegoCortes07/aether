@@ -7,6 +7,7 @@ mod github;
 mod machines;
 pub(crate) mod measurements;
 mod node;
+pub(super) mod pack;
 mod remote;
 mod source;
 mod spending;

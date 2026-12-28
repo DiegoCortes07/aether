@@ -113,6 +113,11 @@ enum ChildPolicy { Normal, ReadOnlyGit, GitHub, SavedGitHub }
 pub trait Runner: Send + Sync {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String>;
 
+    /// One fixed, local Compute-only binary pack operation. General runners decline it by default.
+    fn local_compute_pack(&self, _cwd: &Path, _commit: &str, _base: Option<&str>) -> Result<Vec<u8>, String> {
+        Err("local Git-pack capture is unavailable".into())
+    }
+
     /// Git for an explicitly confirmed read-only worktree; production overrides this with safer config isolation.
     fn run_readonly_git(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.run("git", args, cwd) }
 
@@ -180,6 +185,10 @@ fn autocrlf_stamp(cwd: &Path) -> AutocrlfStamp {
 impl Runner for SystemRunner {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec(program, args, cwd, false, None) }
 
+    fn local_compute_pack(&self, cwd: &Path, commit: &str, base: Option<&str>) -> Result<Vec<u8>, String> {
+        self.capture_compute_pack(cwd, commit, base)
+    }
+
     fn run_readonly_git(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec_readonly_git(args, cwd) }
 
     fn run_long(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec_up_to(LONG_LIMIT, program, args, cwd, ChildPolicy::Normal, None) }
@@ -194,6 +203,106 @@ impl Runner for SystemRunner {
 }
 
 impl SystemRunner {
+    /// Binary-safe child operation used only by Compute's exact-commit packer.
+    fn capture_compute_pack(&self, cwd: &Path, commit: &str, base: Option<&str>) -> Result<Vec<u8>, String> {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+        const LIMIT: usize = crate::aether::compute::pack::MAX_PACKAGE_BYTES;
+        let valid = |value: &str| (value.len() == 40 || value.len() == 64)
+            && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if !cwd.is_absolute() || !valid(commit) || base.is_some_and(|value| !valid(value)) {
+            return Err("invalid local pack identity".into());
+        }
+        let mut cmd = Command::new("git");
+        cmd.current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .args(["-c", "pack.useBitmaps=false", "-c", "pack.threads=1", "-c", "pack.compression=9",
+                "pack-objects", "--stdout", "--revs", "--no-reuse-delta", "--no-reuse-object", "--threads=1",
+                "--window=0", "--depth=50", "--compression=9", "--quiet"]);
+        pin_git_env(&mut cmd);
+        cmd.env_remove("GIT_CONFIG").env_remove("GIT_CONFIG_PARAMETERS").env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", null_device())
+            .env("GIT_TERMINAL_PROMPT", "0").env("GIT_ALLOW_PROTOCOL", "").env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let (job, mut child) = if crate::tool_time::owns_tree() {
+            let (job, child) = crate::opencode_process::spawn_owned_with_stdin(&mut cmd, Stdio::piped())
+                .map_err(|_| "Git pack process unavailable")?;
+            (Some(job), child)
+        } else { (None, cmd.spawn().map_err(|_| "Git pack process unavailable")?) };
+        // The managed launcher supplies its own stderr pipe. Drain it without
+        // retaining paths or splicing any diagnostics into the binary pack.
+        if let Some(mut stderr) = child.stderr.take() {
+            std::thread::spawn(move || { let _ = std::io::copy(&mut stderr, &mut std::io::sink()); });
+        }
+        let mut input = format!("{commit}\n");
+        if let Some(base) = base { input.push('^'); input.push_str(base); input.push('\n'); }
+        if child.stdin.as_mut().ok_or("Git pack input unavailable")?.write_all(input.as_bytes()).is_err() {
+            if let Some(job) = &job { let _ = job.terminate(1); }
+            kill_tree(&mut child);
+            return Err("Git pack input failed".into());
+        }
+        drop(child.stdin.take());
+
+        let output = Arc::new(Mutex::new((Vec::<u8>::new(), false, false)));
+        let mut stdout = child.stdout.take().ok_or("Git pack output unavailable")?;
+        let sink = Arc::clone(&output);
+        let reader = std::thread::spawn(move || {
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                match stdout.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(size) => {
+                        let mut state = sink.lock().unwrap_or_else(|error| error.into_inner());
+                        if state.0.len().saturating_add(size) > LIMIT { state.1 = true; }
+                        else if !state.1 { state.0.extend_from_slice(&buffer[..size]); }
+                    }
+                    Err(_) => { sink.lock().unwrap_or_else(|error| error.into_inner()).2 = true; break; }
+                }
+            }
+        });
+        let started = Instant::now();
+        let status = loop {
+            let (overflow, read_failed) = { let state = output.lock().unwrap_or_else(|error| error.into_inner()); (state.1, state.2) };
+            if overflow || read_failed {
+                if let Some(job) = &job { let _ = job.terminate(1); }
+                kill_tree(&mut child);
+                let _ = reader.join();
+                return Err(if overflow { "Git pack exceeds the 100 MiB limit" } else { "Git pack output failed" }.into());
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    let remaining = crate::tool_time::remaining(TIME_LIMIT.saturating_sub(started.elapsed()));
+                    if remaining.is_zero() || crate::tool_time::cancelled() {
+                        if let Some(job) = &job { let _ = job.terminate(1); }
+                        kill_tree(&mut child);
+                        let _ = reader.join();
+                        return Err(if crate::tool_time::cancelled() { "Git pack capture cancelled" } else { "Git pack capture timed out" }.into());
+                    }
+                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(20)));
+                }
+                Err(_) => {
+                    if let Some(job) = &job { let _ = job.terminate(1); }
+                    kill_tree(&mut child);
+                    let _ = reader.join();
+                    return Err("Git pack process wait failed".into());
+                }
+            }
+        };
+        drop(job);
+        if reader.join().is_err() { return Err("Git pack output reader failed".into()); }
+        if !status.success() { return Err("Git rejected the bounded local pack request".into()); }
+        let mut state = output.lock().unwrap_or_else(|error| error.into_inner());
+        if state.1 || state.2 || state.0.is_empty() || state.0.len() > LIMIT { return Err("Git pack output is incomplete or over the limit".into()); }
+        Ok(std::mem::take(&mut state.0))
+    }
+
     /// `gh_env` drops `GH_REPO`/`GH_HOST` so gh cannot be pointed elsewhere; `keep_tail` keeps only the last bytes (lossy UTF-8)
     /// instead of failing when the output is long.
     pub(crate) fn exec(&self, program: &str, args: &[String], cwd: &Path, gh_env: bool, keep_tail: Option<usize>) -> Result<(i32, String), String> {
