@@ -156,7 +156,7 @@ fn apply_candidate(
         }
         run.batch_unchanged(&before)?;
         run.nothing_overwritten_ref(&candidate)?;
-        let mut forward = |event| observer(Progress::Verification(event));
+        let mut forward = |event: verify::Event<'_>| observer(Progress::Verification(event));
         let verification = if let Some(peaks) = peaks.as_deref_mut() {
             let (report, observed) = verify::run_with_memory_peaks(
                 &path,

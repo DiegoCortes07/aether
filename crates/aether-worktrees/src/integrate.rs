@@ -829,7 +829,7 @@ impl Run<'_> {
             Err(problem) => return EntryResult::new(entry, Outcome::Failed, format!("{problem}; no se integró")),
         };
         let verification = self.plan.verification.as_ref().map(|steps| {
-            let mut forward = |event| observer(Progress::Verification(event));
+            let mut forward = |event: verify::Event<'_>| observer(Progress::Verification(event));
             if let Some(peaks) = self.peaks.as_deref_mut() {
                 let (report, observed) = verify::run_with_memory_peaks(worktree, steps, &mut forward);
                 peaks.extend(observed);
