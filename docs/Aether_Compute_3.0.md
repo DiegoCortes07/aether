@@ -4225,3 +4225,264 @@ Para confirmar que el modelo detecta errores, se quitó una regla cada vez. Los 
 El modelo no cubre relojes, archivos dañados, un PC restaurado, más de dos intentos ni el intento que el usuario da por perdido, que por definición puede seguir vivo. Las pruebas con procesos y cortes reales siguen siendo necesarias (sección 23).
 
 [Volver al índice](#indice)
+
+---
+
+<a id="t13"></a>
+
+## T13. Proveedores y precios
+
+**Edición de cierre.** Esta referencia reúne las condiciones dispersas en los borradores de costes, datos, compilación y GPU. Las tarifas sirven para comparar escenarios, no para rellenar una aprobación. La fecha de referencia es el 27-12-2026, sin impuestos. Si no puede obtenerse el precio aplicable a esa cuenta, región, sistema y modalidad, se muestra «sin precio» y no se alquila.
+
+### T13.1 Qué se compara
+
+Primero se eliminan los destinos incompatibles con el sistema de prueba, las herramientas, la memoria, la privacidad y las garantías exigidas. Para cada candidato que quede se presentan **tiempo hasta el resultado, coste incremental y recursos que seguirán cobrando**. No se ordenan dos GPU por precio por hora si no hay una medida comparable del trabajo.
+
+| Dato de la oferta | Qué debe conservar la aprobación |
+|---|---|
+| Identidad | Proveedor, cuenta, región, identificador de oferta, arquitectura, modalidad y moneda |
+| Tiempo | Espera, preparación, transferencia en ambos sentidos, ejecución y margen para recoger. Señalar qué tramos se cobran y cómo se redondean |
+| Importe | Tarifa y fecha, unidades mínimas, almacenamiento, direcciones, tráfico, prueba corta, tope y reserva. Separar modelos de infraestructura |
+| Prueba | Fuente de precio y fecha de la última observación, garantía de corte y acción al vencer. Lo no confirmado no se anuncia en capacidades |
+
+La duración solo es comparable con receta, plataforma, tamaño de entrada y estado de caché equivalentes. Un servidor ya contratado puede añadir cero al recibo del trabajo y, a la vez, consumir el presupuesto mensual. La ficha muestra ambos importes. Si caduca la oferta o cambia el destino, se vuelve a cotizar y no se traslada el permiso a otra oferta por semejanza.
+
+### T13.2 Ficha de cada destino
+
+Son perfiles **propuestos** para T6.7, no promesas generales sobre la marca. El nivel de confianza es un techo; el permiso de datos se comprueba aparte. Las familias admitidas se limitan deliberadamente al primer uso descrito.
+
+| Destino y contrato | Confianza máxima y entorno admitido | Corte y acción | Dinero y restos |
+|---|---|---|---|
+| GitHub Actions · `executor` | `known_cloud`, Windows o Linux alojados; no exige contenedor | `provider`: [plazo por trabajo](https://docs.github.com/en/actions/reference/limits) y límite menor del flujo; cancelar y recoger artefactos antes de su caducidad | Presupuesto que bloquee el uso o cuenta sin pago. Terminan los minutos de ejecución, no necesariamente el coste de conservar archivos |
+| Hugging Face Jobs · `executor` | `known_cloud`, contenedor Linux | `provider`: [un intento, espera y ejecución acotadas](https://huggingface.co/docs/hub/jobs-configuration); fin del contenedor | Saldo sin recarga, si bloquea el sobregiro. No queda la máquina; el almacén es independiente |
+| Google Compute Engine · `machine` | `known_cloud`, Linux con disco; no exige contenedor | `provider`: [hora de fin](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime), `stop` para conservar estado. Antes de reencender se fija otra hora con el remanente | Sin tope de factura. [Detener no elimina el disco ni la IP reservada](https://docs.cloud.google.com/compute/docs/instances/stop-start-instance); [un aviso no detiene el gasto](https://docs.cloud.google.com/billing/docs/how-to/budgets) |
+| RunPod · `executor` | `market` en Community; solo contenedor Linux y datos aptos para su confianza | `provider`: [`stopAt`](https://docs.runpod.io/pods/pod-lifecycle.md), sin reinicios y terminación al salir; sin SSH. El corte puede detener sin borrar | Saldo sin recarga bajo la misma condición. El disco efímero se pierde al parar; no adjuntar un volumen facturable sin reserva propia |
+| Hetzner · equipo fijo | Cuenta Linux administrada por el usuario; no ofrece alquiler automático en este diseño | `none`: el supervisor limita el proceso, no el contrato | [Se cobra hasta el borrado](https://docs.hetzner.com/cloud/billing/faq/), incluso apagado |
+
+El adaptador traduce las acciones al contrato: en un trabajo sin máquina administrable, acabar el proceso no equivale a invocar `delete` sobre una máquina. Si no hay apagado externo comprobable, el destino solo se ofrece como fijo. Si no se puede conservar el resultado ante la pérdida del disco, se informa de ese límite o se descarta la oferta. Los servicios de modelos, licencias y tráfico no están cubiertos por un tope de CPU.
+
+### T13.3 Antes de crear y después de un corte
+
+1. Calcular en la moneda nativa y en millonésimas (T6.9). Redondear el tiempo facturable y la reserva hacia arriba; el tiempo permitido hacia abajo. Con precio fijo mayor que el disponible, tarifa desconocida o ventana insuficiente para recoger, rechazar. Una tarifa cero confirmada no se usa como divisor.
+2. Reservar una sola vez dentro de la transacción de T7.3. La etiqueta del recurso y la intención sobreviven a un cierre del PC. Un cambio de día no libera nada abierto. Si ya hay una reserva del plan, no se suma otra vez el mismo dinero.
+3. Tratar `find_by_token` y `create_idempotent` como **no demostradas** para cada adaptador hasta medir y documentar el alcance, la caducidad de la clave y la visibilidad de la búsqueda. Si no hay búsqueda fiable ni idempotencia, no permitir creación desatendida.
+4. Si la respuesta se pierde, buscar la misma etiqueta en la misma cuenta y región. Un resultado se adopta tras comparar identidad y oferta; varios bloquean la automatización. Dos consultas vacías después del plazo de la operación más diez minutos son un mínimo propuesto, **no una prueba por sí solas**: también debe haber vencido el límite de visibilidad garantizado por el proveedor. Sin esa garantía, mantener `uncertain`, la reserva y la intervención pendiente, sin duplicar la solicitud.
+5. Al cerrar, separar ejecución, recuperación y facturación (T14.3). Registrar el importe estimado aun si la factura se retrasa; reconciliar la diferencia cuando llegue. No dejar de buscar discos o direcciones al desaparecer la máquina.
+
+### T13.4 Tarifas de ejemplo y punto de equilibrio
+
+| Escenario del borrador | Cálculo en USD | Decisión |
+|---|---|---|
+| Actions privado, ejecutores estándar | [75 min de Windows × 0,010 + 76 de Linux × 0,006](https://docs.github.com/en/billing/reference/actions-runner-pricing) = 1,206 antes de créditos | Unos 1,21 por ronda; T17 usa también un caso simétrico de 76 minutos. E0 mide las duraciones y comprueba [lo incluido](https://docs.github.com/en/billing/reference/product-usage-included) |
+| [Hugging Face Jobs](https://huggingface.co/docs/hub/jobs-pricing) | CPU a 0,03/h; L4 a 0,80/h; A10G a 1,00/h | Dos horas de CPU: 0,06. Con el mismo coste fijo la A10G debe procesar más de 1,25 veces lo de la L4 por hora para ahorrar |
+| Google, L4 en Iowa | 0,725531/h y 0,986299 por retener el disco 72 h, con las hipótesis de 13.3 | En 9,5 h: 7,88 estimados, 8,67 reservados. Si la franquicia de salida ya se consumió, hay que volver a calcular |
+| [RunPod](https://www.runpod.io/pricing) | Usar la oferta concreta y sumar prueba, disco y almacenamiento, no una tarifa media de GPU | T25.4 compara velocidades mínimas y una reanudación. Una oferta interrumpible se calcula con trabajo perdido |
+| Almacén para 100 GB durante un mes | [B2](https://www.backblaze.com/cloud-storage/pricing): 0,63 hasta tres lecturas completas, 1,63 con cuatro y 2,63 con cinco. [R2](https://developers.cloudflare.com/r2/pricing/): 1,67 en este ejemplo | B2 hasta cuatro lecturas, R2 desde la quinta. Recalcular solicitudes, franquicias compartidas, salida del origen y unidades GB/GiB antes de elegir |
+
+En el ejemplo de T25.4 la prueba de 15 minutos cuesta 0,20. Diez horas de L4 añaden 8,00. La reserva con un 10 % de margen es 9,02; no se deben cargar los 0,20 otra vez. Un importe de ejemplo no es un límite del proveedor.
+
+### T13.5 Restos que hay que buscar
+
+Recurso que sobrevive al trabajo, con 730 horas por mes cuando corresponde:
+
+| Recurso | Ejemplo mensual (USD) | Acción de conciliación |
+|---|---|---|
+| [Disco equilibrado o instantánea en Google](https://cloud.google.com/compute/disks-image-pricing), 100 GiB | 10 o 5 | Distinguir disco adjunto, suelto e instantánea; no caducar si falta recoger |
+| [IPv4 reservada sin uso](https://cloud.google.com/vpc/network-pricing) | 7,30 a 0,01/h | Confirmar liberación separada |
+| [Volumen de RunPod](https://docs.runpod.io/accounts-billing/billing.md), 100 GB con el pod detenido | 20 | No confundirlo con el disco del contenedor |
+| [Volumen de red](https://docs.runpod.io/storage/network-volumes) de 100 GB | El borrador encontró tarifas de 7 y 9 | Sin resolver la discrepancia para la oferta, no automatizar |
+| Resultados, cachés y puntos de control | Depende de retención, lecturas y región | Mostrar fecha de próxima revisión y último ejemplar recuperable; no caduca la única copia por ahorrar |
+
+Las 72 horas son una fecha de revisión, no una garantía de borrado. Si quedan datos o el PC sigue apagado, la cuenta puede seguir creciendo. El aviso y el cálculo mensual deben reflejarlo incluso si se superó el tope.
+
+[Volver al índice](#indice)
+
+---
+
+<a id="t14"></a>
+
+## T14. Tabla de fallos
+
+**Edición de cierre.** La tabla de sucesos de la sección 14 del borrador se conserva aquí con las reglas de la segunda revisión. Las entradas son observaciones, no órdenes para repetir. El contrato está en T6.2 y T6.5; T8 separa los estados de ejecución, intento, encargo y alquiler.
+
+### T14.1 Qué decide el conciliador
+
+Procesar bajo un solo escritor por plan. Releer después de tomar el cerrojo. Aplicar primero el hecho más fuerte que corresponda:
+
+| Evidencia | Decisión y efecto persistido |
+|---|---|
+| Hay recibo válido para la ejecución, intento y huella | Recuperar resultado y salidas. Si llega tarde para un intento sustituido, conservarlo como evidencia, sin entregar un segundo resultado ni borrar el gasto |
+| Hay unidad activa, procesos del grupo o cerrojo ocupado | Consultar y esperar. La ausencia de respuesta no autoriza otro arranque. Un cerrojo ocupado no demuestra que avance el programa |
+| Carpeta publicada, sin recibo ni `state.json`, unidad inactiva, grupo vacío | No empezó. La misma petición `start` puede activar la unidad si siguen vigentes dueño, permiso e intención y no hay cancelación. No crear otro intento |
+| Hay `state.json`, no hay recibo, unidad inactiva, grupo vacío | Quien toma `lock` vuelve a comprobarlo todo y escribe un único recibo `lost`. El arranque de reemplazo no ejecuta los pasos del anterior |
+| `not_found` con el mismo `state_id`, identidad de registro y autoridad vigentes | Reenviar el mismo intento al mismo destino. Para retirarlo, exigir antes el recibo `refused` que bloquea un envío retrasado |
+| Otro disco, reloj dudoso, identidad desconocida o máquina inaccesible | No deducir que nunca se lanzó. En alquiler consultar proveedor y almacén; en máquina propia volver a consultar con espera creciente. Mantener la incertidumbre si falta evidencia |
+| Proveedor confirma detención o eliminación | Conciliar según T14.3. Una respuesta vacía de búsqueda, un reinicio o un cambio de `boot_id` por sí solos no son un recibo |
+| Venció el permiso con margen, sin contacto y con `effects: none` | T8.3 permite cerrar por vencimiento. No se renueva el permiso ni se continúa sin otra aprobación |
+
+**Carrera entre cancelar y arrancar.** El marcador de cancelación para una petición que aún no llegó y la publicación de la carpeta compiten por la misma identidad. Si pierde el cancelador, vuelve a leer y actúa sobre el intento real; si pierde quien lanza, devuelve el recibo existente. Retirar de la cola solo es gratis en reintentos tras observar `refused/withdrawn`. Una cancelación en tránsito no es confirmación.
+
+### T14.2 Qué sobrevive a cada fallo
+
+| Suceso | Qué sobrevive | Qué se pierde | Qué hace Aether solo | Cuándo te necesita |
+|---|---|---|---|---|
+| PC apagado o Aether cerrado | Trabajos y planes entregados | Los trabajos que corrían en el propio PC | Reconcilia al abrir | Para aprobar algo pendiente |
+| Corte entre PC y máquina | Todo lo que corre en la máquina | Nada; la vista se retrasa | Reintenta y sigue desde el último suceso | No |
+| Máquina sin internet | El cómputo local | Turnos de agentes que necesitan su modelo | Reintenta subidas; el permiso sigue contando | Si dura más que la espera permitida |
+| Registro perdido | Carpetas y recibos de cada máquina | Topes, precios y aprobaciones posteriores a la última copia | Reconstruye el índice de ejecuciones | Para restaurar la copia y volver a aprobar |
+| Responsable del plan caído | Pasos ya iniciados en otras máquinas | Nada; los pasos siguientes esperan | El temporizador reactiva `tick` y concilia antes de continuar | Para trasladar el plan |
+| Muere el supervisor | Carpeta, registro y puntos de control | Lo posterior al último punto de control | El sistema cierra el grupo de procesos; se aplica la regla de reintentos | Si `effects` es `external` |
+| Reinicio de la máquina | El disco | Todos los procesos | Detecta otro `boot_id` y aplica T14.1 antes de reanudar | Si el CLI pide iniciar sesión |
+| Máquina desaparecida | Lo que ya salió de ella | Su disco | Confirma la pérdida, consulta el almacén y aplica 14.4; no repite si ignora el resultado | Si era propia o faltan resultados |
+| API del proveedor caída | Máquinas en marcha y su hora de corte | Posibilidad de crear, ver o borrar | No crea nada; marca «Liberación pendiente» y repite | Si dura, para mirar su consola |
+| Aviso de interrupción | Lo guardado a tiempo | Lo posterior | Crea `stop`, guarda, termina como `preempted` y busca otra oferta autorizada | Si no cabe en el permiso |
+| Disco lleno | Lo ya escrito | Salidas incompletas | Se detiene antes de agotar el disco y conserva espacio para el recibo | Para liberar espacio o pedir más |
+| Reloj incorrecto | El trabajo | La certeza sobre la duración | Cuenta con el reloj de arranque y marca «reloj dudoso» | Para corregir la hora |
+| Permiso agotado | Salidas parciales y puntos de control | Lo que faltaba | Termina como `timed_out` y no reintenta | Para conceder más |
+| Sesión o cuota del CLI agotada | Código y conversación | Tiempo | Espera a la renovación sin cambiar de cuenta; si la máquina es alquilada, intenta guardar y detener a los 15 min (propuesta) | Para iniciar sesión |
+| Adaptador colgado | Máquina o trabajo que hubiera creado | La respuesta | Conserva la reserva y usa `find` según T13.3 | Si `find` tampoco responde |
+
+Con el PC apagado, ninguna de estas reglas alquila otra máquina, salvo en la ampliación que exige permiso explícito en `provision` (sección 13.2, pregunta P8): el trabajo espera con lo que haya guardado.
+
+El aviso de interrupción no basta: en las máquinas Spot de Google el apagado concede [hasta 30 segundos, sin compromiso, y un aviso previo opcional de 120](https://docs.cloud.google.com/compute/docs/instances/spot). Un trabajo largo debe guardar con regularidad.
+
+### T14.3 Recoger no es borrar, y borrar no es cerrar el gasto
+
+| Momento | Prueba requerida | Si no llega |
+|---|---|---|
+| El programa termina | Salidas declaradas con tamaño y huella, commits del agente y final del registro fuera del disco desechable; publicar el recibo al final | No anunciar éxito. Si se conserva disco, detener y reintentar la transferencia sin repetir el programa |
+| Aether quiere borrar | Leer del almacén el recibo, contrastar identidad y comprobar todos los objetos obligatorios; incluir evidencia aun si no había archivos de usuario | No ordenar borrado automático. Si el usuario decide perder datos, inventariarlos y exigir la autorización diferenciada de T8.5 |
+| El proveedor corta primero | Buscar el recibo y los objetos en el almacén o en el disco retenido. Registrar por separado el estado real del recurso | Almacén inaccesible no significa vacío. Sin prueba, `uncertain`; con pérdida confirmada, `lost`, nunca un éxito inventado |
+| Desaparece la máquina | Comprobar también discos y direcciones y conciliar el importe | Reserva abierta por los recursos pendientes, con aviso de coste. No borrar recursos sin atribución segura |
+
+Un trabajo efímero puede morir antes de subir el recibo. Para admitirlo se exige un almacén externo, un margen de cierre antes de la hora límite y que el usuario acepte el riesgo de perder el último tramo. Si necesita conservar aun el resultado de un apagado brusco, se descarta ese destino. **Un recibo de fallo de código o de tiempo agotado no se transforma en fallo de infraestructura porque el ejecutor haya desaparecido.** Si la ejecución consta pero falta una salida, se reintenta la recogida, no el cálculo.
+
+### T14.4 Entrega y recuperación de la autoridad
+
+1. El PC guarda la intención y el siguiente `epoch` por ejecución antes de enviar `plan.put`. Desde ese momento bloquea decisiones locales de ese plan, incluso tras reiniciarse.
+2. El responsable persiste el plan, comprueba que puede actuar sobre todos los destinos y activa el temporizador antes de responder `open`. Si no se pueden confirmar esas condiciones, el PC muestra «Entrega sin confirmar», consulta `plan.get` y no toma el silencio por una negativa.
+3. Un arranque, el fin de una unidad y el temporizador pueden coincidir. Solo un `tick` decide por plan; los demás releen su avance. Se guardan primero las intenciones y se consultan los efectos pendientes antes de iniciar otros. Cuando no queda ningún plan abierto se desactiva ese temporizador; los horarios aprobados mantienen los suyos.
+4. Al volver el PC consulta al responsable. Una retirada debe confirmarse o el plan queda bloqueado. No hay elección automática de otro responsable: para transferir autoridad hay que excluir al anterior, conciliar el consumo e instalar una generación mayor en los destinos. Si uno no responde, no se presupone excluido.
+
+**Caso de aceptación.** El PC pierde la respuesta a la entrega; el responsable se reinicia después de que termine el primer trabajo. El temporizador recupera el recibo, inicia el siguiente paso como máximo una vez con el saldo restante y conserva el aviso. Al reconectar, el PC recupera el mismo historial sin crear otro intento. Si el temporizador no quedó armado, no se puede mostrar «Ya puedes apagar este PC». Es un caso propuesto, no una prueba ejecutada.
+
+[Volver al índice](#indice)
+
+---
+
+<a id="t16"></a>
+
+## T16. Matriz de los cinco agentes
+
+Este apartado completa la sección 16 con las órdenes, variables y comprobaciones de cada CLI. Lo que Aether hace hoy lleva su línea de código; lo que publica cada proveedor, su enlace, consultado el 27-12-2026. «Sin confirmar» significa que no aparece en la documentación consultada y debe probarse en E1, la prueba de los cinco CLI en un servidor.
+
+### T16.1 Instalación, inicio de sesión y lugar de la sesión
+
+| CLI | Instalación en Linux y versión fija | Entrar sin navegador en el servidor | Comprobar la sesión |
+|---|---|---|---|
+| Claude Code | [`install.sh`, que admite un número de versión](https://code.claude.com/docs/en/setup) | [`claude auth login`](https://code.claude.com/docs/en/authentication) y pegar el código que muestra el navegador | `claude auth status --text`, que muestra la fecha en que termina |
+| Codex | [`install.sh`](https://learn.chatgpt.com/docs/config-file/environment-variables), con `CODEX_NON_INTERACTIVE=1` para no preguntar. Versión fija: sin confirmar | [`codex login --device-auth`](https://learn.chatgpt.com/docs/auth), en fase beta. Antes hay que activar el código de dispositivo en los ajustes de seguridad de ChatGPT | [`codex login status`](https://learn.chatgpt.com/docs/developer-commands), que sale con 0 si hay credenciales |
+| Antigravity | [`install.sh`](https://antigravity.google/docs/getting-started). Versión fija: sin confirmar | [`agy login --no-browser`](https://antigravity.google/docs/cli/install) y pegar el código | [`agy login --status`](https://antigravity.google/docs/cli/install), que sale con 0 o 1 |
+| Gentle Shell | [`npm i -g gentle-pi`](https://pi.dev/packages/gentle-pi), con Pi 1.2.0 o posterior; npm permite fijar la versión | [`pi auth login <proveedor> --no-browser`](https://unpkg.com/@earendil-works/pi-coding-agent@1.5.2/docs/cli.md) o, dentro del programa, [`/login`](https://unpkg.com/@earendil-works/pi-coding-agent@1.5.2/docs/providers.md) | Sin confirmar; vale un turno corto |
+| OpenCode | [Instalador oficial](https://opencode.ai/docs/) y [`opencode upgrade <versión>`](https://opencode.ai/docs/cli/commands.md) | [`opencode auth login <proveedor>`](https://opencode.ai/docs/cli/providers/), con clave o código según el proveedor. Necesita una terminal | [`opencode auth list`](https://opencode.ai/docs/cli/providers/) |
+
+| CLI | Dónde queda la sesión |
+|---|---|
+| Claude Code | [`~/.claude/.credentials.json`](https://code.claude.com/docs/en/authentication), modo `0600`; se mueve con `CLAUDE_CONFIG_DIR` |
+| Codex | [`~/.codex/auth.json` o el almacén del sistema](https://learn.chatgpt.com/docs/auth), según `cli_auth_credentials_store`. En un servidor sin escritorio conviene `file` |
+| Antigravity | Almacén de claves del sistema. Sin escritorio exige [una sesión D-Bus activa y el almacén en marcha y desbloqueado](https://antigravity.google/docs/cli/troubleshooting/). D-Bus es el canal de mensajes entre procesos de Linux. No se documenta un archivo alternativo |
+| Gentle Shell | `auth.json` de su propia carpeta, [`~/.gentle-shell/agent`](https://pi.dev/packages/gentle-pi). Con `--link` usa la de Pi |
+| OpenCode | [Base SQLite `~/.local/share/opencode/opencode.db`](https://opencode.ai/docs/cli/providers/); la cambian `XDG_DATA_HOME` y `OPENCODE_DB` |
+
+El usuario ejecuta estas órdenes con `ssh -t` en la cuenta de agentes, por ejemplo `taller-agentes`. C21 (los cinco CLI) solo llama a la columna «Comprobar la sesión». Nunca abre los archivos de la segunda tabla ni usa `opencode auth export` o `gentle-shell home import-pi`, que copian credenciales.
+
+### T16.2 Capacidades actuales y su evidencia
+
+ACP (Agent Client Protocol) y RPC son los protocolos de mensajes con los que Antigravity y Gentle Shell trabajan sin terminal.
+
+| Capacidad | Claude Code | Codex | Antigravity | Gentle Shell | OpenCode | Evidencia |
+|---|---|---|---|---|---|---|
+| Terminal interactiva | Sí | Sí | Sí | Sí | Sí | `src-tauri/src/terminal/protocol.rs:455-469`, `:894` |
+| Turno autónomo | `claude -p` | `codex exec` | Por ACP | Por RPC, aislado | No | `src-tauri/src/aether/workbench/night/drivers.rs:107-136` |
+| Revisión sin herramientas | Sí | Sí | No | No | No | `src-tauri/src/aether/workbench/night/drivers.rs:104-106` |
+| Reanudar en la misma máquina | Sí | Sí | Sí | Sí | Sí | `src-tauri/src/terminal/protocol.rs:898-899`, `:926-934` |
+| Fijar el modo de permisos | Solo al reanudar | Solo al reanudar | No | No | No | `src-tauri/src/terminal/protocol.rs:747-764`, `:882-886` |
+| Web en una misión nueva | Puente de Aether | Propia del CLI | Sin adaptador | Sin adaptador | Puente de Aether | `src-tauri/src/aether/mission_web.rs:100-109` |
+| Web al reanudar | No | No | No | No | No | `src-tauri/src/terminal/protocol.rs:878-880` |
+| Aviso de permiso pendiente | Evento | Lectura de pantalla | Lectura de pantalla | Evento | Lectura de pantalla | `src-tauri/src/adapters/capabilities.rs:26-46` |
+| Límite de uso de la cuenta | Sí, con hora de renovación | Sí, con hora de renovación | Solo con su barra de estado instalada | El del proveedor | No | `src-tauri/src/adapters/capabilities.rs:26-46`; `src-tauri/src/agy_statusline.rs:140` |
+| Marcar la carpeta como fiable | Sí | Sí | Sí | No | No | `src-tauri/src/terminal/trust.rs:368-370` |
+
+En un agente remoto cambian tres filas:
+
+- **Terminal interactiva.** Cada intento arranca su propio host de terminales dentro de su unidad de systemd (C19, terminal remota). Cancelar el intento cierra solo ese agente.
+- **Aviso de permiso.** Donde hoy se lee la pantalla, la lectura se hace en la máquina del agente y viaja como suceso con su hora (C20, actividad remota).
+- **Web.** El puente se abre junto al agente y termina con él. Un CLI sin adaptador muestra «sin web» antes de lanzar.
+
+### T16.3 Variables, claves y tipos de error
+
+**Lista de variables.** La base es la que ya usa el motor nocturno: 27 nombres de sistema y herramientas (`src-tauri/src/verify/exec.rs:50-54`), más las carpetas personales, el idioma y las carpetas temporales (`src-tauri/src/aether/workbench/night/drivers.rs:197-228`). C21 añade solo la fila del CLI que se lanza. Un agente remoto no recibe nada más; por eso no ve `GH_TOKEN`, `SSH_AUTH_SOCK` ni la clave de otro proveedor en su entorno. Los archivos de la misma cuenta sí están a su alcance (sección 12.6).
+
+| CLI | Variables que se añaden | Clave de API |
+|---|---|---|
+| Claude Code | `CLAUDE_CONFIG_DIR`, si se cambió | `ANTHROPIC_API_KEY`, o `CLAUDE_CODE_OAUTH_TOKEN` con el token de suscripción |
+| Codex | `CODEX_HOME`, si se cambió; [la carpeta debe existir](https://learn.chatgpt.com/docs/config-file/environment-variables) | [`CODEX_API_KEY`](https://learn.chatgpt.com/docs/non-interactive-mode), solo para `codex exec` |
+| Antigravity | `DBUS_SESSION_BUS_ADDRESS` y `XDG_RUNTIME_DIR` | `GEMINI_API_KEY`, que solo cuenta si [su configuración fija `"modelProvider": "gemini"`](https://antigravity.google/docs/cli/install) |
+| Gentle Shell | [`PI_CODING_AGENT_DIR`](https://unpkg.com/@earendil-works/pi-coding-agent@1.5.2/docs/environment-variables.md), si se cambió; su efecto en modo aislado, sin confirmar | [La del proveedor elegido](https://unpkg.com/@earendil-works/pi-coding-agent@1.5.2/docs/providers.md), como `ANTHROPIC_API_KEY` u `OPENAI_API_KEY` |
+| OpenCode | `OPENCODE_DB`, si se cambió | [La del proveedor](https://opencode.ai/docs/cli/providers/). Una cuenta guardada prevalece sobre la variable |
+
+- **Proxy.** `HTTP_PROXY`, `HTTPS_PROXY` y `NO_PROXY` se añaden solo si la ficha de la máquina los declara.
+- **Claude Code con dos credenciales.** Sin terminal, [`ANTHROPIC_API_KEY` se usa siempre que exista](https://code.claude.com/docs/en/authentication) y prevalece sobre la suscripción. Se entrega una sola credencial por intento; si hay dos, el lanzamiento se rechaza y se pide elegir.
+- **Clave de Codex.** La documentación pide [no ponerla en el entorno general de un trabajo que ejecuta código del repositorio](https://learn.chatgpt.com/docs/non-interactive-mode). Se entrega solo al proceso `codex exec`, aunque las órdenes que él lance puedan heredarla. Por eso la clave debe tener tope.
+- **Almacenamiento.** Las claves llegan como secretos de un solo uso y nunca van en argumentos ni en registros (sección 12.3).
+
+**Permisos y errores.** C23 (agente remoto) traduce estos datos a las fases de T8.4. Si no reconoce el tipo, el encargo falla con el mensaje original; no se supone falta de permiso, como hace hoy el motor nocturno (`src-tauri/src/aether/workbench/night/drivers.rs:63-78`).
+
+| CLI | Límite de uso o sesión caducada | Permiso denegado sin nadie delante |
+|---|---|---|
+| Claude Code | [Evento `api_retry` con `error`](https://code.claude.com/docs/en/headless): `rate_limit`, `authentication_failed` o `billing_error`, entre otros. La hora de renovación, `usage_limit.resets_at`, solo aparece con `CLAUDE_CODE_RETRY_WATCHDOG` | Con [`--permission-prompts none`](https://code.claude.com/docs/en/headless) se deniega sin esperar y queda en `permission_denials` |
+| Codex | [Eventos `turn.failed` y `error`](https://learn.chatgpt.com/docs/non-interactive-mode); un tipo propio para la cuota, sin confirmar | Lo limita el `--sandbox` del turno; el evento exacto, sin confirmar |
+| Antigravity | [Campos `status` y `error`](https://antigravity.google/docs/cli/headless/) con `-p`; por ACP, sin confirmar | Con `-p` [rechaza la acción, continúa y sale con 0](https://antigravity.google/docs/cli/headless/); el aviso solo está en la salida de errores |
+| Gentle Shell | [Sucesos de reintento por RPC](https://unpkg.com/@earendil-works/pi-coding-agent@1.5.2/docs/rpc.md); el tipo depende del proveedor | Sin confirmar en modo aislado |
+| OpenCode | Sin modo autónomo en Aether | No se aplica |
+
+- Un código de salida 0 no demuestra que la tarea se hiciera. El encargo se cierra al comprobar su resultado (sección 8.4).
+- Al detener Claude Code se envía primero SIGINT, que cierra el turno. Con SIGTERM [sale con 143 y no deja resultado de ese turno](https://code.claude.com/docs/en/headless).
+- El modo reducido `--bare` de Claude Code [será el predeterminado de `-p`](https://code.claude.com/docs/en/headless) y no usa la suscripción. C21 rechaza una versión que no haya superado las pruebas de T16.5.
+
+### T16.4 Conversación original, instrucciones y servidores MCP
+
+| CLI | Traslado de la conversación original a otra máquina |
+|---|---|
+| OpenCode | [`opencode session export` e `import --directory`](https://opencode.ai/docs/cli/commands.md). `--sanitize` oculta datos sensibles |
+| Gentle Shell | Pi abre una sesión nueva [desde un archivo con `--fork`](https://unpkg.com/@earendil-works/pi-coding-agent@1.5.2/docs/cli.md). Entre máquinas y en modo aislado, sin confirmar |
+| Claude Code | [`claude --resume <archivo>`](https://code.claude.com/docs/en/sessions) admite la ruta de una conversación, pero el formato es interno y cambia entre versiones |
+| Codex | La aplicación de ChatGPT [traslada un chat y su estado de Git entre equipos conectados](https://learn.chatgpt.com/docs/remote-connections). Desde el CLI, sin confirmar |
+| Antigravity | Sin confirmar |
+
+La prueba que abriría el traslado para un CLI es la misma en todos. Con una versión fija, se exporta una conversación de muestra, se importa en otra cuenta y se pide un turno. Debe conservar el orden de los mensajes, no contener rutas de la máquina de origen y dejar una sola copia activa.
+
+**Equipamiento.** Las instrucciones, skills (guías que el agente carga cuando las necesita) y comandos aprobados van en `equipment`, con la ruta y la huella de cada archivo (T6.2). La máquina los coloca en la copia de trabajo del intento, fuera del control de Git para que no entren en sus commits. Si el repositorio ya tiene ese archivo con otro contenido, no se sobrescribe y la tarjeta muestra la diferencia.
+
+**MCP.** Hoy el puente de Aether se conecta a Claude Code y OpenCode (`src-tauri/src/aether/mission_web.rs:100-109`). [Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli), [Antigravity](https://antigravity.google/docs/mcp) y [Pi](https://unpkg.com/@earendil-works/pi-coding-agent@1.5.2/docs/cli.md) también admiten servidores MCP. Para `aether_run`, la petición de trabajos desde un agente, los dos primeros usarán el puente; los demás, la orden `aether run`, hasta comprobar su conexión MCP.
+
+### T16.5 Comprobaciones de E1 por CLI
+
+Los pasos comunes están en la sección 23.7. Cada fila se anota con la versión exacta del CLI.
+
+| Comprobación | Se aplica a | Resultado que permite seguir |
+|---|---|---|
+| Entrar sin navegador | Los cinco | Sesión válida sin copiar archivos desde el PC |
+| Dependencia de la unidad | Los cinco | `systemctl --user status` muestra el CLI dentro de la unidad del host. Si está en la sesión SSH, la prueba no cuenta |
+| Tarea de más de una hora con cierre de SSH | Los cinco | La tarea termina. Se anota `KillUserProcesses`: con `yes`, systemd [cierra los procesos del usuario al salir](https://code.claude.com/docs/en/desktop-ssh-admin) |
+| Reinicio del servidor | Los cinco | La cuenta sigue iniciada y la conversación se reabre allí |
+| Uso a las 48 horas | Los cinco | Responde sin entrar de nuevo. En Claude Code se anota la fecha de fin, porque [usarlo no alarga la sesión](https://code.claude.com/docs/en/authentication) |
+| Turno autónomo desde una unidad de systemd | Claude Code, Codex, Antigravity y Gentle Shell | Encuentra su sesión con la lista de T16.3 y nada más |
+| Permiso denegado sin nadie delante | Los mismos cuatro | El turno termina y se sabe qué permiso faltó. En Antigravity se busca en la salida de errores |
+| Almacén de claves sin escritorio | Antigravity; Codex si usa el almacén del sistema | Responde tras reiniciar sin que nadie lo desbloquee |
+| Carpeta de perfiles en Linux | Gentle Shell | Se confirma la ruta, que hoy es una suposición (`src-tauri/src/terminal/gentle_profiles.rs:249-252`) |
+| Avisos de actividad | Los cinco | Se anota qué sucesos llegan con el PC desconectado y cuáles se leen de la pantalla |
+
+Según el resultado, cada CLI queda en uno de tres estados en la ficha de la máquina: «disponible», «solo con clave de API» o «solo en el PC», siempre con el motivo y la versión probada.
+
+[Volver al índice](#indice)
