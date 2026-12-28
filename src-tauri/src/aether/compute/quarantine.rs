@@ -398,7 +398,8 @@ fn prepare_or_verify_pack(
     let pack_text = pack.to_str().filter(|s| !s.chars().any(char::is_control)).ok_or(INVALID)?;
     if !index_present(idx)? {
         if entries.len() > 1 { return Err(INVALID.into()); }
-        let indexed = git(runner, git_dir, &["index-pack", "--strict", "--threads=1", "--index-version=2", pack_text])?;
+        // Git 2.41 and later also write a `.rev` file, which this folder does not admit.
+        let indexed = git(runner, git_dir, &["index-pack", "--strict", "--threads=1", "--index-version=2", "--no-rev-index", pack_text])?;
         if indexed.trim() != trailer_sha1 { return Err(INVALID.into()); }
     } else {
         let verified = git(runner, git_dir, &["index-pack", "--verify", "--strict", "--threads=1", pack_text])?;
