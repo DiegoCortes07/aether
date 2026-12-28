@@ -9,6 +9,7 @@ mod github;
 mod machines;
 pub(crate) mod measurements;
 mod node;
+mod notices;
 mod ownership;
 pub(super) mod pack;
 mod placement;
@@ -89,13 +90,20 @@ impl Aether {
             }
             "ausencia" => {
                 let (folder, args) = compile::folder_prefix(args, selected)?;
-                if !args.is_empty() { return Err("usa /ausencia o /ausencia @\"ruta del proyecto\"".into()); }
+                let inbox = args.split_whitespace().next() == Some("avisos");
+                if !inbox && !args.is_empty() { return Err("usa /ausencia [@\"ruta del proyecto\"] [avisos]".into()); }
                 let project = if let Some(folder) = folder {
                     let path = self.compute_folder(folder)?;
                     let repo = Checkout::new(self.runner.as_ref(), &path);
                     Some(db.project(&repo.project_key()?)?)
                 } else { None };
-                continuity::absence(&db, project.as_deref(), now_ms())?
+                if inbox {
+                    notices::command(&mut db, project.as_deref(), args["avisos".len()..].trim_start())?
+                } else {
+                    let summary = continuity::absence(&db, project.as_deref(), now_ms())?;
+                    let unread = notices::unread(&db, project.as_deref())?;
+                    format!("{summary}\nAvisos de Compute sin leer: {unread} · /ausencia avisos")
+                }
             }
             _ => return Err("orden de Compute desconocida".into()),
         };

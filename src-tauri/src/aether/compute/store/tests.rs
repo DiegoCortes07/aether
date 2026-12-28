@@ -92,6 +92,10 @@ fn receipt_and_handle_cannot_be_replaced_by_a_stale_or_different_observation() {
     assert_eq!(row.outcome, Some(Outcome::Passed));
     assert_eq!(row.receipt.as_ref(), Some(&receipt));
     assert_eq!(row.handle.as_deref(), Some("123"));
+    let mut reopened = dir.open();
+    let inbox = crate::aether::compute::notices::command(&mut reopened, Some(&p.plan.run.project), "").unwrap();
+    assert!(inbox.contains("no se sabe") && inbox.contains("terminó correctamente"));
+    assert_eq!(inbox.matches(&p.id()[..12]).count(), 2, "only the two committed transitions notify");
 }
 
 #[test]

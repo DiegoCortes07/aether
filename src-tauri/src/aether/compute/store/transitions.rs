@@ -92,6 +92,7 @@ impl Store {
             WHERE run_id=?6 AND attempt=1 AND ended_ms IS NULL AND (handle IS NULL OR ?2 IS NULL OR handle=?2)",
             params![state,handle,receipt,receipt.as_ref().map(|v| sha256(v.as_bytes())),outcome.map(|_| now),old.id()]).map_err(error)?)?;
         event(&tx, old, now, outcome.unwrap_or(state))?;
+        super::super::notices::record(&tx, old, state, outcome, receipt.as_deref(), now)?;
         tx.commit().map_err(error)?;
         self.lookup(&old.plan.run.project, old.id())
     }
