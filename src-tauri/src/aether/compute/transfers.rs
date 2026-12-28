@@ -1,12 +1,13 @@
 //! Explicit, resumable downloads from a pinned Linux build account. Never
 //! append to a pre-existing file or execute, replace or auto-open a result.
 use super::{machines, node, remote, ssh, store::{Outcome, Phase, Record, Store}};
+use super::private::{length, open_read_private, publish, safe_dir, UNSAFE};
 use aether_run::sha256;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64,Ordering},
@@ -20,7 +21,6 @@ const CHUNK: usize = 640 * 1024;
 const MAX_FILE: u64 = 128 * 1024 * 1024;
 const MIN_FREE_MIB: u64 = 512;
 const INVALID: &str = "solo se recoge un release Linux confirmado y terminado con éxito, con su huella exacta";
-const UNSAFE: &str = "la carpeta de resultados no es segura o no se puede escribir";
 static RID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize,Deserialize)]
@@ -103,9 +103,7 @@ fn collect_with(
         if !safe_dir(&dir) { return Err(UNSAFE.into()); }
     }
     // File locks also cover other Aether processes and disappear on crash.
-    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .open(dir.join(".receive.lock")).map_err(|_| UNSAFE)?;
-    lock.try_lock().map_err(|_| "otra ventana está recogiendo esta ejecución")?;
+    let _lock = super::private::lock(&dir.join(".receive.lock"))?;
     let mut copies = Vec::new();
     for name in FILES {
         let fetch = |offset:u64| {
@@ -224,66 +222,6 @@ fn receive(
     if assembled.is_err() { return Ok(Copy::Partial); }
     if hash_file(&final_path,current.total)? != current.digest { return Ok(Copy::NotVerified); }
     Ok(Copy::Complete { bytes:current.total,sha256:current.digest })
-}
-
-fn publish(path:&Path, write:impl FnOnce(&mut File) -> Result<(),String>) -> Result<(),String> {
-    let temp = path.with_file_name(format!(".{}.new",uuid::Uuid::new_v4().simple()));
-    let mut opts = OpenOptions::new();
-    #[cfg(unix)]
-    { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
-    let mut out = opts.write(true).create_new(true).open(&temp).map_err(|_| UNSAFE)?;
-    let result = write(&mut out).and_then(|_| out.sync_all().map_err(|_| UNSAFE.to_owned()));
-    drop(out);
-    let result = result.and_then(|_| fs::hard_link(&temp,path).map_err(|_| UNSAFE.to_owned()));
-    let _ = fs::remove_file(&temp);
-    result
-}
-
-fn safe_dir(dir:&Path) -> bool {
-    fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && regular(&m))
-}
-
-fn regular(m:&fs::Metadata) -> bool {
-    if m.file_type().is_symlink() { return false; }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        m.uid() == unsafe {libc::geteuid()} && (m.is_dir() || m.nlink()==1)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        m.file_attributes() & 0x400 == 0
-    }
-    #[cfg(not(any(unix,windows)))]
-    { false }
-}
-
-fn length(path:&Path) -> Result<Option<u64>,String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && regular(&meta) => Ok(Some(meta.len())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        _ => Err(UNSAFE.into()),
-    }
-}
-
-fn open_read_private(path:&Path) -> Result<File,String> {
-    let original = fs::symlink_metadata(path).map_err(|_| UNSAFE)?;
-    if !original.is_file() || !regular(&original) { return Err(UNSAFE.into()); }
-    let mut opts = OpenOptions::new();
-    #[cfg(unix)]
-    { use std::os::unix::fs::OpenOptionsExt; opts.custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK); }
-    #[cfg(windows)]
-    { use std::os::windows::fs::OpenOptionsExt; opts.custom_flags(0x0020_0000); }
-    let file = opts.read(true).open(path).map_err(|_| UNSAFE)?;
-    let actual = file.metadata().map_err(|_| UNSAFE)?;
-    if !actual.is_file() || !regular(&actual) || actual.len() != original.len() { return Err(UNSAFE.into()); }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if actual.dev()!=original.dev() || actual.ino()!=original.ino() { return Err(UNSAFE.into()); }
-    }
-    Ok(file)
 }
 
 fn hash_file(path:&Path, length:u64)->Result<String,String> {

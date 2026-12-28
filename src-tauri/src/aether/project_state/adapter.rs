@@ -31,7 +31,7 @@ fn pin_config(path: &Path) -> Option<std::fs::File> { std::fs::File::open(path).
 // Compare open-file identity as well as revisions: timestamps alone cannot prove
 // that a concurrently replaced pathname still names the object we queried.
 #[cfg(windows)]
-fn file_identity(file: &std::fs::File) -> Option<(u64, u64)> {
+pub(in crate::aether) fn file_identity(file: &std::fs::File) -> Option<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     #[repr(C)]
     struct Info {
@@ -49,7 +49,7 @@ fn file_identity(file: &std::fs::File) -> Option<(u64, u64)> {
 }
 
 #[cfg(unix)]
-fn file_identity(file: &std::fs::File) -> Option<(u64, u64)> {
+pub(in crate::aether) fn file_identity(file: &std::fs::File) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata().ok()?;
     Some((metadata.dev(), metadata.ino()))

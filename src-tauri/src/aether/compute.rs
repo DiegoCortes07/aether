@@ -14,6 +14,7 @@ mod notices;
 mod ownership;
 pub(super) mod pack;
 mod placement;
+mod private;
 mod remote;
 mod source;
 mod spending;

@@ -11,7 +11,7 @@ pub(in crate::aether::compute) fn private_dir(path: &Path) -> Result<(), String>
         if e.kind() != std::io::ErrorKind::AlreadyExists { return Err(error(e)); }
     }
     let meta = fs::symlink_metadata(path).map_err(error)?;
-    if !meta.is_dir() { return Err(INVALID.into()); }
+    if !meta.is_dir() || !super::super::private::regular(&meta) { return Err(INVALID.into()); }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
