@@ -8,7 +8,7 @@ use std::{
 use crate::persistence::Memory;
 use super::{cloud::LocalPolicy, workspace, Aether};
 
-pub(super) const CLOUD_ALTERNATIVE: &str = "Usa la validación externa configurada. No se integran ramas en este PC. Para una sola ejecución local, pide «quiero recompilar en local» o «verifica en local» y confirma por escrito.";
+pub(super) const CLOUD_ALTERNATIVE: &str = "Usa la validación externa configurada. La integración automática está bloqueada en este PC. Para una sola ejecución local, pide «quiero recompilar en local» o «verifica en local» y confirma por escrito.";
 pub(super) const MISSION_INSTRUCTION: &str = "Git-only project policy: work only on the assigned branch. Commit all task changes and report the exact commit SHA, a concise summary, and each check actually run with its observed result; explicitly list checks not run or still pending. Do not integrate branches, contact remotes, access accounts or authentication data, open a pull request, or release work. Do not run builds, tests, or verification on AETHER's local PC; if your assigned environment is authorized for checks, report exactly what you ran and observed. The project owner will arrange external validation and any publication.";
 
 /// Policy is stored per repository by `Memory`; the storage layer also resolves linked worktrees.

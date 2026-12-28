@@ -72,10 +72,37 @@ fn failure(v: &Value) -> String {
     .iter()
     .any(|k| msg.contains(k))
     {
-        "Proveedor: cuota agotada o límite de solicitudes".into()
-    } else {
-        BLOCK.into()
+        return "Proveedor: cuota agotada o límite de solicitudes".into();
     }
+    let is_error_frame = matches!(kind, "error" | "turn.failed") || !v["error"].is_null();
+    if is_error_frame {
+        if [
+            "502",
+            "503",
+            "timeout",
+            "timed out",
+            "connection reset",
+            "broken pipe",
+            "temporar",
+        ]
+        .iter()
+        .any(|k| msg.contains(k))
+        {
+            return "Error transitorio de infraestructura (timeout/503)".into();
+        }
+        if [
+            "service unavailable",
+            "api error",
+            "overloaded",
+            "provider",
+        ]
+        .iter()
+        .any(|k| msg.contains(k))
+        {
+            return "Proveedor no disponible: api error".into();
+        }
+    }
+    BLOCK.into()
 }
 fn answer(text: &str) -> Result<String, String> {
     if text.trim().is_empty() {

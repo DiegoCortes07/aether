@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::turn_progress::{self, Brake, Draft, IdleClock, IDLE_TIMEOUT};
+use super::turn_progress::{self, BeforeAsk, Brake, Draft, IdleClock, IDLE_TIMEOUT};
 use super::{ConsoleMessage, EngineStep, TurnStopReason};
 /// What replaces `MAX_STEPS`: the model's own turns (`--max-turns`).
 pub(crate) const NATIVE_MAX_TURNS: u32 = MAX_STEPS as u32;
@@ -330,7 +330,7 @@ impl Guardrails {
     fn record(&mut self, call: &Call, text: &str) -> Option<String> {
         let refused = text.starts_with("refused: ");
         // One that did not work is still to be done.
-        if !refused && !text.starts_with("failed: ") && !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) { self.made.push(call.clone()); }
+        if !refused && !text.starts_with("failed: ") && !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !research::is_web_tool(&call.tool) { self.made.push(call.clone()); }
         let attended = if refused { self.plan.refuse(call); None } else { self.plan.attend_call(call) };
         self.reads.record(call, text);
         self.failed_git.record(call, text);
@@ -350,6 +350,7 @@ struct ToolLog {
 /// The tools of one turn, served over the bridge. Calls arrive on the bridge thread, one at a time.
 struct TurnTools {
     draft: Arc<Mutex<Draft>>,
+    stream_visible: bool,
     idle: IdleClock,
     window: Option<super::computer::Access>,
     ticket: Option<super::lease::Ticket>,
@@ -404,6 +405,10 @@ struct TurnTools {
 }
 
 impl TurnTools {
+    fn before_ask(&self) -> Option<BeforeAsk> {
+        (self.stream_visible && self.delegation_only.is_none()).then(|| BeforeAsk::Stream(self.draft.clone()))
+    }
+
     fn effect_free_tools() -> Vec<Value> {
         vec![
             json!({
@@ -446,7 +451,10 @@ impl TurnTools {
         let Some(labels) = items.iter().map(|item| item.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>() else {
             return (format!("{OFFER_OPTIONS}: cada opción debe ser un texto"), true);
         };
-        let options = protocol::offered(&labels);
+        let mut options = protocol::offered(&labels);
+        if self.aether.web_tainted() {
+            options.retain(|label| research::action(label).is_none() && !label.trim_start().starts_with("Buscar en internet:"));
+        }
         if options.is_empty() {
             return (format!("{OFFER_OPTIONS}: ninguna opción sirve (vacías, o un «sí»/confirmación que solo escribe el usuario); no se ofreció nada"), true);
         }
@@ -462,7 +470,10 @@ impl TurnTools {
         let Some(texts) = items.iter().map(|item| item.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>() else {
             return (format!("{SUGGEST_REPLIES}: cada respuesta sugerida debe ser un texto"), true);
         };
-        let replies = protocol::suggested(&texts);
+        let mut replies = protocol::suggested(&texts);
+        if self.aether.web_tainted() {
+            replies.retain(|label| research::action(label).is_none() && !label.trim_start().starts_with("Buscar en internet:"));
+        }
         if replies.is_empty() {
             return (format!("{SUGGEST_REPLIES}: ninguna sugerencia sirve (vacías, o un «sí»/confirmación que solo escribe el usuario); no se sugirió nada"), true);
         }
@@ -639,7 +650,12 @@ impl TurnTools {
             research::INTENT => return (format!("refused: unknown tool {name}"), true),
             OFFER_OPTIONS => return self.offer_options(&args),
             SUGGEST_REPLIES => return self.suggest_replies(&args),
-            PROPOSE_TASKS => return self.propose_tasks(&args),
+            PROPOSE_TASKS => {
+                if self.aether.web_tainted() {
+                    return ("refused: La consulta web cierra la propuesta de tareas en este turno.".into(), true);
+                }
+                return self.propose_tasks(&args);
+            }
             _ => {}
         }
         // `dispatch_call` is the only gate (S8): plan mode, the delegation rule, mediation, the policy and the question.
@@ -649,7 +665,8 @@ impl TurnTools {
         }
         self.guards.lock().unwrap_or_else(|e| e.into_inner()).plan.reached(self.idle.message.current());
         let read_only = super::READ_ONLY_TOOLS.contains(&call.tool.as_str());
-        if read_only {
+        let non_mutating = read_only || research::is_web_tool(&call.tool);
+        if non_mutating {
             self.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).clear();
         } else if self.delegation_only.is_none() {
             let preceding = self.guards.lock().unwrap_or_else(|e| e.into_inner()).plan.preceding_reply().cloned();
@@ -680,7 +697,7 @@ impl TurnTools {
         // What the envelope loop would skip is not dispatched (no audit row, no card). A skipped read is no effect, and a skip
         // can only follow a dispatched call, which already counted in `calls`: the fallback rule (never replay) is unchanged.
         if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner()).skip(&call, &self.aether) { return (skipped, false); }
-        if !read_only {
+        if !non_mutating {
             // The user can only answer once the turn ends: ask when the message is whole.
             let stopped = || self.aether.stop.load(Ordering::SeqCst) || self.cancel.load(Ordering::SeqCst);
             self.idle.message.wait_end(stopped);
@@ -700,7 +717,12 @@ impl TurnTools {
         // Do not hold `self.sources` across tool execution so parallel read-only calls never serialize on it.
         let _transport = crate::persistence::transport_scope("mcp");
         let mut call_sources = response::Sources::default();
-        let outcome = self.aether.dispatch_call_with_origin(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut call_sources), self.original.as_deref());
+        let (outcome, published) = BeforeAsk::during(self.before_ask(), || {
+            self.aether.dispatch_call_with_origin(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut call_sources), self.original.as_deref())
+        });
+        if let Some(answer) = published {
+            self.committed_answers.lock().unwrap_or_else(|e| e.into_inner()).push(answer);
+        }
         self.sources.lock().unwrap_or_else(|e| e.into_inner()).absorb(call_sources);
         if self.delegation_only.is_none() { self.aether.track_launch(&call, &outcome, super::unlaunched::Origin::Turn); }
         match outcome {
@@ -717,10 +739,14 @@ impl TurnTools {
                 // call neither spends the correction nor clears an existing refusal.
                 if name == "dispatch_mission" {
                     let mut wait = self.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner());
-                    if refused { self.dispatch_wait_active.store(true, Ordering::Release); }
-                    wait.mission_result(refused, Instant::now());
+                    if refused && super::autonomy_tools::is_immutable_request_refusal(&text) {
+                        wait.note_non_retryable();
+                    } else {
+                        if refused { self.dispatch_wait_active.store(true, Ordering::Release); }
+                        wait.mission_result(refused, Instant::now());
+                    }
                 }
-                if !read_only {
+                if !non_mutating {
                     let tool = super::clean(&call.tool, 40);
                     let mut unrun = self.unrun.lock().unwrap_or_else(|e| e.into_inner());
                     unrun.retain(|(t, _)| *t != tool);
@@ -735,7 +761,7 @@ impl TurnTools {
                 if !tool.starts_with("computer_") {
                     log.notes.push(format!("tool: {tool} -> {}\n", super::clean(&text, 400)));
                 }
-                if !read_only {
+                if !non_mutating {
                     log.answer_reads = None;
                 } else if let Some(reads) = log.answer_reads.as_mut().filter(|_| !refused) {
                     reads.push(context::tool_text(&format!("tool: {tool} -> {text}\n"), context::TOOL_RESULT_BYTES));
@@ -758,6 +784,8 @@ impl TurnTools {
 // This is guidance for a fresh, isolated attempt, not a translation of the rejected item.
 // The actual capabilities and approvals are still decided by the new turn's bridge.
 const CODEX_TOOL_RECOVERY: &str = "\n[AETHER] Continue the original request. The prior attempt was discarded before any AETHER tool call. Use only the tools on the `aether` MCP server listed for this turn. Do not use built-in commands, plans, file tools or other servers. If a step is unavailable, explain what is missing. Do not claim a step ran without its result.\n";
+const AGY_TOOL_RECOVERY: &str = "\n[AETHER] Continue the original request. The prior attempt was discarded before any AETHER tool call. Use ONLY `call_mcp_tool` with `ServerName: \"aether\"` and an exact `ToolName` from the catalog listed for this turn. Do not call built-in tools, bare tool names without `call_mcp_tool`, or any other MCP server. If a step is unavailable, respond in plain text explaining what is missing without inventing results.\n";
+const MARKUP_RECOVERY: &str = "\n[AETHER] Continue the original request. The prior attempt was discarded before any AETHER tool call because raw tool-call markup was printed in assistant text. Never print raw tool-call markup or pseudo-XML/JSON tool invocations in assistant text: invoke tools through the active MCP transport or respond in plain text.\n";
 
 enum NativeOutcome {
     Done(Result<String, AssistantError>),
@@ -777,6 +805,8 @@ enum RetryReason {
     SmallerWindow(Vec<(String, String)>),
     WithoutImages,
     CodexToolRejected,
+    AgyToolRejected,
+    MarkupRejected,
 }
 
 impl Aether {
@@ -832,6 +862,7 @@ impl Aether {
         let call_limit = budget.map(|_| tool_steps.min((max_turns as usize).saturating_mul(crate::assistant_codex_native::CALLS_PER_TURN as usize)));
         let host = Arc::new(TurnTools {
             draft: input.draft.clone(),
+            stream_visible: input.save_transcript && crate::assistant::api::Engine::from_id(input.engine).is_none(),
             idle: idle_timeout.into(),
             window: if matches!(input.gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) { None }
                 else { self.computer_access(input.engine, input.model.unwrap_or_default()) },
@@ -903,7 +934,6 @@ impl Aether {
         };
         let (done, timed_out) = (DoneSignal::new(), AtomicBool::new(false));
         let previous = input.draft.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let is_non_api = crate::assistant::api::Engine::from_id(input.engine).is_none();
         // Once a call asked, what the model says is discarded: the turn ends on the question.
         let streamed = |text: &str| {
             if text.is_empty() || host.asked_flag.load(Ordering::Acquire) { return; }
@@ -920,13 +950,14 @@ impl Aether {
                 draft.push_str(text);
                 first
             };
-            input.draft.lock().unwrap_or_else(|e| e.into_inner()).push(text);
-            if first_words { self.latency.first_text(); }
-            if input.save_transcript && is_non_api {
-                self.emit(AetherEvent::SayDelta { text: text.to_owned() });
-            } else if input.save_transcript && first_words {
-                self.emit_console_block(|| ConsoleMessage::Writing);
-            }
+            input.draft.lock().unwrap_or_else(|e| e.into_inner()).stream(text, || {
+                if first_words { self.latency.first_text(); }
+                if host.stream_visible {
+                    self.emit(AetherEvent::SayDelta { text: text.to_owned() });
+                } else if input.save_transcript && first_words {
+                    self.emit_console_block(|| ConsoleMessage::Writing);
+                }
+            });
         };
         runner.watch_listing(&host.listed);
         runner.attach_host(host.clone());
@@ -1022,6 +1053,7 @@ impl Aether {
             self.clear_offered_options();
             self.record_unanswered(input, started.elapsed());
             if input.delegation_only.is_some() { return NativeOutcome::Done(Ok(asked.question)); }
+            let mut committed = committed;
             if asked.deferred {
                 if !asked.later.is_empty() {
                     let mut group = vec![asked.call.clone()];
@@ -1034,7 +1066,10 @@ impl Aether {
                     asked.call = batch;
                 }
                 let _transport = crate::persistence::transport_scope("mcp");
-                let outcome = self.dispatch_call_with_origin(&asked.call, input.user, input.profile, None, host.budget, None, original);
+                let (outcome, published) = BeforeAsk::during(host.before_ask(), || {
+                    self.dispatch_call_with_origin(&asked.call, input.user, input.profile, None, host.budget, None, original)
+                });
+                committed.extend(published);
                 self.track_launch(&asked.call, &outcome, super::unlaunched::Origin::Turn);
                 match outcome {
                     ToolOutcome::Ask(question) => asked.question = question,
@@ -1042,7 +1077,6 @@ impl Aether {
                 }
             }
             // What the model called after the question, and what the turn left, wait behind it instead of being dropped.
-            let mut committed = committed;
             if let Some(left) = self.unlaunched_before(&asked.call) {
                 self.speak_turn(&left, true, input.save_transcript);
                 committed.push(left);
@@ -1094,7 +1128,8 @@ impl Aether {
         let closing = host.progress.lock().unwrap_or_else(|e| e.into_inner()).closing;
         // Check only after the bridge has drained and any pending question has won. The failed
         // session may already contain the input, so the next attempt must rebuild from local history.
-        let claude_disconnect = input.engine == "claude" && matches!(&result, Err(e) if e.code == "network");
+        let claude_disconnect = input.engine == "claude"
+            && matches!(&result, Err(e) if e.code == "network" || e.detail.as_deref() == Some(crate::assistant_claude_native::DISCONNECTED));
         let opencode_disconnect = input.engine == "opencode"
             && matches!(&result, Err(e) if e.detail.as_deref() == Some(crate::assistant_opencode_native::DISCONNECTED));
         let agy_disconnect = input.engine == "agy"
@@ -1105,22 +1140,39 @@ impl Aether {
         let refused = !input.images.is_empty()
             && matches!(&result, Err(e) if crate::assistant::vision::may_be_about_images(input.engine, input.model.unwrap_or_default(), e));
         let codex_rejected = current_lease && input.engine == "openai" && matches!(&result, Err(e) if e.code == "tool_use");
-        let retryable = reconnect || overflow || refused || codex_rejected;
+        let agy_rejected = current_lease && input.engine == "agy" && matches!(&result, Err(e) if e.code == "tool_use");
+        let markup_rejected = current_lease && matches!(input.engine, "agy" | "opencode")
+            && matches!(&result, Err(e) if e.code == super::NATIVE_MARKUP);
+        let tool_rejected = codex_rejected || agy_rejected || markup_rejected;
+        let retryable = reconnect || overflow || refused || tool_rejected;
         let partial = retryable && !host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         if retryable && allow_retry && !stopped_by_user && !ran_out && closing.is_none()
             && !cancel.load(Ordering::SeqCst) && host.calls.load(Ordering::SeqCst) == 0 && committed.is_empty()
-            && (!partial || codex_rejected) && !host.idle.expired()
+            && (!partial || tool_rejected) && !host.idle.expired()
         {
-            let reason = if codex_rejected {
+            let reason = if tool_rejected {
                 // The rejected draft was rolled back above. Replace any live preview too: it must
                 // not prefix the new attempt's deltas, enter the transcript or become a tool input.
                 if partial && input.save_transcript {
+                    let notice = if codex_rejected {
+                        "Descarté el borrador de Codex. Reintento con las herramientas de Aether."
+                    } else if agy_rejected {
+                        "Descarté el borrador de Antigravity. Reintento con las herramientas de Aether."
+                    } else {
+                        "Descarté el borrador con marcado interno de herramientas. Reintento con las herramientas de Aether."
+                    };
                     self.emit(AetherEvent::Say {
-                        text: "Descarté el borrador de Codex. Reintento con las herramientas de Aether.".into(),
+                        text: notice.into(),
                         is_final: false,
                     });
                 }
-                Some(RetryReason::CodexToolRejected)
+                Some(if codex_rejected {
+                    RetryReason::CodexToolRejected
+                } else if agy_rejected {
+                    RetryReason::AgyToolRejected
+                } else {
+                    RetryReason::MarkupRejected
+                })
             } else if refused {
                 Some(RetryReason::WithoutImages)
             } else if reconnect {
@@ -1135,7 +1187,8 @@ impl Aether {
                 return NativeOutcome::Retry { sources, reason };
             }
         }
-        let api_disconnect = matches!(input.engine, "anthropic-api" | "deepseek")
+        let api_disconnect = crate::assistant::registry::get(input.engine)
+            .is_some_and(|row| row.kind == crate::assistant::registry::Kind::Api)
             && matches!(&result, Err(e) if e.code == "network" || e.detail.as_deref() == Some("interrupted_stream"));
         // A delegation-only attempt is not the reply. A successful retry or synthesis is not a stop.
         let report_stop = |cause| {
@@ -1166,7 +1219,7 @@ impl Aether {
                     if let Err(e) = &result { report_stop(TurnStopReason::from_error(e)); }
                     ("No pude completar una respuesta verificable con estas fuentes.".to_owned(), false, false)
                 });
-                let text = protocol::final_answer(&sources.finish(&said, omitted, shortened));
+                let text = self.finalize_web_reply(&protocol::final_answer(&sources.finish(&said, omitted, shortened)));
                 self.clear_offered_options();
                 self.publish_tasks(Vec::new());
                 self.state("hablando");
@@ -1206,10 +1259,16 @@ impl Aether {
                     && (remaining.has_unattended_action_or_read() || !backlog::is_substantive_pre_ask_answer(&answer.text));
                 if (owed || chained) && closing.is_none() && !ran_out && !stopped_by_user && !self.plan.load(Ordering::SeqCst) {
                     let mut tool_results = std::mem::take(&mut host.tool_log.lock().unwrap_or_else(|e| e.into_inner()).notes);
+                    if owed {
+                        // A halfway stop while agents are still owed is discarded, never flushed ahead of the next Ask card.
+                        *input.draft.lock().unwrap_or_else(|e| e.into_inner()) = Draft::default();
+                    }
                     if !answer.text.trim().is_empty() {
-                        let mut draft = input.draft.lock().unwrap_or_else(|e| e.into_inner());
-                        if draft.is_empty() { draft.push(&answer.text); }
-                        draft.push("\n\n");
+                        if !owed {
+                            let mut draft = input.draft.lock().unwrap_or_else(|e| e.into_inner());
+                            if draft.is_empty() { draft.push(&answer.text); }
+                            draft.push("\n\n");
+                        }
                         tool_results.push(format!("[AETHER] Partial note before remaining steps: {}\n", super::clean(&answer.text, 300)));
                     }
                     self.publish_tasks(remaining.labels());
@@ -1258,7 +1317,7 @@ impl Aether {
                     if clean_completion { draft.conclude(&said); }
                     self.interrupt_turn(reason, &draft, &remaining.labels(), &sources, false, false, input.save_transcript)
                 } else {
-                    let text = protocol::final_answer(&sources.finish(&said, false, false));
+                    let text = self.finalize_web_reply(&protocol::final_answer(&sources.finish(&said, false, false)));
                     self.publish_tasks(Vec::new());
                     self.state("hablando");
                     self.publish_turn_say(text.clone(), true, input.save_transcript);
@@ -1321,8 +1380,24 @@ impl Aether {
                 if codex_rejected && !allow_retry && !input.continuing && turn.is_some() {
                     return NativeOutcome::Done(Err(unavailable("Codex intentó usar una herramienta no admitida en el reintento. No se llamó a ninguna herramienta de Aether. Cambia de modelo con /model o de motor con /provider y vuelve a intentarlo.".into())));
                 }
-                NativeOutcome::Done(Err(unavailable(format!("El turno nativo de {} falló antes de llamar a las herramientas de AETHER: {}{}. Revisa la configuración o versión de esa CLI/API, o cambia de motor con /provider.", engine_label(input.engine), e.message.trim_end_matches('.'),
-                    if e.detail.as_deref().is_some_and(|d| d.starts_with(BRIDGE_STATUS)) { format!("; {}", bridge_cause(&exe, &reach)) } else { String::new() }))))
+                if agy_rejected && !allow_retry && !input.continuing && turn.is_some() {
+                    return NativeOutcome::Done(Err(unavailable("Antigravity intentó usar una herramienta no admitida en el reintento. No se llamó a ninguna herramienta de Aether. Cambia de modelo con /model o de motor con /provider y vuelve a intentarlo.".into())));
+                }
+                if markup_rejected && !allow_retry && !input.continuing && turn.is_some() {
+                    return NativeOutcome::Done(Err(unavailable("El motor imprimió marcado interno de herramientas en el reintento. No se llamó a ninguna herramienta de Aether. Cambia de modelo con /model o de motor con /provider y vuelve a intentarlo.".into())));
+                }
+                let label = engine_label(input.engine);
+                let detail = format!(
+                    "{}{}",
+                    e.message.trim_end_matches('.'),
+                    if e.detail.as_deref().is_some_and(|d| d.starts_with(BRIDGE_STATUS)) { format!("; {}", bridge_cause(&exe, &reach)) } else { String::new() }
+                );
+                let message = if input.continuing {
+                    format!("La continuación del turno nativo de {label} falló antes de hacer nuevas llamadas a herramientas de AETHER: {detail}. Revisa la configuración o versión de esa CLI/API, o cambia de motor con /provider.")
+                } else {
+                    format!("El turno nativo de {label} falló antes de llamar a las herramientas de AETHER: {detail}. Revisa la configuración o versión de esa CLI/API, o cambia de motor con /provider.")
+                };
+                NativeOutcome::Done(Err(unavailable(message)))
             }
             Err(e) => {
                 self.record_engine_failure(input.engine, input.model.unwrap_or(""), &e);
@@ -1659,7 +1734,7 @@ impl Aether {
         let mut retried = false;
         let mut reduced_history = None;
         let mut refused_images = false;
-        let mut retry_codex = false;
+        let mut retry_note: Option<&'static str> = None;
         let mut attempt = 0;
 
         // One shared retry budget on the initial step and one continuation after tools.
@@ -1691,7 +1766,7 @@ impl Aether {
             };
             let header = context::turn_header(native.id, &native.model, limit, IDLE_TIMEOUT, max_turns as usize, 1);
             let recovery = if reduced_history.is_some() { context::RECOVERY }
-                else if retry_codex && !continuing { CODEX_TOOL_RECOVERY } else { "" };
+                else if !continuing { retry_note.unwrap_or("") } else { "" };
             let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}{recovery}{header}{active}{schemas}", t.cut);
             let mut binding = if scoped || window.is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }
                 else { self.chat_binding(native.id, &native.model, t.profile) };
@@ -1772,7 +1847,9 @@ impl Aether {
                         RetryReason::Reconnect => {}
                         RetryReason::SmallerWindow(history) => reduced_history = Some(history),
                         RetryReason::WithoutImages => (sees, refused_images) = (false, true),
-                        RetryReason::CodexToolRejected => retry_codex = true,
+                        RetryReason::CodexToolRejected => retry_note = Some(CODEX_TOOL_RECOVERY),
+                        RetryReason::AgyToolRejected => retry_note = Some(AGY_TOOL_RECOVERY),
+                        RetryReason::MarkupRejected => retry_note = Some(MARKUP_RECOVERY),
                     }
                 }
                 NativeOutcome::Continue { tool_results, remaining, sources: carried, committed, sent_on: again } => {
@@ -1790,6 +1867,7 @@ impl Aether {
                     continuing = true;
                     allow_nudge = false;
                     retried = false;
+                    retry_note = None;
                     attempt += 1;
                 }
             }

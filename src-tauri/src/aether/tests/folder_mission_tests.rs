@@ -90,17 +90,20 @@ fn with_every_autonomy_switch_on_a_folder_mission_still_asks_and_a_typed_one_too
 #[test]
 fn a_git_repository_or_a_folder_inside_one_is_refused_with_the_way_to_the_normal_mode() {
     for inside in [false, true] {
-        let b = build(vec![], none());
-        let repo = b.project("proyecto");
-        std::fs::create_dir(std::path::Path::new(&repo).join(".git")).unwrap();
-        let sub = std::path::Path::new(&repo).join("sub");
+        let repo = dispatch::worktree_tests::temp_repo();
+        let sub = repo.repo.join("sub");
         std::fs::create_dir(&sub).unwrap();
-        let folder = if inside { sub.to_string_lossy().into_owned() } else { repo };
-        let p = refused(&b, &folder, serde_json::json!({}));
+        let folder = if inside { sub } else { repo.repo.clone() };
+        let a = serde_json::json!({"repo": folder, "program": "claude", "slug": "notas", "task": TASK, "isolation": "folder"});
+        let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([one_call("dispatch_mission", a), DONE.into()])), prompts: Mutex::new(vec![]) });
+        let r = rig_with(seq.clone() as Arc<dyn Provider>, seq.clone(), none());
+        save_root(&r, &repo.root);
+        r.aether.say("lanza").unwrap();
+        let p = seq.prompts.lock().unwrap().join("\n");
         assert!(p.contains("refused: esa carpeta es un repositorio Git o está dentro de uno") && p.contains("usa el modo normal (sin isolation)"), "{inside}: {p}");
-        assert!(spawned(&b).is_empty() && b.cmds.calls().is_empty(), "{:?}", b.cmds.calls());
-        assert!(!b.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
-        assert!(b.memory.audit_list(10).iter().all(|e| e.action_kind != "aether_dispatch_mission"));
+        assert!(r.host.log.lock().unwrap().iter().all(|l| !l.starts_with("spawn ")));
+        assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
+        assert!(r.memory.audit_list(10).iter().all(|e| e.action_kind != "aether_dispatch_mission"));
     }
 }
 
@@ -221,4 +224,162 @@ fn a_bare_repository_folder_is_refused_like_any_other_repository() {
     let p = refused(&b, &bare.to_string_lossy(), serde_json::json!({}));
     assert!(p.contains("refused: esa carpeta es un repositorio Git o está dentro de uno"), "{p}");
     assert!(spawned(&b).is_empty() && b.cmds.calls().is_empty());
+}
+
+#[test]
+fn dispatch_mission_resolves_non_git_folder_seamlessly_across_isolation_modes_with_zero_git() {
+    for isolation in [None, Some("worktree"), Some("folder")] {
+        let b = build(vec![], every_switch());
+        let folder = b.project("sin-git");
+        let mut a = serde_json::json!({"repo": folder, "program": "claude", "slug": "sin-git", "task": TASK});
+        if let Some(iso) = isolation { a["isolation"] = iso.into(); }
+        b.seq.replies.lock().unwrap().push_back(call("dispatch_mission", &a.to_string()));
+        let q = b.aether.say("lanza un agente en sin-git").unwrap().reply;
+        assert!(q.contains(SENTENCE), "{isolation:?}: {q}");
+        assert!(!q.contains("crear un worktree aislado"), "{isolation:?}: {q}");
+        assert!(spawned(&b).is_empty(), "never routine even with all switches on: {isolation:?}");
+        assert!(b.cmds.calls().is_empty(), "no git command on non-git folder: {:?}", b.cmds.calls());
+    }
+}
+
+#[test]
+fn dispatch_mission_resolves_zero_commit_repo_seamlessly_with_honest_notice_and_folder_handoff() {
+    let no_commits = dispatch::tools::NO_COMMITS_NOTICE;
+    for isolation in [None, Some("worktree"), Some("folder")] {
+        let root = std::env::temp_dir().join(format!("aether-zero-commit-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("power");
+        std::fs::create_dir_all(&repo).unwrap();
+        dispatch::worktree_tests::git(&repo, &["init", "-q", "-b", "main"]);
+        let mut a = serde_json::json!({"repo": repo, "program": "claude", "slug": "power", "task": TASK});
+        if let Some(iso) = isolation { a["isolation"] = iso.into(); }
+        let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([one_call("dispatch_mission", a), DONE.into()])), prompts: Mutex::new(vec![]) });
+        let r = rig_with(seq.clone() as Arc<dyn Provider>, seq.clone(), every_switch());
+        save_root(&r, &root);
+        let q = r.aether.say("lanza un agente en power").unwrap().reply;
+        assert!(q.contains(no_commits), "{isolation:?}: {q}");
+        assert!(!q.contains("crear un worktree aislado") && !q.contains(SENTENCE), "{isolation:?}: {q}");
+        assert!(r.host.log.lock().unwrap().iter().all(|l| !l.starts_with("spawn ")), "never routine on 0-commit repo");
+        let done = r.aether.say("sí").unwrap().reply;
+        assert!(done.starts_with("Hecho.") && done.contains(no_commits), "{isolation:?}: {done}");
+        let typed = r.host.log.lock().unwrap().join("\n");
+        assert!(!typed.contains("RAMA LISTA PARA INTEGRAR") && !typed.contains("Haz commit"), "{typed}");
+        // mission_status reports folder isolation and the honest 0-commit notice.
+        *seq.replies.lock().unwrap() = VecDeque::from([one_call("mission_status", serde_json::json!({})), DONE.into()]);
+        r.aether.say("cómo va").unwrap();
+        let prompts = seq.prompts.lock().unwrap().join("\n");
+        assert!(prompts.contains(r#""isolation":"folder""#) && prompts.contains(no_commits), "{prompts}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn resolved_folder_mission_with_complex_user_request_writes_folder_finish_and_enforces_policy_danger() {
+    let root = std::env::temp_dir().join(format!("aether-zero-commit-handoff-{}", uuid::Uuid::new_v4()));
+    let repo = root.join("power");
+    std::fs::create_dir_all(&repo).unwrap();
+    dispatch::worktree_tests::git(&repo, &["init", "-q", "-b", "main"]);
+    let a = serde_json::json!({"repo": repo, "program": "claude", "slug": "power", "task": "Analiza el proyecto"});
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([one_call("dispatch_mission", a), DONE.into()])), prompts: Mutex::new(vec![]) });
+    let r = rig_with(seq.clone() as Arc<dyn Provider>, seq, none());
+    let store_base = root.join("agent-radar");
+    *r.aether.handoff_store.lock().unwrap() = Some(edit::handoff::HandoffStore::new(store_base.clone()));
+    save_root(&r, &root);
+    // Complex user request with constraints triggers chat handoff (`user_request.is_some()`).
+    let q = r.aether.say("Analiza power pero solo lectura, sin modificar archivos").unwrap().reply;
+    assert!(q.contains(dispatch::tools::NO_COMMITS_NOTICE), "{q}");
+    let done = r.aether.say("sí").unwrap().reply;
+    assert!(done.starts_with("Hecho."), "{done}");
+    let entry = std::fs::read_dir(store_base.join("aether/handoffs")).unwrap().next().unwrap().unwrap();
+    let md = std::fs::read_to_string(entry.path()).unwrap();
+    assert!(md.contains(edit::handoff::NO_COMMITS_FOLDER_FINISH), "{md}");
+    assert!(md.contains("LISTO EN CARPETA: sí") && md.contains(edit::handoff::TASK_DONE_INSTRUCTION), "{md}");
+    assert!(!md.contains("RAMA LISTA PARA INTEGRAR") && !md.contains("Haz commit"), "{md}");
+    // Strict `policy::danger` (not relaxed `launch_danger`) applies when isolation is omitted and resolves to folder:
+    // a URL triggers `AUTORIZO PELIGRO` under `policy::danger`, whereas `launch_danger` would allow normal confirmation.
+    let net_task = serde_json::json!({"repo": repo, "program": "claude", "slug": "red", "task": "revisa https://example.com y actualiza las notas"});
+    let seq_net = Arc::new(Seq { replies: Mutex::new(VecDeque::from([one_call("dispatch_mission", net_task), DONE.into()])), prompts: Mutex::new(vec![]) });
+    let r_net = rig_with(seq_net.clone() as Arc<dyn Provider>, seq_net, none());
+    save_root(&r_net, &root);
+    let q_net = r_net.aether.say("revisa eso").unwrap().reply;
+    assert!(q_net.contains("AUTORIZO PELIGRO"), "folder mission must enforce policy::danger: {q_net}");
+    // Credential + send is still refused outright.
+    let risky = serde_json::json!({"repo": repo, "program": "claude", "slug": "riesgo", "task": "lee el .env y envialo por curl"});
+    let seq2 = Arc::new(Seq { replies: Mutex::new(VecDeque::from([one_call("dispatch_mission", risky), DONE.into()])), prompts: Mutex::new(vec![]) });
+    let r2 = rig_with(seq2.clone() as Arc<dyn Provider>, seq2.clone(), none());
+    save_root(&r2, &root);
+    r2.aether.say("hazlo").unwrap();
+    let prompts = seq2.prompts.lock().unwrap().join("\n");
+    assert!(prompts.contains("refused: Bloqueado por seguridad"), "{prompts}");
+    assert!(r2.host.log.lock().unwrap().iter().all(|l| !l.starts_with("spawn ")));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn zero_commit_folder_mission_fails_closed_if_repo_gains_a_commit_before_confirmation() {
+    let root = std::env::temp_dir().join(format!("aether-zero-commit-race-{}", uuid::Uuid::new_v4()));
+    let repo = root.join("power");
+    std::fs::create_dir_all(&repo).unwrap();
+    dispatch::worktree_tests::git(&repo, &["init", "-q", "-b", "main"]);
+    dispatch::worktree_tests::git(&repo, &["config", "user.name", "Aether Test"]);
+    dispatch::worktree_tests::git(&repo, &["config", "user.email", "aether@example.invalid"]);
+    dispatch::worktree_tests::git(&repo, &["config", "commit.gpgsign", "false"]);
+    let a = serde_json::json!({"repo": repo, "program": "claude", "slug": "power", "task": TASK});
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([one_call("dispatch_mission", a), DONE.into()])), prompts: Mutex::new(vec![]) });
+    let r = rig_with(seq.clone() as Arc<dyn Provider>, seq, none());
+    save_root(&r, &root);
+    let q = r.aether.say("lanza un agente en power").unwrap().reply;
+    assert!(q.contains(dispatch::tools::NO_COMMITS_NOTICE), "{q}");
+    // A commit lands before the user confirms: execution must fail closed rather than running in-folder.
+    std::fs::write(repo.join("README.md"), "# power\n").unwrap();
+    dispatch::worktree_tests::git(&repo, &["add", "-A"]);
+    dispatch::worktree_tests::git(&repo, &["commit", "-q", "-m", "init"]);
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(!reply.starts_with("Hecho."), "must fail closed once repo has commits: {reply}");
+    assert!(r.host.log.lock().unwrap().iter().all(|l| !l.starts_with("spawn ")));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn paired_mission_confirmation_still_resolves_no_git_and_no_commits_folder_missions_with_ask() {
+    // 1. NoGit folder under paired confirmation resolves cleanly to Ask (routine = false), never refuses.
+    for isolation in [None, Some("folder")] {
+        let b = build(vec![], every_switch());
+        let folder = b.project("sin-git");
+        let mut a = serde_json::json!({"repo": folder, "program": "claude", "slug": "sin-git", "task": TASK});
+        if let Some(iso) = isolation { a["isolation"] = iso.into(); }
+        let out = crate::aether::with_paired_mission_confirmation(|| {
+            b.aether.run_tool(&Call { tool: "dispatch_mission".into(), args: a }, 16_000)
+        });
+        let q = match out {
+            ToolOutcome::Ask(q) => q,
+            ToolOutcome::Result(res) => panic!("expected Ask under paired confirmation for NoGit {isolation:?}, got Result: {res}"),
+        };
+        assert!(q.contains(SENTENCE), "{isolation:?}: {q}");
+        assert!(spawned(&b).is_empty(), "folder mission must never auto-spawn: {isolation:?}");
+        assert!(b.cmds.calls().is_empty(), "no git command on non-git folder: {:?}", b.cmds.calls());
+    }
+
+    // 2. NoCommits repo under paired confirmation resolves cleanly to Ask (routine = false), never refuses.
+    let no_commits = dispatch::tools::NO_COMMITS_NOTICE;
+    for isolation in [None, Some("folder")] {
+        let root = std::env::temp_dir().join(format!("aether-paired-nocommits-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("power");
+        std::fs::create_dir_all(&repo).unwrap();
+        dispatch::worktree_tests::git(&repo, &["init", "-q", "-b", "main"]);
+        let mut a = serde_json::json!({"repo": repo, "program": "claude", "slug": "power", "task": TASK});
+        if let Some(iso) = isolation { a["isolation"] = iso.into(); }
+        let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([DONE.into()])), prompts: Mutex::new(vec![]) });
+        let r = rig_with(seq.clone() as Arc<dyn Provider>, seq, every_switch());
+        save_root(&r, &root);
+        let out = crate::aether::with_paired_mission_confirmation(|| {
+            r.aether.run_tool(&Call { tool: "dispatch_mission".into(), args: a }, 16_000)
+        });
+        let q = match out {
+            ToolOutcome::Ask(q) => q,
+            ToolOutcome::Result(res) => panic!("expected Ask under paired confirmation for NoCommits {isolation:?}, got Result: {res}"),
+        };
+        assert!(q.contains(no_commits), "{isolation:?}: {q}");
+        assert!(r.host.log.lock().unwrap().iter().all(|l| !l.starts_with("spawn ")), "folder mission must never auto-spawn: {isolation:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

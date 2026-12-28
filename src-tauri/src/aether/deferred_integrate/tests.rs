@@ -35,6 +35,7 @@ fn mission(id: &str, slug: &str, branch: &str, repo: &Path, wt: &Path) -> Missio
                 slug: slug.into(),
                 commit_base: "deadbee".into(),
                 source_branch: Some("main".into()),
+                folder_reason: None,
             },
             program: "claude".into(),
             label: "Claude Code".into(),

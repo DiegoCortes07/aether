@@ -12,10 +12,20 @@ pub(super) fn catalog_metadata(tool: &'static str, refusal: Option<&str>) -> Too
     }
 }
 
+/// Whether a `dispatch_mission` refusal comes from the immutable user turn or chat history failing
+/// privacy or control-character checks, so retrying `dispatch_mission` in the same turn can never succeed.
+pub(crate) fn is_immutable_request_refusal(text: &str) -> bool {
+    let why = text.trim_start().strip_prefix("refused:").map(str::trim_start).unwrap_or(text.trim_start());
+    why.starts_with(super::edit::handoff::USER_REQUEST_REFUSAL_PREFIX)
+        || why.starts_with(super::edit::handoff::HISTORY_REFUSAL_PREFIX)
+}
+
 fn mission_refusal(why: &str) -> &'static str {
     match why {
         super::PLAN_REFUSAL => "Modo plan activo",
         s if s.starts_with("Bloqueado por seguridad") => "Bloqueado por seguridad",
+        s if s.starts_with(super::edit::handoff::USER_REQUEST_REFUSAL_PREFIX) => "La petición original contiene datos sensibles o caracteres de control",
+        s if s.starts_with(super::edit::handoff::HISTORY_REFUSAL_PREFIX) => "El historial del chat contiene datos sensibles o caracteres de control",
         s if s.starts_with("al handoff le falta objective:") => "Falta el objetivo del handoff",
         s if s.starts_with("no pude leer handoff,") => "Formato de handoff no válido",
         s if s.starts_with("Indica el repositorio por su ruta completa") => "Falta la ruta completa del repositorio",
@@ -211,6 +221,7 @@ impl Aether {
             mission.web_policy = super::mission_web::Policy::No;
             handoff.with_git_only()
         } else { handoff };
+        let handoff = handoff.with_folder_reason(mission.plan.resolved_folder_reason());
         mission.web_policy = mission.web_policy.effective(self.plan_mode());
         let handoff = handoff.with_web_notice(mission.web_policy.notice(&mission.program))?;
         let shared = if images.is_empty() {
@@ -402,5 +413,23 @@ mod tests {
         assert!(matches!(catalog_metadata("start_agent", None), ToolMetadata::Other("start_agent")));
         assert!(matches!(catalog_metadata("dispatch_mission", None), ToolMetadata::Other("dispatch_mission")));
         assert!(matches!(catalog_metadata("message_agent", Some(crate::aether::PLAN_REFUSAL)), ToolMetadata::Other("message_agent")));
+    }
+
+    #[test]
+    fn immutable_user_request_and_history_refusals_have_dedicated_categories_and_helper() {
+        let mission = |why: &str| match catalog_metadata("dispatch_mission", Some(why)) {
+            ToolMetadata::MissionRefusal(category) => category,
+            _ => panic!("a refused dispatch_mission keeps a category: {why}"),
+        };
+        let user_refusal = format!("{} el bloqueo está en el mensaje original del usuario", crate::aether::edit::handoff::USER_REQUEST_REFUSAL_PREFIX);
+        let history_refusal = format!("{} el bloqueo está en el historial original del chat", crate::aether::edit::handoff::HISTORY_REFUSAL_PREFIX);
+        assert_eq!(mission(&user_refusal), "La petición original contiene datos sensibles o caracteres de control");
+        assert_eq!(mission(&history_refusal), "El historial del chat contiene datos sensibles o caracteres de control");
+        assert!(is_immutable_request_refusal(&user_refusal));
+        assert!(is_immutable_request_refusal(&format!("refused: {user_refusal}")));
+        assert!(is_immutable_request_refusal(&history_refusal));
+        assert!(is_immutable_request_refusal(&format!("refused: {history_refusal}")));
+        assert!(!is_immutable_request_refusal("refused: esa carpeta no está dentro de tus raíces"));
+        assert!(!is_immutable_request_refusal("Bloqueado por seguridad: borra el disco"));
     }
 }

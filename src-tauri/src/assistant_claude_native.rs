@@ -41,8 +41,15 @@ const ARGS: [&str; 20] = [
     "--permission-mode", "dontAsk", "--permission-prompts", "none",
 ];
 
+/// Tagged in `AssistantError::detail` when the Claude Code CLI process disconnects mid-turn
+/// (broken pipe on stdin write or EOF on stdout before a result), so `native_turn` can retry or stop cleanly.
+pub(crate) const DISCONNECTED: &str = "claude_cli_disconnected";
+
 fn tool_use() -> AssistantError { AssistantError::new("tool_use", TOOL_USE) }
 fn provider(message: &'static str) -> AssistantError { AssistantError::new("provider", message) }
+fn disconnected(message: &'static str) -> AssistantError {
+    AssistantError { detail: Some(DISCONNECTED.into()), ..provider(message) }
+}
 
 /// The CLI started without AETHER's tools. `status` is what its `init` says of the `aether` server (`None`: not listed): the
 /// CLI gives no reason, so the status is kept in `detail` and the engine adds what it knows of its own bridge.
@@ -436,7 +443,7 @@ impl ClaudeNativeRunner {
             _ => provider("No se pudo iniciar Claude Code"),
         })?;
         // One user message; stdin stays open until the result (the CLI waits for more input), then dropping the child ends it.
-        child.write_line(message.to_string().as_bytes()).map_err(|_| provider("Claude Code terminó con un error"))?;
+        child.write_line(message.to_string().as_bytes()).map_err(|_| disconnected("Claude Code terminó con un error"))?;
         let mut stream = Stream::new(req.max_turns, model);
         stream.message = req.idle.message.clone();
         let result = Self::drive(&child, &mut stream, req, cancel, on_text, session);
@@ -468,7 +475,7 @@ impl ClaudeNativeRunner {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err(provider("Claude Code terminó sin dar un resultado")),
+                Err(RecvTimeoutError::Disconnected) => return Err(disconnected("Claude Code terminó sin dar un resultado")),
             }
         }
     }

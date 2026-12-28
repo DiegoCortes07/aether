@@ -1,5 +1,5 @@
 //! The workbench tools: `workbench_start`, `workbench_limits`, `workbench_resume`, `workbench_pause`, `workbench_cancel`,
-//! `workbench_status` and `workbench_report`.
+//! `workbench_return`, `workbench_status` and `workbench_report`.
 //!
 //! Starting asks ONE confirmation whose card says how much independence AETHER gets (the limits, in the user's words) and
 //! how to change it; the encargo is stored as `pending_approval` before the question so a «cámbialo a 10 iteraciones» can
@@ -21,6 +21,7 @@ const NO_PUSH: &str = "el encargo nunca hace push ni merge";
 const STATUS_BYTES: usize = 8_000;
 const STATUS_ENCARGOS: usize = 8;
 const STATUS_ENTRIES: usize = 5;
+const STATUS_NOTE: &str = "datos de solo lectura; sin integración automática";
 const REPORT_BYTES: usize = 12_000;
 const NO_READINGS_WARNING: &str = "Ojo: ahora no puedo leer la cuota de ninguna suscripción; con tu tope de cuota el encargo se pausará en su primer lanzamiento.";
 const ORIGIN: &str = "aether";
@@ -28,22 +29,26 @@ const ORIGIN: &str = "aether";
 /// The tools' schema, added to a turn's prompt only when it is about leaving agents working or an encargo is open (the
 /// rules' own text sits at its size budget, and an unrelated turn pays nothing for this feature).
 const GUIDE: &str = "
-WORKBENCH (encargos: AETHER keeps launching agent missions one at a time after this turn ends, reviews each result, notes proposals and tests, and stops only when the encargo is met or at the limits the user chose):
-{\"tool\":\"workbench_start\",\"args\":{\"repo\":\"absolute path of a git repository under a working root\",\"base_branch\":\"existing local branch\",\"objective\":\"required\",\"kind\":\"mejora (open improvement: keep reviewing, improving, adding and testing)|objetivo (a concrete goal, e.g. a copy of a program)\",\"limits\":\"the user's OWN words about independence, e.g. 10 iteraciones, solo rendimiento y documentación, no gastes el 20% de las cuotas, sin pasarte del 70% de uso, durante 8 horas, modo YOLO; omit for the defaults (5 iteraciones, 80% de uso)\",\"plan\":[\"optional steps\"]}}   (Radar shows one card with the independence AETHER gets and how to change it; ALWAYS tell the user those limits and that they can choose them; during the encargo AETHER never asks again; it never pushes or merges)
-{\"tool\":\"workbench_start\",\"args\":{\"kind\":\"objetivo|mejora|pistas|descubrimiento\",\"mode\":\"encadenado|variantes|independiente\",\"objective\":\"verbatim user request\",\"plan\":[\"criteria for objetivo/mejora, one original idea per independent pista\"],\"repo\":\"absolute\",\"base_branch\":\"local\",\"limits\":\"user limits\",\"count\":3,\"executors\":[{\"program\":\"codex\",\"model\":\"optional\"},{\"program\":\"gentle-shell\",\"profile\":\"session name\"}],\"checks\":[[\"cargo\",\"test\"]]}}   (USE THIS structured form for overnight, batches, chained passes, visual variants, autonomous discovery and independent features. Only approved argv from project or user: cargo test/build/check/bench, node --test or node relative.js, git status --porcelain or git diff --check. No inline scripts. Optional benchmark and visual argv, noise_pct, deadline_ms UTC, reserve_seconds, attempt_timeout seconds, max_fixes 0..2; cloud:true only when requested for temporary branches. No promotion. Never invent a passing check. No local git-only.)
-{\"tool\":\"workbench_limits\",\"args\":{\"id\":\"…\",\"limits\":\"the user's new words, e.g. no gastes el 20% de las cuotas\"}}   (changes the limits of an encargo; a running one asks first)
+WORKBENCH (encargos: AETHER keeps launching agent missions after this turn ends, supervises each round against the user's goal, notes proposals and checks, and stops only when the encargo is met, the user returns, or the chosen limits are reached. Never auto-merge or push):
+BEFORE calling workbench_start for an absence, overnight, or independent run, ALWAYS agree with the user on: (1) horizon: fixed duration (plazo, e.g. durante <H> horas) OR hasta que yo vuelva (horizon: \"until_return\"), (2) chosen agents (executors), (3) how many ideas (idea_count / max_ideas / explicit plan or descubrimiento), and (4) how many iterations (max_iterations in limits, e.g. <N> iteraciones). Never assume fixed default counts; always show the user the resulting idea-to-agent allocation card before confirming. Never auto-merge or push.
+{\"tool\":\"workbench_start\",\"args\":{\"repo\":\"absolute path of a git repository under a working root\",\"base_branch\":\"existing local branch\",\"objective\":\"required\",\"kind\":\"mejora (open improvement: keep reviewing, improving, adding and testing)|objetivo (a concrete goal)\",\"limits\":\"the user's OWN words about independence, e.g. <N> iteraciones, solo rendimiento y documentación, no gastes el <P>% de las cuotas, sin pasarte del <P>% de uso, durante <H> horas, hasta que yo vuelva, modo YOLO\",\"plan\":[\"optional steps\"]}}   (Radar shows one card with the independence AETHER gets and how to change it; ALWAYS tell the user those limits and that they can choose them; during the encargo AETHER never asks again; it never pushes or merges)
+{\"tool\":\"workbench_start\",\"args\":{\"kind\":\"objetivo|mejora|pistas|descubrimiento\",\"mode\":\"encadenado|variantes|independiente\",\"horizon\":\"fixed|until_return\",\"objective\":\"verbatim user request\",\"plan\":[\"criteria for objetivo/mejora, one original idea per independent pista\"],\"repo\":\"absolute\",\"base_branch\":\"local\",\"limits\":\"user limits (<N> iteraciones, durante <H> horas or hasta que yo vuelva)\",\"executors\":[{\"program\":\"codex\",\"model\":\"optional\"},{\"program\":\"gentle-shell\",\"profile\":\"session name\"}],\"allocation\":[{\"track\":\"F1\",\"executor\":0,\"critic\":1}],\"execution_target\":\"local\",\"checks\":[[\"cargo\",\"test\"]]}}   (USE THIS structured form for absence/overnight/independent runs, batches, chained passes, visual variants, autonomous discovery and independent features. Optional numeric fields agreed with the user: idea_count, max_ideas, count, noise_pct, deadline_ms UTC for fixed horizon, reserve_seconds, attempt_timeout seconds, max_fixes; optional benchmark and visual argv; cloud:true only when requested for temporary branches. Only approved argv from project or user: cargo test/build/check/bench, node --test or node relative.js, git status --porcelain or git diff --check. No inline scripts. No promotion or auto-merge. Never invent a passing check. No local git-only.)
+{\"tool\":\"workbench_limits\",\"args\":{\"id\":\"…\",\"limits\":\"the user's new words, e.g. no gastes el <P>% de las cuotas\"}}   (changes the limits of an encargo; a running one asks first)
 {\"tool\":\"workbench_resume\",\"args\":{\"id\":\"…\"}}   (asks; resumes a paused encargo)
 {\"tool\":\"workbench_pause\",\"args\":{\"id\":\"optional\"}}   (pauses at once; stops the structured turn, legacy missions keep going)
 {\"tool\":\"workbench_cancel\",\"args\":{\"id\":\"optional\"}}   (ends the encargo and stops a structured attempt; use stop_agent for a legacy running mission)
+{\"tool\":\"workbench_return\",\"args\":{\"id\":\"optional\"}}   (signals the user returned from an absence run: stops scheduling new iterations, finishes cleanly once any active attempt settles, and returns the per-idea morning review summary without merging)
 {\"tool\":\"workbench_status\",\"args\":{\"id\":\"optional\"}}   (read-only)
 {\"tool\":\"workbench_report\",\"args\":{\"id\":\"optional\"}}   (read-only: the report with the work done and the improvement proposals)
 ";
 
 /// Words that say the user wants agents left working on their own.
-const WORDS: [&str; 24] = [
+const WORDS: &[&str] = &[
     "cada una en su worktree", "itera ", "propuestas visuales", "variantes", "pistas", "descubrimiento", "piensa ",
     "encargo", "toda la noche", "mientras duermo", "deja agentes", "dejar agentes", "deja trabajando", "dejar trabajando", "agentes trabajando",
     "yolo", "mesa de trabajo", "workbench", "iterar", "iteraciones", "no gastes el", "sin pasarte", "durante la noche", "overnight",
+    "hasta que vuelva", "hasta que yo vuelva", "hasta volver", "me voy", "ausencia", "modo independiente", "ya volvi", "ya volví", "he vuelto",
+    "propuestas", "idees", "workbench_return",
 ];
 
 /// What a confirmed workbench operation does.
@@ -130,16 +135,33 @@ impl Aether {
             text if text.is_empty() => Limits::default(),
             text => match wb::parse_limits(&text, &Limits::default()) { Ok(l) => l, Err(why) => return self.refuse(TOOL, &why) },
         };
-        if matches!(call.text("kind").as_str(), "pistas" | "descubrimiento") ||
-           ["mode","executors","checks","benchmark","visual","cloud","count","noise_pct","deadline_ms","attempt_timeout","reserve_seconds","max_fixes"].iter().any(|k|call.args.get(k).is_some()) {
-            return self.night_start(&memory,call,repo_path,&base,limits).unwrap_or_else(|why|self.refuse(TOOL,&why));
+        if limits.until_return
+            || matches!(call.text("kind").as_str(), "pistas" | "descubrimiento")
+            || [
+                "mode", "executors", "checks", "benchmark", "visual", "cloud", "count",
+                "noise_pct", "deadline_ms", "attempt_timeout", "reserve_seconds", "max_fixes",
+                "horizon", "idea_count", "max_ideas", "allocation", "execution_target",
+            ]
+            .iter()
+            .any(|k| call.args.get(k).is_some())
+        {
+            return self.night_start(&memory, call, repo_path, &base, limits).unwrap_or_else(|why| self.refuse(TOOL, &why));
         }
         let words = self.workbenches.original().unwrap_or_default().to_lowercase();
         let limits_text = call.text("limits").to_lowercase();
-        if ["toda la noche", "durante la noche", "overnight", "all night", "mientras duermo",
-            "cada una en su worktree", "variantes visuales", "iteración nocturna"]
-            .iter().any(|s| words.contains(s) || limits_text.contains(s)) {
-            return self.refuse(TOOL, "el encargo nocturno exige ejecutores y checks explícitos; no se usará una misión interactiva");
+        if [
+            "toda la noche", "durante la noche", "overnight", "all night", "mientras duermo",
+            "cada una en su worktree", "variantes visuales", "iteración nocturna",
+            "hasta que vuelva", "hasta que yo vuelva", "durante mi ausencia",
+            "me voy a ir a dormir", "modo independiente",
+        ]
+        .iter()
+        .any(|s| words.contains(s) || limits_text.contains(s))
+        {
+            return self.refuse(
+                TOOL,
+                "el encargo nocturno o de ausencia exige ejecutores y checks explícitos — acuerda primero con el usuario horizonte (plazo o «hasta que yo vuelva»), agentes, cantidad de ideas e iteraciones; no se usará una misión interactiva",
+            );
         }
         let kind = match call.text("kind") { k if k.is_empty() => Kind::Improve, k => match Kind::parse(&k) { Some(kind) => kind, None => return self.refuse(TOOL, &format!("«kind» debe ser {}", Kind::words())) } };
         let plan: Vec<String> = call.args.get("plan").and_then(Value::as_array).map(|l| l.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
@@ -194,6 +216,12 @@ impl Aether {
             if n.attempts.iter().any(|a| matches!(a.state.as_str(), "launching" | "running")) {
                 return self.refuse(TOOL, "el intento anterior aún no se ha detenido; espera la reconciliación");
             }
+            if n.integration.is_some()
+                || n.tracks.iter().any(|t| t.status == "accepted")
+                || n.candidates.iter().any(|c| c.stage == "accepted")
+            {
+                return self.refuse(TOOL, "ya hay pistas aceptadas o una integración registrada; no se puede reanudar este encargo");
+            }
             let op = WorkbenchOp::Night { id: w.id.clone(), card: wb::night::entry::card(&w), revision: n.revision };
             return self.ask_op(Op::Workbench(Box::new(op)), vec![]);
         }
@@ -238,6 +266,109 @@ impl Aether {
         ToolOutcome::Result(format!("Encargo {} cancelado: no lanzaré más misiones. {}", w.id, w.in_flight.as_deref().map(|m| format!("La misión {m} sigue en curso; para pararla usa stop_agent.")).unwrap_or_default()))
     }
 
+    /// `workbench_return`: signals the user returned from an absence run. Stops scheduling new iterations,
+    /// finishes cleanly once idle (or lets the daemon close after the active attempt settles), and never merges.
+    pub(in crate::aether) fn workbench_return_tool(&self, call: &Call) -> ToolOutcome {
+        const TOOL: &str = "workbench_return";
+        let (memory, w) = match self.stored_workbench(call) { Ok(found) => found, Err(why) => return self.refuse(TOOL, &why) };
+        if w.night.is_none() {
+            return self.refuse(TOOL, "workbench_return aplica solo a encargos estructurados de ausencia; usa workbench_pause o workbench_cancel para este encargo");
+        }
+        if w.status.is_final() {
+            return ToolOutcome::Result(format!(
+                "El encargo {} ya terminó ({}); consulta workbench_report para revisar cada propuesta.{}",
+                w.id,
+                w.status.as_str(),
+                self.report_line(&w.id)
+            ));
+        }
+        if w.status == Status::PendingApproval {
+            return self.refuse(TOOL, "el encargo aún espera confirmación; recházalo o usa workbench_cancel");
+        }
+        let id = w.id.clone();
+        let _held = self.workbenches.hold();
+        let Ok(Some(mut w)) = memory.workbench_load(&id) else { return self.refuse(TOOL, crate::persistence::workbenches::NOT_FOUND) };
+        if w.status.is_final() {
+            return ToolOutcome::Result(format!(
+                "El encargo {} ya terminó ({}); consulta workbench_report para revisar cada propuesta.{}",
+                w.id,
+                w.status.as_str(),
+                self.report_line(&w.id)
+            ));
+        }
+        if w.status == Status::PendingApproval {
+            return self.refuse(TOOL, "el encargo aún espera confirmación; recházalo o usa workbench_cancel");
+        }
+        let now = crate::collector::now_ms();
+        let (has_active, already_requested) = {
+            let Some(n) = w.night.as_ref() else { return self.refuse(TOOL, "sin contrato nocturno") };
+            (
+                n.attempts.iter().any(|a| matches!(a.state.as_str(), "launching" | "running")),
+                n.return_requested_ms.is_some(),
+            )
+        };
+        if has_active {
+            if w.status == Status::Paused {
+                return self.refuse(
+                    TOOL,
+                    "el encargo está en pausa con un intento sin reconciliar; abre o reanuda la reconciliación antes de cerrar el regreso",
+                );
+            }
+            if !already_requested {
+                w.night.as_mut().unwrap().return_requested_ms = Some(now);
+                if let Err(why) = memory.night_save(&mut w, now) {
+                    return self.refuse(TOOL, &why);
+                }
+                self.write_report(&memory, &w);
+            }
+            return ToolOutcome::Result(format!(
+                "Regreso registrado para el encargo {}. Hay un intento activo en curso: no se lanzarán nuevas iteraciones y el encargo cerrará limpiamente cuando ese paso termine. Consulta workbench_report al asentarse (o usa workbench_cancel para detenerlo de inmediato).{}",
+                id,
+                self.report_line(&id)
+            ));
+        }
+        let Some(n) = w.night.as_mut() else { return self.refuse(TOOL, "sin contrato nocturno") };
+        n.return_requested_ms.get_or_insert(now);
+        for t in &mut n.tracks {
+            if !t.open() { continue; }
+            let status = if t.last.is_some() && matches!(t.category.as_str(), "visual" | "performance") { "ready" } else { "partial" };
+            t.status = status.into();
+            t.reason = "el usuario volvió".into();
+            t.ended_ms = now;
+        }
+        let ready = n.tracks.iter().filter(|t| t.status == "ready").count();
+        let pending_verif = n.tracks.iter().filter(|t| t.goal_state == wb::night::GoalState::ImplementedPendingVerification).count();
+        let incomplete = n.tracks.iter().filter(|t| matches!(t.status.as_str(), "partial" | "incomplete") || t.goal_state == wb::night::GoalState::Incomplete).count();
+        let mut details = String::new();
+        for t in &n.tracks {
+            details.push_str(&format!(
+                "\n- {} ({}): {} · {} · {}",
+                t.id,
+                clean(&t.title, 80),
+                t.status,
+                t.goal_state.label(),
+                t.verification_state.label(),
+            ));
+        }
+        let summary = format!(
+            "Cierre por regreso del usuario: {} listas, {} implementadas pendientes de verificación, {} incompletas o parciales.{} Revisa cada propuesta con /diff {}:<pista>, integra por separado con /merge {}:<pista> o descarta con /discard {}:<pista>. Sin integración automática.",
+            ready, pending_verif, incomplete, details, id, id, id
+        );
+        if let Err(why) = w.finish(&summary) {
+            return self.refuse(TOOL, &why);
+        }
+        if let Err(why) = memory.night_save(&mut w, now) {
+            return self.refuse(TOOL, &why);
+        }
+        self.write_report(&memory, &w);
+        ToolOutcome::Result(format!(
+            "Encargo {} cerrado por tu regreso.\n{}{}",
+            id,
+            summary,
+            self.report_line(&id)
+        ))
+    }
+
     /// `workbench_status` (read-only): the newest encargos, or the one named, as bounded JSON.
     pub(in crate::aether) fn workbench_status_tool(&self, call: &Call, budget: usize) -> ToolOutcome {
         const TOOL: &str = "workbench_status";
@@ -251,10 +382,22 @@ impl Aether {
         for w in &found {
             let tail = memory.workbench_entries_tail(&w.id, STATUS_ENTRIES).unwrap_or_default();
             shown.push(status_json(w, &tail, self.report_path(&w.id).map(|p| p.display().to_string())));
-            if json!({ "encargos": shown }).to_string().len() > limit && shown.len() > 1 { shown.pop(); cut = true; break; }
+            let approx = json!({ "encargos": &shown, "truncated": found.len() > shown.len(), "note": STATUS_NOTE }).to_string().len();
+            if approx > limit {
+                if shown.len() > 1 {
+                    shown.pop();
+                    cut = true;
+                    break;
+                }
+                if let Some(first) = shown.first_mut() {
+                    trim_single_status(first, limit);
+                    cut = true;
+                }
+                break;
+            }
         }
         cut |= found.len() > shown.len();
-        ToolOutcome::Result(json!({ "encargos": shown, "truncated": cut, "note": "datos de solo lectura; sin integración automática" }).to_string())
+        ToolOutcome::Result(json!({ "encargos": shown, "truncated": cut, "note": STATUS_NOTE }).to_string())
     }
 
     /// `workbench_report` (read-only): the report of the encargo named, or of the newest one.
@@ -355,12 +498,116 @@ fn call_id(call: &Call, memory: &Memory) -> String {
     match memory.workbenches_active() { Ok(active) if active.len() == 1 => active[0].id.clone(), _ => String::new() }
 }
 
+fn redacted_list(n: &wb::night::Night, items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .take(10)
+        .map(|item| clean(&n.redact_evidence(item), 200))
+        .collect()
+}
+
+fn trim_single_status(entry: &mut Value, limit: usize) {
+    let fits = |v: &Value| {
+        json!({ "encargos": [v], "truncated": true, "note": STATUS_NOTE })
+            .to_string()
+            .len()
+            <= limit
+    };
+    if fits(entry) {
+        return;
+    }
+    if let Some(tracks) = entry.get_mut("tracks").and_then(Value::as_array_mut) {
+        for track in tracks {
+            if let Some(map) = track.as_object_mut() {
+                for key in [
+                    "verifiedItems",
+                    "pendingVerifications",
+                    "pendingItems",
+                    "designImprovements",
+                ] {
+                    if map.contains_key(key) {
+                        map.insert(key.into(), json!([]));
+                    }
+                }
+            }
+        }
+    }
+    if fits(entry) {
+        return;
+    }
+    if let Some(map) = entry.as_object_mut() {
+        map.insert("recent".into(), json!([]));
+        map.insert("plan".into(), json!([]));
+    }
+    if fits(entry) {
+        return;
+    }
+    if let Some(map) = entry.as_object_mut() {
+        if map.contains_key("allocation") {
+            map.insert("allocation".into(), json!([]));
+        }
+        if let Some(s) = map.get("summary").and_then(Value::as_str).map(str::to_owned) {
+            map.insert("summary".into(), json!(clean(&s, 160)));
+        }
+        if let Some(s) = map.get("objective").and_then(Value::as_str).map(str::to_owned) {
+            map.insert("objective".into(), json!(clean(&s, 160)));
+        }
+    }
+    if fits(entry) {
+        return;
+    }
+    loop {
+        let popped = entry
+            .get_mut("tracks")
+            .and_then(Value::as_array_mut)
+            .and_then(Vec::pop)
+            .is_some();
+        if !popped || fits(entry) {
+            break;
+        }
+    }
+}
+
 fn status_json(w: &Workbench, tail: &[wb::Entry], report: Option<String>) -> Value {
     let recent: Vec<Value> = tail.iter().map(|e| json!({ "seq": e.seq, "kind": e.kind.as_str(), "area": e.area.map(Area::as_str), "mission": e.mission_id, "text": clean(&e.text, 300) })).collect();
-    json!({
-        "id": w.id, "status": w.status.as_str(), "kind": w.night.as_ref().map_or(w.kind.as_str(),|n| &n.grant.kind), "tracks": w.night.as_ref().map(|n|n.tracks.iter().map(|t|json!({"id":t.id,"status":t.status,"last":t.last})).collect::<Vec<_>>()), "objective": clean(&w.objective, 300), "repo": clean(&w.repo, 160), "baseBranch": w.base_branch,
-        "iterations": w.iterations, "limits": wb::describe(&w.limits), "inFlight": w.in_flight, "pauseReason": w.pause_reason.as_deref().map(|r| clean(r, 200)),
+    let mut obj = json!({
+        "id": w.id,
+        "status": w.status.as_str(),
+        "kind": w.night.as_ref().map_or(w.kind.as_str(), |n| &n.grant.kind),
+        "tracks": w.night.as_ref().map(|n| n.tracks.iter().map(|t| json!({
+            "id": t.id,
+            "status": t.status,
+            "last": t.last,
+            "goalState": t.goal_state,
+            "verificationState": t.verification_state,
+            "origin": t.origin,
+            "verifiedItems": redacted_list(n, &t.verified_items),
+            "pendingVerifications": redacted_list(n, &t.pending_verifications),
+            "pendingItems": redacted_list(n, &t.pending_items),
+            "designImprovements": redacted_list(n, &t.design_improvements),
+        })).collect::<Vec<_>>()),
+        "objective": clean(&w.objective, 300),
+        "repo": clean(&w.repo, 160),
+        "baseBranch": w.base_branch,
+        "iterations": w.iterations,
+        "limits": wb::describe(&w.limits),
+        "inFlight": w.in_flight,
+        "pauseReason": w.pause_reason.as_deref().map(|r| clean(r, 200)),
         "summary": w.summary.as_deref().map(|s| clean(s, 600)),
-        "plan": w.plan.iter().map(|p| json!({ "text": p.text, "done": p.done })).collect::<Vec<_>>(), "recent": recent, "report": report,
-    })
+        "plan": w.plan.iter().map(|p| json!({ "text": p.text, "done": p.done })).collect::<Vec<_>>(),
+        "recent": recent,
+        "report": report,
+    });
+    if let Some(n) = &w.night {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("horizon".into(), json!(n.grant.horizon));
+            map.insert("round".into(), json!(n.current_round()));
+            map.insert("maxIdeas".into(), json!(n.grant.idea_cap()));
+            map.insert("returnRequestedMs".into(), json!(n.return_requested_ms));
+            map.insert("target".into(), json!(n.grant.target));
+            map.insert("allocation".into(), json!(n.grant.allocation));
+            map.insert("roundReviewsCount".into(), json!(n.round_reviews.len()));
+        }
+    }
+    obj
 }

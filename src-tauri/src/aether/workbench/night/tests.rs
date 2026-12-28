@@ -181,3 +181,304 @@ fn explicit_benchmark_is_mandatory_even_without_discovery() {
     let n=super::Night::new(&serde_json::json!({"kind":"objetivo","objective":"bajar la latencia","checks":[["cargo","test"]],"benchmark":["node","bench.js"],"executors":[{"program":"codex"}]}),&"a".repeat(40),&Default::default(),1,false).unwrap();
     assert_eq!(n.tracks[0].category, "performance");
 }
+
+#[test]
+fn until_return_horizon_refuses_fixed_deadline_and_renders_allocation_and_approval() {
+    let limits = super::super::Limits {
+        until_return: true,
+        max_hours: None,
+        ..super::super::Limits::default()
+    };
+    let args = json!({
+        "kind": "pistas",
+        "objective": "Tres mejoras",
+        "plan": ["uno", "dos"],
+        "max_ideas": 3,
+        "executors": [{"program": "codex", "model": "gpt-5"}, {"program": "claude"}],
+        "checks": [["cargo", "test"]]
+    });
+    let mut n = Night::new(&args, &"a".repeat(40), &limits, 1000, false).unwrap();
+    assert_eq!(n.grant.horizon, Horizon::UntilReturn);
+    assert_eq!(n.grant.deadline, 0);
+    assert_eq!(n.grant.max_ideas, 3);
+    assert_eq!(n.grant.allocation.len(), 3);
+    assert_eq!(n.grant.allocation[0].track, "F1");
+    assert_eq!(n.grant.allocation[1].track, "F2");
+    assert_eq!(n.grant.allocation[2].track, "X1");
+    assert_eq!(n.round, 1);
+    assert_eq!(n.tracks[0].origin, "user");
+
+    let sha1 = n.grant.compute_approval_sha("C:/repo", "main", &limits);
+    n.grant.approval_sha = Some(sha1.clone());
+    let sha2 = n.grant.compute_approval_sha("C:/repo", "main", &limits);
+    assert_eq!(sha1, sha2, "approval_sha must be idempotent");
+    let sha_other = n.grant.compute_approval_sha("C:/repo", "develop", &limits);
+    assert_ne!(sha1, sha_other);
+
+    let card = n.card();
+    let approval_line = format!("Aprobación: {}", &sha1[..12]);
+    for expected in [
+        "Horizonte: hasta que vuelvas",
+        "Ideas máximas: 3 · Iteraciones máximas: 5 · Destino: local",
+        approval_line.as_str(),
+        "Reparto de ideas entre agentes:",
+        "|Pista|Agente|Crítico previsto|",
+        "|F1|codex (gpt-5)|claude|",
+        "|F2|claude|codex (gpt-5)|",
+        "|X1|codex (gpt-5)|claude|",
+    ] {
+        assert!(card.contains(expected), "{expected} not found in:\n{card}");
+    }
+
+    // Refuses explicit deadline_ms under until_return.
+    let mut with_deadline = args.clone();
+    with_deadline["deadline_ms"] = json!(50_000_000u64);
+    assert!(Night::new(&with_deadline, &"a".repeat(40), &limits, 1000, false).is_err());
+
+    // Refuses unknown horizon string.
+    let mut bad_horizon = args;
+    bad_horizon["horizon"] = json!("forever");
+    assert!(Night::new(&bad_horizon, &"a".repeat(40), &Default::default(), 1000, false).is_err());
+}
+
+#[test]
+fn execution_target_remote_node_fails_closed_in_grant_and_local_driver() {
+    use super::execution::{LocalStepDriver, StepDriver, StepRequest};
+    use std::path::Path;
+
+    let remote_args = json!({
+        "kind": "objetivo",
+        "objective": "probar remoto",
+        "executors": [{"program": "claude"}],
+        "checks": [["cargo", "test"]],
+        "execution_target": {"kind": "remote_node", "node_id": "mac-mini", "endpoint_ref": "ssh://mac"}
+    });
+    let err = Night::new(&remote_args, &"a".repeat(40), &Default::default(), 1000, false).unwrap_err();
+    assert!(err.contains("Compute 3.1"), "{err}");
+
+    let mut local_str = remote_args.clone();
+    local_str["execution_target"] = json!("local");
+    let ok = Night::new(&local_str, &"a".repeat(40), &Default::default(), 1000, false).unwrap();
+    assert_eq!(ok.grant.target, ExecutionTarget::Local);
+    assert_eq!(ok.grant.target.label(), "local");
+
+    let remote = ExecutionTarget::RemoteNode {
+        node_id: "mac-mini".into(),
+        endpoint_ref: "ssh://mac".into(),
+    };
+    assert!(!remote.is_local());
+    assert_eq!(remote.label(), "remoto:mac-mini");
+
+    fn ok_turn(
+        _: &Executor,
+        _: &Path,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&[String; 2]>,
+        _: bool,
+        _: u64,
+        _: &dyn Fn() -> bool,
+        _: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+    ) -> Result<String, String> {
+        Ok("ok".into())
+    }
+    let driver = LocalStepDriver { turn: ok_turn };
+    let exec = Executor {
+        program: "claude".into(),
+        model: None,
+        profile: None,
+    };
+    let mut noop_id = |_: &str, _: &str| Ok(());
+    let fail = driver
+        .execute(
+            &StepRequest {
+                approval_sha: "abc",
+                owner: "local",
+                epoch: 1,
+                target: &remote,
+                executor: &exec,
+                cwd: Path::new("."),
+                brief: "hi",
+                resume: None,
+                images: None,
+                read_only: true,
+                deadline_ms: 9999,
+            },
+            &|| false,
+            &mut noop_id,
+        )
+        .unwrap_err();
+    assert_eq!(fail.class, FailureClass::ProviderUnavailable);
+    assert!(!fail.global_executor_fault);
+    assert!(fail.detail.contains("Compute 3.1"));
+
+    let receipt = driver
+        .execute(
+            &StepRequest {
+                approval_sha: "abc",
+                owner: "local",
+                epoch: 1,
+                target: &ExecutionTarget::Local,
+                executor: &exec,
+                cwd: Path::new("."),
+                brief: "hi",
+                resume: None,
+                images: None,
+                read_only: true,
+                deadline_ms: 9999,
+            },
+            &|| false,
+            &mut noop_id,
+        )
+        .unwrap();
+    assert_eq!(receipt.reply, "ok");
+    assert_eq!(receipt.target, ExecutionTarget::Local);
+    assert_eq!(receipt.failure_class, None);
+}
+
+#[test]
+fn allocation_validates_explicit_assignments_fills_proactive_slots_and_supports_idea_count() {
+    let discover = json!({
+        "kind": "descubrimiento",
+        "objective": "idear mejoras",
+        "idea_count": 3,
+        "executors": [{"program": "codex"}, {"program": "claude"}],
+        "checks": [["cargo", "test"]]
+    });
+    let n = Night::new(&discover, &"a".repeat(40), &Default::default(), 1000, false).unwrap();
+    assert_eq!((n.grant.count, n.grant.max_ideas), (3, 3));
+    assert_eq!(
+        n.grant
+            .allocation
+            .iter()
+            .map(|a| a.track.as_str())
+            .collect::<Vec<_>>(),
+        vec!["P1", "P2", "P3"]
+    );
+
+    // Explicit allocation for user tracks + auto-filled proactive slot X1.
+    let pistas = json!({
+        "kind": "pistas",
+        "objective": "dos ideas",
+        "plan": ["uno", "dos"],
+        "max_ideas": 3,
+        "executors": [{"program": "codex"}, {"program": "agy"}, {"program": "claude"}],
+        "allocation": [
+            {"track": "F1", "executor": 1, "critic": 0},
+            {"track": "F2", "executor": 2, "critic": 0}
+        ],
+        "checks": [["cargo", "test"]]
+    });
+    let n = Night::new(&pistas, &"a".repeat(40), &Default::default(), 1000, false).unwrap();
+    assert_eq!(n.grant.allocation.len(), 3);
+    assert_eq!((n.grant.allocation[0].executor, n.grant.allocation[0].critic), (1, Some(0)));
+    assert_eq!((n.grant.allocation[1].executor, n.grant.allocation[1].critic), (2, Some(0)));
+    assert_eq!(n.grant.allocation[2].track, "X1");
+
+    // Unauthorized critic (agy = index 1), out-of-range executor, missing track, duplicate track.
+    for bad in [
+        json!([{"track": "F1", "executor": 0, "critic": 1}, {"track": "F2", "executor": 2}]),
+        json!([{"track": "F1", "executor": 9}, {"track": "F2", "executor": 0}]),
+        json!([{"track": "F1", "executor": 0}]),
+        json!([{"track": "F1", "executor": 0}, {"track": "F1", "executor": 2}, {"track": "F2", "executor": 0}]),
+        json!([]),
+    ] {
+        let mut args = pistas.clone();
+        args["allocation"] = bad;
+        assert!(Night::new(&args, &"a".repeat(40), &Default::default(), 1000, false).is_err());
+    }
+}
+
+#[test]
+fn failure_class_separates_timeouts_infra_quota_auth_and_code() {
+    assert_eq!(
+        FailureClass::classify_error("rate limit 429", true, false),
+        (FailureClass::TaskTimeout, false),
+        "timeout must never be treated as a global executor fault"
+    );
+    assert_eq!(
+        FailureClass::classify_error("HTTP 429 rate limit", false, false),
+        (FailureClass::QuotaExhausted, true)
+    );
+    assert!(FailureClass::QuotaExhausted.is_global_executor_fault());
+    assert_eq!(
+        FailureClass::classify_error("proveedor no disponible", false, false),
+        (FailureClass::ProviderUnavailable, true)
+    );
+    assert!(FailureClass::ProviderUnavailable.is_global_executor_fault());
+    assert_eq!(
+        FailureClass::classify_error("connection reset by peer", false, false),
+        (FailureClass::TransientInfra, false)
+    );
+    assert!(!FailureClass::TransientInfra.is_global_executor_fault());
+    assert_eq!(
+        FailureClass::classify_error("login requerido", false, false),
+        (FailureClass::AuthOrPermission, true)
+    );
+    assert_eq!(
+        FailureClass::classify_error("permiso denegado", false, false),
+        (FailureClass::AuthOrPermission, false)
+    );
+    assert_eq!(
+        FailureClass::classify_error("429 en check", false, true),
+        (FailureClass::CodeOrCheckFailure, false)
+    );
+    assert_eq!(
+        FailureClass::classify_error("cargo test failed", false, false),
+        (FailureClass::CodeOrCheckFailure, false)
+    );
+}
+
+#[test]
+fn legacy_night_snapshot_deserializes_with_defaults() {
+    let legacy = json!({
+        "revision": 1,
+        "grant": {
+            "kind": "objetivo",
+            "mode": "encadenado",
+            "original": "hola",
+            "plan": [],
+            "base_sha": "a".repeat(40),
+            "executors": [{"program": "claude"}],
+            "checks": [["cargo", "test"]],
+            "benchmark": null,
+            "visual": null,
+            "noise_pct": 5.0,
+            "cloud": false,
+            "count": 1,
+            "max_iterations": 5,
+            "deadline": 100000,
+            "reserve_ms": 900000,
+            "timeout_ms": 1800000,
+            "max_fixes": 2
+        },
+        "tracks": [{
+            "id": "G1",
+            "category": "goal",
+            "title": "hola",
+            "criteria": ["hola"],
+            "spec": null,
+            "last": null,
+            "budget": 1,
+            "passes": 0,
+            "fixes": 0,
+            "status": "pending",
+            "reason": "",
+            "started_ms": 0,
+            "ended_ms": 0
+        }],
+        "attempts": [],
+        "candidates": [],
+        "findings": [],
+        "base_moved": false,
+        "incidents": [],
+        "unavailable": []
+    });
+    let n: Night = serde_json::from_value(legacy).unwrap();
+    assert_eq!(n.grant.horizon, Horizon::Fixed);
+    assert_eq!(n.grant.target, ExecutionTarget::Local);
+    assert_eq!(n.grant.idea_cap(), 1);
+    assert_eq!(n.tracks[0].goal_state, GoalState::Pending);
+    assert_eq!(n.tracks[0].verification_state, VerificationState::Unverified);
+    assert_eq!(n.current_round(), 1);
+}

@@ -255,3 +255,36 @@ fn the_settings_that_had_no_selector_mark_the_value_in_use() {
 fn lines_in_use(items: &[Choice]) -> Vec<String> {
     items.iter().filter(|c| c.current).map(|c| c.line.clone()).collect()
 }
+
+#[test]
+fn night_tracks_appear_in_diff_merge_and_discard_selectors_after_missions() {
+    let data = Data {
+        missions: vec![("fix-login".into(), "arregla el login".into())],
+        night_tracks: vec![
+            ("enc1:F1".into(), "objetivo cumplido · Verificada · Cache HTTP".into()),
+            ("enc1:F2".into(), "implementada, pendiente de verificación · Exportar CSV".into()),
+        ],
+        ..Data::default()
+    };
+    for command in ["diff", "merge", "discard"] {
+        let items = choices(command, &data).unwrap();
+        let expected = [
+            format!("{command} fix-login"),
+            format!("{command} enc1:F1"),
+            format!("{command} enc1:F2"),
+        ];
+        assert_eq!(
+            lines(&items),
+            expected.iter().map(String::as_str).collect::<Vec<_>>(),
+            "/{command}"
+        );
+        assert_eq!(items[1].label, "enc1:F1");
+        assert_eq!(items[1].about, "objetivo cumplido · Verificada · Cache HTTP");
+        assert!(items.iter().all(|c| c.then == Then::Run));
+    }
+    assert_eq!(
+        lines(&choices("resolve", &data).unwrap()),
+        ["resolve fix-login"],
+        "night tracks do not leak into /resolve"
+    );
+}
