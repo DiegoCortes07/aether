@@ -154,7 +154,7 @@ where
 
 fn write_failure<W: Write>(output: &mut W, rid: u64, code: &str, reason: &str) -> i32 {
     let response = super::failure(rid, code, reason);
-    if serde_json::to_writer(output, &response).is_ok() && output.write_all(b"\n").is_ok() && output.flush().is_ok() { 0 } else { 2 }
+    if serde_json::to_writer(&mut *output, &response).is_ok() && output.write_all(b"\n").is_ok() && output.flush().is_ok() { 0 } else { 2 }
 }
 
 pub(super) fn cli(args: &[String], original_command: Option<&str>, input: impl Read, output: impl Write) -> i32 {

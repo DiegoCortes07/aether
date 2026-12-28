@@ -396,7 +396,7 @@ fn terminate_group(child: &mut std::process::Child) {
 
 pub(super) fn write_new(path: &Path, data: &[u8]) -> Result<(), String> {
     let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path).map_err(|_| FAILURE)?;
-    file.write_all(data).and_then(|_| file.sync_all()).map_err(|_| FAILURE)
+    file.write_all(data).and_then(|_| file.sync_all()).map_err(|_| FAILURE.into())
 }
 
 pub(super) fn write_bundle(path: &Path, bundle: &Bundle) -> Result<(), String> {

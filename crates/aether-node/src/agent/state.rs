@@ -10,6 +10,7 @@ use crate::{
     write_bytes_atomic,
     write_json_atomic,
 };
+use std::fs::File;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
