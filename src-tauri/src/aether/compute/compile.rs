@@ -10,7 +10,7 @@ use super::{
 #[cfg(test)]
 mod tests;
 mod cards;
-mod analysis;
+pub(super) mod analysis;
 
 const HELP: &str = "Trabajos de este proyecto · /compilar full [SHA completo] [en github] prepara Windows y Linux.\n/compilar full|release [SHA completo] en <equipo> propone una receta Linux.\n/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella> · entrega <id>";
 const FOLDER: &str = "selecciona un proyecto en el radar o escribe /compilar @\"ruta absoluta del proyecto\" full";

@@ -2,6 +2,7 @@
 //! "no evidence" never means "the base was green" or authorizes another run.
 use super::*;
 use crate::aether::compute::evidence::ValidatedEvidence;
+use std::fmt::Write as _;
 
 #[cfg(test)]
 mod tests;
@@ -11,12 +12,43 @@ pub(super) struct Difference {
     new: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FlakyPlatform {
+    pub platform: crate::aether::compute::evidence::Platform,
+    pub tests: Vec<String>,
+}
+
 impl Difference {
     pub(super) fn message(&self) -> String {
         if self.new.is_empty() { return String::new(); }
-        let tests = self.new.iter().map(|name| format!("  · {name}")).collect::<Vec<_>>().join("\n");
-        format!("Pruebas nuevas frente a la base (texto no confiable). No se ha repetido.\n{tests}")
+        let tests = self.new.iter().take(12).map(|name| format!("  · {name}")).collect::<Vec<_>>().join("\n");
+        let suffix = if self.new.len() > 12 { "\n  · lista acotada; el recibo conserva el total" } else { "" };
+        format!("Pruebas nuevas frente a la base (texto no confiable). No se ha repetido.\n{tests}{suffix}")
     }
+}
+
+pub(super) fn failure_guidance(sha: &str, base: Option<&str>, compared: Option<&Difference>) -> String {
+    let mut out = String::new();
+    if let Some(delta) = compared {
+        out.push_str("\nError inmediato · comprobando si ya fallaba en la base.");
+        if !delta.previous.is_empty() {
+            let previous = delta.previous.iter().take(12).map(|name| format!("  · {name}"))
+                .collect::<Vec<_>>().join("\n");
+            let _ = write!(out, "\n{} pruebas ya fallaban en la base:\n{previous}", delta.previous.len());
+            if delta.previous.len() > 12 { out.push_str("\n(Se muestran 12; el recibo conserva el total.)"); }
+        }
+        let message = delta.message();
+        if !message.is_empty() { let _ = write!(out, "\n{message}"); }
+    } else {
+        out.push_str("\nNo hay una base comparable confirmada.");
+        if let Some(base) = base.filter(|base| super::super::source::sha(base) && *base != sha) {
+            let _ = write!(out, " Vista previa manual de esa base (no inicia hasta tu confirmación): /compilar full {base}");
+        }
+    }
+    if super::super::source::sha(sha) {
+        let _ = write!(out, "\nRepetición limpia manual, nunca automática y sujeta a aprobación: /compilar full {sha}");
+    }
+    out
 }
 
 fn names(e: &ValidatedEvidence) -> Option<&[String]> {
@@ -30,7 +62,9 @@ fn names(e: &ValidatedEvidence) -> Option<&[String]> {
     let tests = e.failed_tests.as_deref()?;
     match (&e.suite, tests.is_empty()) {
         (CheckStatus::Passed, true) if e.failures.is_empty() => Some(tests),
-        (CheckStatus::Failed, false) if tests.iter().all(|s| !s.trim().is_empty()) => Some(tests),
+        (CheckStatus::Failed, false) if !e.failures.is_empty()
+            && e.failures.iter().all(|f| f.step == "full_suite" && f.exit_code.is_some_and(|n| n > 0))
+            && tests.iter().all(|s| !s.trim().is_empty()) => Some(tests),
         _ => None,
     }
 }
@@ -46,14 +80,41 @@ fn difference(candidate: &ValidatedEvidence, base: &ValidatedEvidence) -> Option
     Some(result)
 }
 
+fn repeated_failure(previous: &ValidatedEvidence, current: &ValidatedEvidence) -> Option<Vec<String>> {
+    if previous.platform != current.platform || previous.versions != current.versions { return None; }
+    let failed = names(previous)?;
+    if failed.is_empty() || !names(current)?.is_empty() { return None; }
+    let mut unique = Vec::new();
+    for name in failed { if !unique.contains(name) { unique.push(name.clone()); } }
+    Some(unique)
+}
+
+fn feedback_line(sha: &str, project: &str, platform: Platform, tests: &[String]) -> Option<String> {
+    let safe_label = |s: &str, max| !s.is_empty() && s.len() <= max
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    if !super::super::source::sha(sha) || !safe_label(project, 128) || tests.is_empty() || tests.len() > 12
+        || tests.iter().any(|name| name.is_empty() || name.len() > 160
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:.-".contains(&b))) {
+        return None;
+    }
+    let text = tests.iter().map(|name| format!("- {name}")).collect::<Vec<_>>().join("\n");
+    Some(format!("Commit {sha} · proyecto {project} · {} · pruebas nuevas:\n{text}", platform.id()))
+}
+
 pub(super) fn compare(db: &Store, r: &Record, candidate: &ValidatedEvidence) -> Option<Difference> {
     let src = github::source(r).ok()?;
     let commit = src.base.as_deref().filter(|s| *s != r.plan.run.source_sha)?;
     let run = &r.plan.run;
     for receipt in db.for_commit(&run.project, commit, github::DESTINATION).ok()? {
-        if receipt.plan.run.recipe != run.recipe || receipt.plan.route["workflow_v1"] != r.plan.route["workflow_v1"]
-            || !github::source(&receipt).ok()?.slug.eq_ignore_ascii_case(&src.slug) { continue; }
+        if receipt.phase != Phase::Ended || !matches!(receipt.outcome, Some(Outcome::Passed | Outcome::Failed))
+            || receipt.plan.run.recipe != run.recipe || receipt.plan.route["workflow_v1"] != r.plan.route["workflow_v1"] {
+            continue;
+        }
+        let Ok(previous_source) = github::source(&receipt) else { continue };
+        if !previous_source.slug.eq_ignore_ascii_case(&src.slug)
+            || previous_source.default != src.default || previous_source.control != src.control { continue; }
         let Some(report) = github::Report::read(&receipt).ok()? else { continue };
+        if report.conclusion() != receipt.outcome { continue; }
         for part in &report.parts {
             if part.artifact.is_none() || !matches!(part.job, Some(Remote::Success | Remote::Failure)) { continue; }
             if let Some(delta) = part.evidence.as_ref().and_then(|base| difference(candidate, base)) {
@@ -64,6 +125,73 @@ pub(super) fn compare(db: &Store, r: &Record, candidate: &ValidatedEvidence) -> 
     None
 }
 
+/// New tests only. The caller must obtain explicit approval before sending this
+/// bounded, sanitized text to an author; no logs, commands, or old failures are included.
+pub(in crate::aether::compute) fn feedback(db: &Store, r: &Record) -> Result<String, String> {
+    if r.phase != Phase::Ended || r.outcome != Some(Outcome::Failed)
+        || r.plan.run.destination != github::DESTINATION { return Ok(String::new()); }
+    if github::source(r).is_err() { return Ok(String::new()); }
+    let report = match github::Report::read(r) { Ok(Some(report)) => report, _ => return Ok(String::new()) };
+    if report.conclusion() != Some(Outcome::Failed) { return Ok(String::new()); }
+    let mut sections = Vec::new();
+    for part in &report.parts {
+        match (part.job, part.evidence.as_ref()) {
+            (Some(Remote::Success), Some(evidence)) if names(evidence).is_some_and(|tests| tests.is_empty()) => continue,
+            (Some(Remote::Failure), Some(evidence)) if evidence.platform == part.platform => {
+                let Some(delta) = compare(db, r, evidence) else { return Ok(String::new()) };
+                if delta.new.is_empty() { continue; }
+                let Some(line) = feedback_line(&r.plan.run.source_sha, &r.plan.run.project, part.platform, &delta.new) else {
+                    return Ok(String::new());
+                };
+                sections.push(line);
+            }
+            _ => return Ok(String::new()),
+        }
+    }
+    if sections.is_empty() { return Ok(String::new()); }
+    let text = sections.join("\n");
+    Ok(if text.len() <= 4096 { text } else { String::new() })
+}
+
+/// Detect a demonstrated clean pass after one or more complete explicit test failures
+/// of this exact commit. This is informational; it never changes the stored outcome.
+pub(super) fn passed_flaky(db: &Store, r: &Record) -> Vec<FlakyPlatform> {
+    if r.phase != Phase::Ended || r.outcome != Some(Outcome::Passed)
+        || r.plan.run.destination != github::DESTINATION { return Vec::new(); }
+    let Ok(src) = github::source(r) else { return Vec::new() };
+    let Ok(Some(current)) = github::Report::read(r) else { return Vec::new() };
+    if current.conclusion() != Some(Outcome::Passed) { return Vec::new(); }
+    let Ok(previous_runs) = db.for_commit(&r.plan.run.project, &r.plan.run.source_sha, github::DESTINATION) else {
+        return Vec::new();
+    };
+    let mut result: Vec<FlakyPlatform> = Vec::new();
+    for previous in previous_runs {
+        if previous.id() == r.id() || previous.changed_ms > r.created_ms || previous.created_ms >= r.created_ms || previous.phase != Phase::Ended
+            || previous.outcome != Some(Outcome::Failed) || previous.plan.run.source_sha != r.plan.run.source_sha
+            || previous.plan.run.recipe != r.plan.run.recipe
+            || previous.plan.route["workflow_v1"] != r.plan.route["workflow_v1"]
+            || github::source(&previous).ok().as_ref() != Some(&src) { continue; }
+        let Ok(Some(prior)) = github::Report::read(&previous) else { continue };
+        if prior.conclusion() != Some(Outcome::Failed) { continue; }
+        for current_part in &current.parts {
+            let Some(current_evidence) = current_part.evidence.as_ref() else { continue };
+            if current_part.job != Some(Remote::Success) { continue; }
+            let Some(previous_part) = prior.parts.iter().find(|part| part.platform == current_part.platform) else { continue };
+            let Some(previous_evidence) = previous_part.evidence.as_ref() else { continue };
+            if previous_part.job != Some(Remote::Failure) { continue; }
+            let Some(tests) = repeated_failure(previous_evidence, current_evidence) else { continue };
+            let Some(index) = result.iter().position(|item| item.platform == current_part.platform) else {
+                result.push(FlakyPlatform { platform: current_part.platform, tests });
+                continue;
+            };
+            for test in tests {
+                if !result[index].tests.contains(&test) { result[index].tests.push(test); }
+            }
+        }
+    }
+    result
+}
+
 /// Sum measured setup, full suite and build time only, not queue time,
 /// upload or time between human refreshes.
 pub(super) fn elapsed(e: &ValidatedEvidence) -> Option<u64> {
@@ -72,7 +200,7 @@ pub(super) fn elapsed(e: &ValidatedEvidence) -> Option<u64> {
 }
 
 pub(super) fn last(db: &Store, r: &Record) -> Option<String> {
-    for recent in db.list(Some(&r.plan.run.project)).ok()? {
+    for recent in db.history(Some(&r.plan.run.project), super::super::store::History::Build).ok()? {
         if recent.phase != Phase::Ended || recent.plan.run.destination != github::DESTINATION
             || recent.plan.run.recipe != r.plan.run.recipe { continue; }
         if let Some(report) = github::Report::read(&recent).ok()? {

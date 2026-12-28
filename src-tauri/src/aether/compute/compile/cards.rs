@@ -37,7 +37,7 @@ fn result(check: &CheckStatus) -> &'static str {
 pub(super) fn list(db: &Store, project: &str, now: u64) -> Result<String, String> {
     let mut out = help();
     let mut count = 0;
-    for record in db.list(Some(project))? {
+    for record in db.history(Some(project), super::super::store::History::Build)? {
         if record.phase == Phase::Proposed && record.plan.expires_ms <= now { continue; }
         if record.plan.run.destination != github::DESTINATION && node::target(&record).is_err() { continue; }
         count += 1;
@@ -91,16 +91,8 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
             if e.failures.iter().any(|f| f.kind == FailureKind::Infrastructure) {
                 out.push_str("\nFallo de infraestructura. No se pide corregir el código.");
             } else if e.suite == CheckStatus::Failed {
-                if let Some(delta) = analysis::compare(db,r,e) {
-                    let _ = write!(out, "\n{} pruebas ya fallaban en la base.", delta.previous.len());
-                    let message = delta.message();
-                    if !message.is_empty() { let _ = write!(out, "\n{message}"); }
-                } else {
-                    out.push_str("\nNo se pudo comprobar si ya fallaba.");
-                    if let Some(base) = src.base.as_deref().filter(|base| *base != run.source_sha) {
-                        let _ = write!(out," Puedes proponer la misma receta en la base: /compilar full {base}");
-                    }
-                }
+                let delta = analysis::compare(db,r,e);
+                out.push_str(&analysis::failure_guidance(&run.source_sha, src.base.as_deref(), delta.as_ref()));
             }
             if !e.missing_outputs.is_empty() { let _ = write!(out,"\nFaltan: {}", e.missing_outputs.join(", ")); }
             for file in &e.outputs {
@@ -110,6 +102,11 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
             if let Some(folder) = &e.destination {
                 let _ = write!(out,"\nCopia sin firmar · no ejecutada aquí: {folder}");
             }
+        }
+        for flaky in analysis::passed_flaky(db, r) {
+            let tests = flaky.tests.iter().take(12).map(|name| format!("  · {name}")).collect::<Vec<_>>().join("\n");
+            let _ = write!(out, "\n\npassed_flaky · Correcto al repetir en copia limpia · {} (informativo; el resultado guardado no cambia).\n{tests}", flaky.platform.id());
+            if flaky.tests.len() > 12 { out.push_str("\n(Se muestran 12 pruebas.)"); }
         }
         if report.state.complete() && r.phase != Phase::Ended {
             let _ = write!(out, "\nSi ya no hay resultados recuperables, cierra como incompleta: /compilar cerrar {id} {key}");
