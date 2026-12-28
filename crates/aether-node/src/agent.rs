@@ -7,6 +7,7 @@ mod result;
 mod checkpoint;
 mod events;
 mod launch;
+mod quota;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -21,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    fs::{self, OpenOptions},
+    io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -687,7 +688,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
             return launch::post_spawn_uncertain(&node, run, attempt, epoch, &status.spec_sha);
         }
     };
-    let quota = exit.code().is_some_and(|code| code != 0) && has_explicit_quota_signal(&log_path);
+    let quota = quota::is_quota_exit(exit.code(), &log_path);
     let _guard = node.guard()?;
     let (mut latest, _) = node.checked(run, Some(&status.spec_sha), false)?;
     if latest.state == "running" {
@@ -697,39 +698,6 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
         write_status(&dir, &latest)?;
     }
     Ok(exit.code().unwrap_or(1))
-}
-
-fn has_explicit_quota_signal(path: &Path) -> bool {
-    let Ok(mut file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path) else { return false; };
-    let Ok(metadata) = file.metadata() else { return false; };
-    if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } { return false; }
-    let size = metadata.len().min(1024 * 1024) as usize;
-    if metadata.len() > size as u64 && file.seek(SeekFrom::End(-(size as i64))).is_err() {
-        return false;
-    }
-    let mut tail = vec![0; size];
-    if file.read_exact(&mut tail).is_err() { return false; }
-    tail.split(|byte| *byte == b'\n').any(|line| {
-        let Ok(event) = serde_json::from_slice::<Value>(line) else { return false; };
-        let error = match event["type"].as_str() {
-            Some("turn.failed") => &event["error"],
-            Some("error") if event["error"].is_object() => &event["error"],
-            Some("error") => &event,
-            None if event["error"].is_object() => &event["error"],
-            _ => return false,
-        };
-        if let Some(code) = error["code"].as_str() {
-            return matches!(code, "quota_exceeded" | "rate_limit_exceeded"
-                | "usage_limit_reached" | "insufficient_quota");
-        }
-        // Some CLI releases emit just a provider message instead of a code.
-        // Never match arbitrary output, commands or a model's own prose.
-        let message = error["message"].as_str().unwrap_or("").trim().to_ascii_lowercase();
-        ["you've hit your usage limit","usage limit reached","usage limit exceeded"].iter()
-            .any(|prefix| message.strip_prefix(*prefix).is_some_and(|tail| tail.is_empty()
-                || tail.starts_with(['.',':',' '])))
-    })
 }
 
 fn version_line_matches(bytes: &[u8], expected: &str) -> bool {

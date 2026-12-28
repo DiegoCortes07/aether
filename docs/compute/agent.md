@@ -105,7 +105,14 @@ trusted account and the existing per-file limit applies during preparation.
 - The operator must separately verify the account's spending mode and ensure
   the dedicated account contains only the intended Codex session.
 
-Quota handling consumes only the last MiB of the private JSON stream on a nonzero exit. It accepts explicit provider codes or a recognized prefix on a typed error event, never arbitrary output from an agent, tool or checkout. No restart time is inferred from prose. Unrecognized events remain failures, not a reason to retry.
+Quota handling requires a nonzero exit code and an authoritative final
+structured provider error in the last MiB of the private JSON stream. It
+accepts the existing explicit provider codes or recognized message prefixes
+only on a typed `error` or `turn.failed` event. Earlier quota errors cannot
+override a later completion, unrelated error, malformed record or truncated
+final event. A signal-only exit, tool output, model prose, unsafe/replaced log,
+or ambiguous tail remains a failure, not a reason to retry. No restart time is
+inferred from prose.
 
 ## Optional source import
 

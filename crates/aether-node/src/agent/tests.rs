@@ -284,7 +284,8 @@ fn quota_is_a_typed_provider_error_never_a_log_or_model_message() {
         (json!({"type":"turn.failed","error":{"code":"other"}}),false),
     ] {
         fs::write(&path,serde_json::to_vec(&event).unwrap()).unwrap();
-        assert_eq!(has_explicit_quota_signal(&path),expected);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(quota::is_quota_exit(Some(1), &path), expected);
     }
 }
 
