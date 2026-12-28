@@ -180,11 +180,16 @@ impl Store {
     }
 
     pub fn lookup(&self, project: &str, prefix: &str) -> Result<Record, String> {
+        Self::lookup_in(&self.conn, project, prefix)
+    }
+
+    /// Use the same record/receipt validation inside an existing claim transaction.
+    pub(super) fn lookup_in(db: &Connection, project: &str, prefix: &str) -> Result<Record, String> {
         if !(8..=32).contains(&prefix.len()) || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("usa al menos los primeros 8 caracteres del identificador".into());
         }
         let sql = format!("{SELECT} WHERE r.project_id=?1 AND r.run_id LIKE ?2 LIMIT 2");
-        let mut stmt = self.conn.prepare(&sql).map_err(error)?;
+        let mut stmt = db.prepare(&sql).map_err(error)?;
         let mut rows = stmt.query(params![project, format!("{prefix}%")]).map_err(error)?;
         let first = rows.next().map_err(error)?.ok_or("no encuentro esa ejecución en este proyecto")?;
         let record = Record::decode(first)?;

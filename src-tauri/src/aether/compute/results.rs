@@ -106,6 +106,20 @@ fn offer(
     Ok(b)
 }
 
+/// Bind an explicitly reviewed local SHA to the complete offer rather than to
+/// a filename or to the agent's summary. No fetch is permitted on this path.
+pub(super) fn checkpoint_for_commit(
+    db: &Store, repo: &Checkout<'_>, r: &Record, commit: &str,
+) -> Result<(String, String), String> {
+    let target = Kind::Checkpoint.target(db, r)?;
+    let dir = inventory::result_dir(db, r.id(), Kind::Checkpoint)?
+        .ok_or("primero consulta la oferta parcial y recoge el paquete si hubo cambios")?;
+    let _lock = private::lock(&dir.join(".receive.lock"))?;
+    let b = offer(&dir.join("offer.json"), r, &target.wire_sha, false, || Err(NEED_OFFER.into()))?;
+    let tree = quarantine::reviewed_tree(db, repo, &b, &dir.join("result.pack"), commit)?;
+    Ok((sha256(&encode(&b)?), tree))
+}
+
 fn preview(b: &Bundle, machine: &str, kind: Kind) -> Result<String, String> {
     let header = format!("Resultado de Codex · {} · {machine}\nProyecto: {}\nBase aprobada: {}",
         b.run, b.project, b.base);

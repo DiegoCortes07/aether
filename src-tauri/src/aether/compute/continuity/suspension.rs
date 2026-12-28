@@ -39,16 +39,20 @@ pub(in crate::aether::compute) fn authorize(
 }
 
 pub(super) fn requested(db: &Store, r: &Record, exit: i64) -> Result<bool,String> {
-    db.requested_suspension(r,&proof(r,exit))
+    Store::requested_suspension(&db.conn,r,&proof(r,exit))
 }
 
 /// Recheck both the local authorization and the terminal response. A cancelled
 /// task, an ordinary incomplete receipt and a held task cannot enter this path.
 pub(in crate::aether::compute) fn target(db: &Store, r: &Record) -> Result<Target,String> {
+    target_in(&db.conn, r)
+}
+
+pub(super) fn target_in(db: &rusqlite::Connection, r: &Record) -> Result<Target,String> {
     if r.phase != Phase::Ended || r.stop_requested || r.outcome != Some(Outcome::Incomplete) {
         return Err(UNAVAILABLE.into());
     }
     let exit = code(r,"suspended","quota_checkpoint").ok_or(UNAVAILABLE)?;
-    if !requested(db,r,exit)? { return Err(UNAVAILABLE.into()); }
+    if !Store::requested_suspension(db,r,&proof(r,exit))? { return Err(UNAVAILABLE.into()); }
     bound_target(r)
 }

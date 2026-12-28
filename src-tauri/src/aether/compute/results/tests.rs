@@ -363,6 +363,10 @@ fn inventory_rejects_wrong_identity_and_reports_corrupt_local_bytes_without_expo
 
 #[test]
 fn suspended_work_has_a_distinct_offer_key_and_quarantine_path_and_never_passes() {
+    let _ = collected_suspension();
+}
+
+fn collected_suspension() -> (Temp, Temp, Store, String, Record, Bundle) {
     use super::super::store::Outcome;
     let pc = temp();
     let worker = temp();
@@ -439,4 +443,77 @@ fn suspended_work_has_a_distinct_offer_key_and_quarantine_path_and_never_passes(
     assert_eq!(closed.outcome,Some(Outcome::Incomplete));
     assert_eq!(closed.revision,r.revision);
     assert!(super::super::briefing::overview(&db,Some(&p),4,true,"").contains("trabajo parcial"));
+    (pc, _state, db, p, r, b)
+}
+
+#[test]
+fn fresh_continuation_rechecks_reviewed_tree_and_consumes_one_predecessor_even_after_lost_reply() {
+    let (pc, state, mut db, project, prior, bundle) = collected_suspension();
+    let repo = Checkout::new(&SystemRunner, &pc.0);
+    let before = git(&pc.0, &["rev-parse", "HEAD"]);
+    assert_eq!(before, bundle.base);
+    // This is an operator action in the fixture, not part of Compute: adopt
+    // the reviewed bytes under a different commit id, with the exact parent.
+    fs::write(pc.0.join("README.md"), "unfinished").unwrap();
+    git(&pc.0, &["commit", "-qam", "reviewed locally"]);
+    let local = git(&pc.0, &["rev-parse", "HEAD"]);
+    assert_ne!(local, bundle.commit);
+    let propose = |db: &mut Store, commit: &str| {
+        let text = format!("continuar {} {commit} -- Complete the reviewed documentation", prior.id());
+        continuity::command(db, &repo, &project, &text, ||10, &never, ||Ok(()))
+    };
+    assert!(propose(&mut db, &before).is_err());
+    let preview = propose(&mut db, &local).unwrap();
+    assert!(preview.contains(prior.id()) && preview.contains(&local));
+    assert!(preview.contains("Complete the reviewed documentation"));
+    assert!(!preview.contains("Document this change"));
+    let confirmation = |view: &str| view.lines().find_map(|line|
+        line.split_once("/llevar confirmar ").map(|(_, rest)| format!("confirmar {rest}"))).unwrap();
+    let first = confirmation(&preview);
+    let second = confirmation(&propose(&mut db, &local).unwrap());
+    assert_ne!(first, second);
+    let id = first.split_whitespace().nth(1).unwrap();
+    let pack = db.dir.join("checkpoints").join(prior.id()).join("result.pack");
+    let approved = fs::read(&pack).unwrap();
+    fs::write(&pack, b"changed").unwrap();
+    assert!(continuity::command(&mut db, &repo, &project, &first, ||11, &never, ||Ok(())).is_err());
+    assert_eq!(db.lookup(&project, id).unwrap().phase, super::super::store::Phase::Proposed);
+    fs::write(&pack, approved).unwrap();
+
+    // Window B checks the immutable files, then A sends and reconciles its
+    // request before B claims. Only the transactional reservation can stop B.
+    let mut other = Store::open(&state.0).unwrap();
+    let blocked = continuity::command(&mut other, &repo, &project, &second, ||15, &never, || {
+        let calls = Cell::new(0);
+        continuity::command(&mut db, &repo, &project, &first, ||12, &|_, _, q| {
+            assert_eq!(q["op"], "agent_start");
+            assert_eq!(q["run"], id);
+            let wire = q["spec"].as_str().unwrap();
+            assert!(wire.contains(&local) && wire.contains("Complete the reviewed documentation"));
+            assert!(!wire.contains("Document this change"));
+            calls.set(calls.get() + 1);
+            Err("lost".into())
+        }, ||Ok(())).unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(db.lookup(&project, id).unwrap().phase, super::super::store::Phase::Uncertain);
+        assert!(continuity::command(&mut db, &repo, &project, &second, ||13, &never, ||Ok(())).is_err());
+        continuity::command(&mut db, &repo, &project, &format!("actualizar {id}"), ||14, &|_, _, q| {
+            assert_eq!(q["op"], "agent_status");
+            Ok(json!({"rid":q["rid"],"ok":true,"result":{
+                "run":q["run"],"attempt":1,"epoch":1,"spec_sha":q["spec_sha"],"state":"ended",
+                "reason":"completed","exit_code":0,"quota_until_ms":null
+            }}))
+        }, ||Ok(())).unwrap();
+        assert_eq!(db.lookup(&project, id).unwrap().phase, super::super::store::Phase::Ended);
+        Ok(())
+    }).unwrap_err();
+    assert!(blocked.contains("ya tiene una continuación"), "{blocked}");
+    assert!(propose(&mut db, &local).is_err());
+    let original = db.lookup(&project, prior.id()).unwrap();
+    assert_eq!(original.outcome, Some(Outcome::Incomplete));
+    assert_eq!(original.revision, prior.revision);
+    assert_eq!(git(&pc.0, &["rev-parse", "HEAD"]), local);
+    let prior_view = continuity::command(&mut db, &repo, &project, &format!("ver {}",prior.id()), ||16,
+        &never, ||panic!("read-only")).unwrap();
+    assert!(prior_view.contains(&format!("/llevar ver {id}")));
 }

@@ -121,8 +121,10 @@ impl Store {
         Ok(saved)
     }
 
-    pub fn requested_suspension(&self, r: &Record, proof: &str) -> Result<bool, String> {
-        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM run_events
+    pub(in crate::aether::compute) fn requested_suspension(
+        db: &Connection, r: &Record, proof: &str,
+    ) -> Result<bool, String> {
+        db.query_row("SELECT EXISTS(SELECT 1 FROM run_events
              WHERE run_id=?1 AND revision<=?2 AND kind=?3)",
              params![r.id(),r.revision,format!("quota-suspend:{proof}")],|row| row.get(0)).map_err(error)
     }

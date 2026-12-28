@@ -161,6 +161,52 @@ pub(super) fn ensure_project(
     if exists { Ok(selected_root) } else { Err(INVALID.into()) }
 }
 
+/// The sealed commit lives only in the bare quarantine, not necessarily in
+/// the user's object store. Compare the trees, preserving the approved parent.
+pub(super) fn reviewed_tree(
+    db: &Store, repo: &Checkout<'_>, bundle: &Bundle, pack: &Path, local: &str,
+) -> Result<String, String> {
+    const CHANGED: &str = "usa la base original si no hubo cambios o un commit hijo directo con el contenido exacto del trabajo parcial";
+    if bundle.files == 0 {
+        ensure_project(db, repo, &bundle.project, &bundle.base)?;
+        if local != bundle.base || bundle.commit != bundle.base { return Err(CHANGED.into()); }
+        return tree_for_commit(repo.runner, repo.root, local);
+    }
+    inspect(db, repo, bundle, pack)?;
+    let bare = db.dir.join("quarantine").join(&bundle.run);
+    let sealed = tree_for_commit(repo.runner, &bare, &bundle.commit)?;
+    if tree_for_commit(repo.runner, repo.root, local)? != sealed
+        || single_parent_for_commit(repo.runner, repo.root, local)? != bundle.base {
+        return Err(CHANGED.into());
+    }
+    Ok(sealed)
+}
+
+/// Resolve an already-selected local commit to its tree without consulting
+/// replacement refs. The caller must separately establish the commit's
+/// authorization and parent relationship.
+fn tree_for_commit(
+    runner: &dyn crate::aether::workspace::Runner, root: &Path, commit: &str,
+) -> Result<String, String> {
+    if !hex(commit, 40) { return Err(INVALID.into()); }
+    let exact = git(runner, root, &["rev-parse", "--verify", &format!("{commit}^{{commit}}")])?;
+    if exact.trim() != commit { return Err(INVALID.into()); }
+    let tree = git(runner, root, &["rev-parse", "--verify", &format!("{commit}^{{tree}}")])?;
+    let tree = tree.trim();
+    if !hex(tree, 40) { return Err(INVALID.into()); }
+    Ok(tree.to_owned())
+}
+
+fn single_parent_for_commit(
+    runner: &dyn crate::aether::workspace::Runner, root: &Path, commit: &str,
+) -> Result<String, String> {
+    if !hex(commit, 40) { return Err(INVALID.into()); }
+    let line = git(runner, root, &["rev-list", "--parents", "-n", "1", commit])?;
+    let values: Vec<_> = line.split_whitespace().collect();
+    if values.len() != 2 || values[0] != commit || !hex(values[1], 40) { return Err(INVALID.into()); }
+    Ok(values[1].to_owned())
+}
+
 fn read_pack(db: &Store, path: &Path, bundle: &Bundle) -> Result<Vec<u8>, String> {
     if !path.is_absolute() { return Err(INVALID.into()); }
     let root = fs::canonicalize(&db.dir).map_err(|_| INVALID)?;

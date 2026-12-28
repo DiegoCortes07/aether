@@ -14,11 +14,20 @@ use serde_json::{json, Value};
 use std::fmt::Write;
 
 mod activity;
+mod continuation;
 pub(super) mod suspension;
 #[cfg(test)]
 mod tests;
 
-pub(super) const HELP: &str = "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n/llevar suspender <id> <huella de pausa> (solo al agotar cuota)\n/llevar actividad <id> [actualizar] · /llevar archivos <id> (local)\n/llevar resultado <id> · parcial <id> (suspensión) · recoger <id> <huella del paquete> · parche <id> <huella del paquete>\nSesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.";
+pub(super) const HELP: &str = concat!(
+    "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n",
+    "/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n",
+    "/llevar suspender <id> <huella de pausa> (solo al agotar cuota)\n",
+    "/llevar actividad <id> [actualizar] · /llevar archivos <id> (local)\n",
+    "/llevar resultado <id> · parcial <id> (suspensión) · recoger <id> <huella del paquete> · parche <id> <huella del paquete>\n",
+    "/llevar continuar <id-suspendido> <SHA local completo> -- <nuevo resumen> (propuesta, no importa cambios)\n",
+    "Sesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.",
+);
 const INVALID: &str = "esa solicitud no corresponde a una sesión de Codex con estos permisos";
 const RECIPE: &str = "codex-agent";
 
@@ -28,6 +37,8 @@ struct Route {
     target: Target,
     workspace: String,
     summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation: Option<continuation::Binding>,
 }
 
 fn workspace(repo: &Checkout<'_>) -> String {
@@ -73,28 +84,42 @@ pub(super) fn result_target(r: &Record) -> Result<Target, String> {
     Ok(target)
 }
 
+/// Atomic no-second-successor guard called by the claim transaction after the
+/// current destination has been re-bound and reserved.
+pub(super) fn reserve_successor(db: &rusqlite::Connection, r: &Record) -> Result<(), String> {
+    continuation::reserve(db, r)
+}
+
 fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, args:&str, now:u64) -> Result<Record,String> {
     let (prefix, summary) = args.split_once(" -- ").ok_or(HELP)?;
     let words: Vec<_> = prefix.split_whitespace().collect();
-    let (machine, sha) = match words.as_slice() {
-        [machine, "codex"] => (*machine, None),
-        [machine, "codex", sha] => (*machine, Some(*sha)),
-        _ => return Err(HELP.into()),
-    };
     let summary = summary.trim();
     if summary.is_empty() || !matches!(content_danger(summary), Danger::None) {
         return Err("escribe una tarea acotada, sin secretos ni instrucciones de alto riesgo".into());
     }
-    let commit = repo.select(sha)?;
     db.writable()?;
+    let (machine, commit, previous) = match words.as_slice() {
+        [machine, "codex"] => ((*machine).to_owned(), repo.select(None)?, None),
+        [machine, "codex", sha] => ((*machine).to_owned(), repo.select(Some(*sha))?, None),
+        ["continuar", id, sha] => {
+            let commit = repo.select(Some(*sha))?;
+            let prior = continuation::review(db, repo, project, id, &commit)?;
+            (prior.0.machine.clone(), commit, Some(prior))
+        }
+        _ => return Err(HELP.into()),
+    };
     machines::initialize(&db.conn)?;
     let expires = now.saturating_add(remote::EXPIRY);
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let spec = AgentSpec::new(&id, project, &commit, machine, PROFILE_CODEX, summary,
+    let spec = AgentSpec::new(&id, project, &commit, &machine, PROFILE_CODEX, summary,
         expires.saturating_add(4 * 60 * 60 * 1000))
         .map_err(|_| "usa un resumen de hasta 4096 bytes sin secretos ni caracteres de control")?;
     let target = Target::bind(&db.conn,&spec.run,Role::Agent,&remote::encode(&spec)?)?;
-    let route = Route { target, workspace:workspace(repo), summary:spec.summary };
+    let continuation = if let Some((old, binding)) = previous {
+        continuation::check_destination(old, &target)?;
+        Some(binding)
+    } else { None };
+    let route = Route { target, workspace:workspace(repo), summary:spec.summary, continuation };
     db.propose(spec.run, json!(route), now, expires)
 }
 
@@ -183,6 +208,9 @@ fn show(db:&Store,r:&Record,now:u64) -> Result<String,String> {
     let key = r.challenge();
     let mut out = format!("Codex · {id} · {}\n{}\n{}\nProyecto: {} · commit: {}",
         state(r,now), target.describe(),info.describe(),r.plan.run.project,r.plan.run.source_sha);
+    if let Some(origin) = &saved.continuation {
+        let _ = write!(out, "\nContinuación de {} · árbol revisado: {}\nSolo el resumen nuevo. No se transfiere el código ni la conversación anterior.", origin.predecessor, origin.tree);
+    }
     if r.phase == Phase::Proposed && r.plan.expires_ms > now {
         let _ = write!(out,"\nResumen guardado localmente; se enviará al confirmar: «{}»\
             \nSesión nueva · máximo 4 h · el commit debe estar allí. El modelo podrá leer el proyecto y usar la red de su servicio.\
@@ -203,6 +231,11 @@ fn show(db:&Store,r:&Record,now:u64) -> Result<String,String> {
         let _ = write!(out,"\n/llevar cancelar {id} {key}");
     } else if suspension::target(db,r).is_ok() {
         let _ = write!(out,"\nCopias locales: /llevar archivos {id}\nVer la oferta de trabajo parcial sin descargar el paquete: /llevar parcial {id}");
+        if let Some(next) = continuation::successor(&db.conn, id)? {
+            let _ = write!(out, "\nContinuación ya confirmada: /llevar ver {next}");
+        } else {
+            let _ = write!(out, "\nTras revisar el trabajo parcial: /llevar continuar {id} <SHA local completo> -- <nuevo resumen>");
+        }
     } else if result_target(r).is_ok() {
         let _ = write!(out,"\nEl proceso terminó. Para ver las copias locales: /llevar archivos {id}\nPara pedir al equipo que prepare los cambios, sin integrarlos: /llevar resultado {id}");
     }
@@ -254,6 +287,9 @@ pub(super) fn command(
             return Err("la carpeta, cuenta o sesión no coincide con la propuesta; no se envió nada".into());
         }
         repo.select(Some(&r.plan.run.source_sha))?;
+        if let Some(origin) = &saved.continuation {
+            continuation::recheck(db, repo, &r, target, origin)?;
+        }
         idle()?;
     }
     let response = remote::send(db,&r,target,&wire,action,&now,request)?;

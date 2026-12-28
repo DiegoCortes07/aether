@@ -228,7 +228,13 @@ pub(super) fn send(
                 message["model"] = json!(info.model);
                 message["codex_version"] = json!(info.codex_version);
             }
-            let r = db.claim_checked(&old,key,&account,now(),|tx| target.reserve(tx,&old.plan.run,wire))?;
+            let r = db.claim_checked(&old, key, &account, now(), |tx| {
+                target.reserve(tx, &old.plan.run, wire)?;
+                if target.role == Role::Agent {
+                    super::continuity::reserve_successor(tx, &old)?;
+                }
+                Ok(())
+            })?;
             (r,"start")
         }
         _ if old.account.as_ref() != Some(&account) || old.phase == Phase::Proposed => return Err(CHANGED.into()),

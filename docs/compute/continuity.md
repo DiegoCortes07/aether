@@ -30,3 +30,15 @@ El PC registra la autorización **antes** de enviarla. El nodo exige el código 
 ## Al volver
 
 Una vez que el nodo confirma el cierre correcto, `/llevar archivos <id>` comprueba lo guardado en el PC sin consultar al equipo. Si falta la oferta, `/llevar resultado <id>` solicita una oferta de los cambios. Revisa la base y el tamaño antes de autorizar `/llevar recoger <id> <huella del paquete>`. La [recogida reanudable](results.md) comprueba el paquete en una cuarentena local, sin modificar el proyecto.
+
+## Continuar después de una espera por cuota
+
+**Esperar es la opción predeterminada.** Si quieres cerrar ese intento sin perder lo que ya escribió Codex, revisa la tarjeta de `/llevar ver <id>`:
+
+1. Usa `/llevar suspender <id> <huella de pausa>`. Solo se admite una salida por cuota y el nodo debe confirmar que el proceso dejó de estar activo. Si no recibes respuesta, usa `/llevar actualizar <id>`, no abras otro intento.
+2. Pide `/llevar parcial <id>`. Si hubo cambios, recoge el paquete y revisa el [parche privado](results.md). La suspensión queda como trabajo **incompleto**; ni el cierre ni el parche demuestran que esté bien.
+3. Si decides usar esos cambios, aplícalos tú en una carpeta adecuada partiendo de la base indicada. Crea un commit o una [instantánea privada](snapshot.md) con esa base como único padre y exactamente los mismos archivos, bytes y modos. Si no hubo cambios, usa el SHA de la base. La aplicación no modifica por ti el proyecto ni sus referencias.
+4. El commit elegido debe estar también en la cuenta de agente del nodo. Si falta, el [envío](equipos.md) se autoriza por separado y tiene su propia huella. No hace falta publicar una rama.
+5. Escribe `/llevar continuar <id-suspendido> <SHA local completo> -- <nuevo resumen>` con los 32 caracteres del identificador. Es una **propuesta local**: no contacta al equipo ni copia la conversación. Revisa de nuevo el destino, la cuenta, el trabajo y el plazo. La orden de confirmación inicia una sesión nueva solo si se mantienen las condiciones.
+
+La continuación exige la misma identidad de servidor, perfil y permiso del proyecto. En Google, también necesita una [revisión vigente de la VM](manual-setup.md). La base de este PC admite una sola continuación confirmada por suspensión, incluso entre ventanas y aunque se pierda la respuesta o luego se cancele la nueva sesión. La tarjeta anterior muestra su identificador. No es un bloqueo global entre instalaciones ni detecta tareas que se vuelvan a redactar como encargos independientes.

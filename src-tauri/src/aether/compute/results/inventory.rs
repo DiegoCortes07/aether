@@ -53,7 +53,7 @@ fn no_offer(id: &str, kind: Kind) -> String {
     format!("Resultado {id}: no hay una oferta local retenida. No se contactó al equipo. Siguiente paso remoto: /llevar {verb} {id}")
 }
 
-fn result_dir(db: &Store, id: &str, kind: Kind) -> Result<Option<std::path::PathBuf>, String> {
+pub(super) fn result_dir(db: &Store, id: &str, kind: Kind) -> Result<Option<std::path::PathBuf>, String> {
     if !private::safe_dir(&db.dir) { return Err(private::UNSAFE.into()); }
     let results = db.dir.join(kind.folder());
     if !directory_exists_or_absent(&results)? { return Ok(None); }
