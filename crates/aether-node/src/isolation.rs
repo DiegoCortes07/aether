@@ -130,6 +130,10 @@ pub(crate) fn internal_loopback_probe(args: &[String]) -> i32 {
     }
 }
 
+pub(crate) fn release_profile(recipe: &str, step: &str) -> Option<&'static str> {
+    (recipe == "release" && step == "verify_release").then_some("AETHER_COMPUTE_CHECKS=1")
+}
+
 pub(crate) fn internal_full_verify(args: &[String]) -> i32 {
     let Some(expected) = expected_supervisor_namespace(args) else { return 2; };
     if let Err(reason) = private_loopback_ready(expected) {
@@ -147,14 +151,19 @@ pub(crate) fn internal_full_verify(args: &[String]) -> i32 {
     let node_meta = match fs::metadata(NODE) { Ok(meta) => meta, Err(_) => return 2 };
     if !node_meta.is_file() || node_meta.mode() & 0o111 == 0 { return 2; }
 
+    // Replace the guard so cancellation and exit signals reach the fixed driver.
+    let _ = full_driver(&cwd).exec();
+    2
+}
+
+fn full_driver(cwd: &std::path::Path) -> Command {
     let mut command = Command::new(NODE);
     command.args([SCRIPT, "full"]).current_dir(cwd).stdin(Stdio::null()).env_clear();
+    command.env("AETHER_COMPUTE_CHECKS", "1");
     for name in FIXED_ENV {
         if let Some(value) = env::var_os(name) { command.env(name, value); }
     }
-    // Replace the guard so cancellation and exit signals reach the fixed driver.
-    let _ = command.exec();
-    2
+    command
 }
 
 #[cfg(test)]

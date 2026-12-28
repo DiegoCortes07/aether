@@ -808,6 +808,7 @@ impl Backend for SystemdBackend {
                 .arg("NPM_CONFIG_USERCONFIG=/dev/null").arg("NPM_CONFIG_GLOBALCONFIG=/nonexistent/aether-global-npmrc").arg(format!("NPM_CONFIG_CACHE={}", home.join(".npm-cache").display()))
                 .arg(format!("NPM_CONFIG_LOGS_DIR={}", home.join("npm-logs").display()))
                 .arg("NPM_CONFIG_OFFLINE=true").arg("NPM_CONFIG_AUDIT=false").arg("NPM_CONFIG_FUND=false")
+                .args(isolation::release_profile(&run.recipe.name, step))
                 .arg(program).args(args).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
                 .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
                 .spawn().map_err(|_| "systemd build service unavailable")?;

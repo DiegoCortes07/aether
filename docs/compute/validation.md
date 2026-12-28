@@ -22,9 +22,12 @@ con nombre aleatorio de seis bytes (`/tmp/XXXXXX`). Esto acorta las rutas de soc
 reutilizar o borrar una carpeta determinista junto al checkout. El runner
 comprueba el tipo, propietario, permisos e identidad de esa carpeta antes de
 usarla y solo la retira si sigue siendo la misma. La validación ordinaria y
-Windows conservan su ubicación temporal actual.
+Windows conservan su ubicación temporal actual. En `aether-node` el lanzador fija
+el perfil después de comprobar el aislamiento de `full`, o en el comando exacto
+de `release`. No lo hereda del cliente SSH ni lo entrega a la preparación de
+npm o Cargo. El propio verificador lo retira antes de iniciar sus subprocesos.
 
-Con el marcador, el runner ejecuta el archivo ya copiado al artefacto, no el archivo de `target`, con el único argumento `--compute-smoke`, sin shell, ventana oculta, 3 segundos de límite, máximo 4 KiB de salida y un entorno reducido. Exige código cero, stderr vacío y exactamente una línea `aether-compute-smoke/v1 <nombre>`; después vuelve a calcular SHA-256. Si el archivo cambió durante la prueba, se retira del artefacto y el smoke queda fallido. No se ejecutan binarios de commits sin el marcador.
+Con el marcador `.aether/compute-smoke-v1`, el runner ejecuta el archivo ya copiado al artefacto, no el archivo de `target`, con el único argumento `--compute-smoke`, sin shell, ventana oculta, 3 segundos de límite, máximo 4 KiB de salida y un entorno reducido. Exige código cero, stderr vacío y exactamente una línea `aether-compute-smoke/v1 <nombre>`; después vuelve a calcular SHA-256. Si el archivo cambió durante la prueba, se retira del artefacto y el smoke queda fallido. No se ejecutan binarios de commits sin el marcador.
 
 La toolchain se fija a Rust 1.93.0 solo en este flujo, a partir de la versión de ejemplo de `env_seen` en T6.8; esto no demuestra compatibilidad. No cambia el entorno local ni otros flujos. Su compatibilidad debe confirmarse en la validación externa. La caché Cargo usa el ámbito `compute-31-c1`, distinto de la publicación. La instalación de Node no comparte caché con los flujos de publicación.
 
