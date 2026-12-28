@@ -367,15 +367,41 @@ function emitOutputs(values) {
   fs.appendFileSync(out, Object.entries(values).map(([key, value]) => `${key}=${value}\n`).join(''));
 }
 
+// The isolated Actions checkout must not bring its own result, even for the
+// same SHA. Never unlink a report or follow a caller-selected Git directory.
+export function freshSuiteReport(candidate) {
+  const metadata = path.join(candidate, '.git');
+  const git = fs.lstatSync(metadata);
+  if (!git.isDirectory() || git.isSymbolicLink()) throw new Error('expected a standalone checkout');
+  const file = path.join(metadata, 'aether-last-verify.json');
+  try { fs.lstatSync(file); }
+  catch (error) { if (error.code === 'ENOENT') return file; throw error; }
+  throw new Error('expected a fresh full verification report');
+}
+
 // Use the exact checkout's full-suite report, not a log substring or a previous branch.
 export function suiteEvidence(commit, report, observed) {
+  const failClosed = { status: 'failed', failed_tests: null };
   if (report?.commit !== commit || report.level !== 'full' || report.completeRun !== true || report.dirty !== false
       || report.failedTestsComplete !== true || !Array.isArray(report.failedTests)
       || !report.failedTests.every(name => typeof name === 'string' && name.length <= 512)
       || report.failedTests.length > 512
-      || Buffer.byteLength(JSON.stringify(report.failedTests)) > MAX_FAILED_TEST_BYTES) return { status: 'failed', failed_tests: null };
+      || Buffer.byteLength(JSON.stringify(report.failedTests)) > MAX_FAILED_TEST_BYTES) return failClosed;
+  const scoped = report.computeTestScope !== undefined;
+  if (scoped && report.computeTestScope !== 'crate-v1') return failClosed;
+  if (scoped && report.failedTests.some((name) => !['src_tauri', 'aether_worktrees', 'aether_desktop', 'aether_run', 'npm', 'aether_node']
+      .some((suite) => name.startsWith(`${suite}::`) && name.slice(suite.length + 2).trim().length > 0 && !/[\x00-\x1f\x7f]/.test(name)))) {
+    return failClosed;
+  }
+  if (new Set(report.failedTests).size !== report.failedTests.length) return failClosed;
   const passed = observed === 'passed' && report.passed === true && report.failedTests.length === 0;
-  return { status: passed ? 'passed' : 'failed', failed_tests: report.failedTests.length ? report.failedTests : (passed ? [] : null) };
+  const failed = observed === 'failed' && report.passed === false && report.failedTests.length > 0;
+  if (!passed && !failed) return failClosed;
+  return {
+    status: passed ? 'passed' : 'failed',
+    failed_tests: failed ? report.failedTests : [],
+    ...(scoped ? { test_scope: 'crate-v1' } : {}),
+  };
 }
 
 // Scan only a bounded complete log and require diagnostic-shaped timeout lines;
@@ -684,15 +710,18 @@ async function main(action) {
     return;
   }
   if (action === 'suite') {
+    const file = freshSuiteReport(candidate);
     const done = await run(process.execPath, ['scripts/verify.mjs', 'full'], candidate, 'full_suite', receipt, 'suite');
     if (!sourceStateGuard(receipt, candidate, input.commit, 'suite')) return;
     let report;
     try {
-      const file = path.join(candidate, '.git', 'aether-last-verify.json');
       const info = fs.lstatSync(file);
-      if (info.isFile() && info.size <= 512 * 1024) report = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (info.isFile() && info.nlink === 1 && info.size <= 512 * 1024) report = JSON.parse(fs.readFileSync(file, 'utf8'));
     } catch { /* Missing evidence is not a passing suite. */ }
-    Object.assign(receipt.suite, suiteEvidence(input.commit, report, done.status));
+    const suite = suiteEvidence(input.commit, report, done.status);
+    const { test_scope: testScope, ...suiteResult } = suite;
+    Object.assign(receipt.suite, suiteResult);
+    if (testScope === 'crate-v1') receipt.versions.test_scope = testScope;
     if (receipt.suite.status !== 'passed' && done.status === 'passed') {
       receipt.failures.push({ step: 'full_suite', error: 'missing or inconsistent full verification report' });
     }

@@ -350,3 +350,32 @@ fn runner_samples_only_preserve_bounded_numbers_from_known_steps() {
     }));
     assert_eq!(serde_json::from_value::<ValidatedEvidence>(saved).unwrap(), checked);
 }
+
+#[test]
+fn crate_scoped_names_are_complete_only_with_a_known_namespace_and_distinct_valid_ids() {
+    let identity = expected();
+    let folder = TestFolder::new();
+    for (scope, names, complete) in [
+        ("crate-v1", vec!["aether_run::same", "src_tauri::same"], true),
+        ("crate-v1", vec!["npm::an assertion failed"], true),
+        ("crate-v1", vec!["aether_run::same", "aether_run::same"], false),
+        ("crate-v1", vec!["another::same"], false),
+        ("crate-v1", vec!["src_tauri::   "], false),
+        ("crate-v2", vec!["src_tauri::same"], false),
+    ] {
+        let mut value = receipt(&identity, &[]);
+        value["versions"] = serde_json::json!({ "test_scope": scope });
+        value["suite"]["status"] = serde_json::json!("failed");
+        value["suite"]["failed_tests"] = serde_json::json!(names);
+        value["failures"] = serde_json::json!([{ "step": "full_suite", "exit_code": 1 }]);
+        let path = make_archive(&folder, value, &[]);
+        let checked = validate(&path, &identity, None).unwrap();
+        assert_eq!(checked.failed_tests_complete, complete, "{names:?}");
+        if complete {
+            assert_eq!(checked.versions["test_scope"], "crate-v1");
+            assert_eq!(checked.failures[0].kind, FailureKind::Test);
+        } else {
+            assert_ne!(checked.failures[0].kind, FailureKind::Test);
+        }
+    }
+}

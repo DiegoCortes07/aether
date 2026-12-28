@@ -4,6 +4,8 @@ Un fallo se muestra enseguida. Aether añade «comprobando si ya fallaba en la b
 
 Un código de salida distinto de cero en el paso `full_suite` también puede indicar un error al compilar o preparar las pruebas. Sin nombres completos y evidencia coherente, verás «sin diagnóstico completo»: revisa el recibo y los registros. No se atribuye el problema a una prueba, no se propone gastar cuota comprobando la base y no se avisa al autor. Las señales confirmadas de falta de espacio, memoria o tiempo se muestran por separado como infraestructura.
 
+En el perfil de Compute, cada nombre de prueba incluye la suite, por ejemplo `src_tauri::tests::parse` o `aether_run::tests::parse`. Aunque compartan el resto del nombre, no son el mismo fallo. Se pueden leer recibos antiguos sin ese dato, pero no se comparan con los nuevos ni para atribuir fallos ni para decidir que una repetición pasó.
+
 ## Repetir en limpio
 
 No se repiten trabajos automáticamente. Si quieres una comprobación deliberada del mismo commit, usa `/compilar full <SHA-completo>` y confirma la propuesta. La repetición usa el SHA explícito en GitHub; no altera tu copia local.

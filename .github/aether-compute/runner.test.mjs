@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { observedImage, isExecutableImage, inspectProduct, assessGlibc, combinedGlibcMaximum, glibcExecutionOptions, validateDispatch, suiteEvidence, classifyRunFailure, verifyEnvironment, verificationCommandEnvironment, sourceStateReason, createResourceSampler, waitForCommand, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine, outputBudgetDecision, reconcileOutputs, safeFailureReason, stageUpload, summarizeFile } from './runner.mjs';
+import { observedImage, isExecutableImage, inspectProduct, assessGlibc, combinedGlibcMaximum, glibcExecutionOptions, validateDispatch, freshSuiteReport, suiteEvidence, classifyRunFailure, verifyEnvironment, verificationCommandEnvironment, sourceStateReason, createResourceSampler, waitForCommand, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine, outputBudgetDecision, reconcileOutputs, safeFailureReason, stageUpload, summarizeFile } from './runner.mjs';
 
 const commit = 'a'.repeat(40);
 
@@ -177,6 +177,42 @@ test('a foreign, dirty or filtered report never certifies the requested suite', 
   assert.deepEqual(suiteEvidence(commit, null, 'passed'), { status: 'failed', failed_tests: null });
   const oversizedNames = { ...report, passed: false, failedTests: Array.from({ length: 512 }, () => 'x'.repeat(300)) };
   assert.deepEqual(suiteEvidence(commit, oversizedNames, 'failed'), { status: 'failed', failed_tests: null });
+});
+
+test('a strict run requires a fresh report and never deletes or uses a previous result', (t) => {
+  const candidate = fs.mkdtempSync(path.join(os.tmpdir(), 'compute-report-'));
+  t.after(() => fs.rmSync(candidate, { recursive: true, force: true }));
+  const git = path.join(candidate, '.git');
+  fs.mkdirSync(git);
+  const report = path.join(git, 'aether-last-verify.json');
+  assert.equal(freshSuiteReport(candidate), report);
+  fs.writeFileSync(report, 'old result for this commit');
+  assert.throws(() => freshSuiteReport(candidate), /fresh/);
+  assert.equal(fs.readFileSync(report, 'utf8'), 'old result for this commit');
+});
+
+test('scoped full reports keep only consistent crate-v1 identities and preserve legacy reports', () => {
+  const base = { commit, level: 'full', completeRun: true, dirty: false, failedTestsComplete: true };
+  const pass = { ...base, passed: true, failedTests: [], computeTestScope: 'crate-v1' };
+  assert.deepEqual(suiteEvidence(commit, pass, 'passed'), { status: 'passed', failed_tests: [], test_scope: 'crate-v1' });
+
+  const fail = { ...base, passed: false, failedTests: ['src_tauri::aether::tests::broken'], computeTestScope: 'crate-v1' };
+  assert.deepEqual(suiteEvidence(commit, fail, 'failed'), {
+    status: 'failed', failed_tests: ['src_tauri::aether::tests::broken'], test_scope: 'crate-v1',
+  });
+  for (const bad of [
+    { ...pass, computeTestScope: 'crate-v2' },
+    { ...pass, computeTestScope: '' },
+    { ...pass, failedTests: ['src_tauri::aether::tests::broken'] },
+    { ...fail, failedTests: ['aether::tests::broken'] },
+    { ...fail, failedTests: ['src_tauri::   '] },
+    { ...fail, failedTests: ['src_tauri::broken\ncase'] },
+    { ...fail, failedTests: ['src_tauri::aether::tests::broken', 'src_tauri::aether::tests::broken'] },
+  ]) assert.deepEqual(suiteEvidence(commit, bad, bad.passed ? 'passed' : 'failed'), { status: 'failed', failed_tests: null });
+  assert.deepEqual(suiteEvidence(commit, pass, 'failed'), { status: 'failed', failed_tests: null }, 'outer exit must match the report');
+
+  const legacy = { ...base, passed: false, failedTests: ['crate::case'] };
+  assert.deepEqual(suiteEvidence(commit, legacy, 'failed'), { status: 'failed', failed_tests: ['crate::case'] });
 });
 
 test('run failure classification exports only bounded infrastructure reason codes', () => {

@@ -271,7 +271,9 @@ pub(crate) fn validate_artifact(
     let dependencies = status(&receipt.dependencies)?;
     let failed_tests: Option<Vec<String>> = receipt.suite.failed_tests.as_ref().map(|names| names.iter()
         .take(200).map(|name| safe_diagnostic(name, MAX_DIAGNOSTIC_CHARS)).collect());
-    let failed_tests_complete = failed_tests.is_some() && failed_tests == receipt.suite.failed_tests
+    let failed_tests_complete = failed_tests == receipt.suite.failed_tests
+        && failed_tests.as_deref().is_some_and(|names|
+            valid_test_scope(receipt.versions.as_ref(), &suite, names))
         && receipt.failures.len() <= 32;
     // A full-suite step can also fail before running a single test. Only
     // intact names and an actual failed suite can support a test diagnosis.
@@ -595,8 +597,30 @@ pub(super) fn compatible_glibc(versions: &Value) -> Option<&str> {
     (parts.next().is_none() && major == 2 && (minor, patch) <= (35, 0)).then_some(raw)
 }
 
+const TEST_SCOPE: &str = "crate-v1";
+
+// Unscoped archives remain readable, but never silently downgrade a newer
+// naming scheme to legacy names. The comparison also matches test_scope.
+fn valid_test_scope(versions: Option<&Value>, status: &CheckStatus, names: &[String]) -> bool {
+    let Some(scope) = versions.and_then(|v| v.get("test_scope")) else { return true; };
+    if scope.as_str() != Some(TEST_SCOPE)
+        || !matches!((status, names.is_empty()), (CheckStatus::Passed, true) | (CheckStatus::Failed, false)) {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    names.iter().all(|name| {
+        seen.insert(name) && name.split_once("::").is_some_and(|(suite, case)| {
+            matches!(suite, "src_tauri" | "aether_worktrees" | "aether_desktop" | "aether_run" | "npm" | "aether_node")
+                && !case.trim().is_empty()
+        })
+    })
+}
+
 fn safe_versions(value: Option<&Value>) -> Value {
     let mut safe = safe_metrics(value);
+    if value.and_then(|v| v.get("test_scope")).and_then(Value::as_str) == Some(TEST_SCOPE) {
+        safe["test_scope"] = Value::String(TEST_SCOPE.into());
+    }
     if let Some(maximum) = value.and_then(compatible_glibc) {
         safe["glibc_max"] = Value::String(maximum.into());
     }

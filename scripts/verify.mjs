@@ -85,6 +85,24 @@ export function steps(level, extra = [], computeChecks = false) {
   return null;
 }
 
+// Labels describe an exact strict step, never a slot in the current plan:
+// reordering steps or adding a new crate must not rename existing failures.
+const COMPUTE_TEST_MANIFESTS = new Map([
+  ['crates/aether-worktrees/Cargo.toml', 'aether_worktrees'],
+  ['crates/aether-desktop/Cargo.toml', 'aether_desktop'],
+  ['crates/aether-run/Cargo.toml', 'aether_run'],
+  ['crates/aether-node/Cargo.toml', 'aether_node'],
+]);
+
+export function computeTestScope(program, args, folder) {
+  if (!Array.isArray(args) || args[0] !== 'test') return null;
+  if (program === 'npm' || program === 'npm.cmd') return folder === '.' && args.length === 1 ? 'npm' : null;
+  if (program !== 'cargo' || args[1] !== '--locked' || args[2] !== '--no-fail-fast') return null;
+  if (folder === 'src-tauri' && args.length === 3) return 'src_tauri';
+  if (folder !== '.' || args.length !== 5 || args[3] !== '--manifest-path') return null;
+  return COMPUTE_TEST_MANIFESTS.get(args[4]) ?? null;
+}
+
 // The `release` folder a step writes to, asked to cargo itself so CARGO_TARGET_DIR and every config file count.
 function releaseDir(args, cwd, env) {
   const manifest = args.indexOf('--manifest-path');
@@ -302,7 +320,7 @@ function cleanHead(checkout) {
 
 export function writeVerifyReceipt(checkout, {
   level, passed, failedTests = null, failedTestsComplete = false, startHead, filtered = true,
-  outputComplete = false, allStepsRun = false,
+  outputComplete = false, allStepsRun = false, computeTestScope,
 }) {
   if (level !== 'quick' && level !== 'full') return null;
   const git = (args) => spawnSync('git', args, { cwd: checkout, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
@@ -324,6 +342,7 @@ export function writeVerifyReceipt(checkout, {
       && startHead === headRes.stdout.trim() && !statusRes.stdout.trim(),
     failedTestsComplete: level === 'full' && !filtered && allStepsRun && outputComplete && failedTestsComplete && Array.isArray(failedTests),
     failedTests: level === 'full' && !filtered && allStepsRun && outputComplete && failedTestsComplete && Array.isArray(failedTests) ? failedTests : null,
+    ...(level === 'full' && !filtered && computeTestScope === 'crate-v1' ? { computeTestScope } : {}),
     finishedAt: Math.floor(Date.now() / 1000),
   };
   fs.writeFileSync(receiptFile, `${JSON.stringify(payload, null, 2)}\n`);
@@ -696,14 +715,14 @@ async function main() {
       const stepFailed = done.status !== 0;
       failed ||= stepFailed;
       outputComplete &&= done.outputComplete;
-      if (stepFailed && level === 'full') {
+      if (level === 'full' && (computeChecks || stepFailed)) {
         const parsed = computeChecks
-          ? computeFailureReport(done.output, { ...done, program })
+          ? computeFailureReport(done.output, { ...done, program, testScope: computeTestScope(program, args, folder) })
           : failureReport(done.output, done);
         if (!parsed.complete || parsed.names === null) failedTestsComplete = false;
         else for (const name of parsed.names) {
           if (!failedTests.includes(name)) failedTests.push(name);
-          else if (computeChecks) failedTestsComplete = false; // ambiguous across crates
+          else if (computeChecks) failedTestsComplete = false; // duplicate within one suite
         }
       }
       report.push(`${stepFailed ? 'FALLÓ' : 'ok   '} ${seconds.padStart(7)} s  ${label}`);
@@ -712,6 +731,7 @@ async function main() {
     try { writeVerifyReceipt(root, {
       level, passed: !failed, failedTests, failedTestsComplete, startHead,
       filtered: extra.length > 0, outputComplete, allStepsRun,
+      computeTestScope: computeChecks && level === 'full' ? 'crate-v1' : undefined,
     }); } catch {}
     console.error(`\n${checks ? `Verificación ${level}` : level === 'release' ? 'Compilación release' : 'Compilación'}:`);
     for (const line of report) console.error(`  ${line}`);

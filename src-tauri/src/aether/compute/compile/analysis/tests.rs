@@ -178,3 +178,17 @@ fn linux_maximum_is_an_output_property_not_part_of_the_build_environment() {
     assert!(repeated_failure(&earlier, &next).is_none());
     assert!(difference(&earlier, &next).is_none());
 }
+
+#[test]
+fn comparison_and_clean_reruns_do_not_mix_unscoped_and_crate_scoped_evidence() {
+    let legacy = failures(&["same"]);
+    let mut case = failures(&["src_tauri::same", "aether_run::same"]);
+    case.versions["test_scope"] = json!("crate-v1");
+    assert!(difference(&case, &legacy).is_none());
+    assert!(repeated_failure(&case, &passed()).is_none());
+    let mut base = failures(&["aether_run::same"]);
+    base.versions["test_scope"] = json!("crate-v1");
+    let delta = difference(&case, &base).unwrap();
+    assert_eq!(delta.previous, ["aether_run::same"]);
+    assert_eq!(delta.new, ["src_tauri::same"]);
+}

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
-import { acquireBuildSlot, cleanupComputeTempDir, createComputeTempDir, environment, extractFailedTests, failureReport, freeRunningBinaries, isPidAlive, semaphoreDir, semaphoreSlots, stepEnvironment, steps, tempDir, usesComputeSocketTemp, writeVerifyReceipt } from './verify.mjs';
+import { acquireBuildSlot, cleanupComputeTempDir, computeTestScope, createComputeTempDir, environment, extractFailedTests, failureReport, freeRunningBinaries, isPidAlive, semaphoreDir, semaphoreSlots, stepEnvironment, steps, tempDir, usesComputeSocketTemp, writeVerifyReceipt } from './verify.mjs';
 import { computeFailureReport } from './compute-failure-report.mjs';
 
 test('short socket scratch is limited to unfiltered Compute full/release on Linux', () => {
@@ -807,6 +807,11 @@ test('Compute failure reports accept only exact Rust, TAP, or Node spec evidence
     'error: 1 target failed: aether',
   ].join('\n');
   assert.deepEqual(computeFailureReport(rust, { status: 101, outputComplete: true }), { names: ['crate::one'], complete: true });
+  assert.deepEqual(computeFailureReport(rust, { status: 101, outputComplete: true, testScope: 'src_tauri' }),
+    { names: ['src_tauri::crate::one'], complete: true });
+  assert.deepEqual(computeFailureReport(rust, { status: 101, outputComplete: true, testScope: 'aether_worktrees' }),
+    { names: ['aether_worktrees::crate::one'], complete: true }, 'identical inner names stay distinct by suite');
+  assert.deepEqual(computeFailureReport(rust, { status: 101, outputComplete: true, testScope: 'not-a-suite' }), { names: null, complete: false });
 
   const tap = [
     'TAP version 13', 'ok 1 - alpha', 'not ok 2 - fails on Windows', '  ---',
@@ -815,6 +820,8 @@ test('Compute failure reports accept only exact Rust, TAP, or Node spec evidence
     '# cancelled 0', '# skipped 0', '# todo 0', '# duration_ms 3.50',
   ].join('\n');
   assert.deepEqual(computeFailureReport(tap, { status: 1, outputComplete: true }), { names: ['fails on Windows'], complete: true });
+  assert.deepEqual(computeFailureReport(tap, { status: 1, outputComplete: true, testScope: 'npm' }),
+    { names: ['npm::fails on Windows'], complete: true });
 
   const spec = [
     '✔ alpha (1.0ms)', '✖ fails on Linux (2.0ms)', '✔ omega (3.0ms)',
@@ -826,6 +833,10 @@ test('Compute failure reports accept only exact Rust, TAP, or Node spec evidence
   assert.deepEqual(computeFailureReport(spec, { status: 1, outputComplete: true }), { names: ['fails on Linux'], complete: true });
 
   const unknown = { names: null, complete: false };
+  assert.deepEqual(computeFailureReport(rust.replace('FAILED.', 'ok.'), { status: 0, outputComplete: true, testScope: 'src_tauri' }),
+    { names: null, complete: false }, 'a passing exit cannot contradict a failed summary');
+  assert.deepEqual(computeFailureReport('ordinary successful output', { status: 0, outputComplete: true, testScope: 'src_tauri' }),
+    { names: [], complete: true });
   for (const inconsistent of [
     tap.replace('ERR_ASSERTION', 'ERR_TEST_FAILURE'), tap.replace('testCodeFailure', 'cancelledByParent'),
     tap.replace('not ok 2', 'not ok 8'), tap.replace('# cancelled 0', '# cancelled 1'),
@@ -844,6 +855,17 @@ test('Compute failure reports accept only exact Rust, TAP, or Node spec evidence
   assert.deepEqual(computeFailureReport(`${rust}\nerror: process timed out`, { status: 101, outputComplete: true }), unknown);
   assert.deepEqual(computeFailureReport(tap, { status: 1, outputComplete: false }), unknown);
   assert.deepEqual(computeFailureReport('process terminated without a test summary', { status: 1, outputComplete: true }), unknown);
+});
+
+test('Compute test identity scopes only exact known full-suite steps and preserves ordinary plans', () => {
+  const plan = steps('full', [], true);
+  const names = plan.map((step) => computeTestScope(...step));
+  assert.deepEqual(names, ['src_tauri', 'aether_worktrees', 'aether_desktop', 'aether_run', 'npm', ...(process.platform === 'linux' ? ['aether_node'] : [])]);
+  assert.equal(computeTestScope('cargo', ['test', '--locked', '--no-fail-fast', '--manifest-path', '../unknown/Cargo.toml'], '.'), null);
+  assert.equal(computeTestScope('cargo', ['test'], 'src-tauri'), null);
+  assert.equal(computeTestScope('npm', ['test'], '.'), 'npm');
+  assert.equal(computeTestScope('npm.cmd', ['test'], '.'), 'npm');
+  assert.equal(computeTestScope('npm', ['test', '--', 'filter'], '.'), null);
 });
 
 test('Compute profile is not inherited by per-step test or build children', () => {
@@ -883,7 +905,23 @@ test('writeVerifyReceipt persists HEAD-bound verification status under git dir a
     assert.equal(data.passed, false);
     assert.deepEqual(data.failedTests, ['aether::tests::failing_one']);
     assert.equal(data.failedTestsComplete, true);
+    assert.equal(data.computeTestScope, undefined, 'legacy/unscoped verification remains unchanged');
     assert.equal(typeof data.finishedAt, 'number');
+    const scoped = writeVerifyReceipt(repo, {
+      level: 'full', passed: true, failedTests: [], failedTestsComplete: true, outputComplete: true,
+      allStepsRun: true, startHead: head, filtered: false, computeTestScope: 'crate-v1',
+    });
+    assert.equal(JSON.parse(fs.readFileSync(scoped, 'utf8')).computeTestScope, 'crate-v1');
+    const unknownScope = writeVerifyReceipt(repo, {
+      level: 'full', passed: true, failedTests: [], failedTestsComplete: true, outputComplete: true,
+      allStepsRun: true, startHead: head, filtered: false, computeTestScope: 'crate-v2',
+    });
+    assert.equal(JSON.parse(fs.readFileSync(unknownScope, 'utf8')).computeTestScope, undefined);
+    const filteredScope = writeVerifyReceipt(repo, {
+      level: 'full', passed: true, failedTests: [], failedTestsComplete: true, outputComplete: true,
+      allStepsRun: true, startHead: head, filtered: true, computeTestScope: 'crate-v1',
+    });
+    assert.equal(JSON.parse(fs.readFileSync(filteredScope, 'utf8')).computeTestScope, undefined);
     for (const [startHead, filtered, completeRun] of [[head, false, true], [head, true, false], [null, false, false], ['stale', false, false]]) {
       const file = writeVerifyReceipt(repo, { level: 'full', passed: true, startHead, filtered, outputComplete: true, allStepsRun: true, failedTestsComplete: true, failedTests: [] });
       assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).completeRun, completeRun);

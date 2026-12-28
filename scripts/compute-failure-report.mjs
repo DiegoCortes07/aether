@@ -1,4 +1,5 @@
 const UNKNOWN = Object.freeze({ names: null, complete: false });
+const TEST_SCOPES = new Set(['src_tauri', 'aether_worktrees', 'aether_desktop', 'aether_run', 'npm', 'aether_node']);
 
 function integer(value) {
   if (!/^(?:0|[1-9][0-9]*)$/.test(value)) return null;
@@ -134,9 +135,15 @@ function failedSpecNames(lines) {
     && entries.every((name, i) => reported[i] === name) ? entries : null;
 }
 
-export function computeFailureReport(output, { status, outputComplete = false, program } = {}) {
+export function computeFailureReport(output, options = {}) {
+  const { status, outputComplete = false, program, testScope } = options;
+  const scoped = Object.prototype.hasOwnProperty.call(options, 'testScope');
   if (!outputComplete || typeof output !== 'string') return UNKNOWN;
-  if (status === 0) return { names: [], complete: true };
+  if (scoped && !TEST_SCOPES.has(testScope)) return UNKNOWN;
+  if (status === 0) {
+    if (scoped && /^(?:test\s+\S+\s+\.\.\.\s+FAILED\b|test result:\s*FAILED\.|test result:.*\b[1-9][0-9]* failed\b|not ok [0-9]+(?:\s|$)|# fail [1-9][0-9]*\b|ℹ fail [1-9][0-9]*\b|✖ failing tests:)/m.test(output)) return UNKNOWN;
+    return { names: [], complete: true };
+  }
   if (status !== 1 && status !== 101) return UNKNOWN;
   const lines = output.split(/\r?\n/);
   if (/\b(?:no space left on device|enospc|disk full|not enough space on the disk|out of memory|cannot allocate memory|enomem|os error 112|process timed out|command timed out|job timed out|timed out|timeout expired|time limit exceeded|deadline exceeded)\b/i.test(output)
@@ -151,5 +158,5 @@ export function computeFailureReport(output, { status, outputComplete = false, p
   if (!rust && (status !== 1 || /^error:/im.test(output))) return UNKNOWN;
   const names = rust ? failedRustNames(output) : tap ? failedTapNames(lines) : failedSpecNames(lines);
   if (!names || names.some(name => !name.trim() || name.includes('\ufffd')) || new Set(names).size !== names.length) return UNKNOWN;
-  return { names, complete: true };
+  return { names: scoped ? names.map((name) => `${testScope}::${name}`) : names, complete: true };
 }
