@@ -227,6 +227,11 @@ impl Changes {
         self.view.as_ref().and_then(|v| v.editor.as_ref()).is_some_and(|(_, editor)| editor.dirty())
     }
 
+    /// Whether the currently drawn Changes list has a row to which a deictic question can refer.
+    pub(super) fn has_visible_selection(&self) -> bool {
+        self.view.as_ref().is_some_and(|view| !view.items.is_empty())
+    }
+
     /// Opens on the files of `session` when it has any, and starts reading git.
     pub(super) fn open(&mut self, feed: &Feed, roots: Roots, session: Option<&str>) {
         let now = Instant::now();

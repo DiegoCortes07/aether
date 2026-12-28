@@ -3336,6 +3336,8 @@ impl Aether {
                 if let Some(reply) = goal_input.then(|| self.goal_chat(text, session_id, save_transcript)).flatten() {
                     if !standalone { self.clear_offered_options(); }
                     self.finish_turn(&reply, save_transcript)
+                } else if let Some(question) = view.filter(|_| goal_input).and_then(visible_context::ChatView::clarification) {
+                    self.finish_turn(&question, save_transcript)
                 } else if let Some(question) = fresh.then(|| self.action_from_notice(text)).flatten() {
                     self.finish_turn(&question, save_transcript)
                 } else if let Some(answer) = (web_reason.is_none() && (standalone || web_action || web_direct_prefix))
@@ -3961,7 +3963,8 @@ impl Aether {
         let web_status = self.web_status_line(engine);
         let mut world = observations.map(str::to_owned).unwrap_or_else(|| {
             let shared_rows = if events.is_empty() { Vec::new() } else { crate::assistant::session_rows(&events) };
-            let anchor = session_id.or_else(|| correction.as_ref().or(status.as_ref()).map(|f| f.session_id.as_str()));
+            let anchor = view.and_then(visible_context::ChatView::focused_session).or(session_id)
+                .or_else(|| correction.as_ref().or(status.as_ref()).map(|f| f.session_id.as_str()));
             // A unique fallback worktree isn't evidence the user asked about it.
             let named_folder = match &turn_target.target {
                 CodeTarget::Resolved { target, via: Via::User, .. } => Some(target.as_path()),
@@ -3978,7 +3981,7 @@ impl Aether {
         // TUI context is volatile, untrusted, and belongs only to this dynamic world block. It never enters user text,
         // transcript history, or the stable cache prefix, and is budgeted together with the world by fit_prompt.
         if let Some(view) = view.filter(|_| observations.is_none()) {
-            if view.error.is_some() || view.banner.is_some() { self.mark_local_read_taint(); }
+            if view.has_local_data() { self.mark_local_read_taint(); }
             view.prepend(&mut world);
         }
         let digest = if observations.is_some() { String::new() } else { self.prior_tool_digest() };

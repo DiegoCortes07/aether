@@ -2837,6 +2837,16 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.submit_input_with_images(text, Vec::new(), session)
     }
 
+    /// Submit with the small semantic snapshot of the selected AETHER view. The snapshot
+    /// is captured by the caller at Enter and is carried with queued input unchanged.
+    pub(in crate::tui) fn submit_input_with_situation(&mut self, text: &str, session: Option<&str>, situation: Option<crate::aether::visible_context::UiSituation>) -> Submit {
+        self.told_over_the_line(&[]);
+        let origin = Arc::new(OnceLock::new());
+        let submitted = self.submit_observed(text, Vec::new(), session, Some(origin.clone()), false, situation);
+        if matches!(submitted, Submit::Sent | Submit::Queued) { self.last_input_origin = Some(origin); }
+        submitted
+    }
+
     /// Do not quote the radar, a card, or a selection spanning multiple turns.
     pub(in crate::tui) fn selected_answer(&self, selection: &mut crate::tui::selection::Selection) -> Option<String> {
         let rows = self.rendered_rows();
@@ -2882,6 +2892,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// `submit_with_origin`, typed (`voice` false) or spoken (voz-windows D4).
     fn submit_as(&mut self, text: &str, images: Vec<String>, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>, voice: bool) -> Submit {
+        self.submit_observed(text, images, session, prompt_save, voice, None)
+    }
+
+    fn submit_observed(&mut self, text: &str, images: Vec<String>, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>,
+        voice: bool, situation: Option<crate::aether::visible_context::UiSituation>) -> Submit {
         let Some(engine) = self.engine.clone() else {
             return Submit::Unavailable;
         };
@@ -2931,7 +2946,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             }
         }
         self.long_told = None;
-        let view = if voice || !images.is_empty() || self.asking { None } else { self.chat_view(text) };
+        let view = if voice || !images.is_empty() || self.asking { None } else { self.chat_view_with_situation(text, situation) };
         let message = Queued { text: text.to_owned(), view, images, session: session.map(str::to_owned), prompt_save, voice };
         if self.turn.is_some() {
             self.queue.push_back(message);
@@ -2951,7 +2966,16 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// The one way a message reaches the engine, typed or queued: a turn on the background thread, the message in the
     /// log. False when the thread could not be started (said in the log).
     fn send_now(&mut self, engine: Arc<dyn Engine>, message: Queued) -> bool {
-        let Queued { text, view, images, session: scope, prompt_save, voice } = message;
+        let Queued { text, mut view, images, session: scope, prompt_save, voice } = message;
+        if let Some(snapshot) = view.as_mut().filter(|snapshot| !snapshot.is_fresh()) {
+            // Queued UI evidence is bound to the frame at Enter, not to whatever the UI
+            // shows when the queue drains. Expire every captured detail before the engine.
+            snapshot.error = None;
+            snapshot.banner = None;
+            snapshot.situation = None;
+            snapshot.clarification_needed = true;
+            snapshot.captured_at = std::time::Instant::now();
+        }
         let text = text.as_str();
         // Read before the turn starts: the engine takes the question as soon as it hears the words.
         let answer = crate::aether::protocol::parse_answer(text);

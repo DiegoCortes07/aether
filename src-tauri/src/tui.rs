@@ -685,6 +685,49 @@ impl Board {
         self.selection.selected().filter(|_| !self.selection.selected_is_header())
     }
 
+    /// Small typed facts from the currently selected AETHER view. Never reads terminal,
+    /// editor, conversation, or file contents; prompt data is a same-turn description only.
+    fn visible_situation(&self, inspector: inspector::View, obscured: bool) -> Option<crate::aether::visible_context::UiSituation> {
+        use crate::aether::visible_context::{UiSituation, ViewKind};
+        if self.changes.is_open() {
+            let mut statuses = Vec::new();
+            if self.changes.waiting() { statuses.push("loading visible Changes data"); }
+            if self.changes.unsaved() { statuses.push("editor has unsaved changes"); }
+            return Some(UiSituation {
+                view: Some(ViewKind::Changes), focus: Some("Changes panel".into()),
+                status: (!statuses.is_empty()).then(|| statuses.join("; ")),
+                ambiguous: !self.changes.has_visible_selection(), stale: false, ..Default::default()
+            });
+        }
+        if obscured || inspector != inspector::View::General {
+            return Some(UiSituation {
+                view: Some(ViewKind::Other), focus: Some("another AETHER panel is selected".into()),
+                ambiguous: true, ..Default::default()
+            });
+        }
+        let content = self.content()?;
+        let session = content.session.as_ref();
+        let header_selected = self.selection.selected_is_header();
+        let selected = self.selected_session();
+        let status = session.map(|model| {
+            let state = if model.live { model.state.to_owned() } else { format!("{}; latest observation may be stale", model.state) };
+            let mission = selected.and_then(|id| content.stages.iter().find(|(of, _)| of == id)).map(|(_, stage)| {
+                format!("; mission progress {} of {} (display-only)", stage.reached, stage.all)
+            }).unwrap_or_default();
+            format!("{state}{mission}")
+        });
+        Some(UiSituation {
+            view: Some(ViewKind::Radar),
+            focus: session.map(|model| format!("Selected agent: {}", model.name))
+                .or_else(|| header_selected.then(|| "Project group selected".into())),
+            status,
+            focused_session: selected.map(str::to_owned),
+            ambiguous: session.is_none() && !header_selected,
+            stale: session.is_some_and(|model| !model.live),
+            ..Default::default()
+        })
+    }
+
     fn changes_feed(&self) -> changes::Feed<'_> {
         changes::Feed { events: &self.events, worktrees: self.mission_groups.iter().map(|(worktree, _)| worktree.clone()).collect(), now: crate::collector::now_ms() }
     }
@@ -1322,6 +1365,24 @@ impl Board {
         }
         self.content = Some(content);
         changed
+    }
+}
+
+#[cfg(test)]
+mod visible_situation_tests {
+    use super::*;
+
+    #[test]
+    fn covered_or_non_general_panels_never_masquerade_as_radar() {
+        let board = Board::default();
+        for situation in [
+            board.visible_situation(inspector::View::Agent, false).unwrap(),
+            board.visible_situation(inspector::View::General, true).unwrap(),
+        ] {
+            assert!(matches!(situation.view, Some(crate::aether::visible_context::ViewKind::Other)));
+            assert!(situation.ambiguous);
+            assert!(situation.focused_session.is_none());
+        }
     }
 }
 
@@ -3942,6 +4003,11 @@ where
             let quoted = matches!(action, Action::SubmitQuoted(_));
             let result = panel.as_mut().map(|p| if quoted {
                 p.submit_quoted(text, images, board.selected_session())
+            } else if images.is_empty() {
+                p.submit_input_with_situation(text, board.selected_session(), board.visible_situation(
+                    state.inspector,
+                    attached.is_some() || state.modal.is_some() || board.manage.is_some() || board.inbox.is_open(),
+                ))
             } else {
                 p.submit_input_with_images(text, images, board.selected_session())
             });

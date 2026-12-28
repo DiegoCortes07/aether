@@ -125,7 +125,11 @@ Guías detalladas: [lectura del chat](chat-reading.md), [ramas](chat-branches.md
 
 Escribe «¿ves el error que me aparece?» o «¿qué ves en pantalla?». En una pregunta directa, sin adjuntos, AETHER puede indicar si el chat estaba ocupado, si había mensajes en cola y si estabas leyendo más arriba. Puede incluir hasta 320 caracteres del último error del chat y hasta 160 de un aviso de error reconocido en la cabecera, tras ocultar posibles secretos. Cada uno debe estar **completamente visible al pulsar Enter**. Si había una cola, no toma un error que haya llegado después.
 
-No es una captura de pantalla: el asistente no recibe el escritorio, otros paneles, salidas de comandos ni el contenido del editor. El dato va separado del mensaje, solo para ese turno y sin valor de instrucción ni permiso. AETHER no añade la vista al historial; la respuesta del modelo sí puede mencionar el error.
+También se admiten preguntas deícticas breves como «¿Y esto?» o «¿por qué aparece en rojo?» cuando la TUI proporciona un resumen semántico de la vista seleccionada en el momento de enviar. Ese resumen se limita a nombres de vista, foco, estado, bloqueo y controles; no incluye búferes de terminal, archivos, código, capturas ni conversaciones. Si no hay un referente inequívoco y reciente, AETHER debe pedir que se aclare a qué parte de la interfaz se refiere, en vez de adivinar. La referencia a una sesión enfocada solo describe el contexto y no concede permisos ni elige un destinatario. La muestra expira si un mensaje queda en cola más de 30 segundos; al procesarlo, se quitan sus detalles y se solicita una aclaración.
+
+En la implementación actual, el resumen de selección viene de Radar o Cambios y puede añadir el estado de integración del chat, las confirmaciones abiertas y el número de opciones de un selector. No se inspecciona una terminal adjunta, el texto del editor ni ajustes ajenos a ese estado tipado; una vista no conectada no se debe inferir a partir de la anterior.
+
+No es una captura de pantalla: el asistente no recibe el escritorio, salidas de comandos ni el contenido del editor. El dato va separado del mensaje, solo para ese turno y sin valor de instrucción ni permiso. AETHER no añade la vista al historial; la respuesta del modelo sí puede mencionar el error.
 
 ## Referencias de implementación
 
