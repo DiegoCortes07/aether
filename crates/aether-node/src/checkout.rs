@@ -65,24 +65,33 @@ fn validate_readonly_tree(path: &Path) -> Result<(), String> {
     if !meta.is_dir() || meta.file_type().is_symlink() || meta.mode() & 0o022 != 0 { return Err("offline cache path is unsafe or writable".into()); }
     let mut entries = 0usize;
     let mut bytes = 0u64;
-    validate_cache_contents(path, &mut entries, &mut bytes, 0)
+    validate_cache_contents(path, path, &mut entries, &mut bytes, 0)
 }
 
-fn validate_cache_contents(path: &Path, entries: &mut usize, bytes: &mut u64, depth: usize) -> Result<(), String> {
+/// Whether `path` is inside a crate that Cargo already unpacked (`src/<index>/<crate>/…`), where every folder is
+/// source code: `windows-sys` has a `Security/Credentials` module.
+fn unpacked_crate_source(registry: &Path, path: &Path) -> bool {
+    registry.ends_with("cargo/registry")
+        && path.strip_prefix(registry).is_ok_and(|inner| inner.starts_with("src") && inner.components().count() > 3)
+}
+
+fn validate_cache_contents(root: &Path, path: &Path, entries: &mut usize, bytes: &mut u64, depth: usize) -> Result<(), String> {
     if depth > MAX_TREE_DEPTH { return Err("offline cache tree is too deep".into()); }
     for entry in fs::read_dir(path).map_err(|_| "offline dependency cache unavailable")? {
         let entry = entry.map_err(|_| "offline dependency cache unavailable")?;
         *entries = entries.checked_add(1).ok_or("offline cache entry count overflow")?;
         if *entries > MAX_CACHE_ENTRIES { return Err("offline cache exceeds entry limit".into()); }
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if [".npmrc", ".netrc", ".ssh", "credentials", "credentials.json", "credentials.toml", "token", "token.json", "auth.json", "id_rsa", "id_ed25519"]
-            .iter().any(|blocked| name == *blocked) {
-            return Err("offline cache contains credential-named data".into());
-        }
         let child = entry.path();
         let child_meta = fs::symlink_metadata(&child).map_err(|_| "offline dependency cache unavailable")?;
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if [".npmrc", ".netrc", ".ssh", "credentials", "credentials.json", "credentials.toml", "token", "token.json", "auth.json", "id_rsa", "id_ed25519"]
+            .iter().any(|blocked| name == *blocked)
+            && !(name == "credentials" && child_meta.is_dir() && unpacked_crate_source(root, &child))
+        {
+            return Err("offline cache contains credential-named data".into());
+        }
         if child_meta.file_type().is_symlink() || child_meta.mode() & 0o022 != 0 { return Err("offline cache contains unsafe or writable entries".into()); }
-        if child_meta.is_dir() { validate_cache_contents(&child, entries, bytes, depth + 1)?; }
+        if child_meta.is_dir() { validate_cache_contents(root, &child, entries, bytes, depth + 1)?; }
         else if child_meta.is_file() {
             *bytes = bytes.checked_add(child_meta.len()).ok_or("offline cache size overflow")?;
             if *bytes > MAX_CACHE_BYTES { return Err("offline cache exceeds size limit".into()); }

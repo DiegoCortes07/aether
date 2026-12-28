@@ -82,6 +82,35 @@ fn offline_cache_requires_three_preprovisioned_read_only_trees_and_rejects_crede
 }
 
 #[test]
+fn offline_cache_accepts_a_credentials_module_only_inside_an_unpacked_crate() {
+    let root = root();
+    let project = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let base = root.join(project);
+    let registry = base.join("cargo/registry");
+    // windows-sys, a dependency of this repository, ships this source module.
+    let module = registry.join("src/index.crates.io-0/windows-sys-0.61.2/src/Windows/Win32/Security/Credentials");
+    for path in [&module, &base.join("cargo/git"), &base.join("npm")] { fs::create_dir_all(path).unwrap(); }
+    fs::write(module.join("mod.rs"), b"// bindings").unwrap();
+    assert!(offline_cache(&root, project).is_ok());
+
+    // What the module holds is still checked, and so is a file with that name.
+    for file in [module.join("token.json"), registry.join("src/index.crates.io-0/windows-sys-0.61.2/credentials")] {
+        fs::write(&file, b"{}").unwrap();
+        assert!(offline_cache(&root, project).is_err(), "{}", file.display());
+        fs::remove_file(&file).unwrap();
+    }
+    // Outside an unpacked crate the name keeps being refused.
+    for folder in [registry.join("credentials"), registry.join("src/credentials"), registry.join("src/index.crates.io-0/credentials"),
+        base.join("cargo/git/credentials"), base.join("npm/src/a/b/credentials")] {
+        fs::create_dir_all(&folder).unwrap();
+        assert!(offline_cache(&root, project).is_err(), "{}", folder.display());
+        fs::remove_dir(&folder).unwrap();
+    }
+    assert!(offline_cache(&root, project).is_ok());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn release_output_copy_is_fixed_allowlist_only_and_independent() {
     let root = root();
     let checkout = root.join("checkout");
