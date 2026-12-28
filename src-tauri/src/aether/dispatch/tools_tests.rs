@@ -2508,6 +2508,19 @@ fn dispatch(r: &Rig, slug: &str) -> String {
     r.aether.say("sí").unwrap().reply
 }
 
+#[test]
+fn a_failed_terminal_launch_keeps_its_intent_without_claiming_a_started_mission() {
+    let r = rig();
+    r.host.fail_spawn.store(true, Ordering::SeqCst);
+    let reply = dispatch(&r, "no-arranca");
+    assert!(reply.contains("no pude lanzar el agente"), "{reply}");
+    assert!(r.aether.missions.lock().unwrap().is_empty(), "failed launch is not tracked as a started mission");
+    let (briefs, stages) = r.memory.mission_roster();
+    assert_eq!(briefs.len(), 1, "the approved intent remains durable");
+    assert!(stages.is_empty(), "no terminal id or start time exists after spawn failure");
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+}
+
 // Exercise the real native transport with a deterministic MCP client, not a live AI provider.
 struct MissionNative(serde_json::Value, Mutex<Vec<(String, serde_json::Value)>>);
 impl crate::aether::native_turn::NativeRunner for MissionNative {
@@ -6125,6 +6138,7 @@ fn the_missions_card_follows_its_agent_from_its_launch_to_its_result() {
     let stages = r.memory.mission_roster().1;
     assert_eq!(stages.len(), 1);
     assert_eq!(stages[0].phase, crate::aether::mission_card::Phase::Verifying);
+    assert_eq!(stages[0].created_ms, r.memory.mission_briefs()[0].created_ms, "stage identity keeps the pre-spawn mission creation time");
     assert_eq!(stages[0].host_started_ms, Some(2));
     session_event(&r, Kind::ToolEnd, |e| (e.tool, e.status, e.call_id) = (Some("Bash".into()), Some(Status::Error), Some("c1".into())));
     assert!(doing(&runs(true)), "{:?}", cards.borrow());

@@ -32,6 +32,12 @@ pub struct MissionBrief {
     pub why: Option<String>,
 }
 
+#[derive(Debug)]
+pub(crate) enum MissionReserveError {
+    DuplicateId,
+    Store(String),
+}
+
 /// Last observed stage, solely for the roster. This is not a delivery track,
 /// permission, verification receipt or authority to act on a terminal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,27 +162,42 @@ impl Memory {
         })).map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
-    /// Records a launched mission. A mission id already recorded keeps its first row; the oldest rows past
+    /// Reserves a mission intent before launch. An id already recorded keeps its first row; the oldest rows past
     /// `MAX_MISSIONS` go in the same step.
     pub fn mission_brief_save(&self, brief: &MissionBrief) -> Result<(), String> {
-        self.save_mission(brief, None)
+        self.save_mission(brief, None, false).map(|_| ())
+    }
+
+    /// Reserves a fresh mission id before launch. Unlike the legacy idempotent
+    /// brief save, a collision refuses launch instead of reusing an old intent.
+    pub(crate) fn mission_reserve(&self, brief: &MissionBrief) -> Result<(), MissionReserveError> {
+        if self.save_mission(brief, None, true).map_err(MissionReserveError::Store)? {
+            Ok(())
+        } else {
+            Err(MissionReserveError::DuplicateId)
+        }
     }
 
     pub(crate) fn mission_launch_save(&self, brief: &MissionBrief, hosted: &str, program: &str) -> Result<(), String> {
-        self.save_mission(brief, Some((hosted, program)))
+        self.save_mission(brief, Some((hosted, program)), false).map(|_| ())
     }
 
-    fn save_mission(&self, brief: &MissionBrief, launch: Option<(&str, &str)>) -> Result<(), String> {
-        let mut conn = self.conn.lock().unwrap();
+    fn save_mission(&self, brief: &MissionBrief, launch: Option<(&str, &str)>, exclusive: bool) -> Result<bool, String> {
+        let mut conn = self.conn.lock().map_err(|_| "registro de misiones no disponible")?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let inserted = tx.execute(
-            "INSERT OR IGNORE INTO aether_mission_briefs (mission_id, created_at, slug, branch, worktree, objective, why) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            "INSERT INTO aether_mission_briefs (mission_id, created_at, slug, branch, worktree, objective, why)
+                VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(mission_id) DO NOTHING",
             params![brief.id, brief.created_ms as i64, brief.slug, brief.branch, brief.worktree, brief.objective, brief.why],
         ).map_err(|e| e.to_string())?;
-        if let Some((hosted, program)) = launch.filter(|(id, _)| inserted == 1 && !id.is_empty()) {
+        if exclusive && inserted != 1 { return Ok(false); }
+        // The brief can have been reserved before spawn. A launch is not an
+        // observation of host_started_at: only the PTY watcher can supply it.
+        if let Some((hosted, program)) = launch.filter(|(id, _)| !id.is_empty()) {
             tx.execute(
                 "INSERT INTO aether_mission_stages (mission_id, created_at, hosted_id, program, phase, observed_at)
-                 VALUES (?1,?2,?3,?4,?5,?2)",
+                 SELECT mission_id, created_at, ?3, ?4, ?5, ?2 FROM aether_mission_briefs
+                 WHERE mission_id=?1 AND created_at=?2 ON CONFLICT(mission_id) DO NOTHING",
                 params![brief.id, brief.created_ms as i64, hosted, program, stage_name(Phase::Launched)],
             ).map_err(|e| e.to_string())?;
         }
@@ -184,7 +205,12 @@ impl Memory {
             "DELETE FROM aether_mission_briefs WHERE mission_id NOT IN (SELECT mission_id FROM aether_mission_briefs ORDER BY created_at DESC, mission_id DESC LIMIT ?1)",
             params![MAX_MISSIONS as i64],
         ).map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())
+        if exclusive && !tx.query_row("SELECT EXISTS(SELECT 1 FROM aether_mission_briefs WHERE mission_id=?1)",
+            [&brief.id], |row| row.get::<_, bool>(0)).map_err(|e| e.to_string())? {
+            return Err("no se pudo conservar la reserva; revisa el reloj del equipo".into());
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
     /// Only an existing brief can acquire a checkpoint (including a live

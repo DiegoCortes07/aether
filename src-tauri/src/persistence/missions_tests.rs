@@ -26,6 +26,46 @@ fn a_recorded_mission_survives_a_reopen_and_keeps_its_first_row() {
 }
 
 #[test]
+fn an_intent_saved_before_a_failed_launch_remains_not_started() {
+    let memory = Memory::open_in_memory().unwrap();
+    let intent = brief("abc124", 100, "Fix the retry");
+    memory.mission_reserve(&intent).unwrap();
+    let (briefs, stages) = memory.mission_roster();
+    assert_eq!(briefs, vec![intent]);
+    assert!(stages.is_empty(), "a durable intent without a launch checkpoint has no started host or time");
+}
+
+#[test]
+fn reservation_rejects_an_existing_id_without_breaking_idempotent_brief_saves() {
+    let memory = Memory::open_in_memory().unwrap();
+    let original = brief("abc126", 100, "first intent");
+    memory.mission_brief_save(&original).unwrap();
+    memory.mission_brief_save(&brief("abc126", 200, "replacement")).unwrap();
+    assert!(memory.mission_reserve(&brief("abc126", 300, "would reuse old id")).is_err());
+    assert_eq!(memory.mission_briefs(), vec![original]);
+    assert!(memory.mission_roster().1.is_empty());
+}
+
+#[test]
+fn launch_keeps_creation_time_and_waits_for_the_watcher_before_recording_host_start() {
+    let memory = Memory::open_in_memory().unwrap();
+    let intent = brief("abc125", 100, "Fix the retry");
+    memory.mission_reserve(&intent).unwrap();
+    memory.mission_launch_save(&intent, "terminal-7", "codex").unwrap();
+    let (_, stages) = memory.mission_roster();
+    assert_eq!(stages[0].created_ms, 100);
+    assert_eq!(stages[0].host_started_ms, None, "spawn success is not watcher-observed PTY start");
+    memory.mission_stage_save(&MissionStage {
+        id: intent.id.clone(), created_ms: intent.created_ms, hosted: "terminal-7".into(),
+        program: "codex".into(), host_started_ms: Some(150), phase: crate::aether::mission_card::Phase::Started, observed_ms: 200,
+    }).unwrap();
+    let (_, stages) = memory.mission_roster();
+    let stage = &stages[0];
+    assert_eq!((stage.id.as_str(), stage.created_ms, stage.hosted.as_str(), stage.host_started_ms), ("abc125", 100, "terminal-7", Some(150)));
+    assert_eq!(stage.observed_ms, 200);
+}
+
+#[test]
 fn stage_checkpoints_survive_reopening_but_not_rebinding_or_forgetting_a_mission() {
     use crate::aether::mission_card::Phase;
     let dir = std::env::temp_dir().join(format!("agent-radar-stages-test-{}", uuid::Uuid::new_v4()));

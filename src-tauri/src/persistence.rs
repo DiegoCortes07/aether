@@ -573,6 +573,9 @@ struct Acc {
 
 pub struct Memory {
     conn: Mutex<Connection>,
+    /// The single startup-recovery owner for this connection. The OS lock is
+    /// scoped to this Memory handle, not a process-global path cache.
+    pub(crate) pipeline_recovery: Mutex<PipelineRecovery>,
     acc: Mutex<HashMap<String, Acc>>,
     /// Session writes that failed (status, closed_at, ts), retried at the next flush point; at most one per tracked session.
     pending: Mutex<HashMap<String, (&'static str, Option<u64>, u64)>>,
@@ -587,6 +590,12 @@ pub struct Memory {
     autonomy_cache: Mutex<autonomy::AutonomyCache>,
     /// Exact row-count and oldest-timestamp bounds for `agent_digest` pruning (`agent_digest.rs`).
     digest_prune: Mutex<agent_digest::DigestPruneState>,
+}
+
+pub(crate) enum PipelineRecovery {
+    Unclaimed,
+    Owner { _file: std::fs::File },
+    NotOwner,
 }
 
 /// Monotonic change token for this connection: `(data_version, total_changes)`.
@@ -743,6 +752,7 @@ impl Memory {
             .map_err(|e| e.to_string())?;
         let this = Self {
             conn: Mutex::new(conn),
+            pipeline_recovery: Mutex::new(PipelineRecovery::Unclaimed),
             acc: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             failures: AtomicU64::new(0),

@@ -6,9 +6,10 @@
 // No production caller until the coordinator (T2) and the tools (T3); the tests exercise every item.
 #![allow(dead_code)]
 use rusqlite::{params, OptionalExtension, Transaction};
-
 use super::Memory;
+use super::PipelineRecovery;
 use crate::aether::pipeline::{self as pl, Gate, MissionPipeline, PauseCause, PipelineStatus, PipelineStep, StepStatus, WorktreeMode};
+use std::path::PathBuf;
 
 const UNAVAILABLE: &str = "los pipelines no están disponibles";
 pub const NOT_FOUND: &str = "el pipeline no existe";
@@ -16,6 +17,7 @@ const EXISTS: &str = "ya existe un pipeline con ese id";
 const FINISHED: &str = "el pipeline ya terminó";
 const RESHAPED: &str = "los pasos del pipeline no coinciden con los guardados";
 const STEP_REGRESSION: &str = "un paso terminado no puede volver atrás";
+pub(super) const STEP_OWNER_CHANGED: &str = "el paso ya tiene otro intento de lanzamiento";
 const COMPLETED_EARLY: &str = "un pipeline completado necesita todos sus pasos terminados";
 const MAX_ID_CHARS: usize = 64;
 /// Finished (completed, failed or cancelled) pipelines kept; the oldest beyond this are deleted.
@@ -169,6 +171,37 @@ impl Memory {
         tx.commit().map_err(unavailable)
     }
 
+    /// A secondary window must not submit a verification or move a gate either.
+    pub(crate) fn owns_pipeline_recovery(&self) -> bool {
+        let Ok(owner) = self.pipeline_recovery.lock() else { return false };
+        match &*owner {
+            PipelineRecovery::Owner { .. } => true,
+            PipelineRecovery::NotOwner => false,
+            PipelineRecovery::Unclaimed => matches!(self.database_path(), Ok(None)),
+        }
+    }
+
+    /// Atomically claims one ready step for a launch. A second AETHER process
+    /// sees the stored claim and cannot replace its mission id or launch again.
+    pub(crate) fn pipeline_claim_step(&self, id: &str, step_id: &str, mission_id: &str, origin: &str, now_ms: u64) -> Result<bool, String> {
+        if !self.owns_pipeline_recovery() { return Ok(false); }
+        let mut conn = self.conn.lock().map_err(unavailable)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(unavailable)?;
+        let Some(mut p) = load_in(&tx, id)? else { return Err(NOT_FOUND.to_owned()) };
+        if pl::mark_running(&mut p, step_id, mission_id).is_err() { return Ok(false); }
+        let changed = tx.execute(
+            "UPDATE pipeline_steps SET status='running', mission_id=?3
+             WHERE pipeline_id=?1 AND step_id=?2 AND status='pending'
+               AND EXISTS (SELECT 1 FROM pipelines WHERE id=?1 AND status='running')",
+            params![id, step_id, mission_id],
+        ).map_err(unavailable)?;
+        if changed != 1 { return Ok(false); }
+        audit(&tx, "pipeline_step_claim", &p, origin, Some(PipelineStatus::Running), now_ms)?;
+        tx.execute("UPDATE pipelines SET updated_ms=?2 WHERE id=?1", params![id, now_ms as i64]).map_err(unavailable)?;
+        tx.commit().map_err(unavailable)?;
+        Ok(true)
+    }
+
     /// Cancels a stored pipeline that is not final (pending steps are skipped), audited in the same step.
     pub fn pipeline_cancel(&self, id: &str, origin: &str, now_ms: u64) -> Result<MissionPipeline, String> {
         let mut conn = self.conn.lock().map_err(unavailable)?;
@@ -208,12 +241,38 @@ impl Memory {
         ids.iter().filter_map(|id| load_in(&conn, id).transpose()).collect()
     }
 
-    /// After a restart: every pipeline that was running with a step in flight becomes `paused` (saved and audited).
-    /// Nothing is launched or resumed; the caller gets the active pipelines and re-checks `pl::needs_recheck`.
+    /// After a restart, one process per database pauses steps left in flight. A
+    /// second window leaves a live owner's pipeline untouched.
     pub fn pipelines_recover_after_restart(&self, origin: &str, now_ms: u64) -> Result<Vec<MissionPipeline>, String> {
+        if self.database_path()?.is_some() && !self.claim_pipeline_recovery_owner()? { return self.pipelines_active(); }
         let mut active = self.pipelines_active()?;
         for p in active.iter_mut() { if pl::pause_after_restart(p) { self.pipeline_update(p, origin, now_ms)?; } }
         Ok(active)
+    }
+
+    fn claim_pipeline_recovery_owner(&self) -> Result<bool, String> {
+        let mut owner = self.pipeline_recovery.lock().map_err(unavailable)?;
+        match &*owner {
+            PipelineRecovery::Owner { .. } | PipelineRecovery::NotOwner => return Ok(false),
+            PipelineRecovery::Unclaimed => {}
+        }
+        let Some(database) = self.database_path()? else { return Ok(true) };
+        let database = std::fs::canonicalize(&database).map_err(unavailable)?;
+        let mut lock_path = database.as_os_str().to_owned();
+        lock_path.push(".pipeline-recovery.lock");
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(PathBuf::from(lock_path)).map_err(unavailable)?;
+        match file.try_lock() {
+            Ok(()) => { *owner = PipelineRecovery::Owner { _file: file }; Ok(true) }
+            Err(std::fs::TryLockError::WouldBlock) => { *owner = PipelineRecovery::NotOwner; Ok(false) }
+            Err(error) => Err(unavailable(error)),
+        }
+    }
+
+    fn database_path(&self) -> Result<Option<PathBuf>, String> {
+        let database: String = self.conn.lock().map_err(unavailable)?
+            .query_row("PRAGMA database_list", [], |row| row.get(2)).map_err(unavailable)?;
+        Ok((!database.is_empty()).then(|| PathBuf::from(database)))
     }
 }
 
@@ -228,19 +287,21 @@ fn save_state(tx: &Transaction, p: &MissionPipeline, kind: &str, origin: &str, n
     };
     let given: Vec<(String, String)> = p.steps.iter().map(|s| Ok((s.step_id.clone(), serde_json::to_string(&s.depends_on).map_err(unavailable)?))).collect::<Result<_, String>>()?;
     if stored != given { return Err(RESHAPED.to_owned()); }
-    let before_steps: Vec<(String, String)> = {
-        let mut stmt = tx.prepare("SELECT step_id, status FROM pipeline_steps WHERE pipeline_id = ?1").map_err(unavailable)?;
-        let rows = stmt.query_map([&p.id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(unavailable)?;
+    let before_steps: Vec<(String, String, Option<String>)> = {
+        let mut stmt = tx.prepare("SELECT step_id, status, mission_id FROM pipeline_steps WHERE pipeline_id = ?1").map_err(unavailable)?;
+        let rows = stmt.query_map([&p.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(unavailable)?;
         rows.collect::<Result<_, _>>().map_err(unavailable)?
     };
     for s in &p.steps {
-        let was = before_steps.iter().find(|(id, _)| *id == s.step_id).and_then(|(_, st)| StepStatus::parse(st)).ok_or_else(|| UNAVAILABLE.to_owned())?;
+        let stored = before_steps.iter().find(|(id, _, _)| *id == s.step_id).ok_or_else(|| RESHAPED.to_owned())?;
+        let was = StepStatus::parse(&stored.1).ok_or_else(|| UNAVAILABLE.to_owned())?;
         let regressed = match was {
             StepStatus::Done | StepStatus::Skipped => s.status != was,
             StepStatus::Running | StepStatus::WaitingGate => s.status == StepStatus::Pending,
             StepStatus::Pending | StepStatus::Failed => false,
         };
         if regressed { return Err(STEP_REGRESSION.to_owned()); }
+        if was == StepStatus::Running && s.mission_id.as_deref() != stored.2.as_deref() { return Err(STEP_OWNER_CHANGED.to_owned()); }
     }
     if p.status == PipelineStatus::Completed && p.steps.iter().any(|s| s.status != StepStatus::Done) { return Err(COMPLETED_EARLY.to_owned()); }
     audit(tx, kind, p, origin, Some(before), now_ms)?;
