@@ -2,16 +2,16 @@ use super::*;
 use serde_json::json;
 use std::{collections::VecDeque, fs, path::PathBuf, sync::Mutex};
 
-struct Api {
+pub(super) struct Api {
     replies: Mutex<VecDeque<String>>,
     calls: Mutex<Vec<Vec<String>>>,
 }
 
 impl Api {
-    fn with(replies: Vec<String>) -> Self {
+    pub(super) fn with(replies: Vec<String>) -> Self {
         Self { replies: Mutex::new(replies.into()), calls: Mutex::default() }
     }
-    fn writes(&self) -> usize {
+    pub(super) fn writes(&self) -> usize {
         self.calls.lock().unwrap().iter().filter(|args| args.iter().any(|s| s == "POST")).count()
     }
 }
@@ -31,12 +31,12 @@ impl Runner for Api {
     }
 }
 
-struct Temp(PathBuf);
+pub(super) struct Temp(pub(super) PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
 }
 
-fn fixture() -> (Temp, Store, Record) {
+pub(super) fn fixture() -> (Temp, Store, Record) {
     let temp = Temp(std::env::temp_dir().join(format!("compute-actions-{}", uuid::Uuid::new_v4())));
     fs::create_dir(&temp.0).unwrap();
     let mut store = Store::open(&temp.0).unwrap();
@@ -49,11 +49,11 @@ fn fixture() -> (Temp, Store, Record) {
     (temp, store, draft)
 }
 
-fn user() -> String { json!({"login":"alice","id":31}).to_string() }
-fn repository() -> String {
+pub(super) fn user() -> String { json!({"login":"alice","id":31}).to_string() }
+pub(super) fn repository() -> String {
     json!({"id":42,"full_name":"team/project","default_branch":"main","archived":false,"disabled":false,"private":true}).to_string()
 }
-fn ready(reply: &str) -> Vec<String> {
+pub(super) fn ready(reply: &str) -> Vec<String> {
     let mut result = vec![user(), repository(),
         json!({"id":99,"path":WORKFLOW_PATH,"state":"active"}).to_string(),
         json!({"name":"main","protected":true,"sha":"b".repeat(40)}).to_string(),
@@ -131,7 +131,7 @@ fn an_explicit_provider_reference_is_saved_for_recovery() {
     assert_eq!(api.writes(), 1);
 }
 
-fn provider_run(p: &Record) -> Value {
+pub(super) fn provider_run(p: &Record) -> Value {
     json!({"id":101,"path":WORKFLOW_PATH,"workflow_id":99,"repo":42,"actor":31,
         "head_branch":"main","head_sha":"b".repeat(40),"event":"workflow_dispatch",
         "run_attempt":1, "display_title":format!("Aether Compute {}.1 {}", p.id(),p.plan.run.source_sha),

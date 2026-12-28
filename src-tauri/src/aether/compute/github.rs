@@ -13,6 +13,8 @@ use std::path::Path;
 #[cfg(test)]
 mod tests;
 mod reconcile;
+mod collection;
+pub(super) use collection::{close_incomplete, refresh, Report, Request};
 use reconcile::resolve;
 pub(super) use reconcile::{cancel, Remote};
 
