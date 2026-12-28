@@ -2517,6 +2517,9 @@ impl Aether {
     }
 
     fn emit(&self, e: AetherEvent) {
+        if matches!(&e, AetherEvent::ToolWaiting { .. } | AetherEvent::Confirm { .. }) {
+            turn_progress::BeforeAsk::publish(self);
+        }
         self.emit_console(e, None, None);
     }
 
@@ -3762,7 +3765,7 @@ impl Aether {
         // A call that ran out of time before the turn had any evidence is asked once more (S1): one stalled process must
         // not cost the whole answer.
         let mut timeout_retried = false;
-        use turn_progress::{Brake, Draft};
+        use turn_progress::{BeforeAsk, Brake, Draft};
         let mut draft = Draft::default();
         let mut activity = turn_progress::Progress::default();
         let interrupt = |brake, draft: &Draft, plan: &backlog::PlanTracker, sources: &response::Sources, omitted, shortened| {
@@ -4356,12 +4359,18 @@ impl Aether {
                     }
                 }
             }
+            let mut pending_speech = None;
             if !pre_committed && !reply.say.trim().is_empty() && !reply.calls.iter().any(|call| matches!(call.tool.as_str(), research::TOOL | research::FETCH | research::INTENT)) {
                 last_say = reply.say.clone();
                 draft.push(&reply.say);
                 draft.push("\n\n");
                 notes.push(reply.say.clone());
-                if save_transcript && delegation_only.is_none() { self.speak_turn(&reply.say, false, true); }
+                if save_transcript && delegation_only.is_none() {
+                    // A question needs the full validated answer, not a second
+                    // copy after the 2,000-character progress excerpt.
+                    if has_action_call { pending_speech = turn_progress::answer_before_question(&reply.say); }
+                    if pending_speech.is_none() { self.speak_turn(&reply.say, false, true); }
+                }
             }
             let mut new_calls = false;
             let mut git_skipped = false;
@@ -4430,9 +4439,12 @@ impl Aether {
                 } else if launch && chain_launch_limit.is_some_and(|limit| launched >= limit) {
                     self.refuse(&call.tool, "Ya se inició un agente en este turno; la tarea pendiente no pide explícitamente otro lanzamiento.")
                 } else {
-                    let outcome = computer::scoped(window_access.as_ref().filter(|_| used.engine == id), false, || {
-                        self.dispatch_call_with_origin(call, user, profile, delegation_only, per_result.saturating_sub(128), Some(&mut sources), original)
-                    }).0;
+                    let (outcome, published) = BeforeAsk::during(pending_speech.clone().map(BeforeAsk::Speech), || {
+                        computer::scoped(window_access.as_ref().filter(|_| used.engine == id), false, || {
+                            self.dispatch_call_with_origin(call, user, profile, delegation_only, per_result.saturating_sub(128), Some(&mut sources), original)
+                        }).0
+                    });
+                    pre_ask_answers.extend(published);
                     // Only a launch that was really tried: the refusals above stop a repeated or misplaced one.
                     if delegation_only.is_none() { self.track_launch(call, &outcome, unlaunched::Origin::Turn); }
                     outcome
@@ -4518,6 +4530,7 @@ impl Aether {
                     }
                 }
             }
+            if pending_speech.is_some() { self.speak_turn(&reply.say, false, true); }
             let declared = backlog::not_called(declared, &made[ran..]);
             if !declared.is_empty() { plan_tracker.replace(&declared); }
             if delegation_only.is_none() { self.publish_tasks(plan_tracker.labels()); }

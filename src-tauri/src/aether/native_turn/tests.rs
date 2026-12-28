@@ -1293,6 +1293,64 @@ fn acted(r: &Rig) -> Vec<crate::persistence::AuditEntry> {
 }
 
 #[test]
+fn a_question_does_not_promote_private_api_deltas_or_launch_filler() {
+    for (engine, text) in [("anthropic-api", "PRIVATE_DRAFT"), ("claude", "Voy a crear el proyecto.")] {
+        let r = rig(true);
+        add_root(&r);
+        let args = new_project(&r, "nuevo");
+        let fake = Fake::new(move |mcp, cancel, on_text| {
+            on_text(text);
+            mcp.call("create_project", args.clone());
+            Err(wait_for_cancel(cancel))
+        });
+        let mut request = input("crea el proyecto nuevo", "");
+        request.engine = engine;
+        let answer = r.aether.native_turn(&request, &fake).unwrap();
+        assert_eq!(answer, card_question(&r));
+        assert_eq!(r.final_says(), [answer]);
+        assert!(!r.aether.history().iter().any(|turn| turn.text.contains(text)));
+    }
+}
+
+#[test]
+fn the_stream_closes_before_publishing_the_pre_question_answer() {
+    use std::sync::mpsc::channel;
+
+    // Pause the bridge inside the final Say, before dispatch returns Ask.
+    // A provider can still call on_text in that window without message reporting.
+    let mut r = rig(false);
+    let (publishing, published) = channel();
+    let (sent, received) = channel();
+    let (published, received) = (Mutex::new(published), Mutex::new(received));
+    let sink = r.aether.sink.clone();
+    Arc::get_mut(&mut r.aether).unwrap().sink = Arc::new(move |event| {
+        if matches!(event, AetherEvent::Say { text, is_final: true } if text == "Visible answer") {
+            publishing.send(()).unwrap();
+            received.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        sink(event);
+    });
+    r.aether.attach();
+    add_root(&r);
+    let args = new_project(&r, "nuevo");
+    let fake = Fake::new(move |mcp, cancel, on_text| {
+        on_text("Visible answer");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                published.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                on_text("LATE_TAIL");
+                sent.send(()).unwrap();
+            });
+            mcp.call("create_project", args.clone());
+        });
+        Err(wait_for_cancel(cancel))
+    });
+    let reply = r.aether.native_turn(&input("crea el proyecto nuevo", ""), &fake).unwrap();
+    assert_eq!(reply, format!("Visible answer\n\n{}", card_question(&r)));
+    assert!(!r.events().iter().any(|event| matches!(event, AetherEvent::SayDelta { text } if text.contains("LATE_TAIL"))));
+}
+
+#[test]
 fn an_acting_call_asks_stores_the_pending_op_and_ends_the_turn_on_the_question_with_the_runner_stopped() {
     let r = rig(true);
     add_root(&r);
@@ -3491,6 +3549,57 @@ fn literal_mission_and_capacity_consultation_completes_across_providers() {
         }).collect();
         assert!(final_says.iter().any(|s| s.contains(capacity_answer)), "{engine_id}: visible final_says missing answer: {final_says:?}");
         r.aether.stop_all();
+    }
+}
+
+#[test]
+fn a_single_launch_keeps_the_explanation_before_the_picker_or_card_and_after_the_answer() {
+    use crate::aether::tests::{t9_mission, t9_spawn_count, two_agent_mission_rig};
+
+    const QUESTION: &str = "Elige el modelo y el esfuerzo del agente para lanzarlo.";
+    let explanation = format!("**Comparación**\n\n{}\n\n| Fuente | Estado |\n| --- | --- |\n| Web | Pendiente |", "Texto largo. ".repeat(180));
+    for (native, picker) in [(true, true), (true, false), (false, true), (false, false)] {
+        let repo = crate::aether::dispatch::worktree_tests::temp_repo();
+        let mission = t9_mission(&repo.repo, "busqueda", "Mejora la búsqueda web");
+        let env = json!({"say": explanation, "calls": [mission]}).to_string();
+        let r = two_agent_mission_rig(&repo, &[&env]);
+        r.on_the_claude_code_engine();
+        r.aether.attach();
+        r.aether.set_force_envelope(!native);
+        if picker { r.aether.enable_launch_selection(); }
+        let prose = explanation.clone();
+        let runner = Arc::new(Fake::new(move |mcp, cancel, on_text| {
+            let (intro, table) = prose.split_at(prose.find('|').unwrap());
+            on_text(intro);
+            on_text(table);
+            let (asked, _) = mcp.call("dispatch_mission", mission["args"].clone());
+            assert!(asked.contains("preguntó al usuario"), "{asked}");
+            on_text("AFTER_QUESTION");
+            Err(wait_for_cancel(cancel))
+        }));
+        r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone() as Arc<dyn NativeRunner>)));
+
+        let first = r.aether.say("Crea un agente para mejorar la búsqueda web").unwrap().reply;
+        let events = r.events();
+        let prompt = events.iter().position(|e| matches!(e, AetherEvent::ToolWaiting { .. } | AetherEvent::Confirm { .. })).unwrap();
+        assert!(events[..prompt].iter().any(|e| matches!(e, AetherEvent::Say { text, is_final: true } if text == &explanation)),
+            "native={native} picker={picker}: missing final explanation before the prompt");
+        let question = first.strip_prefix(&explanation).unwrap().trim();
+        if picker {
+            assert!(question.ends_with(QUESTION), "{question}");
+            let view = r.aether.launch_selection().unwrap();
+            r.aether.choose_launch(&view.id, "claude-opus-5-5", Some("high"), Some("")).unwrap();
+        } else {
+            assert!(question.starts_with("Para esto necesito tu OK"), "{question}");
+        }
+        assert_eq!(t9_spawn_count(&r), 0);
+        let second = r.aether.say("sí").unwrap().reply;
+        assert_eq!(t9_spawn_count(&r), 1);
+        assert!(!second.contains("Comparación"));
+        let history: Vec<_> = r.aether.history().into_iter().filter(|t| t.role == "aether").map(|t| t.text).collect();
+        assert_eq!(history.iter().filter(|s| s.contains("Comparación")).count(), 1);
+        assert_eq!(history[0], explanation);
+        assert!(!history.iter().any(|s| s.contains("AFTER_QUESTION")));
     }
 }
 
