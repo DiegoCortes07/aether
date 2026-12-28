@@ -1,0 +1,111 @@
+//! Resolve local facts only. A remote-tracking ref is a hint, not proof of publication.
+//! The executor rechecks the named tip against GitHub after explicit authorization.
+use crate::aether::{cloud, github_ci::repo_slug, workspace::{self, Runner}};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[cfg(test)]
+mod tests;
+
+const ORIGIN: &str = "refs/remotes/origin/";
+const ORIGIN_ERROR: &str = "se necesita un único origin de github.com sin credenciales en la URL";
+const CONTROL_ERROR: &str = "no encuentro la rama predeterminada de origin en la copia local; actualiza sus referencias fuera de Compute";
+const UNPUBLISHED: &str = "no encuentro el commit en una rama publicada de origin. No se publicará ni se creará ninguna rama";
+
+pub(super) fn sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GithubSource {
+    pub slug: String,
+    pub default: String,
+    pub control: String,
+    pub branch: String,
+    pub tip: String,
+    pub base: Option<String>,
+}
+
+impl GithubSource {
+    pub fn validate(&self) -> Result<(), String> {
+        let expected = format!("github.com/{}", self.slug);
+        if repo_slug(&format!("https://{expected}.git")).as_deref() != Some(expected.as_str())
+            || !cloud::source_branch(&self.default) || !cloud::source_branch(&self.branch)
+            || self.branch == "HEAD" || self.default == "HEAD"
+            || !sha(&self.control) || !sha(&self.tip) || self.base.as_ref().is_some_and(|s| !sha(s)) {
+            return Err("no se pudo identificar la fuente aprobada".into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Checkout<'a> {
+    pub runner: &'a dyn Runner,
+    pub root: &'a Path,
+}
+
+impl<'a> Checkout<'a> {
+    pub fn new(runner: &'a dyn Runner, root: &'a Path) -> Self { Self { runner, root } }
+
+    fn git(&self, args: &[&str]) -> Option<String> {
+        let mut command = vec!["--no-replace-objects".into(), "-c".into(), "core.fsmonitor=false".into()];
+        command.extend(args.iter().map(|v| v.to_string()));
+        match self.runner.run_readonly_git(&command, self.root) {
+            Ok((0, text)) => Some(text.trim_end_matches(['\r', '\n']).to_owned()),
+            _ => None, // No origin, credential or raw repository diagnostic reaches chat.
+        }
+    }
+
+    pub fn project_key(&self) -> Result<String, String> {
+        let path = self.git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .filter(|s| Path::new(s).is_absolute() && !s.chars().any(char::is_control))
+            .ok_or("elige una carpeta de proyecto con un repositorio Git local")?;
+        let path = workspace::real_path(Path::new(&path))?;
+        if !path.is_dir() { return Err("no encuentro los datos locales de Git".into()); }
+        path.into_os_string().into_string().map_err(|_| "ruta de proyecto no representable".into())
+    }
+
+    fn oid(&self, reference: &str) -> Option<String> {
+        self.git(&["rev-parse", "--verify", "--end-of-options", &format!("{reference}^{{commit}}")]).filter(|s| sha(s))
+    }
+
+    pub fn select(&self, explicit: Option<&str>) -> Result<String, String> {
+        if let Some(commit) = explicit {
+            if !sha(commit) || self.oid(commit).as_deref() != Some(commit) {
+                return Err("usa los 40 caracteres en minúsculas de un commit local; no se admiten ramas ni rutas".into());
+            }
+            return Ok(commit.to_owned());
+        }
+        let head = self.oid("HEAD").ok_or("el proyecto aún no tiene un commit")?;
+        if self.git(&["status", "--porcelain=v1", "--untracked-files=normal"]).as_deref() != Some("")
+            || self.oid("HEAD").as_ref() != Some(&head) {
+            return Err(format!("no puedo asegurar que la copia esté limpia. No subiré tus cambios. Para usar solo el commit guardado: /compilar full {head}"));
+        }
+        Ok(head)
+    }
+
+    pub fn slug(&self) -> Result<String, String> {
+        self.git(&["config", "--local", "--no-includes", "--get-all", "remote.origin.url"])
+            .as_deref().and_then(repo_slug)
+            .and_then(|s| s.strip_prefix("github.com/").map(str::to_owned))
+            .ok_or_else(|| ORIGIN_ERROR.into())
+    }
+
+    pub fn github(&self, commit: &str) -> Result<GithubSource, String> {
+        if !sha(commit) { return Err(UNPUBLISHED.into()); }
+        let slug = self.slug()?;
+        let default_ref = self.git(&["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]).ok_or(CONTROL_ERROR)?;
+        let default = default_ref.strip_prefix(ORIGIN).filter(|b| cloud::source_branch(b)).ok_or(CONTROL_ERROR)?;
+        let control = self.oid(&default_ref).ok_or(CONTROL_ERROR)?;
+        let refs = self.git(&["for-each-ref", &format!("--contains={commit}"), "--format=%(refname):%(objectname)", ORIGIN])
+            .ok_or(UNPUBLISHED)?;
+        let (branch, tip) = refs.lines().filter_map(|line| line.strip_prefix(ORIGIN)?.split_once(':'))
+            .filter(|(name, tip)| *name != "HEAD" && cloud::source_branch(name) && sha(tip))
+            .min_by_key(|(name, tip)| (*tip != commit, *name != default)).ok_or(UNPUBLISHED)?;
+        let base = self.git(&["merge-base", commit, &control]).filter(|b| sha(b));
+        let source = GithubSource { slug, default: default.into(), control, branch: branch.into(), tip: tip.into(), base };
+        source.validate()?;
+        Ok(source)
+    }
+}

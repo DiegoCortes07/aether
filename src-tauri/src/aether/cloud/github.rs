@@ -30,25 +30,33 @@ pub(super) fn same_account(before: Option<&Remote>, after: &Remote) -> Result<()
     Ok(())
 }
 
+/// Shared transport for the two closed workflows. The caller supplies a validated slug,
+/// a fixed method and a route constructed from validated fields, never an arbitrary URL.
+pub(in crate::aether) fn api(
+    runner: &dyn Runner, root: &Path, repository: &str, method: &str, route: &str, extra: &[String],
+) -> Result<String, String> {
+    let endpoint = match route {
+        "user" | "graphql" => route.to_owned(),
+        "" => format!("repos/{repository}"),
+        _ => format!("repos/{repository}/{route}"),
+    };
+    let mut args: Vec<String> = ["api", "--hostname", "github.com", "--method", method, "-H", VERSION, &endpoint]
+        .iter().map(|s| s.to_string()).collect();
+    args.extend_from_slice(extra);
+    match runner.run_gh(&args, root, false) {
+        Ok((0, output)) => Ok(output),
+        // Neither the API body nor CLI diagnostics are safe to put in the journal.
+        _ => Err(format!("GitHub {method} failed or was interrupted. Check gh access and refresh before repeating any write.")),
+    }
+}
+
 impl<'a> Client<'a> {
     pub(super) fn new(runner: &'a dyn Runner, root: &'a Path, profile: &'a Profile) -> Self {
         Self { runner, root, profile }
     }
 
     pub(super) fn api(&self, method: &str, route: &str, extra: &[String]) -> Result<String, String> {
-        let endpoint = match route {
-            "user" | "graphql" => route.to_owned(),
-            "" => format!("repos/{}", self.profile.repository),
-            _ => format!("repos/{}/{}", self.profile.repository, route),
-        };
-        let mut args: Vec<String> = ["api", "--hostname", "github.com", "--method", method, "-H", VERSION, &endpoint]
-            .iter().map(|s| s.to_string()).collect();
-        args.extend_from_slice(extra);
-        match self.runner.run_gh(&args, self.root, false) {
-            Ok((0, output)) => Ok(output),
-            // Neither the API body nor CLI diagnostics are safe to put in the journal.
-            _ => Err(format!("GitHub {method} failed or was interrupted. Check gh access and refresh before repeating any write.")),
-        }
+        api(self.runner, self.root, &self.profile.repository, method, route, extra)
     }
 
     pub(super) fn get(&self, route: &str, projection: &str) -> Result<Value, String> {

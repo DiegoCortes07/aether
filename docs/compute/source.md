@@ -1,0 +1,9 @@
+# Qué commit usa Compute
+
+Una propuesta consulta solo Git local. Sin un SHA explícito exige que la copia esté limpia, incluidos los archivos no seguidos. Si hay modificaciones, muestra el commit guardado para que puedas elegirlo deliberadamente. **No** se incluyen cambios sin confirmar.
+
+Las carpetas de trabajo que comparten el mismo directorio Git común usan un identificador de proyecto local. Copias distintas no heredan los permisos. Mover una copia puede exigir volver a asociarla. No se envía la ruta local al proveedor.
+
+Para Actions se necesitan un único `origin` de github.com, la referencia local `origin/HEAD` y una rama de `origin` cuyo historial contenga el commit. Si faltan estas referencias, actualízalas por separado. Compute no hace `fetch`, `push` ni crea ramas. La referencia local **no basta** para ejecutar: el proveedor deberá confirmar esas identidades y el contenido del flujo tras tu autorización. Una URL con credenciales, otro host o una referencia ambigua no sirven.
+
+Si la rama de control o la rama publicada avanza, descarta la propuesta y prepara otra con las referencias actualizadas. El historial de un trabajo ya enviado se consulta por su identidad original, no por la rama actual.
