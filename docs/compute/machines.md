@@ -35,7 +35,7 @@ La referencia `identity_file_ref` se valida como ruta local absoluta y se almace
 
 ## Estados y retención
 
-`pairing → active` requiere una sonda con pin coincidente y persistencia systemd confirmada. `active → paused → active` es explícito. Una huella distinta lleva a `blocked`; confirmar un pin nuevo regresa a `pairing`. La baja pasa por `removing → removed`. Ningún paso borra registros ni revoca silenciosamente permisos históricos.
+`pairing → active` requiere una sonda con pin coincidente y persistencia systemd confirmada. `active → paused → active` es explícito. Una huella distinta lleva a `blocked`; confirmar un pin nuevo regresa a `pairing`. La baja pasa por `removing → removed` durable. No se borran registros de máquinas ni filas de auditoría de permisos; al iniciar la baja se revocan los permisos locales vigentes. La confirmación queda ligada a la revisión y huella exactas y rechaza todo intento enviado, activo o incierto dirigido a la máquina. Una propuesta local sin confirmar no bloquea la baja: ya no puede enviarse tras revocar sus permisos. Si el proceso se interrumpe entre ambas transiciones, la baja confirmada se puede reanudar desde `removing`; la transición final vuelve a comprobar el trabajo pendiente dentro de una transacción. Es una operación del registro local, no apaga la VM ni cambia cuentas, revoca claves o limpia archivos remotos. El operador debe inspeccionar esos elementos por separado.
 
 Los datos de capacidad faltantes nunca califican para colocación. Una cuenta no Linux/x64, sin systemd persistente, con memoria insuficiente o sin la herramienta solicitada queda fuera. Los campos de carga, disponibilidad, precio, datos, clases de confianza y otros límites de C16 permanecen fuera de este primer registro.
 

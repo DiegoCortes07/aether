@@ -55,9 +55,16 @@ queried; a Google VM remains in the user's Google account.
 - `/equipos pin <alias> ssh-ed25519 <base64> confirmar ...`: explicitly replace
   a changed public host key. This invalidates all grants; verify the new
   fingerprint out of band and probe again before granting access.
-- `/equipos baja <alias>`: show a confirmation for removing only the local
-  registry entry. Removal is refused while an active or uncertain job targets
-  that machine. It does not delete the VM, user, or key.
+- `/equipos baja <alias>`: show a local inventory and the exact pinned command
+  `/equipos baja <alias> confirmar <revisión> <huella>`. It includes the last
+  verified role, declared projects and local grants, unresolved jobs, confirmed
+  Codex results, and whether a local key reference exists (never the path).
+  Confirmation rejects offered, active or uncertain work for the target and
+  rechecks the revision and fingerprint. It retires the local registry only;
+  VM/account/billing state, credentials, work directories, mirrors and retained
+  files on the host remain uninspected and unchanged. Check those manually.
+  If Aether stops after the durable `removing` transition, repeat the exact
+  command shown by a fresh preview to finish the local retirement safely.
 
 A host-key rejection blocks the machine. Do not accept a changed key just to
 clear the block: independently validate the new public key, then use the

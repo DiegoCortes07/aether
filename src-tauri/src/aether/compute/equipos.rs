@@ -118,6 +118,7 @@ mod setup;
 use super::{machines,ssh,store::{Phase,Store}};
 use serde_json::{json,Value};
 use std::path::Path;
+mod removal;
 
 fn parse_words(input:&str)->Result<Vec<String>,String>{
     let (mut out, mut word, mut quote, mut started) = (Vec::new(), String::new(), None, false);
@@ -237,7 +238,7 @@ fn command_with_transport(store:&mut Store,project:Option<&str>,args:&str,now:u6
         "preparar"=>setup::command(store,project,&w),
         "permiso"=>permission(store,project,&w,now),
         "pausar"|"reanudar"=>state_change(store,&w,now),
-        "baja"=>remove(store,&w,now),
+        "baja"=>removal::command(store,&w,now),
         "pin"=>replace_pin(store,&w,now),
         _=>Err(format!("Comando desconocido. {HELP}")),
     }
@@ -402,29 +403,6 @@ fn state_change(s: &mut Store, w: &[String], now: u64) -> Result<String, String>
     };
     Ok(format!("Estado local: {} (rev {}). No se detuvo ni inició una VM externa.", updated.state, updated.revision))
 }
-fn remove(s: &mut Store, w: &[String], now: u64) -> Result<String, String> {
-    if w.len() == 2 {
-        let machine = machines::get(&s.conn, &w[1])?.ok_or("Máquina no encontrada")?;
-        return Ok(format!("Sin cambio. Para retirar solo el registro local: baja {} confirmar {} {}", machine.id, machine.revision, machine.fingerprint));
-    }
-    if w.len() != 5 || w[2] != "confirmar" { return Err("Confirmación de baja inválida.".into()); }
-    let machine = machines::get(&s.conn, &w[1])?.ok_or("Máquina no encontrada")?;
-    if w[3] != machine.revision.to_string() || w[4] != machine.fingerprint {
-        return Err("Revisión o huella obsoleta.".into());
-    }
-    for record in s.list(None)? {
-        if matches!(record.phase, Phase::Offered | Phase::Active | Phase::Uncertain)
-            && targets_machine(&record.plan.run.destination, &record.plan.route, &machine.id)
-        {
-            return Err("No se retira: existe job activo o incierto para esta máquina.".into());
-        }
-    }
-    s.writable()?;
-    let removing = machines::begin_removal(&s.conn, &machine.id, machine.revision, now)?;
-    let removed = machines::finish_removal(&s.conn, &machine.id, removing.revision, now)?;
-    Ok(format!("Registro local {} retirado; no se borró VM, cuenta ni clave. Revisión {}.", removed.id, removed.revision))
-}
-
 fn replace_pin(s: &mut Store, w: &[String], now: u64) -> Result<String, String> {
     if w.len() != 8 || w[2] != "ssh-ed25519" || w[4] != "confirmar" {
         return Err("Uso: pin <alias> ssh-ed25519 <base64> confirmar <revisión> <huella-anterior> <huella-nueva>".into());

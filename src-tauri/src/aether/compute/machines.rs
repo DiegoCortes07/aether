@@ -437,7 +437,7 @@ fn transition(db: &Connection, id: &str, expected_revision: u64, from: &[&str], 
     let current = get_tx(&tx, id)?.ok_or_else(|| fail("selected machine does not exist"))?;
     if current.revision != expected_revision as u64 { return Err(fail("stale machine revision")); }
     if !from.contains(&current.state.as_str()) { return Err(fail(format!("invalid machine state transition: {} -> {to}", current.state))); }
-    if to == "removing" {
+    if matches!(to, "removing" | "removed") {
         let has_runs: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs')", [], |r| r.get(0)).map_err(sql)?;
         if has_runs && tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE destination=?1 AND state IN ('offered','active','uncertain'))",
             [id], |r| r.get::<_, bool>(0)).map_err(sql)? {
