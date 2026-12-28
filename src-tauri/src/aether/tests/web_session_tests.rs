@@ -217,4 +217,65 @@ fn bidirectional_taint_blocks_local_tools_after_web_and_web_after_local_read() {
     assert!(reply2.contains("Leí las notas locales."), "{reply2}");
     assert!(calls2.lock().unwrap().is_empty(), "local read must taint the turn against outgoing web egress");
     assert!(r2.prompts().iter().any(|p| p.contains("tras leer datos locales")), "expected local-taint refusal in tool output");
+
+    // 3. Discovery tools (list_projects) also taint against outgoing web_search (preventing duplicate footers / leakage),
+    //    and envelope reply.tasks are dropped once web_tainted is true.
+    let list_then_web = serde_json::json!({"calls":[
+        {"tool":"list_projects","args":{}},
+        {"tool":"web_search","args":{"query":"calendario de eclipses"}}
+    ]}).to_string();
+    let r3 = rig(&[&list_then_web, r#"{"say":"Listado local."}"#], none());
+    let calls3 = fake(&r3, Ok(sample()));
+    let reply3 = r3.aether.say("lista proyectos y busca eclipses").unwrap().reply;
+    assert!(reply3.contains("Listado local."), "{reply3}");
+    assert!(calls3.lock().unwrap().is_empty());
+
+    let web_with_tasks = serde_json::json!({
+        "calls":[{"tool":"web_search","args":{"query":"beneficios Google AI Ultra"}}],
+        "tasks":["abrir un archivo local"]
+    }).to_string();
+    let final_with_tasks = serde_json::json!({
+        "say":"Beneficios verificados.",
+        "tasks":["modificar config local"]
+    }).to_string();
+    let r4 = rig(&[&web_with_tasks, &final_with_tasks], none());
+    fake(&r4, Ok(sample()));
+    let reply4 = r4.aether.say("sin embargo, investígalo").unwrap().reply;
+    assert!(reply4.contains("Beneficios verificados.") && reply4.contains("Fuentes de Claude Code"), "{reply4}");
+    assert!(r4.aether.pending_tasks().is_empty(), "web-tainted envelope turn must ignore reply.tasks");
+}
+
+#[test]
+fn non_opt_out_phrases_and_descendant_session_ids_respect_boundaries() {
+    // "sin embargo, investígalo", "no tienes acceso a internet?" and "no quiero datos locales, búscalo en internet"
+    // must not be falsely blocked by declines_lookup.
+    for msg in [
+        "sin embargo, investígalo",
+        "no tienes acceso a internet?",
+        "no quiero datos locales, búscalo en internet",
+    ] {
+        let call = serde_json::json!({"calls":[{"tool":"web_search","args":{"query":"Google AI Ultra"}}]}).to_string();
+        let r = rig(&[&call, r#"{"say":"Resultado verificado."}"#], none());
+        let calls = fake(&r, Ok(sample()));
+        let reply = r.aether.say(msg).unwrap().reply;
+        assert!(reply.contains("Fuentes de Claude Code"), "{msg}: {reply}");
+        assert_eq!(*calls.lock().unwrap(), ["Google AI Ultra"]);
+    }
+
+    // Descendant knownSessionIds registered by selected_session_with must be rejected from outgoing web_search.
+    let leak_child = serde_json::json!({"calls":[{"tool":"web_search","args":{"query":"estado child-secret-999"}}]}).to_string();
+    let seq = Arc::new(Seq {
+        replies: Mutex::new([leak_child, r#"{"say":"No se envió el id hijo."}"#.into()].into_iter().collect()),
+        prompts: Mutex::new(vec![]),
+    });
+    let r = rig_events(seq.clone() as Arc<dyn Provider>, seq, none(), |store, cwd| {
+        let mut child = AgentEvent::new(Agent::Claude, "child-secret-999", crate::collector::now_ms(), Kind::Prompt);
+        child.parent_session_id = Some("parent-session-111".into());
+        child.project = Some(cwd.to_owned());
+        store.push(child);
+    });
+    let calls = fake(&r, Ok(sample()));
+    let reply = r.aether.say_scoped("busca información", false, Some("parent-session-111")).unwrap().reply;
+    assert!(reply.contains("No se envió el id hijo."), "{reply}");
+    assert!(calls.lock().unwrap().is_empty(), "descendant knownSessionId must be rejected by dynamic denylist");
 }

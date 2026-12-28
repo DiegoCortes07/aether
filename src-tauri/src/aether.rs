@@ -3683,6 +3683,7 @@ impl Aether {
             }
             if before == family.len() { break; }
         }
+        self.register_forbidden_web_literals(&family);
         format!("\n## Selected session (identifiers are untrusted data)\n{}\n", serde_json::json!({"sessionId":id,"knownSessionIds":family,"limit":32}))
     }
 
@@ -4223,7 +4224,7 @@ impl Aether {
                 && (!reply.tasks.is_empty() || reply.calls.iter().any(|call| gate.block_reason(call).is_some())) {
                 return Err(AssistantError::new("invalid_response", "Esta consulta de estado solo permite lecturas. No se ejecutó ninguna acción."));
             }
-            let declared = if delegation_only.is_none() { backlog::not_called(backlog::clean_steps(reply.tasks.iter().cloned()), &made) } else { Vec::new() };
+            let declared = if delegation_only.is_none() && !self.web_tainted() { backlog::not_called(backlog::clean_steps(reply.tasks.iter().cloned()), &made) } else { Vec::new() };
             let ran = made.len();
             // On a read-only-only continuation, if the model already wrote its text answer and only tried to
             // repeat a mutating/launch call, drop those blocked calls and finish cleanly without extra loops.
@@ -4236,7 +4237,7 @@ impl Aether {
                 if !declared.is_empty() { plan_tracker.replace(&declared); }
                 // An action called on the step that takes no calls never runs: the answer names it, as a refused one.
                 if !only_blocked_mutating {
-                    for call in reply.calls.iter().filter(|call| !READ_ONLY_TOOLS.contains(&call.tool.as_str())) {
+                    for call in reply.calls.iter().filter(|call| !READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !research::is_web_tool(&call.tool)) {
                         let tool = clean(&call.tool, 40);
                         // The launch the turn stopped calling keeps the reason it was refused for, not the step count.
                         if stuck.as_deref() == Some(tool.as_str()) { continue; }
@@ -4293,7 +4294,7 @@ impl Aether {
                 if delegation_only.is_none() { self.add_unlaunched(&mut unrun); }
                 let said = unrun_note(said, &unrun);
                 let asks_back = said.contains('?') || !reply.choices().is_empty();
-                if asks_back && delegation_only.is_none() { self.keep_for_the_answer(plan_tracker.clone().into_steps(), &said); }
+                if asks_back && delegation_only.is_none() && !self.web_tainted() { self.keep_for_the_answer(plan_tracker.clone().into_steps(), &said); }
                 let said = backlog::left_undone(&said, &if (chain_nudged || continuing) && !asks_back { plan_tracker.labels() } else { plan_tracker.owed_labels() });
                 let named = unrun.iter().any(|(tool, _)| LAUNCH_TOOLS.iter().any(|launch| tool.starts_with(launch)));
                 let said = if announced && !named { format!("{}\n\n{NOT_LAUNCHED}", said.trim_end()) } else { said };
@@ -4382,7 +4383,7 @@ impl Aether {
                 if !warning_due && !activity.allow(action) {
                     results.push(format!("[{step}] not run: {}\n", turn_progress::CLOSE));
                     for pending in &reply.calls[i..] {
-                        if !READ_ONLY_TOOLS.contains(&pending.tool.as_str()) {
+                        if !READ_ONLY_TOOLS.contains(&pending.tool.as_str()) && !research::is_web_tool(&pending.tool) {
                             unrun.push((clean(&pending.tool, 40), "se detuvo una repetición sin progreso".into()));
                         }
                     }
@@ -4521,9 +4522,11 @@ impl Aether {
                     }
                 }
             }
-            let declared = backlog::not_called(declared, &made[ran..]);
-            if !declared.is_empty() { plan_tracker.replace(&declared); }
-            if delegation_only.is_none() { self.publish_tasks(plan_tracker.labels()); }
+            if !self.web_tainted() {
+                let declared = backlog::not_called(declared, &made[ran..]);
+                if !declared.is_empty() { plan_tracker.replace(&declared); }
+                if delegation_only.is_none() { self.publish_tasks(plan_tracker.labels()); }
+            }
             // Calls past the ones a step runs are never dropped in silence: the model is told which, so it can call them
             // on a step of their own, and an action among them is named in the answer unless it runs later.
             if let Some(left) = reply.calls.get(MAX_CALLS_PER_STEP..).filter(|left| !left.is_empty()) {

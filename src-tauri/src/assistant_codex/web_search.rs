@@ -53,7 +53,7 @@ struct SearchReply {
 fn push_sources(sources: &mut Vec<(String, String)>, items: Option<&Vec<Value>>) {
     for result in items.into_iter().flatten() {
         if sources.len() >= web_research::MAX_RESULTS { break; }
-        let Some(url) = result["url"].as_str() else { continue };
+        let Some(url) = result["url"].as_str().filter(|u| web_research::citation_url(u, "\0")) else { continue };
         let title = result["title"].as_str().unwrap_or_default().to_owned();
         if let Some(existing) = sources.iter_mut().find(|(_, existing_url)| existing_url == url) {
             if existing.0.is_empty() && !title.is_empty() { existing.0 = title; }
@@ -147,12 +147,15 @@ fn parse_stream(bytes: &[u8]) -> Result<SearchReply, AssistantError> {
                             && action.as_object().is_some_and(|o| o.len() == 1);
                         if !pending && !action.is_null() && action["type"] != "search" { return Err(tool_use()); }
                         if kind == "item.completed" {
-                            let query = item["query"].as_str().or_else(|| action["query"].as_str()).ok_or_else(tool_use)?;
+                            let query = item["query"].as_str().filter(|s| !s.trim().is_empty())
+                                .or_else(|| action["query"].as_str())
+                                .ok_or_else(tool_use)?;
                             if query.trim().is_empty() || query.chars().count() > MAX_QUERY_CHARS
                                 || !item["error"].is_null() || (!item["status"].is_null() && item["status"] != "completed")
                             { return Err(tool_use()); }
                             active_searches.remove(id);
                             completed_searches.insert(id.to_owned());
+                            summary = None;
                             for saw in open_frames.values_mut() { *saw = true; }
                             push_sources(&mut sources, item["results"].as_array());
                             push_sources(&mut sources, action["sources"].as_array());

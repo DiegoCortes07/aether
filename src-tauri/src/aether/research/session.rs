@@ -417,7 +417,7 @@ impl Aether {
                         format!("{first} no pudo completar la búsqueda.\n\n")
                     };
                 }
-            } else if is_transient {
+            } else if is_transient && request.choice == Choice::Auto {
                 let next = match target.label {
                     "Tavily" => Some(Choice::Exa),
                     "Exa" if web_research::fallback::tavily_available() => Some(Choice::Tavily),
@@ -499,6 +499,19 @@ impl Aether {
         result
     }
 
+    pub(in crate::aether) fn register_forbidden_web_literals(&self, ids: &[String]) {
+        let mut state = self.web.lock().unwrap();
+        for id in ids {
+            let trimmed = id.trim();
+            if trimmed.len() >= 6 {
+                let lower = trimmed.to_ascii_lowercase();
+                if !state.forbidden_literals.contains(&lower) {
+                    state.forbidden_literals.push(lower);
+                }
+            }
+        }
+    }
+
     pub(in crate::aether) fn mark_local_read_taint(&self) {
         self.web.lock().unwrap().local_read_tainted = true;
     }
@@ -525,6 +538,10 @@ impl Aether {
             if state.local_read_tainted {
                 drop(state);
                 return refuse("no se puede consultar internet tras leer datos locales en este mismo turno");
+            }
+            if state.ask_prompt.is_some() {
+                drop(state);
+                return refuse("ya se solicitó tu confirmación para una consulta web en este turno");
             }
             let Some(req) = state.turn.clone() else {
                 let why = state.block_reason.clone()

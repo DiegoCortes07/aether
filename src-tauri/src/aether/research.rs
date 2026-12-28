@@ -22,18 +22,30 @@ pub(super) fn is_web_tool(name: &str) -> bool {
     matches!(name, TOOL | FETCH)
 }
 
-/// Local/session/memory reads that must not be followed by outgoing web calls in the same turn.
+/// Local/session/memory/discovery reads that must not be followed by outgoing web calls in the same turn.
 pub(super) fn is_sensitive_local_tool(name: &str) -> bool {
+    if name == super::image_reading::TOOL
+        || name == super::chat_history::TOOL
+        || name == super::mission_question::READ
+        || name == super::github_ci::PR_TOOL
+        || name == super::github_ci::LOG_TOOL
+        || name == super::live_test_tools::STATUS_TOOL
+        || name == super::mcp_tools::LIST_TOOL
+        || name == super::mcp_tools::DESCRIBE_TOOL
+        || name == super::mcp_tools::CALL_TOOL
+    {
+        return true;
+    }
     matches!(
         name,
-        "read_file" | "search" | "list_dir" | "git" | "git_status" | "project_card" | "scan_projects"
-            | "session_read" | "session_list" | "agent_status" | "last_failure" | "agent_tree"
-            | "terminal_tail" | "terminal_agents" | "memory" | "audit"
-            | "memory_search" | "memory_context" | "memory_observation"
-            | "chat_history" | "conversation_recall"
-            | "mission_status" | "mission_handoff" | "mission_followups"
-            | "pr_status" | "ci_failure_log" | "image_reading" | "mcp_call"
-            | "worktrees_status" | "worktrees_integrate_plan" | "verification_status" | "live_test_status"
+        "read_file" | "search" | "list_dir" | "git" | "git_status" | "project_card" | "list_projects"
+            | "scan_projects" | "list_workspaces" | "session_read" | "session_list" | "source_coverage"
+            | "agent_status" | "last_failure" | "agent_tree" | "terminal_tail" | "terminal_agents"
+            | "memory" | "audit" | "memory_status" | "memory_projects" | "memory_search"
+            | "memory_context" | "memory_observation" | "conversation_recall"
+            | "mission_status" | "mission_handoff" | "hidden_agents"
+            | "worktrees_status" | "worktrees_integrate_plan" | "verification_status"
+            | "pipeline_status" | "workbench_status" | "workbench_report"
     )
 }
 const SYNTHESIS_INSTRUCTIONS: &str = concat!(
@@ -344,7 +356,7 @@ fn declines_lookup(folded: &str) -> bool {
     if [
         " solo local ", " local only ", " sin internet ", " sin web ", " sin la web ",
         " sin conexion ", " sin red ", " offline ", " solo fuentes locales ", " solo datos locales ",
-        " solo archivos locales ", " datos locales ", " sin salir a internet ", " sin consultar afuera ",
+        " solo archivos locales ", " sin salir a internet ", " sin consultar afuera ",
         " no salgas a internet ", " no accedas a internet ", " no uses internet ", " no uses la web ",
         " no busques en internet ", " no busques en la web ", " no consultes internet ",
         " do not browse ", " don t browse ", " dont browse ", " without internet ", " without browsing ",
@@ -361,9 +373,10 @@ fn declines_lookup(folded: &str) -> bool {
         for (idx, word) in tokens.iter().enumerate() {
             if matches!(*word, "sin" | "no" | "nunca" | "without" | "not" | "never" | "don't" | "don’t") {
                 let next = tokens.get(idx + 1).copied().unwrap_or_default();
-                if *word == "no" && matches!(next,
-                    "se" | "conozco" | "entiendo" | "encuentro" | "recuerdo" | "tengo"
-                    | "me" | "hay" | "es" | "son" | "esta" | "estan" | "tiene" | "tienen" | "funciona" | "carga") {
+                if (*word == "sin" && next == "embargo")
+                    || (*word == "no" && matches!(next,
+                        "se" | "conozco" | "entiendo" | "encuentro" | "recuerdo" | "tengo" | "tienes"
+                        | "me" | "hay" | "es" | "son" | "esta" | "estan" | "tiene" | "tienen" | "funciona" | "carga")) {
                     neg_window = 0;
                     continue;
                 }
@@ -593,6 +606,7 @@ fn heads_citations(line: &str) -> bool {
     let head = head.trim_matches(|c: char| !c.is_alphanumeric());
     let rest = rest.map(|rest| rest.trim_matches(|c: char| !c.is_alphanumeric()));
     matches!(head, "fuentes" | "sources" | "referencias" | "references" | "bibliografia" | "bibliography")
+        || head.starts_with("fuentes consultadas")
         || ["fuentes ", "sources ", "referencias ", "references "].iter().any(|start| head.starts_with(start))
             && rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("http"))
 }

@@ -98,8 +98,12 @@ fn isolated_search_supports_up_to_three_searches_merges_action_sources_and_ignor
         line(json!({"type":"thread.started","thread_id":"t"})),
         line(json!({"type":"turn.started","turn_id":"u"})),
         line(json!({"type":"item.completed","item":{"type":"error","id":"n","message":"startup notice"}})),
-        line(json!({"type":"item.completed","item":{"type":"web_search","id":"s1","query":"google ai ultra",
-            "action":{"type":"search","query":"google ai ultra","sources":[{"title":"","url":"https://one.google.com/about/google-ai-plans/"}]}}})),
+        line(json!({"type":"item.completed","item":{"type":"web_search","id":"s1","query":"",
+            "action":{"type":"search","query":"google ai ultra","sources":[
+                {"title":"Local bad","url":"http://localhost/private"},
+                {"title":"","url":"https://one.google.com/about/google-ai-plans/"}
+            ]}}})),
+        line(json!({"type":"item.completed","item":{"type":"agent_message","id":"m0","text":"stale answer before second search"}})),
         line(json!({"type":"item.completed","item":{"type":"web_search","id":"s2","query":"google ai ultra benefits",
             "action":{"type":"search","query":"google ai ultra benefits","sources":[{"title":"Google AI Plans","url":"https://one.google.com/about/google-ai-plans/"}]},
             "results":[{"title":"Gemini Ultra","url":"https://gemini.google/subscriptions/"}]}})),
@@ -113,6 +117,16 @@ fn isolated_search_supports_up_to_three_searches_merges_action_sources_and_ignor
         ("Google AI Plans".to_owned(), "https://one.google.com/about/google-ai-plans/".to_owned()),
         ("Gemini Ultra".to_owned(), "https://gemini.google/subscriptions/".to_owned()),
     ]);
+
+    // A stale message before a second search must not pass when no post-search answer arrives.
+    let stale_only = [
+        line(json!({"type":"thread.started"})),
+        line(json!({"type":"item.completed","item":{"type":"web_search","id":"s1","query":"q1"}})),
+        line(json!({"type":"item.completed","item":{"type":"agent_message","id":"m0","text":"stale"}})),
+        line(json!({"type":"item.completed","item":{"type":"web_search","id":"s2","query":"q2"}})),
+        line(json!({"type":"turn.completed"})),
+    ].join("\n");
+    assert_eq!(parse_stream(stale_only.as_bytes()).unwrap_err().code, "invalid_response");
 }
 
 #[test]
