@@ -29,10 +29,34 @@ fn policy_requires_codex_alias_model_network_and_no_spending() {
 fn protocol_is_strict_and_only_agent_operations_are_accepted() {
     let hello = br#"{"op":"hello","v":1,"rid":7}"#;
     assert!(matches!(serde_json::from_slice::<Request>(hello), Ok(Request::Hello { rid: 7, .. })));
+    let suspend = br#"{"op":"agent_suspend","v":1,"rid":8,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":1,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","exit_code":7}"#;
+    assert!(matches!(serde_json::from_slice::<Request>(suspend), Ok(Request::Suspend { exit_code: 7, .. })));
+    let checkpoint = br#"{"op":"agent_checkpoint","v":1,"rid":9,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":1,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+    assert!(matches!(serde_json::from_slice::<Request>(checkpoint), Ok(Request::CheckpointOffer { .. })));
+    let checkpoint_recv = br#"{"op":"agent_checkpoint_recv","v":1,"rid":10,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":1,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","offset":0}"#;
+    assert!(matches!(serde_json::from_slice::<Request>(checkpoint_recv), Ok(Request::CheckpointChunk { .. })));
     let unknown = br#"{"op":"agent_start","v":1,"rid":7,"run":"x","attempt":1,"epoch":1,"spec_sha":"x","spec":"x","approval":{},"session_alias":"operator-session","codex_version":"codex 0.1.2","model":"gpt-6-sol","argv":["codex","exec"]}"#;
     assert!(serde_json::from_slice::<Request>(unknown).is_err());
     let build_start = br#"{"op":"start","v":1,"rid":7}"#;
     assert!(serde_json::from_slice::<Request>(build_start).is_err());
+}
+
+#[test]
+fn quota_checkpoint_is_terminal_to_cancel_and_does_not_report_success() {
+    let f = Fixture::new("checkpoint-terminal");
+    let (sha, start) = f.prepare();
+    f.seed_wait(&start);
+    let dir = f.0.run_dir(RUN, 1);
+    let mut status = crate::read_json::<StatusRecord>(&dir.join("status.json")).unwrap();
+    status.state = "suspended".into();
+    status.reason = Some("quota_checkpoint".into());
+    write_status(&dir, &status).unwrap();
+    assert_eq!(f.0.handle(start)["result"]["state"], "suspended", "an exact start replay must not launch a replacement");
+    assert_eq!(f.request("agent_status", &sha)["result"]["state"], "suspended");
+    let response = f.request("agent_cancel", &sha);
+    assert_eq!(response["result"]["state"], "suspended");
+    assert_eq!(response["result"]["reason"], "quota_checkpoint");
+    assert_eq!(response["result"]["exit_code"], 1);
 }
 
 #[test]

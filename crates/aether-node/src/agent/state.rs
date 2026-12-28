@@ -200,9 +200,11 @@ impl AgentNode {
             if !valid_run(id) || !private_dir(&entry.path()) { return true; }
             let path = self.run_dir(id, 1);
             if !private_dir(&path) { return true; }
-            // Ended attempts need not retain a current project grant forever.
+            // Ended and explicitly suspended attempts no longer own the worker.
+            // Neither needs to retain a current project grant forever.
             read_json::<StatusRecord>(&path.join("status.json")).map_or(true, |s| {
-                s.state != "ended" || !lower_hex(&s.spec_sha, 64) || !s.matches(id, &s.spec_sha)
+                !matches!(s.state.as_str(), "ended" | "suspended")
+                    || !lower_hex(&s.spec_sha, 64) || !s.matches(id, &s.spec_sha)
             })
         })
     }

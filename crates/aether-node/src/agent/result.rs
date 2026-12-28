@@ -38,25 +38,37 @@ pub(super) fn offer(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_
         node.checked(run, Some(spec_sha), false)?
     };
     ensure_completed(&status, run, attempt, epoch, spec_sha)?;
+    freeze(node, &spec, spec_sha, Seal::Completed)
+}
+
+pub(super) enum Seal { Completed, Quota }
+
+/// Caller checked the corresponding status and holds the agent seal lock, not
+/// the service lock. Only successful results may reuse a previously published
+/// directory here. A checkpoint is readable only after a durable suspension.
+pub(super) fn freeze(node: &AgentNode, spec: &AgentSpec, spec_sha: &str, seal: Seal) -> Result<Bundle, String> {
     let policy = node.policy.projects.get(&spec.run.project).ok_or(FAILURE)?;
     let source = super::super::incoming::source_for(&node.root, &policy.source_bare, &spec.run.project,
         &spec.run.source_sha, &node.policy.machine, "agent", policy.allow_import)?;
     super::super::checkout::validate_source_path(&source).map_err(|_| FAILURE)?;
 
-    let run_dir = node.run_dir(run, attempt);
-    let result_dir = run_dir.join("result");
+    let run_dir = node.run_dir(&spec.run.id, 1);
+    let name = match seal { Seal::Completed => "result", Seal::Quota => "checkpoint" };
+    let result_dir = run_dir.join(name);
     match fs::symlink_metadata(&result_dir) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => return load_frozen(&result_dir, &spec, spec_sha).map(|(bundle, _)| bundle),
+        Ok(meta) if matches!(seal, Seal::Completed) && meta.is_dir() && !meta.file_type().is_symlink() => {
+            return load_frozen(&result_dir, spec, spec_sha).map(|(bundle, _)| bundle);
+        }
         Ok(_) => return Err(FAILURE.into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
         Err(_) => return Err(FAILURE.into()),
     }
-    let stage = run_dir.join("result.pending");
+    let stage = run_dir.join(format!("{name}.pending"));
     if !matches!(fs::symlink_metadata(&stage), Err(error) if error.kind() == std::io::ErrorKind::NotFound) { return Err(FAILURE.into()); }
     fs::create_dir(&stage).map_err(|_| FAILURE)?;
     fs::set_permissions(&stage, fs::Permissions::from_mode(0o700)).map_err(|_| FAILURE)?;
 
-    let output = build_result(node, &spec, spec_sha, &source, &stage)?;
+    let output = build_result(node, spec, spec_sha, &source, &stage)?;
     write_new(&stage.join("pack.bin"), &output.pack)?;
     write_bundle(&stage.join("bundle.json"), &output.bundle)?;
     sync_dir(&stage)?;
@@ -77,8 +89,14 @@ pub(super) fn chunk(
     let _guard = node.guard()?;
     let (status, spec) = node.checked(run, Some(spec_sha), false)?;
     ensure_completed(&status, run, attempt, epoch, spec_sha)?;
-    let dir = node.run_dir(run, attempt).join("result");
-    let (bundle, pack) = load_frozen(&dir, &spec, spec_sha)?;
+    frozen_chunk(&node.run_dir(run, attempt).join("result"), &spec, spec_sha, digest, offset)
+}
+
+pub(super) fn frozen_chunk(
+    dir: &Path, spec: &AgentSpec, spec_sha: &str, digest: &str, offset: u64,
+) -> Result<Value, String> {
+    if !lower_hex(digest, 64) { return Err(FAILURE.into()); }
+    let (bundle, pack) = load_frozen(dir, spec, spec_sha)?;
     if bundle.sha256 != digest || offset > bundle.bytes { return Err(FAILURE.into()); }
     let start = usize::try_from(offset).map_err(|_| FAILURE)?;
     let end = start.saturating_add(CHUNK_BYTES).min(pack.len());
@@ -192,7 +210,7 @@ fn ensure_completed(status: &StatusRecord, run: &str, attempt: u32, epoch: u64, 
     Ok(())
 }
 
-fn load_frozen(dir: &Path, spec: &AgentSpec, spec_sha: &str) -> Result<(Bundle, Vec<u8>), String> {
+pub(super) fn load_frozen(dir: &Path, spec: &AgentSpec, spec_sha: &str) -> Result<(Bundle, Vec<u8>), String> {
     let meta = fs::symlink_metadata(dir).map_err(|_| FAILURE)?;
     if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
         return Err(FAILURE.into());
@@ -376,12 +394,12 @@ fn terminate_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-fn write_new(path: &Path, data: &[u8]) -> Result<(), String> {
+pub(super) fn write_new(path: &Path, data: &[u8]) -> Result<(), String> {
     let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path).map_err(|_| FAILURE)?;
     file.write_all(data).and_then(|_| file.sync_all()).map_err(|_| FAILURE)
 }
 
-fn write_bundle(path: &Path, bundle: &Bundle) -> Result<(), String> {
+pub(super) fn write_bundle(path: &Path, bundle: &Bundle) -> Result<(), String> {
     let data = serde_json::to_vec(bundle).map_err(|_| FAILURE)?;
     write_new(path, &data)
 }

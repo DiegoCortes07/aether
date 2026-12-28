@@ -4,6 +4,7 @@
 //! policy, reads a Codex session file, or resumes an existing conversation.
 
 mod result;
+mod checkpoint;
 mod events;
 mod launch;
 mod state;
@@ -94,15 +95,23 @@ enum Request {
     ResultOffer { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
     #[serde(rename = "agent_recv")]
     ResultChunk { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, sha256: String, offset: u64 },
+    #[serde(rename = "agent_suspend")]
+    Suspend { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, exit_code: i32 },
+    #[serde(rename = "agent_checkpoint")]
+    CheckpointOffer { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
+    #[serde(rename = "agent_checkpoint_recv")]
+    CheckpointChunk { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, sha256: String, offset: u64 },
     #[serde(rename = "agent_cancel")]
     Cancel { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
 }
 
 impl Request {
     fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Put { rid, .. } | Self::Cancel { rid, .. }
-        | Self::ResultOffer { rid, .. } | Self::ResultChunk { rid, .. } | Self::Events { rid, .. } => *rid } }
+        | Self::ResultOffer { rid, .. } | Self::ResultChunk { rid, .. } | Self::Events { rid, .. }
+        | Self::Suspend { rid, .. } | Self::CheckpointOffer { rid, .. } | Self::CheckpointChunk { rid, .. } => *rid } }
     fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Put { v, .. } | Self::Cancel { v, .. }
-        | Self::ResultOffer { v, .. } | Self::ResultChunk { v, .. } | Self::Events { v, .. } => *v } }
+        | Self::ResultOffer { v, .. } | Self::ResultChunk { v, .. } | Self::Events { v, .. }
+        | Self::Suspend { v, .. } | Self::CheckpointOffer { v, .. } | Self::CheckpointChunk { v, .. } => *v } }
 }
 
 struct AgentNode { policy: AgentPolicy, root: PathBuf }
@@ -140,7 +149,7 @@ impl AgentNode {
                     "min": 1,
                     "max": 1,
                     "machine": self.policy.machine,
-                    "caps": ["hello", "probe", "agent_start", "agent_status", "agent_cancel", "agent_result", "agent_recv", "put"]
+                    "caps": ["hello", "probe", "agent_start", "agent_status", "agent_cancel", "agent_result", "agent_recv", "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv", "put"]
                 }
             }),
             Request::Probe { .. } => {
@@ -201,6 +210,24 @@ impl AgentNode {
                 match result::chunk(self, &run, attempt, epoch, &spec_sha, &sha256, offset) {
                     Ok(chunk) => json!({"ok":true,"rid":rid,"result":chunk}),
                     Err(_) => failure(rid, "denied", "agent_result_unavailable"),
+                }
+            }
+            Request::Suspend { run, attempt, epoch, spec_sha, exit_code, .. } => {
+                match checkpoint::suspend(self, &run, attempt, epoch, &spec_sha, exit_code) {
+                    Ok(status) => status_response(rid, status),
+                    Err(_) => failure(rid, "denied", "agent_checkpoint_unavailable"),
+                }
+            }
+            Request::CheckpointOffer { run, attempt, epoch, spec_sha, .. } => {
+                match checkpoint::offer(self, &run, attempt, epoch, &spec_sha) {
+                    Ok(bundle) => json!({"ok":true,"rid":rid,"result":bundle}),
+                    Err(_) => failure(rid, "denied", "agent_checkpoint_unavailable"),
+                }
+            }
+            Request::CheckpointChunk { run, attempt, epoch, spec_sha, sha256, offset, .. } => {
+                match checkpoint::chunk(self, &run, attempt, epoch, &spec_sha, &sha256, offset) {
+                    Ok(chunk) => json!({"ok":true,"rid":rid,"result":chunk}),
+                    Err(_) => failure(rid, "denied", "agent_checkpoint_unavailable"),
                 }
             }
             Request::Cancel { run, attempt, epoch, spec_sha, .. } => {
@@ -344,7 +371,7 @@ impl AgentNode {
             return failure(rid, "conflict", "attempt_identity_mismatch");
         };
         match record.state.as_str() {
-            "ended" => return status_response(rid, record),
+            "ended" | "suspended" => return status_response(rid, record),
             "waiting" => stop_waiting_quota(&mut record),
             "accepted" => {
                 // A worker must acquire this lock and persist running before any action.

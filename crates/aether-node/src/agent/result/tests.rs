@@ -19,6 +19,49 @@ fn empty_result_is_explicit_and_replay_freezes_the_same_bundle() {
 }
 
 #[test]
+fn confirmed_quota_exit_seals_once_releases_the_slot_and_never_becomes_a_success() {
+    use super::super::checkpoint;
+    let fixture = Fixture::new();
+    let (node, run, digest) = fixture.exited(true, Some(7));
+    assert!(node.unresolved_exists());
+    let status = checkpoint::suspend_with_probe(&node,&run,1,1,&digest,7,|unit| {
+        assert_eq!(unit,format!("aether-agent-{run}-1.service"));
+        Ok(crate::UnitState::Inactive)
+    }).unwrap();
+    assert_eq!(status.state,"suspended");
+    assert_eq!(status.exit_code,Some(7));
+    assert!(!node.unresolved_exists());
+    let dir = node.run_dir(&run,1);
+    assert!(!dir.join("result").exists() && !dir.join("checkpoint.pending").exists());
+    let bundle = checkpoint::offer(&node,&run,1,1,&digest).unwrap();
+    assert_eq!(bundle.files,1);
+    assert!(offer(&node,&run,1,1,&digest).is_err());
+    assert!(chunk(&node,&run,1,1,&digest,&bundle.sha256,0).is_err());
+    let block = checkpoint::chunk(&node,&run,1,1,&digest,&bundle.sha256,0).unwrap();
+    assert_eq!(block["sha256"],bundle.sha256);
+    assert_eq!(block["next_offset"],bundle.bytes);
+    fs::write(dir.join("checkout/README.md"),b"subsequent edits").unwrap();
+    let replay = checkpoint::suspend(&node,&run,1,1,&digest,7).unwrap();
+    assert_eq!(replay.reason.as_deref(),Some("quota_checkpoint"));
+    assert_eq!(bundle,checkpoint::offer(&node,&run,1,1,&digest).unwrap());
+    assert!(checkpoint::suspend(&node,&run,1,1,&digest,8).is_err());
+}
+
+#[test]
+fn cancelled_during_inactivity_probe_cannot_publish_a_quota_receipt() {
+    use super::super::checkpoint;
+    let fixture = Fixture::new();
+    let (node, run, digest) = fixture.exited(true, Some(1));
+    let result = checkpoint::suspend_with_probe(&node,&run,1,1,&digest,1,|_| {
+        assert_eq!(node.cancel(4,&run,1,1,&digest)["result"]["state"],"ended");
+        Ok(crate::UnitState::Inactive)
+    });
+    assert!(result.is_err());
+    assert!(checkpoint::offer(&node,&run,1,1,&digest).is_err());
+    assert_eq!(node.status(5,&run,1,1,&digest)["result"]["reason"],"quota_stopped_by_user");
+}
+
+#[test]
 fn changed_workspace_is_packed_once_and_only_chunks_are_returned() {
     let fixture = Fixture::new();
     let (node, run, digest) = fixture.completed(true);
@@ -179,6 +222,10 @@ impl Fixture {
     }
 
     fn completed(&self, changed: bool) -> (AgentNode, String, String) {
+        self.exited(changed, None)
+    }
+
+    fn exited(&self, changed: bool, quota: Option<i32>) -> (AgentNode, String, String) {
         let project = "a".repeat(64);
         let commit = String::from_utf8(git_out(&self.bare, &["rev-parse", "HEAD"])).unwrap().trim().to_owned();
         let mut policy = policy();
@@ -198,9 +245,11 @@ impl Fixture {
         super::super::super::checkout::materialize(&self.bare, &commit, &checkout).unwrap();
         if changed { fs::write(checkout.join("README.md"), b"changed\n").unwrap(); }
         let mut status = super::super::super::read_json::<StatusRecord>(&node.run_dir(RUN, 1).join("status.json")).unwrap();
-        status.state = "ended".into();
-        status.reason = Some("completed".into());
-        status.exit_code = Some(0);
+        status.state = "running".into();
+        write_status(&node.run_dir(RUN, 1), &status).unwrap();
+        status.state = if quota.is_some() { "waiting" } else { "ended" }.into();
+        status.reason = Some(if quota.is_some() { "quota" } else { "completed" }.into());
+        status.exit_code = Some(quota.unwrap_or(0));
         write_status(&node.run_dir(RUN, 1), &status).unwrap();
         (node, RUN.into(), digest)
     }
