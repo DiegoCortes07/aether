@@ -156,6 +156,18 @@ fn gate_message<'a>(
     Ok((bytes, rid, op))
 }
 
+/// SSH inherits only what it needs to start. The OpenSSH that ships with Windows exits with 255 and no
+/// message, whatever its arguments, when `ProgramData` is missing.
+fn limit_environment(cmd: &mut Command) {
+    cmd.env_clear();
+    #[cfg(unix)] { cmd.env("PATH", "/usr/bin:/bin").env("LC_ALL", "C"); }
+    #[cfg(windows)] {
+        for name in ["SystemRoot", "WINDIR", "ProgramData", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(name) { cmd.env(name, value); }
+        }
+    }
+}
+
 /// Send one bounded request to a manually paired host. A transport failure has an unknown remote
 /// outcome; callers must not retry automatically. Host-key rejection is returned as a stable error.
 pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Value) -> Result<Value, String> {
@@ -167,9 +179,9 @@ pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Va
     let known_hosts=pin_file(root,machine,&key)?;
     let args=ssh_args(machine,&identity,&known_hosts);
     let mut cmd = Command::new("ssh");
-    cmd.args(args).current_dir(root).env_clear();
-    #[cfg(unix)] { cmd.env("PATH", "/usr/bin:/bin").env("LC_ALL", "C"); }
-    #[cfg(windows)] { for name in ["SystemRoot","WINDIR","TEMP","TMP"] { if let Some(value)=std::env::var_os(name) { cmd.env(name,value); } } use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+    cmd.args(args).current_dir(root);
+    limit_environment(&mut cmd);
+    #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
     let (job, mut child) = crate::opencode_process::spawn_owned_with_stdin(&mut cmd, std::process::Stdio::piped())
         .map_err(|_| "remote outcome unknown: SSH could not start")?;
     let Some(mut stdin)=child.stdin.take() else { stop(&mut child); return Err("remote outcome unknown: SSH input unavailable".into()); };
@@ -242,6 +254,18 @@ mod tests {
         assert!(validate_response(br#"{"rid":8,"ok":true,"result":{}}"#,7).unwrap_err().contains("rid mismatch"));
         assert!(validate_response(br#"{"rid":7,"ok":false,"error":{"code":"denied","reason":"blocked"}}"#,7).is_ok());
         assert!(validate_response(br#"{"rid":7,"ok":true}"#,7).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_openssh_of_windows_starts_with_the_limited_environment() {
+        // By full path: another `ssh` earlier in PATH, such as Git's, does not need `ProgramData`.
+        let ssh = Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\OpenSSH\ssh.exe");
+        if !ssh.is_file() { return; } // An optional Windows feature.
+        let mut cmd = Command::new(ssh);
+        limit_environment(&mut cmd);
+        let output = cmd.arg("-V").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
     }
 
     #[test]
