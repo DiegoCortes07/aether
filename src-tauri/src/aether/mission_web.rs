@@ -125,8 +125,11 @@ impl Broker {
         let token = mcp_bridge::new_token();
         let stop = Arc::new(AtomicBool::new(false));
         let host: Arc<dyn ToolHost + Send + Sync> = Arc::new(MissionHost {
-            allowed: Box::new(move || engine.upgrade().is_some_and(|a| Policy::Yes.effective(a.plan_mode()) == Policy::Yes)),
-            search: configured_search(),
+            allowed: Box::new({
+                let engine = engine.clone();
+                move || engine.upgrade().is_some_and(|a| Policy::Yes.effective(a.plan_mode()) == Policy::Yes)
+            }),
+            search: configured_search_for(engine),
             fetch: configured_fetch(),
             stop: stop.clone(),
         });
@@ -202,13 +205,38 @@ impl ToolHost for MissionHost {
 }
 
 /// Builds the approved provider path without exposing credentials to the child process.
-pub(crate) fn configured_search() -> Arc<Search> {
-    Arc::new(|query, stop| {
+/// Prefers the active engine's isolated `native_search()` when provider choice is `Auto`,
+/// falling back to Tavily/Exa only if native search is unavailable or fails.
+pub(crate) fn configured_search_for(engine: std::sync::Weak<super::Aether>) -> Arc<Search> {
+    Arc::new(move |query, stop| {
         let settings = crate::web_research::settings::load();
-        let native = crate::web_research::fallback::configured(settings.provider);
-        let provider = native.label.to_owned();
-        let answer = native.execute_telling(query, stop, &|_| {})?;
-        Ok((provider, answer))
+        let native = (settings.provider == crate::web_research::settings::Provider::Auto)
+            .then(|| engine.upgrade())
+            .flatten()
+            .and_then(|aether| {
+                let snap = aether.assistant.engine_snapshot();
+                snap.provider_for(snap.effective_engine())?.native_search()
+            });
+        let target = match native {
+            Some(native) => native,
+            None => crate::web_research::fallback::configured(settings.provider),
+        };
+        let provider = target.label.to_owned();
+        match target.execute_telling(query, stop, &|_| {}) {
+            Ok(answer) => Ok((provider, answer)),
+            Err(err)
+                if settings.provider == crate::web_research::settings::Provider::Auto
+                    && !matches!(provider.as_str(), "Exa" | "Tavily")
+                    && err != "cancelled"
+                    && crate::web_research::active(stop) =>
+            {
+                let fallback = crate::web_research::fallback::configured(settings.provider);
+                let fb_label = fallback.label.to_owned();
+                let answer = fallback.execute_telling(query, stop, &|_| {})?;
+                Ok((fb_label, answer))
+            }
+            Err(err) => Err(err),
+        }
     })
 }
 

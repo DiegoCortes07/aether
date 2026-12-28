@@ -10,7 +10,7 @@ Pide el tema y las fuentes en el mensaje inicial. Por ejemplo, **«Investiga sob
 
 ## Cómo se entrega la herramienta
 
-En misiones interactivas, Codex recibe su indicador de búsqueda nativa. Claude Code y OpenCode pueden recibir un servidor MCP temporal llamado `aether`. Solo ofrece `web_search` y `web_fetch`: AETHER consulta el proveedor o lee una página HTTPS pública y devuelve evidencia con sus enlaces. No envía la clave de Tavily al agente. Se mantienen las aprobaciones y las demás herramientas del cliente. Si hay una configuración explícita de OpenCode incompatible, AETHER no la reemplaza.
+En misiones interactivas, Codex recibe su indicador de búsqueda nativa. Claude Code y OpenCode pueden recibir un servidor MCP temporal llamado `aether`. Solo ofrece `web_search` y `web_fetch`: en modo `auto`, AETHER prioriza la búsqueda nativa aislada del motor activo (Codex, Claude Code, AGY, OpenCode, OpenAI API o Anthropic API) y solo cae a Tavily/Exa si la búsqueda nativa no existe o falla; `web_fetch` lee una página HTTPS pública y devuelve evidencia con sus enlaces. No envía la clave de Tavily al agente. Se mantienen las aprobaciones y las demás herramientas del cliente. Si hay una configuración explícita de OpenCode incompatible, AETHER no la reemplaza.
 
 Si no se autoriza la búsqueda, AETHER no abre el puente y desactiva la búsqueda nativa en Codex y las herramientas WebSearch y WebFetch en Claude. OpenCode recibe permisos de denegación para websearch, webfetch y codesearch. No se trata de una sandbox de red para procesos externos. Una CLI que ya está abierta no cambia sus propios permisos retroactivamente. El puente deja de atender al terminar la misión o si AETHER ya no puede autorizar consultas.
 

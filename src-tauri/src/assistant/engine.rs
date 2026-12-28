@@ -302,6 +302,12 @@ impl Assistant {
     /// Wires the OpenCode provider in (T4, S7), like `set_claude`/`set_openai`.
     pub fn set_opencode(&self, provider: Arc<dyn Provider>) { *self.opencode.lock().unwrap() = Some(provider); }
 
+    /// Wires the direct OpenAI API provider in (like `set_claude`/`set_opencode`).
+    pub fn set_openai_api(&self, provider: Arc<dyn Provider>) { self.set_api(api::Engine::OpenAi, provider); }
+
+    /// Wires the direct Anthropic API provider in (like `set_claude`/`set_opencode`).
+    pub fn set_anthropic_api(&self, provider: Arc<dyn Provider>) { self.set_api(api::Engine::Anthropic, provider); }
+
     pub(crate) fn set_api(&self, engine: api::Engine, provider: Arc<dyn Provider>) {
         self.direct_api.lock().unwrap().insert(engine, provider);
     }
