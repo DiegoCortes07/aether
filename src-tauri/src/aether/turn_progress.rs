@@ -426,6 +426,11 @@ pub(super) fn action(name: &str, args: &serde_json::Value) -> u64 {
     fingerprint((name, args.to_string()))
 }
 
+pub(super) fn outcome_fingerprint(text: &str, failed: bool) -> u64 {
+    // Refusal diagnostics, elapsed times and retry counters can vary even when the same command keeps failing.
+    if failed || text.starts_with("refused: ") || text.starts_with("not run:") { 0 } else { fingerprint(text) }
+}
+
 impl Progress {
     /// Warn first. Only trying to start the same cycle again suppresses
     /// dispatch; a different approach is allowed and gets a fresh window.
@@ -438,11 +443,11 @@ impl Progress {
     }
 
     pub(super) fn observe(&mut self, action: u64, text: &str, failed: bool) -> bool {
+        self.observe_fingerprint(action, outcome_fingerprint(text, failed))
+    }
+
+    pub(super) fn observe_fingerprint(&mut self, action: u64, outcome: u64) -> bool {
         self.warned = None;
-        // Refusal diagnostics, elapsed times and retry counters can vary even
-        // when the same command keeps failing.
-        let failure = failed || text.starts_with("refused: ") || text.starts_with("not run:");
-        let outcome = if failure { 0 } else { fingerprint(text) };
         if self.recent.len() == 12 { self.recent.remove(0); }
         self.recent.push((action, outcome));
         let n = self.recent.len();

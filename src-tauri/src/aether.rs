@@ -3937,7 +3937,7 @@ impl Aether {
             // git command or a session index takes up to a second. Their results come back in the seeds' order.
             #[cfg(test)]
             let host = crate::assistant::availability::tests_host::get();
-            let mut outcomes: Vec<(Vec<(Call, String)>, response::Sources)> = std::thread::scope(|scope| {
+            let mut outcomes: Vec<_> = std::thread::scope(|scope| {
                 let handles: Vec<_> = seeds.iter().cloned().map(|first| {
                     #[cfg(test)]
                     let host = host.clone();
@@ -3952,10 +3952,11 @@ impl Aether {
                         let (mut got, mut found, mut next, mut page) = (Vec::new(), response::Sources::default(), Some(first), 1);
                         while let Some(call) = next.take() {
                             if self.stop.load(Ordering::SeqCst) { break; }
-                            let ToolOutcome::Result(text) = self.dispatch_call(&call, user, profile, None, context::TOOL_RESULT_BYTES.saturating_sub(128), Some(&mut found)) else { break };
+                            let mut stamp = None;
+                            let ToolOutcome::Result(text) = self.dispatch_call_with_stamp(&call, user, profile, None, context::TOOL_RESULT_BYTES.saturating_sub(128), Some(&mut found), None, Some(&mut stamp)) else { break };
                             // Page README and explicitly named files up to MAX_PAGES; auto-guessed touched files keep one page so they never flood the prompt.
                             if multi_page && page < prefetch::MAX_PAGES { next = prefetch::next_page(&call, &text); page += 1; }
-                            got.push((call, text));
+                            got.push((call, text, stamp));
                         }
                         (got, found)
                     })
@@ -3967,10 +3968,10 @@ impl Aether {
             // with real session content instead of guessing from an unrelated harness in `agent_tree`.
             let followups: Vec<Call> = outcomes.iter()
                 .flat_map(|(got, _)| got.iter())
-                .flat_map(|(call, text)| prefetch::session_list_followups(call, text))
+                .flat_map(|(call, text, _)| prefetch::session_list_followups(call, text))
                 .collect();
             if !followups.is_empty() && !self.stop.load(Ordering::SeqCst) {
-                let extra: Vec<(Vec<(Call, String)>, response::Sources)> = std::thread::scope(|scope| {
+                let extra: Vec<_> = std::thread::scope(|scope| {
                     let handles: Vec<_> = followups.iter().cloned().map(|call| {
                         #[cfg(test)]
                         let host = host.clone();
@@ -3980,7 +3981,7 @@ impl Aether {
                             let mut found = response::Sources::default();
                             if self.stop.load(Ordering::SeqCst) { return (Vec::new(), found); }
                             match self.dispatch_call(&call, user, profile, None, context::TOOL_RESULT_BYTES.saturating_sub(128), Some(&mut found)) {
-                                ToolOutcome::Result(text) => (vec![(call, text)], found),
+                                ToolOutcome::Result(text) => (vec![(call, text, None)], found),
                                 _ => (Vec::new(), found),
                             }
                         })
@@ -4000,9 +4001,10 @@ impl Aether {
             let mut read_files: Vec<(String, String)> = Vec::new();
             for (got, found) in outcomes {
                 sources.absorb(found);
-                for (call, text) in got {
+                for (call, text, stamp) in got {
                     if call.tool == "read_file" { if let Some(path) = call.args["path"].as_str() { read_files.push((path.to_owned(), text.clone())); } }
                     reads.record(&call, &text);
+                    reads.record_plain(&call, stamp, &text);
                     failed_git.record(&call, &text);
                     n += 1;
                     // The file the question names, with its lines numbered: a review cites the line it means (S8).
@@ -4443,7 +4445,11 @@ impl Aether {
                     }
                     break;
                 }
-                if reads.already_read(call) { self.skipped(|t| t.already_read += 1); continue; }
+                let repeated_plain = if reads.plain_candidate(call) && !self.web_tainted() && delegation_only.is_none() && gate.block_reason(call).is_none() {
+                    let stamp = read_progress::ReadProgress::revalidate_plain(call, self);
+                    reads.unchanged_plain(call, stamp.as_ref()).is_some()
+                } else { false };
+                if repeated_plain || reads.already_read(call) { self.skipped(|t| t.already_read += 1); continue; }
                 if plan_tracker.repeats(call) {
                     results.push(format!("[{step}.{}] {} -> not run: {}\n", i + 1, clean(&call.tool, 30), backlog::REPEATED_TARGET));
                     target_skipped = true;
@@ -4473,6 +4479,7 @@ impl Aether {
                 let launch = LAUNCH_TOOLS.contains(&call.tool.as_str());
                 launch_called |= launch;
                 let mut order_refused = false;
+                let mut stamp = None;
                 let outcome = if let Some(why) = gate.block_reason(call) {
                     if gate.is_read_only_only() { synthesis_only = true; }
                     self.refuse_before_dispatch(&call.tool, why)
@@ -4490,7 +4497,7 @@ impl Aether {
                 } else {
                     let (outcome, published) = BeforeAsk::during(pending_speech.clone().map(BeforeAsk::Speech), || {
                         computer::scoped(window_access.as_ref().filter(|_| used.engine == id), false, || {
-                            self.dispatch_call_with_origin(call, user, profile, delegation_only, per_result.saturating_sub(128), Some(&mut sources), original)
+                            self.dispatch_call_with_stamp(call, user, profile, delegation_only, per_result.saturating_sub(128), Some(&mut sources), original, Some(&mut stamp))
                         }).0
                     });
                     pre_ask_answers.extend(published);
@@ -4539,6 +4546,7 @@ impl Aether {
                         if launch && !text.starts_with("refused: ") { launched += 1; }
                         recommended |= call.tool == "recommend_agent" && !text.starts_with("refused: ");
                         reads.record(call, &text);
+                        reads.record_plain(call, stamp, &text);
                         failed_git.record(call, &text);
                         missing_sessions.record(call, &text);
                         page_brake.record(call, &text);
@@ -4697,6 +4705,12 @@ impl Aether {
     fn dispatch_call_with_origin(&self, call: &Call, user: &str, profile: Option<&str>, delegation_only: Option<&Path>, budget: usize,
         sources: Option<&mut response::Sources>, original: Option<&str>,
     ) -> ToolOutcome {
+        self.dispatch_call_with_stamp(call, user, profile, delegation_only, budget, sources, original, None)
+    }
+
+    fn dispatch_call_with_stamp(&self, call: &Call, user: &str, profile: Option<&str>, delegation_only: Option<&Path>, budget: usize,
+        sources: Option<&mut response::Sources>, original: Option<&str>, stamp: Option<&mut Option<crate::assistant::lookups::local::FileStamp>>,
+    ) -> ToolOutcome {
         if self.web_tainted() && !research::is_web_tool(&call.tool) {
             return self.refuse_before_dispatch(&call.tool, "La consulta web cierra las acciones y lecturas locales de este turno. Responde solo con la evidencia recibida.");
         }
@@ -4760,9 +4774,9 @@ impl Aether {
                 // Both scopes of a tracked pair require separate approval even under auto-spawn.
                 let require_start_confirmation = call.tool == "start_agent" && backlog::paired_start_requires_confirmation(confirmation_input);
                 let outcome = crate::tool_time::bounded(turn_progress::TOOL_TIMEOUT, &self.stop, || if require_mission_confirmation {
-                    with_paired_mission_confirmation(|| self.run_tool_with_origin(&call, budget, sources, original, false))
+                    with_paired_mission_confirmation(|| self.run_tool_with_origin(&call, budget, sources, original, false, stamp))
                 } else {
-                    self.run_tool_with_origin(&call, budget, sources, original, require_start_confirmation)
+                    self.run_tool_with_origin(&call, budget, sources, original, require_start_confirmation, stamp)
                 });
                 // A question that came without a card or a choice of its own still closes the call as waiting.
                 if matches!(outcome, ToolOutcome::Ask(_)) { self.waiting_row(WAITING_ANSWER); }
@@ -5257,7 +5271,7 @@ impl Aether {
     }
 
     /// A local read, its result cut to the `budget` bytes this step has for it: a page that names how to get the next.
-    fn local_lookup(&self, call: &Call, budget: usize, sources: Option<&mut response::Sources>) -> ToolOutcome {
+    fn local_lookup(&self, call: &Call, budget: usize, sources: Option<&mut response::Sources>, stamp: Option<&mut Option<crate::assistant::lookups::local::FileStamp>>) -> ToolOutcome {
         self.state("investigando");
         let in_turn = sources.is_some();
         // The same path, credential and outside-project checks apply irrespective of the conversation's focus.
@@ -5289,6 +5303,7 @@ impl Aether {
         let argument = self.record_local_tool(&lookup, result.ok, result.outside_reads, failure);
         self.emit_console(AetherEvent::Tool { tool: call.tool.clone(), ok: result.ok, summary: result.summary }, argument, None);
         if result.outside_reads>0 {self.emit(AetherEvent::OutsideRead{count:result.outside_reads});}
+        if let Some(stamp) = stamp { *stamp = result.stamp; }
         ToolOutcome::Result(result.text)
     }
 
@@ -5335,10 +5350,10 @@ impl Aether {
     }
 
     fn run_tool_recorded(&self, call: &Call, budget: usize, sources: Option<&mut response::Sources>) -> ToolOutcome {
-        self.run_tool_with_origin(call, budget, sources, None, false)
+        self.run_tool_with_origin(call, budget, sources, None, false, None)
     }
 
-    fn run_tool_with_origin(&self, call: &Call, budget: usize, mut sources: Option<&mut response::Sources>, original: Option<&str>, require_start_confirmation: bool) -> ToolOutcome {
+    fn run_tool_with_origin(&self, call: &Call, budget: usize, mut sources: Option<&mut response::Sources>, original: Option<&str>, require_start_confirmation: bool, stamp: Option<&mut Option<crate::assistant::lookups::local::FileStamp>>) -> ToolOutcome {
         let selected = self.thread.portable.has_selection();
         if matches!(call.tool.as_str(), "start_agent" | resume::TOOL | "dispatch_mission" | "dispatch_pipeline" | "workbench_start" | "message_agent")
             && (selected || original.and_then(recall::Range::parse).is_some()) {
@@ -5368,7 +5383,7 @@ impl Aether {
                 ToolOutcome::Result(result.unwrap_or_else(|e| if e == crate::native_transcript::NO_TIMELINE { unsupported_capability(call) } else { serde_json::json!({"error": clean(&e, 160)}).to_string() }))
             }
             chat_history::TOOL => self.chat_history(call, budget),
-            "list_dir" | "read_file" | "search" => self.local_lookup(call, budget, sources.as_deref_mut()),
+            "list_dir" | "read_file" | "search" => self.local_lookup(call, budget, sources.as_deref_mut(), stamp),
             research::TOOL | research::FETCH => self.web_tool(call, original),
             research::INTENT => self.refuse(&call.tool, "web_research_intent no existe. Usa web_search."),
             "terminal_tail" | "memory" | "audit" => {

@@ -8,6 +8,7 @@ pub(crate) struct Outcome {
     pub cause: Option<&'static str>,
     /// The relative path a failed call named, when that path passes the same name checks a read does.
     pub argument: Option<String>,
+    pub stamp: Option<FileStamp>,
 }
 struct Reader<'a> { known: Vec<PathBuf>, memory: Option<&'a Memory>, outside_reads: u64, outside_audits: u64, remaining_entries: usize }
 
@@ -87,14 +88,16 @@ impl Reader<'_> {
     /// The text of the first `limit` bytes of the file, and its size on disk (0 for a document, whose text is whole
     /// or says itself where it was cut). A document (PDF, Word, spreadsheet) is read whole, through the same validated
     /// handle and audit, and extracted when `documents` holds; a search passes `false` and gets `DOCUMENT` instead.
-    fn read(&mut self,path: &Path,limit: u64,documents: bool) -> Result<(String,u64),String> {
+    fn read(&mut self,path: &Path,limit: u64,documents: bool, stamp: Option<&mut Option<FileStamp>>) -> Result<(String,u64),String> {
         let mut options=OpenOptions::new();options.read(true);
         #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;options.custom_flags(0x00200000).share_mode(3);}
         let mut file=options.open(path).map_err(|_|REFUSED)?;
-        let Some(size)=file.metadata().ok().filter(|m|m.is_file()).map(|m|m.len()) else {return Err(REFUSED.into());};
+        let Some(meta)=file.metadata().ok().filter(|m|m.is_file()) else {return Err(REFUSED.into());};
+        let size = meta.len();
         let real=opened_path(&file,path)?;
         if !permitted(&real,true) || !plain(&real) {return Err(REFUSED.into());}
         let audit=self.audit(&real,"local_file")?;let outside=self.outside(&real);
+        let before = (stamp.is_some() && !outside).then(|| fingerprint_metadata(&meta));
         let mut bytes=Vec::new();let mut result=file.by_ref().take(limit).read_to_end(&mut bytes).map(|_|());
         let kind=if result.is_ok() {super::documents::sniff(&bytes,&real)} else {None};
         if kind.is_some() && documents && size>limit && size<=super::documents::DOCUMENT_BYTES {
@@ -102,6 +105,11 @@ impl Reader<'_> {
         }
         if outside && (result.is_ok() || !bytes.is_empty()) {self.outside_reads+=1;}
         self.finish(audit,result.is_ok())?;result.map_err(|_|REFUSED)?;
+        if let (Some(stamp), Some((size, mtime))) = (stamp, before) {
+            if mtime != 0 && fingerprint(&file) == before {
+                *stamp = Some(FileStamp { real: real.clone(), size, mtime });
+            }
+        }
         if let Some(kind)=kind {
             if !documents {return Err(DOCUMENT.into());}
             if size>super::documents::DOCUMENT_BYTES {return Err(super::documents::too_large(kind,size));}
@@ -184,7 +192,7 @@ impl Reader<'_> {
             let text=match std::fs::metadata(&path) {
                 Ok(m) if m.len()>SEARCH_FILE_BYTES=>{walk.large.push(shown);None}
                 Err(_)=>{walk.unread.push(shown);None}
-                Ok(_)=>match self.read(&path,SEARCH_FILE_BYTES,false) {
+                Ok(_)=>match self.read(&path,SEARCH_FILE_BYTES,false,None) {
                     Ok((text,_))=>Some(text),Err(why) if why=="auditoría no disponible"=>return Err(why),
                     Err(why)=>{match why.as_str() {NOT_TEXT=>walk.not_text.push(shown),DOCUMENT=>walk.documents.push(shown),_=>walk.unread.push(shown)}None}
                 },
@@ -256,9 +264,10 @@ pub(crate) fn run(lookup: &RawLookup, known: &[String], memory: Option<&Memory>,
     let mut reader=Reader{known,memory,outside_reads:0,outside_audits:0,remaining_entries:LISTED_ENTRIES};
     let raw=Path::new(&lookup.path);
     let path=if raw.is_absolute() {raw.to_path_buf()} else {Path::new(&lookup.project).join(raw)};
+    let mut stamp = None;
     let result=resolve_local(&path).and_then(|path|{known_project=!reader.outside(&path);match lookup.kind.as_str() {
         // A file comes back masked and cut to its page, with the notice that continues it at the end.
-        "read_file"=>reader.read(&path,READ_BYTES,true).and_then(|(text,bytes)|super::page(&text,lookup.line,lookup.offset,bytes,room)),
+        "read_file"=>reader.read(&path,READ_BYTES,true,Some(&mut stamp)).and_then(|(text,bytes)|super::page(&text,lookup.line,lookup.offset,bytes,room)),
         "list_dir"=>reader.list(&path).map(|paths|{
             let names:Vec<String>=paths.iter().map(|path|format!("{}{}",path.file_name().unwrap_or_default().to_string_lossy(),if path.is_dir(){"/"}else{""})).collect();
             let skip=usize::try_from(lookup.skip).unwrap_or(usize::MAX).min(names.len());
@@ -285,7 +294,7 @@ pub(crate) fn run(lookup: &RawLookup, known: &[String], memory: Option<&Memory>,
             execution_status:if ok {"ok".into()} else {"refused".into()},
         });}what
     } else {"local".into()};
-    Outcome{text:format!("### lookup 1 ({} {what})\n{body}\n\n",lookup.kind),summary:clean(&what,120),ok,outside_reads:reader.outside_reads,cause,argument}
+    Outcome{text:format!("### lookup 1 ({} {what})\n{body}\n\n",lookup.kind),summary:clean(&what,120),ok,outside_reads:reader.outside_reads,cause,argument,stamp: if ok { stamp } else { None }}
 }
 
 /// Why a local read failed, as one fixed cause for the user's tool history (`/tools`), which later prompts also read.
@@ -418,10 +427,22 @@ fn parse(args: &Value) -> Result<Req, &'static str> {
     Ok(Req::Range { folder: text("folder").ok_or("invalid_range")?, path: text("path").ok_or("invalid_range")?, start, end })
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct FileStamp { real: PathBuf, size: u64, mtime: u128 }
+
+/// Revalidate a completed plain read through the same guarded handle path as a ranged read.
+/// Outside, ambiguous and unstampable reads always go through normal dispatch instead.
+pub(crate) fn validated_stamp(folder: &str, path: &str, known: &[String]) -> Option<FileStamp> {
+    let file = locate(folder, path, known).ok()?;
+    (file.mtime != 0).then_some(FileStamp { real: file.real, size: file.size, mtime: file.mtime })
+}
+
 struct Located { root: PathBuf, file: File, real: PathBuf, size: u64, mtime: u128 }
 fn fingerprint(file: &File) -> Option<(u64, u128)> {
-    let meta = file.metadata().ok()?;
-    Some((meta.len(), meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())))
+    Some(fingerprint_metadata(&file.metadata().ok()?))
+}
+fn fingerprint_metadata(meta: &std::fs::Metadata) -> (u64, u128) {
+    (meta.len(), meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos()))
 }
 /// The folder must sit inside a recognized root (never the wider read-anywhere permission) and the path inside the folder.
 fn locate(folder: &str, path: &str, known: &[String]) -> Result<Located, Fail> {

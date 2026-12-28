@@ -809,7 +809,7 @@ fn an_action_that_did_not_work_stays_among_what_is_left() {
     let mut guards = super::Guardrails::default();
     let launch = Call { tool: "start_agent".into(), args: json!({"program": "claude", "folder": "C:/repos/app", "task": "Mejora el menú"}) };
     for (text, made) in [("refused: no se pudo", 0), ("failed: no pude abrir la terminal", 0), ("done: Claude Code · app", 1)] {
-        guards.record(&launch, text);
+        guards.record(&launch, text, None);
         assert_eq!(guards.made.len(), made, "{text}");
     }
 }
@@ -3523,7 +3523,10 @@ fn native_no_progress_warns_then_reserves_a_tool_free_close_only_if_the_loop_con
             answer("Summary of notes.")
         });
         let reply = r.aether.native_turn(&input("lee", ""), &fake).unwrap();
-        assert_eq!(tool_starts(&r), if persist { 3 } else { 4 });
+        let starts = tool_starts(&r);
+        let skips = r.aether.take_skips().already_read;
+        assert_eq!(starts + skips as usize, if persist { 3 } else { 4 });
+        assert_eq!((starts, skips), (if persist { 1 } else { 2 }, 2));
         assert!(reply.contains("Summary of notes.") && reply.contains("Fuentes consultadas"), "{reply}");
         assert_eq!(reply.contains("sin progreso"), persist, "{reply}");
     }
@@ -3545,7 +3548,10 @@ fn native_no_progress_never_saves_a_draft_rejected_for_untrusted_tool_use() {
     assert!(reply.contains("Fuentes consultadas") && reply.contains("sin progreso"), "{reply}");
     assert!(!reply.contains("REJECTED_TOOL_DRAFT"), "{reply}");
     said_with_the_web_offer(&r, &reply);
-    assert_eq!(tool_starts(&r), 3);
+    let starts = tool_starts(&r);
+    let skips = r.aether.take_skips().already_read;
+    assert_eq!(starts + skips as usize, 3);
+    assert_eq!((starts, skips), (1, 2));
 }
 
 #[test]

@@ -1,7 +1,9 @@
 //! One model turn's completed transcript pages and local file reads.
 use super::{Aether, Call};
+use crate::assistant::lookups::local::{self, FileStamp};
 use crate::pi_transcript::Cursor;
 use serde_json::Value;
+use std::collections::HashMap;
 
 pub(super) fn bare_session_id(id: &str) -> &str {
     id.rsplit(':').next().unwrap_or(id)
@@ -30,7 +32,7 @@ struct Page {
 pub(super) struct ReadProgress {
     pages: Vec<Page>,
     ranged: Vec<String>,
-    plain: Vec<String>,
+    plain: HashMap<String, (FileStamp, u64)>,
 }
 
 impl Page {
@@ -66,8 +68,32 @@ fn ranged_key(call: &Call) -> Option<String> {
 impl ReadProgress {
     pub(super) fn already_read(&self, call: &Call) -> bool {
         if let Some(key) = ranged_key(call) { return self.ranged.contains(&key); }
-        if call.tool == "read_file" { return self.plain.contains(&call.args.to_string()); }
         Page::from_call(call).is_some_and(|page| self.pages.contains(&page))
+    }
+
+    pub(super) fn plain_candidate(&self, call: &Call) -> bool {
+        call.tool == "read_file" && !local::is_ranged(&call.args) && self.plain.contains_key(&call.args.to_string())
+    }
+
+    pub(super) fn revalidate_plain(call: &Call, aether: &Aether) -> Option<FileStamp> {
+        local::validated_stamp(&call.text("folder"), &call.text("path"), &aether.known_projects())
+    }
+
+    /// A changed or unknown file is dispatched normally; only an unchanged read reuses its outcome fingerprint.
+    pub(super) fn unchanged_plain(&mut self, call: &Call, current: Option<&FileStamp>) -> Option<u64> {
+        let key = call.args.to_string();
+        let (previous, outcome) = self.plain.get(&key)?;
+        if current == Some(previous) { return Some(*outcome); }
+        self.plain.remove(&key);
+        None
+    }
+
+    pub(super) fn record_plain(&mut self, call: &Call, stamp: Option<FileStamp>, text: &str) {
+        if let Some(stamp) = stamp {
+            self.plain.insert(call.args.to_string(), (stamp, super::turn_progress::outcome_fingerprint(text, false)));
+        } else if self.plain_candidate(call) {
+            self.plain.remove(&call.args.to_string());
+        }
     }
 
     /// Validation errors and unavailable reads are retryable unless the cursor itself is invalid.
@@ -77,16 +103,6 @@ impl ReadProgress {
             let result = serde_json::from_str::<Value>(encoded).unwrap_or(Value::Null);
             let settled = result["state"] == "ok" || matches!(result["reason"].as_str(), Some("stale_cursor" | "invalid_cursor"));
             if settled && !self.ranged.contains(&key) { self.ranged.push(key); }
-            return;
-        }
-        if call.tool == "read_file" {
-            // The local lookup puts its refusal inside the heading, while a dispatch guard refuses without a heading.
-            // If file content itself looks like a refusal, leave the read retryable rather than cache a possible failure.
-            if encoded.strip_prefix("### lookup 1 (read_file ").and_then(|result| result.split_once(")\n"))
-                .is_some_and(|(_, body)| !body.starts_with("refused: ")) {
-                let key = call.args.to_string();
-                if !self.plain.contains(&key) { self.plain.push(key); }
-            }
             return;
         }
         // A non-read action can change plain file contents, even if it fails after making some changes.
