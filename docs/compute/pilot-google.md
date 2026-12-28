@@ -1,0 +1,56 @@
+# Registro del piloto con una VM de Google
+
+Qué se probó de verdad, qué falló y qué hay que corregir. Cada fila indica si es una **observación** en la VM o una **lectura** de código o manuales. El alcance de los pilotos está en [Qué falta comprobar](pilots.md).
+
+**Estado (2026-12-28):** la VM está creada y activa, con la configuración prevista según la ficha de la consola que pegó el usuario. Aún no hay sonda SSH de Aether, compilación remota ni sesión de Codex. Código de partida: `6d1fa421`, sin publicar en GitHub.
+
+## Pasos
+
+| Paso | Estado |
+|---|---|
+| 1. Crear la VM y comprobar el aislamiento | VM lista (systemd 257, 8 núcleos, 31 GiB de RAM, 93 GB libres); la primera prueba de aislamiento no llegó a ejecutarse (H6) |
+| 2. Aether de esta rama en el PC, sin tocar los datos del Aether de uso diario | Compilación autorizada por el usuario el 2026-12-28; comprobación de tipos en curso, en una carpeta propia de esta rama |
+| 3. Herramientas, cuenta de compilación, espejo Git y cachés en la VM | Pendiente |
+| 4. Compilar e instalar `aether-node` en la VM | Pendiente |
+| 5. Alta con `/equipos`, sonda SSH y permiso del proyecto | Pendiente |
+| 6. Corte y vínculo con `/gasto manual` | Pendiente |
+| 7. Primera compilación remota | Pendiente |
+| 8. Cuenta de agente y una tarea con `/llevar` | Pendiente |
+| 9. Apagar, revisar discos, IP y cargos | Pendiente |
+
+## Máquina elegida
+
+`e2-standard-8`, disco de 100 GB, **Debian 13**, sin cuenta de servicio y con límite de ejecución de 8 horas que la detiene. El nodo exige 40 GiB libres; los núcleos buscan que la compilación quepa en su permiso de 2 h 45 min. No se ha medido ninguno de los dos. Creada el 2026-12-28 en `us-central1-f` con la imagen `debian-13-trixie-v20261215`, sin copias de seguridad. Su IP externa es efímera: hay que reservarla antes del alta en `/equipos`, porque cambiaría al detener la VM y el registro quedaría apuntando a otra dirección.
+
+## Comprobar el aislamiento antes de instalar nada
+
+Repite la sonda de `SystemdBackend::systemd_persistent`, pero ejecuta `ls /sys/class/net` en lugar de `true` para ver si la red quedó realmente aislada.
+
+```bash
+sudo loginctl enable-linger "$USER"; sleep 2
+. /etc/os-release; echo "$PRETTY_NAME"; systemctl --version | head -1
+nproc; free -g | sed -n 2p; df -h / | tail -1
+systemctl --user is-system-running
+systemd-run --user --quiet --wait --collect --pipe \
+  -p RuntimeMaxSec=2s -p PrivateNetwork=yes -p IPAddressDeny=any -p ProtectHome=tmpfs \
+  -p ProtectSystem=strict -p NoNewPrivileges=yes -p PrivateTmp=yes -p PrivateDevices=yes \
+  -p KillMode=control-group -p Restart=no -p RestrictAddressFamilies=AF_UNIX \
+  -p ProtectProc=invisible -p ProcSubset=pid -p ReadWritePaths=/tmp \
+  -p BindReadOnlyPaths=/usr/bin:/usr/bin \
+  -p "InaccessiblePaths=/run/user/$(id -u) /run/dbus/system_bus_socket /run/systemd/private" \
+  /usr/bin/ls /sys/class/net; echo "codigo: $?"
+```
+
+Se espera `running`, una única interfaz `lo` y `codigo: 0`. Si aparece otra interfaz, systemd ignoró el aislamiento aunque el código sea 0.
+
+## Hallazgos
+
+| # | Hallazgo | Origen | Qué corregir |
+|---|---|---|---|
+| H1 | Ubuntu 22.04 (systemd 249) no sirve como nodo: su manual dice que `PrivateNetwork` y `ProtectHome` no están soportados en servicios de usuario, y el nodo los exige. Debian 12 solo los admite con `PrivateUsers=` explícito, que el nodo no pasa. Debian 13 y Ubuntu 24.04 lo activan solos. | Lectura: `systemd.exec(5)` de cada versión y `crates/aether-node/src/lib.rs:758` | Indicar las distribuciones admitidas en [node-setup.md](node-setup.md) cuando se observe en la VM. |
+| H2 | La sonda ejecuta `/usr/bin/true` y solo mira el código de salida. Si systemd ignora una propiedad sin fallar, `systemd_persistent` podría salir afirmativo sin red privada. `full` lo vuelve a comprobar dentro; `release` y los pasos de npm y Cargo no, aunque siguen limitados a `AF_UNIX`. | Lectura: `lib.rs:743` e `isolation.rs:98` | Valorar que la sonda compruebe el espacio de red, como `__internal-loopback-probe`. |
+| H3 | Los binarios deben ser compatibles con glibc 2.35 (la de Ubuntu 22.04), pero el nodo necesita un systemd más nuevo que el de esa versión. Lo compilado en la VM puede no cumplir ese límite. | Lectura: `delivery.rs:96`, `evidence.rs:586` y H1 | Para el piloto basta con que compile. Los binarios de entrega seguirían saliendo de GitHub Actions. |
+| H4 | Ubuntu 24.04 restringe con AppArmor los espacios de usuario sin privilegios; probablemente habría que relajarlo con `kernel.apparmor_restrict_unprivileged_userns=0`. | Lectura: informes de Launchpad; sin observar | Preferir Debian 13 mientras no se compruebe. |
+| H5 | En Windows la carpeta de datos es fija: sale de la ruta conocida de Roaming AppData y no hay variable para cambiarla. El Aether de esta rama compartiría datos con el instalado. Fuera de Compute, el diff con `main` no añade tablas ni cambia versiones de esquema. | Lectura: `platform_paths.rs:241` y diff con `156275cf` | Decidir cómo abrirlo antes del alta con `/equipos`. |
+| H6 | En la imagen `debian-13-trixie-v20261215`, `systemctl --user is-system-running` responde `running`, pero `systemd-run --user` termina con código 1: `Failed to connect to user scope bus via local transport: No such file or directory`. Falta el bus de sesión del usuario; se va a probar con el paquete `dbus-user-session`. | **Observación** en la VM, 2026-12-28; la causa está por confirmar | Si se confirma, añadir el paquete a los requisitos de [node-setup.md](node-setup.md): el nodo lanza todo con `systemd-run --user`. |
+| H7 | La rama no compilaba en Windows con Rust 1.99.1: `aether-worktrees` daba 8 errores (`implementation of FnMut is not general enough`) en `integrate.rs` e `integrate/batch.rs`, porque dos cierres no declaraban el tipo del evento. | **Observación** en el PC, 2026-12-28 | Corregido con `event: verify::Event<'_>`; ese paquete ya pasa `cargo check`. Pruebas sin ejecutar. |

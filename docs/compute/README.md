@@ -48,4 +48,4 @@ En una cuenta de agente de confianza con su propio Codex ya configurado, prepara
 
 ## Antes del primer uso real
 
-Consulta [el alcance y los pilotos pendientes](pilots.md). Ni una simulación ni las pruebas escritas demuestran que un proveedor, repositorio, imagen o VM concretos funcionen. [Política de validación externa del repositorio](../development.md#validación-en-otra-máquina).
+Consulta [el alcance y los pilotos pendientes](pilots.md) y el [registro del piloto en Google](pilot-google.md). Ni una simulación ni las pruebas escritas demuestran que un proveedor, repositorio, imagen o VM concretos funcionen. [Política de validación externa del repositorio](../development.md#validación-en-otra-máquina).
