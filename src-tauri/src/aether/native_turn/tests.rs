@@ -387,6 +387,162 @@ fn claude_network_failure_during_a_continuation_cannot_restart_the_turn() {
 }
 
 #[test]
+fn claude_disconnected_detail_retries_once_and_handles_partial_or_post_call_without_replay() {
+    fn cli_disconnect() -> AssistantError {
+        AssistantError {
+            detail: Some(crate::assistant_claude_native::DISCONNECTED.into()),
+            ..AssistantError::new("provider", "Claude Code cerró la conexión inesperadamente")
+        }
+    }
+
+    #[derive(Default)]
+    struct ClaudeCliDisconnect {
+        calls: Mutex<Vec<(Option<String>, String)>>,
+        fail_retry: bool,
+    }
+    impl NativeRunner for ClaudeCliDisconnect {
+        fn run_native(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            let _client = Mcp::open(&req.mcp_config);
+            self.calls.lock().unwrap().push((None, req.prompt.to_owned()));
+            if self.fail_retry { return Err(cli_disconnect()); }
+            answer("recovered after cli disconnect")
+        }
+        fn run_chat(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync), session: &super::NativeSession) -> Result<NativeAnswer, AssistantError> {
+            let _client = Mcp::open(&req.mcp_config);
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((session.resume.clone(), req.prompt.to_owned()));
+            if calls.len() == 2 { return Err(cli_disconnect()); }
+            session.observe(&uuid::Uuid::from_u128(calls.len() as u128).to_string());
+            answer("saved answer")
+        }
+    }
+
+    // 1. Pre-call disconnect without partial text retries once without resuming the failed cursor.
+    let runner = Arc::new(ClaudeCliDisconnect::default());
+    let r = chat_retry_rig(runner.clone());
+    let events = r.aether.console_events();
+    r.aether.say("remember claude disconnect detail").unwrap();
+    assert_eq!(r.aether.say("trigger disconnect").unwrap().reply, "recovered after cli disconnect");
+    assert!(!events.try_iter().any(|e| matches!(e, ConsoleMessage::TurnStopped(_))));
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[1].0.is_some() && calls[2].0.is_none());
+    assert!(calls[2].1.contains("remember claude disconnect detail"));
+
+    // 2. Second pre-call disconnect does not loop and reports Claude Code disconnection.
+    let runner = Arc::new(ClaudeCliDisconnect { calls: Mutex::new(Vec::new()), fail_retry: true });
+    let r = chat_retry_rig(runner.clone());
+    r.aether.say("saved detail").unwrap();
+    let events = r.aether.console_events();
+    let error = r.aether.say("trigger repeated disconnect").unwrap_err();
+    assert_eq!(error.code, NATIVE_UNAVAILABLE);
+    assert!(error.message.contains("Claude Code perdió la conexión") && error.message.contains("reintentó"), "{error:?}");
+    assert_eq!(events.try_iter().filter(|e| matches!(e, ConsoleMessage::TurnStopped(TurnStopReason::Disconnected))).count(), 1);
+    assert_eq!(runner.calls.lock().unwrap().len(), 3);
+
+    // 3. Pre-call disconnect with partial text never replays and closes with Brake::Disconnect.
+    let fake = Arc::new(Fake::new(|_, _, emit| {
+        emit("partial claude text");
+        Err(cli_disconnect())
+    }));
+    let (r, envelope) = branch_rig(&[], true, &fake);
+    let error = r.aether.say("hola").unwrap_err();
+    assert_eq!(error.code, NATIVE_UNAVAILABLE);
+    assert!(error.message.contains("incompleta") && error.message.contains("conexión"), "{error:?}");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0));
+    assert!(r.final_says().iter().any(|s| s.contains("partial claude text") && s.contains("Se interrumpió la conexión")));
+
+    // 4. Post-call disconnect with partial text returns Brake::Disconnect without replaying.
+    let fake = Arc::new(Fake::new(|mcp, _, emit| {
+        assert!(!mcp.call("list_workspaces", json!({})).1);
+        emit("avance parcial tras herramienta");
+        Err(cli_disconnect())
+    }));
+    let (r, envelope) = branch_rig(&[], true, &fake);
+    let reply = r.aether.say("lista los espacios").unwrap().reply;
+    assert!(reply.contains("avance parcial tras herramienta") && reply.contains("Se interrumpió la conexión"), "{reply}");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0));
+
+    // 5. Post-call disconnect without draft reports Claude Code disconnection without replaying.
+    let fake = Arc::new(Fake::new(|mcp, _, _| {
+        assert!(!mcp.call("list_workspaces", json!({})).1);
+        Err(cli_disconnect())
+    }));
+    let (r, envelope) = branch_rig(&[], true, &fake);
+    let reply = r.aether.say("lista los espacios").unwrap().reply;
+    assert!(reply.contains("Claude Code perdió la conexión") && reply.contains("Ya se llamaron herramientas"), "{reply}");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0));
+}
+
+#[test]
+fn native_continuation_failure_before_new_calls_does_not_claim_no_tools_ran() {
+    let n = AtomicUsize::new(0);
+    let fake = Arc::new(Fake::new(move |mcp, _, _| {
+        if n.fetch_add(1, Ordering::SeqCst) == 0 {
+            assert!(!mcp.call("list_workspaces", json!({})).1);
+            return answer("Listo.");
+        }
+        Err(AssistantError::new("provider", "el modelo rechazó la continuación"))
+    }));
+    let (r, envelope) = branch_rig(&[], true, &fake);
+    let error = r.aether.say("lista los espacios, y luego dime qué sigue").unwrap_err();
+    assert_eq!(error.code, NATIVE_UNAVAILABLE);
+    assert!(
+        error.message.starts_with("La continuación del turno nativo de claude falló antes de hacer nuevas llamadas a herramientas de AETHER:"),
+        "{error:?}"
+    );
+    assert!(!error.message.contains("falló antes de llamar a las herramientas de AETHER"), "{error:?}");
+    assert!(error.message.contains("el modelo rechazó la continuación"), "{error:?}");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (2, 0));
+}
+
+#[test]
+fn direct_api_disconnect_parity_covers_openai_api_and_compat_engines() {
+    fn interrupted() -> AssistantError {
+        AssistantError {
+            detail: Some("interrupted_stream".into()),
+            ..AssistantError::new("truncated", "La conexión con la API se cortó antes de responder.")
+        }
+    }
+
+    for id in ["openai-api", "anthropic-api", "deepseek", "local"] {
+        // Pre-call interrupted stream: handled as disconnect (not generic pre-tool failure), no duplicate retry loop.
+        let fake = Arc::new(Fake::new(|_, _, _| Err(interrupted())));
+        let (r, envelope) = engine_rig(id, every_id(&fake));
+        let events = r.aether.console_events();
+        let error = r.aether.say("hola").unwrap_err();
+        assert_eq!(error.code, NATIVE_UNAVAILABLE, "{id}");
+        assert!(error.message.contains("se cortó antes de responder") && error.message.contains("Comprueba tu conexión"), "{id}: {error:?}");
+        assert!(!error.message.contains("falló antes de llamar a las herramientas de AETHER"), "{id}: {error:?}");
+        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0), "{id}");
+        assert_eq!(events.try_iter().filter(|e| matches!(e, ConsoleMessage::TurnStopped(TurnStopReason::Disconnected))).count(), 1, "{id}");
+
+        // Post-call interrupted stream without draft: reports disconnect and already-called tools.
+        let fake = Arc::new(Fake::new(|mcp, _, _| {
+            assert!(!mcp.call("list_workspaces", json!({})).1);
+            Err(interrupted())
+        }));
+        let (r, envelope) = engine_rig(id, every_id(&fake));
+        let events = r.aether.console_events();
+        let reply = r.aether.say("lista los espacios").unwrap().reply;
+        assert!(reply.contains("se cortó antes de responder") && reply.contains("Ya se llamaron herramientas"), "{id}: {reply}");
+        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0), "{id}");
+        assert_eq!(events.try_iter().filter(|e| matches!(e, ConsoleMessage::TurnStopped(TurnStopReason::Disconnected))).count(), 1, "{id}");
+
+        // Post-call interrupted stream with draft: closes with Brake::Disconnect preserving partial text.
+        let fake = Arc::new(Fake::new(|mcp, _, emit| {
+            assert!(!mcp.call("list_workspaces", json!({})).1);
+            emit("avance parcial API");
+            Err(interrupted())
+        }));
+        let (r, envelope) = engine_rig(id, every_id(&fake));
+        let reply = r.aether.say("lista los espacios").unwrap().reply;
+        assert!(reply.contains("avance parcial API") && reply.contains("Se interrumpió la conexión"), "{id}: {reply}");
+        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0), "{id}");
+    }
+}
+
+#[test]
 fn native_session_keeps_a_clean_cursor_when_the_bridge_fails_before_dispatch() {
     let (r, saved) = saved_chat();
     r.aether.say("initial note").unwrap();
@@ -1529,6 +1685,41 @@ fn native_mission_stops_after_two_refusals_with_changed_arguments() {
     assert_eq!(r.final_says(), [text]);
     assert_eq!(cards(&r), 0);
     assert!(pending_op(&r).is_none());
+}
+
+#[test]
+fn immutable_dispatch_mission_refusal_does_not_trip_repeated_refusal() {
+    use crate::aether::tests::{t9_spawn_count, two_agent_mission_rig};
+
+    let repo = crate::aether::dispatch::worktree_tests::temp_repo();
+    let r = two_agent_mission_rig(&repo, &[]);
+    r.on_the_claude_code_engine();
+    r.aether.attach();
+    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(repo.root.join("handoffs")));
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+    let fake = Arc::new(Fake::new(move |mcp, cancel, _| {
+        for slug in ["first-try", "second-try"] {
+            let (text, rejected) = mcp.call("dispatch_mission", json!({
+                "repo": repo_path,
+                "program": "claude",
+                "task": "Investiga el fallo",
+                "slug": slug,
+                "handoff": { "objective": "Investiga el fallo" }
+            }));
+            assert!(rejected, "{text}");
+            assert!(crate::aether::autonomy_tools::is_immutable_request_refusal(&text), "{text}");
+        }
+        assert!(!cancel.load(Ordering::SeqCst), "immutable user-request refusal must not cancel the turn");
+        answer("No puedo lanzar la misión porque tu mensaje original contiene un dato sensible. ¿Puedes reenviar la petición sin ese token?")
+    }));
+    r.aether.set_native_runner_for(every_id(&fake));
+    let user = "Lanza una misión con token=ghp_123456789012345678901234567890123456";
+    let text = r.aether.say(user).unwrap().reply;
+    assert!(!text.starts_with("El despacho fue rechazado dos veces."), "{text}");
+    assert!(text.contains("dato sensible"), "{text}");
+    assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(t9_spawn_count(&r), 0);
+    assert!(r.aether.pending.lock().unwrap().is_none());
 }
 
 #[test]

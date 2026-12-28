@@ -717,8 +717,12 @@ impl TurnTools {
                 // call neither spends the correction nor clears an existing refusal.
                 if name == "dispatch_mission" {
                     let mut wait = self.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner());
-                    if refused { self.dispatch_wait_active.store(true, Ordering::Release); }
-                    wait.mission_result(refused, Instant::now());
+                    if refused && super::autonomy_tools::is_immutable_request_refusal(&text) {
+                        wait.note_non_retryable();
+                    } else {
+                        if refused { self.dispatch_wait_active.store(true, Ordering::Release); }
+                        wait.mission_result(refused, Instant::now());
+                    }
                 }
                 if !read_only {
                     let tool = super::clean(&call.tool, 40);
@@ -758,6 +762,8 @@ impl TurnTools {
 // This is guidance for a fresh, isolated attempt, not a translation of the rejected item.
 // The actual capabilities and approvals are still decided by the new turn's bridge.
 const CODEX_TOOL_RECOVERY: &str = "\n[AETHER] Continue the original request. The prior attempt was discarded before any AETHER tool call. Use only the tools on the `aether` MCP server listed for this turn. Do not use built-in commands, plans, file tools or other servers. If a step is unavailable, explain what is missing. Do not claim a step ran without its result.\n";
+const AGY_TOOL_RECOVERY: &str = "\n[AETHER] Continue the original request. The prior attempt was discarded before any AETHER tool call. Use ONLY `call_mcp_tool` with `ServerName: \"aether\"` and an exact `ToolName` from the catalog listed for this turn. Do not call built-in tools, bare tool names without `call_mcp_tool`, or any other MCP server. If a step is unavailable, respond in plain text explaining what is missing without inventing results.\n";
+const MARKUP_RECOVERY: &str = "\n[AETHER] Continue the original request. The prior attempt was discarded before any AETHER tool call because raw tool-call markup was printed in assistant text. Never print raw tool-call markup or pseudo-XML/JSON tool invocations in assistant text: invoke tools through the active MCP transport or respond in plain text.\n";
 
 enum NativeOutcome {
     Done(Result<String, AssistantError>),
@@ -777,6 +783,8 @@ enum RetryReason {
     SmallerWindow(Vec<(String, String)>),
     WithoutImages,
     CodexToolRejected,
+    AgyToolRejected,
+    MarkupRejected,
 }
 
 impl Aether {
@@ -1094,7 +1102,8 @@ impl Aether {
         let closing = host.progress.lock().unwrap_or_else(|e| e.into_inner()).closing;
         // Check only after the bridge has drained and any pending question has won. The failed
         // session may already contain the input, so the next attempt must rebuild from local history.
-        let claude_disconnect = input.engine == "claude" && matches!(&result, Err(e) if e.code == "network");
+        let claude_disconnect = input.engine == "claude"
+            && matches!(&result, Err(e) if e.code == "network" || e.detail.as_deref() == Some(crate::assistant_claude_native::DISCONNECTED));
         let opencode_disconnect = input.engine == "opencode"
             && matches!(&result, Err(e) if e.detail.as_deref() == Some(crate::assistant_opencode_native::DISCONNECTED));
         let agy_disconnect = input.engine == "agy"
@@ -1105,22 +1114,39 @@ impl Aether {
         let refused = !input.images.is_empty()
             && matches!(&result, Err(e) if crate::assistant::vision::may_be_about_images(input.engine, input.model.unwrap_or_default(), e));
         let codex_rejected = current_lease && input.engine == "openai" && matches!(&result, Err(e) if e.code == "tool_use");
-        let retryable = reconnect || overflow || refused || codex_rejected;
+        let agy_rejected = current_lease && input.engine == "agy" && matches!(&result, Err(e) if e.code == "tool_use");
+        let markup_rejected = current_lease && matches!(input.engine, "agy" | "opencode")
+            && matches!(&result, Err(e) if e.code == super::NATIVE_MARKUP);
+        let tool_rejected = codex_rejected || agy_rejected || markup_rejected;
+        let retryable = reconnect || overflow || refused || tool_rejected;
         let partial = retryable && !host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         if retryable && allow_retry && !stopped_by_user && !ran_out && closing.is_none()
             && !cancel.load(Ordering::SeqCst) && host.calls.load(Ordering::SeqCst) == 0 && committed.is_empty()
-            && (!partial || codex_rejected) && !host.idle.expired()
+            && (!partial || tool_rejected) && !host.idle.expired()
         {
-            let reason = if codex_rejected {
+            let reason = if tool_rejected {
                 // The rejected draft was rolled back above. Replace any live preview too: it must
                 // not prefix the new attempt's deltas, enter the transcript or become a tool input.
                 if partial && input.save_transcript {
+                    let notice = if codex_rejected {
+                        "Descarté el borrador de Codex. Reintento con las herramientas de Aether."
+                    } else if agy_rejected {
+                        "Descarté el borrador de Antigravity. Reintento con las herramientas de Aether."
+                    } else {
+                        "Descarté el borrador con marcado interno de herramientas. Reintento con las herramientas de Aether."
+                    };
                     self.emit(AetherEvent::Say {
-                        text: "Descarté el borrador de Codex. Reintento con las herramientas de Aether.".into(),
+                        text: notice.into(),
                         is_final: false,
                     });
                 }
-                Some(RetryReason::CodexToolRejected)
+                Some(if codex_rejected {
+                    RetryReason::CodexToolRejected
+                } else if agy_rejected {
+                    RetryReason::AgyToolRejected
+                } else {
+                    RetryReason::MarkupRejected
+                })
             } else if refused {
                 Some(RetryReason::WithoutImages)
             } else if reconnect {
@@ -1135,7 +1161,8 @@ impl Aether {
                 return NativeOutcome::Retry { sources, reason };
             }
         }
-        let api_disconnect = matches!(input.engine, "anthropic-api" | "deepseek")
+        let api_disconnect = crate::assistant::registry::get(input.engine)
+            .is_some_and(|row| row.kind == crate::assistant::registry::Kind::Api)
             && matches!(&result, Err(e) if e.code == "network" || e.detail.as_deref() == Some("interrupted_stream"));
         // A delegation-only attempt is not the reply. A successful retry or synthesis is not a stop.
         let report_stop = |cause| {
@@ -1321,8 +1348,24 @@ impl Aether {
                 if codex_rejected && !allow_retry && !input.continuing && turn.is_some() {
                     return NativeOutcome::Done(Err(unavailable("Codex intentó usar una herramienta no admitida en el reintento. No se llamó a ninguna herramienta de Aether. Cambia de modelo con /model o de motor con /provider y vuelve a intentarlo.".into())));
                 }
-                NativeOutcome::Done(Err(unavailable(format!("El turno nativo de {} falló antes de llamar a las herramientas de AETHER: {}{}. Revisa la configuración o versión de esa CLI/API, o cambia de motor con /provider.", engine_label(input.engine), e.message.trim_end_matches('.'),
-                    if e.detail.as_deref().is_some_and(|d| d.starts_with(BRIDGE_STATUS)) { format!("; {}", bridge_cause(&exe, &reach)) } else { String::new() }))))
+                if agy_rejected && !allow_retry && !input.continuing && turn.is_some() {
+                    return NativeOutcome::Done(Err(unavailable("Antigravity intentó usar una herramienta no admitida en el reintento. No se llamó a ninguna herramienta de Aether. Cambia de modelo con /model o de motor con /provider y vuelve a intentarlo.".into())));
+                }
+                if markup_rejected && !allow_retry && !input.continuing && turn.is_some() {
+                    return NativeOutcome::Done(Err(unavailable("El motor imprimió marcado interno de herramientas en el reintento. No se llamó a ninguna herramienta de Aether. Cambia de modelo con /model o de motor con /provider y vuelve a intentarlo.".into())));
+                }
+                let label = engine_label(input.engine);
+                let detail = format!(
+                    "{}{}",
+                    e.message.trim_end_matches('.'),
+                    if e.detail.as_deref().is_some_and(|d| d.starts_with(BRIDGE_STATUS)) { format!("; {}", bridge_cause(&exe, &reach)) } else { String::new() }
+                );
+                let message = if input.continuing {
+                    format!("La continuación del turno nativo de {label} falló antes de hacer nuevas llamadas a herramientas de AETHER: {detail}. Revisa la configuración o versión de esa CLI/API, o cambia de motor con /provider.")
+                } else {
+                    format!("El turno nativo de {label} falló antes de llamar a las herramientas de AETHER: {detail}. Revisa la configuración o versión de esa CLI/API, o cambia de motor con /provider.")
+                };
+                NativeOutcome::Done(Err(unavailable(message)))
             }
             Err(e) => {
                 self.record_engine_failure(input.engine, input.model.unwrap_or(""), &e);
@@ -1659,7 +1702,7 @@ impl Aether {
         let mut retried = false;
         let mut reduced_history = None;
         let mut refused_images = false;
-        let mut retry_codex = false;
+        let mut retry_note: Option<&'static str> = None;
         let mut attempt = 0;
 
         // One shared retry budget on the initial step and one continuation after tools.
@@ -1691,7 +1734,7 @@ impl Aether {
             };
             let header = context::turn_header(native.id, &native.model, limit, IDLE_TIMEOUT, max_turns as usize, 1);
             let recovery = if reduced_history.is_some() { context::RECOVERY }
-                else if retry_codex && !continuing { CODEX_TOOL_RECOVERY } else { "" };
+                else if !continuing { retry_note.unwrap_or("") } else { "" };
             let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}{recovery}{header}{active}{schemas}", t.cut);
             let mut binding = if scoped || window.is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }
                 else { self.chat_binding(native.id, &native.model, t.profile) };
@@ -1772,7 +1815,9 @@ impl Aether {
                         RetryReason::Reconnect => {}
                         RetryReason::SmallerWindow(history) => reduced_history = Some(history),
                         RetryReason::WithoutImages => (sees, refused_images) = (false, true),
-                        RetryReason::CodexToolRejected => retry_codex = true,
+                        RetryReason::CodexToolRejected => retry_note = Some(CODEX_TOOL_RECOVERY),
+                        RetryReason::AgyToolRejected => retry_note = Some(AGY_TOOL_RECOVERY),
+                        RetryReason::MarkupRejected => retry_note = Some(MARKUP_RECOVERY),
                     }
                 }
                 NativeOutcome::Continue { tool_results, remaining, sources: carried, committed, sent_on: again } => {
@@ -1790,6 +1835,7 @@ impl Aether {
                     continuing = true;
                     allow_nudge = false;
                     retried = false;
+                    retry_note = None;
                     attempt += 1;
                 }
             }

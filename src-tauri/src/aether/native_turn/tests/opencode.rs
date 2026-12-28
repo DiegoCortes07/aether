@@ -493,3 +493,83 @@ fn an_answer_written_again_after_its_options_is_said_once() {
     let summary = "Hay dos ramas pendientes en este repositorio: la primera tiene conflictos con main en tres archivos.";
     for last in [more, summary] { assert_eq!(merge(first, last), format!("{first}\n\n{last}")); }
 }
+
+#[derive(Default)]
+struct RecoverOpenCodeMarkup {
+    attempts: AtomicUsize,
+    rejected_bridge: Mutex<Option<Value>>,
+}
+
+impl NativeRunner for RecoverOpenCodeMarkup {
+    fn run_chat(&self, req: &NativeRequest<'_>, _: &AtomicBool, emit: &(dyn Fn(&str) + Sync), session: &NativeSession)
+        -> Result<NativeAnswer, AssistantError>
+    {
+        let _client = Mcp::open(&req.mcp_config);
+        let cursor = uuid::Uuid::from_u128(75).to_string();
+        match self.attempts.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                session.observe(&cursor);
+                answer("Remembered.")
+            }
+            1 => {
+                assert_eq!(session.resume.as_deref(), Some(cursor.as_str()));
+                *self.rejected_bridge.lock().unwrap() = Some(req.mcp_config.clone());
+                emit("DISCARDED_OPENCODE_MARKUP");
+                Err(AssistantError::new(crate::aether::NATIVE_MARKUP, "OpenCode escribió una llamada de herramienta en vez de una respuesta"))
+            }
+            _ => panic!("must not resume the rejected OpenCode cursor"),
+        }
+    }
+
+    fn run_native(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        assert_eq!(self.attempts.fetch_add(1, Ordering::SeqCst), 2);
+        let old = self.rejected_bridge.lock().unwrap().take().unwrap();
+        let args = |cfg: &Value| cfg["mcpServers"]["aether"]["args"].clone();
+        assert!(args(&old)[2] != args(&req.mcp_config)[2] && args(&old)[4] != args(&req.mcp_config)[4]);
+        assert!(req.prompt.contains("Keep the jade note") && req.prompt.contains("Show my workspaces."));
+        assert!(req.prompt.contains("raw tool-call markup") && !req.prompt.contains("DISCARDED_OPENCODE_MARKUP"));
+        let mut client = Mcp::open(&req.mcp_config);
+        assert!(!client.call("list_workspaces", json!({})).1);
+        answer("Recovered OpenCode markup.")
+    }
+}
+
+#[test]
+fn opencode_pre_call_native_markup_recovers_once_and_never_loops() {
+    let (r, _) = saved_chat();
+    r.aether.assistant.set_opencode(Envelope::new(&[]));
+    r.aether.assistant.set_engine("opencode", false, 2).unwrap();
+    let runner = Arc::new(RecoverOpenCodeMarkup::default());
+    let hook = runner.clone();
+    r.aether.set_native_runner_for(Arc::new(move |id| (id == "opencode").then(|| hook.clone() as Arc<dyn NativeRunner>)));
+    r.aether.say("Keep the jade note").unwrap();
+    let response = r.aether.say("Show my workspaces.").unwrap().reply;
+    assert!(response.contains("Recovered OpenCode markup.") && !response.contains("DISCARDED_OPENCODE_MARKUP"));
+    assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Say { text, is_final: false } if text.contains("marcado interno de herramientas"))));
+    assert_eq!((runner.attempts.load(Ordering::SeqCst), tool_starts(&r)), (3, 1));
+    let history = r.memory.conversation_turns("tui", 10);
+    assert_eq!(history.len(), 4);
+    assert!(history.iter().all(|t| !t.text.contains("DISCARDED_OPENCODE_MARKUP")));
+
+    // Repeated pre-call NATIVE_MARKUP stops after one retry with a clear message; revoked lease never retries.
+    let fake = Arc::new(Fake::new(|_, _, _| {
+        Err(AssistantError::new(crate::aether::NATIVE_MARKUP, "OpenCode escribió una llamada de herramienta en vez de una respuesta"))
+    }));
+    let (r, envelope) = engine_rig("opencode", every_id(&fake));
+    let error = r.aether.say("Show my workspaces.").unwrap_err();
+    assert_eq!(error.code, NATIVE_UNAVAILABLE);
+    assert!(error.message.contains("marcado interno de herramientas en el reintento"), "{error:?}");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (2, 0));
+
+    let (r, _) = saved_chat();
+    r.aether.assistant.set_opencode(Envelope::new(&[]));
+    r.aether.assistant.set_engine("opencode", false, 2).unwrap();
+    let leases = r.aether.thread.leases.clone();
+    let fake = Arc::new(Fake::new(move |_, _, _| {
+        leases.invalidate();
+        Err(AssistantError::new(crate::aether::NATIVE_MARKUP, "OpenCode escribió una llamada de herramienta en vez de una respuesta"))
+    }));
+    r.aether.set_native_runner_for(every_id(&fake));
+    assert_eq!(r.aether.say("Show my workspaces.").unwrap_err().code, NATIVE_UNAVAILABLE);
+    assert_eq!((fake.runs.load(Ordering::SeqCst), tool_starts(&r)), (1, 0));
+}
