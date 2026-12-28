@@ -370,3 +370,197 @@ fn explicit_web_query_naming_a_cli_skips_local_prefetch_taint() {
     assert!(prefetch::explicit_source("revisa notes.md y busca en internet sobre claude"));
     assert!(prefetch::explicit_source("qué está haciendo claude"));
 }
+
+#[test]
+fn requires_explicit_web_call_and_one_shot_web_nudge_enforce_search_on_explicit_web_turns() {
+    for yes in [
+        "Investiga en internet qué RFC define HTTP/3 y en qué año se publicó",
+        "Busca en la web qué herramienta nativa tiene la Responses API de OpenAI",
+        "Search the web for Fly.io Hackmas 2026",
+        "Busca en internet novedades de Node.js 22",
+    ] {
+        assert!(research::requires_explicit_web_call(yes), "expected true for: {yes}");
+    }
+    for no in [
+        "¿Tienes internet?",
+        "¿Tienes salida a internet?",
+        "Sin internet, explícame HTTP/3",
+        "No busques en internet qué RFC define HTTP/3",
+        "implementa un botón para buscar en internet en src/tui/answer_actions.rs",
+        "cambia el proveedor de búsqueda web a tavily",
+        "búscalo en internet",
+    ] {
+        assert!(!research::requires_explicit_web_call(no), "expected false for: {no}");
+    }
+
+    // If the model answers an explicit web turn from memory on step 1, WEB_NUDGE fires once,
+    // prompting web_search, and after evidence arrives the prompt carries WEB_SYNTHESIS_NOTE.
+    let call = serde_json::json!({"calls":[{"tool":"web_search","args":{"query":"RFC HTTP 3 publicacion"}}]}).to_string();
+    let r = rig(&[
+        r#"{"say":"HTTP/3 se define en RFC 9114."}"#,
+        &call,
+        r#"{"say":"HTTP/3 está definido en el RFC 9114, publicado por el IETF en junio de 2022 sobre QUIC."}"#,
+    ], none());
+    let calls = fake(&r, Ok(sample()));
+    let reply = r.aether.say("Investiga en internet qué RFC define HTTP/3 y en qué año se publicó").unwrap().reply;
+    assert_eq!(*calls.lock().unwrap(), ["RFC HTTP 3 publicacion"]);
+    assert!(reply.contains("RFC 9114") && reply.contains("Fuentes de Claude Code"), "{reply}");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 3, "step 1 memory reply + step 2 web nudge + step 3 synthesis: {}", prompts.len());
+    assert!(prompts[1].contains("Call web_search now"), "expected WEB_NUDGE on step 2");
+    assert!(prompts[2].contains("Web evidence synthesis") && !prompts[2].contains("1–2 sentences, no extras"), "expected WEB_SYNTHESIS_NOTE on step 3");
+
+    // One-shot bound: if the model still refuses to call web_search after WEB_NUDGE, stop cleanly.
+    let r2 = rig(&[
+        r#"{"say":"Respuesta de memoria 1."}"#,
+        r#"{"say":"Respuesta de memoria 2."}"#,
+    ], none());
+    let calls2 = fake(&r2, Ok(sample()));
+    let reply2 = r2.aether.say("Busca en internet qué RFC define HTTP/3").unwrap().reply;
+    assert_eq!(reply2, "Respuesta de memoria 2.");
+    assert!(calls2.lock().unwrap().is_empty());
+    assert_eq!(r2.prompts().len(), 2, "WEB_NUDGE must be strictly one-shot");
+}
+
+#[test]
+fn failed_second_refinement_search_does_not_fall_back_to_exa_when_native_evidence_exists() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FlakySecondSearch {
+        calls: Arc<Mutex<Vec<String>>>,
+        count: Arc<AtomicUsize>,
+        ordinary: Arc<Seq>,
+    }
+
+    impl Provider for FlakySecondSearch {
+        fn name(&self) -> &'static str { "claude" }
+        fn model(&self) -> String { "search-model".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn native_search(&self) -> Option<crate::web_research::NativeSearch> {
+            let (calls, count) = (self.calls.clone(), self.count.clone());
+            Some(crate::web_research::NativeSearch::new("Claude Code", "Claude Code · WebSearch", move |query, _| {
+                calls.lock().unwrap().push(query.to_owned());
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(sample())
+                } else {
+                    Err("native refinement timeout".into())
+                }
+            }))
+        }
+        fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+            self.ordinary.run(prompt, stop, limits)
+        }
+    }
+
+    let step1 = serde_json::json!({"calls":[{"tool":"web_search","args":{"query":"energia solar Chile 2025"}}]}).to_string();
+    let step2 = serde_json::json!({"calls":[{"tool":"web_search","args":{"query":"energia solar Chile 2026 capacidad"}}]}).to_string();
+    let step3 = serde_json::json!({"say":"Chile superó hitos importantes de generación solar según la evidencia verificada."}).to_string();
+    let r = rig(&[&step1, &step2, &step3], none());
+
+    let native_calls = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(FlakySecondSearch {
+        calls: native_calls.clone(),
+        count: Arc::new(AtomicUsize::new(0)),
+        ordinary: r.seq.clone(),
+    });
+    r.aether.assistant.set_claude(provider);
+    r.aether.assistant.set_engine("claude", false, 1).unwrap();
+
+    let fallback_calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = fallback_calls.clone();
+    *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new(
+        "Exa", "Exa MCP", move |query, _| {
+            recorded.lock().unwrap().push(query.to_owned());
+            Ok(sample())
+        },
+    ));
+
+    let reply = r.aether.say("Busca en internet datos recientes de energía solar en Chile").unwrap().reply;
+    assert_eq!(*native_calls.lock().unwrap(), ["energia solar Chile 2025", "energia solar Chile 2026 capacidad"]);
+    assert!(fallback_calls.lock().unwrap().is_empty(), "must not fall back to Exa when Search 1 already returned native evidence");
+    assert!(reply.contains("Fuentes de Claude Code") && reply.contains("https://science.nasa.gov/eclipses/"), "{reply}");
+    assert!(!reply.contains("Exa"), "final reply must not mix Exa into a verified native turn: {reply}");
+}
+
+#[test]
+fn post_search_tool_use_failure_recovers_verified_web_evidence() {
+    struct SearchThenToolUse {
+        native_calls: Arc<Mutex<Vec<String>>>,
+        steps: Mutex<VecDeque<Result<String, AssistantError>>>,
+        prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Provider for SearchThenToolUse {
+        fn name(&self) -> &'static str { "claude" }
+        fn model(&self) -> String { "search-model".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn native_search(&self) -> Option<crate::web_research::NativeSearch> {
+            let calls = self.native_calls.clone();
+            Some(crate::web_research::NativeSearch::new("Claude Code", "Claude Code · WebSearch", move |query, _| {
+                calls.lock().unwrap().push(query.to_owned());
+                Ok(sample())
+            }))
+        }
+        fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            self.prompts.lock().unwrap().push(prompt.to_owned());
+            let next = self.steps.lock().unwrap().pop_front().unwrap_or_else(|| {
+                Err(AssistantError::tool_use("AGY intentó usar una herramienta nativa", "read_url_content", "other"))
+            });
+            next.map(|response| ProviderReply { response, model: "search-model".into(), usage: None })
+        }
+    }
+
+    let r = rig(&[], none());
+    let native_calls = Arc::new(Mutex::new(Vec::new()));
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let step1 = serde_json::json!({"calls":[{"tool":"web_search","args":{"query":"Hackmas fly.io"}}]}).to_string();
+    let err = || Err(AssistantError::tool_use("AGY intentó usar una herramienta nativa", "read_url_content", "other"));
+    let provider = Arc::new(SearchThenToolUse {
+        native_calls: native_calls.clone(),
+        steps: Mutex::new([Ok(step1), err(), err()].into_iter().collect()),
+        prompts: prompts.clone(),
+    });
+    r.aether.assistant.set_claude(provider);
+    r.aether.assistant.set_engine("claude", false, 1).unwrap();
+
+    let reply = r.aether.say("Busca en internet qué se sabe de la Hackmas de fly.io").unwrap().reply;
+    assert_eq!(*native_calls.lock().unwrap(), ["Hackmas fly.io"]);
+    assert!(!reply.contains("No pude pensar ahora"), "must recover WebRecord instead of fallback_say: {reply}");
+    assert!(reply.contains("El próximo eclipse será visible en Chile."), "expected verified WebRecord summary: {reply}");
+    assert!(reply.contains("Fuentes de Claude Code") && reply.contains("https://science.nasa.gov/eclipses/"), "{reply}");
+
+    let recorded_prompts = prompts.lock().unwrap();
+    assert!(recorded_prompts.len() >= 3, "expected step 1 + step 2 initial + retry: {}", recorded_prompts.len());
+    assert!(recorded_prompts[2].contains(ANSWER_NOW), "post-search tool_use retry must append ANSWER_NOW");
+    assert!(!recorded_prompts[2].contains("You tried to call `read_url_content`"), "must not emit named_native_reminder for foreign tool or after web evidence");
+
+    let final_says: Vec<String> = r.events().into_iter().filter_map(|e| match e {
+        AetherEvent::Say { text, is_final: true } => Some(text),
+        _ => None,
+    }).collect();
+    assert_eq!(final_says, vec![reply]);
+}
+
+#[test]
+fn explicit_web_nudge_uses_trusted_suffix_and_deterministic_backstop() {
+    let r = rig(&[
+        r#"{"say":"Respuesta de memoria 1."}"#,
+        r#"{"say":"Respuesta de memoria 2."}"#,
+    ], none());
+    let calls = fake(&r, Ok(sample()));
+
+    let reply = r.aether.say("Busca en internet el calendario de eclipses en Chile").unwrap().reply;
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 2, "step 1 + one-shot WEB_NUDGE before deterministic backstop");
+    assert!(prompts[0].contains("call web_search FIRST") && !prompts[0].contains("Web evidence synthesis"), "step 1 must carry pre-search WEB_CALL_NOTE");
+    let suffix = prompts[1].rsplit_once("</tool_results>\n").map(|(_, tail)| tail).unwrap_or("");
+    assert!(suffix.contains("Call web_search now") && prompts[1].contains("<tool_results>\n</tool_results>"), "WEB_NUDGE must be in trusted suffix outside <tool_results>");
+    assert_eq!(calls.lock().unwrap().len(), 1, "deterministic backstop must run public_question once");
+    assert!(reply.contains("El próximo eclipse será visible en Chile.") && reply.contains("Fuentes de Claude Code") && reply.contains("https://science.nasa.gov/eclipses/"), "{reply}");
+
+    let final_says: Vec<String> = r.events().into_iter().filter_map(|e| match e {
+        AetherEvent::Say { text, is_final: true } => Some(text),
+        _ => None,
+    }).collect();
+    assert_eq!(final_says, vec![reply]);
+}

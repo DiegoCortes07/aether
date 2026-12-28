@@ -96,3 +96,25 @@ fn technical_prose_quoting_json_key_names_survives_and_webrecord_falls_back_on_u
     assert!(reply.contains("https://code.claude.com/docs/en/cli-reference"), "{reply}");
     assert!(!reply.contains("invented.example") && !reply.contains("no devolvió un resumen"), "{reply}");
 }
+
+#[test]
+fn finalize_web_reply_keeps_query_named_domain_without_verified_links() {
+    let call = serde_json::json!({"calls":[{"tool":"web_search","args":{"query":"Hackmas de Fly.io 2026"}}]}).to_string();
+    let final_say = serde_json::json!({
+        "say": "Fly.io organiza Hackmas en 2026 para proyectos públicos de su comunidad. Visita https://fly.io/x o evil.example para inscribirte."
+    }).to_string();
+    let r = rig(&[&call, &final_say], none());
+    let query_hosts = crate::web_research::query_hosts("Hackmas de Fly.io 2026");
+    let evidence = crate::web_research::native_evidence_with_query_hosts(
+        "Fly.io organiza Hackmas en 2026 para proyectos públicos.",
+        &[],
+        Vec::new(),
+        None,
+        &query_hosts,
+    ).unwrap();
+    fake(&r, Ok(evidence));
+    let reply = r.aether.say("Busca en internet qué es la Hackmas de Fly.io").unwrap().reply;
+    assert!(reply.contains("Fly.io organiza Hackmas en 2026"), "{reply}");
+    assert!(reply.contains("sin enlaces verificables"), "{reply}");
+    assert!(!reply.contains("https://fly.io/x") && !reply.contains("evil.example"), "{reply}");
+}

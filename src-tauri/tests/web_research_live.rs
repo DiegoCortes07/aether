@@ -14,6 +14,7 @@ use agent_radar_lib::{
     assistant_openai_api::OpenAiApiProvider,
     assistant_opencode::OpenCodeProvider,
     collector::now_ms,
+    deepseek_balance::{KeyStore, OsKeyStore},
     monitor::Monitor,
     persistence::{EngineSettings, Memory},
     store::EventStore,
@@ -76,13 +77,23 @@ fn build_route(route: &str) -> LiveRoute {
         }
         "openai-api" => {
             let model = custom_model.as_deref().unwrap_or(DEFAULT_OPENAI_API_MODEL);
-            let key = Arc::new(|| std::env::var("OPENAI_API_KEY").ok().filter(|v| !v.trim().is_empty()));
+            let store = OsKeyStore::new("openai-api-key");
+            let key = Arc::new(move || {
+                store.get().ok().flatten()
+                    .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+                    .filter(|v| !v.trim().is_empty())
+            });
             let adapter = Arc::new(OpenAiApiProvider::new(key, model).expect("valid OpenAI API model"));
             LiveRoute { engine: "openai-api", adapter, search_label: "OpenAI API", audit_prefix: "https://api.openai.com/v1/responses" }
         }
         "anthropic-api" => {
             let model = custom_model.as_deref().unwrap_or(DEFAULT_ANTHROPIC_API_MODEL);
-            let key = Arc::new(|| std::env::var("ANTHROPIC_API_KEY").ok().filter(|v| !v.trim().is_empty()));
+            let store = OsKeyStore::new("anthropic-api-key");
+            let key = Arc::new(move || {
+                store.get().ok().flatten()
+                    .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+                    .filter(|v| !v.trim().is_empty())
+            });
             let adapter = Arc::new(AnthropicApiProvider::new(key, model, "").expect("valid Anthropic API model"));
             LiveRoute { engine: "anthropic-api", adapter, search_label: "Anthropic API", audit_prefix: "https://api.anthropic.com/v1/messages" }
         }
@@ -322,22 +333,29 @@ fn ten_queries_per_agent_matrix() {
             let started = Instant::now();
             let mut reply = match chat.say(case.prompt) {
                 Ok(turn) => turn.reply,
-                Err(_) => {
-                    failures.push(format!("{route_name}/{}: chat error", case.id));
+                Err(err) => {
+                    let msg = format!("{route_name}/{}: chat error code={}", case.id, err.code);
+                    println!("FAIL {msg}");
+                    failures.push(msg);
                     continue;
                 }
             };
             if reply.contains("¿Buscar en internet con ") {
                 reply = match chat.say("Buscar en internet") {
                     Ok(turn) => turn.reply,
-                    Err(_) => {
-                        failures.push(format!("{route_name}/{}: confirmation turn error", case.id));
+                    Err(err) => {
+                        let msg = format!("{route_name}/{}: confirmation turn error code={}", case.id, err.code);
+                        println!("FAIL {msg}");
+                        failures.push(msg);
                         continue;
                     }
                 };
             }
             let elapsed_ms = started.elapsed().as_millis();
             let audit: Vec<_> = memory.audit_list(100).into_iter().filter(|r| r.action_kind == "web_search").collect();
+            let audit_summary: Vec<String> = audit.iter().map(|r| {
+                format!("{}:{}", r.execution_status, r.target_session.as_deref().unwrap_or("-"))
+            }).collect();
             let native_ok = audit.iter().any(|r| {
                 r.execution_status == "auto_ok"
                     && r.target_session.as_deref().is_some_and(|s| s.starts_with(built.audit_prefix))
@@ -358,7 +376,12 @@ fn ten_queries_per_agent_matrix() {
             } else if let Some((body, _)) = reply.rsplit_once(&footer_without_sources) {
                 (body, 0)
             } else {
-                failures.push(format!("{route_name}/{}: missing native footer for {}", case.id, built.search_label));
+                let msg = format!(
+                    "{route_name}/{}: missing native footer for {} ms={elapsed_ms} audit={audit_summary:?} decision={:?} reply_chars={}",
+                    case.id, built.search_label, chat.web_decision(), reply.chars().count()
+                );
+                println!("FAIL {msg}");
+                failures.push(msg);
                 continue;
             };
             let words = body.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count();
@@ -376,10 +399,12 @@ fn ten_queries_per_agent_matrix() {
                 && memory.audit_list(100).into_iter().filter(|r| r.action_kind == "web_search").count() == audit.len();
 
             if !native_ok || fell_back_to_exa || has_placeholder || has_raw_url || words < 25 || non_ws < 180 || !anchors_ok || !followup_ok {
-                failures.push(format!(
-                    "{route_name}/{}: native_ok={native_ok} exa={fell_back_to_exa} words={words} non_ws={non_ws} sources={sources_count} placeholder={has_placeholder} raw_url={has_raw_url} anchors={anchors_ok} followup={followup_ok}",
+                let msg = format!(
+                    "{route_name}/{}: native_ok={native_ok} exa={fell_back_to_exa} words={words} non_ws={non_ws} sources={sources_count} placeholder={has_placeholder} raw_url={has_raw_url} anchors={anchors_ok} followup={followup_ok} ms={elapsed_ms} audit={audit_summary:?}",
                     case.id
-                ));
+                );
+                println!("FAIL {msg}");
+                failures.push(msg);
                 continue;
             }
             passed += 1;

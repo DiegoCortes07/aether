@@ -14,6 +14,7 @@ const MAX_MERGED_SOURCES: usize = 12;
 
 #[derive(Clone)]
 struct WebRecord {
+    query: String,
     provider: String,
     retrieved: String,
     summary: String,
@@ -353,7 +354,7 @@ impl Aether {
         prompt
     }
 
-    pub(super) fn public_question(&self, query: String, explicit: bool, engine: &EngineSnapshot) -> String {
+    pub(in crate::aether) fn public_question(&self, query: String, explicit: bool, engine: &EngineSnapshot) -> String {
         if let Some(why) = self.web_block() { return why; }
         let request = Request::new(query, engine);
         if !explicit && settings::load().mode == Mode::Ask {
@@ -403,6 +404,10 @@ impl Aether {
     }
 
     fn lookup(&self, request: &Request) -> (NativeSearch, Result<NativeAnswer, String>, String) {
+        self.lookup_with(request, true)
+    }
+
+    fn lookup_with(&self, request: &Request, allow_fallback: bool) -> (NativeSearch, Result<NativeAnswer, String>, String) {
         let mut target = self.search_target(request);
         let mut notice = String::new();
         let run = |target: &NativeSearch| {
@@ -411,7 +416,7 @@ impl Aether {
             self.search_evidence(&request.query, target)
         };
         let mut result = run(&target);
-        let auto_fallback = matches!(settings::load().mode, Mode::Auto | Mode::Always) && !request.pinned_provider;
+        let auto_fallback = allow_fallback && matches!(settings::load().mode, Mode::Auto | Mode::Always) && !request.pinned_provider;
         let failed = match &result {
             Err(err) if err == CANCELLED => None,
             Err(err) => Some(err == TRANSIENT),
@@ -557,7 +562,7 @@ impl Aether {
                 }
             }
             if let Some(why) = self.web_block() { return Err(why); }
-            render(evidence, label).ok_or_else(|| failure(label))
+            render_with_hosts(evidence, label, &web_research::query_hosts(&request.query)).ok_or_else(|| failure(label))
         }).map(|answer| format!("{notice}{answer}")).map_err(|why| format!("{notice}{why}"));
         self.save_search(&request, label, &reply, &notice);
         reply.unwrap_or_else(|why| why)
@@ -606,6 +611,26 @@ impl Aether {
         self.web.lock().unwrap().tainted_by_web
     }
 
+    pub(in crate::aether) fn has_web_evidence(&self) -> bool {
+        !self.web.lock().unwrap().evidence.is_empty()
+    }
+
+    /// True when this turn has web search enabled and clean (no web calls, evidence, ask prompt,
+    /// errors, blocks, or local-read taint yet) so a one-shot explicit-web nudge is safe to send.
+    pub(in crate::aether) fn can_nudge_web_search(&self) -> bool {
+        if self.web_block().is_some() { return false; }
+        let state = self.web.lock().unwrap();
+        state.turn.is_some()
+            && state.block_reason.is_none()
+            && !state.tainted_by_web
+            && !state.local_read_tainted
+            && state.searches_used == 0
+            && state.fetches_used == 0
+            && state.evidence.is_empty()
+            && state.ask_prompt.is_none()
+            && state.last_error.is_none()
+    }
+
     pub(in crate::aether) fn web_tool(&self, call: &Call, _original: Option<&str>) -> ToolOutcome {
         let refuse = |why: &str| self.refuse(&call.tool, &format!("{}: {why}", call.tool));
         if let Some(why) = self.web_block() { return refuse(&why); }
@@ -613,8 +638,15 @@ impl Aether {
         let field = if page { "url" } else { "query" };
         let Some(raw_value) = call.args.as_object().filter(|args| args.len() == 1)
             .and_then(|args| args.get(field)).and_then(Value::as_str) else { return refuse(INVALID_QUERY); };
-        let value = raw_value.trim();
-        if value.is_empty() { return refuse(INVALID_QUERY); }
+        let raw = raw_value.trim();
+        if raw.is_empty() { return refuse(INVALID_QUERY); }
+        let normalized = if page {
+            raw.to_owned()
+        } else {
+            if crate::assistant::redact(raw) != raw { return refuse(INVALID_QUERY); }
+            web_research::normalize_public_query(raw)
+        };
+        let value = normalized.as_str();
 
         let check = if page { web_fetch::validate(value) } else { validate_query(value) };
         if let Err(why) = check { return refuse(&why); }
@@ -684,11 +716,16 @@ impl Aether {
             let preserve_search = self.web.lock().unwrap().searches_used > 0;
             self.read_page(value, preserve_search).map(|(page_ans, _)| (page_ans, label, String::new()))
         } else {
-            let (target, result, notice) = self.lookup(&request);
-            let reply = result.as_ref().map_err(|e| e.to_owned()).and_then(|evidence|
-                render(evidence.clone(), target.label).ok_or_else(|| failure(target.label)))
-                .map(|answer| format!("{notice}{answer}"));
-            self.save_search(&request, target.label, &reply, &notice);
+            let has_native_evidence = self.web.lock().unwrap().evidence.iter()
+                .any(|rec| !matches!(rec.provider.as_str(), "Exa" | "Tavily" | "HTTPS"));
+            let (target, result, notice) = self.lookup_with(&request, !has_native_evidence);
+            if result.is_ok() || !has_native_evidence {
+                let extra_hosts = web_research::query_hosts(&request.query);
+                let reply = result.as_ref().map_err(|e| e.to_owned()).and_then(|evidence|
+                    render_with_hosts(evidence.clone(), target.label, &extra_hosts).ok_or_else(|| failure(target.label)))
+                    .map(|answer| format!("{notice}{answer}"));
+                self.save_search(&request, target.label, &reply, &notice);
+            }
             result.map(|answer| (answer, target.label, notice))
         };
         match result {
@@ -705,6 +742,7 @@ impl Aether {
                         state.allowed_urls.insert(row.url.clone());
                     }
                     state.evidence.push(WebRecord {
+                        query: value.to_owned(),
                         provider: label.to_owned(),
                         retrieved: answer.retrieved.clone(),
                         summary: redact_public(&answer.summary),
@@ -725,7 +763,7 @@ impl Aether {
     }
 
     pub(in crate::aether) fn finalize_web_reply(&self, raw_reply: &str) -> String {
-        let (evidence, ask_prompt, last_error) = {
+        let (evidence, ask_prompt, last_error, original_user) = {
             let mut state = self.web.lock().unwrap();
             if state.finalized {
                 return raw_reply.to_owned();
@@ -738,6 +776,7 @@ impl Aether {
                 std::mem::take(&mut state.evidence),
                 state.ask_prompt.take(),
                 state.last_error.take(),
+                state.original_user.clone(),
             )
         };
         if !evidence.is_empty() {
@@ -745,8 +784,17 @@ impl Aether {
             let mut providers: Vec<String> = Vec::new();
             let mut notices: Vec<String> = Vec::new();
             let mut fallback_summaries: Vec<String> = Vec::new();
+            let mut query_host_allowlist: Vec<String> = original_user
+                .as_deref()
+                .map(web_research::query_hosts)
+                .unwrap_or_default();
             let mut retrieved = String::new();
             for rec in evidence {
+                for host in web_research::query_hosts(&rec.query) {
+                    if !query_host_allowlist.contains(&host) {
+                        query_host_allowlist.push(host);
+                    }
+                }
                 if !providers.iter().any(|p| p == &rec.provider) {
                     providers.push(rec.provider);
                 }
@@ -767,7 +815,12 @@ impl Aether {
                     }
                 }
             }
-            let hosts: Vec<String> = sources.iter().filter_map(|row| prose::host(&row.url)).collect();
+            let mut hosts: Vec<String> = sources.iter().filter_map(|row| prose::host(&row.url)).collect();
+            for host in query_host_allowlist {
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
             let cleaned = plain_summary(&without_model_citations(raw_reply), &hosts)
                 .or_else(|| {
                     (!fallback_summaries.is_empty())

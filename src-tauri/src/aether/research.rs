@@ -15,7 +15,7 @@ pub(super) const FETCH: &str = "web_fetch";
 pub(super) const TOOL: &str = "web_search";
 pub(super) const INTENT: &str = "web_research_intent";
 pub(super) const OFFLINE: &str = "Modo sin conexión: no se envió la consulta web.";
-const INVALID_QUERY: &str = "Usa una consulta pública breve y concreta (o una URL HTTPS pública sencilla), sin datos locales ni credenciales.";
+const INVALID_QUERY: &str = "Usa palabras clave públicas en texto plano (sin /, \\, =, %, comillas invertidas ni URLs; por ejemplo «HTTP 3» en lugar de «HTTP/3»), sin datos locales ni credenciales.";
 pub(super) const CANCELLED: &str = "La búsqueda web se canceló o el modo plan está activo.";
 
 pub(super) fn is_web_tool(name: &str) -> bool {
@@ -132,6 +132,47 @@ fn outside(text: &str) -> bool {
 pub(super) fn is_explicit_web_turn(user: &str) -> bool {
     let text = words(user);
     outside(&text) && !declines_lookup(&fold_ascii(user))
+}
+
+fn has_local_code_file(user: &str) -> bool {
+    fold_ascii(user).split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '.'))
+        .any(|token| {
+            !matches!(token, "node.js" | "next.js" | "vue.js" | "nuxt.js" | "express.js"
+                | "nest.js" | "three.js" | "d3.js" | "react.js")
+                && token.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && matches!(ext,
+                    "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java" | "cs" | "md"
+                    | "txt" | "json" | "toml" | "yaml" | "yml" | "ini" | "conf" | "log"
+                    | "c" | "h" | "cpp" | "sh" | "ps1" | "html" | "css"))
+        })
+}
+
+/// Whether `user` explicitly asks to search the public web for a concrete topic (so skipping `web_search`
+/// in favor of pretraining memory warrants a one-shot deterministic nudge). Excludes capability questions,
+/// provider-switch commands, opt-outs, local-scope/coding requests, and bare subjectless references.
+pub(in crate::aether) fn requires_explicit_web_call(user: &str) -> bool {
+    let text = words(user);
+    let local_command = text.split_whitespace().next().is_some_and(|w| matches!(w,
+        "implementa" | "crea" | "edita" | "modifica" | "corrige" | "arregla"
+        | "lanza" | "ejecuta" | "borra" | "elimina" | "programa"
+        | "dile" | "envia" | "enviale" | "manda" | "mandale"
+        | "implement" | "create" | "edit" | "modify" | "fix" | "run" | "build" | "delete"
+    ));
+    let has_subject = text.split_whitespace().any(|w| !matches!(w,
+        "busca" | "buscar" | "busques" | "investiga" | "investigar" | "averigua" | "averiguar"
+        | "consulta" | "consultar" | "search" | "research" | "en" | "por" | "a" | "la" | "el"
+        | "de" | "del" | "the" | "on" | "for" | "internet" | "web" | "google" | "online"
+        | "eso" | "esto" | "lo" | "ya" | "ahora" | "favor"
+    ));
+    session::action(user).is_none()
+        && has_subject
+        && is_explicit_web_turn(user)
+        && !is_capability_question(user)
+        && super::provider_intent::detect(user).is_none()
+        && !super::investigation_intent::local_scope(user)
+        && !has_local_code_file(user)
+        && !local_command
+        && !reference(&text)
 }
 
 /// Whether the user's raw turn explicitly asked to search or research (used only in opt-in Mode::Ask).
@@ -656,58 +697,26 @@ fn redact_public(text: &str) -> String {
     out
 }
 
-/// One printed call object (`{"tool":...}` or `{"name":...,"args"|"arguments"|"input"|"parameters":...}`),
-/// scoped to `{...}` spans so ordinary technical prose quoting a key name (`"tool":`) is not wiped.
-fn prints_one_call(text: &str) -> bool {
-    let normalized = text.replace('\'', "\"").replace("\\\"", "\"");
-    let bytes = normalized.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'{' {
-            i += 1;
-            continue;
-        }
-        let mut depth = 0usize;
-        let mut end = normalized.len();
-        for (offset, &b) in bytes[i..].iter().enumerate() {
-            match b {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = i + offset + 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let span = &normalized[i..end];
-        let has_key = |name: &str| {
-            let needle = format!("\"{name}\"");
-            span.match_indices(&needle).any(|(at, found)| span[at + found.len()..].trim_start().starts_with(':'))
-        };
-        if has_key("tool")
-            || (has_key("name") && ["args", "arguments", "input", "parameters"].iter().any(|name| has_key(name)))
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 /// The words of a model or a page without secrets, printed calls or addresses that are not a verified source's.
 fn plain_summary(raw: &str, hosts: &[String]) -> Option<String> {
     let text = protocol::final_answer(&redact_public(raw));
-    if prints_one_call(&text) || protocol::prints_calls(&text) || protocol::printed_native_call(&text) {
+    if prose::prints_one_call(&text) || protocol::prints_calls(&text) || protocol::printed_native_call(&text) {
         return None;
     }
-    prose::clean(&text, hosts).filter(|text| !prints_one_call(text) && !protocol::prints_calls(text))
+    prose::clean(&text, hosts).filter(|text| !prose::prints_one_call(text) && !protocol::prints_calls(text))
 }
 
 fn render(answer: NativeAnswer, label: &str) -> Option<String> {
-    let hosts: Vec<_> = answer.sources.iter().filter_map(|row| prose::host(&row.url)).collect();
+    render_with_hosts(answer, label, &[])
+}
+
+fn render_with_hosts(answer: NativeAnswer, label: &str, extra_hosts: &[String]) -> Option<String> {
+    let mut hosts: Vec<_> = answer.sources.iter().filter_map(|row| prose::host(&row.url)).collect();
+    for host in extra_hosts {
+        if !host.is_empty() && !hosts.contains(host) {
+            hosts.push(host.clone());
+        }
+    }
     let summary = plain_summary(&answer.summary, &hosts);
     if answer.sources.is_empty() {
         // Some versions of Codex emit a completed web_search item with the
@@ -834,7 +843,8 @@ impl Aether {
     }
 
     pub(super) fn execute_web_search(&self, query: &str, target: &NativeSearch) -> Result<String, String> {
-        self.fetch_web(query, target, |answer| render(answer, target.label))
+        let extra_hosts = web_research::query_hosts(query);
+        self.fetch_web(query, target, |answer| render_with_hosts(answer, target.label, &extra_hosts))
     }
 
     fn fetch_web<T>(&self, query: &str, target: &NativeSearch, present: impl FnOnce(NativeAnswer) -> Option<T>) -> Result<T, String> {
