@@ -3,6 +3,8 @@
 //! This describes one approved attempt; it contains no session file, transcript,
 //! CLI argument list, credentials, or resume identifier.
 
+pub mod activity;
+
 use crate::{
     Approval, ApprovalBinding, Effects, Limits, Permit, Recipe, RecipeKind,
     RecipeSource, RetryBudget, Run, Step,

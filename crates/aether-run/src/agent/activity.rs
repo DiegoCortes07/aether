@@ -1,0 +1,94 @@
+//! Bounded Codex activity is observational only, not an execution receipt.
+use serde::{Deserialize, Serialize};
+
+pub const MAX_EVENTS: usize = 32;
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Event {
+    pub seq: u64,
+    pub at_ms: u64,
+    pub state: String,
+    pub reason: Option<String>,
+    pub exit_code: Option<i32>,
+}
+
+pub fn valid_state(state: &str, reason: Option<&str>, code: Option<i32>) -> bool {
+    matches!((state, reason, code),
+        ("accepted" | "running" | "stopping", None, None)
+        | ("waiting", Some("quota"), Some(1..=255))
+        | ("ended", Some("completed"), Some(0))
+        | ("ended", Some("agent_failed"), None | Some(1..=255))
+        | ("ended", Some("cancelled"), None)
+        | ("ended", Some("quota_stopped_by_user"), Some(1..=255)))
+}
+
+fn follows(previous: &Event, current: &Event, complete: bool) -> bool {
+    if previous.at_ms > current.at_ms { return false; }
+    match (previous.state.as_str(), current.state.as_str(), current.reason.as_deref()) {
+        ("accepted", "running", _) | ("accepted", "ended", Some("cancelled")) => true,
+        ("running", "waiting" | "stopping", _) => true,
+        ("running", "ended", Some("agent_failed" | "completed")) => true,
+        ("waiting", "ended", Some("quota_stopped_by_user")) => previous.exit_code == current.exit_code,
+        ("stopping", "ended", Some("cancelled")) => true,
+        // Missing sidecar writes can skip intermediate transitions, never
+        // resurrect the agent or permit a different outcome after a stop.
+        ("accepted", "waiting" | "stopping" | "ended", _) | ("running", "ended", _) => !complete,
+        _ => false,
+    }
+}
+
+/// Validate a whole prefix, not an unanchored suffix. The PC requests the
+/// small full history to detect changed or missing previously observed events.
+pub fn valid_history(events: &[Event], complete: bool) -> bool {
+    events.len() <= MAX_EVENTS
+        && (!complete || events.first().is_some_and(|event| event.state == "accepted"))
+        && events.iter().enumerate().all(|(index, event)| {
+            event.seq == index as u64 + 1 && event.at_ms > 0
+                && valid_state(&event.state, event.reason.as_deref(), event.exit_code)
+                && (index == 0 || follows(&events[index - 1], event, complete))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(seq: u64, state: &str, reason: Option<&str>, code: Option<i32>) -> Event {
+        Event { seq, at_ms: seq * 100, state: state.into(), reason: reason.map(str::to_owned), exit_code: code }
+    }
+
+    #[test]
+    fn consecutive_history_cannot_skip_running_or_resume_after_quota() {
+        let accepted = event(1, "accepted", None, None);
+        let running = event(2, "running", None, None);
+        let quota = event(3, "waiting", Some("quota"), Some(1));
+        let end = event(4, "ended", Some("quota_stopped_by_user"), Some(1));
+        let mut all = [accepted, running, quota, end];
+        assert!(valid_history(&all, true));
+        for other in [event(4, "running", None, None), event(4, "ended", Some("completed"), Some(0)),
+                      event(4, "ended", Some("quota_stopped_by_user"), Some(2))] {
+            all[3] = other;
+            assert!(!valid_history(&all, true));
+            assert!(!valid_history(&all, false));
+        }
+        let skipped = [all[0].clone(), event(2, "waiting", Some("quota"), Some(1))];
+        assert!(!valid_history(&skipped, true));
+        assert!(valid_history(&skipped, false));
+    }
+
+    #[test]
+    fn reject_gaps_invalid_shapes_and_backwards_clocks_but_allow_early_cancel() {
+        let accepted = event(1, "accepted", None, None);
+        let cancelled = event(2, "ended", Some("cancelled"), None);
+        assert!(valid_history(&[accepted.clone(),cancelled.clone()], true));
+        let mut older = cancelled;
+        older.at_ms = 1;
+        for bad in [event(3,"running",None,None), event(2,"waiting",Some("quota"),Some(-1)),
+                    event(2,"ended",Some("other"),None), older] {
+            assert!(!valid_history(&[accepted.clone(),bad], false));
+        }
+        assert!(!valid_history(&[], true));
+        assert!(valid_history(&[], false));
+    }
+}

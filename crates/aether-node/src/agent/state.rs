@@ -36,20 +36,33 @@ impl StatusRecord {
     fn matches(&self, run: &str, digest: &str) -> bool {
         self.version == VERSION && self.run == run && self.attempt == 1
             && self.epoch == 1 && self.spec_sha == digest
-            && match (self.state.as_str(), self.reason.as_deref(), self.exit_code) {
-                ("accepted" | "running" | "stopping", None, None) => true,
-                ("waiting", Some("quota"), Some(code)) => code != 0,
-                ("ended", Some("completed"), Some(0)) => true,
-                ("ended", Some("agent_failed"), code) => code != Some(0),
-                ("ended", Some("cancelled"), None) => true,
-                ("ended", Some("quota_stopped_by_user"), Some(code)) => code != 0,
-                _ => false,
-            }
+            && aether_run::agent::activity::valid_state(&self.state, self.reason.as_deref(), self.exit_code)
     }
 }
 
 pub(super) fn write_status(dir: &Path, status: &StatusRecord) -> Result<(), String> {
-    replace_json_atomic(dir, "status.json", status)
+    // Status remains authoritative. Activity capture runs only after its durable
+    // replacement and is deliberately best-effort, so an event disk failure can
+    // never change cancellation or worker safety semantics.
+    let previous = previous_status(dir).ok();
+    replace_json_atomic(dir, "status.json", status)?;
+    let _ = super::events::record_transition(dir, previous.as_ref(), status);
+    Ok(())
+}
+
+fn previous_status(dir: &Path) -> Result<StatusRecord, String> {
+    let file = OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join("status.json")).map_err(|_| "previous status unavailable")?;
+    let meta = file.metadata().map_err(|_| "previous status unavailable")?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o077 != 0 || meta.nlink() != 1 || meta.len() > 16 * 1024
+    { return Err("unsafe previous status".into()); }
+    let mut bytes = Vec::new();
+    file.take(16 * 1024 + 1).read_to_end(&mut bytes)
+        .map_err(|_| "previous status unavailable")?;
+    if bytes.len() > 16 * 1024 { return Err("previous status too large".into()); }
+    serde_json::from_slice(&bytes).map_err(|_| "previous status malformed".into())
 }
 
 fn private_dir(path: &Path) -> bool {
@@ -111,6 +124,7 @@ impl AgentNode {
         write_bytes_atomic(&dir, "spec.json", wire.as_bytes())?;
         write_json_atomic(&dir, "approval.json", approval)?;
         write_json_atomic(&dir, "status.json", &status)?;
+        let _ = super::events::record_initial(&dir, &status);
         sync_dir(&parent)?;
         sync_dir(&self.root.join("runs"))?;
         Ok(status)

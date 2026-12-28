@@ -4,6 +4,7 @@
 //! policy, reads a Codex session file, or resumes an existing conversation.
 
 mod result;
+mod events;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -86,6 +87,8 @@ enum Request {
     Start { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval, session_alias: String, codex_version: String, model: String },
     #[serde(rename = "agent_status")]
     Status { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
+    #[serde(rename = "agent_events")]
+    Events { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, after: u64 },
     #[serde(rename = "agent_result")]
     ResultOffer { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
     #[serde(rename = "agent_recv")]
@@ -96,9 +99,9 @@ enum Request {
 
 impl Request {
     fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Put { rid, .. } | Self::Cancel { rid, .. }
-        | Self::ResultOffer { rid, .. } | Self::ResultChunk { rid, .. } => *rid } }
+        | Self::ResultOffer { rid, .. } | Self::ResultChunk { rid, .. } | Self::Events { rid, .. } => *rid } }
     fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Put { v, .. } | Self::Cancel { v, .. }
-        | Self::ResultOffer { v, .. } | Self::ResultChunk { v, .. } => *v } }
+        | Self::ResultOffer { v, .. } | Self::ResultChunk { v, .. } | Self::Events { v, .. } => *v } }
 }
 
 struct AgentNode { policy: AgentPolicy, root: PathBuf }
@@ -180,6 +183,12 @@ impl AgentNode {
             } => self.start(rid, run, attempt, epoch, spec_sha, spec, approval, session_alias, codex_version, model),
             Request::Status { run, attempt, epoch, spec_sha, .. } => {
                 self.status(rid, &run, attempt, epoch, &spec_sha)
+            }
+            Request::Events { run, attempt, epoch, spec_sha, after, .. } => {
+                match events::read(self, &run, attempt, epoch, &spec_sha, after) {
+                    Ok(result) => json!({"rid":rid,"ok":true,"result":result}),
+                    Err(_) => failure(rid, "conflict", "agent_activity_unavailable"),
+                }
             }
             Request::ResultOffer { run, attempt, epoch, spec_sha, .. } => {
                 match result::offer(self, &run, attempt, epoch, &spec_sha) {

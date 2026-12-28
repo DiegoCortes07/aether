@@ -48,6 +48,16 @@ fn status_and_cancel_bind_the_exact_attempt_identity() {
 }
 
 #[test]
+fn agent_events_request_requires_full_frozen_identity_and_cursor() {
+    let request = br#"{"op":"agent_events","v":1,"rid":8,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":1,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","after":0}"#;
+    assert!(matches!(serde_json::from_slice::<Request>(request), Ok(Request::Events { after: 0, .. })));
+    let missing_cursor = br#"{"op":"agent_events","v":1,"rid":8,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":1,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+    let extra = br#"{"op":"agent_events","v":1,"rid":8,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":1,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","after":0,"session":"leak"}"#;
+    assert!(serde_json::from_slice::<Request>(missing_cursor).is_err());
+    assert!(serde_json::from_slice::<Request>(extra).is_err());
+}
+
+#[test]
 fn explicit_cancel_ends_quota_wait_without_reporting_success() {
     let mut status = StatusRecord {
         version: 1,
@@ -144,6 +154,56 @@ fn early_cancel_is_a_durable_fence_even_when_start_arrives_late() {
     assert_eq!(f.request("agent_status", &sha)["result"]["state"], "ended");
     assert_eq!(f.request("agent_status", &"0".repeat(64))["ok"], false);
     assert!(!f.0.run_dir(RUN, 1).exists());
+}
+
+#[test]
+fn activity_pages_are_ordered_identity_bound_and_exclusive() {
+    let f = Fixture::new("events");
+    let (sha, start) = f.prepare();
+    f.seed_wait(&start);
+    let request = |after| serde_json::from_value::<Request>(json!({
+        "op":"agent_events", "v":1, "rid":11, "run":RUN, "attempt":1,
+        "epoch":1, "spec_sha":sha, "after":after
+    })).unwrap();
+    let page = f.0.handle(request(0));
+    assert_eq!(page["ok"], true);
+    assert_eq!(page["result"]["run"], RUN);
+    assert_eq!(page["result"]["attempt"], 1);
+    assert_eq!(page["result"]["epoch"], 1);
+    assert_eq!(page["result"]["spec_sha"], sha);
+    assert_eq!(page["result"]["after"], 0);
+    let events = page["result"]["events"].as_array().unwrap();
+    assert_eq!(events.iter().map(|event| event["seq"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(events.iter().map(|event| event["state"].as_str().unwrap()).collect::<Vec<_>>(), ["accepted", "running", "waiting"]);
+    assert!(events.iter().all(|event| event["at_ms"].as_u64().unwrap() > 0));
+    assert_eq!(events[2]["reason"], "quota");
+    assert_eq!(events[2]["exit_code"], 1);
+    assert_eq!(page["result"]["complete"], true);
+    let next = f.0.handle(request(1));
+    assert_eq!(next["result"]["events"].as_array().unwrap().len(), 2);
+    assert_eq!(next["result"]["events"][0]["seq"], 2);
+    assert_eq!(f.0.handle(request(4))["ok"], false);
+}
+
+#[test]
+fn event_persistence_failure_never_breaks_status_or_fabricates_history() {
+    let f = Fixture::new("events-failure");
+    let (sha, start) = f.prepare();
+    let Request::Start { spec, approval, .. } = &start else { panic!("expected start") };
+    let parsed = AgentSpec::parse(spec.as_bytes()).unwrap();
+    let accepted = f.0.publish(&parsed, spec, approval).unwrap();
+    let dir = f.0.run_dir(RUN, 1);
+    fs::remove_file(dir.join(events::EVENTS_FILE)).unwrap();
+    fs::create_dir(dir.join("events.json")).unwrap();
+    let mut running = accepted;
+    running.state = "running".into();
+    assert!(write_status(&dir, &running).is_ok());
+    assert_eq!(super::status_response(1, running.clone())["result"]["state"], "running");
+    let page = f.0.handle(serde_json::from_value(json!({"op":"agent_events","v":1,"rid":1,
+        "run":RUN,"attempt":1,"epoch":1,"spec_sha":sha,"after":0})).unwrap());
+    assert_eq!(page["ok"], true);
+    assert_eq!(page["result"]["complete"], false);
+    assert_eq!(page["result"]["events"].as_array().unwrap().len(), 0);
 }
 
 #[test]
