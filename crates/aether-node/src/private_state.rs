@@ -15,6 +15,30 @@ pub(crate) enum ReadError {
     Changed,
 }
 
+pub(crate) fn private_regular(meta: &std::fs::Metadata) -> bool {
+    meta.is_file() && meta.uid() == unsafe { libc::geteuid() }
+        && meta.mode() & 0o077 == 0 && meta.nlink() == 1
+}
+
+/// Verify every existing directory, not just the file at the end of the path.
+/// Callers derive targets from the validated state root and fixed path components.
+pub(crate) fn safe_directory_chain(root: &Path, target: &Path) -> bool {
+    fn private(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0
+        })
+    }
+    let Ok(relative) = target.strip_prefix(root) else { return false };
+    if !private(root) { return false; }
+    let mut current = root.to_path_buf();
+    for part in relative.components() {
+        let std::path::Component::Normal(name) = part else { return false };
+        current.push(name);
+        if !private(&current) { return false; }
+    }
+    true
+}
+
 /// Opens a private regular file without following a final symlink or blocking on a FIFO.
 /// The descriptor's identity and size must remain stable through the bounded read.
 pub(crate) fn read_private(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ReadError> {
@@ -24,11 +48,7 @@ pub(crate) fn read_private(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Rea
         .open(path)
         .map_err(|_| ReadError::Unavailable)?;
     let before = file.metadata().map_err(|_| ReadError::Unavailable)?;
-    if !before.is_file()
-        || before.uid() != unsafe { libc::geteuid() }
-        || before.mode() & 0o077 != 0
-        || before.nlink() != 1
-    {
+    if !private_regular(&before) {
         return Err(ReadError::Unsafe);
     }
     let max_u64 = u64::try_from(max_bytes).map_err(|_| ReadError::TooLarge)?;
@@ -57,17 +77,12 @@ pub(crate) fn read_private(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Rea
     Ok(bytes)
 }
 
-fn same_file_state(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
-    before.is_file()
-        && after.is_file()
+pub(crate) fn same_file_state(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    private_regular(before)
+        && private_regular(after)
         && before.dev() == after.dev()
         && before.ino() == after.ino()
-        && before.uid() == after.uid()
-        && after.uid() == unsafe { libc::geteuid() }
-        && before.nlink() == 1
-        && after.nlink() == 1
         && before.mode() == after.mode()
-        && after.mode() & 0o077 == 0
         && before.len() == after.len()
         && before.mtime() == after.mtime()
         && before.mtime_nsec() == after.mtime_nsec()

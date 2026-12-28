@@ -508,6 +508,125 @@ fn start_is_idempotent_and_mismatched_digest_conflicts() {
     drop(node); let _ = fs::remove_dir_all(root);
 }
 
+fn approved_start(run: &Run) -> Request {
+    let approval = Approval::bind(&serde_json::to_vec(run).unwrap(), ApprovalBinding {
+        project: run.project.clone(),
+        source_sha: run.source_sha.clone(),
+        destination: run.destination.clone(),
+        recipe_sha: aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap()),
+        limits: run.permit.limits.clone(),
+    }, u64::MAX).unwrap();
+    start(run, approval)
+}
+
+#[test]
+fn shared_or_linked_serve_lock_never_reserves_an_attempt() {
+    use std::os::unix::fs::symlink;
+    let (node, root, run) = setup();
+    let path = root.join("state/serve.lock");
+    let other = root.join("other");
+    fs::write(&other, b"preserve").unwrap();
+    fs::set_permissions(&other, Permissions::from_mode(0o600)).unwrap();
+
+    for kind in ["link", "alias", "public"] {
+        match kind {
+            "link" => symlink(&other, &path).unwrap(),
+            "alias" => fs::hard_link(&other, &path).unwrap(),
+            _ => {
+                fs::write(&path, b"").unwrap();
+                fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+        assert!(matches!(node.handle(approved_start(&run)), Response::Error { reason, .. }
+            if reason == "state_busy"));
+        assert_eq!(node.backend().starts.get(), 0);
+        assert!(!root.join("state/runs").join(&run.id).exists());
+        assert_eq!(fs::read(&other).unwrap(), b"preserve");
+        fs::remove_file(&path).unwrap();
+    }
+    assert!(matches!(node.handle(approved_start(&run)), Response::Accepted { .. }));
+    assert_eq!(node.backend().starts.get(), 1);
+    drop(node);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn invalid_launch_and_preexisting_log_or_state_never_start_or_replace_a_file() {
+    use std::os::unix::fs::symlink;
+    for kind in ["other-unit", "linked-launch", "missing-receipt-target", "missing-state-target",
+        "linked-log", "existing-log"] {
+        let (node, root, run) = setup();
+        assert!(matches!(node.handle(approved_start(&run)), Response::Accepted { .. }));
+        let dir = root.join("state/runs").join(&run.id).join("1");
+        let other = root.join("other");
+        fs::write(&other, b"preserve").unwrap();
+        let launch = dir.join("launch.json");
+        match kind {
+            "other-unit" => fs::write(&launch, br#"{"version":1,"unit":"other.service","atMs":1}"#).unwrap(),
+            "linked-launch" => fs::hard_link(&launch, root.join("other-launch")).unwrap(),
+            "missing-receipt-target" => symlink(root.join("absent"), dir.join("receipt.json")).unwrap(),
+            "missing-state-target" => symlink(root.join("absent"), dir.join("state.json")).unwrap(),
+            "linked-log" => symlink(&other, dir.join("output.log")).unwrap(),
+            _ => fs::write(dir.join("output.log"), b"old log").unwrap(),
+        }
+        assert!(node.exec_attempt(&run.id, 1).is_err(), "{kind}");
+        assert_eq!(fs::read(&other).unwrap(), b"preserve");
+        if kind == "existing-log" { assert_eq!(fs::read(dir.join("output.log")).unwrap(), b"old log"); }
+        for name in ["state.json", "receipt.json"] {
+            assert!(!dir.join(name).exists(), "did not admit a worker for {kind}");
+            if kind == "missing-state-target" && name == "state.json"
+                || kind == "missing-receipt-target" && name == "receipt.json" {
+                assert!(dir.join(name).is_symlink());
+            }
+        }
+        drop(node);
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn moving_a_sealed_attempt_behind_a_link_cannot_redirect_execution_or_status() {
+    let (node, root, run) = setup();
+    let request = approved_start(&run);
+    assert!(matches!(node.handle(request.clone()), Response::Accepted { .. }));
+    let dir = root.join("state/runs").join(&run.id).join("1");
+    let moved = root.join("moved");
+    fs::rename(&dir, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &dir).unwrap();
+    assert!(node.exec_attempt(&run.id, 1).is_err());
+    assert!(matches!(node.handle(request), Response::Conflict { .. }));
+    let status = Request::Status { v: 1, rid: 2, run: run.id.clone(), attempt: 1, epoch: 1 };
+    assert!(matches!(node.handle(status), Response::Conflict { .. }));
+    assert_eq!(node.backend().starts.get(), 1);
+    assert!(!moved.join("output.log").exists());
+    assert!(!moved.join("state.json").exists());
+    drop(node);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn duplicate_start_cannot_claim_an_end_if_the_terminal_proof_was_not_saved() {
+    let (node, root, run) = setup();
+    let request = approved_start(&run);
+    assert!(matches!(node.handle(request.clone()), Response::Accepted { .. }));
+    let dir = root.join("state/runs").join(&run.id).join("1");
+    let state = dir.join("state.json");
+    fs::write(&state, br#"{"version":1,"state":"running","desired":"run","at_ms":1}"#).unwrap();
+    fs::set_permissions(&state, Permissions::from_mode(0o600)).unwrap();
+    node.backend().active.set(false);
+    fs::write(dir.join(".receipt.json.new"), b"partial").unwrap();
+    let status = Request::Status { v: 1, rid: 2, run: run.id.clone(), attempt: 1, epoch: 1 };
+    for operation in [request, status] {
+        assert!(matches!(node.handle(operation), Response::Error { reason, .. }
+            if reason == "terminal_receipt_write_failed"));
+        assert!(!dir.join("receipt.json").exists());
+        assert_eq!(fs::read(dir.join(".receipt.json.new")).unwrap(), b"partial");
+    }
+    assert_eq!(node.backend().starts.get(), 1);
+    drop(node);
+    let _ = fs::remove_dir_all(root);
+}
+
 #[test]
 fn a_second_link_to_the_exact_saved_spec_blocks_worker_admission() {
     let (node, root, run) = setup();

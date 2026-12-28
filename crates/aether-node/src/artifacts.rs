@@ -1,4 +1,5 @@
 //! Read-only, fixed-name result transfer for approved release attempts.
+use super::private_state::safe_directory_chain;
 use super::{Backend, Node, Receipt, Identity, owner_matches_policy, receipt_matches, read_json, lock, valid_run_id, lower_hex};
 use serde::Serialize;
 use super::checkout::{MAX_OUTPUT as MAX_FILE, OutputStamp, RELEASE_OUTPUTS as FILES};
@@ -54,19 +55,6 @@ fn safe_regular_chain(root: &Path, target: &Path) -> bool {
     if !root_meta.is_dir() || root_meta.file_type().is_symlink() { return false; }
     let Ok(meta) = fs::symlink_metadata(target) else { return false };
     meta.is_file() && !meta.file_type().is_symlink() && meta.nlink() == 1
-}
-fn safe_directory_chain(root: &Path, target: &Path) -> bool {
-    if !target.starts_with(root) { return false; }
-    let mut current = root.to_path_buf();
-    let Ok(base) = fs::symlink_metadata(&current) else { return false };
-    if !base.is_dir() || base.file_type().is_symlink() || base.uid()!=unsafe{libc::geteuid()} || base.mode()&0o077!=0 { return false; }
-    let Some(relative) = target.strip_prefix(root).ok() else { return false };
-    for part in relative.components() {
-        current.push(part);
-        let Ok(meta) = fs::symlink_metadata(&current) else { return false };
-        if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid()!=unsafe{libc::geteuid()} || meta.mode()&0o077!=0 { return false; }
-    }
-    true
 }
 fn b64(bytes: &[u8]) -> String { const A: &[u8;64]=b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; let mut s=String::with_capacity(bytes.len().div_ceil(3)*4); for c in bytes.chunks(3) { let a=c[0]; let b=*c.get(1).unwrap_or(&0); let d=*c.get(2).unwrap_or(&0); s.push(A[(a>>2) as usize] as char); s.push(A[(((a&3)<<4)|(b>>4)) as usize] as char); s.push(if c.len()>1 {A[(((b&15)<<2)|(d>>6)) as usize] as char} else {'='}); s.push(if c.len()>2 {A[(d&63) as usize] as char} else {'='}); } s }
 

@@ -19,6 +19,7 @@ mod private_state;
 pub use progress::Snapshot as BuildProgress;
 
 use aether_run::{sha256, Approval, ApprovalBinding, Effects, RecipeSource, Run, RunState, Desired};
+use private_state::safe_directory_chain;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -221,6 +222,10 @@ struct Identity { version: u8, run: String, attempt: u32, epoch: u64, spec_sha: 
 #[serde(deny_unknown_fields)]
 struct State { version: u8, state: String, desired: String, at_ms: u64 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Launch { version: u8, unit: String, at_ms: u64 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt { version: u8, run: String, attempt: u32, epoch: u64, outcome: String, exit_code: Option<i32>, at_ms: u64, spec_sha: String, #[serde(default)] active_secs: Option<u64> }
@@ -327,17 +332,20 @@ impl<B: Backend> Node<B> {
         };
         if self.backend.validate_source(&source, &run.source_sha).is_err() { return Response::Denied { rid, reason: "commit_not_available_locally".into() }; }
         let lock_guard = match lock(&self.state_dir.join("serve.lock")) { Ok(v) => v, Err(_) => return Response::Error { rid, reason: "state_busy".into() } };
+        if !safe_directory_chain(&self.state_dir, &self.state_dir.join("runs")) {
+            return Response::Error { rid, reason: "state_unavailable".into() };
+        }
         let run_dir = self.state_dir.join("runs").join(&run_id);
         if ensure_private_dir(&run_dir).is_err() { return Response::Error { rid, reason: "state_unavailable".into() }; }
         let attempt_dir = run_dir.join(attempt.to_string());
         let tombstone = run_dir.join(format!("cancelled-{attempt}.json"));
-        if tombstone.exists() {
+        if path_present_or_unavailable(&tombstone) {
             let record: Tombstone = match read_json(&tombstone) { Ok(record) => record, Err(_) => return Response::Conflict { rid, reason: "tombstone_unreadable".into() } };
             if record.version != 1 || record.run != run_id || record.attempt != attempt || record.desired != "stop" { return Response::Conflict { rid, reason: "tombstone_identity_mismatch".into() }; }
             return if record.epoch == epoch { Response::Refused { rid, reason: "cancelled_before_start".into() } } else { Response::Denied { rid, reason: "old_epoch".into() } };
         }
         let unit = unit_name(&run_id, attempt);
-        if attempt_dir.exists() {
+        if path_present_or_unavailable(&attempt_dir) {
             return self.existing_start(rid, &attempt_dir, &unit, &run, attempt, &spec_sha);
         }
         if self.unresolved_attempt_exists() { return Response::Refused { rid, reason: "worker_busy".into() }; }
@@ -345,7 +353,7 @@ impl<B: Backend> Node<B> {
             return Response::Denied { rid, reason: "target_volume_below_safe_free_space".into() };
         }
         let staging = run_dir.join(format!(".{attempt}.pending"));
-        if staging.exists() { return Response::Conflict { rid, reason: "incomplete_creation_requires_reconciliation".into() }; }
+        if path_present_or_unavailable(&staging) { return Response::Conflict { rid, reason: "incomplete_creation_requires_reconciliation".into() }; }
         if fs::create_dir(&staging).is_err() || fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).is_err() {
             return Response::Conflict { rid, reason: "attempt_already_exists".into() };
         }
@@ -361,7 +369,7 @@ impl<B: Backend> Node<B> {
             || write_json_atomic(&staging, "owner.json", &identity).is_err()
             || write_json_atomic(&staging, "approval.json", &approval).is_err()
             || write_bytes_atomic(&staging, "spec.json", spec.as_bytes()).is_err()
-            || staging.join("budget.json").exists()
+            || path_present_or_unavailable(&staging.join("budget.json"))
             || permit.publish(&staging).is_err()
         { return Response::Error { rid, reason: "attempt_preparation_failed".into() }; }
         if sync_dir(&staging).is_err() || fs::rename(&staging, &attempt_dir).is_err() || sync_dir(&run_dir).is_err() {
@@ -393,24 +401,29 @@ impl<B: Backend> Node<B> {
     }
 
     fn existing_start(&self, rid: u64, dir: &Path, unit: &str, run: &Run, attempt: u32, digest: &str) -> Response {
+        if !safe_directory_chain(&self.state_dir, dir) {
+            return Response::Conflict { rid, reason: "attempt_identity_unreadable".into() };
+        }
         let identity: Identity = match read_json(&dir.join("owner.json")) { Ok(v) => v, Err(_) => return Response::Conflict { rid, reason: "attempt_identity_unreadable".into() } };
         if identity.version != 1 || identity.spec_sha != digest || identity.run != run.id || identity.attempt != attempt || identity.epoch != run.epoch
             || identity.project != run.project || identity.commit != run.source_sha || identity.destination != run.destination || !owner_matches_policy(dir, &identity, &self.config) {
             return Response::Conflict { rid, reason: "attempt_identity_mismatch".into() };
         }
-        if dir.join("receipt.json").exists() {
+        if path_present_or_unavailable(&dir.join("receipt.json")) {
             let receipt: Receipt = match read_json(&dir.join("receipt.json")) { Ok(receipt) => receipt, Err(_) => return Response::Conflict { rid, reason: "receipt_unreadable".into() } };
             if !receipt_matches(&receipt, &identity) { return Response::Conflict { rid, reason: "receipt_identity_mismatch".into() }; }
             return Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "ended".into(), outcome: Some(receipt.outcome), exit_code: receipt.exit_code, active_secs: receipt.active_secs };
         }
-        if dir.join("state.json").exists() {
+        if path_present_or_unavailable(&dir.join("state.json")) {
             let current: State = match read_json(&dir.join("state.json")) { Ok(state) => state, Err(_) => return Response::Conflict { rid, reason: "attempt_state_unreadable".into() } };
             if current.version != 1 || !matches!(current.desired.as_str(), "run" | "stop") { return Response::Conflict { rid, reason: "attempt_state_invalid".into() }; }
             return match self.backend.unit_state(unit) {
                 Ok(UnitState::Active) => Response::Accepted { rid, run: run.id.clone(), attempt, state: "running".into(), duplicate: true },
                 Ok(UnitState::Inactive) => {
                     let outcome = if current.desired == "stop" { "refused" } else { "lost" };
-                    let _ = self.mark_outcome(dir, &identity, outcome);
+                    if self.mark_outcome(dir, &identity, outcome).is_err() {
+                        return Response::Error { rid, reason: "terminal_receipt_write_failed".into() };
+                    }
                     Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "ended".into(), outcome: Some(outcome.into()), exit_code: None, active_secs: None }
                 }
                 Err(_) => Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
@@ -419,7 +432,7 @@ impl<B: Backend> Node<B> {
         match self.backend.unit_state(unit) {
             Ok(UnitState::Active) => Response::Accepted { rid, run: run.id.clone(), attempt, state: "accepted".into(), duplicate: true },
             Err(_) => Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
-            Ok(UnitState::Inactive) if dir.join("launch.json").exists() => Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
+            Ok(UnitState::Inactive) if path_present_or_unavailable(&dir.join("launch.json")) => Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
             Ok(UnitState::Inactive) => Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha), state: "offered".into(), outcome: None, exit_code: None, active_secs: None },
         }
     }
@@ -427,10 +440,16 @@ impl<B: Backend> Node<B> {
     fn status(&self, rid: u64, run: String, attempt: u32, epoch: u64) -> Response {
         if !valid_run_id(&run) || attempt == 0 || epoch == 0 { return Response::Denied { rid, reason: "invalid_identity".into() }; }
         let _lock = match lock(&self.state_dir.join("serve.lock")) { Ok(v) => v, Err(_) => return Response::Error { rid, reason: "state_busy".into() } };
-        let dir = self.state_dir.join("runs").join(&run).join(attempt.to_string());
-        if !dir.exists() {
-            let tombstone_path = self.state_dir.join("runs").join(&run).join(format!("cancelled-{attempt}.json"));
-            if tombstone_path.exists() {
+        let run_dir = self.state_dir.join("runs").join(&run);
+        let dir = run_dir.join(attempt.to_string());
+        if !safe_directory_chain(&self.state_dir, &self.state_dir.join("runs"))
+            || (path_present_or_unavailable(&run_dir) && !safe_directory_chain(&self.state_dir, &run_dir))
+            || (path_present_or_unavailable(&dir) && !safe_directory_chain(&self.state_dir, &dir)) {
+            return Response::Conflict { rid, reason: "attempt_identity_unreadable".into() };
+        }
+        if !path_present_or_unavailable(&dir) {
+            let tombstone_path = run_dir.join(format!("cancelled-{attempt}.json"));
+            if path_present_or_unavailable(&tombstone_path) {
                 let tombstone: Tombstone = match read_json(&tombstone_path) { Ok(value) => value, Err(_) => return Response::Conflict { rid, reason: "tombstone_unreadable".into() } };
                 if tombstone.version != 1 || tombstone.run != run || tombstone.attempt != attempt || tombstone.desired != "stop" { return Response::Conflict { rid, reason: "tombstone_identity_mismatch".into() }; }
                 if tombstone.epoch != epoch { return Response::Denied { rid, reason: "old_epoch".into() }; }
@@ -442,17 +461,17 @@ impl<B: Backend> Node<B> {
         if identity.version != 1 || identity.run != run || identity.attempt != attempt { return Response::Conflict { rid, reason: "attempt_identity_mismatch".into() }; }
         if !owner_matches_policy(&dir, &identity, &self.config) { return Response::Conflict { rid, reason: "attempt_identity_mismatch".into() }; }
         if epoch != identity.epoch { return Response::Denied { rid, reason: "old_epoch".into() }; }
-        if dir.join("receipt.json").exists() {
+        if path_present_or_unavailable(&dir.join("receipt.json")) {
             let receipt: Receipt = match read_json(&dir.join("receipt.json")) { Ok(receipt) => receipt, Err(_) => return Response::Conflict { rid, reason: "receipt_unreadable".into() } };
             if !receipt_matches(&receipt, &identity) { return Response::Conflict { rid, reason: "receipt_identity_mismatch".into() }; }
             return Response::Status { rid, run, attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "ended".into(), outcome: Some(receipt.outcome), exit_code: receipt.exit_code, active_secs: receipt.active_secs };
         }
         let proof_epoch = Some(identity.epoch);
         let proof_sha = Some(identity.spec_sha.clone());
-        if !dir.join("state.json").exists() {
+        if !path_present_or_unavailable(&dir.join("state.json")) {
             return match self.backend.unit_state(&unit_name(&run, attempt)) {
                 Ok(UnitState::Active) => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "accepted".into(), outcome: None, exit_code: None, active_secs: None },
-                Ok(UnitState::Inactive) if dir.join("launch.json").exists() => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
+                Ok(UnitState::Inactive) if path_present_or_unavailable(&dir.join("launch.json")) => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
                 Ok(UnitState::Inactive) => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "offered".into(), outcome: None, exit_code: None, active_secs: None },
                 Err(_) => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
             };
@@ -488,11 +507,13 @@ impl<B: Backend> Node<B> {
         }
         let lock_guard = match lock(&self.state_dir.join("serve.lock")) { Ok(v) => v, Err(_) => return Response::Error { rid, reason: "state_busy".into() } };
         let run_dir = self.state_dir.join("runs").join(&run);
-        if ensure_private_dir(&run_dir).is_err() { return Response::Error { rid, reason: "state_unavailable".into() }; }
+        if !safe_directory_chain(&self.state_dir, &self.state_dir.join("runs")) || ensure_private_dir(&run_dir).is_err() {
+            return Response::Error { rid, reason: "state_unavailable".into() };
+        }
         let dir = run_dir.join(attempt.to_string());
-        if !dir.exists() {
+        if !path_present_or_unavailable(&dir) {
             let tombstone = run_dir.join(format!("cancelled-{attempt}.json"));
-            if tombstone.exists() {
+            if path_present_or_unavailable(&tombstone) {
                 let record: Tombstone = match read_json(&tombstone) { Ok(record) => record, Err(_) => return Response::Conflict { rid, reason: "tombstone_unreadable".into() } };
                 if record.version != 1 || record.run != run || record.attempt != attempt || record.desired != "stop" { return Response::Conflict { rid, reason: "tombstone_identity_mismatch".into() }; }
                 return if record.epoch == epoch { Response::Cancelled { rid, state: "refused".into() } } else { Response::Denied { rid, reason: "old_epoch".into() } };
@@ -503,16 +524,19 @@ impl<B: Backend> Node<B> {
                 Err(_) => Response::Error { rid, reason: "tombstone_write_failed".into() },
             };
         }
+        if !safe_directory_chain(&self.state_dir, &dir) {
+            return Response::Conflict { rid, reason: "attempt_identity_unreadable".into() };
+        }
         let identity: Identity = match read_json(&dir.join("owner.json")) { Ok(v) => v, Err(_) => return Response::Conflict { rid, reason: "attempt_identity_unreadable".into() } };
         if identity.version != 1 || identity.run != run || identity.attempt != attempt { return Response::Conflict { rid, reason: "attempt_identity_mismatch".into() }; }
         if !owner_matches_policy(&dir, &identity, &self.config) { return Response::Conflict { rid, reason: "attempt_identity_mismatch".into() }; }
         if epoch != identity.epoch { return Response::Denied { rid, reason: "old_epoch".into() }; }
-        if dir.join("receipt.json").exists() {
+        if path_present_or_unavailable(&dir.join("receipt.json")) {
             let receipt: Receipt = match read_json(&dir.join("receipt.json")) { Ok(receipt) => receipt, Err(_) => return Response::Conflict { rid, reason: "receipt_unreadable".into() } };
             return if receipt_matches(&receipt, &identity) { Response::Cancelled { rid, state: "ended".into() } } else { Response::Conflict { rid, reason: "receipt_identity_mismatch".into() } };
         }
         let state = State { version: 1, state: "stopping".into(), desired: "stop".into(), at_ms: now_ms() };
-        let saved = if dir.join("state.json").exists() { replace_json_atomic(&dir, "state.json", &state) } else { write_json_atomic(&dir, "state.json", &state) };
+        let saved = if path_present_or_unavailable(&dir.join("state.json")) { replace_json_atomic(&dir, "state.json", &state) } else { write_json_atomic(&dir, "state.json", &state) };
         if saved.is_err() { return Response::Error { rid, reason: "cancel_state_write_failed".into() }; }
         drop(lock_guard);
         match self.backend.cancel(&unit_name(&run, attempt), grace_s) {
@@ -522,7 +546,6 @@ impl<B: Backend> Node<B> {
     }
 
     fn mark_outcome(&self, dir: &Path, identity: &Identity, outcome: &str) -> Result<(), String> {
-        if dir.join("receipt.json").exists() { return Ok(()); }
         let receipt = Receipt { version: 1, run: identity.run.clone(), attempt: identity.attempt, epoch: identity.epoch,
             outcome: outcome.into(), exit_code: None, active_secs: None, at_ms: now_ms(), spec_sha: identity.spec_sha.clone() };
         write_json_atomic(dir, "receipt.json", &receipt)
@@ -530,6 +553,7 @@ impl<B: Backend> Node<B> {
 
     fn unresolved_attempt_exists(&self) -> bool {
         let runs = self.state_dir.join("runs");
+        if !safe_directory_chain(&self.state_dir, &runs) { return true; }
         let entries = match fs::read_dir(runs) { Ok(entries) => entries, Err(_) => return true };
         for run_entry in entries {
             let run_dir = match run_entry { Ok(entry) if entry.file_type().is_ok_and(|kind| kind.is_dir()) => entry.path(), _ => return true };
@@ -545,6 +569,7 @@ impl<B: Backend> Node<B> {
                     Ok(_) => continue,
                     Err(_) => return true,
                 };
+                if !safe_directory_chain(&self.state_dir, &dir) { return true; }
                 let identity: Identity = match read_json(&dir.join("owner.json")) { Ok(identity) => identity, Err(_) => return true };
                 let run_name = match run_dir.file_name().and_then(|name| name.to_str()) { Some(name) => name, None => return true };
                 let attempt_name = match dir.file_name().and_then(|name| name.to_str()).and_then(|name| name.parse::<u32>().ok()) { Some(number) => number, None => return true };
@@ -620,15 +645,19 @@ impl<B: Backend> Node<B> {
         if !valid_run_id(run) || attempt == 0 { return Err("invalid internal attempt identity".into()); }
         let guard = worker_lock(&self.state_dir.join("serve.lock"))?;
         let dir = self.state_dir.join("runs").join(run).join(attempt.to_string());
+        if !safe_directory_chain(&self.state_dir, &dir) { return Err("unsafe attempt directory".into()); }
         let identity: Identity = read_json(&dir.join("owner.json"))?;
-        if identity.run != run || identity.attempt != attempt || identity.version != 1 || !owner_matches_policy(&dir, &identity, &self.config) || dir.join("receipt.json").exists() {
+        if identity.run != run || identity.attempt != attempt || identity.version != 1 || !owner_matches_policy(&dir, &identity, &self.config) || path_present_or_unavailable(&dir.join("receipt.json")) {
             return Err("attempt identity is not executable".into());
         }
-        if dir.join("state.json").exists() { return Err("attempt already started".into()); }
+        if path_present_or_unavailable(&dir.join("state.json")) { return Err("attempt already started".into()); }
         let spec_bytes = private_state::read_private(&dir.join("spec.json"), MAX_REQUEST_BYTES)
             .map_err(|_| "saved spec unavailable")?;
         if sha256(&spec_bytes) != identity.spec_sha { return Err("saved spec digest mismatch".into()); }
-        if !dir.join("launch.json").exists() { return Err("attempt was not reserved for launch".into()); }
+        let launch: Launch = read_json(&dir.join("launch.json"))?;
+        if launch.version != 1 || launch.unit != unit_name(run, attempt) || launch.at_ms == 0 {
+            return Err("attempt was not reserved for launch".into());
+        }
         let run_spec: Run = serde_json::from_slice(&spec_bytes).map_err(|_| "saved spec invalid".to_owned())?;
         let project = self.config.projects.get(&identity.project).ok_or_else(|| "project no longer allowed".to_owned())?;
         fixed_recipe(&run_spec, project)?;
@@ -651,11 +680,15 @@ impl<B: Backend> Node<B> {
             self.mark_outcome(&dir, &identity, "refused")?;
             return Err("approved request expired or changed before execution".into());
         }
+        // Reserve the sink under the same lock as the worker admission. Never
+        // truncate or reuse an old file, even after an interrupted launch.
+        let output = OpenOptions::new().create_new(true).write(true).mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dir.join("output.log"))
+            .map_err(|_| "attempt log unavailable".to_owned())?;
         let state = State { version: 1, state: "running".into(), desired: "run".into(), at_ms: now_ms() };
         write_json_atomic(&dir, "state.json", &state)?;
         drop(guard);
-        let output = OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(dir.join("output.log"))
-            .map_err(|_| "attempt log unavailable".to_owned())?;
         self.backend.validate_recipe_environment(&run_spec)?;
         let remaining = permit.remaining_secs()?;
         // Measure only the worker's recipe. Offer, queue and later polling
@@ -1168,9 +1201,25 @@ fn worker_lock(path: &Path) -> Result<File,String> {
 }
 
 fn lock(path: &Path) -> Result<File, String> {
-    let file = OpenOptions::new().create(true).read(true).write(true).mode(0o600).open(path).map_err(|_| "state lock unavailable")?;
+    const UNAVAILABLE: &str = "state lock unavailable";
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path).map_err(|_| UNAVAILABLE)?;
+    let before = file.metadata().map_err(|_| UNAVAILABLE)?;
+    if !private_state::private_regular(&before) {
+        return Err(UNAVAILABLE.into());
+    }
     let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result != 0 { return Err("state lock busy".into()); }
+    if result != 0 {
+        let code = io::Error::last_os_error().raw_os_error();
+        if code == Some(libc::EWOULDBLOCK) || code == Some(libc::EAGAIN) {
+            return Err("state lock busy".into());
+        }
+        return Err(UNAVAILABLE.into());
+    }
+    // A lock on a replaced inode cannot serialize the next caller.
+    let current = fs::symlink_metadata(path).map_err(|_| UNAVAILABLE)?;
+    if !private_state::same_file_state(&before, &current) { return Err(UNAVAILABLE.into()); }
     Ok(file)
 }
 
@@ -1178,10 +1227,11 @@ fn write_bytes_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String
     if name.contains('/') || name == "." || name == ".." { return Err("invalid state filename".into()); }
     let temp = dir.join(format!(".{name}.new"));
     let final_path = dir.join(name);
+    if path_present_or_unavailable(&final_path) { return Err("state already exists".into()); }
     let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp).map_err(|_| "state staging file unavailable")?;
     file.write_all(bytes).map_err(|_| "state write failed")?;
     file.sync_all().map_err(|_| "state sync failed")?;
-    if final_path.exists() { return Err("state already exists".into()); }
+    if path_present_or_unavailable(&final_path) { return Err("state already exists".into()); }
     fs::rename(&temp, &final_path).map_err(|_| "state publish failed")?;
     sync_dir(dir)
 }
@@ -1195,7 +1245,9 @@ fn replace_json_atomic<T: Serialize>(dir: &Path, name: &str, value: &T) -> Resul
     file.write_all(&bytes).map_err(|_| "state write failed")?;
     file.sync_all().map_err(|_| "state sync failed")?;
     let meta = fs::symlink_metadata(&final_path).map_err(|_| "state file disappeared")?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.uid() != unsafe { libc::geteuid() } { return Err("unsafe state file".into()); }
+    if !private_state::private_regular(&meta) {
+        return Err("unsafe state file".into());
+    }
     fs::rename(&temp, &final_path).map_err(|_| "state replace failed")?;
     sync_dir(dir)
 }
@@ -1235,14 +1287,8 @@ const STATE_ID_FILE: &str = ".aether-state-id";
 /// never repaired because it could be a different or restored state disk.
 fn state_id(root: &Path, create: bool) -> Result<String, String> {
     fn read_id(path: &Path) -> Result<String, io::Error> {
-        let file = OpenOptions::new().read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.len() != 64 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid state id file"));
-        }
-        let mut bytes = Vec::with_capacity(65);
-        file.take(65).read_to_end(&mut bytes)?;
+        let bytes = private_state::read_private(path, 64)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid state id file"))?;
         let text = String::from_utf8(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid state id text"))?;
         if !lower_hex(&text, 64) { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid state id")); }
         Ok(text)
@@ -1258,22 +1304,15 @@ fn state_id(root: &Path, create: bool) -> Result<String, String> {
     // Concurrent first hellos serialize around create_new. A loser waits only
     // briefly for the winner's durable publish, then fails closed.
     let lock_path = root.join(".aether-state-id.lock");
-    let guard = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&lock_path)
-        .map_err(|_| String::from("state identity unavailable"))?;
-    let meta = guard.metadata().map_err(|_| String::from("state identity unavailable"))?;
-    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
-        return Err("state identity unavailable".into());
-    }
-    let mut locked = false;
+    let mut locked = None;
     for _ in 0..40 {
-        if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 { locked = true; break; }
-        let code = io::Error::last_os_error().raw_os_error();
-        if code != Some(libc::EWOULDBLOCK) && code != Some(libc::EAGAIN) { return Err("state identity unavailable".into()); }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        match lock(&lock_path) {
+            Ok(guard) => { locked = Some(guard); break; }
+            Err(reason) if reason == "state lock busy" => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => return Err("state identity unavailable".into()),
+        }
     }
-    if !locked { return Err("state identity unavailable".into()); }
-    let _guard = guard;
+    let _guard = locked.ok_or("state identity unavailable")?;
     if let Ok(id) = read_id(&path) { return Ok(id); }
     let mut random = [0u8; 32];
     File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut random))
