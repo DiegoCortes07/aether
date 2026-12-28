@@ -104,7 +104,7 @@ fn the_writes_are_exactly_the_commands_the_table_says_ask_for_confirmation() {
     let samples = [
         "agents", "tail a", "send a b", "stop a", "new codex", "open a", "mission r t", "missions", "diff m", "merge m", "resolve m", "discard m",
         "recommend t", "approve a", "deny a", "deliver m", "interrupt a", "restart a", "forget a", "folders", "roots", "watch a", "alerts", "worktrees", "project", "memory", "profile p",
-        "compare r opus sonnet task", "hide a", "unhide a", "hidden", "prs", "integrations", "integrador", "stop-integrator m", "integrator-prompt id",
+        "compare r opus sonnet task", "hide a", "unhide a", "hidden", "compilar", "equipos", "gasto", "ausencia", "llevar", "prs", "integrations", "integrador", "stop-integrator m", "integrator-prompt id",
     ];
     let mut named: Vec<&str> = Vec::new();
     for line in samples {
@@ -172,6 +172,17 @@ fn comparison_view_parses_launch_or_mission_and_calls_only_the_direct_tool() {
     assert_eq!(call("compare m-123"), Some(("mission_comparison".into(), json!({"mission": "m-123"}))));
     assert!(ok("compare C:/repo opus sonnet task").is_write(), "launch requires its own confirmation");
     assert!(!ok("compare m-123").is_write(), "viewing is read-only");
+}
+
+#[test]
+fn compute_commands_keep_raw_multiline_args_and_never_become_agent_tool_calls() {
+    for name in ["compilar", "equipos", "gasto", "ausencia", "llevar"] {
+        let input = format!("{name}   id largo-123\nsegunda línea  ");
+        let parsed = Direct::parse(name, "  id largo-123\nsegunda línea  ").unwrap().unwrap();
+        assert_eq!(parsed.name(), name);
+        assert!(parsed.call(Some("C:/selected")).is_none());
+        assert_eq!(parsed, Direct::Compute { command: name, args: "id largo-123\nsegunda línea".into() }, "{input:?}");
+    }
 }
 
 #[test]

@@ -1,0 +1,185 @@
+use super::*;
+use crate::agent::{AgentNode, AgentPolicy, ProjectPolicy, now_ms};
+use aether_run::agent::AgentSpec;
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const RUN: &str = "0123456789abcdef0123456789abcdef";
+
+struct Fixture { node: AgentNode, digest: String }
+impl Fixture {
+    fn new(state: &str) -> Self {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aether-launch-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::ensure_private_dir(&root.join("runs")).unwrap();
+        crate::ensure_private_dir(&root.join("cancelled")).unwrap();
+        let project = "a".repeat(64);
+        let node = AgentNode::fixture(
+            AgentPolicy {
+                version: 1, machine: "codex-lab".into(), session_alias: "operator-session".into(),
+                codex_version: "codex 1.2.3".into(), codex_path: PathBuf::from("/usr/local/bin/codex"),
+                codex_home: None, model: "approved-model".into(), network: true, spending: false,
+                projects: BTreeMap::from([(project.clone(), ProjectPolicy {
+                    source_bare: PathBuf::from("/srv/repos/project.git"), allow_import: false,
+                })]),
+            },
+            root,
+        );
+        let spec = AgentSpec::new(RUN, &project, &"b".repeat(40), "codex-lab", "codex", "Do a bounded task", now_ms() + 60_000).unwrap();
+        let wire = serde_json::to_string(&spec).unwrap();
+        let digest = crate::sha256(wire.as_bytes());
+        let approval = spec.approval(wire.as_bytes(), now_ms() + 50_000).unwrap();
+        let mut record = node.publish(&spec, &wire, &approval).unwrap();
+        if state != "accepted" {
+            record.state = state.into();
+            if state == "ended" { record.reason = Some("cancelled".into()); }
+            crate::agent::state::write_status(&node.run_dir(RUN, 1), &record).unwrap();
+        }
+        Self { node, digest }
+    }
+}
+impl Drop for Fixture { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.node.root); } }
+
+#[test]
+fn proven_pre_spawn_failure_ends_running_attempt_once() {
+    let fixture = Fixture::new("running");
+    assert!(fail_before_spawn(&fixture.node, RUN, 1, 1, &fixture.digest).is_err());
+    let (saved, _) = fixture.node.checked(RUN, Some(&fixture.digest), false).unwrap();
+    assert_eq!(saved.state, "ended");
+    assert_eq!(saved.reason.as_deref(), Some("agent_failed"));
+    assert_eq!(saved.exit_code, None);
+    assert!(fail_before_spawn(&fixture.node, RUN, 1, 1, &fixture.digest).is_err());
+    let (replayed, _) = fixture.node.checked(RUN, Some(&fixture.digest), false).unwrap();
+    assert_eq!(replayed.reason.as_deref(), Some("agent_failed"));
+}
+
+#[test]
+fn pre_spawn_failure_never_overwrites_cancel_or_unvalidated_identity() {
+    let cancelled = Fixture::new("ended");
+    assert!(fail_before_spawn(&cancelled.node, RUN, 1, 1, &cancelled.digest).is_err());
+    let (saved, _) = cancelled.node.checked(RUN, Some(&cancelled.digest), false).unwrap();
+    assert_eq!(saved.reason.as_deref(), Some("cancelled"));
+
+    let stopping = Fixture::new("stopping");
+    assert!(fail_before_spawn(&stopping.node, RUN, 1, 1, &stopping.digest).is_err());
+    let (saved, _) = stopping.node.checked(RUN, Some(&stopping.digest), false).unwrap();
+    assert_eq!(saved.state, "stopping");
+
+    assert!(fail_before_spawn(&stopping.node, RUN, 1, 1, &"0".repeat(64)).is_err());
+    let (saved, _) = stopping.node.checked(RUN, Some(&stopping.digest), false).unwrap();
+    assert_eq!(saved.state, "stopping");
+}
+
+#[test]
+fn uncertain_post_spawn_outcome_keeps_running_receipt() {
+    let fixture = Fixture::new("running");
+    assert!(post_spawn_uncertain(&fixture.node, RUN, 1, 1, &fixture.digest).is_err());
+    let (saved, _) = fixture.node.checked(RUN, Some(&fixture.digest), false).unwrap();
+    assert_eq!(saved.state, "running");
+    assert_eq!(saved.reason, None);
+    assert_eq!(saved.exit_code, None);
+}
+
+#[test]
+fn old_attempt_without_a_budget_seal_cannot_gain_a_fresh_clock() {
+    let fixture = Fixture::new("accepted");
+    let (_, spec) = fixture.node.checked(RUN, Some(&fixture.digest), false).unwrap();
+    let boot = (fixture.node.read_boot)().unwrap();
+    let path = fixture.node.run_dir(RUN, 1);
+    assert!(crate::budget::Budget::load(&path, &spec.run, 1, &fixture.digest, &boot).is_err());
+    assert!(fixture.node.checked(RUN, Some(&fixture.digest), true).is_err());
+    let (saved, _) = fixture.node.checked(RUN, Some(&fixture.digest), false).unwrap();
+    assert_eq!(saved.state, "accepted");
+}
+
+#[test]
+fn budget_seal_is_bound_to_the_original_machine_boot() {
+    let fixture = Fixture::new("accepted");
+    let (_, spec) = fixture.node.checked(RUN, Some(&fixture.digest), false).unwrap();
+    let original = (fixture.node.read_boot)().unwrap();
+    let budget = crate::budget::Budget::issue(None, &spec.run, 1, &fixture.digest, &original).unwrap();
+    let path = fixture.node.run_dir(RUN, 1);
+    budget.publish(&path).unwrap();
+    assert!(fixture.node.checked(RUN, Some(&fixture.digest), true).is_ok());
+    assert!(crate::budget::Budget::load(&path, &spec.run, 1, &fixture.digest, &original).is_ok());
+    assert!(crate::budget::Budget::load(&path, &spec.run, 1, &fixture.digest, &"e".repeat(32)).is_err());
+}
+
+#[test]
+fn rejected_controller_clock_does_not_fall_back_to_a_local_origin() {
+    assert!(crate::budget::Origin::capture(Some(0)).is_err());
+}
+
+#[test]
+fn one_shot_input_is_bounded_and_closed_without_waiting_for_the_reader() {
+    use std::{io::Read, os::unix::net::UnixStream};
+    let summary = vec![b'a'; aether_run::agent::MAX_SUMMARY_BYTES];
+    let (writer, mut reader) = UnixStream::pair().unwrap();
+    assert!(deliver(writer, &summary).is_ok());
+    let mut received = vec![];
+    reader.read_to_end(&mut received).unwrap();
+    assert_eq!(received, summary);
+    let (writer, mut reader) = UnixStream::pair().unwrap();
+    assert!(deliver(writer, &vec![0; summary.len() + 1]).is_err());
+    assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn live_supervision_checks_deadline_before_poll_and_never_synthesizes_exit() {
+    let mut polls = 0;
+    let mut pauses = 0;
+    let result = supervise(|| false, || { polls += 1; Ok(Some(0)) }, || pauses += 1);
+    assert!(result.is_err());
+    assert_eq!((polls, pauses), (0, 0));
+
+    let result = supervise::<()>(|| true, || Err(()), || {});
+    assert!(result.is_err(), "clock supervision never turns an unavailable poll into success");
+
+    let mut attempts = 0;
+    let result = supervise(|| true, || {
+        attempts += 1;
+        Ok((attempts == 4).then_some(0))
+    }, || {});
+    assert_eq!(result, Ok(0), "successful input is not required a second time while the task runs");
+
+    let mut checks = 0;
+    let result = supervise(|| { checks += 1; checks == 1 }, || Ok(Some(0)), || {});
+    assert!(result.is_err(), "a terminal observation after expiry is not a passing receipt");
+}
+
+#[test]
+fn pre_systemd_expiry_closes_an_accepted_attempt_without_overwriting_stop() {
+    let accepted = Fixture::new("accepted");
+    assert!(fail_before_spawn(&accepted.node, RUN, 1, 1, &accepted.digest).is_err());
+    let (saved, _) = accepted.node.checked(RUN, Some(&accepted.digest), false).unwrap();
+    assert_eq!((saved.state.as_str(), saved.reason.as_deref()), ("ended", Some("agent_failed")));
+
+    let stopping = Fixture::new("stopping");
+    assert!(fail_before_spawn(&stopping.node, RUN, 1, 1, &stopping.digest).is_err());
+    let (saved, _) = stopping.node.checked(RUN, Some(&stopping.digest), false).unwrap();
+    assert_eq!(saved.state, "stopping");
+}
+
+#[test]
+fn policy_revalidation_binds_executable_home_model_and_role_profile() {
+    let fixture = Fixture::new("running");
+    let approved = &fixture.node.policy;
+    assert!(policy_matches(approved, approved));
+
+    let mut changed = approved.clone();
+    changed.codex_path = PathBuf::from("/different/codex");
+    assert!(!policy_matches(approved, &changed));
+    let mut changed = approved.clone();
+    changed.codex_home = Some(PathBuf::from("/different/home"));
+    assert!(!policy_matches(approved, &changed));
+    let mut changed = approved.clone();
+    changed.model = "different-model".into();
+    assert!(!policy_matches(approved, &changed));
+}

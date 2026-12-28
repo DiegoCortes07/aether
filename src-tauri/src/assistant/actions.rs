@@ -296,6 +296,26 @@ pub fn targets(list: &[SessionInfo]) -> Vec<Target> {
     }).collect()
 }
 
+pub(crate) enum ApprovedWriteOrigin { Global, Compute }
+
+/// Direct Compute notices must never answer an interactive question or follow a
+/// rebound session. The terminal host still enforces the owner under its lock.
+pub(super) fn notice_target(
+    list: &[SessionInfo], id: &str, started_ms: u64, owner: &ExpectedOwner, waiting: &[String],
+) -> Option<Target> {
+    if waiting.contains(&owner.session_id) { return None; }
+    let mut sessions = list.iter().filter(|session| session.id == id);
+    let session = sessions.next()?;
+    if sessions.next().is_some() || session.started_ms != started_ms || started_ms == 0
+        || crate::terminal::protocol::native_launch_run(id, &session.program, &session.cwd, started_ms).is_none()
+        || !crate::terminal::protocol::accepts_owner(session, owner) { return None; }
+    let mut candidates = targets(list).into_iter().filter(|target|
+        target.owner.as_ref().is_some_and(|other| other.session_id == owner.session_id));
+    let target = candidates.next()?;
+    if candidates.next().is_some() || target.hosted_id != id || target.owner.as_ref() != Some(owner) { return None; }
+    Some(target)
+}
+
 /// Context rows are complete references, not prose: never cut the middle of an ID or path.
 /// Reserve space for the omission count, including when the character budget runs out first.
 pub(super) fn context_rows(rows: impl ExactSizeIterator<Item = String>, limit: usize, kind: &str, budget: usize) -> String {
@@ -955,12 +975,13 @@ impl Registry {
         }
     }
 
-    /// Executes one already user-approved `term_write` target inside a confirmed global broadcast, keeping the exact
+    /// Executes one already user-approved `term_write` target for a broadcast or Compute notice, keeping the exact
     /// payload checks, audit row, owner recheck, echo pacing and Enter submission of a single confirmed write without
     /// the desktop presentation-window cut.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_approved_write(
         &self,
+        origin: ApprovedWriteOrigin,
         target: &Target,
         owner: &ExpectedOwner,
         raw_text: &str,
@@ -980,12 +1001,16 @@ impl Registry {
             return Err(AssistantError::new("audit_unavailable", "No hay registro de auditoría disponible; no se ejecuta nada sin dejar constancia."));
         };
         let target_label = label(target);
+        let (title, explanation) = match origin {
+            ApprovedWriteOrigin::Global => ("Mensaje global a agentes", "Acción global confirmada por el usuario"),
+            ApprovedWriteOrigin::Compute => ("Aviso de Compute a una misión", "Fallos nuevos confirmados por el usuario"),
+        };
         let proposal = Proposal {
-            title: "Mensaje global a agentes".into(),
+            title: title.into(),
             target_session: target.reference.clone(),
             action: ACTION_WRITE.into(),
             payload: text.clone(),
-            explanation: "Acción global confirmada por el usuario".into(),
+            explanation: explanation.into(),
             launch: LaunchOptions::default(),
         };
         let plan = Plan::Write { hosted_id: target.hosted_id.clone(), owner: owner.clone(), text };

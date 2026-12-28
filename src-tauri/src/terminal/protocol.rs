@@ -105,10 +105,27 @@ pub fn read_host_info(path: &Path) -> Option<HostInfo> {
     serde_json::from_str(&text).ok()
 }
 
-/// Writes through a temporary file and a rename so readers never see half a file.
+/// Writes a private temporary file and renames it so readers never see half a file. On Unix,
+/// the secret-bearing file is owner-only even if the containing directory is more permissive.
+/// On Windows it retains the protected per-user parent directory's inherited ACL.
 pub fn write_host_info(path: &Path, info: &HostInfo) -> io::Result<()> {
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec(info)?)?;
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), uuid::Uuid::new_v4().simple()));
+    let bytes = serde_json::to_vec(info)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // Only clean up a file that this process actually created.
+    let mut file = options.open(&tmp)?;
+    let write = std::io::Write::write_all(&mut file, &bytes);
+    drop(file);
+    if let Err(error) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         e
@@ -1409,6 +1426,11 @@ mod tests {
         write_host_info(&path, &info).unwrap(); // overwriting an existing file works too
         assert_eq!(read_host_info(&path).unwrap(), info);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file is left behind");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

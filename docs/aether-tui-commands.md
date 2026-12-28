@@ -105,6 +105,26 @@ Por ejemplo, «deja un agente con el menú» no dibuja ningún plan. Si añades 
 | `/usage` | `/usage` | Otra entrada al mismo informe que `/cost`. |
 | `/tools` | `/tools` | Con `/edits on`, muestra las herramientas registradas en el turno actual. A partir del primer segundo, `+1 min 21 s` indica cuándo se registró el resultado desde tu mensaje, no cuánto tardó la herramienta. |
 
+## Compute: trabajo fuera del PC
+
+Estas órdenes son directas: no pasan por el modelo. Empieza por el [manual de Compute](compute/README.md). Una propuesta no inicia el trabajo. Para confirmar, usa la línea exacta de la tarjeta después de revisar proyecto, destino y límites. **Nunca pegues claves privadas ni tokens.**
+
+| Orden | Ejemplo | Qué hace |
+|---|---|---|
+| [`/compilar`](compute/chat.md) | `/compilar full en github` | Prepara pruebas y binarios de Windows y Linux para un commit publicado. Sin argumentos, muestra el historial. No compila en este PC. |
+| `/compilar destinos`, [`recursos [id]`](compute/measurements.md) | `/compilar recursos <id>` | Compara equipos para una receta o muestra medidas previas (con ID: ese trabajo; sin ID: este PC). Sin sondeos ni reservas. |
+| `/compilar comprobar`, `confirmar` | `/compilar comprobar <id> <huella> <usuario> equipo` | Consulta por SSH los requisitos de una propuesta Linux. No envía código ni aprueba el inicio. |
+| `/compilar ver`, `actualizar` | `/compilar actualizar <id>` | `ver` lee del PC. `actualizar` consulta el intento remoto; no lo relanza. |
+| [`/compilar recoger`](compute/artifacts.md), [`archivos`](compute/local-files.md) | `/compilar recoger <id> <huella> todos` | Recupera copias de Actions. Usa `windows` o `linux` para una de ellas y `linux` para el nodo. `archivos <id>` verifica lo guardado sin red. |
+| `/compilar cancelar`, `cerrar` | `/compilar cancelar <id> <huella>` | Descarta la propuesta o pide parar. Cerrar un resultado incompleto no borra archivos ni repite el trabajo. |
+| [`/compilar entrega`](compute/delivery.md), [`avisar`](compute/author.md) | `/compilar entrega <id>` | Resume evidencia de ambas plataformas. `avisar <id>` prepara por separado un aviso a la misión autora. |
+| [`/equipos`](compute/equipos.md) | `/equipos preparar taller build` | Alta, sonda, permiso por proyecto, pausa y baja. La vista previa es local. |
+| [`/equipos instantanea`](compute/snapshot.md), `enviar` | `/equipos enviar ayuda` | Separa crear una copia privada de autorizar el envío de un historial Git preciso. |
+| [`/llevar`](compute/continuity.md) | `/llevar taller codex -- Revisa los tests` | Prepara una sesión nueva con resumen. `ver`, `confirmar`, `actualizar`, `actividad` y `cancelar` actúan sobre esa tarea. |
+| [`/llevar resultado`](compute/results.md), `parcial` | `/llevar resultado <id>` | Solicita el manifiesto. `recoger`, `archivos` y `parche` no aplican cambios. Una pausa por cuota permite revisar `suspender` y después `continuar` con nuevo permiso. |
+| [`/ausencia`](compute/briefing.md) | `/ausencia informe` | Compilaciones, transferencias y tareas que requieren atención. `avisos` y `avisos visto <número>` son locales. |
+| [`/gasto`](compute/spending.md) | `/gasto manual lista` | Compromisos de VM, simulaciones, topes y recuperación. No administra recursos reales. Para modelos usa `/cost` y `/budget`. |
+
 ## Terminales, agentes y misiones
 
 | Comando | Uso | Efecto y límites |

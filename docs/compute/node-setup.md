@@ -1,0 +1,60 @@
+# Aprovisionamiento manual del nodo Linux
+
+Este documento configura un trabajador Linux x64 dedicado. No instala servicios ni accede a una máquina remota. El operador provisiona previamente sistema, herramientas, repositorios y caches; el nodo solo ejecuta el SHA local aprobado. El piloto real queda pendiente.
+
+## Cuenta y herramientas
+
+- Usar una cuenta dedicada sin llaves SSH, tokens, credenciales de nube, sesiones de agente ni acceso a datos personales. No reutilizar una cuenta de escritorio.
+- Usar una cuenta sin privilegios con `HOME` en `/home/<usuario>` (solo letras y números ASCII, punto, guion o guion bajo). No se acepta `root` ni un usuario con política o estado del agente. El directorio de estado `~/.local/state/aether-node` es privado (`0700`); la política en `~/.config/aether-node/policy.json` es privada (`0600`). No permitir que candidatos cambien esos archivos.
+- Proporcionar ejecutables reales en `/usr/bin/git`, `/usr/bin/node`, `/usr/bin/npm`, `/usr/bin/cargo`, `/usr/bin/rustc`, `/usr/bin/env`, `/usr/bin/timeout`, `/usr/bin/loginctl`, `/usr/bin/systemctl` y `/usr/bin/systemd-run`. No depender de `PATH` de usuario, `~/.cargo/bin`, wrappers personales ni variables heredadas.
+- Para `full`, el administrador debe instalar el ejecutable **real** en `/usr/local/bin/aether-node`. Se exige el mismo archivo que ejecuta el supervisor; el archivo y todas las carpetas superiores han de pertenecer a root, sin enlaces ni escritura para grupo u otros. El nodo se ejecuta como usuario sin privilegios, nunca como root. Se rechaza una copia en el HOME del usuario de compilación.
+- También se requiere `/usr/bin/true`; la sonda de sandbox lo ejecuta dentro del gestor systemd.
+- En Debian 13, instalar `dbus-user-session`: sin el bus de sesión, `systemd-run --user` no conecta aunque el gestor figure como `running`. Ubuntu 22.04 no sirve: su systemd 249 no admite este aislamiento en servicios de usuario. [Registro del piloto](pilot-google.md).
+- Habilitar el gestor systemd del usuario y linger. `probe` realiza una sonda acotada de capacidades con timeout; debe confirmar Linux x64, linger y las propiedades de red privada, cgroup y aislamiento. Si systemd no admite cualquiera, el nodo responde no viable; no se relaja el sandbox.
+- El administrador prepara `/var/cache/aether-node` y las entradas de cada proyecto. Padres y entradas deben ser directorios regulares no escribibles por grupo/otros; no se aceptan symlinks, archivos especiales ni nombres de credenciales.
+- En Debian 13 las sesiones usan `umask 0002`. Ejecutar `umask 022` antes de crear a mano el espejo, las cachés, `~/.config` o la política; si no, quedan con escritura para el grupo y el nodo los rechaza.
+
+## Espacio de trabajo
+
+Antes de crear un intento, el nodo exige **40 GiB libres** en el volumen que contiene el estado del nodo y los checkouts. La comprobación consulta el espacio disponible del sistema de archivos y falla cerrada si no puede medirlo. El nodo no borra archivos ni amplía discos; el operador debe revisar el volumen y limpiar o ampliarlo manualmente.
+
+El campo `probe.tools` informa la presencia de ejecutables fijos en `/usr/bin`, incluidos `env`, `timeout`, `loginctl`, `systemctl`, `systemd-run` y `true`. Esa lista no acredita versiones ni reemplaza la sonda de viabilidad del gestor systemd. La validación del trabajo compara las cinco versiones de herramientas de `toolchain.json` antes de reservar.
+
+## Fuentes y caches offline
+
+Por cada ID de proyecto de 64 hex minúsculas, aprovisionar exactamente:
+
+```text
+/var/cache/aether-node/<project-id>/cargo/registry/
+/var/cache/aether-node/<project-id>/cargo/git/
+/var/cache/aether-node/<project-id>/npm/
+/var/cache/aether-node/<project-id>/toolchain.json
+```
+
+Los tres directorios deben existir, ser legibles por la cuenta dedicada y no ser escribibles por grupo/otros. Mantenerlos prellenados y sin `.npmrc`, tokens, credenciales, `config` de Cargo de usuario, enlaces o archivos especiales. No actualizar el cache durante un trabajo. El archivo privado de solo lectura `toolchain.json` guarda exactamente la primera línea de `--version` para cada ejecutable fijo, por ejemplo:
+
+```json
+{"git":"git version 2.x.y","node":"v22.x.y","npm":"10.x.y","cargo":"cargo 1.x.y","rustc":"rustc 1.x.y"}
+```
+
+El nodo compara estas versiones antes de reservar; si falta una herramienta o cambió una versión, informa la razón y trata el cache como vacío. El nodo monta cada cache solo lectura en un HOME privado de intento y ejecuta `npm ci --ignore-scripts --offline`; Cargo se prepara con `fetch --locked --offline` para los manifiestos `src-tauri`, `aether-desktop`, `aether-run`, `aether-worktrees` y `aether-node`, y todo el trabajo queda `CARGO_NET_OFFLINE=true`. Se conservan y comparan los bytes de los lockfiles antes/después del script.
+
+El operador mantiene una copia bare completa y local por proyecto, propiedad de la cuenta dedicada, en una ruta absoluta estable. Debe contener el SHA autorizado; no se usa un remote. El nodo copia los objetos a un almacén `.git` limpio sin alternates ni hardlinks y hace checkout detached exacto. Rechaza repositorios shallow/promisor, submódulos, symlinks, punteros Git LFS y tipos especiales; no ejecuta hooks ni filtros del origen. El checkout no modifica el bare.
+
+## Aislamiento y evidencia
+
+Cada intento usa HOME, checkout, TEMP/TMP y `evidence` privados. Los pasos fijos de npm, Cargo y verificación corren en unidades systemd limitadas por el tiempo restante, con `KillMode=control-group`, `Restart=no`, `BindsTo` del supervisor, `PrivateNetwork=yes`, `IPAddressDeny=any`, `ProtectSystem=strict`, `ProtectHome=tmpfs`, `NoNewPrivileges` y sockets del gestor/SSH inaccesibles. Antes de npm/Cargo, `full` exige una unidad privada de prueba que use las mismas propiedades de loopback y un rol interno limitado a comprobar namespace distinto, interfaz única `lo` y conexión local; no ejecuta archivos del checkout. Si falla, aborta sin comenzar el build. Solo `verify.mjs full` recibe después `IPAddressAllow=localhost` y AF_INET/AF_INET6 (además de AF_UNIX): varias pruebas enlazan servidores TCP locales. El mismo preflight vuelve a comprobar las garantías inmediatamente antes de iniciar la suite. Esto no concede acceso a interfaces del host ni a destinos externos; npm, Cargo y release conservan AF_UNIX. Solo se exponen como directorios de trabajo escribibles la copia de código, el HOME desechable y el directorio de temporales. La carpeta de evidencia queda fuera de la unidad candidata. El entorno de cada herramienta se limpia explícitamente; no se transmite el entorno del manager. No se ofrece fallback si una propiedad falla.
+
+Para `release`, tras terminar y cerrar el sandbox, el nodo acepta solo archivos regulares no simbólicos desde las rutas release previstas. Si un archivo supera 128 MiB, permanece allí y `recv` indica que excede el límite, sin invalidar la compilación. Las cinco salidas Linux se escriben con modo `0600` directamente en:
+
+```text
+~/.local/state/aether-node/runs/<run>/<attempt>/evidence/
+```
+
+Nombres exactos: `aether-tui`, `aether-observer`, `agent-radar-history`, `aether-agy-statusline` y `aether-worktrees`. No se sigue ni se acepta una ruta indicada por el trabajo. Cada copia se vuelve a comparar en SHA-256. El supervisor guarda tamaño y huella en `outputs.json` antes de cerrar el intento; el candidato no tiene acceso a ese directorio. El intento requiere las cinco salidas; si falta una o cambia durante la copia, el resultado de build falla. El node usa el SHA de código aprobado como `control_sha` para esta ejecución Linux manual; no es el SHA de control de GitHub Actions.
+
+No hay transferencia automática. Solo `recv` con nombre fijo, posición e identidad coincidente de run/attempt/epoch/spec puede leer estas copias después del éxito. Se necesita una [recogida explícita](transfers.md).
+
+## Límites
+
+No se configura SSH ni se habilita red externa, fetch por red, gasto, reemplazo de máquina, ejecución arbitraria, GPU o descarga externa. No se ejecutó una compilación ni una sonda real como parte de este cambio local.

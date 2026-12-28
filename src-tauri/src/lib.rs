@@ -162,7 +162,7 @@ pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     if first == tui::attachments::dialog::FLAG {
         return Some(tui::attachments::dialog::main());
     }
-    // The MCP bridge of a native-tools turn: relays the CLI's stdio to the engine (`--mcp-bridge --pipe <name> --token <token>`).
+    // The MCP bridge of a native-tools turn: relays the CLI's stdio to the engine (`--mcp-bridge --pipe <name> --token-file <private-path>`).
     if first == aether::mcp_bridge::FLAG {
         return Some(aether::mcp_bridge::main(&args[2..]));
     }

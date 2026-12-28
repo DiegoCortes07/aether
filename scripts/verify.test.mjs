@@ -5,27 +5,125 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
-import { acquireBuildSlot, environment, extractFailedTests, freeRunningBinaries, isPidAlive, semaphoreDir, semaphoreSlots, steps, tempDir, writeVerifyReceipt } from './verify.mjs';
+import { acquireBuildSlot, cleanupComputeTempDir, computeTestScope, createComputeTempDir, environment, extractFailedTests, failureReport, freeRunningBinaries, isPidAlive, semaphoreDir, semaphoreSlots, stepEnvironment, steps, tempDir, usesComputeSocketTemp, writeVerifyReceipt } from './verify.mjs';
+import { computeFailureReport } from './compute-failure-report.mjs';
 
-test('quick type-checks both crates and runs the script tests; full runs every test of the crates and npm test', () => {
+test('short socket scratch is limited to unfiltered Compute full/release on Linux', () => {
+  assert.equal(usesComputeSocketTemp(true, 'full', 'linux'), true);
+  assert.equal(usesComputeSocketTemp(true, 'release', 'linux'), true);
+  for (const input of [
+    [false, 'full', 'linux'], [true, 'quick', 'linux'], [true, 'build', 'linux'],
+    [true, 'full', 'win32'], [true, 'release', 'darwin'],
+  ]) assert.equal(usesComputeSocketTemp(...input), false);
+});
+
+test('ordinary validation keeps its deterministic sibling temp directory', () => {
+  assert.equal(tempDir('/worktrees/app'), path.join('/worktrees', '.aether-test-temp', 'app'));
+});
+
+test('Linux Compute scratch is fresh, private under /tmp, and only its owner is cleaned', { skip: process.platform !== 'linux' }, () => {
+  const owned = createComputeTempDir();
+  try {
+    assert.equal(path.dirname(owned.path), '/tmp');
+    // The observer fixture appends a UUID, a private subfolder and socket label.
+    assert.match(path.basename(owned.path), /^[A-Za-z0-9]{6}$/);
+    assert.equal(Buffer.byteLength(owned.path), 11);
+    const stat = fs.lstatSync(owned.path);
+    assert.equal(stat.isDirectory(), true);
+    assert.equal(stat.mode & 0o077, 0);
+    assert.equal(cleanupComputeTempDir(owned), true);
+    assert.equal(fs.existsSync(owned.path), false);
+  } finally {
+    cleanupComputeTempDir(owned);
+  }
+});
+
+test('Compute scratch cleanup refuses a replaced path or weakened permissions', { skip: process.platform !== 'linux' }, () => {
+  const owned = createComputeTempDir();
+  const holder = createComputeTempDir();
+  const moved = path.join(holder.path, 'original');
+  let replacement;
+  try {
+    fs.renameSync(owned.path, moved);
+    fs.mkdirSync(owned.path, { mode: 0o700 });
+    const stat = fs.lstatSync(owned.path);
+    replacement = { path: owned.path, uid: stat.uid, dev: stat.dev, ino: stat.ino };
+    assert.equal(cleanupComputeTempDir(owned), false);
+    assert.equal(fs.existsSync(owned.path), true, 'replacement is never removed');
+  } finally {
+    cleanupComputeTempDir(replacement);
+    cleanupComputeTempDir(holder);
+  }
+
+  const mkdtemp = fs.mkdtempSync;
+  let weakenedPath;
+  try {
+    fs.mkdtempSync = (...args) => {
+      weakenedPath = mkdtemp(...args);
+      fs.chmodSync(weakenedPath, 0o755);
+      return weakenedPath;
+    };
+    assert.throws(createComputeTempDir, /no es privada/);
+    assert.equal(fs.existsSync(weakenedPath), false, 'unsafe newly created root is cleaned only by its captured identity');
+  } finally {
+    fs.mkdtempSync = mkdtemp;
+    // The failed creation owns its cleanup; do not remove any replacement by name.
+  }
+});
+
+test('quick type-checks the crates and runs the script tests; full runs every test of the crates and npm test', () => {
   const quick = steps('quick');
   assert.deepEqual(quick[0], ['cargo', ['check', '--lib', '--tests'], 'src-tauri']);
   const full = steps('full', ['--lib', 'aether::dispatch']);
   assert.deepEqual(full[0], ['cargo', ['test', '--lib', 'aether::dispatch'], 'src-tauri']);
   assert.deepEqual(quick[1], ['cargo', ['check', '--manifest-path', 'crates/aether-worktrees/Cargo.toml', '--all-targets'], '.']);
   assert.deepEqual(full[1], ['cargo', ['test', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.']);
-  assert.equal(quick.length, 3);
+  assert.deepEqual(quick[3], ['cargo', ['check', '--locked', '--manifest-path', 'crates/aether-run/Cargo.toml', '--all-targets'], '.']);
+  assert.equal(quick.length, process.platform === 'linux' ? 5 : 4);
+  if (process.platform === 'linux') {
+    assert.deepEqual(quick[4], ['cargo', ['check', '--locked', '--manifest-path', 'crates/aether-node/Cargo.toml', '--all-targets'], '.']);
+    assert.deepEqual(full[5], ['cargo', ['test', '--locked', '--manifest-path', 'crates/aether-node/Cargo.toml'], '.']);
+  }
   assert.deepEqual(full[2], ['cargo', ['test', '--manifest-path', 'crates/aether-desktop/Cargo.toml'], '.']);
-  assert.equal(full.length, 4);
+  assert.deepEqual(full[3], ['cargo', ['test', '--locked', '--manifest-path', 'crates/aether-run/Cargo.toml'], '.']);
+  assert.equal(full.length, process.platform === 'linux' ? 6 : 5);
   // Quick runs the script tests with node; full runs them through `npm test`, as CI does.
-  assert.deepEqual(quick[2], ['node', ['--test', '.github/aether-cloud/runner.test.mjs', 'scripts/aether-profile-extension.test.cjs', 'scripts/verify.test.mjs', 'scripts/aether-compare.test.mjs', 'scripts/capture-fixtures.test.mjs', 'scripts/live-browser.test.cjs', 'scripts/npm-wrapper.test.mjs', 'scripts/focused-verification.test.mjs'], '.']);
-  assert.deepEqual(full[3][1], ['test']);
+  assert.deepEqual(quick[2], ['node', ['--test', '.github/aether-cloud/runner.test.mjs', '.github/aether-compute/runner.test.mjs', 'scripts/aether-profile-extension.test.cjs', 'scripts/verify.test.mjs', 'scripts/aether-compare.test.mjs', 'scripts/capture-fixtures.test.mjs', 'scripts/live-browser.test.cjs', 'scripts/npm-wrapper.test.mjs', 'scripts/compute-node-stage.test.mjs', 'scripts/focused-verification.test.mjs'], '.']);
+  assert.deepEqual(full[4][1], ['test']);
   const build = steps('build');
   assert.deepEqual(build, [
     ['cargo', ['build'], 'src-tauri'],
     ['cargo', ['build', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'],
   ]);
   assert.equal(steps('other'), null);
+});
+
+test('Compute full and release profiles lock every Cargo command and make full tests continue across targets', () => {
+  const full = steps('full', [], true);
+  // Selecting --all-targets would exclude doctests and also run benches.
+  assert.ok(full.every(([, args]) => !args.includes('--all-targets')));
+  assert.deepEqual(steps('full', ['filter'], true), steps('full', ['filter']));
+  assert.deepEqual(full.map(([program, args]) => [program, args]), [
+    ['cargo', ['test', '--locked', '--no-fail-fast']],
+    ['cargo', ['test', '--locked', '--no-fail-fast', '--manifest-path', 'crates/aether-worktrees/Cargo.toml']],
+    ['cargo', ['test', '--locked', '--no-fail-fast', '--manifest-path', 'crates/aether-desktop/Cargo.toml']],
+    ['cargo', ['test', '--locked', '--no-fail-fast', '--manifest-path', 'crates/aether-run/Cargo.toml']],
+    [process.platform === 'win32' ? 'npm.cmd' : 'npm', ['test']],
+    ...(process.platform === 'linux' ? [['cargo', ['test', '--locked', '--no-fail-fast', '--manifest-path', 'crates/aether-node/Cargo.toml']]] : []),
+  ]);
+  const release = steps('release', [], true);
+  assert.deepEqual(release.map(([, args]) => args), [
+    ['build', '--release', '--locked', ...['aether-tui', 'aether-observer', 'agent-radar-history', 'aether-agy-statusline'].flatMap(bin => ['--bin', bin])],
+    ['build', '--release', '--locked', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'],
+  ]);
+  assert.deepEqual(steps('full').map(([, args]) => args), [
+    ['test'],
+    ['test', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'],
+    ['test', '--manifest-path', 'crates/aether-desktop/Cargo.toml'],
+    ['test', '--locked', '--manifest-path', 'crates/aether-run/Cargo.toml'],
+    ['test'],
+    ...(process.platform === 'linux' ? [['test', '--locked', '--manifest-path', 'crates/aether-node/Cargo.toml']] : []),
+  ]);
 });
 
 test('release builds the five optimised binaries, and it is what this repository runs to rebuild', () => {
@@ -97,8 +195,8 @@ test('Windows cargo test bounds Git fan-out without overriding explicit thread c
   const { stepEnvironment } = await import('./verify.mjs');
   const base = Object.freeze({ PATH: 'tools', TEMP: 'scratch' });
   const forStep = ([program, args], env = base, platform = 'win32') => stepEnvironment(env, program, args, platform);
-  const [main, worktrees, desktop, npm] = steps('full');
-  for (const step of [main, worktrees, desktop]) {
+  const [main, worktrees, desktop, contract, npm] = steps('full');
+  for (const step of [main, worktrees, desktop, contract]) {
     assert.deepEqual(forStep(step), { ...base, RUST_TEST_THREADS: '2' });
     assert.deepEqual(forStep(step, base, 'linux'), base);
     for (const key of ['RUST_TEST_THREADS', 'Rust_Test_Threads']) {
@@ -679,6 +777,104 @@ test('extractFailedTests collects Rust and Node failing test names without dupli
   ]);
 });
 
+test('failure reports require complete capture and machine-readable failure counts', () => {
+  const rust = [
+    'test crate::first ... FAILED',
+    'test crate::second ... FAILED',
+    'failures:',
+    '    crate::first',
+    '    crate::second',
+    'test result: FAILED. 7 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out',
+  ].join('\n');
+  assert.deepEqual(failureReport(rust, { status: 101, outputComplete: true }), {
+    names: ['crate::first', 'crate::second'], complete: true,
+  });
+  assert.deepEqual(failureReport(rust, { status: 101, outputComplete: false }), { names: null, complete: false });
+  assert.deepEqual(failureReport(rust.replace('2 failed', '3 failed'), { status: 101, outputComplete: true }), { names: null, complete: false });
+  assert.deepEqual(failureReport('error: linker failed', { status: 101, outputComplete: true }), { names: null, complete: false });
+  assert.deepEqual(failureReport(`${rust}\nerror: failed to compile another test target`, { status: 101, outputComplete: true }), { names: null, complete: false });
+  assert.deepEqual(failureReport('test result: ok. 2 passed; 0 failed; 0 ignored', { status: 0, outputComplete: true }), {
+    names: [], complete: true,
+  });
+});
+
+test('Compute failure reports accept only exact Rust, TAP, or Node spec evidence and fail closed otherwise', () => {
+  const rust = [
+    'test crate::one ... FAILED',
+    'failures:',
+    '    crate::one',
+    'test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out',
+    'error: 1 target failed: aether',
+  ].join('\n');
+  assert.deepEqual(computeFailureReport(rust, { status: 101, outputComplete: true }), { names: ['crate::one'], complete: true });
+  assert.deepEqual(computeFailureReport(rust, { status: 101, outputComplete: true, testScope: 'src_tauri' }),
+    { names: ['src_tauri::crate::one'], complete: true });
+  assert.deepEqual(computeFailureReport(rust, { status: 101, outputComplete: true, testScope: 'aether_worktrees' }),
+    { names: ['aether_worktrees::crate::one'], complete: true }, 'identical inner names stay distinct by suite');
+  assert.deepEqual(computeFailureReport(rust, { status: 101, outputComplete: true, testScope: 'not-a-suite' }), { names: null, complete: false });
+
+  const tap = [
+    'TAP version 13', 'ok 1 - alpha', 'not ok 2 - fails on Windows', '  ---',
+    "  failureType: 'testCodeFailure'", "  code: 'ERR_ASSERTION'", '  ...',
+    'ok 3 - omega', '1..3', '# tests 3', '# suites 0', '# pass 2', '# fail 1',
+    '# cancelled 0', '# skipped 0', '# todo 0', '# duration_ms 3.50',
+  ].join('\n');
+  assert.deepEqual(computeFailureReport(tap, { status: 1, outputComplete: true }), { names: ['fails on Windows'], complete: true });
+  assert.deepEqual(computeFailureReport(tap, { status: 1, outputComplete: true, testScope: 'npm' }),
+    { names: ['npm::fails on Windows'], complete: true });
+
+  const spec = [
+    '✔ alpha (1.0ms)', '✖ fails on Linux (2.0ms)', '✔ omega (3.0ms)',
+    'ℹ tests 3', 'ℹ suites 0', 'ℹ pass 2', 'ℹ fail 1',
+    'ℹ cancelled 0', 'ℹ skipped 0', 'ℹ todo 0', 'ℹ duration_ms 9.0',
+    '✖ failing tests:', 'test at scripts/test.cjs:2:1', '✖ fails on Linux (2.0ms)',
+    '  AssertionError [ERR_ASSERTION]: broken',
+  ].join('\n');
+  assert.deepEqual(computeFailureReport(spec, { status: 1, outputComplete: true }), { names: ['fails on Linux'], complete: true });
+
+  const unknown = { names: null, complete: false };
+  assert.deepEqual(computeFailureReport(rust.replace('FAILED.', 'ok.'), { status: 0, outputComplete: true, testScope: 'src_tauri' }),
+    { names: null, complete: false }, 'a passing exit cannot contradict a failed summary');
+  assert.deepEqual(computeFailureReport('ordinary successful output', { status: 0, outputComplete: true, testScope: 'src_tauri' }),
+    { names: [], complete: true });
+  for (const inconsistent of [
+    tap.replace('ERR_ASSERTION', 'ERR_TEST_FAILURE'), tap.replace('testCodeFailure', 'cancelledByParent'),
+    tap.replace('not ok 2', 'not ok 8'), tap.replace('# cancelled 0', '# cancelled 1'),
+    spec.replace('ERR_ASSERTION', 'ERR_TEST_FAILURE'), spec.replace('✖ fails on Linux', '✖ different'),
+    spec.replace('ℹ cancelled 0', 'ℹ cancelled 1'), spec.replace('✔ alpha (1.0ms)', ''),
+    `${tap}\n${rust}`, `${spec}\n# fail 1`,
+  ]) assert.deepEqual(computeFailureReport(inconsistent, { status: 1, outputComplete: true }), unknown);
+  assert.deepEqual(computeFailureReport(rust, { status: 101, outputComplete: true, program: 'npm' }), unknown);
+  assert.deepEqual(computeFailureReport(tap, { status: 1, outputComplete: true, program: 'cargo' }), unknown);
+  assert.deepEqual(computeFailureReport(tap + '\nnpm ERR! lifecycle failed', { status: 1, outputComplete: true }), unknown);
+  assert.deepEqual(computeFailureReport(rust + '\nerror[E0123]: compiler error', { status: 101, outputComplete: true }), unknown);
+  assert.deepEqual(computeFailureReport(tap.replace('# fail 1', '# fail 2'), { status: 1, outputComplete: true }), unknown);
+  assert.deepEqual(computeFailureReport(tap.replace('not ok 2 - fails on Windows', 'not ok 2 - fails on Windows\nnot ok 2 - duplicate'), { status: 1, outputComplete: true }), unknown);
+  assert.deepEqual(computeFailureReport(`${rust}\nerror: could not compile target`, { status: 101, outputComplete: true }), unknown);
+  assert.deepEqual(computeFailureReport(`${rust}\nerror: failed to write: No space left on device`, { status: 101, outputComplete: true }), unknown);
+  assert.deepEqual(computeFailureReport(`${rust}\nerror: process timed out`, { status: 101, outputComplete: true }), unknown);
+  assert.deepEqual(computeFailureReport(tap, { status: 1, outputComplete: false }), unknown);
+  assert.deepEqual(computeFailureReport('process terminated without a test summary', { status: 1, outputComplete: true }), unknown);
+});
+
+test('Compute test identity scopes only exact known full-suite steps and preserves ordinary plans', () => {
+  const plan = steps('full', [], true);
+  const names = plan.map((step) => computeTestScope(...step));
+  assert.deepEqual(names, ['src_tauri', 'aether_worktrees', 'aether_desktop', 'aether_run', 'npm', ...(process.platform === 'linux' ? ['aether_node'] : [])]);
+  assert.equal(computeTestScope('cargo', ['test', '--locked', '--no-fail-fast', '--manifest-path', '../unknown/Cargo.toml'], '.'), null);
+  assert.equal(computeTestScope('cargo', ['test'], 'src-tauri'), null);
+  assert.equal(computeTestScope('npm', ['test'], '.'), 'npm');
+  assert.equal(computeTestScope('npm.cmd', ['test'], '.'), 'npm');
+  assert.equal(computeTestScope('npm', ['test', '--', 'filter'], '.'), null);
+});
+
+test('Compute profile is not inherited by per-step test or build children', () => {
+  assert.deepEqual(stepEnvironment({ PATH: 'tools', aether_compute_checks: '1' }, 'npm', ['test'], 'win32'), { PATH: 'tools' });
+  assert.deepEqual(stepEnvironment({ PATH: 'tools', AETHER_COMPUTE_CHECKS: '1' }, 'cargo', ['test'], 'win32'), {
+    PATH: 'tools', RUST_TEST_THREADS: '2',
+  });
+});
+
 test('writeVerifyReceipt persists HEAD-bound verification status under git dir and skips build', () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-verify-receipt-'));
   try {
@@ -695,6 +891,11 @@ test('writeVerifyReceipt persists HEAD-bound verification status under git dir a
       level: 'full',
       passed: false,
       failedTests: ['aether::tests::failing_one'],
+      failedTestsComplete: true,
+      outputComplete: true,
+      allStepsRun: true,
+      startHead: head,
+      filtered: false,
     });
     assert.ok(written);
     const data = JSON.parse(fs.readFileSync(written, 'utf8'));
@@ -703,11 +904,33 @@ test('writeVerifyReceipt persists HEAD-bound verification status under git dir a
     assert.equal(data.level, 'full');
     assert.equal(data.passed, false);
     assert.deepEqual(data.failedTests, ['aether::tests::failing_one']);
+    assert.equal(data.failedTestsComplete, true);
+    assert.equal(data.computeTestScope, undefined, 'legacy/unscoped verification remains unchanged');
     assert.equal(typeof data.finishedAt, 'number');
+    const scoped = writeVerifyReceipt(repo, {
+      level: 'full', passed: true, failedTests: [], failedTestsComplete: true, outputComplete: true,
+      allStepsRun: true, startHead: head, filtered: false, computeTestScope: 'crate-v1',
+    });
+    assert.equal(JSON.parse(fs.readFileSync(scoped, 'utf8')).computeTestScope, 'crate-v1');
+    const unknownScope = writeVerifyReceipt(repo, {
+      level: 'full', passed: true, failedTests: [], failedTestsComplete: true, outputComplete: true,
+      allStepsRun: true, startHead: head, filtered: false, computeTestScope: 'crate-v2',
+    });
+    assert.equal(JSON.parse(fs.readFileSync(unknownScope, 'utf8')).computeTestScope, undefined);
+    const filteredScope = writeVerifyReceipt(repo, {
+      level: 'full', passed: true, failedTests: [], failedTestsComplete: true, outputComplete: true,
+      allStepsRun: true, startHead: head, filtered: true, computeTestScope: 'crate-v1',
+    });
+    assert.equal(JSON.parse(fs.readFileSync(filteredScope, 'utf8')).computeTestScope, undefined);
     for (const [startHead, filtered, completeRun] of [[head, false, true], [head, true, false], [null, false, false], ['stale', false, false]]) {
-      const file = writeVerifyReceipt(repo, { level: 'full', passed: true, startHead, filtered });
+      const file = writeVerifyReceipt(repo, { level: 'full', passed: true, startHead, filtered, outputComplete: true, allStepsRun: true, failedTestsComplete: true, failedTests: [] });
       assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).completeRun, completeRun);
     }
+    const unknownFile = writeVerifyReceipt(repo, { level: 'full', passed: false, startHead: head, filtered: false, outputComplete: false, allStepsRun: true, failedTests: null });
+    const unknown = JSON.parse(fs.readFileSync(unknownFile, 'utf8'));
+    assert.equal(unknown.failedTests, null);
+    assert.equal(unknown.failedTestsComplete, false);
+    assert.equal(unknown.completeRun, false, 'legacy readers must not treat an unknown list as a complete empty list');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

@@ -1,4 +1,4 @@
-use super::pipelines::{KEEP_FINISHED, NOT_FOUND};
+use super::pipelines::{KEEP_FINISHED, NOT_FOUND, STEP_OWNER_CHANGED};
 use super::*;
 use crate::aether::pipeline::{self as pl, MissionPipeline, PipelineStatus, StepStatus};
 use serde_json::json;
@@ -56,6 +56,66 @@ fn update_persists_status_steps_and_mission_ids_with_an_audit() {
     assert_eq!(back, p);
     assert_eq!((back.status, back.steps[0].status, back.steps[0].mission_id.as_deref()), (PipelineStatus::Running, StepStatus::Running, Some("mission-1")));
     assert_eq!(kinds(&m), ["pipeline_update", "pipeline_create"]);
+}
+
+#[test]
+fn two_memory_processes_cannot_claim_the_same_step_for_two_missions() {
+    let dir = std::env::temp_dir().join(format!("aether-pipeline-claim-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("claim.db");
+    let first = Memory::open(&path).unwrap();
+    let second = Memory::open(&path).unwrap();
+    first.pipelines_recover_after_restart("first-start", NOW).unwrap();
+    let mut p = sample("p-claim", NOW);
+    pl::approve(&mut p).unwrap();
+    first.pipeline_create(&p, "test", NOW).unwrap();
+    second.pipelines_recover_after_restart("second-start", NOW).unwrap();
+
+    assert!(first.pipeline_claim_step("p-claim", "a", "mission-one", "first", NOW + 1).unwrap());
+    assert!(!second.pipeline_claim_step("p-claim", "a", "mission-two", "second", NOW + 2).unwrap());
+    let mut stale = p.clone();
+    pl::mark_running(&mut stale, "a", "mission-two").unwrap();
+    assert_eq!(second.pipeline_update(&stale, "stale-window", NOW + 3).unwrap_err(), STEP_OWNER_CHANGED);
+    let saved = second.pipeline_load("p-claim").unwrap().unwrap();
+    assert_eq!((saved.steps[0].status, saved.steps[0].mission_id.as_deref()), (StepStatus::Running, Some("mission-one")));
+    assert_eq!(kinds(&first).iter().filter(|kind| kind.as_str() == "pipeline_step_claim").count(), 1);
+
+    drop(second);
+    drop(first);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_second_window_does_not_restart_pause_a_live_database_owner() {
+    let dir = std::env::temp_dir().join(format!("aether-pipeline-owner-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("owner.db");
+    let owner = Memory::open(&path).unwrap();
+    let second = Memory::open(&path).unwrap();
+    owner.pipelines_recover_after_restart("owner-start", NOW).unwrap();
+
+    let mut p = sample("p-owner", NOW);
+    owner.pipeline_create(&p, "test", NOW).unwrap();
+    pl::approve(&mut p).unwrap();
+    owner.pipeline_update(&p, "owner", NOW).unwrap();
+    assert!(owner.pipeline_claim_step("p-owner", "a", "mission-live", "owner", NOW + 1).unwrap());
+    assert!(!second.pipeline_claim_step("p-owner", "a", "mission-unowned", "second", NOW + 1).unwrap());
+    assert!(owner.owns_pipeline_recovery());
+    let audit_before = audits(&owner);
+
+    let recovered = second.pipelines_recover_after_restart("second-window", NOW + 2).unwrap();
+    assert!(!second.owns_pipeline_recovery());
+    assert_eq!(recovered[0].status, PipelineStatus::Running);
+    assert_eq!(recovered[0].steps[0].mission_id.as_deref(), Some("mission-live"));
+    assert_eq!(audits(&owner), audit_before, "the second window does not rewrite the live owner's pipeline");
+
+    drop(second);
+    drop(owner);
+    let reopened = Memory::open(&path).unwrap();
+    let recovered = reopened.pipelines_recover_after_restart("reopened-owner", NOW + 3).unwrap();
+    assert_eq!(recovered[0].status, PipelineStatus::Paused, "dropping Memory releases its OS owner lock");
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

@@ -65,6 +65,7 @@ pub mod mcp_rpc;
 #[cfg(windows)]
 mod child_process;
 pub(crate) mod computer;
+pub(crate) mod compute;
 pub(crate) mod pilot;
 
 /// Seed a mock lease for TUI tests without exposing the lease or touching Windows.

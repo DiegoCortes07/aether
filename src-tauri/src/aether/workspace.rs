@@ -97,9 +97,51 @@ pub(crate) fn pin_git_env(cmd: &mut std::process::Command) {
         .env("GIT_CONFIG_KEY_2", "core.sshCommand").env("GIT_CONFIG_VALUE_2", "ssh");
 }
 
+/// Only the session explicitly named in the Compute confirmation is eligible.
+/// Do not read the values of inherited tokens or pass them to gh.
+pub(crate) fn pin_saved_gh(cmd: &mut std::process::Command) {
+    for name in ["GH_REPO","GH_HOST","GH_TOKEN","GITHUB_TOKEN","GH_ENTERPRISE_TOKEN","GITHUB_ENTERPRISE_TOKEN","GH_DEBUG"] {
+        cmd.env_remove(name);
+    }
+    cmd.env("GH_PROMPT_DISABLED", "1").env("GH_PAGER", "").env("PAGER", "")
+        .env("GH_NO_UPDATE_NOTIFIER","1").env("GH_NO_EXTENSION_UPDATE_NOTIFIER","1");
+}
+
+#[derive(Clone, Copy)]
+enum ChildPolicy<'a> { Normal, ReadOnlyGit, Snapshot(&'a Path), GitHub, SavedGitHub }
+
 /// Runs a program in a folder and returns (exit code, stdout+stderr).
 pub trait Runner: Send + Sync {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String>;
+
+    /// One fixed, local Compute-only binary pack operation. General runners decline it by default.
+    fn local_compute_pack(&self, _cwd: &Path, _commit: &str, _base: Option<&str>) -> Result<Vec<u8>, String> {
+        Err("local Git-pack capture is unavailable".into())
+    }
+
+    /// Reads one bounded blob from a private Compute quarantine object store.
+    /// General/fake runners deny by default; this is never a checkout operation.
+    fn compute_quarantine_blob(&self, _git_dir: &Path, _oid: &str) -> Result<Vec<u8>, String> {
+        Err("bounded quarantine blob inspection is unavailable".into())
+    }
+
+    /// Exports a binary-safe patch for two exact commits in a private quarantine.
+    /// General runners deny this operation unless they explicitly implement it.
+    fn compute_quarantine_patch(&self, _git_dir: &Path, _args: &[String]) -> Result<Vec<u8>, String> {
+        Err("private quarantine patch export is unavailable".into())
+    }
+
+    /// Fixed local snapshot plumbing. No fallback to the checkout index, even in a fake runner.
+    fn compute_snapshot_git(&self, _cwd: &Path, _index: &Path, _args: &[String]) -> Result<(i32, String), String> {
+        Err("private Git index is unavailable".into())
+    }
+
+    /// Bounded NUL-delimited listings may legitimately exceed the ordinary 64 KiB cap.
+    fn compute_listing(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+        let mut command = vec!["--no-replace-objects".into(), "-c".into(), "core.fsmonitor=false".into()];
+        command.extend_from_slice(args);
+        self.run_readonly_git(&command, cwd)
+    }
 
     /// Git for an explicitly confirmed read-only worktree; production overrides this with safer config isolation.
     fn run_readonly_git(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.run("git", args, cwd) }
@@ -111,6 +153,9 @@ pub trait Runner: Send + Sync {
     /// `gh` with its arguments, for the read-only GitHub client. `keep_tail` asks for the LAST bytes of a long output instead of
     /// an error (a CI log). The default is plain `run`, so every other runner behaves as before.
     fn run_gh(&self, args: &[String], cwd: &Path, _keep_tail: bool) -> Result<(i32, String), String> { self.run("gh", args, cwd) }
+
+    /// Separate from ordinary GitHub operations, which retain their existing credential policy.
+    fn run_saved_gh(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.run_gh(args, cwd, false) }
 }
 
 const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
@@ -165,9 +210,87 @@ fn autocrlf_stamp(cwd: &Path) -> AutocrlfStamp {
 impl Runner for SystemRunner {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec(program, args, cwd, false, None) }
 
+    fn local_compute_pack(&self, cwd: &Path, commit: &str, base: Option<&str>) -> Result<Vec<u8>, String> {
+        self.capture_compute_pack(cwd, commit, base)
+    }
+
+    fn compute_quarantine_blob(&self, git_dir: &Path, oid: &str) -> Result<Vec<u8>, String> {
+        self.capture_compute_quarantine_blob(git_dir, oid)
+    }
+
+    fn compute_quarantine_patch(&self, git_dir: &Path, args: &[String]) -> Result<Vec<u8>, String> {
+        self.capture_compute_quarantine_patch(git_dir, args)
+    }
+
+    fn compute_snapshot_git(&self, cwd: &Path, index: &Path, args: &[String]) -> Result<(i32, String), String> {
+        let invalid = "no se pudo aislar el índice de la instantánea";
+        let parent = index.parent().ok_or(invalid)?;
+        let slot = parent.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_prefix("private-"));
+        if !index.is_absolute() || index.file_name().and_then(|s| s.to_str()) != Some("index")
+            || !slot.is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            || real_path(parent)?.starts_with(real_path(cwd)?)
+            || !std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.is_dir() && !meta.is_symlink())
+        { return Err(invalid.into()); }
+        let oid = |v: &str| matches!(v.len(), 40 | 64) && v.bytes().all(|b| b.is_ascii_hexdigit());
+        let path = aether_run::bundle::portable_path;
+        let input = |v: &str| {
+            let file = Path::new(v);
+            file.parent() == Some(parent) && file.file_name().and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix("blob-")).is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                && std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file() && !m.is_symlink())
+        };
+        let tokens: Vec<_> = args.iter().map(String::as_str).collect();
+        match tokens.as_slice() {
+            ["read-tree", id] if oid(id) => {}
+            ["update-index", "--add", "--cacheinfo", "100644" | "100755", id, name] if oid(id) && path(name) => {}
+            ["update-index", "--force-remove", "--", name] if path(name) => {}
+            ["write-tree"] => {}
+            ["hash-object", "-w", "--no-filters", "--", file]
+            | ["hash-object", "-w", "-t", "commit", "--no-filters", "--", file] if input(file) => {}
+            _ => return Err(invalid.into()),
+        }
+        let mut cmd = vec!["--no-replace-objects".into(), "--literal-pathspecs".into(),
+            "-c".into(), "core.splitIndex=false".into(), "-c".into(), "core.sparseCheckout=false".into(),
+            "-c".into(), "index.sparse=false".into(), "-c".into(), "core.untrackedCache=false".into()];
+        cmd.extend_from_slice(args);
+        self.exec_up_to(OUTPUT_LIMIT, "git", &cmd, cwd, ChildPolicy::Snapshot(index), None)
+    }
+
+    fn compute_listing(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+        if !matches!(args.first().map(String::as_str), Some("status" | "ls-files" | "diff-tree"))
+            || !args.iter().any(|s| s == "-z") {
+            return Err("se esperaba una lista de rutas de Git".into());
+        }
+        if args[0] == "status" {
+            // Even status can execute clean filters or recurse into a submodule.
+            // Reject their presence before examining a selected working tree.
+            let config = ["config", "--no-includes", "--name-only", "--get-regexp",
+                r"^(filter\.|include(if)?\.|core\.(worktree|sparsecheckout)$)"].map(str::to_owned);
+            let (code, matched) = self.exec_up_to(OUTPUT_LIMIT, "git", &config, cwd, ChildPolicy::ReadOnlyGit, None)?;
+            if code != 1 || !matched.is_empty() { return Err("configuración Git incompatible con Compute".into()); }
+            let index = ["ls-files", "--stage", "-z"].map(str::to_owned);
+            let (code, paths) = self.exec_up_to(LONG_LIMIT, "git", &index, cwd, ChildPolicy::ReadOnlyGit, None)?;
+            if code != 0 || paths.split_terminator('\0').any(|record| record.starts_with("160000 ")) {
+                return Err("no se puede comprobar el índice local sin submódulos".into());
+            }
+        }
+        let mut cmd = vec!["--no-replace-objects".into(), "--no-optional-locks".into(),
+            "-c".into(), "core.untrackedCache=false".into()];
+        if let Some(mode) = self.cached_autocrlf(cwd) {
+            cmd.extend(["-c".to_owned(), format!("core.autocrlf={mode}")]);
+        }
+        cmd.extend_from_slice(args);
+        if args[0] == "status" { cmd.push("--ignore-submodules=all".to_owned()); }
+        self.exec_up_to(LONG_LIMIT, "git", &cmd, cwd, ChildPolicy::ReadOnlyGit, None)
+    }
+
     fn run_readonly_git(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec_readonly_git(args, cwd) }
 
-    fn run_long(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec_up_to(LONG_LIMIT, program, args, cwd, false, None, false) }
+    fn run_long(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec_up_to(LONG_LIMIT, program, args, cwd, ChildPolicy::Normal, None) }
+
+    fn run_saved_gh(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+        self.exec_up_to(OUTPUT_LIMIT, "gh", args, cwd, ChildPolicy::SavedGitHub, None)
+    }
 
     fn run_gh(&self, args: &[String], cwd: &Path, keep_tail: bool) -> Result<(i32, String), String> {
         self.exec("gh", args, cwd, true, keep_tail.then_some(TAIL_KEEP))
@@ -175,10 +298,225 @@ impl Runner for SystemRunner {
 }
 
 impl SystemRunner {
+    fn capture_compute_quarantine_blob(&self, git_dir: &Path, oid: &str) -> Result<Vec<u8>, String> {
+        const LIMIT: usize = aether_run::bundle::MAX_FILE_BYTES as usize;
+        if !git_dir.is_absolute() || !git_dir.is_dir()
+            || oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        { return Err("invalid quarantine blob request".into()); }
+        self.capture_compute_quarantine_bytes(git_dir, &["cat-file".into(), "blob".into(), oid.into()], LIMIT)
+    }
+
+    fn capture_compute_quarantine_patch(&self, git_dir: &Path, args: &[String]) -> Result<Vec<u8>, String> {
+        const LIMIT: usize = aether_run::bundle::MAX_BYTES as usize;
+        let valid_oid = |value: &str| value.len() == 40 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        let tokens = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let expected = ["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames",
+            "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/"];
+        let Some([base, commit, "--"]) = tokens.strip_prefix(expected.as_slice()) else {
+            return Err("invalid quarantine patch request".into());
+        };
+        if !git_dir.is_absolute() || !git_dir.is_dir() || !valid_oid(base) || !valid_oid(commit) || base == commit
+        {
+            return Err("invalid quarantine patch request".into());
+        }
+        self.capture_compute_quarantine_bytes(git_dir, args, LIMIT)
+    }
+
+    fn capture_compute_quarantine_bytes(&self, git_dir: &Path, args: &[String], limit: usize) -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use std::sync::{Arc, Condvar, Mutex};
+        if crate::tool_time::cancelled() || crate::tool_time::remaining(TIME_LIMIT).is_zero() {
+            return Err("quarantine inspection is unavailable".into());
+        }
+        let mut cmd = Command::new("git");
+        cmd.args(["--no-replace-objects", "--git-dir"])
+            .arg(git_dir).args(args)
+            .current_dir(git_dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        pin_git_env(&mut cmd);
+        for name in ["GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_TRACE", "GIT_TRACE_SETUP",
+            "GIT_TRACE_PACKET", "GIT_TRACE_PERFORMANCE"] { cmd.env_remove(name); }
+        cmd.env("GIT_ALLOW_PROTOCOL", "").env("GIT_CONFIG_COUNT", "4")
+            .env("GIT_CONFIG_KEY_0", "core.hooksPath").env("GIT_CONFIG_VALUE_0", null_device())
+            .env("GIT_CONFIG_KEY_1", "core.fsmonitor").env("GIT_CONFIG_VALUE_1", "false")
+            .env("GIT_CONFIG_KEY_2", "core.sshCommand").env("GIT_CONFIG_VALUE_2", "ssh")
+            .env("GIT_CONFIG_KEY_3", "protocol.allow").env("GIT_CONFIG_VALUE_3", "never")
+            .env("GIT_CONFIG_GLOBAL", null_device()).env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1").env("GIT_TERMINAL_PROMPT", "0").env("GIT_PAGER", "cat").env("PAGER", "cat");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let (job, mut child) = if crate::tool_time::owns_tree() {
+            let (job, child) = crate::opencode_process::spawn_owned(&mut cmd)
+                .map_err(|_| "quarantine inspection is unavailable")?;
+            (Some(job), child)
+        } else {
+            (None, cmd.spawn().map_err(|_| "quarantine inspection is unavailable")?)
+        };
+        let stop = |child: &mut std::process::Child| {
+            if let Some(job) = &job { let _ = job.terminate(1); let _ = child.kill(); }
+            else { kill_tree(child); }
+        };
+        let out = child.stdout.take().ok_or("quarantine stdout is unavailable")?;
+        let err = child.stderr.take().ok_or("quarantine stderr is unavailable")?;
+        let captured = Arc::new(Mutex::new((Vec::<u8>::new(), false)));
+        let done = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let mut readers = Vec::new();
+        for (mut pipe, keep) in [(Box::new(out) as Box<dyn Read + Send>, true), (Box::new(err) as Box<dyn Read + Send>, false)] {
+            let sink = captured.clone(); let completed = done.clone();
+            readers.push(std::thread::spawn(move || {
+                let mut bytes = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut bytes) {
+                        Ok(0) => break,
+                        Err(_) => { sink.lock().unwrap_or_else(|e| e.into_inner()).1 = true; break; }
+                        Ok(n) if keep => {
+                            let mut state = sink.lock().unwrap_or_else(|e| e.into_inner());
+                            if state.0.len().saturating_add(n) > limit { state.1 = true; }
+                            else { state.0.extend_from_slice(&bytes[..n]); }
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                let (lock, wake) = &*completed;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                wake.notify_all();
+            }));
+        }
+        let started = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    let left = crate::tool_time::remaining(TIME_LIMIT.saturating_sub(started.elapsed()));
+                    if left.is_zero() || crate::tool_time::cancelled() {
+                        stop(&mut child); let _ = child.wait();
+                        for reader in readers { let _ = reader.join(); }
+                        return Err("quarantine inspection stopped".into());
+                    }
+                    let (lock, wake) = &*done;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard < 2 { let _ = wake.wait_timeout(guard, left.min(std::time::Duration::from_millis(20))); }
+                    else { drop(guard); std::thread::sleep(left.min(std::time::Duration::from_millis(10))); }
+                }
+                Err(_) => { stop(&mut child); let _ = child.wait(); return Err("quarantine inspection failed".into()); }
+            }
+        };
+        drop(job);
+        for reader in readers { if reader.join().is_err() { return Err("quarantine output could not be read".into()); } }
+        let mut captured = captured.lock().unwrap_or_else(|e| e.into_inner());
+        if !status.success() || captured.1 { return Err("quarantine output is missing, truncated, or oversized".into()); }
+        Ok(std::mem::take(&mut captured.0))
+    }
+
+    /// Binary-safe child operation used only by Compute's exact-commit packer.
+    fn capture_compute_pack(&self, cwd: &Path, commit: &str, base: Option<&str>) -> Result<Vec<u8>, String> {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+        const LIMIT: usize = crate::aether::compute::pack::MAX_PACKAGE_BYTES;
+        let valid = |value: &str| (value.len() == 40 || value.len() == 64)
+            && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if !cwd.is_absolute() || !valid(commit) || base.is_some_and(|value| !valid(value)) {
+            return Err("invalid local pack identity".into());
+        }
+        let mut cmd = Command::new("git");
+        cmd.current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .args(["-c", "pack.useBitmaps=false", "-c", "pack.threads=1", "-c", "pack.compression=9",
+                "pack-objects", "--stdout", "--revs", "--no-reuse-delta", "--no-reuse-object", "--threads=1",
+                "--window=0", "--depth=50", "--compression=9", "--quiet"]);
+        pin_git_env(&mut cmd);
+        cmd.env_remove("GIT_CONFIG").env_remove("GIT_CONFIG_PARAMETERS").env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", null_device())
+            .env("GIT_TERMINAL_PROMPT", "0").env("GIT_ALLOW_PROTOCOL", "").env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let (job, mut child) = if crate::tool_time::owns_tree() {
+            let (job, child) = crate::opencode_process::spawn_owned_with_stdin(&mut cmd, Stdio::piped())
+                .map_err(|_| "Git pack process unavailable")?;
+            (Some(job), child)
+        } else { (None, cmd.spawn().map_err(|_| "Git pack process unavailable")?) };
+        // The managed launcher supplies its own stderr pipe. Drain it without
+        // retaining paths or splicing any diagnostics into the binary pack.
+        if let Some(mut stderr) = child.stderr.take() {
+            std::thread::spawn(move || { let _ = std::io::copy(&mut stderr, &mut std::io::sink()); });
+        }
+        let mut input = format!("{commit}\n");
+        if let Some(base) = base { input.push('^'); input.push_str(base); input.push('\n'); }
+        if child.stdin.as_mut().ok_or("Git pack input unavailable")?.write_all(input.as_bytes()).is_err() {
+            if let Some(job) = &job { let _ = job.terminate(1); }
+            kill_tree(&mut child);
+            return Err("Git pack input failed".into());
+        }
+        drop(child.stdin.take());
+
+        let output = Arc::new(Mutex::new((Vec::<u8>::new(), false, false)));
+        let mut stdout = child.stdout.take().ok_or("Git pack output unavailable")?;
+        let sink = Arc::clone(&output);
+        let reader = std::thread::spawn(move || {
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                match stdout.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(size) => {
+                        let mut state = sink.lock().unwrap_or_else(|error| error.into_inner());
+                        if state.0.len().saturating_add(size) > LIMIT { state.1 = true; }
+                        else if !state.1 { state.0.extend_from_slice(&buffer[..size]); }
+                    }
+                    Err(_) => { sink.lock().unwrap_or_else(|error| error.into_inner()).2 = true; break; }
+                }
+            }
+        });
+        let started = Instant::now();
+        let status = loop {
+            let (overflow, read_failed) = { let state = output.lock().unwrap_or_else(|error| error.into_inner()); (state.1, state.2) };
+            if overflow || read_failed {
+                if let Some(job) = &job { let _ = job.terminate(1); }
+                kill_tree(&mut child);
+                let _ = reader.join();
+                return Err(if overflow { "Git pack exceeds the 100 MiB limit" } else { "Git pack output failed" }.into());
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    let remaining = crate::tool_time::remaining(TIME_LIMIT.saturating_sub(started.elapsed()));
+                    if remaining.is_zero() || crate::tool_time::cancelled() {
+                        if let Some(job) = &job { let _ = job.terminate(1); }
+                        kill_tree(&mut child);
+                        let _ = reader.join();
+                        return Err(if crate::tool_time::cancelled() { "Git pack capture cancelled" } else { "Git pack capture timed out" }.into());
+                    }
+                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(20)));
+                }
+                Err(_) => {
+                    if let Some(job) = &job { let _ = job.terminate(1); }
+                    kill_tree(&mut child);
+                    let _ = reader.join();
+                    return Err("Git pack process wait failed".into());
+                }
+            }
+        };
+        drop(job);
+        if reader.join().is_err() { return Err("Git pack output reader failed".into()); }
+        if !status.success() { return Err("Git rejected the bounded local pack request".into()); }
+        let mut state = output.lock().unwrap_or_else(|error| error.into_inner());
+        if state.1 || state.2 || state.0.is_empty() || state.0.len() > LIMIT { return Err("Git pack output is incomplete or over the limit".into()); }
+        Ok(std::mem::take(&mut state.0))
+    }
+
     /// `gh_env` drops `GH_REPO`/`GH_HOST` so gh cannot be pointed elsewhere; `keep_tail` keeps only the last bytes (lossy UTF-8)
     /// instead of failing when the output is long.
     pub(crate) fn exec(&self, program: &str, args: &[String], cwd: &Path, gh_env: bool, keep_tail: Option<usize>) -> Result<(i32, String), String> {
-        self.exec_up_to(OUTPUT_LIMIT, program, args, cwd, gh_env, keep_tail, false)
+        let policy = if gh_env { ChildPolicy::GitHub } else { ChildPolicy::Normal };
+        self.exec_up_to(OUTPUT_LIMIT, program, args, cwd, policy, keep_tail)
     }
 
     fn cached_autocrlf(&self, cwd: &Path) -> Option<&'static str> {
@@ -197,7 +535,7 @@ impl SystemRunner {
         AUTOCRLF_LOOKUPS.with(|c| c.set(c.get() + 1));
         let query = CHECKOUT_EOL.map(str::to_owned);
         // Only cache clean query outcomes (0 = set, 1 = unset); never cache cancellations or errors.
-        let mode = match self.exec_up_to(256, "git", &query, cwd, false, None, true) {
+        let mode = match self.exec_up_to(256, "git", &query, cwd, ChildPolicy::ReadOnlyGit, None) {
             Ok((0, value)) => match value.trim().to_ascii_lowercase().as_str() {
                 "true" | "yes" | "on" | "1" => Some("true"),
                 "input" => Some("input"),
@@ -223,13 +561,13 @@ impl SystemRunner {
             if let Some(mode) = self.cached_autocrlf(cwd) {
                 let mut adjusted = vec!["-c".to_owned(), format!("core.autocrlf={mode}")];
                 adjusted.extend_from_slice(args);
-                return self.exec_up_to(OUTPUT_LIMIT, "git", &adjusted, cwd, false, None, true);
+                return self.exec_up_to(OUTPUT_LIMIT, "git", &adjusted, cwd, ChildPolicy::ReadOnlyGit, None);
             }
         }
-        self.exec_up_to(OUTPUT_LIMIT, "git", args, cwd, false, None, true)
+        self.exec_up_to(OUTPUT_LIMIT, "git", args, cwd, ChildPolicy::ReadOnlyGit, None)
     }
 
-    fn exec_up_to(&self, limit: usize, program: &str, args: &[String], cwd: &Path, gh_env: bool, keep_tail: Option<usize>, readonly_git: bool) -> Result<(i32, String), String> {
+    fn exec_up_to(&self, limit: usize, program: &str, args: &[String], cwd: &Path, policy: ChildPolicy<'_>, keep_tail: Option<usize>) -> Result<(i32, String), String> {
         use std::io::Read;
         use std::process::{Command, Stdio};
         use std::sync::{Arc, Condvar, Mutex};
@@ -238,7 +576,7 @@ impl SystemRunner {
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         pin_git_env(&mut cmd);
-        if readonly_git {
+        if matches!(policy, ChildPolicy::ReadOnlyGit | ChildPolicy::Snapshot(_)) {
             cmd.env_remove("GIT_CONFIG_PARAMETERS").env_remove("GIT_CONFIG").env("GIT_ALLOW_PROTOCOL", "")
                 .env("GIT_OPTIONAL_LOCKS", "0").env("GIT_PAGER", "cat").env("PAGER", "cat")
                 .env("GIT_TERMINAL_PROMPT", "0").env("GIT_ATTR_NOSYSTEM", "1");
@@ -246,7 +584,16 @@ impl SystemRunner {
                 cmd.env("GIT_CONFIG_GLOBAL", null_device()).env("GIT_CONFIG_NOSYSTEM", "1");
             }
         }
-        if gh_env { cmd.env_remove("GH_REPO").env_remove("GH_HOST"); }
+        match policy {
+            ChildPolicy::Snapshot(index) => {
+                // GIT_INDEX_FILE must be set AFTER pin_git_env removes inherited overrides.
+                cmd.env("GIT_INDEX_FILE", index).env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+                    .env_remove("GIT_NAMESPACE").env_remove("GIT_QUARANTINE_PATH");
+            }
+            ChildPolicy::GitHub => { cmd.env_remove("GH_REPO").env_remove("GH_HOST"); }
+            ChildPolicy::SavedGitHub => pin_saved_gh(&mut cmd),
+            _ => {}
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -347,6 +694,62 @@ pub(crate) fn kill_tree(child: &mut std::process::Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod quarantine_patch_tests {
+    use super::{Runner, SystemRunner};
+    use std::{fs, io::Write, path::Path, process::{Command, Stdio}};
+
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+
+    fn git(root: &Path, config: &Path, args: &[&str], input: Option<&[u8]>) -> String {
+        let mut command = Command::new("git");
+        super::pin_git_env(&mut command);
+        command.current_dir(root).args(["--no-replace-objects", "--git-dir"]).arg(root)
+            .args(args).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", config)
+            .env("GIT_TERMINAL_PROMPT", "0").env("GIT_ALLOW_PROTOCOL", "")
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = command.spawn().unwrap();
+        if let Some(input) = input { child.stdin.take().unwrap().write_all(input).unwrap(); }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "git {:?} failed", args.first());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn private_quarantine_patch_is_binary_safe_fixed_and_read_only() {
+        let temp = Temp(std::env::temp_dir().join(format!("aether-patch-runner-{}", uuid::Uuid::new_v4())));
+        fs::create_dir_all(&temp.0).unwrap();
+        let git_dir = temp.0.join("quarantine.git");
+        let config = temp.0.join("empty.gitconfig");
+        fs::write(&config, "").unwrap();
+        let mut init = Command::new("git");
+        super::pin_git_env(&mut init);
+        let initialized = init.args(["init", "--bare", "--quiet", "--template=", "--object-format=sha1"])
+            .arg(&git_dir).current_dir(&temp.0).env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &config).output().unwrap();
+        assert!(initialized.status.success());
+
+        let old = git(&git_dir, &config, &["hash-object", "-w", "--stdin"], Some(b"old\0bytes"));
+        let new = git(&git_dir, &config, &["hash-object", "-w", "--stdin"], Some(b"new\0binary\xff"));
+        let old_tree = git(&git_dir, &config, &["mktree"], Some(format!("100644 blob {old}\tfile.bin\n").as_bytes()));
+        let new_tree = git(&git_dir, &config, &["mktree"], Some(format!("100644 blob {new}\tfile.bin\n").as_bytes()));
+        let base = git(&git_dir, &config, &["-c", "user.name=Test", "-c", "user.email=test@local.invalid", "commit-tree", &old_tree, "-m", "base"], None);
+        let commit = git(&git_dir, &config, &["-c", "user.name=Test", "-c", "user.email=test@local.invalid", "commit-tree", &new_tree, "-p", &base, "-m", "result"], None);
+        let before = git(&git_dir, &config, &["count-objects", "-v"], None);
+        let args = ["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames",
+            "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/"]
+            .into_iter().map(str::to_owned).chain([base.clone(), commit.clone(), "--".into()]).collect::<Vec<_>>();
+        let patch = SystemRunner.compute_quarantine_patch(&git_dir, &args).unwrap();
+        assert!(patch.windows(b"GIT binary patch".len()).any(|window| window == b"GIT binary patch"));
+        assert_eq!(git(&git_dir, &config, &["count-objects", "-v"], None), before);
+        let mut unsafe_args = args.clone();
+        unsafe_args[0] = "show".into();
+        assert!(SystemRunner.compute_quarantine_patch(&git_dir, &unsafe_args).is_err());
+    }
 }
 
 /// A folder or repository name that is safe on disk and on GitHub: letters, digits, `.`, `_`, `-`.
@@ -619,6 +1022,9 @@ pub fn push_initial(runner: &dyn Runner, folder: &Path, expected_url: &str) -> R
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod compute_tests;
 
 #[cfg(test)]
 mod autocrlf_cache_tests {

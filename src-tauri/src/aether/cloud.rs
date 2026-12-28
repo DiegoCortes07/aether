@@ -12,6 +12,8 @@ mod night;
 mod chat;
 mod onboarding;
 pub(super) use onboarding::Offers;
+pub(super) use github::api_args as github_api_args;
+pub(super) use profile::branch as source_branch;
 pub(crate) use plan::{Action, Plan, Request};
 pub(crate) use profile::{LocalPolicy, Profile};
 pub(crate) use state::{Approval, Batch, Delivery, PlatformResult, Project, Remote, Stage};

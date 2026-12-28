@@ -1,0 +1,373 @@
+//! Explicit fresh-session transfer. There is no resume path, implicit polling,
+//! execution from a model tool, or provider substitution in this controller.
+use super::{
+    machines::{self, Role},
+    results::{self, Action as ResultAction},
+    remote::{self, Action, Target, Transport},
+    source::Checkout,
+    store::{Observation, Outcome, Phase, Record, Store},
+};
+use crate::assistant::policy::{content_danger, Danger};
+use aether_run::{agent::{AgentSpec, PROFILE_CODEX, VERSION}, sha256};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fmt::Write;
+
+mod activity;
+mod continuation;
+mod preflight;
+pub(super) mod suspension;
+#[cfg(test)]
+mod tests;
+
+pub(super) const HELP: &str = concat!(
+    "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n",
+    "/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n",
+    "/llevar comprobar <id> <huella> <usuario> <alias-sesión> sin-pago (consulta por SSH sin enviar el resumen)\n",
+    "/llevar suspender <id> <huella de pausa> (solo al agotar cuota)\n",
+    "/llevar actividad <id> [actualizar] · /llevar archivos <id> (local)\n",
+    "/llevar resultado <id> · parcial <id> (suspensión) · recoger <id> <huella del paquete> · parche <id> <huella del paquete>\n",
+    "/llevar continuar <id-suspendido> <SHA local completo> -- <nuevo resumen> (propuesta, no importa cambios)\n",
+    "Sesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.",
+);
+const INVALID: &str = "esa solicitud no corresponde a una sesión de Codex con estos permisos";
+const RECIPE: &str = "codex-agent";
+
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Route {
+    target: Target,
+    workspace: String,
+    summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation: Option<continuation::Binding>,
+}
+
+fn workspace(repo: &Checkout<'_>) -> String {
+    sha256(repo.root.as_os_str().as_encoded_bytes())
+}
+
+fn route(r: &Record) -> Result<(Route,String),String> {
+    let saved: Route = serde_json::from_value(r.plan.route.clone()).map_err(|_| INVALID)?;
+    let spec = AgentSpec {
+        version: VERSION, run: r.plan.run.clone(), profile: PROFILE_CODEX.into(), summary:saved.summary.clone(),
+    };
+    spec.validate().map_err(|_| INVALID)?;
+    let wire = remote::encode(&spec)?;
+    if saved.target.role != Role::Agent || saved.target.profile.is_none()
+        || saved.target.machine != spec.run.destination || saved.target.wire_sha != sha256(wire.as_bytes())
+    {
+        return Err(INVALID.into());
+    }
+    Ok((saved,wire))
+}
+
+/// Recover only the approved destination; never expose the summary to the reader.
+pub(super) fn bound_target(r: &Record) -> Result<Target, String> {
+    let (saved, _) = route(r)?;
+    saved.target.approved(r).map_err(|_| INVALID.into())
+}
+
+/// The wire hash binds the node request, not the PC's larger stored plan.
+pub(super) fn result_target(r: &Record) -> Result<Target, String> {
+    let target = bound_target(r)?;
+    let expected = json!({"state":"ended","reason":"completed","exit_code":0,"attempt":1,"spec_sha":target.wire_sha});
+    if r.phase != Phase::Ended || r.stop_requested || r.outcome != Some(Outcome::Passed)
+        || r.handle.as_deref() != Some(r.id())
+        || r.receipt.as_ref() != Some(&expected) {
+        return Err("solo se recoge un encargo de Codex terminado correctamente y confirmado".into());
+    }
+    Ok(target)
+}
+
+/// Atomic no-second-successor guard called by the claim transaction after the
+/// current destination has been re-bound and reserved.
+pub(super) fn reserve_successor(db: &rusqlite::Connection, r: &Record) -> Result<(), String> {
+    continuation::reserve(db, r)
+}
+
+fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, args:&str, now:u64) -> Result<Record,String> {
+    let (prefix, summary) = args.split_once(" -- ").ok_or(HELP)?;
+    let words: Vec<_> = prefix.split_whitespace().collect();
+    let summary = summary.trim();
+    if summary.is_empty() || !matches!(content_danger(summary), Danger::None) {
+        return Err("escribe una tarea acotada, sin secretos ni instrucciones de alto riesgo".into());
+    }
+    db.writable()?;
+    let (machine, commit, previous) = match words.as_slice() {
+        [machine, "codex"] => ((*machine).to_owned(), repo.select(None)?, None),
+        [machine, "codex", sha] => ((*machine).to_owned(), repo.select(Some(*sha))?, None),
+        ["continuar", id, sha] => {
+            let commit = repo.select(Some(*sha))?;
+            let prior = continuation::review(db, repo, project, id, &commit)?;
+            (prior.0.machine.clone(), commit, Some(prior))
+        }
+        _ => return Err(HELP.into()),
+    };
+    machines::initialize(&db.conn)?;
+    let expires = now.saturating_add(remote::EXPIRY);
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let spec = AgentSpec::new(&id, project, &commit, &machine, PROFILE_CODEX, summary,
+        expires.saturating_add(4 * 60 * 60 * 1000))
+        .map_err(|_| "usa un resumen de hasta 4096 bytes sin secretos ni caracteres de control")?;
+    let target = Target::bind(&db.conn,&spec.run,Role::Agent,&remote::encode(&spec)?)?;
+    let continuation = if let Some((old, binding)) = previous {
+        continuation::check_destination(old, &target)?;
+        Some(binding)
+    } else { None };
+    let route = Route { target, workspace:workspace(repo), summary:spec.summary, continuation };
+    db.propose(spec.run, json!(route), now, expires)
+}
+
+/// Never infer an exit from silence or an arbitrary provider message. Refusal
+/// means "not launched" only for typed pre-admission rejections of this start.
+fn update(db:&mut Store, r:&Record, reply:&Value, digest:&str, start:bool, now:u64) -> Result<Record,String> {
+    if start && reply["ok"] == false {
+        let error = &reply["error"];
+        if let (Some(code), Some(reason)) = (error["code"].as_str(),error["reason"].as_str()) {
+            if super::controller::denial(reply).is_some()
+                || matches!((code,reason), ("refused","agent_worker_busy")
+                | ("denied","agent_profile_changed" | "agent_unavailable" | "commit_not_available_locally" | "agent_source_limits"
+                    | "project_not_allowed" | "permit_expired" | "approval_missing_mismatched_or_expired"))
+            {
+                return db.observe(r,Observation::Finished(Outcome::Refused,&json!({"reason":reason})),now);
+            }
+        }
+    }
+    let value = &reply["result"];
+    let state = value["state"].as_str().unwrap_or_default();
+    let code = value["exit_code"].as_i64();
+    let reason = value["reason"].as_str();
+    if reply["ok"] != true || value["run"] != r.id() || value["attempt"] != 1
+        || value["epoch"] != r.plan.run.epoch || value["spec_sha"] != digest
+        || !value.as_object().is_some_and(|o| o.len() == 8 && o.contains_key("exit_code")
+            && o.contains_key("quota_until_ms") && o.contains_key("reason"))
+        || !value["quota_until_ms"].is_null() || (!value["exit_code"].is_null() && code.is_none())
+        || (!value["reason"].is_null() && reason.is_none())
+    {
+        return db.observe(r,Observation::Unknown,now);
+    }
+    let held = r.receipt.as_ref().is_some_and(|v| v["reason"] == "quota");
+    let outcome = match (state,reason,code) {
+        ("waiting",Some("quota"),Some(exit @ 1..=255))
+            if !held || suspension::waiting(r) == Some(exit) => None,
+        ("suspended",Some("quota_checkpoint"),Some(exit @ 1..=255))
+            if suspension::waiting(r) == Some(exit) && suspension::requested(db,r,exit)? => Some(Outcome::Incomplete),
+        ("ended",Some("quota_stopped_by_user"),Some(exit @ 1..=255))
+            if r.stop_requested && (!held || suspension::waiting(r) == Some(exit)) => Some(Outcome::Cancelled),
+        _ if held => return db.observe(r,Observation::Unknown,now),
+        ("accepted" | "running",None,None) => None,
+        ("stopping",None,None) if r.stop_requested => None,
+        ("ended",Some("cancelled"),None) if r.stop_requested => Some(Outcome::Cancelled),
+        ("ended",Some("completed"),Some(0)) => Some(Outcome::Passed),
+        ("ended",Some("agent_failed"),None | Some(1..=255)) => Some(Outcome::Failed),
+        _ => return db.observe(r,Observation::Unknown,now),
+    };
+    let receipt = json!({"state":state,"reason":reason,"exit_code":code,"spec_sha":digest,"attempt":1});
+    match outcome {
+        Some(result) => remote::finish(db,r,result,&receipt,now),
+        None => db.observe(r,Observation::Progress(r.id(), &receipt),now),
+    }
+}
+
+fn state(r:&Record, now:u64) -> &'static str {
+    let reason = r.receipt.as_ref().and_then(|v| v["reason"].as_str());
+    match r.phase {
+        Phase::Proposed if now >= r.plan.expires_ms => "propuesta vencida; no se envió",
+        Phase::Proposed => "propuesta local · no se ha enviado",
+        Phase::Offered | Phase::Uncertain => "no se sabe si está ejecutándose; consulta el mismo id, no repitas",
+        Phase::Active if r.stop_requested => "parada solicitada; falta confirmación",
+        Phase::Active if reason == Some("quota") => "en espera por cuota · sin reintento, cambio de cuenta ni gasto extra",
+        Phase::Active if now >= r.plan.run.permit.deadline_ms => "plazo vencido · no se sabe si terminó; actualiza",
+        Phase::Active => "aceptado por el equipo · sin resultado final",
+        Phase::Ended if super::loss::closed_by_user(r) => "seguimiento cerrado localmente, sin resultado",
+        Phase::Ended => match r.outcome {
+            Some(Outcome::Passed) => "Codex terminó · no demuestra pruebas ni integración",
+            Some(Outcome::Incomplete) if reason == Some("quota_checkpoint") && r.stop_requested =>
+                "el nodo registró la suspensión antes de la cancelación · recogida deshabilitada",
+            Some(Outcome::Incomplete) if reason == Some("quota_checkpoint") =>
+                "suspendido por cuota · trabajo parcial, sin validar · no se reanudará",
+            Some(Outcome::Cancelled) if reason == Some("quota_stopped_by_user") => "espera por cuota cerrada por ti",
+            Some(Outcome::Cancelled) => "cancelado",
+            Some(Outcome::Failed) => "Codex falló · revisa el equipo; no se reintentará",
+            Some(Outcome::Refused) if reason == Some("other_registry") => super::controller::OTHER,
+            Some(Outcome::Refused) if reason == Some("state_changed") => super::controller::STATE,
+            Some(Outcome::Refused) if reason == Some("clock_doubtful") => super::controller::CLOCK,
+            Some(Outcome::Refused) if reason == Some("commit_not_available_locally") => "rechazado: falta el commit en el equipo",
+            Some(Outcome::Refused) if reason == Some("agent_source_limits") =>
+                "rechazado antes de iniciar el encargo · revisa el almacén Git dedicado del agente: sin enlaces, hasta 64 MiB por archivo, 8 GiB en total y un millón de entradas",
+            Some(Outcome::Refused) if reason == Some("agent_worker_busy") => "rechazado: hay otro encargo sin cerrar en el equipo",
+            Some(Outcome::Refused) => "rechazado antes de iniciar · revisa usuario, perfil, permisos y plazo",
+            _ => "resultado incompleto",
+        }
+    }
+}
+
+fn show(db:&Store,r:&Record,now:u64) -> Result<String,String> {
+    let (saved,_) = route(r)?;
+    let target = saved.target;
+    let info = target.profile.as_ref().ok_or(INVALID)?;
+    let id = r.id();
+    let key = r.challenge();
+    let mut out = format!("Codex · {id} · {}\n{}\n{}\nProyecto: {} · commit: {}",
+        state(r,now), target.describe(),info.describe(),r.plan.run.project,r.plan.run.source_sha);
+    if let Some(origin) = &saved.continuation {
+        let _ = write!(out, "\nContinuación de {} · árbol revisado: {}\nSolo el resumen nuevo. No se transfiere el código ni la conversación anterior.", origin.predecessor, origin.tree);
+    }
+    if r.phase == Phase::Proposed && r.plan.expires_ms > now {
+        let _ = write!(out,"\nOpcional: consultar el entorno por SSH sin enviar la tarea.\n/llevar comprobar {id} {key} {} {} sin-pago",
+            target.user,info.session_alias);
+        let _ = write!(out,"\nResumen guardado localmente; se enviará al confirmar: «{}»\
+            \nSesión nueva · máximo 4 h · el commit debe estar allí. El modelo podrá leer el proyecto y usar la red de su servicio.\
+            \nConfirma solo si el equipo es de confianza y la cuenta usa tu suscripción sin cargos adicionales. No puedo verificar la facturación.\
+            \nVence en {} s · /llevar confirmar {id} {key} {} {} sin-pago",
+            saved.summary,(r.plan.expires_ms-now).div_ceil(1000),target.user,info.session_alias);
+    } else if !matches!(r.phase,Phase::Proposed | Phase::Ended) {
+        let _ = write!(out,"\n/llevar actualizar {id}");
+    }
+    out.push_str(&super::loss::history(&db.conn,r)?);
+    if bound_target(r).is_ok() && !super::loss::closed_by_user(r) {
+        let _ = write!(out,"\n/llevar actividad {id} · añade actualizar para consultar al equipo");
+    }
+    if let Some(pause) = suspension::key(r) {
+        let _ = write!(out,"\nPuedes seguir esperando. Si prefieres cerrar este intento, el equipo guardará los cambios parciales \
+            solo si confirma que el proceso terminó. No iniciará otra sesión.\n/llevar suspender {id} {pause}");
+    }
+    if r.phase != Phase::Ended {
+        let _ = write!(out,"\n/llevar cancelar {id} {key}");
+    } else if suspension::target(db,r).is_ok() {
+        let _ = write!(out,"\nCopias locales: /llevar archivos {id}\nVer la oferta de trabajo parcial sin descargar el paquete: /llevar parcial {id}");
+        if let Some(next) = continuation::successor(&db.conn, id)? {
+            let _ = write!(out, "\nContinuación ya confirmada: /llevar ver {next}");
+        } else {
+            let _ = write!(out, "\nTras revisar el trabajo parcial: /llevar continuar {id} <SHA local completo> -- <nuevo resumen>");
+        }
+    } else if result_target(r).is_ok() {
+        let _ = write!(out,"\nEl proceso terminó. Para ver las copias locales: /llevar archivos {id}\nPara pedir al equipo que prepare los cambios, sin integrarlos: /llevar resultado {id}");
+    }
+    Ok(out)
+}
+
+pub(super) fn command(
+    db:&mut Store, repo:&Checkout<'_>, project:&str, args:&str, now:impl Fn()->u64,
+    request:&Transport<'_>, idle:impl FnOnce()->Result<(),String>,
+) -> Result<String,String> {
+    if args.len() > 4608 || args.chars().any(char::is_control) { return Err(HELP.into()); }
+    let words: Vec<_> = args.split_whitespace().collect();
+    let (id,action) = match words.as_slice() {
+        ["ver",id] => return show(db,&db.lookup(project,id)?,now()),
+        ["actividad",id] | ["actividad",id,"actualizar"] => {
+            let r = db.lookup(project,id)?;
+            return activity::command(db,&r,words.len()==3,&now,request);
+        }
+        ["archivos",id] => return results::inventory(db, &db.lookup(project, id)?),
+        ["comprobar", ..] if !args.contains(" -- ") => return preflight::command(db, repo, project, &words, &now, request),
+        ["resultado",id] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Preview,&now,request),
+        ["parcial",id] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Partial,&now,request),
+        ["recoger",id,key] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Collect(key),&now,request),
+        ["parche",id,key] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Patch(key),&now,request),
+        ["actualizar",id] => (*id,Action::Status),
+        ["cancelar",id,key] => (*id,Action::Stop(key)),
+        ["suspender",id,key] => (*id,Action::Suspend(key)),
+        ["confirmar",id,key,_,_,"sin-pago"] => (*id,Action::Start(key)),
+        _ if args.contains(" -- ") => {
+            idle()?;
+            let draft = propose(db,repo,project,args,now())?;
+            return show(db,&draft,now());
+        }
+        _ => return Err(HELP.into()),
+    };
+    let r = db.lookup(project,id)?;
+    let (saved,wire) = route(&r)?;
+    let target = &saved.target;
+    if let Action::Stop(key) = action {
+        if r.phase == Phase::Proposed && r.challenge() == key {
+            let stopped = db.request_stop(&r,now())?;
+            return show(db,&stopped,now());
+        }
+    }
+    if matches!(action,Action::Start(_)) {
+        let profile = target.profile.as_ref().ok_or(INVALID)?;
+        if words[3] != target.user || words[4] != profile.session_alias || saved.workspace != workspace(repo)
+            || !matches!(content_danger(&saved.summary), Danger::None)
+        {
+            return Err("la carpeta, cuenta o sesión no coincide con la propuesta; no se envió nada".into());
+        }
+        repo.select(Some(&r.plan.run.source_sha))?;
+        if let Some(origin) = &saved.continuation {
+            continuation::recheck(db, repo, &r, target, origin)?;
+        }
+        idle()?;
+    }
+    let response = remote::send(db,&r,target,&wire,action,&now,request)?;
+    let saved = update(db,&response.record,&response.value.unwrap_or_default(),
+        &target.wire_sha,matches!(action,Action::Start(_)),now())?;
+    let mut view = show(db,&saved,now())?;
+    if response.blocked {
+        view.push_str("\nSSH rechazó la huella. Equipo bloqueado: revisa /equipos antes de volver a consultar.");
+    }
+    Ok(view)
+}
+
+/// Unlike status/cancel these queries never advance a run or retry a start.
+/// The node can report activity, seal an already-ended result, or read its immutable bytes.
+pub(super) enum Query<'a> {
+    Events,
+    Offer(results::Kind),
+    Chunk { kind: results::Kind, digest: &'a str, offset: u64 },
+}
+
+pub(super) fn query(
+    db: &Store, r: &Record, action: Query<'_>, now: &dyn Fn() -> u64, request: &Transport<'_>,
+) -> Result<Value, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static RID: AtomicU64 = AtomicU64::new(1);
+    db.writable()?;
+    let current = db.lookup(&r.plan.run.project, r.id())?;
+    if current.revision != r.revision || current.digest != r.digest { return Err(INVALID.into()); }
+    if super::loss::closed_by_user(&current) {
+        return Err("El seguimiento se cerró localmente. No se contactó al equipo.".into());
+    }
+    let target = match &action {
+        Query::Events => bound_target(&current)?,
+        Query::Offer(kind) | Query::Chunk { kind, .. } => kind.target(db, &current)?,
+    };
+    let rid = RID.fetch_add(1, Ordering::Relaxed);
+    let mut body = json!({"v":1,"rid":rid,"run":r.id(),"attempt":1,"epoch":r.plan.run.epoch,
+        "spec_sha":target.wire_sha});
+    match action {
+        Query::Events => {
+            body["op"] = json!("agent_events");
+            body["after"] = json!(0);
+        }
+        Query::Offer(kind) => body["op"] = json!(match kind {
+            results::Kind::Completed => "agent_result",
+            results::Kind::Checkpoint => "agent_checkpoint",
+        }),
+        Query::Chunk { kind, digest, offset } => {
+            body["op"] = json!(match kind {
+                results::Kind::Completed => "agent_recv",
+                results::Kind::Checkpoint => "agent_checkpoint_recv",
+            });
+            body["sha256"] = json!(digest);
+            body["offset"] = json!(offset);
+        }
+    }
+    // A new host pin, changed profile or even a re-grant cannot inherit the old route.
+    let machine = target.current(&db.conn, &current.plan.run)?;
+    match request(&db.dir, &machine, &body) {
+        Ok(reply) if reply["rid"].as_u64() == Some(rid) && reply["ok"] == false => {
+            let hint = super::controller::denial(&reply).map(|(_, hint)| hint)
+                .unwrap_or("El nodo rechazó la consulta. No se cambió el estado local.");
+            Err(hint.into())
+        }
+        Ok(mut reply) if reply["ok"] == true && reply["rid"].as_u64() == Some(rid)
+            && reply.as_object().is_some_and(|o| o.len() == 3 && o.contains_key("result")) =>
+                Ok(reply["result"].take()),
+        Err(e) if e.starts_with("host_key_rejected:") => {
+            machines::block_pin(&db.conn, &machine.id, machine.revision, now())?;
+            Err("SSH rechazó la huella. Equipo bloqueado: revisa /equipos.".into())
+        }
+        _ => Err("no pude confirmar la respuesta del equipo. Conservé el estado local; no se reintentó.".into()),
+    }
+}

@@ -1221,3 +1221,15 @@ fn a_strict_project_is_not_escaped_by_another_spelling_of_its_folder() {
     assert!(w.log().is_empty());
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn approved_compute_notice_rechecks_one_exact_nonwaiting_native_owner() {
+    let live = session("host-1", "codex", Some("linked-1"), 123, true);
+    let owner = ExpectedOwner { session_id: "linked-1".into(), run_id: None };
+    let pick = |list: &[SessionInfo], waiting: &[String]| super::notice_target(list, "host-1", 123, &owner, waiting);
+    assert_eq!(pick(&[live.clone()], &[]).unwrap().hosted_id, "host-1");
+    assert!(pick(&[live.clone()], &["linked-1".into()]).is_none());
+    assert!(pick(&[session("host-1", "codex", Some("linked-1"), 456, true)], &[]).is_none());
+    assert!(pick(&[session("host-1", "codex", Some("linked-2"), 123, true)], &[]).is_none());
+    assert!(pick(&[live, session("host-2", "codex", Some("linked-1"), 123, true)], &[]).is_none());
+}

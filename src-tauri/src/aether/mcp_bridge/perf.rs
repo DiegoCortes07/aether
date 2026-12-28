@@ -66,9 +66,10 @@ fn with_bridge(run: impl FnOnce(Arc<Probe>, Value)) {
         called: Mutex::new(None),
     });
     let (label, token) = (new_label(), new_token());
+    let secret = SecretFile::create(&token).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let server = serve(&label, &token, host.clone(), stop.clone()).unwrap();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(host, mcp_config(&exe, &label, &token))));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(host, mcp_config(&exe, &label, secret.path()))));
     stop.store(true, Ordering::SeqCst);
     wake(&label);
     server.join().unwrap();

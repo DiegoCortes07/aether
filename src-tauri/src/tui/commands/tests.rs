@@ -18,7 +18,7 @@ fn the_table_is_well_formed() {
         [
             "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "resolve", "discard", "recommend",
             "approve", "deny", "deliver", "interrupt", "restart", "forget", "folders", "roots", "setup", "watch", "web", "alerts", "alias", "worktrees", "project", "memory", "profile",
-            "reset", "resume", "rename", "undo", "compact", "compare", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "synthesis", "autonomy", "budget", "benchmarks", "computer", "mcp", "pipelines", "planet", "prs", "integrations", "interfaz", "cuotas", "integrador", "stop-integrator", "integrator-prompt", "live", "theme", "keys", "changes", "voz", "tree", "fork", "clone", "adjuntar", "vision", "processes", "kill", "clear",
+            "reset", "resume", "rename", "undo", "compact", "compare", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "synthesis", "autonomy", "budget", "benchmarks", "computer", "compilar", "equipos", "gasto", "ausencia", "llevar", "mcp", "pipelines", "planet", "prs", "integrations", "interfaz", "cuotas", "integrador", "stop-integrator", "integrator-prompt", "live", "theme", "keys", "changes", "voz", "tree", "fork", "clone", "adjuntar", "vision", "processes", "kill", "clear",
         ],
         "the commands that exist today, `clear` last"
     );
@@ -71,12 +71,14 @@ fn find_and_matching_ignore_case_and_match_by_prefix() {
     assert_eq!(matching("P").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider", "project", "profile", "plan", "prompt", "pipelines", "planet", "prs", "processes"], "every match, in table order");
     assert_eq!(matching("PROV").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider"]);
     assert!(matching("zzz").is_empty());
-    assert_eq!(matching("l").iter().map(|c| c.name).collect::<Vec<_>>(), ["login", "live"]);
+    assert_eq!(matching("comp").first().map(|c| c.name), Some("compact"));
+    assert_eq!(matching("au").first().map(|c| c.name), Some("autonomy"));
+    assert_eq!(matching("l").iter().map(|c| c.name).collect::<Vec<_>>(), ["login", "llevar", "live"]);
 }
 
 #[test]
 fn the_unknown_note_names_the_command_it_looks_like_and_fits_in_a_line() {
-    for (typed, meant) in [("statsu", "status"), ("satus", "status"), ("mision", "mission"), ("provder", "provider"), ("expo", "export"), ("/helo", "help"), ("estado", "status"), ("Ayuda", "help"), ("gasto", "cost")] {
+    for (typed, meant) in [("statsu", "status"), ("satus", "status"), ("mision", "mission"), ("provder", "provider"), ("expo", "export"), ("/helo", "help"), ("estado", "status"), ("Ayuda", "help"), ("gasto", "gasto"), ("costo", "cost"), ("gastp", "gasto")] {
         assert_eq!(unknown_note(typed), format!("Comando desconocido. ¿Querías /{meant}? Escribe / para verlos todos."), "{typed}");
     }
     for typed in ["", "zz", "frobnicate", "impostor"] {
@@ -331,4 +333,20 @@ fn registry_pins_the_provider_help_names_every_engine_in_setup_order() {
     assert_eq!(PROVIDER_USAGE, "/provider <motor>: auto | deepseek | agy | claude | openai | opencode | anthropic-api | openai-api | local | openrouter | groq | kimi | zai | gemini");
     for id in crate::assistant::registry::IDS { assert!(PROVIDER_USAGE.split(" | ").any(|w| w.ends_with(id)), "a new engine row is listed in the usage: {id}"); }
     assert!(API_HELP.starts_with("anthropic-api y openai-api: facturación por clave API (no sesión CLI)."));
+}
+
+#[test]
+fn compute_build_search_and_recovery_are_discoverable_without_a_new_top_level_command() {
+    let command = find("compilar").unwrap();
+    assert!(command.takes_args);
+    for action in ["buscar", "ver", "comprobar", "confirmar", "actualizar", "recoger", "archivos", "entrega", "espacio"] {
+        assert!(command.usage.contains(action), "{}: {action}", command.usage);
+    }
+    assert!(command.about.contains("fuera del PC") && command.about.contains("confirmación"));
+    let machines = find("equipos").unwrap();
+    assert!(machines.usage.contains("baja") && machines.usage.contains("perdida"));
+    let agent = find("llevar").unwrap();
+    for action in ["ver", "comprobar", "confirmar", "recoger", "parche"] {
+        assert!(agent.usage.contains(action), "{}: {action}", agent.usage);
+    }
 }

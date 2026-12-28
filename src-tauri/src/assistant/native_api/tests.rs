@@ -157,7 +157,7 @@ impl ToolHost for Host {
     }
 }
 
-struct Bridge { label: String, token: String, stop: Arc<AtomicBool>, host: Arc<Host>, thread: Option<std::thread::JoinHandle<()>> }
+struct Bridge { label: String, token: String, secret: mcp_bridge::SecretFile, stop: Arc<AtomicBool>, host: Arc<Host>, thread: Option<std::thread::JoinHandle<()>> }
 impl Bridge {
     fn start(cancel: Arc<AtomicBool>, cancel_on_call: bool) -> Self {
         Self::with_tool(cancel, cancel_on_call, "echo")
@@ -165,12 +165,13 @@ impl Bridge {
     fn with_tool(cancel: Arc<AtomicBool>, cancel_on_call: bool, tool: &'static str) -> Self {
         let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
         let host = Arc::new(Host { tool, calls: Mutex::new(Vec::new()), cancel, cancel_on_call });
+        let secret = mcp_bridge::SecretFile::create(&token).unwrap();
         let dynamic: Arc<dyn ToolHost + Send + Sync> = host.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let thread = mcp_bridge::serve(&label, &token, dynamic, stop.clone()).expect("bind");
-        Self { label, token, stop, host, thread: Some(thread) }
+        Self { label, token, secret, stop, host, thread: Some(thread) }
     }
-    fn config(&self) -> Value { mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), &self.label, &self.token) }
+    fn config(&self) -> Value { mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), &self.label, self.secret.path()) }
     fn calls(&self) -> Vec<(String, Value)> { self.host.calls.lock().unwrap().clone() }
 }
 impl Drop for Bridge {
@@ -987,7 +988,7 @@ fn a_missing_key_is_the_providers_no_key_and_nothing_is_sent() {
 #[test]
 fn a_bridge_that_cannot_be_reached_is_a_provider_error_and_nothing_is_sent() {
     let mock = Mock::new(Wire::OpenAi, vec![ok(says(Wire::OpenAi, "no", 1, 1))]);
-    let config = mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), "aether-mcp-nonexistent0", "token");
+    let config = mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), "aether-mcp-nonexistent0", std::path::Path::new("/missing/private-token-file"));
     let req = NativeRequest { on_step: &|_| {}, system: "S", prompt: "P", mcp_config: config, max_turns: 20, idle: Duration::from_secs(5).into(), model: None, effort: None, images: &[] };
     let err = runner(Wire::OpenAi, &mock.url, None).run_native(&req, &AtomicBool::new(false), &|_| {}).err().unwrap();
     assert_eq!(err.code, "provider");
@@ -1446,6 +1447,7 @@ fn live_local_runner() -> ApiNativeRunner {
 /// Serves `host` over a real bridge and runs `runner` once. Returns the result, the elapsed time and the usage of each request.
 fn live_local_run(runner: ApiNativeRunner, host: &Arc<LiveHost>, system: &str, prompt: &str, max_turns: u32) -> (Result<NativeAnswer>, Duration, Vec<Usage>) {
     let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
+    let secret = mcp_bridge::SecretFile::create(&token).unwrap();
     let dynamic: Arc<dyn ToolHost + Send + Sync> = host.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let thread = mcp_bridge::serve(&label, &token, dynamic, stop.clone()).expect("bind");
@@ -1454,7 +1456,7 @@ fn live_local_run(runner: ApiNativeRunner, host: &Arc<LiveHost>, system: &str, p
     let runner = runner.with_call_hook(Arc::new(move |_, usage| log.lock().unwrap().push(usage.clone())));
     let req = NativeRequest {
         on_step: &|_| {},
-        system, prompt, mcp_config: mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), &label, &token),
+        system, prompt, mcp_config: mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), &label, secret.path()),
         max_turns, idle: Duration::from_secs(900).into(), model: None, effort: None, images: &[],
     };
     let cancel = AtomicBool::new(false);
@@ -1667,6 +1669,7 @@ fn native_api_caches_tool_list_until_list_changed_and_batches_read_only_calls() 
     }
 
     let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
+    let secret = mcp_bridge::SecretFile::create(&token).unwrap();
     let host = Arc::new(CountingHost {
         list_calls: AtomicUsize::new(0),
         plan_mode: AtomicBool::new(false),
@@ -1688,7 +1691,7 @@ fn native_api_caches_tool_list_until_list_changed_and_batches_read_only_calls() 
     let mock = Mock::new(wire, vec![ok(step1), ok(step2), ok(step3)]);
 
     let cancel = AtomicBool::new(false);
-    let config = mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), &label, &token);
+    let config = mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), &label, secret.path());
     let req = NativeRequest {
         on_step: &|_| {},
         system: "SYSTEM",
@@ -1745,6 +1748,7 @@ fn refresh_tools_skips_redundant_ping_after_tools_call_and_still_catches_list_ch
     }
 
     let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
+    let secret = mcp_bridge::SecretFile::create(&token).unwrap();
     let host = Arc::new(PingProbeHost {
         list_calls: AtomicUsize::new(0),
         plan_mode: AtomicBool::new(false),
@@ -1753,7 +1757,7 @@ fn refresh_tools_skips_redundant_ping_after_tools_call_and_still_catches_list_ch
     let dynamic: Arc<dyn ToolHost + Send + Sync> = host.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let thread = mcp_bridge::serve(&label, &token, dynamic, stop.clone()).expect("bind");
-    let config = mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), &label, &token);
+    let config = mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), &label, secret.path());
 
     let mut client_bridge = super::Bridge::open(&config, Duration::from_secs(5)).unwrap();
     assert_eq!(client_bridge.next, 1, "initialize used id 1");

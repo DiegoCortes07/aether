@@ -9,7 +9,7 @@ use crate::terminal::protocol::{PROGRAM_CLAUDE, PROGRAM_CODEX, PROGRAM_OPENCODE,
 pub(crate) enum LaunchConfig {
     Blocked,
     Native,
-    Bridge { label: String, token: String },
+    Bridge { label: String, token_file: PathBuf },
 }
 
 impl std::fmt::Debug for LaunchConfig {
@@ -26,15 +26,17 @@ impl LaunchConfig {
     pub(crate) fn valid(&self) -> bool {
         let hex = |s: &str, size| s.len() == size && s.bytes().all(|c| c.is_ascii_hexdigit());
         match self {
-            Self::Bridge { label, token } =>
-                label.strip_prefix("aether-mcp-").is_some_and(|s| hex(s, 12)) && hex(token, 64),
+            Self::Bridge { label, token_file } =>
+                label.strip_prefix("aether-mcp-").is_some_and(|s| hex(s, 12))
+                    && super::mcp_bridge::valid_token_file_path(token_file),
             _ => true,
         }
     }
 
     pub(super) fn path(&self) -> Option<PathBuf> {
         let Self::Bridge { label, .. } = self else { return None; };
-        self.valid().then(|| std::env::temp_dir().join(format!("{label}-mission.json")))
+        let root = super::mcp_bridge::private_temp_root().ok()?;
+        self.valid().then(|| root.join(format!("{label}-mission.json")))
     }
 
     pub(crate) fn configure(
@@ -74,14 +76,14 @@ impl LaunchConfig {
     /// Called by the terminal host only after argument validation. Never follow or
     /// replace an existing file. Windows CLIs need a file instead of inline JSON.
     pub(crate) fn prepare(&self, program: &str) -> std::io::Result<()> {
-        let Self::Bridge { label, token } = self else { return Ok(()); };
+        let Self::Bridge { label, token_file } = self else { return Ok(()); };
         let path = self.path().ok_or(std::io::ErrorKind::InvalidInput)?;
         let exe = std::env::current_exe()?;
         let config = match program {
-            PROGRAM_CLAUDE => super::mcp_bridge::mcp_config(&exe, label, token),
+            PROGRAM_CLAUDE => super::mcp_bridge::mcp_config(&exe, label, token_file),
             PROGRAM_OPENCODE => serde_json::json!({"mcp":{"aether":{
                 "type":"local", "enabled":true,
-                "command":[exe, super::mcp_bridge::FLAG, "--pipe", label, "--token", token]
+                "command":[exe, super::mcp_bridge::FLAG, "--pipe", label, "--token-file", token_file]
             }}}),
             _ => return Err(std::io::ErrorKind::InvalidInput.into()),
         };

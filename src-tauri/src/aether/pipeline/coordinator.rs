@@ -71,7 +71,10 @@ fn quick_verify(worktree: &Path) -> Result<(), String> {
     let governing = config::load(worktree)?;
     let plan = verify::plan(worktree, &governing, verify::Level::Quick);
     if plan.steps.is_empty() { return Err("no hay verificación rápida configurada ni detectada".to_owned()); }
-    let report = verify::run(worktree, &plan, &mut |_| {});
+    let (report, peaks) = verify::run_with_memory_peaks(worktree, &plan, &mut |_| {});
+    crate::aether::compute::measurements::record_product_steps(
+        crate::aether::compute::measurements::Kind::Quick, &report.steps, &peaks,
+    );
     match report.outcome() {
         verify::Outcome::Passed => Ok(()),
         verify::Outcome::NotConfigured => Err("no hay verificación rápida configurada".to_owned()),
@@ -119,6 +122,7 @@ impl Aether {
     /// nor the chat confirmation ever waits for one (its completion stores the outcome and launches what became ready).
     pub(in crate::aether) fn pipeline_tick(&self) {
         let Some(memory) = self.assistant.memory() else { return };
+        if !memory.owns_pipeline_recovery() { return; }
         let _guard = self.pipelines.hold();
         // The stop epoch of this tick: a «parar todo» after this point launches nothing more from it.
         let epoch = self.mission_epoch.load(Ordering::SeqCst);
@@ -280,8 +284,14 @@ impl Aether {
                 return;
             }
             let mission_id = new_shortid();
-            // Claimed and stored before anything exists: a second tick, or a crash, finds the step already started.
-            if pl::mark_running(p, &id, &mission_id).is_err() || !self.save(memory, p) { return; }
+            // Claim the step with a durable compare-and-swap. The per-AETHER
+            // mutex cannot protect against a second window sharing this DB.
+            let mut claimed = p.clone();
+            if pl::mark_running(&mut claimed, &id, &mission_id).is_err() { return; }
+            match memory.pipeline_claim_step(&p.id, &id, &mission_id, ORIGIN, crate::collector::now_ms()) {
+                Ok(true) => *p = claimed,
+                Ok(false) | Err(_) => return,
+            }
             let step = p.step(&id).cloned().expect("ready step exists");
             match self.launch_step(memory, p, &step, &mission_id, missions) {
                 Ok(()) => self.say_pipeline(format!("Pipeline {}: lancé el paso «{id}» con {}. No haré push ni merge.", p.id, step.program)),

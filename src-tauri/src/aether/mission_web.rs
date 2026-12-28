@@ -1,6 +1,6 @@
 //! A mission-scoped, read-only MCP bridge for public web research.
 //!
-//! This host is deliberately separate from the chat bridge: its per-launch token and
+//! This host is deliberately separate from the chat bridge: its per-mission private handoff and
 //! tool catalog carry only the mission's web grant, never Aether's other tools.
 
 mod launch;
@@ -115,6 +115,7 @@ pub(crate) type Fetch = dyn Fn(&str, &AtomicBool) -> Result<NativeAnswer, String
 /// Keep the endpoint alive for the mission only. No provider key is sent to a child.
 pub(crate) struct Broker {
     launch: LaunchConfig,
+    _secret: mcp_bridge::SecretFile,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -123,6 +124,8 @@ impl Broker {
     pub(crate) fn start(engine: std::sync::Weak<super::Aether>) -> Result<Self, String> {
         let label = mcp_bridge::new_label();
         let token = mcp_bridge::new_token();
+        let secret = mcp_bridge::SecretFile::create(&token)
+            .map_err(|_| "AETHER no pudo preparar el secreto privado de la herramienta web de la misión.".to_owned())?;
         let stop = Arc::new(AtomicBool::new(false));
         let host: Arc<dyn ToolHost + Send + Sync> = Arc::new(MissionHost {
             allowed: Box::new(move || engine.upgrade().is_some_and(|a| Policy::Yes.effective(a.plan_mode()) == Policy::Yes)),
@@ -132,7 +135,7 @@ impl Broker {
         });
         let thread = mcp_bridge::serve_watched(&label, &token, host, stop.clone(), Arc::default())
             .map_err(|_| "AETHER no pudo iniciar la herramienta web de la misión.".to_owned())?;
-        Ok(Self { launch: LaunchConfig::Bridge { label, token }, stop, thread: Some(thread) })
+        Ok(Self { launch: LaunchConfig::Bridge { label, token_file: secret.path().to_owned() }, _secret: secret, stop, thread: Some(thread) })
     }
 
     pub(crate) fn launch_config(&self) -> LaunchConfig { self.launch.clone() }

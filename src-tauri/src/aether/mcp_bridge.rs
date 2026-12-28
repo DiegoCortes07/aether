@@ -1,5 +1,5 @@
 //! The MCP bridge (odd/tasks/aether-mcp-native.md T1): the MCP server runs inside the engine that owns the turn, and
-//! `aether-tui --mcp-bridge --pipe <label> --token <token>` relays the CLI's stdio to it over the observer's local IPC.
+//! `aether-tui --mcp-bridge --pipe <label> --token-file <private-path>` relays the CLI's stdio to it over the observer's local IPC.
 //!
 //! Wire protocol over a handshaken, peer-user-checked `Session`, strictly lock-step (every reply is read before the next request):
 //!
@@ -22,7 +22,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -120,11 +120,148 @@ pub(crate) fn new_label() -> String {
     format!("aether-mcp-{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
 }
 
-/// The `--mcp-config` JSON that makes the CLI spawn the bridge. The token travels only in the argument vector.
-pub(crate) fn mcp_config(exe: &Path, label: &str, token: &str) -> Value {
+/// An owner-private short-lived handoff. The opaque path may appear in a CLI config; the secret never does.
+pub(crate) struct SecretFile { path: PathBuf }
+impl SecretFile {
+    pub(crate) fn create(token: &str) -> io::Result<Self> {
+        if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid bridge token"));
+        }
+        let path = private_temp_root()?.join(format!("aether-mcp-token-{}", uuid::Uuid::new_v4().simple()));
+        let mut file = create_private_file(&path)?;
+        if let Err(error) = file.write_all(token.as_bytes()) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+        Ok(Self { path })
+    }
+
+    pub(crate) fn path(&self) -> &Path { &self.path }
+}
+impl Drop for SecretFile {
+    fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); }
+}
+
+/// Ignores relative temporary roots and, on Windows, UNC or mapped/network drives.
+pub(crate) fn private_temp_root() -> io::Result<PathBuf> {
+    let configured = std::env::temp_dir();
+    if !configured.is_absolute() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "temporary root is not absolute")); }
+    let configured_text = configured.to_string_lossy();
+    if configured_text.starts_with("\\\\") || configured_text.starts_with("//") {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "network temporary root refused"));
+    }
+    #[cfg(unix)]
+    let root = std::fs::canonicalize(configured)?;
+    #[cfg(windows)]
+    let root = configured;
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        use std::os::windows::ffi::OsStrExt;
+        let drive_root = match root.components().next() {
+            Some(Component::Prefix(prefix)) => PathBuf::from(format!("{}\\", prefix.as_os_str().to_string_lossy())),
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "temporary root has no local drive")),
+        };
+        #[link(name = "kernel32")]
+        unsafe extern "system" { fn GetDriveTypeW(root: *const u16) -> u32; }
+        let wide: Vec<u16> = drive_root.as_os_str().encode_wide().chain(Some(0)).collect();
+        if unsafe { GetDriveTypeW(wide.as_ptr()) } != 3 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "non-local temporary root refused"));
+        }
+    }
+    Ok(root)
+}
+
+pub(crate) fn valid_token_file_path(path: &Path) -> bool {
+    let Ok(root) = private_temp_root() else { return false };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return false };
+    let nonce = name.strip_prefix("aether-mcp-token-").unwrap_or("");
+    path.parent() == Some(root.as_path()) && nonce.len() == 32 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(unix)]
+fn create_private_file(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
+#[cfg(windows)]
+fn create_private_file(path: &Path) -> io::Result<std::fs::File> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    #[repr(C)]
+    struct SecurityAttributes { length: u32, descriptor: *mut c_void, inherit: i32 }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(name: *const u16, access: u32, share: u32, security: *mut c_void,
+            create: u32, flags: u32, template: *mut c_void) -> *mut c_void;
+    }
+    let descriptor = crate::observer::windows_security::PrivatePipeDescriptor::current_user()?;
+    let mut security = SecurityAttributes { length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: descriptor.as_ptr() as *mut c_void, inherit: 0 };
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // Exact FILE_WRITE_DATA plus the same query/sync rights allowed by PrivatePipeDescriptor.
+    let handle = unsafe { CreateFileW(path.as_ptr(), 0x0012_0082, 0, (&mut security as *mut SecurityAttributes).cast(), 1, 0x0000_0100, std::ptr::null_mut()) };
+    if handle as isize == -1 { return Err(io::Error::last_os_error()); }
+    Ok(unsafe { std::fs::File::from_raw_handle(handle as RawHandle) })
+}
+
+#[cfg(windows)]
+fn open_private_file_for_read(path: &Path) -> io::Result<std::fs::File> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(name: *const u16, access: u32, share: u32, security: *mut c_void,
+            create: u32, flags: u32, template: *mut c_void) -> *mut c_void;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE.
+    // Permit simultaneous readers and owner cleanup. Never follow a file reparse point.
+    let handle = unsafe { CreateFileW(wide.as_ptr(), 0x0012_0081, 5, std::ptr::null_mut(), 3, 0x0020_0000, std::ptr::null_mut()) };
+    if handle as isize == -1 { return Err(io::Error::last_os_error()); }
+    let file = unsafe { std::fs::File::from_raw_handle(handle as RawHandle) };
+    use std::os::windows::fs::MetadataExt;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid token file"));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_private_file_for_read(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid token file"));
+    }
+    Ok(file)
+}
+
+/// Reads the handoff without removing it; its owner controls the lifetime. Malformed or missing files fail closed.
+pub(crate) fn read_token_file(path: &Path) -> io::Result<String> {
+    if !valid_token_file_path(path) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid bridge token handoff path"));
+    }
+    let mut bytes = Vec::new();
+    open_private_file_for_read(path)?.take(65).read_to_end(&mut bytes)?;
+    if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid bridge token handoff"));
+    }
+    String::from_utf8(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid bridge token handoff"))
+}
+
+/// The `--mcp-config` JSON that makes a CLI spawn the bridge. Its arguments contain only the path to the private handoff.
+pub(crate) fn mcp_config(exe: &Path, label: &str, token_file: &Path) -> Value {
     json!({"mcpServers": {mcp_rpc::SERVER_NAME: {
         "command": exe.to_string_lossy(),
-        "args": [FLAG, "--pipe", label, "--token", token],
+        "args": [FLAG, "--pipe", label, "--token-file", token_file.to_string_lossy()],
     }}})
 }
 
@@ -372,28 +509,41 @@ impl Client {
     }
 }
 
-/// Exactly `--pipe <label> --token <token>`, each once, in either order.
-fn parse_args(args: &[OsString]) -> Option<(String, String)> {
-    let (mut pipe, mut token) = (None, None);
+/// Exactly `--pipe <label> --token-file <private-path>`, each once, in either order.
+fn parse_args(args: &[OsString]) -> Option<(String, PathBuf)> {
+    let (mut pipe, mut token_file) = (None, None);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let slot = match flag.to_str()? {
             "--pipe" => &mut pipe,
-            "--token" => &mut token,
+            "--token-file" => &mut token_file,
             _ => return None,
         };
         if slot.is_some() { return None; }
-        *slot = Some(it.next()?.to_str()?.to_owned());
+        let value = it.next()?;
+        *slot = Some(PathBuf::from(value.as_os_str()));
     }
-    Some((pipe?, token?))
+    let pipe = pipe?;
+    let label = pipe.to_str()?;
+    if label.is_empty() || label.len() > 128 || !label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+        return None;
+    }
+    Some((label.to_owned(), token_file?))
 }
 
 /// Entry of `aether-tui --mcp-bridge ...`: relays stdin/stdout to the engine. Exit code: 0 on stdin EOF, 1 when the
 /// engine is unavailable or a line is too long, 2 for bad arguments (the message never names the values).
 pub fn main(args: &[OsString]) -> i32 {
-    let Some((label, token)) = parse_args(args) else {
-        eprintln!("aether-mcp-bridge: uso: {FLAG} --pipe <nombre> --token <token>");
+    let Some((label, token_path)) = parse_args(args) else {
+        eprintln!("aether-mcp-bridge: uso: {FLAG} --pipe <nombre> --token-file <ruta privada>");
         return 2;
+    };
+    let token = match read_token_file(&token_path) {
+        Ok(token) => token,
+        Err(_) => {
+            eprintln!("aether-mcp-bridge: no se pudo consumir el secreto privado del turno");
+            return 2;
+        }
     };
     let stdout = io::stdout();
     let (tx, rx) = std::sync::mpsc::sync_channel(64);

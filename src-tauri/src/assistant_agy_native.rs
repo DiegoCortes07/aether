@@ -4,7 +4,7 @@
 //! - `radar-native` (`tools: []`, `excludeDefaultComponents: true`, `inheritMcp: true`) removes every built-in AGY tool
 //!   (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, subagents).
 //! - A per-turn `--gemini-dir` contains `config/mcp_config.json` with ONLY the `aether` stdio bridge relay
-//!   (`aether-tui --mcp-bridge --pipe <label> --token <token>`) plus read-only auth links/copies from `~/.gemini`
+//!   (`aether-tui --mcp-bridge --pipe <label> --token-file <private-path>`) plus read-only auth links/copies from `~/.gemini`
 //!   (no file of `~/.gemini` or `~/.agents` is written by Radar; `antigravity-cli` is a junction/symlink, so AGY's own
 //!   conversation and cache writes still land in the user's real `~/.gemini/antigravity-cli`, as in any AGY run).
 //! - Every `session/request_permission` and `session/update` (`tool_call` / `tool_call_update`) is validated against a
@@ -294,6 +294,7 @@ struct AgyWarmWorker {
     session: AcpSession,
     _bridge: PersistentBridge,
     staged: StagedGeminiDir,
+    _secret: mcp_bridge::SecretFile,
     slot: Arc<TurnSlot>,
     reach: Arc<mcp_bridge::Reach>,
     init_resp: Value,
@@ -1247,12 +1248,14 @@ impl AgyNativeRunner {
             let slot = Arc::new(TurnSlot::new());
             let worker_label = mcp_bridge::new_label();
             let worker_token = mcp_bridge::new_token();
+            let secret = mcp_bridge::SecretFile::create(&worker_token)
+                .map_err(|_| AssistantError::new("provider", "No se pudo preparar el secreto privado del puente MCP persistente para AGY"))?;
             let stop = Arc::new(AtomicBool::new(false));
             let reach = Arc::new(mcp_bridge::Reach::default());
             let handle = mcp_bridge::serve_watched(&worker_label, &worker_token, slot.clone(), stop.clone(), reach.clone())
                 .map_err(|_| AssistantError::new("provider", "No se pudo abrir el puente MCP persistente para AGY"))?;
             let bridge = PersistentBridge { label: worker_label.clone(), stop, handle: Some(handle) };
-            let worker_cfg = mcp_bridge::mcp_config(&bridge_exe, &worker_label, &worker_token);
+            let worker_cfg = mcp_bridge::mcp_config(&bridge_exe, &worker_label, secret.path());
             let staged = StagedGeminiDir::create(&worker_cfg, source.as_deref())?;
             let _arm_init = slot.attach(turn_host.clone());
             let mut session = AcpSession::spawn(&self.program, &self.prefix, &self.workspace, staged.path())?;
@@ -1270,6 +1273,7 @@ impl AgyNativeRunner {
                 session,
                 _bridge: bridge,
                 staged,
+                _secret: secret,
                 slot,
                 reach,
                 init_resp,
@@ -1416,7 +1420,7 @@ mod tests {
             assert!(StagedGeminiDir::create(&bad, Some(&fake_home)).is_err(), "{bad}");
         }
 
-        let mcp = json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "p", "--token", "secret-tok"]}}});
+        let mcp = json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "p", "--token-file", "/private/aether-mcp-token-0123456789abcdef0123456789abcdef"]}}});
         let staged_path = {
             let staged = StagedGeminiDir::create(&mcp, Some(&fake_home)).unwrap();
             let raw = std::fs::read_to_string(staged.path().join("config").join("mcp_config.json")).unwrap();
@@ -2200,7 +2204,7 @@ rl.on("line", (line) => {
                     json!({"mcpServers": {"aether": {"command": "a"}}}), json!({"mcpServers": []})] {
             assert!(validate_aether_only(&bad).is_err(), "{bad}");
         }
-        validate_aether_only(&crate::aether::mcp_bridge::mcp_config(Path::new("aether-tui"), "lbl", "tok")).unwrap();
+        validate_aether_only(&crate::aether::mcp_bridge::mcp_config(Path::new("aether-tui"), "lbl", Path::new("/private/token-file"))).unwrap();
     }
 
     #[cfg(unix)]

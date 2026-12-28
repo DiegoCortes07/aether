@@ -614,3 +614,15 @@ mod aether_data_dirs {
         }
     }
 }
+
+#[test]
+fn compute_uses_saved_gh_session_not_inherited_token_or_host_overrides() {
+    use std::{ffi::OsStr, process::Command};
+    let mut cmd = Command::new("gh");
+    for k in ["GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_REPO", "GH_DEBUG"] { cmd.env(k, "fixture"); }
+    super::pin_saved_gh(&mut cmd);
+    for k in ["GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_REPO", "GH_DEBUG"] {
+        assert!(cmd.get_envs().any(|(key,value)| key == OsStr::new(k) && value.is_none()));
+    }
+    assert!(cmd.get_envs().any(|(k,v)| k == OsStr::new("GH_PROMPT_DISABLED") && v == Some(OsStr::new("1"))));
+}

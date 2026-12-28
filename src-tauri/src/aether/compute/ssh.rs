@@ -1,0 +1,362 @@
+//! Pinned, non-interactive SSH transport for the fixed `aether-node serve` protocol.
+//!
+//! This module never discovers identities or routes. Callers must select and authorize a
+//! registry entry before calling `request`; every argument is validated again at this boundary.
+
+use ring::digest::{digest, SHA256};
+use serde_json::Value;
+use std::{
+    fs::{self, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    thread,
+    time::{Duration, Instant},
+};
+
+const MAX_MESSAGE: usize = 1024 * 1024;
+const MAX_STDERR: usize = 16 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(35);
+const NODE: &str = "/usr/local/bin/aether-node";
+
+fn safe_machine(machine: &super::machines::Machine, op: &str) -> Result<(String, String), String> {
+    let id = &machine.id;
+    use super::machines::{alias_ok, endpoint_ok, identity_ok, parse_pin};
+    let allowed_state = match machine.state.as_str() {
+        "pairing" => matches!(op,"hello"|"probe"),
+        "active" => true,
+        "paused" => matches!(op,
+            "hello" | "probe" | "status" | "cancel" | "recv" | "storage"
+            | "agent_status" | "agent_cancel" | "agent_result" | "agent_recv"
+            | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv"
+        ),
+        _ => false,
+    };
+    if !allowed_state || !alias_ok(id) || !endpoint_ok(&machine.host, &machine.user, machine.port) {
+        return Err("invalid or unsafe SSH registry endpoint".into());
+    }
+    let (canonical, computed) = parse_pin(&machine.pinned_host_key)?;
+    if computed != machine.fingerprint || canonical != machine.pinned_host_key {
+        return Err("registry host-key fingerprint does not match its pin".into());
+    }
+    let identity = machine.identity_file.as_deref().filter(|s| identity_ok(s))
+        .ok_or("machine has no explicit, absolute local SSH identity file reference")?;
+    Ok((canonical, identity.to_owned()))
+}
+
+fn pin_file(root: &Path, machine: &super::machines::Machine, key: &str) -> Result<PathBuf, String> {
+    if !root.is_absolute() { return Err("trusted compute root must be absolute".into()); }
+    if root.to_str().is_none_or(|s| s.chars().any(char::is_control) || s.contains(['%', '$', '"'])) {
+        return Err("unsafe known-hosts path".into());
+    }
+    let root_meta = fs::symlink_metadata(root).map_err(|e| format!("trusted compute root unavailable ({})", e.kind()))?;
+    if !root_meta.is_dir() || root_meta.file_type().is_symlink() { return Err("trusted compute root is not a real directory".into()); }
+    let dir = root.join("compute-ssh-known-hosts");
+    #[cfg(unix)] let created = { use std::os::unix::fs::DirBuilderExt; let mut builder=fs::DirBuilder::new(); builder.mode(0o700).create(&dir) };
+    #[cfg(not(unix))] let created = fs::create_dir(&dir);
+    match created { Ok(()) => {}, Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => {}, Err(e) => return Err(format!("private SSH pin directory unavailable ({})",e.kind())) }
+    let meta=fs::symlink_metadata(&dir).map_err(|e|format!("private SSH pin directory unavailable ({})",e.kind()))?;
+    if !meta.is_dir() || meta.file_type().is_symlink() { return Err("private SSH pin directory is unsafe".into()); }
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e|format!("private SSH pin directory unavailable ({})",e.kind()))?; }
+    let hash = digest(&SHA256, machine.pinned_host_key.as_bytes());
+    let suffix: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let path = dir.join(format!("{}-{suffix}.known_hosts", machine.id));
+    let alias = format!("aether-compute-{}", machine.id);
+    let contents = format!("{alias} {key}\n");
+    let mut options=OpenOptions::new(); options.write(true).create_new(true);
+    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+    match options.open(&path) {
+        Ok(mut file) => {
+            file.write_all(contents.as_bytes()).map_err(|e|format!("private SSH pin file unavailable ({})",e.kind()))?;
+            file.sync_all().map_err(|e|format!("private SSH pin file unavailable ({})",e.kind()))?;
+        }
+        Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => {
+            let meta=fs::symlink_metadata(&path).map_err(|e|format!("private SSH pin file unavailable ({})",e.kind()))?;
+            if !meta.is_file() || meta.file_type().is_symlink() || meta.len() != contents.len() as u64
+                || fs::read(&path).map_err(|e|format!("private SSH pin file unavailable ({})",e.kind()))? != contents.as_bytes()
+            { return Err("private SSH pin file is unsafe or mismatched".into()); }
+            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|e|format!("private SSH pin file unavailable ({})",e.kind()))?; }
+        }
+        Err(e) => return Err(format!("private SSH pin file unavailable ({})",e.kind())),
+    }
+    Ok(path)
+}
+
+fn ssh_args(machine: &super::machines::Machine, identity: &str, known_hosts: &Path) -> Vec<String> {
+    let alias = format!("aether-compute-{}", machine.id);
+    let mut args = vec!["-T".into(), "-F".into(), "none".into(), "-i".into(), identity.into()];
+    for (key, value) in [
+        ("IdentitiesOnly", "yes"), ("IdentityAgent", "none"), ("ForwardAgent", "no"),
+        // If -i fails, do not let OpenSSH add its default set of private keys.
+        ("IdentityFile", "none"), ("CertificateFile", "none"),
+        ("ForwardX11", "no"), ("ClearAllForwardings", "yes"), ("ControlMaster", "no"),
+        ("ControlPath", "none"), ("ControlPersist", "no"), ("BatchMode", "yes"),
+        ("PreferredAuthentications", "publickey"), ("PasswordAuthentication", "no"),
+        ("KbdInteractiveAuthentication", "no"), ("PubkeyAuthentication", "yes"),
+        ("GSSAPIAuthentication", "no"), ("HostbasedAuthentication", "no"),
+        ("ProxyCommand", "none"), ("PermitLocalCommand", "no"),
+        ("RequestTTY", "no"), ("StrictHostKeyChecking", "yes"),
+        ("GlobalKnownHostsFile", "none"), ("HostKeyAlgorithms", "ssh-ed25519"),
+        ("CheckHostIP", "no"), ("UpdateHostKeys", "no"), ("ConnectionAttempts", "1"),
+        ("ConnectTimeout", "10"),
+    ] { args.push("-o".into()); args.push(format!("{key}={value}")); }
+    args.push("-o".into()); args.push(format!("HostKeyAlias={alias}"));
+    let path=known_hosts.to_string_lossy().replace('\\',"\\\\").replace('"',"\\\"");
+    args.push("-o".into()); args.push(format!("UserKnownHostsFile=\"{path}\""));
+    args.push("-p".into()); args.push(machine.port.to_string());
+    args.push(format!("{}@{}", machine.user, machine.host));
+    args.push(NODE.into()); args.push("serve".into());
+    args
+}
+
+fn read_capped<R: Read>(mut reader: R, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut out=Vec::new(); let mut buf=[0u8;8192];
+    loop { let n=reader.read(&mut buf)?; if n==0 {break;} let keep=limit.saturating_add(1).saturating_sub(out.len()).min(n); out.extend_from_slice(&buf[..keep]); }
+    Ok(out)
+}
+
+fn stop(child: &mut Child) { let _=child.kill(); let _=child.wait(); }
+
+fn validate_response(bytes: &[u8], rid: u64) -> Result<Value, String> {
+    if bytes.len()>MAX_MESSAGE { return Err("remote outcome unknown: response exceeded 1 MiB".into()); }
+    let response: Value=serde_json::from_slice(bytes).map_err(|_|"remote outcome unknown: invalid JSON response".to_owned())?;
+    let obj=response.as_object().ok_or_else(||"remote outcome unknown: invalid response envelope".to_owned())?;
+    if obj.get("rid").and_then(Value::as_u64)!=Some(rid) { return Err("remote outcome unknown: response rid mismatch".into()); }
+    match obj.get("ok").and_then(Value::as_bool) {
+        Some(true) if obj.len()==3 && obj.contains_key("result") && !obj.contains_key("error") => Ok(response),
+        Some(false) if obj.len()==3 && obj.get("error").and_then(Value::as_object).is_some_and(|e|
+            e.len()==2 && e.get("code").and_then(Value::as_str).is_some() && e.get("reason").and_then(Value::as_str).is_some()) => Ok(response),
+        _ => Err("remote outcome unknown: invalid response envelope".into()),
+    }
+}
+
+// Preserve the exact request bytes, including any frozen inner spec. The
+// forced command sees one envelope and the same byte bound as the receiver.
+fn gate_message<'a>(
+    registry: &str,
+    state_id: Option<&str>,
+    body: &'a Value,
+    sent_ms: u64,
+) -> Result<(Vec<u8>, u64, &'a str), String> {
+    let (inner, rid, op) = validate_request(body)?;
+    if !super::machines::valid_state_id(registry) || sent_ms == 0 {
+        return Err("invalid controller identity or clock".into());
+    }
+    let request = std::str::from_utf8(&inner).map_err(|_| "invalid request JSON")?;
+    let mut frame = serde_json::json!({
+        "gate":2, "registry":registry, "rid":rid, "request":request, "sent_ms":sent_ms
+    });
+    match state_id {
+        Some(id) if super::machines::valid_state_id(id) => frame["state_id"] = Value::String(id.into()),
+        None if op == "hello" => {}
+        _ => return Err("Falta la identidad del estado remoto. Revisa /equipos probar.".into()),
+    }
+    let bytes = serde_json::to_vec(&frame).map_err(|_| "invalid gate message")?;
+    if bytes.len() > MAX_MESSAGE { return Err("request exceeds 1 MiB".into()); }
+    Ok((bytes, rid, op))
+}
+
+/// Send one bounded request to a manually paired host. A transport failure has an unknown remote
+/// outcome; callers must not retry automatically. Host-key rejection is returned as a stable error.
+pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Value) -> Result<Value, String> {
+    let registry = super::controller::for_machine(root, machine)?;
+    let sent_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .ok().and_then(|d| u64::try_from(d.as_millis()).ok()).ok_or("invalid controller clock")?;
+    let (input, rid, op) = gate_message(&registry, machine.state_id.as_deref(), body, sent_ms)?;
+    let (key, identity) = safe_machine(machine, op)?;
+    let known_hosts=pin_file(root,machine,&key)?;
+    let args=ssh_args(machine,&identity,&known_hosts);
+    let mut cmd = Command::new("ssh");
+    cmd.args(args).current_dir(root).env_clear();
+    #[cfg(unix)] { cmd.env("PATH", "/usr/bin:/bin").env("LC_ALL", "C"); }
+    #[cfg(windows)] { for name in ["SystemRoot","WINDIR","TEMP","TMP"] { if let Some(value)=std::env::var_os(name) { cmd.env(name,value); } } use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+    let (job, mut child) = crate::opencode_process::spawn_owned_with_stdin(&mut cmd, std::process::Stdio::piped())
+        .map_err(|_| "remote outcome unknown: SSH could not start")?;
+    let Some(mut stdin)=child.stdin.take() else { stop(&mut child); return Err("remote outcome unknown: SSH input unavailable".into()); };
+    let Some(stdout)=child.stdout.take() else { stop(&mut child); return Err("remote outcome unknown: SSH output unavailable".into()); };
+    let Some(stderr)=child.stderr.take() else { stop(&mut child); return Err("remote outcome unknown: SSH diagnostics unavailable".into()); };
+    let writer=thread::spawn(move || { let result=stdin.write_all(&input); drop(stdin); result });
+    let out_reader=thread::spawn(move || read_capped(stdout,MAX_MESSAGE));
+    let err_reader=thread::spawn(move || read_capped(stderr,MAX_STDERR));
+    // Explicit sealing can include a cold checkout and a bounded Git pack.
+    // Normal status and individual chunks retain their short deadline.
+    let deadline = Instant::now() + match op {
+        "agent_result" | "agent_suspend" => Duration::from_secs(540),
+        "preflight" | "agent_preflight" => Duration::from_secs(90),
+        _ => TIMEOUT,
+    };
+    let status=loop {
+        match child.try_wait() { Ok(Some(status))=>break Some(status), Ok(None)=>{}, Err(_)=>{stop(&mut child);break None;} }
+        if Instant::now()>=deadline { stop(&mut child); break None; }
+        thread::sleep(Duration::from_millis(20));
+    };
+    drop(job);
+    let sent = matches!(writer.join(), Ok(Ok(())));
+    let stdout=out_reader.join().ok().and_then(Result::ok).unwrap_or_default();
+    let stderr=err_reader.join().ok().and_then(Result::ok).unwrap_or_default();
+    let diagnostics=String::from_utf8_lossy(&stderr);
+    if diagnostics.contains("Host key verification failed") || diagnostics.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+        return Err("host_key_rejected: SSH refused the pinned host identity".into());
+    }
+    let Some(status)=status else { return Err("remote outcome unknown: SSH timed out or exited unexpectedly".into()); };
+    if !sent || !status.success() { return Err("remote outcome unknown: SSH transport failed".into()); }
+    validate_response(&stdout,rid)
+}
+
+fn validate_request(body: &Value) -> Result<(Vec<u8>,u64,&str),String> {
+    let bytes=serde_json::to_vec(body).map_err(|_|"invalid request JSON".to_owned())?;
+    if bytes.len()>MAX_MESSAGE { return Err("request exceeds 1 MiB".into()); }
+    let rid=body.get("rid").and_then(Value::as_u64).ok_or_else(||"request rid must be an unsigned integer".to_owned())?;
+    let op=body.get("op").and_then(Value::as_str).ok_or_else(||"request must be an aether-node v1 operation".to_owned())?;
+    if body.get("v").and_then(Value::as_u64)!=Some(1) || !matches!(op,
+        "hello" | "probe" | "preflight" | "start" | "status" | "cancel" | "recv" | "storage" | "put"
+        | "agent_preflight" | "agent_start" | "agent_status" | "agent_cancel" | "agent_result"
+        | "agent_recv" | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv"
+    ) {
+        return Err("request must be an aether-node v1 operation".into());
+    }
+    Ok((bytes,rid,op))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use super::super::machines::b64_encode as encode_base64;
+    const IDENTITY: &str = if cfg!(windows) { "C:/lab/identity" } else { "/home/user/key" };
+
+    fn pinned_machine(user: &str, identity: &str) -> super::super::machines::Machine {
+        let mut blob=Vec::new(); blob.extend_from_slice(&11u32.to_be_bytes()); blob.extend_from_slice(b"ssh-ed25519");
+        blob.extend_from_slice(&32u32.to_be_bytes()); blob.extend(std::iter::repeat(7u8).take(32));
+        let key=encode_base64(&blob); let fingerprint=format!("SHA256:{}",encode_base64(digest(&SHA256,&blob).as_ref()).trim_end_matches('='));
+        super::super::machines::Machine { id:"lab-1".into(),host:"host.example".into(),user:user.into(),port:2222,
+            identity_file:Some(identity.into()),trust:super::super::machines::MachineTrust::Own,
+            pinned_host_key:format!("ssh-ed25519 {key}"),fingerprint,observed_fingerprint:None,state:"active".into(),linux:Some(true),x64:Some(true),
+            systemd_persistent:Some(true),memory_mib:Some(8192),tools:vec![],revision:1,created_ms:1,seen_ms:None,
+            state_id: Some("a".repeat(64)), boot_id: Some("b".repeat(64)) }
+    }
+
+    #[test]
+    fn response_requires_matching_rid_and_complete_v1_envelope() {
+        assert_eq!(validate_response(br#"{"rid":7,"ok":true,"result":{"state":"accepted"}}"#,7).unwrap()["rid"],7);
+        assert!(validate_response(br#"{"rid":8,"ok":true,"result":{}}"#,7).unwrap_err().contains("rid mismatch"));
+        assert!(validate_response(br#"{"rid":7,"ok":false,"error":{"code":"denied","reason":"blocked"}}"#,7).is_ok());
+        assert!(validate_response(br#"{"rid":7,"ok":true}"#,7).is_err());
+    }
+
+    #[test]
+    fn ssh_arguments_are_fixed_and_endpoint_values_are_single_arguments() {
+        let machine=super::super::machines::Machine { id:"lab-1".into(),host:"host.example".into(),user:"builder".into(),port:2222,
+            identity_file:Some("/home/user/.ssh/key".into()),trust:super::super::machines::MachineTrust::Own,
+            pinned_host_key:String::new(),fingerprint:String::new(),observed_fingerprint:None,state:"active".into(),linux:Some(true),x64:Some(true),
+            systemd_persistent:Some(true),memory_mib:Some(8192),tools:vec![],revision:1,created_ms:1,seen_ms:None,
+            state_id: Some("a".repeat(64)), boot_id: Some("b".repeat(64)) };
+        let args=ssh_args(&machine,"/home/user/.ssh/key",Path::new("/private/pins/host"));
+        assert!(args.windows(2).any(|p|p[0]=="-F" && p[1]=="none"));
+        assert!(args.iter().any(|a|a=="builder@host.example"));
+        assert!(args.ends_with(&["/usr/local/bin/aether-node".into(),"serve".into()]));
+        assert!(args.iter().any(|a|a=="IdentityAgent=none"));
+        assert!(args.iter().any(|a|a=="IdentityFile=none"));
+        assert!(args.iter().any(|a|a=="StrictHostKeyChecking=yes"));
+        assert!(!args.iter().any(|a|a.contains("ProxyCommand=" ) && a!="ProxyCommand=none"));
+    }
+
+    #[test]
+    fn requests_require_v1_rid_and_known_operation_before_any_transport() {
+        let body=json!({"v":1,"rid":4,"op":"hello"});
+        assert_eq!(validate_request(&body).unwrap().1,4);
+        assert_eq!(validate_request(&json!({"v":1,"rid":5,"op":"preflight"})).unwrap().2, "preflight");
+        assert!(validate_request(&json!({"v":2,"rid":4,"op":"hello"})).is_err());
+        assert!(validate_request(&json!({"v":1,"rid":4,"op":"unknown"})).is_err());
+        assert!(validate_request(&json!({"v":1,"op":"hello"})).is_err());
+        assert!(validate_request(&json!({"v":1,"rid":4,"op":"hello","pad":"x".repeat(MAX_MESSAGE)})).is_err());
+    }
+
+    #[test]
+    fn gate_binds_the_same_rid_and_exact_inner_bytes_with_a_single_size_budget() {
+        let registry = "b".repeat(64);
+        let body = json!({"v":1,"rid":17,"op":"put","payload":"line\n\"escaped\""});
+        let (raw, _, _) = validate_request(&body).unwrap();
+        let state = "a".repeat(64);
+        let (frame, rid, op) = gate_message(&registry, Some(&state), &body, 1000).unwrap();
+        assert_eq!((rid, op), (17, "put"));
+        let outer: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(outer, json!({"gate":2,"rid":17,"registry":registry,"sent_ms":1000,
+            "state_id":state,"request":std::str::from_utf8(&raw).unwrap()}));
+        let big = json!({"v":1,"rid":17,"op":"put","payload":"x".repeat(MAX_MESSAGE - 80)});
+        assert!(validate_request(&big).is_ok());
+        assert!(gate_message(&registry, Some(&state), &big, 1000).is_err());
+        assert!(gate_message("invalid", Some(&state), &body, 1000).is_err());
+    }
+
+    #[test]
+    fn only_an_initial_hello_can_omit_the_persistent_node_identity() {
+        let registry = "f".repeat(64);
+        let hello = json!({"op":"hello","rid":7,"v":1});
+        let (frame, _, _) = gate_message(&registry, None, &hello, 123).unwrap();
+        let unbound: Value = serde_json::from_slice(&frame).unwrap();
+        assert!(unbound.get("state_id").is_none());
+        assert_eq!(unbound["sent_ms"], 123);
+        assert!(gate_message(&registry, None, &hello, 0).is_err());
+        assert!(gate_message(&registry, Some(&"A".repeat(64)), &hello, 123).is_err());
+        for op in ["probe", "preflight", "start", "put", "status", "recv", "storage",
+                   "agent_preflight", "agent_start", "agent_cancel"] {
+            let body = json!({"op":op, "rid":7, "v":1});
+            assert!(gate_message(&registry, None, &body, 123).is_err(), "{op}");
+            assert!(gate_message(&registry, Some(&"b".repeat(64)), &body, 123).is_ok());
+        }
+    }
+
+    #[test]
+    fn storage_can_inspect_a_paused_attempt_but_agent_readiness_needs_an_active_host() {
+        let mut machine = pinned_machine("builder", IDENTITY);
+        for op in ["agent_preflight", "storage"] {
+            let query = json!({"v":1,"op":op,"rid":2});
+            assert_eq!(validate_request(&query).unwrap().2, op);
+            for state in ["active", "paused", "pairing", "blocked", "removed"] {
+                machine.state = state.into();
+                assert_eq!(safe_machine(&machine, op).is_ok(),
+                    state == "active" || state == "paused" && op == "storage",
+                    "{op} on {state}");
+            }
+        }
+        for op in ["agent_storage", "cleanup", "storage_delete", "preflight_agent"] {
+            assert!(validate_request(&json!({"v":1,"op":op,"rid":2})).is_err());
+        }
+    }
+
+    #[test]
+    fn point_of_use_validation_rejects_root_options_globs_and_unpaired_state() {
+        assert!(safe_machine(&pinned_machine("root",IDENTITY),"hello").is_err());
+        assert!(safe_machine(&pinned_machine("Root",IDENTITY),"hello").is_err());
+        assert!(safe_machine(&pinned_machine("-oProxyCommand=bad",IDENTITY),"hello").is_err());
+        assert!(safe_machine(&pinned_machine("builder","/home/user/*.pem"),"hello").is_err());
+        let mut pairing=pinned_machine("builder",IDENTITY); pairing.state="pairing".into();
+        assert!(safe_machine(&pairing,"hello").is_ok());
+        assert!(safe_machine(&pairing,"probe").is_ok());
+        assert!(safe_machine(&pairing,"start").is_err());
+        assert!(safe_machine(&pairing,"preflight").is_err());
+        assert!(safe_machine(&pairing,"status").is_err());
+        let mut paused=pinned_machine("builder",IDENTITY); paused.state="paused".into();
+        for op in ["agent_start", "agent_status", "agent_cancel", "agent_result", "agent_recv", "agent_events",
+                   "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv"] {
+            assert!(validate_request(&json!({"v":1,"op":op,"rid":7})).is_ok());
+            assert!(safe_machine(&pairing,op).is_err());
+            assert_eq!(safe_machine(&paused,op).is_ok(),op != "agent_start");
+        }
+        assert!(validate_request(&json!({"v":1,"op":"put","rid":8})).is_ok());
+        assert!(safe_machine(&pairing,"put").is_err());
+        assert!(safe_machine(&paused,"put").is_err());
+        assert!(safe_machine(&pinned_machine("builder",IDENTITY),"put").is_ok());
+        assert!(safe_machine(&paused,"recv").is_ok());
+        assert!(safe_machine(&pairing,"recv").is_err());
+        assert!(validate_request(&json!({"v":1,"op":"recv","rid":8})).is_ok());
+        assert!(safe_machine(&paused,"status").is_ok());
+        assert!(safe_machine(&paused,"cancel").is_ok());
+        assert!(safe_machine(&paused,"start").is_err());
+        assert!(safe_machine(&paused,"preflight").is_err());
+        let mut blocked=pinned_machine("builder",IDENTITY); blocked.state="blocked".into();
+        assert!(safe_machine(&blocked,"hello").is_err());
+        assert!(safe_machine(&pinned_machine("builder",IDENTITY),"start").is_ok());
+    }
+}

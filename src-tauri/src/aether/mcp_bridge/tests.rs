@@ -209,14 +209,64 @@ fn a_wrong_token_reads_as_unreachable_in_the_relay() {
 }
 
 #[test]
-fn mcp_config_names_the_bridge_and_keeps_the_token_only_in_the_args() {
-    let config = mcp_config(Path::new("/opt/apps/aether-tui"), "aether-mcp-0123456789ab", "tok-123");
+fn mcp_config_names_the_bridge_and_only_contains_an_ephemeral_secret_path() {
+    let config = mcp_config(Path::new("/opt/apps/aether-tui"), "aether-mcp-0123456789ab", Path::new("/private/turn-token"));
     assert_eq!(config, json!({"mcpServers": {"aether": {
         "command": "/opt/apps/aether-tui",
-        "args": ["--mcp-bridge", "--pipe", "aether-mcp-0123456789ab", "--token", "tok-123"],
+        "args": ["--mcp-bridge", "--pipe", "aether-mcp-0123456789ab", "--token-file", "/private/turn-token"],
     }}}));
-    assert_eq!(config.to_string().matches("tok-123").count(), 1);
-    assert_eq!(config["mcpServers"][mcp_rpc::SERVER_NAME]["args"][4], "tok-123");
+    assert!(!config.to_string().contains("tok-123"));
+    assert_eq!(config["mcpServers"][mcp_rpc::SERVER_NAME]["args"][4], "/private/turn-token");
+}
+
+#[test]
+fn private_token_handoff_remains_available_for_reconnects_until_owner_drop() {
+    let token = new_token();
+    let secret = SecretFile::create(&token).unwrap();
+    let path = secret.path().to_owned();
+    let config = mcp_config(Path::new("/opt/apps/aether-tui"), "aether-mcp-0123456789ab", &path);
+    assert!(!config.to_string().contains(&token));
+    assert_eq!(read_token_file(&path).unwrap(), token);
+    assert_eq!(read_token_file(&path).unwrap(), token, "a restarted helper can authenticate within the same turn");
+    assert!(path.exists());
+    drop(secret);
+    assert!(!path.exists(), "the owner removes the handoff when the turn ends");
+}
+
+#[cfg(unix)]
+#[test]
+fn private_token_handoff_rejects_links_and_loose_permissions() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let secret = SecretFile::create(&new_token()).unwrap();
+    let alias = private_temp_root().unwrap().join(format!("aether-mcp-token-{}", uuid::Uuid::new_v4().simple()));
+    symlink(secret.path(), &alias).unwrap();
+    let result = read_token_file(&alias);
+    std::fs::remove_file(&alias).unwrap();
+    assert!(result.is_err());
+    std::fs::set_permissions(secret.path(), std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(read_token_file(secret.path()).is_err());
+}
+
+#[test]
+#[cfg(unix)]
+fn private_token_handoff_has_owner_only_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let secret = SecretFile::create(&new_token()).unwrap();
+    assert_eq!(std::fs::metadata(secret.path()).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn token_reader_refuses_paths_outside_the_private_temp_root() {
+    let path = Path::new("/private/aether-mcp-token-0123456789abcdef0123456789abcdef");
+    assert!(read_token_file(path).is_err());
+}
+
+#[test]
+fn bridge_arguments_accept_only_a_pipe_and_private_file_path() {
+    let good = ["--pipe".into(), "aether-mcp-0123456789ab".into(), "--token-file".into(), "/private/token".into()];
+    assert_eq!(parse_args(&good), Some(("aether-mcp-0123456789ab".into(), PathBuf::from("/private/token"))));
+    let old = ["--pipe".into(), "aether-mcp-0123456789ab".into(), "--token".into(), "secret-token".into()];
+    assert_eq!(parse_args(&old), None, "legacy secret-bearing argv is rejected");
 }
 
 #[test]
@@ -245,11 +295,13 @@ fn args(list: &[&str]) -> Vec<OsString> { list.iter().map(OsString::from).collec
 
 #[test]
 fn the_arguments_are_strict_and_a_rejection_exits_two() {
-    assert_eq!(parse_args(&args(&["--pipe", "l", "--token", "t"])), Some(("l".to_owned(), "t".to_owned())));
-    assert_eq!(parse_args(&args(&["--token", "t", "--pipe", "l"])), Some(("l".to_owned(), "t".to_owned())));
-    for bad in [&["--pipe", "l"][..], &["--token", "t"], &[], &["--pipe", "l", "--pipe", "m", "--token", "t"],
-        &["--pipe", "l", "--token", "t", "--token", "u"], &["--pipe", "l", "--token", "t", "--extra"],
-        &["--pipe", "l", "--token"], &["--pipe", "l", "--token", "t", "x"]] {
+    let good = ["--pipe", "l", "--token-file", "aether-mcp-token-0123456789abcdef0123456789abcdef"];
+    assert_eq!(parse_args(&args(&good)), Some(("l".to_owned(), PathBuf::from(good[3]))));
+    let reversed = ["--token-file", "aether-mcp-token-0123456789abcdef0123456789abcdef", "--pipe", "l"];
+    assert_eq!(parse_args(&args(&reversed)), Some(("l".to_owned(), PathBuf::from(reversed[1]))));
+    for bad in [&["--pipe", "l"][..], &["--token", "t"], &[], &["--pipe", "l", "--pipe", "m", "--token-file", "p"],
+        &["--pipe", "l", "--token-file", "p", "--token-file", "q"], &["--pipe", "l", "--token-file", "p", "--extra"],
+        &["--pipe", "l", "--token-file"], &["--pipe", "l", "--token-file", "p", "x"]] {
         assert_eq!(parse_args(&args(bad)), None, "{bad:?}");
         assert_eq!(main(&args(bad)), 2, "{bad:?}");
     }

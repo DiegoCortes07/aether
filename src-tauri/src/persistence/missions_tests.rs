@@ -26,6 +26,46 @@ fn a_recorded_mission_survives_a_reopen_and_keeps_its_first_row() {
 }
 
 #[test]
+fn an_intent_saved_before_a_failed_launch_remains_not_started() {
+    let memory = Memory::open_in_memory().unwrap();
+    let intent = brief("abc124", 100, "Fix the retry");
+    memory.mission_reserve(&intent).unwrap();
+    let (briefs, stages) = memory.mission_roster();
+    assert_eq!(briefs, vec![intent]);
+    assert!(stages.is_empty(), "a durable intent without a launch checkpoint has no started host or time");
+}
+
+#[test]
+fn reservation_rejects_an_existing_id_without_breaking_idempotent_brief_saves() {
+    let memory = Memory::open_in_memory().unwrap();
+    let original = brief("abc126", 100, "first intent");
+    memory.mission_brief_save(&original).unwrap();
+    memory.mission_brief_save(&brief("abc126", 200, "replacement")).unwrap();
+    assert!(memory.mission_reserve(&brief("abc126", 300, "would reuse old id")).is_err());
+    assert_eq!(memory.mission_briefs(), vec![original]);
+    assert!(memory.mission_roster().1.is_empty());
+}
+
+#[test]
+fn launch_keeps_creation_time_and_waits_for_the_watcher_before_recording_host_start() {
+    let memory = Memory::open_in_memory().unwrap();
+    let intent = brief("abc125", 100, "Fix the retry");
+    memory.mission_reserve(&intent).unwrap();
+    memory.mission_launch_save(&intent, "terminal-7", "codex").unwrap();
+    let (_, stages) = memory.mission_roster();
+    assert_eq!(stages[0].created_ms, 100);
+    assert_eq!(stages[0].host_started_ms, None, "spawn success is not watcher-observed PTY start");
+    memory.mission_stage_save(&MissionStage {
+        id: intent.id.clone(), created_ms: intent.created_ms, hosted: "terminal-7".into(),
+        program: "codex".into(), host_started_ms: Some(150), phase: crate::aether::mission_card::Phase::Started, observed_ms: 200,
+    }).unwrap();
+    let (_, stages) = memory.mission_roster();
+    let stage = &stages[0];
+    assert_eq!((stage.id.as_str(), stage.created_ms, stage.hosted.as_str(), stage.host_started_ms), ("abc125", 100, "terminal-7", Some(150)));
+    assert_eq!(stage.observed_ms, 200);
+}
+
+#[test]
 fn stage_checkpoints_survive_reopening_but_not_rebinding_or_forgetting_a_mission() {
     use crate::aether::mission_card::Phase;
     let dir = std::env::temp_dir().join(format!("agent-radar-stages-test-{}", uuid::Uuid::new_v4()));
@@ -136,4 +176,20 @@ fn comparison_record_storage_is_bounded_and_allows_missing_acceptance_criteria()
     let count: i64 = m.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM aether_mission_comparisons", [], |r| r.get(0)).unwrap();
     assert_eq!(count as usize, MAX_MISSION_COMPARISONS);
     assert!(m.mission_comparisons().is_empty(), "reservations without a retained launch brief are not exposed");
+}
+
+#[test]
+fn launch_identity_query_omits_prompts_and_does_not_treat_failed_reads_as_idle() {
+    let memory = Memory::open_in_memory().unwrap();
+    let intent = brief("abc130", 100, "private task");
+    memory.mission_reserve(&intent).unwrap();
+    memory.mission_launch_save(&intent, "terminal-11", "codex").unwrap();
+    let (briefs, stages) = memory.mission_owners().unwrap();
+    assert_eq!(briefs.len(), 1);
+    assert_eq!(briefs[0].worktree, intent.worktree);
+    assert!(briefs[0].objective.is_empty() && briefs[0].why.is_none());
+    assert_eq!(stages, memory.mission_roster().1);
+    memory.conn.lock().unwrap().execute("DROP TABLE aether_mission_stages", []).unwrap();
+    assert!(memory.mission_owners().is_err());
+    assert_eq!(memory.mission_roster(), (vec![], vec![]), "legacy UI remains best effort");
 }

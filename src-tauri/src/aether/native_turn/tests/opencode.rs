@@ -401,12 +401,13 @@ impl<R: NativeRunner> NativeRunner for DispatchProbe<R> {
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
         let host = Arc::new(RefusalHost { client: Mutex::new(Mcp::open_unlisted(&req.mcp_config)), started: Instant::now() });
         let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
+        let secret = mcp_bridge::SecretFile::create(&token).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let relay = mcp_bridge::serve(&label, &token, host, stop.clone()).unwrap();
         let exe = std::path::Path::new(req.mcp_config["mcpServers"]["aether"]["command"].as_str().unwrap());
         let request = NativeRequest {
             on_step: &|_| {},
-            mcp_config: mcp_bridge::mcp_config(exe, &label, &token),
+            mcp_config: mcp_bridge::mcp_config(exe, &label, secret.path()),
             system: req.system, prompt: req.prompt, model: req.model, max_turns: req.max_turns,
             idle: req.idle.clone(), effort: None, images: &[],
         };

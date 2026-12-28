@@ -1458,3 +1458,22 @@ fn discard_cancels_a_waiting_deferred_integration_immediately_while_another_miss
         "only the discarded mission's branch may be removed; mission B and main stay untouched"
     );
 }
+
+#[test]
+fn merge_refuses_an_ignored_target_collision_without_mutating_the_source() {
+    let r = rig();
+    let repo = PathBuf::from(r.repo());
+    commit_file(&repo, ".gitignore", "private.txt\n");
+    let (tree, _, hosted) = dispatched(&r, "ignored-collision");
+    stopped(&r, "ignored-collision", &hosted);
+    std::fs::write(tree.join("private.txt"), "mission version\n").unwrap();
+    git(&tree, &["add", "-f", "private.txt"]);
+    git(&tree, &["commit", "-q", "-m", "mission private file"]);
+
+    std::fs::write(repo.join("private.txt"), "user version\n").unwrap();
+    let before = text(&repo.join("private.txt"));
+    let result = merge(&r, "ignored-collision");
+    assert!(matches!(result, Direct::Refused(ref why) if why.contains("private.txt")), "{result:?}");
+    assert_eq!(text(&repo.join("private.txt")), before, "the ignored file survives the refusal");
+    assert!(r.audit("aether_merge_mission").is_empty(), "preflight refusal does not audit an integration");
+}

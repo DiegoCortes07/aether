@@ -41,7 +41,7 @@ pub(crate) struct Platform {
     pub artifacts: Vec<String>,
 }
 
-pub(super) fn branch(name: &str) -> bool {
+pub(in crate::aether) fn branch(name: &str) -> bool {
     !name.is_empty() && name.len() <= 180 && !name.starts_with('-')
         && !name.contains("..") && !name.ends_with('.')
         && !name.to_ascii_lowercase().starts_with(PREFIX)

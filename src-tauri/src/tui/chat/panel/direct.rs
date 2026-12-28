@@ -21,6 +21,11 @@ const NO_PRS_PROJECT: &str = "sin proyecto seleccionado: selecciona en el radar 
 pub(super) fn run(engine: &dyn Engine, command: Direct, session: Option<String>, profile: Option<String>) -> Result<Finished, String> {
     let name = command.name();
     match &command {
+        Direct::Compute { command, args } => {
+            let folder = session.as_deref().and_then(|row| engine.session_folder(row));
+            let output = engine.compute_command(command, args, folder.as_deref())?;
+            return Ok(Finished { output: Some((format!("/{name}"), output)), ..Finished::default() });
+        }
         Direct::Open { agent } => {
             let id = engine.resolve_terminal(agent).map_err(|why| refusal(&why, name))?;
             if let Some(shown) = engine.show_terminal(&id).map_err(|why| refusal(&why, name))? {
@@ -98,5 +103,47 @@ pub(super) fn run(engine: &dyn Engine, command: Direct, session: Option<String>,
         },
         Ran::Asked(_) => Ok(Finished::default()),
         Ran::Refused(why) => Err(refusal(&why, name)),
+    }
+}
+
+#[cfg(test)]
+mod compute_tests {
+    use super::*;
+    use crate::aether;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Probe {
+        call: Mutex<Option<(String, String, Option<String>)>>,
+        folder: Option<String>,
+        agent_calls: Mutex<usize>,
+    }
+
+    impl Engine for Probe {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { unreachable!() }
+        fn cancel(&self) {}
+        fn session_folder(&self, _: &str) -> Option<String> { self.folder.clone() }
+        fn direct(&self, _: &aether::protocol::Call) -> Result<aether::direct::Direct, String> {
+            *self.agent_calls.lock().unwrap() += 1;
+            Err("unexpected agent tool".into())
+        }
+        fn compute_command(&self, command: &str, args: &str, folder: Option<&str>) -> Result<String, String> {
+            *self.call.lock().unwrap() = Some((command.into(), args.into(), folder.map(str::to_owned)));
+            Ok("resultado\ncon ID-largo-123".into())
+        }
+    }
+
+    #[test]
+    fn compute_is_direct_preserves_multiline_results_and_passes_only_the_selected_folder() {
+        let engine = Probe { folder: Some("C:/selected/project".into()), ..Probe::default() };
+        let args = "m-very-long-id\nnota con espacios";
+        let result = run(&engine, Direct::Compute { command: "compilar", args: args.into() }, Some("row-1".into()), None).unwrap();
+        assert_eq!(result.output, Some(("/compilar".into(), "resultado\ncon ID-largo-123".into())));
+        assert_eq!(*engine.call.lock().unwrap(), Some(("compilar".into(), args.into(), Some("C:/selected/project".into()))));
+        assert_eq!(*engine.agent_calls.lock().unwrap(), 0);
+
+        let no_project = Probe::default();
+        run(&no_project, Direct::Compute { command: "equipos", args: String::new() }, None, None).unwrap();
+        assert_eq!(*no_project.call.lock().unwrap(), Some(("equipos".into(), String::new(), None)));
     }
 }

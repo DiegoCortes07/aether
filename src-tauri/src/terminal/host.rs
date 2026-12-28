@@ -117,6 +117,17 @@ fn configure_pty_command(mut cmd: CommandBuilder, cwd: &Path, program: &str) -> 
     cmd.env_remove("OPENAI_API_KEY");
     cmd.env_remove("TAVILY_API_KEY");
     cmd.env_remove("TAVILY_API_KEY_FILE");
+    // The persistent host may have been started from a credentialed shell. Do not pass
+    // common cloud, source-control, or model-provider credentials to interactive PTYs.
+    // Keep the environment otherwise inherited: CLI-specific home/config and proxy values
+    // are functional settings, not part of a broad environment allowlist.
+    for key in [
+        "GITHUB_TOKEN", "GH_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+        "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_CLIENT_SECRET", "HF_TOKEN",
+        "HUGGINGFACE_HUB_TOKEN",
+    ] {
+        cmd.env_remove(key);
+    }
     cmd.env_remove(ORIGINAL_BIN_ENV);
     cmd
 }
@@ -1224,17 +1235,36 @@ mod tests {
         let mut cmd = CommandBuilder::from_argv(vec!["fixture.exe".into()]);
         cmd.env("AETHER_TEST_PTY_SENTINEL", "keep");
         cmd.env("ANTHROPIC_API_KEY_FILE", "keep");
+        cmd.env("CLAUDE_CONFIG_DIR", "claude-home");
+        cmd.env("CODEX_HOME", "codex-home");
+        cmd.env("HTTPS_PROXY", "http://proxy.invalid:8080");
         cmd.env("TERM", "old-term");
         cmd.env("COLORTERM", "old-color");
         let cmd = configure_pty_command(cmd, Path::new("fixture-dir"), "claude");
         for (key, expected) in [
             ("AETHER_TEST_PTY_SENTINEL", "keep"),
             ("ANTHROPIC_API_KEY_FILE", "keep"),
+            ("CLAUDE_CONFIG_DIR", "claude-home"),
+            ("CODEX_HOME", "codex-home"),
+            ("HTTPS_PROXY", "http://proxy.invalid:8080"),
             ("TERM", "xterm-256color"),
             ("COLORTERM", "truecolor"),
         ] {
             assert!(cmd.get_env(key) == Some(OsStr::new(expected)), "unexpected {key}");
         }
+    }
+
+    #[test]
+    fn pty_command_removes_common_cloud_and_provider_credentials() {
+        let mut cmd = CommandBuilder::from_argv(vec!["fixture.exe".into()]);
+        let secrets = [
+            "GITHUB_TOKEN", "GH_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+            "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_CLIENT_SECRET", "HF_TOKEN",
+            "HUGGINGFACE_HUB_TOKEN",
+        ];
+        for key in secrets { cmd.env(key, "synthetic-secret"); }
+        let cmd = configure_pty_command(cmd, Path::new("fixture-dir"), "codex");
+        for key in secrets { assert!(cmd.get_env(key).is_none(), "{key} present"); }
     }
 
     #[test]

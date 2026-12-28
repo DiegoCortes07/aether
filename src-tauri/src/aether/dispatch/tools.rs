@@ -1072,6 +1072,27 @@ impl Aether {
     pub(in crate::aether) fn launch_mission_in_worktree(&self, m: &MissionRequest, cleanup_on_error: bool) -> Result<String, String> {
         let program = clean(&m.label, 40);
         self.stage(Stage::Terminal(program.clone()));
+        // Persist the approved intent before the terminal can receive anything.
+        let brief = brief_of(m, now_ms());
+        let memory = self.assistant.memory();
+        let reservation = match &memory {
+            Some(memory) => memory.mission_reserve(&brief),
+            None => Err(crate::persistence::missions::MissionReserveError::Store("registro no disponible".into())),
+        };
+        if let Err(why) = reservation {
+            let why = match why {
+                crate::persistence::missions::MissionReserveError::DuplicateId =>
+                    return Err("ya existe una misión con ese id; no lancé nada".to_owned()),
+                crate::persistence::missions::MissionReserveError::Store(why) => why,
+            };
+            let undo = if cleanup_on_error {
+                match worktree::remove(&*self.runner, &m.plan) {
+                    Ok(()) => "; deshice el worktree".to_owned(),
+                    Err(e) => format!("; el worktree se conservó: {e}"),
+                }
+            } else { String::new() };
+            return Err(format!("no pude guardar la misión antes de lanzarla ({}); no lancé nada{undo}", clean(&why, 400)));
+        }
         let (hosted, degraded) = match self.spawn_mission_terminal_noted(m) {
             Ok(started) => started,
             Err(why) => {
@@ -1083,7 +1104,10 @@ impl Aether {
             }
         };
         self.emit_console(AetherEvent::Tool { tool: "term_spawn".into(), ok: true, summary: clean(&format!("{}{} · {}", m.label, launch::describe(&m.launch), m.plan.path.to_string_lossy()), 160) }, Some(program), None);
-        let started_ms = now_ms();
+        // The roster, delivery and resume all use one creation identity. The
+        // watch timer and observed PTY start remain independent of that identity.
+        let started_ms = brief.created_ms;
+        let watch_started_ms = now_ms();
         let mission = Mission { request: m.clone(), hosted: hosted.clone(), started_ms, settled: None, failed: None, merged: None, discarded: false, settled_ms: None, ready: None };
         let launch = Arc::new(DeliveryTrack::new(&mission));
         let delivery = (!m.task.is_empty()).then(|| launch.clone());
@@ -1097,14 +1121,15 @@ impl Aether {
                 deliveries.remove(&missions.remove(i).request.id);
             }
         }
-        // What it was asked and why outlive this run, so the agent can be explained after AETHER restarts. Bookkeeping:
-        // a store that cannot take the row never undoes a launch that already happened.
-        if let Some(memory) = self.assistant.memory() {
-            let _ = memory.mission_launch_save(&brief_of(m, started_ms), &hosted, &m.program);
-        }
+        // The intent is already durable. Report a checkpoint failure without
+        // claiming that the terminal did not start or rolling back a live agent.
+        let persistence_warning = memory.as_ref()
+            .and_then(|memory| memory.mission_launch_save(&brief, &hosted, &m.program).err())
+            .map(|why| format!("\n- **Aviso:** el agente sí inició ({}), pero no pude guardar su inicio en la bitácora: {}.", clean(&hosted, 80), clean(&why, 300)))
+            .unwrap_or_default();
         // The watch starts now, so an observed exit or the cap is always reported, even when the task is
         // held back (a trust prompt in the new folder); silence only counts once the task was actually typed.
-        self.spawn_mission_watch(m.clone(), launch, started_ms, started_ms);
+        self.spawn_mission_watch(m.clone(), launch, started_ms, watch_started_ms);
         let cargo = if degraded { format!("\n- **Aviso:** {}", launch::WITHOUT_SHARED_CARGO) } else { String::new() };
         let web_notice = format!("\n- {}", m.web_policy.effective(self.plan_mode()).notice(&m.program));
         // No task: the agent stays idle for the user to write to; there is nothing to deliver and no delivery row.
@@ -1116,12 +1141,12 @@ impl Aether {
             format!("Creé el worktree «{}» y lancé {}{}.\n\n- **Carpeta:** `{path}`\n- **Rama:** `{}`; tu árbol y tus terminales no se tocan.", m.plan.slug, m.label, launch::describe(&m.launch), m.plan.branch)
         };
         let Some(delivery) = delivery else {
-            return Ok(format!("{placed}\n- **Tarea:** {}. No le escribí nada.{cargo}{web_notice}", crate::aether::NO_TASK));
+            return Ok(format!("{placed}\n- **Tarea:** {}. No le escribí nada.{cargo}{web_notice}{persistence_warning}", crate::aether::NO_TASK));
         };
         self.deliver_first(hosted, m.task.clone(), false, None, Some(delivery));
         // What was asked for is not what runs: the session's own word comes later, from the watch.
         let check = if m.launch.is_empty() { "que la sesión responda" } else { "que la sesión responda y en qué modelo corre de verdad" };
-        Ok(format!("{placed}\n- **Por comprobar:** {check}. La tarea queda pendiente hasta entonces; te aviso.{cargo}{web_notice}"))
+        Ok(format!("{placed}\n- **Por comprobar:** {check}. La tarea queda pendiente hasta entonces; te aviso.{cargo}{web_notice}{persistence_warning}"))
     }
 
     /// Polls the mission's terminal on its own thread until the mission settles, then says the diff. Only "parar

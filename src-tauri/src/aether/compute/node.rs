@@ -1,0 +1,214 @@
+//! Coordinator for a previously paired build account. The local plan includes
+//! the route; the wire contains only the fixed Run, never the SSH identity.
+use super::{
+    machines::{self, Machine, Role},
+    remote::{self, Action, Target},
+    store::{Observation, Outcome, Phase, Record, Store},
+};
+use aether_run::{Effects, Limits, Permit, Recipe, RecipeKind, RecipeSource, RetryBudget, Run, Step};
+use serde_json::{json, Value};
+use std::path::Path;
+
+#[cfg(test)]
+mod tests;
+
+const INVALID: &str = "la solicitud no corresponde a una compilación Linux confirmada";
+
+pub(super) fn propose(
+    db: &mut Store, project: &str, commit: &str, level: &str, machine: &str, now: u64,
+) -> Result<Record,String> {
+    db.writable()?;
+    machines::initialize(&db.conn)?;
+    let run = plan(project,commit,level,machine,now)?;
+    let target = Target::bind(&db.conn,&run,Role::Build,&remote::encode(&run)?)?;
+    db.propose(run,json!(target),now,now.saturating_add(remote::EXPIRY))
+}
+
+pub(super) fn plan(
+    project: &str, commit: &str, level: &str, machine: &str, now: u64,
+) -> Result<Run, String> {
+    if !matches!(level, "full" | "release") || matches!(machine, "aqui" | "aquí") {
+        return Err("elige full o release y un equipo Linux registrado; no se usará este PC".into());
+    }
+    let expires = now.saturating_add(remote::EXPIRY);
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let limits = Limits { time_secs: 9000, idle_secs: Some(900), log_mb: 64, recheck_secs: None };
+    let permit = Permit {
+        version:1, run:id.clone(), limits:limits.clone(), retries:RetryBudget::default(),
+        effects:Effects::None, deadline_ms:expires.saturating_add(limits.time_secs * 1000),
+    };
+    let recipe = Recipe {
+        recipe:1, name:level.into(), title:format!("Aether Linux · {level}"),
+        kind:RecipeKind::Task, source:Some(RecipeSource::Project),
+        steps:vec![Step {
+            run:vec!["node".into(),"scripts/verify.mjs".into(),level.into()],
+            cwd:".".into(), name:None, tests:level == "full",
+        }],
+        limits, retry:RetryBudget::default(), effects:Effects::None, recheck:None, outputs:vec![],
+    };
+    Run::new(id,project,commit,machine,"pc",recipe,permit)
+}
+
+pub(super) fn target(r: &Record) -> Result<Target,String> {
+    let run = &r.plan.run;
+    let target: Target = serde_json::from_value(r.plan.route.clone()).map_err(|_| INVALID)?;
+    if target.role != Role::Build || target.machine != run.destination
+        || !matches!(run.recipe.name.as_str(), "full" | "release")
+        || target.wire_sha != aether_run::sha256(remote::encode(run)?.as_bytes()) {
+        return Err(INVALID.into());
+    }
+    Ok(target)
+}
+
+pub(super) fn bound_target(r: &Record) -> Result<Target, String> {
+    target(r)?.approved(r)
+}
+
+pub(super) fn idle_limited(run: &Run) -> bool {
+    run.recipe.limits.idle_secs == Some(900) && run.permit.limits.idle_secs == Some(900)
+}
+
+pub(super) fn idle_timeout(record: &Record) -> bool {
+    record.outcome == Some(Outcome::Failed)
+        && idle_limited(&record.plan.run)
+        && record.receipt.as_ref().is_some_and(|v| v["outcome"] == "timed_out" && v.get("exit_code") == Some(&Value::Null))
+}
+
+pub(super) fn permit_timeout(record: &Record) -> bool {
+    record.outcome == Some(Outcome::Failed)
+        && record.receipt.as_ref().is_some_and(|v| v["platform"] == "linux-x64"
+            && v["outcome"] == "permit_elapsed" && v.get("exit_code") == Some(&Value::Null))
+}
+
+fn refusal(reply: &Value) -> Option<&str> {
+    if let Some((reason, _)) = super::controller::denial(reply) { return Some(reason); }
+    if reply["ok"] != false { return None; }
+    let error = &reply["error"];
+    let reason = error["reason"].as_str()?;
+    if error["code"] == "denied" && reason.starts_with("build_environment_unavailable: ") {
+        return Some("build_environment_unavailable");
+    }
+    match (error["code"].as_str()?,reason) {
+        ("denied","project_not_allowed" | "recipe_not_allowed" | "commit_not_available_locally"
+            | "node_disallows_retries_effects_and_unsupported_limits"
+            | "worker_not_viable" | "target_volume_below_safe_free_space" | "permit_expired" | "approval_missing_mismatched_or_expired")
+        | ("refused","worker_busy" | "cancelled_before_start") => Some(reason),
+        _ => None,
+    }
+}
+
+pub(super) fn execute(
+    db: &mut Store, old: &Record, action: Action<'_>, now: impl Fn() -> u64,
+    request: impl Fn(&Path,&Machine,&Value) -> Result<Value,String>,
+) -> Result<Record,String> {
+    let target = target(old)?;
+    let wire = remote::encode(&old.plan.run)?;
+    let response = remote::send(db,old,&target,&wire,action,&now,&request)?;
+    let r = &response.record;
+    if response.blocked {
+        db.observe(r,Observation::Unknown,now())?;
+        return Err("SSH rechazó la clave del servidor. Equipo bloqueado; no repitas la ejecución. Revisa /equipos.".into());
+    }
+    let reply = response.value.unwrap_or_default();
+    if matches!(action,Action::Start(_)) {
+        if let Some(reason) = refusal(&reply) {
+            return db.observe(r,Observation::Finished(Outcome::Refused,&json!({"reason":reason})),now());
+        }
+    }
+    let result = &reply["result"];
+    // A cancel ack and an absent attempt are not termination receipts.
+    if reply["ok"] != true || result["run"] != r.id() || result["attempt"] != 1 {
+        return db.observe(r,Observation::Unknown,now());
+    }
+    let state = result["state"].as_str().unwrap_or_default();
+    if matches!(action,Action::Start(_)) && state == "accepted"
+        && result.get("spec_sha").is_none() && result.get("epoch").is_none() {
+        return db.observe(r,Observation::Active(r.id()),now());
+    }
+    let tombstone = r.stop_requested && state == "ended" && result["outcome"] == "refused"
+        && result.get("spec_sha") == Some(&Value::Null);
+    if result["epoch"] != r.plan.run.epoch || (!tombstone && result["spec_sha"] != target.wire_sha) {
+        return db.observe(r,Observation::Unknown,now());
+    }
+    if matches!(state,"accepted" | "running" | "offered" | "stopping") && result["outcome"].is_null() {
+        let mut observation = json!({"state":state});
+        if let Some(detail) = validated_progress(result, r, state) {
+            observation["progress"] = detail;
+        }
+        return db.observe(r,Observation::Progress(r.id(),&observation),now());
+    }
+    let code = result["exit_code"].as_i64();
+    let outcome = match (state,result["outcome"].as_str()) {
+        ("ended",Some("ok")) if code == Some(0) => Outcome::Passed,
+        ("ended",Some("failed")) if code != Some(0) => Outcome::Failed,
+        ("ended",Some("timed_out")) if idle_limited(&r.plan.run)
+            && result.get("exit_code") == Some(&Value::Null) => Outcome::Failed,
+        ("ended",Some("permit_elapsed")) if result.get("exit_code") == Some(&Value::Null) => Outcome::Failed,
+        ("ended",Some("refused")) if r.stop_requested => Outcome::Cancelled,
+        ("ended",Some("refused")) => Outcome::Refused,
+        ("ended",Some("lost")) => Outcome::Incomplete,
+        _ => return db.observe(r,Observation::Unknown,now()),
+    };
+    // Persist only typed facts. In particular, a successful release command
+    // does not prove its files arrived or those binaries were executed.
+    let receipt = json!({
+        "run":r.id(),"attempt":1,"epoch":r.plan.run.epoch,"spec_sha":result["spec_sha"],
+        "state":"ended","outcome":result["outcome"],"exit_code":code,"platform":"linux-x64",
+        "recipe":r.plan.run.recipe.name,"tested_on":false,
+        "active_secs":result["active_secs"].as_u64().filter(|s| *s>0 && *s<=r.plan.run.permit.limits.time_secs),
+    });
+    remote::finish(db,r,outcome,&receipt,now())
+}
+
+fn validated_progress(result: &Value, record: &Record, state: &str) -> Option<Value> {
+    if !matches!(state,"running" | "stopping") { return None; }
+    let recipe = record.plan.run.recipe.name.as_str();
+    let raw = result.get("progress")?;
+    let step = raw.get("step")?.as_str()?;
+    let cargo_step = matches!(step,"cargo_fetch_0" | "cargo_fetch_1" | "cargo_fetch_2" | "cargo_fetch_3" | "cargo_fetch_4");
+    let allowed_step = match recipe {
+        "full" => matches!(step, "full_loopback_probe" | "npm_install" | "verify_full") || cargo_step,
+        "release" => cargo_step || step == "verify_release",
+        _ => false,
+    };
+    let max_bytes = u64::from(record.plan.run.permit.limits.log_mb.min(record.plan.run.recipe.limits.log_mb)) * 1024 * 1024;
+    let log_bytes = raw.get("log_bytes")?.as_u64()?;
+    let capped = raw.get("capped")?.as_bool()?;
+    let silence_value = raw.get("silence_secs")?;
+    let silence_secs = if silence_value.is_null() { None } else { Some(silence_value.as_u64()?) };
+    if !allowed_step || log_bytes > max_bytes || silence_secs.is_some_and(|seconds| seconds > 9000)
+        || capped != (max_bytes == 0 || log_bytes >= max_bytes) || ((capped || log_bytes == 0) && silence_secs.is_some()) { return None; }
+    Some(json!({"step":step,"log_bytes":log_bytes,"capped":capped,"silence_secs":silence_secs}))
+}
+
+/// A read-only summary of one authenticated, typed build-progress observation.
+/// No older-node, malformed, or non-build record is rendered as activity detail.
+pub(super) fn progress_summary(record: &Record) -> Option<String> {
+    if record.phase != Phase::Active || record.stop_requested || record.outcome.is_some()
+        || !matches!(record.plan.run.recipe.name.as_str(),"full" | "release") { return None; }
+    let receipt = record.receipt.as_ref()?;
+    let state = receipt.get("state")?.as_str()?;
+    if !matches!(state,"running" | "stopping") { return None; }
+    let progress = receipt.get("progress")?;
+    let step = progress.get("step")?.as_str()?;
+    validated_progress(receipt, record, state)?;
+    let label = match step {
+        "full_loopback_probe" => "Comprobación de red privada",
+        "npm_install" => "Instalación offline de npm",
+        "cargo_fetch_0" => "Preparación de Cargo (1/5)",
+        "cargo_fetch_1" => "Preparación de Cargo (2/5)",
+        "cargo_fetch_2" => "Preparación de Cargo (3/5)",
+        "cargo_fetch_3" => "Preparación de Cargo (4/5)",
+        "cargo_fetch_4" => "Preparación de Cargo (5/5)",
+        "verify_full" => "Verificación completa",
+        "verify_release" => "Verificación de release",
+        _ => return None,
+    };
+    let bytes = progress.get("log_bytes")?.as_u64()?;
+    let capped = progress.get("capped")?.as_bool()?;
+    let silence = progress.get("silence_secs").and_then(Value::as_u64);
+    let silence_text = silence.map_or_else(|| if capped { "silencio desconocido (registro al límite)".into() }
+        else { "silencio desconocido".into() },|seconds| format!("{seconds} s sin salida en el momento de la consulta"));
+    Some(format!("Paso observado: {label}\nRegistro: {bytes} bytes{}\nActividad: {silence_text}",
+        if capped { " (límite alcanzado)" } else { "" }))
+}

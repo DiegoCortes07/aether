@@ -50,10 +50,19 @@ impl ManagedContainment {
 /// Return the pipes intact to synchronous runners with stricter output rules.
 #[cfg(any(windows, unix))]
 pub(crate) fn spawn_owned(command: &mut Command) -> Result<(crate::terminal::sys::Job, std::process::Child), Failure> {
+    spawn_owned_with_stdin(command, std::process::Stdio::null())
+}
+
+/// Keep containment when a synchronous protocol needs a bounded request on stdin
+/// and distinct stdout/stderr for validation. The caller owns and drains the pipes.
+#[cfg(any(windows, unix))]
+pub(crate) fn spawn_owned_with_stdin(
+    command: &mut Command, stdin: std::process::Stdio,
+) -> Result<(crate::terminal::sys::Job, std::process::Child), Failure> {
     #[cfg(windows)]
-    return windows::managed_spawn(command);
+    return windows::managed_spawn(command, stdin);
     #[cfg(unix)]
-    return unix::managed_spawn(command);
+    return unix::managed_spawn(command, stdin);
 }
 
 impl ManagedChild {
@@ -259,12 +268,12 @@ mod windows {
     impl Drop for Job {
         fn drop(&mut self) { if !self.0.is_null() { unsafe { TerminateJobObject(self.0, 1); CloseHandle(self.0); } } }
     }
-    pub(super) fn managed_spawn(command: &mut Command) -> Result<(crate::terminal::sys::Job, std::process::Child), Failure> {
+    pub(super) fn managed_spawn(command: &mut Command, stdin: Stdio) -> Result<(crate::terminal::sys::Job, std::process::Child), Failure> {
         use crate::terminal::sys::child_ref;
         let job = crate::terminal::sys::Job::new().map_err(|_| Failure::Io)?;
         command.env_remove("TAVILY_API_KEY").env_remove("TAVILY_API_KEY_FILE")
             .creation_flags(0x00000004 | 0x08000000)
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            .stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = spawn_cli(command)?;
         if job.assign(child_ref(&child)).is_err() {
             let _ = child.kill(); let _ = child.wait();
@@ -412,10 +421,10 @@ mod unix {
         }
         Ok(child)
     }
-    pub(super) fn managed_spawn(command: &mut Command) -> Result<(Job, std::process::Child), Failure> {
+    pub(super) fn managed_spawn(command: &mut Command, stdin: Stdio) -> Result<(Job, std::process::Child), Failure> {
         let job = Job::new().map_err(|_| Failure::Io)?;
         command.env_remove("TAVILY_API_KEY").env_remove("TAVILY_API_KEY_FILE")
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            .stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
         let child = start(command, &job)?;
         Ok((job, child))
     }

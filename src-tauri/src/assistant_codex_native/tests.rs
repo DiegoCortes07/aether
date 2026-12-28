@@ -261,7 +261,7 @@ fn with(dir: &Path, script: &str) -> CodexNativeRunner {
     CodexNativeRunner::with("node", &[Path::new(script)], &dir.join("workspace"), "test-model")
 }
 
-fn mcp(exe: &str) -> Value { crate::aether::mcp_bridge::mcp_config(Path::new(exe), LABEL, TOKEN) }
+fn mcp(exe: &str) -> Value { crate::aether::mcp_bridge::mcp_config(Path::new(exe), LABEL, Path::new("/private/aether-mcp-token-0123456789abcdef0123456789abcdef")) }
 fn config() -> Value { mcp("C:\\tools\\aether-tui.exe") }
 
 fn request<'a>(config: &Value, max_turns: u32, wall_clock: Duration) -> NativeRequest<'a> {
@@ -281,7 +281,7 @@ fn expected_argv(workspace: &str, exe: &str, wall_secs: u64, effort: Option<&str
     }
     v.extend(["-c", "features.memories=false", "-c", "web_search=disabled"].map(String::from));
     v.extend(["-c".to_owned(), format!("mcp_servers.aether.command='{exe}'")]);
-    v.extend(["-c".to_owned(), format!("mcp_servers.aether.args=['--mcp-bridge','--pipe','{LABEL}','--token','{TOKEN}']")]);
+    v.extend(["-c".to_owned(), format!("mcp_servers.aether.args=['--mcp-bridge','--pipe','{LABEL}','--token-file','/private/aether-mcp-token-0123456789abcdef0123456789abcdef']")]);
     v.extend(["-c".to_owned(), "mcp_servers.aether.startup_timeout_sec=30".to_owned()]);
     v.extend(["-c".to_owned(), format!("mcp_servers.aether.tool_timeout_sec={wall_secs}")]);
     v.extend(["-c".to_owned(), "mcp_servers.aether.default_tools_approval_mode=approve".to_owned()]);
@@ -472,7 +472,7 @@ fn chat_session_resumes_the_exact_thread_and_only_trusts_thread_started_uuid() {
     let (runner, dir) = fake(&body);
     let image = [ImageInput { media_type: "image/png", bytes: vec![0x89, b'P', b'N', b'G'] }];
     let mut first_config = mcp("C:\\tools\\aether-first.exe");
-    first_config["mcpServers"]["aether"]["args"][4] = "first-bridge-token".into();
+    first_config["mcpServers"]["aether"]["args"][4] = "/private/aether-mcp-token-0123456789abcdef0123456789abcdef".into();
     let mut first = request(&first_config, 20, Duration::from_secs(20));
     first.model = Some("gpt-6.2-sol");
     first.effort = Some("high");
@@ -483,7 +483,7 @@ fn chat_session_resumes_the_exact_thread_and_only_trusts_thread_started_uuid() {
     assert_eq!(first_session.observed().as_deref(), Some(THREAD_ID), "identity comes from the thread.started transport frame, not the assistant item");
 
     let mut second_config = mcp("C:\\tools\\aether-second.exe");
-    second_config["mcpServers"]["aether"]["args"][4] = "second-bridge-token".into();
+    second_config["mcpServers"]["aether"]["args"][4] = "/private/aether-mcp-token-fedcba9876543210fedcba9876543210".into();
     let mut second = request(&second_config, 20, Duration::from_secs(20));
     second.model = Some("gpt-6.2-sol");
     second.effort = Some("high");
@@ -499,8 +499,8 @@ fn chat_session_resumes_the_exact_thread_and_only_trusts_thread_started_uuid() {
     assert!(!runs[0].iter().any(|a| a == "resume"));
     assert!(runs[1].windows(2).any(|a| a[0] == "resume" && a[1] == THREAD_ID), "resume is bound to the explicit UUID: {:?}", runs[1]);
     assert!(!runs[1].iter().any(|a| a == "--last" || a == ASSISTANT_ID));
-    assert!(runs[0].iter().any(|a| a.contains("first-bridge-token")));
-    assert!(runs[1].iter().any(|a| a.contains("second-bridge-token")), "the resumed invocation uses its fresh MCP config: {:?}", runs[1]);
+    assert!(runs[0].iter().any(|a| a.contains("aether-mcp-token-0123456789abcdef0123456789abcdef")));
+    assert!(runs[1].iter().any(|a| a.contains("aether-mcp-token-fedcba9876543210fedcba9876543210")), "the resumed invocation uses its fresh MCP config: {:?}", runs[1]);
     assert!(runs[0].iter().any(|a| a == "model_reasoning_effort=high") && runs[1].iter().any(|a| a == "model_reasoning_effort=high"));
     assert!(runs[0].iter().any(|a| a.starts_with("--image=")) && runs[1].iter().any(|a| a.starts_with("--image=")));
     let expected_cwd = runner.workspace.canonicalize().unwrap();
@@ -730,13 +730,14 @@ fn live_codex_native_answers_through_a_real_bridge() {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("debug").join("aether-tui.exe"));
     assert!(exe.is_file(), "build the terminal client first (cargo build --bin aether-tui) or set AETHER_EVAL_HOST_EXE: {}", exe.display());
     let (label, token) = (crate::aether::mcp_bridge::new_label(), crate::aether::mcp_bridge::new_token());
+    let secret = crate::aether::mcp_bridge::SecretFile::create(&token).unwrap();
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let bridge = crate::aether::mcp_bridge::serve(&label, &token, std::sync::Arc::new(EchoHost), stop.clone()).unwrap();
     let req = NativeRequest {
         on_step: &|_| {},
         system: "Eres un asistente breve. Solo puedes usar las herramientas MCP que ves.",
         prompt: "Llama a la herramienta echo del servidor aether una sola vez y luego responde en una frase corta que incluya la palabra que devolvió.",
-        mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),
+        mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, secret.path()),
         max_turns: 6, idle: Duration::from_secs(120).into(), model: None, effort: None, images: &[],
     };
     let (result, text) = run(&runner, &req, &AtomicBool::new(false));
@@ -761,13 +762,14 @@ fn live_codex_native_turn_shape_with_parallel_calls() {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("debug").join("aether-tui.exe"));
     assert!(exe.is_file(), "build the terminal client first (cargo build --bin aether-tui) or set AETHER_EVAL_HOST_EXE: {}", exe.display());
     let (label, token) = (crate::aether::mcp_bridge::new_label(), crate::aether::mcp_bridge::new_token());
+    let secret = crate::aether::mcp_bridge::SecretFile::create(&token).unwrap();
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let bridge = crate::aether::mcp_bridge::serve(&label, &token, std::sync::Arc::new(EchoHost), stop.clone()).unwrap();
     let req = NativeRequest {
         on_step: &|_| {},
         system: "Eres un asistente breve. Solo puedes usar las herramientas MCP que ves.",
         prompt: "Necesito la herramienta echo del servidor aether tres veces. Haz las tres llamadas a la vez, en paralelo, en un mismo paso. Cuando vuelvan, haz una cuarta llamada a echo sola. Luego responde en una frase.",
-        mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),
+        mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, secret.path()),
         max_turns: 30, idle: Duration::from_secs(180).into(), model: None, effort: None, images: &[],
     };
     let (result, _) = run(&runner, &req, &AtomicBool::new(false));

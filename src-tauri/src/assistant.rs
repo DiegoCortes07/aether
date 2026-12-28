@@ -1998,7 +1998,22 @@ impl Assistant {
             .ok_or_else(|| AssistantError::new("action_failed", "No hay conexión con las terminales de Radar"))?;
         let memory = self.memory.lock().unwrap().clone();
         let waiting = waiting_sessions(&self.store.snapshot());
-        self.actions.execute_approved_write(target, owner, text, &*term, memory.as_deref(), &waiting, crate::collector::now_ms())
+        self.actions.execute_approved_write(actions::ApprovedWriteOrigin::Global, target, owner, text, &*term,
+            memory.as_deref(), &waiting, crate::collector::now_ms())
+    }
+
+    /// Only called after a durable, single-use confirmation of this exact notice.
+    pub(crate) fn execute_approved_compute_notice(
+        &self, id: &str, started_ms: u64, owner: &crate::terminal::protocol::ExpectedOwner, text: &str,
+    ) -> Result<actions::ActionOutcome, AssistantError> {
+        let unavailable = || AssistantError::new("action_failed", "La misión no puede recibir el aviso en este momento");
+        let term = self.terminals().ok_or_else(unavailable)?;
+        let list = term.list().map_err(|_| unavailable())?;
+        let memory = self.memory();
+        let waiting = waiting_sessions(&self.store.snapshot());
+        let target = actions::notice_target(&list, id, started_ms, owner, &waiting).ok_or_else(unavailable)?;
+        self.actions.execute_approved_write(actions::ApprovedWriteOrigin::Compute, &target, owner, text, &*term,
+            memory.as_deref(), &waiting, crate::collector::now_ms())
     }
 
     /// Executes one already user-approved `term_kill` inside a confirmed global multi-agent operation.

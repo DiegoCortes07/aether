@@ -225,7 +225,7 @@ fn with(dir: &std::path::Path, script: &str) -> ClaudeNativeRunner {
     ClaudeNativeRunner::with("node", &[std::path::Path::new(script)], &dir.join("workspace"), "test-model")
 }
 
-fn config() -> Value { json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "aether-mcp-abc", "--token", TOKEN]}}}) }
+fn config() -> Value { json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "aether-mcp-abc", "--token-file", "C:/private/aether-mcp-token-test"]}}}) }
 
 fn request<'a>(config: &Value, max_turns: u32, wall_clock: Duration) -> NativeRequest<'a> {
     NativeRequest { on_step: &|_| {}, system: "REGLAS DEL SISTEMA", prompt: "pregunta del usuario", mcp_config: config.clone(), max_turns, idle: wall_clock.into(), model: None, effort: None, images: &[] }
@@ -270,7 +270,7 @@ fn saved_chat_resumes_only_the_explicit_provider_uuid_with_fresh_restricted_conf
     let session = NativeSession::new(None);
     let image = crate::aether::images::ImageInput { media_type: "image/png", bytes: vec![137, 80, 78, 71] };
     let images = [image];
-    let first_config = json!({"mcpServers":{"aether":{"command":"aether-tui","args":["--mcp-bridge","--pipe","aether-mcp-one","--token","FIRST-TURN-TOKEN"]}}});
+    let first_config = json!({"mcpServers":{"aether":{"command":"aether-tui","args":["--mcp-bridge","--pipe","aether-mcp-one","--token-file","/private/aether-mcp-token-0123456789abcdef0123456789abcdef"]}}});
     let first = NativeRequest { on_step: &|_| {}, system: "SYSTEM", prompt: "first turn", mcp_config: first_config.clone(), max_turns: 2, idle: Duration::from_secs(5).into(), model: None, effort: None, images: &images };
 
     let answer = runner.run_chat(&first, &cancel, &|_| {}, &session).unwrap();
@@ -278,7 +278,7 @@ fn saved_chat_resumes_only_the_explicit_provider_uuid_with_fresh_restricted_conf
     assert_eq!(session.observed().as_deref(), Some(UUID), "only the provider session metadata is saved");
 
     let resumed = NativeSession::new(session.observed());
-    let second_config = json!({"mcpServers":{"aether":{"command":"aether-tui","args":["--mcp-bridge","--pipe","aether-mcp-two","--token","SECOND-TURN-TOKEN"]}}});
+    let second_config = json!({"mcpServers":{"aether":{"command":"aether-tui","args":["--mcp-bridge","--pipe","aether-mcp-two","--token-file","/private/aether-mcp-token-fedcba9876543210fedcba9876543210"]}}});
     let second = NativeRequest { on_step: &|_| {}, system: "SYSTEM", prompt: "second turn", mcp_config: second_config.clone(), max_turns: 2, idle: Duration::from_secs(5).into(), model: None, effort: None, images: &images };
     runner.run_chat(&second, &cancel, &|_| {}, &resumed).unwrap();
 
@@ -647,13 +647,14 @@ fn live_claude_native_answers_through_a_real_bridge() {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("debug").join("aether-tui.exe"));
     assert!(exe.is_file(), "build the terminal client first (cargo build --bin aether-tui) or set AETHER_EVAL_HOST_EXE: {}", exe.display());
     let (label, token) = (crate::aether::mcp_bridge::new_label(), crate::aether::mcp_bridge::new_token());
+    let secret = crate::aether::mcp_bridge::SecretFile::create(&token).unwrap();
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let bridge = crate::aether::mcp_bridge::serve(&label, &token, std::sync::Arc::new(EchoHost), stop.clone()).unwrap();
     let req = NativeRequest {
         on_step: &|_| {},
         system: "Eres un asistente breve. Solo puedes usar las herramientas MCP que ves.",
         prompt: "Llama a la herramienta mcp__aether__echo una sola vez y luego responde en una frase corta que incluya la palabra que devolvió.",
-        mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),
+        mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, secret.path()),
         max_turns: 6, idle: Duration::from_secs(120).into(), model: None, effort: None, images: &[],
     };
     let (result, deltas) = run(&runner, &req, &AtomicBool::new(false));
@@ -791,13 +792,14 @@ fn live_claude_native_with_the_full_tool_list_offers_only_aether_tools_and_no_to
     let json_bytes = Value::Array(tools.clone()).to_string().len();
     eprintln!("LIVE engine tools: {} ({} bytes of JSON)", tools.len(), json_bytes);
     let (label, token) = (crate::aether::mcp_bridge::new_label(), crate::aether::mcp_bridge::new_token());
+    let secret = crate::aether::mcp_bridge::SecretFile::create(&token).unwrap();
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let bridge = crate::aether::mcp_bridge::serve(&label, &token, std::sync::Arc::new(FullHost(tools.clone())), stop.clone()).unwrap();
     let req = NativeRequest {
         on_step: &|_| {},
         system: "Eres un asistente breve.",
         prompt: "Responde con una sola palabra: hola. No uses herramientas.",
-        mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),
+        mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, secret.path()),
         max_turns: 4, idle: Duration::from_secs(120).into(), model: None, effort: None, images: &[],
     };
     let (result, _) = run(&runner, &req, &AtomicBool::new(false));

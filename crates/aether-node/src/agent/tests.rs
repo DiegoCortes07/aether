@@ -1,0 +1,383 @@
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+fn policy() -> AgentPolicy {
+    AgentPolicy {
+        version: VERSION,
+        machine: "codex-lab".into(),
+        session_alias: "operator-session".into(),
+        codex_version: "codex 0.1.2".into(),
+        codex_path: PathBuf::from("/usr/local/bin/codex"),
+        codex_home: Some(PathBuf::from("/home/agent/.codex")),
+        model: "gpt-6-sol".into(),
+        network: true,
+        spending: false,
+        projects: BTreeMap::from([("a".repeat(64), ProjectPolicy { source_bare: PathBuf::from("/srv/repos/project.git"), allow_import: false })]),
+    }
+}
+
+#[test]
+fn policy_requires_codex_alias_model_network_and_no_spending() {
+    assert!(policy().validate().is_ok());
+    let mut invalid = policy(); invalid.network = false; assert!(invalid.validate().is_err());
+    let mut invalid = policy(); invalid.spending = true; assert!(invalid.validate().is_err());
+    let mut invalid = policy(); invalid.session_alias = "../session".into(); assert!(invalid.validate().is_err());
+    let mut invalid = policy(); invalid.codex_path = PathBuf::from("codex"); assert!(invalid.validate().is_err());
+}
+
+#[test]
+fn protocol_is_strict_and_only_agent_operations_are_accepted() {
+    let hello = br#"{"op":"hello","v":1,"rid":7}"#;
+    assert!(matches!(serde_json::from_slice::<Request>(hello), Ok(Request::Hello { rid: 7, .. })));
+    let suspend = br#"{"op":"agent_suspend","v":1,"rid":8,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":1,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","exit_code":7}"#;
+    assert!(matches!(serde_json::from_slice::<Request>(suspend), Ok(Request::Suspend { exit_code: 7, .. })));
+    let checkpoint = br#"{"op":"agent_checkpoint","v":1,"rid":9,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":1,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+    assert!(matches!(serde_json::from_slice::<Request>(checkpoint), Ok(Request::CheckpointOffer { .. })));
+    let checkpoint_recv = br#"{"op":"agent_checkpoint_recv","v":1,"rid":10,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":1,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","offset":0}"#;
+    assert!(matches!(serde_json::from_slice::<Request>(checkpoint_recv), Ok(Request::CheckpointChunk { .. })));
+    let unknown = br#"{"op":"agent_start","v":1,"rid":7,"run":"x","attempt":1,"epoch":1,"spec_sha":"x","spec":"x","approval":{},"session_alias":"operator-session","codex_version":"codex 0.1.2","model":"gpt-6-sol","argv":["codex","exec"]}"#;
+    assert!(serde_json::from_slice::<Request>(unknown).is_err());
+    let build_start = br#"{"op":"start","v":1,"rid":7}"#;
+    assert!(serde_json::from_slice::<Request>(build_start).is_err());
+}
+
+#[test]
+fn quota_checkpoint_is_terminal_to_cancel_and_does_not_report_success() {
+    let f = Fixture::new("checkpoint-terminal");
+    let (sha, start) = f.prepare();
+    f.seed_wait(&start);
+    let dir = f.0.run_dir(RUN, 1);
+    let mut status = crate::read_json::<StatusRecord>(&dir.join("status.json")).unwrap();
+    status.state = "suspended".into();
+    status.reason = Some("quota_checkpoint".into());
+    write_status(&dir, &status).unwrap();
+    assert_eq!(f.0.handle(start)["result"]["state"], "suspended", "an exact start replay must not launch a replacement");
+    assert_eq!(f.request("agent_status", &sha)["result"]["state"], "suspended");
+    let response = f.request("agent_cancel", &sha);
+    assert_eq!(response["result"]["state"], "suspended");
+    assert_eq!(response["result"]["reason"], "quota_checkpoint");
+    assert_eq!(response["result"]["exit_code"], 1);
+}
+
+#[test]
+fn status_and_cancel_bind_the_exact_attempt_identity() {
+    let status = br#"{"op":"agent_status","v":1,"rid":7,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":3,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+    let cancel = br#"{"op":"agent_cancel","v":1,"rid":7,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":3,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+    assert!(matches!(serde_json::from_slice::<Request>(status), Ok(Request::Status { .. })));
+    assert!(matches!(serde_json::from_slice::<Request>(cancel), Ok(Request::Cancel { .. })));
+    let missing_digest = br#"{"op":"agent_status","v":1,"rid":7,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":3}"#;
+    let extra_field = br#"{"op":"agent_cancel","v":1,"rid":7,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":3,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","resume":true}"#;
+    assert!(serde_json::from_slice::<Request>(missing_digest).is_err());
+    assert!(serde_json::from_slice::<Request>(extra_field).is_err());
+}
+
+#[test]
+fn agent_events_request_requires_full_frozen_identity_and_cursor() {
+    let request = br#"{"op":"agent_events","v":1,"rid":8,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":1,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","after":0}"#;
+    assert!(matches!(serde_json::from_slice::<Request>(request), Ok(Request::Events { after: 0, .. })));
+    let missing_cursor = br#"{"op":"agent_events","v":1,"rid":8,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":1,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+    let extra = br#"{"op":"agent_events","v":1,"rid":8,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":1,"spec_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","after":0,"session":"leak"}"#;
+    assert!(serde_json::from_slice::<Request>(missing_cursor).is_err());
+    assert!(serde_json::from_slice::<Request>(extra).is_err());
+}
+
+#[test]
+fn preflight_needs_the_version_two_gate_and_never_reserves_an_attempt() {
+    let f = Fixture::new("preflight-gate");
+    let hello = f.0.handle(Request::Hello { v: 1, rid: 11 });
+    for op in ["agent_preflight", "agent_events", "agent_start"] {
+        assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|v| v == op));
+    }
+    let request: Request = serde_json::from_value(serde_json::json!({
+        "op":"agent_preflight","v":1,"rid":12,"run":RUN,"attempt":1,"epoch":1,
+        "project":"a".repeat(64),"source_sha":"b".repeat(40),"session_alias":"operator-session",
+        "codex_version":"codex 0.1.2","model":"gpt-6-sol"
+    })).unwrap();
+    let result = f.0.handle(request);
+    assert_eq!(result["ok"],false);
+    assert_eq!(result["error"]["reason"],"gate_required");
+    assert!(!f.0.run_dir(RUN,1).exists());
+}
+
+#[test]
+fn explicit_cancel_ends_quota_wait_without_reporting_success() {
+    let mut status = StatusRecord {
+        version: 1,
+        run: "0123456789abcdef0123456789abcdef".into(),
+        attempt: 1,
+        epoch: 2,
+        spec_sha: "a".repeat(64),
+        state: "waiting".into(),
+        reason: Some("quota".into()),
+        quota_until_ms: None,
+        exit_code: Some(1),
+    };
+    stop_waiting_quota(&mut status);
+    assert_eq!(status.state, "ended");
+    assert_eq!(status.reason.as_deref(), Some("quota_stopped_by_user"));
+    assert_eq!(status.exit_code, Some(1));
+}
+
+const RUN: &str = "0123456789abcdef0123456789abcdef";
+
+struct Fixture(AgentNode);
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("aether-agent-{name}-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_private_dir(&root.join("runs")).unwrap();
+        ensure_private_dir(&root.join("cancelled")).unwrap();
+        Self(AgentNode::fixture(policy(), root))
+    }
+
+    fn prepare(&self) -> (String, Request) {
+        let spec = AgentSpec::new(RUN, &"a".repeat(64), &"b".repeat(40),
+            "codex-lab", "codex", "Fix parser", now_ms() + 60_000).unwrap();
+        let wire = serde_json::to_string(&spec).unwrap();
+        let digest = sha256(wire.as_bytes());
+        let approval = spec.approval(wire.as_bytes(), now_ms() + 50_000).unwrap();
+        (digest.clone(), Request::Start {
+            v: 1, rid: 1, run: RUN.into(), attempt: 1, epoch: 1, spec_sha: digest, spec: wire, approval,
+            session_alias: self.0.policy.session_alias.clone(),
+            codex_version: self.0.policy.codex_version.clone(), model: self.0.policy.model.clone(),
+        })
+    }
+
+    fn seed_wait(&self, start: &Request) {
+        let Request::Start { spec, approval, .. } = start else { panic!("expected start") };
+        let parsed = AgentSpec::parse(spec.as_bytes()).unwrap();
+        let mut status = self.0.publish(&parsed, spec, approval).unwrap();
+        let dir = self.0.run_dir(RUN, 1);
+        status.state = "running".into();
+        write_status(&dir, &status).unwrap();
+        status.state = "waiting".into();
+        status.reason = Some("quota".into());
+        status.exit_code = Some(1);
+        write_status(&dir, &status).unwrap();
+    }
+
+    fn request(&self, op: &str, digest: &str) -> Value {
+        let wire = json!({"v":1,"op":op,"rid":3,"run":RUN,"attempt":1,"epoch":1,"spec_sha":digest});
+        self.0.handle(serde_json::from_value(wire).unwrap())
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0.root);
+    }
+}
+
+#[test]
+fn exact_duplicate_and_quota_pause_are_durable_until_explicit_cancel() {
+    let f = Fixture::new("quota");
+    let (sha, start) = f.prepare();
+    f.seed_wait(&start);
+    assert_eq!(f.0.handle(start)["result"]["state"], "waiting");
+    assert_eq!(f.request("agent_status", &sha)["result"]["reason"], "quota");
+    assert!(f.0.unresolved_exists());
+    assert_eq!(f.request("agent_cancel", &"0".repeat(64))["ok"], false);
+    for op in ["agent_cancel", "agent_status", "agent_cancel"] {
+        let result = f.request(op, &sha);
+        assert_eq!(result["result"]["state"], "ended");
+        assert_eq!(result["result"]["reason"], "quota_stopped_by_user");
+        assert_eq!(result["result"]["exit_code"], 1);
+    }
+    assert!(!f.0.unresolved_exists());
+}
+
+#[test]
+fn early_cancel_is_a_durable_fence_even_when_start_arrives_late() {
+    let f = Fixture::new("early");
+    let (sha, start) = f.prepare();
+    assert_eq!(f.request("agent_cancel", &sha)["result"]["reason"], "cancelled");
+    assert_eq!(f.0.handle(start)["result"]["reason"], "cancelled");
+    assert_eq!(f.request("agent_status", &sha)["result"]["state"], "ended");
+    assert_eq!(f.request("agent_status", &"0".repeat(64))["ok"], false);
+    assert!(!f.0.run_dir(RUN, 1).exists());
+}
+
+#[test]
+fn activity_pages_are_ordered_identity_bound_and_exclusive() {
+    let f = Fixture::new("events");
+    let (sha, start) = f.prepare();
+    f.seed_wait(&start);
+    let request = |after| serde_json::from_value::<Request>(json!({
+        "op":"agent_events", "v":1, "rid":11, "run":RUN, "attempt":1,
+        "epoch":1, "spec_sha":sha, "after":after
+    })).unwrap();
+    let page = f.0.handle(request(0));
+    assert_eq!(page["ok"], true);
+    assert_eq!(page["result"]["run"], RUN);
+    assert_eq!(page["result"]["attempt"], 1);
+    assert_eq!(page["result"]["epoch"], 1);
+    assert_eq!(page["result"]["spec_sha"], sha);
+    assert_eq!(page["result"]["after"], 0);
+    let events = page["result"]["events"].as_array().unwrap();
+    assert_eq!(events.iter().map(|event| event["seq"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(events.iter().map(|event| event["state"].as_str().unwrap()).collect::<Vec<_>>(), ["accepted", "running", "waiting"]);
+    assert!(events.iter().all(|event| event["at_ms"].as_u64().unwrap() > 0));
+    assert_eq!(events[2]["reason"], "quota");
+    assert_eq!(events[2]["exit_code"], 1);
+    assert_eq!(page["result"]["complete"], true);
+    let next = f.0.handle(request(1));
+    assert_eq!(next["result"]["events"].as_array().unwrap().len(), 2);
+    assert_eq!(next["result"]["events"][0]["seq"], 2);
+    assert_eq!(f.0.handle(request(4))["ok"], false);
+}
+
+#[test]
+fn event_persistence_failure_never_breaks_status_or_fabricates_history() {
+    let f = Fixture::new("events-failure");
+    let (sha, start) = f.prepare();
+    let Request::Start { spec, approval, .. } = &start else { panic!("expected start") };
+    let parsed = AgentSpec::parse(spec.as_bytes()).unwrap();
+    let accepted = f.0.publish(&parsed, spec, approval).unwrap();
+    let dir = f.0.run_dir(RUN, 1);
+    fs::remove_file(dir.join(events::EVENTS_FILE)).unwrap();
+    fs::create_dir(dir.join("events.json")).unwrap();
+    let mut running = accepted;
+    running.state = "running".into();
+    assert!(write_status(&dir, &running).is_ok());
+    assert_eq!(super::status_response(1, running.clone())["result"]["state"], "running");
+    let page = f.0.handle(serde_json::from_value(json!({"op":"agent_events","v":1,"rid":1,
+        "run":RUN,"attempt":1,"epoch":1,"spec_sha":sha,"after":0})).unwrap());
+    assert_eq!(page["ok"], true);
+    assert_eq!(page["result"]["complete"], false);
+    assert_eq!(page["result"]["events"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn damaged_owner_spec_status_or_changed_profile_cannot_authorize_a_transition() {
+    for name in ["owner.json", "spec.json", "status.json", "profile"] {
+        let mut f = Fixture::new(name);
+        let (sha, start) = f.prepare();
+        f.seed_wait(&start);
+        let dir = f.0.run_dir(RUN, 1);
+        if name == "profile" {
+            f.0.policy.model = "changed".into();
+        } else {
+            let mut value: Value = super::super::read_json(&dir.join(name)).unwrap();
+            value["run"] = json!("e".repeat(32));
+            super::super::replace_json_atomic(&dir, name, &value).unwrap();
+        }
+        assert_eq!(f.request("agent_status", &sha)["ok"], false);
+        assert_eq!(f.request("agent_cancel", &sha)["ok"], false);
+        assert_eq!(f.0.handle(start)["ok"], false);
+    }
+}
+
+#[test]
+fn a_second_request_in_the_same_ssh_frame_is_never_dispatched() {
+    let f = Fixture::new("framing");
+    let mut out = Vec::new();
+    let line = "{\"v\":1,\"rid\":1,\"op\":\"hello\"}\n";
+    assert_eq!(serve(&f.0, line.as_bytes(), &mut out), 0);
+    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap()["ok"], true);
+    out.clear();
+    serve(&f.0, line.repeat(2).as_bytes(), &mut out);
+    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap()["ok"], false);
+}
+
+#[test]
+fn no_agent_hello_when_the_kernel_boot_identity_is_missing_or_invalid() {
+    let mut f = Fixture::new("boot-missing");
+    f.0.read_boot = || Err("kernel identity unavailable".into());
+    assert_eq!(f.0.handle(Request::Hello { v: 1, rid: 7 })["ok"], false);
+    f.0.read_boot = || Ok("X".repeat(32));
+    assert_eq!(f.0.handle(Request::Hello { v: 1, rid: 8 })["ok"], false);
+}
+
+#[test]
+fn quota_is_a_typed_provider_error_never_a_log_or_model_message() {
+    let f = Fixture::new("errors");
+    let path = f.0.root.join("output");
+    for (event, expected) in [
+        (json!({"type":"turn.failed","error":{"code":"usage_limit_reached"}}),true),
+        (json!({"type":"error","message":"You've hit your usage limit. Try again later."}),true),
+        (json!({"type":"turn.failed","error":{"message":"Usage limit reached"}}),true),
+        (json!({"type":"item.completed","message":"You've hit your usage limit."}),false),
+        (json!({"type":"turn.failed","error":{"message":"The test mentions usage limit"}}),false),
+        (json!({"type":"turn.failed","error":{"code":"other"}}),false),
+    ] {
+        fs::write(&path,serde_json::to_vec(&event).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(quota::is_quota_exit(Some(1), &path), expected);
+    }
+}
+
+#[test]
+fn imports_require_an_agent_project_grant_and_do_not_grant_large_agent_commands() {
+    let fixture = Fixture::new("put");
+    let legacy: ProjectPolicy = serde_json::from_str(r#"{"sourceBare":"/srv/source.git"}"#).unwrap();
+    assert!(!legacy.allow_import);
+    assert!(serde_json::to_value(&legacy).unwrap().get("allowImport").is_none(),
+        "adding a disabled option must not change existing policy hashes");
+    let payload = json!({
+        "op":"put", "v":1, "rid":3,
+        "upload":{"machine":"codex-lab","role":"agent","project":"a".repeat(64),"commit":"b".repeat(40),
+            "run":RUN,"sha256":"f".repeat(64),"bytes":12,"offset":0,"expires_ms":1,
+            "data":"A".repeat(MAX_AGENT_BYTES), "chunk_sha256":sha256(&[])}
+    });
+    let mut result = Vec::new();
+    assert_eq!(serve(&fixture.0, payload.to_string().as_bytes(), &mut result), 0);
+    assert_eq!(serde_json::from_slice::<Value>(&result).unwrap(), failure(3, "denied", "import_not_allowed"));
+    assert!(!fixture.0.root.join("incoming").exists());
+    result.clear();
+    let padded = format!("{}{}", json!({"op":"hello", "v":1, "rid":7}), " ".repeat(MAX_AGENT_BYTES));
+    assert_eq!(serve(&fixture.0, padded.as_bytes(), &mut result), 0);
+    assert_eq!(serde_json::from_slice::<Value>(&result).unwrap(), failure(0, "error", "request_too_large"));
+}
+
+#[test]
+fn result_operations_are_versioned_and_never_export_a_quota_wait() {
+    let f = Fixture::new("result-denied");
+    let (digest, start) = f.prepare();
+    f.seed_wait(&start);
+    let hello = f.0.handle(Request::Hello { v: 1, rid: 4 });
+    for op in ["agent_result", "agent_recv"] {
+        assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|v| v == op));
+        let mut request = json!({"v":1,"op":op,"rid":7,"run":RUN,"attempt":1,"epoch":1,"spec_sha":digest});
+        if op == "agent_recv" {
+            request["sha256"] = json!("a".repeat(64));
+            request["offset"] = json!(0);
+        }
+        let invoke = |value: &Value| f.0.handle(serde_json::from_value(value.clone()).unwrap());
+        assert_eq!(invoke(&request), failure(7,"denied","agent_result_unavailable"));
+        request["epoch"] = json!(2);
+        assert_eq!(invoke(&request), failure(7,"denied","agent_result_unavailable"));
+        request["v"] = json!(0);
+        assert_eq!(invoke(&request), failure(7,"denied","unsupported_version"));
+        request["path"] = json!("not-a-path-API");
+        assert!(serde_json::from_value::<Request>(request).is_err());
+    }
+    let dir = f.0.run_dir(RUN, 1);
+    assert!(!dir.join("result").exists() && !dir.join("result.pending").exists());
+    assert_eq!(f.request("agent_status", &digest)["result"]["state"], "waiting");
+}
+
+#[test]
+fn only_one_exact_bounded_version_line_can_match_the_agent_profile() {
+    let version = "codex 0.1.2";
+    assert!(version_line_matches(b"codex 0.1.2\n", version));
+    assert!(version_line_matches(b"codex 0.1.2\r\n", version));
+    assert!(!version_line_matches(b"codex 0.1.3", version));
+    assert!(!version_line_matches(b"codex 0.1.2\n\n", version));
+    assert!(!version_line_matches(b"codex 0.1.2\nmore", version));
+    assert!(!version_line_matches(b"codex \xff", "codex \u{fffd}"));
+    assert!(!version_line_matches(&[b'a'; 129], &"a".repeat(129)));
+}
+
+#[test]
+fn mismatched_unit_names_and_epochs_are_rejected_before_any_external_operation() {
+    let run = "a".repeat(32);
+    let bin = Path::new("/nonexistent/aether-node");
+    assert_eq!(unit_launch_args("other.service", 20, bin, &run, 1, 1).unwrap_err(), "invalid agent unit identity");
+    assert_eq!(unit_launch_args(&unit_name(&run, 1), 20, bin, &run, 1, 2).unwrap_err(), "invalid agent unit identity");
+    let args = unit_launch_args(&unit_name(&run, 1), 20, bin, &run, 1, 1).unwrap();
+    assert!(args.iter().any(|v| v == "--property=RuntimeMaxSec=20s"));
+    assert!(args.iter().any(|v| v == "--property=KillMode=control-group"));
+    assert!(args.iter().any(|v| v == "--property=Restart=no"));
+    assert!(args.iter().any(|v| v == &format!("--property=LimitFSIZE={MAX_LOG_BYTES}")));
+}

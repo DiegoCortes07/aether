@@ -1,0 +1,15 @@
+# Transferencia de resultados de Compute
+
+Usa `/compilar recoger <id> <huella> linux` después de un `release` terminado en un equipo autorizado. No vuelvas a lanzar el trabajo si se interrumpe. Repite la recogida para continuar; `/compilar ver <id>` muestra el último resumen guardado sin tocar la red. Volver a recoger también contrasta las copias ya presentes.
+
+La recepción remota solo enumera los cinco nombres Linux de `scripts/verify.mjs release`. El nodo exige identidad de ejecución, intento, época y hash de especificación coincidentes, política local válida, recibo terminal `ok` y receta fija `release`. Lee exclusivamente desde `runs/<run>/<attempt>/evidence/`; no acepta rutas proporcionadas por el cliente.
+
+Cada respuesta `recv` trae como máximo 640 KiB de bytes codificados, más el tamaño, offset, SHA-256 del fragmento y SHA-256 completo. El cliente verifica cada fragmento antes de guardar cada fragmento `.part` independiente, limita cada archivo a 128 MiB y solo publica el nombre final dentro de su directorio privado cuando longitud y hash completos coinciden. Un archivo previo no se reemplaza. La respuesta registra `tested_on: false`: descargar una salida no acredita que se haya ejecutado en el equipo local.
+
+La operación no ejecuta los binarios ni modifica el estado remoto. Guarda el progreso de cada archivo terminado antes de pedir el siguiente. Al reanudar, solo reutiliza un `Complete` registrado para el mismo encargo, digest y destino; vuelve a comprobar longitud, archivo regular de enlace único y SHA-256 bajo el bloqueo privado. La respuesta distingue esas copias locales reutilizadas de las recién verificadas. Un archivo cambiado no se reemplaza ni se vuelve a certificar: se conserva la huella histórica. Si ya no hay copia, la nueva descarga debe coincidir con esa misma huella. Un archivo sin registro previo necesita la comprobación del nodo. Usa `/compilar archivos <id>` para conocer el estado actual de las copias sin conectar.
+
+Dos ventanas no pueden descargar el mismo intento a la vez. Se necesita espacio para los fragmentos, una copia de trabajo del archivo y 512 MiB libres adicionales. Se exige un sistema de archivos local que admita enlaces físicos para publicar sin sobrescribir. La carpeta de recepción queda bajo `compute/linux/<id>/1/<huella-remota>` en los datos de Aether. El registro de copias es independiente del resultado del trabajo.
+
+Cada archivo parcial queda ligado a la identidad aprobada, al tamaño y al SHA-256 completos anunciados por el nodo; cada bloque retenido tiene además una huella local. Si falta o no coincide ese vínculo, los fragmentos anteriores no se adoptan ni se borran. No intentes repararlos manualmente: conserva la carpeta y revisa `/compilar archivos <id>` antes de decidir qué hacer.
+
+El registro de cada bloque se escribe antes de sus bytes. Si se corta entre ambas operaciones, al repetir la recogida se pide el mismo bloque y se exige que coincida. Una vez recompuesto y comprobado el archivo, primero se guarda su recibo y solo después se retiran los fragmentos asociados, empezando por el último.
