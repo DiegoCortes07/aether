@@ -1,0 +1,134 @@
+use super::*;
+use crate::aether::workspace::Runner;
+use super::super::machines::Machine;
+use std::{cell::{Cell,RefCell},path::Path};
+
+const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+struct Local(Cell<u8>);
+
+impl Runner for Local {
+    fn run(&self, _: &str, _: &[String], _: &Path) -> Result<(i32,String),String> {
+        panic!("only the narrow pack and read-only Git interfaces are permitted")
+    }
+    fn run_readonly_git(&self, args:&[String], _: &Path) -> Result<(i32,String),String> {
+        let has = |s:&str| args.iter().any(|arg|arg==s);
+        if has("grep") { return Ok((1,String::new())); }
+        if has("rev-list") { return Ok((0,HEAD.into())); }
+        if has("--is-shallow-repository") { return Ok((0,"false".into())); }
+        if has("rev-parse") { return Ok((0,HEAD.into())); }
+        assert!(has("log") || has("status") || has("merge-base"));
+        Ok((0,String::new()))
+    }
+    fn local_compute_pack(&self,_:&Path,commit:&str,_:Option<&str>)->Result<Vec<u8>,String>{
+        assert_eq!(commit,HEAD);
+        let mut bytes = b"PACK\0\0\0\x02\0\0\0\x01".to_vec();
+        bytes.resize(CHUNK+1,self.0.get());
+        Ok(bytes)
+    }
+}
+
+fn no_ssh(_: &Path, _: &Machine, _: &Value) -> Result<Value,String> {
+    panic!("unapproved transfer")
+}
+
+fn ack(request:&Value,offset:usize) -> Value {
+    let u = &request["upload"];
+    json!({"rid":request["rid"],"ok":true,"result":{
+        "project":u["project"],"commit":u["commit"],"run":u["run"],"sha256":u["sha256"],
+        "bytes":u["bytes"],"next_offset":offset,"complete":u["bytes"]==offset as u64
+    }})
+}
+
+#[test]
+fn exact_upload_rechecks_approval_before_data_and_uses_the_remote_offset_after_a_cut() {
+    let (temp,mut db,p) = remote::tests::fixture(Role::Build);
+    let runner = Local(Cell::new(41));
+    let repo = Checkout::new(&runner,&temp.0);
+    let card = command(&mut db,&repo,&p,"lab",||10,&no_ssh).unwrap();
+    let r = db.list(Some(&p)).unwrap().remove(0);
+    let confirm = format!("confirmar {} {} builder historial",r.id(),r.challenge());
+    for text in ["historial", HEAD, "SHA-256", "1 commit", &confirm] { assert!(card.contains(text),"{text}: {card}"); }
+    assert_eq!(r.phase,Phase::Proposed);
+    assert!(!r.body.contains("PACK"));
+    assert!(command(&mut db,&repo,&p,&confirm.replace("builder","root"),||11,&no_ssh).is_err());
+    runner.0.set(99);
+    assert!(command(&mut db,&repo,&p,&confirm,||11,&no_ssh).is_err());
+    assert_eq!(db.lookup(&p,r.id()).unwrap().phase,Phase::Proposed);
+    runner.0.set(41);
+    let calls = RefCell::new(Vec::new());
+    let mut_payload = |_:&Path,_:&Machine,request:&Value| {
+        assert_eq!(request["op"],"put");
+        let u=&request["upload"];
+        assert_eq!(u["role"],"build");
+        assert_eq!(u["project"],p);
+        assert!(!request.to_string().contains("identity reference"));
+        let n = u["data"].as_str().unwrap();
+        let bytes = if n.is_empty() { vec![] } else { machines::b64_decode(n).unwrap() };
+        assert_eq!(u["chunk_sha256"],sha256(&bytes));
+        calls.borrow_mut().push((u["offset"].as_u64().unwrap(),bytes.len()));
+        match calls.borrow().len() {
+            1 => Ok(ack(request,0)),
+            2 => Err("ack lost".into()),
+            3 => Ok(ack(request,CHUNK)),
+            4 => Ok(ack(request,CHUNK+1)),
+            _ => panic!("unexpected replay"),
+        }
+    };
+    let first = command(&mut db,&repo,&p,&confirm,||12,&mut_payload).unwrap();
+    assert!(first.contains("reanudar"));
+    assert_eq!(db.lookup(&p,r.id()).unwrap().phase,Phase::Uncertain);
+    assert!(command(&mut db,&repo,&p,&confirm,||13,&no_ssh).is_err());
+    let resume=confirm.replace("confirmar","reanudar");
+    let last=command(&mut db,&repo,&p,&resume,||14,&mut_payload).unwrap();
+    assert!(last.contains("recibido"));
+    assert_eq!(*calls.borrow(),vec![(0,0),(0,CHUNK),(0,0),(CHUNK as u64,1)]);
+    assert_eq!(db.lookup(&p,r.id()).unwrap().outcome,Some(Outcome::Passed));
+    assert!(command(&mut db,&repo,&p,&resume,||15,&no_ssh).is_err());
+}
+
+#[test]
+fn imports_are_never_github_publication_and_a_bad_probe_does_not_send_history() {
+    let (temp,mut db,p) = remote::tests::fixture(Role::Agent);
+    let runner = Local(Cell::new(9));
+    let repo = Checkout::new(&runner,&temp.0);
+    for alias in ["github","pc","local","lab aabb","lab main"] {
+        assert!(command(&mut db,&repo,&p,alias,||10,&no_ssh).is_err());
+    }
+    let card = command(&mut db,&repo,&p,"lab",||10,&no_ssh).unwrap();
+    assert!(card.contains("agent"));
+    let list = command(&mut db, &repo, &p, "lista", || 10, &no_ssh).unwrap();
+    assert!(list.contains("propuesta") && !list.contains("builder"));
+    let r = db.list(Some(&p)).unwrap().remove(0);
+    let confirm = format!("confirmar {} {} builder historial",r.id(),r.challenge());
+    let mismatch = |_:&Path,_:&Machine,request:&Value| {
+        assert_eq!(request["upload"]["data"],"");
+        let mut value=ack(request,0);
+        value["result"]["sha256"]=json!("b".repeat(64));
+        Ok(value)
+    };
+    command(&mut db,&repo,&p,&confirm,||11,&mismatch).unwrap();
+    assert_eq!(db.lookup(&p,r.id()).unwrap().phase,Phase::Uncertain);
+    machines::set_grant(&db.conn,"lab",&p,Role::Agent,false,1,12).unwrap();
+    let resume=confirm.replace("confirmar","reanudar");
+    assert!(command(&mut db,&repo,&p,&resume,||13,&no_ssh).is_err());
+    command(&mut db,&repo,&p,&format!("cancelar {} {}",r.id(),r.challenge()),||14,&no_ssh).unwrap();
+    assert_eq!(db.lookup(&p,r.id()).unwrap().outcome,Some(Outcome::Incomplete));
+}
+
+#[test]
+fn a_node_without_an_import_grant_receives_only_the_empty_preflight() {
+    let (temp, mut db, project) = remote::tests::fixture(Role::Build);
+    let runner = Local(Cell::new(8));
+    let repo = Checkout::new(&runner, &temp.0);
+    command(&mut db, &repo, &project, "lab", || 10, &no_ssh).unwrap();
+    let record = db.list(Some(&project)).unwrap().remove(0);
+    let confirm = format!("confirmar {} {} builder historial", record.id(), record.challenge());
+    let denied = |_: &Path, _: &Machine, msg: &Value| {
+        assert_eq!(msg["upload"]["data"], "");
+        Ok(json!({"rid":msg["rid"],"ok":false,"error":{"code":"denied","reason":"import_not_allowed"}}))
+    };
+    let view = command(&mut db, &repo, &project, &confirm, || 11, &denied).unwrap();
+    assert!(view.contains("allowImport"));
+    assert_eq!(db.lookup(&project, record.id()).unwrap().outcome, Some(Outcome::Refused));
+    assert!(command(&mut db, &repo, &project, &confirm, || 12, &no_ssh).is_err());
+}

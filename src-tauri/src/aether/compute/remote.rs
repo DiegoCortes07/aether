@@ -109,7 +109,7 @@ impl Target {
             self.machine,self.user,self.host,self.port,self.fingerprint,self.identity)
     }
 
-    fn reserve(&self, db: &Connection, run: &Run, wire: &str) -> Result<(),String> {
+    pub(super) fn reserve(&self, db: &Connection, run: &Run, wire: &str) -> Result<(),String> {
         if Self::bind(db,run,self.role,wire)? != *self { return Err(CHANGED.into()); }
         // A quota hold or an ambiguous acknowledgement is still a writer.
         // This is in the same IMMEDIATE transaction as the single offer.

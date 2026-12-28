@@ -18,6 +18,7 @@ mod spending;
 mod ssh;
 mod store;
 mod transfers;
+mod upload;
 
 use super::{workspace, Aether};
 use crate::collector::now_ms;
@@ -45,6 +46,9 @@ impl Aether {
         if command == "llevar" && matches!(args.trim(), "" | "ayuda" | "help") {
             return Ok(continuity::HELP.into());
         }
+        if command == "equipos" && matches!(args.trim(), "enviar" | "enviar ayuda" | "enviar help") {
+            return Ok(upload::HELP.into());
+        }
         let data = self.assistant.memory().and_then(|m| m.live_data_dir())
             .ok_or("Compute necesita una carpeta de datos persistente; no se envió nada")?;
         let mut db = Store::open(&data)?;
@@ -59,15 +63,20 @@ impl Aether {
             "gasto" => spending::command(&mut db, args, now_ms())?,
             "equipos" => {
                 let (folder, args) = compile::folder_prefix(args, selected)?;
-                let project = if matches!(args.split_whitespace().next(), Some("permiso" | "proyecto")) {
-                    let path = self.compute_folder(folder.ok_or_else(compile::help)?)?;
+                let verb = args.split_whitespace().next();
+                if matches!(verb, Some("enviar" | "permiso" | "proyecto")) {
+                    let path = self.compute_folder(folder.ok_or("selecciona un proyecto o usa /equipos @\"ruta absoluta\"")?)?;
                     let repo = Checkout::new(self.runner.as_ref(), &path);
-                    Some(db.project(&repo.project_key()?)?)
-                } else { None };
-                if args == "proyecto" {
-                    format!("Identificador de proyecto para la política del nodo: {}", project.ok_or_else(compile::help)?)
+                    let project = db.project(&repo.project_key()?)?;
+                    if args == "proyecto" {
+                        format!("Identificador de proyecto para la política del nodo: {project}")
+                    } else if verb == Some("enviar") {
+                        upload::command(&mut db, &repo, &project, args["enviar".len()..].trim_start(), now_ms, &ssh::request)?
+                    } else {
+                        equipos::command(&mut db, Some(&project), args, now_ms())?
+                    }
                 } else {
-                    equipos::command(&mut db,project.as_deref(),args,now_ms())?
+                    equipos::command(&mut db, None, args, now_ms())?
                 }
             }
             "llevar" => {

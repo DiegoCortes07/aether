@@ -65,3 +65,16 @@ reported as unknown and is never automatically retried.
 La cuenta Linux de compilación no debe tener sesiones, credenciales de modelos ni red. Para un agente hace falta **otra cuenta del sistema** en un equipo de confianza. La sonda de esta última debe declarar `role: agent`, red del modelo habilitada, gasto de máquinas deshabilitado, Git, Codex y el nodo. Se guardan el nombre público asignado por el operador a la sesión, la versión de Codex y el modelo, nunca las credenciales. El alias es una etiqueta, no demuestra que haya saldo o una sesión válida.
 
 Comprueba esos tres datos en `/equipos ver <alias>` antes de conceder `agent` al proyecto. Si cambian durante otra sonda, se retira ese permiso; debes volver a revisar la cuenta y concederlo. Una sonda no concede permisos ni inicia una conversación. El equipo compara los mismos tres datos al recibir el encargo.
+
+## Enviar código sin publicar ramas
+
+Este paso es **opcional** y distinto de pedir una compilación o tarea. Si el commit ya está disponible en el equipo, no hace falta. Ninguna de estas órdenes publica en GitHub ni crea una rama temporal.
+
+1. Selecciona el proyecto (o usa `/equipos @"C:\trabajo\app" enviar …`). Comprueba por separado el permiso del proyecto para el alias y su rol. El operador del nodo debe permitir la [importación en cuarentena](incoming.md) en la política de esa misma cuenta.
+2. `/equipos enviar taller [SHA completo] [desde <SHA-base>]` prepara un [paquete local](pack.md). Si no indicas commit, hace falta un HEAD limpio. Si indicas un SHA, los cambios sin commit no viajan. Usa una base antecesora que el espejo ya tenga para no reenviar todo el historial. Máximo: 256 commits salientes y 100 MiB.
+3. Revisa el destino, su huella, la cuenta y la identidad SSH, el rol, el número de commits, la base, los bytes y el SHA-256. **El historial puede incluir secretos borrados hace tiempo.** La inspección automática no es una garantía. Si dudas, no lo envíes. La propuesta vence en 15 minutos.
+4. Solo si lo decides, escribe `/equipos enviar confirmar <id> <huella> <usuario> historial`. El cliente vuelve a crear y comparar el paquete antes del primer contacto. Envía una consulta sin código para comprobar el permiso del nodo antes de transmitir los bloques.
+5. `/equipos enviar lista` y `/equipos enviar ver <id>` consultan el historial local. Ante un corte, `/equipos enviar reanudar <id> <huella> <usuario> historial` pregunta primero por los bytes recibidos. La autorización de transferencia vence a los 45 minutos de preparar la propuesta.
+6. `/equipos enviar cancelar <id> <huella>` descarta la propuesta o cierra el seguimiento local. No interrumpe otra ventana que esté transmitiendo ni borra copias remotas; el nodo podrá retirar una preparación incompleta vencida.
+
+Tras un acuse final puedes proponer `/compilar` o `/llevar` para el mismo SHA y destino. Cada operación pide su propia confirmación.

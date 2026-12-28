@@ -14,8 +14,9 @@ El ID admite un prefijo no ambiguo de al menos ocho caracteres. La huella es la 
 
 ## Una receta en tu Linux
 
-Selecciona el mismo proyecto que al [autorizar el equipo](equipos.md). No hace falta GitHub. El nodo necesita el commit exacto en el repositorio local que preparó el operador y las dependencias para trabajar sin red. No se elige a sí mismo, otro servidor ni este PC si falta algo.
+Selecciona el mismo proyecto que al [autorizar el equipo](equipos.md). No hace falta GitHub. El nodo necesita el commit exacto en el espejo local o [en cuarentena](equipos.md#enviar-código-sin-publicar-ramas) y las dependencias para trabajar sin red. No se elige a sí mismo, otro servidor ni este PC si falta algo.
 
+- [`/compilar destinos [full|release]`](placement.md) muestra las máquinas autorizadas y duraciones comparables, sin conectarse ni reservar.
 - `/compilar full [SHA] en taller`: pruebas de Linux. `/compilar release [SHA] en taller`: solo los binarios. Son trabajos distintos, cada uno requiere confirmación. Omite el SHA solo con una copia limpia.
 - La tarjeta indica qué cuenta SSH, clave pública del servidor, referencia de identidad y límites se usarán. Revisa que coincidan antes de escribir `/compilar confirmar <id> <huella> <usuario-linux> equipo`. La autorización vale para esa solicitud, no para otra versión ni para otra máquina. El nodo usa la política que ya tiene. No se envían tus archivos ni se contratan recursos. Si la VM está encendida, **su facturación y apagado siguen a tu cargo**.
 - `/compilar ver <id>` consulta el historial sin conexión. `/compilar actualizar <id>` pide estado al mismo equipo. Un corte no se interpreta como un rechazo. Si no hay prueba del resultado, ni se libera el intento ni se repite el trabajo. `/compilar cancelar <id> <huella>` pide parar; vuelve a consultar para confirmar el final. Estos estados no certifican otras plataformas ni permiten integrar.
@@ -26,7 +27,7 @@ Con ambos resultados de GitHub completos, `/compilar entrega <id>` muestra un [r
 
 ## Otras órdenes
 
-- `/equipos`: equipos, identidad SSH y permisos. No pegues claves privadas en el chat.
+- `/equipos`: equipos, identidad SSH y permisos. `/equipos enviar ayuda`: envío independiente de un commit a un equipo autorizado. No pegues claves privadas en el chat.
 - `/gasto`: límites de máquinas. Se distingue de `/cost` (modelos) y `/budget` (sus topes).
 - [`/llevar` y `/ausencia`](continuity.md): encargo nuevo de Codex y último estado conocido. No alquilan equipos ni migran una sesión.
 
