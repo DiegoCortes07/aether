@@ -535,18 +535,36 @@ impl<B: Backend> Node<B> {
             let run_dir = match run_entry { Ok(entry) if entry.file_type().is_ok_and(|kind| kind.is_dir()) => entry.path(), _ => return true };
             let attempts = match fs::read_dir(&run_dir) { Ok(entries) => entries, Err(_) => return true };
             for attempt_entry in attempts {
-                let dir = match attempt_entry { Ok(entry) if entry.file_type().is_ok_and(|kind| kind.is_dir()) && !entry.file_name().to_string_lossy().starts_with('.') => entry.path(), _ => continue };
+                let entry = match attempt_entry { Ok(entry) => entry, Err(_) => return true };
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('.') || name.starts_with("cancelled-") { continue; }
+                let dir = match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => entry.path(),
+                    Ok(_) if name.parse::<u32>().is_ok() => return true,
+                    Ok(_) => continue,
+                    Err(_) => return true,
+                };
                 let identity: Identity = match read_json(&dir.join("owner.json")) { Ok(identity) => identity, Err(_) => return true };
                 let run_name = match run_dir.file_name().and_then(|name| name.to_str()) { Some(name) => name, None => return true };
                 let attempt_name = match dir.file_name().and_then(|name| name.to_str()).and_then(|name| name.parse::<u32>().ok()) { Some(number) => number, None => return true };
-                if identity.run.as_str() != run_name || identity.attempt != attempt_name || !owner_matches_policy(&dir, &identity, &self.config) { return true; }
+                if identity.run.as_str() != run_name || identity.attempt != attempt_name { return true; }
+                let Some((run, recipe)) = frozen_attempt(&dir, &identity, &self.config.machine) else { return true; };
                 let receipt_path = dir.join("receipt.json");
-                if receipt_path.exists() {
-                    let receipt: Receipt = match read_json(&receipt_path) { Ok(receipt) => receipt, Err(_) => return true };
-                    if !receipt_matches(&receipt, &identity) { return true; }
-                    continue;
+                match fs::symlink_metadata(&receipt_path) {
+                    Ok(metadata) if metadata.file_type().is_file() => {
+                        let receipt: Receipt = match read_json(&receipt_path) { Ok(receipt) => receipt, Err(_) => return true };
+                        if !receipt_matches(&receipt, &identity) { return true; }
+                        // A sealed terminal receipt frees capacity even after its project grant is retired.
+                        continue;
+                    }
+                    Ok(_) => return true,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return true,
                 }
-                if dir.join("launch.json").exists() || dir.join("state.json").exists() { return true; }
+                if !run_matches_policy(&run, recipe, &self.config)
+                    || path_present_or_unavailable(&dir.join("launch.json"))
+                    || path_present_or_unavailable(&dir.join("state.json")) { return true; }
             }
         }
         false
@@ -556,25 +574,44 @@ impl<B: Backend> Node<B> {
 fn receipt_matches(receipt: &Receipt, owner: &Identity) -> bool {
     receipt.version == 1 && receipt.run == owner.run && receipt.attempt == owner.attempt
         && receipt.epoch == owner.epoch && receipt.spec_sha == owner.spec_sha
-        && (matches!(receipt.outcome.as_str(), "ok" | "failed" | "refused" | "lost")
-            || (matches!(receipt.outcome.as_str(), "timed_out" | "permit_elapsed") && receipt.exit_code.is_none()))
+        && match receipt.outcome.as_str() {
+            "ok" => receipt.exit_code == Some(0),
+            "failed" => receipt.exit_code != Some(0), // A signal has no exit code.
+            "refused" => true, // A stop can race the child's exit.
+            "lost" | "timed_out" | "permit_elapsed" => receipt.exit_code.is_none(),
+            _ => false,
+        }
 }
 
 fn owner_matches_policy(dir: &Path, owner: &Identity, config: &Config) -> bool {
-    if owner.version != 1 || !valid_run_id(&owner.run) || owner.attempt == 0 || owner.epoch == 0 || !lower_hex(&owner.spec_sha, 64)
-        || !lower_hex(&owner.commit, 40) || !lower_hex(&owner.project, 64) || owner.destination.is_empty() { return false; }
-    let bytes = match private_state::read_private(&dir.join("spec.json"), MAX_REQUEST_BYTES) {
-        Ok(bytes) if sha256(&bytes) == owner.spec_sha => bytes,
-        _ => return false,
-    };
-    let run: Run = match serde_json::from_slice(&bytes) { Ok(run) => run, Err(_) => return false };
-    let project = match config.projects.get(&run.project) { Some(project) => project, None => return false };
-    let recipe = match fixed_recipe(&run, project) { Ok(recipe) => recipe, Err(_) => return false };
-    run.validate().is_ok() && run.id == owner.run && run.epoch == owner.epoch && run.project == owner.project
-        && run.source_sha == owner.commit && run.destination == owner.destination && run.destination == config.machine
+    frozen_attempt(dir, owner, &config.machine).is_some_and(|(run, recipe)| run_matches_policy(&run, recipe, config))
+}
+
+fn frozen_attempt(dir: &Path, owner: &Identity, machine: &str) -> Option<(Run, &'static str)> {
+    if owner.version != 1 || !lower_hex(&owner.commit, 40) || !lower_hex(&owner.project, 64)
+        || owner.destination.is_empty() { return None; }
+    let bytes = private_state::read_private(&dir.join("spec.json"), MAX_REQUEST_BYTES).ok()?;
+    let run = preflight::validate_spec(machine, &owner.run, owner.attempt, owner.epoch, &owner.spec_sha,
+        std::str::from_utf8(&bytes).ok()?).ok()?;
+    let recipe = fixed_recipe_shape(&run).ok()?;
+    (run.project == owner.project && run.source_sha == owner.commit && run.destination == owner.destination
         && owner.recipe == recipe && owner.permit_deadline_ms == run.permit.deadline_ms
         && owner.max_active_secs == run.permit.limits.time_secs.min(run.recipe.limits.time_secs)
-        && owner.max_log_mb == run.permit.limits.log_mb.min(run.recipe.limits.log_mb)
+        && owner.max_log_mb == run.permit.limits.log_mb.min(run.recipe.limits.log_mb))
+        .then_some((run, recipe))
+}
+
+fn run_matches_policy(run: &Run, recipe: &str, config: &Config) -> bool {
+    config.projects.get(&run.project).is_some_and(|project| {
+        fixed_recipe(run, project).is_ok_and(|allowed| allowed == recipe)
+    })
+}
+
+fn path_present_or_unavailable(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 impl<B: Backend> Node<B> {
@@ -994,7 +1031,17 @@ fn drain_log(mut input: impl Read, budget: Arc<Mutex<BoundedLog>>) {
 }
 
 fn fixed_recipe(run: &Run, project: &ProjectPolicy) -> Result<&'static str, String> {
-    let name = match run.recipe.name.as_str() { "full" if project.full => "full", "release" if project.release => "release", _ => return Err("recipe_not_allowed".into()) };
+    let enabled = match run.recipe.name.as_str() {
+        "full" => project.full,
+        "release" => project.release,
+        _ => false,
+    };
+    if !enabled { return Err("recipe_not_allowed".into()); }
+    fixed_recipe_shape(run)
+}
+
+fn fixed_recipe_shape(run: &Run) -> Result<&'static str, String> {
+    let name = match run.recipe.name.as_str() { "full" => "full", "release" => "release", _ => return Err("recipe_not_allowed".into()) };
     if run.recipe.source != Some(RecipeSource::Project) || !run.recipe.outputs.is_empty() || run.recipe.steps.len() != 1 || run.recipe.steps[0].cwd != "."
         || !run.recipe.steps[0].run.iter().map(String::as_str).eq(["node", "scripts/verify.mjs", name]) {
         return Err("recipe_argv_not_allowed".into());

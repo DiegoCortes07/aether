@@ -30,6 +30,17 @@ pub(super) fn environment_status(recipe: &str, result: Result<(), String>) -> &'
 pub(super) fn inspect<'a>(
     config: &'a super::Config, run_id: &str, attempt: u32, epoch: u64, spec_sha: &str, spec: &str,
 ) -> Result<(super::Run, &'a super::ProjectPolicy, &'static str), String> {
+    let run = validate_spec(&config.machine, run_id, attempt, epoch, spec_sha, spec)?;
+    let project = config.projects.get(&run.project).ok_or("project_not_allowed")?;
+    let recipe = super::fixed_recipe(&run, project)?;
+    Ok((run, project, recipe))
+}
+
+// Recheck the admitted contract without consulting mutable project grants.
+// This alone never authorizes a launch or access to an existing attempt.
+pub(super) fn validate_spec(
+    machine: &str, run_id: &str, attempt: u32, epoch: u64, spec_sha: &str, spec: &str,
+) -> Result<super::Run, String> {
     use super::{Desired, Effects, Run, RunState};
     if !super::valid_run_id(run_id) || attempt == 0 || epoch == 0 || !super::lower_hex(spec_sha, 64) {
         return Err("invalid_identity".into());
@@ -38,7 +49,7 @@ pub(super) fn inspect<'a>(
     let run: Run = serde_json::from_str(spec).map_err(|_| "invalid_spec")?;
     if run.validate().is_err() || run.id != run_id || run.epoch != epoch
         || run.state != RunState::Waiting || run.desired != Desired::Run
-        || attempt != 1 || !run.attempts.is_empty() || run.destination != config.machine {
+        || attempt != 1 || !run.attempts.is_empty() || run.destination != machine {
         return Err("invalid_run_state".into());
     }
     if run.permit.effects != Effects::None || run.recipe.effects != Effects::None
@@ -49,7 +60,5 @@ pub(super) fn inspect<'a>(
         || run.recipe.limits.recheck_secs.is_some() || run.permit.limits.recheck_secs.is_some() {
         return Err("node_disallows_retries_effects_and_unsupported_limits".into());
     }
-    let project = config.projects.get(&run.project).ok_or("project_not_allowed")?;
-    let recipe = super::fixed_recipe(&run, project)?;
-    Ok((run, project, recipe))
+    Ok(run)
 }

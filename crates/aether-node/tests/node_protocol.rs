@@ -76,10 +76,142 @@ fn setup() -> (Node<FakeBackend>, PathBuf, Run) {
     (node, root, run)
 }
 
+fn preflight_busy(node: &Node<FakeBackend>, run: &Run) -> bool {
+    let spec = serde_json::to_string(run).unwrap();
+    let response = node.handle(Request::Preflight {
+        v: 1,
+        rid: 91,
+        run: run.id.clone(),
+        attempt: 1,
+        epoch: run.epoch,
+        spec_sha: aether_run::sha256(spec.as_bytes()),
+        spec,
+    }).to_value();
+    response["result"]["busy"].as_bool().unwrap()
+}
+
+fn node_with_projects(root: &Path, state_dir: &Path, projects: &[&str]) -> Node<FakeBackend> {
+    let source = root.join("bare.git");
+    let policy = aether_node::ProjectPolicy { source_bare: source, allow_import: false, full: true, release: true };
+    let config = Config {
+        version: 1,
+        machine: "machine-1".into(),
+        projects: projects.iter().map(|project| ((*project).to_owned(), policy.clone())).collect(),
+    };
+    Node::new(config, state_dir.to_path_buf(), FakeBackend {
+        starts: Cell::new(0),
+        cancels: Cell::new(0),
+        active: Cell::new(false),
+        viable: Cell::new(true),
+        environment_ready: Cell::new(true),
+        capacity_ready: Cell::new(true),
+        idle_timeout: Cell::new(false),
+        deadline_timeout: Cell::new(false),
+        boot: Cell::new(1),
+        state_dir: state_dir.to_path_buf(),
+    }).unwrap()
+}
+
 fn start(run: &Run, approval: Approval) -> Request {
     let spec = serde_json::to_string(run).unwrap();
     Request::Start { v: 1, rid: 1, run: run.id.clone(), attempt: 1, epoch: 1,
         spec_sha: aether_run::sha256(spec.as_bytes()), spec, approval }
+}
+
+#[test]
+fn sealed_terminal_receipt_releases_capacity_after_project_retirement_without_reauthorizing_it() {
+    let (node, root, retired_run) = setup();
+    let recipe_sha = aether_run::sha256(&serde_json::to_vec(&retired_run.recipe).unwrap());
+    let approval = Approval::bind(serde_json::to_string(&retired_run).unwrap().as_bytes(), ApprovalBinding {
+        project: retired_run.project.clone(), source_sha: retired_run.source_sha.clone(),
+        destination: retired_run.destination.clone(), recipe_sha, limits: retired_run.permit.limits.clone(),
+    }, u64::MAX).unwrap();
+    assert!(matches!(node.handle(start(&retired_run, approval)), Response::Accepted { .. }));
+    assert_eq!(node.exec_attempt(&retired_run.id, 1).unwrap(), 0);
+    drop(node);
+
+    let state_dir = root.join("state");
+    let replacement = "c".repeat(64);
+    let node = node_with_projects(&root, &state_dir, &[&replacement]);
+    let mut next_run = retired_run.clone();
+    next_run.id = "1123456789abcdef0123456789abcdef".into();
+    next_run.project = replacement;
+    next_run.permit.run = next_run.id.clone();
+    assert!(!preflight_busy(&node, &next_run), "a valid terminal receipt is policy-independent capacity proof");
+
+    let recipe_sha = aether_run::sha256(&serde_json::to_vec(&next_run.recipe).unwrap());
+    let approval = Approval::bind(serde_json::to_string(&next_run).unwrap().as_bytes(), ApprovalBinding {
+        project: next_run.project.clone(), source_sha: next_run.source_sha.clone(),
+        destination: next_run.destination.clone(), recipe_sha, limits: next_run.permit.limits.clone(),
+    }, u64::MAX).unwrap();
+    assert!(matches!(node.handle(start(&next_run, approval)), Response::Accepted { .. }));
+
+    let mut retired = retired_run;
+    retired.id = "3123456789abcdef0123456789abcdef".into();
+    retired.permit.run = retired.id.clone();
+    let spec = serde_json::to_string(&retired).unwrap();
+    let revoked_approval = Approval::bind(spec.as_bytes(), ApprovalBinding {
+        project: retired.project.clone(), source_sha: retired.source_sha.clone(),
+        destination: retired.destination.clone(),
+        recipe_sha: aether_run::sha256(&serde_json::to_vec(&retired.recipe).unwrap()),
+        limits: retired.permit.limits.clone(),
+    }, u64::MAX).unwrap();
+    let denied = node.handle(start(&retired, revoked_approval));
+    assert!(matches!(denied, Response::Denied { reason, .. } if reason == "project_not_allowed"));
+    assert_eq!(node.backend().starts.get(), 1, "capacity proof cannot authorize a retired project");
+    drop(node);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn retired_policy_attempts_without_valid_terminal_receipt_and_active_attempts_still_block() {
+    let (node, root, run) = setup();
+    let recipe_sha = aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap());
+    let approval = Approval::bind(serde_json::to_string(&run).unwrap().as_bytes(), ApprovalBinding {
+        project: run.project.clone(), source_sha: run.source_sha.clone(),
+        destination: run.destination.clone(), recipe_sha, limits: run.permit.limits.clone(),
+    }, u64::MAX).unwrap();
+    assert!(matches!(node.handle(start(&run, approval)), Response::Accepted { .. }));
+    drop(node);
+
+    let state_dir = root.join("state");
+    let replacement = "c".repeat(64);
+    let node = node_with_projects(&root, &state_dir, &[&replacement]);
+    let mut next_run = run.clone();
+    next_run.id = "2123456789abcdef0123456789abcdef".into();
+    next_run.project = replacement;
+    next_run.permit.run = next_run.id.clone();
+    assert!(preflight_busy(&node, &next_run), "an active attempt without terminal proof remains blocking");
+    drop(node);
+
+    let receipt = root.join("state/runs").join(&run.id).join("1/receipt.json");
+    fs::write(&receipt, r#"{"version":1,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":1,"outcome":"ok","exit_code":0,"at_ms":1,"spec_sha":"0000000000000000000000000000000000000000000000000000000000000000"}"#).unwrap();
+    fs::set_permissions(&receipt, Permissions::from_mode(0o600)).unwrap();
+    let node = node_with_projects(&root, &state_dir, &[&"c".repeat(64)]);
+    assert!(preflight_busy(&node, &next_run), "receipt identity mismatch must remain blocking");
+    let digest = aether_run::sha256(&serde_json::to_vec(&run).unwrap());
+    for (outcome, exit_code) in [("ok", Some(1)), ("ok", None), ("failed", Some(0)), ("lost", Some(0))] {
+        fs::write(&receipt, serde_json::to_vec(&serde_json::json!({
+            "version":1, "run":run.id, "attempt":1, "epoch":1, "outcome":outcome,
+            "exit_code":exit_code, "at_ms":1, "spec_sha":digest
+        })).unwrap()).unwrap();
+        assert!(preflight_busy(&node, &next_run), "inconsistent {outcome} / {exit_code:?} is not terminal proof");
+    }
+    drop(node);
+
+    fs::remove_file(&receipt).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("state/runs").join(&run.id).join("1/spec.json"), &receipt).unwrap();
+        let node = node_with_projects(&root, &state_dir, &[&"c".repeat(64)]);
+        assert!(preflight_busy(&node, &next_run), "a symlink is not terminal proof");
+        drop(node);
+        fs::remove_file(&receipt).unwrap();
+    }
+    let node = node_with_projects(&root, &state_dir, &[&"c".repeat(64)]);
+    assert!(preflight_busy(&node, &next_run), "missing terminal proof must remain blocking");
+    drop(node);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
