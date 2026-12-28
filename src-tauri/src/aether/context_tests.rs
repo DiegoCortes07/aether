@@ -55,7 +55,7 @@ fn automatic_compaction_keeps_memory_scoped_and_rejects_undone_anchors() {
 #[path = "tests/continuity.rs"]
 mod continuity;
 
-fn section<'a>(prompt: &'a str, tag: &str) -> &'a str {
+pub(super) fn section<'a>(prompt: &'a str, tag: &str) -> &'a str {
     prompt.split_once(&format!("<{tag}>\n")).unwrap().1
         .split_once(&format!("</{tag}>\n")).unwrap().0
 }

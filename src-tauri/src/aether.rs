@@ -28,6 +28,7 @@ mod egress;
 pub(crate) mod web_fetch;
 #[allow(dead_code)] // the card is only read for the verification command suggestions (P3-6 wires the rest)
 pub(crate) mod project_card; // pure card builder (C-01a)
+mod ambient;
 mod attention;
 mod git_tools;
 mod worktree_tools;
@@ -3954,12 +3955,19 @@ impl Aether {
         let web_status = self.web_status_line(engine);
         let mut world = observations.map(str::to_owned).unwrap_or_else(|| {
             let shared_rows = if events.is_empty() { Vec::new() } else { crate::assistant::session_rows(&events) };
+            let anchor = session_id.or_else(|| correction.as_ref().or(status.as_ref()).map(|f| f.session_id.as_str()));
+            // A unique fallback worktree isn't evidence the user asked about it.
+            let named_folder = match &turn_target.target {
+                CodeTarget::Resolved { target, via: Via::User, .. } => Some(target.as_path()),
+                _ => None,
+            };
+            let scope = ambient::Ambient::for_turn(user, anchor, named_folder, &shared_rows, &snapshot);
             format!("{}{}{correction_world}{status_world}{focus}{}{}{continuation}{web_status}{}",
-                self.world_with_events_and_rows(&snapshot, &events, Some(&shared_rows), &roots),
+                self.world_with_events_and_rows(&snapshot, &events, Some(&shared_rows), &roots, &scope),
                 self.selected_session_with(session_id, &snapshot, &events),
                 self.project_state.context(user, &roots, &events),
                 turn_target.block(self.thread.destination(self.conversation_key().as_ref()).as_ref()),
-                context::evidence_with_rows(&events, Some(&shared_rows), &snapshot, session_id, user, crate::collector::now_ms(), &missions))
+                context::evidence_with_rows(&events, &shared_rows, &snapshot, session_id, user, crate::collector::now_ms(), &missions, &scope))
         });
         // TUI context is volatile, untrusted, and belongs only to this dynamic world block. It never enters user text,
         // transcript history, or the stable cache prefix, and is budgeted together with the world by fit_prompt.
@@ -5028,7 +5036,7 @@ impl Aether {
     }
 
     fn world_with_events(&self, snapshot: &snapshot::Data, events: &[crate::model::AgentEvent], roots: &[String]) -> String {
-        self.world_with_events_and_rows(snapshot, events, None, roots)
+        self.world_with_events_and_rows(snapshot, events, None, roots, &ambient::Ambient::Overview)
     }
 
     fn world_with_events_and_rows(
@@ -5037,6 +5045,7 @@ impl Aether {
         events: &[crate::model::AgentEvent],
         precomputed_rows: Option<&[crate::assistant::SessionRow]>,
         roots: &[String],
+        scope: &ambient::Ambient,
     ) -> String {
         let now = crate::collector::now_ms();
         let memory = self.assistant.memory();
@@ -5044,15 +5053,15 @@ impl Aether {
         alerts.retain(|a| !a.project.as_deref().is_some_and(|path| self.assistant.internal_folder(path)));
         let terminals = snapshot.terminals.iter().filter(|s| self.assistant.visible_terminal(s)).cloned().collect::<Vec<_>>();
         let waits: Vec<_> = snapshot.current_waits().iter().filter(|w| terminals.iter().any(|s| w.matches(s))).cloned().collect();
-        let audit = memory.as_ref().map(|m| m.audit_list(6)).unwrap_or_default();
-        let mem = memory.as_ref().map(|m| m.top_projects(3)).unwrap_or_default();
+        let audit = memory.as_ref().filter(|_| scope.overview()).map(|m| m.audit_list(6)).unwrap_or_default();
+        let mem = memory.as_ref().map(|m| scope.memories(m)).unwrap_or_default();
         let settings = memory.as_ref().map(|m| m.settings()).unwrap_or_default();
         let quota = self.quota_text();
         let budget = memory.as_ref().and_then(|m| m.budget_overview(now).ok()).and_then(|c| crate::persistence::budgets::world_line(&c)).unwrap_or_default();
         let pulse = world::event_pulse(events, now, self.assistant.mirror_progress());
         let input = world::WorldInput { events, terminals: &terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots, audit: &audit, memory: &mem, quota: &quota, now };
         format!("{}{pulse}{}{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background.world_text(now),
-            self.integrator_world_missions(), budget, world::world_with_waits_and_rows(&input, &waits, precomputed_rows))
+            self.integrator_world_missions(), budget, world::world_with_waits_and_rows(&input, &waits, precomputed_rows, scope))
     }
 
     pub fn roots(&self) -> Vec<String> { self.assistant.roots() }

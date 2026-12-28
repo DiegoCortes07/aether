@@ -51,6 +51,12 @@ En navegación, pulsa **!** para ver lo que requiere atención, empezando por lo
 
 Una respuesta a un permiso puede escribir en la terminal de un agente alojado. Usa solo las opciones que Aether ofrece para el diálogo reconocido. Si la pantalla cambió o el agente solo está observado, abre la terminal original y comprueba qué se pregunta. En el chat, `/alerts` lista avisos y `/watch` permite seguir una sesión.
 
+### Qué contexto recibe el chat
+
+Si preguntas por una sesión seleccionada, por su etiqueta (por ejemplo, «¿cómo va el agente #abcd1234?») o por un proyecto observado, Aether prioriza ese trabajo y sus subagentes. En preguntas sin relación con Radar evita copiar al modelo los encargos, comandos y resúmenes de otros proyectos. Las esperas de permiso, las alertas abiertas y los límites de actuación siguen presentes. Para volver al panorama general, pregunta «¿cómo van todos los agentes?» sin una sesión seleccionada.
+
+Esto cambia qué detalles se incluyen de entrada, no lo que se guarda ni lo que Aether tiene permiso para consultar. Que una sesión no aparezca en ese resumen no significa que haya terminado.
+
 ## Escribir y corregir mensajes
 
 | En el compositor | Efecto |

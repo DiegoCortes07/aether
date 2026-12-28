@@ -1,5 +1,6 @@
 use super::*;
 mod call_hint_tests;
+mod ambient_tests;
 #[path = "visible_context_tests.rs"]
 mod visible_context_tests;
 mod prefetch_worktree_tests;
@@ -1453,6 +1454,7 @@ fn first_request_scopes_unselected_named_project_before_projecting_evidence() {
     let projection = prompts[0].split("## First-turn observed agent evidence").nth(1).unwrap().split("</world>").next().unwrap();
     assert!(projection.contains("MISION_X"));
     assert!(!projection.contains("MISION_Y"));
+    assert!(!prompts[0].contains("MISION_Y"), "the text tree must use the same scope as JSON");
     assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
 }
 

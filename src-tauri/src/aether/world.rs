@@ -3,6 +3,7 @@
 //! One compact text, rebuilt each turn from what Radar already observes. It is DATA (events can be
 //! forged by any local process), so the prompt marks it as untrusted and no tool is ever triggered by
 //! its contents. Sizes are bounded so the prompt always fits the provider's input limit.
+use super::ambient::Ambient;
 use crate::assistant::{self, fmt_utc};
 use crate::assistant::actions::{targets, Terminals};
 use crate::model::{AgentEvent, Kind, Status};
@@ -310,15 +311,18 @@ fn compact_tree(roots: &[Node], mut budget: usize, out: &mut String) -> usize {
 
 /// The session tree: orchestrators with their subagents nested, live ones in detail, the rest compact.
 /// Detail shrinks before sessions are dropped; whatever is still cut is counted.
-fn session_tree(events: &[AgentEvent], rows: &[assistant::SessionRow], now: u64, waits: &[super::live_wait::Signal]) -> String {
+fn session_tree(events: &[AgentEvent], rows: &[assistant::SessionRow], now: u64, waits: &[super::live_wait::Signal], scope: &Ambient) -> String {
+    let rows: Vec<_> = rows.iter().filter(|r| scope.includes(&r.id)).collect();
     let ids: HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     let parents: HashMap<&str, &str> = rows.iter().filter_map(|r| r.parent.as_deref().filter(|p| ids.contains(p) && *p != r.id).map(|p| (r.id.as_str(), p))).collect();
     // Depth through known parents; a cycle never settles, so its members stay roots.
     let depth = |id: &str| { let (mut d, mut cur) = (0, id); while let Some(p) = parents.get(cur) { d += 1; cur = p; if d > 8 { return None; } } Some(d) };
     let mut by_session: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
-    for e in events { by_session.entry(e.session_id.as_str()).or_default().push(e); }
+    for e in events.iter().filter(|e| scope.includes(&e.session_id)) {
+        by_session.entry(e.session_id.as_str()).or_default().push(e);
+    }
     let mut nodes: HashMap<String, Node> = HashMap::new();
-    for r in rows {
+    for &r in &rows {
         let mut evs = by_session.remove(r.id.as_str()).unwrap_or_default();
         evs.sort_by_key(|e| e.ts);
         // Gentle Shell child sessions carry the task id on their own events.
@@ -442,10 +446,10 @@ pub fn world_text(w: &WorldInput) -> String {
 }
 
 pub(super) fn world_with_waits(w: &WorldInput, waits: &[super::live_wait::Signal]) -> String {
-    world_with_waits_and_rows(w, waits, None)
+    world_with_waits_and_rows(w, waits, None, &Ambient::Overview)
 }
 
-pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wait::Signal], precomputed_rows: Option<&[assistant::SessionRow]>) -> String {
+pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wait::Signal], precomputed_rows: Option<&[assistant::SessionRow]>, scope: &Ambient) -> String {
     let mut out = format!("## Now\n{}\n\n", fmt_utc(w.now));
     let s = w.settings.effective();
     out.push_str(&format!(
@@ -478,13 +482,21 @@ pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wai
     out.push_str("## Agents and sessions\n");
     if w.events.is_empty() {out.push_str("sin datos: no captured agent events in this observation window.\n");}
     else {
-        out.push_str(&session_tree(w.events, rows, w.now, waits));
-        if has_gentle {
+        if !scope.overview() {
+            let _ = writeln!(out, "Topic view: {} sessions observed. Only relevant details shown; omitted does not mean idle. Use agent_status or session_list for more.", rows.len());
+            let questions: Vec<_> = rows.iter().filter(|r| r.live_at(w.now) && r.state == "waiting-answer" && !scope.includes(&r.id))
+                .map(|r| line(&assistant::short_session(&r.id), 8)).collect();
+            if !questions.is_empty() { let _ = writeln!(out, "Other sessions waiting for an answer: {}", questions.join(", ")); }
+        }
+        if scope.has_detail() {
+            out.push_str(&session_tree(w.events, rows, w.now, waits, scope));
+        }
+        if has_gentle && scope.has_detail() {
             out.push_str("Note: source=gentle-shell is the Gentle Shell/Pi harness, whatever its agent says: read those sessions with source \"pi\" (or \"gentle-shell\"), never the native codex or claude store.\n");
         }
     }
     let tags: Vec<_> = rows.iter().filter(|r| r.live_at(w.now) && r.state == "waiting-permission")
-        .map(|r| assistant::short_session(&r.id)).collect();
+        .map(|r| line(&assistant::short_session(&r.id), 8)).collect();
     if !tags.is_empty() {
         out.push_str(&format!("Waiting at their own permission prompt (never type into them): {}\n", tags.join(", ")));
     }
@@ -492,7 +504,7 @@ pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wai
     out.push_str("## Terminals Radar hosts (use the ref as target)\n");
     let mut t = targets(w.terminals);
     let wait = |id: &str| waits.iter().find(|s| s.source.hosted == id).map(|s| s.prompt.need);
-    t.sort_by_key(|t| wait(&t.hosted_id).is_none());
+    t.sort_by_key(|t| (wait(&t.hosted_id).is_none(), !scope.includes_project(&t.cwd)));
     if t.is_empty() { out.push_str("sin datos de terminales alojadas en esta instantánea; no informa de terminales externas.\n"); }
     for t in t.iter().take(12) {
         let status = match wait(&t.hosted_id) {
@@ -500,7 +512,11 @@ pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wai
             None if t.owner.is_some() => "can receive text and be stopped".into(),
             None => "can only be stopped".into(),
         };
-        out.push_str(&format!("- {}: {} · {} ({status})\n", t.reference, line(&t.agent, 30), line(&t.cwd, 80)));
+        if scope.includes_project(&t.cwd) || wait(&t.hosted_id).is_some() {
+            out.push_str(&format!("- {}: {} · {} ({status})\n", t.reference, line(&t.agent, 30), line(&t.cwd, 80)));
+        } else {
+            let _ = writeln!(out, "- {}: {} ({status})", t.reference, line(&t.agent, 30));
+        }
     }
     out.push('\n');
     out.push_str("## Open alerts\n");
@@ -512,12 +528,14 @@ pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wai
         out.push('\n');
     }
     out.push('\n');
-    out.push_str("## What you did recently (audit)\n");
-    if w.audit.is_empty() { out.push_str("(nothing yet)\n"); }
-    for a in w.audit.iter().take(6) {
-        out.push_str(&format!("- {} {} {}\n", fmt_utc(a.timestamp), line(&a.action_kind, 30), line(&a.execution_status, 20)));
+    if scope.overview() {
+        out.push_str("## What you did recently (audit)\n");
+        if w.audit.is_empty() { out.push_str("(nothing yet)\n"); }
+        for a in w.audit.iter().take(6) {
+            out.push_str(&format!("- {} {} {}\n", fmt_utc(a.timestamp), line(&a.action_kind, 30), line(&a.execution_status, 20)));
+        }
+        out.push('\n');
     }
-    out.push('\n');
     if !w.memory.is_empty() {
         out.push_str("## Remembered about projects\n");
         for m in w.memory.iter().take(3) {
@@ -560,7 +578,7 @@ mod opencode_world_tests {
         sub.text = Some("Revisa mouse.rs".into());
 
         let events = [p, t, sub];
-        let rendered = session_tree(&events, &assistant::session_rows(&events), now, &[]);
+        let rendered = session_tree(&events, &assistant::session_rows(&events), now, &[], &Ambient::Overview);
         assert!(rendered.contains("shell node scripts/verify.mjs quick"), "open shell command missing in world tree:\n{rendered}");
         assert!(rendered.contains("opencode:child") || rendered.contains("child"), "subagent missing in world tree:\n{rendered}");
     }

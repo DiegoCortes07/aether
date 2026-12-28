@@ -139,48 +139,25 @@ fn remove_unverified_file_effects(value: &mut Value) {
 /// `missions`: what AETHER recorded when it launched each mission (`Memory::mission_briefs`), so a session typed only
 /// «Lee primero el handoff: …» is shown with what it was asked and why instead of the pointer.
 pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selected: Option<&str>, user: &str, now: u64, missions: &[crate::persistence::MissionBrief]) -> String {
-    evidence_with_rows(events, None, snapshot, selected, user, now, missions)
+    let rows = crate::assistant::session_rows(events);
+    let scope = ambient::Ambient::for_turn(user, selected, None, &rows, snapshot);
+    evidence_with_rows(events, &rows, snapshot, selected, user, now, missions, &scope)
 }
 
-/// Same as `evidence`, reusing a precomputed `assistant::session_rows` projection when the caller already built one.
+/// The text tree and structured evidence must use the same projection, including family links.
 pub(super) fn evidence_with_rows(
     events: &[AgentEvent],
-    precomputed_rows: Option<&[crate::assistant::SessionRow]>,
+    rows: &[crate::assistant::SessionRow],
     snapshot: &snapshot::Data,
     selected: Option<&str>,
     user: &str,
     now: u64,
     missions: &[crate::persistence::MissionBrief],
+    scope: &ambient::Ambient,
 ) -> String {
+    if !scope.has_detail() { return String::new(); }
     let selected = selected.filter(|s| !s.is_empty() && s.len() <= 160 && !s.chars().any(char::is_control));
-    let words: HashSet<String> = user.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '.').filter(|s| !s.is_empty()).map(str::to_owned).collect();
-    let mut seen_projects: HashSet<&str> = HashSet::new();
-    let projects: HashSet<String> = events.iter()
-        .filter_map(|e| e.project.as_deref())
-        .filter(|p| seen_projects.insert(*p))
-        .filter(|p| words.contains(&crate::assistant::base_name(p).to_lowercase()))
-        .map(|p| p.to_lowercase())
-        .collect();
-    let project = (selected.is_none() && projects.len() == 1).then(|| projects.iter().next().unwrap());
-    let mut family: HashSet<String> = selected.into_iter().map(str::to_owned).collect();
-    if let Some(project) = project {
-        family.extend(events.iter().filter(|e| e.project.as_ref().is_some_and(|p| p.to_lowercase() == *project)).take(32).map(|e| e.session_id.clone()));
-    }
-    let scoped = selected.is_some() || project.is_some();
-    if scoped {
-        let links: Vec<(&str, &str)> = events.iter().filter_map(|e| e.parent_session_id.as_deref().map(|p| (e.session_id.as_str(), p)))
-            .chain(snapshot.links.iter().map(|(c, p)| (c.as_str(), p.as_str()))).collect();
-        for _ in 0..32 {
-            let before = family.len();
-            for (child, parent) in &links {
-                if family.len() >= 32 { break; }
-                if family.contains(*child) { family.insert((*parent).to_owned()); }
-                if family.contains(*parent) { family.insert((*child).to_owned()); }
-            }
-            if before == family.len() { break; }
-        }
-    }
-    let relevant = |id: &str| !scoped || family.contains(id);
+    let relevant = |id: &str| scope.includes(id);
     // Compute each session's unique source in one O(N) pass instead of scanning `events` per event (O(N^2)).
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SessionSource { One(Source), Ambiguous }
@@ -202,14 +179,6 @@ pub(super) fn evidence_with_rows(
         _ => None,
     };
     // The tree indexes by session id alone; suppress ambiguous identities without cloning up to 5,000 AgentEvents.
-    let owned_rows;
-    let rows = match precomputed_rows {
-        Some(rows) => rows,
-        None => {
-            owned_rows = crate::assistant::session_rows(events);
-            &owned_rows
-        }
-    };
     let keep = |id: &str| relevant(id) && unique_source(id).is_some();
     let no_store = |_: &str| Vec::new();
     let mut tree = agents::tree_with_rows_filtered(events, rows, &keep, &no_store, now, &agents::Query { session: selected, limit: 4, budget: 7_000, missions }, &[]);
