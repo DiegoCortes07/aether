@@ -8,7 +8,8 @@ macro_rules! answer_style {
     () => { "Answer the topic itself; never describe or list the links. Open with the direct answer in one or two sentences. \
 Then go deep: explain what was found with the concrete details the sources give (figures with their units, prices with their currency, \
 dates, names, versions, places), what those details mean, how the options or versions compare, and where the sources disagree or are out \
-of date. Say which site or publication supports each key fact, by its name and in prose. Close with what the sources leave unanswered. \
+of date. Say which organization or publication supports each key fact by its plain title in prose (never write dotted domain names or \
+hostnames like example.org, rust-lang.org, or releases.rs unless already named in the question). Close with what the sources leave unanswered. \
 Use short '### ' headings when there is more than one theme and '- ' bullets for lists of facts. Usually 300 to 700 words; shorter only \
 when the evidence is thin, never padded. If the sources do not answer the actual question, even if they describe the topic, \
 start with ⚠ and say exactly which information you could not verify. Do not infer that something does not exist from absent results. " };
@@ -93,6 +94,72 @@ pub(crate) fn is_substantive(summary: &str) -> bool {
     }
 }
 
+/// Normalizes strictly allowlisted non-path technical tokens (e.g. `HTTP/3`, `2025/2026`, `v20/v22`,
+/// `MW/GW`, `GWh/año`) and non-hex `%` (e.g. `25%`) so natural model queries pass `validate_query`
+/// without weakening path, URL, `%2f`, or credential rejection.
+pub(crate) fn normalize_public_query(query: &str) -> String {
+    const ACRONYMS: [&str; 12] = [
+        "http/1.1", "http/2", "http/3", "tcp/ip", "ci/cd", "i/o",
+        "os/2", "tls/ssl", "ssl/tls", "24/7", "q/a", "b2b/b2c",
+    ];
+    const UNITS: [&str; 27] = [
+        "mw", "gw", "kw", "tw", "w", "mwh", "gwh", "kwh", "twh", "wh",
+        "usd", "eur", "clp", "m2", "km2", "ano", "año", "year", "yr",
+        "mes", "month", "dia", "día", "day", "h", "hr", "s",
+    ];
+    const OUTER: [char; 8] = ['"', '\'', '(', ')', ',', '?', '¿', '!'];
+    if query.contains("://") || query.contains('\\') || query.contains("..") {
+        return query.to_owned();
+    }
+    let is_year4 = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u16>().is_ok_and(|y| (1900..=2100).contains(&y));
+    let is_year2 = |s: &str| s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit());
+    let is_ver = |s: &str| {
+        let rest = s.strip_prefix('v').or_else(|| s.strip_prefix('V')).unwrap_or(s);
+        !rest.is_empty() && rest.len() <= 8
+            && rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            && rest.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'x' | b'X'))
+    };
+    let is_safe_slash = |core: &str| -> bool {
+        if core.starts_with('/') || core.ends_with('/') { return false; }
+        let lower = core.to_lowercase();
+        if ACRONYMS.contains(&lower.as_str()) { return true; }
+        let Some((lhs, rhs)) = lower.split_once('/') else { return false; };
+        if lhs.is_empty() || rhs.is_empty() || rhs.contains('/') { return false; }
+        if (is_year4(lhs) && (is_year4(rhs) || is_year2(rhs))) || (is_ver(lhs) && is_ver(rhs)) {
+            return true;
+        }
+        !core.contains('.') && UNITS.contains(&lhs) && UNITS.contains(&rhs)
+    };
+    let mut buf = query.as_bytes().to_vec();
+    let mut i = 0;
+    while i < query.len() {
+        let rest = &query[i..];
+        let ch = rest.chars().next().unwrap();
+        if ch.is_whitespace() { i += ch.len_utf8(); continue; }
+        let end = rest.find(char::is_whitespace).map_or(query.len(), |off| i + off);
+        let token = &query[i..end];
+        let trimmed_start = token.trim_start_matches(OUTER);
+        let leading = token.len() - trimmed_start.len();
+        let core = trimmed_start.trim_end_matches(|c: char| OUTER.contains(&c) || matches!(c, '.' | ':' | ';'));
+        if core.contains('/') && is_safe_slash(core) {
+            if let Some(slash) = core.find('/') {
+                buf[i + leading + slash] = b' ';
+            }
+        }
+        i = end;
+    }
+    let len = buf.len();
+    for idx in 0..len {
+        if buf[idx] == b'%' {
+            let hex_escape = idx + 2 < len && buf[idx + 1].is_ascii_hexdigit() && buf[idx + 2].is_ascii_hexdigit();
+            if !hex_escape {
+                buf[idx] = if idx == 0 { b'(' } else if idx + 1 == len { b')' } else { b' ' };
+            }
+        }
+    }
+    String::from_utf8(buf).unwrap_or_else(|_| query.to_owned())
+}
+
 /// Validates a model-authored or reformulated public query with credential redaction parity.
 pub(crate) fn validate_public_query(query: &str) -> Result<(), String> {
     validate_query(query)?;
@@ -134,6 +201,32 @@ pub(crate) fn search_model_agy(model: &str) -> String {
     model.to_owned()
 }
 
+/// Extracts bare public hostnames explicitly named in a query (e.g. `Fly.io`) so `prose::clean`
+/// can keep those product/site names in prose even when a provider returns no structured links.
+/// Never used to synthesize `Citation` sources, and `prose::addresses` still strips URLs/paths/ports.
+pub(crate) fn query_hosts(query: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for raw in query.split_whitespace() {
+        let token = raw.trim_matches(['?', '¿', '.', ',', '!', '¡', '"', '\'', '(', ')', ':', ';', '«', '»', '“', '”']);
+        if token.is_empty()
+            || token.contains("://")
+            || token.contains(['/', '\\', '@', ':'])
+            || !token.contains('.')
+        {
+            continue;
+        }
+        let candidate = format!("https://{token}/");
+        if citation_url(&candidate, "\0") {
+            if let Some(host) = prose::host(&candidate) {
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+        }
+    }
+    hosts
+}
+
 /// Accept source metadata only from a search result block, never links in the model's answer.
 /// Native transports already return prose; do not send it to another provider for synthesis.
 pub(crate) fn native_evidence(summary: &str, sources: Vec<(String, String)>, key: Option<&str>) -> Result<NativeAnswer, String> {
@@ -148,6 +241,18 @@ pub(crate) fn native_evidence_with_snippets(
     sources: Vec<(String, String)>,
     key: Option<&str>,
 ) -> Result<NativeAnswer, String> {
+    native_evidence_with_query_hosts(summary, snippets, sources, key, &[])
+}
+
+/// Same as `native_evidence_with_snippets`, merging `extra_hosts` ONLY into the `prose::clean`
+/// host allowlist (never into `Citation` sources) so query-named public domains survive prose cleanup.
+pub(crate) fn native_evidence_with_query_hosts(
+    summary: &str,
+    snippets: &[String],
+    sources: Vec<(String, String)>,
+    key: Option<&str>,
+    extra_hosts: &[String],
+) -> Result<NativeAnswer, String> {
     let secret = key.unwrap_or("\0");
     let mut evidence: Vec<Citation> = Vec::new();
     for (title, url) in sources {
@@ -161,7 +266,12 @@ pub(crate) fn native_evidence_with_snippets(
             evidence.push(Citation { title, url });
         }
     }
-    let hosts: Vec<_> = evidence.iter().filter_map(|row| prose::host(&row.url)).collect();
+    let mut hosts: Vec<_> = evidence.iter().filter_map(|row| prose::host(&row.url)).collect();
+    for host in extra_hosts {
+        if !host.is_empty() && !hosts.contains(host) {
+            hosts.push(host.clone());
+        }
+    }
     let mut summary = if summary.contains(secret) { String::new() } else { prose::clean(summary, &hosts).unwrap_or_default() };
     if !is_substantive(&summary) && !snippets.is_empty() {
         let joined = snippets.iter()

@@ -115,3 +115,22 @@ fn search_effort_and_agy_model_cap_heavy_reasoning_levels() {
     assert!(validate_public_query("beneficios de Google AI Ultra").is_ok());
     assert!(validate_public_query("token sk-123456789012345678901234").is_err());
 }
+
+#[test]
+fn query_hosts_and_native_evidence_keep_query_named_domains_without_creating_sources() {
+    let hosts = query_hosts(
+        "¿Qué se sabe de la Hackmas de Fly.io? Visita https://fly.io/x, user@fly.io, fly.io:8080, evil.local, evil.example y fly.io.",
+    );
+    assert_eq!(hosts, vec!["fly.io".to_owned()]);
+
+    let answer = native_evidence_with_query_hosts(
+        "Fly.io organiza Hackmas en 2026 con proyectos públicos. Visita https://fly.io/x o evil.example ahora. Mira también fly.io/hackmas hoy.",
+        &[],
+        Vec::new(),
+        None,
+        &hosts,
+    ).unwrap();
+    assert!(answer.summary.contains("Fly.io organiza Hackmas en 2026"), "{}", answer.summary);
+    assert!(!answer.summary.contains("https://fly.io/x") && !answer.summary.contains("evil.example") && !answer.summary.contains("fly.io/hackmas"), "{}", answer.summary);
+    assert!(answer.sources.is_empty(), "query_hosts must never synthesize Citation sources: {:?}", answer.sources);
+}

@@ -13,8 +13,50 @@ pub(crate) const MAX_PROSE_BYTES: usize = 16_000;
 const MIN_KEPT_WORDS: usize = 4;
 const MAX_LINK_LABEL_CHARS: usize = 300;
 
+/// One printed call object (`{"tool":...}` or `{"name":...,"args"|"arguments"|"input"|"parameters":...}`),
+/// scoped to `{...}` spans so ordinary technical prose quoting a key name (`"tool":`) is not wiped.
+pub(crate) fn prints_one_call(text: &str) -> bool {
+    let normalized = text.replace('\'', "\"").replace("\\\"", "\"");
+    let bytes = normalized.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut end = normalized.len();
+        for (offset, &b) in bytes[i..].iter().enumerate() {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i + offset + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let span = &normalized[i..end];
+        let has_key = |name: &str| {
+            let needle = format!("\"{name}\"");
+            span.match_indices(&needle).any(|(at, found)| span[at + found.len()..].trim_start().starts_with(':'))
+        };
+        if has_key("tool")
+            || (has_key("name") && ["args", "arguments", "input", "parameters"].iter().any(|name| has_key(name)))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// `hosts` are the sites of the verified sources: their names may stay in the text, any other address may not.
 pub(crate) fn clean(raw: &str, hosts: &[String]) -> Option<String> {
+    if prints_one_call(raw) { return None; }
     let text = raw.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "  ");
     let (text, unlinked) = unlink(&text);
     let (text, untagged) = strip_tags(&text);

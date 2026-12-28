@@ -16,7 +16,7 @@ const MAX_HTTP_ATTEMPTS: usize = 3;
 const MAX_TOTAL_REQUESTS: usize = 5;
 const MAX_PAUSE_CONTINUATIONS: usize = 2;
 const MAX_ZERO_SEARCH_RETRIES: usize = 1;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(55);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(750)];
 const INSTRUCTIONS: &str = concat!(
@@ -63,7 +63,7 @@ fn search_with(
     let mut http_requests = 0usize;
     match wire {
         Wire::OpenAi => {
-            let body = json!({
+            let mut body = json!({
                 "model": model,
                 "instructions": INSTRUCTIONS,
                 "input": [{"role": "user", "content": query}],
@@ -75,6 +75,9 @@ fn search_with(
                 "store": false,
                 "max_output_tokens": MAX_OUTPUT_TOKENS
             });
+            if let Some(effort) = crate::assistant::models::find_effort("openai-api", model, "low") {
+                body["reasoning"] = json!({"effort": effort});
+            }
             let bytes = send_with_retries(wire, &key, body, stop, deadline, &mut http_requests, &mut send)?;
             check()?;
             let value: Value = serde_json::from_slice(&bytes).map_err(|_| FAILURE)?;
@@ -425,6 +428,7 @@ mod tests {
                         assert_eq!(req.body["max_output_tokens"], 32_000);
                         assert_eq!(req.body["store"], false);
                         assert_eq!(req.body["include"], json!(["web_search_call.action.sources"]));
+                        assert!(req.body.get("reasoning").is_none());
                     }
                     Wire::Anthropic => {
                         assert_eq!(req.wire.endpoint(), "https://api.anthropic.com/v1/messages");
@@ -442,6 +446,27 @@ mod tests {
             assert_eq!(result.summary, "Resumen breve.");
             assert_eq!(result.sources.len(), 2);
             assert_eq!(result.sources[0].url, "https://example.org/source");
+        }
+    }
+
+    #[test]
+    fn web_research_direct_openai_sets_low_reasoning_effort_when_supported_and_uses_extended_timeout() {
+        assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(55));
+        assert!(REQUEST_TIMEOUT < SEARCH_DEADLINE);
+
+        search_with(Wire::OpenAi, "gpt-6.1-sol", QUERY, &AtomicBool::new(false), || Some(KEY.into()), |req, _| {
+            assert_eq!(req.body["model"], "gpt-6.1-sol");
+            assert_eq!(req.body["reasoning"], json!({"effort": "low"}));
+            assert!(req.timeout <= REQUEST_TIMEOUT && !req.timeout.is_zero());
+            Ok((200, fixture(Wire::OpenAi).to_string().into_bytes()))
+        }).unwrap();
+
+        for no_low_model in ["gpt-6.3-astra", MODEL] {
+            search_with(Wire::OpenAi, no_low_model, QUERY, &AtomicBool::new(false), || Some(KEY.into()), |req, _| {
+                assert_eq!(req.body["model"], no_low_model);
+                assert!(req.body.get("reasoning").is_none());
+                Ok((200, fixture(Wire::OpenAi).to_string().into_bytes()))
+            }).unwrap();
         }
     }
 
