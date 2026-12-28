@@ -1117,7 +1117,8 @@ pub(crate) const HELP_SHELL: &str = "!<comando>  escrito al empezar la línea: E
 /// `/help`: every command of the table with what it does, what else can be typed (S14), and where the keyboard
 /// shortcuts are.
 pub(crate) fn help_text() -> (String, String) {
-    let width = COMMANDS.iter().map(|c| c.usage.chars().count()).max().unwrap_or(0);
+    // One very long usage must not pad every row: the log keeps only the last `OUTPUT_CHARS` and would drop the first commands.
+    let width = COMMANDS.iter().map(|c| c.usage.chars().count()).max().unwrap_or(0).min(40);
     let mut lines: Vec<String> = COMMANDS.iter().map(|c| format!("{:<width$}  {}", c.usage, c.about)).collect();
     lines.push(String::new());
     // terminal-manager S14: what is typed that is no command of the table.
