@@ -4486,3 +4486,466 @@ Los pasos comunes están en la sección 23.7. Cada fila se anota con la versión
 Según el resultado, cada CLI queda en uno de tres estados en la ficha de la máquina: «disponible», «solo con clave de API» o «solo en el PC», siempre con el motivo y la versión probada.
 
 [Volver al índice](#indice)
+
+---
+
+<a id="t17"></a>
+
+## T17. Detalle de la compilación remota
+
+Este apartado completa la sección 17 con lo que necesita quien construye, y conserva su numeración: T17.4 detalla la 17.4. Los precios de cada proveedor están en T13. Todo es propuesta, salvo lo que lleva una ruta con número de línea, que es código actual, y lo que consta como medido.
+
+### T17.1 GitHub Actions como ejecutor
+
+| Flujo actual | Cómo se lanza | Qué hace | Qué le falta para servir a Compute |
+|---|---|---|---|
+| `ci.yml` | Cambios en `main` y cada pull request (`.github/workflows/ci.yml:3-6`) | Prueba Linux, con un límite de 60 minutos (`:19`), y Windows, con 45 (`:59`) | No compila los ejecutables finales. No se puede pedir un commit concreto |
+| `release.yml` | Etiqueta `v*` o a mano (`.github/workflows/release.yml:4-12`) | En Windows, todas las pruebas, compilación final y paquete; en Linux, compilación y paquete, sin repetir las pruebas (`:92-97`) | Si falla una prueba, se detiene antes de compilar (`:48-61`). Descarga solo el último commit |
+| `aether-cloud.yml` | Desde Aether, sobre la rama principal protegida (`.github/workflows/aether-cloud.yml:38`) | `full` y `release` en los dos sistemas, con 120 minutos (`:77`) y los archivos guardados 14 días (`:139`) | Está sin validar en real. No usa caché. Integra lotes de ramas, no ejecuciones sueltas |
+
+Lanzar `release.yml` a mano no publica nada: la entrega en GitHub exige una etiqueta (`.github/workflows/release.yml:153-155`) y la de npm, además, marcar la casilla (`:187-189`).
+
+C7 (GitHub Actions como ejecutor) implementa la interfaz `Executor` de T6.7 en este orden:
+
+1. **Comprobar.** Lee la sesión de GitHub, el tipo de repositorio y si el flujo de Compute está instalado. Un lanzamiento manual [exige que el archivo del flujo esté en la rama principal](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow). La primera vez en cada proyecto, Aether propone ese archivo como un cambio y el usuario lo integra. En el repositorio de Aether eso incluye el flujo de C1 (validación en GitHub): llega a `main` por decisión del usuario, nunca por Aether.
+2. **Lanzar.** Envía ejecución, intento, commit y huella de la receta. La respuesta [incluye `workflow_run_id`](https://docs.github.com/en/rest/actions/workflows), que el piloto ya lee (`src-tauri/src/aether/cloud/github.rs:159-168`). El nombre de la ejecución contiene los dos identificadores, de modo que `find` la encuentra si la respuesta se pierde.
+3. **Ejecutar.** El trabajo descarga el commit exacto con todo su historial (`fetch-depth: 0`), sin guardar credenciales y con permiso de solo lectura, y ejecuta los pasos de la receta. `timeout-minutes` sale de los límites de la receta; GitHub admite [6 horas por trabajo](https://docs.github.com/en/actions/reference/limits).
+4. **Seguir.** Aether ya lee estado y registros, recortados, sin secretos conocidos y tratados como texto no confiable (`src-tauri/src/aether/github_ci.rs:1-6`). C8 (`/compilar`) y C7 parten de él.
+5. **Recoger.** Aplica las comprobaciones de T17.5.
+6. **Cancelar.** Pide la cancelación y consulta hasta ver el estado final.
+
+**Caché de dependencias.** Se reutiliza `rust-cache`, como en `ci.yml` y `release.yml`. Tiene cinco límites:
+
+- Guarda dependencias, no el código del propio proyecto, y [desactiva la compilación incremental](https://raw.githubusercontent.com/Swatinem/rust-cache/master/README.md).
+- Por defecto no se guarda si el trabajo falla. Mientras haya pruebas que ya fallan, hace falta `cache-on-failure: true`.
+- GitHub ofrece 10 GB por repositorio y [borra lo que no se usa en 7 días](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching).
+- Una rama lee su caché y la de la rama principal, no la de otras ramas.
+- El código que se ejecuta puede alterar lo que se guarda. Por eso el flujo que publica no debe restaurarla, y `release.yml` hoy lo hace (`.github/workflows/release.yml:42,110`).
+
+**Repositorio privado.** El plan gratuito incluye 12 USD al mes de uso y [lo bloquea al agotarse si no hay método de pago](https://docs.github.com/en/billing/concepts/product-billing/github-actions) (27-12-2026). Con método de pago hace falta [un presupuesto con «Stop usage when budget limit is reached»](https://docs.github.com/en/billing/how-tos/set-up-budgets), que puede ser de un solo repositorio. Hasta que exista C28 (topes de dinero), C7 se niega a lanzar en un repositorio privado si el usuario no confirma una de las dos condiciones.
+
+### T17.2 Lenguajes
+
+| Lenguaje | Detectado hoy | Herramientas y bloqueo | Qué se conserva | `.exe` desde Linux |
+|---|---|---|---|---|
+| Rust | Sí | rustup, `Cargo.lock` | `target` | Posible con [cargo-xwin](https://raw.githubusercontent.com/rust-cross/cargo-xwin/main/README.md); sin probar con Aether |
+| Node y TypeScript | Sí | `npm ci` | Caché de la herramienta | JavaScript puro no lo necesita; los módulos nativos se compilan en cada sistema |
+| Python | Sí | [`uv sync --locked`](https://docs.astral.sh/uv/concepts/projects/sync/) | Entorno virtual | Igual que Node |
+| Go | Sí | `go.sum` | `GOCACHE` | Sí, sin código C; con cgo hace falta [un compilador de C cruzado](https://pkg.go.dev/cmd/cgo) |
+| .NET | Sí | `dotnet restore` | `obj` | Sí, salvo Native AOT, que [no cruza de sistema](https://learn.microsoft.com/en-us/dotnet/core/deploying/native-aot/cross-compile) |
+| C y C++ | No | Las del proyecto | Carpeta de compilación | Exige un compilador cruzado |
+| Java | No | `gradlew`, `mvnw` | Caché de Gradle o Maven | El código es portable; los instaladores no |
+
+Las filas de Node, C y C++ y Java se apoyan en conocimiento general, no en documentación consultada para este plan.
+
+### T17.3 Límites de cada destino y qué hacer si no cabe
+
+**GitHub Actions.**
+
+| Límite | Valor, 27-12-2026 |
+|---|---|
+| [Ejecutor estándar](https://docs.github.com/en/actions/reference/runners/github-hosted-runners), repositorio público | 4 procesadores, 16 GB de memoria, 14 GB de disco |
+| Ejecutor estándar, repositorio privado | 2 procesadores, 8 GB de memoria, 14 GB de disco |
+| [Trabajos simultáneos](https://docs.github.com/en/actions/reference/limits) | 20 en el plan gratuito |
+| [Archivos guardados](https://docs.github.com/en/billing/concepts/product-billing/github-actions), plan gratuito | 500 MB incluidos |
+
+Aether declara para estos ejecutores 14.336 MB de disco. `diskMb` queda en `null` en la receta hasta que E0, la prueba que lanza los flujos a mano, mida el uso real. Mientras sea desconocido, la tarjeta avisa: «No se sabe si cabe en 14 GB». Si no cabe, se prueban estas salidas, en orden:
+
+1. Dos trabajos separados, uno para las pruebas y otro para la compilación final. Cada uno tiene su propio disco, y las dependencias se compilan dos veces.
+2. Compilar las pruebas sin información de depuración.
+3. Un ejecutor mayor de GitHub, que es de pago (T13), o una máquina propia.
+
+En un repositorio privado hay una segunda incógnita, la memoria: 8 GB pueden no bastar, y la memoria máxima de una compilación de Aether está sin medir.
+
+**Máquina Linux propia.** Para compilar Aether se recomiendan 16 GB; con 4 GB solo sirve para agentes. Si su glibc, la biblioteca de C del sistema, es posterior a la 2.35, lo compilado vale para usarlo, no para publicarlo: `release.yml` rechaza ese caso (`.github/workflows/release.yml:130-132`). Compilar ejecuta código de las dependencias, así que se hace en una cuenta sin sesiones de los CLI ni secretos (sección 12.4).
+
+**Hugging Face Jobs con CPU.** Lo añade C29 (Hugging Face Jobs), solo para Linux:
+
+- **Entorno.** Una imagen propia con Ubuntu 22.04, que lleva glibc 2.35, Rust, Node y las herramientas de compilación, fijada por versión. Puede guardarse en un [repositorio privado de imágenes de la cuenta](https://huggingface.co/docs/hub/jobs-images).
+- **Código.** Un archivo de Git con el commit y su historial, en el bucket privado de la cuenta, que es su almacén de archivos y se monta como una carpeta.
+- **Disco.** Se compila en el disco del trabajo, de 50 GB, que [se borra al terminar](https://huggingface.co/docs/hub/jobs-manage). La carpeta del intento también vive ahí, porque no consta que el bucket montado admita bloqueos ni renombrados atómicos. Al bucket se copian los archivos pedidos, el final del registro y, lo último, el recibo.
+- **Tiempo.** Se envían siempre `--timeout` y `--scheduling-timeout`, y un solo intento (T18.7).
+- **Sin copia preparada.** Cada trabajo empieza vacío.
+
+```bash
+hf jobs run --detach --flavor cpu-upgrade --timeout 2h --scheduling-timeout 10m \
+  --label aether_run=6f0c2b7e-8a41-4c1d-9e55-0b7a3f21c9d4 --label aether_attempt=1 \
+  -v hf://buckets/CUENTA/aether-runs/6f0c2b7e/1:/aether \
+  cr.hf.co/CUENTA/aether-build:v1 -- aether-node exec /aether
+```
+
+La orden es ilustrativa; C29 fijará la definitiva. Quedan tres incógnitas. La velocidad de esos procesadores y si bastan 50 GB las responde la parte opcional de E2, la compilación a mano fuera del PC. La tercera es si las condiciones de uso admiten compilaciones corrientes: la documentación acepta [cualquier imagen y otras cargas](https://huggingface.co/docs/hub/jobs), y la [política de contenido](https://huggingface.co/content-policy) prohíbe minar criptomonedas, pero ninguna de las dos páginas menciona este uso. Conviene preguntarlo antes de depender de él.
+
+### T17.4 Copia preparada
+
+- **Una carpeta por entorno.** La ruta es `proyecto/confianza/plataforma/env_id`, fija, con una ejecución a la vez. `env_id` es la huella del entorno pedido (sección 11.3). Si las herramientas observadas difieren de la última vez, la copia se trata como vacía.
+- **Historial completo.** La versión de Aether sale de `git rev-list --count HEAD` (`src-tauri/build.rs:37`). Los proyectos con submódulos o Git LFS se rechazan con el motivo en la primera versión (sección 10.3).
+- **Sin copiar `target` ni restaurar fechas.** Cargo decide qué recompilar [comparando fechas de archivo](https://doc.rust-lang.org/nightly/nightly-rustc/cargo/compiler/fingerprint/index.html), y unas fechas ajenas podrían dar por válido código antiguo.
+- **`target` compartido en el PC.** Hoy las copias de trabajo de un repositorio comparten `<repositorio>.aether-target` (`docs/build-speed.md`). En una máquina propia lo sustituye la copia preparada, que solo usa el nodo.
+- **sccache.** Sirve para máquinas vacías, y [no guarda los crates que llaman al enlazador](https://raw.githubusercontent.com/mozilla/sccache/main/docs/Rust.md). En Windows no se activa solo, a propósito (`scripts/verify.mjs:111-116`).
+- **Turnos.** Hay un trabajo pesado a la vez por máquina, con la cola que ya existe y en su propia carpeta (`crates/aether-worktrees/src/semaphore.rs:30`). Los lanzadores que hoy ponen en cola el `cargo` o el `npm` de cada agente (`crates/aether-worktrees/src/shim.rs:32`) usarán esa misma cola en la cuenta en la que se instalen. Entre cuentas del mismo equipo rige la sección 9.5. La cola del PC no cambia.
+- **Limpieza.** Las rutas de `keep` se conservan hasta el límite de disco de la máquina (sección 10.8). El caso medido, 97,8 GiB en dos días, muestra que ese límite es necesario.
+
+Un cambio sin confirmar se guarda en `refs/aether/in/<id>`, dentro del repositorio que esa máquina tiene del proyecto. El primer envío incluye todo el historial; los siguientes, solo lo que falta (sección 10.2).
+
+### T17.5 Recibo y archivos
+
+| Destino | Quién escribe el recibo | Dónde quedan los archivos |
+|---|---|---|
+| Máquina propia | `aether-node exec`, allí mismo | En la carpeta del intento, 14 días por defecto |
+| GitHub Actions | El PC, con lo que recoge | En GitHub, 14 días |
+| Hugging Face Jobs | `aether-node exec`, dentro del trabajo | En el bucket |
+
+Al recoger de GitHub, C7:
+
+1. Comprueba que el archivo pertenece a esa ejecución y anota la huella que [devuelve la API](https://docs.github.com/en/rest/actions/artifacts) en `digest`.
+2. Descarga en una carpeta nueva y rechaza enlaces, archivos vacíos y nombres no pedidos, como ya hace el piloto (`src-tauri/src/aether/cloud/evidence.rs:91-111`). Añade las reglas de nombres de Windows de la sección 12.7.
+3. Compara cada archivo con la lista de huellas SHA-256 que calculó el trabajo.
+4. En un repositorio privado, borra el archivo de GitHub cuando la copia local está comprobada. Con 57,6 MB por entrega, los 500 MB incluidos se llenan con ocho.
+
+Hoy el piloto solo descarga lotes verificados y aprobados (`src-tauri/src/aether/cloud/evidence.rs:180-183`); C7 añade la descarga de una ejecución suelta.
+
+El trabajo sube además un JSON con la imagen del ejecutor y las versiones observadas (`env_seen`), los tiempos por paso, las pruebas fallidas y la memoria y el disco máximos. Sin ese archivo, los datos quedan en `null`. El recibo de verificación actual no se escribe para `build` (`crates/aether-worktrees/src/verify.rs:204`).
+
+La procedencia in-toto/SLSA se genera solo para lo que se publica. El paquete de npm ya la tiene prevista (`.github/workflows/release.yml:182-194`).
+
+### T17.6 Comprobaciones tras un fallo
+
+La tabla de resultados y sus textos está en T8.3. El procedimiento es este:
+
+1. **Anotar.** Las pruebas fallidas salen del contrato del programa (T6.4) o del análisis de la salida que ya existe (`scripts/verify.mjs:138-180`). El error se publica en ese momento, con la fase `recheck`.
+2. **Buscar la base.** `code.base` es el commit del que salió la rama. Vale un recibo de ese commit con la misma receta, el mismo `env_id`, el mismo sistema y una lista de pruebas conocida. Existe si esa base ya se validó desde Aether.
+3. **Con recibo de la base**, se comparan las dos listas y no se ejecuta nada. En ese caso no se detecta una prueba inestable, y el aviso al agente lo dice: «No se ha repetido».
+4. **Sin recibo**, se repiten solo las pruebas fallidas en una carpeta limpia; las que vuelven a fallar se repiten en la base. El programa recibe la lista en `AETHER_ONLY_TESTS`. Hoy `verify.mjs` solo filtra las pruebas del crate principal (`scripts/verify.mjs:10-11`); C8 lo ampliará.
+5. **Tiempo propio.** `limits.recheckSecs` vale 1.800 s (propuesta) y no resta de `timeSecs`. Al agotarse, el texto es «No se pudo comprobar si ya fallaba» y se pregunta.
+
+Casos particulares:
+
+- **Falla un paso que no prueba**, como una compilación. No hay lista de pruebas. Se repite ese paso en la base: si allí funciona, el fallo es nuevo y va al agente; si no, se pregunta.
+- **En GitHub** la copia ya es limpia, y repetir en la base obliga a compilar otra vez dentro de los mismos 14 GB. Si falta espacio, se trata como tiempo agotado.
+- **Falta de memoria o de disco.** Es `infrastructure`, y no se repite en las mismas condiciones.
+- **Tiempo agotado.** Un trabajo que consume `timeSecs` acaba en `timed_out` y no se repite.
+- **Efectos externos.** Una receta con `effects: external` no admite estas comprobaciones, porque repetirían el efecto.
+
+**Entrega al agente.** `for_run` indica la ejecución que escribió el código. El mensaje lleva paso, orden, primeros errores, pruebas nuevas que fallan, commit y `env_id`, marcados como texto no confiable. En la fase 2 se entrega por la vía que Aether ya usa con sus agentes, y la persona pide repetir. Las correcciones se cuentan por ejecuciones con el mismo `for_run`. Si la sesión del agente ya no existe, Aether ofrece abrir otra. El ciclo sin intervención llega con C39 (puerta `aether_run`, fase 7).
+
+### T17.7 Cálculo de la ventaja
+
+`fuera = cola + preparación + envío + ejecución + descarga`
+
+Fuera compensa si el tiempo en el PC, contada su cola, es al menos 1,15 veces el de fuera y la diferencia pasa de 30 s (sección 9.3). C16, la elección sencilla de la fase 2, no aplica la fórmula: muestra la última duración medida en cada sitio y decide la persona. La comparación automática llega con C30 (colocación completa, fase 5).
+
+| Trabajo en el PC | Tiempo de fuera admitido | Velocidad necesaria, con 10 s de envío | Con 120 s más de arranque |
+|---|---|---|---|
+| 14 s | Ninguno: la diferencia no puede pasar de 30 s | — | — |
+| 312 s | 271 s | 1,2 veces la del PC | 2,2 veces |
+| 2.824 s | 2.456 s | 1,15 veces | 1,21 veces |
+
+### T17.8 Hechos medidos
+
+| Hecho | Valor | Origen |
+|---|---|---|
+| Verificación completa en el PC | 2.512 s (42 min), el 93 % del límite de 2.700 s (`.aether/project.json:10`) | Fechas de archivos, 27-12-2026 |
+| Resultado de esa verificación | 19 pruebas fallidas, sin comparar con la base | Misma ejecución |
+| Compilación en frío de las pruebas | 504 s de los anteriores | Misma ejecución |
+| Compilación final de la biblioteca principal | 281 y 343 s | Fechas en `target/release`, 27-12-2026 |
+| Comprobación rápida | 14 s, con un código más pequeño | `docs/build-speed.md` en el commit `8c744ce0`, noviembre |
+| Espera por el turno de compilación | 3.592 s en un caso | Notas de trabajo del proyecto, 14-12-2026 |
+| Carpeta `target` compartida | 97,8 GiB en dos días; disco C sin espacio | Notas de trabajo del proyecto, 14-12-2026 |
+| Dos compilaciones simultáneas | Interrumpidas por falta de memoria | Notas de trabajo del proyecto, 20-11-2026 |
+| Los cinco ejecutables de Windows | 57,6 MB | Tamaño de los archivos |
+| Envío de una integración | 0,24 MB; historial completo, 54 MB | Medición previa, no repetida |
+| Memoria y disco máximos de una compilación | Sin medir | Pruebas E0, E2 y E5 |
+
+Los tiempos deducidos de fechas suponen una única ejecución continua. Las recetas separan `timeSecs`, el tiempo activo de toda la ejecución, de `idleSecs`, el tiempo sin actividad, para que una máquina más lenta no se confunda con un bloqueo. C6 (registro de ejecuciones) guardará duración y memoria máxima de las compilaciones que inicie Aether; las que un agente lance por su cuenta no constarán.
+
+### T17.9 Cálculos de los ejemplos
+
+**Supuestos**, no medidas: 10 s de envío, comprobación y descarga; 120 s de arranque de una máquina apagada; GitHub 1,6 veces más lento que el PC con el ejecutor de un repositorio público, y más en uno privado, que tiene la mitad de procesadores.
+
+| Caso | En el PC | Fuera |
+|---|---|---|
+| Pruebas completas y `.exe` | 2.512 + 312 = 2.824 s (47 min) | GitHub: 2.824 × 1,6 = 4.518 s (75 min) |
+| Lo mismo, con espera por el turno | 2.824 + 3.592 = 6.416 s (107 min) | GitHub: 75 min |
+| Cuatro agentes, pruebas en frío | 4 × 504 = 2.016 s (34 min) | GitHub: 504 × 1,6 + 10 = 816 s (14 min), sin contar la preparación |
+| Lo mismo, cuatro máquinas iguales al PC, preparadas y apagadas | Igual | 504 + 10 + 120 = 634 s (11 min) |
+
+**GitHub en un repositorio privado** (tarifas de T13):
+
+- Windows: 76 minutos a 0,010 USD son 0,76 USD. Los 12 USD incluidos dan para 15 al mes.
+- Windows y Linux, si Linux tarda lo mismo: 1,22 USD, 9 al mes.
+- Al ser más lento el ejecutor privado, estas cifras son un mínimo.
+
+**Cuatro máquinas de Google** `n4-highcpu-8`:
+
+- 0,22 USD de máquina por los 11 minutos.
+- Entre 32 y 40 USD al mes por conservar cuatro discos de 100 GiB. La serie N4 [solo admite Hyperdisk](https://docs.cloud.google.com/compute/docs/general-purpose-machines), a [0,08 USD por GiB al mes](https://cloud.google.com/compute/disks-image-pricing) (27-12-2026); con disco equilibrado, en otra serie, son 0,10.
+- Si se crean de cero, no hay disco que pagar, pero se suma toda la preparación al tiempo y al coste.
+- La política por defecto lo impide: `max_live` vale 1 y habría que subirlo y añadir el proveedor (sección 13.8).
+
+**Cuatro trabajos de CPU en Hugging Face**, de una hora como máximo, costarían hasta 0,12 USD y no conservan discos. Solo sirven para Linux y su velocidad está sin medir.
+
+### T17.10 Aether como caso propio
+
+**Receta de Windows.** Las claves son las del contrato 1 (sección 6.3).
+
+```json
+{"recipe":1,"name":"aether-windows","title":"validar Aether en Windows","kind":"task",
+ "source":"project",
+ "env":{"kind":"native","tools":{"rust":{"from":"rust-toolchain.toml"},"node":{"version":"24"}}},
+ "steps":[{"name":"dependencias","run":["npm","ci"],"cwd":"."},
+          {"name":"pruebas","run":["node","scripts/verify.mjs","full"],"cwd":".","tests":true},
+          {"name":"ejecutables","run":["node","scripts/verify.mjs","release"],"cwd":"."}],
+ "needs":{"os":"windows","arch":"x64","cpu":2,"memoryMb":null,"diskMb":null},
+ "outputs":[{"name":"exe","policy":"bring","required":true,"paths":[
+   "src-tauri/target/release/aether-tui.exe",
+   "src-tauri/target/release/aether-observer.exe",
+   "src-tauri/target/release/agent-radar-history.exe",
+   "src-tauri/target/release/aether-agy-statusline.exe",
+   "crates/aether-worktrees/target/release/aether-worktrees.exe"]}],
+ "keep":["src-tauri/target","crates/aether-worktrees/target"],
+ "limits":{"timeSecs":9000,"recheckSecs":1800,"idleSecs":900,"logMb":64,"cost":null},
+ "retry":{"on":["infrastructure"],"max":1},"recheck":["clean","base"],"effects":"none"}
+```
+
+La de Linux cambia `needs.os`, quita `.exe` de las rutas e instala antes `zsh`, como hace el piloto (`.aether/cloud.json:36-41`).
+
+- **Tiempo.** Los 150 minutos son los mismos de C1: los 75 estimados y un reintento.
+- **Dinero.** `cost: null` prohíbe gastar, así que solo vale en un repositorio público o dentro del uso incluido. Con C28 y un repositorio privado hay que fijar un importe: 180 minutos, contadas las comprobaciones, a 0,010 USD y con el margen del 10 % de la sección 13.3 son 1,98 USD.
+- **Memoria y disco.** Quedan en `null` hasta que E0 los mida.
+- **Pruebas que ya fallan.** Un paso que falla detiene los siguientes: con las 19 pruebas pendientes no se llegaría a compilar. Mientras sigan ahí, se lanzan dos ejecuciones del mismo commit, una con las pruebas y otra con los ejecutables, que llegan como «compilado, sin probar».
+
+**Qué debe corregir C1 sobre los flujos actuales:**
+
+| Punto | Hoy | Con C1 |
+|---|---|---|
+| Versión de Aether | `release.yml` descarga solo el último commit (`.github/workflows/release.yml:30`, [valor por defecto de la acción](https://raw.githubusercontent.com/actions/checkout/main/README.md)). La cuenta de commits queda en 1 y la versión acabaría en `.0` (`src-tauri/src/version/label.rs:8-10`) | Historial completo |
+| Versión de Rust | La estable del día (`.github/workflows/release.yml:40`, `.aether/cloud.json:16,39`) | `rust-toolchain.toml` (pregunta P16) |
+| Pruebas que ya fallan | No constan por sistema | Una lista por sistema; una rama se acepta si no la aumenta |
+| Pruebas de Linux | No se repiten en `release.yml` (`.github/workflows/release.yml:94`) | `full` y `release` en los dos sistemas |
+
+**Recorrido completo.** El usuario autoriza publicar la rama candidata en GitHub. Los dos ejecutores trabajan a la vez, y Aether deja los archivos en una carpeta, sin instalarlos. Con los dos recibos correctos del mismo commit, `develop` puede avanzar si el usuario lo autoriza (`AGENTS.md:19`). `/merge` hoy se niega en un proyecto que solo usa Git en el PC (`src-tauri/src/aether/direct/mission.rs:352`); C8 añade la excepción del recibo válido.
+
+**Firma de código.** `release.yml` no tiene ningún paso de firma. Firmar identifica al editor, pero [no elimina de inmediato el aviso de SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation). Será un trabajo separado, con aprobación humana, y la clave no llegará a máquinas de compilación ni a agentes. Opciones según [Microsoft](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options) (27-12-2026):
+
+| Opción | Precio | Condición |
+|---|---|---|
+| Azure Artifact Signing | Unos 9,99 USD al mes | Particulares, solo de Estados Unidos y Canadá; organizaciones, también de la Unión Europea y Reino Unido |
+| Certificado OV | Entre 150 y 300 USD al año | Ninguna geográfica indicada |
+| SignPath Foundation | Gratis | Código abierto que cumpla sus requisitos |
+
+**Licencias.**
+
+| Herramienta | Condición | Consecuencia |
+|---|---|---|
+| Build Tools 2022 | [Exige una licencia válida de Visual Studio](https://visualstudio.microsoft.com/license-terms/vs2022-ga-diagnosticbuildtools/) y equipos propios, alojados en Azure o dedicados solo al titular | Excluida de mercados de terceros. Si una máquina virtual de otra nube cuenta como dedicada requiere criterio legal |
+| cargo-xwin | Usarla [implica aceptar la licencia de Microsoft](https://raw.githubusercontent.com/rust-cross/cargo-xwin/main/README.md) para sus bibliotecas y su SDK | Aviso y confirmación por máquina |
+| SDK de Apple | [Solo en equipos Apple](https://www.apple.com/legal/sla/docs/xcode.pdf) | Sin compilación para macOS desde Linux |
+
+[Volver al índice](#indice)
+
+---
+
+<a id="t18"></a>
+
+## T18. Detalle de entrenamiento y GPU
+
+Este apartado completa la sección 18 y conserva su numeración: T18.4 detalla la 18.4. Los precios de las GPU están en T13 y el significado exacto de cada clave, en T6.3. Todo es propuesta. Corresponde a las unidades C32 (puntos de control), C33 (GPU y métricas) y C34 (recetas de entrenamiento), sobre C29 (Hugging Face Jobs).
+
+### T18.1 Ejemplo de campos y plantillas
+
+Fragmento de una receta, con campos de C32, C33 y C34 que hoy son un borrador:
+
+```json
+{"needs":{"gpu":{"count":1,"vendor":"nvidia","memoryClassGb":24,"precision":["bf16"]}},
+ "checkpoint":{"detector":"hf-trainer","everySecs":900,"keepLast":3,"keepBest":1,
+  "graceSecs":600,"resume":"auto"},
+ "metrics":{"select":{"name":"eval_loss","goal":"min"}},
+ "stopWhen":[{"metric":"loss","is":"nan"},{"gpuUtilBelow":5,"forSecs":1200}],
+ "trial":{"params":{"max_steps":50},"timeSecs":900}}
+```
+
+La memoria se pide como cantidad asignada, no por el nombre de la tarjeta, porque algunas ofertas alquilan una fracción. `memoryClassGb` admitirá un margen, ya que una tarjeta de 24 GB puede informar de algo menos; su valor debe fijarse con medidas.
+
+| Plantilla | Clase | Herramienta | Cuándo |
+|---|---|---|---|
+| Entrenar, ajustar | `task` | La del proyecto | C34, fase 6 |
+| Evaluar, inferir por lotes | `task` o `array` | La del proyecto | C34, fase 6 |
+| Cuaderno con parámetros | `task` | Papermill | C34, fase 6 |
+| Búsqueda de hiperparámetros | `array` con `each.open`, que admite elementos nuevos | Optuna | C38, solo si un caso la pide |
+| Cuaderno interactivo | `service` con parada por inactividad | Jupyter | Fase 8 |
+| Servir un modelo | `service` | vLLM u Ollama | Fase 8 |
+| Entrenamiento en varias máquinas | `task` con `members` | torchrun | Fase 8 |
+
+### T18.2 Puntos de control
+
+El programa usa el contrato de T6.4: guarda en `AETHER_CHECKPOINTS`, carga `AETHER_RESUME_FROM` si está definida, anota el paso en `AETHER_REPORT` y recibe el intervalo en `AETHER_CHECKPOINT_EVERY_SECS`. Trainer, de Hugging Face, guarda [por pasos, épocas o mejor resultado](https://huggingface.co/docs/transformers/main/en/main_classes/trainer); Lightning sí admite [un intervalo de tiempo](https://lightning.ai/docs/pytorch/stable/api/lightning.pytorch.callbacks.ModelCheckpoint.html).
+
+| Detector | Señal de guardado completo |
+|---|---|
+| `hf-trainer` | `trainer_state.json` legible, [escrito después del resto](https://github.com/huggingface/transformers/blob/main/src/transformers/trainer.py), y sin `checkpoint-is-incomplete.txt`, [la marca del guardado anticipado](https://github.com/huggingface/transformers/blob/main/src/transformers/trainer_jit_checkpoint.py) |
+| `dcp` (puntos distribuidos de PyTorch) | Existe `.metadata`, que [se escribe con otro nombre y se renombra](https://github.com/pytorch/pytorch/blob/v2.16.0/torch/distributed/checkpoint/filesystem.py) |
+| `lightning` | Archivo final; el guardado local usa [uno temporal y lo renombra](https://raw.githubusercontent.com/Lightning-AI/pytorch-lightning/master/src/lightning/fabric/utilities/cloud_io.py) |
+| `safetensors` | El tamaño coincide con [la cabecera](https://raw.githubusercontent.com/huggingface/safetensors/main/README.md) |
+| `marker` | El programa escribe `DONE.json` con el paso; sirve para cualquier otro caso |
+
+Aether nunca abrirá el contenido de un punto: la documentación de `torch.load` advierte de que [no deben cargarse datos de origen no confiable](https://docs.pytorch.org/docs/2.16/generated/torch.load.html).
+
+**Dos etapas.**
+
+1. **Con C29.** El programa escribe directamente en el bucket montado, como [recomienda Hugging Face](https://huggingface.co/docs/hub/jobs-training), porque el disco del trabajo se descarta al terminar. Para seguir, el usuario lanza otro trabajo con el mismo bucket. Aether no comprueba los puntos.
+2. **Con C32.** El programa escribe en el disco del trabajo y el supervisor sube cada punto completo y lo comprueba. A partir de ahí la reanudación puede ser automática.
+
+**Subida y conservación, con C32.** Al detectar un punto completo, el supervisor:
+
+1. Crea enlaces duros, o una copia, para que la rotación del programa no borre lo que se está subiendo.
+2. Calcula SHA-256, copia los archivos al almacén, vuelve a leerlos y compara tamaño y huella.
+3. Sube el manifiesto al final. Sin manifiesto, el punto no existe.
+4. Conserva los últimos `keepLast` y los mejores `keepBest`. Nunca borra el último verificado antes de verificar otro.
+5. Si subir tarda más que el intervalo, salta puntos intermedios y muestra la pérdida máxima real.
+
+**El bucket.** Los archivos [no tienen versiones y borrar es inmediato y definitivo](https://huggingface.co/docs/hub/storage-buckets), y un bucket solo es privado si se pide al crearlo. Aether lo crea privado, y se niega a usar uno público con datos que no lo sean. Una cuenta gratuita incluye [100 GB de almacenamiento privado](https://huggingface.co/docs/hub/storage-limits) (27-12-2026). Con más datos, u otro proveedor de cómputo, hace falta otro almacén (sección 10.7).
+
+**Cuánto cabe** (estimación). En 15 minutos a 100 Mbps se suben unos 11 GB. Un modelo de 7.000 millones de parámetros con el optimizador completo puede ocupar 70 GB y pediría unos 620 Mbps. Tres puntos como ese no caben en 100 GB. Un ajuste LoRA, que solo entrena una pequeña parte de los parámetros, cabe con holgura.
+
+### T18.3 Reanudar en otra máquina
+
+| Cambio | Decisión propuesta |
+|---|---|
+| Misma GPU y misma cantidad | Automática |
+| Otra NVIDIA con memoria suficiente y la misma precisión | Automática con `resume: "auto"`; los números serán distintos. Con `"same"`, no |
+| Otra cantidad de GPU | Solo si el código usa DCP, que [redistribuye el estado](https://docs.pytorch.org/tutorials/recipes/distributed_checkpoint_recipe.html), o un punto consolidado |
+| De NVIDIA a AMD | Experimento derivado, no reanudación |
+| Menos memoria | Solo con una alternativa escrita en la receta |
+
+El intento nuevo sigue estos pasos:
+
+1. Existe un recibo final del intento anterior. Si la máquina ya no existe, se busca en el almacén antes de darlo por interrumpido (sección 14.2).
+2. `start` lleva en `used` los intentos, segundos y dinero ya consumidos, de modo que los límites siguen siendo los de la ejecución aunque decida otra máquina.
+3. Se comprueban las huellas del punto y la compatibilidad de la GPU.
+4. El primer paso anotado debe ser posterior al guardado. Si es el 1, el programa ignoró el punto y se detiene.
+5. Si el punto no carga, se prueba el anterior una sola vez.
+
+Alquilar una sustituta con el PC apagado exige una máquina propia encendida, con una clave limitada del proveedor, y la autorización de la pregunta P8.
+
+### T18.4 Compatibilidad
+
+| PyTorch | CUDA (estable) | Controlador NVIDIA | ROCm |
+|---|---|---|---|
+| 2.16 | 13.2 | 580 o posterior | 10.1 |
+| 2.15 | 13.2 | 580 o posterior | 7.14 |
+| 2.14 | 12.6, 13.0, 13.2 | 525 o posterior con CUDA 12; 580 o posterior con CUDA 13 | 7.14 |
+| 2.13 y 2.12 | 12.6, 13.0 | Igual que 2.14 | 7.2 |
+
+Fuentes, consultadas el 27-12-2026: [matriz de PyTorch](https://raw.githubusercontent.com/pytorch/pytorch/main/RELEASE.md) y [controladores de NVIDIA](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html). Aether llevará esta tabla con su fecha; una versión que no figure aparecerá como «sin comprobar».
+
+- **Antes de alquilar.** `needs.gpu.cuda` es la versión mínima. En RunPod equivale a [`minCudaVersion`](https://docs.runpod.io/api-reference-v2/pods/create-a-pod.md).
+- **Al llegar.** La sonda anota modelo, memoria asignada, controlador, CUDA y resultado de una operación real. Si no cumple, el intento acaba en `failed`, clase `infrastructure`, sin copiar datos.
+- **Prueba corta (`trial`).** Es una ejecución hija con sus propios parámetros. Debe completar unos pasos, un guardado y una reanudación. Es obligatoria en un alquiler largo con GPU (sección 11.5).
+
+### T18.5 Métricas, parada y búsqueda
+
+| Condición de `stopWhen` | Significado | Resultado del intento |
+|---|---|---|
+| `metric` con `is: "nan"` | La métrica deja de ser un número | Parada; se conserva el último punto verificado |
+| `metric` con `reaches` | Objetivo alcanzado | Parada con resultado correcto |
+| `metric` con `stalledSecs` | No mejora en ese tiempo | Parada; se conserva el mejor punto |
+| `gpuUtilBelow` con `forSecs` | GPU ociosa | Parada, para no pagar una máquina sin trabajo |
+
+Toda parada pide antes un último guardado y espera `graceSecs`. El vocabulario del resultado está en la sección 8.3.
+
+**Comparación.** La tabla de experimentos usa la métrica `select`, fijada antes de lanzar, y muestra paso, coste, duración, commit y versión de los datos.
+
+**Búsqueda (C38).** Un único proceso de Optuna usará [`ask` y `tell`](https://optuna.readthedocs.io/en/stable/tutorial/20_recipes/009_ask_and_tell.html). Cada propuesta será un elemento de la serie, hasta `limits.runs`, y solo se lanzará si su coste máximo cabe en el dinero libre.
+
+### T18.6 Varias GPU
+
+En una máquina basta una orden en la receta: `torchrun --standalone --nproc-per-node=gpu`. Entre varias, [el fallo de un proceso detiene a todos](https://raw.githubusercontent.com/pytorch/pytorch/v2.16.0/torch/distributed/run.py) y se vuelve al último punto, por lo que solo tiene sentido dentro de la red de un mismo proveedor. Hugging Face Jobs ofrece [grupos de red](https://huggingface.co/docs/hub/jobs-configuration) para ese caso; Aether no los usará hasta la fase 8.
+
+### T18.7 Comportamiento de cada proveedor
+
+| Proveedor | Corte puesto por el proveedor | Qué ocurre con el disco | Qué hace Aether |
+|---|---|---|---|
+| Hugging Face Jobs | [`--timeout`](https://huggingface.co/docs/hub/jobs-configuration), por intento; 30 minutos si no se indica | [Se descarta al terminar](https://huggingface.co/docs/hub/jobs-training) | Un solo intento, los dos límites de tiempo y todo en el bucket |
+| RunPod | [`stopAt`](https://docs.runpod.io/pods/pod-lifecycle.md) detiene, normalmente en unos 90 segundos; no borra | Se vacía al detenerse | Política de reinicio fija y borrado del pod |
+| Google Compute Engine | [`terminationTime`](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime): detener o borrar, elegido al crear | Se conserva y se cobra si se detiene | La GPU [exige cuota](https://docs.cloud.google.com/compute/docs/gpus/about-gpus) aprobada antes |
+| Modal | Por función, [24 h como máximo](https://modal.com/docs/guide/timeouts) | No estudiado | Sin adaptador previsto |
+| Lambda | No encontrado | No estudiado | Con [dstack](https://dstack.ai/docs/concepts/backends/), fase 8 |
+| Vast.ai | [No figura al crear la instancia](https://docs.vast.ai/api-reference/instances/create-instance.md) | No estudiado | Con dstack, fase 8; solo material que podría ser público |
+
+**Hugging Face Jobs (C29).**
+
+- `--timeout` empieza a contar al arrancar el intento, con la descarga de la imagen incluida. La espera de la GPU va aparte y puede durar 24 horas por defecto.
+- Aether calcula los dos límites para que `--scheduling-timeout` más `--timeout` no pase de `deadline_ms`. Si vence la espera, el resultado es `no_capacity`.
+- El trabajo se identifica con etiquetas de ejecución e intento, y se busca por ellas si la respuesta se pierde.
+- El saldo es prepagado y, [al llegar a cero, los trabajos se detienen](https://huggingface.co/docs/hub/billing). Con la recarga automática desactivada, es un tope en dinero; con ella activada, desaparece. El saldo comprado caduca.
+- Un trabajo terminado como `COMPLETED` solo indica que la orden acabó bien, [no que los archivos estén guardados](https://huggingface.co/docs/hub/jobs-manage). Aether lo da por bueno al leer el recibo.
+
+**RunPod (C37).** Un pod es su contenedor alquilado. Su política normal vuelve a arrancar el contenedor cada vez que el programa termina, aunque termine bien, y seguiría cobrando hasta `stopAt`. Aether envía siempre este fragmento al crearlo:
+
+```json
+{"restarts":{"policy":"NEVER","terminateOnExit":true},"stopAt":"2026-12-28T08:00:00Z"}
+```
+
+- Al acabar el supervisor, el pod se borra solo. Únicamente el corte por `stopAt` lo deja detenido, y Aether lo borra después.
+- Detenerlo vacía el disco del contenedor, así que lo que no haya salido antes se pierde. Sin un almacén no se alquila.
+- Se usa solo disco de contenedor, porque un volumen se sigue cobrando con el pod detenido (T13).
+- No se abre SSH: el supervisor recibe la petición al arrancar y deja todo en el almacén.
+- Si el contenedor arrancara dos veces, el segundo supervisor encontraría el recibo o el estado anterior y no repetiría los pasos (T6.2).
+
+En los dos casos no hay una máquina que administrar ni systemd: `aether-node exec` es el proceso principal del contenedor.
+
+**Confianza.** Se asigna a la oferta, no a la marca. Community Cloud, de RunPod, se trata como mercado de terceros. En Vast.ai, [la documentación aconseja no guardar credenciales en las instancias](https://docs.vast.ai/guides/reference/faq/security.md).
+
+**Comparar ofertas.** `coste hasta terminar = precio por hora × (pasos pendientes ÷ pasos por hora) + costes fijos`. Los pasos por hora salen de la prueba corta en cada modelo de GPU. Con esa cifra se aplica la regla de la sección 9.3. Sin ella, la tarjeta muestra precio por hora y coste máximo de la ventana aprobada, y pide elegir.
+
+### T18.8 Registro de modelos y reproducibilidad
+
+El registro usa la tabla `data_versions` (T7.2): nombre, versión, alias y huella del modelo, con su paso y sus métricas, y un enlace a la ejecución de la que salió. Coincide con los conceptos del [registro de MLflow](https://mlflow.org/docs/latest/ml/model-registry/), lo que facilitará exportarlo.
+
+| Nivel | Qué significa | Quién lo consigue |
+|---|---|---|
+| Registrado | Consta con qué código, datos y entorno se hizo | Aether |
+| Repetible | Puede volver a ejecutarse con las mismas entradas | Aether |
+| Comparable | Varias semillas dan resultados cercanos | El experimento |
+| Idéntico | Comprobado bit a bit en el mismo hardware | El código, si lo admite |
+
+### T18.9 Orden de cierre
+
+| Paso | Quién | Si falla |
+|---|---|---|
+| 1. Última métrica y último guardado | Programa, dentro de `graceSecs` | Se conserva el último punto verificado |
+| 2. Exportar el modelo | Programa | El intento acaba en `failed`; los puntos siguen disponibles |
+| 3. Subir archivos y comprobar huellas | Supervisor | Se repite mientras quede tiempo |
+| 4. Subir el final del registro | Supervisor | Igual |
+| 5. Subir `runs/<ejecución>/<intento>/receipt.json`, lo último | Supervisor | No se pide borrar la máquina |
+| 6. Leer el recibo y anotar el modelo | Responsable de la ejecución: el PC o la máquina que tenga el plan | Queda pendiente hasta que alguno se encienda |
+| 7. Borrar, y confirmar con `find` que no existe | Responsable; en RunPod, el propio pod | «Modelo guardado, cierre pendiente» |
+| 8. Avisar | Responsable | El resultado aparece al abrir Aether |
+
+`AETHER_DEADLINE` es anterior al corte del proveedor, para dejar tiempo a los pasos 3 a 5. El margen se calcula con la velocidad de subida medida en la prueba corta.
+
+Si un trabajo termina con el PC apagado, los pasos 6 a 8 esperan, pero el cobro no: en Hugging Face Jobs el trabajo ya ha terminado y en RunPod el pod se ha borrado. En una máquina de Google sigue cobrándose el disco hasta que alguien la borre (T8.5).
+
+### T18.10 Qué debe aportar el primer entrenamiento
+
+| Dato | Para qué |
+|---|---|
+| Una orden que ya funcione en una sola GPU | Convertirla en receta sin depurar dos cosas a la vez |
+| Biblioteca y versión | Elegir el detector y la fila de compatibilidad |
+| Duración aproximada y memoria usada | Elegir la GPU y el tope |
+| Tamaño de los datos y dónde están | Decidir si basta el bucket |
+| Tamaño de un punto de control | Fijar el intervalo y cuántos se conservan |
+| Métrica y objetivo | `metrics.select` y `stopWhen` |
+
+Para obtenerlos sin escribir código en Aether, el usuario puede lanzarlo a mano en Hugging Face Jobs. Es una acción de pago, que decide y ejecuta él. Los nombres en mayúsculas son ejemplos:
+
+```bash
+hf buckets create CUENTA/experimentos --private
+hf jobs uv run --detach --flavor l4x1 --timeout 2h --scheduling-timeout 30m \
+  -v hf://buckets/CUENTA/experimentos:/ckpt -- train.py --output_dir /ckpt/prueba-1
+```
+
+El coste máximo es el precio por hora de T13 multiplicado por las dos horas. Interrumpirlo a propósito y volver a lanzarlo con el mismo bucket y la opción de reanudar de su biblioteca comprueba si el código continúa donde estaba. Modal es otra opción para esta prueba, porque su plan gratuito [incluye 30 USD de crédito al mes](https://modal.com/pricing) (27-12-2026).
+
+[Volver al índice](#indice)
