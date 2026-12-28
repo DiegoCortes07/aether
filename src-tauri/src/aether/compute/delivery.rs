@@ -21,6 +21,12 @@ pub(super) fn summary(
     project: &str,
     id: &str,
 ) -> Result<String, String> {
+    checked_summary(db, repo, project, id).map(|(summary, _, _)| summary)
+}
+
+fn checked_summary(
+    db: &Store, repo: &Checkout<'_>, project: &str, id: &str,
+) -> Result<(String, super::store::Record, Report), String> {
     let record = db.lookup(project, id)?;
     let run = &record.plan.run;
     if run.project != project || run.destination != github::DESTINATION {
@@ -99,6 +105,53 @@ pub(super) fn summary(
         }
     }
     out.push_str("\nEvidencia de candidato externo; la decisión de integración sigue pendiente y pertenece al operador.\n");
+    Ok((out, record, report))
+}
+
+/// Add a current, offline integrity observation for the two locally retained
+/// platform copies. This does not change the historical provider verdict.
+pub(super) fn with_files(
+    db: &Store,
+    repo: &Checkout<'_>,
+    project: &str,
+    id: &str,
+) -> Result<String, String> {
+    let (mut out, record, report) = checked_summary(db, repo, project, id)?;
+    let mut observed = Vec::with_capacity(report.parts.len());
+    out.push_str("\nRevisión local actual de las copias retenidas · solo lectura");
+    for part in &report.parts {
+        let platform = part.platform;
+        // A late copy may change the destination, not the signed-off evidence.
+        // A corrupt entry is an error; never silently use the older directory.
+        let latest = github::copies::latest(db, &record, part)?;
+        let evidence = latest.as_ref().or(part.evidence.as_ref()).ok_or(EVIDENCE)?;
+        let binding = evidence.destination.as_deref().ok_or(EVIDENCE)?;
+        let folder = github::copies::folder(db, &record, platform, binding)?;
+        if !super::local_files::complete_private_copy(&db.dir, &folder, platform, &evidence.outputs) {
+            return Err(format!("{}: la copia local falta, cambió, contiene archivos extra o no es segura", platform.id()));
+        }
+        let _ = writeln!(out, "\n{} · copia privada local íntegra · 5/5 ejecutables coinciden", platform.id());
+        let _ = writeln!(out, "Copia validada: {}", folder.display());
+        observed.push(latest);
+    }
+    out.push_str("\nSe comprobaron los tamaños y SHA-256 locales. El veredicto histórico no cambia. El estado guardado no garantiza vigencia actual ni disponibilidad en Actions.");
+
+    // Hashing can take time; bind the response again to the same clean HEAD,
+    // control workflow, and saved record before returning the observation.
+    let (_, final_record, _) = checked_summary(db, repo, project, id)?;
+    if final_record.digest != record.digest
+        || final_record.phase != record.phase || final_record.outcome != record.outcome
+        || final_record.receipt != record.receipt || final_record.revision != record.revision
+        || final_record.handle != record.handle || final_record.account != record.account
+    {
+        return Err(CHANGED.into());
+    }
+    // The late-copy index can change without touching the attempt revision.
+    for (part, selected) in report.parts.iter().zip(observed) {
+        if github::copies::latest(db, &record, part)? != selected {
+            return Err("Cambió la copia local durante la lectura; vuelve a comprobar los archivos.".into());
+        }
+    }
     Ok(out)
 }
 

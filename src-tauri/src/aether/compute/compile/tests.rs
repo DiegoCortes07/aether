@@ -54,6 +54,13 @@ fn compile_presents_a_local_card_and_only_its_project_can_confirm_or_cancel() {
     assert!(!call(&mut db, &two, "").unwrap().contains(id));
     assert!(call(&mut db, &two, &format!("ver {id}")).is_err());
     assert!(call(&mut db, &two, &format!("archivos {id}")).is_err());
+    for suffix in ["", " archivos"] {
+        let entrega = format!("entrega {id}{suffix}");
+        assert!(call(&mut db, &two, &entrega).is_err());
+        assert!(call(&mut db, &one, &entrega).unwrap_err().contains("referencia de ejecución"));
+    }
+    assert!(help().contains("/compilar entrega <id> archivos"));
+    assert!(call(&mut db, &one, &format!("entrega {id} archivos todos")).is_err());
     assert!(call(&mut db, &one, &format!("espacio {id} {} builder equipo", r.challenge())).is_err());
     let retained = call(&mut db, &one, &format!("archivos {id}")).unwrap();
     assert!(retained.contains("sin recibo local") && retained.contains("windows-x64") && retained.contains("linux-x64"));

@@ -26,6 +26,7 @@ const HELP: &str = concat!(
     "/compilar comprobar <id> <huella> <usuario-gh> <sin-pago|bloqueo-cero> inspecciona una propuesta GitHub (solo lectura, no la inicia).\n",
     "/compilar espacio <id> <huella> <usuario> equipo consulta por SSH el almacenamiento de un intento Linux terminado. No borra nada.\n",
     "/compilar archivos <id> comprueba las copias locales sin conectarse.\n",
+    "/compilar entrega <id> archivos exige además las diez copias locales íntegras de Windows y Linux. No integra.\n",
     "/compilar recursos resume mediciones anteriores de este PC, sin distinguir proyectos. Con <id> muestra las mediciones de ese trabajo sin conectarse.\n",
     "/compilar avisar <id> prepara un aviso de fallos nuevos para la misión local; pide confirmación.\n",
     "/compilar destinos [full|release] compara equipos sin conectarse."
@@ -92,6 +93,7 @@ pub(super) fn command(
         }
         ["archivos", id] => return super::local_files::summary(db, project, id),
         ["entrega", id] => return super::delivery::summary(db, repo, project, id),
+        ["entrega", id, "archivos"] => return super::delivery::with_files(db, repo, project, id),
         ["buscar", commit] => return cards::search_commit(db, project, commit, None, now()),
         ["buscar", commit, page] => return cards::search_commit(db, project, commit, Some(page), now()),
         ["ver", id] => (db.lookup(project,id)?, String::new()),

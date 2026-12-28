@@ -215,6 +215,9 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
             let _ = write!(out, "\n\npassed_flaky · Correcto al repetir en copia limpia · {} (informativo; el resultado guardado no cambia).\n{tests}", flaky.platform.id());
             if flaky.tests.len() > 12 { out.push_str("\n(Se muestran 12 pruebas.)"); }
         }
+        if r.phase == Phase::Ended && r.outcome == Some(Outcome::Passed) {
+            let _ = write!(out, "\nCon este HEAD limpio: /compilar entrega {id}\nExigir las diez copias locales y comprobarlas: /compilar entrega {id} archivos");
+        }
         if report.state.complete() && r.phase != Phase::Ended {
             if report.parts.iter().any(|part| part.artifact.is_none()) {
                 out.push_str("\nGitHub terminó, pero los archivos pueden tardar en aparecer. Vuelve a consultar antes de cerrar.");
