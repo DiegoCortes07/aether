@@ -3,7 +3,7 @@
 use crate::aether::investigation_intent;
 use super::command::Recipe;
 
-pub(in crate::aether) const NUDGE: &str = "[AETHER: Do not offer or start an agent for this routine request. Use this chat's guarded tools now: read_file/search or git for local inspection, project_process for a server, build, switch or pull, publish_branches for pushing. Ask only for a genuinely missing fact.]\n";
+pub(in crate::aether) const NUDGE: &str = "[AETHER: Do not offer or start an agent for this routine request. Use this chat's guarded tools now: read_file/search or git for local inspection, project_process for a server, build, switch, pull, add, commit or manual local merge, publish_branches for pushing. Ask only for a genuinely missing fact.]\n";
 
 /// Narrow on purpose: leave explicit delegation and mixed development tasks on the normal route.
 pub(in crate::aether) fn direct_tool(request: &str) -> Option<&'static str> {
@@ -29,7 +29,11 @@ pub(in crate::aether) fn direct_tool(request: &str) -> Option<&'static str> {
     let tool = match task {
         ["git", "push", ..] | ["push", ..] => "publish_branches",
         ["sube" | "subir" | "publica" | "publicar", ..] if has(&["git", "origin", "github", "rama", "ramas"]) => "publish_branches",
-        ["git", "switch" | "pull", ..] | ["pull", ..] => super::TOOL,
+        ["git", "switch" | "pull" | "add" | "commit" | "merge", ..] | ["pull" | "commit" | "commitea" | "comitea", ..] => super::TOOL,
+        ["fusiona" | "fusionar" | "mergea" | "merge" | "integra", ..]
+            if has(&["rama", "ramas", "branch", "branches", "main"]) && !has(&["cloud", "develop", "worktrees", "misiones"]) => super::TOOL,
+        ["un" | "el", "commit", ..] | ["crea" | "crear", "un" | "el", "commit", ..] => super::TOOL,
+        ["prepara" | "stage", ..] if has(&["commit", "archivos", "files"]) => super::TOOL,
         ["trae" | "traer" | "actualiza", ..] if has(&["git", "cambios", "origin", "github"]) => super::TOOL,
         ["cambia" | "cambiar" | "cambiate" | "switch", ..] if has(&["rama", "branch"]) => super::TOOL,
         ["levanta" | "levantar" | "levantes" | "arranca" | "inicia" | "iniciar" | "start" | "run", ..]

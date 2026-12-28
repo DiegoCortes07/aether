@@ -213,7 +213,7 @@ fn status(runner: &dyn Runner, dir: &Path) -> Option<Vec<String>> {
 }
 
 /// The unfinished operation of `repo`, in words, when there is one.
-fn in_progress(runner: &dyn Runner, repo: &Path) -> Result<Option<&'static str>, String> {
+pub(in crate::aether) fn in_progress(runner: &dyn Runner, repo: &Path) -> Result<Option<&'static str>, String> {
     for (name, words) in IN_PROGRESS {
         let path = answer(runner, repo, &["rev-parse", "--path-format=absolute", "--git-path", name])
             .ok_or_else(|| "no pude comprobar si tu repositorio tiene una operación de git a medias".to_owned())?;
