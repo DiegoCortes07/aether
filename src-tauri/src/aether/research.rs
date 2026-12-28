@@ -7,7 +7,7 @@ use crate::web_research::{self, prose, Citation, NativeAnswer, NativeSearch};
 use super::investigation_intent::fold as fold_ascii;
 
 mod session;
-pub(super) use session::{State, action};
+pub(super) use session::State;
 pub(crate) use session::web_evidence;
 use web_research::settings::{self, Mode, Provider as Choice};
 
@@ -72,8 +72,16 @@ fn reference(text: &str) -> bool {
 
 /// An explicit outside destination can disambiguate e.g. “qué hace …”,
 /// which would otherwise mean the work of an active agent.
+/// Connectivity nouns («salida a internet», «acceso a internet», «conexión a internet»)
+/// describe capability, not an external search destination.
 fn outside(text: &str) -> bool {
-    let padded = format!(" {text} ");
+    let mut padded = format!(" {text} ");
+    for noun in [
+        " salida a internet ", " acceso a internet ", " conexion a internet ",
+        " salida a la web ", " acceso a la web ", " conexion a la web ",
+    ] {
+        padded = padded.replace(noun, " ");
+    }
     [" en internet ", " por internet ", " a internet ", " en la web ", " a la web ", " en google ",
         " on the web ", " on the internet ", " search the web ", " ojo afuera "]
         .iter().any(|cue| padded.contains(*cue))
@@ -176,12 +184,131 @@ fn leans_on_the_reply(subject: &str) -> bool {
             | "both" | "each" | "which" | "one" | "ones" | "another" | "other" | "others" | "this" | "that"))
 }
 
-fn capability_question(text: &str) -> bool {
-    let text = text.strip_prefix("ahora ").unwrap_or(text);
-    let text = text.strip_suffix(" ahora").unwrap_or(text);
-    matches!(text, "tienes internet" | "hay internet" | "puedes salir a internet" | "puedes navegar por internet"
-        | "puedes buscar en internet" | "tienes salida a internet" | "hay salida a internet"
-        | "tienes acceso a internet" | "hay acceso a internet" | "tienes conexion a internet" | "hay conexion a internet")
+const CAPABILITY_PHRASES: &[&str] = &[
+    "tienes salida a internet", "tienes acceso a internet", "tienes conexion a internet",
+    "tienes salida a la web", "tienes acceso a la web", "tienes conexion a la web",
+    "tienes internet",
+    "tenes salida a internet", "tenes acceso a internet", "tenes conexion a internet",
+    "tenes internet",
+    "hay salida a internet", "hay acceso a internet", "hay conexion a internet",
+    "hay salida a la web", "hay acceso a la web",
+    "hay internet",
+    "puedes salir a internet", "puedes acceder a internet", "puedes conectarte a internet",
+    "puedes navegar por internet", "puedes navegar en internet", "puedes buscar en internet",
+    "puedes consultar internet", "puedes consultar en internet",
+    "puedes salir a la web", "puedes navegar por la web", "puedes navegar en la web",
+    "puedes buscar en la web", "puedes consultar la web", "puedes consultar en la web",
+    "podes salir a internet", "podes acceder a internet", "podes buscar en internet",
+    "podes navegar por internet", "podes buscar en la web",
+    "do you have internet access", "do you have access to the internet", "do you have internet",
+    "have internet access", "have access to the internet",
+    "can you access the internet", "can you connect to the internet",
+    "can you search the web", "can you search the internet",
+    "can you browse the web", "can you browse the internet",
+    "can you go online", "are you connected to the internet",
+];
+
+fn split_phrase<'a>(text: &'a str, phrase: &str) -> Option<(&'a str, &'a str)> {
+    text.match_indices(phrase).find_map(|(start, _)| {
+        let end = start + phrase.len();
+        let left_ok = start == 0 || text.as_bytes()[start - 1] == b' ';
+        let right_ok = end == text.len() || text.as_bytes()[end] == b' ';
+        (left_ok && right_ok).then(|| (text[..start].trim(), text[end..].trim()))
+    })
+}
+
+fn capability_excluded_word(word: &str) -> bool {
+    matches!(word,
+        "archivo" | "archivos" | "codigo" | "repo" | "repositorio" | "proyecto" | "rama" | "commit"
+        | "error" | "errores" | "bug" | "bugs" | "falla" | "fallo" | "fallos" | "fallando"
+        | "compila" | "compilar" | "pruebas" | "tests" | "suite" | "log" | "logs" | "src"
+        | "funcion" | "modulo" | "boton" | "panel" | "menu"
+        | "implementa" | "implementar" | "crea" | "crear" | "edita" | "editar"
+        | "corrige" | "corregir" | "arregla" | "arreglar"
+        | "lee" | "leer" | "ejecuta" | "ejecutar" | "muestra" | "mostrar" | "abre" | "abrir"
+        | "envia" | "enviale" | "manda" | "mandale" | "dile"
+        | "agente" | "agentes" | "agent" | "agents" | "mision" | "encargo"
+        | "investiga" | "investigar" | "busca" | "buscar" | "buscame" | "averigua" | "averiguar"
+        | "search" | "research" | "check" | "fix" | "edit" | "implement" | "debug"
+        | "luego" | "despues" | "tambien" | "ademas" | "then" | "also"
+        | "servidor" | "contenedor" | "docker" | "maquina" | "equipo"
+    )
+}
+
+fn capability_prefix_ok(before: &str) -> bool {
+    if before.is_empty() { return true; }
+    if declines_lookup(before) { return false; }
+    let padded = format!(" {before} ");
+    if [" por que ", " porque ", " como funciona ", " como haces ", " como se implementa ",
+        " why ", " how does ", " how do you "]
+        .iter().any(|cue| padded.contains(*cue))
+    {
+        return false;
+    }
+    !before.split_whitespace().any(capability_excluded_word)
+}
+
+fn capability_tail_ok(after: &str) -> bool {
+    if after.is_empty() { return true; }
+    let tokens: Vec<_> = after.split_whitespace().collect();
+    if tokens.len() > 8 { return false; }
+    let plain = |w: &str| matches!(w,
+        "ahora" | "mismo" | "actualmente" | "hoy" | "ya" | "en" | "este" | "momento"
+        | "por" | "favor" | "porfa" | "plis" | "please" | "now" | "right" | "currently"
+        | "today" | "aether" | "o" | "no" | "or" | "not" | "estas" | "offline"
+        | "sin" | "conexion" | "desconectado" | "tienes" | "puedes" | "aqui" | "here"
+        | "todavia" | "aun" | "still"
+    );
+    if tokens.iter().all(|w| plain(w)) { return true; }
+    if let Some(pos) = tokens.iter().position(|w| matches!(*w, "con" | "usando" | "utilizando" | "with" | "using")) {
+        let (head, qual) = (&tokens[..pos], &tokens[pos + 1..]);
+        if !head.iter().all(|w| plain(w)) || qual.is_empty() || qual.len() > 5 { return false; }
+        return !qual.iter().any(|w| capability_excluded_word(w) || matches!(*w,
+            "sobre" | "acerca" | "para" | "de" | "del" | "al" | "a" | "about" | "for" | "of"
+            | "quien" | "quienes" | "que" | "cuando" | "cuanto" | "donde" | "como" | "cual"
+            | "who" | "what" | "when" | "where" | "how" | "which"
+            | "cambia" | "cambiar" | "switch"
+        ));
+    }
+    false
+}
+
+fn capability_question(user: &str, text: &str) -> bool {
+    if user.len() > 400 || user.contains("https://") || user.contains("http://") || user.contains(['\n', '\r']) {
+        return false;
+    }
+    let has_file_ext = fold_ascii(user).split_whitespace()
+        .filter_map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '.').rsplit_once('.'))
+        .any(|(stem, ext)| !stem.is_empty() && matches!(ext,
+            "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java" | "cs" | "md"
+            | "txt" | "json" | "toml" | "yaml" | "yml" | "ini" | "conf" | "log"
+            | "c" | "h" | "cpp" | "sh" | "ps1" | "html" | "css"));
+    if has_file_ext { return false; }
+    CAPABILITY_PHRASES.iter().any(|&phrase| {
+        split_phrase(text, phrase).is_some_and(|(before, after)| {
+            capability_prefix_ok(before) && capability_tail_ok(after)
+        })
+    })
+}
+
+fn explicit_web_search_attempt(user: &str, text: &str, asked: &str) -> bool {
+    if about_the_work(asked) || super::investigation_intent::local_scope(user) {
+        return false;
+    }
+    let first = text.split_whitespace().next().unwrap_or_default();
+    if matches!(first,
+        "implementa" | "crea" | "lanza" | "ejecuta" | "edita" | "abre" | "muestra" | "programa"
+        | "revisa" | "corrige" | "arregla" | "lee" | "cambia" | "cambiar"
+        | "implement" | "create" | "run" | "edit" | "open" | "build" | "check" | "fix" | "show" | "switch")
+    {
+        return false;
+    }
+    let starts_research = matches!(first, "investiga" | "investigar" | "investigame" | "research");
+    let has_search_verb = text.split_whitespace().any(|word| matches!(word,
+        "investiga" | "investigar" | "investigues" | "investigame" | "averigua" | "averiguar"
+        | "averigues" | "busca" | "buscame" | "buscar" | "buscarme" | "busques"
+        | "research" | "search")) || format!(" {text} ").contains(" look up ");
+    starts_research || (outside(text) && has_search_verb)
 }
 
 fn missing_public_identity(text: &str) -> bool {
@@ -533,9 +660,22 @@ fn merge_evidence(mut primary: NativeAnswer, related: NativeAnswer) -> NativeAns
 }
 
 impl Aether {
+    pub(super) fn capability_reply(&self, user: &str, engine: &EngineSnapshot) -> Option<String> {
+        let text = words(user);
+        if !capability_question(user, &text) { return None; }
+        self.clear_web_turn_offer("Consulta de capacidad web: no se envió ninguna búsqueda.");
+        if let Some(why) = self.web_block() { return Some(why); }
+        let request = Request::new(String::new(), engine);
+        let target = self.search_target(&request);
+        Some(format!(
+            "Puedo hacer búsquedas públicas con {}. En este turno no probé la conexión, así que no puedo confirmar si hay internet ahora. {}",
+            target.label, settings::status()
+        ))
+    }
+
     pub(super) fn web_chat(&self, user: &str, selected: Option<&str>, engine: &EngineSnapshot) -> Option<String> {
         let text = words(user);
-        if let Some(action) = action(user) {
+        if let Some(action) = self.active_web_action(user) {
             return Some(self.web_action(action, engine));
         }
         if let Some(query) = user.strip_prefix("Buscar en internet: ") {
@@ -544,11 +684,8 @@ impl Aether {
                 Err(why) => why,
             });
         }
-        if capability_question(&text) {
-            if let Some(why) = self.web_block() { return Some(why); }
-            let request = Request::new(String::new(), engine);
-            let target = self.search_target(&request);
-            return Some(format!("Puedo hacer búsquedas públicas con {}. En este turno no probé la conexión, así que no puedo confirmar si hay internet ahora. {}", target.label, settings::status()));
+        if let Some(reply) = self.capability_reply(user, engine) {
+            return Some(reply);
         }
         if missing_public_identity(&text) {
             return Some("¿Qué nombre público o identificador quieres que busque? Por ejemplo, escribe «Busca en internet: tuUsuario GitHub». No usaré datos privados para identificarte.".into());
@@ -569,8 +706,8 @@ impl Aether {
         if public_subject(user) && validate_query(user).is_ok() && user.split_whitespace().any(|part| public_domain(part).is_some()) {
             return Some(self.public_question(user.to_owned(), false, engine));
         }
-        let explicit = text.starts_with("investiga ") || text.starts_with("research ") || outside(&text);
-        if explicit && web_research::validate_query(user).is_err() && !user.contains("https://") {
+        let asked = spoken(user);
+        if explicit_web_search_attempt(user, &text, &asked) && web_research::validate_query(user).is_err() && !user.contains("https://") {
             return validate_query(user).err();
         }
         if user.contains("https://") && !user.split_whitespace().filter(|s| s.starts_with("https://"))
