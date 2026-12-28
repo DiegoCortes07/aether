@@ -74,8 +74,10 @@ jobs:
         platform:
           - id: windows-x64
             runner: windows-latest
+            extension: .exe
           - id: linux-x64
             runner: ubuntu-latest
+            extension: ''
     env:
       RUSTUP_TOOLCHAIN: 1.93.0
       EXPECTED_COMMIT: ${{ needs.prepare.outputs.commit }}
@@ -141,6 +143,7 @@ jobs:
           EVIDENCE_DIR: ${{ runner.temp }}/aether-compute-evidence
         run: node .github/aether-compute/runner.mjs build
       - name: Smoke-test and collect available outputs
+        id: collect
         if: always()
         working-directory: control
         env:
@@ -148,10 +151,16 @@ jobs:
           EVIDENCE_DIR: ${{ runner.temp }}/aether-compute-evidence
         run: node .github/aether-compute/runner.mjs collect
       - name: Upload platform evidence and available binaries
-        if: always()
+        if: always() && steps.collect.outputs.bundle != ''
         uses: actions/upload-artifact@v4
         with:
           name: compute-${{ needs.prepare.outputs.run || 'manual' }}-${{ needs.prepare.outputs.attempt || '1' }}-${{ matrix.platform.id }}
-          path: ${{ runner.temp }}/aether-compute-evidence/**
+          path: |
+            ${{ runner.temp }}/${{ steps.collect.outputs.bundle }}/receipt.json
+            ${{ runner.temp }}/${{ steps.collect.outputs.bundle }}/aether-tui${{ matrix.platform.extension }}
+            ${{ runner.temp }}/${{ steps.collect.outputs.bundle }}/aether-observer${{ matrix.platform.extension }}
+            ${{ runner.temp }}/${{ steps.collect.outputs.bundle }}/agent-radar-history${{ matrix.platform.extension }}
+            ${{ runner.temp }}/${{ steps.collect.outputs.bundle }}/aether-agy-statusline${{ matrix.platform.extension }}
+            ${{ runner.temp }}/${{ steps.collect.outputs.bundle }}/aether-worktrees${{ matrix.platform.extension }}
           if-no-files-found: error
           retention-days: 14

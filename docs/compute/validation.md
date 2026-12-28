@@ -41,7 +41,7 @@ Cada artefacto contiene un `receipt.json` y, cuando existen, los binarios en la 
   "build": { "status": "passed | failed | not_run", "command": "node scripts/verify.mjs release" },
   "smoke_tests": [{ "name": "<binario copiado>", "command": "--compute-smoke | inspect-executable-header", "status": "passed | failed", "sha256": "<huella de la copia verificada>" }],
   "outputs": [{ "name": "<nombre plano>", "bytes": 123, "sha256": "<huella SHA-256>" }],
-  "failures": [{ "step": "<paso>", "exit_code": 1, "error": null, "log_tail": "<máximo 12000 caracteres>" }],
+  "failures": [{ "step": "<paso>", "exit_code": 1, "error": null, "log_tail": "" }],
   "versions": { "node": "<versión>", "npm": "<versión>", "rustc": "<versión>", "cargo": "<versión>" },
   "step_times_ms": { "<paso>": 1234 },
   "provider_run_id": "<id de Actions>"
@@ -62,3 +62,11 @@ Los campos de pruebas y compilación no se combinan: compilar bien no convierte 
 ## Comparación de pruebas
 
 Compute registra `ImageOS`, `ImageVersion` y las versiones observadas de Node, npm, Cargo y Rust. No registra el nombre de la máquina. Al leer el recibo busca una ejecución del ancestro común con la rama de control, en el mismo proyecto, repositorio y plataforma, con igual receta, controlador y versiones observadas. No compara listas incompletas o modificadas al filtrarlas, ni atribuye fallos de recursos al autor del cambio. Si falta la base, propone pedirla por separado: no se repiten pruebas ni se consume cuota automáticamente. Una diferencia es orientativa: no demuestra causalidad ni descarta intermitencia.
+
+## Límites del productor
+
+- El recibo se limita a 512 KiB. En vez de copiar texto libre del registro o del proceso, guarda códigos de fallo y nombres de pruebas acotados. No pegues secretos en los nombres de las pruebas.
+- El límite conjunto de los binarios es de 96 MiB por plataforma, con margen para el recibo y el ZIP de 100 MiB que admite el PC. Una salida vacía, enlazada, ausente o demasiado grande no descarta las demás. Si falta un producto, la plataforma no queda aprobada.
+- Tras todas las pruebas de arranque, el controlador prepara una carpeta nueva y revalida el tamaño y SHA-256 de cada copia. Solo se suben las rutas explícitas del recibo y los cinco nombres de esa plataforma. Sin una carpeta final preparada, no se intenta subir el directorio de trabajo.
+- Los procesos de prueba y compilación no heredan variables de control de Actions, tokens, filtros de pruebas ni un directorio de destino alternativo de Cargo. **No es un entorno aislado de código hostil:** las pruebas y el controlador comparten usuario en un ejecutor efímero. Solo autoriza commits de confianza.
+- `attempt` identifica el intento lógico de Aether; `provider_run_attempt` es el contador independiente de Actions. El cliente solo autoriza un primer intento por propuesta y no adopta reejecuciones manuales. Para repetir desde Aether se necesita una propuesta nueva con su propia confirmación.

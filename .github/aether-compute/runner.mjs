@@ -10,6 +10,16 @@ const DIGEST = /^[0-9a-f]{64}$/;
 const ATTEMPT = /^[1-9][0-9]*$/;
 const BINARIES = ['aether-tui', 'aether-observer', 'agent-radar-history', 'aether-agy-statusline', 'aether-worktrees'];
 const MAX_LOG = 12_000;
+const MAX_OUTPUT_BYTES = 96 * 1024 * 1024;
+const MAX_SINGLE_OUTPUT_BYTES = 128 * 1024 * 1024;
+const MAX_RECEIPT_BYTES = 512 * 1024;
+const MAX_FAILED_TEST_BYTES = 128 * 1024;
+const CHILD_ENV_NAMES = new Set([
+  'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR', 'HOME', 'USERPROFILE',
+  'LOCALAPPDATA', 'APPDATA', 'CARGO_HOME', 'RUSTUP_HOME', 'SYSTEMDRIVE',
+  'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'HOMEDRIVE', 'HOMEPATH',
+  'USER', 'USERNAME', 'LANG', 'LC_ALL',
+]);
 
 export function validateDispatch(input) {
   const commit = input.commit?.trim();
@@ -28,6 +38,34 @@ export function validateDispatch(input) {
 export function summarizeFile(file, name) {
   const bytes = fs.readFileSync(file);
   return { name, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+}
+
+export function outputBudgetDecision(total, bytes) {
+  if (!Number.isSafeInteger(total) || total < 0 || !Number.isSafeInteger(bytes) || bytes < 0) return 'invalid';
+  if (bytes === 0) return 'empty';
+  if (bytes > MAX_SINGLE_OUTPUT_BYTES) return 'oversized';
+  if (total + bytes > MAX_OUTPUT_BYTES) return 'artifact_limit';
+  return 'keep';
+}
+
+export function reconcileOutputs(receipt, observed) {
+  const actual = new Map(observed.map((item) => [item.name, item]));
+  const kept = [];
+  const dropped = [];
+  for (const output of receipt.outputs) {
+    const after = actual.get(output.name);
+    const smoke = receipt.smoke_tests.find((item) => item.name === output.name);
+    if (!after || after.bytes !== output.bytes || after.sha256 !== output.sha256 || smoke?.sha256 !== output.sha256) {
+      dropped.push(output.name);
+      receipt.failures.push({ step: 'final_digest', binary: output.name, exit_code: null, error: 'output changed after collection', log_tail: '' });
+      continue;
+    }
+    kept.push(output);
+  }
+  receipt.outputs = kept;
+  const names = new Set(kept.map((item) => item.name));
+  receipt.smoke_tests = receipt.smoke_tests.filter((item) => names.has(item.name));
+  return dropped;
 }
 
 export function isExecutableImage(bytes, platform) {
@@ -57,8 +95,10 @@ export function smokeExecutionOptions(file, cwd, sourceEnv = process.env) {
 }
 
 function gitHead(dir) {
-  const result = spawnSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { cwd: dir, encoding: 'utf8', maxBuffer: 4096 });
-  if (result.status !== 0) throw new Error(`cannot resolve candidate HEAD: ${(result.stderr || '').slice(-1000)}`);
+  const result = spawnSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], {
+    cwd: dir, encoding: 'utf8', maxBuffer: 4096, env: verifyEnvironment(process.env),
+  });
+  if (result.status !== 0) throw new Error('cannot resolve candidate HEAD');
   return result.stdout.trim().toLowerCase();
 }
 
@@ -83,7 +123,8 @@ export function suiteEvidence(commit, report, observed) {
   if (report?.commit !== commit || report.level !== 'full' || report.completeRun !== true || report.dirty !== false
       || report.failedTestsComplete !== true || !Array.isArray(report.failedTests)
       || !report.failedTests.every(name => typeof name === 'string' && name.length <= 512)
-      || report.failedTests.length > 512) return { status: 'failed', failed_tests: null };
+      || report.failedTests.length > 512
+      || Buffer.byteLength(JSON.stringify(report.failedTests)) > MAX_FAILED_TEST_BYTES) return { status: 'failed', failed_tests: null };
   const passed = observed === 'passed' && report.passed === true && report.failedTests.length === 0;
   return { status: passed ? 'passed' : 'failed', failed_tests: report.failedTests.length ? report.failedTests : (passed ? [] : null) };
 }
@@ -99,7 +140,26 @@ export function classifyRunFailure({ error, output = '' } = {}) {
 }
 
 export function verifyEnvironment(env) {
-  return Object.fromEntries(Object.entries(env).filter(([key]) => key.toUpperCase() !== 'AETHER_ONLY_TESTS'));
+  const safe = {};
+  for (const [key, value] of Object.entries(env)) {
+    const canonical = key.toUpperCase();
+    const limit = canonical === 'PATH' ? 32767 : 4096;
+    if (CHILD_ENV_NAMES.has(canonical) && typeof value === 'string' && value.length <= limit) safe[canonical] = value;
+  }
+  safe.CI = 'true';
+  safe.RUSTUP_TOOLCHAIN = '1.93.0';
+  safe.GIT_CONFIG_NOSYSTEM = '1';
+  safe.GIT_TERMINAL_PROMPT = '0';
+  safe.GIT_PAGER = 'cat';
+  return safe;
+}
+
+export function safeFailureReason({ error, output = '' } = {}) {
+  const resource = classifyRunFailure({ error, output });
+  if (resource === 'timeout') return 'timed out';
+  if (resource === 'disk') return 'no space left on device';
+  if (resource === 'memory') return 'out of memory';
+  return error ? 'runner_error' : 'command_failed';
 }
 
 // Missing runner facts must not make two failed jobs appear comparable.
@@ -121,20 +181,36 @@ function baseReceipt(input) {
 
 function evidenceDir() {
   if (!process.env.EVIDENCE_DIR) throw new Error('EVIDENCE_DIR is unavailable');
-  fs.mkdirSync(process.env.EVIDENCE_DIR, { recursive: true });
-  return process.env.EVIDENCE_DIR;
+  const dir = path.resolve(process.env.EVIDENCE_DIR);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!fs.lstatSync(dir).isDirectory() || path.relative(dir, fs.realpathSync(dir)) !== '') {
+    throw new Error('invalid evidence directory');
+  }
+  return dir;
 }
 
 function readReceipt() {
   const file = path.join(evidenceDir(), 'receipt.json');
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
-  catch { return baseReceipt(envInputs()); }
+  const meta = fs.lstatSync(file);
+  if (!meta.isFile() || meta.nlink !== 1 || meta.size > MAX_RECEIPT_BYTES) throw new Error('invalid step receipt');
+  const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const wanted = baseReceipt(envInputs());
+  for (const key of ['schema', 'commit', 'control_sha', 'platform', 'run', 'attempt', 'spec_sha', 'provider_run_id', 'provider_run_attempt']) {
+    if (data?.[key] !== wanted[key]) throw new Error('wrong step receipt');
+  }
+  if (data.checked_commit !== wanted.commit || data.outputs?.length !== 0 || data.smoke_tests?.length !== 0 ||
+      !Array.isArray(data.failures) || data.failures.length > 16 || data.failures.some(f => f.log_tail)) {
+    throw new Error('inconsistent step receipt');
+  }
+  return data;
 }
 
-function writeReceipt(receipt) {
-  const target = path.join(evidenceDir(), 'receipt.json');
+function writeReceipt(receipt, dir = evidenceDir()) {
+  const target = path.join(dir, 'receipt.json');
   const tmp = `${target}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
+  const body = `${JSON.stringify(receipt, null, 2)}\n`;
+  if (Buffer.byteLength(body) > MAX_RECEIPT_BYTES) throw new Error('receipt exceeds the fixed size limit');
+  fs.writeFileSync(tmp, body, { mode: 0o600, flag: 'wx' });
   fs.renameSync(tmp, target);
 }
 
@@ -145,7 +221,7 @@ function run(program, args, cwd, label, receipt, env = process.env) {
   const fd = fs.openSync(file, 'wx+', 0o600);
   let result, output;
   try {
-    result = spawnSync(program, args, { cwd, env, stdio: ['ignore', fd, fd], windowsHide: true, shell: program.endsWith('.cmd') });
+    result = spawnSync(program, args, { cwd, env: verifyEnvironment(env), stdio: ['ignore', fd, fd], windowsHide: true, shell: program.endsWith('.cmd') });
     const size = fs.fstatSync(fd).size;
     const tail = Buffer.alloc(Math.min(size, MAX_LOG));
     fs.readSync(fd, tail, 0, tail.length, size - tail.length);
@@ -160,13 +236,10 @@ function run(program, args, cwd, label, receipt, env = process.env) {
   const status = result.status === 0 ? 'passed' : 'failed';
   console.log(`${label}: ${status} (${elapsed} ms)`);
   if (result.error || result.status !== 0) {
-    const resource = classifyRunFailure({ error: result.error, output });
     receipt.failures.push({
       step: label, exit_code: result.status,
-      error: resource === 'timeout' ? 'timed out'
-        : resource === 'disk' ? 'no space left on device'
-          : resource === 'memory' ? 'out of memory' : null,
-      log_tail: output.slice(-MAX_LOG),
+      error: safeFailureReason({ error: result.error, output }),
+      log_tail: '',
     });
   }
   return { status, elapsed, output };
@@ -186,10 +259,56 @@ function cargoFiles(dir, platform) {
     : path.join(dir, 'src-tauri', 'target', 'release', `${name}${ext}`) }));
 }
 
+// Generate the published directory only after all candidate probes have ended.
+// The allowlist, not a candidate's working directory, controls file selection.
+export function stageUpload(parent, source, platform, receipt) {
+  const dir = fs.mkdtempSync(path.join(parent, 'aether-compute-upload-'));
+  const products = cargoFiles(source, platform);
+  const allowed = new Set(products.map(item => item.name));
+  const seen = new Set();
+  receipt.outputs = receipt.outputs.filter(item => {
+    if (!allowed.has(item.name) || seen.has(item.name)) {
+      receipt.failures.push({ step: 'artifact_output', error: 'invalid product identity' });
+      return false;
+    }
+    seen.add(item.name);
+    return true;
+  });
+  const observed = [];
+  let total = 0;
+  for (const { name } of products) {
+    const expected = receipt.outputs.find(item => item.name === name);
+    if (!expected || outputBudgetDecision(total, expected.bytes) !== 'keep') continue;
+    const file = path.join(source, name);
+    const copy = path.join(dir, name);
+    try {
+      const meta = fs.lstatSync(file);
+      if (!meta.isFile() || meta.nlink !== 1 || meta.size !== expected.bytes ||
+          path.relative(file, fs.realpathSync(file)) !== '') continue;
+      fs.copyFileSync(file, copy, fs.constants.COPYFILE_EXCL);
+      if (fs.lstatSync(copy).size !== expected.bytes) continue;
+      observed.push(summarizeFile(copy, name));
+      total += expected.bytes;
+    } catch { /* Keep other products; reconciliation records the omission. */ }
+  }
+  for (const name of reconcileOutputs(receipt, observed)) {
+    fs.rmSync(path.join(dir, name), { force: true });
+  }
+  writeReceipt(receipt, dir);
+  return dir;
+}
+
+function publishEvidence(receipt) {
+  const dir = stageUpload(process.env.RUNNER_TEMP, evidenceDir(), process.env.PLATFORM_ID, receipt);
+  const bundle = path.basename(dir);
+  if (!/^aether-compute-upload-[a-zA-Z0-9]{6}$/.test(bundle)) throw new Error('invalid upload directory');
+  emitOutputs({ bundle });
+}
+
 function runtimeSmokeMarker(dir, commit) {
   const result = spawnSync('git', ['--no-pager', 'show', '--no-ext-diff', '--no-textconv', `${commit}:.aether/compute-smoke-v1`], {
     cwd: dir, encoding: 'utf8', maxBuffer: 1024, windowsHide: true,
-    env: { ...process.env, GIT_PAGER: 'cat', GIT_CONFIG_NOSYSTEM: '1' },
+    env: verifyEnvironment(process.env),
   });
   return result.status === 0 && markerEnablesRuntimeSmoke(result.stdout);
 }
@@ -216,7 +335,7 @@ function smokeCopiedBinary(file, name, copiedDigest) {
   let after;
   try {
     const meta = fs.lstatSync(file);
-    after = meta.isFile() && meta.size <= 128 * 1024 * 1024 ? summarizeFile(file, name) : null;
+    after = meta.isFile() && meta.size <= MAX_SINGLE_OUTPUT_BYTES ? summarizeFile(file, name) : null;
   } catch { after = null; }
   const unchanged = after?.sha256 === copiedDigest;
   return { passed: unchanged && smokeOutputPassed(result, expected), unchanged, result, after };
@@ -237,14 +356,16 @@ function main(action) {
     return;
   }
   const input = envInputs();
+  if (!['windows-x64', 'linux-x64'].includes(process.env.PLATFORM_ID)) throw new Error('platform identity is unavailable');
   const candidate = verifyCandidate(input);
-  const receipt = readReceipt();
+  const receipt = action === 'setup' ? baseReceipt(input) : readReceipt();
   if (action === 'setup') {
     receipt.checked_commit = gitHead(candidate);
     const versions = observedImage(process.env);
     for (const [name, program, args] of [['node', process.execPath, ['--version']], ['npm', process.platform === 'win32' ? 'npm.cmd' : 'npm', ['--version']], ['rustc', 'rustc', ['--version']], ['cargo', 'cargo', ['--version']]]) {
-      const result = spawnSync(program, args, { encoding: 'utf8', maxBuffer: 4096, windowsHide: true, shell: program.endsWith('.cmd') });
-      versions[name] = result.status === 0 ? result.stdout.trim() : `unavailable (${result.error?.message ?? result.status})`;
+      const result = spawnSync(program, args, { encoding: 'utf8', maxBuffer: 4096, windowsHide: true, shell: program.endsWith('.cmd'), env: verifyEnvironment(process.env) });
+      const value = result.status === 0 ? result.stdout.trim() : '';
+      versions[name] = value.length <= 120 && /^[A-Za-z0-9 .()+_-]*$/.test(value) ? value : 'unavailable';
     }
     receipt.versions = versions;
     const done = run(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['ci', '--ignore-scripts'], candidate, 'dependencies', receipt);
@@ -254,7 +375,7 @@ function main(action) {
     return;
   }
   if (action === 'suite') {
-    const done = run(process.execPath, ['scripts/verify.mjs', 'full'], candidate, 'full_suite', receipt, verifyEnvironment(process.env));
+    const done = run(process.execPath, ['scripts/verify.mjs', 'full'], candidate, 'full_suite', receipt);
     let report;
     try {
       const file = path.join(candidate, '.git', 'aether-last-verify.json');
@@ -280,50 +401,88 @@ function main(action) {
     return;
   }
   if (action === 'collect') {
-    if (receipt.build.status === 'not_run') throw new Error('no build was attempted');
-    const runtimeSmoke = runtimeSmokeMarker(candidate, input.commit);
-    for (const item of cargoFiles(candidate, process.env.PLATFORM_ID)) {
-      let regular = false;
-      try { regular = fs.lstatSync(item.path).isFile(); } catch { regular = false; }
-      if (!regular) {
-        receipt.failures.push({ step: 'missing_output', binary: item.name, exit_code: null, error: 'release binary was not produced', log_tail: '' });
-        continue;
-      }
-      if (path.relative(item.path, fs.realpathSync(item.path)) !== '' || fs.statSync(item.path).size > 128 * 1024 * 1024) {
-        throw new Error('unexpected linked or oversized output: ' + item.name);
-      }
-      const digest = summarizeFile(item.path, item.name);
-      const target = path.join(evidenceDir(), item.name);
-      fs.copyFileSync(item.path, target, fs.constants.COPYFILE_EXCL);
-      const copied = summarizeFile(target, item.name);
-      if (digest.sha256 !== copied.sha256) {
-        fs.unlinkSync(target);
-        receipt.failures.push({ step: 'artifact_copy', binary: item.name, exit_code: null, error: 'digest changed while copying', log_tail: '' });
-        continue;
-      }
-      receipt.outputs.push(copied);
-      let status = 'failed';
-      let boundDigest = digest.sha256;
-      if (runtimeSmoke) {
-        const probe = smokeCopiedBinary(target, item.name, copied.sha256);
-        status = probe.passed ? 'passed' : 'failed';
-        if (!probe.unchanged) {
-          fs.rmSync(target, { force: true });
-          receipt.outputs = receipt.outputs.filter((output) => output.name !== item.name);
-          boundDigest = null;
-          receipt.failures.push({ step: 'smoke_digest', binary: item.name, exit_code: probe.result.status, error: 'binary changed during smoke execution', log_tail: '' });
-        } else if (!probe.passed) {
-          receipt.failures.push({ step: 'compute_smoke', binary: item.name, exit_code: probe.result.status, error: probe.result.error?.message ?? 'unexpected smoke output or exit status', log_tail: String(probe.result.stdout ?? '').slice(0, MAX_LOG) });
-        }
-      } else {
-        const validImage = isExecutableImage(fs.readFileSync(target), process.env.PLATFORM_ID);
-        status = validImage ? 'passed' : 'failed';
-        if (!validImage) receipt.failures.push({ step: 'binary_format', binary: item.name, exit_code: null, error: 'output is not a valid platform executable image', log_tail: '' });
-      }
-      if (boundDigest) receipt.smoke_tests.push({ name: item.name, command: runtimeSmoke ? '--compute-smoke' : 'inspect-executable-header', status, sha256: boundDigest });
+    // Never turn names from an earlier step's receipt into filesystem operations.
+    receipt.outputs = [];
+    receipt.smoke_tests = [];
+    if (receipt.build.status === 'not_run') {
+      receipt.failures.push({ step: 'collect', error: 'no build was attempted' });
+      publishEvidence(receipt);
+      process.exitCode = 1;
+      return;
     }
-    writeReceipt(receipt);
-    if (receipt.smoke_tests.length !== 5 || receipt.smoke_tests.some((item) => item.status !== 'passed')) process.exitCode = 1;
+    const runtimeSmoke = runtimeSmokeMarker(candidate, input.commit);
+    let totalBytes = 0;
+    for (const item of cargoFiles(candidate, process.env.PLATFORM_ID)) {
+      let meta;
+      try { meta = fs.lstatSync(item.path); } catch {
+        receipt.failures.push({ step: 'artifact_output', binary: item.name, exit_code: null, error: 'missing_output', log_tail: '' });
+        continue;
+      }
+      if (!meta.isFile()) {
+        receipt.failures.push({ step: 'artifact_output', binary: item.name, exit_code: null, error: meta.isSymbolicLink() ? 'linked_output' : 'non_regular_output', log_tail: '' });
+        continue;
+      }
+      let realPath;
+      try { realPath = fs.realpathSync(item.path); } catch {
+        receipt.failures.push({ step: 'artifact_output', binary: item.name, exit_code: null, error: 'unavailable_output', log_tail: '' });
+        continue;
+      }
+      if (path.relative(item.path, realPath) !== '') {
+        receipt.failures.push({ step: 'artifact_output', binary: item.name, exit_code: null, error: 'linked_output', log_tail: '' });
+        continue;
+      }
+      const decision = outputBudgetDecision(totalBytes, meta.size);
+      if (decision !== 'keep') {
+        receipt.failures.push({ step: decision === 'artifact_limit' ? 'artifact_limit' : 'artifact_output', binary: item.name, exit_code: null, error: decision === 'artifact_limit' ? 'combined output budget exceeded' : `${decision}_output`, log_tail: '' });
+        continue;
+      }
+      const target = path.join(evidenceDir(), item.name);
+      try {
+        const digest = summarizeFile(item.path, item.name);
+        fs.copyFileSync(item.path, target, fs.constants.COPYFILE_EXCL);
+        const copied = summarizeFile(target, item.name);
+        const copiedDecision = outputBudgetDecision(totalBytes, copied.bytes);
+        if (digest.sha256 !== copied.sha256 || copied.bytes !== digest.bytes || copiedDecision !== 'keep') {
+          fs.rmSync(target, { force: true });
+          receipt.failures.push({
+            step: copiedDecision === 'artifact_limit' ? 'artifact_limit' : 'artifact_copy', binary: item.name, exit_code: null,
+            error: copiedDecision === 'artifact_limit' ? 'combined output budget exceeded' : 'digest or size changed while copying', log_tail: '',
+          });
+          continue;
+        }
+        receipt.outputs.push(copied);
+        let status = 'failed';
+        let boundDigest = digest.sha256;
+        if (runtimeSmoke) {
+          const probe = smokeCopiedBinary(target, item.name, copied.sha256);
+          status = probe.passed ? 'passed' : 'failed';
+          if (!probe.unchanged) {
+            fs.rmSync(target, { force: true });
+            receipt.outputs = receipt.outputs.filter((output) => output.name !== item.name);
+            boundDigest = null;
+            receipt.failures.push({ step: 'smoke_digest', binary: item.name, exit_code: probe.result.status, error: 'binary changed during smoke execution', log_tail: '' });
+          } else if (!probe.passed) {
+            receipt.failures.push({ step: 'compute_smoke', binary: item.name, exit_code: probe.result.status,
+              error: probe.result.error ? safeFailureReason({ error: probe.result.error }) : 'unexpected smoke output or exit status', log_tail: '' });
+          }
+        } else {
+          const validImage = isExecutableImage(fs.readFileSync(target), process.env.PLATFORM_ID);
+          status = validImage ? 'passed' : 'failed';
+          if (!validImage) receipt.failures.push({ step: 'binary_format', binary: item.name, exit_code: null, error: 'output is not a valid platform executable image', log_tail: '' });
+        }
+        if (boundDigest) {
+          totalBytes += copied.bytes;
+          receipt.smoke_tests.push({ name: item.name, command: runtimeSmoke ? '--compute-smoke' : 'inspect-executable-header', status, sha256: boundDigest });
+        }
+      } catch {
+        fs.rmSync(target, { force: true });
+        receipt.outputs = receipt.outputs.filter((output) => output.name !== item.name);
+        receipt.smoke_tests = receipt.smoke_tests.filter((smoke) => smoke.name !== item.name);
+        receipt.failures.push({ step: 'artifact_output', binary: item.name, exit_code: null, error: 'unavailable_output', log_tail: '' });
+      }
+    }
+    publishEvidence(receipt);
+    if (receipt.failures.length || receipt.smoke_tests.length !== BINARIES.length || receipt.smoke_tests.some((item) => item.status !== 'passed')) process.exitCode = 1;
     return;
   }
   throw new Error('usage: runner.mjs prepare|setup|suite|build|collect');
@@ -337,13 +496,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       const action = process.argv[2] || 'dispatch';
       if (action === 'suite') receipt.suite.status = 'failed';
       if (action === 'setup') receipt.dependencies = 'failed';
-      if (action === 'collect') {
-        receipt.failures.push({ step: action, exit_code: 1, error: 'collection did not complete; no additional binaries were certified', log_tail: '' });
-      }
-      receipt.failures.push({ step: action, exit_code: 1, error: String(error?.message ?? error).slice(0, MAX_LOG), log_tail: '' });
-      writeReceipt(receipt);
+      receipt.failures.push({ step: action, exit_code: 1, error: safeFailureReason({ error }), log_tail: '' });
+      if (action === 'collect') publishEvidence(receipt);
+      else writeReceipt(receipt);
     } catch { /* early dispatch validation has no platform evidence directory */ }
-    console.error(String(error?.message ?? error));
+    console.error('Compute runner action failed; inspect the bounded receipt status.');
     process.exitCode = 1;
   }
 }

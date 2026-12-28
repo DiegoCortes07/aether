@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { observedImage, isExecutableImage, validateDispatch, suiteEvidence, classifyRunFailure, verifyEnvironment, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine } from './runner.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { observedImage, isExecutableImage, validateDispatch, suiteEvidence, classifyRunFailure, verifyEnvironment, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine, outputBudgetDecision, reconcileOutputs, safeFailureReason, stageUpload, summarizeFile } from './runner.mjs';
 
 const commit = 'a'.repeat(40);
 
@@ -50,6 +53,8 @@ test('a foreign, dirty or filtered report never certifies the requested suite', 
   assert.deepEqual(suiteEvidence(commit, { ...report, failedTestsComplete: false }, 'passed'),
     { status: 'failed', failed_tests: null });
   assert.deepEqual(suiteEvidence(commit, null, 'passed'), { status: 'failed', failed_tests: null });
+  const oversizedNames = { ...report, passed: false, failedTests: Array.from({ length: 512 }, () => 'x'.repeat(300)) };
+  assert.deepEqual(suiteEvidence(commit, oversizedNames, 'failed'), { status: 'failed', failed_tests: null });
 });
 
 test('run failure classification exports only bounded infrastructure reason codes', () => {
@@ -59,8 +64,63 @@ test('run failure classification exports only bounded infrastructure reason code
   assert.equal(classifyRunFailure({ error: new Error('out of memory'), output: '' }), 'memory');
 });
 
-test('Compute verification removes caller-provided focused-test filters', () => {
-  assert.deepEqual(verifyEnvironment({ PATH: 'tools', AETHER_ONLY_TESTS: '["test"]', aether_only_tests: '[]' }), { PATH: 'tools' });
+test('Compute children receive only platform and pinned toolchain environment, not Actions authority or overrides', () => {
+  const safe = verifyEnvironment({
+    path: 'tools', SystemRoot: 'C:/Windows', HOME: '/home/runner', RUSTUP_HOME: '/rustup', CARGO_HOME: '/cargo',
+    RUSTUP_TOOLCHAIN: 'malicious-override', CARGO_TARGET_DIR: '/elsewhere', RUSTFLAGS: '--cfg bad',
+    AETHER_ONLY_TESTS: '["test"]', aether_only_tests: '[]', GITHUB_ENV: '/runner/env', github_token: 'secret',
+    ACTIONS_RUNTIME_TOKEN: 'runtime-secret', GITHUB_OUTPUT: '/runner/output', GITHUB_PATH: '/runner/path',
+    GITHUB_STEP_SUMMARY: '/runner/summary', GH_TOKEN: 'token', NODE_OPTIONS: '--require evil.js',
+  });
+  assert.equal(safe.PATH, 'tools');
+  assert.equal(safe.SYSTEMROOT, 'C:/Windows');
+  assert.equal(safe.HOME, '/home/runner');
+  assert.equal(safe.RUSTUP_HOME, '/rustup');
+  assert.equal(safe.CARGO_HOME, '/cargo');
+  assert.equal(safe.RUSTUP_TOOLCHAIN, '1.93.0');
+  assert.equal(safe.CI, 'true');
+  for (const key of ['CARGO_TARGET_DIR', 'RUSTFLAGS', 'AETHER_ONLY_TESTS', 'GITHUB_ENV', 'github_token', 'ACTIONS_RUNTIME_TOKEN', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STEP_SUMMARY', 'GH_TOKEN', 'NODE_OPTIONS']) {
+    assert.equal(Object.keys(safe).some((candidate) => candidate.toUpperCase() === key.toUpperCase()), false, key);
+  }
+});
+
+test('output budget rejects zero, oversized, and combined-over-budget files without consuming allowance', () => {
+  const cap = 96 * 1024 * 1024;
+  assert.equal(outputBudgetDecision(0, 1), 'keep');
+  assert.equal(outputBudgetDecision(0, 0), 'empty');
+  assert.equal(outputBudgetDecision(0, 128 * 1024 * 1024 + 1), 'oversized');
+  assert.equal(outputBudgetDecision(cap - 4, 5), 'artifact_limit');
+  assert.equal(outputBudgetDecision(cap - 4, 4), 'keep');
+  assert.equal(outputBudgetDecision(-1, 4), 'invalid');
+});
+
+test('final manifest reconciliation removes only changed outputs and their smoke claims', () => {
+  const receipt = {
+    outputs: [
+      { name: 'aether-tui', bytes: 10, sha256: 'a'.repeat(64) },
+      { name: 'aether-observer', bytes: 20, sha256: 'b'.repeat(64) },
+    ],
+    smoke_tests: [
+      { name: 'aether-tui', command: '--compute-smoke', status: 'passed', sha256: 'a'.repeat(64) },
+      { name: 'aether-observer', command: '--compute-smoke', status: 'passed', sha256: 'b'.repeat(64) },
+    ], failures: [],
+  };
+  reconcileOutputs(receipt, [
+    { name: 'aether-tui', bytes: 10, sha256: 'a'.repeat(64) },
+    { name: 'aether-observer', bytes: 21, sha256: 'c'.repeat(64) },
+  ]);
+  assert.deepEqual(receipt.outputs.map((item) => item.name), ['aether-tui']);
+  assert.deepEqual(receipt.smoke_tests.map((item) => item.name), ['aether-tui']);
+  assert.equal(receipt.failures.length, 1);
+  assert.equal(receipt.failures[0].step, 'final_digest');
+  assert.equal(JSON.stringify(receipt).includes('c'.repeat(64)), false);
+});
+
+test('failure receipts use fixed reason labels and never retain arbitrary runner text', () => {
+  assert.equal(safeFailureReason({ error: Object.assign(new Error('private path /secret'), { code: 'ETIMEDOUT' }) }), 'timed out');
+  assert.equal(safeFailureReason({ error: Object.assign(new Error('disk full /private'), { code: 'ENOSPC' }) }), 'no space left on device');
+  assert.equal(safeFailureReason({ error: new Error('token=private-value') }), 'runner_error');
+  assert.equal(safeFailureReason({ error: null }), 'command_failed');
 });
 
 test('binary format smoke checks accept ELF and PE headers without executing candidate code', () => {
@@ -111,4 +171,35 @@ test('runtime smoke execution is bounded, hidden on Windows, and never uses a sh
   assert.equal(options.shell, false);
   assert.equal(options.windowsHide, true);
   assert.deepEqual(options.env, { PATH: 'C:/Windows/System32', SystemRoot: 'C:/Windows' });
+});
+
+test('Windows builds keep long tool paths and SDK locations without inheriting focused tests', () => {
+  const paths = 'C:/sdk/bin;'.repeat(500);
+  const hints = verifyEnvironment({ Path: paths, 'ProgramFiles(x86)': 'C:/sdk', AETHER_ONLY_TESTS: 'x' });
+  assert.equal(hints.PATH, paths);
+  assert.equal(hints['PROGRAMFILES(X86)'], 'C:/sdk');
+  assert.equal(hints.AETHER_ONLY_TESTS, undefined);
+});
+
+test('upload starts clean, rechecks copies, and never treats receipt strings as file paths', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'compute-upload-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, 'copies');
+  fs.mkdirSync(source);
+  const items = ['aether-tui.exe', 'aether-observer.exe', 'not-a-product.txt', '../other'];
+  const outputs = items.map(name => {
+    const file = path.join(source, name);
+    fs.writeFileSync(file, 'original');
+    return summarizeFile(file, name);
+  });
+  fs.writeFileSync(path.join(source, 'aether-observer.exe'), 'modified');
+  const receipt = { outputs, smoke_tests: outputs.map(({ name, sha256 }) => ({ name, sha256 })), failures: [] };
+  const upload = stageUpload(root, source, 'windows-x64', receipt);
+  assert.deepEqual(fs.readdirSync(upload).sort(), ['aether-tui.exe', 'receipt.json']);
+  assert.equal(fs.readFileSync(path.join(root, 'other'), 'utf8'), 'original');
+  const saved = JSON.parse(fs.readFileSync(path.join(upload, 'receipt.json'), 'utf8'));
+  assert.deepEqual(saved.outputs.map(x => x.name), ['aether-tui.exe']);
+  assert.deepEqual(saved.smoke_tests.map(x => x.name), ['aether-tui.exe']);
+  assert.equal(saved.failures.length, 3);
+  assert.ok(!JSON.stringify(saved).includes('../other'));
 });
