@@ -150,3 +150,84 @@ fn another_agent_offer_on_a_different_host_still_owns_this_project() {
     assert!(err.contains("agente remoto"));
     assert_eq!(db.lookup(&p,draft.id()).unwrap().phase,Phase::Proposed);
 }
+
+fn event(seq: u64, state: &str, reason: Option<&str>, exit: Option<i32>) -> Value {
+    json!({"seq":seq,"at_ms":1000*seq,"state":state,"reason":reason,"exit_code":exit})
+}
+
+fn activity_page(q:&Value, events:&[Value], complete:bool) -> Value {
+    assert_eq!(q.as_object().unwrap().len(),8);
+    assert_eq!(q["op"],"agent_events");
+    assert_eq!(q["after"],0);
+    json!({"rid":q["rid"],"ok":true,"result":{
+        "run":q["run"],"attempt":1,"epoch":1,"spec_sha":q["spec_sha"],
+        "after":0,"events":events,"complete":complete
+    }})
+}
+
+#[test]
+fn activity_is_opt_in_persists_without_replay_and_never_advances_or_retries_the_attempt() {
+    let (temp,mut db,p) = remote::tests::fixture(Role::Agent);
+    let repo = Checkout::new(&Local, &temp.0);
+    command(&mut db,&repo,&p,"lab codex -- Fix the parser",||10,&none,||Ok(())).unwrap();
+    let draft = db.list(Some(&p)).unwrap().remove(0);
+    let local = format!("actividad {}",draft.id());
+    let update = format!("{local} actualizar");
+    assert!(command(&mut db,&repo,&p,&update,||11,&none,||Ok(())).is_err());
+    let start = format!("confirmar {} {} builder work sin-pago",draft.id(),draft.challenge());
+    let response = command(&mut db,&repo,&p,&start,||12,&|_,_,_|Err("lost".into()),||Ok(())).unwrap();
+    assert!(response.contains("actividad"));
+    let pending = db.lookup(&p,draft.id()).unwrap();
+    assert_eq!(pending.phase,Phase::Uncertain);
+    let events = [event(1,"accepted",None,None),event(2,"running",None,None),
+        event(3,"waiting",Some("quota"),Some(1))];
+    let first = command(&mut db,&repo,&p,&update,||13,&|_,_,q|
+        Ok(activity_page(q,&events[..2],true)),||Ok(())).unwrap();
+    assert!(first.contains("#1") && first.contains("#2") && !first.contains("#3"));
+    drop(db);
+    let mut db = Store::open(&temp.0).unwrap();
+    let next = command(&mut db,&repo,&p,&update,||14,&|_,_,q|
+        Ok(activity_page(q,&events,true)),||Ok(())).unwrap();
+    assert!(!next.contains("#1") && !next.contains("#2") && next.contains("#3") && next.contains("cuota"));
+    let repeated = command(&mut db,&repo,&p,&update,||15,&|_,_,q|
+        Ok(activity_page(q,&events,true)),||Ok(())).unwrap();
+    assert!(repeated.contains("Sin sucesos nuevos") && !repeated.contains("#3"));
+    for which in 0..6 {
+        let result = command(&mut db,&repo,&p,&update,||16,&|_,_,q| {
+            let mut bad = activity_page(q,&events,true);
+            let value = &mut bad["result"];
+            match which {
+                0 => value["events"][1]["at_ms"] = json!(1199),
+                1 => value["events"][1]["raw"] = json!("private material"),
+                2 => value["events"] = json!(events[..2].to_vec()),
+                3 => value["spec_sha"] = json!(pending.digest),
+                4 => value["events"][0].as_object_mut().unwrap().remove("reason").map(|_|()).unwrap(),
+                _ => value["after"] = json!(1),
+            }
+            Ok(bad)
+        },||Ok(())).unwrap_err();
+        assert!(!result.contains("private material"));
+    }
+    machines::set_grant(&db.conn,"lab",&p,Role::Agent,false,1,17).unwrap();
+    assert!(command(&mut db,&repo,&p,&update,||18,&none,||Ok(())).is_err());
+    let local = command(&mut db,&repo,&p,&local,||19,&none,||Ok(())).unwrap();
+    assert!(local.contains("#1") && local.contains("#2") && local.contains("#3") && local.contains("sin reintento"));
+    assert!(!local.contains("Fix the parser"));
+    let same = db.lookup(&p,draft.id()).unwrap();
+    assert_eq!((same.revision,same.phase,same.receipt),(pending.revision,pending.phase,pending.receipt));
+}
+
+#[test]
+fn incomplete_history_never_announces_an_authoritative_outcome() {
+    let (temp,mut db,p) = remote::tests::fixture(Role::Agent);
+    let repo = Checkout::new(&Local,&temp.0);
+    command(&mut db,&repo,&p,"lab codex -- Continue parsing",||10,&none,||Ok(())).unwrap();
+    let draft = db.list(Some(&p)).unwrap().remove(0);
+    let start = format!("confirmar {} {} builder work sin-pago",draft.id(),draft.challenge());
+    command(&mut db,&repo,&p,&start,||12,&|_,_,q| Ok(reply(q,"accepted",None,None)),||Ok(())).unwrap();
+    let update = format!("actividad {} actualizar",draft.id());
+    let shown = command(&mut db,&repo,&p,&update,||13,&|_,_,q|
+        Ok(activity_page(q,&[event(1,"ended",Some("completed"),Some(0))],false)),||Ok(())).unwrap();
+    assert!(shown.contains("incompleto") && shown.contains("no es un recibo"));
+    assert_eq!(db.lookup(&p,draft.id()).unwrap().phase,Phase::Active);
+}

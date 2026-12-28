@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt::Write;
 
+mod activity;
 #[cfg(test)]
 mod tests;
 
-pub(super) const HELP: &str = "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n/llevar resultado <id> · recoger <id> <huella del paquete>\nSesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.";
+pub(super) const HELP: &str = "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n/llevar actividad <id> [actualizar] · /llevar resultado <id> · recoger <id> <huella del paquete>\nSesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.";
 const INVALID: &str = "esa solicitud no corresponde a una sesión de Codex con estos permisos";
 const RECIPE: &str = "codex-agent";
 
@@ -46,15 +47,24 @@ fn route(r: &Record) -> Result<(Route,String),String> {
     Ok((saved,wire))
 }
 
-/// Recover only the destination, never expose the summary to the result flow.
-/// The wire hash binds the node request, not the PC's larger stored plan.
-pub(super) fn result_target(r: &Record) -> Result<Target, String> {
+/// Recover only the approved destination; never expose the summary to the reader.
+fn bound_target(r: &Record) -> Result<Target, String> {
     let (saved, _) = route(r)?;
     let target = saved.target;
     let account = sha256(remote::encode(&target)?.as_bytes());
+    if r.phase == Phase::Proposed || r.account.as_ref() != Some(&account)
+        || r.handle.as_deref().is_some_and(|id| id != r.id()) {
+        return Err(INVALID.into());
+    }
+    Ok(target)
+}
+
+/// The wire hash binds the node request, not the PC's larger stored plan.
+pub(super) fn result_target(r: &Record) -> Result<Target, String> {
+    let target = bound_target(r)?;
     let expected = json!({"state":"ended","reason":"completed","exit_code":0,"attempt":1,"spec_sha":target.wire_sha});
     if r.phase != Phase::Ended || r.stop_requested || r.outcome != Some(Outcome::Passed)
-        || r.handle.as_deref() != Some(r.id()) || r.account.as_ref() != Some(&account)
+        || r.handle.as_deref() != Some(r.id())
         || r.receipt.as_ref() != Some(&expected) {
         return Err("solo se recoge un encargo de Codex terminado correctamente y confirmado".into());
     }
@@ -172,6 +182,9 @@ fn show(r:&Record,now:u64) -> Result<String,String> {
     } else if !matches!(r.phase,Phase::Proposed | Phase::Ended) {
         let _ = write!(out,"\n/llevar actualizar {id}");
     }
+    if bound_target(r).is_ok() {
+        let _ = write!(out,"\n/llevar actividad {id} · añade actualizar para consultar al equipo");
+    }
     if r.phase != Phase::Ended {
         let _ = write!(out,"\n/llevar cancelar {id} {key}");
     } else if result_target(r).is_ok() {
@@ -202,6 +215,10 @@ pub(super) fn command(
     let words: Vec<_> = args.split_whitespace().collect();
     let (id,action) = match words.as_slice() {
         ["ver",id] => return show(&db.lookup(project,id)?,now()),
+        ["actividad",id] | ["actividad",id,"actualizar"] => {
+            let r = db.lookup(project,id)?;
+            return activity::command(db,&r,words.len()==3,&now,request);
+        }
         ["resultado",id] => return super::results::command(db,repo,&db.lookup(project,id)?,None,&now,request),
         ["recoger",id,key] => return super::results::command(db,repo,&db.lookup(project,id)?,Some(*key),&now,request),
         ["actualizar",id] => (*id,Action::Status),
@@ -242,8 +259,9 @@ pub(super) fn command(
 }
 
 /// Unlike status/cancel these queries never advance a run or retry a start.
-/// The node can only seal an already-ended result or read its immutable bytes.
+/// The node can report activity, seal an already-ended result, or read its immutable bytes.
 pub(super) enum Query<'a> {
+    Events,
     Offer,
     Chunk { digest: &'a str, offset: u64 },
 }
@@ -256,11 +274,18 @@ pub(super) fn query(
     db.writable()?;
     let current = db.lookup(&r.plan.run.project, r.id())?;
     if current.revision != r.revision || current.digest != r.digest { return Err(INVALID.into()); }
-    let target = result_target(&current)?;
+    let target = match &action {
+        Query::Events => bound_target(&current)?,
+        _ => result_target(&current)?,
+    };
     let rid = RID.fetch_add(1, Ordering::Relaxed);
     let mut body = json!({"v":1,"rid":rid,"run":r.id(),"attempt":1,"epoch":r.plan.run.epoch,
         "spec_sha":target.wire_sha});
     match action {
+        Query::Events => {
+            body["op"] = json!("agent_events");
+            body["after"] = json!(0);
+        }
         Query::Offer => body["op"] = json!("agent_result"),
         Query::Chunk { digest, offset } => {
             body["op"] = json!("agent_recv");

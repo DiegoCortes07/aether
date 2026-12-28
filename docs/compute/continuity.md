@@ -14,6 +14,7 @@ Usa una [cuenta de agente de confianza](agent.md), distinta de la usada para com
 - `/ausencia` muestra el último estado guardado (por proyecto o, sin selección, en este PC). No consulta el servidor ni envía avisos externos.
 - [`/ausencia informe`](briefing.md) agrupa las tareas de Codex que requieren atención al volver, sin conectarse.
 - [`/ausencia avisos`](notices.md) muestra esperas por cuota, pérdidas de contacto y resultados. Solo `visto <número>` los marca como leídos.
+- [`/llevar actividad <id>`](agent-events.md) muestra los sucesos locales ordenados. Añade `actualizar` para traer los nuevos desde el nodo de ese intento sin modificar su estado.
 - `/llevar ver <id>` muestra la tarjeta local. `/llevar actualizar <id>` consulta únicamente el equipo de esa tarea usando la identidad aprobada. No inicia una sesión nueva.
 - La tarea tiene un límite de cuatro horas. Si el PC se desconecta, manda el supervisor del equipo. El vencimiento del plazo en el reloj del PC **no** confirma una parada.
 - Una señal explícita de cuota deja la tarea en espera, sin reintento ni sustitución de modelo, sesión o cuenta. Si el nodo no respondió, se muestra «no se sabe». No repitas el lanzamiento: consulta el mismo identificador.

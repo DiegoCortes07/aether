@@ -21,3 +21,11 @@ Cada evento representa un estado guardado: `accepted`, `running`, `waiting`, `st
 `complete` solo es verdadero cuando el sidecar íntegro conserva una historia continua desde el estado aceptado y su último evento coincide con el estado durable actual. Si falta o se daña el registro, o una escritura auxiliar falla, se devuelve una lista vacía/incompleta o una historia marcada incompleta; el nodo no reconstruye transiciones pasadas. Un cursor posterior a la última secuencia se rechaza.
 
 El sidecar `events.json` está separado de `status.json`, ligado a run, intento, epoch y digest, limitado a 32 eventos y protegido por el mismo lock que las transiciones. Su escritura es best-effort: nunca impide guardar el estado autoritativo, iniciar el worker o cancelar. Una falla de actividad puede reducir la evidencia disponible, pero no cambia la decisión del supervisor.
+
+## Leer desde el PC
+
+- `/llevar actividad <id>` enseña únicamente el historial que ya está guardado en este PC. No consulta el agente.
+- `/llevar actividad <id> actualizar` pide explícitamente los sucesos al nodo con la cuenta autorizada para el encargo. Solo lista los que no se habían recibido. Para ver los anteriores, usa la primera orden.
+- La hora es UTC según el reloj del nodo. La secuencia, no el reloj del PC, indica el orden. Ante una pausa por cuota no se relanza el agente. Si falta historia el informe lo dice.
+- El PC trae el prefijo completo y acotado para comparar los sucesos ya guardados antes de añadir otros. Una página acortada, alterada, de otro intento o con contenido imprevisto no sustituye las observaciones anteriores.
+- El historial no es el recibo del trabajo ni autoriza recoger el resultado. Para conciliar el estado usa `/llevar actualizar <id>`, incluso si viste un evento de cierre. No repitas el lanzamiento.

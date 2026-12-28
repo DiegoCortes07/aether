@@ -25,7 +25,7 @@ fn safe_machine(machine: &super::machines::Machine, op: &str) -> Result<(String,
     let allowed_state = match machine.state.as_str() {
         "pairing" => matches!(op,"hello"|"probe"),
         "active" => true,
-        "paused" => matches!(op,"hello"|"probe"|"status"|"cancel"|"recv"|"agent_status"|"agent_cancel"|"agent_result"|"agent_recv"),
+        "paused" => matches!(op,"hello"|"probe"|"status"|"cancel"|"recv"|"agent_status"|"agent_cancel"|"agent_result"|"agent_recv"|"agent_events"),
         _ => false,
     };
     if !allowed_state || !alias_ok(id) || !endpoint_ok(&machine.host, &machine.user, machine.port) {
@@ -172,7 +172,7 @@ fn validate_request(body: &Value) -> Result<(Vec<u8>,u64,&str),String> {
     if bytes.len()>MAX_MESSAGE { return Err("request exceeds 1 MiB".into()); }
     let rid=body.get("rid").and_then(Value::as_u64).ok_or_else(||"request rid must be an unsigned integer".to_owned())?;
     let op=body.get("op").and_then(Value::as_str).ok_or_else(||"request must be an aether-node v1 operation".to_owned())?;
-    if body.get("v").and_then(Value::as_u64)!=Some(1) || !matches!(op,"hello"|"probe"|"start"|"status"|"cancel"|"recv"|"put"|"agent_start"|"agent_status"|"agent_cancel"|"agent_result"|"agent_recv") {
+    if body.get("v").and_then(Value::as_u64)!=Some(1) || !matches!(op,"hello"|"probe"|"start"|"status"|"cancel"|"recv"|"put"|"agent_start"|"agent_status"|"agent_cancel"|"agent_result"|"agent_recv"|"agent_events") {
         return Err("request must be an aether-node v1 operation".into());
     }
     Ok((bytes,rid,op))
@@ -241,7 +241,7 @@ mod tests {
         assert!(safe_machine(&pairing,"start").is_err());
         assert!(safe_machine(&pairing,"status").is_err());
         let mut paused=pinned_machine("builder",IDENTITY); paused.state="paused".into();
-        for op in ["agent_start", "agent_status", "agent_cancel", "agent_result", "agent_recv"] {
+        for op in ["agent_start", "agent_status", "agent_cancel", "agent_result", "agent_recv", "agent_events"] {
             assert!(validate_request(&json!({"v":1,"op":op,"rid":7})).is_ok());
             assert!(safe_machine(&pairing,op).is_err());
             assert_eq!(safe_machine(&paused,op).is_ok(),op != "agent_start");
