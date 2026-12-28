@@ -19,6 +19,14 @@ pub(super) fn propose(
 ) -> Result<Record,String> {
     db.writable()?;
     machines::initialize(&db.conn)?;
+    let run = plan(project,commit,level,machine,now)?;
+    let target = Target::bind(&db.conn,&run,Role::Build,&remote::encode(&run)?)?;
+    db.propose(run,json!(target),now,now.saturating_add(remote::EXPIRY))
+}
+
+pub(super) fn plan(
+    project: &str, commit: &str, level: &str, machine: &str, now: u64,
+) -> Result<Run, String> {
     if !matches!(level, "full" | "release") || matches!(machine, "aqui" | "aquí") {
         return Err("elige full o release y un equipo Linux registrado; no se usará este PC".into());
     }
@@ -38,9 +46,7 @@ pub(super) fn propose(
         }],
         limits, retry:RetryBudget::default(), effects:Effects::None, recheck:None, outputs:vec![],
     };
-    let run = Run::new(id,project,commit,machine,"pc",recipe,permit)?;
-    let target = Target::bind(&db.conn,&run,Role::Build,&remote::encode(&run)?)?;
-    db.propose(run,json!(target),now,expires)
+    Run::new(id,project,commit,machine,"pc",recipe,permit)
 }
 
 pub(super) fn target(r: &Record) -> Result<Target,String> {

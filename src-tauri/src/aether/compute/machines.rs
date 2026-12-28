@@ -144,7 +144,7 @@ pub(super) fn endpoint_ok(host: &str, user: &str, port: u16) -> bool {
         && port > 0
 }
 
-fn project_ok(project: &str) -> bool {
+pub(super) fn project_ok(project: &str) -> bool {
     project.len() == 64 && project.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 

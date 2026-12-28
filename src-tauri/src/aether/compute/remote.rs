@@ -123,16 +123,22 @@ impl Target {
                 return Err("ya hay un agente remoto sin cerrar en este proyecto; revisa /ausencia".into());
             }
         }
-        // Aliases for the same host must not bypass admission control.
-        let busy: bool = db.query_row(
+        if self.busy(db)? {
+            return Err("el equipo ya tiene un intento sin cerrar; comprueba su estado antes de lanzar otro".into());
+        }
+        Ok(())
+    }
+
+    /// Same capacity check for previews and admission. Neither aliases nor
+    /// a reservation outside the visible history window free a build slot.
+    pub(super) fn busy(&self, db: &Connection) -> Result<bool, String> {
+        db.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs r JOIN compute_machines m ON r.destination=m.machine_id
              WHERE r.state IN ('offered','active','uncertain') AND m.fingerprint=?1
                AND (m.username=?3 OR (?2 AND EXISTS(
                  SELECT 1 FROM compute_machine_roles mr WHERE mr.machine_id=m.machine_id AND mr.role='build'))))",
             params![self.fingerprint,self.role == Role::Build,self.user], |row| row.get(0))
-            .map_err(|_| "no se pudo reservar la capacidad del equipo")?;
-        if busy { return Err("el equipo ya tiene un intento sin cerrar; comprueba su estado antes de lanzar otro".into()); }
-        Ok(())
+            .map_err(|_| "no se pudo reservar la capacidad del equipo".into())
     }
 }
 

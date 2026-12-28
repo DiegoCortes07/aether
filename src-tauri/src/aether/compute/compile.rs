@@ -12,7 +12,7 @@ mod tests;
 mod cards;
 pub(super) mod analysis;
 
-const HELP: &str = "Trabajos de este proyecto · /compilar full [SHA completo] [en github] prepara Windows y Linux.\n/compilar full|release [SHA completo] en <equipo> propone una receta Linux.\n/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella> · entrega <id>";
+const HELP: &str = "Trabajos de este proyecto · /compilar full [SHA completo] [en github] prepara Windows y Linux.\n/compilar full|release [SHA completo] en <equipo> propone una receta Linux.\n/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella> · entrega <id>\n/compilar destinos [full|release] compara equipos sin conectarse.";
 const FOLDER: &str = "selecciona un proyecto en el radar o escribe /compilar @\"ruta absoluta del proyecto\" full";
 const LOCAL: &str = "Compute no ejecuta pruebas en este PC ni lo usa como alternativa; conserva el flujo local habitual para una petición explícita";
 const ORIGIN: &str = "el origin actual no coincide con el destino de la solicitud; no se accedió a GitHub";
@@ -47,6 +47,8 @@ pub(super) fn command(
     let (record, note) = match words.as_slice() {
         [] | ["lista"] => return cards::list(db, project, now()),
         ["ayuda"] | ["help"] => return Ok(help()),
+        ["destinos"] => return super::placement::summary(db, project, "full", now()),
+        ["destinos", level] => return super::placement::summary(db, project, level, now()),
         ["aquí" | "aqui"] | ["full", "aquí" | "aqui"] => return Err(LOCAL.into()),
         [level @ ("full" | "release"), tail @ ..] => {
             let (explicit, target) = match tail {

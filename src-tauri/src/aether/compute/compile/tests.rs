@@ -40,6 +40,10 @@ fn compile_presents_a_local_card_and_only_its_project_can_confirm_or_cancel() {
         assert!(call(&mut db, &one, bad).is_err());
     }
     assert!(db.list(None).unwrap().is_empty());
+    let destinations = call(&mut db, &one, "destinos").unwrap();
+    assert!(destinations.contains("No hay equipos elegibles") && destinations.contains("GitHub Actions"));
+    assert!(call(&mut db, &one, "destinos quick").is_err());
+    assert!(db.list(None).unwrap().is_empty());
     let result = call(&mut db,&one,"full en github").unwrap();
     let r = db.list(Some(&one)).unwrap().pop().unwrap();
     for text in ["Windows", "Linux", "150 min", "0 USD", "org/app", COMMIT, MAIN, r.challenge(), "/compilar confirmar", "sin-pago", "bloqueo-cero"] {

@@ -11,6 +11,7 @@ pub(crate) mod measurements;
 mod node;
 mod ownership;
 pub(super) mod pack;
+mod placement;
 mod remote;
 mod source;
 mod spending;
