@@ -6,4 +6,6 @@ Las carpetas de trabajo que comparten el mismo directorio Git común usan un ide
 
 Para Actions se necesitan un único `origin` de github.com, la referencia local `origin/HEAD` y una rama de `origin` cuyo historial contenga el commit. Si faltan estas referencias, actualízalas por separado. Compute no hace `fetch`, `push` ni crea ramas. La referencia local **no basta** para ejecutar: el proveedor deberá confirmar esas identidades y el contenido del flujo tras tu autorización. Una URL con credenciales, otro host o una referencia ambigua no sirven.
 
+Si varias ramas contienen el SHA, se prefiere una que lo tenga en la punta, con preferencia por la predeterminada en caso de empate. Puedes fijar otra referencia publicadora con `/compilar full <SHA> en github desde <rama>`. Escribe el nombre exacto, por ejemplo `release/estable`, sin `refs/` ni `origin/`. Si no contiene ese SHA, no se elige otra. Cuando la punta no es el candidato, la tarjeta muestra ambos SHA. El controlador sigue siendo el de la rama predeterminada protegida.
+
 Si la rama de control o la rama publicada avanza, descarta la propuesta y prepara otra con las referencias actualizadas. El historial de un trabajo ya enviado se consulta por su identidad original, no por la rama actual.

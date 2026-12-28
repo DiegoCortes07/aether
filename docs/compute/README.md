@@ -4,7 +4,7 @@
 
 | Quiero… | Empieza por | ¿Sale algo del PC? |
 |---|---|---|
-| Ver trabajos y recuperar una descarga | `/compilar`, después `/compilar ver <id>` | No, hasta consultar o recoger |
+| Ver trabajos y recuperar una descarga | `/compilar` o `/compilar buscar <SHA>`, después `/compilar ver <id>` | No, hasta consultar o recoger |
 | Probar un commit en Windows y Linux | `/compilar full <SHA> en github` | No al proponer. Confirmar usa GitHub y consume cuota |
 | Compilar en una VM Linux ya creada | `/equipos proyecto`, [preparación manual](manual-setup.md) | Registrar y preparar es local. La sonda confirmada usa SSH |
 | Comparar equipos y tiempos | [`/compilar destinos`](placement.md) y [`/compilar recursos [id]`](measurements.md) | No |
@@ -18,8 +18,8 @@ Son órdenes directas del chat, no mensajes al modelo. Selecciona la sesión de 
 
 Necesitas un repositorio privado, el [flujo manual y su controlador](validation.md) en la rama predeterminada protegida y una sesión autorizada de `gh`. **Una rama que solo existe en tu PC no está disponible en Actions**. No hay subida automática ni rama temporal. Si no puedes garantizar que la facturación está bloqueada, no confirmes. Revisa las [condiciones y el coste de Actions](actions.md).
 
-1. **Proponer.** `/compilar full <SHA> en github` prepara el commit de 40 caracteres. Puedes omitir el SHA para un HEAD limpio. Revisa repositorio, cuenta, commit probado, control, cuota y plazo.
-2. **Decidir.** Solo si coinciden, usa la línea `/compilar confirmar …` de esa tarjeta antes del vencimiento. La huella identifica la petición, **no** es el SHA de Git. La cuenta y la condición de facturación deben ser tuyas. No confirmes una segunda vez si no llegó respuesta.
+1. **Proponer.** `/compilar full <SHA> en github` prepara el commit de 40 caracteres. Puedes omitir el SHA para un HEAD limpio. Si hay varias ramas que lo contienen, puedes [elegir una](source.md) añadiendo `desde <rama>`. Revisa repositorio, commit, control, cuota y plazo.
+2. **Decidir.** Con tu permiso, `/compilar comprobar …` consulta la cuenta de GitHub, la visibilidad, la rama y el controlador sin lanzar nada. No comprueba la facturación. Solo si coinciden, usa la línea `/compilar confirmar …` de esa tarjeta antes del vencimiento. La huella identifica la petición, **no** es el SHA de Git. La cuenta y la condición de facturación deben ser tuyas. No confirmes una segunda vez si no llegó respuesta.
 3. **Consultar.** `/compilar actualizar <id>` usa el mismo proveedor. Puedes cerrar Aether y volver con `/compilar`. Un estado incierto no indica rechazo ni finalización. Para detener, usa `/compilar cancelar <id> <huella>` y consulta hasta obtener evidencia del resultado.
 4. **Recoger.** `/compilar recoger <id> <huella> todos` recupera lo disponible, aunque alguna prueba falle. Sin selector o con `todos`, comprueba y reutiliza las copias completas. `windows` y `linux` piden una copia nueva de esa plataforma. Repite después de un corte; no repitas la ejecución. No se abren ni instalan ejecutables.
 5. **Comprobar.** `/compilar archivos <id>` vuelve a leer tamaños y SHA-256 sin red. `/compilar entrega <id>` exige [evidencia de ambas plataformas](delivery.md) para el HEAD limpio exacto. No integra, no publica y no sustituye la autorización del responsable de `develop`.
@@ -34,7 +34,7 @@ Necesitas un repositorio privado, el [flujo manual y su controlador](validation.
 4. `/compilar full <SHA> en <alias>` propone pruebas Linux; `/compilar release <SHA> en <alias>` propone sus cinco binarios. **Son dos solicitudes distintas**. [Comprobar la preparación](readiness.md) consulta la máquina sin enviar el código ni aprobar el trabajo. No certifica capacidad futura.
 5. Tras confirmar, usa `actualizar` para el [progreso](progress.md). Para un `release` correcto usa `/compilar recoger <id> <huella> linux`. Si se corta, repite la misma [transferencia](transfers.md). Esta ruta no valida Windows.
 
-El corte declarado en Aether no sustituye al del proveedor. Comprueba en Google la VM, discos, IP y cargos pendientes, incluso si dejaste de ver el equipo en Aether. [Qué está preparado y qué no para Google](google.md).
+Puedes [ensayar cuánto margen queda](google.md#ensayo-local-de-dos-cortes) con `/gasto manual margen …`. El corte declarado en Aether no sustituye al del proveedor. Comprueba en Google la VM, discos, IP y cargos pendientes, incluso si dejaste de ver el equipo en Aether. [Qué está preparado y qué no para Google](google.md).
 
 ## 3. Llevar una tarea, no una sesión
 

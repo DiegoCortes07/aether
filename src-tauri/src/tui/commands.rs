@@ -134,7 +134,7 @@ pub(crate) const COMMANDS: [Command; 89] = [
     // After `budget`, so `/b` still completes to `/budget`.
     Command { name: "benchmarks", usage: "/benchmarks [agentes|…] [7d] [filtro]", about: "compara rapidez, coste, tokens y detalle de las respuestas (24h, 7d, 30d o todo)", takes_args: true },
     Command { name: "computer", usage: "/computer [<tarea>|on|off|pausa|motor|…]", about: "usa tu computador por ti: pídele algo; Esc dos veces lo detiene y /computer off lo cierra", takes_args: true },
-    Command { name: "compilar", usage: "/compilar [full|release|destinos|recursos|ver|comprobar|confirmar|actualizar|recoger|archivos|cancelar|cerrar|entrega|avisar …]", about: "pruebas y binarios fuera del PC; pide confirmación para enviar o descargar", takes_args: true },
+    Command { name: "compilar", usage: "/compilar [full|release|destinos|recursos|buscar|ver|comprobar|confirmar|actualizar|recoger|archivos|cancelar|cerrar|entrega|avisar …]", about: "pruebas y binarios fuera del PC; pide confirmación para enviar o descargar", takes_args: true },
     Command { name: "equipos", usage: "/equipos [proyecto|preparar|instantanea|enviar|ver|permiso|ayuda …]", about: "máquinas y permisos por proyecto; pide confirmación para autorizar", takes_args: true },
     Command { name: "gasto", usage: "/gasto [status|manual|recovery|google-plan|help …]", about: "topes, créditos y simulaciones locales; el gasto real está desactivado", takes_args: true },
     Command { name: "ausencia", usage: "/ausencia [@carpeta] [informe | avisos [visto <número>]]", about: "revisa actividad local, compilaciones, envíos, Codex y avisos sin contactar equipos", takes_args: true },

@@ -334,3 +334,13 @@ fn registry_pins_the_provider_help_names_every_engine_in_setup_order() {
     for id in crate::assistant::registry::IDS { assert!(PROVIDER_USAGE.split(" | ").any(|w| w.ends_with(id)), "a new engine row is listed in the usage: {id}"); }
     assert!(API_HELP.starts_with("anthropic-api y openai-api: facturación por clave API (no sesión CLI)."));
 }
+
+#[test]
+fn compute_build_search_and_recovery_are_discoverable_without_a_new_top_level_command() {
+    let command = find("compilar").unwrap();
+    assert!(command.takes_args);
+    for action in ["buscar", "ver", "comprobar", "confirmar", "actualizar", "recoger", "archivos", "entrega"] {
+        assert!(command.usage.contains(action), "{}: {action}", command.usage);
+    }
+    assert!(command.about.contains("fuera del PC") && command.about.contains("confirmación"));
+}
