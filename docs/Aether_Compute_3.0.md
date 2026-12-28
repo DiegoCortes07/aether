@@ -4949,3 +4949,366 @@ hf jobs uv run --detach --flavor l4x1 --timeout 2h --scheduling-timeout 30m \
 El coste máximo es el precio por hora de T13 multiplicado por las dos horas. Interrumpirlo a propósito y volver a lanzarlo con el mismo bucket y la opción de reanudar de su biblioteca comprueba si el código continúa donde estaba. Modal es otra opción para esta prueba, porque su plan gratuito [incluye 30 USD de crédito al mes](https://modal.com/pricing) (27-12-2026).
 
 [Volver al índice](#indice)
+
+---
+
+<a id="t19"></a>
+
+## T19. Formato de los flujos
+
+Este apartado completa la sección 19 con lo que necesita quien construye: la orden `aether run` y la herramienta `aether_run`, que llegan con C39 (la puerta para guiones y agentes); el ejemplo A completo como guion; y el borrador del formato declarativo, que solo se construirá si se abre C41 (formato) y C42 (motor). Las claves de receta están en la sección 6.3 y en T6.3. Todo es propuesta, salvo lo que lleva una ruta con número de línea.
+
+### T19.1 Acciones de `aether run` y `aether_run`
+
+Un guion usa la orden `aether run`; un agente, la herramienta `aether_run` o la misma orden. Las dos llegan al mismo código y admiten las mismas acciones. Una **hija** es la ejecución que resulta de una petición; el **sobre** es la clave `delegated` de quien pide.
+
+| Acción | Orden | Respuesta |
+|---|---|---|
+| `list` | `aether run list` | Lo que queda del sobre y cada hija con su estado |
+| `request` | `aether run request <clave> '<json>'` | Vuelve enseguida con `accepted` o `pending` |
+| `wait` | `aether run wait <clave>…` | Cuando todas han acabado, una lista con un resultado por clave, en el mismo orden |
+| `cancel` | `aether run cancel <clave>` | El estado de esa hija. Solo alcanza a las hijas de quien la pide |
+
+Una petición tiene una de estas dos formas:
+
+```jsonl
+{"recipe":"project:verify.full","code":"a1b2c3d…","params":{},"needs":{"os":"linux"},"limits":{"timeSecs":3600}}
+{"to":"implementar","task":"Corrige lo que señalan estos recibos","evidence":["probar-1"],"limits":{"timeSecs":3600}}
+```
+
+| Campo | Regla |
+|---|---|
+| `recipe` | Nombre de una receta. `needs`, `limits`, `params` e `inputs` la modifican como indica T6.3 |
+| `code` | El código de quien pide o un commit entregado por una de sus hijas. Cualquier otro se rechaza. Si falta, el de quien pide; en un agente, su último commit |
+| `to` | Clave de un agente ya pedido: le da otro encargo, que conserva su conversación |
+| `evidence` | Claves cuyos recibos y final de registro se entregan con el encargo, marcados como no confiables. Si `failed_tests` y `base_failed_tests` se conocen, solo van las pruebas nuevas |
+
+Cada elemento que devuelve `wait` tiene esta forma. Lo que no se conoce o no se aplica es `null`:
+
+```json
+{"key":"probar-1","run":"9b1e4c70-55d2-4f0a-8a31-7f2c6e0d1b94","attempt":1,
+ "outcome":"failed","class":"code","verdict":null,"reason":null,"commit":"a1b2c3d…",
+ "failed_tests":["notas::busca_por_etiqueta"],"findings":null,"values":{"tests_failed":1},
+ "metrics":{},"outputs":[],"cost_micro":0,"summary":"1 prueba nueva falla"}
+```
+
+- En un agente, el resultado es el de su encargo y no el de su proceso: aparece cuando el encargo queda en `done`, aunque el agente siga vivo. `commit` es el que entregó con ese encargo, y no cambia después.
+- Un encargo de edición sin ningún commit nuevo acaba en `failed`, con `reason: no_change`.
+- Un resultado malo no es un error de la orden, que termina con código 0. Con `2`, la petición está mal formada; con `3`, se negó (`denied`) o la clave ya existe con otro contenido (`conflict`); con `4`, la orden se usó fuera de una ejecución con sobre. El motivo sale en JSON por la salida de errores.
+- En la herramienta, `wait` admite `maxSecs` y vuelve con lo que haya en ese tiempo, para no depender de cuánto espera cada CLI. Un agente tampoco necesita esperar: puede terminar su turno y recibir el resultado como un encargo nuevo.
+
+Hoy el lanzador `aether` no tiene la orden `run` (`npm/aether/bin/aether.js:39-50`). En una cuenta de compilación solo se instala el nodo, así que el supervisor pondrá al principio del `PATH` del intento una orden `aether` que atiende `run`. Es el método que ya usa la cola de compilaciones (`crates/aether-worktrees/src/shim.rs:1-6`).
+
+### T19.2 Reglas de las hijas
+
+**Qué ocurre al pedir.** El responsable, la máquina que decide el paso siguiente (sección 6.9), sigue este orden:
+
+1. Busca la pareja formada por quien pide y la clave, que es única en `runs` (`parent_run` y `child_key`, T7.2). Si existe con la misma huella de petición, devuelve su estado. Si la huella es otra, responde `conflict`.
+2. Si la petición está prohibida (sección 19.5), responde `denied`.
+3. Si cabe en el sobre, guarda la hija y su reserva de dinero en una sola transacción, con la aprobación `by: run:<id>` (T6.9), y responde `accepted`.
+4. Si no cabe, guarda la propuesta, crea una tarjeta y responde `pending`. `wait` espera también a la persona; si dice que no, la hija acaba en `refused`, con `reason: not_approved`.
+
+**Cómo viaja.** No se abre ningún puerto. La orden deja la petición en la carpeta del intento, el responsable la recoge por el enlace como un suceso y contesta con `put`; la respuesta aparece en `inbox/`. Con Aether abierto tarda segundos. Con el PC apagado la recoge `tick`, que se ejecuta cada dos minutos (T6.5), de modo que cada paso puede empezar hasta dos minutos más tarde.
+
+**Reglas de vida.**
+
+- Una hija no puede pedir otras: hay un solo nivel.
+- Una tarea con sobre coordina y no trabaja: no ocupa el turno de trabajos pesados de su máquina y se limita a un hilo y 512 MB (propuesta). Si ocupara el turno, una hija enviada a la misma máquina esperaría para siempre.
+- `limits.timeSecs` del guion incluye la espera por sus hijas. `delegated.timeSecs` es la suma del tiempo activo de todas ellas.
+- `limits.cost` del guion es el máximo de toda la ejecución, hijas incluidas. Todas gastan del mismo importe, que se reserva a nombre de la ejecución raíz (sección 13).
+- Si el intento del guion se interrumpe y habrá otro, las hijas continúan. Si el guion acaba, se pide parar a las que sigan en marcha y se cierran sus agentes; lo entregado se conserva.
+
+**Cómo se escribe un guion que se puede repetir.** El intento nuevo empieza por la primera línea. Llega al mismo punto sin repetir trabajo si cumple cuatro condiciones:
+
+1. Cada clave sale del lugar del guion y del número de pasada, nunca de la hora ni de un valor aleatorio.
+2. Las decisiones usan solo parámetros y resultados de `wait`.
+3. El guion no publica, envía ni borra nada por su cuenta. Así puede declarar `effects: idempotent`.
+4. Cada bucle tiene un máximo escrito.
+
+Un guion con un error acaba en `failed` y no se reintenta. Corregirlo exige otro commit y, por tanto, otra ejecución, que empieza de cero; los commits y recibos anteriores siguen disponibles.
+
+### T19.3 Ejemplo A como guion
+
+Codex implementa; GitHub Actions compila en Windows mientras `taller` prueba en Linux; los errores vuelven a Codex; Claude revisa y la persona decide. Son cuatro archivos del proyecto. Se propone que C39 los incluya con Aether, para usarlos sin escribir nada.
+
+`.aether/recipes/implementar.json` y `.aether/recipes/revisar.json`:
+
+```json
+{"recipe":1,"name":"implementar","title":"Implementar con Codex","kind":"agent","source":"project",
+ "agent":"codex","mode":"autonomous","access":"edit","task":"{{objetivo}}",
+ "params":{"objetivo":{"type":"text","required":true}},
+ "needs":{"os":"linux"},"limits":{"timeSecs":14400},"effects":"external"}
+```
+
+```json
+{"recipe":1,"name":"revisar","title":"Revisar con Claude","kind":"agent","source":"project",
+ "agent":"claude","mode":"autonomous","access":"read","returns":"findings",
+ "task":"Revisa estos cambios frente al objetivo: {{objetivo}}",
+ "params":{"objetivo":{"type":"text","required":true}},
+ "needs":{"os":"linux"},"limits":{"timeSecs":1800},"effects":"external"}
+```
+
+`.aether/recipes/entrega.json`, la receta del guion:
+
+```json
+{"recipe":1,"name":"entrega","title":"Implementar, verificar y revisar","kind":"task","source":"project",
+ "params":{"objetivo":{"type":"text","required":true}},
+ "env":{"kind":"native","tools":{"node":{"version":"24"}}},
+ "steps":[{"run":["node",".aether/flows/entrega.mjs"]}],
+ "needs":{"os":"linux"},
+ "limits":{"timeSecs":32400,"cost":{"currency":"USD","max_micro":2500000}},
+ "delegated":{"recipes":["implementar","revisar","project:build","project:verify.full"],
+              "runs":10,"parallel":2,"timeSecs":41400,
+              "cost":{"currency":"USD","max_micro":2500000}},
+ "retry":{"on":["infrastructure"],"max":2},"effects":"idempotent"}
+```
+
+`.aether/flows/entrega.mjs`:
+
+```js
+import { execFileSync } from "node:child_process";
+import { appendFileSync, readFileSync } from "node:fs";
+
+const aether = (...args) => JSON.parse(execFileSync("aether", ["run", ...args], { encoding: "utf8" }));
+const pedir = (clave, trabajo) => aether("request", clave, JSON.stringify(trabajo));
+const esperar = (...claves) => aether("wait", ...claves);
+const bien = r => r.outcome === "ok" || r.verdict === "preexisting";
+const { objetivo } = JSON.parse(readFileSync(process.env.AETHER_PARAMS, "utf8"));
+const PASADAS = 3;
+let final = "Se agotaron las pasadas", lista = false;
+
+pedir("implementar", { recipe: "implementar", params: { objetivo } });
+let [entrega] = esperar("implementar");
+
+for (let n = 1; n <= PASADAS; n++) {
+  if (!bien(entrega)) { final = `Codex no entregó: ${entrega.summary}`; break; }
+  const code = entrega.commit;
+  pedir(`compilar-${n}`, { recipe: "project:build", code, needs: { os: "windows", arch: "x64" },
+    limits: { timeSecs: 3600, cost: { currency: "USD", max_micro: 750000 } } });
+  pedir(`probar-${n}`, { recipe: "project:verify.full", code, needs: { os: "linux", arch: "x64" },
+    limits: { timeSecs: 3600 } });
+  const malas = esperar(`compilar-${n}`, `probar-${n}`).filter(r => !bien(r));
+  if (malas.some(r => r.class !== "code")) { final = "Hace falta una persona: no es un fallo del código"; break; }
+
+  if (!malas.length) {
+    pedir(`revisar-${n}`, { recipe: "revisar", code, params: { objetivo } });
+    const [revision] = esperar(`revisar-${n}`);
+    if (!bien(revision)) { final = "La revisión no terminó"; break; }
+    if (!revision.findings.some(h => h.severity === "blocker")) { final = "Lista para decidir"; lista = true; break; }
+    malas.push(revision);
+  }
+  if (n === PASADAS) break;
+  pedir(`corregir-${n}`, { to: "implementar", task: "Corrige lo que señalan estos recibos",
+    evidence: malas.map(r => r.key), limits: { timeSecs: 3600 } });
+  [entrega] = esperar(`corregir-${n}`);
+}
+
+appendFileSync(process.env.AETHER_REPORT,
+  JSON.stringify({ type: "result", values: { lista, commit: entrega.commit }, summary: final }) + "\n");
+process.exitCode = lista ? 0 : 1;
+```
+
+La petición del chat añade el objetivo, el responsable y las máquinas autorizadas:
+
+```json
+{"recipe":"entrega","owner":"taller-planes",
+ "params":{"objetivo":"Añadir la búsqueda por etiqueta con sus pruebas"},
+ "machines":["taller","taller-agentes","github-actions"]}
+```
+
+- `taller`, `taller-agentes` y `taller-planes` son tres cuentas del mismo equipo (sección 5.4). El guion y las pruebas corren en la primera; Codex y Claude, en la segunda; la tercera decide y guarda las claves. Quien reparte es el permiso de cada máquina, así que las recetas no nombran equipos y sirven en otro proyecto.
+- El recibo de `compilar-n` lleva `built_on: windows-x64` y `tested_on: null`: «compilado, sin probar». Las pruebas en Linux no demuestran que el `.exe` funcione. Para probarlo se cambia `project:build` por una receta que también ejecute las pruebas en Windows (sección 17.10).
+- Compilar en GitHub un commit que solo existe en `taller-agentes` exige publicar una rama temporal, con el permiso de ese proyecto (C17, pregunta P11). Con el PC apagado, `taller-planes` necesita además una credencial propia de GitHub.
+- `findings` es la opinión de un modelo: puede pedir otra pasada, dentro del máximo, pero no aprobar ni integrar.
+
+**Comprobación histórica consignada en el borrador.** El 27-12-2026 se ejecutaron este guion y el de la sección 19.1 contra un sustituto de `aether run` que aplica las reglas de T19.2: claves únicas, `conflict` y commits conocidos. Se recorrieron 428 secuencias distintas de hijas y resultados, y se cortó el guion en cada una de sus llamadas, antes y después de quedar guardada: 13.068 cortes. En todos, el segundo arranque terminó con las mismas hijas, ninguna repetida, y con el mismo resultado. Los máximos observados fueron 10 hijas y 6 turnos. La prueba comprueba los guiones, no la puerta de C39, que aún no existe.
+
+### T19.4 Peor caso del ejemplo A
+
+Es una estimación a partir de los límites, no una medida:
+
+| Concepto | Cálculo | Máximo |
+|---|---|---|
+| Ejecuciones hijas | 1 de Codex + 3 compilaciones + 3 pruebas + 3 revisiones | 10 |
+| Turnos de agente | 1 inicial + 2 correcciones + 3 revisiones | 6 |
+| Tiempo activo de las hijas | 4 h de Codex + 3 h + 3 h + 1,5 h de Claude | 11,5 h, el límite del sobre |
+| Duración sin esperas de turno | 4 h de Codex + 3 h con compilar y probar a la vez + 1,5 h de Claude | 8,5 h; el límite del guion es de 9 h |
+| Dinero de máquinas | 3 × 60 min × 0,010 USD | 1,80 USD. Se autorizan 3 × 0,75 = 2,25, dentro del tope de 2,50 |
+
+El precio es el de Windows x64 de 2 núcleos en [GitHub Actions](https://docs.github.com/en/billing/reference/actions-runner-pricing) a 27-12-2026, para un repositorio privado y sin descontar el uso incluido en el plan. En uno público no se cobra y `cost` puede ser `null`. El consumo de las suscripciones de Codex y Claude va aparte.
+
+### T19.5 Formato declarativo (borrador hasta C41)
+
+Un flujo declarativo es una receta con `kind: workflow` cuyos pasos decide un motor en la máquina responsable. Las claves están en T6.3; este es su significado:
+
+| Paso | Qué hace |
+|---|---|
+| `run` | Crea una ejecución a partir de una receta con nombre o escrita dentro |
+| `assign` | Da otro encargo a un agente del flujo que sigue vivo |
+| `repeat` | Repite `steps` hasta cumplir `until`, con `max` obligatorio; `between` corre solo si queda otra pasada |
+| `each` | Una ejecución por elemento de una lista o rejilla: crea una serie. Con `allowFailed`, un fallo no detiene las demás |
+| `select` | Elige, entre las ejecuciones de un `each` que acabaron en `ok`, la mejor según una métrica; con los mismos datos, el mismo resultado |
+| `ask` | Pregunta a la persona y espera sin ocupar máquinas |
+
+- **Dependencias.** `after` nombra los pasos previos, que deben acabar en `ok` salvo que `when` diga otra cosa. Lo que no depende entre sí corre en paralelo hasta `limits.parallel`. El `id` es único en el flujo y, dentro de un bucle, nombra su última pasada.
+- **Condiciones.** `when` y `until` comparan un hecho de un paso con un valor fijo: `outcome`, `class`, `verdict`, `exit` o `answer`, por igualdad, y `metric` con `min` o `max`. Se combinan con `all` y `any`. No hay un lenguaje de expresiones ni se lee texto de un registro o de una respuesta libre. Un hecho desconocido no cumple.
+- **Final de un bucle.** Acaba en `ok` si cumple `until`; en `failed`, si agota `max`, si `between` no deja un commit nuevo o si el mismo paso repite dos veces seguidas el mismo error.
+- **Fallos que no son del código.** `environment` y `needs_user` detienen esa rama y preguntan.
+- **Límites del formato** (propuesta sin medir): 40 pasos, dos niveles de anidamiento y `max` hasta 10.
+
+**Reinicio.** El motor guarda cada paso en `workflow_nodes` (T7.2). Un intento nuevo relee esa tabla, pregunta por cada hija y decide solo con recibos y encargos terminados. Si una hija no responde, el paso queda en `uncertain` y no se repite.
+
+**Qué se reutilizaría.** El motor nocturno ya elige sin modelo qué hacer después, pero modifica su estado mientras decide y devuelve un solo paso (`src-tauri/src/aether/workbench/night/schedule.rs:36`): C42 separaría la decisión del cambio de estado y devolvería varios pasos. También guarda cada intento antes de lanzarlo y descarta los resultados que llegan tras una pausa o fuera de plazo (`src-tauri/src/aether/workbench/night/engine.rs:240-275`). No se reutilizaría su clasificación de fallos, que busca palabras como «permiso» o «429» en el mensaje (`src-tauri/src/aether/workbench/night/engine.rs:293-347`).
+
+### T19.6 Ejemplo A en formato declarativo
+
+El mismo ejemplo, con las recetas `implementar` y `revisar` de T19.3:
+
+```json
+{"recipe":1,"name":"entrega-declarada","title":"Implementar, verificar y revisar",
+ "kind":"workflow","source":"project",
+ "params":{"objetivo":{"type":"text","required":true}},
+ "limits":{"timeSecs":32400,"cost":{"currency":"USD","max_micro":2500000},
+           "runs":10,"agentTurns":6,"parallel":2},
+ "retry":{"on":["infrastructure"],"max":2},"effects":"idempotent",
+ "steps":[
+  {"id":"implementar","run":{"recipe":"implementar","params":{"objetivo":"{{objetivo}}"}}},
+  {"id":"entrega","after":["implementar"],"repeat":{"max":3,
+    "until":{"step":"revisar","metric":"blockers","max":0},
+    "steps":[
+     {"id":"compilar","run":{"recipe":"project:build","code":"implementar.code",
+       "needs":{"os":"windows","arch":"x64"},
+       "limits":{"timeSecs":3600,"cost":{"currency":"USD","max_micro":750000}}}},
+     {"id":"probar","run":{"recipe":"project:verify.full","code":"implementar.code",
+       "needs":{"os":"linux","arch":"x64"},"limits":{"timeSecs":3600}}},
+     {"id":"revisar","after":["compilar","probar"],
+      "when":{"all":[{"step":"compilar","outcome":"ok"},
+        {"any":[{"step":"probar","outcome":"ok"},{"step":"probar","verdict":"preexisting"}]}]},
+      "run":{"recipe":"revisar","code":"implementar.code","params":{"objetivo":"{{objetivo}}"}}}],
+    "between":[
+     {"id":"corregir",
+      "when":{"any":[{"step":"compilar","class":"code"},{"step":"probar","class":"code"},
+                     {"step":"revisar","metric":"blockers","min":1}]},
+      "assign":{"to":"implementar","task":"Corrige lo que señalan estos recibos",
+                "evidence":["compilar","probar","revisar"],"limits":{"timeSecs":3600}}}]}},
+  {"id":"decidir","after":["entrega"],
+   "when":{"any":[{"step":"entrega","outcome":"ok"},{"step":"entrega","outcome":"failed"}]},
+   "ask":{"question":"¿Qué se hace con esta entrega?",
+     "show":["implementar.diff","compilar.receipt","probar.receipt","revisar.findings","cost"],
+     "options":["preparar integración","pedir cambios","descartar"]}}]}
+```
+
+| Diferencia | Guion | Formato declarativo |
+|---|---|---|
+| Qué enseña la tarjeta | El sobre: recetas, máquinas y máximos | Además, todos los pasos y sus condiciones |
+| Qué enseña la vista | Las hijas según se piden | También los pasos que faltan |
+| Decisión final | El guion acaba y la vista ofrece las opciones | El paso `ask` mantiene abierto el flujo sin ocupar máquinas |
+| Tras un reinicio | Se vuelve a leer desde el principio y las claves evitan repetir | Continúa desde `workflow_nodes` |
+| Qué hay que construir | Solo C39 | C39, el formato, su validador y el motor |
+
+[Volver al índice](#indice)
+
+---
+
+<a id="t20"></a>
+
+## T20. Catálogo de tecnologías
+
+Este apartado completa las secciones 20 y 21: qué hace cada herramienta, con qué licencia, dónde funciona, cuánto cuesta tenerla y por qué se usa o se descarta. Todo procede de las páginas enlazadas, consultadas el 27-12-2026. «Sin confirmar» significa que la documentación leída no lo dice. Los precios del cómputo están en T13.
+
+### T20.1 Herramientas que se usan
+
+La columna «Windows» indica si la herramienta funciona en el PC que da las órdenes o en una máquina Windows que ejecuta trabajos. Tener un cliente para Windows no significa ejecutar trabajos en Windows.
+
+| Herramienta y licencia | Para qué | Windows | Qué cuesta tenerla | Cómo se usa | Unidad y fase |
+|---|---|---|---|---|---|
+| GitHub Actions ([ejecutor MIT](https://github.com/actions/runner), servicio propietario) | Compilar y probar en Windows y Linux sin máquina propia | PC y máquina | Minutos, y código publicado. Las máquinas estándar tienen [14 GB de disco](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) | Primer ejecutor. Los flujos `.github/workflows/ci.yml` y `.github/workflows/release.yml` ya funcionan; falta validar el piloto que lanza trabajos desde Aether (`src-tauri/src/aether/cloud/github.rs:159`) | C1, fase 1; C7 y C17, fase 2 |
+| `rust-cache` ([LGPL-3.0](https://github.com/Swatinem/rust-cache)) | Conservar dependencias de Rust entre ejecuciones de Actions | PC y máquina | Ninguno; ocupa la caché de GitHub | Se conserva: ya lo usan los dos flujos (`.github/workflows/ci.yml:36`, `.github/workflows/release.yml:42`) | C1 y C7 |
+| OpenSSH ([tipo BSD](https://www.openssh.org/)) | Canal, terminales y transporte de Git | PC y máquina, como [componente opcional](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh-overview) | Ningún servicio nuevo en el PC | Se usa dentro, sin reenvío de puertos | C10 y C19, fases 2 y 3 |
+| systemd ([LGPL-2.1 o posterior](https://raw.githubusercontent.com/systemd/systemd/main/LICENSES/README.md)) | Mantener vivo cada supervisor, limitar su [duración](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html) y lanzar horarios | No | Ya está en la mayoría de los Linux; exige [permanencia tras cerrar sesión](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html) | Se usa dentro | C9, fase 2; planes y horarios, C24 y C26, fase 4 |
+| Git ([GPL-2.0](https://raw.githubusercontent.com/git/git/master/COPYING)) | Código exacto de ida y vuelta | PC y máquina | Ninguno: Aether ya lo llama como programa externo (`crates/aether-worktrees/src/git.rs:31`) | Con `git push` y `git fetch` por el mismo SSH | C13, fase 2 |
+| rustup y uv ([Apache-2.0 o MIT](https://github.com/astral-sh/uv)), mise ([MIT](https://github.com/jdx/mise)) | Versiones de lenguajes en el entorno `native` | PC y máquina | Un binario cada uno; no instalan Visual Studio | Si el proyecto las declara | C15, fase 2 |
+| sccache ([Apache-2.0](https://github.com/mozilla/sccache)) | Caché de compilación en máquinas vacías | PC y máquina | Un proceso local. [No guarda el enlazado](https://raw.githubusercontent.com/mozilla/sccache/main/README.md) | Solo como caché. Aether la activa en los pasos cuyo programa es `cargo` (`crates/aether-worktrees/src/verify.rs:354-355`); `verify.mjs` no la activa en Windows (`scripts/verify.mjs:116`) | C15, fase 2 |
+| Tailscale ([BSD-3 en el cliente](https://github.com/tailscale/tailscale)) o [WireGuard](https://www.wireguard.com/install/) | Llegar a equipos detrás de un router | PC y máquina | Tailscale es [gratuito para uso personal](https://tailscale.com/pricing), pero depende de su servicio | Instrucciones en el alta; sin código en Aether | C11, fase 2 |
+| ntfy ([Apache-2.0 y GPL-2.0](https://github.com/binwiederhier/ntfy)) | Aviso al teléfono con el PC apagado | No necesita nada en Windows | Gratuito, pero [quien conozca el nombre del tema puede leerlo](https://docs.ntfy.sh/publish/) | El nombre es largo, aleatorio y secreto (pregunta P14) | C24, fase 4 |
+| `hf` ([Apache-2.0](https://github.com/huggingface/huggingface_hub)), Hugging Face Jobs y sus *buckets* (almacenes) | Ejecutar un trabajo por minutos, con CPU o GPU, y guardar sus datos | PC; el trabajo corre en un contenedor Linux | [Saldo positivo](https://huggingface.co/docs/hub/jobs-pricing) en la cuenta | Primer alquiler. El almacén se [monta con escritura](https://huggingface.co/docs/hub/jobs-configuration) dentro del trabajo | C29, fase 5; puntos de control, C32, fase 6 |
+| `gcloud` (licencia sin confirmar) | Crear, buscar y borrar máquinas de Google | [PC](https://docs.cloud.google.com/sdk/docs/install) | Una instalación con Python incluido | Cuando se necesite una máquina alquilada con disco | C31, fase 5 |
+| Docker Engine ([Apache-2.0](https://github.com/moby/moby)) y Podman ([Apache-2.0](https://github.com/podman-container-tools/podman)) | Entorno en contenedor en una máquina tuya | PC y máquina, mediante [WSL 2](https://podman.io/docs/installation) | Memoria y una máquina virtual en Windows; Docker Desktop tiene [condiciones propias](https://docs.docker.com/subscription-billing/desktop-license/) | Opción de la receta, nunca obligatoria. En Hugging Face Jobs el contenedor lo administra el proveedor | `env.image`, C29; en máquinas tuyas, cuando un proyecto lo exija |
+| Dev Containers CLI ([MIT](https://github.com/devcontainers/cli)) y Nix ([LGPL-2.1](https://github.com/NixOS/nix)) | Entornos que el proyecto ya describe | Nix [no incluye Windows](https://nix.dev/manual/nix/latest/installation/supported-platforms) | Contenedores o un almacén de paquetes | Opción de la receta | Cuando un proyecto ya los use |
+| PyTorch ([tipo BSD-3](https://raw.githubusercontent.com/pytorch/pytorch/main/LICENSE)), TensorFlow ([Apache-2.0](https://api.github.com/repos/tensorflow/tensorflow/license)), CUDA y ROCm (licencias sin confirmar) | Entrenar | El modo distribuido de PyTorch es un [prototipo en Windows](https://docs.pytorch.org/docs/2.16/distributed.html) | Los aporta el entorno del proyecto | Se orquestan con recetas (sección 18) | C33 y C34, fase 6 |
+| rclone ([MIT](https://github.com/rclone/rclone)) | Copiar archivos grandes a un almacén S3 | [PC y máquina](https://rclone.org/downloads/) | Un proceso por orden | Motor externo, si un caso exige un almacén distinto del de Hugging Face | C35, fase 6 |
+| restic ([BSD-2](https://github.com/restic/restic)) | Datos que nacen en el PC, sin repetir y cifrados | PC y máquina | Un proceso por orden y contraseñas que custodiar | Motor externo, con un repositorio y una contraseña por conjunto de datos | C35, fase 6 |
+| RunPod, por su API v2 | GPU por horas con [hora de parada](https://docs.runpod.io/pods/pod-lifecycle.md) | PC; el trabajo corre en contenedores Linux | Cuenta con saldo; [el volumen de una máquina detenida se cobra](https://docs.runpod.io/pods/pricing) | Por adaptador, si Hugging Face no basta. Reinicia el contenedor al terminar salvo que se pida lo contrario; el adaptador lo desactiva siempre | C37, fase 6 |
+| Optuna ([MIT](https://github.com/optuna/optuna)) | Proponer combinaciones de parámetros | Sin confirmar | Un proceso de Python mientras dura la búsqueda | Proceso aparte que propone los elementos de una serie | C38, fase 6 |
+| dstack ([MPL-2.0](https://github.com/dstackai/dstack)) | Más nubes y clústeres con un solo adaptador | PC: cliente sí, [servidor en WSL 2](https://dstack.ai/docs/installation/). Máquina: [solo Linux](https://dstack.ai/docs/concepts/fleets/) | Servidor permanente de [1 CPU y 1 GB como mínimo](https://dstack.ai/docs/guides/server-deployment/) | Por adaptador, desde el cuarto destino de alquiler (T20.5) | Fase 8 |
+| Slurm ([GPL-2.0](https://raw.githubusercontent.com/SchedMD/slurm/master/COPYING)) y Kubernetes ([Apache-2.0](https://api.github.com/repos/kubernetes/kubernetes/license), igual que [k3s](https://github.com/k3s-io/k3s)) | Usar un clúster que ya exista | Slurm [no menciona Windows](https://slurm.schedmd.com/platforms.html); Kubernetes, solo [Windows Server](https://kubernetes.io/docs/concepts/windows/intro/) | Administrar un clúster | Con un caso real y primero mediante dstack; no como base | Fase 8 |
+| JupyterLab ([BSD-3](https://github.com/jupyterlab/jupyterlab)) y MLflow ([Apache-2.0](https://github.com/mlflow/mlflow)) | Cuadernos y registro de experimentos | MLflow se declara [independiente del sistema](https://pypi.org/pypi/mlflow/json); JupyterLab, sin confirmar | Un servicio de Python mientras se usa | JupyterLab como servicio; MLflow como destino de una exportación | Fase 8 |
+
+### T20.2 Herramientas de las que se toma solo la idea
+
+| Herramienta y licencia | Idea que se aprovecha | Por qué no se adopta |
+|---|---|---|
+| Nomad ([BUSL 1.1](https://raw.githubusercontent.com/hashicorp/nomad/main/LICENSE)) | Separar el reinicio en la misma máquina del traslado a otra | Licencia no abierta y procesos residentes de servidor y cliente para muy pocas máquinas; no conoce ramas, agentes ni dinero. Al perder contacto [sustituye el trabajo de inmediato](https://developer.hashicorp.com/nomad/docs/job-specification/disconnect), aunque ese comportamiento se puede cambiar |
+| HTCondor ([Apache-2.0](https://github.com/htcondor/htcondor)) | [Contrato de puntos de control](https://htcondor.readthedocs.io/en/latest/users-manual/self-checkpointing-applications.html) entre programa y planificador | Procesos residentes en cada equipo. Sería el primero que evaluar si hiciera falta un planificador externo, porque [admite Windows](https://htcondor.readthedocs.io/en/latest/platform-specific/microsoft-windows.html) y su licencia es abierta |
+| Temporal ([MIT](https://github.com/temporalio/temporal)) y Dagu ([GPL-3.0](https://github.com/dagucloud/dagu)) | Registrar cada paso antes de seguir y limitar las repeticiones | Un segundo registro de estado que no conoce commits en revisión, aprobaciones ni topes de Aether |
+| Prometheus y OpenTelemetry ([Apache-2.0](https://api.github.com/repos/open-telemetry/opentelemetry-collector/license)) | Nombres y formatos para exportar métricas | Servicios y puertos para ver pocas series por máquina |
+
+### T20.3 Herramientas que no se adoptan
+
+| Herramienta | Motivo |
+|---|---|
+| SkyPilot ([Apache-2.0](https://github.com/skypilot-org/skypilot)) | Basta un gestor de varias nubes, y dstack cubre además Slurm. SkyPilot queda como reserva detrás de las mismas interfaces. Su guía pide [WSL en Windows](https://docs.skypilot.ai/en/latest/getting-started/installation.html). Si llegara a usarse, habría que fijar [`remote_identity: NO_UPLOAD`](https://docs.skypilot.ai/en/latest/reference/config.html), porque por defecto copia credenciales locales a las máquinas que crea |
+| Ray ([Apache-2.0](https://github.com/ray-project/ray)) como planificador | En Windows es [beta y sin pruebas con varias máquinas](https://docs.ray.io/en/latest/ray-overview/installation.html). Un proyecto puede usarlo dentro de su trabajo |
+| Modal | Tiene [límite de tiempo por función, de 24 horas como máximo](https://modal.com/docs/guide/timeouts), pero sus trabajos se escriben con su propia biblioteca. Puede servir para probar a mano un primer entrenamiento con el [crédito mensual incluido](https://modal.com/pricing) (30 USD, 27-12-2026) |
+| Compilación distribuida de sccache | Sus servidores son [Linux con root](https://raw.githubusercontent.com/mozilla/sccache/main/docs/DistributedQuickstart.md) y no reparte una biblioteca única |
+| Ejecución remota de Bazel ([Apache-2.0](https://api.github.com/repos/bazelbuild/bazel)) | Exige que la compilación cumpla [condiciones propias](https://bazel.build/remote/rbe); los proyectos con Cargo tendrían que describirse de nuevo |
+| BuildKit ([Apache-2.0](https://github.com/moby/buildkit)) administrado por Aether | `docker build` ya lo usa; no hace falta otro servicio |
+| cargo-xwin (MIT) como vía principal | Implica aceptar la [licencia de Microsoft](https://raw.githubusercontent.com/rust-cross/cargo-xwin/main/README.md) y no prueba el resultado en Windows. Puede ser un experimento |
+| Syncthing ([MPL-2.0](https://api.github.com/repos/syncthing/syncthing)) para el código | Ante dos cambios del mismo archivo [crea copias en conflicto](https://docs.syncthing.net/users/syncing.html); Git conserva quién cambió qué |
+| MinIO (AGPL-3.0) | [Archivado el 25-04-2026](https://github.com/minio/minio) |
+| Coder y DevPod | Se comparan en T20.4 |
+
+### T20.4 Productos que ya trabajan en otra máquina
+
+| Producto | Qué hace | Con el PC apagado | Qué agentes | Límites documentados |
+|---|---|---|---|---|
+| [Sesiones SSH de Claude Desktop](https://code.claude.com/docs/en/desktop-ssh) | Ejecuta Claude Code en una máquina Linux, macOS o Windows a la que llegas por SSH e instala allí lo que necesita | La tarea puede seguir. Si dura más de seis horas, la página pide dejar Desktop conectado y el PC encendido, salvo que tu cuenta reciba un inicio de sesión de hasta 30 días, cosa que Desktop no muestra | Solo Claude Code | La tarea se detiene si la máquina se reinicia. Quien controle esa máquina puede actuar como tú en Claude, incluso después de desconectar |
+| [Conexiones remotas de Codex](https://learn.chatgpt.com/docs/remote-connections) | La aplicación de escritorio de ChatGPT abre proyectos en un servidor SSH. `Hand off` traslada una conversación, con su estado de Git, entre el PC y ese servidor | La página no aclara si la tarea sigue al desconectar. Para manejarla desde el teléfono, el equipo que conecta debe estar encendido y con la aplicación abierta | Solo Codex | Codex debe estar instalado y con la sesión iniciada en el servidor |
+| [Claude Remote Control](https://code.claude.com/docs/en/remote-control) | Permite manejar desde la web o el teléfono una sesión de Claude Code que corre en tu máquina, con avisos al móvil y hasta 32 sesiones por servidor de forma predeterminada | Sí, si el proceso `claude` corre en otra máquina que siga encendida | Solo Claude Code | Exige suscripción; no admite clave de API ni `claude setup-token`. En modo servidor termina tras unos 10 minutos sin red. La conversación se guarda en los servidores de Anthropic mientras está conectada |
+| [Coder](https://coder.com/docs/coder-agents) ([AGPL-3.0](https://github.com/coder/coder/blob/main/LICENSE)) | Servidor propio que crea entornos de trabajo con plantillas y los pone a disposición de un agente propio | Sí, mientras su servidor esté encendido | El suyo, que puede [encargar tareas a Claude Code y otros](https://coder.com/docs/coder-agents/acp-subagents) mediante un adaptador | Servidor desde [2 núcleos y 4 GB](https://coder.com/docs/install/server/requirements), con PostgreSQL. Aprueba solo los permisos que pide el agente encargado. [Cinco agentes activos a la vez](https://coder.com/docs/coder-agents/licensing-usage) salvo con la licencia AI Premium |
+| [DevPod](https://devpod.sh/docs/what-is-devpod) ([MPL-2.0](https://github.com/loft-sh/devpod)) | Crea entornos de desarrollo en contenedores, en el PC, en una máquina por SSH o en una nube, sin servidor central | No es su objetivo: no lanza ni vigila trabajos | Ninguno en particular | Última versión estable, la [0.6.15, del 10-03-2025](https://github.com/loft-sh/devpod/releases/latest); el repositorio [no recibe cambios desde el 14-11-2025](https://api.github.com/repos/loft-sh/devpod) |
+
+En las páginas consultadas, ninguno reúne en una sola lista los agentes de los cinco CLI, devuelve un recibo comprobable de cada compilación ni aplica un tope de gasto común a varios proveedores. Los tres primeros resuelven bien el manejo de Claude Code o de Codex en un servidor, y por eso se usan en la prueba E3 (dos semanas de uso real, sección 23.7) antes de construir las fases 3 y 4.
+
+Anthropic ofrece además [entornos de nube en infraestructura propia](https://code.claude.com/docs/en/self-hosted-environments), en beta pública y solo para organizaciones con plan Team o Enterprise. No es una vía para una cuenta personal.
+
+De estos productos se toman tres ideas: continuar una conversación en otra máquina con su estado de Git (`Hand off`), que orienta la unidad C25, «Continuar allí»; avisar solo cuando una tarea termina o necesita una decisión; y comprobar la duración del inicio de sesión antes de prometer una noche entera, que es lo que mide E1.
+
+### T20.5 Condiciones del adaptador de dstack
+
+Google, Hugging Face Jobs y RunPod cortan el cómputo a una hora o tras un tiempo que Aether fija (sección 13.6). El adaptador de dstack no puede apoyarse en un corte equivalente y tendrá cuatro condiciones:
+
+- **Duración.** `max_duration` está [desactivado por defecto y no cuenta la preparación ni la descarga de la imagen](https://dstack.ai/docs/reference/dstack.yml/task/). El adaptador lo fijará siempre y reservará dinero también para esas dos etapas.
+- **Alquiler.** Su código para [Google](https://raw.githubusercontent.com/dstackai/dstack/master/src/dstack/_internal/core/backends/gcp/compute.py) y [RunPod](https://raw.githubusercontent.com/dstackai/dstack/master/src/dstack/_internal/core/backends/runpod/compute.py) no pide al proveedor una hora de fin. Mientras sea así, no hay alquiler automático ni se muestra un máximo garantizado.
+- **Clústeres.** Sus destinos incluyen [Slurm y Kubernetes](https://dstack.ai/docs/concepts/backends/). En Slurm admite un solo trabajo por nodo y lo ejecuta siempre como `root` dentro del contenedor, lo que puede descartarlo en un clúster ajeno.
+- **Hetzner.** No figura entre sus destinos. Entra como servidor fijo por SSH, sin adaptador.
+
+### T20.6 Datos de las alternativas de la sección 21
+
+| Alternativa | Dato | Fuente |
+|---|---|---|
+| B. SkyPilot o dstack | dstack acepta cambios sin confirmar de hasta 2 MB por defecto | [Tareas de dstack](https://dstack.ai/docs/concepts/tasks/) |
+| B | SkyPilot copia la carpeta de trabajo a la máquina | [Guía de SkyPilot](https://docs.skypilot.ai/en/latest/examples/syncing-code-artifacts.html) |
+| B | En equipos propios, dstack exige Linux, Docker y `sudo` sin contraseña | [Requisitos de dstack](https://dstack.ai/docs/concepts/fleets/) |
+| B | SkyPilot arranca un servidor local si no se le indica otro | [Servidor de SkyPilot](https://docs.skypilot.ai/en/latest/reference/api-server/api-server.html) |
+| C. Nomad, k3s o HTCondor | Nomad funciona como servicio de Windows; HTCondor también admite Windows; k3s, no | [Nomad](https://developer.hashicorp.com/nomad/docs/deploy/production/windows-service), [HTCondor](https://htcondor.readthedocs.io/en/latest/platform-specific/microsoft-windows.html) |
+| C | Nomad orienta a 4-8 núcleos y 16-32 GB por servidor de producción | [Requisitos de Nomad](https://developer.hashicorp.com/nomad/docs/deploy/production/requirements) |
+| C | k3s pide 2 núcleos y 2 GB para su servidor | [Requisitos de k3s](https://docs.k3s.io/installation/requirements) |
+| C | HTCondor necesita un gestor central | [Introducción de HTCondor](https://htcondor.readthedocs.io/en/latest/admin-manual/introduction-admin-manual.html) |
+| E. GitHub Actions | Un ejecutor instalado en un equipo propio admite Windows 11 y deja de recibir trabajos si pasa 63 días sin actualizarse tras una versión nueva | [Ejecutores propios](https://docs.github.com/en/actions/reference/runners/self-hosted-runners) |
+| E | GitHub desaconseja los ejecutores propios en repositorios públicos | [Uso seguro](https://docs.github.com/en/actions/reference/security/secure-use) |
+| E | El cargo por minuto a los ejecutores propios está aplazado, sin fecha nueva | [Cambios de precio de 2026](https://github.com/resources/insights/2026-pricing-changes-for-github-actions) |
+| E | El piloto rechaza una rama que no esté publicada en el commit elegido | `src-tauri/src/aether/cloud/github.rs:150` |
+| F. Separar motor e interfaz | El contrato actual tiene 65 métodos; la estimación previa era de 10.500 a 28.000 líneas | `src-tauri/src/tui/chat/panel.rs:235-373`, sección 4.7 |
+
+[Volver al índice](#indice)
