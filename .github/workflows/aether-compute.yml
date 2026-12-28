@@ -1,0 +1,157 @@
+name: Aether Compute validation
+run-name: Aether Compute ${{ inputs.run && format('{0}.{1} {2}', inputs.run, inputs.attempt || '1', inputs.commit) || format('manual {0}', inputs.commit || 'missing commit') }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Exact published commit to validate (40 hexadecimal characters)
+        required: true
+        type: string
+      run:
+        description: Optional Aether run id (32 lowercase hexadecimal characters)
+        required: false
+        type: string
+      attempt:
+        description: Positive decimal attempt number; defaults to 1
+        required: false
+        default: '1'
+        type: string
+      spec_sha:
+        description: Optional Aether spec digest (64 lowercase hexadecimal characters)
+        required: false
+        type: string
+      control:
+        description: Optional trusted control SHA; if supplied it must equal this workflow revision
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    if: github.ref_protected && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.control == '' || inputs.control == github.sha)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.validate.outputs.commit }}
+      run: ${{ steps.validate.outputs.run }}
+      attempt: ${{ steps.validate.outputs.attempt }}
+      spec_sha: ${{ steps.validate.outputs.spec_sha }}
+      control: ${{ steps.validate.outputs.control }}
+    steps:
+      - name: Checkout trusted workflow control
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+      - name: Test the offline dispatch and evidence contract
+        working-directory: control
+        run: node --test .github/aether-compute/runner.test.mjs
+      - name: Validate dispatch identity before candidate checkout
+        id: validate
+        working-directory: control
+        env:
+          INPUT_COMMIT: ${{ inputs.commit }}
+          INPUT_RUN: ${{ inputs.run }}
+          INPUT_ATTEMPT: ${{ inputs.attempt }}
+          INPUT_SPEC_SHA: ${{ inputs.spec_sha }}
+          INPUT_CONTROL: ${{ inputs.control }}
+          CONTROL_SHA: ${{ github.sha }}
+        run: node .github/aether-compute/runner.mjs prepare
+
+  validate:
+    needs: prepare
+    if: needs.prepare.result == 'success'
+    name: Validate ${{ matrix.platform.id }} @ ${{ needs.prepare.outputs.commit }}
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - id: windows-x64
+            runner: windows-latest
+          - id: linux-x64
+            runner: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: 1.93.0
+      EXPECTED_COMMIT: ${{ needs.prepare.outputs.commit }}
+      RUN_ID: ${{ needs.prepare.outputs.run }}
+      ATTEMPT: ${{ needs.prepare.outputs.attempt }}
+      SPEC_SHA: ${{ needs.prepare.outputs.spec_sha }}
+      CONTROL_SHA: ${{ needs.prepare.outputs.control }}
+      PLATFORM_ID: ${{ matrix.platform.id }}
+      PROVIDER_RUN_ID: ${{ github.run_id }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted workflow control
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Checkout exact candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install zsh for Linux console coverage
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y zsh
+      - name: Set up isolated Rust 1.93.0 toolchain
+        uses: dtolnay/rust-toolchain@1.93.0
+      - name: Cache candidate build output separately from release
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            candidate/src-tauri -> target
+            candidate/crates/aether-worktrees -> target
+          shared-key: compute-31-c1
+          cache-on-failure: true
+          save-if: ${{ needs.prepare.outputs.commit == github.sha }}
+      - name: Verify exact candidate SHA and install locked Node dependencies
+        id: setup
+        working-directory: control
+        env:
+          CANDIDATE_DIR: ${{ github.workspace }}/candidate
+          EVIDENCE_DIR: ${{ runner.temp }}/aether-compute-evidence
+        run: node .github/aether-compute/runner.mjs setup
+      - name: Run full test suite
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        working-directory: control
+        env:
+          CANDIDATE_DIR: ${{ github.workspace }}/candidate
+          EVIDENCE_DIR: ${{ runner.temp }}/aether-compute-evidence
+        run: node .github/aether-compute/runner.mjs suite
+      - name: Build release executables
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        working-directory: control
+        env:
+          CANDIDATE_DIR: ${{ github.workspace }}/candidate
+          EVIDENCE_DIR: ${{ runner.temp }}/aether-compute-evidence
+        run: node .github/aether-compute/runner.mjs build
+      - name: Smoke-test and collect available outputs
+        if: always()
+        working-directory: control
+        env:
+          CANDIDATE_DIR: ${{ github.workspace }}/candidate
+          EVIDENCE_DIR: ${{ runner.temp }}/aether-compute-evidence
+        run: node .github/aether-compute/runner.mjs collect
+      - name: Upload platform evidence and available binaries
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compute-${{ needs.prepare.outputs.run || 'manual' }}-${{ needs.prepare.outputs.attempt || '1' }}-${{ matrix.platform.id }}
+          path: ${{ runner.temp }}/aether-compute-evidence/**
+          if-no-files-found: error
+          retention-days: 14
