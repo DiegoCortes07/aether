@@ -213,7 +213,7 @@ fn incremental_pack_uses_only_mirror_objects_and_requires_an_ancestor_base() {
 
     let mut wrong = upload(&incremental, 0, &"f".repeat(32));
     wrong.commit = head.clone();
-    wrong.base = Some(foreign);
+    wrong.base = Some(foreign.clone());
     assert!(accept(&temp.0, &mirror, "node-test", "build", &wrong, 10).is_err());
 
     let mut request = upload(&incremental, 0, &"e".repeat(32));
@@ -223,6 +223,13 @@ fn incremental_pack_uses_only_mirror_objects_and_requires_an_ancestor_base() {
     assert_eq!(reply["complete"], true);
     let isolated = resolve(&temp.0, &request.project, &head, &mirror).unwrap();
     assert_eq!(git(&isolated, &["cat-file", "-e", &format!("{base}^{{commit}}")]), Vec::<u8>::new());
+    // Both base and foreign are in the same pack on the mirror. The new
+    // import must not retain the other branch, even as an unreachable object.
+    let objects = |dir: &Path| String::from_utf8(git(dir,
+        &["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"])).unwrap();
+    assert!(objects(&mirror).lines().any(|id| id == foreign.as_str()));
+    assert!(!objects(&isolated).lines().any(|id| id == foreign.as_str()));
+    assert!(objects(&isolated).lines().any(|id| id == head.as_str()));
     assert!(git(&isolated, &["for-each-ref", "--format=%(refname):%(objectname)"]).is_empty());
     assert_eq!(git(&mirror, &["for-each-ref", "--format=%(refname):%(objectname)"]), refs);
 }

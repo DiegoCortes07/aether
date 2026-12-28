@@ -262,7 +262,7 @@ fn finish_import(root: &Path, mirror: &Path, stage: &Path, pack_path: &Path, sta
     if let Some(base) = &state.base {
         validate_mirror(mirror)?;
         git_ok(Some(mirror), &["cat-file", "-e", &format!("{base}^{{commit}}")], None)?;
-        super::checkout::copy_regular_tree(&mirror.join("objects"), &repo.join("objects"), MAX_COPY_ENTRIES)?;
+        super::checkout::copy_history(mirror, base, &repo.join("objects"))?;
     }
     let templates = stage.join("templates");
     if path_present(&templates)? {

@@ -134,11 +134,27 @@ fn materializes_a_real_regular_git_tree_with_detached_head_and_no_inherited_refs
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
     git(&["init","-q"]);
+    fs::write(repo.join("parent.txt"),b"approved ancestor").unwrap();
+    git(&["add","--","parent.txt"]);
+    git(&["commit","-qm","parent"]);
+    let parent = git(&["rev-parse","HEAD"]);
     fs::write(repo.join("some name.txt"),b"approved").unwrap();
     git(&["add","--","some name.txt"]);
     git(&["commit","-qm","fixture"]);
     let commit = git(&["rev-parse","HEAD"]);
+    fs::write(repo.join("later.txt"),b"not part of the approved history").unwrap();
+    git(&["add","--","later.txt"]);
+    git(&["commit","-qm","later"]);
+    let other = git(&["rev-parse","HEAD"]);
+    let blob = git(&["rev-parse","HEAD:later.txt"]);
     materialize(&repo.join(".git"), &commit, &checkout).unwrap();
+    let objects = git(&["-C", checkout.to_str().unwrap(), "cat-file",
+        "--batch-all-objects", "--batch-check=%(objectname)"]);
+    assert!(objects.lines().any(|id| id == parent.as_str()));
+    assert!(objects.lines().any(|id| id == commit.as_str()));
+    assert!(!objects.lines().any(|id| id == other.as_str() || id == blob.as_str()));
+    assert_eq!(git(&["rev-parse","HEAD"]), other);
+    assert!(!checkout.join(".git/objects/.source").exists());
     assert_eq!(fs::read(checkout.join("some name.txt")).unwrap(),b"approved");
     assert_eq!(fs::read_to_string(checkout.join(".git/HEAD")).unwrap().trim(),commit);
     assert!(!checkout.join(".git/objects/info/alternates").exists());

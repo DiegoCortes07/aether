@@ -91,6 +91,11 @@ the remaining unit cgroup. The worker cannot report success or trigger a replace
 The existing systemd `LimitFSIZE` caps each file, including the private
 JSON log, at 64 MiB. It is not a total disk quota.
 
+The checkout and the separate return baseline contain only history reachable
+from the approved commit, not every object in the project mirror. This is a
+Git data boundary, not account isolation. The agent still needs a dedicated,
+trusted account and the existing per-file limit applies during preparation.
+
 ## Limits
 
 - This is a one-shot Codex profile, not a general CLI runner or session

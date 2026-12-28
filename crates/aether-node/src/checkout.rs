@@ -14,6 +14,8 @@ use std::{
 #[path = "checkout/tests.rs"]
 mod tests;
 pub(super) mod source_guard;
+mod history;
+pub(crate) use history::copy_history;
 
 pub const MAX_CHECKOUT_ENTRIES: usize = 1_000_000;
 const MAX_OBJECT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -173,19 +175,8 @@ pub fn materialize(repo: &Path, commit: &str, checkout: &Path) -> Result<(), Str
         || checkout_meta.mode() & 0o077 != 0 || fs::read_dir(checkout).map_err(|_| "checkout destination unavailable")?.next().is_some() {
         return Err("checkout destination must be an empty private directory".into());
     }
-    let source_objects = repo.join("objects");
-    let object_meta = fs::symlink_metadata(&source_objects).map_err(|_| "source object store unavailable")?;
-    if !object_meta.is_dir() || object_meta.file_type().is_symlink() { return Err("source object store is unsafe".into()); }
-    let git_dir = checkout.join(".git");
-    fs::create_dir(&git_dir).map_err(|_| "checkout git directory unavailable")?;
-    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o700)).map_err(|_| "checkout git directory unavailable")?;
-    if copy_regular_tree(&source_objects, &git_dir.join("objects"), MAX_CHECKOUT_ENTRIES).is_err() { return Err("source object store copy failed or was unsafe".into()); }
-    reject_promisor_files(&git_dir.join("objects"))?;
-    // A Git directory needs refs/ even for a detached HEAD. Never inherit
-    // branch tips, hooks, config, remotes, or replace refs from the mirror.
-    fs::create_dir(git_dir.join("refs")).map_err(|_| "private Git refs unavailable")?;
-    write_private(&git_dir.join("config"), b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = false\n")?;
-    write_private(&git_dir.join("HEAD"), format!("{commit}\n").as_bytes())?;
+    let git_dir = init_detached(checkout, commit)?;
+    copy_history(repo, commit, &git_dir.join("objects"))?;
     let tree = git_tree(checkout, commit)?;
     for record in tree.split(|byte| *byte == 0).filter(|record| !record.is_empty()) {
         let tab = record.iter().position(|byte| *byte == b'\t').ok_or("invalid git tree record")?;
@@ -204,6 +195,17 @@ pub fn materialize(repo: &Path, commit: &str, checkout: &Path) -> Result<(), Str
     let status = git(checkout, &["status", "--porcelain", "--untracked-files=all"])?;
     if !status.is_empty() { return Err("fresh checkout is not clean".into()); }
     Ok(())
+}
+
+fn init_detached(checkout: &Path, commit: &str) -> Result<PathBuf, String> {
+    let git_dir = checkout.join(".git");
+    fs::create_dir(&git_dir).map_err(|_| "checkout git directory unavailable")?;
+    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o700)).map_err(|_| "checkout git directory unavailable")?;
+    // Git needs refs/ even for a detached HEAD. Do not inherit repository metadata.
+    fs::create_dir(git_dir.join("refs")).map_err(|_| "private Git refs unavailable")?;
+    write_private(&git_dir.join("config"), b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = false\n")?;
+    write_private(&git_dir.join("HEAD"), format!("{commit}\n").as_bytes())?;
+    Ok(git_dir)
 }
 
 fn reject_promisor_files(path: &Path) -> Result<(), String> {
@@ -308,6 +310,10 @@ fn git_tree(checkout: &Path, commit: &str) -> Result<Vec<u8>, String> {
 }
 
 fn git_output(checkout: &Path, args: &[&str], max_output: u64) -> Result<Vec<u8>, String> {
+    git_with_input(checkout, args, max_output, None)
+}
+
+fn git_with_input(checkout: &Path, args: &[&str], max_output: u64, input: Option<File>) -> Result<Vec<u8>, String> {
     use std::os::unix::process::CommandExt;
     let mut command = Command::new("/usr/bin/timeout");
     command.args(["--kill-after=5s", "45s", "/usr/bin/git"])
@@ -317,7 +323,7 @@ fn git_output(checkout: &Path, args: &[&str], max_output: u64) -> Result<Vec<u8>
         .env("GIT_CONFIG_SYSTEM", "/dev/null").env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_NO_LAZY_FETCH", "1").env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        .stdin(input.map_or_else(Stdio::null, Stdio::from)).stdout(Stdio::piped()).stderr(Stdio::null());
     // SAFETY: pre-exec uses only async-signal-safe calls and captures no shared state.
     unsafe {
         command.pre_exec(|| {

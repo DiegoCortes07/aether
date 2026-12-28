@@ -42,7 +42,9 @@ Todas incluyen `v: 1`. `spec` es un string con los bytes JSON de `aether_run::Ru
 
 - El run debe pasar `Run::validate` y traer una aprobación vigente sobre los bytes exactos de `spec`.
 - La receta debe tener exactamente un paso `cwd: "."`, `run: ["node", "scripts/verify.mjs", "full"]` o su variante fija `release`; la política del proyecto debe habilitarla.
-- Se valida que el origen sea un repositorio bare completo, local, dedicado y que contenga el SHA completo. El nodo copia los objetos Git a un `.git` nuevo (sin hardlinks, refs, alternates, hooks ni configuración del origen) y crea un checkout detached limpio del SHA exacto; nunca usa la rama actual.
+- El origen debe ser un repositorio bare completo, local y dedicado que contenga el SHA completo. Cada copia usa un `.git` nuevo y una revisión fija, sin enlaces duros, ramas, remotos, hooks ni configuración heredados.
+- Se reconstruyen los objetos alcanzables desde ese commit, incluidos sus antecesores. Una rama distinta que comparta el mismo paquete Git no debe aparecer ni siquiera como objetos sin referencia. Para un envío incremental se importa del espejo solo el historial de la base aprobada. El nodo descarta la copia privada provisional antes de entregar la carpeta y no modifica el espejo.
+- Reserva espacio para la copia provisional y el historial reconstruido a la vez. Este filtro delimita la copia de Git; **no** oculta por sí solo otros archivos que pueda leer la cuenta de Linux.
 - Se rechazan alternates, objetos promisor/shallow, enlaces simbólicos, submódulos, entradas especiales y punteros Git LFS. La copia de objetos tiene un tope de 8 GiB y un millón de entradas; no altera el repositorio del operador.
 - Se sincronizan `spec.json`, `approval.json`, `owner.json` y checkout en una carpeta provisional antes de publicarla mediante rename. Luego se guarda `launch.json` antes de solicitar la unidad systemd.
 - Repetir el mismo ID, intento y huella consulta el estado. Una huella diferente es `conflict`. Si quedó marca provisional o una reserva de lanzamiento sin prueba del resultado, el nodo responde `conflict`/`uncertain`; no repite automáticamente.
