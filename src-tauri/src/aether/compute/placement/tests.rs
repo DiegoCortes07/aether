@@ -129,12 +129,68 @@ fn an_uncertain_remote_build_is_excluded_without_retrying_it() {
     // More than a page of later proposals must not hide an older reservation.
     for instant in 6..60 {
         crate::aether::compute::node::propose(
-            &mut store, &project, &"c".repeat(40), "release", "linux-a", instant,
+            &mut store, &project, &format!("{instant:040x}"), "release", "linux-a", instant,
         ).unwrap();
     }
     let text = summary(&store, &project, "full", 60).unwrap();
-    assert!(text.contains("linux-a: ocupado por un trabajo remoto pendiente o de resultado incierto"));
+    assert!(text.contains(&format!("linux-a: ocupado por el trabajo {}", draft.id())));
+    assert!(text.lines().any(|line| line == format!("/compilar actualizar {}", draft.id())));
     assert!(!text.contains("Orden consultivo (medición comparable más rápida; luego alias):\n1. linux-a"));
+}
+
+#[test]
+fn same_project_busy_preview_names_only_the_saved_blocker_and_stays_read_only() {
+    let (_temp, mut store, project) = fixture();
+    let blocker = crate::aether::compute::node::propose(
+        &mut store, &project, &"b".repeat(40), "full", "linux-a", 4,
+    ).unwrap();
+    let lost = |_: &std::path::Path, _: &Machine, _: &serde_json::Value| Err("offline".into());
+    crate::aether::compute::node::execute(
+        &mut store, &blocker, super::super::remote::Action::Start(blocker.challenge()), || 7, lost,
+    ).unwrap();
+    let before = store.history(Some(&project), super::super::store::History::All).unwrap()
+        .into_iter().map(|record| (record.id().to_owned(), record.phase)).collect::<Vec<_>>();
+
+    let text = summary(&store, &project, "release", 10).unwrap();
+
+    assert!(text.contains(&format!("/compilar actualizar {}", blocker.id())));
+    assert!(text.contains("confirma solo si la propuesta sigue vigente"));
+    assert!(!text.contains("builder") && !text.contains("linux.invalid"));
+    let after = store.history(Some(&project), super::super::store::History::All).unwrap()
+        .into_iter().map(|record| (record.id().to_owned(), record.phase)).collect::<Vec<_>>();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn other_project_busy_preview_is_generic_and_never_exposes_its_id() {
+    let (_temp, mut store, project) = fixture();
+    let other = store.project("another-placement-project").unwrap();
+    machines::record_probe(&store.conn, "linux-a", &Probe {
+        state_id: "c".repeat(64), boot_id: "d".repeat(64), host_key: pin(7), role: Some(Role::Build),
+        projects: vec![project.clone(), other.clone()], linux: true, x64: true, systemd_persistent: true,
+        memory_mib: 16_384,
+        tools: ["node", "npm", "git", "cargo", "rustc", "aether-node"].into_iter().map(String::from).collect(),
+    }, 4).unwrap();
+    machines::set_grant(&store.conn, "linux-a", &other, Role::Build, true, 0, 5).unwrap();
+    let blocker = crate::aether::compute::node::propose(
+        &mut store, &other, &"d".repeat(40), "full", "linux-a", 6,
+    ).unwrap();
+    let lost = |_: &std::path::Path, _: &Machine, _: &serde_json::Value| Err("offline".into());
+    crate::aether::compute::node::execute(
+        &mut store, &blocker, super::super::remote::Action::Start(blocker.challenge()), || 7, lost,
+    ).unwrap();
+    let before = store.history(Some(&project), super::super::store::History::All).unwrap()
+        .into_iter().map(|record| (record.id().to_owned(), record.phase)).collect::<Vec<_>>();
+
+    let text = summary(&store, &project, "release", 10).unwrap();
+
+    assert!(text.contains("ocupado por un trabajo remoto pendiente o de resultado incierto"));
+    assert!(!text.contains(blocker.id()));
+    assert!(!text.contains(&other));
+    assert!(!text.contains("builder") && !text.contains("linux.invalid"));
+    let after = store.history(Some(&project), super::super::store::History::All).unwrap()
+        .into_iter().map(|record| (record.id().to_owned(), record.phase)).collect::<Vec<_>>();
+    assert_eq!(after, before);
 }
 
 #[test]

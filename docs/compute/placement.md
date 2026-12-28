@@ -14,3 +14,9 @@
 La lista es orientación, no una decisión de colocación. Elige explícitamente un alias en `/compilar full <SHA completo> en <alias>` o `/compilar release <SHA completo> en <alias>`. Un commit no publicado no se ofrece a Actions; `full` muestra GitHub Actions solo como alternativa explícita para un SHA publicado. Esta vista no valida ni ejecuta esa alternativa.
 
 Los datos de recursos vienen del último sondeo fijado; la RAM indicada es la memoria total sondeada, no una lectura de memoria libre. No se consultan proveedores, precios ni créditos.
+
+## Esperar por capacidad ocupada
+
+Si el trabajo pendiente pertenece al mismo proyecto y su registro local es válido, `/compilar destinos` y la tarjeta de la propuesta muestran su ID y `/compilar actualizar <id>`. Un bloqueo de otro proyecto o con datos dudosos solo aparece como ocupado, sin ID ni detalles. Ninguna vista reserva una plaza ni pone trabajos en cola.
+
+Después de resolver el bloqueo, vuelve a consultar destinos y confirma únicamente si la propuesta todavía está vigente; si no, crea otra. Si el nodo rechaza una propuesta por estar ocupado, no repitas esa confirmación: comprueba destinos y el estado conocido, y solo después prepara una propuesta local nueva. El rechazo no demuestra que el nodo esté libre.

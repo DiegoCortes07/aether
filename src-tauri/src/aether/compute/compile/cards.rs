@@ -199,13 +199,17 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
         }
     }
     if r.phase == Phase::Proposed && r.plan.expires_ms > now {
-        if node::idle_limited(run) {
-            out.push_str("\nParada tras 15 min sin salida ni avance de CPU comprobados. El silencio por sí solo no basta.");
+        if let Some(waiting) = super::super::placement::busy_note(db, &target, &run.project)? {
+            let _ = write!(out, "\n{waiting}");
+        } else {
+            if node::idle_limited(run) {
+                out.push_str("\nParada tras 15 min sin salida ni avance de CPU comprobados. El silencio por sí solo no basta.");
+            }
+            let _ = write!(out, "\nOpcional: comprobar el commit, el entorno y la disponibilidad por SSH. Envía la receta y sus identificadores; no inicia la compilación.\n/compilar comprobar {id} {key} {} equipo", target.user);
+            let description = if run.recipe.name == "release" { "solo binarios, no pruebas" } else { "pruebas, no binarios release" };
+            let _ = write!(out,"\nnode scripts/verify.mjs {} · {description} · 150 min · registro hasta 64 MiB.\nEl commit debe estar en ese equipo; no se envía código, no se crea ni se apaga una VM.\nAutorizas un intento y su consulta por SSH. Sin reintentos. Válida {} s:\n/compilar confirmar {id} {key} {} equipo",
+                run.recipe.name,(r.plan.expires_ms - now).div_ceil(1000),target.user);
         }
-        let _ = write!(out, "\nOpcional: comprobar el commit, el entorno y la disponibilidad por SSH. Envía la receta y sus identificadores; no inicia la compilación.\n/compilar comprobar {id} {key} {} equipo", target.user);
-        let description = if run.recipe.name == "release" { "solo binarios, no pruebas" } else { "pruebas, no binarios release" };
-        let _ = write!(out,"\nnode scripts/verify.mjs {} · {description} · 150 min · registro hasta 64 MiB.\nEl commit debe estar en ese equipo; no se envía código, no se crea ni se apaga una VM.\nAutorizas un intento y su consulta por SSH. Sin reintentos. Válida {} s:\n/compilar confirmar {id} {key} {} equipo",
-            run.recipe.name,(r.plan.expires_ms - now).div_ceil(1000),target.user);
     }
     if !matches!(r.phase,Phase::Proposed | Phase::Ended) {
         let _ = write!(out,"\n/compilar actualizar {id} · consulta el intento, no vuelve a lanzarlo.");
@@ -226,7 +230,7 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
             Some("commit_not_available_locally") => "El equipo no dispone de ese commit. No se publicó ni se envió código.",
             Some("project_not_allowed" | "recipe_not_allowed") => "El equipo no admite ese proyecto o receta. Revisa la política del nodo.",
             Some("permit_expired") => "El permiso venció antes de iniciar el trabajo. Para intentarlo de nuevo, prepara otra propuesta.",
-            Some("worker_busy") => "El equipo ya tiene otro intento pendiente. Comprueba su estado.",
+            Some("worker_busy") => "El equipo ya tiene otro intento pendiente. No repitas esta propuesta ni asumas que está libre. Comprueba /compilar destinos y el estado de cualquier trabajo que conozcas; solo después prepara una propuesta local nueva y confírmala si sigue vigente.",
             Some("build_environment_unavailable") => "Revisa las herramientas y la caché sin conexión del proyecto. El trabajo no se inició.",
             Some("target_volume_below_safe_free_space") => "No se pudieron confirmar 40 GiB libres en el equipo. Revisa el disco; no se inició el trabajo.",
             Some("node_disallows_retries_effects_and_unsupported_limits") => "Este nodo no admite los límites solicitados. Revisa su versión. No se lanzó con menos protección.",
@@ -235,6 +239,10 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
             None => "",
         };
         if !hint.is_empty() { let _ = write!(out,"\n{hint}"); }
+        if r.outcome == Some(Outcome::Refused) && receipt["reason"] == "worker_busy" {
+            let _ = write!(out, "\nNueva propuesta manual, no un reintento: /compilar {} {} en {}",
+                run.recipe.name, run.source_sha, run.destination);
+        }
         if let Some(code) = receipt["exit_code"].as_i64() { let _ = write!(out,"\nCódigo de salida: {code}."); }
     }
     if r.outcome == Some(Outcome::Passed) {

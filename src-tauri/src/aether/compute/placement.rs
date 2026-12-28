@@ -1,5 +1,5 @@
 //! Deterministic, read-only advice about explicitly eligible build destinations.
-use super::{machines::{self, Machine, MachineTrust, Role}, remote, store::{Outcome, Phase, Store}};
+use super::{machines::{self, Machine, MachineTrust, Role}, node, remote, store::{Outcome, Phase, Store}};
 use aether_run::Recipe;
 
 #[cfg(test)]
@@ -50,11 +50,8 @@ pub(super) fn summary(
                 continue;
             }
         };
-        if target.busy(&db.conn)? {
-            excluded.push((
-                machine.id.clone(),
-                "ocupado por un trabajo remoto pendiente o de resultado incierto".into(),
-            ));
+        if let Some(reason) = busy_note(db, &target, project)? {
+            excluded.push((machine.id.clone(), reason));
             continue;
         }
         ranked.push(Ranked {
@@ -99,6 +96,36 @@ pub(super) fn summary(
     }
     output.push_str("La sonda y los permisos actuales son evidencia local; no se actualizan aquí.");
     Ok(output)
+}
+
+pub(super) fn busy_note(
+    db: &Store,
+    target: &remote::Target,
+    project: &str,
+) -> Result<Option<String>, String> {
+    let generic = "ocupado por un trabajo remoto pendiente o de resultado incierto; no se reserva ni se lanza nada. Vuelve a consultar /compilar destinos después de resolverlo y confirma solo si la propuesta sigue vigente";
+    match target.capacity(&db.conn, project)? {
+        remote::Capacity::Clear => Ok(None),
+        remote::Capacity::OtherProject => Ok(Some(generic.into())),
+        remote::Capacity::SameProject(id) => {
+            let valid = db.lookup(project, &id).ok().is_some_and(|record| {
+                record.id() == id.as_str()
+                    && record.plan.run.project == project
+                    && matches!(record.plan.run.recipe.name.as_str(), "full" | "release")
+                    && matches!(record.phase, Phase::Offered | Phase::Active | Phase::Uncertain)
+                    && node::target(&record).is_ok_and(|saved| {
+                        saved.role == Role::Build && saved.fingerprint == target.fingerprint
+                    })
+            });
+            if valid {
+                Ok(Some(format!(
+                    "ocupado por el trabajo {id}. Para comprobarlo:\n/compilar actualizar {id}\nNo se reserva ni se lanza nada. Después consulta /compilar destinos y confirma solo si la propuesta sigue vigente"
+                )))
+            } else {
+                Ok(Some(generic.into()))
+            }
+        }
+    }
 }
 
 fn explain_target_error(reason: &str) -> String {

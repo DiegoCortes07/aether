@@ -5,7 +5,7 @@ use super::{
     store::{Observation, Phase, Record, Store},
 };
 use aether_run::{sha256, Approval, ApprovalBinding, Run};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -17,6 +17,16 @@ pub(super) const EXPIRY: u64 = 15 * 60 * 1000;
 const CHANGED: &str = "cambió el equipo, el permiso o la solicitud; revisa /equipos y vuelve a consultar";
 const NO_PERMISSION: &str = "no hay un permiso vigente para ese proyecto, equipo y función; revisa /equipos";
 const NOT_READY: &str = "comprueba el equipo con /equipos probar; se necesita Linux x64, systemd persistente y recursos conocidos";
+const BUSY_FILTER: &str = "FROM runs r JOIN compute_machines m ON r.destination=m.machine_id
+    WHERE r.state IN ('offered','active','uncertain') AND m.fingerprint=?1
+      AND (m.username=?3 OR (?2 AND EXISTS (
+        SELECT 1 FROM compute_machine_roles mr WHERE mr.machine_id=m.machine_id AND mr.role='build')))";
+
+pub(super) enum Capacity {
+    Clear,
+    SameProject(String),
+    OtherProject,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Action<'a> { Start(&'a str), Status, Stop(&'a str), Suspend(&'a str) }
@@ -193,12 +203,26 @@ impl Target {
     /// a reservation outside the visible history window free a build slot.
     pub(super) fn busy(&self, db: &Connection) -> Result<bool, String> {
         db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runs r JOIN compute_machines m ON r.destination=m.machine_id
-             WHERE r.state IN ('offered','active','uncertain') AND m.fingerprint=?1
-               AND (m.username=?3 OR (?2 AND EXISTS(
-                 SELECT 1 FROM compute_machine_roles mr WHERE mr.machine_id=m.machine_id AND mr.role='build'))))",
-            params![self.fingerprint,self.role == Role::Build,self.user], |row| row.get(0))
-            .map_err(|_| "no se pudo reservar la capacidad del equipo".into())
+            &format!("SELECT EXISTS(SELECT 1 {BUSY_FILTER})"),
+            params![self.fingerprint, self.role == Role::Build, self.user],
+            |row| row.get(0),
+        ).map_err(|_| "no se pudo reservar la capacidad del equipo".into())
+    }
+
+    pub(super) fn capacity(&self, db: &Connection, project: &str) -> Result<Capacity, String> {
+        // Don't even select the id of another project's active reservation.
+        let query = format!("SELECT CASE WHEN r.project_id=?4 THEN r.run_id ELSE '' END
+            {BUSY_FILTER} ORDER BY (r.project_id=?4) DESC, r.run_id LIMIT 1");
+        let id: Option<String> = db.query_row(
+            &query,
+            params![self.fingerprint, self.role == Role::Build, self.user, project],
+            |row| row.get(0),
+        ).optional().map_err(|_| "no se pudo consultar la capacidad del equipo")?;
+        Ok(match id {
+            None => Capacity::Clear,
+            Some(id) if id.is_empty() => Capacity::OtherProject,
+            Some(id) => Capacity::SameProject(id),
+        })
     }
 }
 

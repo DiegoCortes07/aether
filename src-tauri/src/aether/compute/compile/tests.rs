@@ -103,6 +103,55 @@ fn explicit_linux_recipes_are_proposals_for_the_named_ssh_user_not_github_or_loc
 }
 
 #[test]
+fn busy_linux_proposal_card_points_to_same_project_status_without_replaying_or_confirming() {
+    use crate::aether::compute::{machines::Role, remote::tests::fixture};
+    let (dir, mut db, project) = fixture(Role::Build);
+    let repo = Checkout::new(&Local("org/app"), &dir.0);
+    let call = |db: &mut Store, args: &str| command(db, &repo, &project, args, || 1000);
+    let first = call(&mut db, &format!("full {COMMIT} en lab")).unwrap();
+    let blocker = db.list(Some(&project)).unwrap().into_iter().find(|r| r.plan.run.source_sha == COMMIT).unwrap();
+    assert!(first.contains(&format!("/compilar confirmar {}", blocker.id())));
+    let lost = |_: &Path, _: &crate::aether::compute::machines::Machine, _: &serde_json::Value| Err("offline".into());
+    crate::aether::compute::node::execute(
+        &mut db, &blocker, super::super::remote::Action::Start(blocker.challenge()), || 1000, lost,
+    ).unwrap();
+    let before_view = db.list(Some(&project)).unwrap().into_iter()
+        .map(|record| (record.id().to_owned(), record.phase)).collect::<Vec<_>>();
+    let destinations = call(&mut db, "destinos").unwrap();
+    assert!(destinations.contains(&format!("/compilar actualizar {}", blocker.id())));
+    let after_view = db.list(Some(&project)).unwrap().into_iter()
+        .map(|record| (record.id().to_owned(), record.phase)).collect::<Vec<_>>();
+    assert_eq!(after_view, before_view, "a capacity view is read-only");
+    let proposed = call(&mut db, &format!("release {COMMIT} en lab")).unwrap();
+    let second = db.list(Some(&project)).unwrap().into_iter().find(|r| r.plan.run.recipe.name == "release").unwrap();
+    let card = call(&mut db, &format!("ver {}", second.id())).unwrap();
+
+    assert!(proposed.contains(&format!("/compilar actualizar {}", blocker.id())));
+    assert!(card.contains(&format!("/compilar actualizar {}", blocker.id())));
+    assert!(card.contains("confirma solo si la propuesta sigue vigente"));
+    assert!(!card.contains(&format!("/compilar confirmar {}", second.id())));
+    assert_eq!(db.lookup(&project, second.id()).unwrap().phase, Phase::Proposed);
+}
+
+#[test]
+fn busy_node_refusal_offers_only_a_new_manual_proposal() {
+    use crate::aether::compute::{machines::{Machine, Role}, remote::tests::fixture};
+    let (dir, mut db, project) = fixture(Role::Build);
+    let repo = Checkout::new(&Local("org/app"), &dir.0);
+    let draft = node::propose(&mut db, &project, COMMIT, "full", "lab", 1000).unwrap();
+    let busy = |_: &Path, _: &Machine, request: &serde_json::Value| Ok(serde_json::json!({
+        "rid": request["rid"], "ok": false, "error": {"code":"refused", "reason":"worker_busy"}
+    }));
+    let ended = node::execute(&mut db, &draft, Action::Start(draft.challenge()), || 1001, busy).unwrap();
+    assert_eq!(ended.outcome, Some(Outcome::Refused));
+    let card = command(&mut db, &repo, &project, &format!("ver {}", draft.id()), || 1002).unwrap();
+    assert!(card.contains("/compilar destinos"));
+    assert!(card.contains(&format!("/compilar full {COMMIT} en lab")));
+    assert!(!card.contains("/compilar confirmar"));
+    assert_eq!(db.list(Some(&project)).unwrap().len(), 1);
+}
+
+#[test]
 fn resources_is_device_wide_and_never_schedules_work() {
     let dir = Temp(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
     std::fs::create_dir(&dir.0).unwrap();
