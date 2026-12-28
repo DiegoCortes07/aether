@@ -22,6 +22,7 @@ mod changes;
 mod chat;
 mod answer_actions;
 pub(crate) mod attachments;
+mod composer;
 mod composer_controls;
 mod inspector;
 mod clipboard;
@@ -467,7 +468,7 @@ const WORKTREE_LINK_TTL: Duration = Duration::from_secs(60);
 
 fn collect_sub_roles(subs: &[detail::Sub], out: &mut std::collections::HashMap<String, String>) {
     for sub in subs {
-        out.insert(sub.id.clone(), sub.role.clone());
+        out.insert(sub.key.clone(), sub.role.clone());
         collect_sub_roles(&sub.subs, out);
     }
 }
@@ -2624,6 +2625,7 @@ where
                     theme::repaint(frame.buffer_mut(), Rect::default());
                     return;
                 }
+                let _pin = composer::pin_scroll(selection.as_deref().and_then(selection::Selection::composer_scroll));
                 let body = attached.as_ref().map(|view| view.zoom);
                 match attached {
                     Some(view) => render_attached(frame, state, hud, board, picker, panel, view),
@@ -2741,7 +2743,7 @@ where
                 let frame_due = moving && board.motion.phase() != board.phase;
                 if dirty {
                     let elapsed = draining_since.get_or_insert_with(std::time::Instant::now).elapsed();
-                    if elapsed >= INPUT_BATCH_BUDGET || (until_idle.is_zero() && drain_reads == DIRTY_DRAIN_LIMIT) {
+                    if copy || elapsed >= INPUT_BATCH_BUDGET || (until_idle.is_zero() && drain_reads == DIRTY_DRAIN_LIMIT) {
                         // Show the pending input now. Unread events stay queued at the source.
                         None
                     } else {
@@ -2776,7 +2778,10 @@ where
         // Every key, click, paste or focus regained is a look at the screen; the focus lost is the user leaving
         // (bandeja-riel-orbita S15). A mouse that only moves is not a look.
         match &event {
-            Some(Event::FocusLost) => watch.leave(crate::collector::now_ms()),
+            Some(Event::FocusLost) => {
+                watch.leave(crate::collector::now_ms());
+                if let Some(s) = selection.as_mut() { s.release(); }
+            }
             Some(Event::Key(key)) if key.kind == KeyEventKind::Release => {}
             Some(Event::Mouse(mouse)) if mouse.kind == MouseEventKind::Moved => {}
             Some(Event::Key(_) | Event::Mouse(_) | Event::Paste(_) | Event::FocusGained) => watch.look(crate::collector::now_ms()),
@@ -2888,7 +2893,7 @@ where
                     // screen's cells would highlight and copy that text, so it ends; the chat's reads its own rows, which
                     // did not move, and stays (staff-dsml-tui-selection S10). The `Redraw` below draws it gone.
                     if pointer == terminal_view::Pointer::Redraw && matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
-                        selection.take_if(|s| !s.logical_bound());
+                        selection.take_if(|s| !s.logical_bound() && !s.composer_bound());
                     }
                     if view.focus == terminal_view::Focus::Terminal {
                         state.focus = Focus::Navigation;
@@ -3299,9 +3304,25 @@ where
                         }
                     })
                 } else { false };
+                let copy_shortcut = !cloud_key && !voice_key && !special
+                    && unselected
+                    && state.modal.is_none()
+                    && state.secret.is_none()
+                    && state.quit_hint().is_none()
+                    && key.kind == KeyEventKind::Press
+                    && key.modifiers == event::KeyModifiers::CONTROL
+                    && matches!(key.code, KeyCode::Char('c' | 'C'));
+                if copy_shortcut {
+                    if let Some(text) = previous.as_ref().and_then(selection::Selection::logical_text) {
+                        let note = copy_selection(&text);
+                        if let Some(panel) = panel.as_mut() {
+                            tell_copy(panel, note);
+                        }
+                    }
+                }
                 let editing = state.takes_paste_keys() && (matches!(keys::paste_key(key), Some(keys::PasteKey::Text(_)))
                     || matches!(key.code, KeyCode::Backspace | KeyCode::Delete));
-                let action = if cloud_key || voice_key || special { Action::Redraw } else { match state.handle(key) {
+                let action = if cloud_key || voice_key || special || copy_shortcut { Action::Redraw } else { match state.handle(key) {
                     Action::Redraw if editing => {
                         local_input = true;
                         Action::Redraw
@@ -3397,6 +3418,7 @@ where
             // The free end of a selection (tui-five-adjustments S5). Windows Terminal sends no drag events, so the release
             // sets it too; a release on the cell of the press is a click and selects nothing.
             Some(Event::Mouse(event)) if matches!(event.kind, MouseEventKind::Drag(MouseButton::Left)) => {
+                local_input = true;
                 let moved = selection.as_mut().is_some_and(|selection| selection.extend(Position::new(event.column, event.row)));
                 if moved { Action::Redraw } else { Action::None }
             }
@@ -3496,6 +3518,29 @@ where
                         } else { None }
                     } else { None }
                 } else { None };
+                let preview = state.preview();
+                // Pre-click composer geometry: mapped before any focus transition so clicking or dragging
+                // a draft lands on the exact character drawn under the pointer.
+                let composer_before = match screen {
+                    Screen::Panels(p)
+                        if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
+                            && control.is_none()
+                            && state.modal.is_none()
+                            && !attached.as_ref().is_some_and(|view| view.focus != terminal_view::Focus::Chat)
+                            && !(layout::floats(&p) && p.radar.contains(Position::new(event.column, event.row)))
+                            && !(layout::is_rail(&p) && board.content().is_some_and(Content::sheet_open)
+                                && p.detail.contains(Position::new(event.column, event.row)))
+                            && !preview.as_ref().and_then(|pr| layout::preview_area(&p, pr.rows()))
+                                .is_some_and(|a| a.contains(Position::new(event.column, event.row))) =>
+                    {
+                        let at = Position::new(event.column, event.row);
+                        let pinned = selection.as_ref().and_then(selection::Selection::composer_scroll);
+                        composer::Layout::build(&state, p.input, pinned)
+                            .filter(|layout| layout.contains_click(at, layout::is_rail(&p)))
+                    }
+                    _ => None,
+                };
+                let composer_hit = composer_before.as_ref().map(|layout| layout.byte_offset_at(Position::new(event.column, event.row)));
                 let mut unselected = dropped;
                 if reply_action {
                     // Opening a source or section may put a different message under the button.
@@ -3507,18 +3552,21 @@ where
                         Screen::Panels(p) if state.modal.is_none() => (chat_pane(&p), p.input),
                         _ => Default::default(),
                     };
-                    let pressed = match (transcript, panel.as_ref()) {
-                        (Some(area), Some(panel)) if area.contains(at) || (chat.contains(at) && !input.contains(at)) => {
-                            let mut pressed = selection::Selection::beside(at, area);
-                            pressed.bind(panel.rendered_rows(), panel.transcript_top());
-                            pressed
+                    let pressed = if let Some(layout) = composer_before.clone() {
+                        selection::Selection::in_composer(at, layout)
+                    } else {
+                        match (transcript, panel.as_ref()) {
+                            (Some(area), Some(panel)) if area.contains(at) || (chat.contains(at) && !input.contains(at)) => {
+                                let mut pressed = selection::Selection::beside(at, area);
+                                pressed.bind(panel.rendered_rows(), panel.transcript_top());
+                                pressed
+                            }
+                            // Any other cells on screen (radar, detail, HUD): read from the buffer.
+                            _ => selection::Selection::in_transcript(at, Some(input)),
                         }
-                        // Text the user is writing: read from the screen, like any other cells.
-                        _ => selection::Selection::in_transcript(at, Some(input)),
                     };
                     unselected |= selection.replace(pressed).is_some_and(|s| !s.is_empty());
                 }
-                let preview = state.preview();
                 // The buttons of the chat's open selector, where that frame drew them (chat-decision-selector S2b): a
                 // click on one chooses it whatever the focus, read from the engine now like the question's keys.
                 let buttons = match (screen, panel.as_ref()) {
@@ -3527,6 +3575,7 @@ where
                 };
                 let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), help: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state, Rect::new(0, 0, size.width, size.height), None), typing: state.focus == Focus::Input };
                 let now = crate::collector::now_ms();
+                let mut cursor_moved = false;
                 let action = match control.or_else(|| document_click(&state, screen, event)).unwrap_or_else(|| mouse::act_choosing(&view, screen, event, &buttons)) {
                     Action::FocusInput if transcript.is_some_and(|area| area.contains(Position::new(event.column, event.row))
                         && panel.as_mut().is_some_and(|p| {
@@ -3537,15 +3586,29 @@ where
                         selection = None;
                         Action::Redraw
                     }
-                    // The same effect as `i`: only the focus moves, nothing is typed (S14). A click on «Otra respuesta»
+                    // The same effect as `i`: only the focus moves, nothing is typed (S14). A click inside the
+                    // editable composer moves the cursor to the clicked character. A click on «Otra respuesta»
                     // also says the user will write their answer: the question's keys are text from then on (keys rule 18).
                     Action::FocusInput if state.focus == Focus::Input => {
                         if mouse::on_own_answer(event, &buttons) { state.writes_own_answer(); }
-                        Action::None
+                        if let Some(at) = composer_hit {
+                            if state.set_cursor(at) {
+                                cursor_moved = true;
+                                local_input = true;
+                                Action::Redraw
+                            } else {
+                                Action::None
+                            }
+                        } else {
+                            Action::None
+                        }
                     }
                     Action::FocusInput => {
                         state.focus = Focus::Input;
                         if mouse::on_own_answer(event, &buttons) { state.writes_own_answer(); }
+                        if let Some(at) = composer_hit {
+                            state.set_cursor(at);
+                        }
                         // Over an attached terminal the chat takes the keys (S9) the same way `Ctrl+B c` gives them.
                         if let Some(view) = attached.as_mut() {
                             view.focus_chat();
@@ -3614,10 +3677,28 @@ where
                 // the ones it was pressed on. Selecting a radar line moves no text, so it keeps the anchor. A press on
                 // the chat's text that only gave the chat the keys (from an attached terminal) keeps it too, as long as
                 // AETHER's panel is where the press found it: its rows did not move (staff-dsml-tui-selection S9).
+                let next_screen = screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom));
                 let aether = |screen: Screen| match screen { Screen::Panels(p) => Some(chat_pane(&p)), _ => None };
-                let kept = action == Action::FocusInput
+                let mut composer_kept = cursor_moved;
+                if !composer_kept && action == Action::FocusInput {
+                    if let (Some(before), Some(hit), Screen::Panels(p_before), Screen::Panels(p_after)) = (&composer_before, composer_hit, screen, next_screen) {
+                        if p_before.input == p_after.input {
+                            if let Some(after) = composer::Layout::build(&state, p_after.input, None) {
+                                if before.area.y == after.area.y && before.area.height == after.area.height {
+                                    if before.area != after.area {
+                                        if let Some(sel) = selection.as_mut() {
+                                            sel.rebind_composer(after, hit);
+                                        }
+                                    }
+                                    composer_kept = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                let kept = composer_kept || (action == Action::FocusInput
                     && selection.as_ref().is_some_and(selection::Selection::logical_bound)
-                    && aether(screen) == aether(screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom)));
+                    && aether(screen) == aether(next_screen));
                 if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) && !kept
                     && !matches!(action, Action::None | Action::Pick { fold: false, .. }) {
                     selection = None;
@@ -5665,6 +5746,16 @@ fn attached_rows(state: &State, area: Rect) -> Option<Rect> {
     over_the_draft(state).then(|| attachments::split(state, Rect { y: area.y + quote, height: area.height - quote, ..area }).0)
 }
 
+/// Interactive composer region on the text rows: in Rail/Órbita includes the 1-cell horizontal
+/// air padding inside `input_box` so clicks/drags near the inner edge stay in the composer.
+fn composer_hit_rect(p: &layout::Panels) -> Rect {
+    if layout::is_rail(p) && !p.input.is_empty() {
+        Rect::new(p.input.x.saturating_sub(1), p.input.y, p.input.width.saturating_add(2), p.input.height)
+    } else {
+        p.input
+    }
+}
+
 /// Input row: the mode badge, then the key bar of the context (`bar`, terminal-manager S10) or the prompt. With nothing
 /// to type into (navigation with nothing typed, a modal, the help window) the key bar takes the whole row; while a line
 /// is typed, or a draft is parked, it takes the free cells at the right of the row's bottom line (`render_bar_right`).
@@ -5800,15 +5891,19 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [sho
         return;
     }
     let text_style = Style::new().fg(if typing { theme::TEXT } else { theme::MUTED });
+    let pinned_scroll = composer::pinned_scroll();
     if wraps_draft(state) && area.width > 0 && area.height > 0 {
         let (lines, row, col) = wrapped_draft(state, area.width, prompt, text_style);
         let height = usize::from(area.height);
-        let top = (row + 1).saturating_sub(height);
+        let max_top = lines.len().saturating_sub(height);
+        let top = pinned_scroll.map_or((row + 1).saturating_sub(height), |(y, _)| y.min(max_top));
         let visible: Vec<_> = lines.into_iter().skip(top).take(height).collect();
         let used = visible.first().map_or(0, |line| spans_width(&line.spans));
         frame.render_widget(Paragraph::new(visible), area);
         render_bar_right(frame, area, used, bar);
-        frame.set_cursor_position((area.x + col.min(area.width - 1), area.y + (row - top) as u16));
+        if row >= top && row < top + height {
+            frame.set_cursor_position((area.x + col.min(area.width - 1), area.y + (row - top) as u16));
+        }
         return;
     }
     // Commands and parked drafts keep their existing viewport and key behavior.
@@ -5816,8 +5911,12 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [sho
     let row = state.input[..state.cursor].matches('\n').count();
     let line_start = state.input[..state.cursor].rfind('\n').map_or(0, |i| i + 1);
     let before = spans_width(std::slice::from_ref(&prompt)).saturating_add(spans_width(&input_spans(state, &state.input[line_start..state.cursor], text_style)));
-    let scroll_x = (before + 1).saturating_sub(area.width);
-    let scroll_y = u16::try_from((row + 1).saturating_sub(usize::from(area.height.max(1)))).unwrap_or(u16::MAX);
+    let default_x = (before + 1).saturating_sub(area.width);
+    let default_y = u16::try_from((row + 1).saturating_sub(usize::from(area.height.max(1)))).unwrap_or(u16::MAX);
+    let (scroll_y, scroll_x) = match pinned_scroll {
+        Some((py, px)) => (u16::try_from(py).unwrap_or(u16::MAX), px),
+        None => (default_y, default_x),
+    };
     let lines: Vec<Line> = state
         .input
         .split('\n')
@@ -5833,8 +5932,12 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [sho
     frame.render_widget(Paragraph::new(lines).scroll((scroll_y, scroll_x)), area);
     render_bar_right(frame, area, used, bar);
     if typing && area.width > 0 {
-        let y = u16::try_from(row).unwrap_or(u16::MAX).saturating_sub(scroll_y);
-        frame.set_cursor_position((area.x + before - scroll_x, area.y + y.min(area.height.saturating_sub(1))));
+        let row_u16 = u16::try_from(row).unwrap_or(u16::MAX);
+        if row_u16 >= scroll_y && row_u16 < scroll_y.saturating_add(area.height)
+            && before >= scroll_x && before < scroll_x.saturating_add(area.width)
+        {
+            frame.set_cursor_position((area.x + before - scroll_x, area.y + (row_u16 - scroll_y)));
+        }
     }
 }
 

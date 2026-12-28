@@ -1220,3 +1220,84 @@ fn the_latest_message_line_has_weight_without_losing_text_or_promoting_placehold
     let placeholder = last::Shown { body: "Todavía sin mensaje".into(), placeholder: true, ..message };
     assert!(!message_rows(&placeholder, 40).iter().any(|line| line.spans.iter().any(|span| span.style.add_modifier.contains(Modifier::BOLD))));
 }
+
+#[test]
+fn agy_uuid_subagents_show_real_roles_in_radar_tree_and_align_peek_after_turn_end() {
+    let parent_id = "agy:11111111-2222-4333-8444-555555555555";
+    let running_id = "agy:83f29dd8-f10e-4abc-b364-a80cd73f0e5a";
+    let recent_done_id = "agy:7a6d1c0f-2b3e-4f58-9c1d-8e4b6a2f3d05";
+    let old_done_id = "agy:c91e5b7d-4a2f-4d36-8b0e-1f7a9c3d6e28";
+
+    let agy = |session: &str, kind: Kind, age: u64| {
+        let mut e = ev(session, kind, age);
+        e.agent = Agent::Agy;
+        e
+    };
+    let agy_kid = |session: &str, kind: Kind, age: u64, role: &str| {
+        let mut e = by(agy(session, kind, age), role, session.strip_prefix("agy:").unwrap());
+        e.parent_session_id = Some(parent_id.into());
+        e
+    };
+
+    let mut parent_end = agy(parent_id, Kind::TurnEnd, 60_000);
+    parent_end.status = Some(Status::Ok);
+
+    let mut recent_end = agy_kid(recent_done_id, Kind::TurnEnd, 120_000, "Independent Diff Verifier");
+    recent_end.status = Some(Status::Ok);
+
+    let mut old_end = agy_kid(old_done_id, Kind::TurnEnd, 900_000, "Web Search Security Auditor");
+    old_end.status = Some(Status::Ok);
+
+    let events = vec![
+        agy(parent_id, Kind::Prompt, 1_000_000),
+        parent_end,
+        agy_kid(running_id, Kind::Prompt, 40_000, "subagent"),
+        agy_kid(running_id, Kind::SessionStart, 35_000, "Direct API Search Worker"),
+        agy_kid(running_id, Kind::ModelCall, 30_000, "Direct API Search Worker"),
+        agy_kid(recent_done_id, Kind::Prompt, 150_000, "Independent Diff Verifier"),
+        recent_end,
+        agy_kid(old_done_id, Kind::Prompt, 960_000, "Web Search Security Auditor"),
+        old_end,
+    ];
+
+    let board = board_of(events);
+    let content = board.content().expect("board content");
+
+    let mut tree_kids: Vec<(&str, Option<&str>, &str)> = content.tree.iter().filter_map(|line| match line {
+        crate::tui::tree::TreeLine::Session { row, .. } if row.depth > 0 => {
+            Some((row.id.as_str(), row.role.as_deref(), row.state))
+        }
+        _ => None,
+    }).collect();
+    tree_kids.sort_by_key(|(id, _, _)| *id);
+    assert_eq!(
+        tree_kids,
+        vec![
+            (recent_done_id, Some("Independent Diff Verifier"), "idle"),
+            (running_id, Some("Direct API Search Worker"), "working"),
+        ],
+        "UUID AGY subagents resolve real roles in the radar tree and prune idle ones older than SUBAGENT_REST_MS"
+    );
+
+    let listed = crate::tui::roster::roster(&content.tree, content.selected, 70);
+    let rendered: Vec<String> = listed.marks.iter()
+        .map(|m| m.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect();
+    assert!(rendered.iter().any(|r| r.contains("Direct API Search Worker")), "{rendered:#?}");
+    assert!(rendered.iter().any(|r| r.contains("Independent Diff Verifier")), "{rendered:#?}");
+    assert!(!rendered.iter().any(|r| r.contains("subagente")), "must not fall back to generic subagente: {rendered:#?}");
+
+    let session = model(&board);
+    let by_key = |k: &str| session.subs.iter().find(|s| s.key == k).unwrap_or_else(|| panic!("missing {k}: {:?}", session.subs));
+    assert_eq!((by_key(running_id).role.as_str(), by_key(running_id).state), ("Direct API Search Worker", SubState::Running));
+    assert_eq!((by_key(recent_done_id).role.as_str(), by_key(recent_done_id).state), ("Independent Diff Verifier", SubState::Done));
+    assert_eq!((by_key(old_done_id).role.as_str(), by_key(old_done_id).state), ("Web Search Security Auditor", SubState::Done));
+
+    let area = Rect::new(0, 0, 36, 20);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    terminal.draw(|frame| crate::tui::render_peek(frame, area, session)).unwrap();
+    let peek = rows(terminal.backend().buffer(), area);
+    assert!(peek.iter().any(|r| r.contains("● Direct API Search Worker")), "{peek:#?}");
+    assert!(peek.iter().any(|r| r.contains("✓ 2 terminados")), "{peek:#?}");
+    assert!(!peek.iter().any(|r| r.contains("● Independent Diff Verifier") || r.contains("● Web Search Security Auditor")), "{peek:#?}");
+}

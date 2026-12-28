@@ -3334,7 +3334,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         }
         changed |= self.sync_launch_approval();
         changed |= self.observe_watch();
-        changed |= self.log.refresh_mission_age(crate::collector::now_ms());
+        if !self.selection_held.get() {
+            changed |= self.log.refresh_mission_age(crate::collector::now_ms());
+        }
         // A `!` line that ended (S14): its output, like a command's, at the bottom.
         changed |= self.poll_shell();
         if changed {

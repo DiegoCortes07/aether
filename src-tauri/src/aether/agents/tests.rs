@@ -751,3 +751,50 @@ fn a_child_session_works_for_a_mission_only_when_its_own_task_points_to_the_hand
     assert_eq!((&worker["objective"], &worker["why"], &worker["mission"]["id"]), (&json!("Fix the retry"), &json!("Dispatch is refused"), &json!("abc123")), "{worker}");
     assert!(!v.to_string().contains("handoffs"), "{v}");
 }
+
+#[test]
+fn agy_uuid_subagent_keeps_raw_key_upgrades_generic_actor_and_ends_on_turn_end() {
+    let parent_id = "agy:11111111-2222-4333-8444-555555555555";
+    let child_id = "agy:83f29dd8-f10e-4abc-b364-a80cd73f0e5a";
+    let mut parent_end = ev(Agent::Agy, parent_id, 5_000, Kind::TurnEnd);
+    parent_end.status = Some(Status::Ok);
+    let mut child_meta = child_of(ev(Agent::Agy, child_id, 2_500, Kind::SessionStart), parent_id);
+    child_meta.actor = Some("Independent Diff Verifier".into());
+    child_meta.actor_id = Some("83f29dd8-f10e-4abc-b364-a80cd73f0e5a".into());
+    let mut child_end = child_of(ev(Agent::Agy, child_id, 3_000, Kind::TurnEnd), parent_id);
+    child_end.status = Some(Status::Ok);
+
+    let events = vec![
+        prompt(Agent::Agy, parent_id, 1_000, Some("coordina")),
+        parent_end,
+        child_of(actor(prompt(Agent::Agy, child_id, 2_000, Some("verifica diff")), "subagent", "83f29dd8-f10e-4abc-b364-a80cd73f0e5a"), parent_id),
+        child_meta,
+        child_end,
+    ];
+
+    let obs = seen(&events, parent_id, NOW);
+    assert_eq!(obs.subagents.len(), 1);
+    let kid = &obs.subagents[0];
+    assert_eq!(kid.key, child_id, "internal key preserves unmasked UUID for radar lookup");
+    assert_eq!(kid.id, "agy:[redacted]", "rendered/JSON id stays redacted");
+    assert_eq!(kid.role.as_deref(), Some("Independent Diff Verifier"), "later specific actor upgrades step-0 generic subagent");
+    assert_eq!(kid.state, "ended_ok", "child TurnEnd(Ok) finishes the subagent stream");
+
+    let view = tree(&events, &no_store, NOW, &query());
+    let orch = &view["orchestrators"][0];
+    assert_eq!(orch["state"], "working", "root orchestrator TurnEnd does not end the orchestrator");
+    assert_eq!(orch["subagents"][0]["id"], "agy:[redacted]");
+    assert_eq!(orch["subagents"][0]["label"], "Independent Diff Verifier");
+    assert_eq!(orch["subagents"][0]["state"], "ended_ok");
+
+    // Aborted child turn ends with unobserved status; a new ModelCall reopens it to working.
+    let mut aborted = child_of(ev(Agent::Agy, child_id, 4_000, Kind::TurnEnd), parent_id);
+    aborted.status = Some(Status::Ok);
+    aborted.detail = Some(crate::model::TURN_ABORTED.into());
+    let mut reopened = events.clone();
+    reopened.push(aborted);
+    assert_eq!(seen(&reopened, parent_id, NOW).subagents[0].state, "ended_result_unobserved");
+
+    reopened.push(child_of(ev(Agent::Agy, child_id, 4_500, Kind::ModelCall), parent_id));
+    assert_eq!(seen(&reopened, parent_id, NOW).subagents[0].state, "working");
+}
