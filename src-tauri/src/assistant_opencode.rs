@@ -15,6 +15,8 @@ use crate::opencode_process::{self, Failure};
 use serde_json::Value;
 use std::{ffi::OsString, path::{Path, PathBuf}, process::Command, sync::{atomic::AtomicBool, Arc}};
 
+mod web_search;
+
 pub const AGENT_NAME: &str = "radar-summarizer";
 
 /// What the engine provider says until a `provider/model` is saved (`/model` or the picker).
@@ -142,6 +144,10 @@ pub fn parse_stream(bytes: &[u8]) -> Result<String, AssistantError> {
 impl Provider for OpenCodeProvider {
     fn name(&self) -> &'static str { "opencode" }
     fn model(&self) -> String { self.model.clone() }
+    fn native_search(&self) -> Option<crate::web_research::NativeSearch> {
+        (!self.model.is_empty() && valid_model(&self.model) && self.model.contains('/'))
+            .then(|| web_search::capability(self))
+    }
 
     fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
         // OpenCode needs `provider/model`: a name without a slash is not a model it can run.
