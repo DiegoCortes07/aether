@@ -421,7 +421,14 @@ fn suspended_work_has_a_distinct_offer_key_and_quarantine_path_and_never_passes(
     }).unwrap();
     assert!(report.contains("trabajo parcial") && report.contains("cuarentena"));
     assert!(db.dir.join("checkpoints").join(id).join("result.pack").is_file());
-    assert!(!db.dir.join("results").join(id).exists());
+    let completed_dir = db.dir.join("results").join(id);
+    assert!(!completed_dir.exists());
+    // Even identical bytes cannot be substituted from the completed namespace.
+    fs::create_dir_all(&completed_dir).unwrap();
+    let substituted = completed_dir.join("result.pack");
+    fs::write(&substituted, &pack).unwrap();
+    assert!(quarantine::inspect(&db, &repo, &b, &substituted).is_err());
+    assert!(continuity::result_target(&r).is_err());
     let patch = collect.replacen("recoger ","parche ",1);
     let inventory = invoke(&mut db,&local,&never).unwrap();
     assert!(inventory.contains(&patch) && inventory.contains("trabajo parcial"));

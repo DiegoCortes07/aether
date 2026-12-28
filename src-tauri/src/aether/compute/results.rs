@@ -60,6 +60,15 @@ impl Kind {
     }
 }
 
+/// Re-derive the namespace and terminal authorization from the durable record
+/// at quarantine entry, independently of what the caller requested.
+pub(super) fn retained_target(db: &Store, r: &Record, path: &Path) -> Result<Target, String> {
+    let kind = Kind::for_record(r);
+    let expected = db.dir.join(kind.folder()).join(r.id()).join("result.pack");
+    if path != expected.as_path() { return Err(INVALID.into()); }
+    kind.target(db, r)
+}
+
 /// Offline inventory of retained result bytes for `/llevar archivos <id>`.
 pub(super) fn inventory(db: &Store, r: &Record) -> Result<String, String> {
     let kind = Kind::for_record(r);

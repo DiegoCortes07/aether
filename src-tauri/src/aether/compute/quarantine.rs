@@ -30,7 +30,7 @@ pub(super) fn inspect(db: &Store, repo: &Checkout<'_>, bundle: &Bundle, pack: &P
         || !hex(&bundle.commit, 40) || bundle.commit == bundle.base || bundle.bytes == 0 || bundle.bytes > MAX_PACK
     { return Err(INVALID.into()); }
     let record = db.lookup(&bundle.project, &bundle.run)?;
-    let target = super::continuity::result_target(&record).map_err(|_| INVALID)?;
+    let target = super::results::retained_target(db, &record, pack).map_err(|_| INVALID)?;
     bundle.check(&record.plan.run, &target.wire_sha).map_err(|_| INVALID)?;
     if record.plan.run.recipe.name != "codex-agent" { return Err(INVALID.into()); }
     let selected_root = ensure_project(db, repo, &bundle.project, &bundle.base)?;
