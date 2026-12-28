@@ -8,6 +8,8 @@ pub mod checkout;
 pub mod incoming;
 mod artifacts;
 mod readiness;
+mod progress;
+pub use progress::Snapshot as BuildProgress;
 
 use aether_run::{sha256, Approval, ApprovalBinding, Effects, RecipeSource, Run, RunState, Desired};
 use serde::{Deserialize, Serialize};
@@ -93,6 +95,7 @@ impl Request {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Response {
     Artifact(Value),
+    Progress { rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, state: String, progress: BuildProgress },
     Uploaded { rid: u64, result: Value },
     Hello { rid: u64, machine: String },
     Probe { rid: u64, projects: Vec<String>, systemd_persistent: bool, memory_mib: u64, tools: Vec<String>, machine: String },
@@ -109,6 +112,10 @@ impl Response {
     pub fn to_value(&self) -> Value {
         match self {
             Self::Artifact(reply) => reply.clone(),
+            Self::Progress { rid, run, attempt, epoch, spec_sha, state, progress } => json!({
+                "rid":rid,"ok":true,"result":{"run":run,"attempt":attempt,"epoch":epoch,
+                    "spec_sha":spec_sha,"state":state,"outcome":null,"exit_code":null,"progress":progress}
+            }),
             Self::Uploaded { rid, result } => json!({"rid":rid,"ok":true,"result":result}),
             Self::Hello { rid, machine } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"caps":["hello","probe","start","status","cancel","recv","put"]}}),
             Self::Probe { rid, projects, systemd_persistent, memory_mib, tools, machine } => json!({"rid":rid,"ok":true,"result":{"role":"build","machine":machine,"projects":projects,"linux":cfg!(target_os="linux"),"arch":if cfg!(target_arch="x86_64") {"x64"} else {std::env::consts::ARCH},"systemd_persistent":systemd_persistent,"memory_mib":memory_mib,"tools":tools,"network":false,"spending":false}}),
@@ -372,7 +379,14 @@ impl<B: Backend> Node<B> {
         match self.backend.unit_state(&unit_name(&run, attempt)) {
             Ok(UnitState::Active) => {
                 let state = if current.desired == "stop" { "stopping" } else { "running" };
-                Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: state.into(), outcome: None, exit_code: None, active_secs: None }
+                let progress = progress::read(&dir,&run,attempt,identity.epoch,&identity.spec_sha, &identity.recipe,
+                    u64::from(identity.max_log_mb) * 1024 * 1024,now_ms());
+                if let Some(progress) = progress {
+                    Response::Progress { rid, run, attempt, epoch: identity.epoch, spec_sha: identity.spec_sha,
+                        state: state.into(), progress }
+                } else {
+                    Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: state.into(), outcome: None, exit_code: None, active_secs: None }
+                }
             }
             Ok(UnitState::Inactive) => {
                 let outcome = if current.desired == "stop" { "refused" } else { "lost" };
@@ -683,10 +697,12 @@ impl Backend for SystemdBackend {
         let unit = format!("aether-node-job-{}-{}", run.id, attempt);
         let wrapper = unit_name(&run.id, attempt);
         let budget = Arc::new(Mutex::new(BoundedLog { file: output, remaining: run.permit.limits.log_mb.min(run.recipe.limits.log_mb) as u64 * 1024 * 1024 }));
+        let spec_sha = sha256(&serde_json::to_vec(run).map_err(|_| "run serialization failed")?);
         let deadline = Instant::now() + Duration::from_secs(seconds);
-        let run_step = |child_unit: &str, program: &str, args: &[&str]| -> Result<std::process::ExitStatus, String> {
+        let run_step = |step: &str, child_unit: &str, program: &str, args: &[&str]| -> Result<std::process::ExitStatus, String> {
             let left = deadline.saturating_duration_since(Instant::now()).as_secs();
             if left == 0 { return Err("build permit expired during offline preparation".into()); }
+            let _ = progress::begin(attempt_dir, &run.id, attempt, run.epoch, &spec_sha, &run.recipe.name, step);
             let inaccessible = format!("/run/user/{} /run/dbus/system_bus_socket /run/systemd/private /etc/ssh", unsafe { libc::geteuid() });
             let mut child = Command::new("/usr/bin/systemd-run")
                 .args(["--user", "--quiet", "--wait", "--pipe", "--collect"])
@@ -711,7 +727,7 @@ impl Backend for SystemdBackend {
                 .arg(format!("HOME={}", home.display())).arg("PATH=/usr/bin:/bin")
                 .arg(format!("EXPECTED_COMMIT={}", run.source_sha))
                 .arg(format!("INPUT_COMMIT={}", run.source_sha)).arg(format!("RUN_ID={}", run.id))
-                .arg(format!("ATTEMPT={attempt}")).arg(format!("SPEC_SHA={}", sha256(&serde_json::to_vec(run).map_err(|_| "run serialization failed")?)))
+                .arg(format!("ATTEMPT={attempt}")).arg(format!("SPEC_SHA={spec_sha}"))
                 .arg(format!("CONTROL_SHA={}", run.source_sha)).arg("PLATFORM_ID=linux-x64")
                 .arg(format!("CARGO_HOME={}", cargo_home.display())).arg("CARGO_NET_OFFLINE=true")
                 .arg("GIT_CONFIG_NOSYSTEM=1").arg("GIT_CONFIG_GLOBAL=/dev/null").arg("GIT_TERMINAL_PROMPT=0").arg("GIT_NO_REPLACE_OBJECTS=1")
@@ -730,17 +746,19 @@ impl Backend for SystemdBackend {
             Ok(status)
         };
         if run.recipe.name == "full" {
-            let status = run_step(&format!("{unit}-npm.service"), "/usr/bin/npm", &["ci", "--ignore-scripts", "--offline", "--no-audit", "--no-fund"])?;
+            let status = run_step("npm_install", &format!("{unit}-npm.service"), "/usr/bin/npm", &["ci", "--ignore-scripts", "--offline", "--no-audit", "--no-fund"])?;
             if !status.success() { return Ok(status); }
         }
         for (index, manifest) in ["src-tauri/Cargo.toml", "crates/aether-desktop/Cargo.toml", "crates/aether-run/Cargo.toml", "crates/aether-worktrees/Cargo.toml", "crates/aether-node/Cargo.toml"].iter().enumerate() {
-            let status = run_step(&format!("{unit}-cargo-{index}.service"), "/usr/bin/cargo", &["fetch", "--locked", "--offline", "--manifest-path", manifest])?;
+            let step = format!("cargo_fetch_{index}");
+            let status = run_step(&step, &format!("{unit}-cargo-{index}.service"), "/usr/bin/cargo", &["fetch", "--locked", "--offline", "--manifest-path", manifest])?;
             if !status.success() { return Ok(status); }
         }
         let lockfiles = ["src-tauri/Cargo.lock", "crates/aether-desktop/Cargo.lock", "crates/aether-run/Cargo.lock", "crates/aether-worktrees/Cargo.lock", "crates/aether-node/Cargo.lock"];
         let lock_digest: Vec<_> = lockfiles.iter().map(|path| checkout.join(path)).map(|path| fs::read(&path).map(|bytes| sha256(&bytes)).map_err(|_| "Cargo lockfile unavailable")).collect::<Result<_, _>>()?;
         let terminal_unit = job_unit(&wrapper)?;
-        let status = run_step(&terminal_unit, "/usr/bin/node", &["scripts/verify.mjs", &run.recipe.name])?;
+        let verify_step = if run.recipe.name == "full" { "verify_full" } else { "verify_release" };
+        let status = run_step(verify_step, &terminal_unit, "/usr/bin/node", &["scripts/verify.mjs", &run.recipe.name])?;
         if status.success() && lockfiles.iter().zip(lock_digest).any(|(path, digest)| fs::read(checkout.join(path)).map_or(true, |bytes| sha256(&bytes) != digest)) {
             return Ok(std::process::ExitStatus::from_raw(256));
         }

@@ -151,6 +151,12 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
     let key = r.challenge();
     let mut out = format!("{} · {} · {id}\nLinux x64 · {}\nProyecto {:.12} · commit {}\nHuella: {key}",
         run.recipe.name, phase(r,now), target.describe(), run.project, run.source_sha);
+    if let Some(summary) = node::progress_summary(r) {
+        match now.checked_sub(r.changed_ms) {
+            Some(ms) => { let _ = write!(out,"\nConsulta de hace {} s · no es información en vivo.\n{summary}", ms / 1000); }
+            None => { let _ = write!(out,"\nÚltima consulta · antigüedad desconocida.\n{summary}"); }
+        }
+    }
     if r.phase == Phase::Proposed && r.plan.expires_ms > now {
         let description = if run.recipe.name == "release" { "solo binarios, no pruebas" } else { "pruebas, no binarios release" };
         let _ = write!(out,"\nnode scripts/verify.mjs {} · {description} · 150 min · registro hasta 64 MiB.\nEl commit debe estar en ese equipo; no se envía código, no se crea ni se apaga una VM.\nAutorizas un intento y su consulta por SSH. Sin reintentos. Válida {} s:\n/compilar confirmar {id} {key} {} equipo",

@@ -68,3 +68,7 @@ Solo se admite un intento pesado sin recibo terminal por directorio de estado, a
 ## Duración observada
 
 Si el ejecutor midió la receta completa con un reloj monótono, el recibo y la consulta de estado incluyen `active_secs` (segundos, redondeados hacia arriba y dentro del permiso). No se cuenta la espera hasta que el PC vuelva a conectarse. Un recibo anterior o un resultado sin medición no aporta una estimación y no se interpreta como cero.
+
+## Progreso durante el trabajo
+
+Una respuesta explícita `status` puede incluir `result.progress` si el intento conserva metadata de la misma identidad. Es opcional y compatible con nodos anteriores. Solo incluye un paso fijo, bytes del registro retenido, si alcanzó el límite y, cuando puede medirse con seguridad, segundos desde la última salida. No incluye salida del proceso, rutas ni errores. La falta de datos o el silencio no cambian el estado ni detienen el trabajo. Consulta [progreso Linux](progress.md).

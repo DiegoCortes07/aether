@@ -119,6 +119,56 @@ fn missing_environment_fingerprint_is_reported_before_reservation_or_dispatch() 
 }
 
 #[test]
+fn explicit_status_returns_only_bound_fixed_build_progress() {
+    let (node, root, run) = setup();
+    let spec = serde_json::to_string(&run).unwrap();
+    let spec_sha = aether_run::sha256(spec.as_bytes());
+    let approval = Approval::bind(spec.as_bytes(), ApprovalBinding { project: run.project.clone(), source_sha: run.source_sha.clone(),
+        destination: run.destination.clone(), recipe_sha: aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap()),
+        limits: run.permit.limits.clone() }, u64::MAX).unwrap();
+    assert!(matches!(node.handle(start(&run, approval)), Response::Accepted { .. }));
+    let attempt = root.join("state/runs").join(&run.id).join("1");
+    fs::write(attempt.join("state.json"), r#"{"version":1,"state":"running","desired":"run","at_ms":1}"#).unwrap();
+    fs::write(attempt.join("output.log"), b"safe bytes").unwrap();
+    fs::write(attempt.join("progress.json"), serde_json::json!({"version":1,"run":run.id,"attempt":1,
+        "epoch":run.epoch,"spec_sha":spec_sha,"step":"cargo_fetch_2"}).to_string()).unwrap();
+    for name in ["state.json","output.log","progress.json"] { fs::set_permissions(attempt.join(name),Permissions::from_mode(0o600)).unwrap(); }
+    node.backend().active.set(true);
+    let response = node.handle(Request::Status { v:1, rid:9, run:run.id.clone(), attempt:1, epoch:run.epoch }).to_value();
+    assert_eq!(response["result"]["progress"]["step"], "cargo_fetch_2");
+    assert_eq!(response["result"]["progress"]["log_bytes"], 10);
+    assert_eq!(response["result"]["progress"]["capped"], false);
+    drop(node); let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn malformed_or_fifo_progress_sidecars_do_not_block_explicit_status() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let (node, root, run) = setup();
+    let spec = serde_json::to_string(&run).unwrap();
+    let approval = Approval::bind(spec.as_bytes(), ApprovalBinding { project: run.project.clone(), source_sha: run.source_sha.clone(),
+        destination: run.destination.clone(), recipe_sha: aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap()),
+        limits: run.permit.limits.clone() }, u64::MAX).unwrap();
+    assert!(matches!(node.handle(start(&run, approval)), Response::Accepted { .. }));
+    let attempt = root.join("state/runs").join(&run.id).join("1");
+    fs::write(attempt.join("state.json"), r#"{"version":1,"state":"running","desired":"run","at_ms":1}"#).unwrap();
+    fs::write(attempt.join("output.log"), b"").unwrap();
+    for name in ["state.json","output.log"] { fs::set_permissions(attempt.join(name),Permissions::from_mode(0o600)).unwrap(); }
+    node.backend().active.set(true);
+    let sidecar = attempt.join("progress.json");
+    let path = CString::new(sidecar.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let response = node.handle(Request::Status { v:1, rid:10, run:run.id.clone(), attempt:1, epoch:run.epoch }).to_value();
+    assert!(response["result"].get("progress").is_none());
+    fs::remove_file(&sidecar).unwrap();
+    fs::write(&sidecar, b"not json").unwrap();
+    fs::set_permissions(&sidecar,Permissions::from_mode(0o600)).unwrap();
+    let response = node.handle(Request::Status { v:1, rid:11, run:run.id.clone(), attempt:1, epoch:run.epoch }).to_value();
+    assert!(response["result"].get("progress").is_none());
+    drop(node); let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn insufficient_target_space_is_denied_before_any_attempt_is_prepared() {
     let (node, root, run) = setup();
     node.backend().capacity_ready.set(false);

@@ -3,7 +3,7 @@
 use super::{
     machines::{self, Machine, Role},
     remote::{self, Action, Target},
-    store::{Observation, Outcome, Record, Store},
+    store::{Observation, Outcome, Phase, Record, Store},
 };
 use aether_run::{Effects, Limits, Permit, Recipe, RecipeKind, RecipeSource, RetryBudget, Run, Step};
 use serde_json::{json, Value};
@@ -109,7 +109,11 @@ pub(super) fn execute(
         return db.observe(r,Observation::Unknown,now());
     }
     if matches!(state,"accepted" | "running" | "offered" | "stopping") && result["outcome"].is_null() {
-        return db.observe(r,Observation::Progress(r.id(),&json!({"state":state})),now());
+        let mut observation = json!({"state":state});
+        if let Some(detail) = validated_progress(result, r, state) {
+            observation["progress"] = detail;
+        }
+        return db.observe(r,Observation::Progress(r.id(),&observation),now());
     }
     let code = result["exit_code"].as_i64();
     let outcome = match (state,result["outcome"].as_str()) {
@@ -129,4 +133,56 @@ pub(super) fn execute(
         "active_secs":result["active_secs"].as_u64().filter(|s| *s>0 && *s<=r.plan.run.permit.limits.time_secs),
     });
     remote::finish(db,r,outcome,&receipt,now())
+}
+
+fn validated_progress(result: &Value, record: &Record, state: &str) -> Option<Value> {
+    if !matches!(state,"running" | "stopping") { return None; }
+    let recipe = record.plan.run.recipe.name.as_str();
+    let raw = result.get("progress")?;
+    let step = raw.get("step")?.as_str()?;
+    let cargo_step = matches!(step,"cargo_fetch_0" | "cargo_fetch_1" | "cargo_fetch_2" | "cargo_fetch_3" | "cargo_fetch_4");
+    let allowed_step = match recipe {
+        "full" => step == "npm_install" || cargo_step || step == "verify_full",
+        "release" => cargo_step || step == "verify_release",
+        _ => false,
+    };
+    let max_bytes = u64::from(record.plan.run.permit.limits.log_mb.min(record.plan.run.recipe.limits.log_mb)) * 1024 * 1024;
+    let log_bytes = raw.get("log_bytes")?.as_u64()?;
+    let capped = raw.get("capped")?.as_bool()?;
+    let silence_value = raw.get("silence_secs")?;
+    let silence_secs = if silence_value.is_null() { None } else { Some(silence_value.as_u64()?) };
+    if !allowed_step || log_bytes > max_bytes || silence_secs.is_some_and(|seconds| seconds > 9000)
+        || capped != (max_bytes == 0 || log_bytes >= max_bytes) || ((capped || log_bytes == 0) && silence_secs.is_some()) { return None; }
+    Some(json!({"step":step,"log_bytes":log_bytes,"capped":capped,"silence_secs":silence_secs}))
+}
+
+/// A read-only summary of one authenticated, typed build-progress observation.
+/// No older-node, malformed, or non-build record is rendered as activity detail.
+pub(super) fn progress_summary(record: &Record) -> Option<String> {
+    if record.phase != Phase::Active || record.stop_requested || record.outcome.is_some()
+        || !matches!(record.plan.run.recipe.name.as_str(),"full" | "release") { return None; }
+    let receipt = record.receipt.as_ref()?;
+    let state = receipt.get("state")?.as_str()?;
+    if !matches!(state,"running" | "stopping") { return None; }
+    let progress = receipt.get("progress")?;
+    let step = progress.get("step")?.as_str()?;
+    validated_progress(receipt, record, state)?;
+    let label = match step {
+        "npm_install" => "Instalación offline de npm",
+        "cargo_fetch_0" => "Preparación de Cargo (1/5)",
+        "cargo_fetch_1" => "Preparación de Cargo (2/5)",
+        "cargo_fetch_2" => "Preparación de Cargo (3/5)",
+        "cargo_fetch_3" => "Preparación de Cargo (4/5)",
+        "cargo_fetch_4" => "Preparación de Cargo (5/5)",
+        "verify_full" => "Verificación completa",
+        "verify_release" => "Verificación de release",
+        _ => return None,
+    };
+    let bytes = progress.get("log_bytes")?.as_u64()?;
+    let capped = progress.get("capped")?.as_bool()?;
+    let silence = progress.get("silence_secs").and_then(Value::as_u64);
+    let silence_text = silence.map_or_else(|| if capped { "silencio desconocido (registro al límite)".into() }
+        else { "silencio desconocido".into() },|seconds| format!("{seconds} s sin salida en el momento de la consulta"));
+    Some(format!("Paso observado: {label}\nRegistro: {bytes} bytes{}\nActividad: {silence_text}",
+        if capped { " (límite alcanzado)" } else { "" }))
 }

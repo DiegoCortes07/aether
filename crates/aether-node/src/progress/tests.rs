@@ -1,0 +1,57 @@
+use super::{begin, parse_record};
+use std::{fs, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
+
+fn record(step: &str) -> Vec<u8> {
+    format!(r#"{{"version":1,"run":"{}","attempt":1,"epoch":7,"spec_sha":"{}","step":"{step}"}}"#, "a".repeat(32), "b".repeat(64)).into_bytes()
+}
+
+#[test]
+fn progress_record_requires_exact_attempt_identity_and_fixed_recipe_step() {
+    let bytes = record("npm_install");
+    assert_eq!(parse_record(&bytes, &"a".repeat(32), 1, 7, &"b".repeat(64), "full").as_deref(), Some("npm_install"));
+    assert!(parse_record(&bytes, &"c".repeat(32), 1, 7, &"b".repeat(64), "full").is_none());
+    assert!(parse_record(&bytes, &"a".repeat(32), 1, 8, &"b".repeat(64), "full").is_none());
+    assert!(parse_record(&bytes, &"a".repeat(32), 1, 7, &"b".repeat(64), "release").is_none());
+}
+
+#[test]
+fn malformed_oversized_and_unknown_progress_is_ignored() {
+    assert!(parse_record(b"{bad", &"a".repeat(32), 1, 7, &"b".repeat(64), "full").is_none());
+    let mut oversized = record("npm_install");
+    oversized.resize(2049, b' ');
+    assert!(parse_record(&oversized, &"a".repeat(32), 1, 7, &"b".repeat(64), "full").is_none());
+    let unknown = record("/tmp/private");
+    assert!(parse_record(&unknown, &"a".repeat(32), 1, 7, &"b".repeat(64), "full").is_none());
+}
+
+#[test]
+fn same_attempt_sidecar_advances_only_between_fixed_steps() {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = PathBuf::from(std::env::temp_dir()).join(format!("aether-node-progress-{}-{nonce}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let run = "a".repeat(32);
+    let digest = "b".repeat(64);
+    begin(&dir,&run,1,7,&digest,"full","npm_install").unwrap();
+    begin(&dir,&run,1,7,&digest,"full","cargo_fetch_0").unwrap();
+    let bytes = fs::read(dir.join("progress.json")).unwrap();
+    assert_eq!(parse_record(&bytes,&run,1,7,&digest,"full").as_deref(),Some("cargo_fetch_0"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn clock_rollback_never_invents_recent_output_and_linked_logs_are_ignored() {
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, io::Write};
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("aether-progress-time-{}-{nonce}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let run = "a".repeat(32);
+    let digest = "b".repeat(64);
+    begin(&dir, &run, 1, 7, &digest, "full", "npm_install").unwrap();
+    let path = dir.join("output.log");
+    OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap().write_all(b"abc").unwrap();
+    let read = || super::read(&dir, &run, 1, 7, &digest, "full", 4, 0);
+    assert_eq!(read().unwrap().silence_secs, None);
+    fs::hard_link(&path, dir.join("linked")).unwrap();
+    assert!(read().is_none());
+    fs::remove_dir_all(dir).unwrap();
+}

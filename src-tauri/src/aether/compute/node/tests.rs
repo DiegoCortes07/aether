@@ -89,3 +89,67 @@ fn low_or_unknown_node_disk_is_a_definite_denial_not_a_lost_launch() {
     assert_eq!(refused.receipt.unwrap()["reason"],"target_volume_below_safe_free_space");
     assert!(propose(&mut db,&project,&"c".repeat(40),"full","lab",102).is_ok());
 }
+
+#[test]
+fn only_validated_linux_build_progress_is_saved_and_displayed() {
+    let (_temp,mut db,project) = fixture(Role::Build);
+    let draft = propose(&mut db,&project,&"d".repeat(40),"full","lab",100).unwrap();
+    let started = execute(&mut db,&draft,Action::Start(draft.challenge()),||101,ack).unwrap();
+    let progress = json!({"step":"cargo_fetch_2","log_bytes":1234,"capped":false,"silence_secs":9});
+    let live = execute(&mut db,&started,Action::Status,||102,|_,_,body| Ok(json!({
+        "rid":body["rid"],"ok":true,"result":{"run":draft.id(),"attempt":1,"epoch":1,
+            "spec_sha":draft.plan.route["wire_sha"],"state":"running","outcome":null,"exit_code":null,
+            "progress":progress}
+    }))).unwrap();
+    let summary = progress_summary(&live).unwrap();
+    assert!(summary.contains("Cargo"));
+    assert!(summary.contains("1234"));
+    assert!(summary.contains("9 s"));
+    assert!(!summary.contains("/tmp"));
+    use crate::aether::{compute::{compile, source::Checkout}, workspace::SystemRunner};
+    let repo = Checkout::new(&SystemRunner, &_temp.0);
+    let inspect = format!("ver {}", live.id());
+    let card = compile::command(&mut db, &repo, &project, &inspect, || 4102).unwrap();
+    assert!(card.contains("Consulta de hace 4 s") && card.contains(&summary));
+    let lost = execute(&mut db, &live, Action::Status, || 5102, |_, _, _| Err("offline".into())).unwrap();
+    assert_eq!(lost.phase, Phase::Uncertain);
+    let card = compile::command(&mut db, &repo, &project, &inspect, || 5103).unwrap();
+    assert!(!card.contains("Paso observado"));
+    assert!(!card.contains("1234 bytes"));
+}
+
+#[test]
+fn old_or_malformed_progress_keeps_the_previous_no_detail_behavior() {
+    let (_temp,mut db,project) = fixture(Role::Build);
+    let draft = propose(&mut db,&project,&"e".repeat(40),"release","lab",100).unwrap();
+    let started = execute(&mut db,&draft,Action::Start(draft.challenge()),||101,ack).unwrap();
+    let old_node = execute(&mut db,&started,Action::Status,||102,|_,_,body| Ok(json!({
+        "rid":body["rid"],"ok":true,"result":{"run":draft.id(),"attempt":1,"epoch":1,
+            "spec_sha":draft.plan.route["wire_sha"],"state":"running","outcome":null,"exit_code":null}
+    }))).unwrap();
+    assert!(progress_summary(&old_node).is_none());
+    let malformed = execute(&mut db,&old_node,Action::Status,||103,|_,_,body| Ok(json!({
+        "rid":body["rid"],"ok":true,"result":{"run":draft.id(),"attempt":1,"epoch":1,
+            "spec_sha":draft.plan.route["wire_sha"],"state":"running","outcome":null,"exit_code":null,
+            "progress":{"step":"/private/path","log_bytes":"large","capped":"no","silence_secs":999999}}
+    }))).unwrap();
+    assert!(progress_summary(&malformed).is_none());
+}
+
+#[test]
+fn capped_log_has_no_inferred_silence_or_failure() {
+    let (_temp,mut db,project) = fixture(Role::Build);
+    let draft = propose(&mut db,&project,&"f".repeat(40),"release","lab",100).unwrap();
+    let started = execute(&mut db,&draft,Action::Start(draft.challenge()),||101,ack).unwrap();
+    let bytes = u64::from(draft.plan.run.permit.limits.log_mb.min(draft.plan.run.recipe.limits.log_mb)) * 1024 * 1024;
+    let live = execute(&mut db,&started,Action::Status,||102,|_,_,body| Ok(json!({
+        "rid":body["rid"],"ok":true,"result":{"run":draft.id(),"attempt":1,"epoch":1,
+            "spec_sha":draft.plan.route["wire_sha"],"state":"running","outcome":null,"exit_code":null,
+            "progress":{"step":"verify_release","log_bytes":bytes,"capped":true,"silence_secs":null}}
+    }))).unwrap();
+    let summary = progress_summary(&live).unwrap();
+    assert!(summary.contains("límite alcanzado"));
+    assert!(summary.contains("silencio desconocido"));
+    assert_eq!(live.phase,Phase::Active);
+    assert!(live.outcome.is_none());
+}
