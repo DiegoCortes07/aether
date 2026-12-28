@@ -45,9 +45,9 @@ impl Aether {
             return Err("elige una carpeta de proyecto local con ruta absoluta".into());
         }
         let path = workspace::real_path(path)?;
-        if !crate::assistant::actions::is_root(&path.to_string_lossy(), &self.roots()) {
-            self.inside_roots(&path)?;
-        }
+        let root = path.is_dir() && self.roots().iter()
+            .any(|r| workspace::real_path(Path::new(r)).is_ok_and(|r| r == path));
+        if !root { self.inside_roots(&path)?; }
         Ok(path)
     }
 

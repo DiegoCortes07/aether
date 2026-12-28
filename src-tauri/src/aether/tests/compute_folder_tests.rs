@@ -44,11 +44,13 @@ fn a_working_root_that_is_itself_the_repository_is_a_compute_project() {
 #[test]
 fn compute_still_refuses_folders_outside_the_roots_and_roots_without_a_repository() {
     let t = temp_repo();
-    let sibling = t.root.join("proj-otro");
-    std::fs::create_dir(&sibling).unwrap();
+    // Siblings that share the start of the root's name; the second one differs only in a space `trim` removes.
+    let siblings = [t.root.join("proj-otro"), t.root.join("proj\u{a0}")];
+    for sibling in &siblings { std::fs::create_dir(sibling).unwrap(); }
     let r = engine(&t.root.join("data"), &t.repo);
-    // The folder that holds the root, a sibling that shares the start of its name, a missing folder and a file.
-    for folder in [t.root.clone(), sibling, t.repo.join("no-existe"), t.repo.join("README.md")] {
+    let [other, spaced] = siblings;
+    // Also the folder that holds the root, a missing folder and a file.
+    for folder in [t.root.clone(), other, spaced, t.repo.join("no-existe"), t.repo.join("README.md")] {
         assert_eq!(run(&r, "equipos", &folder, "proyecto").unwrap_err(), OUTSIDE, "{}", folder.display());
     }
     // A root that only groups projects is not one.
