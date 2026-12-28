@@ -16,6 +16,14 @@ El nombre de ejecución es `Aether Compute <run>.<attempt> <commit>` cuando `run
 
 En cada plataforma, la preparación comprueba el SHA real del checkout y ejecuta `npm ci --ignore-scripts`. Después se registran por separado `node scripts/verify.mjs full` y `node scripts/verify.mjs release`; el paso de compilación no se omite si falla la suite. El runner consulta `.aether/compute-smoke-v1` mediante `git show <SHA comprobado>:.aether/compute-smoke-v1`. Solo el texto exacto `aether-compute-smoke/v1` seguido de LF habilita la prueba de arranque. Si falta el marcador (por ejemplo, en un commit anterior), no se ejecuta el binario y se valida únicamente su cabecera PE (Windows) o ELF (Linux).
 
+En las máquinas externas Linux de Compute (`AETHER_COMPUTE_CHECKS=1`, `full` o
+`release` sin filtros), el directorio temporal usa una carpeta nueva y privada
+con nombre aleatorio de seis bytes (`/tmp/XXXXXX`). Esto acorta las rutas de sockets Unix y evita
+reutilizar o borrar una carpeta determinista junto al checkout. El runner
+comprueba el tipo, propietario, permisos e identidad de esa carpeta antes de
+usarla y solo la retira si sigue siendo la misma. La validación ordinaria y
+Windows conservan su ubicación temporal actual.
+
 Con el marcador, el runner ejecuta el archivo ya copiado al artefacto, no el archivo de `target`, con el único argumento `--compute-smoke`, sin shell, ventana oculta, 3 segundos de límite, máximo 4 KiB de salida y un entorno reducido. Exige código cero, stderr vacío y exactamente una línea `aether-compute-smoke/v1 <nombre>`; después vuelve a calcular SHA-256. Si el archivo cambió durante la prueba, se retira del artefacto y el smoke queda fallido. No se ejecutan binarios de commits sin el marcador.
 
 La toolchain se fija a Rust 1.93.0 solo en este flujo, a partir de la versión de ejemplo de `env_seen` en T6.8; esto no demuestra compatibilidad. No cambia el entorno local ni otros flujos. Su compatibilidad debe confirmarse en la validación externa. La caché Cargo usa el ámbito `compute-31-c1`, distinto de la publicación. La instalación de Node no comparte caché con los flujos de publicación.

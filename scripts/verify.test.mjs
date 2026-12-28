@@ -5,8 +5,71 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
-import { acquireBuildSlot, environment, extractFailedTests, failureReport, freeRunningBinaries, isPidAlive, semaphoreDir, semaphoreSlots, stepEnvironment, steps, tempDir, writeVerifyReceipt } from './verify.mjs';
+import { acquireBuildSlot, cleanupComputeTempDir, createComputeTempDir, environment, extractFailedTests, failureReport, freeRunningBinaries, isPidAlive, semaphoreDir, semaphoreSlots, stepEnvironment, steps, tempDir, usesComputeSocketTemp, writeVerifyReceipt } from './verify.mjs';
 import { computeFailureReport } from './compute-failure-report.mjs';
+
+test('short socket scratch is limited to unfiltered Compute full/release on Linux', () => {
+  assert.equal(usesComputeSocketTemp(true, 'full', 'linux'), true);
+  assert.equal(usesComputeSocketTemp(true, 'release', 'linux'), true);
+  for (const input of [
+    [false, 'full', 'linux'], [true, 'quick', 'linux'], [true, 'build', 'linux'],
+    [true, 'full', 'win32'], [true, 'release', 'darwin'],
+  ]) assert.equal(usesComputeSocketTemp(...input), false);
+});
+
+test('ordinary validation keeps its deterministic sibling temp directory', () => {
+  assert.equal(tempDir('/worktrees/app'), path.join('/worktrees', '.aether-test-temp', 'app'));
+});
+
+test('Linux Compute scratch is fresh, private under /tmp, and only its owner is cleaned', { skip: process.platform !== 'linux' }, () => {
+  const owned = createComputeTempDir();
+  try {
+    assert.equal(path.dirname(owned.path), '/tmp');
+    // The observer fixture appends a UUID, a private subfolder and socket label.
+    assert.match(path.basename(owned.path), /^[A-Za-z0-9]{6}$/);
+    assert.equal(Buffer.byteLength(owned.path), 11);
+    const stat = fs.lstatSync(owned.path);
+    assert.equal(stat.isDirectory(), true);
+    assert.equal(stat.mode & 0o077, 0);
+    assert.equal(cleanupComputeTempDir(owned), true);
+    assert.equal(fs.existsSync(owned.path), false);
+  } finally {
+    cleanupComputeTempDir(owned);
+  }
+});
+
+test('Compute scratch cleanup refuses a replaced path or weakened permissions', { skip: process.platform !== 'linux' }, () => {
+  const owned = createComputeTempDir();
+  const holder = createComputeTempDir();
+  const moved = path.join(holder.path, 'original');
+  let replacement;
+  try {
+    fs.renameSync(owned.path, moved);
+    fs.mkdirSync(owned.path, { mode: 0o700 });
+    const stat = fs.lstatSync(owned.path);
+    replacement = { path: owned.path, uid: stat.uid, dev: stat.dev, ino: stat.ino };
+    assert.equal(cleanupComputeTempDir(owned), false);
+    assert.equal(fs.existsSync(owned.path), true, 'replacement is never removed');
+  } finally {
+    cleanupComputeTempDir(replacement);
+    cleanupComputeTempDir(holder);
+  }
+
+  const mkdtemp = fs.mkdtempSync;
+  let weakenedPath;
+  try {
+    fs.mkdtempSync = (...args) => {
+      weakenedPath = mkdtemp(...args);
+      fs.chmodSync(weakenedPath, 0o755);
+      return weakenedPath;
+    };
+    assert.throws(createComputeTempDir, /no es privada/);
+    assert.equal(fs.existsSync(weakenedPath), false, 'unsafe newly created root is cleaned only by its captured identity');
+  } finally {
+    fs.mkdtempSync = mkdtemp;
+    // The failed creation owns its cleanup; do not remove any replacement by name.
+  }
+});
 
 test('quick type-checks the crates and runs the script tests; full runs every test of the crates and npm test', () => {
   const quick = steps('quick');

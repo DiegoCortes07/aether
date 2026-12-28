@@ -153,6 +153,82 @@ export function tempDir(checkout) {
   return path.join(path.dirname(checkout), '.aether-test-temp', tempDirKey(checkout));
 }
 
+const COMPUTE_TEMP_ROOT = '/tmp';
+const COMPUTE_TEMP_NAME = /^[A-Za-z0-9]{6}$/;
+
+export function usesComputeSocketTemp(computeChecks, level, platform = process.platform) {
+  return computeChecks && platform === 'linux' && (level === 'full' || level === 'release');
+}
+
+function assertProtectedComputeTempRoot() {
+  const stat = fs.lstatSync(COMPUTE_TEMP_ROOT);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== 0
+      || (stat.mode & 0o700) !== 0o700 || (stat.mode & 0o1000) === 0 || (stat.mode & 0o002) === 0
+      || fs.realpathSync(COMPUTE_TEMP_ROOT) !== COMPUTE_TEMP_ROOT) {
+    throw new Error('La raíz /tmp no es un directorio canónico con propietario y permisos seguros.');
+  }
+}
+
+function ownedComputeTempStat(owned) {
+  const basename = owned && typeof owned.path === 'string' ? path.basename(owned.path) : '';
+  if (!owned || typeof owned.path !== 'string'
+      || path.dirname(owned.path) !== COMPUTE_TEMP_ROOT
+      || !COMPUTE_TEMP_NAME.test(basename)) return null;
+  try {
+    const stat = fs.lstatSync(owned.path);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || owned.uid !== process.getuid?.() || stat.uid !== owned.uid
+        || stat.dev !== owned.dev || stat.ino !== owned.ino
+        || fs.realpathSync(owned.path) !== owned.path) return null;
+    return stat;
+  } catch {
+    return null;
+  }
+}
+
+function assertPrivateComputeTempDir(owned) {
+  const stat = ownedComputeTempStat(owned);
+  const expectedUid = process.getuid?.();
+  if (!stat || expectedUid === undefined || stat.uid !== expectedUid
+      || (stat.mode & 0o700) !== 0o700 || (stat.mode & 0o077) !== 0) {
+    throw new Error('La carpeta temporal Compute dejó de ser privada o fue reemplazada.');
+  }
+}
+
+export function createComputeTempDir() {
+  assertProtectedComputeTempRoot();
+  // Keep the trailing slash: mkdtemp appends six bytes to the prefix.
+  // A longer basename can overflow the Linux sun_path buffer in observer tests.
+  const folder = fs.mkdtempSync(`${COMPUTE_TEMP_ROOT}/`);
+  let stat;
+  try {
+    stat = fs.lstatSync(folder);
+    const expectedUid = process.getuid?.();
+    if (!stat.isDirectory() || stat.isSymbolicLink() || expectedUid === undefined
+        || stat.uid !== expectedUid || (stat.mode & 0o700) !== 0o700 || (stat.mode & 0o077) !== 0
+        || path.dirname(folder) !== COMPUTE_TEMP_ROOT
+        || !COMPUTE_TEMP_NAME.test(path.basename(folder))
+        || fs.realpathSync(folder) !== folder) {
+      throw new Error('La carpeta temporal Compute no es privada o fue reemplazada.');
+    }
+    return { path: folder, dev: stat.dev, ino: stat.ino, uid: stat.uid };
+  } catch (error) {
+    if (stat && stat.uid === process.getuid?.()) {
+      cleanupComputeTempDir({ path: folder, dev: stat.dev, ino: stat.ino, uid: stat.uid });
+    }
+    throw error;
+  }
+}
+
+export function cleanupComputeTempDir(owned) {
+  if (!ownedComputeTempStat(owned)) return false;
+  try {
+    fs.rmSync(owned.path, { recursive: true, force: false });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function extractFailedTests(output) {
   if (typeof output !== 'string' || !output) return [];
   const seen = new Set();
@@ -563,16 +639,35 @@ async function main() {
   const release = () => {
     try { guard.release(); } catch {}
   };
+  process.once('exit', release);
   const onSigint = () => { release(); process.exit(130); };
   const onSigterm = () => { release(); process.exit(143); };
-  process.once('exit', release);
   process.once('SIGINT', onSigint);
   process.once('SIGTERM', onSigterm);
 
-  const temp = tempDir(root);
+  const shortComputeTemp = usesComputeSocketTemp(computeChecks, level);
+  let temp;
+  let ownedTemp;
+  let tempCleaned = false;
+  const cleanupTemp = () => {
+    if (tempCleaned) return;
+    tempCleaned = true;
+    if (ownedTemp) {
+      if (!cleanupComputeTempDir(ownedTemp)) console.error('No se pudo retirar de forma segura la carpeta temporal privada de Compute.');
+    } else if (temp) {
+      try { fs.rmSync(temp, { recursive: true, force: true }); } catch {}
+    }
+  };
+  if (shortComputeTemp) process.once('exit', cleanupTemp);
   try {
-    try { fs.rmSync(temp, { recursive: true, force: true }); } catch {}
-    fs.mkdirSync(temp, { recursive: true });
+    if (shortComputeTemp) {
+      ownedTemp = createComputeTempDir();
+      temp = ownedTemp.path;
+    } else {
+      temp = tempDir(root);
+      try { fs.rmSync(temp, { recursive: true, force: true }); } catch {}
+      fs.mkdirSync(temp, { recursive: true });
+    }
     const env = environment(process.env, temp, onPath, guard.heldEnvValue);
     if (env.RUSTC_WRAPPER === 'sccache' && !process.env.RUSTC_WRAPPER) console.error('caché de compilación: sccache');
     const checks = level === 'quick' || level === 'full';
@@ -589,6 +684,7 @@ async function main() {
       if (failed && level !== 'full') { report.push(`no ejecutado   ${label}`); continue; }
       console.error(`\n== ${label}`);
       const started = Date.now();
+      if (shortComputeTemp) assertPrivateComputeTempDir(ownedTemp);
       const release = level === 'release' ? releaseDir(args, path.join(root, folder), stepEnvironment(env, program, args)) : null;
       if (release) {
         outputs.add(release);
@@ -624,7 +720,8 @@ async function main() {
     if (failedTests.length > 0) console.error(`  Tests fallidos: ${failedTests.join(', ')}`);
     return failed ? 1 : 0;
   } finally {
-    try { fs.rmSync(temp, { recursive: true, force: true }); } catch {}
+    cleanupTemp();
+    if (shortComputeTemp) process.removeListener('exit', cleanupTemp);
     process.removeListener('SIGINT', onSigint);
     process.removeListener('SIGTERM', onSigterm);
     process.removeListener('exit', release);
