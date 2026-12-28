@@ -160,7 +160,7 @@ pub(in crate::aether::compute) fn refresh(
 
 fn refresh_with(
     runner: &dyn Runner, store: &mut Store, old: &Record, request: Request<'_>, now: impl Fn() -> u64,
-    fetch: impl Fn(&Path, &str, u64, &str, &ExpectedIdentity, Option<&Path>) -> Result<ValidatedEvidence, String>,
+    mut fetch: impl FnMut(&Path, &str, u64, &str, &ExpectedIdentity, Option<&Path>) -> Result<ValidatedEvidence, String>,
 ) -> Result<(Record, String), String> {
     match request {
         Request::Collect(challenge, _) if challenge != old.challenge() => return Err(EXPIRED.into()),
@@ -202,8 +202,15 @@ fn refresh_with(
             }
             // For an artifact that arrived after closure the first retained
             // copy may be the only durable binding to its provider ID.
-            let _ = copies::latest(store, &r, part)?;
+            let latest = copies::latest(store, &r, part)?;
             if client.user(&account.login)? != account.user { return Err(ACCOUNT.into()); }
+            if selection.is_none() {
+                let retained = latest.or_else(|| part.evidence.clone());
+                if retained.as_ref().is_some_and(|evidence| retained_copy(store, &r, part, evidence)) {
+                    notes.push(format!("{os}: copia local completa revalidada; se reutiliza sin descargar otra vez."));
+                    continue;
+                }
+            }
             let want = ExpectedIdentity { run: r.id().into(), attempt:"1".into(), spec_sha:r.digest.clone(),
                 commit:r.plan.run.source_sha.clone(), control_sha:src.control.clone(), platform:part.platform,
                 provider_run_id:id.to_string(), provider_run_attempt:"1".into() };
@@ -235,6 +242,19 @@ fn refresh_with(
     }
     if r.phase != Phase::Ended { r = persist(store, &r, &report, true)?; }
     Ok((r, notes.join("\n")))
+}
+
+fn retained_copy(store: &Store, record: &Record, part: &Part, evidence: &ValidatedEvidence) -> bool {
+    if evidence.run != record.id() || evidence.attempt != "1" || evidence.platform != part.platform
+        || evidence.commit != record.plan.run.source_sha || !evidence.all_outputs_present
+        || !evidence.missing_outputs.is_empty() || evidence.outputs.len() != 5
+        || part.artifact.is_none()
+    {
+        return false;
+    }
+    let Some(binding) = evidence.destination.as_deref() else { return false; };
+    let Ok(folder) = copies::folder(store, record, part.platform, binding) else { return false; };
+    super::super::local_files::complete_private_copy(&store.dir, &folder, part.platform, &evidence.outputs)
 }
 
 /// A provider that already finished may never return an artifact. Explicit

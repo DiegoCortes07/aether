@@ -30,6 +30,50 @@ fn recheck_distinguishes_match_modification_missing_and_extra_without_opening_un
 }
 
 #[test]
+fn complete_private_copy_requires_all_unique_hashes_and_no_extra_files() {
+    let root = std::env::temp_dir().join(format!("compute-local-copy-{}", uuid::Uuid::new_v4().simple()));
+    let folder = root.join("run-windows");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&folder).unwrap();
+    let mut expected = Vec::new();
+    for name in Platform::WindowsX64.output_names() {
+        let bytes = name.as_bytes();
+        fs::write(folder.join(&name), bytes).unwrap();
+        expected.push(evidence(&name, bytes));
+    }
+    assert!(complete_private_copy(&root, &folder, Platform::WindowsX64, &expected));
+
+    fs::write(folder.join("extra"), b"extra").unwrap();
+    assert!(!complete_private_copy(&root, &folder, Platform::WindowsX64, &expected));
+    fs::remove_file(folder.join("extra")).unwrap();
+
+    fs::remove_file(folder.join(&expected[0].name)).unwrap();
+    assert!(!complete_private_copy(&root, &folder, Platform::WindowsX64, &expected));
+    fs::write(folder.join(&expected[0].name), expected[0].name.as_bytes()).unwrap();
+
+    expected.pop();
+    assert!(!complete_private_copy(&root, &folder, Platform::WindowsX64, &expected));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn complete_private_copy_rejects_modified_bytes() {
+    let root = std::env::temp_dir().join(format!("compute-local-copy-{}", uuid::Uuid::new_v4().simple()));
+    let folder = root.join("run-linux");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&folder).unwrap();
+    let mut expected = Vec::new();
+    for name in Platform::LinuxX64.output_names() {
+        let bytes = name.as_bytes();
+        fs::write(folder.join(&name), bytes).unwrap();
+        expected.push(evidence(&name, bytes));
+    }
+    fs::write(folder.join(&expected[0].name), b"changed").unwrap();
+    assert!(!complete_private_copy(&root, &folder, Platform::LinuxX64, &expected));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn static_evidence_is_never_described_as_a_runtime_smoke() {
     let item = evidence("aether-tui", b"binary");
     let states = inspect_directory(

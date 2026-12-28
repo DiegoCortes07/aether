@@ -196,6 +196,33 @@ fn recheck_file(path: &Path, bytes: u64, expected: &str) -> FileState {
     }
 }
 
+/// Rehashes a complete saved platform without trusting its receipt path alone.
+/// The caller must also bind `folder` to the run through `copies::folder`.
+pub(super) fn complete_private_copy(
+    root: &Path,
+    folder: &Path,
+    platform: Platform,
+    expected: &[super::evidence::FileEvidence],
+) -> bool {
+    use std::path::Component;
+    if !private::safe_dir(root) || !private::safe_dir(folder) { return false; }
+    let Ok(relative) = folder.strip_prefix(root) else { return false; };
+    let mut components = relative.components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return false;
+    }
+
+    let known = platform.output_names().collect::<Vec<_>>();
+    if expected.len() != known.len()
+        || known.iter().any(|name| expected.iter().filter(|file| &file.name == name).count() != 1)
+        || expected.iter().any(|file| file.bytes == 0 || !known.contains(&file.name))
+    {
+        return false;
+    }
+    let inspected = inspect_directory(folder, platform, &known, expected);
+    inspected.len() == known.len() && inspected.iter().all(|(_, state, _)| *state == FileState::Match)
+}
+
 fn valid_sha(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }

@@ -120,6 +120,50 @@ fn retained(root: &Path, slug: &str, id: u64, digest: &str, want: &ExpectedIdent
 }
 
 #[test]
+fn default_collection_reuses_only_rehashed_complete_copies_and_explicit_os_redownloads() {
+    let (_temp, mut store, p) = fixture();
+    let api = || response(&p, jobs(&p), artifacts(&p));
+    let started = launch(&Api::with(ready(r#"{"workflow_run_id":101}"#)), &mut store, &p,
+        p.challenge(), "alice", "sin-pago", || 200).unwrap();
+    let first = refresh_with(&api(), &mut store, &started, Request::Collect(p.challenge(), None), || 301, retained).unwrap().0;
+    assert_eq!(first.outcome, Some(Outcome::Passed));
+    let report = Report::read(&first).unwrap().unwrap();
+    let windows = Path::new(report.parts[0].evidence.as_ref().unwrap().destination.as_deref().unwrap());
+    std::fs::write(windows.join("aether-tui.exe"), b"changed").unwrap();
+
+    let mut fetched = Vec::new();
+    let (checked, notes) = refresh_with(&api(), &mut store, &first, Request::Collect(p.challenge(), None), || 302,
+        |root, slug, id, digest, want, destination| {
+            fetched.push(want.platform);
+            retained(root, slug, id, digest, want, destination)
+        }).unwrap();
+    assert_eq!(fetched, vec![Platform::WindowsX64]);
+    assert!(notes.contains("windows-x64: 5 archivos comprobados"));
+    assert!(notes.contains("linux-x64: copia local completa revalidada"));
+    assert_eq!(checked.outcome, Some(Outcome::Passed));
+
+    let mut explicit = Vec::new();
+    let (explicit_record, notes) = refresh_with(&api(), &mut store, &checked,
+        Request::Collect(p.challenge(), Some(Platform::WindowsX64)), || 303,
+        |root, slug, id, digest, want, destination| {
+            explicit.push(want.platform);
+            retained(root, slug, id, digest, want, destination)
+        }).unwrap();
+    assert_eq!(explicit, vec![Platform::WindowsX64]);
+    assert!(!notes.contains("windows-x64: copia local completa revalidada"));
+
+    let mut latest = Vec::new();
+    let (_, notes) = refresh_with(&api(), &mut store, &explicit_record,
+        Request::Collect(p.challenge(), None), || 304,
+        |root, slug, id, digest, want, destination| {
+            latest.push(want.platform);
+            retained(root, slug, id, digest, want, destination)
+        }).unwrap();
+    assert!(latest.is_empty());
+    assert_eq!(notes.matches("copia local completa revalidada").count(), 2);
+}
+
+#[test]
 fn retained_checks_read_only_the_receipt_bound_copy_and_do_not_contact_github() {
     let (temp, mut db, p) = fixture();
     let api = Api::with(ready(r#"{"workflow_run_id":101}"#));
@@ -206,17 +250,18 @@ fn low_space_names_the_affected_platform_and_preserves_the_other_receipt_for_res
     let (paused, notes) = refresh_with(&api(), &mut store, &offered, Request::Collect(p.challenge(), None), || 300,
         |dir, slug, id, digest, expected, path| {
             if id == 62 { return Err(crate::aether::compute::download::SPACE.into()); }
-            receive(dir, slug, id, digest, expected, path)
+            retained(dir, slug, id, digest, expected, path)
         }).unwrap();
     assert!(notes.contains("712 MiB") && notes.contains("linux-x64"));
     assert!(notes.contains(&format!("/compilar recoger {} {} linux", p.id(), p.challenge())));
     assert_eq!(paused.phase, Phase::Active);
     let saved = Report::read(&paused).unwrap().unwrap();
     assert!(saved.parts[0].evidence.is_some() && saved.parts[1].evidence.is_none());
-    let (completed, _) = refresh_with(&api(), &mut store, &paused, Request::Collect(p.challenge(), Some(Platform::LinuxX64)),
+    let (completed, notes) = refresh_with(&api(), &mut store, &paused, Request::Collect(p.challenge(), None),
         || 301, |dir, slug, id, digest, expected, path| {
-            assert_eq!(id, 62);
-            receive(dir, slug, id, digest, expected, path)
+            assert_eq!(id, 62, "the saved Windows copy is intact");
+            retained(dir, slug, id, digest, expected, path)
         }).unwrap();
+    assert!(notes.contains("windows-x64: copia local completa revalidada"));
     assert_eq!(completed.outcome, Some(Outcome::Passed));
 }
