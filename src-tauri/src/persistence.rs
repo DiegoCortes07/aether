@@ -392,6 +392,7 @@ CREATE TABLE IF NOT EXISTS aether_goal_watches (
   user_turn INTEGER PRIMARY KEY,
   conversation TEXT NOT NULL,
   session_id TEXT NOT NULL,
+  source TEXT NOT NULL,
   tag TEXT NOT NULL,
   after_ms INTEGER NOT NULL,
   alerted INTEGER NOT NULL DEFAULT 0,

@@ -340,8 +340,11 @@ fn a_saved_goal_reacts_to_the_bound_root_report_without_a_second_chat_message() 
     let mut lookout = attention::Lookout::default();
     emit(&r.store, armed + 1, id, &r.host.cwd, Kind::TurnEnd, None);
     emit(&r.store, armed + 2, "other-12345678", &r.host.cwd, Kind::Message, Some("AETHER:TASK_DONE"));
+    let mut other_source = AgentEvent::new(Agent::Codex, id, armed + 2, Kind::Message);
+    other_source.text = Some("AETHER:TASK_DONE".into());
+    r.store.push(other_source);
     lookout.check(&r.aether, armed + 3);
-    assert_eq!(r.says(), [ack.clone()], "a turn pause and another ID with the same tag do not complete it");
+    assert_eq!(r.says(), [ack.clone()], "a pause, another tag owner or the same ID from another source cannot complete it");
 
     emit(&r.store, armed + 4, id, &r.host.cwd, Kind::Message, Some("Informe privado\nAETHER:TASK_DONE"));
     let busy = r.aether.turn.lock().unwrap();
@@ -359,6 +362,20 @@ fn a_saved_goal_reacts_to_the_bound_root_report_without_a_second_chat_message() 
     assert_eq!(saved[2].text, says[1]);
     assert!(r.prompts().is_empty() && r.host.log.lock().unwrap().is_empty());
     assert!(r.events().iter().all(|event| !matches!(event, AetherEvent::Suggestions { .. })));
+}
+
+#[test]
+fn a_goal_rejects_an_id_shared_by_two_sources_at_registration() {
+    let id = "common-session";
+    let now = crate::collector::now_ms();
+    let r = with_events(|store, cwd| {
+        emit(store, now - 100, id, cwd, Kind::Prompt, None);
+        store.push(AgentEvent::new(Agent::Codex, id, now - 50, Kind::Prompt));
+    });
+    r.aether.bind_conversation("tui");
+    let reply = r.aether.say_scoped("Avísame cuando termine", false, Some(id)).unwrap().reply;
+    assert!(reply.contains("fuente") && !reply.contains("Aviso registrado"), "{reply}");
+    assert!(r.memory.goal_watches("tui").unwrap().is_empty() && r.prompts().is_empty());
 }
 
 #[test]

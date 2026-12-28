@@ -1,6 +1,7 @@
 //! One-shot subscriptions to observed root sessions. Only a direct typed request can create one;
 //! neither the model nor a replay of the transcript can do so. The existing lookout owns delivery.
 use super::{awaiting, read_progress, root, usable_id, Aether, Claim, SessionRow};
+use crate::aether::context;
 use crate::assistant::{self, short_session, LIVE_WINDOW_MS};
 use crate::model::{AgentEvent, Kind};
 use crate::monitor::{Alert, AlertKind};
@@ -30,6 +31,15 @@ pub(super) fn command(text: &str) -> Option<Command<'_>> {
         "que avisos tengo pendientes" | "mis avisos pendientes" if tag.is_none() => Some(Command::List),
         _ => None,
     }
+}
+
+/// Use the same harness aliases as the observed-evidence projection. A direct DeepSeek session
+/// has no retained transcript adapter, but its local event type still identifies the source.
+fn origin(event: &AgentEvent) -> Option<&'static str> {
+    if event.agent == crate::model::Agent::Deepseek && matches!(event.source.as_deref(), None | Some("deepseek")) {
+        return Some("deepseek");
+    }
+    context::event_source(event).map(|source| context::source_name(Some(source)))
 }
 
 impl Aether {
@@ -74,8 +84,12 @@ impl Aether {
             return Some("No identifiqué una única sesión activa. Selecciónala en Radar o escribe «avísame cuando termine #etiqueta» con su identificador.".into());
         };
         let tag = short_session(&row.id);
-        let last = events.iter().filter(|e| e.session_id == row.id && root(e)
-            && matches!(e.kind, Kind::Message | Kind::SessionStart | Kind::Prompt)).max_by_key(|e| e.ts);
+        let own = events.iter().filter(|e| e.session_id == row.id && root(e) && !assistant::pi_metadata(e));
+        let source = own.clone().next().and_then(origin);
+        let Some(source) = source.filter(|s| own.clone().all(|e| origin(e) == Some(*s))) else {
+            return Some(format!("No pude identificar una fuente única para #{tag}. No registré ningún aviso."));
+        };
+        let last = own.filter(|e| matches!(e.kind, Kind::Message | Kind::SessionStart | Kind::Prompt)).max_by_key(|e| e.ts);
         if last.is_some_and(AgentEvent::declares_roster_work_done) {
             return Some(format!("La sesión #{tag} ya emitió un informe de cierre. No registré otro aviso."));
         }
@@ -84,7 +98,7 @@ impl Aether {
             && snapshot.terminals.iter().any(|t| t.id == m.hosted && awaiting::runs(t, &row.id))) {
             return Some(format!("La misión de #{tag} ya tiene seguimiento propio. No dupliqué el aviso."));
         }
-        Some(match db.watch_goal(&chat, turn, &row.id, now.max(row.last_ts)) {
+        Some(match db.watch_goal(&chat, turn, &row.id, source, now.max(row.last_ts)) {
             Ok(true) => format!("Aviso registrado para #{tag}. Te avisaré aquí si observo su informe de cierre. Para cancelarlo, escribe «ya no me avises #{tag}»."),
             Ok(false) => format!("No añadí otro aviso para #{tag}. Comprueba la sesión o cancela el aviso anterior con «ya no me avises #{tag}»."),
             Err(_) => failure.into(),
@@ -115,15 +129,19 @@ pub(super) fn notify(aether: &Aether, rows: &[SessionRow], by_id: &HashMap<&str,
     let alerts = if db.settings().effective().proactive { aether.monitor.open_alerts() } else { Vec::new() };
     for watch in watches {
         let Some(row) = rows.iter().find(|r| r.id == watch.session) else { continue };
-        let Some(own) = by_id.get(row.id.as_str()) else { continue };
+        let Some(events) = by_id.get(row.id.as_str()) else { continue };
+        let own: Vec<_> = events.iter().copied().filter(|e| origin(e) == Some(watch.source.as_str())).collect();
+        if own.is_empty() { continue; }
         if row.project.as_deref().is_some_and(|p| aether.assistant.internal_folder(p)) { continue; }
         let tag = short_session(&row.id);
+        // Monitor alerts don't include a transcript source. Don't guess in a mixed stream.
+        let can_warn = own.len() == events.len() && !watch.alerted;
         let (finished, text) = if own.iter().any(|e| e.kind == Kind::SessionStart && !e.id.starts_with("bf-")
             && !assistant::pi_metadata(e) && e.ts > watch.after && e.ts <= now) {
             (true, format!("La sesión #{tag} se reinició. Cerré el aviso anterior sin dar la tarea por terminada."))
-        } else if reported(own, watch.after, now) {
+        } else if reported(&own, watch.after, now) {
             (true, format!("La sesión #{tag} entregó su informe. Revisa el resultado antes de continuar: no verifiqué los cambios ni las pruebas."))
-        } else if let Some(alert) = alerts.iter().find(|a| !watch.alerted && a.ts > watch.after && a.ts <= now
+        } else if let Some(alert) = alerts.iter().find(|a| can_warn && a.ts > watch.after && a.ts <= now
             && now - a.ts <= LIVE_WINDOW_MS && a.sessions.contains(&row.id)
             && !a.project.as_deref().is_some_and(|p| aether.assistant.internal_folder(p))) {
             (false, format!("Seguimiento de #{tag}: {}. El aviso de cierre sigue activo.", warning(alert)))

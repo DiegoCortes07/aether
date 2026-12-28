@@ -39,14 +39,15 @@ fn saved_watches_are_not_transcript_instructions_and_an_old_delivery_cannot_cons
     let first = db.insert_chat_turn("a", "user", request, 10).unwrap();
     db.conversation_add_turn("a", "aether", "Aviso registrado para #12345678.", 11).unwrap();
     assert!(db.goal_watches("a").unwrap().is_empty(), "neither chat text nor a model reply can arm a goal");
-    assert!(!db.watch_goal("b", first, id, 10).unwrap(), "wrong owner");
-    assert!(db.watch_goal("a", first, id, 10).unwrap());
+    assert!(!db.watch_goal("b", first, id, "claude", 10).unwrap(), "wrong owner");
+    assert!(db.watch_goal("a", first, id, "claude", 10).unwrap());
     assert!(db.goal_watches("b").unwrap().is_empty());
     let old = db.goal_watches("a").unwrap().pop().unwrap();
+    assert_eq!(old.source, "claude");
     assert!(!db.cancel_goal("b", "12345678").unwrap());
     assert!(db.cancel_goal("a", "12345678").unwrap());
     let next = db.insert_chat_turn("a", "user", request, 20).unwrap();
-    assert!(db.watch_goal("a", next, id, 20).unwrap());
+    assert!(db.watch_goal("a", next, id, "codex", 20).unwrap());
     assert!(!db.post_goal_notice("a", &old, true, "stale", 30).unwrap());
     let active = db.goal_watches("a").unwrap().pop().unwrap();
     assert!(!db.post_goal_notice("b", &active, true, "wrong chat", 31).unwrap());
@@ -65,12 +66,12 @@ fn undo_and_hiding_the_agent_retire_a_saved_watch() {
     let db = Memory::open_in_memory().unwrap();
     let request = "avísame cuando termine #12345678";
     let turn = db.insert_chat_turn("a", "user", request, 10).unwrap();
-    assert!(db.watch_goal("a", turn, "agy:agent-12345678", 10).unwrap());
+    assert!(db.watch_goal("a", turn, "agy:agent-12345678", "agy", 10).unwrap());
     db.conversation_undo("a").unwrap();
     assert!(db.goal_watches("a").unwrap().is_empty());
     let turn = db.insert_chat_turn("a", "user", request, 11).unwrap();
-    assert!(db.watch_goal("a", turn, "agy:agent-12345678", 11).unwrap());
+    assert!(db.watch_goal("a", turn, "agy:agent-12345678", "agy", 11).unwrap());
     db.hide_agent("agent-12345678", 12).unwrap();
     assert!(db.goal_watches("a").unwrap().is_empty());
-    assert!(!db.watch_goal("a", turn, "agy:agent-12345678", 13).unwrap());
+    assert!(!db.watch_goal("a", turn, "agy:agent-12345678", "agy", 13).unwrap());
 }
