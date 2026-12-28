@@ -271,6 +271,32 @@ impl Memory {
             .map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
+    /// Identity-only read for callers which must distinguish a failed read
+    /// from an empty roster. Missing checkpoints stay visible as bare briefs.
+    /// This evidence never grants permission to write to a terminal.
+    pub(crate) fn mission_owners(&self) -> rusqlite::Result<(Vec<MissionBrief>, Vec<MissionStage>)> {
+        let conn = self.conn.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare(
+            "SELECT b.mission_id, b.created_at, b.slug, b.branch, b.worktree, '', NULL,
+                    s.hosted_id, s.program, s.host_started_at, s.phase, s.observed_at
+             FROM aether_mission_briefs b LEFT JOIN aether_mission_stages s
+             ON s.mission_id=b.mission_id AND s.created_at=b.created_at
+             ORDER BY b.created_at DESC, b.mission_id DESC LIMIT ?1",
+        )?;
+        let mut rows = stmt.query(params![MAX_MISSIONS as i64 + 1])?;
+        let mut briefs = Vec::new();
+        let mut stages = Vec::new();
+        while let Some(row) = rows.next()? {
+            if briefs.len() == MAX_MISSIONS { return Err(rusqlite::Error::InvalidQuery); }
+            let brief = read_brief(row)?;
+            if row.get::<_, Option<String>>(7)?.is_some() {
+                stages.push(read_stage(row, &brief).ok_or(rusqlite::Error::InvalidQuery)?);
+            }
+            briefs.push(brief);
+        }
+        Ok((briefs, stages))
+    }
+
     /// One snapshot, including pre-checkpoint briefs, instead of a second
     /// round trip per UI refresh or a read per agent.
     pub(crate) fn mission_roster(&self) -> (Vec<MissionBrief>, Vec<MissionStage>) {

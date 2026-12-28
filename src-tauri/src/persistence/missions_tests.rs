@@ -177,3 +177,19 @@ fn comparison_record_storage_is_bounded_and_allows_missing_acceptance_criteria()
     assert_eq!(count as usize, MAX_MISSION_COMPARISONS);
     assert!(m.mission_comparisons().is_empty(), "reservations without a retained launch brief are not exposed");
 }
+
+#[test]
+fn launch_identity_query_omits_prompts_and_does_not_treat_failed_reads_as_idle() {
+    let memory = Memory::open_in_memory().unwrap();
+    let intent = brief("abc130", 100, "private task");
+    memory.mission_reserve(&intent).unwrap();
+    memory.mission_launch_save(&intent, "terminal-11", "codex").unwrap();
+    let (briefs, stages) = memory.mission_owners().unwrap();
+    assert_eq!(briefs.len(), 1);
+    assert_eq!(briefs[0].worktree, intent.worktree);
+    assert!(briefs[0].objective.is_empty() && briefs[0].why.is_none());
+    assert_eq!(stages, memory.mission_roster().1);
+    memory.conn.lock().unwrap().execute("DROP TABLE aether_mission_stages", []).unwrap();
+    assert!(memory.mission_owners().is_err());
+    assert_eq!(memory.mission_roster(), (vec![], vec![]), "legacy UI remains best effort");
+}
