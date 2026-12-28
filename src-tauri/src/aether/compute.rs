@@ -4,6 +4,7 @@ mod download;
 mod evidence;
 mod github;
 mod machines;
+pub(crate) mod measurements;
 mod source;
 mod ssh;
 mod store;
