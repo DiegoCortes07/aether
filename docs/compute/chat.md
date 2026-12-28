@@ -12,6 +12,14 @@ Las órdenes de Compute se escriben directamente en el chat, sin pasar la petici
 
 El ID admite un prefijo no ambiguo de al menos ocho caracteres. La huella es la de la petición exacta, no el commit. Ninguna orden inicia una compilación local como alternativa. Ni recibir un binario ni ver la marca «verificada» equivale a autorizar una publicación o una integración.
 
+## Una receta en tu Linux
+
+Selecciona el mismo proyecto que al [autorizar el equipo](equipos.md). No hace falta GitHub. El nodo necesita el commit exacto en el repositorio local que preparó el operador y las dependencias para trabajar sin red. No se elige a sí mismo, otro servidor ni este PC si falta algo.
+
+- `/compilar full [SHA] en taller`: pruebas de Linux. `/compilar release [SHA] en taller`: solo los binarios. Son trabajos distintos, cada uno requiere confirmación. Omite el SHA solo con una copia limpia.
+- La tarjeta indica qué cuenta SSH, clave pública del servidor, referencia de identidad y límites se usarán. Revisa que coincidan antes de escribir `/compilar confirmar <id> <huella> <usuario-linux> equipo`. La autorización vale para esa solicitud, no para otra versión ni para otra máquina. El nodo usa la política que ya tiene. No se envían tus archivos ni se contratan recursos. Si la VM está encendida, **su facturación y apagado siguen a tu cargo**.
+- `/compilar ver <id>` consulta el historial sin conexión. `/compilar actualizar <id>` pide estado al mismo equipo. Un corte no se interpreta como un rechazo. Si no hay prueba del resultado, ni se libera el intento ni se repite el trabajo. `/compilar cancelar <id> <huella>` pide parar; vuelve a consultar para confirmar el final. Estos estados no certifican otras plataformas ni permiten integrar.
+
 ## Otras órdenes
 
 - `/equipos`: equipos, identidad SSH y permisos. No pegues claves privadas en el chat.

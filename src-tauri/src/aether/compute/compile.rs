@@ -3,7 +3,7 @@
 use super::{
     evidence::{CheckStatus, FailureKind, Platform},
     github::{self, Remote, Request},
-    source::Checkout,
+    node, remote::Action, source::Checkout, ssh,
     store::{Outcome, Phase, Record, Store},
 };
 
@@ -12,7 +12,7 @@ mod tests;
 mod cards;
 mod analysis;
 
-const HELP: &str = "Trabajos de este proyecto · /compilar full [SHA completo] [en github] prepara una propuesta local.\n/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella>";
+const HELP: &str = "Trabajos de este proyecto · /compilar full [SHA completo] [en github] prepara Windows y Linux.\n/compilar full|release [SHA completo] en <equipo> propone una receta Linux.\n/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella>";
 const FOLDER: &str = "selecciona un proyecto en el radar o escribe /compilar @\"ruta absoluta del proyecto\" full";
 const LOCAL: &str = "Compute no ejecuta pruebas en este PC ni lo usa como alternativa; conserva el flujo local habitual para una petición explícita";
 const ORIGIN: &str = "el origin actual no coincide con el destino de la solicitud; no se accedió a GitHub";
@@ -48,7 +48,7 @@ pub(super) fn command(
         [] | ["lista"] => return cards::list(db, project, now()),
         ["ayuda"] | ["help"] => return Ok(help()),
         ["aquí" | "aqui"] | ["full", "aquí" | "aqui"] => return Err(LOCAL.into()),
-        ["full", tail @ ..] => {
+        [level @ ("full" | "release"), tail @ ..] => {
             let (explicit, target) = match tail {
                 [] => (None, "github"),
                 [sha] => (Some(*sha), "github"),
@@ -56,24 +56,45 @@ pub(super) fn command(
                 [sha, "en", target] => (Some(*sha), *target),
                 _ => return Err(HELP.into()),
             };
-            if target != github::DESTINATION { return Err("destino no configurado para compilar; consulta /equipos".into()); }
+            if matches!(target, "aquí" | "aqui" | "pc" | "local") { return Err(LOCAL.into()); }
             let commit = repo.select(explicit)?;
-            let src = repo.github(&commit)?;
-            (github::propose(db, project, &commit, &src, now())?, String::new())
+            let r = if target == github::DESTINATION {
+                if *level != "full" { return Err("en GitHub usa full: incluye pruebas y release".into()); }
+                let src = repo.github(&commit)?;
+                github::propose(db,project,&commit,&src,now())?
+            } else {
+                node::propose(db,project,&commit,level,target,now())?
+            };
+            (r, String::new())
         }
         ["ver", id] => (db.lookup(project,id)?, String::new()),
         ["cerrar", id, challenge] => {
             let r = db.lookup(project,id)?;
+            if r.plan.run.destination != github::DESTINATION { return Err(HELP.into()); }
             (github::close_incomplete(db, &r, challenge, now())?, String::new())
         }
         [verb, id, tail @ ..] => {
             let r = db.lookup(project, id)?;
             let args = (*verb, tail);
+            let linux = if r.plan.run.destination == github::DESTINATION { None } else { Some(node::target(&r)?) };
             if let ("cancelar", [challenge]) = args {
                 if r.phase == Phase::Proposed && *challenge == r.challenge() {
                     let cancelled = db.request_stop(&r, now())?;
                     return cards::show(db, &cancelled, now());
                 }
+            }
+            if let Some(target) = linux {
+                let action = match args {
+                    ("confirmar",[key,user,"equipo"]) if *user == target.user => {
+                        repo.select(Some(&r.plan.run.source_sha))?;
+                        Action::Start(key)
+                    }
+                    ("actualizar",[]) => Action::Status,
+                    ("cancelar",[key]) => Action::Stop(key),
+                    _ => return Err("revisa la orden exacta y la cuenta SSH en /compilar ver <id>".into()),
+                };
+                let updated = node::execute(db,&r,action,&now,ssh::request)?;
+                return cards::show(db,&updated,now());
             }
             let src = github::source(&r)?;
             if !repo.slug()?.eq_ignore_ascii_case(&src.slug) { return Err(ORIGIN.into()); }

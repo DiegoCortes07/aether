@@ -66,3 +66,28 @@ fn explicit_folder_never_swallows_confirmation_arguments() {
         assert!(folder_prefix(arg, None).is_err());
     }
 }
+
+#[test]
+fn explicit_linux_recipes_are_proposals_for_the_named_ssh_user_not_github_or_local() {
+    use crate::aether::compute::{machines::Role, remote::tests::fixture};
+    let (dir,mut db,project) = fixture(Role::Build);
+    let repo = Checkout::new(&Local("org/app"),&dir.0);
+    let call = |db: &mut Store, args: &str| command(db, &repo, &project, args, || 1000);
+    assert!(call(&mut db,"release").is_err());
+    for level in ["full","release"] {
+        let card = call(&mut db,&format!("{level} {COMMIT} en lab")).unwrap();
+        let r = db.list(Some(&project)).unwrap().into_iter().find(|r| r.plan.run.recipe.name == level).unwrap();
+        assert_eq!(r.phase,Phase::Proposed);
+        assert_eq!(r.plan.run.destination,"lab");
+        let confirm = format!("/compilar confirmar {} {} builder equipo",r.id(),r.challenge());
+        for text in ["Linux x64","lab.invalid","150 min","no se envía código",COMMIT,&confirm] {
+            assert!(card.contains(text),"missing {text}");
+        }
+        for bad in ["wrong equipo","builder sin-pago","builder equipo extra"] {
+            assert!(call(&mut db,&format!("confirmar {} {} {bad}",r.id(),r.challenge())).is_err());
+        }
+        assert!(call(&mut db,&format!("ver {}",r.id())).unwrap().contains(&confirm));
+        assert!(call(&mut db,&format!("cancelar {} {}",r.id(),r.challenge())).unwrap().contains("cancelada"));
+        assert_eq!(db.lookup(&project,r.id()).unwrap().outcome,Some(Outcome::Cancelled));
+    }
+}

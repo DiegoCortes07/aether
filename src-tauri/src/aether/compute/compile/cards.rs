@@ -4,6 +4,7 @@ use std::fmt::Write;
 fn phase(r: &Record, now: u64) -> &'static str {
     if let Some(done) = r.outcome {
         return match done {
+            Outcome::Passed if r.plan.run.destination != github::DESTINATION => "receta finalizada con éxito",
             Outcome::Passed => "verificada", Outcome::Failed => "falló",
             Outcome::Incomplete => "incompleta", Outcome::Refused => "rechazada", Outcome::Cancelled => "cancelada",
         };
@@ -38,6 +39,7 @@ pub(super) fn list(db: &Store, project: &str, now: u64) -> Result<String, String
     let mut count = 0;
     for record in db.list(Some(project))? {
         if record.phase == Phase::Proposed && record.plan.expires_ms <= now { continue; }
+        if record.plan.run.destination != github::DESTINATION && node::target(&record).is_err() { continue; }
         count += 1;
         let run = &record.plan.run;
         let mut state = phase(&record,now);
@@ -54,6 +56,7 @@ pub(super) fn list(db: &Store, project: &str, now: u64) -> Result<String, String
 
 pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
     let run = &r.plan.run;
+    if run.destination != github::DESTINATION { return linux_card(r,now); }
     let src = github::source(r)?;
     let id = r.id();
     let key = r.challenge();
@@ -117,5 +120,41 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
         let _ = write!(out, "\n/compilar recoger {id} {key} <windows|linux|todos>");
     }
     if r.phase != Phase::Ended { let _ = write!(out, "\n/compilar cancelar {id} {key}"); }
+    Ok(out)
+}
+
+fn linux_card(r: &Record, now: u64) -> Result<String,String> {
+    let run = &r.plan.run;
+    let target = node::target(r)?;
+    let id = r.id();
+    let key = r.challenge();
+    let mut out = format!("{} · {} · {id}\nLinux x64 · {}\nProyecto {:.12} · commit {}\nHuella: {key}",
+        run.recipe.name, phase(r,now), target.describe(), run.project, run.source_sha);
+    if r.phase == Phase::Proposed && r.plan.expires_ms > now {
+        let description = if run.recipe.name == "release" { "solo binarios, no pruebas" } else { "pruebas, no binarios release" };
+        let _ = write!(out,"\nnode scripts/verify.mjs {} · {description} · 150 min · registro hasta 64 MiB.\nEl commit debe estar en ese equipo; no se envía código, no se crea ni se apaga una VM.\nAutorizas un intento y su consulta por SSH. Sin reintentos. Válida {} s:\n/compilar confirmar {id} {key} {} equipo",
+            run.recipe.name,(r.plan.expires_ms - now).div_ceil(1000),target.user);
+    }
+    if !matches!(r.phase,Phase::Proposed | Phase::Ended) {
+        let _ = write!(out,"\n/compilar actualizar {id} · consulta el intento, no vuelve a lanzarlo.");
+    }
+    if r.phase != Phase::Ended {
+        let _ = write!(out,"\n/compilar cancelar {id} {key}");
+    }
+    if let Some(receipt) = &r.receipt {
+        let hint = match receipt["reason"].as_str() {
+            Some("commit_not_available_locally") => "El equipo no dispone de ese commit. No se publicó ni se envió código.",
+            Some("project_not_allowed" | "recipe_not_allowed") => "El equipo no admite ese proyecto o receta. Revisa la política del nodo.",
+            Some("worker_busy") => "El equipo ya tiene otro intento pendiente. Comprueba su estado.",
+            Some("worker_not_viable") => "Revisa el servicio del equipo con /equipos.",
+            Some(_) => "El nodo no admitió la solicitud. Revisa su política, sus límites y el reloj.",
+            None => "",
+        };
+        if !hint.is_empty() { let _ = write!(out,"\n{hint}"); }
+        if let Some(code) = receipt["exit_code"].as_i64() { let _ = write!(out,"\nCódigo de salida: {code}."); }
+    }
+    if r.outcome == Some(Outcome::Passed) {
+        out.push_str("\nSolo acredita esta receta en Linux. No prueba Windows ni la ejecución de los binarios.");
+    }
     Ok(out)
 }
