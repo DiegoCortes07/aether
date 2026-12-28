@@ -164,6 +164,40 @@ fn only_by_day_orbit_has_a_sky_and_it_stays_round_its_planet() {
     }
 }
 
+/// What a design draws of an agent and of a quota is in the tones to draw with, which only by day are not the ones to read.
+#[test]
+fn horizon_and_colony_draw_in_the_livelier_tones_of_the_day() {
+    // Wide enough for the bars of Horizonte.
+    let area = Rect::new(0, 0, 240, 50);
+    let content = content();
+    for theme in ["selene", "alba", "nácar", "duna", "claro", "marte"] {
+        assert!(theme::wear(theme));
+        let tones = theme::tones();
+        let day = tones.day.is_some();
+        let claude = (theme::agent_fill("claude"), theme::agent_tone("claude"));
+        assert_eq!(claude.0 != claude.1, day, "{theme}");
+        for design in [Interface::Horizon, Interface::Colony] {
+            interface::set(design);
+            let terminal = paint(area, &writing(), &content, 1);
+            let buf = terminal.backend().buffer();
+            let drawn = |glyph: &str| buf.content.iter().filter(|cell| cell.symbol() == glyph).map(|cell| cell.fg).collect::<HashSet<_>>();
+            let (bars, moons) = (drawn("━"), drawn("●"));
+            if design == Interface::Horizon {
+                let calm = if day { tones.fills.accent } else { tones.soft };
+                assert!(bars.contains(&calm) && bars.contains(&tones.fills.warn), "{theme}: the quotas in {bars:?}");
+                assert!(moons.contains(&claude.0), "{theme}: the light of claude in {moons:?}");
+            } else {
+                assert!(bars.contains(&claude.0), "{theme}: the mission of claude in {bars:?}");
+                // The left leg of the «A», over the sky.
+                let name = tones.day.map_or(theme::mix(tones.text, tones.accent, 0.2), |day| day.logo[0]);
+                assert_eq!(buf[(3, 3)].fg, name, "{theme}: the name");
+            }
+            let inked = bars.contains(&tones.warn) || bars.contains(&claude.1);
+            assert!(!day || !inked, "{theme} {design:?}: a bar in ink: {bars:?}");
+        }
+    }
+}
+
 /// Órbita reports every known window, not only the one with the least remaining quota.
 #[test]
 fn orbit_quota_details_show_each_window_and_explain_overflow() {

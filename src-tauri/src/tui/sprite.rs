@@ -129,9 +129,22 @@ fn shade((r, g, b): (u8, u8, u8), k: f64) -> Color {
     Color::Rgb(mix(r), mix(g), mix(b))
 }
 
+/// The light and the dark part of a mascot whose body is `tone`. By day the light one is less so: it would be lost on a
+/// pale ground.
+pub(super) fn shades(tone: Color, day: bool) -> [Color; 2] {
+    let base = rgb_of(tone);
+    [shade(base, if day { 0.3 } else { 0.55 }), shade(base, -0.5)]
+}
+
 /// The colour of one cell value for `kind` whose brand colour is `brand`; `None` is transparent.
 pub(super) fn palette(kind: Kind, brand: Color) -> impl Fn(char) -> Option<Color> {
-    let base = rgb_of(brand);
+    palette_by(kind, brand, false)
+}
+
+/// `palette` in the `shades` of the day or of the night.
+pub(super) fn palette_by(kind: Kind, tone: Color, day: bool) -> impl Fn(char) -> Option<Color> {
+    let base = rgb_of(tone);
+    let [light, dark] = shades(tone, day);
     move |ch| {
         if ch == '.' {
             return None;
@@ -140,8 +153,8 @@ pub(super) fn palette(kind: Kind, brand: Color) -> impl Fn(char) -> Option<Color
             return ROSE_PALETTE.iter().find(|(c, _)| *c == ch).map(|(_, (r, g, b))| Color::Rgb(*r, *g, *b));
         }
         Some(match ch {
-            'a' => shade(base, 0.55),
-            'm' => shade(base, -0.5),
+            'a' => light,
+            'm' => dark,
             'e' => Color::Rgb(EYE.0, EYE.1, EYE.2),
             _ => Color::Rgb(base.0, base.1, base.2),
         })

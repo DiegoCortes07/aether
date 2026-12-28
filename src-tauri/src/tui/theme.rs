@@ -479,6 +479,17 @@ fn veiled(veils: &Accents, dye: impl Fn(Color) -> Option<Color>, colour: Color) 
     })
 }
 
+/// By day, a part of a mascot drawn out of a scene: its eyes as they are, and its light and its dark part as the ones of
+/// the tone its body takes.
+fn of_a_mascot(palette: &Palette, colour: Color) -> Option<Color> {
+    let (r, g, b) = super::sprite::EYE;
+    if colour == Color::Rgb(r, g, b) { return Some(colour); }
+    BRANDS.iter().zip(palette.tones.agent_fills).find_map(|(brand, fill)| {
+        let at = super::sprite::shades(*brand, false).iter().position(|shade| *shade == colour)?;
+        Some(super::sprite::shades(fill, true)[at])
+    })
+}
+
 /// A colour that is a mix of two colours of `SOURCE`, as the same mix of their colours in `palette` for `part`: the pair
 /// it lies nearest to, within `TOLERANCE`. A mix with an accent (a pill's tint, a bar) is found exactly. The dark colours
 /// of the canvas sit so close together that a dark mix may be found between another dark pair than the one it was made
@@ -488,6 +499,9 @@ fn derived(palette: &Palette, colour: Color, part: Part) -> Option<Color> {
     if let Some(agent) = dressed_brand(palette, colour, part) { return Some(agent); }
     let dye = |source: Color| SOURCE.iter().position(|known| *known == source).map(|at| dyed(palette, at, part));
     let day = palette.tones.day.as_ref();
+    if day.is_some() && part == Part::Fill {
+        if let Some(own) = of_a_mascot(palette, colour) { return Some(own); }
+    }
     let veils = day.filter(|_| part != Part::Ink).map(|day| &day.veils);
     // The name of a code block's language: nearly all of an accent, and by day an accent has no contrast to spare.
     if day.is_some() && colour == mix(super::chat::CODE_BG, LAVENDER, 0.85) { return dye(LAVENDER); }

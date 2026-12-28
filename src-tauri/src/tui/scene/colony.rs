@@ -55,8 +55,10 @@ fn paint(width: u16, rows: u16, tones: &Tones) -> Picture {
     let far = |x: f64| level - 3.0 - (noise(x * 0.045 + 3.0, 0.0) * 11.0 + noise(x * 0.16, 0.0) * 3.0) * valley(x);
     let near = |x: f64| level + 1.0 - noise(x * 0.07 + 60.0, 0.0) * 6.0 - noise(x * 0.3 + 9.0, 0.0) * 1.4;
     let ridges: Vec<(f64, f64)> = (0..width).map(|x| (far(f64::from(x)), near(f64::from(x)))).collect();
-    let soil = tones.planet[1];
-    let hill = mix(soil, tones.sky[2], 0.5);
+    // By day there is air in between: the hills go pale, the far ones more.
+    let through = |colour: Color, air: f64| if tones.day.is_some() { mix(colour, tones.sky[1], air) } else { colour };
+    let soil = through(tones.planet[1], 0.22);
+    let hill = through(mix(tones.planet[1], tones.sky[2], 0.5), 0.38);
     Picture::of(width, 0..rows, tones.bg, |column, row| {
         let (x, y) = (f64::from(column), f64::from(row));
         let from_sun = (x - sun.0).hypot(y - sun.1);

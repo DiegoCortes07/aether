@@ -348,7 +348,7 @@ pub(super) fn bright_logo(sheet: &mut Sheet, x: i32, py: i32) {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn mascot(sheet: &mut Sheet, x: i32, py: i32, agent: &str, source: Option<&str>, tone: Color, flipped: bool, asleep: bool) {
     let kind = sprite::kind_of(agent, source);
-    let paint = sprite::palette(kind, tone);
+    let paint = sprite::palette_by(kind, tone, theme::tones().day.is_some());
     for (row, line) in kind.sprite().iter().enumerate() {
         for (col, part) in line.chars().enumerate() {
             let colour = if part == 'e' && asleep { Some(mix(tone, BLACK, 0.45)) } else { paint(part) };

@@ -232,12 +232,22 @@ fn render_rest(sheet: &mut Sheet, view: &View, x: i32, y: i32, resting: usize, h
     sheet.text(from, y, &run, tones.accent, true, room.saturating_sub((from - x).max(0) as usize))
 }
 
-/// The colour of what is left of a quota: `calm` while it will last.
+/// The colour what is left of a quota is written in: `calm` while it will last.
 fn left_ink(short: quota::Short, calm: ratatui::style::Color) -> ratatui::style::Color {
     let tones = theme::tones();
+    left_in(short, [calm, tones.warn, tones.err])
+}
+
+/// The colour its bar or its tank is drawn in.
+fn left_fill(short: quota::Short, calm: ratatui::style::Color) -> ratatui::style::Color {
+    let fills = &theme::tones().fills;
+    left_in(short, [calm, fills.warn, fills.err])
+}
+
+fn left_in(short: quota::Short, [calm, low, critical]: [ratatui::style::Color; 3]) -> ratatui::style::Color {
     match short {
         quota::Short::Enough => calm,
-        quota::Short::Low => tones.warn,
-        quota::Short::Critical => tones.err,
+        quota::Short::Low => low,
+        quota::Short::Critical => critical,
     }
 }

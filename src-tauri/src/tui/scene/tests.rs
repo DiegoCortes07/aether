@@ -166,6 +166,43 @@ fn a_tank_shows_what_is_left_and_a_flag_never_leaves_a_low_sky() {
     assert!(flown, "the cloth is on the screen even over a strip of ten rows");
 }
 
+/// In a strip of 120 by 13 the sun stands at the pixel 10 of the column 53, and in the column 90 the far hills start at
+/// the pixel 13, the near ones at the 18 and the ground at the 21.
+#[test]
+fn by_day_the_colony_has_a_sun_of_light_and_hills_that_go_pale_with_the_distance() {
+    let bright = |colour: Color| match colour {
+        Color::Rgb(r, g, b) => u16::from(r) + u16::from(g) + u16::from(b),
+        other => panic!("{other:?}"),
+    };
+    for name in ["selene", "alba", "nácar", "duna"] {
+        assert!(theme::wear(name));
+        let tones = theme::tones();
+        let strip = colony::backdrop(120, 13);
+        let pixel = |x: u16, py: u16| {
+            let cell = strip.cells.iter().find(|cell| (cell.0, cell.1) == (x, py / 2)).unwrap();
+            if py % 2 == 0 { cell.2 } else { cell.3 }
+        };
+        let [sun, far, near] = [(53, 10), (90, 14), (90, 19)].map(|(x, py)| bright(pixel(x, py)));
+        let sky = bright(tones.bg);
+        assert!(sun > sky && sky > far && far > near, "{name}: sun {sun}, sky {sky}, hills {far} and {near}");
+        assert!(near > bright(mix(tones.planet[1], tones.sunk, 0.25)), "{name}: there is air before the near ones too");
+    }
+}
+
+/// The antennae, an eye and the mouth of `sprite::CODEX`: its rows 0, 3 and 4.
+#[test]
+fn a_mascot_has_the_lights_of_the_night_or_of_the_day_and_the_same_dark_eyes() {
+    for (name, day) in [("medianoche", false), ("claro", false), ("selene", true), ("duna", true)] {
+        assert!(theme::wear(name));
+        let mut buf = night(12, 4);
+        let area = buf.area;
+        let tone = theme::agent_fill("codex");
+        mascot(&mut Sheet::new(&mut buf, area), 0, 0, "codex", None, tone, false, false);
+        let [light, dark] = sprite::shades(tone, day);
+        assert_eq!((buf[(4, 0)].fg, buf[(3, 1)].bg, buf[(5, 2)].fg), (light, Color::Rgb(20, 24, 30), dark), "{name}");
+    }
+}
+
 #[test]
 fn the_name_is_as_wide_as_it_says() {
     let mut buf = night(40, 4);

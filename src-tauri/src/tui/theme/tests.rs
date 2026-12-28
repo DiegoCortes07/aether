@@ -577,6 +577,7 @@ fn only_the_themes_made_from_a_planet_have_a_livelier_tone_to_draw_with() {
             let (seen, read) = (contrast(fill, t.bg), contrast(ink, t.bg));
             assert!(seen >= 3.0 && seen < AA && read >= AA, "{name}: {fill:?} {seen:.2}, {ink:?} {read:.2}");
         }
+        assert!(luminance(t.sky[5]) > luminance(t.bg), "{name}: its sun is light, not ink");
     }
 }
 
@@ -610,6 +611,21 @@ fn by_day_a_cell_draws_or_writes_with_its_colour_by_its_glyph() {
     assert!(preview_theme("marte"));
     let t = tones();
     shows(&[("a", (EMERALD, CANVAS), (t.ok, t.bg)), ("━", (EMERALD, CANVAS), (t.ok, t.bg)), ("▀", (EMERALD, BRANDS[0]), (t.ok, t.agents[0]))]);
+    activate(0);
+}
+
+/// The one of a detail or of a notice, which is drawn in its brand and recoloured.
+#[test]
+fn by_day_a_mascot_out_of_a_scene_is_the_same_as_in_one() {
+    use super::super::sprite::{shades, EYE};
+    let eye = Color::Rgb(EYE.0, EYE.1, EYE.2);
+    for name in DAY {
+        assert!(preview_theme(name));
+        for (brand, fill) in BRANDS.into_iter().zip(tones().agent_fills) {
+            let ([light, dark], [lit, shaded]) = (shades(brand, false), shades(fill, true));
+            shows(&[("▀", (light, brand), (lit, fill)), ("▄", (dark, eye), (shaded, eye))]);
+        }
+    }
     activate(0);
 }
 
