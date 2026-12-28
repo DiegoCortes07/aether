@@ -1,5 +1,7 @@
 //! Provider-neutral, version-1 run contract. This crate validates decisions; it does not dispatch work.
 
+pub mod agent;
+
 use serde::{Deserialize, Serialize};
 
 const MAX_TIME_SECS: u64 = 7 * 24 * 60 * 60;
