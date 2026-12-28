@@ -1,11 +1,11 @@
 use super::super::*;
 use super::super::tests::{Local, ack, no_ssh as no_request};
 use super::super::super::machines::Machine;
-use std::{cell::{Cell, RefCell}, path::Path};
+use std::{cell::{Cell, RefCell}, path::Path, sync::atomic::AtomicU8};
 
 fn proposed() -> (super::super::super::remote::tests::Temp, Store, Local, String, Record) {
     let (temp, mut db, project) = remote::tests::fixture(Role::Build);
-    let runner = Local(std::sync::atomic::AtomicU8::new(41));
+    let runner = Local(AtomicU8::new(41));
     let repo = Checkout::new(&runner, &temp.0);
     super::super::command(&mut db, &repo, &project, "lab", || 10, &no_request).unwrap();
     let record = db.history(Some(&project), super::super::super::store::History::Transfer).unwrap().remove(0);

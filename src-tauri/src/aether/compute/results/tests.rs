@@ -470,10 +470,14 @@ fn fresh_continuation_rechecks_reviewed_tree_and_consumes_one_predecessor_even_a
     let confirmation = |view: &str| view.lines().find_map(|line|
         line.split_once("/llevar confirmar ").map(|(_, rest)| format!("confirmar {rest}"))).unwrap();
     let first = confirmation(&preview);
-    // One open proposal per commit: the rival window needs its own commit of the same reviewed tree.
-    assert!(propose(&mut db, &local).unwrap_err().contains("ya hay una solicitud"));
-    let twin = git(&pc.0, &["commit-tree", &format!("{local}^{{tree}}"), "-p", &before, "-m", "reviewed again"]);
-    let second = confirmation(&propose(&mut db, &twin).unwrap());
+    // The duplicate-offer guard prevents drafts for the same destination and
+    // commit. A second operator-reviewed commit of the identical tree is
+    // still a distinct proposal, so the predecessor reservation must arbitrate.
+    assert!(propose(&mut db, &local).is_err());
+    let tree = git(&pc.0, &["rev-parse", "HEAD^{tree}"]);
+    let alternative = git(&pc.0, &["commit-tree", &tree, "-p", &before, "-m", "independent reviewed commit"]);
+    assert_ne!(alternative, local);
+    let second = confirmation(&propose(&mut db, &alternative).unwrap());
     assert_ne!(first, second);
     let id = first.split_whitespace().nth(1).unwrap();
     let pack = db.dir.join("checkpoints").join(prior.id()).join("result.pack");

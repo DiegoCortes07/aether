@@ -283,11 +283,10 @@ fn google_window_is_required_and_bound_without_blocking_status_after_review() {
     google_review(&mut db, 3, 60_000_000, "running");
     link_google(&mut db, 4);
     assert!(node::execute(&mut db, &old, Action::Start(old.challenge()), ||11, |_,_,_| panic!("stale operator proof")).is_err());
-    let stale = db.lookup(&project, old.id()).unwrap();
-    assert_eq!(stale.phase, Phase::Proposed);
-    // The open proposal still holds that machine and commit until the user withdraws it.
-    assert!(propose(&mut db).is_err());
-    db.request_stop(&stale, 11).unwrap();
+    assert_eq!(db.lookup(&project, old.id()).unwrap().phase, Phase::Proposed);
+    assert!(propose(&mut db).is_err(), "an outstanding stale proposal still blocks duplicate offers");
+    let cancelled = db.request_stop(&old, 11).unwrap();
+    assert_eq!(cancelled.outcome, Some(crate::aether::compute::store::Outcome::Cancelled));
     let fresh = propose(&mut db).unwrap();
     let sent = node::execute(&mut db, &fresh, Action::Start(fresh.challenge()), ||12, |_, _, message| {
         assert_eq!(message["op"], "start");

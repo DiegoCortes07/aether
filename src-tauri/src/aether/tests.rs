@@ -4188,14 +4188,15 @@ fn a_native_attempt_of_an_acting_tool_still_asks_and_plan_mode_still_refuses_it(
 }
 
 #[test]
-fn a_native_attempt_of_a_tool_the_catalogue_does_not_have_is_retried_and_named_not_run() {
+fn a_native_attempt_of_a_tool_the_catalogue_does_not_have_is_retried_without_offering_it() {
     let (r, p) = scripted_rig(none());
     *p.steps.lock().unwrap() = [attempt("manage_task", serde_json::json!({"Action": "list"})), Ok(r#"{"say":"Todo en orden."}"#.to_owned())].into_iter().collect();
     let reply = r.aether.say("¿cómo vamos?").unwrap().reply;
     assert_eq!(reply, "Todo en orden.");
     let prompts = p.prompts.lock().unwrap().clone();
     assert_eq!(prompts.len(), 2);
-    assert!(prompts[1].contains("REMINDER (no native tools)") && prompts[1].contains("`manage_task`"), "the retry names it");
+    assert!(prompts[1].contains("REMINDER (no native tools)"), "the retry reminds the model of its actual interface");
+    assert!(!prompts[1].contains("You tried to call `manage_task`"), "a foreign tool is not offered as a callable envelope tool");
     assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::ToolStart { .. })), "nothing ran");
 }
 

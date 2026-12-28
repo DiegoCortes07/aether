@@ -2529,7 +2529,9 @@ impl crate::aether::native_turn::NativeRunner for MissionNative {
     ) -> Result<crate::aether::native_turn::NativeAnswer, AssistantError> {
         use serde_json::{json, Value};
         let config = &req.mcp_config["mcpServers"]["aether"]["args"];
-        let mut client = crate::aether::mcp_bridge::Client::connect(config[2].as_str().unwrap(), config[4].as_str().unwrap(), Duration::from_secs(5)).unwrap();
+        assert_eq!(config[3], "--token-file");
+        let token = crate::aether::mcp_bridge::read_token_file(std::path::Path::new(config[4].as_str().unwrap())).unwrap();
+        let mut client = crate::aether::mcp_bridge::Client::connect(config[2].as_str().unwrap(), &token, Duration::from_secs(5)).unwrap();
         let mut rpc = |id, method, params| {
             let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
             let result = client.exchange(&line).unwrap();

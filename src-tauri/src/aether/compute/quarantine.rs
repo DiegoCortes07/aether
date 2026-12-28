@@ -30,12 +30,12 @@ pub(super) fn inspect(db: &Store, repo: &Checkout<'_>, bundle: &Bundle, pack: &P
         || !hex(&bundle.commit, 40) || bundle.commit == bundle.base || bundle.bytes == 0 || bundle.bytes > MAX_PACK
     { return Err(INVALID.into()); }
     let record = db.lookup(&bundle.project, &bundle.run)?;
-    let target = super::results::retained_target(db, &record, pack).map_err(|_| INVALID)?;
+    let target = super::results::retained_target(db, &record, pack).map_err(|_| format!("{INVALID}: identidad de la copia retenida"))?;
     bundle.check(&record.plan.run, &target.wire_sha).map_err(|_| INVALID)?;
     if record.plan.run.recipe.name != "codex-agent" { return Err(INVALID.into()); }
     let selected_root = ensure_project(db, repo, &bundle.project, &bundle.base)?;
 
-    let pack_bytes = read_pack(db, pack, bundle)?;
+    let pack_bytes = read_pack(db, pack, bundle).map_err(|_| format!("{INVALID}: lectura y sello del paquete"))?;
     let source_head = git(repo.runner, repo.root, &["rev-parse", "--verify", "HEAD"])?;
     if !oid(&source_head) { return Err(AMBIGUOUS.into()); }
     let status_before = git_listing(repo.runner, repo.root, &[
@@ -46,10 +46,10 @@ pub(super) fn inspect(db: &Store, repo: &Checkout<'_>, bundle: &Bundle, pack: &P
     // Keep even the pack's absolute name short on Windows. The marker binds
     // the complete project and SHA; this globally unique run admits one result.
     let quarantine = db.dir.join("quarantine").join(&bundle.run);
-    ensure_private_chain(db, &quarantine)?;
-    init_bare(repo.runner, &quarantine)?;
-    add_alternate(db, repo, &quarantine)?;
-    bind_quarantine(&quarantine, bundle)?;
+    ensure_private_chain(db, &quarantine).map_err(|_| format!("{INVALID}: directorio de cuarentena"))?;
+    init_bare(repo.runner, &quarantine).map_err(|_| format!("{INVALID}: repositorio aislado"))?;
+    add_alternate(db, repo, &quarantine).map_err(|_| format!("{INVALID}: almacén base"))?;
+    bind_quarantine(&quarantine, bundle).map_err(|_| format!("{INVALID}: vínculo de cuarentena"))?;
     if !refs_empty(&quarantine) { return Err(INVALID.into()); }
     validate_pack_header(&pack_bytes)?;
     let pack_sha1 = hex_bytes(pack_bytes.get(pack_bytes.len().saturating_sub(20)..).ok_or(INVALID)?);
@@ -57,7 +57,8 @@ pub(super) fn inspect(db: &Store, repo: &Checkout<'_>, bundle: &Bundle, pack: &P
     ensure_pack_dir(&pack_dir)?;
     let pack_path = pack_dir.join(format!("pack-{pack_sha1}.pack"));
     let idx_path = pack_dir.join(format!("pack-{pack_sha1}.idx"));
-    prepare_or_verify_pack(repo.runner, &quarantine, &pack_path, &idx_path, &pack_bytes, &bundle.sha256, &pack_sha1)?;
+    prepare_or_verify_pack(repo.runner, &quarantine, &pack_path, &idx_path, &pack_bytes, &bundle.sha256, &pack_sha1)
+        .map_err(|_| format!("{INVALID}: índice del paquete"))?;
 
     if !index_contains(&super::private::read(&idx_path, MAX_INDEX)?, &bundle.commit) {
         return Err(INVALID.into());
@@ -69,8 +70,8 @@ pub(super) fn inspect(db: &Store, repo: &Checkout<'_>, bundle: &Bundle, pack: &P
         "diff-tree", "--raw", "--full-index", "--no-abbrev", "--no-renames", "--no-commit-id", "-r", "-z",
         &bundle.base, &bundle.commit,
     ])?;
-    let deltas = parse_raw_delta(&raw)?;
-    if deltas.is_empty() || deltas.len() != bundle.files as usize { return Err(INVALID.into()); }
+    let deltas = parse_raw_delta(&raw).map_err(|_| format!("{INVALID}: lista de cambios"))?;
+    if deltas.is_empty() || deltas.len() != bundle.files as usize { return Err(format!("{INVALID}: recuento de cambios")); }
     let paths: Vec<String> = deltas.iter().map(|d| d.path.clone()).collect();
     bundle::validate_paths(&paths).map_err(|_| INVALID)?;
     let mut total = 0u64;
@@ -398,11 +399,11 @@ fn prepare_or_verify_pack(
     let pack_text = pack.to_str().filter(|s| !s.chars().any(char::is_control)).ok_or(INVALID)?;
     if !index_present(idx)? {
         if entries.len() > 1 { return Err(INVALID.into()); }
-        // Git 2.41 and later also write a `.rev` file, which this folder does not admit.
+        // Git 2.56 defaults to a .rev sidecar. Keep this isolated store to the sealed pack and its v2 index.
         let indexed = git(runner, git_dir, &["index-pack", "--strict", "--threads=1", "--index-version=2", "--no-rev-index", pack_text])?;
         if indexed.trim() != trailer_sha1 { return Err(INVALID.into()); }
     } else {
-        let verified = git(runner, git_dir, &["index-pack", "--verify", "--strict", "--threads=1", pack_text])?;
+        let verified = git(runner, git_dir, &["index-pack", "--verify", "--strict", "--threads=1", "--no-rev-index", pack_text])?;
         if !verified.trim().is_empty() && verified.trim() != trailer_sha1 { return Err(INVALID.into()); }
         if !super::private::safe_dir(directory) { return Err(INVALID.into()); }
         if !index_present(idx)? { return Err(INVALID.into()); }
