@@ -48,7 +48,7 @@ Cada artefacto contiene un `receipt.json` y, cuando existen, los binarios en la 
 }
 ```
 
-La suite requiere el informe completo de `scripts/verify.mjs` para el mismo SHA y un árbol limpio. `failed_tests` conserva los nombres conocidos; `null` indica que no hay evidencia suficiente. El historial se descarga completo y en Linux se instala Zsh para cubrir la consola.
+La suite requiere el informe completo de `scripts/verify.mjs` para el mismo SHA y un árbol limpio. `failed_tests` es una lista completa solo cuando el informe sin filtros corresponde al SHA exacto y cada salida capturada confirma que no se perdió la cola; `null` significa desconocido, no «cero fallos». Las salidas parciales, truncadas, filtradas o sin resumen comprobable no producen una lista completa. El runner conserva los fallos de suite, compilación y smoke por separado y los fallos de recursos reconocidos (tiempo, disco o memoria) quedan clasificados en los diagnósticos acotados. El historial se descarga completo y en Linux se instala Zsh para cubrir la consola.
 
 Los campos de pruebas y compilación no se combinan: compilar bien no convierte una suite fallida en aprobada. En commits con marcador, cada smoke enlaza la salida a la misma huella que se obtuvo después de ejecutarla; si la huella cambió, el binario se retira, el fallo se registra en `failures` y no se certifica ese smoke. En commits anteriores, `inspect-executable-header` solo confirma el formato. Los fallos previos solo se pueden etiquetar como tales con una ejecución de referencia identificada y su propia procedencia; este flujo no inventa esa clasificación ni adjunta evidencia de base. La evidencia no autoriza publicación o integración.
 

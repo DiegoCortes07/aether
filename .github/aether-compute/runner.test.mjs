@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { observedImage, isExecutableImage, validateDispatch, suiteEvidence, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine } from './runner.mjs';
+import { observedImage, isExecutableImage, validateDispatch, suiteEvidence, classifyRunFailure, verifyEnvironment, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine } from './runner.mjs';
 
 const commit = 'a'.repeat(40);
 
@@ -38,14 +38,29 @@ test('comparison identity only includes observed public runner image fields', ()
 });
 
 test('a foreign, dirty or filtered report never certifies the requested suite', () => {
-  const report = { commit, level: 'full', passed: true, completeRun: true, dirty: false, failedTests: [] };
+  const report = { commit, level: 'full', passed: true, completeRun: true, dirty: false, failedTestsComplete: true, failedTests: [] };
   assert.deepEqual(suiteEvidence(commit, report, 'passed'), { status: 'passed', failed_tests: [] });
   for (const change of [{ commit: 'b'.repeat(40) }, { completeRun: false }, { level: 'quick' }, { dirty: true }]) {
     assert.equal(suiteEvidence(commit, { ...report, ...change }, 'passed').status, 'failed');
   }
   assert.deepEqual(suiteEvidence(commit, { ...report, passed: false, failedTests: ['crate::case'] }, 'failed'),
     { status: 'failed', failed_tests: ['crate::case'] });
+  assert.deepEqual(suiteEvidence(commit, { ...report, failedTestsComplete: false, failedTests: null }, 'failed'),
+    { status: 'failed', failed_tests: null });
+  assert.deepEqual(suiteEvidence(commit, { ...report, failedTestsComplete: false }, 'passed'),
+    { status: 'failed', failed_tests: null });
   assert.deepEqual(suiteEvidence(commit, null, 'passed'), { status: 'failed', failed_tests: null });
+});
+
+test('run failure classification exports only bounded infrastructure reason codes', () => {
+  assert.equal(classifyRunFailure({ error: Object.assign(new Error('process timed out'), { code: 'ETIMEDOUT' }), output: '' }), 'timeout');
+  assert.equal(classifyRunFailure({ error: Object.assign(new Error('disk full'), { code: 'ENOSPC' }), output: '' }), 'disk');
+  assert.equal(classifyRunFailure({ error: new Error('ordinary nonzero exit'), output: 'error: test failed' }), null);
+  assert.equal(classifyRunFailure({ error: new Error('out of memory'), output: '' }), 'memory');
+});
+
+test('Compute verification removes caller-provided focused-test filters', () => {
+  assert.deepEqual(verifyEnvironment({ PATH: 'tools', AETHER_ONLY_TESTS: '["test"]', aether_only_tests: '[]' }), { PATH: 'tools' });
 });
 
 test('binary format smoke checks accept ELF and PE headers without executing candidate code', () => {

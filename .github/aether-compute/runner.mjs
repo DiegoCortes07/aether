@@ -81,10 +81,25 @@ function emitOutputs(values) {
 // Use the exact checkout's full-suite report, not a log substring or a previous branch.
 export function suiteEvidence(commit, report, observed) {
   if (report?.commit !== commit || report.level !== 'full' || report.completeRun !== true || report.dirty !== false
-      || !Array.isArray(report.failedTests) || !report.failedTests.every(name => typeof name === 'string' && name.length <= 512)
+      || report.failedTestsComplete !== true || !Array.isArray(report.failedTests)
+      || !report.failedTests.every(name => typeof name === 'string' && name.length <= 512)
       || report.failedTests.length > 512) return { status: 'failed', failed_tests: null };
   const passed = observed === 'passed' && report.passed === true && report.failedTests.length === 0;
-  return { status: passed ? 'passed' : 'failed', failed_tests: passed || report.failedTests.length ? report.failedTests : null };
+  return { status: passed ? 'passed' : 'failed', failed_tests: report.failedTests.length ? report.failedTests : (passed ? [] : null) };
+}
+
+// Keep resource classification deterministic and bounded; raw process errors
+// and arbitrary log text remain diagnostic-only and never become a label.
+export function classifyRunFailure({ error, output = '' } = {}) {
+  const message = `${error?.code ?? ''} ${error?.message ?? ''} ${output}`.toLowerCase();
+  if (error?.code === 'ETIMEDOUT' || /timed? out|timeout|time limit/.test(message)) return 'timeout';
+  if (error?.code === 'ENOSPC' || /no space left on device|disk full|not enough space/.test(message)) return 'disk';
+  if (error?.code === 'ENOMEM' || /out of memory|cannot allocate memory|memory exhausted/.test(message)) return 'memory';
+  return null;
+}
+
+export function verifyEnvironment(env) {
+  return Object.fromEntries(Object.entries(env).filter(([key]) => key.toUpperCase() !== 'AETHER_ONLY_TESTS'));
 }
 
 // Missing runner facts must not make two failed jobs appear comparable.
@@ -123,14 +138,14 @@ function writeReceipt(receipt) {
   fs.renameSync(tmp, target);
 }
 
-function run(program, args, cwd, label, receipt) {
+function run(program, args, cwd, label, receipt, env = process.env) {
   const started = Date.now();
   // A large suite must not hit spawnSync's pipe ceiling. Never replay arbitrary workflow commands.
   const file = path.join(process.env.RUNNER_TEMP, `compute-${process.pid}-${label}.log`);
   const fd = fs.openSync(file, 'wx+', 0o600);
   let result, output;
   try {
-    result = spawnSync(program, args, { cwd, stdio: ['ignore', fd, fd], windowsHide: true, shell: program.endsWith('.cmd') });
+    result = spawnSync(program, args, { cwd, env, stdio: ['ignore', fd, fd], windowsHide: true, shell: program.endsWith('.cmd') });
     const size = fs.fstatSync(fd).size;
     const tail = Buffer.alloc(Math.min(size, MAX_LOG));
     fs.readSync(fd, tail, 0, tail.length, size - tail.length);
@@ -145,7 +160,14 @@ function run(program, args, cwd, label, receipt) {
   const status = result.status === 0 ? 'passed' : 'failed';
   console.log(`${label}: ${status} (${elapsed} ms)`);
   if (result.error || result.status !== 0) {
-    receipt.failures.push({ step: label, exit_code: result.status, error: result.error?.message ?? null, log_tail: output.slice(-MAX_LOG) });
+    const resource = classifyRunFailure({ error: result.error, output });
+    receipt.failures.push({
+      step: label, exit_code: result.status,
+      error: resource === 'timeout' ? 'timed out'
+        : resource === 'disk' ? 'no space left on device'
+          : resource === 'memory' ? 'out of memory' : null,
+      log_tail: output.slice(-MAX_LOG),
+    });
   }
   return { status, elapsed, output };
 }
@@ -232,7 +254,7 @@ function main(action) {
     return;
   }
   if (action === 'suite') {
-    const done = run(process.execPath, ['scripts/verify.mjs', 'full'], candidate, 'full_suite', receipt);
+    const done = run(process.execPath, ['scripts/verify.mjs', 'full'], candidate, 'full_suite', receipt, verifyEnvironment(process.env));
     let report;
     try {
       const file = path.join(candidate, '.git', 'aether-last-verify.json');

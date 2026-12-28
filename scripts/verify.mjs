@@ -184,6 +184,25 @@ export function extractFailedTests(output) {
   return names;
 }
 
+// A list is known only when the entire capture includes a summary that proves
+// the number of named failures. Exit code alone cannot distinguish test failure
+// from a build, resource, runner, or output-capture failure.
+export function failureReport(output, { status, outputComplete = false } = {}) {
+  if (!outputComplete || typeof output !== 'string') return { names: null, complete: false };
+  if (status === 0) return { names: [], complete: true };
+  if (status === undefined || status === null) return { names: null, complete: false };
+  if (/^(?:error(?:\[[A-Z]\d+\])?:\s+(?!test failed, to rerun pass\b)|could not compile\b|failed to compile\b|caused by:)/im.test(output)) {
+    return { names: null, complete: false };
+  }
+  const summaries = [...output.matchAll(/test result:\s*FAILED\.[^\r\n]*?\b(\d+) failed\b/g)];
+  if (!summaries.length) return { names: null, complete: false };
+  const names = extractFailedTests(output);
+  const declared = summaries.reduce((total, match) => total + Number(match[1]), 0);
+  return declared > 0 && names.length === declared
+    ? { names, complete: true }
+    : { names: null, complete: false };
+}
+
 function cleanHead(checkout) {
   const git = (args) => spawnSync('git', args, { cwd: checkout, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   const status = git(['status', '--porcelain']);
@@ -192,7 +211,10 @@ function cleanHead(checkout) {
   return head.status === 0 ? head.stdout.trim() : null;
 }
 
-export function writeVerifyReceipt(checkout, { level, passed, failedTests = [], startHead, filtered = true }) {
+export function writeVerifyReceipt(checkout, {
+  level, passed, failedTests = null, failedTestsComplete = false, startHead, filtered = true,
+  outputComplete = false, allStepsRun = false,
+}) {
   if (level !== 'quick' && level !== 'full') return null;
   const git = (args) => spawnSync('git', args, { cwd: checkout, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   const dirRes = git(['rev-parse', '--git-dir']);
@@ -208,8 +230,11 @@ export function writeVerifyReceipt(checkout, { level, passed, failedTests = [], 
     dirty: statusRes.stdout.trim().length > 0,
     level,
     passed: Boolean(passed),
-    completeRun: !filtered && startHead === headRes.stdout.trim() && !statusRes.stdout.trim(),
-    failedTests: Array.isArray(failedTests) ? failedTests : [],
+    completeRun: !filtered && allStepsRun && outputComplete
+      && (level !== 'full' || (failedTestsComplete && Array.isArray(failedTests)))
+      && startHead === headRes.stdout.trim() && !statusRes.stdout.trim(),
+    failedTestsComplete: level === 'full' && !filtered && allStepsRun && outputComplete && failedTestsComplete && Array.isArray(failedTests),
+    failedTests: level === 'full' && !filtered && allStepsRun && outputComplete && failedTestsComplete && Array.isArray(failedTests) ? failedTests : null,
     finishedAt: Math.floor(Date.now() / 1000),
   };
   fs.writeFileSync(receiptFile, `${JSON.stringify(payload, null, 2)}\n`);
@@ -473,15 +498,19 @@ function runStep(program, args, cwd, env) {
     });
     const maxCaptured = 2 * 1024 * 1024;
     let captured = '';
+    let outputComplete = true;
     const record = (chunk) => {
       const text = chunk.toString('utf8');
       captured += text;
-      if (captured.length > maxCaptured) captured = captured.slice(-maxCaptured);
+      if (Buffer.byteLength(captured, 'utf8') > maxCaptured) {
+        outputComplete = false;
+        captured = captured.slice(-maxCaptured);
+      }
     };
     child.stdout?.on('data', (chunk) => { process.stdout.write(chunk); record(chunk); });
     child.stderr?.on('data', (chunk) => { process.stderr.write(chunk); record(chunk); });
-    child.on('error', () => resolve({ status: 1, output: captured }));
-    child.on('close', (code) => resolve({ status: code ?? 1, output: captured }));
+    child.on('error', () => resolve({ status: 1, output: captured, outputComplete: false }));
+    child.on('close', (code) => resolve({ status: code ?? 1, output: captured, outputComplete: outputComplete && code !== null }));
   });
 }
 
@@ -528,11 +557,13 @@ async function main() {
     const outputs = new Set();
     let inUse = 0;
     const report = [];
-    const failedTests = [];
+    let failedTests = [];
+    let failedTestsComplete = true;
+    let outputComplete = true;
     let failed = false;
     for (const [program, args, folder] of plan) {
       const label = `${program} ${args.join(' ')}${folder === '.' ? '' : `  (en ${folder})`}`;
-      if (failed) { report.push(`no ejecutado   ${label}`); continue; }
+      if (failed && level !== 'full') { report.push(`no ejecutado   ${label}`); continue; }
       console.error(`\n== ${label}`);
       const started = Date.now();
       const release = level === 'release' ? releaseDir(args, path.join(root, folder), env) : null;
@@ -543,15 +574,21 @@ async function main() {
       // `.cmd` shims need a shell on Windows; every argument here is fixed text or the caller's own test filter.
       const done = await runStep(program, args, path.join(root, folder), env);
       const seconds = ((Date.now() - started) / 1000).toFixed(1);
-      failed = done.status !== 0;
-      if (failed) {
-        for (const name of extractFailedTests(done.output)) {
-          if (!failedTests.includes(name)) failedTests.push(name);
-        }
+      const stepFailed = done.status !== 0;
+      failed ||= stepFailed;
+      outputComplete &&= done.outputComplete;
+      if (stepFailed && level === 'full') {
+        const parsed = failureReport(done.output, done);
+        if (!parsed.complete || parsed.names === null) failedTestsComplete = false;
+        else for (const name of parsed.names) if (!failedTests.includes(name)) failedTests.push(name);
       }
-      report.push(`${failed ? 'FALLÓ' : 'ok   '} ${seconds.padStart(7)} s  ${label}`);
+      report.push(`${stepFailed ? 'FALLÓ' : 'ok   '} ${seconds.padStart(7)} s  ${label}`);
     }
-    try { writeVerifyReceipt(root, { level, passed: !failed, failedTests, startHead, filtered: extra.length > 0 }); } catch {}
+    const allStepsRun = report.length === plan.length && report.every(line => !line.startsWith('no ejecutado'));
+    try { writeVerifyReceipt(root, {
+      level, passed: !failed, failedTests, failedTestsComplete, startHead,
+      filtered: extra.length > 0, outputComplete, allStepsRun,
+    }); } catch {}
     console.error(`\n${checks ? `Verificación ${level}` : level === 'release' ? 'Compilación release' : 'Compilación'}:`);
     for (const line of report) console.error(`  ${line}`);
     if (!failed) for (const dir of outputs) console.error(`  ejecutables en ${dir}`);

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
-import { acquireBuildSlot, environment, extractFailedTests, freeRunningBinaries, isPidAlive, semaphoreDir, semaphoreSlots, steps, tempDir, writeVerifyReceipt } from './verify.mjs';
+import { acquireBuildSlot, environment, extractFailedTests, failureReport, freeRunningBinaries, isPidAlive, semaphoreDir, semaphoreSlots, steps, tempDir, writeVerifyReceipt } from './verify.mjs';
 
 test('quick type-checks the crates and runs the script tests; full runs every test of the crates and npm test', () => {
   const quick = steps('quick');
@@ -685,6 +685,27 @@ test('extractFailedTests collects Rust and Node failing test names without dupli
   ]);
 });
 
+test('failure reports require complete capture and machine-readable failure counts', () => {
+  const rust = [
+    'test crate::first ... FAILED',
+    'test crate::second ... FAILED',
+    'failures:',
+    '    crate::first',
+    '    crate::second',
+    'test result: FAILED. 7 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out',
+  ].join('\n');
+  assert.deepEqual(failureReport(rust, { status: 101, outputComplete: true }), {
+    names: ['crate::first', 'crate::second'], complete: true,
+  });
+  assert.deepEqual(failureReport(rust, { status: 101, outputComplete: false }), { names: null, complete: false });
+  assert.deepEqual(failureReport(rust.replace('2 failed', '3 failed'), { status: 101, outputComplete: true }), { names: null, complete: false });
+  assert.deepEqual(failureReport('error: linker failed', { status: 101, outputComplete: true }), { names: null, complete: false });
+  assert.deepEqual(failureReport(`${rust}\nerror: failed to compile another test target`, { status: 101, outputComplete: true }), { names: null, complete: false });
+  assert.deepEqual(failureReport('test result: ok. 2 passed; 0 failed; 0 ignored', { status: 0, outputComplete: true }), {
+    names: [], complete: true,
+  });
+});
+
 test('writeVerifyReceipt persists HEAD-bound verification status under git dir and skips build', () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-verify-receipt-'));
   try {
@@ -701,6 +722,11 @@ test('writeVerifyReceipt persists HEAD-bound verification status under git dir a
       level: 'full',
       passed: false,
       failedTests: ['aether::tests::failing_one'],
+      failedTestsComplete: true,
+      outputComplete: true,
+      allStepsRun: true,
+      startHead: head,
+      filtered: false,
     });
     assert.ok(written);
     const data = JSON.parse(fs.readFileSync(written, 'utf8'));
@@ -709,11 +735,17 @@ test('writeVerifyReceipt persists HEAD-bound verification status under git dir a
     assert.equal(data.level, 'full');
     assert.equal(data.passed, false);
     assert.deepEqual(data.failedTests, ['aether::tests::failing_one']);
+    assert.equal(data.failedTestsComplete, true);
     assert.equal(typeof data.finishedAt, 'number');
     for (const [startHead, filtered, completeRun] of [[head, false, true], [head, true, false], [null, false, false], ['stale', false, false]]) {
-      const file = writeVerifyReceipt(repo, { level: 'full', passed: true, startHead, filtered });
+      const file = writeVerifyReceipt(repo, { level: 'full', passed: true, startHead, filtered, outputComplete: true, allStepsRun: true, failedTestsComplete: true, failedTests: [] });
       assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).completeRun, completeRun);
     }
+    const unknownFile = writeVerifyReceipt(repo, { level: 'full', passed: false, startHead: head, filtered: false, outputComplete: false, allStepsRun: true, failedTests: null });
+    const unknown = JSON.parse(fs.readFileSync(unknownFile, 'utf8'));
+    assert.equal(unknown.failedTests, null);
+    assert.equal(unknown.failedTestsComplete, false);
+    assert.equal(unknown.completeRun, false, 'legacy readers must not treat an unknown list as a complete empty list');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
