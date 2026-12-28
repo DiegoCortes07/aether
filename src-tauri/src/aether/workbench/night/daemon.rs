@@ -267,7 +267,12 @@ fn another_controller_cannot_reconcile_while_someone_owns_the_queue() {
     let first = exclusive(&path).unwrap().unwrap();
     assert!(exclusive(&path).unwrap().is_none());
     drop(first);
-    assert!(exclusive(&path).unwrap().is_some());
+    // On Unix a program that another test launches holds a copy of the lock from its fork to its exec: it goes in an instant.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while exclusive(&path).unwrap().is_none() {
+        assert!(std::time::Instant::now() < until, "the lock outlived its owner");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     std::fs::remove_file(path).unwrap();
 }
 
