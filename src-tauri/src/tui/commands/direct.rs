@@ -874,15 +874,121 @@ fn missions_text(value: &Value) -> (String, String) {
     (format!("Misiones ({})", rows.len()), lines.join("\n"))
 }
 
+/// Optional orthogonal supervision summary for night workbench tracks (`goalState`, `verificationState`, `turnState`,
+/// `verifiedItems`, `pendingVerifications`, `pendingItems`, `designImprovements`). Returns empty for legacy mission rows.
+fn night_diff_summary(row: &Value) -> Vec<String> {
+    let has_night_fields = [
+        "goalState",
+        "verificationState",
+        "turnState",
+        "verifiedItems",
+        "pendingVerifications",
+        "pendingItems",
+        "designImprovements",
+    ]
+    .iter()
+    .any(|k| row.get(*k).is_some_and(|v| !v.is_null()));
+    if !has_night_fields {
+        return Vec::new();
+    }
+    let goal_label = |s: &str| match s {
+        "pending" => "pendiente".to_owned(),
+        "in_progress" => "en progreso".to_owned(),
+        "incomplete" => "incompleta".to_owned(),
+        "implemented_pending_verification" => "implementada, pendiente de verificación".to_owned(),
+        "met" => "objetivo cumplido".to_owned(),
+        "infeasible" => "inviable".to_owned(),
+        "no_gain" => "sin mejora".to_owned(),
+        "blocked" => "bloqueada".to_owned(),
+        other => text(other, 60),
+    };
+    let verification_label = |s: &str| match s {
+        "unverified" => "sin verificar".to_owned(),
+        "partial" => "verificación parcial".to_owned(),
+        "verified" => "verificada".to_owned(),
+        "failed" => "verificación fallida".to_owned(),
+        other => text(other, 60),
+    };
+    let turn_label = |s: &str| match s {
+        "running" => "en curso".to_owned(),
+        "finished" => "turno finalizado".to_owned(),
+        "ended_with_pending" => "turno cerrado con pendientes".to_owned(),
+        "interrupted" => "interrumpido".to_owned(),
+        "timed_out" => "tiempo agotado".to_owned(),
+        "blocked" => "bloqueado".to_owned(),
+        "uncertain" => "estado incierto".to_owned(),
+        other => text(other, 60),
+    };
+    let mut lines = Vec::new();
+    let mut states = Vec::new();
+    if let Some(goal) = row["goalState"].as_str().filter(|s| !s.is_empty()) {
+        states.push(format!("Objetivo: {}", goal_label(goal)));
+    }
+    if let Some(ver) = row["verificationState"].as_str().filter(|s| !s.is_empty()) {
+        states.push(format!("Verificación: {}", verification_label(ver)));
+    }
+    if let Some(turn) = row["turnState"].as_str().filter(|s| !s.is_empty()) {
+        states.push(format!("Turno: {}", turn_label(turn)));
+    }
+    if let Some(round) = row["round"].as_u64().filter(|&r| r > 0) {
+        states.push(format!("Ronda {round}"));
+    }
+    if let Some(origin) = row["origin"].as_str().filter(|s| !s.is_empty()) {
+        let label = match origin {
+            "user" => "usuario".to_owned(),
+            "aether_initiative" => "iniciativa Aether".to_owned(),
+            other => text(other, 40),
+        };
+        states.push(format!("Origen: {label}"));
+    }
+    if !states.is_empty() {
+        lines.push(states.join(" · "));
+    }
+    let list = |key: &str| -> Vec<String> {
+        row.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|s| text(s, FIELD))
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let verified = list("verifiedItems");
+    if !verified.is_empty() {
+        lines.push(format!("Verificado: {}", verified.join("; ")));
+    }
+    let pending_verifications = list("pendingVerifications");
+    if !pending_verifications.is_empty() {
+        lines.push(format!(
+            "Pendiente de verificar: {}",
+            pending_verifications.join("; ")
+        ));
+    }
+    let pending_items = list("pendingItems");
+    if !pending_items.is_empty() {
+        lines.push(format!("Pendientes: {}", pending_items.join("; ")));
+    }
+    let improvements = list("designImprovements");
+    if !improvements.is_empty() {
+        lines.push(format!("Mejoras de diseño: {}", improvements.join("; ")));
+    }
+    lines
+}
+
 /// `/diff <misión>`: that mission's diff, read now inside its worktree. `None` when no mission has that id or slug.
 fn diff_text(value: &Value) -> Option<(String, String)> {
     let row = value["rows"].as_array()?.first()?;
     let slug = field(row, "slug");
     let title = format!("Cambios de la misión {}", if slug.is_empty() { field(row, "mission") } else { slug });
+    let night_summary = night_diff_summary(row);
     // A stored brief, a direct folder and a summary do not establish a current Git diff.
     if row["discarded"] == true || row["isolation"] == "folder" ||
         !["branch", "worktree", "base", "diff"].iter().all(|&k| row[k].is_string()) {
         let mut body = mission_line(row);
+        if !night_summary.is_empty() {
+            body = format!("{}\n{body}", night_summary.join("\n"));
+        }
         if value["truncated"] == true { body.push_str("\nVista parcial: no se incluye el diff completo."); }
         return Some((title, body));
     }
@@ -897,6 +1003,9 @@ fn diff_text(value: &Value) -> Option<(String, String)> {
     );
     let signals = mission_signals(row);
     if !signals.is_empty() { body.push('\n'); body.push_str(&signals); }
+    if !night_summary.is_empty() {
+        body = format!("{}\n{body}", night_summary.join("\n"));
+    }
     Some((title, body))
 }
 

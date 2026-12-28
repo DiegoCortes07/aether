@@ -269,6 +269,8 @@ pub(crate) struct Data {
     pub(crate) motor: Option<String>,
     /// The missions: the word the mission commands take and what the row says of it.
     pub(crate) missions: Vec<(String, String)>,
+    /// Night workbench tracks (`"<id>:<track>"`, `"<estado> · <título>"`) surfaced in `/diff`, `/merge`, `/discard`.
+    pub(crate) night_tracks: Vec<(String, String)>,
     /// The work roots (`/roots remove`).
     pub(crate) roots: Vec<String>,
     /// The MCP servers and whether each is enabled.
@@ -360,6 +362,9 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
     };
     let missions = |verb: &str| -> Vec<Choice> {
         data.missions.iter().map(|(word, said)| Choice::run(format!("{verb} {word}"), word.clone(), said.clone())).collect()
+    };
+    let night_tracks = |verb: &str| -> Vec<Choice> {
+        data.night_tracks.iter().map(|(ref_id, summary)| Choice::run(format!("{verb} {ref_id}"), ref_id.clone(), summary.clone())).collect()
     };
     let list = match (command.as_str(), rest.as_slice()) {
         ("theme", []) => theme::theme_names()
@@ -488,11 +493,20 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
             // With edits on, the bare form shows AETHER's own pending changes.
             let mut list = if data.edits == Some(true) { vec![Choice::run("diff", "pendientes", "los cambios pendientes de AETHER")] } else { Vec::new() };
             list.extend(missions("diff"));
+            list.extend(night_tracks("diff"));
             list
         }
-        ("merge", []) => missions("merge"),
+        ("merge", []) => {
+            let mut list = missions("merge");
+            list.extend(night_tracks("merge"));
+            list
+        }
         ("resolve", []) => missions("resolve"),
-        ("discard", []) => missions("discard"),
+        ("discard", []) => {
+            let mut list = missions("discard");
+            list.extend(night_tracks("discard"));
+            list
+        }
         ("deliver", []) => missions("deliver"),
         ("stop-integrator", []) => missions("stop-integrator"),
         ("integrator-prompt", []) => missions("integrator-prompt"),
