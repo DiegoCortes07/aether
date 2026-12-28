@@ -4,6 +4,7 @@
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use super::store::Store;
 mod recovery;
+mod manual;
 
 const SCHEMA: &str = include_str!("spending/schema.sql");
 const MICRO: i64 = 1_000_000;
@@ -87,17 +88,22 @@ fn usage() -> String {
      /gasto recovery [reconcile <id-simulación> | stop <id-simulación>]\n\
      /gasto google-plan <horas> <máquina-micro/h|?> <GPU-micro/h|?> <disco-activo-micro/h|?> <disco-retenido-micro/h|?> <salida-micro|?> <fin-ms-UTC>\n\
      /gasto google-readback <id-manual>\n\
+     /gasto manual ayuda|lista|crear|revisar|cerrar|confirmar ...\n\
      Importes en enteros de millonésimas. No consulta cuentas ni activa gasto real.".to_owned()
 }
 
 /// Local spending interface. `args` excludes the `/gasto` command name.
 pub(super) fn command(store: &mut Store, args: &str, now: u64) -> Result<String, String> {
+    let words: Vec<&str> = args.split_whitespace().collect();
+    if words.first() == Some(&"manual") {
+        if args.len() > 512 || args.chars().any(char::is_control) { return Err("Usa /gasto manual ayuda en una sola línea.".into()); }
+        return manual::command(store, &words, now);
+    }
+    if words.first() == Some(&"help") { return Ok(usage()); }
     store.writable()?;
     initialize(&store.conn)?;
     let now = db_time(now)?;
-    let words: Vec<&str> = args.split_whitespace().collect();
     match words.first().copied().unwrap_or("status") {
-        "help" => Ok(usage()),
         "status" if words.len() <= 1 => status(&store.conn, now),
         "quote" => quote(&words),
         "limit" => set_limit(&mut store.conn, &words, now),
@@ -542,7 +548,7 @@ fn google_readback(words: &[&str]) -> Result<String, String> {
 }
 
 fn status(db: &rusqlite::Connection, now: i64) -> Result<String,String> {
-    let mut out = vec!["Gasto desactivado · registro local sin proveedores conectados.\n/gasto help: importes y simulaciones · /cost: modelos · /budget: límites de modelos.".to_owned()];
+    let mut out = vec!["Gasto desactivado · registro local sin proveedores conectados.\n/gasto help: importes y simulaciones · /gasto manual: VM registradas por ti · /cost: modelos · /budget: límites de modelos.".to_owned()];
     let mut limits = db.prepare("SELECT scope,currency,max_micro FROM compute_spend_limits ORDER BY scope,currency").map_err(sql)?;
     for row in limits.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?))).map_err(sql)? {
         let (scope,code,cap)=row.map_err(sql)?;
@@ -569,6 +575,7 @@ fn status(db: &rusqlite::Connection, now: i64) -> Result<String,String> {
         let (token,offer,code,max,deadline,state)=row.map_err(sql)?;
         out.push(format!("Simulación Fake {token}/{offer}: {state}, reserva bruta {}, fin_ms_UTC={deadline}{}.",money(max,&code),if deadline <= now { " (límite vencido; revisar, sin sustitución)" } else { "" }));
     }
+    if let Some(line) = manual::dashboard(db, now)? { out.push(line); }
     if out.len()==1 { out.push("Sin topes, concesiones manuales ni simulaciones registradas.".into()); }
     Ok(out.join("\n"))
 }

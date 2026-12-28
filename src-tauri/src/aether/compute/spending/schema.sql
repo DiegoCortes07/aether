@@ -80,3 +80,18 @@ CREATE TABLE IF NOT EXISTS compute_fake_resources (
   created_ms INTEGER NOT NULL,
   changed_ms INTEGER NOT NULL DEFAULT 0
 ) STRICT;
+
+-- User-reported, local-only obligations for manually managed Google VMs.
+-- These fields are not provider observations and never control cloud resources.
+CREATE TABLE IF NOT EXISTS compute_spend_manual_google (
+  alias TEXT PRIMARY KEY CHECK(length(alias) BETWEEN 1 AND 32),
+  revision INTEGER NOT NULL CHECK(revision > 0),
+  cutoff_ms INTEGER NOT NULL CHECK(cutoff_ms >= 0),
+  vm_state TEXT NOT NULL CHECK(vm_state IN ('running','stopped','unknown')),
+  disks_state TEXT NOT NULL CHECK(disks_state IN ('active','retained','none','unknown')),
+  ip_state TEXT NOT NULL CHECK(ip_state IN ('reserved','released','unknown')),
+  billing_state TEXT NOT NULL CHECK(billing_state IN ('open','checked','unknown')),
+  reviewed_ms INTEGER,
+  closed INTEGER NOT NULL CHECK(closed IN (0,1)),
+  changed_ms INTEGER NOT NULL CHECK(changed_ms >= 0)
+) STRICT;

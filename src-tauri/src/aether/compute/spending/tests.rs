@@ -125,6 +125,73 @@ fn google_plan_and_readback_are_inert_and_stop_all_targets_only_fake() {
 }
 
 #[test]
+fn manual_google_inventory_is_explicit_persistent_and_separate_from_fake_stop_all() {
+    let root = std::env::temp_dir().join(format!("compute-manual-google-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut s = Store::open(&root).unwrap();
+
+    // Inspection and previews do not create or mutate the manual ledger.
+    let help = run(&mut s, "manual ayuda", 10).unwrap();
+    assert!(help.contains("manual crear") && help.contains("sin conexión"), "{help}");
+    let empty = run(&mut s, "manual lista", 10).unwrap();
+    assert!(empty.contains("Sin obligaciones manuales"), "{empty}");
+    let tables: i64 = s.conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='compute_spend_manual_google'", [], |r| r.get(0)
+    ).unwrap();
+    assert_eq!(tables, 0, "read-only help/list do not initialize manual state");
+
+    let preview = run(&mut s, "manual crear nube-a 5000 running retained reserved open", 20).unwrap();
+    assert!(preview.contains("manual confirmar crear nube-a 0 5000 running retained reserved open"), "{preview}");
+    let count: i64 = s.conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='compute_spend_manual_google'", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 0, "create preview is read-only");
+    run(&mut s, "manual confirmar crear nube-a 0 5000 running retained reserved open", 20).unwrap();
+
+    // The user-reported record survives closing and reopening the database.
+    drop(s);
+    let mut s = Store::open(&root).unwrap();
+    let listed = run(&mut s, "manual lista", 30).unwrap();
+    assert!(listed.contains("nube-a") && listed.contains("sin revisar") && listed.contains("running"), "{listed}");
+
+    // Explicit fake cleanup cannot change the separately tracked user VM.
+    run(&mut s, "limit global USD 100000000", 31).unwrap();
+    run(&mut s, "simulate fake-a l4 1 1000000 0 USD 3600031", 31).unwrap();
+    run(&mut s, "stop-all", 32).unwrap();
+    let manual_state: (i64, String) = s.conn.query_row(
+        "SELECT revision,vm_state FROM compute_spend_manual_google WHERE alias='nube-a'", [], |r| Ok((r.get(0)?,r.get(1)?))
+    ).unwrap();
+    assert_eq!(manual_state, (1, "running".into()));
+    drop(s);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn manual_google_confirmations_are_revision_bound_and_close_requires_a_checked_shutdown() {
+    let mut s = store();
+    run(&mut s, "manual confirmar crear nube-b 0 100 running retained reserved open", 1).unwrap();
+    run(&mut s, "manual confirmar crear nube-c 0 100 stopped none released checked", 1).unwrap();
+    assert!(run(&mut s, "manual cerrar nube-c 1", 1).is_err(), "safe-looking create input is not itself a reviewed closure");
+    let preview = run(&mut s, "manual revisar nube-b 1 100 stopped none released checked", 2).unwrap();
+    assert!(preview.contains("manual confirmar revisar nube-b 1 100 stopped none released checked"), "{preview}");
+    run(&mut s, "manual confirmar revisar nube-b 1 100 stopped none released checked", 2).unwrap();
+    assert!(run(&mut s, "manual confirmar revisar nube-b 1 100 running retained reserved open", 3).is_err(), "stale revision cannot overwrite a newer review");
+    assert!(run(&mut s, "manual confirmar cerrar nube-b 1", 3).is_err(), "close confirmation is revision-bound");
+    let close = run(&mut s, "manual cerrar nube-b 2", 4).unwrap();
+    assert!(close.contains("manual confirmar cerrar nube-b 2"), "{close}");
+    run(&mut s, "manual confirmar cerrar nube-b 2", 4).unwrap();
+    assert!(run(&mut s, "manual confirmar revisar nube-b 2 100 running retained reserved open", 5).is_err(), "a closed manual record cannot be reopened by stale confirmation");
+}
+
+#[test]
+fn manual_google_rejects_unsafe_fields_and_never_auto_closes_after_cutoff() {
+    let mut s = store();
+    assert!(run(&mut s, "manual crear ../vm 0 running none released checked", 1).is_err());
+    assert!(run(&mut s, "manual crear vm-a -1 running none released checked", 1).is_err());
+    run(&mut s, "manual confirmar crear vm-a 0 1 unknown unknown unknown unknown", 1).unwrap();
+    let overdue = run(&mut s, "manual lista", 100).unwrap();
+    assert!(overdue.contains("vencida") && overdue.contains("abierta"), "cutoff only marks review as overdue: {overdue}");
+}
+
+#[test]
 fn duplicate_fake_create_is_idempotent_and_uncertain_response_reconciles_once() {
     let mut s = store();
     setup_cap(&mut s);
@@ -199,4 +266,33 @@ fn delayed_bills_follow_the_reserved_grant_and_survive_stopping_the_fake() {
     assert!(status.contains("usado/reservado USD 2.000000"),"{status}");
     assert!(run(&mut s,"google-plan -1 5 0 0 0 0 111",10).is_err());
     assert!(run(&mut s,"google-plan -1 ? ? ? ? ? 111",10).is_err());
+}
+
+#[test]
+fn manual_cutoff_freezes_the_preview_time_and_printed_confirmation_is_copyable() {
+    let mut s = store();
+    assert!(run(&mut s, "manual", 10).unwrap().contains("Sin obligaciones"));
+    let preview = run(&mut s, "manual crear taller +2h", 10).unwrap();
+    let action = preview.lines().last().unwrap().strip_prefix("/gasto ").unwrap();
+    assert_eq!(action, "manual confirmar crear taller 0 7200010 unknown unknown unknown unknown");
+    assert!(run(&mut s, "manual confirmar crear taller 0 +2h unknown unknown unknown unknown", 99).is_err());
+    assert!(run(&mut s, "manual crear taller +9223372036854775807h", 99).is_err());
+    run(&mut s, action, 200).unwrap();
+    assert!(run(&mut s, "manual lista", 7200010).unwrap().contains("revisión vencida"));
+    assert!(run(&mut s, "status", 7200010).unwrap().contains("1 con corte vencido"));
+}
+
+#[test]
+fn manual_inventory_prioritizes_overdue_items_and_exposes_a_bounded_next_page() {
+    let mut s = store();
+    for serial in 0..50 {
+        run(&mut s, &format!("manual confirmar crear taller-{serial:02} 0 200 unknown unknown unknown unknown"), 30).unwrap();
+    }
+    run(&mut s, "manual confirmar crear zona 0 35 running active reserved open", 30).unwrap();
+    let first = run(&mut s, "manual lista", 40).unwrap();
+    assert!(first.starts_with("zona:") && first.contains("/gasto manual lista 2"));
+    let second = run(&mut s, "manual lista 2", 40).unwrap();
+    assert!(second.starts_with("taller-49:") && !second.contains("/gasto manual lista 3"));
+    assert!(run(&mut s, "manual lista 0", 40).is_err());
+    assert!(run(&mut s, "manual lista 9223372036854775807", 40).is_err());
 }

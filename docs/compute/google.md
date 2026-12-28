@@ -15,6 +15,8 @@ El plan no escribe una reserva, no despacha Fake ni autoriza gasto. Las simulaci
 
 `/gasto google-readback <id-manual>` es una lista de comprobación local; el id es una nota del operador, no una consulta. En la consola de Google, confirma por separado la instancia y su estado, discos activos o retenidos, direcciones IP y reservas, cargos/facturas, fecha límite y cualquier checkpoint o salida que deba conservarse.
 
+Para conservar esos compromisos entre sesiones, usa `/gasto manual ayuda`, `/gasto manual crear taller +2h` (ejemplo para revisar en dos horas, sin apagado automático), `/gasto manual lista` y `/gasto manual revisar ...`. Cada borrador de creación o revisión devuelve una confirmación exacta; solo la confirmación explícita guarda el cambio y una revisión atrasada se rechaza. Registra únicamente alias locales y estados elegidos por ti, nunca IDs de recursos ni credenciales. Aether no conecta con Google ni certifica los datos. `/gasto manual cerrar <alias> <revision>` solo permite preparar un cierre tras registrar y revisar `stopped`, `none`, `released` y `checked`; confirma manualmente después de comprobar la consola y la factura. No hay cierre automático al vencer el corte.
+
 Si encuentras un recurso aparentemente huérfano, guarda la evidencia, decide manualmente si preservar datos o detenerlo, y vuelve a leer el estado y los cargos después. No borres el único disco con resultados, no supongas que apagar la VM elimina el costo de almacenamiento y no sustituyas automáticamente una instancia. `/gasto stop-all` solo detiene simulaciones Fake; nunca toca Google.
 
 ## Límites
