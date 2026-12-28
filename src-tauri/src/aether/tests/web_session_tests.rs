@@ -195,3 +195,79 @@ fn an_accepted_offer_and_its_retry_keep_the_engine_that_made_the_offer() {
     }
     assert!(codex.calls.lock().unwrap().is_empty());
 }
+
+#[test]
+fn capability_question_followed_by_switch_provider_handles_each_intent() {
+    let capability_prompt = "hola aether, estoy utilizando opencode/deepseek como tu modelo, me podrias confirmar si tienes salida a internet?";
+    for engine in ["opencode", "deepseek", "agy"] {
+        let r = rig(&[], none());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let sent = calls.clone();
+        *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new("Exa", "Exa", move |query, _| {
+            sent.lock().unwrap().push(query.to_owned());
+            Ok(sample())
+        }));
+        r.aether.assistant.set_opencode(r.seq.clone());
+        r.aether.assistant.set_deepseek(r.seq.clone());
+        r.aether.assistant.set_engine(engine, false, 1).unwrap();
+
+        let first = r.aether.say(capability_prompt).unwrap().reply;
+        assert!(
+            first.contains("búsquedas públicas") && first.contains("no probé la conexión") && !first.contains("tema público"),
+            "{engine}: {first}"
+        );
+        let second = r.aether.say("Cambiar de proveedor").unwrap().reply;
+        assert!(
+            second.contains("/provider") && second.contains(engine)
+                && !second.contains("No hay una consulta pública") && !second.contains("tema público"),
+            "{engine}: {second}"
+        );
+        // Reverse order and scoped chat keep the same intent separation.
+        let third = r.aether.say_scoped(capability_prompt, false, Some("radar-1")).unwrap().reply;
+        assert!(third.contains("búsquedas públicas") && third.contains("no probé la conexión"), "{engine}: {third}");
+        let fourth = r.aether.say_scoped("Cambiar de proveedor", false, Some("radar-1")).unwrap().reply;
+        assert!(fourth.contains("/provider") && !fourth.contains("No hay una consulta pública"), "{engine}: {fourth}");
+        assert!(calls.lock().unwrap().is_empty() && r.prompts().is_empty());
+        assert_eq!(r.memory.audit_list(100).iter().filter(|row| row.action_kind == "web_search").count(), 0);
+    }
+}
+
+#[test]
+fn switch_provider_targets_and_non_web_intervening_turns_respect_intent() {
+    let r = rig(&[], none());
+    let before_engine = r.aether.assistant.engine_settings().engine;
+    let to_claude = r.aether.say("cambia de proveedor a claude").unwrap().reply;
+    assert!(to_claude.contains("/provider claude") && !to_claude.contains("No hay una consulta pública"), "{to_claude}");
+    let to_codex = r.aether.say("quiero cambiar de proveedor a codex").unwrap().reply;
+    assert!(to_codex.contains("/provider openai"), "{to_codex}");
+    let to_tavily = r.aether.say("cambiar el proveedor de búsqueda web a tavily").unwrap().reply;
+    assert!(to_tavily.contains("/web proveedor tavily"), "{to_tavily}");
+    assert_eq!(r.aether.assistant.engine_settings().engine, before_engine, "chat text must not mutate settings silently");
+
+    for non_switch in [
+        "implementa un botón para cambiar de proveedor",
+        "dile a codex que cambie de proveedor",
+    ] {
+        let r = rig(&[r#"{"say":"Seguimos en el chat."}"#], none());
+        let reply = r.aether.say(non_switch).unwrap().reply;
+        assert_eq!(reply, "Seguimos en el chat.", "{non_switch}: {reply}");
+        assert!(!r.prompts().is_empty(), "{non_switch}");
+    }
+
+    // After a web search, an unrelated turn supersedes the web-provider switch context.
+    let r = rig(&[], none());
+    let primary = fake(&r, Ok(sample()));
+    let retried = Arc::new(Mutex::new(Vec::new()));
+    let calls = retried.clone();
+    *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new("Exa", "Exa", move |query, _| {
+        calls.lock().unwrap().push(query.to_owned());
+        Ok(sample())
+    }));
+    assert!(r.aether.say(REQUEST).unwrap().reply.contains("NASA"));
+    let capability = r.aether.say("hola aether, estoy utilizando opencode/deepseek como tu modelo, me podrias confirmar si tienes salida a internet?").unwrap().reply;
+    assert!(capability.contains("búsquedas públicas") && capability.contains("no probé la conexión"), "{capability}");
+    let switch = r.aether.say("Cambiar de proveedor").unwrap().reply;
+    assert!(switch.contains("/provider") && !switch.contains("NASA") && !switch.contains("No hay una consulta pública"), "{switch}");
+    assert_eq!(*primary.lock().unwrap(), [REQUEST]);
+    assert!(retried.lock().unwrap().is_empty(), "must not rerun the superseded web search on Exa");
+}

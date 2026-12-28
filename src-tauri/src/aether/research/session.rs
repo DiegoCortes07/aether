@@ -27,6 +27,7 @@ struct Session {
     offer: Option<Input>,
     pending: Option<Request>,
     last: Option<Input>,
+    switch_ready: bool,
     variants: VecDeque<String>,
     provider: String,
     answer: Option<String>,
@@ -45,6 +46,7 @@ impl Session {
         self.variants.push_back(input.text().to_owned());
         self.provider = label.to_owned();
         self.pending = None;
+        self.switch_ready = matches!(input, Input::Search(..));
         self.last = Some(input.clone());
         self.offer = Some(input);
         self.error = result.as_ref().err().cloned();
@@ -160,16 +162,38 @@ impl Aether {
         self.web_session(|s| s.decisions.back().cloned().unwrap_or_else(|| "Sin consultas web.".into()))
     }
 
+    pub(in crate::aether) fn can_switch_web_search(&self) -> bool {
+        self.web_session(|s| s.switch_ready && matches!(s.last, Some(Input::Search(..))))
+    }
+
+    pub(in crate::aether) fn active_web_action(&self, user: &str) -> Option<Action> {
+        let act = action(user)?;
+        if matches!(act, Action::Switch) && !self.can_switch_web_search() {
+            return None;
+        }
+        Some(act)
+    }
+
+    pub(in crate::aether) fn clear_web_turn_offer(&self, note: &str) {
+        self.web_session(|s| {
+            s.pending = None;
+            s.offer = None;
+            s.switch_ready = false;
+            s.note(note);
+        });
+    }
+
     pub(in crate::aether) fn begin_web_turn(&self, user: &str, engine: &EngineSnapshot, reason: Option<&str>) -> Scope<'_> {
         let blocked = self.web_block().or_else(|| reason.map(str::to_owned))
             .or_else(|| declines_lookup(&fold_ascii(user)).then(|| "Pediste una respuesta sin internet.".to_owned()));
-        let followup = action(user).is_some();
+        let followup = self.active_web_action(user).is_some();
         let eligible = blocked.is_none() && !followup;
         let request = eligible.then(|| Request::new(user.to_owned(), engine));
         self.web_session(|s| {
             s.note(blocked.as_deref().unwrap_or("Respuesta local: no se solicitó una búsqueda web."));
             if !followup {
                 s.pending = None;
+                s.switch_ready = false;
                 s.offer = request.as_ref().filter(|_| validate_query(user).is_ok())
                     .map(|r| Input::Search(r.clone()));
             }

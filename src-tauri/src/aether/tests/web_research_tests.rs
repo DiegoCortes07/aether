@@ -258,6 +258,63 @@ fn connectivity_and_missing_identity_questions_do_not_search_or_infer_private_id
 }
 
 #[test]
+fn conversational_capability_questions_answer_without_demanding_a_public_query() {
+    for engine in ["opencode", "deepseek", "agy"] {
+        for question in [
+            "hola aether, estoy utilizando opencode/deepseek como tu modelo, me podrias confirmar si tienes salida a internet?",
+            "¿me confirmas si tienes acceso a internet ahora?",
+            "¿tienes salida a internet con opencode/deepseek?",
+            "hi aether, using deepseek, do you have internet access?",
+        ] {
+            let r = rig(&[], none());
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let sent = calls.clone();
+            *r.aether.test_web_fallback.lock().unwrap() = Some(crate::web_research::NativeSearch::new("Exa", "Exa", move |query, _| {
+                sent.lock().unwrap().push(query.to_owned());
+                Ok(sample())
+            }));
+            r.aether.assistant.set_opencode(r.seq.clone());
+            r.aether.assistant.set_deepseek(r.seq.clone());
+            r.aether.assistant.set_engine(engine, false, 1).unwrap();
+            let reply = r.aether.say(question).unwrap().reply;
+            assert!(
+                reply.contains("búsquedas públicas") && reply.contains("no probé la conexión") && !reply.contains("tema público"),
+                "{engine} | {question}: {reply}"
+            );
+            // A capability question must not leave itself staged as a pending public query.
+            let accept = r.aether.say("Buscar en internet").unwrap().reply;
+            assert!(accept.contains("No hay una consulta pública"), "{engine} | {question}: {accept}");
+            assert!(calls.lock().unwrap().is_empty() && r.prompts().is_empty());
+            assert_eq!(r.memory.audit_list(100).iter().filter(|row| row.action_kind == "web_search").count(), 0);
+        }
+    }
+}
+
+#[test]
+fn local_work_mentioning_internet_or_paths_is_not_hijacked_as_an_invalid_web_query() {
+    for request in [
+        "Investiga por qué falla src/aether/research.rs",
+        "revisa por qué falla la salida a internet con opencode/deepseek",
+        "implementa un botón para buscar en internet en src/tui/answer_actions.rs",
+        "¿por qué no tienes salida a internet?",
+        "¿cómo funciona la salida a internet en este repo?",
+    ] {
+        let r = rig(&[r#"{"say":"Seguimos en el chat local."}"#], none());
+        let calls = fake(&r, Ok(sample()));
+        let reply = r.aether.say(request).unwrap().reply;
+        assert_eq!(reply, "Seguimos en el chat local.", "{request}: {reply}");
+        assert!(calls.lock().unwrap().is_empty() && !r.prompts().is_empty(), "{request}");
+    }
+
+    let r = rig(&[], none());
+    let calls = fake(&r, Ok(sample()));
+    let query = "¿puedes buscar en internet sobre la hackmas de fly.io?";
+    let reply = r.aether.say(query).unwrap().reply;
+    assert!(reply.contains("NASA") && !reply.contains("no probé la conexión"), "{reply}");
+    assert_eq!(*calls.lock().unwrap(), [query]);
+}
+
+#[test]
 fn github_research_and_a_public_follow_up_use_only_the_current_text_and_structured_sources() {
     for engine in ["opencode", "deepseek", "agy"] {
         let r = rig(&[], none());
