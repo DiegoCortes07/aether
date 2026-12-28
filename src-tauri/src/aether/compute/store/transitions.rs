@@ -97,6 +97,36 @@ impl Store {
         self.lookup(&old.plan.run.project, old.id())
     }
 
+    /// Persist a single explicit suspension instruction before contacting the node.
+    /// Unknown delivery must be reconciled, never inferred from the command itself.
+    pub fn request_suspension(&mut self, old: &Record, proof: &str, now: u64) -> Result<Record, String> {
+        self.writable()?;
+        if old.phase != Phase::Active || old.stop_requested || old.handle.as_deref() != Some(old.id())
+            || old.plan.run.recipe.name != "codex-agent" || proof.len() != 64 {
+            return Err(CHANGED.into());
+        }
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+        one(tx.execute("UPDATE runs SET state='uncertain',revision=revision+1,changed_ms=?1
+             WHERE run_id=?2 AND revision=?3 AND spec_sha=?4 AND state='active' AND desired='run'",
+             params![now,old.id(),old.revision,old.digest]).map_err(error)?)?;
+        one(tx.execute("UPDATE attempts SET state='uncertain' WHERE run_id=?1 AND attempt=1
+             AND handle=?1 AND epoch=?2 AND state='active' AND ended_ms IS NULL",
+             params![old.id(),old.plan.run.epoch]).map_err(error)?)?;
+        event(&tx, old, now, &format!("quota-suspend:{proof}"))?;
+        tx.commit().map_err(error)?;
+        let saved = self.lookup(&old.plan.run.project, old.id())?;
+        if saved.phase != Phase::Uncertain || saved.stop_requested || saved.revision != old.revision+1 {
+            return Err(CHANGED.into());
+        }
+        Ok(saved)
+    }
+
+    pub fn requested_suspension(&self, r: &Record, proof: &str) -> Result<bool, String> {
+        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM run_events
+             WHERE run_id=?1 AND revision<=?2 AND kind=?3)",
+             params![r.id(),r.revision,format!("quota-suspend:{proof}")],|row| row.get(0)).map_err(error)
+    }
+
     pub fn request_stop(&mut self, old: &Record, now: u64) -> Result<Record, String> {
         self.writable()?;
         if old.phase == Phase::Ended || old.stop_requested { return Err(CHANGED.into()); }

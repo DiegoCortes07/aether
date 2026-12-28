@@ -19,7 +19,7 @@ const NO_PERMISSION: &str = "no hay un permiso vigente para ese proyecto, equipo
 const NOT_READY: &str = "comprueba el equipo con /equipos probar; se necesita Linux x64, systemd persistente y recursos conocidos";
 
 #[derive(Clone, Copy)]
-pub(super) enum Action<'a> { Start(&'a str), Status, Stop(&'a str) }
+pub(super) enum Action<'a> { Start(&'a str), Status, Stop(&'a str), Suspend(&'a str) }
 
 pub(super) type Transport<'a> = dyn Fn(&Path, &Machine, &Value) -> Result<Value,String> + 'a;
 
@@ -194,6 +194,14 @@ pub(super) fn send(
         }
         _ if old.account.as_ref() != Some(&account) || old.phase == Phase::Proposed => return Err(CHANGED.into()),
         Action::Status => (old,"status"),
+        Action::Suspend(key) => {
+            if target.role != Role::Agent { return Err(CHANGED.into()); }
+            let (pending,exit) = super::continuity::suspension::authorize(db,&old,key,now())?;
+            // A concurrent re-grant or pin change cannot inherit the logged intent.
+            target.current(&db.conn,&pending.plan.run)?;
+            message["exit_code"] = json!(exit);
+            (pending,"suspend")
+        }
         Action::Stop(key) => {
             if key != old.challenge() { return Err("huella incorrecta; no se envió nada".into()); }
             if target.role == Role::Build {

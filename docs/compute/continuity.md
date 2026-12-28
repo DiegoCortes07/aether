@@ -9,6 +9,12 @@ Usa una [cuenta de agente de confianza](agent.md), distinta de la usada para com
 3. Revisa el proyecto y el commit, el equipo y su huella, el usuario de Linux, la referencia de identidad de SSH, la cuenta declarada, la versión y el modelo. El modelo podrá leer el código y trabajar en su propia copia. **No confirmes** si la cuenta, el acceso a la red del modelo o el coste de la VM no están autorizados. La sonda no entra en la cuenta ni verifica el saldo.
 4. Solo si coincide todo, usa la orden que muestra la tarjeta: `/llevar confirmar <id> <huella> <usuario> <alias-de-sesión> sin-pago`. La propuesta vence a los 15 minutos. Si cambia la identidad o el permiso, crea una nueva. No hay alternativa automática ni ejecución en el PC.
 
+## Si se agota la cuota
+
+Esperar es la opción predeterminada. No se cambia de cuenta, no se reanuda el proceso y no se crea otro intento. Si quieres guardar lo que alcanzó a hacer, revisa `/llevar ver <id>`. Solo una espera por cuota confirmada muestra **`/llevar suspender <id> pausa-…`**. La huella de lanzamiento no sirve. Suspender pide al nodo cerrar ese intento con un paquete parcial; no es lo mismo que cancelar.
+
+El PC registra la autorización **antes** de enviarla. El nodo exige el código de salida original y comprueba que el servicio ya no está activo antes de sellar. La suspensión se registra como trabajo incompleto, nunca como éxito. Si la respuesta se pierde o el nodo no es compatible, usa `/llevar actualizar <id>`: no deduzcas que se guardó el trabajo. Sin confirmación no se puede recoger. Un aviso de actividad no sustituye al recibo. Si pediste cancelar, no se autoriza la recogida parcial.
+
 ## Al volver
 
 - `/ausencia` muestra el último estado guardado (por proyecto o, sin selección, en este PC). No consulta el servidor ni envía avisos externos.

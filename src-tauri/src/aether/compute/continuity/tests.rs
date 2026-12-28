@@ -236,3 +236,64 @@ fn incomplete_history_never_announces_an_authoritative_outcome() {
     assert!(shown.contains("incompleto") && shown.contains("no es un recibo"));
     assert_eq!(db.lookup(&p,draft.id()).unwrap().phase,Phase::Active);
 }
+
+#[test]
+fn quota_checkpoint_needs_its_own_confirmed_intent_and_reconciles_without_resending() {
+    let (tmp, mut db, project) = remote::tests::fixture(Role::Agent);
+    let repo = Checkout::new(&Local, &tmp.0);
+    command(&mut db,&repo,&project,"lab codex -- Finish the parser",||10,&none,||Ok(())).unwrap();
+    let draft = db.list(Some(&project)).unwrap().remove(0);
+    let id = draft.id();
+    let start = format!("confirmar {id} {} builder work sin-pago",draft.challenge());
+    let provisional = format!("suspender {id} {}",draft.challenge());
+    assert!(command(&mut db,&repo,&project,&provisional,||11,&none,||Ok(())).is_err());
+
+    let held = command(&mut db,&repo,&project,&start,||12,&|_,_,q|
+        Ok(reply(q,"waiting",Some("quota"),Some(7))),||Ok(())).unwrap();
+    let suspend = held.lines().find_map(|line| line.strip_prefix("/llevar ").filter(|line|
+        line.starts_with("suspender "))).expect("separate suspension command");
+    assert!(suspend.starts_with(&format!("suspender {id} pausa-")));
+    assert!(command(&mut db,&repo,&project,&provisional,||13,&none,||Ok(())).is_err());
+    let status = format!("actualizar {id}");
+    let unsolicited = command(&mut db,&repo,&project,&status,||14,&|_,_,q|
+        Ok(reply(q,"suspended",Some("quota_checkpoint"),Some(7))),||Ok(())).unwrap();
+    assert!(unsolicited.contains("no se sabe"));
+    assert!(command(&mut db,&repo,&project,suspend,||15,&none,||Ok(())).is_err());
+    command(&mut db,&repo,&project,&status,||16,&|_,_,q|
+        Ok(reply(q,"waiting",Some("quota"),Some(7))),||Ok(())).unwrap();
+    let stale = db.lookup(&project,id).unwrap();
+    let lost = command(&mut db,&repo,&project,suspend,||17,&|_,_,q| {
+        assert_eq!(q["op"],"agent_suspend");
+        assert_eq!(q["exit_code"],7);
+        assert_eq!(q["spec_sha"],draft.plan.route["target"]["wire_sha"]);
+        assert_eq!(q.as_object().unwrap().len(),8);
+        let observer = Store::open(&tmp.0).unwrap();
+        let pending = observer.lookup(&project,id).unwrap();
+        assert_eq!(pending.phase,Phase::Uncertain);
+        assert!(suspension::requested(&observer,&pending,7).unwrap());
+        Err("lost response".into())
+    },||Ok(())).unwrap();
+    assert!(lost.contains("no se sabe"));
+    assert!(db.observe(&stale,Observation::Unknown,18).is_err());
+    drop(db);
+    let mut db = Store::open(&tmp.0).unwrap();
+    assert!(command(&mut db,&repo,&project,suspend,||19,&none,||Ok(())).is_err());
+    for (state,reason,code) in [("suspended","quota_checkpoint",8),("ended","completed",0),("waiting","quota",8)] {
+        let view = command(&mut db,&repo,&project,&status,||20,&|_,_,q|
+            Ok(reply(q,state,Some(reason),Some(code))),||Ok(())).unwrap();
+        assert!(view.contains("no se sabe"),"{view}");
+    }
+    let confirmed = command(&mut db,&repo,&project,&status,||21,&|_,_,q| {
+        assert_eq!(q["op"],"agent_status");
+        Ok(reply(q,"suspended",Some("quota_checkpoint"),Some(7)))
+    },||Ok(())).unwrap();
+    assert!(confirmed.contains("suspendido") && confirmed.contains("parcial"),"{confirmed}");
+    assert!(!confirmed.contains("/llevar resultado") && !confirmed.contains("/llevar cancelar"));
+    let closed = db.lookup(&project,id).unwrap();
+    assert_eq!((closed.phase,closed.outcome),(Phase::Ended,Some(Outcome::Incomplete)));
+    assert!(result_target(&closed).is_err());
+    assert!(suspension::target(&db,&closed).is_ok());
+    assert!(command(&mut db,&repo,&project,suspend,||22,&none,||Ok(())).is_err());
+    db.conn.execute("DELETE FROM run_events WHERE run_id=?1 AND kind LIKE 'quota-suspend:%'",[id]).unwrap();
+    assert!(suspension::target(&db,&closed).is_err(),"a terminal receipt alone grants no access");
+}

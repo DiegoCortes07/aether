@@ -14,10 +14,11 @@ use serde_json::{json, Value};
 use std::fmt::Write;
 
 mod activity;
+pub(super) mod suspension;
 #[cfg(test)]
 mod tests;
 
-pub(super) const HELP: &str = "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n/llevar actividad <id> [actualizar] · /llevar archivos <id> (local)\n/llevar resultado <id> · recoger <id> <huella del paquete> · parche <id> <huella del paquete>\nSesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.";
+pub(super) const HELP: &str = "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n/llevar suspender <id> <huella de pausa> (solo al agotar cuota)\n/llevar actividad <id> [actualizar] · /llevar archivos <id> (local)\n/llevar resultado <id> · recoger <id> <huella del paquete> · parche <id> <huella del paquete>\nSesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.";
 const INVALID: &str = "esa solicitud no corresponde a una sesión de Codex con estos permisos";
 const RECIPE: &str = "codex-agent";
 
@@ -126,8 +127,12 @@ fn update(db:&mut Store, r:&Record, reply:&Value, digest:&str, start:bool, now:u
     }
     let held = r.receipt.as_ref().is_some_and(|v| v["reason"] == "quota");
     let outcome = match (state,reason,code) {
-        ("waiting",Some("quota"),Some(1..=255)) => None,
-        ("ended",Some("quota_stopped_by_user"),Some(1..=255)) if r.stop_requested => Some(Outcome::Cancelled),
+        ("waiting",Some("quota"),Some(exit @ 1..=255))
+            if !held || suspension::waiting(r) == Some(exit) => None,
+        ("suspended",Some("quota_checkpoint"),Some(exit @ 1..=255))
+            if suspension::waiting(r) == Some(exit) && suspension::requested(db,r,exit)? => Some(Outcome::Incomplete),
+        ("ended",Some("quota_stopped_by_user"),Some(exit @ 1..=255))
+            if r.stop_requested && (!held || suspension::waiting(r) == Some(exit)) => Some(Outcome::Cancelled),
         _ if held => return db.observe(r,Observation::Unknown,now),
         ("accepted" | "running",None,None) => None,
         ("stopping",None,None) if r.stop_requested => None,
@@ -155,6 +160,10 @@ fn state(r:&Record, now:u64) -> &'static str {
         Phase::Active => "aceptado por el equipo · sin resultado final",
         Phase::Ended => match r.outcome {
             Some(Outcome::Passed) => "Codex terminó · no demuestra pruebas ni integración",
+            Some(Outcome::Incomplete) if reason == Some("quota_checkpoint") && r.stop_requested =>
+                "el nodo registró la suspensión antes de la cancelación · recogida deshabilitada",
+            Some(Outcome::Incomplete) if reason == Some("quota_checkpoint") =>
+                "suspendido por cuota · trabajo parcial, sin validar · no se reanudará",
             Some(Outcome::Cancelled) if reason == Some("quota_stopped_by_user") => "espera por cuota cerrada por ti",
             Some(Outcome::Cancelled) => "cancelado",
             Some(Outcome::Failed) => "Codex falló · revisa el equipo; no se reintentará",
@@ -186,6 +195,10 @@ fn show(r:&Record,now:u64) -> Result<String,String> {
     if bound_target(r).is_ok() {
         let _ = write!(out,"\n/llevar actividad {id} · añade actualizar para consultar al equipo");
     }
+    if let Some(pause) = suspension::key(r) {
+        let _ = write!(out,"\nPuedes seguir esperando. Si prefieres cerrar este intento, el equipo guardará los cambios parciales \
+            solo si confirma que el proceso terminó. No iniciará otra sesión.\n/llevar suspender {id} {pause}");
+    }
     if r.phase != Phase::Ended {
         let _ = write!(out,"\n/llevar cancelar {id} {key}");
     } else if result_target(r).is_ok() {
@@ -212,6 +225,7 @@ pub(super) fn command(
         ["parche",id,key] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Patch(key),&now,request),
         ["actualizar",id] => (*id,Action::Status),
         ["cancelar",id,key] => (*id,Action::Stop(key)),
+        ["suspender",id,key] => (*id,Action::Suspend(key)),
         ["confirmar",id,key,_,_,"sin-pago"] => (*id,Action::Start(key)),
         _ if args.contains(" -- ") => {
             idle()?;
