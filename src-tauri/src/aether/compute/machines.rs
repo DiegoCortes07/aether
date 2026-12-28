@@ -13,6 +13,10 @@ const MAX_TOOL_LEN: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role { Build, Agent }
+impl Role {
+    fn as_str(self) -> &'static str { match self { Self::Build => "build", Self::Agent => "agent" } }
+    fn parse(value: &str) -> Option<Self> { match value { "build" => Some(Self::Build), "agent" => Some(Self::Agent), _ => None } }
+}
 
 /// Explicit classification of manually paired accounts; neither value triggers cloud actions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +51,8 @@ pub(crate) struct Machine {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Probe {
     pub host_key: String,
+    pub role: Option<Role>,
+    pub projects: Vec<String>,
     pub linux: bool,
     pub x64: bool,
     pub systemd_persistent: bool,
@@ -109,6 +115,11 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), String> {
          CREATE TABLE IF NOT EXISTS compute_machine_roles (
            machine_id TEXT PRIMARY KEY REFERENCES compute_machines,
            role TEXT NOT NULL CHECK(role IN ('build','agent'))
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS compute_machine_projects (
+           machine_id TEXT NOT NULL REFERENCES compute_machines ON DELETE RESTRICT,
+           project_key TEXT NOT NULL CHECK(length(project_key)=64),
+           PRIMARY KEY(machine_id,project_key)
          ) STRICT;"
     ).map_err(sql)
 }
@@ -207,6 +218,15 @@ fn valid_tools(tools: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn valid_projects(projects: &[String]) -> Result<(), String> {
+    if projects.len() > 128 || projects.iter().any(|project| !project_ok(project)) {
+        return Err(fail("invalid project allowlist from host probe"));
+    }
+    let mut sorted = projects.to_vec(); sorted.sort(); sorted.dedup();
+    if sorted.len() != projects.len() { return Err(fail("host project allowlist contains duplicates")); }
+    Ok(())
+}
+
 pub(super) fn identity_ok(value: &str) -> bool {
     Path::new(value).is_absolute() && value.len() <= 1024 && !value.starts_with('\\')
         && !value.starts_with("//") && !value.contains(['*', '?', '[', ']', '%', '$', '"'])
@@ -272,9 +292,24 @@ pub(crate) fn list(db: &Connection) -> Result<Vec<Machine>, String> {
     rows.collect::<Result<Vec<_>, _>>().map_err(sql)
 }
 
+/// Project ids the authenticated host last reported in its pinned probe.
+pub(crate) fn projects(db: &Connection, id: &str) -> Result<Vec<String>, String> {
+    if get(db,id)?.is_none() { return Err(fail("selected machine does not exist")); }
+    let mut stmt=db.prepare("SELECT project_key FROM compute_machine_projects WHERE machine_id=?1 ORDER BY project_key").map_err(sql)?;
+    stmt.query_map([id],|row|row.get(0)).map_err(sql)?.collect::<Result<Vec<_>,_>>().map_err(sql)
+}
+
+/// Role reported by the last authenticated probe; `None` is deliberately not guessed as build.
+pub(crate) fn role(db: &Connection, id: &str) -> Result<Option<Role>, String> {
+    if get(db,id)?.is_none() { return Err(fail("selected machine does not exist")); }
+    let raw: Option<String> = db.query_row("SELECT role FROM compute_machine_roles WHERE machine_id=?1",[id],|r|r.get(0)).optional().map_err(sql)?;
+    Ok(raw.as_deref().and_then(Role::parse))
+}
+
 /// Record a host-key-authenticated probe. A mismatch is persisted as `blocked` before an error is returned.
 pub(crate) fn record_probe(db: &Connection, id: &str, probe: &Probe, now_ms: u64) -> Result<Machine, String> {
     valid_tools(&probe.tools)?;
+    valid_projects(&probe.projects)?;
     if probe.memory_mib == 0 { return Err(fail("reported memory must be positive")); }
     let memory_mib = db_integer(probe.memory_mib)?;
     let now_ms = db_integer(now_ms)?;
@@ -290,12 +325,32 @@ pub(crate) fn record_probe(db: &Connection, id: &str, probe: &Probe, now_ms: u64
         return Err(format!("host key mismatch; machine {} is blocked at {}", machine.id, observed));
     }
     if current.state == "blocked" { return Err(fail("blocked machine requires explicit pin confirmation")); }
+    let current_role_raw: Option<String> = tx.query_row("SELECT role FROM compute_machine_roles WHERE machine_id=?1",[id],|r|r.get(0)).optional().map_err(sql)?;
+    let current_role = current_role_raw.as_deref().and_then(Role::parse);
+    if current_role.is_some() && probe.role.is_some() && current_role != probe.role {
+        return Err(fail("machine role changed for this pinned account; use a separate Linux account"));
+    }
+    if let Some(role) = probe.role {
+        let other_role: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM compute_machines m JOIN compute_machine_roles r USING(machine_id)
+             WHERE m.username=?1 AND m.fingerprint=?2 AND m.machine_id!=?3 AND r.role!=?4)",
+            params![current.user,current.fingerprint,id,role.as_str()], |r| r.get(0)).map_err(sql)?;
+        if other_role { return Err(fail("the same pinned SSH account is already paired for the other machine role")); }
+    }
     let tools = serde_json::to_string(&probe.tools).map_err(|e| e.to_string())?;
     tx.execute("UPDATE compute_machines SET observed_fingerprint=?2,linux=?3,x64=?4,systemd_persistent=?5,
         memory_mib=?6,tools_json=?7,seen_ms=?8,
-        state=CASE WHEN state='pairing' AND ?5=1 THEN 'active' ELSE state END,
+        state=CASE WHEN state='pairing' AND ?3=1 AND ?4=1 AND ?5=1 THEN 'active' ELSE state END,
         revision=revision+1 WHERE machine_id=?1",
         params![id, observed, probe.linux, probe.x64, probe.systemd_persistent, memory_mib, tools, now_ms]).map_err(sql)?;
+    tx.execute("DELETE FROM compute_machine_roles WHERE machine_id=?1", [id]).map_err(sql)?;
+    if let Some(role) = probe.role {
+        tx.execute("INSERT INTO compute_machine_roles(machine_id,role) VALUES(?1,?2)", params![id,role.as_str()]).map_err(sql)?;
+    }
+    tx.execute("DELETE FROM compute_machine_projects WHERE machine_id=?1", [id]).map_err(sql)?;
+    for project in &probe.projects {
+        tx.execute("INSERT INTO compute_machine_projects(machine_id,project_key) VALUES(?1,?2)", params![id,project]).map_err(sql)?;
+    }
     let machine = get_tx(&tx, id)?.ok_or_else(|| fail("machine entry disappeared"))?;
     tx.commit().map_err(sql)?;
     Ok(machine)
@@ -314,6 +369,8 @@ pub(crate) fn confirm_new_pin(db: &Connection, id: &str, expected_revision: u64,
     // A changed host identity invalidates every old authorization for this machine.
     tx.execute("UPDATE compute_machine_grants SET build=0,agent=0,revision=revision+1,changed_ms=?2 WHERE machine_id=?1",
         params![id, now_ms]).map_err(sql)?;
+    tx.execute("DELETE FROM compute_machine_roles WHERE machine_id=?1", [id]).map_err(sql)?;
+    tx.execute("DELETE FROM compute_machine_projects WHERE machine_id=?1", [id]).map_err(sql)?;
     tx.execute("UPDATE compute_machines SET pinned_host_key=?2,fingerprint=?3,observed_fingerprint=NULL,state='pairing',
         linux=NULL,x64=NULL,systemd_persistent=NULL,memory_mib=NULL,tools_json='[]',seen_ms=?4,revision=revision+1 WHERE machine_id=?1",
         params![id, key, fingerprint, now_ms]).map_err(sql)?;
@@ -329,6 +386,13 @@ fn transition(db: &Connection, id: &str, expected_revision: u64, from: &[&str], 
     let current = get_tx(&tx, id)?.ok_or_else(|| fail("selected machine does not exist"))?;
     if current.revision != expected_revision as u64 { return Err(fail("stale machine revision")); }
     if !from.contains(&current.state.as_str()) { return Err(fail(format!("invalid machine state transition: {} -> {to}", current.state))); }
+    if to == "removing" {
+        let has_runs: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs')", [], |r| r.get(0)).map_err(sql)?;
+        if has_runs && tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE destination=?1 AND state IN ('offered','active','uncertain'))",
+            [id], |r| r.get::<_, bool>(0)).map_err(sql)? {
+            return Err(fail("esta máquina aún tiene trabajo pendiente de conciliar"));
+        }
+    }
     if matches!(to, "removing" | "blocked") {
         tx.execute("UPDATE compute_machine_grants SET build=0,agent=0,revision=revision+1,changed_ms=?2 WHERE machine_id=?1",
             params![id,now_ms]).map_err(sql)?;
@@ -360,17 +424,31 @@ pub(crate) fn finish_removal(db: &Connection, id: &str, revision: u64, now_ms: u
 /// New permission rows require expected_revision=0; revocations remain as audit-bearing false rows.
 pub(crate) fn set_grant(db: &Connection, id: &str, project: &str, role: Role, allowed: bool,
     expected_revision: u64, now_ms: u64) -> Result<u64, String> {
+    update_grant(db, id, project, role, allowed, expected_revision, None, now_ms)
+}
+
+pub(super) fn update_grant(db: &Connection, id: &str, project: &str, role: Role, allowed: bool,
+    expected_revision: u64, machine_revision: Option<u64>, now_ms: u64) -> Result<u64, String> {
     let expected_revision_i64 = db_integer(expected_revision)?;
     let now_ms = db_integer(now_ms)?;
     if !project_ok(project) { return Err(fail("project key must be 64 lowercase hexadecimal characters")); }
     let tx = db.unchecked_transaction().map_err(sql)?;
     let machine = get_tx(&tx, id)?.ok_or_else(|| fail("selected machine does not exist"))?;
-    if allowed && machine.state != "active" { return Err(fail("project access can be granted only to an active machine")); }
+    if machine_revision.is_some_and(|rev| rev != machine.revision) { return Err(fail("stale machine revision")); }
     let current: Option<(i64, i64, i64)> = tx.query_row(
         "SELECT build,agent,revision FROM compute_machine_grants WHERE machine_id=?1 AND project_key=?2",
         params![id, project], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(sql)?;
     let actual_revision = current.as_ref().map_or(0, |row| row.2);
     if actual_revision != expected_revision_i64 { return Err(fail("stale project permission revision")); }
+    if allowed && machine.state != "active" { return Err(fail("project access can be granted only to an active machine")); }
+    let machine_role: Option<String> = tx.query_row("SELECT role FROM compute_machine_roles WHERE machine_id=?1",[id],|r|r.get(0)).optional().map_err(sql)?;
+    if allowed && machine_role.as_deref().and_then(Role::parse) != Some(role) { return Err(fail("machine role is unknown or does not match the requested project role")); }
+    if allowed {
+        let host_allows_project: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM compute_machine_projects WHERE machine_id=?1 AND project_key=?2)",
+            params![id,project], |r| r.get(0)).map_err(sql)?;
+        if !host_allows_project { return Err(fail("host probe has not confirmed this project id; configure it manually and probe again")); }
+    }
     let (build, agent) = current.map_or((false,false), |(b,a,_)| (b != 0,a != 0));
     let (build, agent) = match role { Role::Build => (allowed, agent), Role::Agent => (build, allowed) };
     if allowed {
@@ -382,9 +460,7 @@ pub(crate) fn set_grant(db: &Connection, id: &str, project: &str, role: Role, al
                  OR EXISTS(SELECT 1 FROM compute_machine_roles WHERE machine_id=?4 AND role=?3)",
             params![machine.user, machine.fingerprint, opposite, id], |r| r.get(0)).map_err(sql)?;
         if opposite_exists { return Err(fail("the same pinned SSH account cannot receive both Build and Agent roles")); }
-        let role_name = match role { Role::Build => "build", Role::Agent => "agent" };
-        tx.execute("INSERT INTO compute_machine_roles(machine_id,role) VALUES(?1,?2) ON CONFLICT DO NOTHING",
-            params![id, role_name]).map_err(sql)?;
+        let role_name = role.as_str();
         tx.execute("INSERT INTO compute_machine_role_history(username,fingerprint,role,first_granted_ms) VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING",
             params![machine.user,machine.fingerprint,role_name,now_ms]).map_err(sql)?;
     }
@@ -409,6 +485,19 @@ pub(crate) fn get_grant(db: &Connection, id: &str, project: &str) -> Result<Proj
     }
 }
 
+/// Every local project ACL, including revoked audit rows, for a machine detail view.
+pub(crate) fn grants(db: &Connection, id: &str) -> Result<Vec<(String,ProjectGrant)>, String> {
+    if get(db,id)?.is_none() { return Err(fail("selected machine does not exist")); }
+    let mut stmt=db.prepare("SELECT project_key,build,agent,revision FROM compute_machine_grants WHERE machine_id=?1 ORDER BY project_key").map_err(sql)?;
+    stmt.query_map([id],|row| {
+        let project: String=row.get(0)?;
+        let build: i64=row.get(1)?;
+        let agent: i64=row.get(2)?;
+        let revision: i64=row.get(3)?;
+        Ok((project,ProjectGrant { build:build!=0,agent:agent!=0,revision:from_db_integer(revision)? }))
+    }).map_err(sql)?.collect::<Result<Vec<_>,_>>().map_err(sql)
+}
+
 /// Eligible machines only; there is deliberately no local-PC fallback. Unknown or missing facts fail closed.
 pub(crate) fn eligible(db: &Connection, project: &str, role: Role, min_memory_mib: u64,
     required_tool: &str) -> Result<Vec<Machine>, String> {
@@ -416,9 +505,11 @@ pub(crate) fn eligible(db: &Connection, project: &str, role: Role, min_memory_mi
     if !project_ok(project) || !tool_ok(required_tool) { return Err(fail("invalid placement requirement")); }
     let role_column = match role { Role::Build => "build", Role::Agent => "agent" };
     let mut stmt = db.prepare(&format!("{SELECT_MACHINE} JOIN compute_machine_grants g USING(machine_id)
-        WHERE m.state='active' AND g.project_key=?1 AND g.{role_column}=1 AND m.linux=1 AND m.x64=1
+        JOIN compute_machine_roles mr USING(machine_id)
+        JOIN compute_machine_projects p ON p.machine_id=m.machine_id AND p.project_key=g.project_key
+        WHERE m.state='active' AND g.project_key=?1 AND g.{role_column}=1 AND mr.role=?3 AND m.linux=1 AND m.x64=1
           AND m.systemd_persistent=1 AND m.memory_mib>=?2 ORDER BY m.machine_id" )).map_err(sql)?;
-    let rows = stmt.query_map(params![project,min_memory_mib], read_machine).map_err(sql)?;
+    let rows = stmt.query_map(params![project,min_memory_mib,role.as_str()], read_machine).map_err(sql)?;
     let mut machines = Vec::new();
     for machine in rows {
         let machine = machine.map_err(sql)?;
@@ -441,7 +532,8 @@ mod tests {
         format!("ssh-ed25519 {}", b64_encode(&blob))
     }
     fn probe(host_key: String) -> Probe {
-        Probe { host_key, linux: true, x64: true, systemd_persistent: true, memory_mib: 16384, tools: vec!["cargo".into(), "rustc".into()] }
+        Probe { host_key, role: Some(Role::Build), projects: (b'a'..=b'f').map(|c| (c as char).to_string().repeat(64)).collect(),
+            linux: true, x64: true, systemd_persistent: true, memory_mib: 16384, tools: vec!["cargo".into(), "rustc".into()] }
     }
     fn paired(db: &Connection) -> Machine {
         let key_file = if cfg!(windows) { "C:/lab/compute" } else { "/home/user/.ssh/compute" };
@@ -490,6 +582,44 @@ mod tests {
     }
 
     #[test]
+    fn missing_probe_role_stays_unavailable_and_cannot_be_granted_as_build() {
+        let db=db();
+        let machine=paired(&db);
+        let mut reported=probe(key(7)); reported.role=None;
+        let active=record_probe(&db,&machine.id,&reported,11).unwrap();
+        assert_eq!(role(&db,&active.id).unwrap(),None);
+        assert!(set_grant(&db,&active.id,&"a".repeat(64),Role::Build,true,0,12).unwrap_err().contains("role is unknown"));
+        assert!(eligible(&db,&"a".repeat(64),Role::Build,1,"cargo").unwrap().is_empty());
+    }
+
+    #[test]
+    fn probe_allowlist_is_stored_and_a_project_not_enabled_on_the_host_cannot_be_granted() {
+        let db=db();
+        let machine=paired(&db);
+        let mut reported=probe(key(7)); reported.projects=vec!["a".repeat(64)];
+        let active=record_probe(&db,&machine.id,&reported,11).unwrap();
+        assert_eq!(projects(&db,&active.id).unwrap(),vec!["a".repeat(64)]);
+        assert!(set_grant(&db,&active.id,&"b".repeat(64),Role::Build,true,0,12).unwrap_err().contains("not confirmed"));
+        assert!(set_grant(&db,&active.id,&"a".repeat(64),Role::Build,true,0,13).is_ok());
+        reported.projects = vec!["b".repeat(64)];
+        record_probe(&db, &active.id, &reported, 14).unwrap();
+        assert!(eligible(&db, &"a".repeat(64), Role::Build, 1, "cargo").unwrap().is_empty());
+    }
+
+    #[test]
+    fn authenticated_probe_role_is_pinned_and_same_account_alias_cannot_claim_agent() {
+        let db=db();
+        let first=paired(&db);
+        let active=record_probe(&db,&first.id,&probe(key(7)),11).unwrap();
+        assert_eq!(role(&db,&active.id).unwrap(),Some(Role::Build));
+        let mut changed=probe(key(7)); changed.role=Some(Role::Agent);
+        assert!(record_probe(&db,&active.id,&changed,12).unwrap_err().contains("role changed"));
+        let alias=begin_pairing(&db,"lab-2","other.example","builder",2222,MachineTrust::Own,&key(7),None,13).unwrap();
+        assert!(record_probe(&db,&alias.id,&changed,14).unwrap_err().contains("already paired for the other"));
+        assert_eq!(role(&db,&alias.id).unwrap(),None);
+    }
+
+    #[test]
     fn project_placement_excludes_non_linux_and_non_x64_accounts() {
         for (linux, x64) in [(false, true), (true, false)] {
             let db = db();
@@ -498,7 +628,8 @@ mod tests {
             reported.linux = linux;
             reported.x64 = x64;
             let active = record_probe(&db, &machine.id, &reported, 11).unwrap();
-            set_grant(&db, &active.id, &"c".repeat(64), Role::Build, true, 0, 12).unwrap();
+            assert_eq!(active.state, "pairing");
+            assert!(set_grant(&db, &active.id, &"c".repeat(64), Role::Build, true, 0, 12).is_err());
             assert!(eligible(&db, &"c".repeat(64), Role::Build, 1, "cargo").unwrap().is_empty());
         }
     }
@@ -557,15 +688,19 @@ mod tests {
         set_grant(&db, &active.id, &p1, Role::Build, false, rev, 13).unwrap();
         let alias = begin_pairing(&db, "lab-2", "other.example", "builder", 2222, MachineTrust::Own, &key(7), None, 14).unwrap();
         let alias = record_probe(&db, &alias.id, &probe(key(7)), 15).unwrap();
-        assert!(set_grant(&db, &alias.id, &p2, Role::Agent, true, 0, 16).unwrap_err().contains("cannot receive both"));
+        assert!(set_grant(&db, &alias.id, &p2, Role::Agent, true, 0, 16).unwrap_err().contains("role is unknown"));
         assert_eq!(get_grant(&db, &alias.id, &p2).unwrap(), ProjectGrant::default());
+        // A role change on this pinned account is not a legitimate way around prior grants.
+        db.execute("UPDATE compute_machine_roles SET role='agent' WHERE machine_id=?1", [&alias.id]).unwrap();
+        assert!(set_grant(&db, &alias.id, &p2, Role::Agent, true, 0, 17).unwrap_err().contains("cannot receive both"));
     }
 
     #[test]
     fn stale_grants_cannot_overwrite_and_revocation_keeps_a_deny_record() {
         let db = db();
         let machine = paired(&db);
-        let active = record_probe(&db, &machine.id, &probe(key(7)), 11).unwrap();
+        let mut reported=probe(key(7)); reported.role=Some(Role::Agent);
+        let active = record_probe(&db, &machine.id, &reported, 11).unwrap();
         let project = "b".repeat(64);
         assert_eq!(set_grant(&db, &active.id, &project, Role::Agent, true, 0, 12).unwrap(), 1);
         assert!(set_grant(&db, &active.id, &project, Role::Build, true, 0, 13).unwrap_err().contains("stale"));

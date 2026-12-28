@@ -1,6 +1,7 @@
 //! User-initiated Compute. Merely opening the TUI must not contact an executor.
 mod compile;
 mod download;
+mod equipos;
 mod evidence;
 mod github;
 mod machines;
@@ -45,7 +46,20 @@ impl Aether {
                 compile::command(&mut db,&repo,&project,args,now_ms)?
             }
             "gasto" => spending::command(&mut db, args, now_ms())?,
-            "equipos" | "ausencia" | "llevar" => return Err("esta operación de Compute aún no está disponible".into()),
+            "equipos" => {
+                let (folder, args) = compile::folder_prefix(args, selected)?;
+                let project = if matches!(args.split_whitespace().next(), Some("permiso" | "proyecto")) {
+                    let path = self.compute_folder(folder.ok_or_else(compile::help)?)?;
+                    let repo = Checkout::new(self.runner.as_ref(), &path);
+                    Some(db.project(&repo.project_key()?)?)
+                } else { None };
+                if args == "proyecto" {
+                    format!("Identificador de proyecto para la política del nodo: {}", project.ok_or_else(compile::help)?)
+                } else {
+                    equipos::command(&mut db,project.as_deref(),args,now_ms())?
+                }
+            }
+            "ausencia" | "llevar" => return Err("esta operación de Compute aún no está disponible".into()),
             _ => return Err("orden de Compute desconocida".into()),
         };
         if !db.read_only && db.snapshot(now_ms()).is_err() {
