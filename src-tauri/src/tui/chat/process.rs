@@ -207,6 +207,7 @@ fn words(tool: &str) -> Option<Said> {
         "workbench_resume" | "aether_workbench_resume" => plain(RESUME, "el encargo"),
         "workbench_pause" => plain(["Pausando", "Pausé", "pausar"], "el encargo"),
         "workbench_cancel" => plain(CANCEL, "el encargo"),
+        "workbench_return" => plain(["Cerrando", "Cerré", "cerrar"], "la ausencia del encargo"),
         "workbench_limits" | "aether_workbench_limits" => plain(["Ajustando", "Ajusté", "ajustar"], "los límites del encargo"),
         // Worktrees and integrations.
         "worktrees_status" | "work_worktrees" => said(CHECK, "tus ramas y worktrees", "las ramas y worktrees de {}", "", Path),

@@ -71,6 +71,11 @@ impl Aether {
             &n.grant.plan,
             now,
         )?;
+        n.grant.approval_sha = Some(n.grant.compute_approval_sha(
+            &w.repo,
+            &w.base_branch,
+            &w.limits,
+        ));
         w.night = Some(n);
         {
             let _held = self.workbenches.hold();
@@ -109,9 +114,25 @@ impl Aether {
         let now = crate::collector::now_ms();
         let repo = Path::new(&w.repo);
         self.mission_repo_allowed(repo)?;
+        if !n.grant.target.is_local() {
+            return Err(
+                "Compute 3.1: la delegación a nodos remotos aún no está habilitada; no se inició el encargo".into(),
+            );
+        }
+        if n.integration.is_some() || n.tracks.iter().any(|t| t.status == "accepted") {
+            return Err(
+                "ya hay pistas aceptadas o una integración registrada; no se puede reanudar este encargo".into(),
+            );
+        }
         if n.revision != revision
             || card(&w) != asked
-            || now.saturating_add(n.grant.reserve_ms) >= n.grant.deadline
+            || n.grant.approval_sha.as_deref().is_some_and(|sha| {
+                sha != n
+                    .grant
+                    .compute_approval_sha(&w.repo, &w.base_branch, &w.limits)
+            })
+            || (n.grant.horizon == super::Horizon::Fixed
+                && now.saturating_add(n.grant.reserve_ms) >= n.grant.deadline)
             || (n.grant.cloud
                 && self.night_scope(repo, &w.base_branch, &n.grant.base_sha)? != n.grant.scope)
             || (crate::aether::cloud_policy::git_only(Some(memory), repo)
