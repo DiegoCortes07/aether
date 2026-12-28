@@ -176,7 +176,11 @@ pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Va
     let err_reader=thread::spawn(move || read_capped(stderr,MAX_STDERR));
     // Explicit sealing can include a cold checkout and a bounded Git pack.
     // Normal status and individual chunks retain their short deadline.
-    let deadline=Instant::now()+if matches!(op,"agent_result"|"agent_suspend") { Duration::from_secs(540) } else { TIMEOUT };
+    let deadline = Instant::now() + match op {
+        "agent_result" | "agent_suspend" => Duration::from_secs(540),
+        "preflight" => Duration::from_secs(90),
+        _ => TIMEOUT,
+    };
     let status=loop {
         match child.try_wait() { Ok(Some(status))=>break Some(status), Ok(None)=>{}, Err(_)=>{stop(&mut child);break None;} }
         if Instant::now()>=deadline { stop(&mut child); break None; }
@@ -200,7 +204,7 @@ fn validate_request(body: &Value) -> Result<(Vec<u8>,u64,&str),String> {
     if bytes.len()>MAX_MESSAGE { return Err("request exceeds 1 MiB".into()); }
     let rid=body.get("rid").and_then(Value::as_u64).ok_or_else(||"request rid must be an unsigned integer".to_owned())?;
     let op=body.get("op").and_then(Value::as_str).ok_or_else(||"request must be an aether-node v1 operation".to_owned())?;
-    if body.get("v").and_then(Value::as_u64)!=Some(1) || !matches!(op,"hello"|"probe"|"start"|"status"|"cancel"|"recv"|"put"|"agent_start"|"agent_status"|"agent_cancel"|"agent_result"|"agent_recv"|"agent_events"|"agent_suspend"|"agent_checkpoint"|"agent_checkpoint_recv") {
+    if body.get("v").and_then(Value::as_u64)!=Some(1) || !matches!(op,"hello"|"probe"|"preflight"|"start"|"status"|"cancel"|"recv"|"put"|"agent_start"|"agent_status"|"agent_cancel"|"agent_result"|"agent_recv"|"agent_events"|"agent_suspend"|"agent_checkpoint"|"agent_checkpoint_recv") {
         return Err("request must be an aether-node v1 operation".into());
     }
     Ok((bytes,rid,op))
@@ -253,6 +257,7 @@ mod tests {
     fn requests_require_v1_rid_and_known_operation_before_any_transport() {
         let body=json!({"v":1,"rid":4,"op":"hello"});
         assert_eq!(validate_request(&body).unwrap().1,4);
+        assert_eq!(validate_request(&json!({"v":1,"rid":5,"op":"preflight"})).unwrap().2, "preflight");
         assert!(validate_request(&json!({"v":2,"rid":4,"op":"hello"})).is_err());
         assert!(validate_request(&json!({"v":1,"rid":4,"op":"unknown"})).is_err());
         assert!(validate_request(&json!({"v":1,"op":"hello"})).is_err());
@@ -286,7 +291,7 @@ mod tests {
         assert_eq!(unbound["sent_ms"], 123);
         assert!(gate_message(&registry, None, &hello, 0).is_err());
         assert!(gate_message(&registry, Some(&"A".repeat(64)), &hello, 123).is_err());
-        for op in ["probe", "start", "put", "status", "recv", "agent_start", "agent_cancel"] {
+        for op in ["probe", "preflight", "start", "put", "status", "recv", "agent_start", "agent_cancel"] {
             let body = json!({"op":op, "rid":7, "v":1});
             assert!(gate_message(&registry, None, &body, 123).is_err(), "{op}");
             assert!(gate_message(&registry, Some(&"b".repeat(64)), &body, 123).is_ok());
@@ -303,6 +308,7 @@ mod tests {
         assert!(safe_machine(&pairing,"hello").is_ok());
         assert!(safe_machine(&pairing,"probe").is_ok());
         assert!(safe_machine(&pairing,"start").is_err());
+        assert!(safe_machine(&pairing,"preflight").is_err());
         assert!(safe_machine(&pairing,"status").is_err());
         let mut paused=pinned_machine("builder",IDENTITY); paused.state="paused".into();
         for op in ["agent_start", "agent_status", "agent_cancel", "agent_result", "agent_recv", "agent_events",
@@ -321,6 +327,7 @@ mod tests {
         assert!(safe_machine(&paused,"status").is_ok());
         assert!(safe_machine(&paused,"cancel").is_ok());
         assert!(safe_machine(&paused,"start").is_err());
+        assert!(safe_machine(&paused,"preflight").is_err());
         let mut blocked=pinned_machine("builder",IDENTITY); blocked.state="blocked".into();
         assert!(safe_machine(&blocked,"hello").is_err());
         assert!(safe_machine(&pinned_machine("builder",IDENTITY),"start").is_ok());

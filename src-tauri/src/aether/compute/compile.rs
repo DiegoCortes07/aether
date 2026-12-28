@@ -10,11 +10,12 @@ use super::{
 #[cfg(test)]
 mod tests;
 mod cards;
+mod preflight;
 mod absence;
 pub(super) use absence::absence;
 pub(super) mod analysis;
 
-const HELP: &str = "Trabajos de este proyecto · /compilar full [SHA completo] [en github] prepara Windows y Linux.\n/compilar full|release [SHA completo] en <equipo> propone una receta Linux.\n/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella> · entrega <id>\n/compilar archivos <id> comprueba las copias locales sin conectarse.\n/compilar recursos resume mediciones anteriores de este PC, sin distinguir proyectos.\n/compilar avisar <id> prepara un aviso de fallos nuevos para la misión local; pide confirmación.\n/compilar destinos [full|release] compara equipos sin conectarse.";
+const HELP: &str = "Trabajos de este proyecto · /compilar full [SHA completo] [en github] prepara Windows y Linux.\n/compilar full|release [SHA completo] en <equipo> propone una receta Linux.\n/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella> · entrega <id>\n/compilar comprobar <id> <huella> <usuario> equipo consulta por SSH la preparación de una propuesta Linux, sin compilar.\n/compilar archivos <id> comprueba las copias locales sin conectarse.\n/compilar recursos resume mediciones anteriores de este PC, sin distinguir proyectos.\n/compilar avisar <id> prepara un aviso de fallos nuevos para la misión local; pide confirmación.\n/compilar destinos [full|release] compara equipos sin conectarse.";
 const FOLDER: &str = "selecciona un proyecto en el radar o escribe /compilar @\"ruta absoluta del proyecto\" full";
 const LOCAL: &str = "Compute no ejecuta pruebas en este PC ni lo usa como alternativa; conserva el flujo local habitual para una petición explícita";
 const ORIGIN: &str = "el origin actual no coincide con el destino de la solicitud; no se accedió a GitHub";
@@ -92,6 +93,10 @@ pub(super) fn command(
             }
             if let Some(target) = linux {
                 let action = match args {
+                    ("comprobar",[key,user,"equipo"]) if *user == target.user => {
+                        repo.select(Some(&r.plan.run.source_sha))?;
+                        return preflight::inspect(db, &r, key, now, &ssh::request);
+                    }
                     ("confirmar",[key,user,"equipo"]) if *user == target.user => {
                         repo.select(Some(&r.plan.run.source_sha))?;
                         Action::Start(key)

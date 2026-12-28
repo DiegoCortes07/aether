@@ -168,6 +168,7 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
         if node::idle_limited(run) {
             out.push_str("\nParada tras 15 min sin salida ni avance de CPU comprobados. El silencio por sí solo no basta.");
         }
+        let _ = write!(out, "\nOpcional: comprobar el commit, el entorno y la disponibilidad por SSH. Envía la receta y sus identificadores; no inicia la compilación.\n/compilar comprobar {id} {key} {} equipo", target.user);
         let description = if run.recipe.name == "release" { "solo binarios, no pruebas" } else { "pruebas, no binarios release" };
         let _ = write!(out,"\nnode scripts/verify.mjs {} · {description} · 150 min · registro hasta 64 MiB.\nEl commit debe estar en ese equipo; no se envía código, no se crea ni se apaga una VM.\nAutorizas un intento y su consulta por SSH. Sin reintentos. Válida {} s:\n/compilar confirmar {id} {key} {} equipo",
             run.recipe.name,(r.plan.expires_ms - now).div_ceil(1000),target.user);

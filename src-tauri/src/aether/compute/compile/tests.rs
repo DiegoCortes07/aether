@@ -87,11 +87,14 @@ fn explicit_linux_recipes_are_proposals_for_the_named_ssh_user_not_github_or_loc
         assert_eq!(r.phase,Phase::Proposed);
         assert_eq!(r.plan.run.destination,"lab");
         let confirm = format!("/compilar confirmar {} {} builder equipo",r.id(),r.challenge());
+        let inspect = format!("/compilar comprobar {} {} builder equipo", r.id(), r.challenge());
+        assert!(card.contains(&inspect) && help().contains("/compilar comprobar"));
         for text in ["Linux x64","lab.invalid","150 min","no se envía código",COMMIT,&confirm] {
             assert!(card.contains(text),"missing {text}");
         }
         for bad in ["wrong equipo","builder sin-pago","builder equipo extra"] {
             assert!(call(&mut db,&format!("confirmar {} {} {bad}",r.id(),r.challenge())).is_err());
+            assert!(call(&mut db,&format!("comprobar {} {} {bad}",r.id(),r.challenge())).is_err());
         }
         assert!(call(&mut db,&format!("ver {}",r.id())).unwrap().contains(&confirm));
         assert!(call(&mut db,&format!("cancelar {} {}",r.id(),r.challenge())).unwrap().contains("cancelada"));

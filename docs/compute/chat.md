@@ -14,6 +14,10 @@ El ID admite un prefijo no ambiguo de al menos ocho caracteres. La huella es la 
 
 ## Una receta en tu Linux
 
+En una propuesta Linux vigente, `/compilar comprobar <id> <huella> <usuario> equipo` autoriza **una consulta SSH** antes de decidir. Envía la receta, los identificadores del proyecto e intento y el SHA, sin código, historial ni aprobación de ejecución. El nodo consulta el repositorio local, las versiones y cachés del proyecto, el espacio, la ocupación y systemd (incluida una sonda transitoria de aislamiento). No compila, no reserva plaza, no crea máquinas ni confiere permisos. Un fallo de clave bloquea el equipo.
+
+El resultado es una observación, no un recibo de pruebas ni una garantía de capacidad. El inicio vuelve a comprobar los requisitos y sigue exigiendo una orden **distinta**: `/compilar confirmar …`. Si no responde, no se intenta otra ruta. Consulta los [requisitos de preparación](readiness.md).
+
 Selecciona el mismo proyecto que al [autorizar el equipo](equipos.md). No hace falta GitHub. El nodo necesita el commit exacto en el espejo local o [en cuarentena](equipos.md#enviar-código-sin-publicar-ramas) y las dependencias para trabajar sin red. No se elige a sí mismo, otro servidor ni este PC si falta algo.
 
 - [`/compilar destinos [full|release]`](placement.md) muestra las máquinas autorizadas y duraciones comparables, sin conectarse ni reservar.
