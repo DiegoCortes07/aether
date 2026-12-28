@@ -20,7 +20,7 @@ const MAX_RECEIPT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FILES: usize = 6; // receipt plus the five platform binaries
 const MAX_DIAGNOSTIC_CHARS: usize = 160;
 const RECEIPT_NAME: &str = "receipt.json";
-const BINARIES: [&str; 5] = [
+pub(super) const BINARIES: [&str; 5] = [
     "aether-tui",
     "aether-observer",
     "agent-radar-history",

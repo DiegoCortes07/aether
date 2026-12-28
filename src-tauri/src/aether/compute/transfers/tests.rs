@@ -47,9 +47,14 @@ fn interrupted_collection_resumes_without_overwriting_other_finals_or_requiring_
     assert!(!first.get());
     assert!(again.contains("5/5") && again.contains(&sha256(&content)),"{again}");
     assert!(saved(&db,&r).unwrap().unwrap().contains("5/5"));
+    let local = || super::super::local_files::summary(&db, &project, r.id()).unwrap();
+    let report = local();
+    assert_eq!(report.matches("SHA-256 coincide").count(), 5, "{report}");
+    assert!(!report.contains("extra") && !report.contains("Windows"));
     let path = directory(&db,&r).unwrap().join(FILES[0]);
     assert_eq!(fs::read(&path).unwrap(),content);
     fs::write(&path,b"edited").unwrap();
+    assert!(local().contains("aether-tui: modificado"));
     let changed = collect_with(&db,&r,r.challenge(),14,&|_,_,body| Ok(reply(body,&content)),|_|Some(4096)).unwrap();
     assert!(changed.contains("4/5") && changed.contains("sin verificar"),"{changed}");
     assert_eq!(fs::read(path).unwrap(),b"edited");

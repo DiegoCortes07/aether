@@ -102,3 +102,39 @@ fn a_linux_transport_error_keeps_verified_windows_and_cannot_turn_into_success()
     assert!(saved.parts[0].evidence.is_some());
     assert!(saved.parts[1].evidence.is_none());
 }
+
+#[test]
+fn retained_checks_read_only_the_receipt_bound_copy_and_do_not_contact_github() {
+    let (temp, mut db, p) = fixture();
+    let api = Api::with(ready(r#"{"workflow_run_id":101}"#));
+    let started = launch(&api,&mut db,&p,p.challenge(),"alice","sin-pago",||200).unwrap();
+    let files = response(&p, jobs(&p), artifacts(&p));
+    let result = refresh_with(&files,&mut db,&started,Request::Collect(p.challenge(),None),||301,
+        |root, slug, id, digest, want, destination| {
+            let mut e = receive(root,slug,id,digest,want,destination)?;
+            let dir = destination.unwrap();
+            std::fs::create_dir(dir).unwrap();
+            e.outputs.clear();
+            for name in want.platform.output_names() {
+                let content = name.as_bytes();
+                std::fs::write(dir.join(&name),content).unwrap();
+                e.outputs.push(FileEvidence {name:name.clone(),bytes:content.len() as u64,
+                    sha256:aether_run::sha256(content),smoke:CheckStatus::Passed,tested_on:Some(want.platform)});
+            }
+            Ok(e)
+        }).unwrap().0;
+    drop(db);
+    let db = Store::open(&temp.0).unwrap();
+    let summary = || crate::aether::compute::local_files::summary(&db,&p.plan.run.project,p.id()).unwrap();
+    let text = summary();
+    assert_eq!(text.matches("5/5").count(),2,"{text}");
+    assert_eq!(text.matches("SHA-256 coincide").count(),10,"{text}");
+    let report = Report::read(&result).unwrap().unwrap();
+    let folder = |part:usize| Path::new(report.parts[part].evidence.as_ref().unwrap().destination.as_deref().unwrap()).to_owned();
+    std::fs::write(folder(0).join("aether-tui.exe"),"modified").unwrap();
+    std::fs::remove_file(folder(1).join("aether-observer")).unwrap();
+    let text = summary();
+    assert!(text.contains("aether-tui.exe: modificado") && text.contains("aether-observer: faltante"),"{text}");
+    assert_eq!(text.matches("4/5").count(),2);
+    assert_eq!(db.lookup(&p.plan.run.project,p.id()).unwrap().revision,result.revision);
+}

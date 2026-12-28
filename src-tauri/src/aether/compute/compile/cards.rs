@@ -110,6 +110,9 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
                 let _ = write!(out,"\nCopia sin firmar · no ejecutada aquí: {folder}");
             }
         }
+        if report.parts.iter().any(|part| part.evidence.is_some()) {
+            let _ = write!(out,"\nComparar las copias locales con el recibo: /compilar archivos {id}");
+        }
         if newer_retry.is_none() && analysis::feedback(db, r).is_ok_and(|text| !text.is_empty()) {
             let _ = write!(out, "\nRevisar si la misión autora puede recibir los fallos nuevos: /compilar avisar {id}");
         }
@@ -164,7 +167,9 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
     if r.outcome == Some(Outcome::Passed) {
         out.push_str("\nSolo acredita esta receta en Linux. No prueba Windows ni la ejecución de los binarios.");
         if run.recipe.name == "release" {
-            if let Some(summary) = transfers::saved(db,r)? { let _ = write!(out,"\n{summary}"); }
+            if let Some(summary) = transfers::saved(db,r)? {
+                let _ = write!(out,"\n{summary}\nComprobar sin conectar al equipo: /compilar archivos {id}");
+            }
             let _ = write!(out,"\nPara traer o comprobar las cinco copias (hasta 128 MiB por archivo):\n/compilar recoger {id} {key} linux");
         }
     }

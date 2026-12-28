@@ -7,6 +7,7 @@ mod download;
 mod equipos;
 mod evidence;
 mod github;
+mod local_files;
 mod machines;
 pub(crate) mod measurements;
 mod node;

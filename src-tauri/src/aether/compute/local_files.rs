@@ -1,0 +1,214 @@
+//! Read-only, restart-safe inspection of retained Compute outputs.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use super::{
+    evidence::{CheckStatus, Platform},
+    github::{self, Report},
+    node, private,
+    transfers::{self, Copy as SavedCopy, MAX_FILE},
+    store::{Record, Store},
+};
+
+const INVALID: &str = "no se puede comprobar el registro local de archivos";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileState {
+    Match,
+    Missing,
+    Modified,
+    Unsafe,
+    Extra,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SmokeState {
+    Runtime,
+    Static,
+    Failed,
+    NotRun,
+}
+
+pub(super) fn summary(db: &Store, project: &str, id: &str) -> Result<String, String> {
+    let record = db.lookup(project, id)?;
+    let short_id = record.id().get(..12).ok_or(INVALID)?;
+    let mut lines = vec![format!("Archivos retenidos · {short_id} · solo lectura, sin ejecutar en este PC")];
+    if record.plan.run.destination != github::DESTINATION {
+        node::target(&record)?;
+        lines.extend(transported_linux(db, &record)?);
+        return Ok(lines.join("\n"));
+    }
+    github::source(&record)?;
+    let report = Report::read(&record)?;
+    for platform in [Platform::WindowsX64, Platform::LinuxX64] {
+        let Some(part) = report.as_ref().and_then(|r| r.parts.iter().find(|p| p.platform == platform)) else {
+            lines.push(format!("{}: sin recibo local; no hay archivos que comprobar.", platform.id()));
+            continue;
+        };
+        let Some(evidence) = part.evidence.as_ref() else {
+            lines.push(format!("{}: sin evidencia retenida.", platform.id()));
+            continue;
+        };
+        let folder = retained_dir(db, &record, platform, evidence.destination.as_deref())?;
+        let Some(folder) = folder else {
+            lines.push(format!("{}: faltan las copias retenidas.", platform.id()));
+            continue;
+        };
+        if !private::safe_dir(&folder) {
+            lines.push(format!("{}: carpeta insegura; no se abrió ningún archivo.", platform.id()));
+            continue;
+        }
+        let outputs = platform.output_names().collect::<Vec<_>>();
+        if evidence.outputs.len() > outputs.len()
+            || evidence.outputs.iter().any(|file| !outputs.contains(&file.name)
+                || evidence.outputs.iter().filter(|other| other.name == file.name).count() != 1) {
+            return Err(INVALID.into());
+        }
+        let states = inspect_directory(&folder, platform, &outputs, &evidence.outputs);
+        let good = states.iter().filter(|(_, state, _)| *state == FileState::Match).count();
+        lines.push(format!("{}: {good}/{} huellas locales coinciden con el recibo; esto no certifica integración.", platform.id(), outputs.len()));
+        for (name, state, smoke) in states {
+            let file = match state {
+                FileState::Match => "SHA-256 coincide",
+                FileState::Missing => "faltante",
+                FileState::Modified => "modificado",
+                FileState::Unsafe => "inseguro o ilegible",
+                FileState::Extra => "archivo extra detectado; contenido omitido",
+            };
+            let check = match smoke {
+                SmokeState::Runtime => " · smoke de plataforma registrado",
+                SmokeState::Static => " · inspección estática solamente",
+                SmokeState::Failed => " · comprobación de formato/smoke registrada como fallida",
+                SmokeState::NotRun => " · smoke no disponible/no ejecutado",
+            };
+            lines.push(format!("  {name}: {file}{check}"));
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+fn retained_dir(db: &Store, record: &Record, platform: Platform, binding: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let Some(binding) = binding else { return Ok(None) };
+    if !private::safe_dir(&db.dir) { return Err(INVALID.into()); }
+    let prefix = format!("{}-{}-", record.id().get(..12).ok_or(INVALID)?, platform.id());
+    let mut found = Vec::new();
+    for entry in fs::read_dir(&db.dir).map_err(|_| INVALID)? {
+        let entry = entry.map_err(|_| INVALID)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let suffix = name.strip_prefix(&prefix).unwrap_or_default();
+        if suffix.len() != 32 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
+        let path = entry.path();
+        if binding != path.to_string_lossy().as_ref() { continue; }
+        found.push(path);
+        if found.len() > 1 { return Err("hay más de una carpeta de archivos compatible; no se elige automáticamente".into()); }
+    }
+    Ok(found.pop())
+}
+
+fn inspect_directory(folder: &Path, platform: Platform, known: &[String], expected: &[super::evidence::FileEvidence]) -> Vec<(String, FileState, SmokeState)> {
+    let expected_by_name = expected.iter().map(|item| (item.name.as_str(), item)).collect::<std::collections::HashMap<_, _>>();
+    let mut results = Vec::with_capacity(known.len() + 1);
+    for name in known {
+        let Some(file) = expected_by_name.get(name.as_str()) else {
+            results.push((name.clone(), FileState::Missing, SmokeState::NotRun));
+            continue;
+        };
+        if file.bytes > MAX_FILE || !valid_sha(&file.sha256) {
+            results.push((name.clone(), FileState::Unsafe, SmokeState::NotRun));
+            continue;
+        }
+        let path = folder.join(name);
+        let state = recheck_file(&path, file.bytes, &file.sha256);
+        let smoke = match (&file.smoke, file.tested_on) {
+            (CheckStatus::Passed, Some(tested_on)) if tested_on == platform => SmokeState::Runtime,
+            (CheckStatus::FormatOnly, _) => SmokeState::Static,
+            (CheckStatus::Failed, _) => SmokeState::Failed,
+            _ => SmokeState::NotRun,
+        };
+        results.push((name.clone(), state, smoke));
+    }
+    match fs::read_dir(folder) {
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    results.push(("(nombre omitido)".into(), FileState::Unsafe, SmokeState::NotRun));
+                    break;
+                };
+                let name = entry.file_name();
+                if !name.to_str().is_some_and(|name| known.iter().any(|known| known.as_str() == name)) {
+                    results.push(("(nombre omitido)".into(), FileState::Extra, SmokeState::NotRun));
+                    break;
+                }
+            }
+        }
+        Err(_) => results.push(("(nombre omitido)".into(), FileState::Unsafe, SmokeState::NotRun)),
+    }
+    results
+}
+
+fn transported_linux(db: &Store, record: &Record) -> Result<Vec<String>, String> {
+    let Some(copies) = transfers::saved_copies(db, record)? else {
+        return Ok(vec!["Linux: sin registro local de descarga.".into()]);
+    };
+    let dir = transfers::directory(db, record)?;
+    let mut cursor = db.dir.clone();
+    if !private::safe_dir(&cursor) { return Err(INVALID.into()); }
+    for component in dir.strip_prefix(&db.dir).map_err(|_| INVALID)?.components() {
+        let std::path::Component::Normal(part) = component else { return Err(INVALID.into()); };
+        cursor.push(part);
+        if fs::symlink_metadata(&cursor).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Ok(vec!["Linux: faltan las copias retenidas.".into()]);
+        }
+        if !private::safe_dir(&cursor) { return Err(INVALID.into()); }
+    }
+    let mut lines = vec!["Copia Linux · comparación local con la última descarga, sin ejecutar.".into()];
+    for (name, copy) in transfers::FILES.into_iter().zip(copies) {
+        let state = match copy {
+            SavedCopy::Complete { bytes, sha256 } => recheck_file(&dir.join(name), bytes, &sha256),
+            SavedCopy::Partial | SavedCopy::Missing | SavedCopy::TooLarge | SavedCopy::NotVerified | SavedCopy::LowDisk => FileState::Missing,
+        };
+        let status = match state {
+            FileState::Match => "SHA-256 coincide",
+            FileState::Missing => "sin copia completada disponible",
+            FileState::Modified => "modificado",
+            FileState::Unsafe => "inseguro o ilegible",
+            FileState::Extra => "archivo extra detectado",
+        };
+        lines.push(format!("  {name}: {status}"));
+    }
+    for entry in fs::read_dir(&dir).map_err(|_| INVALID)? {
+        let name = entry.map_err(|_| INVALID)?.file_name();
+        let known = name.to_str().is_some_and(|s| transfers::FILES.contains(&s)
+            || (s == ".receive.lock" && private::length(&dir.join(s)).is_ok_and(|len| len == Some(0))));
+        if !known {
+            lines.push("  archivo adicional o bloque parcial detectado; nombre omitido".into());
+            break;
+        }
+    }
+    Ok(lines)
+}
+
+fn recheck_file(path: &Path, bytes: u64, expected: &str) -> FileState {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => FileState::Missing,
+        Err(_) => FileState::Unsafe,
+        Ok(metadata) if !metadata.is_file() => FileState::Unsafe,
+        Ok(metadata) if metadata.len() != bytes || bytes > MAX_FILE => FileState::Modified,
+        Ok(_) => match transfers::hash_file(path, bytes) {
+            Ok(hash) if hash == expected => FileState::Match,
+            Ok(_) => FileState::Modified,
+            Err(_) => FileState::Unsafe,
+        },
+    }
+}
+
+fn valid_sha(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(test)]
+mod tests;

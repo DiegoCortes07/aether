@@ -34,3 +34,7 @@ Con ambos resultados de GitHub completos, `/compilar entrega <id>` muestra un [r
 `/comp` sigue completando `/compact` y `/computer` conserva su función.
 
 `/compilar avisar <id>` prepara un [aviso a la misión local](author.md) con las pruebas nuevas frente a la base. Revisa la misión y el texto antes de autorizar el intento. No envía el registro ni vuelve a ejecutar las pruebas.
+
+## Comprobar las descargas después de reiniciar
+
+`/compilar archivos <id>` lee las copias de Windows o Linux y vuelve a calcular sus huellas sin contactar GitHub ni el nodo. Distingue una copia ausente o modificada de un fallo en origen. Consulta [archivos locales](local-files.md).

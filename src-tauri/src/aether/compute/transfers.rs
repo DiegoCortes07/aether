@@ -16,16 +16,16 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-const FILES: [&str;5] = ["aether-tui","aether-observer","agent-radar-history","aether-agy-statusline","aether-worktrees"];
+pub(super) use super::evidence::BINARIES as FILES;
 const CHUNK: usize = 640 * 1024;
-const MAX_FILE: u64 = 128 * 1024 * 1024;
+pub(super) const MAX_FILE: u64 = 128 * 1024 * 1024;
 const MIN_FREE_MIB: u64 = 512;
 const INVALID: &str = "solo se recoge un release Linux confirmado y terminado con éxito, con su huella exacta";
 static RID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize,Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Copy {
+pub(super) enum Copy {
     Complete { bytes: u64, sha256: String },
     Partial,
     Missing,
@@ -52,12 +52,17 @@ fn render(dir: &Path, copies: &[Copy]) -> String {
     msg
 }
 
-fn directory(db:&Store, r:&Record) -> Result<PathBuf,String> {
+pub(super) fn directory(db:&Store, r:&Record) -> Result<PathBuf,String> {
     let target = node::target(r)?;
     Ok(db.dir.join("linux").join(r.id()).join("1").join(target.wire_sha))
 }
 
 pub(super) fn saved(db:&Store, r:&Record) -> Result<Option<String>,String> {
+    let Some(copies) = saved_copies(db,r)? else { return Ok(None); };
+    Ok(Some(render(&directory(db,r)?,&copies)))
+}
+
+pub(super) fn saved_copies(db:&Store, r:&Record) -> Result<Option<[Copy;5]>,String> {
     let exists: bool = db.conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='compute_linux_copies' AND type='table')",[],
         |row| row.get(0)).map_err(|_| UNSAFE)?;
@@ -70,11 +75,28 @@ pub(super) fn saved(db:&Store, r:&Record) -> Result<Option<String>,String> {
     if copies.iter().any(|c| matches!(c,Copy::Complete { bytes,sha256 } if *bytes > MAX_FILE || !valid_hex(sha256,64))) {
         return Err(INVALID.into());
     }
-    Ok(Some(render(&directory(db,r)?,&copies)))
+    release_target(r)?;
+    Ok(Some(copies))
 }
 
 pub(super) fn collect(db:&Store, record:&Record, key:&str, now:u64) -> Result<String,String> {
     collect_with(db,record,key,now,&ssh::request,|dir| aether_worktrees::resources::sample(dir).disk_free_mb)
+}
+
+fn release_target(r:&Record) -> Result<remote::Target,String> {
+    let run = &r.plan.run;
+    let target = node::target(r)?;
+    let receipt = r.receipt.as_ref().ok_or(INVALID)?;
+    let route = sha256(remote::encode(&target)?.as_bytes());
+    if r.phase != Phase::Ended || r.outcome != Some(Outcome::Passed)
+        || r.handle.as_deref() != Some(r.id()) || r.account.as_ref() != Some(&route)
+        || receipt["state"] != "ended" || receipt["platform"] != "linux-x64"
+        || run.recipe.name != "release" || receipt["outcome"] != "ok" || receipt["exit_code"] != 0
+        || receipt["run"] != r.id() || receipt["epoch"] != run.epoch || receipt["attempt"] != 1
+        || receipt["spec_sha"] != target.wire_sha || receipt["recipe"] != "release" {
+        return Err(INVALID.into());
+    }
+    Ok(target)
 }
 
 fn collect_with(
@@ -83,18 +105,9 @@ fn collect_with(
 ) -> Result<String,String> {
     db.writable()?;
     let r = db.lookup(&old.plan.run.project,old.id())?;
+    if r.challenge() != key || r.revision != old.revision || r.digest != old.digest { return Err(INVALID.into()); }
     let run = &r.plan.run;
-    let target = node::target(&r)?;
-    let receipt = r.receipt.as_ref().ok_or(INVALID)?;
-    let route = sha256(remote::encode(&target)?.as_bytes());
-    if r.challenge() != key || r.revision != old.revision || r.digest != old.digest
-        || r.phase != Phase::Ended || r.outcome != Some(Outcome::Passed)
-        || r.handle.as_deref() != Some(r.id()) || r.account.as_ref() != Some(&route)
-        || run.recipe.name != "release" || receipt["outcome"] != "ok" || receipt["exit_code"] != 0
-        || receipt["run"] != r.id() || receipt["epoch"] != run.epoch || receipt["attempt"] != 1
-        || receipt["spec_sha"] != target.wire_sha || receipt["recipe"] != "release" {
-        return Err(INVALID.into());
-    }
+    let target = release_target(&r)?;
     target.current(&db.conn,run)?;
     let mut dir = db.dir.clone();
     for part in ["linux",r.id(),"1",target.wire_sha.as_str()] {
@@ -224,7 +237,8 @@ fn receive(
     Ok(Copy::Complete { bytes:current.total,sha256:current.digest })
 }
 
-fn hash_file(path:&Path, length:u64)->Result<String,String> {
+pub(super) fn hash_file(path:&Path, length:u64)->Result<String,String> {
+    if length > MAX_FILE { return Err(UNSAFE.into()); }
     let mut file = open_read_private(path)?.take(length+1);
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = [0u8;64*1024];
@@ -233,7 +247,7 @@ fn hash_file(path:&Path, length:u64)->Result<String,String> {
         if size == 0 { break; }
         ctx.update(&buf[..size]);
     }
-    if file.limit() != 1 { return Err(UNSAFE.into()); }
+    if file.limit() != 1 || !super::private::same_file(path, file.get_ref()) { return Err(UNSAFE.into()); }
     Ok(hex(ctx.finish().as_ref()))
 }
 

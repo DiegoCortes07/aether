@@ -53,6 +53,9 @@ fn compile_presents_a_local_card_and_only_its_project_can_confirm_or_cancel() {
     assert!(call(&mut db, &one, "").unwrap().contains(id));
     assert!(!call(&mut db, &two, "").unwrap().contains(id));
     assert!(call(&mut db, &two, &format!("ver {id}")).is_err());
+    assert!(call(&mut db, &two, &format!("archivos {id}")).is_err());
+    let retained = call(&mut db, &one, &format!("archivos {id}")).unwrap();
+    assert!(retained.contains("sin recibo local") && retained.contains("windows-x64") && retained.contains("linux-x64"));
     assert!(call(&mut db, &one, &format!("confirmar {id} bad alice sin-pago")).is_err());
     assert!(call(&mut db, &one, &format!("confirmar {id} {} alice",r.challenge())).is_err());
     let other = Checkout::new(&Local("org/renamed"), &dir.0);
