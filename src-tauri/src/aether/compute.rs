@@ -10,6 +10,7 @@ mod equipos;
 mod evidence;
 mod github;
 mod local_files;
+mod loss;
 mod machines;
 pub(crate) mod measurements;
 mod node;
@@ -86,7 +87,7 @@ impl Aether {
             "equipos" => {
                 let (folder, args) = compile::folder_prefix(args, selected)?;
                 let verb = args.split_whitespace().next();
-                if matches!(verb, Some("enviar" | "instantanea" | "permiso" | "proyecto" | "preparar")) {
+                if matches!(verb, Some("enviar" | "instantanea" | "permiso" | "proyecto" | "preparar" | "perdida")) {
                     let path = self.compute_folder(folder.ok_or("selecciona un proyecto o usa /equipos @\"ruta absoluta\"")?)?;
                     let repo = Checkout::new(self.runner.as_ref(), &path);
                     let project = db.project(&repo.project_key()?)?;

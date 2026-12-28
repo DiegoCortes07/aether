@@ -42,6 +42,7 @@ fn preview(store: &Store, id: &str) -> Result<String, String> {
         lines.push("Este registro ya está retirado.".into());
     } else if !unresolved.is_empty() {
         lines.push(format!("Baja bloqueada. Revisa los trabajos sin cerrar: {}.", summarize_ids(&unresolved)));
+        lines.push(format!("Si perdiste el contacto, selecciona cada proyecto. Para intentos Linux o Codex vencidos: /equipos perdida {id} <id completo>. Para un envío pendiente, revisa /equipos enviar ayuda."));
     } else {
         let verb = if machine.state == "removing" { "Completar la baja pendiente" } else { "Retirar solo el registro local" };
         lines.push(format!("{verb}:\n/equipos baja {} confirmar {} {}", machine.id, machine.revision, machine.fingerprint));

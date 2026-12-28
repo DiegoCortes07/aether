@@ -91,6 +91,7 @@ fn classify(record: &Record, now: u64, report: bool) -> Option<(Group, String)> 
             Some(Outcome::Failed) if super::node::permit_timeout(record) => "veredicto guardado: venció el plazo del permiso",
             Some(Outcome::Failed) if super::node::idle_timeout(record) => "veredicto guardado: detenida por inactividad",
             Some(Outcome::Failed) => "veredicto guardado: falló",
+            Some(Outcome::Incomplete) if super::super::loss::closed_by_user(record) => "cierre local sin resultado; no es prueba de parada",
             Some(Outcome::Incomplete) => "veredicto guardado: incompleto",
             Some(Outcome::Refused) => "veredicto guardado: rechazado",
             Some(Outcome::Cancelled) => "veredicto guardado: cancelado",

@@ -110,6 +110,7 @@ pub(super) fn command(
     if !refresh {
         let cached = History::read(&db.conn,r)?;
         let message = cached.map_or_else(|| "Sin actividad guardada en este PC.".into(), |h| h.display(0,false));
+        if super::super::loss::closed_by_user(r) { return Ok(message); }
         return Ok(format!("{message}\nConsultar el equipo: /llevar actividad {} actualizar",r.id()));
     }
     // The entire stream is <=32 events. A suffix alone would not reveal a

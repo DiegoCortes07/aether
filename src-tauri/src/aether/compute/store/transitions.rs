@@ -39,6 +39,7 @@ impl Store {
         };
         let approval = Approval::bind(old.body.as_bytes(), binding, plan.expires_ms)?;
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+        super::super::loss::allow_offer(&tx, run)?;
         check(&tx)?;
         one(tx.execute("UPDATE run_specs SET approval=?1,approved_ms=?2,account=?3
             WHERE spec_sha=?4 AND body=?5 AND expires_ms>?2 AND approval IS NULL",
@@ -60,6 +61,15 @@ impl Store {
     /// A reference supplied by the executor is immutable. Observations from another
     /// window with a stale revision cannot reopen a terminal run or attach a different job.
     pub fn observe(&mut self, old: &Record, observed: Observation<'_>, now: u64) -> Result<Record, String> {
+        self.observe_checked(old, observed, now, |_| Ok(None))
+    }
+
+    /// Operator annotations use the normal optimistic attempt transition. Bind
+    /// the confirmation and audit event while the same write lock is held.
+    pub(in crate::aether::compute) fn observe_checked(
+        &mut self, old: &Record, observed: Observation<'_>, now: u64,
+        check: impl FnOnce(&Connection) -> Result<Option<&'static str>, String>,
+    ) -> Result<Record, String> {
         self.writable()?;
         if matches!(old.phase, Phase::Ended | Phase::Proposed) { return Err(CHANGED.into()); }
         let encode = |receipt: &Value| -> Result<String, String> {
@@ -85,13 +95,14 @@ impl Store {
             }
         };
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+        let annotation = check(&tx)?;
         one(tx.execute("UPDATE runs SET state=?1,outcome=?2,revision=revision+1,changed_ms=?3
             WHERE run_id=?4 AND revision=?5 AND spec_sha=?6 AND state NOT IN ('ended','proposed')",
             params![state,outcome,now,old.id(),old.revision,old.digest]).map_err(error)?)?;
         one(tx.execute("UPDATE attempts SET state=?1,handle=coalesce(handle,?2),receipt=coalesce(?3,receipt),receipt_sha=coalesce(?4,receipt_sha),ended_ms=?5
             WHERE run_id=?6 AND attempt=1 AND ended_ms IS NULL AND (handle IS NULL OR ?2 IS NULL OR handle=?2)",
             params![state,handle,receipt,receipt.as_ref().map(|v| sha256(v.as_bytes())),outcome.map(|_| now),old.id()]).map_err(error)?)?;
-        event(&tx, old, now, outcome.unwrap_or(state))?;
+        event(&tx, old, now, annotation.or(outcome).unwrap_or(state))?;
         super::super::notices::record(&tx, old, state, outcome, receipt.as_deref(), now)?;
         tx.commit().map_err(error)?;
         self.lookup(&old.plan.run.project, old.id())

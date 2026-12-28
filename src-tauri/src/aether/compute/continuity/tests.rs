@@ -390,3 +390,37 @@ fn typed_admission_failures_do_not_reuse_an_agent_confirmation() {
         assert!(command(&mut db, &repo, &project, &approve, || 12, &none, || Ok(())).is_err());
     }
 }
+
+#[test]
+fn declaring_an_expired_codex_attempt_lost_preserves_the_single_writer_and_hides_task_text() {
+    use crate::aether::compute::equipos;
+    let (tmp, mut db, p) = remote::tests::fixture(Role::Agent);
+    let repo = Checkout::new(&Local,&tmp.0);
+    command(&mut db, &repo, &p, "lab codex -- Example private assignment", ||1, &none, ||Ok(())).unwrap();
+    let draft = db.list(Some(&p)).unwrap().remove(0);
+    let launch = format!("confirmar {} {} builder work sin-pago", draft.id(), draft.challenge());
+    command(&mut db, &repo, &p, &launch, ||2, &|_,_,_| Err("lost".into()), ||Ok(())).unwrap();
+    let at = draft.plan.run.permit.deadline_ms + 120_001;
+    let args = format!("perdida lab {}",draft.id());
+    let card = equipos::command(&mut db, Some(&p), &args, at).unwrap();
+    assert!(!card.contains("Example private assignment") && card.contains("Codex"));
+    let declare = card.lines().find_map(|s| s.strip_prefix("/equipos ")).unwrap();
+    equipos::command(&mut db, Some(&p), declare, at).unwrap();
+    let status = format!("ver {}",draft.id());
+    let report = command(&mut db, &repo, &p, &status, ||at, &none, ||Ok(())).unwrap();
+    assert!(report.contains("pérdida") && report.contains("no libera"));
+    let held = db.lookup(&p,draft.id()).unwrap();
+    assert!(bound_target(&held).unwrap().busy(&db.conn).unwrap());
+    let next = equipos::command(&mut db, Some(&p), &args, at).unwrap();
+    let close = next.lines().find_map(|s| s.strip_prefix("/equipos ")).unwrap();
+    equipos::command(&mut db, Some(&p), close, at).unwrap();
+    let end = db.lookup(&p,draft.id()).unwrap();
+    assert_eq!(end.outcome, Some(Outcome::Incomplete));
+    assert!(result_target(&end).is_err() && suspension::target(&db,&end).is_err());
+    let report = command(&mut db, &repo, &p, &status, ||at, &none, ||Ok(())).unwrap();
+    assert!(report.contains("declaración del operador") && !report.contains("/llevar suspender"));
+    let activity = format!("actividad {}", draft.id());
+    let local = command(&mut db, &repo, &p, &activity, ||at, &none, ||Ok(())).unwrap();
+    assert!(!local.contains("actualizar"));
+    assert!(command(&mut db, &repo, &p, &format!("{activity} actualizar"), ||at, &none, ||Ok(())).is_err());
+}

@@ -8,6 +8,7 @@ fn phase(r: &Record, now: u64) -> &'static str {
             Outcome::Failed if node::idle_timeout(r) => "detenida por inactividad",
             Outcome::Passed if r.plan.run.destination != github::DESTINATION => "receta finalizada con éxito",
             Outcome::Passed => "verificada", Outcome::Failed => "falló",
+            Outcome::Incomplete if super::super::loss::closed_by_user(r) => "cierre local sin resultado",
             Outcome::Incomplete => "incompleta", Outcome::Refused => "rechazada", Outcome::Cancelled => "cancelada",
         };
     }
@@ -240,6 +241,7 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
     let key = r.challenge();
     let mut out = format!("{} · {} · {id}\nLinux x64 · {}\nProyecto {:.12} · commit {}\nHuella: {key}",
         run.recipe.name, phase(r,now), target.describe(), run.project, run.source_sha);
+    out.push_str(&super::super::loss::history(&db.conn,r)?);
     if let Some(summary) = node::progress_summary(r) {
         match now.checked_sub(r.changed_ms) {
             Some(ms) => { let _ = write!(out,"\nConsulta de hace {} s · no es información en vivo.\n{summary}", ms / 1000); }
@@ -282,6 +284,7 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
             Some("build_environment_unavailable") => "Revisa las herramientas y la caché sin conexión del proyecto. El trabajo no se inició.",
             Some("target_volume_below_safe_free_space") => "No se pudieron confirmar 40 GiB libres en el equipo. Revisa el disco; no se inició el trabajo.",
             Some("node_disallows_retries_effects_and_unsupported_limits") => "Este nodo no admite los límites solicitados. Revisa su versión. No se lanzó con menos protección.",
+            Some(_) if super::super::loss::closed_by_user(r) => "",
             Some("worker_not_viable") => "Revisa el servicio del equipo con /equipos.",
             Some(_) => "El nodo no admitió la solicitud. Revisa su política, sus límites y el reloj.",
             None => "",

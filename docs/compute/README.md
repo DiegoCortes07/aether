@@ -10,6 +10,7 @@
 | Comparar equipos y tiempos | [`/compilar destinos`](placement.md) y [`/compilar recursos [id]`](measurements.md) | No |
 | Encargar una tarea de Codex | [`/llevar`](continuity.md) | `comprobar` consulta el nodo sin el resumen; `confirmar` envía el encargo a la cuenta elegida |
 | Revisar lo sucedido mientras no estaba | [`/ausencia informe`](briefing.md) y [`/ausencia avisos`](notices.md) | No; muestran lo último que conoce tu PC |
+| Un equipo no responde | [Pérdida de contacto](lost-contact.md) y `/equipos baja <alias>` | No. Declarar la pérdida no detiene el trabajo ni libera la reserva |
 | Revisar una VM o simular costes | [`/gasto`](spending.md) | No; no consulta al proveedor y **no apaga la VM** |
 
 Son órdenes directas del chat, no mensajes al modelo. Selecciona la sesión de tu proyecto. Si no hay una, indica la raíz absoluta, por ejemplo `/compilar @"C:\Proyectos\Mi aplicación" full`. En los ejemplos, sustituye los campos entre `< >`; no pegues tokens, claves privadas ni conversaciones. [Referencia de órdenes](chat.md).

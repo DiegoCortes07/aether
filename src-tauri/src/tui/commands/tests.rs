@@ -343,6 +343,8 @@ fn compute_build_search_and_recovery_are_discoverable_without_a_new_top_level_co
         assert!(command.usage.contains(action), "{}: {action}", command.usage);
     }
     assert!(command.about.contains("fuera del PC") && command.about.contains("confirmación"));
+    let machines = find("equipos").unwrap();
+    assert!(machines.usage.contains("baja") && machines.usage.contains("perdida"));
     let agent = find("llevar").unwrap();
     for action in ["ver", "comprobar", "confirmar", "recoger", "parche"] {
         assert!(agent.usage.contains(action), "{}: {action}", agent.usage);

@@ -292,6 +292,7 @@ fn command_with_transport(store:&mut Store,project:Option<&str>,args:&str,now:u6
         "permiso"=>permission(store,project,&w,now),
         "pausar"|"reanudar"=>state_change(store,&w,now),
         "baja"=>removal::command(store,&w,now),
+        "perdida"=>super::loss::command(store,project,&w,now),
         "pin"=>replace_pin(store,&w,now),
         _=>Err(format!("Comando desconocido. {HELP}")),
     }
@@ -491,4 +492,4 @@ fn replace_pin(s: &mut Store, w: &[String], now: u64) -> Result<String, String> 
     Ok(format!("Nuevo pin guardado localmente ({new_fingerprint}); permisos revocados. Repite la comprobación de identidad antes de otorgar permisos. No se conectó."))
 }
 
-const HELP:&str="/equipos | proyecto | instantanea [crear <huella>] | enviar ayuda | ver <alias> | agregar <alias> <usuario> <host> <puerto> <own|google> ssh-ed25519 <base64> <\"ruta absoluta de identidad\"> | probar <alias> [confirmar <usuario> <host> <puerto> <huella> <\"ruta\">] | preparar <alias> <build|agent> | permiso <alias> <build|agent> <conceder|revocar> [confirmar <usuario> <host> <puerto> <huella> <proyecto> <rev-equipo> <rev-permiso>] | pausar|reanudar <alias> [confirmar <revisión> <huella>] | baja <alias> [confirmar <revisión> <huella>] | pin <alias> ssh-ed25519 <base64> confirmar <revisión> <huella-anterior> <huella-nueva>";
+const HELP:&str="/equipos | proyecto | instantanea [crear <huella>] | enviar ayuda | ver <alias> | agregar <alias> <usuario> <host> <puerto> <own|google> ssh-ed25519 <base64> <\"ruta absoluta de identidad\"> | probar <alias> [confirmar <usuario> <host> <puerto> <huella> <\"ruta\">] | preparar <alias> <build|agent> | permiso <alias> <build|agent> <conceder|revocar> [confirmar <usuario> <host> <puerto> <huella> <proyecto> <rev-equipo> <rev-permiso>] | pausar|reanudar <alias> [confirmar <revisión> <huella>] | perdida <alias> <id completo> | baja <alias> [confirmar <revisión> <huella>] | pin <alias> ssh-ed25519 <base64> confirmar <revisión> <huella-anterior> <huella-nueva>";

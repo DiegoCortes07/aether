@@ -63,7 +63,7 @@ fn route(r: &Record) -> Result<(Route,String),String> {
 }
 
 /// Recover only the approved destination; never expose the summary to the reader.
-fn bound_target(r: &Record) -> Result<Target, String> {
+pub(super) fn bound_target(r: &Record) -> Result<Target, String> {
     let (saved, _) = route(r)?;
     let target = saved.target;
     let account = sha256(remote::encode(&target)?.as_bytes());
@@ -186,6 +186,7 @@ fn state(r:&Record, now:u64) -> &'static str {
         Phase::Active if reason == Some("quota") => "en espera por cuota · sin reintento, cambio de cuenta ni gasto extra",
         Phase::Active if now >= r.plan.run.permit.deadline_ms => "plazo vencido · no se sabe si terminó; actualiza",
         Phase::Active => "aceptado por el equipo · sin resultado final",
+        Phase::Ended if super::loss::closed_by_user(r) => "seguimiento cerrado localmente, sin resultado",
         Phase::Ended => match r.outcome {
             Some(Outcome::Passed) => "Codex terminó · no demuestra pruebas ni integración",
             Some(Outcome::Incomplete) if reason == Some("quota_checkpoint") && r.stop_requested =>
@@ -230,7 +231,8 @@ fn show(db:&Store,r:&Record,now:u64) -> Result<String,String> {
     } else if !matches!(r.phase,Phase::Proposed | Phase::Ended) {
         let _ = write!(out,"\n/llevar actualizar {id}");
     }
-    if bound_target(r).is_ok() {
+    out.push_str(&super::loss::history(&db.conn,r)?);
+    if bound_target(r).is_ok() && !super::loss::closed_by_user(r) {
         let _ = write!(out,"\n/llevar actividad {id} · añade actualizar para consultar al equipo");
     }
     if let Some(pause) = suspension::key(r) {
@@ -329,6 +331,9 @@ pub(super) fn query(
     db.writable()?;
     let current = db.lookup(&r.plan.run.project, r.id())?;
     if current.revision != r.revision || current.digest != r.digest { return Err(INVALID.into()); }
+    if super::loss::closed_by_user(&current) {
+        return Err("El seguimiento se cerró localmente. No se contactó al equipo.".into());
+    }
     let target = match &action {
         Query::Events => bound_target(&current)?,
         Query::Offer(kind) | Query::Chunk { kind, .. } => kind.target(db, &current)?,

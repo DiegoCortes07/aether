@@ -72,6 +72,10 @@ queried; a Google VM remains in the user's Google account.
   files on the host remain uninspected and unchanged. Check those manually.
   If Aether stops after the durable `removing` transition, repeat the exact
   command shown by a fresh preview to finish the local retirement safely.
+- [`/equipos perdida <alias> <id completo>`](lost-contact.md): report a lost
+  connection for one expired Linux build or agent attempt. The first
+  confirmation preserves the hold. Local retirement requires either an actual
+  terminal observation or a separate operator attestation of external shutdown.
 
 A host-key rejection blocks the machine. Do not accept a changed key just to
 clear the block: independently validate the new public key, then use the
