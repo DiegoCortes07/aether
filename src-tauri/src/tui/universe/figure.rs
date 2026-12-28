@@ -2,7 +2,7 @@
 //! `LARGE` for roomy panels, `MEDIUM` where the large one does not fit and `SMALL` as the fallback. Render layer only
 //! and static.
 //!
-//! No AETHER orb exists among the agent sprites (`sprite.rs` holds the five agents and the Gentle Shell rose), so
+//! No AETHER orb exists among the agent sprites (`sprite.rs` holds the agents and the Gentle Shell rose), so
 //! this is a design of the TUI: the ringed lavender planet of T16c and tui-five-adjustments S1b. By default the figure
 //! is the planet alone; two ornaments, each on its own (`Ornaments`), add a heart as its moon and «Nikolsita» under it.
 //! The large box is 30×24 pixels = 30 columns × 12 text rows, as wide as the name is in its font:
@@ -30,7 +30,7 @@
 //! wide, `i` and `l` 1, the rest 3. The `s` is one unbroken stroke: its two bars joined through the middle column
 //! (`.pp`, `p..`, `.pp`, `pp.`). The heart is 7×6: two lobes and a point.
 //!
-//! Half blocks, as in `sprite.rs`: two pixel rows make one text row; `▀` has the top pixel as foreground and the bottom
+//! Half blocks: two pixel rows make one text row; `▀` has the top pixel as foreground and the bottom
 //! one as background; top transparent + bottom opaque is `▄`; top opaque + bottom transparent is `▀` over the night;
 //! both transparent is a space over the night.
 use super::{Ornaments, NIGHT};

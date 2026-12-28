@@ -51,7 +51,7 @@ fn a_picture_goes_under_the_words_and_under_nothing_with_a_ground_of_its_own() {
     buf[(1, 0)].set_symbol("w");
     buf[(2, 0)].set_symbol("c").set_bg(theme::SURFACE);
     let (red, blue) = (Color::Rgb(200, 0, 0), Color::Rgb(0, 0, 200));
-    let picture = Picture::of(3, 0..1, BLACK, |_, py| Some(if py == 0 { red } else { blue }));
+    let picture = Picture::of(3, 0..1, Color::Rgb(0, 0, 0), |_, py| Some(if py == 0 { red } else { blue }));
     Sheet::new(&mut buf, Rect::new(0, 0, 3, 1)).under(&picture);
     assert_eq!((buf[(0, 0)].symbol(), buf[(0, 0)].fg, buf[(0, 0)].bg), (HALF, red, blue));
     assert_eq!((buf[(1, 0)].symbol(), buf[(1, 0)].bg), ("w", mix(red, blue, 0.5)));
@@ -189,17 +189,49 @@ fn by_day_the_colony_has_a_sun_of_light_and_hills_that_go_pale_with_the_distance
     }
 }
 
-/// The antennae, an eye and the mouth of `sprite::CODEX`: its rows 0, 3 and 4.
+/// The antennae of Codex, its body and the shadow of Antigravity.
 #[test]
-fn a_mascot_has_the_lights_of_the_night_or_of_the_day_and_the_same_dark_eyes() {
-    for (name, day) in [("medianoche", false), ("claro", false), ("selene", true), ("duna", true)] {
+fn a_mascot_has_the_lights_of_a_dark_theme_or_of_a_light_one() {
+    for (name, pale) in [("medianoche", false), ("claro", true), ("selene", true), ("duna", true)] {
         assert!(theme::wear(name));
+        for (agent, (x, y), part) in [("codex", (3_u16, 0_u16), Some(0)), ("codex", (2, 2), None), ("agy", (5, 3), Some(1))] {
+            let mut buf = night(12, 4);
+            let area = buf.area;
+            let tone = theme::agent_tone(agent);
+            mascot(&mut Sheet::new(&mut buf, area), 0, 0, agent, None, tone, false);
+            assert_eq!(buf[(x, y)].fg, part.map_or(tone, |part: usize| sprite::shades(tone, pale)[part]), "{name}: {agent} at {x},{y}");
+        }
+    }
+}
+
+/// In front of a sun, where dots alone would be lost: they stand on a shade that is deeper the fuller the cell is, and
+/// the cells around the creature are left as they were.
+#[test]
+fn a_mascot_is_told_from_whatever_it_stands_in_front_of() {
+    for name in ["medianoche", "claro", "selene"] {
+        assert!(theme::wear(name));
+        let tones = theme::tones();
+        let sun = if tones.light { Color::Rgb(0x6d, 0x86, 0xff) } else { Color::Rgb(0xff, 0xfa, 0xf0) };
+        let mut buf = night(14, 4);
+        let area = buf.area;
+        let mut sheet = Sheet::new(&mut buf, area);
+        for x in 0..14 { for py in 0..8 { sheet.px(x, py, sun, 1.0); } }
+        let tone = theme::agent_tone("claude");
+        mascot(&mut sheet, 1, 0, "claude", None, tone, false);
+        let shade = if tones.light { mix(tones.bg, tone, 0.12) } else { mix(tone, tones.sunk, 0.78) };
+        assert_eq!((buf[(4, 1)].symbol(), buf[(4, 1)].fg, buf[(4, 1)].bg), ("⣿", tone, mix(sun, shade, 0.9)), "{name}: a full cell");
+        assert_eq!((buf[(3, 0)].symbol(), buf[(3, 0)].bg), ("⣠", mix(sun, shade, 0.9 * 0.375)), "{name}: a corner");
+        for x in [0, 1, 13] { assert_eq!((buf[(x, 1)].symbol(), buf[(x, 1)].bg), (" ", sun), "{name}: beside it"); }
+    }
+}
+
+#[test]
+fn a_mascot_asleep_has_its_eyes_closed() {
+    for (asleep, eye) in [(false, ["⠛", "⣤"]), (true, ["⣿", "⣭"])] {
         let mut buf = night(12, 4);
         let area = buf.area;
-        let tone = theme::agent_fill("codex");
-        mascot(&mut Sheet::new(&mut buf, area), 0, 0, "codex", None, tone, false, false);
-        let [light, dark] = sprite::shades(tone, day);
-        assert_eq!((buf[(4, 0)].fg, buf[(3, 1)].bg, buf[(5, 2)].fg), (light, Color::Rgb(20, 24, 30), dark), "{name}");
+        mascot(&mut Sheet::new(&mut buf, area), 0, 0, "claude", None, theme::agent_tone("claude"), asleep);
+        assert_eq!([buf[(4, 1)].symbol(), buf[(4, 2)].symbol()], eye, "asleep: {asleep}");
     }
 }
 

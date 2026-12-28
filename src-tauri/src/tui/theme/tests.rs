@@ -621,16 +621,20 @@ fn by_day_a_cell_draws_or_writes_with_its_colour_by_its_glyph() {
     activate(0);
 }
 
-/// The one of a detail or of a notice, which is drawn in its brand and recoloured.
+/// The one of a list, of a detail or of a notice, which is drawn in its brand and recoloured. Its dots are as thin as a
+/// letter, so they take the ink of one, and its light and its dark part are shades of that ink.
 #[test]
-fn by_day_a_mascot_out_of_a_scene_is_the_same_as_in_one() {
-    use super::super::sprite::{shades, EYE};
-    let eye = Color::Rgb(EYE.0, EYE.1, EYE.2);
-    for name in DAY {
+fn the_parts_of_a_mascot_out_of_a_scene_follow_the_ink_its_theme_gives_the_agent() {
+    use super::super::sprite::shades;
+    for name in DAY.into_iter().chain(["claro", "marte"]) {
         assert!(preview_theme(name));
-        for (brand, fill) in BRANDS.into_iter().zip(tones().agent_fills) {
-            let ([light, dark], [lit, shaded]) = (shades(brand, false), shades(fill, true));
-            shows(&[("▀", (light, brand), (lit, fill)), ("▄", (dark, eye), (shaded, eye))]);
+        let (bg, pale) = (tones().bg, tones().light);
+        assert_eq!(pale, name != "marte");
+        for (brand, ink) in BRANDS.into_iter().zip(tones().agents) {
+            let ([light, dark], [lit, shaded]) = (shades(brand, false), shades(ink, pale));
+            shows(&[("⣿", (brand, CANVAS), (ink, bg)), ("⠙", (light, CANVAS), (lit, bg)), ("⠤", (dark, CANVAS), (shaded, bg))]);
+            // The antennae of one and the belly of another are seen on every ground.
+            assert!(contrast(lit, bg) >= 3.0, "{name}: {ink:?} lit is {:.2}", contrast(lit, bg));
         }
     }
     activate(0);

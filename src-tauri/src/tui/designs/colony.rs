@@ -15,7 +15,8 @@ const MARGIN: u16 = 3;
 const WIDE: u16 = 190;
 /// Small domes at the left, at most.
 const HUTS: usize = 3;
-/// Rows of pixels of a mascot, over the ground it stands on.
+/// Rows of pixels of a mascot over the ground: its last one is on it. The ground is on an odd one (`colony::ground`), so
+/// a mascot starts with a cell.
 const MASCOT: i32 = 7;
 
 fn strip(area: Rect) -> u16 {
@@ -113,7 +114,7 @@ fn render_strip(sheet: &mut Sheet, view: &View) {
         let done = matches!(agent.telling, roster::Telling::Done(_));
         colony::dome(sheet, *cx, ground, DOME, tone, !done);
         // Working state is readable in the row, while the mascot remains anchored to its dome.
-        scene::mascot(sheet, cx + DOME, ground - MASCOT, &agent.row.agent, agent.row.source.as_deref(), tone, false, done);
+        scene::mascot(sheet, cx + DOME, (ground - MASCOT) / 2, &agent.row.agent, agent.row.source.as_deref(), agent.tone(), done);
         if done { colony::flag(sheet, *cx, ground, tones.fills.ok); }
         let left = cx - DOME - 1;
         let ink = if agent.selected && navigating { tones.accent } else { tones.text };

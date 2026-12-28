@@ -282,7 +282,7 @@ pub(super) struct Plan {
 /// Rows of the header: who and with what, then in which state.
 const HEADER_ROWS: u16 = 2;
 /// Rows of the header that carries the mascot: the sprite's own (those two, then the project and the key of the sheet).
-const MASCOT_ROWS: u16 = (sprite::PIXEL_ROWS / 2) as u16;
+const MASCOT_ROWS: u16 = sprite::ROWS;
 /// Cells the mascot takes at the left of its header: the sprite and two blank ones.
 const MASCOT_CELLS: u16 = sprite::COLS as u16 + 2;
 /// Blank cells between the two columns of windows.
@@ -486,17 +486,13 @@ pub(super) fn peek_header(model: &Model, width: usize, height: usize) -> Vec<Lin
         }
         if height > needed { lines.push(Line::raw("")); }
         if !beside { lines.push(spread(vec![name], vec![age], width)); }
+    } else if height >= facts.len() + 2 && sprite::MINI_COLS + 1 + label_width <= width {
+        let [mut head, mut feet] = sprite::miniature(&model.name, model.who.color);
+        head.extend([Span::raw(" "), name]);
+        feet.extend([Span::raw(" "), age]);
+        lines.extend([Line::from(head), Line::from(feet)]);
     } else {
-        let mini = sprite::miniature(&model.name).filter(|[head, _]| {
-            height >= facts.len() + 2 && Span::raw(*head).width() + 1 + label_width <= width
-        });
-        if let Some([head, feet]) = mini {
-            let ink = Style::new().fg(model.who.color);
-            lines.push(Line::from(vec![Span::styled(head, ink), Span::raw(" "), name]));
-            lines.push(Line::from(vec![Span::styled(feet, ink), Span::raw(" "), age]));
-        } else {
-            lines.push(spread(vec![name], vec![age], width));
-        }
+        lines.push(spread(vec![name], vec![age], width));
     }
     lines.extend(facts);
     lines

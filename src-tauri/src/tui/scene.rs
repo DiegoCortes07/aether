@@ -31,10 +31,9 @@ mod tests;
 /// A cell as two pixels: the upper one is its ink, the lower one its ground.
 const HALF: &str = "▀";
 /// The first braille glyph (no dots); the next 255 are every way of filling its two columns of four.
-const BRAILLE: u32 = 0x2800;
+pub(super) const BRAILLE: u32 = 0x2800;
 /// The bit of each braille dot, by row and column.
-const DOTS: [[u32; 2]; 4] = [[1, 8], [2, 16], [4, 32], [64, 128]];
-const BLACK: Color = Color::Rgb(0, 0, 0);
+pub(super) const DOTS: [[u32; 2]; 4] = [[1, 8], [2, 16], [4, 32], [64, 128]];
 const WHITE: Color = Color::Rgb(255, 255, 255);
 
 // ---------- Time ----------
@@ -343,19 +342,17 @@ pub(super) fn bright_logo(sheet: &mut Sheet, x: i32, py: i32) {
 
 // ---------- The mascots ----------
 
-/// The mascot of an agent (`sprite`) with its left column at `x` and its first row of pixels at `py`, in `tone`; one that
-/// is asleep has its eyes closed.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn mascot(sheet: &mut Sheet, x: i32, py: i32, agent: &str, source: Option<&str>, tone: Color, flipped: bool, asleep: bool) {
-    let kind = sprite::kind_of(agent, source);
-    let paint = sprite::palette_by(kind, tone, theme::tones().day.is_some());
-    for (row, line) in kind.sprite().iter().enumerate() {
-        for (col, part) in line.chars().enumerate() {
-            let colour = if part == 'e' && asleep { Some(mix(tone, BLACK, 0.45)) } else { paint(part) };
-            let Some(colour) = colour else { continue };
-            let col = if flipped { sprite::COLS - 1 - col } else { col };
-            sheet.px(x + col as i32, py + row as i32, colour, 1.0);
-        }
+/// The mascot of an agent (`sprite`) from the cell (x, y), in `tone`; one that is asleep has its eyes closed. Its dots
+/// stand on a shade of its own colour, or they would be lost in front of the sun: the fuller the cell the deeper, so the
+/// shade ends where the creature does.
+pub(super) fn mascot(sheet: &mut Sheet, x: i32, y: i32, agent: &str, source: Option<&str>, tone: Color, asleep: bool) {
+    let tones = theme::tones();
+    let paint = sprite::palette(tone, tones.light);
+    for cell in sprite::kind_of(agent, source).sprite().cells(asleep) {
+        let (x, y, ink) = (x + cell.col as i32, y + cell.row as i32, paint(cell.part));
+        let shade = if tones.light { mix(tones.bg, ink, 0.12) } else { mix(ink, tones.sunk, 0.78) };
+        for half in 0..2 { sheet.px(x, 2 * y + half, shade, 0.9 * cell.share); }
+        sheet.mark(x, y, cell.glyph.encode_utf8(&mut [0; 4]), ink, false);
     }
 }
 
