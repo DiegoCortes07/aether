@@ -88,6 +88,7 @@ fn classify(record: &Record, now: u64, report: bool) -> Option<(Group, String)> 
         if !report { return None; }
         let outcome = match record.outcome {
             Some(Outcome::Passed) => "veredicto guardado: correcto",
+            Some(Outcome::Failed) if super::node::idle_timeout(record) => "veredicto guardado: detenida por inactividad",
             Some(Outcome::Failed) => "veredicto guardado: falló",
             Some(Outcome::Incomplete) => "veredicto guardado: incompleto",
             Some(Outcome::Refused) => "veredicto guardado: rechazado",

@@ -15,6 +15,8 @@ El nodo publica un sidecar privado con la identidad exacta de run, attempt, epoc
 
 ## Supervisión acotada de inactividad
 
+Las propuestas de `/compilar full` y `/compilar release` en equipos Linux muestran antes de confirmar los 15 minutos de inactividad y el tope total de 150 minutos. Un nodo anterior puede rechazar el límite: no se reintenta con menos protección. Los intentos antiguos sin límite de inactividad siguen siendo consultables. Esto no cambia las sesiones de Codex ni GitHub Actions.
+
 Solo una receta `full` o `release` con `idleSecs: 900` coincidente en receta y permiso habilita esta protección. El nodo cuenta todos los bytes drenados, incluso después del tope de `output.log`, y consulta `CPUAccounting`, `CPUUsageNSec` y `ActiveState` de la unidad hija exacta mediante el ejecutor de control acotado. No inspecciona procesos por PID ni interpreta silencio como falta de CPU.
 
 La unidad solo se detiene tras 900 segundos con muestras positivas consecutivas de cero bytes nuevos y cero avance de CPU. Un fallo, muestra incompleta o unidad que deja de estar activa reinicia la ventana. Antes de crear un recibo, el nodo reevalúa y exige que systemd confirme que esa unidad quedó inactiva. Solo entonces registra `timed_out` con `exit_code: null`; no lo presenta como prueba fallida ni como compilación exitosa. Una cancelación confirmada por el estado protegido gana la carrera y conserva su resultado `refused`. El límite total de 9000 segundos permanece vigente. Que `systemd-run` salga con cero tras recibir una orden de parada no equivale a superar la receta: si se desconoce el resultado de la parada, no se emite un éxito.

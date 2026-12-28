@@ -32,7 +32,7 @@ pub(super) fn plan(
     }
     let expires = now.saturating_add(remote::EXPIRY);
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let limits = Limits { time_secs: 9000, idle_secs: None, log_mb: 64, recheck_secs: None };
+    let limits = Limits { time_secs: 9000, idle_secs: Some(900), log_mb: 64, recheck_secs: None };
     let permit = Permit {
         version:1, run:id.clone(), limits:limits.clone(), retries:RetryBudget::default(),
         effects:Effects::None, deadline_ms:expires.saturating_add(limits.time_secs * 1000),
@@ -60,6 +60,16 @@ pub(super) fn target(r: &Record) -> Result<Target,String> {
     Ok(target)
 }
 
+pub(super) fn idle_limited(run: &Run) -> bool {
+    run.recipe.limits.idle_secs == Some(900) && run.permit.limits.idle_secs == Some(900)
+}
+
+pub(super) fn idle_timeout(record: &Record) -> bool {
+    record.outcome == Some(Outcome::Failed)
+        && idle_limited(&record.plan.run)
+        && record.receipt.as_ref().is_some_and(|v| v["outcome"] == "timed_out" && v.get("exit_code") == Some(&Value::Null))
+}
+
 fn refusal(reply: &Value) -> Option<&str> {
     if reply["ok"] != false { return None; }
     let error = &reply["error"];
@@ -69,6 +79,7 @@ fn refusal(reply: &Value) -> Option<&str> {
     }
     match (error["code"].as_str()?,reason) {
         ("denied","project_not_allowed" | "recipe_not_allowed" | "commit_not_available_locally"
+            | "node_disallows_retries_effects_and_unsupported_limits"
             | "worker_not_viable" | "target_volume_below_safe_free_space" | "permit_expired" | "approval_missing_mismatched_or_expired")
         | ("refused","worker_busy" | "cancelled_before_start") => Some(reason),
         _ => None,
@@ -119,6 +130,8 @@ pub(super) fn execute(
     let outcome = match (state,result["outcome"].as_str()) {
         ("ended",Some("ok")) if code == Some(0) => Outcome::Passed,
         ("ended",Some("failed")) if code != Some(0) => Outcome::Failed,
+        ("ended",Some("timed_out")) if idle_limited(&r.plan.run)
+            && result.get("exit_code") == Some(&Value::Null) => Outcome::Failed,
         ("ended",Some("refused")) if r.stop_requested => Outcome::Cancelled,
         ("ended",Some("refused")) => Outcome::Refused,
         ("ended",Some("lost")) => Outcome::Incomplete,

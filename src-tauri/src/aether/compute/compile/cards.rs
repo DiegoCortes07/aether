@@ -4,6 +4,7 @@ use std::fmt::Write;
 fn phase(r: &Record, now: u64) -> &'static str {
     if let Some(done) = r.outcome {
         return match done {
+            Outcome::Failed if node::idle_timeout(r) => "detenida por inactividad",
             Outcome::Passed if r.plan.run.destination != github::DESTINATION => "receta finalizada con éxito",
             Outcome::Passed => "verificada", Outcome::Failed => "falló",
             Outcome::Incomplete => "incompleta", Outcome::Refused => "rechazada", Outcome::Cancelled => "cancelada",
@@ -164,6 +165,9 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
         }
     }
     if r.phase == Phase::Proposed && r.plan.expires_ms > now {
+        if node::idle_limited(run) {
+            out.push_str("\nParada tras 15 min sin salida ni avance de CPU comprobados. El silencio por sí solo no basta.");
+        }
         let description = if run.recipe.name == "release" { "solo binarios, no pruebas" } else { "pruebas, no binarios release" };
         let _ = write!(out,"\nnode scripts/verify.mjs {} · {description} · 150 min · registro hasta 64 MiB.\nEl commit debe estar en ese equipo; no se envía código, no se crea ni se apaga una VM.\nAutorizas un intento y su consulta por SSH. Sin reintentos. Válida {} s:\n/compilar confirmar {id} {key} {} equipo",
             run.recipe.name,(r.plan.expires_ms - now).div_ceil(1000),target.user);
@@ -175,12 +179,16 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
         let _ = write!(out,"\n/compilar cancelar {id} {key}");
     }
     if let Some(receipt) = &r.receipt {
+        if node::idle_timeout(r) {
+            out.push_str("\nDetenida por inactividad confirmada. No demuestra un fallo de las pruebas. No se reintentará.");
+        }
         let hint = match receipt["reason"].as_str() {
             Some("commit_not_available_locally") => "El equipo no dispone de ese commit. No se publicó ni se envió código.",
             Some("project_not_allowed" | "recipe_not_allowed") => "El equipo no admite ese proyecto o receta. Revisa la política del nodo.",
             Some("worker_busy") => "El equipo ya tiene otro intento pendiente. Comprueba su estado.",
             Some("build_environment_unavailable") => "Revisa las herramientas y la caché sin conexión del proyecto. El trabajo no se inició.",
             Some("target_volume_below_safe_free_space") => "No se pudieron confirmar 40 GiB libres en el equipo. Revisa el disco; no se inició el trabajo.",
+            Some("node_disallows_retries_effects_and_unsupported_limits") => "Este nodo no admite los límites solicitados. Revisa su versión. No se lanzó con menos protección.",
             Some("worker_not_viable") => "Revisa el servicio del equipo con /equipos.",
             Some(_) => "El nodo no admitió la solicitud. Revisa su política, sus límites y el reloj.",
             None => "",

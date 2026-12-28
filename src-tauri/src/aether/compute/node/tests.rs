@@ -171,3 +171,50 @@ fn loopback_preflight_is_not_a_passing_test_or_a_release_step() {
     release.plan.run.recipe.name = "release".into();
     assert!(progress_summary(&release).is_none());
 }
+
+#[test]
+fn build_timeout_requires_approved_inactivity_and_an_explicit_null_exit() {
+    use crate::aether::{compute::{compile, source::Checkout}, workspace::SystemRunner};
+    let (dir, mut db, project) = fixture(Role::Build);
+    let repo = Checkout::new(&SystemRunner, &dir.0);
+    for name in ["full", "release"] {
+        let draft = propose(&mut db, &project, &"e".repeat(40), name, "lab", 100).unwrap();
+        assert_eq!(draft.plan.run.recipe.limits.idle_secs, Some(900));
+        assert_eq!(draft.plan.run.permit.limits.idle_secs, Some(900));
+        let inspect = format!("ver {}", draft.id());
+        let card = compile::command(&mut db, &repo, &project, &inspect, || 101).unwrap();
+        assert!(card.contains("15 min sin salida ni avance de CPU"));
+        let mut prev = execute(&mut db, &draft, Action::Start(draft.challenge()), || 102, ack).unwrap();
+        let mut result = json!({"run":draft.id(),"attempt":1,"epoch":1,"spec_sha":draft.plan.route["wire_sha"],
+            "state":"ended","outcome":"timed_out"});
+        for code in [None, Some(json!(0)), Some(json!(1)), Some(json!("null"))] {
+            if let Some(code) = code { result["exit_code"] = code; }
+            prev = execute(&mut db, &prev, Action::Status, || 103, |_,_,body|
+                Ok(json!({"rid":body["rid"],"ok":true,"result":result}))).unwrap();
+            assert_eq!(prev.phase, Phase::Uncertain);
+        }
+        result["exit_code"] = Value::Null;
+        let end = execute(&mut db, &prev, Action::Status, || 104, |_,_,body|
+            Ok(json!({"rid":body["rid"],"ok":true,"result":result}))).unwrap();
+        assert_eq!(end.outcome, Some(Outcome::Failed));
+        let saved = db.lookup(&project, draft.id()).unwrap().receipt.unwrap();
+        assert_eq!(saved["outcome"], "timed_out");
+        assert_eq!(saved.get("exit_code"), Some(&Value::Null));
+        let card = compile::command(&mut db, &repo, &project, &inspect, || 105).unwrap();
+        assert!(card.contains("Detenida por inactividad") && !card.contains("Código de salida:"));
+        assert!(!card.contains("/compilar recoger"));
+        let report = compile::absence(&db, Some(&project), 106, true).unwrap();
+        assert!(report.contains("detenida por inactividad"));
+    }
+}
+
+#[test]
+fn previous_node_cannot_silently_downgrade_an_idle_limited_build() {
+    let (_temp, mut db, project) = fixture(Role::Build);
+    let draft = propose(&mut db, &project, &"c".repeat(40), "release", "lab", 100).unwrap();
+    let reason = "node_disallows_retries_effects_and_unsupported_limits";
+    let end = execute(&mut db, &draft, Action::Start(draft.challenge()), || 101, |_,_,body|
+        Ok(json!({"rid":body["rid"],"ok":false,"error":{"code":"denied","reason":reason}}))).unwrap();
+    assert_eq!(end.outcome, Some(Outcome::Refused));
+    assert_eq!(end.receipt.unwrap()["reason"], reason);
+}
