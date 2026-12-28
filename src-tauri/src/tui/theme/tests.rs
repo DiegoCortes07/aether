@@ -593,11 +593,13 @@ fn by_day_a_cell_draws_or_writes_with_its_colour_by_its_glyph() {
             ("a", (EMERALD, CANVAS), (t.ok, t.bg)),
             ("✻", (BRANDS[0], CANVAS), (t.agents[0], t.bg)),
             ("─", (CYAN, CANVAS), (t.accent, t.bg)),
+            ("─", (FAINT, CANVAS), (t.faint, t.bg)),
             ("▎", (LAVENDER, CANVAS), (t.accent, t.bg)),
             ("█", (CYAN, CANVAS), (t.accent, t.bg)),
             ("▌", (RUBY, SURFACE), (t.err, t.plate)),
             // Bars, the edge of a question and the rule in an agent's colour.
             ("━", (EMERALD, CANVAS), (t.fills.ok, t.bg)),
+            ("━", (FAINT, CANVAS), (t.line, t.bg)),
             ("▃", (LAVENDER, CANVAS), (t.fills.accent, t.bg)),
             ("▄", (LAVENDER, CANVAS), (t.fills.accent, t.bg)),
             ("█", (CYAN, TRACK), (t.fills.accent, t.line)),
@@ -721,6 +723,26 @@ fn by_day_a_moon_and_an_icon_keep_the_tone_a_letter_would_lose() {
         for (at, key) in ["claude", "codex", GENTLE_SHELL, "agy", "opencode", "deepseek"].into_iter().enumerate() {
             shows(&[(identity(key).icon, (BRANDS[at], SELECTED_BG), (t.agents[at], selected))]);
         }
+    }
+    activate(0);
+}
+
+/// The key of a button that was not chosen, and any other word that is dimmed on purpose.
+#[test]
+fn by_day_a_dimmed_word_can_be_read_and_is_quieter_than_the_ones_beside_it() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let area = Rect::new(0, 0, 2, 1);
+    for name in DAY {
+        assert!(preview_theme(name));
+        let t = tones();
+        begin_frame(area);
+        let mut buf = Buffer::empty(area);
+        for (cell, ink) in buf.content.iter_mut().zip([mix(CANVAS, CYAN, 0.5), NEUTRAL]) {
+            cell.set_symbol("2").set_style(Style::new().fg(ink).bg(CANVAS));
+        }
+        repaint(&mut buf, Rect::default());
+        let (dimmed, beside) = (contrast(buf.content[0].fg, t.bg), contrast(buf.content[1].fg, t.bg));
+        assert!((AA..beside).contains(&dimmed), "{name}: {dimmed:.2} beside {beside:.2}");
     }
     activate(0);
 }

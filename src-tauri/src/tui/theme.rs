@@ -458,10 +458,15 @@ fn accent_of(accents: &Accents, source: Color) -> Option<Color> {
     }
 }
 
-/// What the entry `at` of `SOURCE` is in `palette` for `part`.
+/// What the entry `at` of `SOURCE` is in `palette` for `part`. By day what is left to fill of a bar is the pale track of
+/// every other one: the tone of a rule is nearly as strong there as the one of a fill.
 fn dyed(palette: &Palette, at: usize, part: Part) -> Color {
-    let fill = (part.lively() && palette.tones.day.is_some()).then(|| accent_of(&palette.tones.fills, SOURCE[at])).flatten();
-    fill.unwrap_or(palette.colours[at])
+    let tones = &palette.tones;
+    if part.lively() && tones.day.is_some() {
+        let own = if SOURCE[at] == FAINT { Some(tones.line) } else { accent_of(&tones.fills, SOURCE[at]) };
+        if let Some(own) = own { return own; }
+    }
+    palette.colours[at]
 }
 
 /// How much of `accent` there is in `colour`, when it is a blend of it over the canvas.
@@ -767,7 +772,9 @@ fn readable_pair(ink: Color, ground: Color, least: f64, t: &Tones) -> (Color, Co
     let reads = |colour| relative_light(colour).is_some_and(|fg| fg.max(bg) + 0.05 >= least * (fg.min(bg) + 0.05));
     if reads(ink) { return (ink, ground); }
     let deeper = mix(ink, t.text, 0.35);
-    for candidate in [deeper, t.soft, t.text, t.bg, t.plate] {
+    // A word too faint for that was dimmed on purpose, and by day it stays the quieter one.
+    let quiet = if t.day.is_some() { t.mute } else { t.soft };
+    for candidate in [deeper, quiet, t.soft, t.text, t.bg, t.plate] {
         if reads(candidate) { return (candidate, ground); }
     }
     // In the middle of a gradient neither end of a tinted palette may reach AA.
