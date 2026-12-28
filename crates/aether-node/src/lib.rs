@@ -3,6 +3,7 @@
 //! The only runnable recipes are fixed `node scripts/verify.mjs full|release` invocations.
 
 pub mod checkout;
+mod artifacts;
 
 use aether_run::{sha256, Approval, ApprovalBinding, Effects, RecipeSource, Run, RunState, Desired};
 use serde::{Deserialize, Serialize};
@@ -69,17 +70,19 @@ pub enum Request {
     Hello { v: u8, rid: u64 },
     Probe { v: u8, rid: u64 },
     Start { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval },
+    Recv { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, file: String, offset: u64 },
     Status { v: u8, rid: u64, run: String, attempt: u32, epoch: u64 },
     Cancel { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, mode: CancelMode, grace_s: u32 },
 }
 
 impl Request {
-    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Cancel { rid, .. } => *rid } }
-    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Cancel { v, .. } => *v } }
+    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Recv { rid, .. } | Self::Cancel { rid, .. } => *rid } }
+    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Recv { v, .. } | Self::Cancel { v, .. } => *v } }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Response {
+    Artifact(Value),
     Hello { rid: u64, machine: String },
     Probe { rid: u64, projects: Vec<String>, systemd_persistent: bool, memory_mib: u64, tools: Vec<String>, machine: String },
     Accepted { rid: u64, run: String, attempt: u32, state: String, duplicate: bool },
@@ -94,7 +97,8 @@ pub enum Response {
 impl Response {
     pub fn to_value(&self) -> Value {
         match self {
-            Self::Hello { rid, machine } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"caps":["hello","probe","start","status","cancel"]}}),
+            Self::Artifact(reply) => reply.clone(),
+            Self::Hello { rid, machine } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"caps":["hello","probe","start","status","cancel","recv"]}}),
             Self::Probe { rid, projects, systemd_persistent, memory_mib, tools, machine } => json!({"rid":rid,"ok":true,"result":{"role":"build","machine":machine,"projects":projects,"linux":cfg!(target_os="linux"),"arch":if cfg!(target_arch="x86_64") {"x64"} else {std::env::consts::ARCH},"systemd_persistent":systemd_persistent,"memory_mib":memory_mib,"tools":tools,"network":false,"spending":false}}),
             Self::Accepted { rid, run, attempt, state, duplicate } => json!({"rid":rid,"ok":true,"result":{"state":state,"run":run,"attempt":attempt,"duplicate":duplicate}}),
             Self::Status { rid, run, attempt, epoch, spec_sha, state, outcome, exit_code } => json!({"rid":rid,"ok":true,"result":{"run":run,"attempt":attempt,"epoch":epoch,"spec_sha":spec_sha,"state":state,"outcome":outcome,"exit_code":exit_code}}),
@@ -180,6 +184,8 @@ impl<B: Backend> Node<B> {
             Request::Hello { .. } => Response::Hello { rid, machine: self.config.machine.clone() },
             Request::Probe { .. } => Response::Probe { rid, projects: self.config.projects.keys().cloned().collect(), systemd_persistent: self.backend.systemd_persistent(), memory_mib: memory_mib(), tools: available_tools(), machine: self.config.machine.clone() },
             Request::Start { run, attempt, epoch, spec_sha, spec, approval, .. } => self.start(rid, run, attempt, epoch, spec_sha, spec, approval),
+            Request::Recv { run,attempt,epoch,spec_sha,file,offset,.. } =>
+                Response::Artifact(artifacts::receive(self,rid,&run,attempt,epoch,&spec_sha,&file,offset)),
             Request::Status { run, attempt, epoch, .. } => self.status(rid, run, attempt, epoch),
             Request::Cancel { run, attempt, epoch, mode, grace_s, .. } => self.cancel(rid, run, attempt, epoch, mode, grace_s),
         }

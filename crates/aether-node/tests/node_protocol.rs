@@ -319,3 +319,50 @@ fn worker_creates_running_state_once_and_replaces_it_on_completion() {
     drop(node);
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn receive_is_bound_to_a_completed_release_and_resumes_at_the_requested_byte() {
+    use aether_node::checkout::{collect_release_outputs,RELEASE_OUTPUTS};
+    use serde_json::{json, Value};
+    let (node,root,mut run) = setup();
+    run.recipe.name = "release".into();
+    run.recipe.steps[0].run[2] = "release".into();
+    run.recipe.steps[0].tests = false;
+    let bytes = serde_json::to_vec(&run).unwrap();
+    let digest = aether_run::sha256(&bytes);
+    let approval = Approval::bind(&bytes, ApprovalBinding {
+        project:run.project.clone(), source_sha:run.source_sha.clone(), destination:run.destination.clone(),
+        recipe_sha:aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap()), limits:run.permit.limits.clone(),
+    },u64::MAX).unwrap();
+    assert!(matches!(node.handle(start(&run,approval)),Response::Accepted { .. }));
+    let attempt = root.join("state/runs").join(&run.id).join("1");
+    let send = |file:&str, offset:u64, epoch:u64| {
+        let mut reply = Vec::new();
+        let request = json!({"op":"recv","rid":99,"v":1,"run":run.id,"attempt":1,"epoch":epoch,
+            "spec_sha":digest,"file":file,"offset":offset});
+        aether_node::serve_stdio(&node,request.to_string().as_bytes(),&mut reply).unwrap();
+        serde_json::from_slice::<Value>(&reply).unwrap()
+    };
+    assert_eq!(send("aether-tui",0,1)["ok"],false);
+    let tree = attempt.join("checkout");
+    for name in RELEASE_OUTPUTS {
+        let folder = if name == "aether-worktrees" { "crates/aether-worktrees" } else { "src-tauri" };
+        let release = tree.join(folder).join("target/release");
+        fs::create_dir_all(&release).unwrap();
+        fs::write(release.join(name),b"abcde").unwrap();
+    }
+    collect_release_outputs(&tree,&attempt.join("evidence")).unwrap();
+    fs::write(attempt.join("receipt.json"),serde_json::to_vec(&json!({
+        "version":1,"run":run.id,"attempt":1,"epoch":1,"spec_sha":digest,"outcome":"ok","exit_code":0,"at_ms":90
+    })).unwrap()).unwrap();
+    fs::set_permissions(attempt.join("receipt.json"),Permissions::from_mode(0o600)).unwrap();
+    let got = send("aether-tui",2,1);
+    assert_eq!(got["rid"],99);
+    assert_eq!(got["result"]["data_b64"],"Y2Rl");
+    assert_eq!(got["result"]["chunk_sha256"],aether_run::sha256(b"cde"));
+    assert_eq!(got["result"]["sha256"],aether_run::sha256(b"abcde"));
+    for (name,offset,epoch) in [("../spec.json",0,1),("aether-tui",6,1),("aether-tui",0,2)] {
+        assert_eq!(send(name,offset,epoch)["ok"],false);
+    }
+    fs::remove_dir_all(root).unwrap();
+}

@@ -145,3 +145,26 @@ fn materializes_a_real_regular_git_tree_with_detached_head_and_no_inherited_refs
     assert!(!checkout.join(".git/hooks").exists());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn large_required_output_stays_on_the_node_without_becoming_a_missing_release() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = root();
+    let checkout = root.join("checkout");
+    let evidence = root.join("evidence");
+    fs::create_dir(&evidence).unwrap();
+    fs::set_permissions(&evidence,fs::Permissions::from_mode(0o700)).unwrap();
+    for name in RELEASE_OUTPUTS {
+        let folder = if name == "aether-worktrees" { "crates/aether-worktrees" } else { "src-tauri" };
+        let dir = checkout.join(folder).join("target/release");
+        fs::create_dir_all(&dir).unwrap();
+        let file = fs::File::create(dir.join(name)).unwrap();
+        file.set_len(if name == "aether-tui" { 129 * 1024 * 1024 } else { 1 }).unwrap();
+    }
+    collect_release_outputs(&checkout,&evidence).unwrap();
+    assert!(!evidence.join("aether-tui").exists());
+    let stamps: serde_json::Value = serde_json::from_slice(&fs::read(evidence.join("outputs.json")).unwrap()).unwrap();
+    assert_eq!(stamps["aether-tui"]["bytes"],129 * 1024 * 1024);
+    assert_eq!(stamps["aether-tui"]["sha256"],serde_json::Value::Null);
+    fs::remove_dir_all(root).unwrap();
+}

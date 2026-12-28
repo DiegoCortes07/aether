@@ -35,15 +35,15 @@ El operador mantiene una copia bare completa y local por proyecto, propiedad de 
 
 Cada intento usa HOME, checkout, TEMP/TMP y `evidence` privados. Los pasos fijos de npm, Cargo y `scripts/verify.mjs full|release` corren en unidades systemd limitadas por el tiempo restante, con `KillMode=control-group`, `Restart=no`, `BindsTo` del supervisor, `PrivateNetwork`, `IPAddressDeny=any`, `ProtectSystem=strict`, `ProtectHome=tmpfs`, `NoNewPrivileges` y sockets del gestor/SSH inaccesibles. Solo se exponen como directorios de trabajo escribibles la copia de código, el HOME desechable y el directorio de temporales. La carpeta de evidencia queda fuera de la unidad candidata. El entorno de cada herramienta se limpia explícitamente; no se transmite el entorno del manager. No se ofrece fallback si una propiedad falla.
 
-Para `release`, tras terminar y cerrar el sandbox, el nodo acepta solo copias regulares no simbólicas menores de 128 MiB desde las rutas release previstas. Las cinco salidas Linux se escriben con modo `0600` directamente en:
+Para `release`, tras terminar y cerrar el sandbox, el nodo acepta solo archivos regulares no simbólicos desde las rutas release previstas. Si un archivo supera 128 MiB, permanece allí y `recv` indica que excede el límite, sin invalidar la compilación. Las cinco salidas Linux se escriben con modo `0600` directamente en:
 
 ```text
 ~/.local/state/aether-node/runs/<run>/<attempt>/evidence/
 ```
 
-Nombres exactos: `aether-tui`, `aether-observer`, `agent-radar-history`, `aether-agy-statusline` y `aether-worktrees`. No se sigue ni se acepta una ruta indicada por el trabajo. Cada copia se vuelve a comparar en SHA-256. El intento requiere las cinco salidas; si falta una o cambia durante la copia, el resultado de build falla. El node usa el SHA de código aprobado como `control_sha` para esta ejecución Linux manual; no es el SHA de control de GitHub Actions.
+Nombres exactos: `aether-tui`, `aether-observer`, `agent-radar-history`, `aether-agy-statusline` y `aether-worktrees`. No se sigue ni se acepta una ruta indicada por el trabajo. Cada copia se vuelve a comparar en SHA-256. El supervisor guarda tamaño y huella en `outputs.json` antes de cerrar el intento; el candidato no tiene acceso a ese directorio. El intento requiere las cinco salidas; si falta una o cambia durante la copia, el resultado de build falla. El node usa el SHA de código aprobado como `control_sha` para esta ejecución Linux manual; no es el SHA de control de GitHub Actions.
 
-No hay transferencia automática en esta unidad. El cliente posterior debe leer solo esta carpeta fija y confirmar la identidad persistida de run/attempt/epoch/spec antes de recibir; no abrir binarios automáticamente.
+No hay transferencia automática. Solo `recv` con nombre fijo, posición e identidad coincidente de run/attempt/epoch/spec puede leer estas copias después del éxito. Se necesita una [recogida explícita](transfers.md).
 
 ## Límites
 

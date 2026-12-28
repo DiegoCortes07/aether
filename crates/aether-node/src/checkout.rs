@@ -229,32 +229,51 @@ fn reject_checkout_entries(root: &Path) -> Result<(), String> {
 
 pub const RELEASE_OUTPUTS: [&str; 5] = ["aether-tui", "aether-observer", "agent-radar-history", "aether-agy-statusline", "aether-worktrees"];
 
+pub(crate) const MAX_OUTPUT: u64 = 128 * 1024 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OutputStamp {
+    pub bytes: u64,
+    pub sha256: Option<String>,
+}
+
 pub fn collect_release_outputs(checkout: &Path, evidence: &Path) -> Result<(), String> {
     let root = fs::canonicalize(checkout).map_err(|_| "checkout unavailable")?;
     let evidence_meta = fs::symlink_metadata(evidence).map_err(|_| "evidence directory unavailable")?;
     if !evidence_meta.is_dir() || evidence_meta.file_type().is_symlink() || evidence_meta.uid() != unsafe { libc::geteuid() }
         || evidence_meta.mode() & 0o077 != 0 { return Err("evidence directory is unsafe".into()); }
+    let mut stamps = BTreeMap::new();
     for name in RELEASE_OUTPUTS {
         let source = if name == "aether-worktrees" {
             checkout.join("crates/aether-worktrees/target/release").join(name)
         } else { checkout.join("src-tauri/target/release").join(name) };
         reject_symlink_components(&root, &source)?;
         let meta = fs::symlink_metadata(&source).map_err(|_| "required release output missing")?;
-        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 || meta.len() > 128 * 1024 * 1024 {
+        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 {
             return Err("required release output is not a bounded regular file".into());
         }
         let canonical = fs::canonicalize(&source).map_err(|_| "release output unavailable")?;
         if !canonical.starts_with(&root) { return Err("release output escapes checkout".into()); }
+        if meta.len() > MAX_OUTPUT {
+            stamps.insert(name,OutputStamp { bytes:meta.len(), sha256:None });
+            continue;
+        }
         let destination = evidence.join(name);
         let input = File::open(&source).map_err(|_| "release output unavailable")?;
         let mut output = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&destination).map_err(|_| "release evidence destination already exists")?;
-        let copied_bytes = io::copy(&mut input.take(128 * 1024 * 1024 + 1), &mut output).map_err(|_| "release output copy failed")?;
-        if copied_bytes == 0 || copied_bytes > 128 * 1024 * 1024 { return Err("release output exceeded copy limit".into()); }
+        let copied_bytes = io::copy(&mut input.take(MAX_OUTPUT + 1), &mut output).map_err(|_| "release output copy failed")?;
+        if copied_bytes != meta.len() || copied_bytes > MAX_OUTPUT { return Err("release output exceeded copy limit".into()); }
         output.sync_all().map_err(|_| "release evidence sync failed")?;
         let original = fs::read(&source).map_err(|_| "release output unavailable")?;
         let copied = fs::read(&destination).map_err(|_| "release evidence unavailable")?;
-        if aether_run::sha256(&original) != aether_run::sha256(&copied) { return Err("release output changed during copy".into()); }
+        let digest = aether_run::sha256(&original);
+        if digest != aether_run::sha256(&copied) { return Err("release output changed during copy".into()); }
+        stamps.insert(name,OutputStamp { bytes:copied_bytes, sha256:Some(digest) });
     }
+    // Pin the bytes once, before the terminal receipt. A later chunk must
+    // not establish a new digest for files modified after the sandbox exited.
+    super::write_json_atomic(evidence,"outputs.json",&stamps)?;
     File::open(evidence).and_then(|file| file.sync_all()).map_err(|_| "evidence directory sync failed".into())
 }
 
