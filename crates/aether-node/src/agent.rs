@@ -302,15 +302,15 @@ impl AgentNode {
         };
         let boot = match (self.read_boot)() {
             Ok(boot) => boot,
-            Err(_) => return failure(rid, "denied", "permit_clock_unavailable"),
+            Err(_) => return failure(rid, "denied", "clock_doubtful"),
         };
         let budget = match Budget::issue(origin, &spec.run, attempt, &digest, &boot) {
             Ok(budget) => budget,
-            Err(_) => return failure(rid, "denied", "permit_clock_unavailable"),
+            Err(reason) => return failure(rid, "denied", crate::budget::denial(&reason)),
         };
         let approved_at = match budget.effective_ms() {
             Ok(now) => now,
-            Err(_) => return failure(rid, "denied", "permit_expired"),
+            Err(reason) => return failure(rid, "denied", crate::budget::denial(&reason)),
         };
         if !approval.matches(frozen.as_bytes(), &binding, approved_at) {
             return failure(rid, "denied", "approval_missing_mismatched_or_expired");
@@ -331,7 +331,7 @@ impl AgentNode {
         let Ok(guard) = self.guard() else { return failure(rid, "error", "state_busy"); };
         if let Some(result) = self.existing(rid, &run, &digest) { return result; }
         if self.unresolved_exists() { return failure(rid, "refused", "agent_worker_busy"); }
-        let now = match budget.effective_ms() { Ok(now) => now, Err(_) => return failure(rid, "denied", "permit_expired") };
+        let now = match budget.effective_ms() { Ok(now) => now, Err(reason) => return failure(rid, "denied", crate::budget::denial(&reason)) };
         if !approval.matches(frozen.as_bytes(), &binding, now) {
             return failure(rid, "denied", "permit_expired");
         }
@@ -462,7 +462,7 @@ pub(super) fn serve_gated<W: Write>(envelope: &super::gate::Envelope, op: &str, 
         match Origin::capture(Some(envelope.sent_ms)) {
             Ok(origin) => Some(origin),
             Err(_) => {
-                let response = failure(envelope.rid, "denied", "permit_clock_unavailable");
+                let response = failure(envelope.rid, "denied", "clock_doubtful");
                 return if serde_json::to_writer(&mut *output, &response).is_ok()
                     && output.write_all(b"\n").is_ok() && output.flush().is_ok() { 0 } else { 2 };
             }

@@ -218,3 +218,27 @@ fn previous_node_cannot_silently_downgrade_an_idle_limited_build() {
     assert_eq!(end.outcome, Some(Outcome::Refused));
     assert_eq!(end.receipt.unwrap()["reason"], reason);
 }
+
+#[test]
+fn permit_expiry_is_not_blame_for_idle_work_or_failed_assertions() {
+    use crate::aether::{compute::{compile, source::Checkout}, workspace::SystemRunner};
+    let (dir, mut db, project) = fixture(Role::Build);
+    let repo = Checkout::new(&SystemRunner, &dir.0);
+    let draft = propose(&mut db, &project, &"e".repeat(40), "full", "lab", 100).unwrap();
+    let started = execute(&mut db, &draft, Action::Start(draft.challenge()), || 102, ack).unwrap();
+    let mut result = json!({"run":draft.id(),"attempt":1,"epoch":1,"spec_sha":draft.plan.route["wire_sha"],
+        "state":"ended","outcome":"permit_elapsed","exit_code":0});
+    let ambiguous = execute(&mut db, &started, Action::Status, || 103, |_,_,body|
+        Ok(json!({"rid":body["rid"],"ok":true,"result":result}))).unwrap();
+    assert_eq!(ambiguous.phase, Phase::Uncertain);
+    result["exit_code"] = Value::Null;
+    let end = execute(&mut db, &ambiguous, Action::Status, || 104, |_,_,body|
+        Ok(json!({"rid":body["rid"],"ok":true,"result":result}))).unwrap();
+    assert_eq!(end.outcome, Some(Outcome::Failed));
+    assert_eq!(db.lookup(&project, draft.id()).unwrap().receipt.unwrap()["outcome"], "permit_elapsed");
+    let card = compile::command(&mut db, &repo, &project, &format!("ver {}", draft.id()), || 105).unwrap();
+    assert!(card.contains("Venció el plazo del permiso") && !card.contains("detenida por inactividad"));
+    assert!(!card.contains("Código de salida:") && !card.contains("/compilar recoger"));
+    let report = compile::absence(&db, Some(&project), 106, true).unwrap();
+    assert!(report.contains("venció el plazo del permiso"));
+}

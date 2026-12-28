@@ -163,7 +163,7 @@ pub(super) fn cli(args: &[String], original_command: Option<&str>, input: impl R
             if serde_json::from_slice::<super::Request>(body).is_err() { return 2; }
             let origin = match capture_build_origin(role, op, envelope.sent_ms) {
                 Ok(origin) => origin,
-                Err(reason) => return write_failure(output, envelope.rid, "denied", &reason),
+                Err(_) => return write_failure(output, envelope.rid, "denied", "clock_doubtful"),
             };
             let node = super::load_config().and_then(|config| super::state_dir()
                 .and_then(|state| super::Node::new(config, state, super::SystemdBackend).map_err(|_| String::from("state unavailable"))));

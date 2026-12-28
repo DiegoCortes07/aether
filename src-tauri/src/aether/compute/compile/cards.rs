@@ -4,6 +4,7 @@ use std::fmt::Write;
 fn phase(r: &Record, now: u64) -> &'static str {
     if let Some(done) = r.outcome {
         return match done {
+            Outcome::Failed if node::permit_timeout(r) => "venció el plazo del permiso",
             Outcome::Failed if node::idle_timeout(r) => "detenida por inactividad",
             Outcome::Passed if r.plan.run.destination != github::DESTINATION => "receta finalizada con éxito",
             Outcome::Passed => "verificada", Outcome::Failed => "falló",
@@ -180,7 +181,9 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
         let _ = write!(out,"\n/compilar cancelar {id} {key}");
     }
     if let Some(receipt) = &r.receipt {
-        if node::idle_timeout(r) {
+        if node::permit_timeout(r) {
+            out.push_str("\nVenció el plazo del permiso. No demuestra inactividad ni un fallo de pruebas. No se reintentará.");
+        } else if node::idle_timeout(r) {
             out.push_str("\nDetenida por inactividad confirmada. No demuestra un fallo de las pruebas. No se reintentará.");
         }
         let hint = match receipt["reason"].as_str() {
@@ -189,6 +192,7 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
             Some("clock_doubtful") => super::super::controller::CLOCK,
             Some("commit_not_available_locally") => "El equipo no dispone de ese commit. No se publicó ni se envió código.",
             Some("project_not_allowed" | "recipe_not_allowed") => "El equipo no admite ese proyecto o receta. Revisa la política del nodo.",
+            Some("permit_expired") => "El permiso venció antes de iniciar el trabajo. Para intentarlo de nuevo, prepara otra propuesta.",
             Some("worker_busy") => "El equipo ya tiene otro intento pendiente. Comprueba su estado.",
             Some("build_environment_unavailable") => "Revisa las herramientas y la caché sin conexión del proyecto. El trabajo no se inició.",
             Some("target_volume_below_safe_free_space") => "No se pudieron confirmar 40 GiB libres en el equipo. Revisa el disco; no se inició el trabajo.",

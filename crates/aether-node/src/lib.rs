@@ -303,11 +303,11 @@ impl<B: Backend> Node<B> {
         let origin = self.gated_start_origin;
         let boot = match self.backend.boot_identity() {
             Ok(value) if lower_hex(&value, 32) => value,
-            _ => return Response::Denied { rid, reason: "permit_clock_unavailable".into() },
+            _ => return Response::Denied { rid, reason: "clock_doubtful".into() },
         };
         let permit = match budget::Budget::issue(origin, &run, attempt, &spec_sha, &boot) {
             Ok(value) => value,
-            Err(reason) => return Response::Denied { rid, reason },
+            Err(reason) => return Response::Denied { rid, reason: budget::denial(&reason).into() },
         };
         if let Err(reason) = self.backend.validate_recipe_environment(&run) { return Response::Denied { rid, reason: format!("build_environment_unavailable: {reason}") }; }
         if !self.backend.systemd_persistent() { return Response::Denied { rid, reason: "worker_not_viable".into() }; }
@@ -316,10 +316,10 @@ impl<B: Backend> Node<B> {
             recipe_sha, limits: run.permit.limits.clone() };
         let effective_ms = match permit.effective_ms() {
             Ok(value) => value,
-            Err(reason) => return Response::Denied { rid, reason },
+            Err(reason) => return Response::Denied { rid, reason: budget::denial(&reason).into() },
         };
         if !approval.matches(spec.as_bytes(), &binding, effective_ms) { return Response::Denied { rid, reason: "approval_missing_mismatched_or_expired".into() }; }
-        let remaining = match permit.remaining_secs() { Ok(value) => value, Err(reason) => return Response::Denied { rid, reason } };
+        let remaining = match permit.remaining_secs() { Ok(value) => value, Err(reason) => return Response::Denied { rid, reason: budget::denial(&reason).into() } };
         let Ok(source) = incoming::source_for(&self.state_dir, &project.source_bare, &run.project,
             &run.source_sha, &self.config.machine, "build", project.allow_import) else {
             return Response::Denied { rid, reason: "commit_not_available_locally".into() };
@@ -378,7 +378,7 @@ impl<B: Backend> Node<B> {
                 if self.mark_outcome(&attempt_dir, &identity, "refused").is_err() {
                     return Response::Conflict { rid, reason: "launch_reservation_uncertain".into() };
                 }
-                return Response::Refused { rid, reason: "permit_expired".into() };
+                return Response::Denied { rid, reason: "permit_expired".into() };
             }
         };
         drop(lock_guard);
@@ -556,7 +556,7 @@ fn receipt_matches(receipt: &Receipt, owner: &Identity) -> bool {
     receipt.version == 1 && receipt.run == owner.run && receipt.attempt == owner.attempt
         && receipt.epoch == owner.epoch && receipt.spec_sha == owner.spec_sha
         && (matches!(receipt.outcome.as_str(), "ok" | "failed" | "refused" | "lost")
-            || (receipt.outcome == "timed_out" && receipt.exit_code.is_none()))
+            || (matches!(receipt.outcome.as_str(), "timed_out" | "permit_elapsed") && receipt.exit_code.is_none()))
 }
 
 fn owner_matches_policy(dir: &Path, owner: &Identity, config: &Config) -> bool {
@@ -640,7 +640,8 @@ impl<B: Backend> Node<B> {
         };
         let receipt = Receipt { version: 1, run: identity.run.clone(), attempt: identity.attempt, epoch: identity.epoch,
             outcome: (if desired_stop { "refused" } else { match result {
-                RecipeOutcome::IdleTimedOut | RecipeOutcome::PermitTimedOut => "timed_out",
+                RecipeOutcome::IdleTimedOut => "timed_out",
+                RecipeOutcome::PermitTimedOut => "permit_elapsed",
                 RecipeOutcome::Exited(status) if status.success() => "ok",
                 RecipeOutcome::Exited(_) => "failed",
             }}).into(), exit_code: code, active_secs,

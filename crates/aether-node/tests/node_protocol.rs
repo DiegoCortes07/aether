@@ -207,7 +207,7 @@ fn confirmed_permit_timeout_is_terminal_without_a_success_exit_code() {
     assert!(matches!(node.handle(start(&run, approval)), Response::Accepted { .. }));
     assert_eq!(node.exec_attempt(&run.id, 1).unwrap(), 1);
     let reply = node.handle(Request::Status { v: 1, rid: 2, run: run.id.clone(), attempt: 1, epoch: 1 }).to_value();
-    assert_eq!(reply["result"]["outcome"], "timed_out");
+    assert_eq!(reply["result"]["outcome"], "permit_elapsed");
     assert!(reply["result"]["exit_code"].is_null());
     drop(node);
     let _ = fs::remove_dir_all(root);

@@ -14,6 +14,12 @@ const FILE: &str = "budget.json";
 const CLOCK: &str = "permit clock unavailable or inconsistent";
 const EXPIRED: &str = "attempt permit expired";
 
+/// Expose only a fixed, pre-admission denial understood by both clients.
+/// Uncertain post-launch failures never pass through this function.
+pub(crate) fn denial(reason: &str) -> &'static str {
+    if reason == EXPIRED { "permit_expired" } else { "clock_doubtful" }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn boot_ms() -> Result<u64, String> {
     let mut value = std::mem::MaybeUninit::<libc::timespec>::uninit();

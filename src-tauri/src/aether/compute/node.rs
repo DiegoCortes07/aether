@@ -70,6 +70,12 @@ pub(super) fn idle_timeout(record: &Record) -> bool {
         && record.receipt.as_ref().is_some_and(|v| v["outcome"] == "timed_out" && v.get("exit_code") == Some(&Value::Null))
 }
 
+pub(super) fn permit_timeout(record: &Record) -> bool {
+    record.outcome == Some(Outcome::Failed)
+        && record.receipt.as_ref().is_some_and(|v| v["platform"] == "linux-x64"
+            && v["outcome"] == "permit_elapsed" && v.get("exit_code") == Some(&Value::Null))
+}
+
 fn refusal(reply: &Value) -> Option<&str> {
     if let Some((reason, _)) = super::controller::denial(reply) { return Some(reason); }
     if reply["ok"] != false { return None; }
@@ -133,6 +139,7 @@ pub(super) fn execute(
         ("ended",Some("failed")) if code != Some(0) => Outcome::Failed,
         ("ended",Some("timed_out")) if idle_limited(&r.plan.run)
             && result.get("exit_code") == Some(&Value::Null) => Outcome::Failed,
+        ("ended",Some("permit_elapsed")) if result.get("exit_code") == Some(&Value::Null) => Outcome::Failed,
         ("ended",Some("refused")) if r.stop_requested => Outcome::Cancelled,
         ("ended",Some("refused")) => Outcome::Refused,
         ("ended",Some("lost")) => Outcome::Incomplete,
